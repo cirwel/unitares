@@ -245,15 +245,21 @@ class TestBoundsEnforced:
         )
         capture_checkpoint_request(ctx)
         assert isinstance(ctx.checkpoint_request, bytes)
-        assert b"hello \\\\ud800 world" in ctx.checkpoint_request
+        assert b"hello \\ud800 world" in ctx.checkpoint_request
+        assert json.loads(ctx.checkpoint_request.decode("utf-8"))["submitted"]["response_text"] == "hello \ud800 world"
 
-        # Lone surrogates and plain strings must not collide in checkpoint_request.
+        # Lone surrogates, literal `\ud800` escapes, and plain strings must all stay distinct
+        # across both values and dict keys.
         s1 = SimpleNamespace(arguments={"idempotency_key": "ks", "response_text": "a\ud800b"})
-        s2 = SimpleNamespace(arguments={"idempotency_key": "ks", "response_text": "a\udc00b"})
-        s3 = SimpleNamespace(arguments={"idempotency_key": "ks", "response_text": "ab"})
-        for s in (s1, s2, s3):
-            capture_checkpoint_request(s)
-        assert len({s1.checkpoint_request, s2.checkpoint_request, s3.checkpoint_request}) == 3
+        s2 = SimpleNamespace(arguments={"idempotency_key": "ks", "response_text": "a\\ud800b"})
+        s3 = SimpleNamespace(arguments={"idempotency_key": "ks", "response_text": "a\udc00b"})
+        s4 = SimpleNamespace(arguments={"idempotency_key": "ks", "response_text": "ab"})
+        k1 = SimpleNamespace(arguments={"idempotency_key": "kk", "provenance_context": {"\ud800": 1}})
+        k2 = SimpleNamespace(arguments={"idempotency_key": "kk", "provenance_context": {"\\ud800": 1}})
+        for item in (s1, s2, s3, s4, k1, k2):
+            capture_checkpoint_request(item)
+        assert len({s1.checkpoint_request, s2.checkpoint_request, s3.checkpoint_request, s4.checkpoint_request}) == 4
+        assert k1.checkpoint_request != k2.checkpoint_request
 
         # Two payloads differing only in an opaque base64url blob or ciphertext armor block
         # must keep distinct checkpoint_request bytes (for idempotency conflict detection),

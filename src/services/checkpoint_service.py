@@ -37,16 +37,14 @@ _EXTRA_SEMANTICS = (
     "episode_fork_kind", "identity_lineage_fork", "_recovered_s22_context",
 )
 _SECRET_KEY = re.compile(r"(?:password|secret|token|api[_-]?key|session[_-]?(?:key|id))$", re.I)
-_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 
 def _scrub(value):
     # `checkpoint_request` is only HMAC-digested for idempotency comparison (never
-    # persisted raw; `report_excerpt` calls `make_report_excerpt` separately), so escape
-    # lone surrogates losslessly and keep ciphertext/opaque blobs distinct for conflict detection.
+    # persisted raw; `report_excerpt` calls `make_report_excerpt` separately), so keep
+    # ciphertext and opaque blobs distinct for conflict detection.
     if isinstance(value, str):
-        safe = _LONE_SURROGATE_RE.sub(lambda m: f"\\u{ord(m.group(0)):04x}", value)
-        return scrub_credentials(safe, scrub_opaque_blobs=False)
+        return scrub_credentials(value, scrub_opaque_blobs=False)
     if isinstance(value, dict):
         return {
             str(key): "[REDACTED]" if _SECRET_KEY.search(str(key)) else _scrub(item)
@@ -66,10 +64,14 @@ def capture_checkpoint_request(ctx) -> None:
         raise ValueError("idempotency_key must be a nonblank string of at most 200 characters")
     request = {name: ctx.arguments.get(name, default) for name, default in _REQUEST_DEFAULTS.items()}
     request.update({name: ctx.arguments.get(name) for name in _EXTRA_SEMANTICS})
+    # `backslashreplace` after `json.dumps(..., ensure_ascii=False)` encodes unpaired
+    # UTF-16 surrogates as JSON `\ud800`..`\udfff` (1 backslash) while literal `\ud800`
+    # was already escaped by `json.dumps` to `\\ud800` (2 backslashes), preserving an
+    # exact bijection across both keys and values without UnicodeEncodeError.
     ctx.checkpoint_request = json.dumps(
         {"schema": "checkin.request.v1", "submitted": _scrub(request)},
         sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
-    ).encode("utf-8")
+    ).encode("utf-8", errors="backslashreplace")
     ctx.checkpoint_key = key
     ctx.checkpoint_attempt_id = str(uuid4())
 
