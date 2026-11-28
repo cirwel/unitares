@@ -915,6 +915,8 @@ def _add_search_reading_aids(envelope, source_payload, arguments):
         target[key] = value
         if len(json.dumps(envelope, ensure_ascii=False).encode("utf-8")) > _SEARCH_LEAN_BUDGET_BYTES:
             del target[key]
+            return False
+        return True
 
     suggestions = envelope.get("memory_suggestions") or []
     hits = source_payload.get("discoveries") or []
@@ -923,19 +925,26 @@ def _add_search_reading_aids(envelope, source_payload, arguments):
         for row in hits[:_MEMORY_SUGGESTION_LIMIT]
         if isinstance(row, dict) and row.get("latest_note_preview")
     }
+    options = envelope.get("discovery_retrieval_options") or {}
+    if previews and options.get("open_one") and envelope.get("resolution_notes_hint"):
+        compact_hint = (
+            "Appended, unverified text. Use open_one with offset=latest_offset "
+            "or first_offset for history (character offsets)."
+        )
+        if len(compact_hint) < len(envelope["resolution_notes_hint"]):
+            envelope["resolution_notes_hint"] = compact_hint
+    if (source_payload.get("query") and not arguments.get("sort_by")
+            and options and any(row.get("tags") for row in suggestions)):
+        add_if_fits(options, "recent_by_tag", (
+            "Omit query. Keep filters, choose a result tag if tags is unset, "
+            "and set search_mode='fts', sort_by='created_at'."
+        ))
     for suggestion in suggestions:
         preview = previews.get(suggestion.get("discovery_id"))
         if preview and suggestion.get("resolution_notes"):
-            add_if_fits(suggestion, "latest_note_preview", preview)
+            if not add_if_fits(suggestion, "latest_note_preview", preview) and len(preview) > 64:
+                add_if_fits(suggestion, "latest_note_preview", preview[:63].rstrip() + "…")
 
-    if (source_payload.get("query") and not arguments.get("sort_by")
-            and any(row.get("tags") for row in suggestions)):
-        options = envelope.get("discovery_retrieval_options")
-        if isinstance(options, dict):
-            add_if_fits(options, "recent_by_tag", (
-                "For recent findings, omit query, keep existing filters, use tags=[a result tag] "
-                "if unfiltered by tag, and set search_mode='fts', sort_by='created_at'."
-            ))
 
 
 def _note_stale_digests(envelope: Dict[str, Any]) -> None:

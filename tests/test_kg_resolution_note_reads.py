@@ -179,6 +179,7 @@ async def test_agent_get_and_imported_inline_cap_keep_full_text_offsets(monkeypa
     assert row["details_truncated"] is True
     assert row["imported_memory"]["trust"] == "unreviewed"
 
+
 def test_recent_tag_hint_and_bounded_preview(monkeypatch):
     payload = handlers._lean_search_payload(search_payload(monkeypatch, [
         document(note("訂" * 200), tags=["dogfood"]),
@@ -191,3 +192,18 @@ def test_recent_tag_hint_and_bounded_preview(monkeypatch):
     assert "latest_note_preview" not in imported
     ordered = build_experience_envelope("search_shared_memory", "knowledge", payload, {"sort_by": "created_at"})
     assert "recent_by_tag" not in ordered["discovery_retrieval_options"]
+
+
+def test_crowded_digest_keeps_recent_route_and_shortens_note(monkeypatch):
+    docs = [document(note("correction " * 30), tags=["dogfood"])]
+    docs.extend(document("Old body.", id=f"prior{i}") for i in range(2))
+    payload = handlers._lean_search_payload(search_payload(monkeypatch, docs))
+    env = build_experience_envelope("search_shared_memory", "knowledge", payload, {})
+    size = len(json.dumps(env, ensure_ascii=False).encode())
+    # Leave room for the short excerpt alongside all three original results.
+    payload["discoveries"][0]["closure_standard"] = "x" * (3000 - size + 32)
+    env = build_experience_envelope("search_shared_memory", "knowledge", payload, {})
+    assert len(env["memory_suggestions"]) == 3
+    assert "recent_by_tag" in env["discovery_retrieval_options"]
+    assert len(env["memory_suggestions"][0]["latest_note_preview"]) == 64
+    assert len(json.dumps(env, ensure_ascii=False).encode()) <= 3000
