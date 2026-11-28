@@ -1,5 +1,8 @@
 import json
+import math
+from collections.abc import Mapping, Sequence
 from datetime import datetime
+from numbers import Integral, Real
 from typing import Annotated, Optional, Union, Literal, Dict, Any, List
 from pydantic import (
     BaseModel,
@@ -12,6 +15,252 @@ from pydantic import (
 )
 from pydantic_core import InitErrorDetails, PydanticCustomError
 from .mixins import AgentIdentityMixin
+
+# Deterministic storage-hygiene ceilings on non-EISV metadata bags and
+# deprecated parameter vectors. Enforced in Pydantic validators (never in Field
+# schema kwargs) so advertised input_schema_sha256 digests stay unchanged and
+# frozen SH1 EISV formulas (complexity, confidence) are untouched.
+METADATA_BAG_MAX_DEPTH = 8
+METADATA_BAG_MAX_KEYS = 256
+METADATA_BAG_MAX_NODES = 2048
+METADATA_BAG_MAX_BYTES = 131_072
+METADATA_KEY_MAX_CHARS = 512
+METADATA_INT_MAX_BITS = 1024
+PARAMETERS_MAX_ITEMS = 256
+EXTRA_PASSTHROUGH_MAX_KEYS = 64
+EXTRA_STRING_MAX_BYTES = 32_768
+# Exact internal marker set written by recover_mangled_s22_provenance before
+# model_validate; middleware handoff keys in params_step._VALIDATION_CONTEXT_KEYS
+# are stripped before model_validate and restored after it, so prefix wildcards
+# must never be exempted here.
+_TRUSTED_INTERNAL_EXTRA_KEYS = frozenset({
+    "_recovered_mangled_provenance",
+})
+
+
+def _raise_bounds_error(cls_name: str, field_name: str, reason: str) -> None:
+    """Raise a located ValidationError without echoing untrusted payload bytes."""
+    raise ValidationError.from_exception_data(
+        cls_name,
+        [
+            InitErrorDetails(
+                type=PydanticCustomError(
+                    "metadata_bounds_exceeded",
+                    "{field_name} exceeds metadata bounds ({reason})",
+                    {"field_name": field_name, "reason": reason},
+                ),
+                loc=(field_name,),
+                input=None,
+            )
+        ],
+    )
+
+
+def _validate_bounded_text(
+    value: Optional[str],
+    *,
+    cls_name: str,
+    field_name: str,
+    max_bytes: int = EXTRA_STRING_MAX_BYTES,
+    forbid_nul: bool = False,
+) -> None:
+    if value is None:
+        return
+    if forbid_nul and "\x00" in value:
+        _raise_bounds_error(cls_name, field_name, "contains NUL byte")
+    if len(value) > max_bytes:
+        _raise_bounds_error(
+            cls_name,
+            field_name,
+            f"character length {len(value)} exceeds max {max_bytes}",
+        )
+    try:
+        encoded_len = len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        _raise_bounds_error(cls_name, field_name, "contains lone surrogate")
+    if encoded_len > max_bytes:
+        _raise_bounds_error(
+            cls_name,
+            field_name,
+            f"UTF-8 byte length {encoded_len} exceeds max {max_bytes}",
+        )
+
+
+def _validate_finite_float_list(
+    values: Optional[List[float]],
+    *,
+    cls_name: str,
+    field_name: str,
+    max_items: int,
+) -> None:
+    if values is None:
+        return
+    if len(values) > max_items:
+        _raise_bounds_error(
+            cls_name,
+            field_name,
+            f"length {len(values)} exceeds max {max_items}",
+        )
+    for item in values:
+        if isinstance(item, bool) or not isinstance(item, Real) or not math.isfinite(float(item)):
+            _raise_bounds_error(
+                cls_name,
+                field_name,
+                "contains non-finite or non-numeric float",
+            )
+
+
+def _is_container(obj: Any) -> bool:
+    return isinstance(obj, Mapping) or (
+        isinstance(obj, Sequence) and not isinstance(obj, (str, bytes, bytearray))
+    )
+
+
+def _validate_scalar_leaf(
+    v: Any,
+    *,
+    cls_name: str,
+    field_name: str,
+    allow_non_finite_floats: bool,
+) -> Any:
+    if v is None or isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        if len(v) > METADATA_BAG_MAX_BYTES:
+            _raise_bounds_error(
+                cls_name,
+                field_name,
+                f"string length {len(v)} exceeds max {METADATA_BAG_MAX_BYTES}",
+            )
+        return v
+    if isinstance(v, Integral):
+        iv = int(v)
+        if abs(iv).bit_length() > METADATA_INT_MAX_BITS:
+            _raise_bounds_error(cls_name, field_name, "integer magnitude exceeds safe bound")
+        return iv
+    if isinstance(v, Real):
+        fv = float(v)
+        if not allow_non_finite_floats and not math.isfinite(fv):
+            _raise_bounds_error(cls_name, field_name, "contains non-finite float")
+        return fv
+    _raise_bounds_error(cls_name, field_name, f"unsupported value type {type(v).__name__}")
+
+
+def _validate_metadata_bag(
+    value: Any,
+    *,
+    cls_name: str,
+    field_name: str,
+    allow_non_finite_floats: bool = False,
+) -> None:
+    """Iterative structural + byte bound check on non-EISV metadata containers."""
+    if value is None:
+        return
+    if not _is_container(value):
+        _raise_bounds_error(cls_name, field_name, "must be a JSON object or array")
+
+    nodes = 1
+    char_budget = 0
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > METADATA_BAG_MAX_DEPTH:
+            _raise_bounds_error(
+                cls_name,
+                field_name,
+                f"nesting depth exceeds max {METADATA_BAG_MAX_DEPTH}",
+            )
+        if isinstance(current, Mapping):
+            key_count = len(current)
+            if key_count > METADATA_BAG_MAX_KEYS:
+                _raise_bounds_error(
+                    cls_name,
+                    field_name,
+                    f"mapping key count {key_count} exceeds max {METADATA_BAG_MAX_KEYS}",
+                )
+            nodes += key_count
+            if nodes > METADATA_BAG_MAX_NODES:
+                _raise_bounds_error(
+                    cls_name,
+                    field_name,
+                    f"total items exceed max {METADATA_BAG_MAX_NODES}",
+                )
+            for k, v in current.items():
+                if not isinstance(k, str) or len(k) > METADATA_KEY_MAX_CHARS:
+                    _raise_bounds_error(
+                        cls_name,
+                        field_name,
+                        f"mapping keys must be strings of at most {METADATA_KEY_MAX_CHARS} chars",
+                    )
+                char_budget += len(k)
+                if char_budget > METADATA_BAG_MAX_BYTES:
+                    _raise_bounds_error(
+                        cls_name,
+                        field_name,
+                        f"serialized size exceeds max {METADATA_BAG_MAX_BYTES}",
+                    )
+                if _is_container(v):
+                    stack.append((v, depth + 1))
+                else:
+                    _validate_scalar_leaf(
+                        v,
+                        cls_name=cls_name,
+                        field_name=field_name,
+                        allow_non_finite_floats=allow_non_finite_floats,
+                    )
+                    if isinstance(v, str):
+                        char_budget += len(v)
+                        if char_budget > METADATA_BAG_MAX_BYTES:
+                            _raise_bounds_error(
+                                cls_name,
+                                field_name,
+                                f"serialized size exceeds max {METADATA_BAG_MAX_BYTES}",
+                            )
+        else:
+            item_count = len(current)
+            nodes += item_count
+            if nodes > METADATA_BAG_MAX_NODES:
+                _raise_bounds_error(
+                    cls_name,
+                    field_name,
+                    f"total items exceed max {METADATA_BAG_MAX_NODES}",
+                )
+            for v in current:
+                if _is_container(v):
+                    stack.append((v, depth + 1))
+                else:
+                    _validate_scalar_leaf(
+                        v,
+                        cls_name=cls_name,
+                        field_name=field_name,
+                        allow_non_finite_floats=allow_non_finite_floats,
+                    )
+                    if isinstance(v, str):
+                        char_budget += len(v)
+                        if char_budget > METADATA_BAG_MAX_BYTES:
+                            _raise_bounds_error(
+                                cls_name,
+                                field_name,
+                                f"serialized size exceeds max {METADATA_BAG_MAX_BYTES}",
+                            )
+
+    try:
+        encoded = json.dumps(
+            value,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=allow_non_finite_floats,
+            default=lambda o: int(o) if isinstance(o, Integral) else float(o) if isinstance(o, Real) else (_ for _ in ()).throw(TypeError()),
+        ).encode("utf-8")
+    except (TypeError, ValueError, UnicodeEncodeError):
+        _raise_bounds_error(cls_name, field_name, "contains non-JSON-encodable value or surrogate")
+
+    if len(encoded) > METADATA_BAG_MAX_BYTES:
+        _raise_bounds_error(
+            cls_name,
+            field_name,
+            f"serialized size {len(encoded)} bytes exceeds max {METADATA_BAG_MAX_BYTES}",
+        )
 
 
 # Single source of truth for the task_type Literal — used by
@@ -219,6 +468,29 @@ class BootstrapStateParams(BaseModel):
         normalized["context"] = context
         return normalized
 
+    @model_validator(mode="after")
+    def validate_metadata_bounds(self):
+        cls_name = self.__class__.__name__
+        _validate_bounded_text(
+            self.response_text,
+            cls_name=cls_name,
+            field_name="response_text",
+            max_bytes=EXTRA_STRING_MAX_BYTES,
+            forbid_nul=True,
+        )
+        _validate_finite_float_list(
+            self.ethical_drift,
+            cls_name=cls_name,
+            field_name="ethical_drift",
+            max_items=3,
+        )
+        _validate_metadata_bag(
+            self.context,
+            cls_name=cls_name,
+            field_name="context",
+        )
+        return self
+
 
 class GetGovernanceMetricsParams(AgentIdentityMixin):
     """
@@ -311,6 +583,18 @@ class SimulateUpdateParams(AgentIdentityMixin):
     def coerce_types(self):
         if isinstance(self.lite, str):
             self.lite = self.lite.lower() in ('true', '1', 'yes')
+        _validate_finite_float_list(
+            self.parameters,
+            cls_name=self.__class__.__name__,
+            field_name="parameters",
+            max_items=PARAMETERS_MAX_ITEMS,
+        )
+        _validate_finite_float_list(
+            self.ethical_drift,
+            cls_name=self.__class__.__name__,
+            field_name="ethical_drift",
+            max_items=PARAMETERS_MAX_ITEMS,
+        )
         return self
 
 
@@ -641,6 +925,51 @@ class ProcessAgentUpdateParams(AgentIdentityMixin):
 
     @model_validator(mode='before')
     @classmethod
+    def validate_passthrough_extras(cls, data):
+        """Bound undeclared S22/pass-through extras copied back by params_step."""
+        if not isinstance(data, dict):
+            return data
+        known = set(cls.model_fields) | set(CHECKIN_NO_WRITE_INTENT_KEYS) | _TRUSTED_INTERNAL_EXTRA_KEYS
+        extra_keys = [key for key in data if key not in known]
+        if len(extra_keys) > EXTRA_PASSTHROUGH_MAX_KEYS:
+            _raise_bounds_error(
+                cls.__name__,
+                "__root__",
+                f"extra top-level key count {len(extra_keys)} exceeds max {EXTRA_PASSTHROUGH_MAX_KEYS}",
+            )
+        extra_map: dict[str, Any] = {}
+        for key in extra_keys:
+            if not isinstance(key, str) or len(key) > METADATA_KEY_MAX_CHARS:
+                _raise_bounds_error(
+                    cls.__name__,
+                    "__root__",
+                    f"extra key must be a string of at most {METADATA_KEY_MAX_CHARS} chars",
+                )
+            val = data[key]
+            if _is_container(val):
+                _validate_metadata_bag(val, cls_name=cls.__name__, field_name=key)
+                extra_map[key] = val
+            elif isinstance(val, str):
+                _validate_bounded_text(
+                    val,
+                    cls_name=cls.__name__,
+                    field_name=key,
+                    max_bytes=EXTRA_STRING_MAX_BYTES,
+                )
+                extra_map[key] = val
+            else:
+                extra_map[key] = _validate_scalar_leaf(
+                    val,
+                    cls_name=cls.__name__,
+                    field_name=key,
+                    allow_non_finite_floats=False,
+                )
+        if extra_map:
+            _validate_metadata_bag(extra_map, cls_name=cls.__name__, field_name="__root__")
+        return data
+
+    @model_validator(mode='before')
+    @classmethod
     def coerce_unit_strings(cls, data):
         return _coerce_unit_string_fields(
             data, "complexity", "confidence", alias_hint=_COMPLEXITY_ALIAS_HINT
@@ -667,6 +996,46 @@ class ProcessAgentUpdateParams(AgentIdentityMixin):
                 self.response_mode = "compact"
         if isinstance(self.require_strong_identity, str):
             self.require_strong_identity = self.require_strong_identity.lower() in ('true', '1', 'yes')
+
+        cls_name = self.__class__.__name__
+        _validate_finite_float_list(
+            self.parameters,
+            cls_name=cls_name,
+            field_name="parameters",
+            max_items=PARAMETERS_MAX_ITEMS,
+        )
+        _validate_finite_float_list(
+            self.ethical_drift,
+            cls_name=cls_name,
+            field_name="ethical_drift",
+            max_items=PARAMETERS_MAX_ITEMS,
+        )
+        for s22_str_field in ("comparison_key", "task_label", "task_outcome", "memory_context"):
+            _validate_bounded_text(
+                getattr(self, s22_str_field),
+                cls_name=cls_name,
+                field_name=s22_str_field,
+                max_bytes=EXTRA_STRING_MAX_BYTES,
+            )
+        _validate_metadata_bag(
+            self.provenance_context,
+            cls_name=cls_name,
+            field_name="provenance_context",
+        )
+        _validate_metadata_bag(
+            self.trajectory_signature,
+            cls_name=cls_name,
+            field_name="trajectory_signature",
+        )
+        # Embodied sensor telemetry is fail-open on hardware NaN/Inf readings
+        # (filtered downstream by eisv_telemetry._number), while structural/size
+        # bounds still apply.
+        _validate_metadata_bag(
+            self.sensor_data,
+            cls_name=cls_name,
+            field_name="sensor_data",
+            allow_non_finite_floats=True,
+        )
         return self
 
 
@@ -705,6 +1074,21 @@ class OutcomeEventParams(AgentIdentityMixin):
         default=None,
         description="'full' is an alias for include_semantics=true; 'lite' (default) returns the small snapshot.",
     )
+
+    @model_validator(mode="after")
+    def validate_outcome_metadata_bounds(self):
+        if self.outcome_score is not None and not math.isfinite(self.outcome_score):
+            _raise_bounds_error(
+                self.__class__.__name__,
+                "outcome_score",
+                "contains non-finite float",
+            )
+        _validate_metadata_bag(
+            self.detail,
+            cls_name=self.__class__.__name__,
+            field_name="detail",
+        )
+        return self
 
 
 class CirsProtocolParams(AgentIdentityMixin):
