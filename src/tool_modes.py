@@ -169,11 +169,11 @@ def build_server_instructions(mode: str = None) -> str:
         "front. list_tools(lite=true) and describe_tool(tool_name, action) "
         "still work; use_tool remains available but is not needed."
     )
-    return f"""UNITARES: a self-hosted, single-operator federation kernel for agent identity, claims and evidence, review, outcomes, and reconstruction. It runs as one operator-controlled server and authority domain and does not replicate state across independent servers.
+    return f"""UNITARES: a self-hosted, single-operator federation kernel for agent identity, claims and evidence, review, outcomes, and reconstruction. It is one operator-controlled server and authority domain and does not replicate state across independent servers. It keeps your memory and credit across sessions.
 
-Reading needs no identity: search_shared_memory works before start_session, so search first and again before you write. Full replacement-link traversal requires the AGE backend.
+search_shared_memory works before start_session, so search first. Full replacement-link traversal requires the AGE backend.
 
-Writes are attributed: bind once with start_session(force_new=true) and pass its client_session_id on later calls. Lineage is declared, never inferred from a shared thread. sync_state records a state estimate, raw recommendation, and effective action; a bounded excerpt of its report text is kept. Inferred pauses are observational by default and do not block writes; only an operator-enabled actuator applies one. Identity, archive, existing-pause, and coordination gates remain enforced. record_result grades a check-in against a real outcome; without one the estimate is self-report. check_working_state reads without writing. Advertising a tool does not establish dependency readiness.
+To write, bind once with start_session(force_new=true), then pass its client_session_id. Lineage is declared, never inferred from a shared thread. sync_state records a check-in, raw recommendation, and effective action; a bounded excerpt of its report text is kept. Inferred pauses are observational by default and do not block writes; only an operator-enabled actuator applies one. If paused, self_recovery(action='check') safely says why. Identity, archive, coordination, and existing-pause checks still apply. record_result grades a check-in against a real outcome; otherwise it is self-report. check_working_state reads without writing. Advertising a tool does not establish dependency readiness.
 
 {advertisement_guidance} Parameter descriptions are abridged; describe_tool has the full text."""
 
