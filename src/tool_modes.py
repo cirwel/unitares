@@ -142,6 +142,25 @@ def get_tools_for_mode(mode: str = "full") -> Set[str]:
     return set(full)
 
 
+# Mirrors src.agent_loop_detection.policy_actuation_posture() without importing
+# it: this module must stay registry- and database-free during server start.
+# tests/test_tool_modes.py holds the two posture sets equal.
+_ACTUATION_POSTURE_NOTES = {
+    "observe": " Here it is off.",
+    "enforce": " Here it is on.",
+}
+
+
+def _actuation_posture_note() -> str:
+    """State this server's actuator posture, or nothing when it is invalid.
+
+    An invalid UNITARES_POLICY_ACTUATION makes every check-in fail, so the
+    instructions do not guess at it.
+    """
+    posture = os.getenv("UNITARES_POLICY_ACTUATION", "observe").strip().lower()
+    return _ACTUATION_POSTURE_NOTES.get(posture, "")
+
+
 def build_server_instructions(mode: str = None) -> str:
     """Registry-free orientation, safe during server initialization.
 
@@ -156,6 +175,10 @@ def build_server_instructions(mode: str = None) -> str:
     ignored GOVERNANCE_TOOL_MODE) is documented in docs/INTERFACE_CONTRACT.md
     because an agent cannot set it. tests/test_tool_modes.py pins the budget
     and the position of every required phrase.
+
+    The pause sentence is followed by this server's actual actuator posture
+    (UNITARES_POLICY_ACTUATION), so an agent knows whether a check-in can
+    pause it here instead of only what the default is.
     """
     requested = str(mode or TOOL_MODE).strip().lower()
     resolved = requested if requested in _VALID_ADVERTISEMENT_MODES else TOOL_MODE
@@ -171,9 +194,9 @@ def build_server_instructions(mode: str = None) -> str:
     )
     return f"""UNITARES: a self-hosted, single-operator federation kernel for agent identity, claims and evidence, review, outcomes, and reconstruction. It is one operator-controlled server and authority domain and does not replicate state across independent servers. It keeps your memory and credit across sessions.
 
-search_shared_memory works before start_session, so search first. Full replacement-link traversal requires the AGE backend.
+search_shared_memory works before start_session. Full replacement-link traversal requires the AGE backend.
 
-To write, bind once with start_session(force_new=true), then pass its client_session_id. Lineage is declared, never inferred from a shared thread. sync_state records a check-in, raw recommendation, and effective action; a bounded excerpt of its report text is kept. Inferred pauses are observational by default and do not block writes; only an operator-enabled actuator applies one. If paused, self_recovery(action='check') safely says why. Identity, archive, coordination, and existing-pause checks still apply. record_result grades a check-in against a real outcome; otherwise it is self-report. check_working_state reads without writing. Advertising a tool does not establish dependency readiness.
+To write, bind once with start_session(force_new=true), then pass its client_session_id. Lineage is declared, never inferred from a shared thread. sync_state records a check-in, raw recommendation, and effective action; a bounded excerpt of its report text is kept. Inferred pauses are observational by default and do not block writes; only an operator-enabled actuator applies one.{_actuation_posture_note()} If paused, self_recovery(action='check') safely says why. Identity, archive, coordination, and existing-pause checks still apply. record_result grades a check-in against a real outcome; otherwise it is self-report. check_working_state reads without writing. Advertising a tool does not establish dependency readiness.
 
 {advertisement_guidance} Parameter descriptions are abridged; describe_tool has the full text."""
 
