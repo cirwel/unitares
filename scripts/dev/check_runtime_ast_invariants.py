@@ -849,67 +849,7 @@ def _scan_block_references(
         walk_scope_stmt(stmt)
 
     if nested_names:
-        def _fn_shadowed_names(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
-            bound = {
-                *(a.arg for a in fn_node.args.posonlyargs),
-                *(a.arg for a in fn_node.args.args),
-                *(a.arg for a in fn_node.args.kwonlyargs),
-            }
-            if fn_node.args.vararg is not None:
-                bound.add(fn_node.args.vararg.arg)
-            if fn_node.args.kwarg is not None:
-                bound.add(fn_node.args.kwarg.arg)
-            sub_a, sub_s, sub_c = _collect_lexical_scope_defs(fn_node.body)
-            bound.update(sub_a)
-            bound.update(sub_s)
-            bound.update(c.name for c in sub_c)
-            return bound
-
-        def _mark_descendant_closure_loads(node: ast.AST, active: set[str]) -> None:
-            if not active:
-                return
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                for dec in node.decorator_list:
-                    _mark_descendant_closure_loads(dec, active)
-                for dflt in node.args.defaults:
-                    _mark_descendant_closure_loads(dflt, active)
-                for kdflt in node.args.kw_defaults:
-                    if kdflt is not None:
-                        _mark_descendant_closure_loads(kdflt, active)
-                inner_active = active - _fn_shadowed_names(node)
-                if inner_active:
-                    for body_stmt in node.body:
-                        _mark_descendant_closure_loads(body_stmt, inner_active)
-                return
-            if isinstance(node, ast.ClassDef):
-                for dec in node.decorator_list:
-                    _mark_descendant_closure_loads(dec, active)
-                for base in node.bases:
-                    _mark_descendant_closure_loads(base, active)
-                for kw in node.keywords:
-                    _mark_descendant_closure_loads(kw.value, active)
-                for body_stmt in node.body:
-                    _mark_descendant_closure_loads(body_stmt, active)
-                return
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in active:
-                nested_escaped_names.add(node.id)
-                return
-            for child in ast.iter_child_nodes(node):
-                _mark_descendant_closure_loads(child, active)
-
-        for nfns in local_nested_async.values():
-            for nfn in nfns:
-                child_active = nested_names - _fn_shadowed_names(nfn)
-                for body_stmt in nfn.body:
-                    _mark_descendant_closure_loads(body_stmt, child_active)
-        for sfns in local_nested_sync.values():
-            for sfn in sfns:
-                child_active = nested_names - _fn_shadowed_names(sfn)
-                for body_stmt in sfn.body:
-                    _mark_descendant_closure_loads(body_stmt, child_active)
-        for cls in local_classes:
-            for body_stmt in cls.body:
-                _mark_descendant_closure_loads(body_stmt, nested_names)
+        nested_escaped_names.update(_collect_descendant_free_loads(stmts, nested_names))
 
     nested_bounded_map: dict[str, bool] = {}
     for nname, nfns in local_nested_async.items():
@@ -969,6 +909,159 @@ def _scan_block_references(
     return directly_guarded, awaited_calls, escaped_unguarded, nested_bounded_map
 
 
+def _fn_locally_bound_names(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """Return names locally bound in ``fn_node`` (excluding ``nonlocal``/``global``)."""
+    params = {
+        *(a.arg for a in fn_node.args.posonlyargs),
+        *(a.arg for a in fn_node.args.args),
+        *(a.arg for a in fn_node.args.kwonlyargs),
+    }
+    if fn_node.args.vararg is not None:
+        params.add(fn_node.args.vararg.arg)
+    if fn_node.args.kwarg is not None:
+        params.add(fn_node.args.kwarg.arg)
+
+    nonlocal_or_global: set[str] = set()
+    other_bound: set[str] = set()
+
+    def walk_comp_for_walrus(node: ast.AST) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return
+        if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+            other_bound.add(node.target.id)
+        for ch in ast.iter_child_nodes(node):
+            walk_comp_for_walrus(ch)
+
+    def walk_local(node: ast.AST) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            other_bound.add(node.name)
+            for dec in node.decorator_list:
+                walk_local(dec)
+            for dflt in node.args.defaults:
+                walk_local(dflt)
+            for kdflt in node.args.kw_defaults:
+                if kdflt is not None:
+                    walk_local(kdflt)
+            return
+        if isinstance(node, ast.ClassDef):
+            other_bound.add(node.name)
+            for dec in node.decorator_list:
+                walk_local(dec)
+            for base in node.bases:
+                walk_local(base)
+            for kw in node.keywords:
+                walk_local(kw.value)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            walk_comp_for_walrus(node)
+            return
+        if isinstance(node, (ast.Nonlocal, ast.Global)):
+            nonlocal_or_global.update(node.names)
+            return
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            other_bound.add(node.id)
+            return
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if alias.name != "*":
+                    other_bound.add(alias.asname or alias.name.split(".")[0])
+            return
+        if isinstance(node, ast.ExceptHandler) and node.name:
+            other_bound.add(node.name)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar, ast.MatchMapping)) and node.name:
+            other_bound.add(node.name)
+        for ch in ast.iter_child_nodes(node):
+            walk_local(ch)
+
+    for stmt in fn_node.body:
+        walk_local(stmt)
+    return params | (other_bound - nonlocal_or_global)
+
+
+def _iter_own_scope_nodes(stmts: list[ast.stmt]):
+    """Yield AST nodes belonging to ``stmts`` without entering nested def/class bodies."""
+
+    def visit(node: ast.AST):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                yield from visit(dec)
+            for dflt in node.args.defaults:
+                yield from visit(dflt)
+            for kdflt in node.args.kw_defaults:
+                if kdflt is not None:
+                    yield from visit(kdflt)
+            return
+        if isinstance(node, ast.ClassDef):
+            for dec in node.decorator_list:
+                yield from visit(dec)
+            for base in node.bases:
+                yield from visit(base)
+            for kw in node.keywords:
+                yield from visit(kw.value)
+            return
+        yield node
+        for ch in ast.iter_child_nodes(node):
+            yield from visit(ch)
+
+    for s in stmts:
+        yield from visit(s)
+
+
+def _collect_descendant_free_loads(stmts: list[ast.stmt], candidates: set[str]) -> set[str]:
+    """Return names in ``candidates`` loaded as free variables inside nested defs/classes."""
+    loaded: set[str] = set()
+    if not candidates:
+        return loaded
+
+    def walk_descendant(node: ast.AST, active: set[str]) -> None:
+        if not active:
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                walk_descendant(dec, active)
+            for dflt in node.args.defaults:
+                walk_descendant(dflt, active)
+            for kdflt in node.args.kw_defaults:
+                if kdflt is not None:
+                    walk_descendant(kdflt, active)
+            inner_active = active - _fn_locally_bound_names(node)
+            if inner_active:
+                for body_stmt in node.body:
+                    walk_descendant(body_stmt, inner_active)
+            return
+        if isinstance(node, ast.ClassDef):
+            for dec in node.decorator_list:
+                walk_descendant(dec, active)
+            for base in node.bases:
+                walk_descendant(base, active)
+            for kw in node.keywords:
+                walk_descendant(kw.value, active)
+            for body_stmt in node.body:
+                walk_descendant(body_stmt, active)
+            return
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in active:
+            loaded.add(node.id)
+            return
+        for ch in ast.iter_child_nodes(node):
+            walk_descendant(ch, active)
+
+    sub_a, sub_s, sub_c = _collect_lexical_scope_defs(stmts)
+    for nfns in sub_a.values():
+        for nfn in nfns:
+            child_active = candidates - _fn_locally_bound_names(nfn)
+            for body_stmt in nfn.body:
+                walk_descendant(body_stmt, child_active)
+    for sfns in sub_s.values():
+        for sfn in sfns:
+            child_active = candidates - _fn_locally_bound_names(sfn)
+            for body_stmt in sfn.body:
+                walk_descendant(body_stmt, child_active)
+    for cls in sub_c:
+        for body_stmt in cls.body:
+            walk_descendant(body_stmt, candidates)
+    return loaded
+
+
 def _extract_assign_targets_and_value(stmt: ast.AST) -> tuple[list[str], ast.expr | None]:
     if isinstance(stmt, ast.Assign):
         names = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
@@ -981,7 +1074,7 @@ def _extract_assign_targets_and_value(stmt: ast.AST) -> tuple[list[str], ast.exp
 
 
 def _compute_func_raw_vars(
-    fn: ast.AST,
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
     seed_client_vars: set[str],
     seed_pipe_vars: set[str],
     local_getters: set[str],
@@ -990,10 +1083,11 @@ def _compute_func_raw_vars(
     """Return ``(client_vars, pipe_vars)`` across assignments, annotations, rebinds, and pipelines."""
     client_vars = set(seed_client_vars)
     pipe_vars = set(seed_pipe_vars)
+    own_nodes = list(_iter_own_scope_nodes(fn.body))
     changed = True
     while changed:
         changed = False
-        for sub in ast.walk(fn):
+        for sub in own_nodes:
             names, val = _extract_assign_targets_and_value(sub)
             if names and val is not None:
                 if (
@@ -1079,7 +1173,22 @@ def _find_bounded_coro_vars(
             walk_expr(child, bounded_slot=False)
 
     def walk_stmt(node: ast.AST) -> None:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                walk_expr(dec, bounded_slot=False)
+            for dflt in node.args.defaults:
+                walk_expr(dflt, bounded_slot=False)
+            for kdflt in node.args.kw_defaults:
+                if kdflt is not None:
+                    walk_expr(kdflt, bounded_slot=False)
+            return
+        if isinstance(node, ast.ClassDef):
+            for dec in node.decorator_list:
+                walk_expr(dec, bounded_slot=False)
+            for base in node.bases:
+                walk_expr(base, bounded_slot=False)
+            for kw in node.keywords:
+                walk_expr(kw.value, bounded_slot=False)
             return
         names, val = _extract_assign_targets_and_value(node)
         if names and val is not None:
@@ -1095,6 +1204,9 @@ def _find_bounded_coro_vars(
 
     for s in fn.body:
         walk_stmt(s)
+
+    if assign_counts:
+        unbounded_loads.update(_collect_descendant_free_loads(fn.body, set(assign_counts)))
 
     return {
         nm
@@ -1113,6 +1225,7 @@ def _check_p004_mcp_handlers(
     callable_defined_by_module: dict[str, set[str]] = {}
     callable_by_bare_name: dict[str, set[HandlerKey]] = {}
     callable_funcs_by_key: dict[HandlerKey, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+    extra_caller_fns_by_module: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
     ambiguous_keys: set[HandlerKey] = set()
     imports_by_module: dict[str, _ModuleImports] = {}
     raw_getters_by_module: dict[str, set[str]] = {}
@@ -1124,10 +1237,12 @@ def _check_p004_mcp_handlers(
         raw_getters_by_module[rel_path] = mod_getters
         defined_by_module[rel_path] = set(async_funcs)
         callable_defined_by_module[rel_path] = set(async_funcs) | set(sync_funcs)
+        top_nodes: set[int] = set()
         for fname, fns in async_funcs.items():
             key = (rel_path, fname)
             async_funcs_by_key[key] = fns
             callable_funcs_by_key.setdefault(key, []).extend(fns)
+            top_nodes.update(id(f) for f in fns)
             if len(fns) > 1:
                 ambiguous_keys.add(key)
             all_by_bare_name.setdefault(fname, set()).add(key)
@@ -1135,7 +1250,13 @@ def _check_p004_mcp_handlers(
         for sname, sfns in sync_funcs.items():
             skey = (rel_path, sname)
             callable_funcs_by_key.setdefault(skey, []).extend(sfns)
+            top_nodes.update(id(sf) for sf in sfns)
             callable_by_bare_name.setdefault(sname, set()).add(skey)
+        extra_caller_fns_by_module[rel_path] = [
+            n
+            for n in ast.walk(tree)
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and id(n) not in top_nodes
+        ]
 
     def is_mcp_entrypoint(fn: ast.AsyncFunctionDef) -> bool:
         for dec in fn.decorator_list:
@@ -1240,6 +1361,59 @@ def _check_p004_mcp_handlers(
     # Propagate raw-Redis client and pipeline variables across positional & keyword arguments
     client_seeds: dict[HandlerKey, set[str]] = {k: set() for k in callable_funcs_by_key}
     pipe_seeds: dict[HandlerKey, set[str]] = {k: set() for k in callable_funcs_by_key}
+
+    def _propagate_module_calls(
+        rel_path: str,
+        fn: ast.FunctionDef | ast.AsyncFunctionDef,
+        cvars: set[str],
+        pvars: set[str],
+        imports: _ModuleImports,
+    ) -> bool:
+        if not cvars and not pvars:
+            return False
+        updated = False
+        for sub in _iter_own_scope_nodes(fn.body):
+            if not isinstance(sub, ast.Call):
+                continue
+            recv, cname = _call_func_name(sub)
+            targets, exact = _resolve_callee_targets(
+                rel_path,
+                recv,
+                cname,
+                imports,
+                callable_defined_by_module,
+                callable_by_bare_name,
+            )
+            if not exact or len(targets) != 1:
+                continue
+            t_key = next(iter(targets))
+            target_fns = callable_funcs_by_key.get(t_key)
+            if not target_fns or len(target_fns) != 1:
+                continue
+            target_fn = target_fns[0]
+            pos_params = [a.arg for a in target_fn.args.posonlyargs] + [
+                a.arg for a in target_fn.args.args
+            ]
+            named_params = set(pos_params) | {a.arg for a in target_fn.args.kwonlyargs}
+            for idx, arg in enumerate(sub.args):
+                if isinstance(arg, ast.Name) and idx < len(pos_params):
+                    pname = pos_params[idx]
+                    if arg.id in cvars and pname not in client_seeds[t_key]:
+                        client_seeds[t_key].add(pname)
+                        updated = True
+                    if arg.id in pvars and pname not in pipe_seeds[t_key]:
+                        pipe_seeds[t_key].add(pname)
+                        updated = True
+            for kw in sub.keywords:
+                if kw.arg and kw.arg in named_params and isinstance(kw.value, ast.Name):
+                    if kw.value.id in cvars and kw.arg not in client_seeds[t_key]:
+                        client_seeds[t_key].add(kw.arg)
+                        updated = True
+                    if kw.value.id in pvars and kw.arg not in pipe_seeds[t_key]:
+                        pipe_seeds[t_key].add(kw.arg)
+                        updated = True
+        return updated
+
     for _ in range(4):
         changed_params = False
         for key, fns in callable_funcs_by_key.items():
@@ -1252,48 +1426,19 @@ def _check_p004_mcp_handlers(
                 cvars, pvars = _compute_func_raw_vars(
                     fn, client_seeds[key], pipe_seeds[key], local_getters, local_modules
                 )
-                if not cvars and not pvars:
-                    continue
-                for sub in ast.walk(fn):
-                    if not isinstance(sub, ast.Call):
-                        continue
-                    recv, cname = _call_func_name(sub)
-                    targets, exact = _resolve_callee_targets(
-                        rel_path,
-                        recv,
-                        cname,
-                        imports,
-                        callable_defined_by_module,
-                        callable_by_bare_name,
-                    )
-                    if not exact or len(targets) != 1:
-                        continue
-                    t_key = next(iter(targets))
-                    target_fns = callable_funcs_by_key.get(t_key)
-                    if not target_fns or len(target_fns) != 1:
-                        continue
-                    target_fn = target_fns[0]
-                    pos_params = [a.arg for a in target_fn.args.posonlyargs] + [
-                        a.arg for a in target_fn.args.args
-                    ]
-                    named_params = set(pos_params) | {a.arg for a in target_fn.args.kwonlyargs}
-                    for idx, arg in enumerate(sub.args):
-                        if isinstance(arg, ast.Name) and idx < len(pos_params):
-                            pname = pos_params[idx]
-                            if arg.id in cvars and pname not in client_seeds[t_key]:
-                                client_seeds[t_key].add(pname)
-                                changed_params = True
-                            if arg.id in pvars and pname not in pipe_seeds[t_key]:
-                                pipe_seeds[t_key].add(pname)
-                                changed_params = True
-                    for kw in sub.keywords:
-                        if kw.arg and kw.arg in named_params and isinstance(kw.value, ast.Name):
-                            if kw.value.id in cvars and kw.arg not in client_seeds[t_key]:
-                                client_seeds[t_key].add(kw.arg)
-                                changed_params = True
-                            if kw.value.id in pvars and kw.arg not in pipe_seeds[t_key]:
-                                pipe_seeds[t_key].add(kw.arg)
-                                changed_params = True
+                if _propagate_module_calls(rel_path, fn, cvars, pvars, imports):
+                    changed_params = True
+        for rel_path, extra_fns in extra_caller_fns_by_module.items():
+            imports = imports_by_module[rel_path]
+            for efn in extra_fns:
+                local_getters, local_modules = _local_redis_imports(
+                    efn, raw_getters_by_module[rel_path], imports.raw_redis_modules
+                )
+                cvars, pvars = _compute_func_raw_vars(
+                    efn, set(), set(), local_getters, local_modules
+                )
+                if _propagate_module_calls(rel_path, efn, cvars, pvars, imports):
+                    changed_params = True
         if not changed_params:
             break
 
@@ -1353,16 +1498,46 @@ def _check_p004_mcp_handlers(
             for k_n, v_n in local_nested_sync_defs.items():
                 local_nested_all.setdefault(k_n, []).extend(v_n)
 
-            nested_client_seeds: dict[str, set[str]] = {n: set(client_vars) for n in local_nested_all}
-            nested_pipe_seeds: dict[str, set[str]] = {n: set(pipe_vars) for n in local_nested_all}
+            nested_client_seeds: dict[str, set[str]] = {}
+            nested_pipe_seeds: dict[str, set[str]] = {}
+            for n, nfns in local_nested_all.items():
+                shadowed_union: set[str] = set()
+                for nfn in nfns:
+                    shadowed_union.update(_fn_locally_bound_names(nfn))
+                c_init = set(client_vars) - shadowed_union
+                p_init = set(pipe_vars) - shadowed_union
+                if len(nfns) == 1:
+                    t_nfn = nfns[0]
+                    p_list = [a.arg for a in t_nfn.args.posonlyargs] + [
+                        a.arg for a in t_nfn.args.args
+                    ]
+                    if t_nfn.args.defaults:
+                        for p_nm, dflt in zip(
+                            p_list[-len(t_nfn.args.defaults) :], t_nfn.args.defaults
+                        ):
+                            if isinstance(dflt, ast.Name):
+                                if dflt.id in client_vars:
+                                    c_init.add(p_nm)
+                                if dflt.id in pipe_vars:
+                                    p_init.add(p_nm)
+                    for kw_a, kdflt in zip(t_nfn.args.kwonlyargs, t_nfn.args.kw_defaults):
+                        if isinstance(kdflt, ast.Name):
+                            if kdflt.id in client_vars:
+                                c_init.add(kw_a.arg)
+                            if kdflt.id in pipe_vars:
+                                p_init.add(kw_a.arg)
+                nested_client_seeds[n] = c_init
+                nested_pipe_seeds[n] = p_init
             if local_nested_all:
                 def _seed_nested_calls_from_scope(
-                    scope_node: ast.AST, src_cvars: set[str], src_pvars: set[str]
+                    scope_node: ast.FunctionDef | ast.AsyncFunctionDef,
+                    src_cvars: set[str],
+                    src_pvars: set[str],
                 ) -> bool:
                     if not src_cvars and not src_pvars:
                         return False
                     seeded = False
-                    for sub in ast.walk(scope_node):
+                    for sub in _iter_own_scope_nodes(scope_node.body):
                         if not isinstance(sub, ast.Call):
                             continue
                         recv, cname = _call_func_name(sub)
@@ -1409,6 +1584,8 @@ def _check_p004_mcp_handlers(
                                 n_getters,
                                 n_mods,
                             )
+                            if _propagate_module_calls(rel_path, nfn, ncv, npv, imports):
+                                pass
                             if _seed_nested_calls_from_scope(nfn, ncv, npv):
                                 changed_nested = True
                     if not changed_nested:
@@ -1464,7 +1641,7 @@ def _check_p004_mcp_handlers(
                     )
                     return
                 if isinstance(node, ast.ClassDef):
-                    scan_class_body(node.body)
+                    scan_class_body(node.body, client_vars, pipe_vars)
                     return
 
                 names, assigned_val = _extract_assign_targets_and_value(node)
@@ -1581,28 +1758,36 @@ def _check_p004_mcp_handlers(
             for stmt in fn.body:
                 walk_node(stmt)
 
-        def scan_class_body(stmts: list[ast.stmt]) -> None:
+        def scan_class_body(
+            stmts: list[ast.stmt],
+            inherited_cvars: set[str] | None = None,
+            inherited_pvars: set[str] | None = None,
+        ) -> None:
+            base_c = inherited_cvars or set()
+            base_p = inherited_pvars or set()
             sub_async, sub_sync, sub_classes = _collect_lexical_scope_defs(stmts)
             for _n, fns in sub_async.items():
                 for fn in fns:
+                    sh = _fn_locally_bound_names(fn)
                     scan_func(
                         fn,
                         is_top_level=False,
-                        inherited_client_vars=set(),
-                        inherited_pipe_vars=set(),
+                        inherited_client_vars=base_c - sh,
+                        inherited_pipe_vars=base_p - sh,
                         enclosing_bounded=False,
                     )
             for _s, sfns in sub_sync.items():
                 for sfn in sfns:
+                    sh = _fn_locally_bound_names(sfn)
                     scan_func(
                         sfn,
                         is_top_level=False,
-                        inherited_client_vars=set(),
-                        inherited_pipe_vars=set(),
+                        inherited_client_vars=base_c - sh,
+                        inherited_pipe_vars=base_p - sh,
                         enclosing_bounded=False,
                     )
             for cls in sub_classes:
-                scan_class_body(cls.body)
+                scan_class_body(cls.body, base_c, base_p)
 
         mod_async, mod_sync, mod_classes = _collect_lexical_scope_defs(tree.body)
         for _fname, fns in mod_async.items():

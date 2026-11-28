@@ -855,3 +855,68 @@ async def handler(k):
         ("src/mcp_handlers/sibling_closure.py", "P004", 7),
     ]
 
+
+def test_codex_followup_captured_coro_shadowed_nested_param_and_class_helper(tmp_path: Path) -> None:
+    # 1. Captured coroutine variable awaited inside nested closure revokes bounded-coro exemption
+    _write(
+        tmp_path,
+        "src/mcp_handlers/captured_coro.py",
+        """\
+import asyncio
+from src.cache.redis_client import get_redis
+
+async def handler(bounded):
+    r = await get_redis()
+    coro = r.get("k")
+    async def later():
+        return await coro
+    if bounded:
+        return await asyncio.wait_for(coro, timeout=1.0)
+    return await later()
+""",
+    )
+    # 2. Nested parameter shadowing outer Redis variable name does not falsely flag dict lookup,
+    #    and inner Redis variable does not leak upward into outer dict lookup
+    _write(
+        tmp_path,
+        "src/mcp_handlers/shadowed_clean.py",
+        """\
+import asyncio
+from src.cache.redis_client import get_redis
+
+async def handler():
+    r = await get_redis()
+    def use(r):
+        return r.get("k")
+    x = {"k": 1}
+    async def inner():
+        x = await get_redis()
+        return await asyncio.wait_for(x.get("k"), timeout=1.0)
+    await asyncio.wait_for(r.get("k"), timeout=1.0)
+    await inner()
+    return use(x), x.get("k")
+""",
+    )
+    # 3. Class method passing raw Redis client to module-level helper is flagged
+    _write(
+        tmp_path,
+        "src/mcp_handlers/class_to_helper.py",
+        """\
+from src.cache.redis_client import get_redis
+
+def _cmd(client, k):
+    return client.get(k)
+
+class Store:
+    async def m(self, k):
+        r = await get_redis()
+        return await _cmd(r, k)
+""",
+    )
+    violations = guard.scan_paths(tmp_path)
+    assert [(v.rel_path, v.rule, v.line) for v in violations] == [
+        ("src/mcp_handlers/captured_coro.py", "P004", 6),
+        ("src/mcp_handlers/class_to_helper.py", "P004", 4),
+    ]
+
+
