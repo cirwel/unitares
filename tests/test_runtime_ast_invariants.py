@@ -920,3 +920,75 @@ class Store:
     ]
 
 
+def test_match_mapping_closure_to_earlier_helper_and_duplicate_nested_defs(
+    tmp_path: Path,
+) -> None:
+    # 1. MatchMapping pattern (with and without **rest) does not crash _fn_locally_bound_names,
+    #    and `**r` binding shadows outer Redis client `r` locally
+    _write(
+        tmp_path,
+        "src/mcp_handlers/match_mapping.py",
+        """\
+import asyncio
+from src.cache.redis_client import get_redis
+
+class Store:
+    async def m(self, msg):
+        match msg:
+            case {"op": "get"}:
+                return 1
+        return 0
+
+async def handler(msg):
+    r = await get_redis()
+    await asyncio.wait_for(r.get("k"), timeout=1.0)
+    def parse(payload):
+        match payload:
+            case {"op": "get", **r}:
+                return r.get("extra")
+        return None
+    return parse(msg)
+""",
+    )
+    # 2. Closure forwarding outer free-variable Redis client into an earlier module-level async helper
+    _write(
+        tmp_path,
+        "src/mcp_handlers/closure_to_helper.py",
+        """\
+from src.cache.redis_client import get_redis
+
+async def _use(client, k):
+    return await client.get(k)
+
+async def handler(k):
+    r = await get_redis()
+    async def _run():
+        return await _use(r, k)
+    return await _run()
+""",
+    )
+    # 3. Same-named nested defs do not share shadowed_union across branches
+    _write(
+        tmp_path,
+        "src/mcp_handlers/dup_nested.py",
+        """\
+from src.cache.redis_client import get_redis
+
+async def handler(flag, k):
+    r = await get_redis()
+    if flag:
+        def use(r):
+            return r.get("k")
+        return use({"k": 1})
+    else:
+        async def use():
+            return await r.get(k)
+        return await use()
+""",
+    )
+    violations = guard.scan_paths(tmp_path)
+    assert [(v.rel_path, v.rule, v.line) for v in violations] == [
+        ("src/mcp_handlers/closure_to_helper.py", "P004", 4),
+        ("src/mcp_handlers/dup_nested.py", "P004", 11),
+    ]
+

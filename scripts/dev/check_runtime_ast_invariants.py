@@ -968,8 +968,10 @@ def _fn_locally_bound_names(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> 
             return
         if isinstance(node, ast.ExceptHandler) and node.name:
             other_bound.add(node.name)
-        elif isinstance(node, (ast.MatchAs, ast.MatchStar, ast.MatchMapping)) and node.name:
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
             other_bound.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            other_bound.add(node.rest)
         for ch in ast.iter_child_nodes(node):
             walk_local(ch)
 
@@ -1225,7 +1227,6 @@ def _check_p004_mcp_handlers(
     callable_defined_by_module: dict[str, set[str]] = {}
     callable_by_bare_name: dict[str, set[HandlerKey]] = {}
     callable_funcs_by_key: dict[HandlerKey, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
-    extra_caller_fns_by_module: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
     ambiguous_keys: set[HandlerKey] = set()
     imports_by_module: dict[str, _ModuleImports] = {}
     raw_getters_by_module: dict[str, set[str]] = {}
@@ -1237,12 +1238,10 @@ def _check_p004_mcp_handlers(
         raw_getters_by_module[rel_path] = mod_getters
         defined_by_module[rel_path] = set(async_funcs)
         callable_defined_by_module[rel_path] = set(async_funcs) | set(sync_funcs)
-        top_nodes: set[int] = set()
         for fname, fns in async_funcs.items():
             key = (rel_path, fname)
             async_funcs_by_key[key] = fns
             callable_funcs_by_key.setdefault(key, []).extend(fns)
-            top_nodes.update(id(f) for f in fns)
             if len(fns) > 1:
                 ambiguous_keys.add(key)
             all_by_bare_name.setdefault(fname, set()).add(key)
@@ -1250,13 +1249,7 @@ def _check_p004_mcp_handlers(
         for sname, sfns in sync_funcs.items():
             skey = (rel_path, sname)
             callable_funcs_by_key.setdefault(skey, []).extend(sfns)
-            top_nodes.update(id(sf) for sf in sfns)
             callable_by_bare_name.setdefault(sname, set()).add(skey)
-        extra_caller_fns_by_module[rel_path] = [
-            n
-            for n in ast.walk(tree)
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and id(n) not in top_nodes
-        ]
 
     def is_mcp_entrypoint(fn: ast.AsyncFunctionDef) -> bool:
         for dec in fn.decorator_list:
@@ -1414,30 +1407,210 @@ def _check_p004_mcp_handlers(
                         updated = True
         return updated
 
+    def _compute_nested_seeds(
+        fn: ast.FunctionDef | ast.AsyncFunctionDef,
+        client_vars: set[str],
+        pipe_vars: set[str],
+        module_raw_getters: set[str],
+        imports: _ModuleImports,
+    ) -> tuple[
+        dict[int, set[str]],
+        dict[int, set[str]],
+        list[ast.FunctionDef | ast.AsyncFunctionDef],
+        list[ast.ClassDef],
+    ]:
+        local_nested_async_defs, local_nested_sync_defs, local_nested_classes = (
+            _collect_lexical_scope_defs(fn.body)
+        )
+        local_nested_all: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+        nested_list: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+        for k_n, v_n in local_nested_async_defs.items():
+            local_nested_all.setdefault(k_n, []).extend(v_n)
+            nested_list.extend(v_n)
+        for k_n, v_n in local_nested_sync_defs.items():
+            local_nested_all.setdefault(k_n, []).extend(v_n)
+            nested_list.extend(v_n)
+
+        nested_client_seeds: dict[int, set[str]] = {}
+        nested_pipe_seeds: dict[int, set[str]] = {}
+        for t_nfn in nested_list:
+            sh = _fn_locally_bound_names(t_nfn)
+            c_init = set(client_vars) - sh
+            p_init = set(pipe_vars) - sh
+            p_list = [a.arg for a in t_nfn.args.posonlyargs] + [
+                a.arg for a in t_nfn.args.args
+            ]
+            if t_nfn.args.defaults:
+                for p_nm, dflt in zip(
+                    p_list[-len(t_nfn.args.defaults) :], t_nfn.args.defaults
+                ):
+                    if isinstance(dflt, ast.Name):
+                        if dflt.id in client_vars:
+                            c_init.add(p_nm)
+                        if dflt.id in pipe_vars:
+                            p_init.add(p_nm)
+            for kw_a, kdflt in zip(t_nfn.args.kwonlyargs, t_nfn.args.kw_defaults):
+                if isinstance(kdflt, ast.Name):
+                    if kdflt.id in client_vars:
+                        c_init.add(kw_a.arg)
+                    if kdflt.id in pipe_vars:
+                        p_init.add(kw_a.arg)
+            nested_client_seeds[id(t_nfn)] = c_init
+            nested_pipe_seeds[id(t_nfn)] = p_init
+
+        if local_nested_all:
+            def _seed_nested_calls_from_scope(
+                scope_node: ast.FunctionDef | ast.AsyncFunctionDef,
+                src_cvars: set[str],
+                src_pvars: set[str],
+            ) -> bool:
+                if not src_cvars and not src_pvars:
+                    return False
+                seeded = False
+                for sub in _iter_own_scope_nodes(scope_node.body):
+                    if not isinstance(sub, ast.Call):
+                        continue
+                    recv, cname = _call_func_name(sub)
+                    if recv is not None or cname not in local_nested_all:
+                        continue
+                    for target_nfn in local_nested_all[cname]:
+                        tid = id(target_nfn)
+                        pos_params = [a.arg for a in target_nfn.args.posonlyargs] + [
+                            a.arg for a in target_nfn.args.args
+                        ]
+                        named_params = set(pos_params) | {
+                            a.arg for a in target_nfn.args.kwonlyargs
+                        }
+                        for idx, arg in enumerate(sub.args):
+                            if isinstance(arg, ast.Name) and idx < len(pos_params):
+                                pname = pos_params[idx]
+                                if arg.id in src_cvars and pname not in nested_client_seeds[tid]:
+                                    nested_client_seeds[tid].add(pname)
+                                    seeded = True
+                                if arg.id in src_pvars and pname not in nested_pipe_seeds[tid]:
+                                    nested_pipe_seeds[tid].add(pname)
+                                    seeded = True
+                        for kw in sub.keywords:
+                            if kw.arg and kw.arg in named_params and isinstance(kw.value, ast.Name):
+                                if (
+                                    kw.value.id in src_cvars
+                                    and kw.arg not in nested_client_seeds[tid]
+                                ):
+                                    nested_client_seeds[tid].add(kw.arg)
+                                    seeded = True
+                                if (
+                                    kw.value.id in src_pvars
+                                    and kw.arg not in nested_pipe_seeds[tid]
+                                ):
+                                    nested_pipe_seeds[tid].add(kw.arg)
+                                    seeded = True
+                return seeded
+
+            for _ in range(4):
+                changed_nested = _seed_nested_calls_from_scope(fn, client_vars, pipe_vars)
+                for nfn in nested_list:
+                    n_getters, n_mods = _local_redis_imports(
+                        nfn, module_raw_getters, imports.raw_redis_modules
+                    )
+                    ncv, npv = _compute_func_raw_vars(
+                        nfn,
+                        nested_client_seeds[id(nfn)],
+                        nested_pipe_seeds[id(nfn)],
+                        n_getters,
+                        n_mods,
+                    )
+                    if _seed_nested_calls_from_scope(nfn, ncv, npv):
+                        changed_nested = True
+                if not changed_nested:
+                    break
+
+        return nested_client_seeds, nested_pipe_seeds, nested_list, local_nested_classes
+
+    def _propagate_fn_tree(
+        rel_path: str,
+        fn: ast.FunctionDef | ast.AsyncFunctionDef,
+        c_seed: set[str],
+        p_seed: set[str],
+        module_raw_getters: set[str],
+        imports: _ModuleImports,
+    ) -> bool:
+        local_getters, local_modules = _local_redis_imports(
+            fn, module_raw_getters, imports.raw_redis_modules
+        )
+        cvars, pvars = _compute_func_raw_vars(
+            fn, c_seed, p_seed, local_getters, local_modules
+        )
+        updated = _propagate_module_calls(rel_path, fn, cvars, pvars, imports)
+        n_c_seeds, n_p_seeds, nested_list, nested_classes = _compute_nested_seeds(
+            fn, cvars, pvars, module_raw_getters, imports
+        )
+        for nfn in nested_list:
+            if _propagate_fn_tree(
+                rel_path,
+                nfn,
+                n_c_seeds[id(nfn)],
+                n_p_seeds[id(nfn)],
+                module_raw_getters,
+                imports,
+            ):
+                updated = True
+        for ncls in nested_classes:
+            if _propagate_cls_tree(
+                rel_path, ncls.body, cvars, pvars, module_raw_getters, imports
+            ):
+                updated = True
+        return updated
+
+    def _propagate_cls_tree(
+        rel_path: str,
+        stmts: list[ast.stmt],
+        base_c: set[str],
+        base_p: set[str],
+        module_raw_getters: set[str],
+        imports: _ModuleImports,
+    ) -> bool:
+        updated = False
+        sub_async, sub_sync, sub_classes = _collect_lexical_scope_defs(stmts)
+        for mfns in (*sub_async.values(), *sub_sync.values()):
+            for mfn in mfns:
+                sh = _fn_locally_bound_names(mfn)
+                if _propagate_fn_tree(
+                    rel_path,
+                    mfn,
+                    base_c - sh,
+                    base_p - sh,
+                    module_raw_getters,
+                    imports,
+                ):
+                    updated = True
+        for scls in sub_classes:
+            if _propagate_cls_tree(
+                rel_path, scls.body, base_c, base_p, module_raw_getters, imports
+            ):
+                updated = True
+        return updated
+
     for _ in range(4):
         changed_params = False
-        for key, fns in callable_funcs_by_key.items():
-            rel_path, _fname = key
-            imports = imports_by_module[rel_path]
-            for fn in fns:
-                local_getters, local_modules = _local_redis_imports(
-                    fn, raw_getters_by_module[rel_path], imports.raw_redis_modules
-                )
-                cvars, pvars = _compute_func_raw_vars(
-                    fn, client_seeds[key], pipe_seeds[key], local_getters, local_modules
-                )
-                if _propagate_module_calls(rel_path, fn, cvars, pvars, imports):
-                    changed_params = True
-        for rel_path, extra_fns in extra_caller_fns_by_module.items():
-            imports = imports_by_module[rel_path]
-            for efn in extra_fns:
-                local_getters, local_modules = _local_redis_imports(
-                    efn, raw_getters_by_module[rel_path], imports.raw_redis_modules
-                )
-                cvars, pvars = _compute_func_raw_vars(
-                    efn, set(), set(), local_getters, local_modules
-                )
-                if _propagate_module_calls(rel_path, efn, cvars, pvars, imports):
+        for rel_path, tree, _allowed, imports in handler_trees:
+            mod_getters = raw_getters_by_module[rel_path]
+            mod_async, mod_sync, mod_classes = _collect_lexical_scope_defs(tree.body)
+            for fname, fns in (*mod_async.items(), *mod_sync.items()):
+                key = (rel_path, fname)
+                for fn in fns:
+                    if _propagate_fn_tree(
+                        rel_path,
+                        fn,
+                        client_seeds[key],
+                        pipe_seeds[key],
+                        mod_getters,
+                        imports,
+                    ):
+                        changed_params = True
+            for mcls in mod_classes:
+                if _propagate_cls_tree(
+                    rel_path, mcls.body, set(), set(), mod_getters, imports
+                ):
                     changed_params = True
         if not changed_params:
             break
@@ -1490,106 +1663,9 @@ def _check_p004_mcp_handlers(
                 enclosing_bounded=enclosing_bounded,
             )
 
-            # Propagate raw-Redis client and pipeline arguments into nested helpers
-            local_nested_async_defs, local_nested_sync_defs, _ = _collect_lexical_scope_defs(fn.body)
-            local_nested_all: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
-            for k_n, v_n in local_nested_async_defs.items():
-                local_nested_all.setdefault(k_n, []).extend(v_n)
-            for k_n, v_n in local_nested_sync_defs.items():
-                local_nested_all.setdefault(k_n, []).extend(v_n)
-
-            nested_client_seeds: dict[str, set[str]] = {}
-            nested_pipe_seeds: dict[str, set[str]] = {}
-            for n, nfns in local_nested_all.items():
-                shadowed_union: set[str] = set()
-                for nfn in nfns:
-                    shadowed_union.update(_fn_locally_bound_names(nfn))
-                c_init = set(client_vars) - shadowed_union
-                p_init = set(pipe_vars) - shadowed_union
-                if len(nfns) == 1:
-                    t_nfn = nfns[0]
-                    p_list = [a.arg for a in t_nfn.args.posonlyargs] + [
-                        a.arg for a in t_nfn.args.args
-                    ]
-                    if t_nfn.args.defaults:
-                        for p_nm, dflt in zip(
-                            p_list[-len(t_nfn.args.defaults) :], t_nfn.args.defaults
-                        ):
-                            if isinstance(dflt, ast.Name):
-                                if dflt.id in client_vars:
-                                    c_init.add(p_nm)
-                                if dflt.id in pipe_vars:
-                                    p_init.add(p_nm)
-                    for kw_a, kdflt in zip(t_nfn.args.kwonlyargs, t_nfn.args.kw_defaults):
-                        if isinstance(kdflt, ast.Name):
-                            if kdflt.id in client_vars:
-                                c_init.add(kw_a.arg)
-                            if kdflt.id in pipe_vars:
-                                p_init.add(kw_a.arg)
-                nested_client_seeds[n] = c_init
-                nested_pipe_seeds[n] = p_init
-            if local_nested_all:
-                def _seed_nested_calls_from_scope(
-                    scope_node: ast.FunctionDef | ast.AsyncFunctionDef,
-                    src_cvars: set[str],
-                    src_pvars: set[str],
-                ) -> bool:
-                    if not src_cvars and not src_pvars:
-                        return False
-                    seeded = False
-                    for sub in _iter_own_scope_nodes(scope_node.body):
-                        if not isinstance(sub, ast.Call):
-                            continue
-                        recv, cname = _call_func_name(sub)
-                        if recv is not None or cname not in local_nested_all:
-                            continue
-                        nfns = local_nested_all[cname]
-                        if len(nfns) != 1:
-                            continue
-                        target_nfn = nfns[0]
-                        pos_params = [a.arg for a in target_nfn.args.posonlyargs] + [
-                            a.arg for a in target_nfn.args.args
-                        ]
-                        named_params = set(pos_params) | {a.arg for a in target_nfn.args.kwonlyargs}
-                        for idx, arg in enumerate(sub.args):
-                            if isinstance(arg, ast.Name) and idx < len(pos_params):
-                                pname = pos_params[idx]
-                                if arg.id in src_cvars and pname not in nested_client_seeds[cname]:
-                                    nested_client_seeds[cname].add(pname)
-                                    seeded = True
-                                if arg.id in src_pvars and pname not in nested_pipe_seeds[cname]:
-                                    nested_pipe_seeds[cname].add(pname)
-                                    seeded = True
-                        for kw in sub.keywords:
-                            if kw.arg and kw.arg in named_params and isinstance(kw.value, ast.Name):
-                                if kw.value.id in src_cvars and kw.arg not in nested_client_seeds[cname]:
-                                    nested_client_seeds[cname].add(kw.arg)
-                                    seeded = True
-                                if kw.value.id in src_pvars and kw.arg not in nested_pipe_seeds[cname]:
-                                    nested_pipe_seeds[cname].add(kw.arg)
-                                    seeded = True
-                    return seeded
-
-                for _ in range(4):
-                    changed_nested = _seed_nested_calls_from_scope(fn, client_vars, pipe_vars)
-                    for nname, nfns in local_nested_all.items():
-                        for nfn in nfns:
-                            n_getters, n_mods = _local_redis_imports(
-                                nfn, module_raw_getters, imports.raw_redis_modules
-                            )
-                            ncv, npv = _compute_func_raw_vars(
-                                nfn,
-                                nested_client_seeds[nname],
-                                nested_pipe_seeds[nname],
-                                n_getters,
-                                n_mods,
-                            )
-                            if _propagate_module_calls(rel_path, nfn, ncv, npv, imports):
-                                pass
-                            if _seed_nested_calls_from_scope(nfn, ncv, npv):
-                                changed_nested = True
-                    if not changed_nested:
-                        break
+            nested_client_seeds, nested_pipe_seeds, _, _ = _compute_nested_seeds(
+                fn, client_vars, pipe_vars, module_raw_getters, imports
+            )
 
             def _raw_redis_call_info(call: ast.Call) -> tuple[str, bool] | None:
                 """Return ``(desc, is_async_coro_when_unawaited)`` if ``call`` is on raw Redis."""
@@ -1623,20 +1699,22 @@ def _check_p004_mcp_handlers(
             def walk_node(node: ast.AST, *, direct_bounded_coro: bool = False) -> None:
                 if isinstance(node, ast.AsyncFunctionDef):
                     child_bounded = nested_bounded_map.get(node.name, False)
+                    sh = _fn_locally_bound_names(node)
                     scan_func(
                         node,
                         is_top_level=False,
-                        inherited_client_vars=nested_client_seeds.get(node.name, client_vars),
-                        inherited_pipe_vars=nested_pipe_seeds.get(node.name, pipe_vars),
+                        inherited_client_vars=nested_client_seeds.get(id(node), client_vars - sh),
+                        inherited_pipe_vars=nested_pipe_seeds.get(id(node), pipe_vars - sh),
                         enclosing_bounded=child_bounded,
                     )
                     return
                 if isinstance(node, ast.FunctionDef):
+                    sh = _fn_locally_bound_names(node)
                     scan_func(
                         node,
                         is_top_level=False,
-                        inherited_client_vars=nested_client_seeds.get(node.name, client_vars),
-                        inherited_pipe_vars=nested_pipe_seeds.get(node.name, pipe_vars),
+                        inherited_client_vars=nested_client_seeds.get(id(node), client_vars - sh),
+                        inherited_pipe_vars=nested_pipe_seeds.get(id(node), pipe_vars - sh),
                         enclosing_bounded=False,
                     )
                     return
