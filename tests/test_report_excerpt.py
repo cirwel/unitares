@@ -305,3 +305,162 @@ def test_a_jwt_cut_short_by_the_window_is_redacted():
     # signature lies past the window must still be redacted from its start.
     jwt = "eyJ" + "a" * 600 + "." + "b" * 600 + "." + "c" * 600
     assert make_report_excerpt(jwt + " tail").startswith(REDACTED)
+
+
+class TestCiphertextAndOpaqueBlobs:
+    @staticmethod
+    def _det_bytes(seed: int, n: int) -> bytes:
+        import hashlib
+
+        buf = bytearray()
+        counter = 0
+        while len(buf) < n:
+            buf.extend(hashlib.sha256(f"{seed}:{counter}".encode()).digest())
+            counter += 1
+        return bytes(buf[:n])
+
+    def test_age_secret_key_and_age_armor_are_redacted(self):
+        import base64
+
+        age_sk = "AGE-SECRET-KEY-1" + "QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7LQPZRY9X8GF2TVDW0S3JN54KHCE"
+        assert len(age_sk) == 16 + 58
+        body = base64.b64encode(self._det_bytes(1, 96)).decode("ascii")
+        armor = (
+            "-----BEGIN AGE ENCRYPTED FILE-----\n"
+            "YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+ X25519 abc\n"
+            f"{body}\n"
+            "-----END AGE ENCRYPTED FILE-----"
+        )
+        out = scrub_credentials(f"leaked {age_sk} and {armor} ok")
+        assert age_sk not in out
+        assert body not in out
+        assert out == f"leaked {REDACTED} and {REDACTED} ok"
+
+    def test_pgp_message_is_redacted_while_pgp_signed_message_cleartext_survives(self):
+        encrypted = (
+            "-----BEGIN PGP MESSAGE-----\n"
+            "hQEMA9f7ciphertextpayload\n"
+            "-----END PGP MESSAGE-----"
+        )
+        assert "ciphertextpayload" not in scrub_credentials(f"msg {encrypted} end")
+
+        signed = (
+            "-----BEGIN PGP SIGNED MESSAGE-----\n"
+            "Hash: SHA256\n\n"
+            "Release v4.1.0 is verified.\n"
+            "-----BEGIN PGP SIGNATURE-----\n"
+            "sigbody\n"
+            "-----END PGP SIGNATURE-----"
+        )
+        assert "Release v4.1.0 is verified." in scrub_credentials(signed)
+
+    def test_head_and_tail_truncated_armor_blocks_are_redacted(self):
+        import base64
+
+        line1 = base64.b64encode(self._det_bytes(2, 48)).decode("ascii")
+        line2 = base64.b64encode(self._det_bytes(3, 48)).decode("ascii")
+        head_cut = f"stderr:\n{line1}\n{line2}\n-----END AGE ENCRYPTED FILE----- trailing note"
+        out_head = scrub_credentials(head_cut)
+        assert line1 not in out_head and line2 not in out_head
+        assert out_head == f"stderr:\n{REDACTED} trailing note"
+
+        # OpenPGP RFC 4880 CRC24 (`=xxxx`) before END is also redacted.
+        gpg_head = f"{line1}\n=twTO\n-----END PGP MESSAGE----- ok"
+        assert scrub_credentials(gpg_head) == f"{REDACTED} ok"
+
+        tail_cut = f"prefix -----BEGIN PGP MESSAGE-----\n{line1}\n{line2}"
+        out_tail = scrub_credentials(tail_cut)
+        assert line1 not in out_tail and line2 not in out_tail
+        assert out_tail == f"prefix {REDACTED}"
+
+    def test_prose_mentions_of_armor_headers_do_not_wipe_surrounding_text(self):
+        prose_end = "Removed stray footer -----END PRIVATE KEY----- from fixture"
+        assert scrub_credentials(prose_end) == prose_end
+
+        prose_begin = "Documented that scrubber catches -----BEGIN PGP MESSAGE----- headers; opened PR #3420."
+        assert scrub_credentials(prose_begin) == prose_begin
+
+    def test_mid_window_wrapped_base64_lines_without_headers_are_redacted(self):
+        import base64
+
+        lines = [
+            base64.b64encode(self._det_bytes(10 + i, 48)).decode("ascii")
+            for i in range(4)
+        ]
+        assert all(len(line) == 64 for line in lines)
+        out = make_report_excerpt("context " + "\n".join(lines) + " characterization", limit=200)
+        for line in lines:
+            assert line not in out
+        # Non-padded prose word after wrapped lines must not be swallowed.
+        assert out == f"context {REDACTED} characterization"
+
+        # Short `=`-padded final line IS included in the redacted run.
+        short_tail = base64.b64encode(self._det_bytes(99, 8)).decode("ascii")
+        assert short_tail.endswith("=") and len(short_tail) == 12
+        out_padded = scrub_credentials("ctx\n" + "\n".join(lines[:3]) + f"\n{short_tail}\nend")
+        assert short_tail not in out_padded
+        assert out_padded == f"ctx\n{REDACTED}\nend"
+
+    def test_standalone_high_entropy_base64_and_base64url_blobs_are_redacted(self):
+        import base64
+
+        b64_blob = base64.b64encode(self._det_bytes(42, 72)).decode("ascii")
+        b64u_blob = base64.urlsafe_b64encode(self._det_bytes(99, 72)).decode("ascii").rstrip("=")
+        assert len(b64_blob) >= 80 and len(b64u_blob) >= 80
+
+        out = scrub_credentials(f'payload="{b64_blob}" and ({b64u_blob}). Next!')
+        assert b64_blob not in out
+        assert b64u_blob not in out
+        assert out == f'payload="{REDACTED}" and ({REDACTED}). Next!'
+
+    def test_url_and_compact_json_blobs_are_redacted_while_paths_survive(self):
+        import base64
+
+        blob = base64.urlsafe_b64encode(self._det_bytes(77, 66)).decode("ascii").rstrip("=")
+        url = f"https://storage.example.com/releases/v4.1.0/bundle.tar.gz?sig={blob}&mode=ro"
+        out = scrub_credentials(f"Uploaded [artifact]({url}).")
+        assert "https://storage.example.com/releases/v4.1.0/bundle.tar.gz?sig=" in out
+        assert blob not in out
+        assert out == f"Uploaded [artifact](https://storage.example.com/releases/v4.1.0/bundle.tar.gz?sig={REDACTED}&mode=ro)."
+
+        compact_json = f'{{"url":"https://github.com/cirwel/unitares/commit/b3eaffd79","payload":"{blob}"}}'
+        out_json = scrub_credentials(compact_json)
+        assert blob not in out_json
+        assert "https://github.com/cirwel/unitares/commit/b3eaffd79" in out_json
+        assert f'"payload":"{REDACTED}"' in out_json
+
+        rel_url = f"/api/v1/callback?token_blob={blob}&ok=1"
+        assert scrub_credentials(rel_url) == f"/api/v1/callback?token_blob={REDACTED}&ok=1"
+
+    @pytest.mark.parametrize(
+        "benign",
+        [
+            "/opt/unitares/worktrees/unitares-ledger-channel-bounds/src/mcp_handlers/schemas/core.py",
+            "refs/heads/FeatureBranch2/AnotherLongModuleName3/SubComponent4/Handler5/Implementation6/Check7",
+            "tests/test_calibrated_capability_concealment.py::TestConcealmentBoundary::test_honest_and_concealing_twins_match",
+            "a3f9012bc4567890def1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890ab",
+            "https://github.com/cirwel/unitares/pull/3402/commits/b3eaffd790123456789abcdef0123456789abcdef",
+            "sha512-VHNFyuHO83I53b8jR5DSsZ2XsQrcDDBuIkSSpWbnNLAD3fhREn1s/qCV8SHSY/dZvknI0jwfSrqv0Cy+oKsZ4A==",
+            "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC7vbqajDhA1234567890abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ==",
+        ],
+    )
+    def test_long_paths_git_refs_nodeids_hex_digests_sri_and_ssh_pubkeys_survive(self, benign):
+        assert len(benign) >= 80
+        assert scrub_credentials(benign) == benign
+
+    def test_uncapped_500kb_inputs_and_repeated_unmatched_headers_stay_linear(self):
+        import time
+
+        hostile_begin = "-----BEGIN AGE ENCRYPTED FILE----- abc " * 2000
+        hostile_end = "! " + ("-----END PGP MESSAGE----- " * 2000)
+        big_word = "x" * 512_000 + "=1"
+        hostile_ident = "secret_" * 40_000 + '=""'
+
+        start = time.perf_counter()
+        assert make_report_excerpt("note " + hostile_begin, limit=200) is None
+        assert scrub_credentials("note " + hostile_begin) == f"note {REDACTED}"
+        assert scrub_credentials(hostile_end) == hostile_end
+        assert scrub_credentials(big_word) == big_word
+        assert scrub_credentials(hostile_ident) == hostile_ident
+        assert time.perf_counter() - start < 0.5
+

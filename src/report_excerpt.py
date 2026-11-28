@@ -9,20 +9,25 @@ The excerpt is cut at a word boundary. A hard cut at a fixed width used to
 split identifiers mid-token ("each waits on #21" for a PR number with more
 digits), which made the retained text misleading rather than merely short.
 
-Credentials are scrubbed by shape before storage. This is best effort: it
-catches the common token formats and `name=value` pairs whose name ends in a
-secret-looking word, not every secret a caller might paste. The row sits
-behind the same auth as every other check-in record.
+Credentials and accidental ciphertext/key armor blocks are scrubbed by shape
+before storage. This is best effort: it catches common token formats, `age`
+secret keys, armored private-key / `age` / `PGP MESSAGE` blocks, `name=value`
+pairs whose name ends in a secret-looking word, and standalone high-entropy
+base64/base64url blobs, not every secret or covert encoding a caller might
+construct. The row sits behind the same auth as every other check-in record.
 
-`response_text` has no length cap, and this runs on the check-in path, so only
-a bounded window is ever scanned and every pattern's repetition is bounded: a
-crafted report cannot make scrubbing slow. Nothing here raises.
+`response_text` has no length cap, and this runs on the check-in path, so every
+pass in `scrub_credentials` is linear in its input and `make_report_excerpt`
+bounds the scanned slice: a crafted report cannot make scrubbing slow. Nothing
+here raises.
 """
 
 from __future__ import annotations
 
+import math
 import os
 import re
+from collections import Counter
 from typing import Optional
 
 DEFAULT_EXCERPT_CHARS = 500
@@ -41,13 +46,14 @@ _WIDEN_STEPS = 4
 # both passes over it are linear, and they bound the work on an uncapped input.
 _RAW_FACTOR = 16
 
+_ARMOR_HEADER_RE = re.compile(r"-----(BEGIN|END) ([A-Z0-9 ]{1,48})-----")
+_PGP_CRC24_RE = re.compile(r"^=[A-Za-z0-9+/]{4}$")
+_ARMOR_BODY_TOKEN_RE = re.compile(r"^[A-Za-z0-9+/]{12,76}={0,2}$")
+_NON_WS_SPAN_RE = re.compile(r"\S+")
+
 _SECRET_PATTERNS = (
-    # PEM / PGP private key blocks, whole (or to the end of the window).
-    re.compile(
-        r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----.*?"
-        r"(?:-----END [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----|\Z)",
-        re.S,
-    ),
+    # age secret keys (Bech32, case-insensitive).
+    re.compile(r"(?i)\bage-secret-key-1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}\b"),
     # Provider token shapes.
     re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,255}|github_pat_[A-Za-z0-9_]{20,255})"),
     re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_\-]{16,255}"),
@@ -55,7 +61,7 @@ _SECRET_PATTERNS = (
     re.compile(r"\bxox[abposr]-[A-Za-z0-9\-]{10,255}"),
     re.compile(r"\bxapp-[A-Za-z0-9\-]{10,255}"),
     re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_\-]{35}"),
+    re.compile(r"\bAIza[A-Za-z0-9_\-]{35}"),
     re.compile(r"\bglpat-[A-Za-z0-9_\-]{20,255}"),
     re.compile(r"\bhf_[A-Za-z0-9]{30,255}"),
     re.compile(r"\bnpm_[A-Za-z0-9]{36}"),
@@ -74,9 +80,10 @@ _BEARER = re.compile(
 _BASIC = re.compile(r"\b(Basic\s+)(?=[A-Za-z0-9+/]{0,1023}(?:[0-9]|=))[A-Za-z0-9+/]{12,1024}=*")
 # `name=value`, `name: value`, `"name": "value"` where the NAME ENDS in a
 # secret-looking word, so `max_tokens=200000`, `test_token_refresh.py::x` and
-# `password_reset.py:12` are left alone.
+# `password_reset.py:12` are left alone. Leading `(?<![\w.\-])` anchors the
+# identifier start so each word is traversed once in O(L) regardless of length.
 _SECRET_NAME = (
-    r"[\w.\-]{0,64}?(?:token|secret|password|passwd|credentials?"
+    r"(?<![\w.\-])[\w.\-]*?(?:token|secret|password|passwd|credentials?"
     r"|(?:api|private|access|secret|client|signing)[_-]?key)"
 )
 # Values are matched possessively to their end, so a long value is redacted
@@ -89,6 +96,44 @@ _SECRET_ASSIGNMENT = re.compile(
     r"(?:\"((?:[^\"\\\n]|\\.)++)\"|\"([^\"\n]++)\""
     r"|'((?:[^'\\\n]|\\.)++)'|'([^'\n]++)'|([^\s\"',;)}\]]++))"
 )
+
+# Wrapped multi-line standard-base64 runs (3+ lines of 60..76 chars, plus an
+# optional `=`-padded short tail line), covering mid-window armor bodies.
+_WRAPPED_B64_RUN_RE = re.compile(
+    r"(?<![A-Za-z0-9+/=_\-.])"
+    r"([A-Za-z0-9+/]{60,76})"
+    r"(?:\s+[A-Za-z0-9+/]{60,76}){2,}"
+    r"(?:\s+[A-Za-z0-9+/]{2,76}={1,2})?"
+    r"(?![A-Za-z0-9+/=_\-])"
+)
+# Disjoint base64 alphabets: standard (+/ with optional = padding) vs URL-safe (-_).
+# Never take the union: mixing '/' with '-' or '_' identifies file paths, not base64.
+# Trailing sentence period `.` is permitted after a match (`(?![A-Za-z0-9+/_\-=])`).
+_OPAQUE_CANDIDATE_RE = re.compile(
+    r"(?<![A-Za-z0-9+/_\-.])"
+    r"(?:[A-Za-z0-9+/]{80,}={0,2}(?![A-Za-z0-9+/_\-=])"
+    r"|[A-Za-z0-9_\-]{80,}(?![A-Za-z0-9+/_\-]))"
+)
+_PUBLIC_DIGEST_OR_KEY_PREFIXES = (
+    "sha256-",
+    "sha384-",
+    "sha512-",
+    "sha256:",
+    "sha384:",
+    "sha512:",
+    "ssh-rsa ",
+    "ssh-ed25519 ",
+    "ecdsa-sha2-nistp256 ",
+    "ecdsa-sha2-nistp384 ",
+    "ecdsa-sha2-nistp521 ",
+)
+
+_OPAQUE_BLOB_MIN_LEN = 80
+_OPAQUE_TRANSITION_FLOOR = 0.42
+_OPAQUE_ENTROPY_FLOOR = 4.75
+_ENTROPY_SAMPLE_CAP = 256
+_HEAD_ARMOR_LOOKBACK_CHARS = 1024
+
 # Control characters (keeping tab/newline/CR for the whitespace collapse) and
 # lone surrogates: Postgres jsonb rejects \u0000 and unpaired surrogates, and
 # one bad character would otherwise lose the whole state row.
@@ -110,6 +155,235 @@ def excerpt_chars() -> int:
     except ValueError:
         return DEFAULT_EXCERPT_CHARS
     return max(0, min(MAX_EXCERPT_CHARS, value))
+
+
+def _is_sensitive_armor_label(label: str) -> bool:
+    """Match private-key and encrypted-payload armor, excluding PGP SIGNED MESSAGE."""
+    normalized = " ".join(label.split())
+    if normalized in ("AGE ENCRYPTED FILE", "PGP MESSAGE"):
+        return True
+    return normalized.endswith("PRIVATE KEY") or normalized.endswith("PRIVATE KEY BLOCK")
+
+
+def _shannon_entropy(sample: str) -> float:
+    length = len(sample)
+    if length <= 1:
+        return 0.0
+    counts = Counter(sample)
+    inv_len = 1.0 / length
+    return -sum((c * inv_len) * math.log2(c * inv_len) for c in counts.values())
+
+
+def _has_ciphertext_statistics(raw: str) -> bool:
+    """Distinguish random/encrypted base64 from camelCase, paths, hex, and repeats."""
+    sample = raw[:_ENTROPY_SAMPLE_CAP]
+    length = len(sample)
+    if length < 2:
+        return False
+
+    has_lower = False
+    has_upper = False
+    has_digit = False
+    transitions = 0
+    prev_cls = -1
+
+    for ch in sample:
+        if "a" <= ch <= "z":
+            cls = 0
+            has_lower = True
+        elif "A" <= ch <= "Z":
+            cls = 1
+            has_upper = True
+        elif "0" <= ch <= "9":
+            cls = 2
+            has_digit = True
+        else:
+            cls = 3
+        if prev_cls != -1 and cls != prev_cls:
+            transitions += 1
+        prev_cls = cls
+
+    if not (has_lower and has_upper and has_digit):
+        return False
+    if (transitions / (length - 1)) < _OPAQUE_TRANSITION_FLOOR:
+        return False
+    return _shannon_entropy(sample) >= _OPAQUE_ENTROPY_FLOOR
+
+
+def _find_head_truncated_body_start(text: str, floor: int, end_header_start: int) -> Optional[int]:
+    """Bounded O(1) lookback before an unmatched END header for contiguous armor lines.
+
+    Preserves any preceding prose (e.g. 'stderr:\\n<b64>\\n-----END ...-----'),
+    supports RFC 4880 '=xxxx' CRC24 lines, and leaves prose mentions such as
+    'Removed stray footer -----END PRIVATE KEY-----' untouched.
+    """
+    win_start = max(floor, end_header_start - _HEAD_ARMOR_LOOKBACK_CHARS)
+    slice_text = text[win_start:end_header_start]
+    spans = list(_NON_WS_SPAN_RE.finditer(slice_text))
+    if not spans:
+        return None
+
+    # Allow an optional trailing OpenPGP CRC24 checksum token (`=xxxx`).
+    idx = len(spans) - 1
+    if _PGP_CRC24_RE.fullmatch(spans[idx].group(0)) is not None:
+        idx -= 1
+
+    body_tokens: list[str] = []
+    first_start: Optional[int] = None
+    while idx >= 0:
+        tok = spans[idx].group(0)
+        if _ARMOR_BODY_TOKEN_RE.fullmatch(tok) is None:
+            break
+        body_tokens.append(tok.rstrip("="))
+        first_start = win_start + spans[idx].start()
+        idx -= 1
+
+    if first_start is None:
+        return None
+    joined = "".join(reversed(body_tokens))
+    if len(joined) < 32 or not _has_ciphertext_statistics(joined):
+        return None
+    return first_start
+
+
+def _tail_looks_like_unclosed_armor(label: str, text: str, header_end: int) -> bool:
+    """Decide whether an unclosed BEGIN header starts a truncated armor block vs inline prose."""
+    if label.endswith("PRIVATE KEY") or label.endswith("PRIVATE KEY BLOCK"):
+        return True
+    tail = text[header_end:header_end + 256]
+    stripped = tail.strip()
+    if not stripped:
+        return True
+    first_spans = [m.group(0) for _, m in zip(range(3), _NON_WS_SPAN_RE.finditer(stripped))]
+    if not first_spans:
+        return True
+    first = first_spans[0]
+    if first in ("Version:", "Comment:", "Hash:", "Charset:") or first.startswith("YWdlLWVuY3J5cHRpb24"):
+        return True
+    if _ARMOR_BODY_TOKEN_RE.fullmatch(first) is not None:
+        return True
+    # Repeated BEGIN headers or short test placeholders without prose punctuation.
+    if first.startswith("-----BEGIN") or (
+        len(first_spans) >= 2 and first_spans[1].startswith("-----BEGIN")
+    ):
+        return True
+    return False
+
+
+def _scrub_armor_blocks(text: str) -> str:
+    """Linear-time redaction of PEM/PGP private keys and age/PGP ciphertext blocks."""
+    if "-----" not in text:
+        return text
+
+    headers = [
+        (m.start(), m.end(), m.group(1), " ".join(m.group(2).split()))
+        for m in _ARMOR_HEADER_RE.finditer(text)
+        if _is_sensitive_armor_label(m.group(2))
+    ]
+    if not headers:
+        return text
+
+    out: list[str] = []
+    cursor = 0
+    idx = 0
+    total = len(headers)
+    while idx < total:
+        start, end, kind, label = headers[idx]
+        if start < cursor:
+            idx += 1
+            continue
+        if kind == "END":
+            body_start = _find_head_truncated_body_start(text, cursor, start)
+            if body_start is not None:
+                out.append(text[cursor:body_start])
+                out.append(REDACTED)
+                cursor = end
+            idx += 1
+            continue
+
+        # kind == "BEGIN": find matching END for the same normalized label.
+        match_end: Optional[int] = None
+        scan = idx + 1
+        while scan < total:
+            _, cand_end, cand_kind, cand_label = headers[scan]
+            if cand_kind == "END" and cand_label == label:
+                match_end = cand_end
+                break
+            scan += 1
+
+        if match_end is not None:
+            out.append(text[cursor:start])
+            out.append(REDACTED)
+            cursor = match_end
+            idx = scan + 1
+        elif _tail_looks_like_unclosed_armor(label, text, end):
+            out.append(text[cursor:start])
+            out.append(REDACTED)
+            cursor = len(text)
+            break
+        else:
+            # Inline prose mention of an unclosed BEGIN marker (e.g. documentation).
+            idx += 1
+
+    if cursor < len(text):
+        out.append(text[cursor:])
+    return "".join(out)
+
+
+def _replace_wrapped_b64_run(match: re.Match) -> str:
+    full = match.group(0)
+    lines = full.split()
+    if len(lines) < 3:
+        return full
+    line_len = len(lines[0])
+    # Every non-final line must match the wrap width; final line must either
+    # match the wrap width or carry explicit '=' base64 padding.
+    if any(len(line) != line_len for line in lines[:-1]):
+        return full
+    last = lines[-1]
+    if len(last) != line_len and not last.endswith("="):
+        return full
+    joined = "".join(lines).rstrip("=")
+    if _has_ciphertext_statistics(joined):
+        return REDACTED
+    return full
+
+
+def _replace_opaque_candidate(match: re.Match) -> str:
+    tok = match.group(0)
+    src = match.string
+    start = match.start()
+
+    # Preserve URL scheme://host/path spans (`https://...` leaves `:` before `//`).
+    if tok.startswith("//") and start > 0 and src[start - 1] == ":":
+        return tok
+
+    # Preserve public integrity digests (SRI / OCI `sha512-...`, `sha256:...`) and SSH pubkeys.
+    prefix_slice = src[max(0, start - 24):start].lower()
+    if prefix_slice.endswith(_PUBLIC_DIGEST_OR_KEY_PREFIXES):
+        return tok
+
+    stripped = tok.rstrip("=")
+    if len(stripped) < _OPAQUE_BLOB_MIN_LEN:
+        return tok
+
+    # Without '+' or '=' padding, dense '/' separators indicate an extensionless
+    # path or git ref rather than 1-in-64 random base64 symbols.
+    if "/" in stripped and "+" not in stripped and "=" not in tok:
+        if stripped.count("/") > max(2, len(stripped) // 24):
+            return tok
+
+    if _has_ciphertext_statistics(stripped):
+        return REDACTED
+    return tok
+
+
+def _scrub_opaque_blobs(text: str) -> str:
+    """C-regex candidate scan for wrapped base64 runs and standalone opaque blobs."""
+    if len(text) < _OPAQUE_BLOB_MIN_LEN:
+        return text
+    text = _WRAPPED_B64_RUN_RE.sub(_replace_wrapped_b64_run, text)
+    return _OPAQUE_CANDIDATE_RE.sub(_replace_opaque_candidate, text)
 
 
 def _looks_secret(value: str, *, assignment: bool) -> bool:
@@ -139,11 +413,16 @@ def _redact_assignment(match: re.Match) -> str:
 
 
 def scrub_credentials(text: str) -> str:
+    text = _scrub_armor_blocks(text)
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub(REDACTED, text)
-    text = _BEARER.sub(lambda m: m.group(1) + REDACTED, text)
-    text = _BASIC.sub(lambda m: m.group(1) + REDACTED, text)
-    return _SECRET_ASSIGNMENT.sub(_redact_assignment, text)
+    if "bearer" in text or "Bearer" in text or "BEARER" in text or "b" in text or "B" in text:
+        text = _BEARER.sub(lambda m: m.group(1) + REDACTED, text)
+    if "Basic " in text:
+        text = _BASIC.sub(lambda m: m.group(1) + REDACTED, text)
+    if "=" in text or ":" in text:
+        text = _SECRET_ASSIGNMENT.sub(_redact_assignment, text)
+    return _scrub_opaque_blobs(text)
 
 
 def make_report_excerpt(text: Optional[str], limit: Optional[int] = None) -> Optional[str]:
