@@ -98,6 +98,11 @@ if [ "$1" = "api" ]; then
   esac
 fi
 printf '%s\n' "${*//$'\n'/ }" >> "$d/calls.log"
+if [ -f "$d/refuse" ]; then
+  while IFS= read -r pattern; do
+    [ -n "$pattern" ] && [[ "$*" == *"$pattern"* ]] && { echo "fake gh wrapper refused: $pattern" >&2; exit 2; }
+  done < "$d/refuse"
+fi
 if [ -f "$d/fail" ]; then
   while IFS= read -r pattern; do
     [ -n "$pattern" ] && [[ "$*" == *"$pattern"* ]] && { echo "fake gh refused: $pattern" >&2; exit 1; }
@@ -222,6 +227,7 @@ def _run(
     base_idle_min: float = 1,
     states: dict[str, str] | None = None,
     fail: tuple[str, ...] = (),
+    refuse: tuple[str, ...] = (),
     compares: dict[str, dict | None] | None = None,
     rollups: dict[int, list[dict] | None] | None = None,
     timeline_fails: tuple[int, ...] = (),
@@ -241,6 +247,7 @@ def _run(
     (d / "base_date").write_text(_iso(base_idle_min) + "\n")
     (d / "calls.log").write_text("")
     (d / "fail").write_text("\n".join(fail) + "\n")
+    (d / "refuse").write_text("\n".join(refuse) + "\n")
     timelines = timelines or {}
     for pr in prs:
         (d / f"timeline_{pr['number']}.json").write_text(json.dumps(timelines.get(pr["number"], _timeline())))
@@ -279,6 +286,7 @@ def _run(
             "PR_QUEUE_BASE": "master",
             "PR_QUEUE_STATE_FILE": str(state_file),
             "PR_QUEUE_NOTIFY": "0",
+            "PR_QUEUE_READ_RETRY_DELAY": "0",
             "PR_QUEUE_REVIEW_POLICY": str(_review_policy(tmp_path)),
             "PR_QUEUE_SENSITIVITY_MANIFEST": str(_empty_manifest(tmp_path)),
             # The queue's default is no extra required check (review is
@@ -292,7 +300,8 @@ def _run(
             "PR_BABYSITTER_REPO": "o/r",
             "PR_QUEUE_BASE": "master",
             "PR_QUEUE_STATE_FILE": str(state_file),
-            "PR_QUEUE_NOTIFY": "0",
+            "PR_QUEUE_NOTIFY": env.get("PR_QUEUE_NOTIFY", "0"),
+            "PR_QUEUE_READ_RETRY_DELAY": "0",
             "PR_QUEUE_REVIEW_POLICY": str(_review_policy(tmp_path)),
         },
         text=True,
@@ -721,6 +730,108 @@ def test_a_failed_arm_stops_the_tick(tmp_path: Path) -> None:
     )
     assert calls == [_arm(1)]
     assert "#1 arm failed" in out
+
+
+def _arm_refusals(tmp_path: Path) -> list[str]:
+    f = tmp_path / "state" / "approvals.arm-refusals"
+    return f.read_text().split("\n")[:-1] if f.exists() else []
+
+
+def test_a_refused_arm_keeps_its_place_at_first(tmp_path: Path) -> None:
+    # The wrapper's pre-arm refusal is usually a check still running.
+    calls, out = _run(
+        tmp_path, [_pr(1), _pr(2)], timelines={1: _timeline(12), 2: _timeline(8)},
+        refuse=("pr merge 1",), PR_QUEUE_ARM_REFUSAL_EXIT="2",
+    )
+    assert calls == [_arm(1)]
+    assert "#1 arm refused before reaching GitHub (1 of 12 on sha1)" in out
+    assert _arm_refusals(tmp_path) == ["1 sha1"]
+
+
+def _seed_refusals(tmp_path: Path, line: str, count: int) -> None:
+    state = tmp_path / "state"
+    state.mkdir(exist_ok=True)
+    (state / "approvals.arm-refusals").write_text(f"{line}\n" * count)
+
+
+def test_a_head_refused_tick_after_tick_stops_holding_the_queue(tmp_path: Path) -> None:
+    # One stale check on a head held nine labelled PRs for 31 hours (2026-11-26).
+    _seed_refusals(tmp_path, "1 sha1", 11)
+    calls, out = _run(
+        tmp_path, [_pr(1), _pr(2)], timelines={1: _timeline(12), 2: _timeline(8)},
+        refuse=("pr merge 1",), PR_QUEUE_ARM_REFUSAL_EXIT="2", PR_QUEUE_NOTIFY="0",
+    )
+    # Still tried first, then the next PR is armed in the same tick.
+    assert calls == [_arm(1), _arm(2)]
+    assert "#1 arm refused before reaching GitHub (12 times on sha1); no longer holding the queue" in out
+
+
+def test_a_long_refused_head_arms_by_itself_once_its_checks_recover(tmp_path: Path) -> None:
+    # Re-running the stuck job does not change the head; nothing has to clear the count.
+    _seed_refusals(tmp_path, "1 sha1", 40)
+    calls, _ = _run(
+        tmp_path, [_pr(1), _pr(2)], timelines={1: _timeline(12), 2: _timeline(8)}, PR_QUEUE_ARM_REFUSAL_EXIT="2",
+    )
+    assert calls == [_arm(1)]
+    assert _arm_refusals(tmp_path) == []
+
+
+def test_an_ordinary_failed_arm_clears_the_refusal_count(tmp_path: Path) -> None:
+    _seed_refusals(tmp_path, "1 sha1", 11)
+    calls, out = _run(
+        tmp_path, [_pr(1), _pr(2)], timelines={1: _timeline(12), 2: _timeline(8)},
+        fail=("pr merge 1",), PR_QUEUE_ARM_REFUSAL_EXIT="2",
+    )
+    assert calls == [_arm(1)]
+    assert "#1 arm failed" in out
+    assert _arm_refusals(tmp_path) == []
+
+
+def test_refusals_on_an_older_head_do_not_count(tmp_path: Path) -> None:
+    _seed_refusals(tmp_path, "1 old", 30)
+    calls, out = _run(
+        tmp_path, [_pr(1), _pr(2)], timelines={1: _timeline(12), 2: _timeline(8)},
+        refuse=("pr merge 1",), PR_QUEUE_ARM_REFUSAL_EXIT="2",
+    )
+    assert calls == [_arm(1)]
+    assert "(1 of 12 on sha1)" in out
+
+
+def test_an_unreadable_refusal_record_holds_rather_than_skips(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "approvals.arm-refusals").mkdir()  # not a file: nothing can be read or written
+    calls, out = _run(
+        tmp_path, [_pr(1), _pr(2)], timelines={1: _timeline(12), 2: _timeline(8)},
+        refuse=("pr merge 1",), PR_QUEUE_ARM_REFUSAL_EXIT="2",
+    )
+    assert calls == [_arm(1)]
+    assert "the refusal could not be recorded" in out
+    assert "of 12 on sha1" not in out
+
+
+def test_an_unwritable_record_holds_even_past_the_threshold(tmp_path: Path) -> None:
+    _seed_refusals(tmp_path, "1 sha1", 12)
+    record = tmp_path / "state" / "approvals.arm-refusals"
+    record.chmod(0o444)
+    try:
+        calls, out = _run(
+            tmp_path, [_pr(1), _pr(2)], timelines={1: _timeline(12), 2: _timeline(8)},
+            refuse=("pr merge 1",), PR_QUEUE_ARM_REFUSAL_EXIT="2",
+        )
+    finally:
+        record.chmod(0o644)
+    assert calls == [_arm(1)]
+    assert "the refusal could not be recorded" in out
+
+
+def test_without_the_refusal_exit_a_wrapper_refusal_is_an_ordinary_failed_arm(tmp_path: Path) -> None:
+    calls, out = _run(
+        tmp_path, [_pr(1), _pr(2)], timelines={1: _timeline(12), 2: _timeline(8)}, refuse=("pr merge 1",),
+    )
+    assert calls == [_arm(1)]
+    assert "#1 arm failed" in out
+    assert _arm_refusals(tmp_path) == []
 
 
 # --- the slot -------------------------------------------------------------------
@@ -1491,6 +1602,242 @@ def test_an_unreadable_remote_manifest_fails_closed(tmp_path: Path) -> None:
     calls, out = _run(tmp_path, [_pr(1)], PR_QUEUE_SENSITIVITY_MANIFEST_UNSET="1")
     assert calls == []
     assert "manifest could not be read" in out
+
+
+def test_unreadable_manifest_or_diff_posts_no_false_sensitive_notices_and_preserves_order(tmp_path: Path) -> None:
+    # Regression for cirwel/unitares#3385, #3384, #3409: a transient failure to
+    # read the base manifest or a PR compare must still fail closed (neither
+    # promoting declared drafts nor arming queued PRs), without posting
+    # permanent comments claiming those diffs touch a governance-sensitive
+    # surface, and without letting #3 jump ahead of #2 in FIFO order.
+    declared = _declared(10, head="ddd")
+    calls, out = _run(
+        tmp_path,
+        [declared, _pr(1, head="aaa"), _pr(2, head="bbb")],
+        timelines={10: _declaration(), 1: _timeline(12), 2: _timeline(8)},
+        PR_QUEUE_SENSITIVITY_MANIFEST_UNSET="1",
+        PR_QUEUE_NOTIFY="1",
+    )
+    assert calls == []
+    assert _notices(calls) == []
+    assert "#10 declared ready, but the sensitivity manifest could not be read" in out
+    assert "#1 queued, but the sensitivity manifest could not be read" in out
+    assert "touches a governance-sensitive surface" not in out
+
+    # Likewise when #1 is already pinned in the queue and its compare transiently
+    # fails on a later tick: neither #1 nor #2 is armed on ticks 1..2, and no
+    # false sensitive notice is posted; at PR_QUEUE_UNREADABLE_TICKS (3), #1
+    # gets an accurate unreadable-diff hand-merge notice and #2 arms behind it;
+    # and if #1's compare recovers on a later tick, #1 clears its streak and arms.
+    d2 = tmp_path / "cmp_fail"
+    d2.mkdir()
+    t1 = _timeline(12)
+    t2 = _timeline(8)
+    (d2 / "state").mkdir()
+    (d2 / "state" / "approvals").write_text(
+        f"1 aaa {t1[-1]['created_at']} fp1\n2 bbb {t2[-1]['created_at']} fp2\n"
+    )
+    for tick in (1, 2):
+        calls2, out2 = _run(
+            d2,
+            [_pr(1, head="aaa"), _pr(2, head="bbb")],
+            timelines={1: t1, 2: t2},
+            compares={"aaa": None, "bbb": PLAIN},
+            PR_QUEUE_NOTIFY="1",
+        )
+        assert calls2 == []
+        assert _notices(calls2) == []
+        assert f"#1 queued, but its diff could not be checked ({tick} of 3 on aaa); nothing armed this tick" in out2
+
+    calls3, out3 = _run(
+        d2,
+        [_pr(1, head="aaa"), _pr(2, head="bbb")],
+        timelines={1: t1, 2: t2},
+        compares={"aaa": None, "bbb": PLAIN},
+        PR_QUEUE_NOTIFY="1",
+    )
+    notices3 = _notices(calls3)
+    assert len(notices3) == 1
+    assert "sensitive-unreadable aaa" in notices3[0]
+    assert "touches a governance-sensitive surface" not in notices3[0]
+    assert _arm(2, "bbb") in calls3
+    assert "#1 queued, but its diff could not be checked (3 times on aaa)" in out3
+
+    # Once #2 has merged and #1's compare recovers, #1 arms on its own.
+    calls4, _ = _run(
+        d2,
+        [_pr(1, head="aaa")],
+        timelines={1: t1},
+        compares={"aaa": PLAIN},
+        PR_QUEUE_NOTIFY="1",
+    )
+    assert calls4 == [_arm(1, "aaa")]
+
+
+def test_an_armed_pr_whose_compare_fails_disarms_and_keeps_its_slot(tmp_path: Path) -> None:
+    t1 = _timeline(10)
+    t2 = _timeline(8)
+    calls, out = _run(
+        tmp_path,
+        [_pr(1, head="aaa", armed_min_ago=5), _pr(2, head="bbb")],
+        arms={1: 5},
+        timelines={1: t1, 2: t2},
+        compares={"aaa": None, "bbb": PLAIN},
+        PR_QUEUE_NOTIFY="1",
+    )
+    assert calls == ["pr merge 1 -R o/r --disable-auto"]
+    assert "a disarmed PR's sensitivity check could not run; nothing else armed this tick" in out
+
+    # Seed #1's existing approval pin (written when #1 originally entered the queue).
+    (tmp_path / "state" / "approvals").write_text(
+        f"1 aaa {t1[-1]['created_at']} fp1\n2 bbb {t2[-1]['created_at']} fp2\n"
+    )
+    # Tick 2: #1 is now queued at count 2 of 3 and still holds.
+    calls2, out2 = _run(
+        tmp_path,
+        [_pr(1, head="aaa"), _pr(2, head="bbb")],
+        timelines={1: t1, 2: t2},
+        compares={"aaa": None, "bbb": PLAIN},
+        PR_QUEUE_NOTIFY="1",
+    )
+    assert calls2 == []
+    assert "#1 queued, but its diff could not be checked (2 of 3 on aaa); nothing armed this tick" in out2
+
+    # Tick 3 (the 3rd consecutive failing tick): notice posts on #1 and #2 arms.
+    calls3, _ = _run(
+        tmp_path,
+        [_pr(1, head="aaa"), _pr(2, head="bbb")],
+        timelines={1: t1, 2: t2},
+        compares={"aaa": None, "bbb": PLAIN},
+        PR_QUEUE_NOTIFY="1",
+    )
+    assert len(_notices(calls3)) == 1
+    assert "sensitive-unreadable aaa" in _notices(calls3)[0]
+    assert _arm(2, "bbb") in calls3
+
+
+def test_persistently_unreadable_manifest_fails_tick_without_spamming_prs(tmp_path: Path) -> None:
+    declared = _declared(10, head="ddd")
+    for tick in (1, 2):
+        calls, out = _run(
+            tmp_path,
+            [declared, _pr(1, head="aaa")],
+            timelines={10: _declaration(), 1: _timeline(12)},
+            PR_QUEUE_SENSITIVITY_MANIFEST_UNSET="1",
+            PR_QUEUE_NOTIFY="1",
+        )
+        assert calls == []
+        assert _notices(calls) == []
+
+    # Third consecutive unreadable-manifest tick exits non-zero (rc=1) for
+    # automation alerting, still without commenting on individual PRs.
+    d = tmp_path / "gh"
+    (d / "calls.log").write_text("")
+    res = subprocess.run(
+        ["bash", str(SCRIPT)],
+        env={
+            **{k: v for k, v in os.environ.items() if k != "PR_QUEUE_SENSITIVITY_MANIFEST"},
+            "PATH": f"{d}{os.pathsep}{os.environ['PATH']}",
+            "FAKE_GH_DIR": str(d),
+            "PR_BABYSITTER_REPO": "o/r",
+            "PR_QUEUE_BASE": "master",
+            "PR_QUEUE_STATE_FILE": str(tmp_path / "state" / "approvals"),
+            "PR_QUEUE_NOTIFY": "1",
+            "PR_QUEUE_READ_RETRY_DELAY": "0",
+            "PR_QUEUE_REVIEW_POLICY": str(_review_policy(tmp_path)),
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert res.returncode == 1
+    assert "across 3 consecutive ticks; failing tick" in res.stdout
+    assert (d / "calls.log").read_text().strip() == ""
+
+
+def test_manifest_read_recovers_on_single_transient_api_blip(tmp_path: Path) -> None:
+    d = tmp_path / "gh"
+    d.mkdir(parents=True)
+    # Emit HTTP error JSON to stdout on the first /commits/ and /contents/ reads
+    # so gh_read_once_retry must discard failed stdout instead of concatenating it.
+    orig_fake_gh = FAKE_GH.replace(
+        '    */commits/*)\n',
+        '    */commits/*)\n'
+        '      if [ ! -f "$d/base_tried_once" ]; then\n'
+        '        : > "$d/base_tried_once"\n'
+        '        echo \'{"message":"Bad Gateway"}\'\n'
+        '        exit 1\n'
+        '      fi\n',
+    ).replace(
+        '      [ -f "$d/manifest_remote.tsv" ] || exit 1\n',
+        '      if [ ! -f "$d/manifest_tried_once" ]; then\n'
+        '        : > "$d/manifest_tried_once"\n'
+        '        echo \'{"message":"Service Unavailable"}\'\n'
+        '        exit 1\n'
+        '      fi\n'
+        '      [ -f "$d/manifest_remote.tsv" ] || exit 1\n',
+    )
+    (d / "manifest_remote.tsv").write_text("# rules\nf\t-\tanti-gaming test\n")
+    _run(
+        tmp_path,
+        [_pr(1, head="aaa")],
+        compares={"aaa": PLAIN},
+        PR_QUEUE_SENSITIVITY_MANIFEST_UNSET="1",
+    )
+    # _run writes FAKE_GH fresh; patch gh script and re-invoke once to verify retry
+    # neither concatenates error JSON onto base_sha nor corrupts decoded manifest_rows.
+    (d / "gh").write_text(orig_fake_gh)
+    (d / "gh").chmod(0o755)
+    (d / "calls.log").write_text("")
+    state_file = tmp_path / "state_retry" / "approvals"
+    res = subprocess.run(
+        ["bash", str(SCRIPT)],
+        env={
+            **{k: v for k, v in os.environ.items() if k != "PR_QUEUE_SENSITIVITY_MANIFEST"},
+            "PATH": f"{d}{os.pathsep}{os.environ['PATH']}",
+            "FAKE_GH_DIR": str(d),
+            "PR_BABYSITTER_REPO": "o/r",
+            "PR_QUEUE_BASE": "master",
+            "PR_QUEUE_STATE_FILE": str(state_file),
+            "PR_QUEUE_NOTIFY": "1",
+            "PR_QUEUE_READ_RETRY_DELAY": "0",
+            "PR_QUEUE_REVIEW_POLICY": str(_review_policy(tmp_path)),
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    retry_calls = [line for line in (d / "calls.log").read_text().splitlines() if line]
+    assert retry_calls == [_arm(1, "aaa")]
+
+    # Also verify a sensitive diff on `f` is still caught after retry (not decoded as garbage).
+    (d / "base_tried_once").unlink()
+    (d / "manifest_tried_once").unlink()
+    (d / "prs.json").write_text(json.dumps([_pr(2, head="ccc")]))
+    (d / "timeline_2.json").write_text(json.dumps(_timeline(10)))
+    (d / "compare_ccc.json").write_text(json.dumps(CHANGE_A))
+    (d / "calls.log").write_text("")
+    res_sens = subprocess.run(
+        ["bash", str(SCRIPT)],
+        env={
+            **{k: v for k, v in os.environ.items() if k != "PR_QUEUE_SENSITIVITY_MANIFEST"},
+            "PATH": f"{d}{os.pathsep}{os.environ['PATH']}",
+            "FAKE_GH_DIR": str(d),
+            "PR_BABYSITTER_REPO": "o/r",
+            "PR_QUEUE_BASE": "master",
+            "PR_QUEUE_STATE_FILE": str(tmp_path / "state_retry_sens" / "approvals"),
+            "PR_QUEUE_NOTIFY": "0",
+            "PR_QUEUE_READ_RETRY_DELAY": "0",
+            "PR_QUEUE_REVIEW_POLICY": str(_review_policy(tmp_path)),
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert res_sens.returncode == 0, res_sens.stdout + res_sens.stderr
+    assert (d / "calls.log").read_text().strip() == ""
+    assert "governance-sensitive surface (f)" in res_sens.stdout
 
 
 def test_a_fresh_operator_armed_label_reserves_the_slot(tmp_path: Path) -> None:

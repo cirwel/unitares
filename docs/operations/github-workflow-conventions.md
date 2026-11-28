@@ -801,7 +801,7 @@ collisions keep the first file and list omitted files in `omitted.txt`. It also 
 a fresh temporary `HOME` (only the login keychain is linked in), so standing
 permission grants and MCP servers in `~/.gemini` never load, plus
 `--mode plan --sandbox` (without `--disable-slash-commands`, which disables plan
-mode in `agy` 1.2.11). The default model is Gemini 4 Argon (High);
+mode in `agy` 1.2.11). The default model is Gemini 4 Neon (High);
 `--agy-model <model>` or `REVIEW_AGY_MODEL` overrides it (`default` leaves the
 choice to `agy`), including Claude models served by `agy` (such as
 `claude-opus-5-5-high` or `claude-sonnet-5-5-high`, which record and count as
@@ -1080,8 +1080,13 @@ Draft PRs cannot be queued, so mark ready first.
   touching the manifest, its checker
   (`scripts/dev/check_governance_sensitivity.sh`) or its workflow
   (`.github/workflows/governance-sensitivity.yml`) is never armed: the
-  operator merges it by hand. The same goes for anything the queue cannot
-  read (the manifest, the diff, the review policy, the label time).
+  operator merges it by hand. The same goes for a 300+-file diff, a matched
+  file with no patch, or an unreadable review policy or label time; transient
+  base-manifest or compare read blips retry once in-tick and hold quietly
+  (disarming an armed PR without letting another jump it) until the
+  `PR_QUEUE_UNREADABLE_TICKS`-th consecutive failing tick (default 3), when a
+  persistently unreadable manifest fails the tick and a persistently unreadable
+  PR compare posts one hand-merge notice and skips so later PRs keep landing.
   `PR_QUEUE_SENSITIVE_DELEGATED=0` restores the earlier never-arm rule. The
   window works because agents follow it, not because anything enforces it:
   agents can act under the operator's GitHub login.
