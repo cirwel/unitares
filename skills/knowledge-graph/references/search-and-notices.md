@@ -48,9 +48,13 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
 - **Archived and cold fallback**: a query search (no `status` filter) that finds
   fewer than 3 non-archived/non-cold rows (or fewer than 3 active all-term
   lexical matches under hybrid search) runs an optional second pass including
-  `archived` and `cold` rows, appended last with
+  `archived` and `cold` rows, placed after all surviving active rows with
   `retrieval_tier="archived_cold_fallback"` and halved scores (counts in
-  `archived_cold_fallback` / `state_summary.archived_cold_fallback`). If that
+  `archived_cold_fallback` / `state_summary.archived_cold_fallback`; when a
+  hybrid page was already full, up to `3 - primary_lexical_count` lower-ranked
+  non-exact active tail rows are replaced and counted in
+  `active_tail_displaced`, while FTS-only fallback rows carry
+  `relevance_basis="lexical_rank_only"`). If that
   pass fails or runs out of search time budget, `archived_cold_fallback_error`
   (lean: `state_summary.archived_cold_fallback_error`) explains why; pass
   `include_archived=true` / `include_cold=true` directly to query them, or

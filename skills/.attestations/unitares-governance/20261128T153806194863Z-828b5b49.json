@@ -1,15 +1,15 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "unitares-governance",
-  "verified_at": "2026-11-28T15:04:14Z",
+  "verified_at": "2026-11-28T15:38:06Z",
   "verified_date": "2026-11-28",
-  "verifier": "gemini-4-carbon-high (3617a30a) \u2014 verified tool_introspection.py router lite view and knowledge-graph SKILL.md updates",
+  "verifier": "gemini-4-carbon-high (3617a30a) \u2014 verified review follow-ups on hybrid archived_cold_fallback",
   "source_digests": {
     "unitares/docs/EISV_COMPUTATION.md": "95d7d8a248ee2c31",
     "unitares/skills/dialectic-reasoning/SKILL.md": "e514b9d8e1492c69",
     "unitares/skills/governance-fundamentals/SKILL.md": "c6b074375092ba35",
     "unitares/skills/governance-lifecycle/SKILL.md": "aefa9db2fc9febcd",
-    "unitares/skills/knowledge-graph/SKILL.md": "ae42710ad3b5ce7d",
+    "unitares/skills/knowledge-graph/SKILL.md": "8aa957184d4b82e5",
     "unitares/skills/unitares-dashboard/SKILL.md": "ed8c417af389aaf4",
     "unitares/src/agent_loop_detection.py": "7227f1ac862f1610",
     "unitares/src/coherence_provenance.py": "f41f8d84e58fa321",

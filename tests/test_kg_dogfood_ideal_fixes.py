@@ -363,12 +363,52 @@ async def test_eval_fixture_recovers_exact_archived_slug_under_hybrid(
         assert arch_idx == len(ids) - 1
         assert payload["discoveries"][arch_idx]["retrieval_tier"] == "archived_cold_fallback"
         assert payload["archived_cold_fallback"]["primary_lexical_count"] == 1
+        assert payload["archived_cold_fallback"]["active_tail_displaced"] == 1
         assert payload["archived_cold_fallback"]["added"] == 1
+        assert "lexical_rank_only" in payload["archived_cold_fallback"]["note"]
         # Second pass used FTS only (no second semantic_search call)
         assert len(graph.semantic_calls) == 1
     else:
         assert ids == ["active-lex-1"]
         assert "archived_cold_fallback" not in payload
+
+
+@pytest.mark.asyncio
+async def test_eval_fixture_recovers_exact_archived_even_when_active_or_fallback_matches_3_rows(
+    monkeypatch,
+):
+    """Regression for review P3: 3+ partial OR active matches must not mask 0 AND matches."""
+    docs = [
+        _node(f"or-partial-{i}", summary=f"Partial doctor mention {i}", status="open")
+        for i in range(1, 5)
+    ] + [
+        _node(
+            "archived-exact-and",
+            summary="Exact doctor identity never provisioned record",
+            status="archived",
+        )
+    ]
+    sem_pairs = [(f"or-partial-{i}", round(0.65 - i * 0.02, 3)) for i in range(1, 5)]
+    graph = _HybridEvalFakeGraph(
+        docs, {"doctor-identity-never-provisioned": sem_pairs}
+    )
+    monkeypatch.setenv("UNITARES_ENABLE_HYBRID", "1")
+    monkeypatch.setattr(
+        "src.mcp_handlers.knowledge.handlers.get_knowledge_graph",
+        AsyncMock(return_value=graph),
+    )
+
+    res = await handle_search_knowledge_graph(
+        {"query": "doctor-identity-never-provisioned", "limit": 4, "response_mode": "full"}
+    )
+    payload = json.loads(res[0].text)
+    ids = [d["id"] for d in payload["discoveries"]]
+    assert ids[-1] == "archived-exact-and"
+    assert payload["archived_cold_fallback"]["primary_lexical_count"] == 0
+    assert payload["archived_cold_fallback"]["active_tail_displaced"] == 1
+    assert "Only 0 active result(s) matched all query terms lexically" in (
+        payload["archived_cold_fallback"]["note"]
+    )
 
 
 @pytest.mark.asyncio

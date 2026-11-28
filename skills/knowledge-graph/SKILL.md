@@ -60,8 +60,9 @@ search_shared_memory(query="description of what you're looking for", tags=["rele
   or pass `response_mode="full"` for inline details.
 - **Archived/cold visibility**: `archived` and `cold` rows are hidden by
   default unless fewer than 3 active rows match (or fewer than 3 active rows
-  match all query terms lexically in hybrid search, triggering an optional
-  halved-score fallback pass) or you pass `include_archived=true` /
+  match all query terms lexically in hybrid search, replacing lower-ranked
+  non-exact active tail slots and reporting `active_tail_displaced` on
+  `archived_cold_fallback`) or you pass `include_archived=true` /
   `include_cold=true` or `status=...` — do not conclude "not found" without
   checking when searching historical topics.
 - **Authority precedence**: default search is authority-aware — imported memory
