@@ -196,7 +196,7 @@ def build_server_instructions(mode: str = None) -> str:
 
 search_shared_memory works before start_session. Full replacement-link traversal requires the AGE backend.
 
-To write, bind once with start_session(force_new=true), then pass its client_session_id. Lineage is declared, never inferred from a shared thread. sync_state records a check-in, raw recommendation, and effective action; a bounded excerpt of its report text is kept. Inferred pauses are observational by default and do not block writes; only an operator-enabled actuator applies one.{_actuation_posture_note()} If paused, self_recovery(action='check') safely says why. Identity, archive, coordination, and existing-pause checks still apply. record_result grades a check-in against a real outcome; otherwise it is self-report. check_working_state reads without writing. Advertising a tool does not establish dependency readiness.
+To write, bind once with start_session(force_new=true), then pass its client_session_id. Lineage is declared, never inferred from a shared thread. sync_state records a check-in, raw recommendation, and effective action; a bounded excerpt of its report text is kept. Inferred pauses are observational by default and do not block writes; only an operator-enabled actuator applies one.{_actuation_posture_note()} If paused, self_recovery(action='check') lists your options. Identity, archive, coordination, and existing-pause checks still apply. record_result grades a check-in against a real outcome; otherwise it is self-report. check_working_state reads without writing. Advertising a tool does not establish dependency readiness.
 
 {advertisement_guidance} Parameter descriptions are abridged; describe_tool has the full text."""
 
