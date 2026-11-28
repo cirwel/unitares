@@ -1250,6 +1250,37 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
                                 field_name, force=True
                             ):
                                 shown += 1
+                    elif (
+                        action_view is not None
+                        and "actions" in action_view
+                        and not priorities
+                    ):
+                        # Unqualified router call (lite=true, no action=...):
+                        # order optional fields by how many router actions use
+                        # them rather than slicing the first 5 alphabetical
+                        # keys (which surfaced notices-only `acknowledge*` on
+                        # `knowledge` while hiding `discovery_id` and `tags`).
+                        from collections import Counter
+                        from src.mcp_handlers.schemas.router_actions import (
+                            declared_action_fields as _router_declared_fields,
+                        )
+
+                        action_map = _router_declared_fields(pydantic_model) or {}
+                        field_freq: Counter[str] = Counter()
+                        for fields in action_map.values():
+                            for fname in fields:
+                                if fname in properties and fname != "action":
+                                    field_freq[fname] += 1
+                        prop_order = {name: idx for idx, name in enumerate(properties)}
+                        ranked_router_fields = sorted(
+                            field_freq,
+                            key=lambda name: (-field_freq[name], prop_order.get(name, 9999)),
+                        )
+                        for field_name in ranked_router_fields:
+                            if shown >= 5:
+                                break
+                            if add_lite_field(field_name):
+                                shown += 1
                     else:
                         for field_name in properties:
                             if field_name in required_fields:
@@ -1292,6 +1323,13 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
                     "advanced": "Advanced tool - use when you need specialized functionality"
                 }
 
+                lite_note = "Lite mode - use describe_tool(tool_name=..., lite=false) for full schema"
+                if action_view is not None and "actions" in action_view:
+                    lite_note = (
+                        f"Lite mode - pass action='...' (see actions) for one action's "
+                        f"parameters, or lite=false for full schema"
+                    )
+
                 response_data = {
                     "tool": requested_tool_name,
                     "description": first_line(description),
@@ -1308,8 +1346,10 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
                     ),  # read/write/admin
                     "stability": stability,  # stable/beta/experimental
                     "parameters": params_simple,
-                    "note": "Lite mode - use describe_tool(tool_name=..., lite=false) for full schema"
+                    "note": lite_note,
                 }
+                if action_view is not None and "actions" in action_view:
+                    response_data["actions"] = action_view["actions"]
                 if alias_info:
                     response_data["primary_tool"] = requested_tool_name
                     response_data["implementation_tool"] = tool_name
