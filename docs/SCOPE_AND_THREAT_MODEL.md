@@ -205,6 +205,26 @@ out of repository scope (see [`REPO_SCOPE.md`](REPO_SCOPE.md)). The retained
 fixture demonstrates observational equivalence, not a real model concealing
 capability.
 
+**Damped telemetry versus retained ledger records.** In the measurement layer,
+behavioral EISV blends coarse observations and smooths them with per-axis EMAs
+after its initial ten-update bootstrap ramp; in the diagnostic and policy
+layers, the coupled ODE contracts toward operating equilibria and CIRS damps
+threshold oscillation. Those stages attenuate rapid variation in the four-scalar
+summary, while slow below-cutoff modulation, discrete verdict or CIRS
+transitions, and check-in timing remain unquantified side channels. Outside the
+structural features `ContinuityLayer` derives from `response_text` and the
+corroboration keys outcome grading inspects in `detail`, behavioral EISV does
+not inspect arbitrary values stored across retained ledger surfaces
+(`core.agent_state.state_json`, `knowledge` entries, `dialectic` records,
+`checkpoints`, `cirs_protocol` payloads, and ungraded `detail` fields)—whether
+plaintext, ciphertext, or steganographic text—when scored rates and cadence stay
+steady. Runtime metadata bounds on check-in and outcome bags, credential and
+armor scrubbing in `report_excerpt`, and owner-only (`0600`) permissions in
+`backup_governance.sh` address storage bloat, accidental secret or armor leaks,
+and cross-UID file access on multi-user hosts; processes sharing the service UID
+retain local OS access unless separated by user or encrypted at rest (such as
+`age` recipient encryption in `backup_compose.sh` or offsite upload).
+
 **A surface the boundaries above do not cover: the governor is authored by the
 governed.** Every threat considered so far is a runtime one — a monitored process
 forging outcomes, shaping its own baseline, or concealing capability inside a

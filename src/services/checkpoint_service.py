@@ -37,11 +37,12 @@ _EXTRA_SEMANTICS = (
     "episode_fork_kind", "identity_lineage_fork", "_recovered_s22_context",
 )
 _SECRET_KEY = re.compile(r"(?:password|secret|token|api[_-]?key|session[_-]?(?:key|id))$", re.I)
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 
 def _scrub(value):
     if isinstance(value, str):
-        return scrub_credentials(value)
+        return scrub_credentials(_LONE_SURROGATE_RE.sub("", value))
     if isinstance(value, dict):
         return {
             str(key): "[REDACTED]" if _SECRET_KEY.search(str(key)) else _scrub(item)
