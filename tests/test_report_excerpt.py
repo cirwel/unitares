@@ -145,6 +145,8 @@ class TestScrub:
             ("npm_" + "abcdefghijklmnopqrstuvwxyz0123456789", "abcdefghijklmnopqrstuvwxyz0123456789"),
             ("ASIA" + "ABCDEFGHIJKLMNOP", "ASIAABCDEFGHIJKLMNOP"),
             ("Authorization: Basic dXNlcjpwYXNzd29yZDEyMw==", "dXNlcjpwYXNzd29yZDEyMw"),
+            ("Authorization: Basic\tdXNlcjpwYXNzdzByZA==", "dXNlcjpwYXNzdzByZA"),
+            ("Authorization: Basic\ndXNlcjpwYXNzdzByZA==", "dXNlcjpwYXNzdzByZA"),
             ("https://user:p@ss99@example.com/x", "p@ss99"),
             ("-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBF\n-----END PGP PRIVATE KEY BLOCK-----", "lQOYBF"),
         ],
@@ -444,6 +446,7 @@ class TestCiphertextAndOpaqueBlobs:
             "a3f9012bc4567890def1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890ab",
             "https://github.com/cirwel/unitares/pull/3402/commits/b3eaffd790123456789abcdef0123456789abcdef",
             "sha512-VHNFyuHO83I53b8jR5DSsZ2XsQrcDDBuIkSSpWbnNLAD3fhREn1s/qCV8SHSY/dZvknI0jwfSrqv0Cy+oKsZ4A==",
+            "sha512-c0d0Xl4I7j9v2H5B7Y8F1wN3mP6qR9sT2uV4wX7yZ0aB3cD6eF9gH2iJ5kL8mN1oP4qR7sT0uV3wX6yZ9aB2cQ==",
             "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC7vbqajDhA1234567890abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ==",
         ],
     )

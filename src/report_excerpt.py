@@ -370,8 +370,11 @@ def _replace_opaque_candidate(match: re.Match) -> str:
         return tok
 
     # Preserve public integrity digests (SRI / OCI `sha512-...`, `sha256:...`) and SSH pubkeys.
+    # When an SRI base64 body has neither '+' nor '/', `sha512-` is absorbed into `tok` itself.
     prefix_slice = src[max(0, start - 24):start].lower()
-    if prefix_slice.endswith(_PUBLIC_DIGEST_OR_KEY_PREFIXES):
+    if prefix_slice.endswith(_PUBLIC_DIGEST_OR_KEY_PREFIXES) or tok.lower().startswith(
+        ("sha256-", "sha384-", "sha512-")
+    ):
         return tok
 
     stripped = tok.rstrip("=")
@@ -427,9 +430,9 @@ def scrub_credentials(text: str, *, scrub_opaque_blobs: bool = True) -> str:
     text = _scrub_armor_blocks(text, include_ciphertext=scrub_opaque_blobs)
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub(REDACTED, text)
-    if "bearer" in text or "Bearer" in text or "BEARER" in text or "b" in text or "B" in text:
+    if "bearer" in text.lower():
         text = _BEARER.sub(lambda m: m.group(1) + REDACTED, text)
-    if "Basic " in text:
+    if "Basic" in text:
         text = _BASIC.sub(lambda m: m.group(1) + REDACTED, text)
     if "=" in text or ":" in text:
         text = _SECRET_ASSIGNMENT.sub(_redact_assignment, text)
