@@ -50,6 +50,7 @@ def test_search_modes_keep_offsets_without_reinterpreting_a_resolved_claim(monke
         "first_offset": details.index("Resolution notes"),
         "latest_offset": details.index("Resolution notes"),
     }
+    assert row["latest_note_preview"] == "Validation passed; the hold is lifted."
     assert row["summary"] == doc.summary
     assert row["status"] == "resolved"
     assert row["closure_class"] == "fix_verified"
@@ -66,6 +67,7 @@ async def test_unicode_offsets_reach_full_notes_and_preserve_earlier_corrections
     doc = document(details, status="open")
     row = search_payload(monkeypatch, [doc])["discoveries"][0]
     pointer = row["resolution_notes"]
+    assert row["latest_note_preview"] == "Linked the merged PR."
     assert pointer["count"] == 3
     assert pointer["latest_offset"] == details.index(last)
     assert pointer["latest_offset"] > 6000
@@ -176,3 +178,16 @@ async def test_agent_get_and_imported_inline_cap_keep_full_text_offsets(monkeypa
     assert row["resolution_notes"]["latest_offset"] == details.index("Resolution notes")
     assert row["details_truncated"] is True
     assert row["imported_memory"]["trust"] == "unreviewed"
+
+def test_recent_tag_hint_and_bounded_preview(monkeypatch):
+    payload = handlers._lean_search_payload(search_payload(monkeypatch, [
+        document(note("訂" * 200), tags=["dogfood"]),
+        document(note("Imported note"), id="imported", tags=["source-bridge-memory"]),
+    ]))
+    env = build_experience_envelope("search_shared_memory", "knowledge", payload, {})
+    assert "sort_by='created_at'" in env["discovery_retrieval_options"]["recent_by_tag"]
+    first, imported = env["memory_suggestions"]
+    assert first["latest_note_preview"] == "訂" * 160 + "…"
+    assert "latest_note_preview" not in imported
+    ordered = build_experience_envelope("search_shared_memory", "knowledge", payload, {"sort_by": "created_at"})
+    assert "recent_by_tag" not in ordered["discovery_retrieval_options"]
