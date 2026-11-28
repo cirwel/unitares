@@ -54,7 +54,7 @@ _QUERY_TOKEN_RE = re.compile(r'"[^"]*"|\S+')
 
 
 def _normalize_hyphenated_token(token: str) -> str:
-    """Rewrite an eligible hyphenated compound into a quoted phrase.
+    r"""Rewrite an eligible hyphenated compound into a quoted phrase.
 
     PostgreSQL's ``english`` FTS parser indexes ``VERIFIER-SPEC-v1`` with a
     whole-compound ``asciihword`` lexeme (``'verifier-spec-v1':1``) followed by
@@ -253,14 +253,26 @@ class KnowledgeGraphMixin:
                 getattr(discovery, 'closure_class', None),
                 closure_evidence_to_json(getattr(discovery, 'closure_evidence', None)),
             )
-            if must_be_new:
-                # RETURNING yields no row when ON CONFLICT DO NOTHING skipped
-                # the insert, which makes the collision check atomic with
-                # the write.
-                if await conn.fetchval(insert_only_sql, *args) is None:
-                    raise DiscoveryIdCollision(discovery.id)
+            from src.knowledge_notices import proven_recipient, set_notice_actor
+
+            actor = proven_recipient()
+
+            async def _run_write() -> None:
+                if must_be_new:
+                    # RETURNING yields no row when ON CONFLICT DO NOTHING skipped
+                    # the insert, which makes the collision check atomic with
+                    # the write.
+                    if await conn.fetchval(insert_only_sql, *args) is None:
+                        raise DiscoveryIdCollision(discovery.id)
+                else:
+                    await conn.execute(upsert_sql, *args)
+
+            if actor:
+                async with conn.transaction():
+                    await set_notice_actor(conn, actor)
+                    await _run_write()
             else:
-                await conn.execute(upsert_sql, *args)
+                await _run_write()
 
     async def kg_query(
         self,
@@ -643,6 +655,99 @@ class KnowledgeGraphMixin:
             "total_tag_assignments": sum(by_tag.values()),
         }
 
+    async def kg_get_response_chain(
+        self,
+        discovery_id: str,
+        *,
+        max_depth: int = 10,
+        limit: int = 100,
+        offset: int = 0,
+        conn: Any = None,
+    ) -> tuple[bool, List[Dict[str, Any]]]:
+        """Traverse replies pointing to ``discovery_id`` via ``response_to_id``.
+
+        Returns ``(root_exists, rows)`` ordered by ``(depth ASC, id ASC)`` with
+        cycle protection (``NOT (child.id = ANY(c.path))``) and shortest-depth
+        deduplication. Returning ``root_exists`` lets callers distinguish an
+        empty later page (``offset >= total``) from a missing SQL root without
+        falling back to an expensive AGE graph walk.
+        """
+        max_depth = max(1, min(int(max_depth), 32))
+        limit = max(1, min(int(limit), 201))
+        offset = max(0, min(int(offset), 10_000))
+
+        async def _query(active_conn) -> tuple[bool, List[Dict[str, Any]]]:
+            rows = await active_conn.fetch(
+                """
+                WITH RECURSIVE chain AS (
+                    SELECT d.id, 0 AS depth, ARRAY[d.id] AS path
+                    FROM knowledge.discoveries d
+                    WHERE d.id = $1
+                    UNION ALL
+                    SELECT child.id, c.depth + 1, c.path || child.id
+                    FROM knowledge.discoveries child
+                    JOIN chain c ON child.response_to_id = c.id
+                    WHERE c.depth < $2
+                      AND NOT (child.id = ANY(c.path))
+                ),
+                dedup AS (
+                    SELECT id, MIN(depth) AS depth
+                    FROM chain
+                    GROUP BY id
+                    ORDER BY MIN(depth) ASC, id ASC
+                    OFFSET $3
+                    LIMIT $4
+                )
+                SELECT d.*, dedup.depth AS _chain_depth
+                FROM dedup
+                JOIN knowledge.discoveries d ON d.id = dedup.id
+                ORDER BY dedup.depth ASC, d.id ASC
+                """,
+                discovery_id,
+                max_depth,
+                offset,
+                limit,
+            )
+            if rows:
+                results = []
+                for row in rows:
+                    item = self._row_to_discovery_dict(row)
+                    item.pop("_chain_depth", None)
+                    results.append(item)
+                ids = [r["id"] for r in results]
+                backlink_rows = await active_conn.fetch(
+                    """
+                    SELECT response_to_id, id FROM knowledge.discoveries
+                    WHERE response_to_id = ANY($1::text[])
+                    ORDER BY created_at
+                    """,
+                    ids,
+                )
+                backlinks_map: Dict[str, List[str]] = {}
+                for br in backlink_rows:
+                    backlinks_map.setdefault(br["response_to_id"], []).append(br["id"])
+                for r in results:
+                    if r["id"] in backlinks_map:
+                        r["responses_from"] = backlinks_map[r["id"]]
+                return True, results
+
+            if offset == 0:
+                return False, []
+            exists = bool(
+                await active_conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM knowledge.discoveries WHERE id = $1)",
+                    discovery_id,
+                )
+            )
+            return exists, []
+
+        if conn is not None:
+            return await _query(conn)
+        async with self.acquire() as acquired:
+            async with acquired.transaction():
+                await acquired.execute("SET LOCAL statement_timeout = '2000ms'")
+                return await _query(acquired)
+
     async def kg_stats(self, including_cold: bool = False) -> Dict[str, Any]:
         """Discovery-level aggregates straight from knowledge.discoveries.
 
@@ -659,15 +764,18 @@ class KnowledgeGraphMixin:
             ) or 0
             by_agent_rows = await conn.fetch(
                 f"SELECT agent_id, COUNT(*) AS count "
-                f"FROM knowledge.discoveries{cold_clause} GROUP BY agent_id"
+                f"FROM knowledge.discoveries{cold_clause} GROUP BY agent_id "
+                f"ORDER BY count DESC, agent_id ASC"
             )
             by_type_rows = await conn.fetch(
                 f"SELECT type, COUNT(*) AS count "
-                f"FROM knowledge.discoveries{cold_clause} GROUP BY type"
+                f"FROM knowledge.discoveries{cold_clause} GROUP BY type "
+                f"ORDER BY count DESC, type ASC"
             )
             by_status_rows = await conn.fetch(
                 f"SELECT status, COUNT(*) AS count "
-                f"FROM knowledge.discoveries{cold_clause} GROUP BY status"
+                f"FROM knowledge.discoveries{cold_clause} GROUP BY status "
+                f"ORDER BY count DESC, status ASC"
             )
         tag_stats = await self.kg_tag_stats(including_cold=including_cold)
         by_agent = {r["agent_id"]: r["count"] for r in by_agent_rows}
@@ -743,19 +851,29 @@ class KnowledgeGraphMixin:
             if status in CLOSURE_CLASS_CLEARING_STATUSES
             else ""
         )
+        from src.knowledge_notices import proven_recipient, set_notice_actor
+
+        actor = proven_recipient()
         async with self.acquire() as conn:
-            if resolved_at:
-                result = await conn.execute(f"""
-                    UPDATE knowledge.discoveries
-                    SET status = $1, resolved_at = $2, updated_at = now(){clear_pair}
-                    WHERE id = $3
-                """, status, resolved_at, discovery_id)
-            else:
-                result = await conn.execute(f"""
+            async def _run_status_update() -> str:
+                if resolved_at:
+                    return await conn.execute(f"""
+                        UPDATE knowledge.discoveries
+                        SET status = $1, resolved_at = $2, updated_at = now(){clear_pair}
+                        WHERE id = $3
+                    """, status, resolved_at, discovery_id)
+                return await conn.execute(f"""
                     UPDATE knowledge.discoveries
                     SET status = $1, updated_at = now(){clear_pair}
                     WHERE id = $2
                 """, status, discovery_id)
+
+            if actor:
+                async with conn.transaction():
+                    await set_notice_actor(conn, actor)
+                    result = await _run_status_update()
+            else:
+                result = await _run_status_update()
             return "UPDATE 1" in result
 
     def _row_to_discovery_dict(self, row) -> Dict[str, Any]:

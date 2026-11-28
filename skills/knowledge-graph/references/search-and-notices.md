@@ -46,10 +46,16 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
   - Unparseable or inverted time windows are refused, not ignored. The response
     echoes non-default `sort_by`, window, and `recency_half_life_days`.
 - **Archived and cold fallback**: a query search (no `status` filter) that finds
-  fewer than 3 non-archived/non-cold rows runs an optional second pass including
-  `archived` and `cold` rows, appended last with
+  fewer than 3 non-archived/non-cold rows (or fewer than 3 active all-term
+  lexical matches under hybrid search) runs an optional second pass including
+  `archived` and `cold` rows, placed after all surviving active rows with
   `retrieval_tier="archived_cold_fallback"` and halved scores (counts in
-  `archived_cold_fallback` / `state_summary.archived_cold_fallback`). If that
+  `archived_cold_fallback` / `state_summary.archived_cold_fallback`; when a
+  hybrid page was already full, up to `3 - primary_lexical_count` lower-ranked
+  non-exact active tail rows are replaced and counted in
+  `active_tail_displaced`, while FTS-only fallback rows omit
+  `similarity_scores`/`rrf_scores` in `full` mode and carry
+  `relevance_basis="lexical_rank_only"` in `lean` digests). If that
   pass fails or runs out of search time budget, `archived_cold_fallback_error`
   (lean: `state_summary.archived_cold_fallback_error`) explains why; pass
   `include_archived=true` / `include_cold=true` directly to query them, or
@@ -119,7 +125,7 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
   receipts: "latest" is text order, not authority, and replacing `details` moves
   offsets.
 - **Response chains**: `knowledge(action="details", include_response_chain=true)`
-  returns the typed response chain on AGE, bounded by `max_chain_depth`
+  returns the typed response chain on AGE and PostgreSQL, bounded by `max_chain_depth`
   (default 10, max 32), `response_chain_limit` (default 100, max 200), and
   `response_chain_offset` (default 0). `store_finding` confirms a linked reply
   in `state_summary.response_to`.
@@ -132,7 +138,8 @@ notice is not authority.
 
 - **Addressing**: the inbox belongs strictly to the proved process UUID. Exact
   `notify-agent-<UUID>` tags address a row; display names and predecessor
-  identities do not.
+  identities do not. Session-proven self-edits suppress self-echoing notices
+  while preserving any earlier unread cross-agent notice.
 - **Acknowledging**: acknowledge only actually processed revision IDs via
   `knowledge(action="notices", acknowledge=["<revision UUID>"])` so they stop
   repeating. Never acknowledge unseen revisions or mute just to reduce context.
