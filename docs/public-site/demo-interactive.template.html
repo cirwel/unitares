@@ -107,17 +107,12 @@
   const DATA = __DEMO_DATA_JSON__;
   const STEPS = DATA.steps;
   const RECORDS = DATA.records;
-  const EDGES = DATA.oracle_edges;
   const QUESTIONS = DATA.questions;
 
   function esc(s) {
     return String(s).replace(/[&<>"']/g, function (c) {
       return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
     });
-  }
-
-  function findEdges(rel) {
-    return EDGES.filter(function (e) { return e.relation === rel; });
   }
 
   let stepIdx = 0;
@@ -189,11 +184,8 @@
       elDetail.hidden = true;
     }
 
-    const edgeLines = [];
-    s.relations.forEach(function (rel) {
-      findEdges(rel).forEach(function (e) {
-        edgeLines.push(esc(e.source) + " —<strong>" + esc(e.relation) + "</strong>→ " + esc(e.target));
-      });
+    const edgeLines = s.edges.map(function (e) {
+      return esc(e.source) + " —<strong>" + esc(e.relation) + "</strong>→ " + esc(e.target);
     });
     elEdge.innerHTML = edgeLines.join("<br>");
 

@@ -23,6 +23,7 @@ import json
 import re
 import shutil
 import sys
+from collections import Counter
 from pathlib import Path
 
 try:
@@ -313,7 +314,7 @@ def _parse_demo_sections(demo_md: str) -> dict[int, tuple[str, str, str, str]]:
     """Extract numbered step sections (## 1. .. ## 5.) from filled demo.md.
 
     Returns ``{number: (title, lead_in, quote, detail)}`` where ``lead_in`` is
-    the prose before any blockquote, ``quote`` is the verbatim blockquote text
+    the prose before any blockquote, ``quote`` is its plain-text content
     (empty when a section has none, such as step 5), and ``detail`` is the prose
     after the blockquote. Fails closed on duplicate section numbers or markdown
     constructs (links, emphasis, lists, sub-headings, inline HTML) that
@@ -343,25 +344,28 @@ def _parse_demo_sections(demo_md: str) -> dict[int, tuple[str, str, str, str]]:
             line = raw.strip()
             if not line or line.startswith("|"):
                 continue
-            if line.startswith(">"):
+            is_quote = line.startswith(">")
+            if is_quote:
+                line = line[1:].lstrip()
+            if line.startswith(">") or _UNSUPPORTED_BLOCK_MD_RE.match(line):
+                raise ValueError(
+                    f"demo-interactive: section {num} contains markdown syntax "
+                    f"unsupported by textContent: {line!r}"
+                )
+            if is_quote:
                 seen_quote = True
-                quote_lines.append(line.lstrip(">").strip())
+                quote_lines.append(line)
+            elif seen_quote:
+                detail_lines.append(line)
             else:
-                if _UNSUPPORTED_BLOCK_MD_RE.match(line):
-                    raise ValueError(
-                        f"demo-interactive: section {num} contains markdown syntax "
-                        f"unsupported by textContent: {line!r}"
-                    )
-                if seen_quote:
-                    detail_lines.append(line)
-                else:
-                    lead_lines.append(line)
+                lead_lines.append(line)
         lead_joined = " ".join(lead_lines).strip()
+        quote_joined = " ".join(quote_lines).strip()
         detail_joined = " ".join(detail_lines).strip()
-        _reject_unsupported_markdown(num, lead_joined)
-        _reject_unsupported_markdown(num, detail_joined)
+        for prose in (lead_joined, quote_joined, detail_joined):
+            _reject_unsupported_markdown(num, prose)
         lead_in = _strip_inline_code(lead_joined)
-        quote = " ".join(quote_lines).strip()
+        quote = _strip_inline_code(quote_joined)
         detail = _strip_inline_code(detail_joined)
         sections[num] = (title, lead_in, quote, detail)
     return sections
@@ -379,7 +383,9 @@ def build_demo_interactive_payload(demo_md: str, fixture: dict) -> dict:
     sections = _parse_demo_sections(demo_md)
     facts = fixture["oracle"]["facts"]
     oracle_edges = fixture["oracle"].get("edges", [])
-    oracle_relations = {e["relation"] for e in oracle_edges}
+    oracle_pairs: dict[str, Counter[tuple[str, str]]] = {}
+    for edge in oracle_edges:
+        oracle_pairs.setdefault(edge["relation"], Counter())[(edge["source"], edge["target"])] += 1
     arms = fixture.get("arms", {})
 
     if "unitares" not in arms:
@@ -434,18 +440,24 @@ def build_demo_interactive_payload(demo_md: str, fixture: dict) -> dict:
             )
         covered_records.update(step_ids)
 
-        visible_record_relations = {
-            e["relation"]
-            for rid in step_ids
-            for e in records_by_id[rid].get("edges", [])
-        }
+        visible_edges: dict[str, list[dict]] = {}
+        for rid in step_ids:
+            for edge in records_by_id[rid].get("edges", []):
+                rel = edge["relation"]
+                if rel not in oracle_pairs:
+                    raise ValueError(f"demo-interactive: record {rid!r} has an unknown edge relation {rel!r}")
+                visible_edges.setdefault(rel, []).append(edge)
+
+        step_edges = []
         for rel in spec["relations"]:
-            if rel not in oracle_relations:
+            if rel not in oracle_pairs:
                 raise ValueError(f"demo-interactive: step {num} references unknown relation {rel!r}")
-            if rel not in visible_record_relations:
+            edges = visible_edges.get(rel, [])
+            if Counter((edge["source"], edge["target"]) for edge in edges) != oracle_pairs[rel]:
                 raise ValueError(
-                    f"demo-interactive: step {num} relation {rel!r} is missing from visible records' edges"
+                    f"demo-interactive: step {num} visible record edges for {rel!r} disagree with the oracle"
                 )
+            step_edges.extend(edges)
             covered_relations.add(rel)
 
         steps.append(
@@ -456,7 +468,7 @@ def build_demo_interactive_payload(demo_md: str, fixture: dict) -> dict:
                 "lead_in": lead_in,
                 "quote": quote,
                 "detail": detail,
-                "relations": list(spec["relations"]),
+                "edges": step_edges,
                 "visible_records": step_ids,
                 "show_reconstruction": spec["show_reconstruction"],
             }
@@ -468,14 +480,13 @@ def build_demo_interactive_payload(demo_md: str, fixture: dict) -> dict:
             f"demo-interactive: fixture record(s) {missing_records} are never shown in any step"
         )
 
-    uncovered = sorted(oracle_relations - covered_relations)
+    uncovered = sorted(oracle_pairs.keys() - covered_relations)
     if uncovered:
         raise ValueError(f"demo-interactive: fixture relation(s) {uncovered} are never shown in any step")
 
     return {
         "incident_id": fixture["incident"]["incident_id"],
         "records": records,
-        "oracle_edges": oracle_edges,
         "questions": fixture["questions"],
         "steps": steps,
     }

@@ -274,10 +274,25 @@ def test_demo_interactive_escapes_script_close_and_requires_placeholder():
     with pytest.raises(ValueError, match="duplicate section"):
         build_demo_interactive_payload(dup_section_md, base_fixture)
 
+    correction = payload["records"][4]["edges"][0]
+    assert payload["steps"][3]["edges"] == [correction]
+
+    for field in ("source", "target"):
+        bad_record_edge = json.loads(json.dumps(base_fixture))
+        bad_record_edge["arms"]["unitares"]["records"][4]["edges"][0][field] = "different-claim"
+        with pytest.raises(ValueError, match="visible record edges for 'supersedes' disagree"):
+            build_demo_interactive_payload(filled_md, bad_record_edge)
+
     bad_record_edge = json.loads(json.dumps(base_fixture))
     bad_record_edge["arms"]["unitares"]["records"][4]["edges"][0]["relation"] = "replaces"
-    with pytest.raises(ValueError, match="missing from visible records"):
+    with pytest.raises(ValueError, match="unknown edge relation 'replaces'"):
         build_demo_interactive_payload(filled_md, bad_record_edge)
+
+    original_claim = base_fixture["oracle"]["facts"]["original_claim"]
+    for quote in (f"**{original_claim}**", f"> {original_claim}", f"- {original_claim}"):
+        bad_quote_md = filled_md.replace(f"> {original_claim}", f"> {quote}")
+        with pytest.raises(ValueError, match="unsupported by textContent"):
+            build_demo_interactive_payload(bad_quote_md, base_fixture)
 
     with pytest.raises(ValueError, match="<h2>"):
         inject_demo_interactive("<h1>Title</h1><p>No section heading</p>", "<section/>")
