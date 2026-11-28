@@ -53,8 +53,9 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
   `archived_cold_fallback` / `state_summary.archived_cold_fallback`; when a
   hybrid page was already full, up to `3 - primary_lexical_count` lower-ranked
   non-exact active tail rows are replaced and counted in
-  `active_tail_displaced`, while FTS-only fallback rows carry
-  `relevance_basis="lexical_rank_only"`). If that
+  `active_tail_displaced`, while FTS-only fallback rows omit
+  `similarity_scores`/`rrf_scores` in `full` mode and carry
+  `relevance_basis="lexical_rank_only"` in `lean` digests). If that
   pass fails or runs out of search time budget, `archived_cold_fallback_error`
   (lean: `state_summary.archived_cold_fallback_error`) explains why; pass
   `include_archived=true` / `include_cold=true` directly to query them, or

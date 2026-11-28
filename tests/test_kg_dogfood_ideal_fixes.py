@@ -365,9 +365,24 @@ async def test_eval_fixture_recovers_exact_archived_slug_under_hybrid(
         assert payload["archived_cold_fallback"]["primary_lexical_count"] == 1
         assert payload["archived_cold_fallback"]["active_tail_displaced"] == 1
         assert payload["archived_cold_fallback"]["added"] == 1
-        assert "lexical_rank_only" in payload["archived_cold_fallback"]["note"]
+        assert "archived-slug-target" not in payload.get("similarity_scores", {})
+        assert "archived-slug-target" not in payload.get("rrf_scores", {})
+        assert "in lean digests" in payload["archived_cold_fallback"]["note"]
         # Second pass used FTS only (no second semantic_search call)
         assert len(graph.semantic_calls) == 1
+
+        lean_res = await handle_search_knowledge_graph(
+            {
+                "query": "doctor-identity-never-provisioned",
+                "limit": limit,
+                "response_mode": "lean",
+            }
+        )
+        lean_payload = json.loads(lean_res[0].text)
+        lean_arch = next(
+            d for d in lean_payload["discoveries"] if d["id"] == "archived-slug-target"
+        )
+        assert lean_arch["relevance_basis"] == "lexical_rank_only"
     else:
         assert ids == ["active-lex-1"]
         assert "archived_cold_fallback" not in payload

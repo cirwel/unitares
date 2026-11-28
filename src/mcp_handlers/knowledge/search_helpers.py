@@ -1730,8 +1730,8 @@ def _attach_search_diagnostics(
             if has_mapped_scores
             else (
                 f"and lexical rank scores are multiplied by {ARCHIVED_COLD_SCORE_PENALTY} "
-                "(FTS-only fallback rows carry relevance_basis='lexical_rank_only' rather "
-                "than similarity_scores/rrf_scores)."
+                "(FTS-only fallback rows omit similarity_scores/rrf_scores in full mode "
+                "and carry relevance_basis='lexical_rank_only' in lean digests)."
             )
         )
         tier_meta: dict[str, Any] = {

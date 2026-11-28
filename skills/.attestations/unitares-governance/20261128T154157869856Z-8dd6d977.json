@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "unitares-governance",
-  "verified_at": "2026-11-28T15:38:06Z",
+  "verified_at": "2026-11-28T15:41:57Z",
   "verified_date": "2026-11-28",
-  "verifier": "gemini-4-carbon-high (3617a30a) \u2014 verified review follow-ups on hybrid archived_cold_fallback",
+  "verifier": "gemini-4-carbon-high (3617a30a) \u2014 clarified full vs lean lexical_rank_only note",
   "source_digests": {
     "unitares/docs/EISV_COMPUTATION.md": "95d7d8a248ee2c31",
     "unitares/skills/dialectic-reasoning/SKILL.md": "e514b9d8e1492c69",
