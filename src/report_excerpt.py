@@ -283,6 +283,12 @@ def _scrub_armor_blocks(text: str) -> str:
     if not headers:
         return text
 
+    end_indices: dict[str, list[int]] = {}
+    for h_idx, (_, _, h_kind, h_label) in enumerate(headers):
+        if h_kind == "END":
+            end_indices.setdefault(h_label, []).append(h_idx)
+    end_cursor: dict[str, int] = {lbl: 0 for lbl in end_indices}
+
     out: list[str] = []
     cursor = 0
     idx = 0
@@ -293,7 +299,8 @@ def _scrub_armor_blocks(text: str) -> str:
             idx += 1
             continue
         if kind == "END":
-            body_start = _find_head_truncated_body_start(text, cursor, start)
+            lookback_floor = max(cursor, headers[idx - 1][1] if idx > 0 else 0)
+            body_start = _find_head_truncated_body_start(text, lookback_floor, start)
             if body_start is not None:
                 out.append(text[cursor:body_start])
                 out.append(REDACTED)
@@ -301,21 +308,23 @@ def _scrub_armor_blocks(text: str) -> str:
             idx += 1
             continue
 
-        # kind == "BEGIN": find matching END for the same normalized label.
-        match_end: Optional[int] = None
-        scan = idx + 1
-        while scan < total:
-            _, cand_end, cand_kind, cand_label = headers[scan]
-            if cand_kind == "END" and cand_label == label:
-                match_end = cand_end
-                break
-            scan += 1
+        # kind == "BEGIN": find next matching END for the same normalized label in O(1) amortized time.
+        match_scan: Optional[int] = None
+        label_ends = end_indices.get(label)
+        if label_ends is not None:
+            c = end_cursor[label]
+            while c < len(label_ends) and label_ends[c] <= idx:
+                c += 1
+            end_cursor[label] = c
+            if c < len(label_ends):
+                match_scan = label_ends[c]
 
-        if match_end is not None:
+        if match_scan is not None:
+            match_end = headers[match_scan][1]
             out.append(text[cursor:start])
             out.append(REDACTED)
             cursor = match_end
-            idx = scan + 1
+            idx = match_scan + 1
         elif _tail_looks_like_unclosed_armor(label, text, end):
             out.append(text[cursor:start])
             out.append(REDACTED)
@@ -412,7 +421,7 @@ def _redact_assignment(match: re.Match) -> str:
     return match.group(1) + REDACTED
 
 
-def scrub_credentials(text: str) -> str:
+def scrub_credentials(text: str, *, scrub_opaque_blobs: bool = True) -> str:
     text = _scrub_armor_blocks(text)
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub(REDACTED, text)
@@ -422,7 +431,7 @@ def scrub_credentials(text: str) -> str:
         text = _BASIC.sub(lambda m: m.group(1) + REDACTED, text)
     if "=" in text or ":" in text:
         text = _SECRET_ASSIGNMENT.sub(_redact_assignment, text)
-    return _scrub_opaque_blobs(text)
+    return _scrub_opaque_blobs(text) if scrub_opaque_blobs else text
 
 
 def make_report_excerpt(text: Optional[str], limit: Optional[int] = None) -> Optional[str]:

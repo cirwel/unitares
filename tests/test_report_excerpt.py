@@ -452,6 +452,7 @@ class TestCiphertextAndOpaqueBlobs:
         import time
 
         hostile_begin = "-----BEGIN AGE ENCRYPTED FILE----- abc " * 2000
+        hostile_prose_begin = "-----BEGIN PGP MESSAGE----- hi, x " * 5000
         hostile_end = "! " + ("-----END PGP MESSAGE----- " * 2000)
         big_word = "x" * 512_000 + "=1"
         hostile_ident = "secret_" * 40_000 + '=""'
@@ -459,6 +460,7 @@ class TestCiphertextAndOpaqueBlobs:
         start = time.perf_counter()
         assert make_report_excerpt("note " + hostile_begin, limit=200) is None
         assert scrub_credentials("note " + hostile_begin) == f"note {REDACTED}"
+        assert scrub_credentials(hostile_prose_begin) == hostile_prose_begin
         assert scrub_credentials(hostile_end) == hostile_end
         assert scrub_credentials(big_word) == big_word
         assert scrub_credentials(hostile_ident) == hostile_ident

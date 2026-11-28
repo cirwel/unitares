@@ -203,14 +203,13 @@ EOF
 
 # --- main ---
 
-case "$KEEP_DAYS" in
-    ''|*[!0-9]*|0)
-        log "ERROR: KEEP_DAYS must be a positive integer (got '$KEEP_DAYS')"
-        write_status_error "KEEP_DAYS must be a positive integer (got '$KEEP_DAYS')"
-        alert_failure "Governance backup: invalid KEEP_DAYS"
-        exit 1
-        ;;
-esac
+if ! [[ "$KEEP_DAYS" =~ ^[0-9]{1,9}$ ]] || [ "$((10#$KEEP_DAYS))" -lt 1 ]; then
+    log "ERROR: KEEP_DAYS must be a positive integer (got '$KEEP_DAYS')"
+    write_status_error "KEEP_DAYS must be a positive integer (got '$KEEP_DAYS')"
+    alert_failure "Governance backup: invalid KEEP_DAYS"
+    exit 1
+fi
+KEEP_DAYS=$((10#$KEEP_DAYS))
 
 remediate_existing_modes_and_stale_stages
 

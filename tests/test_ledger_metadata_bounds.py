@@ -233,7 +233,11 @@ class TestBoundsEnforced:
             ProcessAgentUpdateParams.model_validate({"dry_run": float("nan")})
         assert dry_exc.value.errors()[0]["type"] == "no_write_intent_key"
 
-    def test_checkpoint_capture_handles_lone_surrogate_without_unicode_error(self):
+    def test_checkpoint_capture_handles_lone_surrogate_and_preserves_opaque_blob_conflicts(self):
+        import base64
+        import hashlib
+
+        from src.report_excerpt import make_report_excerpt
         from src.services.checkpoint_service import capture_checkpoint_request
 
         ctx = SimpleNamespace(
@@ -242,4 +246,18 @@ class TestBoundsEnforced:
         capture_checkpoint_request(ctx)
         assert isinstance(ctx.checkpoint_request, bytes)
         assert b"hello " in ctx.checkpoint_request
+
+        # Two payloads differing only in an opaque base64url blob must keep distinct
+        # checkpoint_request bytes (for idempotency conflict detection), while explicit
+        # credentials are still scrubbed and persisted report_excerpt still redacts blobs.
+        b1 = base64.urlsafe_b64encode(hashlib.sha512(b"one").digest() * 2).decode("ascii").rstrip("=")
+        b2 = base64.urlsafe_b64encode(hashlib.sha512(b"two").digest() * 2).decode("ascii").rstrip("=")
+        tok = "ghp_" + "A" * 36
+        c1 = SimpleNamespace(arguments={"idempotency_key": "k1", "response_text": f"art {b1} {tok}"})
+        c2 = SimpleNamespace(arguments={"idempotency_key": "k1", "response_text": f"art {b2} {tok}"})
+        capture_checkpoint_request(c1)
+        capture_checkpoint_request(c2)
+        assert c1.checkpoint_request != c2.checkpoint_request
+        assert tok.encode("utf-8") not in c1.checkpoint_request
+        assert b1 not in (make_report_excerpt(f"art {b1}") or "")
 

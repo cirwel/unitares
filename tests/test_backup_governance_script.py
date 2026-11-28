@@ -185,7 +185,12 @@ def test_backup_governance_prunes_paths_with_spaces_safely_and_validates_keep_da
     assert stat.S_IMODE(launchd_log.stat().st_mode) == 0o600
     assert len(launchd_log.read_text(encoding="utf-8").splitlines()) == 200
 
-    # KEEP_DAYS=0 must fail closed before touching backups.
-    bad_keep = _run_backup(tmp_path / "bad_keep", {"KEEP_DAYS": "0"})
-    assert bad_keep.returncode != 0
+    # KEEP_DAYS=0, 00, 000, negative, or non-numeric must fail closed before touching backups.
+    for invalid_keep in ("0", "00", "000", "-1", "abc"):
+        bad_keep = _run_backup(tmp_path / f"bad_keep_{invalid_keep}", {"KEEP_DAYS": invalid_keep})
+        assert bad_keep.returncode != 0, f"KEEP_DAYS={invalid_keep} should fail closed"
+
+    # Leading-zero decimal values like 08 or 010 must parse in base 10 without octal/arithmetic errors.
+    octal_trap = _run_backup(tmp_path / "leading_zero_08", {"KEEP_DAYS": "08"})
+    assert octal_trap.returncode == 0, octal_trap.stderr
 
