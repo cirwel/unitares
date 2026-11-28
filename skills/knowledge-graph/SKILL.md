@@ -8,10 +8,12 @@ freshness_days: 21
 source_files:
   - unitares/src/knowledge_notices.py
   - unitares/db/postgres/migrations/074_knowledge_change_notices.sql
+  - unitares/db/postgres/migrations/085_knowledge_notice_actor_and_chain_index.sql
   - unitares/src/knowledge_authority.py
   - unitares/src/mcp_handlers/knowledge/handlers.py
   - unitares/src/mcp_handlers/knowledge/read_metadata.py
   - unitares/src/mcp_handlers/knowledge/search_helpers.py
+  - unitares/src/mcp_handlers/knowledge/validation_helpers.py
   - unitares/src/mcp_handlers/knowledge/synthesis.py
   - unitares/src/mcp_handlers/schemas/knowledge.py
   - unitares/src/alias_schema.py
@@ -57,10 +59,11 @@ search_shared_memory(query="description of what you're looking for", tags=["rele
   `use_tool(tool_name="knowledge", arguments={"action": "details", "discovery_id": ...})`,
   or pass `response_mode="full"` for inline details.
 - **Archived/cold visibility**: `archived` and `cold` rows are hidden by
-  default unless fewer than 3 other rows match (triggering an optional halved-score
-  fallback pass) or you pass `include_archived=true` / `include_cold=true` or
-  `status=...` — do not conclude "not found" without checking when searching
-  historical topics.
+  default unless fewer than 3 active rows match (or fewer than 3 active rows
+  match all query terms lexically in hybrid search, triggering an optional
+  halved-score fallback pass) or you pass `include_archived=true` /
+  `include_cold=true` or `status=...` — do not conclude "not found" without
+  checking when searching historical topics.
 - **Authority precedence**: default search is authority-aware — imported memory
   (`source-<provider>-memory`, `authority.tier="imported_context"`,
   `trust="unreviewed"`) is down-ranked in close contests against `native_finding`
@@ -100,7 +103,7 @@ store_finding(
 | Action (`knowledge(action=...)`) | Purpose |
 |---|---|
 | `store` / `update` / `note` | Create (`store_finding`), modify (`update_finding`), or leave a quick note |
-| `search` / `get` / `details` | Search (`search_shared_memory`), fetch one agent's rows or ID, or paginate full `details` (`offset`, `length` default 2000; `include_response_chain=true` on AGE) |
+| `search` / `get` / `details` | Search (`search_shared_memory`), fetch one agent's rows or ID, or paginate full `details` (`offset`, `length` default 2000; `include_response_chain=true`) |
 | `list` / `stats` / `audit` | Raw counts, lifecycle buckets, or read-only staleness audit (`scope`: `open`\|`all`\|`by_agent`) |
 | `supersede` | Create a `SUPERSEDES` edge (`discovery_id` → `supersedes_id`, AGE backend only) and mark older `superseded` |
 | `promote` | Create a `governed_claim` from an imported memory + non-memory `evidence_ids` + `verification_basis` + `decision_standard` |

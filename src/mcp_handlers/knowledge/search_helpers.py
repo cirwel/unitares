@@ -466,6 +466,7 @@ class _KnowledgeSearchState:
     # Archived/cold rows appended by the second pass (_apply_archived_cold_tier).
     archived_cold_ids: set[str] = field(default_factory=set)
     archived_cold_primary_count: int = 0
+    archived_cold_lexical_primary_count: Optional[int] = None
     archived_cold_statuses: list[str] = field(default_factory=list)
     archived_cold_error: Optional[str] = None
     # time.monotonic() at which the handler's timeout fires; None when the
@@ -1322,7 +1323,22 @@ async def _apply_archived_cold_tier(
     """
     request = state.request
     threshold = min(ARCHIVED_COLD_MIN_RESULTS, request.limit)
-    if len(state.results) >= threshold:
+    lexical_active_count = (
+        sum(1 for doc in state.results if doc.id in state.fts_anchor_ids)
+        if state.fts_anchor_ids is not None
+        else len(state.results)
+    )
+    short_page = len(state.results) < threshold
+    lexical_shortfall = (
+        not short_page
+        and state.fts_anchor_ids is not None
+        and lexical_active_count < threshold
+    )
+    if not short_page and not lexical_shortfall:
+        return
+    # At limit=1 with an active result present, displacing it would place an
+    # archived row ahead of every active match, violating the tier invariant.
+    if lexical_shortfall and request.limit <= 1:
         return
     widening = _archived_cold_widening(request)
     if widening is None:
@@ -1343,8 +1359,22 @@ async def _apply_archived_cold_tier(
     if run_pass is None:
         from .handlers import _run_archived_cold_pass as run_pass
 
+    if lexical_shortfall:
+        # When dense semantic neighbors already filled the active page despite
+        # <3 active lexical matches, run a strict FTS-only second pass (no
+        # automatic OR widening) so only genuine all-term lexical matches in
+        # archived/cold can claim tail slots.
+        second_request = replace(
+            request,
+            search_mode_requested="fts",
+            operator_forced=request.operator_forced or "AND",
+            **widening,
+        )
+    else:
+        second_request = replace(request, **widening)
+
     second = _KnowledgeSearchState(
-        request=replace(request, **widening),
+        request=second_request,
         graph=state.graph,
     )
     task = asyncio.create_task(run_pass(second, request.limit))
@@ -1374,16 +1404,45 @@ async def _apply_archived_cold_tier(
         return
 
     seen = {document.id for document in state.results}
-    room = request.limit - len(state.results)
-    added = [
+    candidates = [
         document
         for document in second.results
         if document.id not in seen and not _candidate_status_visible(document, request)
-    ][:room]
+    ]
+    if lexical_shortfall:
+        needed = threshold - lexical_active_count
+        semantic_only_count = sum(
+            1 for doc in state.results if doc.id not in state.fts_anchor_ids
+        )
+        min_active_kept = max(lexical_active_count, 1) if state.results else 0
+        room = max(
+            0,
+            min(needed, semantic_only_count, request.limit - min_active_kept),
+        )
+        added = candidates[:room]
+    else:
+        room = request.limit - len(state.results)
+        added = candidates[:room]
     if not added:
         return
 
-    state.archived_cold_primary_count = len(state.results)
+    surviving_active = list(state.results)
+    if lexical_shortfall:
+        drop_count = max(0, (len(surviving_active) + len(added)) - request.limit)
+        dropped_ids: set[str] = set()
+        if drop_count > 0 and state.fts_anchor_ids is not None:
+            for doc in reversed(surviving_active):
+                if len(dropped_ids) >= drop_count:
+                    break
+                if doc.id not in state.fts_anchor_ids:
+                    dropped_ids.add(doc.id)
+        if dropped_ids:
+            surviving_active = [
+                doc for doc in surviving_active if doc.id not in dropped_ids
+            ]
+        state.archived_cold_lexical_primary_count = lexical_active_count
+
+    state.archived_cold_primary_count = len(surviving_active)
     state.archived_cold_statuses = [
         status
         for status, widened in (
@@ -1401,11 +1460,14 @@ async def _apply_archived_cold_tier(
         ):
             if document.id in source:
                 target[document.id] = source[document.id] * ARCHIVED_COLD_SCORE_PENALTY
-    if state.fts_anchor_ids is not None and second.fts_anchor_ids:
-        state.fts_anchor_ids.update(
-            document.id for document in added if document.id in second.fts_anchor_ids
-        )
-    state.results = list(state.results) + added
+    if state.fts_anchor_ids is not None:
+        if lexical_shortfall:
+            state.fts_anchor_ids.update(document.id for document in added)
+        elif second.fts_anchor_ids:
+            state.fts_anchor_ids.update(
+                document.id for document in added if document.id in second.fts_anchor_ids
+            )
+    state.results = surviving_active + added
     if not state.search_mode:
         state.search_mode = second.search_mode
 
@@ -1618,7 +1680,18 @@ def _attach_search_diagnostics(
         response["fallback_terms"] = str(state.request.query_text).split()[:3] if state.request.query_text else []
     if state.archived_cold_ids:
         statuses = " and ".join(state.archived_cold_statuses)
-        response[ARCHIVED_COLD_TIER] = {
+        if state.archived_cold_lexical_primary_count is not None:
+            reason_lead = (
+                f"Only {state.archived_cold_lexical_primary_count} active result(s) "
+                f"matched all query terms lexically, so a second FTS pass searched "
+                f"{statuses} rows."
+            )
+        else:
+            reason_lead = (
+                f"Only {state.archived_cold_primary_count} active result(s) matched, "
+                f"so a second pass searched {statuses} rows."
+            )
+        tier_meta: dict[str, Any] = {
             "used": True,
             "primary_count": state.archived_cold_primary_count,
             "added": len(state.archived_cold_ids),
@@ -1626,14 +1699,16 @@ def _attach_search_diagnostics(
             "threshold": ARCHIVED_COLD_MIN_RESULTS,
             "score_penalty": ARCHIVED_COLD_SCORE_PENALTY,
             "note": (
-                f"Only {state.archived_cold_primary_count} active result(s) matched, "
-                f"so a second pass searched {statuses} rows. Those rows come after "
+                f"{reason_lead} Those rows come after "
                 f"every active result, carry retrieval_tier='{ARCHIVED_COLD_TIER}', "
                 f"and their scores are multiplied by {ARCHIVED_COLD_SCORE_PENALTY}. "
                 "Check status and superseded_by before relying on one. Pass "
                 "include_archived=false or include_cold=false to leave that status out."
             ),
         }
+        if state.archived_cold_lexical_primary_count is not None:
+            tier_meta["primary_lexical_count"] = state.archived_cold_lexical_primary_count
+        response[ARCHIVED_COLD_TIER] = tier_meta
     elif state.archived_cold_error:
         response[f"{ARCHIVED_COLD_TIER}_error"] = state.archived_cold_error
 
