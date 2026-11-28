@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-lifecycle",
-  "verified_at": "2026-11-28T16:55:49Z",
+  "verified_at": "2026-11-28T17:04:28Z",
   "verified_date": "2026-11-28",
-  "verifier": "Gemini 4 Carbon (re-checked governance-lifecycle and checkpoints-and-envelopes.md against checkpoint_service.py lone-surrogate strip and opaque-blob idempotency preservation)",
+  "verifier": "Gemini 4 Carbon (re-checked governance-lifecycle and checkpoints-and-envelopes.md against lossless surrogate escaping and ciphertext/blob idempotency preservation in checkpoint_service.py)",
   "source_digests": {
     "unitares/commands/closeout.md": "a295890758851260",
     "unitares/skills/governance-lifecycle/references/checkpoints-and-envelopes.md": "a588eb5c328faed2",
@@ -35,7 +35,7 @@
     "unitares/src/monitor_calibration.py": "5fc4932dd6e3f598",
     "unitares/src/outcomes.py": "830ead978f3e2a0c",
     "unitares/src/schema_brief.py": "401bbce563c30439",
-    "unitares/src/services/checkpoint_service.py": "11e4c0898d371ce3",
+    "unitares/src/services/checkpoint_service.py": "10be47fb73564a97",
     "unitares/src/services/update_response_service.py": "0e6c7afa3c754257",
     "unitares/src/state_persistence.py": "2d035b23c2d48c8b",
     "unitares/src/tool_mode_listing.py": "7f50ce631689ce55",

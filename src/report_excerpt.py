@@ -157,10 +157,10 @@ def excerpt_chars() -> int:
     return max(0, min(MAX_EXCERPT_CHARS, value))
 
 
-def _is_sensitive_armor_label(label: str) -> bool:
-    """Match private-key and encrypted-payload armor, excluding PGP SIGNED MESSAGE."""
+def _is_sensitive_armor_label(label: str, *, include_ciphertext: bool = True) -> bool:
+    """Match private-key and (when requested) encrypted-payload armor, excluding PGP SIGNED MESSAGE."""
     normalized = " ".join(label.split())
-    if normalized in ("AGE ENCRYPTED FILE", "PGP MESSAGE"):
+    if include_ciphertext and normalized in ("AGE ENCRYPTED FILE", "PGP MESSAGE"):
         return True
     return normalized.endswith("PRIVATE KEY") or normalized.endswith("PRIVATE KEY BLOCK")
 
@@ -260,7 +260,9 @@ def _tail_looks_like_unclosed_armor(label: str, text: str, header_end: int) -> b
     first = first_spans[0]
     if first in ("Version:", "Comment:", "Hash:", "Charset:") or first.startswith("YWdlLWVuY3J5cHRpb24"):
         return True
-    if _ARMOR_BODY_TOKEN_RE.fullmatch(first) is not None:
+    if _ARMOR_BODY_TOKEN_RE.fullmatch(first) is not None and (
+        first.endswith("=") or len(first) >= 40 or _has_ciphertext_statistics(first)
+    ):
         return True
     # Repeated BEGIN headers or short test placeholders without prose punctuation.
     if first.startswith("-----BEGIN") or (
@@ -270,7 +272,7 @@ def _tail_looks_like_unclosed_armor(label: str, text: str, header_end: int) -> b
     return False
 
 
-def _scrub_armor_blocks(text: str) -> str:
+def _scrub_armor_blocks(text: str, *, include_ciphertext: bool = True) -> str:
     """Linear-time redaction of PEM/PGP private keys and age/PGP ciphertext blocks."""
     if "-----" not in text:
         return text
@@ -278,7 +280,7 @@ def _scrub_armor_blocks(text: str) -> str:
     headers = [
         (m.start(), m.end(), m.group(1), " ".join(m.group(2).split()))
         for m in _ARMOR_HEADER_RE.finditer(text)
-        if _is_sensitive_armor_label(m.group(2))
+        if _is_sensitive_armor_label(m.group(2), include_ciphertext=include_ciphertext)
     ]
     if not headers:
         return text
@@ -422,7 +424,7 @@ def _redact_assignment(match: re.Match) -> str:
 
 
 def scrub_credentials(text: str, *, scrub_opaque_blobs: bool = True) -> str:
-    text = _scrub_armor_blocks(text)
+    text = _scrub_armor_blocks(text, include_ciphertext=scrub_opaque_blobs)
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub(REDACTED, text)
     if "bearer" in text or "Bearer" in text or "BEARER" in text or "b" in text or "B" in text:

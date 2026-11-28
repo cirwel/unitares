@@ -380,6 +380,9 @@ class TestCiphertextAndOpaqueBlobs:
         prose_begin = "Documented that scrubber catches -----BEGIN PGP MESSAGE----- headers; opened PR #3420."
         assert scrub_credentials(prose_begin) == prose_begin
 
+        prose_long_word = "Fixed -----BEGIN PGP MESSAGE----- implementation handling; tests pass."
+        assert scrub_credentials(prose_long_word) == prose_long_word
+
     def test_mid_window_wrapped_base64_lines_without_headers_are_redacted(self):
         import base64
 

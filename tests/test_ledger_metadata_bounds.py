@@ -245,11 +245,19 @@ class TestBoundsEnforced:
         )
         capture_checkpoint_request(ctx)
         assert isinstance(ctx.checkpoint_request, bytes)
-        assert b"hello " in ctx.checkpoint_request
+        assert b"hello \\\\ud800 world" in ctx.checkpoint_request
 
-        # Two payloads differing only in an opaque base64url blob must keep distinct
-        # checkpoint_request bytes (for idempotency conflict detection), while explicit
-        # credentials are still scrubbed and persisted report_excerpt still redacts blobs.
+        # Lone surrogates and plain strings must not collide in checkpoint_request.
+        s1 = SimpleNamespace(arguments={"idempotency_key": "ks", "response_text": "a\ud800b"})
+        s2 = SimpleNamespace(arguments={"idempotency_key": "ks", "response_text": "a\udc00b"})
+        s3 = SimpleNamespace(arguments={"idempotency_key": "ks", "response_text": "ab"})
+        for s in (s1, s2, s3):
+            capture_checkpoint_request(s)
+        assert len({s1.checkpoint_request, s2.checkpoint_request, s3.checkpoint_request}) == 3
+
+        # Two payloads differing only in an opaque base64url blob or ciphertext armor block
+        # must keep distinct checkpoint_request bytes (for idempotency conflict detection),
+        # while explicit credentials/private keys are still scrubbed and report_excerpt redacts blobs.
         b1 = base64.urlsafe_b64encode(hashlib.sha512(b"one").digest() * 2).decode("ascii").rstrip("=")
         b2 = base64.urlsafe_b64encode(hashlib.sha512(b"two").digest() * 2).decode("ascii").rstrip("=")
         tok = "ghp_" + "A" * 36
@@ -260,4 +268,21 @@ class TestBoundsEnforced:
         assert c1.checkpoint_request != c2.checkpoint_request
         assert tok.encode("utf-8") not in c1.checkpoint_request
         assert b1 not in (make_report_excerpt(f"art {b1}") or "")
+
+        pgp1 = SimpleNamespace(
+            arguments={
+                "idempotency_key": "kpgp",
+                "response_text": f"-----BEGIN PGP MESSAGE-----\n{b1}\n-----END PGP MESSAGE-----",
+            }
+        )
+        pgp2 = SimpleNamespace(
+            arguments={
+                "idempotency_key": "kpgp",
+                "response_text": f"-----BEGIN PGP MESSAGE-----\n{b2}\n-----END PGP MESSAGE-----",
+            }
+        )
+        capture_checkpoint_request(pgp1)
+        capture_checkpoint_request(pgp2)
+        assert pgp1.checkpoint_request != pgp2.checkpoint_request
+        assert b1 not in (make_report_excerpt(pgp1.arguments["response_text"]) or "")
 

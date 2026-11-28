@@ -42,10 +42,11 @@ _LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 def _scrub(value):
     # `checkpoint_request` is only HMAC-digested for idempotency comparison (never
-    # persisted raw; `report_excerpt` calls `make_report_excerpt` separately), so keep
-    # opaque base64 blobs distinct here to preserve CheckpointConflict detection.
+    # persisted raw; `report_excerpt` calls `make_report_excerpt` separately), so escape
+    # lone surrogates losslessly and keep ciphertext/opaque blobs distinct for conflict detection.
     if isinstance(value, str):
-        return scrub_credentials(_LONE_SURROGATE_RE.sub("", value), scrub_opaque_blobs=False)
+        safe = _LONE_SURROGATE_RE.sub(lambda m: f"\\u{ord(m.group(0)):04x}", value)
+        return scrub_credentials(safe, scrub_opaque_blobs=False)
     if isinstance(value, dict):
         return {
             str(key): "[REDACTED]" if _SECRET_KEY.search(str(key)) else _scrub(item)
