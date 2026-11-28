@@ -148,10 +148,36 @@ def _format_lite_parameter(
         return f"{field_name} (required)"
 
     field_type = _resolve_json_schema_type(field_info)
+    # A Literal field is an enum: without its values a caller can only learn
+    # the set from a PARAMETER_ERROR round trip (2026-11-28 Grok dogfood:
+    # task_type read "string (default: mixed)", and "investigation" was refused).
+    enum_values = _resolve_json_schema_enum(field_info)
+    if enum_values:
+        field_type = "|".join(str(value) for value in enum_values)
     default = field_info.get("default")
     if default is not None:
         return f"{field_name}: {field_type} (default: {default})"
     return f"{field_name}: {field_type}"
+
+
+def _resolve_json_schema_enum(field_info: Dict[str, Any]) -> list[Any]:
+    """The allowed values of an enum field, or [] when it is not one.
+
+    Pydantic renders ``Literal[...]`` as a top-level ``enum`` and
+    ``Optional[Literal[...]]`` as an ``anyOf`` whose non-null variant holds
+    the ``enum`` (a single-value Literal is a ``const``).
+    """
+    variants = [field_info]
+    any_of = field_info.get("anyOf")
+    if isinstance(any_of, list):
+        variants.extend(v for v in any_of if isinstance(v, dict))
+    values: list[Any] = []
+    for variant in variants:
+        if isinstance(variant.get("enum"), list):
+            values.extend(variant["enum"])
+        elif "const" in variant and variant.get("type") != "null":
+            values.append(variant["const"])
+    return [value for value in values if value is not None]
 
 def _not_advertised_summary(tools_list, mode: str) -> dict:
     """Explain capabilities omitted from the initial advertisement."""
