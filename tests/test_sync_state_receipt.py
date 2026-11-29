@@ -716,3 +716,21 @@ async def test_the_validated_default_reaches_the_formatter(name, arguments, expe
     default must not read as the caller choosing auto."""
     validated = await _validated(name, {"response_text": "x", "complexity": 0.5, **arguments})
     assert format_response(deepcopy(_source()), validated)["_mode"] == expected
+
+
+@pytest.mark.parametrize("chosen", ["compact", "mirror", "standard", "minimal", "full"])
+@pytest.mark.parametrize("source_of_choice", ["preference", "server"])
+def test_a_preferred_mode_survives_the_envelope(monkeypatch, chosen, source_of_choice):
+    """The formatter's resolved mode is authoritative: the alias default must
+    not re-project a preferred or server-chosen shape into a receipt."""
+    arguments = {"response_mode": "auto", ALIAS_RESPONSE_MODE_KEY: "receipt"}
+    meta = None
+    if source_of_choice == "preference":
+        meta = SimpleNamespace(preferences={"verbosity": chosen})
+    else:
+        monkeypatch.setenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE", chosen)
+    formatted = format_response(deepcopy(_source()), dict(arguments), meta=meta)
+    env = build_experience_envelope(
+        "sync_state", "process_agent_update", formatted, dict(arguments)
+    )
+    assert env.get("schema") != RECEIPT_SCHEMA, (chosen, sorted(env))

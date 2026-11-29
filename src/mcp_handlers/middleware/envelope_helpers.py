@@ -274,14 +274,19 @@ _RECEIPT_ESTIMATE_CAVEAT = "Verdict is an estimate, not a validated judgment."
 
 
 def _receipt_requested(arguments: Optional[Dict[str, Any]], payload: Optional[Dict[str, Any]]) -> bool:
-    """Whether this sync_state reply is the opt-in receipt shape (#3435).
+    """Whether this sync_state reply is the receipt shape (#3435).
 
-    The formatter labels a receipt payload ``_mode="receipt"`` whichever way the
-    mode was chosen; a receipt-only checkpoint reply never reaches the
-    formatter, so the request argument decides there.
+    A formatted payload carries the mode the formatter resolved (``_mode``),
+    which already ranks the call, the agent preference, the server override
+    and the alias default, so it decides. A receipt-only checkpoint reply (or
+    'full', which keeps no label) never got a resolved mode, so the request
+    argument and then the alias default decide there.
     """
-    if (payload or {}).get("_mode") == "receipt":
-        return True
+    resolved = (payload or {}).get("_mode")
+    if resolved:
+        # The formatter already resolved the shape (an agent preference or
+        # the server override may have outranked the alias default).
+        return resolved == "receipt"
     arguments = arguments or {}
     requested = caller_response_mode(arguments) or arguments.get(ALIAS_RESPONSE_MODE_KEY)
     return canonical_response_mode(requested or "auto") == "receipt"
