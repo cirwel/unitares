@@ -2190,32 +2190,24 @@ def test_a_draft_renewed_on_the_same_head_goes_first_again(tmp_path: Path) -> No
 
 def test_an_unpinnable_declaration_never_starves_a_pinned_draft(tmp_path: Path) -> None:
     # Codex P1 on #3441 (second round): an expired declaration is never pinned,
-    # so a rule that favoured unpinned drafts kept it first for ever.
-    expired = _declaration(declared_min_ago=60, pushed_min_ago=90)
-    waiting = _declared(3)
-    waiting["statusCheckRollup"] = [_check("test", status="IN_PROGRESS", conclusion=None)]
-    timelines = {1: expired, 3: _declaration()}
-    # Tick 1 works #3 first (both unworked, list order), pins it, and leaves it waiting on CI.
-    _run(tmp_path, [_declared(3) | waiting, _declared(1)], timelines=timelines,
-         PR_QUEUE_DECLARED_DEADLINE_SEC="0")
-    assert _state(tmp_path, ".declared").split()[:1] == ["3"]
-    # Tick 2 works #1 (never worked), which is refused without a pin.
-    _, out = _run(tmp_path, [_declared(3) | waiting, _declared(1)], timelines=timelines,
-                  PR_QUEUE_DECLARED_DEADLINE_SEC="0")
-    assert "#1 declaration" in out
-    # Tick 3: #3's CI has passed and it was worked longest ago, so it is promoted.
-    calls, _ = _run(tmp_path, [_declared(3), _declared(1)], timelines=timelines,
+    # so a rule that favoured unpinned drafts kept it first for ever. Only the
+    # last turn decides: #1 was worked recently, #3 long ago.
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "approvals.declared-turns").write_text(f"1 sha1 {int(time.time()) - 100}\n3 sha3 1000\n")
+    timelines = {1: _declaration(declared_min_ago=60, pushed_min_ago=90), 3: _declaration()}
+    calls, _ = _run(tmp_path, [_declared(1), _declared(3)], timelines=timelines,
                     PR_QUEUE_DECLARED_DEADLINE_SEC="0")
     assert calls == _promote(3)
 
 
 def test_known_declarations_take_turns_whatever_the_tick_interval(tmp_path: Path) -> None:
     # Codex P1 on #3441: a wall-clock rotation repeats when the tick interval
-    # divides it; the turn order is the recorded one, so each draft gets a turn.
+    # divides it. The recorded turns decide, oldest first, whatever the list order.
     state = tmp_path / "state"
     state.mkdir()
-    (state / "approvals.declared").write_text("".join(f"{n} oldsha {_iso(600)} oldfp\n" for n in (2, 4, 6)))
-    prs = [_declared(n) for n in (2, 4, 6)]
+    (state / "approvals.declared-turns").write_text("2 sha2 1000\n4 sha4 2000\n6 sha6 3000\n")
+    prs = [_declared(n) for n in (6, 4, 2)]
     # Pending checks: each draft is examined and left waiting, nothing promoted.
     for pr in prs:
         pr["statusCheckRollup"] = [_check("test", status="IN_PROGRESS", conclusion=None)]
@@ -2223,8 +2215,28 @@ def test_known_declarations_take_turns_whatever_the_tick_interval(tmp_path: Path
     worked = []
     for _ in range(3):
         _, out = _run(tmp_path, prs, timelines=timelines, PR_QUEUE_DECLARED_DEADLINE_SEC="0")
-        worked += [n for n in (2, 4, 6) if f"#{n} " in out]
-    assert sorted(worked) == [2, 4, 6]
+        worked.append([n for n in (2, 4, 6) if f"#{n} " in out])
+    assert worked == [[2], [4], [6]]
+
+
+def test_the_steps_own_writes_and_clock_skew_do_not_reset_a_turn(tmp_path: Path) -> None:
+    # Antigravity finding on #3441: a notice or label this step writes lands
+    # after the turn's start; the turn is closed after the work, and an update
+    # within DECLARED_TURN_SLACK_SEC of it is still that turn.
+    state = tmp_path / "state"
+    state.mkdir()
+    worked_at = int(time.time()) - 600
+    (state / "approvals.declared-turns").write_text(f"1 sha1 1000\n2 sha2 {worked_at}\n")
+    own_write = _declared(2)
+    own_write["updatedAt"] = datetime.fromtimestamp(worked_at + 30, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    calls, _ = _run(tmp_path, [own_write, _declared(1)], timelines={1: _declaration(), 2: _declaration()},
+                    PR_QUEUE_DECLARED_DEADLINE_SEC="0")
+    assert calls == _promote(1)
+    # The turn is recorded at its start and again when the step moves on, after
+    # its writes (the third line is the earlier turn, kept by compaction).
+    lines = [line.split() for line in _state(tmp_path, ".declared-turns").splitlines()]
+    assert [line[:2] for line in lines].count(["1", "sha1"]) == 3
+    assert int(lines[-1][2]) >= int(lines[-2][2])
 
 
 @pytest.mark.parametrize("value", ["soon", "-5", "1.5"])
@@ -2233,6 +2245,9 @@ def test_a_malformed_declared_deadline_does_nothing(tmp_path: Path, value: str) 
                       PR_QUEUE_DECLARED_DEADLINE_SEC=value, expect_rc=1)
     assert calls == []
     assert "must be a whole number of seconds" in out
+    # Rejected before anything is read or written (Antigravity finding on #3441).
+    assert not (tmp_path / "state").exists() or not any((tmp_path / "state").iterdir())
+    assert not (tmp_path / "gh" / "listed_once").exists()
 
 
 def test_review_is_required_on_the_declared_route_even_where_it_is_advisory(tmp_path: Path) -> None:

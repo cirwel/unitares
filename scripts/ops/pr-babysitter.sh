@@ -269,6 +269,11 @@ opaque_blocked() {  # <pr-json>
 minutes_since() { jq -rn --arg d "$1" '((now - ($d | fromdateiso8601)) / 60) | floor'; }
 
 command -v jq >/dev/null || { log "jq not found; nothing done"; exit 1; }
+# Step 0's time budget (see there). Checked before anything is read or written.
+DECLARED_DEADLINE_SEC="${PR_QUEUE_DECLARED_DEADLINE_SEC:-120}"
+case "$DECLARED_DEADLINE_SEC" in
+  ''|*[!0-9]*) log "PR_QUEUE_DECLARED_DEADLINE_SEC must be a whole number of seconds; nothing done"; exit 1 ;;
+esac
 
 READ_RETRY_DELAY="${PR_QUEUE_READ_RETRY_DELAY:-1}"
 gh_read_once_retry() {
@@ -831,16 +836,22 @@ load_review_policy  # likewise for auth_path
 # A new declaration has never been worked, so it leads while its pin window
 # runs. So does a draft on a new head, or one GitHub reports updated since its
 # turn: a renewal (the label removed and re-added) updates the PR, and the PR
-# list carries that time at no extra call. A comment updates it too, which only
-# moves that draft forward once. Each draft worked goes to the back whatever it
-# was told, so none can hold the turn and a long list is worked through over a
-# few ticks.
+# list carries that time at no extra call. A turn is recorded when the draft
+# is started and again when the step moves on from it, so this step's own
+# writes to the PR (a notice, a review request, a withdrawn label) fall inside
+# its turn; DECLARED_TURN_SLACK_SEC (60) absorbs clock skew between this host
+# and GitHub. Another actor's comment also counts as an update, which moves
+# that draft forward once. Each draft worked goes to the back whatever it was
+# told, so none can hold the turn and a long list is worked through over a few
+# ticks.
 READY_STATE_FILE="$STATE_FILE.declared"
-DECLARED_DEADLINE_SEC="${PR_QUEUE_DECLARED_DEADLINE_SEC:-120}"
-case "$DECLARED_DEADLINE_SEC" in
-  ''|*[!0-9]*) log "PR_QUEUE_DECLARED_DEADLINE_SEC must be a whole number of seconds; nothing done"; exit 1 ;;
-esac
 DECLARED_TURNS_FILE="$STATE_FILE.declared-turns"
+DECLARED_TURN_SLACK_SEC=60
+record_turn() {  # <pr> <head>
+  [ "$DRY_RUN" = "1" ] && return 0
+  mkdir -p "$(dirname "$DECLARED_TURNS_FILE")" 2>/dev/null \
+    && echo "$1 $2 $(date +%s)" >>"$DECLARED_TURNS_FILE" 2>/dev/null || true
+}
 # "<pr> <head> <epoch seconds>" per line, the last line per PR winning; an
 # unreadable or missing file only means every draft looks unworked, which is fair.
 declared_turns=$(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9A-Za-z]+$/ && $3 ~ /^[0-9]+$/ { h[$1] = $2; t[$1] = $3 }
@@ -854,28 +865,30 @@ if [ "$DRY_RUN" != "1" ] && [ "$declared_turns" != "{}" ]; then
   jq -r 'to_entries[] | "\(.key) \(.value.head) \(.value.at)"' <<<"$declared_turns" >"$DECLARED_TURNS_FILE.tmp" 2>/dev/null \
     && mv "$DECLARED_TURNS_FILE.tmp" "$DECLARED_TURNS_FILE" 2>/dev/null || true
 fi
-declared=$(q -c --arg b "$BASE" --arg r "$READY_LABEL" --argjson turns "$declared_turns" '
+declared=$(q -c --arg b "$BASE" --arg r "$READY_LABEL" --argjson turns "$declared_turns" \
+  --argjson slack "$DECLARED_TURN_SLACK_SEC" '
   map(select(.baseRefName == $b and labelled($r)))
   | sort_by($turns[.number | tostring] as $t
             | ((.updatedAt // "") | try fromdateiso8601 catch 0) as $updated
-            | if $t != null and $t.head == .headRefOid and $updated <= $t.at then $t.at else 0 end)
+            | if $t != null and $t.head == .headRefOid and $updated <= $t.at + $slack then $t.at else 0 end)
   | .[]' <<<"$prs") \
   || { log "could not read the declared drafts; nothing done"; exit 1; }
 declared_deferred=0
 declared_worked=0
+turn_open=""  # "<pr> <head>" of the draft being worked, closed when the step moves on
 while read -r pr; do
   [ -n "$pr" ] || continue
+  [ -z "$turn_open" ] || { record_turn $turn_open; turn_open=""; }
   n=$(jq -r .number <<<"$pr")
   if [ "$declared_worked" -gt 0 ] && [ "$SECONDS" -ge "$DECLARED_DEADLINE_SEC" ]; then
     declared_deferred=$((declared_deferred + 1))
     continue
   fi
   declared_worked=$((declared_worked + 1))
-  if [ "$DRY_RUN" != "1" ]; then
-    mkdir -p "$(dirname "$DECLARED_TURNS_FILE")" 2>/dev/null \
-      && echo "$n $(jq -r .headRefOid <<<"$pr") $(date +%s)" >>"$DECLARED_TURNS_FILE" 2>/dev/null || true
-  fi
   head=$(jq -r .headRefOid <<<"$pr")
+  # Recorded at the start too, so a tick killed mid-turn still moves it back.
+  record_turn "$n" "$head"
+  turn_open="$n $head"
   if q -e --arg l "$LABEL" 'labelled($l)' <<<"$pr" >/dev/null; then
     # Both labels: a promotion stopped after the approval went on. If that
     # approval was pinned to the head this step validated, only the last call
@@ -1115,6 +1128,7 @@ while read -r pr; do
       || log "#$n $LABEL could not be withdrawn; the next tick withdraws it"
   fi
 done <<<"$declared"
+[ -z "$turn_open" ] || record_turn $turn_open
 [ "$declared_deferred" -eq 0 ] \
   || log "$declared_deferred declared draft(s) left for the next tick: ${SECONDS}s in, past PR_QUEUE_DECLARED_DEADLINE_SEC=$DECLARED_DEADLINE_SEC, so the approved PRs keep their time"
 
