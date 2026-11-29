@@ -129,7 +129,8 @@ def test_high_risk_verdict_is_vetoed_under_enforce(monkeypatch):
 
 def test_high_risk_verdict_is_advice_under_observe(monkeypatch):
     """Observe never softens the stored verdict, and before warm-up it comes
-    from self-report; under observe it is returned as advice, not a veto."""
+    from a cold-start prior over self-reported confidence and complexity;
+    under observe it is returned as advice, not a veto."""
     monkeypatch.setenv("UNITARES_POLICY_ACTUATION", "observe")
     for action in ("approve", "guide"):
         r = _post({"verdict": "high-risk", "action": action, "risk_score": 0.9})
@@ -151,7 +152,19 @@ def test_observe_still_vetoes_a_pause_action_and_weak_tier(monkeypatch):
 def test_invalid_posture_keeps_the_verdict_veto(monkeypatch):
     monkeypatch.setenv("UNITARES_POLICY_ACTUATION", "sideways")
     r = _post({"verdict": "high-risk", "action": "approve", "risk_score": 0.9})
-    assert r.json()["vetoed"] is True
+    body = r.json()
+    assert body["vetoed"] is True
+    assert body["posture"] == "invalid"
+    assert body["verdict_advisory"] is False
+
+
+def test_unset_posture_is_observe(monkeypatch):
+    monkeypatch.delenv("UNITARES_POLICY_ACTUATION", raising=False)
+    r = _post({"verdict": "high-risk", "action": "approve", "risk_score": 0.9})
+    body = r.json()
+    assert body["vetoed"] is False
+    assert body["posture"] == "observe"
+    assert body["verdict_advisory"] is True
 
 
 def test_pause_action_is_vetoed():
@@ -236,6 +249,9 @@ def test_unknown_proposer_with_strong_token_fails_open():
     assert body["vetoed"] is False
     assert body["reason"] == "no_governance_state"
     assert body["tier_ok"] is True
+    # The documented 200 shape carries the posture fields on this path too.
+    assert body["posture"] in ("observe", "enforce", "invalid")
+    assert body["verdict_advisory"] is False
 
 
 def test_unknown_proposer_without_token_is_vetoed():
