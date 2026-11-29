@@ -144,7 +144,7 @@ def test_gzip_failure_preserves_staging_copy_and_existing_generations(tmp_path):
     assert not (tmp_path / "unitares-lease-plane.log.3.gz").exists()
 
     # The uncompressed staging copy must still exist with the original content.
-    preserved = list(tmp_path.glob("unitares-lease-plane.log.rotating.*"))
+    preserved = list(tmp_path.glob("unitares-lease-plane.log.pending.*"))
     assert len(preserved) == 1
     assert preserved[0].read_text(encoding="utf-8") == payload
 
@@ -152,10 +152,56 @@ def test_gzip_failure_preserves_staging_copy_and_existing_generations(tmp_path):
     # staging copy into .1.gz even when the live log is still empty/small.
     recovery = _run(tmp_path, max_bytes=50, keep=2)
     assert recovery.returncode == 0, recovery.stderr + recovery.stdout
-    assert list(tmp_path.glob("unitares-lease-plane.log.rotating.*")) == []
+    assert list(tmp_path.glob("unitares-lease-plane.log.pending.*")) == []
     assert gzip.decompress(gen1.read_bytes()).decode("utf-8") == payload
     assert gzip.decompress(gen2.read_bytes()) == b"old-gen-1"
     assert not (tmp_path / "unitares-lease-plane.log.3.gz").exists()
+
+
+def test_recovery_orders_multiple_pending_files_oldest_first_and_ignores_partial_copies(tmp_path):
+    log = tmp_path / "unitares-wave3a-handlers.log"
+    log.write_text("small\n", encoding="utf-8")
+
+    # Seed two pending files whose lexicographic names contradict their mtimes:
+    # "zzzzzz" sorts AFTER "aaaaaa" by name, but has an older mtime. Recovery
+    # must sort by mtime oldest-first so the newer copy lands in .1.gz and the
+    # older one in .2.gz.
+    older = tmp_path / "unitares-wave3a-handlers.log.pending.zzzzzz"
+    newer = tmp_path / "unitares-wave3a-handlers.log.pending.aaaaaa"
+    partial = tmp_path / "unitares-wave3a-handlers.log.copying.abcdef"
+    older.write_text("older-log-body\n", encoding="utf-8")
+    newer.write_text("newer-log-body\n", encoding="utf-8")
+    partial.write_text("partial-interrupted-copy\n", encoding="utf-8")
+
+    os.utime(older, (1_700_000_100, 1_700_000_100))
+    os.utime(newer, (1_700_000_200, 1_700_000_200))
+
+    res = _run(tmp_path, max_bytes=1024, keep=2)
+    assert res.returncode == 0, res.stderr + res.stdout
+
+    # Partial .copying.* file is removed without being archived.
+    assert not partial.exists()
+    assert list(tmp_path.glob("unitares-wave3a-handlers.log.pending.*")) == []
+    assert gzip.decompress((tmp_path / "unitares-wave3a-handlers.log.1.gz").read_bytes()) == b"newer-log-body\n"
+    assert gzip.decompress((tmp_path / "unitares-wave3a-handlers.log.2.gz").read_bytes()) == b"older-log-body\n"
+
+
+def test_lock_prevents_concurrent_runs_without_disturbing_active_holder(tmp_path):
+    log = tmp_path / "unitares-sentinel-beam.log"
+    payload = "x" * 200
+    log.write_text(payload, encoding="utf-8")
+
+    lock_dir = tmp_path / ".rotate-beam-logs.lock"
+    lock_dir.mkdir()
+    # Current test process PID is live, simulating an active concurrent run.
+    (lock_dir / "pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+
+    res = _run(tmp_path, max_bytes=50, keep=2)
+    assert res.returncode == 0
+    assert "already running" in res.stderr
+    assert lock_dir.is_dir()
+    assert log.read_text(encoding="utf-8") == payload
+    assert not (tmp_path / "unitares-sentinel-beam.log.1.gz").exists()
 
 
 def test_plist_template_is_valid_and_operator_neutral():
