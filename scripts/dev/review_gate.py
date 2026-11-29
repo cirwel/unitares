@@ -3418,6 +3418,11 @@ def cmd_review(args) -> int:
     args.branch = branch
     head = git("rev-parse", "HEAD").strip()
     grant_id = getattr(args, "review_cycle_grant", None)
+    if grant_id and not ROUND_CAP_ENABLED:
+        # The cycle count is advisory, so a grant has nothing to unlock.
+        print("[review] note: the cycle count is advisory; --review-cycle-grant is ignored")
+        grant_id = None
+        args.review_cycle_grant = None
     deadline = time.monotonic() + args.budget
     joined = False
     while True:
@@ -3505,7 +3510,8 @@ def cmd_review(args) -> int:
                                 pre_rounds = review_budget(pr_rounds(repo, pr, key, head, comments), pr, comments)
                             except (ValueError, OSError, subprocess.SubprocessError):
                                 pre_rounds = None
-                            if (pre_rounds is not None and not pre_rounds.unknown_history
+                            if (pre_rounds is not None
+                                    and not (ROUND_CAP_ENABLED and pre_rounds.unknown_history)
                                     and not pre_rounds.exhausted(pre_rounds.can_join(head, key, req_family), key, head)):
                                 print(f"[review] skipping follow-up: {req_family} has no full-review anchor "
                                       "on this sensitive diff; running full pass")
@@ -3534,8 +3540,9 @@ def cmd_review(args) -> int:
                 if rounds.count >= CONVERGENCE_WARNING_CYCLES:
                     print(f"[review] Convergence warning after {rounds.count} full cycles: "
                           "reassess scope and recurring findings before proceeding. "
-                          "The three-cycle redundancy budget, provider limits and required "
-                          "model-family coverage still apply.")
+                          + ("The three-cycle redundancy budget, provider limits and required "
+                             "model-family coverage still apply." if ROUND_CAP_ENABLED else
+                             "Provider limits and required model-family coverage still apply."))
                 family = provider_family(reviewer)
                 sensitive = sensitive_paths(changed or ["(unreadable)"], base_policy_paths(args.base))
                 families = passing_families(comments, key, snapshot.records) if sensitive else set()
@@ -3831,16 +3838,19 @@ def capped_review(args, repo: str, pr: int, key: str, head: str, rounds: CodexRo
     unrelated new work and posts an honest targeted-scope receipt.
     """
     n = len(rounds.last_findings)
-    print(f"[review] targeted follow-up after full cycle {rounds.count} ({ROUND_CAP}-cycle budget), "
+    budget = f"{ROUND_CAP}-cycle budget" if ROUND_CAP_ENABLED else "advisory count"
+    print(f"[review] targeted follow-up after full cycle {rounds.count} ({budget}), "
           f"last round {n} finding(s), no P0/P1): not requesting another run.")
     verifier = git("config", "review.verifier", check=False).strip()
     last = git("rev-parse", "--verify", "--quiet", f"{rounds.last_head}^{{commit}}", check=False).strip()
     if not verifier or not last:
         why = ("no verifier configured (git config review.verifier ollama:gemma4:latest)"
                if not verifier else f"last reviewed commit {rounds.last_head} is not in this clone")
+        full = ("escalate for an explicitly authorized full review" if ROUND_CAP_ENABLED
+                else "request a full pass with --fresh")
         print(f"[review] UNREVIEWED: {why}. Record an independent targeted review with "
-              "--scope fix --reviewed-from SHA --fixes-only, or escalate for an explicitly "
-              "authorized full review; do not describe unverified fixes as clean.")
+              f"--scope fix --reviewed-from SHA --fixes-only, or {full}; "
+              "do not describe unverified fixes as clean.")
         return UNREVIEWED
     reviewed_base_oid = git("rev-parse", args.base).strip()
     rec = Record(key, "CLEAN", 0, False, f"fix-verify:{verifier}")
@@ -3848,7 +3858,9 @@ def capped_review(args, repo: str, pr: int, key: str, head: str, rounds: CodexRo
                  argparse.Namespace(reviewed_from=last, fixes_only=True), head=head, base_oid=reviewed_base_oid)
     comments = pr_comments(repo, pr)
     if not targeted_coverage_valid(repo, pr, rec, comments):
-        print("[review] UNREVIEWED: prior full source unavailable; no verifier calls spent. Request --fresh within the budget or escalate.")
+        print("[review] UNREVIEWED: prior full source unavailable; no verifier calls spent. "
+              + ("Request --fresh within the budget or escalate." if ROUND_CAP_ENABLED
+                 else "Request a full pass with --fresh."))
         return UNREVIEWED
     diff = git("diff", last, head)
     if len(diff) + len(json.dumps(rounds.last_findings)) > VERIFY_DIFF_LIMIT:

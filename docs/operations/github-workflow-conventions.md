@@ -358,9 +358,9 @@ cannot add a publisher. This admission also applies to dispositions, review
 history and failure counts. It preserves the diff, provenance, findings and
 model-family checks; a shared bot identity does not prove reviewer independence.
 Bot comments cannot grant an operator waiver, even with a write association.
-The `--review-cycle-grant COMMENT_ID` path (no longer needed: the cycle count
-is advisory) lets the App consume a user-authored approval; it never lets the
-App issue one. The `waive` CLI path
+The `--review-cycle-grant COMMENT_ID` path is ignored while the cycle count is
+advisory (with `ROUND_CAP_ENABLED` on, it lets the App consume a user-authored
+approval and never lets the App issue one). The `waive` CLI path
 verifies a user account via GitHub and refuses App credentials or an unreadable
 actor; `--authorize-full-review REASON` records a reason on the receipt under
 either user or App credentials. All agents
@@ -545,16 +545,15 @@ second ritual.
 
 #### Round cap
 
-A PR gets three **full review cycles** in its redundancy budget. A cycle that
-found a serious problem (a P0/P1 finding, or an unlabelled one) does not count
-toward the three, because the fix of a serious finding earns a full review of
-the fix however many cycles came before (a re-review of the same unchanged diff
-does not). Only posted review records can show a serious finding; an unposted
-local run always counts. Clean cycles and cycles with only lesser findings
-count. A convergence warning at ten total cycles asks the agent to reassess
-scope and recurring findings; total count alone does not block verification of
-useful fixes. Narrow the work or change the independent perspective when a
-review is not converging; do not repeat unchanged review work.
+The full-cycle count is **advisory** (operator, 2026-11-29). Every record
+shows its cycle number, and a convergence warning at ten total cycles asks the
+agent to reassess scope and recurring findings; no count blocks a review.
+Keep reviewing while rounds find real issues that get fixed, and stop when
+they stop. Narrow the work or change the independent perspective when a
+review is not converging; do not repeat unchanged review work. (Until
+2026-11-29 a PR had three cycles, cycles with a P0/P1 finding excluded, and a
+further full cycle needed an operator authorization; `ROUND_CAP_ENABLED` in
+`scripts/dev/review_gate.py` restores that.)
 
 Provider cooldown/retry limits, actual findings and mandatory model-family
 coverage remain authoritative; the cycle count is advisory. A cycle starts with its first completed
@@ -567,8 +566,8 @@ coverage by itself.
 
 Receipts deduplicate by actual review identity; dispositions, FAILED attempts
 and targeted follow-ups do not spend cycles. Existing provenance is used
-without inventing a head or family. Unknown legacy history still requires
-escalation. Retargeting or rewriting work does not reset the PR's ledger.
+without inventing a head or family. Unknown legacy history is reported and
+not counted. Retargeting or rewriting work does not reset the PR's ledger.
 
 **Proportional follow-up coverage.** Keep completed full reviews
 as evidence. After a clean review or minor findings, `review.sh` normally asks
@@ -625,8 +624,9 @@ Keep reviewing while rounds find real issues that get fixed, and stop when
 they stop; a round of only rebutted or repeated points is disposed, not
 reviewed again. P0/P1 and security findings remain blockers, and a count
 never turns an unreviewed diff into a passing review. `--authorize-full-review
-REASON` and `--review-cycle-grant COMMENT_ID` are still accepted and recorded
-on the receipt, and do nothing more.
+REASON` still asks for a full pass where a targeted follow-up would
+otherwise run, and records the reason on the receipt; `--review-cycle-grant`
+is ignored.
 
 `--fresh` and `--reviewer` alone never bypass the budget. Council/dialectic
 remains optional escalation. Deterministic tests, lint and CI remain required.

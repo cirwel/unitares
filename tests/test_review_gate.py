@@ -6779,13 +6779,41 @@ def test_cmd_sweep_keeps_dispatching_when_only_one_independent_family_passed(mon
 
 
 
-def test_advisory_count_does_not_hold_a_review_on_unknown_history(monkeypatch, capsys):
-    """Review on #3458: with the count advisory, a legacy history the gate
-    cannot count is reported, not turned into an authorization step."""
-    import inspect
+def _advisory_full_review(repo, monkeypatch, *, unknown_history=False):
+    """_capped's three-cycle history, with the shipped advisory count."""
+    posted = _capped(repo, monkeypatch)
+    monkeypatch.setattr(rg, "ROUND_CAP_ENABLED", False)
+    if unknown_history:
+        rounds = rg.read_native().rounds
+        rounds.unknown_history = True
+    ran = []
+    monkeypatch.setattr(rg, "review_with_fallback", lambda *args: ran.append(args) or 0)
+    monkeypatch.setattr(rg, "current_record", lambda *args: None)
+    monkeypatch.setattr(rg, "second_family_pass", lambda *args, **kwargs: args[-1])
+    return posted, ran
 
-    source = inspect.getsource(rg)
-    block = source[source.index("if rounds.unknown_history and not getattr(args, \"authorize_full_review\", None):"):]
-    block = block[:block.index("if (rounds.exhausted(")]
-    assert "if ROUND_CAP_ENABLED:" in block
-    assert block.index("if ROUND_CAP_ENABLED:") < block.index("return UNREVIEWED")
+
+def test_advisory_count_runs_a_full_review_past_three_cycles(repo, monkeypatch, capsys):
+    """Operator 2026-11-29: with the count advisory, a fourth full cycle runs
+    without --authorize-full-review or a grant."""
+    _posted, ran = _advisory_full_review(repo, monkeypatch)
+    assert rg.cmd_review(SimpleNamespace(reviewer=None, budget=30, fresh=True)) == 0
+    assert ran
+    assert "budget exhausted" not in capsys.readouterr().out
+
+
+def test_advisory_count_does_not_hold_a_review_on_unknown_history(repo, monkeypatch, capsys):
+    """Review on #3458: an uncountable legacy history is reported; the review runs."""
+    _posted, ran = _advisory_full_review(repo, monkeypatch, unknown_history=True)
+    assert rg.cmd_review(SimpleNamespace(reviewer=None, budget=30, fresh=True)) == 0
+    out = capsys.readouterr().out
+    assert ran and "lacks provenance; its cycles are not counted" in out
+    assert "UNREVIEWED" not in out
+
+
+def test_advisory_count_ignores_a_review_cycle_grant(repo, monkeypatch, capsys):
+    _posted, ran = _advisory_full_review(repo, monkeypatch)
+    monkeypatch.setattr(rg, "cycle_grant", lambda *args: pytest.fail("validated a grant"))
+    args = SimpleNamespace(reviewer=None, budget=30, fresh=True, review_cycle_grant="123")
+    assert rg.cmd_review(args) == 0
+    assert ran and "--review-cycle-grant is ignored" in capsys.readouterr().out
