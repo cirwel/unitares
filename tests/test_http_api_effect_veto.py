@@ -117,9 +117,40 @@ def _post(row=None, *, raise_exc=None, body=None, token="__valid__"):
 
 # ── §6 verdict gate — a flagged proposer is blocked (tier satisfied) ──────────
 
-def test_high_risk_verdict_is_vetoed():
+def test_high_risk_verdict_is_vetoed_under_enforce(monkeypatch):
+    monkeypatch.setenv("UNITARES_POLICY_ACTUATION", "enforce")
     r = _post({"verdict": "high-risk", "action": "approve", "risk_score": 0.9})
     assert r.status_code == 200
+    body = r.json()
+    assert body["vetoed"] is True
+    assert body["posture"] == "enforce"
+    assert body["verdict_advisory"] is False
+
+
+def test_high_risk_verdict_is_advice_under_observe(monkeypatch):
+    """Observe never softens the stored verdict, and before warm-up it comes
+    from self-report; under observe it is returned as advice, not a veto."""
+    monkeypatch.setenv("UNITARES_POLICY_ACTUATION", "observe")
+    for action in ("approve", "guide"):
+        r = _post({"verdict": "high-risk", "action": action, "risk_score": 0.9})
+        body = r.json()
+        assert body["vetoed"] is False, action
+        assert body["verdict"] == "high-risk"
+        assert body["verdict_advisory"] is True
+        assert body["posture"] == "observe"
+
+
+def test_observe_still_vetoes_a_pause_action_and_weak_tier(monkeypatch):
+    monkeypatch.setenv("UNITARES_POLICY_ACTUATION", "observe")
+    r = _post({"verdict": "high-risk", "action": "risk_pause", "risk_score": 0.9})
+    assert r.json()["vetoed"] is True
+    r = _post({"verdict": "high-risk", "action": "approve", "risk_score": 0.9}, token=None)
+    assert r.json()["vetoed"] is True
+
+
+def test_invalid_posture_keeps_the_verdict_veto(monkeypatch):
+    monkeypatch.setenv("UNITARES_POLICY_ACTUATION", "sideways")
+    r = _post({"verdict": "high-risk", "action": "approve", "risk_score": 0.9})
     assert r.json()["vetoed"] is True
 
 

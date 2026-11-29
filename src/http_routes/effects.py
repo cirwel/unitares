@@ -370,7 +370,15 @@ async def http_effect_veto(request):
       §6 (verdict) — reads the proposer's DURABLE last-decided governance
       posture (``verdict``/``action`` from the latest
       ``core.agent_state.state_json``) and vetoes a flagged proposer:
-      verdict ``high-risk`` OR a pause/block action (∉ {approve, guide}).
+      a pause/block action (∉ {approve, guide}), or, under the ``enforce``
+      policy-actuation posture only, verdict ``high-risk``. Under the default
+      ``observe`` posture the verdict is advice: the posture rewrites the
+      decision but never the stored verdict, and before warm-up that verdict
+      comes from the agent's own reported drift, confidence and complexity,
+      so honouring it here would let a self-report refuse a spawn or write
+      that observe promises it cannot. The verdict is still returned, with
+      ``verdict_advisory: true`` when it would have vetoed under enforce
+      (operator delegation 2026-11-28, council + cross-family consult).
 
       §7 (tier) — re-certifies the proposer's IDENTITY tier as ``strong`` from
       a forwarded ``proposer_continuity_token`` (HMAC + expiry, aid==proposer),
@@ -398,7 +406,8 @@ async def http_effect_veto(request):
     Request:  ``{"proposer_agent_uuid": "...", "proposer_continuity_token": "v1...",
                  "surface": "...", "effect_type": "..."}``
     Response: ``{"ok": true, "vetoed": bool, "verdict", "action",
-                 "risk_score", "tier", "tier_ok", "reason"}``
+                 "risk_score", "tier", "tier_ok", "binding_ok", "posture",
+                 "verdict_advisory", "reason"}``
     """
     http_api_token = os.getenv("UNITARES_HTTP_API_TOKEN")
     if not access._check_http_auth(request, http_api_token=http_api_token):
@@ -494,7 +503,16 @@ async def http_effect_veto(request):
     verdict = row["verdict"]
     action = row["action"]
     risk_score = row["risk_score"]
-    block_verdict = verdict == "high-risk"
+    from src.agent_loop_detection import policy_actuation_posture
+
+    try:
+        posture = policy_actuation_posture()
+    except ValueError:
+        # An invalid posture refuses check-ins; keep the strict veto here.
+        posture = "invalid"
+    high_risk = verdict == "high-risk"
+    block_verdict = high_risk and posture != "observe"
+    verdict_advisory = high_risk and not block_verdict
     block_action = action is not None and action not in ("approve", "guide")
     # §6 verdict/action OR §7 tier OR §8 effect-binding — any trips the veto.
     vetoed = bool(block_verdict or block_action or (not status_ok)
@@ -523,5 +541,7 @@ async def http_effect_veto(request):
         "tier": tier,
         "tier_ok": tier_ok,
         "binding_ok": binding_ok,
+        "posture": posture,
+        "verdict_advisory": verdict_advisory,
         "reason": reason,
     })
