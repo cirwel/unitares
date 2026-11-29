@@ -21,7 +21,9 @@ from src.mcp_handlers.response_formatter import (
     canonical_response_mode,
 )
 from src.mcp_handlers.support.param_normalization import (
+    ALIAS_RESPONSE_MODE_KEY,
     FRIENDLY_SEARCH_DETAIL_POLICY_KEY,
+    caller_response_mode,
     FRIENDLY_SEARCH_DETAILS_REQUESTED_KEY,
     resolve_metrics_verbosity,
 )
@@ -280,7 +282,9 @@ def _receipt_requested(arguments: Optional[Dict[str, Any]], payload: Optional[Di
     """
     if (payload or {}).get("_mode") == "receipt":
         return True
-    return canonical_response_mode((arguments or {}).get("response_mode") or "auto") == "receipt"
+    arguments = arguments or {}
+    requested = caller_response_mode(arguments) or arguments.get(ALIAS_RESPONSE_MODE_KEY)
+    return canonical_response_mode(requested or "auto") == "receipt"
 
 
 def _receipt_checkpoint(receipt: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:

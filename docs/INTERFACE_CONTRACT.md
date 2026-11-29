@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `2.7.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.0.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1460,3 +1460,33 @@ sync_state accepts an opt-in response_mode='receipt' that returns a receipt-size
   reply passes `response_mode='receipt'` and treats a missing `next_action` as
   "keep the standard cadence". Hash-pinning clients should refresh the two
   schema pins.
+
+## 3.0.0 (2026-11-29)
+
+sync_state returns the receipt (schema sync_state.receipt.v1) when no response_mode, agent verbosity preference or server-wide override chooses a shape; response_mode='compact' keeps the previous digest envelope and process_agent_update is unchanged.
+
+This is a major negotiated interface release because a `sync_state` call that
+names no shape now gets a different reply: the receipt instead of the `auto`
+digest envelope with `state_summary` and `action_summary`. No tool, argument or
+mode is removed, and the document shape is unchanged, so its schema remains
+`unitares.interface-contract.v1`.
+
+- **Affected output:** `sync_state` uses `response_mode="receipt"` when the call
+  passes no `response_mode` (or passes only `lite`), the agent has no
+  `verbosity` preference, and `UNITARES_PROCESS_UPDATE_RESPONSE_MODE` is unset.
+  Each of those still wins in that order. Checkpoint-only replies (replay or an
+  unconfirmed acceptance) follow the same default; they do not read the agent
+  preference. `process_agent_update` keeps `auto`.
+- **Contract field:** the `sync_state` entry in
+  `federation.lifecycle.success_envelope.opt_in_omissions` adds
+  `applies_when_unset: true`.
+- **Compatibility:** a client that reads `state_summary` or `action_summary`
+  from `sync_state` passes `response_mode="compact"` (or `full`) and gets the
+  previous shape. The Python async and sync SDKs already send
+  `response_mode="compact"` and also read the receipt. The governance plugin
+  and the BEAM clients call `process_agent_update` and are unaffected.
+- **Schema digests:** the `input_schema_sha256` of `sync_state` and
+  `process_agent_update` (the `response_mode` description) and `surface_sha256`
+  move.
+- **Client action:** a client that branches on `sync_state` summaries passes
+  `response_mode="compact"`; hash-pinning clients refresh the three pins.

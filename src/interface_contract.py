@@ -333,7 +333,8 @@ INTERFACE_CONTRACT_SCHEMA = "unitares.interface-contract.v1"
 # 2.6.0 (2026-11-25): skills lists companion references/*.md files and accepts an optional reference parameter to fetch one safely without changing flat-skill behavior.
 # 2.6.1 (2026-11-28): update_finding carries alias-specific field descriptions and briefs (no new tools or parameters; only update_finding's input_schema_sha256 and surface_sha256 move); non-replay bounded (lean/compact/mirror/standard) sync_state envelopes with include_memory_suggestions=true emit memory_suggestions (including [] when check-in text is <10 chars with no topical tags or 0 discoveries clear the floor; omitted on checkpoint-only idempotent replays and response_mode='full') and lift knowledge_surfacing_degraded / knowledge_surfacing_note when recall degrades.
 # 2.7.0 (2026-11-28): sync_state accepts an opt-in response_mode='receipt' that returns a receipt-sized check-in reply; every existing mode is unchanged.
-INTERFACE_CONTRACT_VERSION = "2.7.0"
+# 3.0.0 (2026-11-29): sync_state returns the receipt (schema sync_state.receipt.v1) when no response_mode, agent verbosity preference or server-wide override chooses a shape; response_mode='compact' keeps the previous digest envelope and process_agent_update is unchanged.
+INTERFACE_CONTRACT_VERSION = "3.0.0"
 LIFECYCLE_ENVELOPE_SCHEMA = "unitares.lifecycle-envelope.v1"
 SUPPORTED_MCP_SPECIFIER = ">=1.26.0,<3.0.0"
 FEDERATION_LIFECYCLE_CAPABILITIES = (
@@ -669,13 +670,15 @@ def build_interface_contract(mode: str = "full") -> dict[str, Any]:
                         "raw_governance": "object",
                     },
                     "optional_fields_may_be_omitted": True,
-                    # An opt-in shape whose caller asked for a reply without
-                    # the routine next step (#3435). Every other shape keeps
-                    # the required fields above.
+                    # A shape that leaves out the routine next step (#3435),
+                    # chosen with the arguments shown or, where
+                    # applies_when_unset is true, when nothing else chooses a
+                    # shape. Every other shape keeps the required fields above.
                     "opt_in_omissions": [
                         {
                             "tool": "sync_state",
                             "arguments": {"response_mode": "receipt"},
+                            "applies_when_unset": True,
                             "schema": "sync_state.receipt.v1",
                             "may_omit": ["next_action"],
                             "absence_means": "keep the standard check-in cadence",

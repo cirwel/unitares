@@ -628,3 +628,91 @@ def _write_golden() -> None:  # pragma: no cover - fixture maintenance
 
 if __name__ == "__main__":  # pragma: no cover
     _write_golden()
+
+
+# --- receipt is the sync_state default (#3435 step 3) -------------------------
+
+
+from src.mcp_handlers.support.param_normalization import ALIAS_RESPONSE_MODE_KEY  # noqa: E402
+
+
+async def _resolved(name: str, arguments: dict):
+    from src.mcp_handlers.middleware.params_step import resolve_alias
+
+    ctx = DispatchContext()
+    resolved, out, out_ctx = await resolve_alias(name, dict(arguments), ctx)
+    return resolved, out, out_ctx
+
+
+@pytest.mark.asyncio
+async def test_sync_state_defaults_to_the_receipt_without_disclosing_it():
+    name, arguments, ctx = await _resolved("sync_state", {"complexity": 0.5})
+    assert name == "process_agent_update"
+    assert arguments[ALIAS_RESPONSE_MODE_KEY] == "receipt"
+    assert "response_mode" not in arguments
+    # The documented default is not a reinterpretation of caller input.
+    assert ctx.normalized_parameters is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name, arguments", [
+    ("sync_state", {"response_mode": "compact"}),
+    ("sync_state", {"response_mode": "auto"}),
+    ("process_agent_update", {}),
+])
+async def test_a_chosen_mode_or_the_canonical_name_gets_no_alias_default(name, arguments):
+    _, out, _ = await _resolved(name, arguments)
+    assert ALIAS_RESPONSE_MODE_KEY not in out
+
+
+def test_alias_default_selects_the_receipt():
+    formatted = format_response(deepcopy(_source()), {ALIAS_RESPONSE_MODE_KEY: "receipt"})
+    assert formatted["_mode"] == "receipt"
+    env = build_experience_envelope(
+        "sync_state", "process_agent_update", formatted, {ALIAS_RESPONSE_MODE_KEY: "receipt"}
+    )
+    assert env["schema"] == RECEIPT_SCHEMA
+    assert "state_summary" not in env
+
+
+def test_agent_preference_and_server_override_outrank_the_alias_default(monkeypatch):
+    arguments = {ALIAS_RESPONSE_MODE_KEY: "receipt"}
+    meta = SimpleNamespace(preferences={"verbosity": "compact"})
+    assert format_response(deepcopy(_source()), dict(arguments), meta=meta)["_mode"] == "compact"
+
+    monkeypatch.setenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE", "compact")
+    assert format_response(deepcopy(_source()), dict(arguments))["_mode"] == "compact"
+
+
+def test_checkpoint_only_reply_follows_the_alias_default():
+    from src.mcp_handlers.middleware.envelope_helpers import _receipt_requested
+
+    assert _receipt_requested({ALIAS_RESPONSE_MODE_KEY: "receipt"}, {})
+    assert not _receipt_requested({ALIAS_RESPONSE_MODE_KEY: "receipt", "response_mode": "compact"}, {})
+    assert not _receipt_requested({}, {})
+
+
+async def _validated(name: str, arguments: dict) -> dict:
+    """Arguments as the handler receives them: alias, then schema validation."""
+    from src.mcp_handlers.middleware.params_step import resolve_alias, validate_params
+
+    ctx = DispatchContext()
+    name, out, ctx = await resolve_alias(name, dict(arguments), ctx)
+    result = await validate_params(name, out, ctx)
+    assert isinstance(result, tuple), result
+    return result[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name, arguments, expected", [
+    ("sync_state", {}, "receipt"),
+    ("sync_state", {"response_mode": "auto"}, "compact"),
+    ("sync_state", {"response_mode": "compact"}, "compact"),
+    ("sync_state", {"lite": True}, "compact"),
+    ("process_agent_update", {}, "compact"),
+])
+async def test_the_validated_default_reaches_the_formatter(name, arguments, expected):
+    """Validation fills an omitted response_mode with 'auto'; that schema
+    default must not read as the caller choosing auto."""
+    validated = await _validated(name, {"response_text": "x", "complexity": 0.5, **arguments})
+    assert format_response(deepcopy(_source()), validated)["_mode"] == expected

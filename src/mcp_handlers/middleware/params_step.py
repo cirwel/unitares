@@ -227,6 +227,7 @@ async def unwrap_kwargs(name: str, arguments: Dict[str, Any], ctx) -> Any:
 
 async def resolve_alias(name: str, arguments: Dict[str, Any], ctx) -> Any:
     """Resolve tool aliases, inject action parameters, normalize alias params."""
+    from ..support.param_normalization import ALIAS_RESPONSE_MODE_KEY
     from ..tool_stability import resolve_tool_alias
 
     ctx.original_name = name
@@ -239,6 +240,13 @@ async def resolve_alias(name: str, arguments: Dict[str, Any], ctx) -> Any:
         if alias_info.inject_action and "action" not in arguments:
             arguments["action"] = alias_info.inject_action
             logger.debug(f"[ALIAS] Injected action='{alias_info.inject_action}' for consolidated tool '{actual_name}'")
+
+        if alias_info.default_response_mode and not arguments.get("response_mode"):
+            # Read below the agent's verbosity preference and the server-wide
+            # override (response_formatter.format_response), so it is a private
+            # hint rather than a response_mode argument. Not disclosed: it is
+            # the documented default, not a reinterpretation of caller input.
+            arguments[ALIAS_RESPONSE_MODE_KEY] = alias_info.default_response_mode
 
         if alias_info.inject_defaults:
             from copy import deepcopy

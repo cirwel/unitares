@@ -1,6 +1,6 @@
 {
   "schema": "unitares.interface-contract.v1",
-  "version": "2.7.0",
+  "version": "3.0.0",
   "scope": "tool_surface_and_lifecycle_envelopes",
   "mode": "full",
   "advertisement": {
@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "bf5d439bddc981d21ea8ed8afa20c956210cf164d289f610e6eac0e11d52fa40",
+  "surface_sha256": "b3be57f62498c2b120e1aeab42e736c0b77b1cc77bb5a92e8f89033867e042b5",
   "capabilities": [
     {
       "name": "start_session",
@@ -37,7 +37,7 @@
       "name": "sync_state",
       "implementation": "process_agent_update",
       "kind": "workflow_alias",
-      "input_schema_sha256": "e60286a60292b40e50f302b6530b48d830759e9940aa12c089560cdfc3610e9d",
+      "input_schema_sha256": "01662e13a70897c4a7867376d9f5f6f9a00fe46e76c74ad5f32ffec6b88ade87",
       "transport_names": {
         "mcp_streamable_http": "sync_state",
         "rest_v1_tools": "sync_state",
@@ -136,7 +136,7 @@
       "name": "process_agent_update",
       "implementation": "process_agent_update",
       "kind": "canonical_tool",
-      "input_schema_sha256": "6d1d0c56f63a0830064e32f00ede8ce09cf266c471ac846c26ef77da3153733e",
+      "input_schema_sha256": "f3bf2eb39d04ff0b0923c2b46dc53a8eccd5cc6ce1d3c5190baaff7c58d2d9c9",
       "transport_names": {
         "mcp_streamable_http": "process_agent_update",
         "rest_v1_tools": "process_agent_update",
@@ -635,6 +635,7 @@
             "arguments": {
               "response_mode": "receipt"
             },
+            "applies_when_unset": true,
             "schema": "sync_state.receipt.v1",
             "may_omit": [
               "next_action"

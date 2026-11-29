@@ -446,6 +446,9 @@ def run_record_demo(
                 "complexity": 0.45,
                 "confidence": 0.85,
                 "task_type": "bugfix",
+                # The demo shows action_summary (verdict_confidence); the
+                # receipt default leaves it out.
+                "response_mode": "compact",
             },
         )
         checkin_ok = not _is_error_result(checkin_b)

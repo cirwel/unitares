@@ -138,7 +138,8 @@ carries them only when its binding was not server-inferred (for example, the
 call passed `client_session_id`), because `outcome_event` signs nothing for a
 server-inferred binding.
 
-For `sync_state`, read `action_summary` first. It always keeps the effective action,
+A `sync_state` reply is a receipt unless you choose another shape (below). With
+`response_mode="compact"`, read `action_summary` first. It always keeps the effective action,
 one-line reason and risk score. A non-routine response also keeps the verdict
 and its maturity; a cold-start result is labeled
 `verdict_confidence="provisional"` at that surface. A routine proceed instead
@@ -175,14 +176,17 @@ recommendation and `enforcement.applied` for actual authority; the effective
 observation. Compatibility
 aliases are exact: `lite=compact`, `verbose=full`, and `interpreted=standard`.
 
-`response_mode="receipt"` is an opt-in `sync_state` shape for callers that want
+`sync_state` returns a receipt unless the call, the agent's verbosity
+preference or the server-wide override chooses another shape; `response_mode="receipt"`
+asks for it explicitly, and `process_agent_update` keeps `auto`. The receipt is
 a receipt-sized reply (`schema: "sync_state.receipt.v1"`, about 500 characters
 on a routine check-in): `action` and `risk_score` once, the checkpoint as
 `{checkpoint_id, seq, status}`, a compact `caller_model`, `prediction_id` when
 one was minted, and `verdict_caveat` when an edge went unassessed or the
 verdict is provisional. A pause, guide or other non-routine action adds its
 `reason` and next step. A routine check-in carries no `next_action`, which
-means keep the standard cadence. It changes only the reply; `full` still
+means keep the standard cadence. It changes only the reply; `compact` returns
+the digest envelope with `state_summary` and `action_summary`, and `full`
 returns everything the receipt leaves out.
 
 A consolidated router (`knowledge`, `dialectic`, `observe`, `agent`, and the
@@ -221,7 +225,8 @@ effect of governance check-in.
 ## 4.4 Handle the policy response
 
 ```python
-summary = result.get("action_summary", {})
+# The default receipt carries action, sub_action and reason at the top level.
+summary = result.get("action_summary") or result
 enforcement = result.get("enforcement", {})
 recommendation = result.get("policy_evaluation", {}).get("action")
 if summary.get("action") == "pause" and enforcement.get("applied"):
@@ -234,7 +239,8 @@ elif summary.get("sub_action") == "guide":
     adjust(summary.get("reason"))  # advisory; work may continue
 ```
 
-`action_summary.action` is always `proceed` or `pause`. A guide verdict arrives
+The effective action (`action` on a receipt, `action_summary.action` in the
+compact envelope) is always `proceed` or `pause`. A guide verdict arrives
 as `proceed` with `sub_action: "guide"`, and a reject-severity decision as
 `pause` with `sub_action: "reject"` only when the compatibility actuator is in
 the explicit `enforce` posture. In the default `observe` posture, inspect
