@@ -95,6 +95,93 @@ def test_generations_shift_and_prune_to_keep(tmp_path):
     assert gzip.decompress((tmp_path / "unitares-portal.log.2.gz").read_bytes()).startswith(b"generation-3-")
 
 
+def test_lowering_keep_prunes_all_excess_generations_including_keep_zero(tmp_path):
+    log = tmp_path / "unitares-portal.log"
+    for gen in range(1, 6):
+        log.write_text(f"gen-{gen}-" + ("a" * 100), encoding="utf-8")
+        res = _run(tmp_path, max_bytes=50, keep=5)
+        assert res.returncode == 0, res.stderr + res.stdout
+
+    for n in range(1, 6):
+        assert (tmp_path / f"unitares-portal.log.{n}.gz").is_file()
+
+    # Lowering KEEP from 5 -> 2 must prune .3.gz, .4.gz, and .5.gz (not just .3.gz).
+    log.write_text("gen-6-" + ("a" * 100), encoding="utf-8")
+    res_two = _run(tmp_path, max_bytes=50, keep=2)
+    assert res_two.returncode == 0, res_two.stderr + res_two.stdout
+    assert gzip.decompress((tmp_path / "unitares-portal.log.1.gz").read_bytes()).startswith(b"gen-6-")
+    assert gzip.decompress((tmp_path / "unitares-portal.log.2.gz").read_bytes()).startswith(b"gen-5-")
+    for n in (3, 4, 5):
+        assert not (tmp_path / f"unitares-portal.log.{n}.gz").exists()
+
+    # Lowering KEEP to 0 must also prune all remaining numbered archives.
+    log.write_text("gen-7-" + ("a" * 100), encoding="utf-8")
+    res_zero = _run(tmp_path, max_bytes=50, keep=0)
+    assert res_zero.returncode == 0, res_zero.stderr + res_zero.stdout
+    assert log.stat().st_size == 0
+    for n in range(1, 6):
+        assert not (tmp_path / f"unitares-portal.log.{n}.gz").exists()
+
+
+def test_shift_failure_aborts_before_overwriting_gen1_and_preserves_staging(tmp_path):
+    log = tmp_path / "unitares-sentinel-beam.log"
+    new_payload = "new-payload-" + ("n" * 100) + "\n"
+    log.write_text(new_payload, encoding="utf-8")
+
+    gen1 = tmp_path / "unitares-sentinel-beam.log.1.gz"
+    gen2 = tmp_path / "unitares-sentinel-beam.log.2.gz"
+    gen1.write_bytes(gzip.compress(b"retained-gen-1"))
+    gen2.write_bytes(gzip.compress(b"retained-gen-2"))
+
+    real_mv = shutil.which("mv")
+    assert real_mv, "mv executable required for test"
+
+    # Fail specifically when shifting .1.gz -> .2.gz (simulating an immutable .2.gz).
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    failing_mv = fake_bin / "mv"
+    failing_mv.write_text(
+        "#!/bin/sh\n"
+        f'case "$*" in *.1.gz*.2.gz) exit 1 ;; *) exec "{real_mv}" "$@" ;; esac\n',
+        encoding="utf-8",
+    )
+    failing_mv.chmod(0o755)
+
+    env = os.environ.copy()
+    env.update(
+        PATH=f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}",
+        LOG_DIR=str(tmp_path),
+        MAX_BYTES="50",
+        KEEP="2",
+    )
+    res = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False)
+    assert res.returncode == 1
+    assert "failed to shift" in res.stderr
+
+    # Existing .1.gz and .2.gz must remain untouched; staging copy must be preserved.
+    assert gzip.decompress(gen1.read_bytes()) == b"retained-gen-1"
+    assert gzip.decompress(gen2.read_bytes()) == b"retained-gen-2"
+    pending = [p for p in tmp_path.glob("unitares-sentinel-beam.log.pending.*") if not p.name.endswith(".gz")]
+    assert len(pending) == 1
+    assert pending[0].read_text(encoding="utf-8") == new_payload
+    assert list(tmp_path.glob("unitares-sentinel-beam.log.pending.*.gz")) == []
+
+    # Directory blocking an archive slot must also fail before overwriting .1.gz.
+    dir_case = tmp_path / "dir-slot"
+    dir_case.mkdir()
+    dir_log = dir_case / "unitares-sentinel-beam.log"
+    dir_log.write_text("dir-test-" + ("d" * 100) + "\n", encoding="utf-8")
+    dir_gen1 = dir_case / "unitares-sentinel-beam.log.1.gz"
+    dir_gen1.write_bytes(gzip.compress(b"keep-gen-1"))
+    (dir_case / "unitares-sentinel-beam.log.2.gz").mkdir()
+
+    dir_res = _run(dir_case, max_bytes=50, keep=2)
+    assert dir_res.returncode == 1
+    assert "is a directory" in dir_res.stderr
+    assert gzip.decompress(dir_gen1.read_bytes()) == b"keep-gen-1"
+    assert len(list(dir_case.glob("unitares-sentinel-beam.log.pending.*"))) == 1
+
+
 def test_dry_run_and_force_flags(tmp_path):
     log = tmp_path / "unitares-dialectic-live.log"
     log.write_text("short\n", encoding="utf-8")

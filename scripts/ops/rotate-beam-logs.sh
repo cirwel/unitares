@@ -47,6 +47,9 @@ esac
 case "$LOCK_STALE_SECONDS" in
   ''|*[!0-9]*) echo "invalid LOCK_STALE_SECONDS: $LOCK_STALE_SECONDS (expected integer >= 60)" >&2; exit 2 ;;
 esac
+MAX_BYTES=$((10#$MAX_BYTES))
+KEEP=$((10#$KEEP))
+LOCK_STALE_SECONDS=$((10#$LOCK_STALE_SECONDS))
 if [ "$LOCK_STALE_SECONDS" -lt 60 ]; then
   echo "invalid LOCK_STALE_SECONDS: $LOCK_STALE_SECONDS (expected integer >= 60)" >&2
   exit 2
@@ -222,11 +225,46 @@ acquire_lock() {
   return 2
 }
 
+prune_excess_generations() {
+  local log="$1"
+  local prev_nullglob=0
+  shopt -q nullglob && prev_nullglob=1
+  shopt -s nullglob
+  local archives=("${log}".*.gz)
+  [ "$prev_nullglob" -eq 0 ] && shopt -u nullglob
+
+  if [ "${#archives[@]}" -eq 0 ]; then
+    return 0
+  fi
+
+  local f tail gen prune_status=0
+  for f in "${archives[@]}"; do
+    # Only match strict canonical numbered generations: <log>.<1..N>.gz
+    tail="${f#"${log}."}"
+    gen="${tail%.gz}"
+    case "$gen" in
+      ''|0*|*[!0-9]*) continue ;;
+    esac
+    if [ "${#gen}" -gt 18 ] || (( gen > KEEP )); then
+      if [ -f "$f" ] || [ -L "$f" ]; then
+        if ! rm -f "$f"; then
+          echo "ERROR: failed to prune excess generation $f" >&2
+          prune_status=1
+        fi
+      fi
+    fi
+  done
+  return "$prune_status"
+}
+
 archive_staging() {
   local log="$1" staging="$2" label="$3"
 
   if [ "$KEEP" -eq 0 ]; then
     rm -f "$staging"
+    if ! prune_excess_generations "$log"; then
+      return 1
+    fi
     echo "${label} $log -> truncated (KEEP=0)"
     return 0
   fi
@@ -241,17 +279,34 @@ archive_staging() {
     return 1
   fi
 
-  # Age existing generations oldest-first so .1.gz is free.
-  local i
-  for (( i = KEEP - 1; i >= 1; i-- )); do
-    if [ -f "$log.$i.gz" ]; then
-      mv -f "$log.$i.gz" "$log.$((i + 1)).gz"
+  # Verify no active archive slot is a directory before shifting any files.
+  local i dst
+  for (( i = 1; i <= KEEP; i++ )); do
+    if [ -d "$log.$i.gz" ]; then
+      rm -f "$gz_tmp"
+      echo "ERROR: archive slot $log.$i.gz is a directory; preserved uncompressed copy $staging" >&2
+      return 1
     fi
   done
-  rm -f "$log.$((KEEP + 1)).gz"
+
+  # Age existing generations oldest-first so .1.gz is free. Abort before
+  # overwriting .1.gz if any shift fails so retained logs are never destroyed.
+  for (( i = KEEP - 1; i >= 1; i-- )); do
+    if [ -f "$log.$i.gz" ]; then
+      dst="$log.$((i + 1)).gz"
+      if ! mv -f "$log.$i.gz" "$dst"; then
+        rm -f "$gz_tmp"
+        echo "ERROR: failed to shift $log.$i.gz -> $dst; preserved uncompressed copy $staging" >&2
+        return 1
+      fi
+    fi
+  done
 
   if mv -f "$gz_tmp" "$log.1.gz"; then
     rm -f "$staging"
+    if ! prune_excess_generations "$log"; then
+      return 1
+    fi
     echo "${label} $log -> $log.1.gz"
   else
     rm -f "$gz_tmp"
