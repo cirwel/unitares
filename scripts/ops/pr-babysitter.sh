@@ -289,8 +289,10 @@ DECLARED_DEADLINE_SEC="${PR_QUEUE_DECLARED_DEADLINE_SEC:-120}"
 case "$DECLARED_DEADLINE_SEC" in
   ''|*[!0-9]*) log "PR_QUEUE_DECLARED_DEADLINE_SEC must be a whole number of seconds; nothing done"; exit 1 ;;
 esac
+# At most six digits (about 694 days), so the shell's integer comparison
+# below can never overflow into an error that reads as "no window".
 case "$VETO_WINDOW_MIN" in
-  *[!0-9]*) log "PR_QUEUE_VETO_WINDOW_MIN must be a whole number of minutes; nothing done"; exit 1 ;;
+  *[!0-9]*|???????*) log "PR_QUEUE_VETO_WINDOW_MIN must be a whole number of minutes (at most 999999); nothing done"; exit 1 ;;
 esac
 case "$REQUIRE_EFFECT" in
   0|1) ;;
@@ -779,7 +781,8 @@ delegation_blocker() {
   case "$held" in
     ''|*[!0-9]*) printf 'unread\tthe time of its %s label could not be read\n' "$LABEL"; return 0 ;;
   esac
-  if [ "$held" -lt "$VETO_WINDOW_MIN" ]; then
+  # A comparison that cannot be made counts as a window still open.
+  if ! [ "$held" -ge "$VETO_WINDOW_MIN" ] 2>/dev/null; then
     ends=$(jq -rn --arg d "$2" --argjson m "$VETO_WINDOW_MIN" '(($d | fromdateiso8601) + $m * 60) | todate')
     printf 'window\tits veto window is open until %s\n' "$ends"; return 0
   fi

@@ -2560,7 +2560,7 @@ def _delegable(tmp_path: Path, n: int = 1, *, labelled_min_ago: float = DAY + 60
 def test_an_effect_that_merely_starts_like_a_placeholder_is_accepted(tmp_path: Path, body: str) -> None:
     pr, timeline = _delegable(tmp_path, body=body)
     calls, _ = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
-                    PR_QUEUE_REQUIRED_CHECKS="")
+                    PR_QUEUE_REQUIRED_CHECKS="", **EFFECT_RULE)
     assert calls == [_arm(1, "aaa")]
 
 
@@ -2614,7 +2614,7 @@ def test_a_malformed_effect_rule_fails_the_tick_without_acting(tmp_path: Path, v
     assert calls == [] and "PR_QUEUE_REQUIRE_EFFECT must be 0 or 1" in out
 
 
-@pytest.mark.parametrize("window", ["1d", "-5", "1.5"])
+@pytest.mark.parametrize("window", ["1d", "-5", "1.5", "1000000", "999999999999999999999999"])
 def test_a_malformed_veto_window_fails_the_tick_without_acting(tmp_path: Path, window: str) -> None:
     pr, timeline = _delegable(tmp_path)
     calls, out = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
