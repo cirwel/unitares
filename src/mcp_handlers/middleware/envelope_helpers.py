@@ -263,8 +263,166 @@ def _checkpoint_receipt_only(payload: Dict[str, Any], receipt) -> bool:
     )
 
 
+SYNC_RECEIPT_SCHEMA = "sync_state.receipt.v1"
+# A receipt that outgrows this carries its own size receipt, so a regression is
+# visible in-band. The routine target is ~500 characters (#3435); this ceiling
+# leaves room for a pause's reason, next step and caveat.
+_SYNC_RECEIPT_BUDGET_BYTES = 1_500
+_RECEIPT_ESTIMATE_CAVEAT = "Verdict is an estimate, not a validated judgment."
+
+
+def _receipt_requested(arguments: Optional[Dict[str, Any]], payload: Optional[Dict[str, Any]]) -> bool:
+    """Whether this sync_state reply is the opt-in receipt shape (#3435).
+
+    The formatter labels a receipt payload ``_mode="receipt"`` whichever way the
+    mode was chosen; a receipt-only checkpoint reply never reaches the
+    formatter, so the request argument decides there.
+    """
+    if (payload or {}).get("_mode") == "receipt":
+        return True
+    return canonical_response_mode((arguments or {}).get("response_mode") or "auto") == "receipt"
+
+
+def _receipt_checkpoint(receipt: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """{checkpoint_id, seq, status}; idempotent_replay only when it is true.
+
+    An unconfirmed acceptance has no checkpoint id or sequence to report, so
+    it carries the attempt id a keyed retry recovers it by.
+    """
+    if receipt is None:
+        return None
+    if receipt.get("status") == "unconfirmed":
+        return {"status": "unconfirmed", "attempt_id": receipt.get("attempt_id")}
+    compact = {
+        "checkpoint_id": receipt.get("checkpoint_id"),
+        "seq": receipt.get("seq"),
+        "status": receipt.get("status"),
+    }
+    if receipt.get("idempotent_replay") is True:
+        compact["idempotent_replay"] = True
+    return compact
+
+
+def _receipt_state_persistence(value: Any) -> Optional[Dict[str, Any]]:
+    """The assessment-write receipt, only when the write is not durable."""
+    persistence = project_state_persistence(value)
+    if persistence is None or persistence.get("status") == "recorded":
+        return None
+    return persistence
+
+
+def _receipt_verdict_caveat(
+    provisional_caveat: Optional[str], edges: Any, actionable: bool
+) -> Optional[str]:
+    """Keep a bare action and risk score from reading as more than an estimate."""
+    parts = []
+    if provisional_caveat:
+        parts.append(provisional_caveat)
+    elif actionable:
+        parts.append(_RECEIPT_ESTIMATE_CAVEAT)
+    if isinstance(edges, (list, tuple)) and edges:
+        parts.append(
+            ("It" if parts else "Verdict")
+            + " covers measured edges only; unassessed: "
+            + ", ".join(str(edge) for edge in edges) + "."
+        )
+    return " ".join(parts) or None
+
+
+def _project_sync_receipt(
+    envelope: Dict[str, Any],
+    source_payload: Dict[str, Any],
+    checkpoint: Optional[Dict[str, Any]],
+    *,
+    stop_guidance: bool,
+) -> Dict[str, Any]:
+    """Project a built sync_state envelope to the opt-in receipt (#3435).
+
+    Reply shaping only: every value here was computed by the envelope for the
+    other shapes, and the check-in, its assessment and the persisted record do
+    not depend on it. ``response_mode='full'`` returns the canonical payload.
+
+    Whether next_action is emitted follows its guidance type, never its text:
+    a stop (pause) step or a review nudge is emitted, and the routine cadence
+    sentence is not, since its absence means "keep the standard cadence".
+    """
+    summary = envelope.get("action_summary")
+    summary = summary if isinstance(summary, dict) else {}
+    state = envelope.get("state_summary")
+    state = state if isinstance(state, dict) else {}
+    action = summary.get("action") or state.get("action")
+    sub_action = summary.get("sub_action") or state.get("sub_action")
+    guided = sub_action not in (None, "approve")
+    actionable = action != "proceed" or guided
+
+    receipt: Dict[str, Any] = {
+        "success": envelope.get("success", True),
+        "tool": envelope.get("tool"),
+        "schema": SYNC_RECEIPT_SCHEMA,
+    }
+    if action is not None:
+        receipt["action"] = action
+    if guided:
+        receipt["sub_action"] = sub_action
+    risk = summary.get("risk_score", state.get("risk_score"))
+    if risk is not None:
+        receipt["risk_score"] = risk
+    if actionable and summary.get("reason"):
+        receipt["reason"] = summary["reason"]
+    nudged = isinstance(source_payload.get("review_suggested"), dict)
+    if (stop_guidance or nudged) and envelope.get("next_action"):
+        receipt["next_action"] = envelope["next_action"]
+    elif actionable and envelope.get("recovery_hint"):
+        receipt["recovery_hint"] = envelope["recovery_hint"]
+    compact_checkpoint = _receipt_checkpoint(checkpoint)
+    if compact_checkpoint is not None:
+        receipt["checkpoint"] = compact_checkpoint
+    if envelope.get("prediction_id"):
+        receipt["prediction_id"] = envelope["prediction_id"]
+    caveat = _receipt_verdict_caveat(
+        envelope.get("verdict_caveat"), state.get("unmeasurable_edges"), actionable
+    )
+    if caveat:
+        receipt["verdict_caveat"] = caveat
+    # This check-in's own notices, which no later read returns. Each is
+    # present only when it has something to say.
+    for key in ("warnings", "outcomes_in_e", "reading_coverage", "memory_suggestions"):
+        if envelope.get(key):
+            receipt[key] = envelope[key]
+    persistence = _receipt_state_persistence(envelope.get("state_persistence"))
+    if persistence is not None:
+        receipt["state_persistence"] = persistence
+    return receipt
+
+
 def _checkpoint_only_envelope(friendly_name, source, receipt, arguments):
     """A small acknowledgement with no current-state inference, even in full mode."""
+    if _receipt_requested(arguments, None):
+        envelope = {
+            "success": source.get("success", True) is True,
+            "tool": friendly_name,
+            "schema": SYNC_RECEIPT_SCHEMA,
+            # A receipt-only reply's guidance, not the routine cadence: it is
+            # what keeps a replay from reading as a new assessment.
+            "next_action": (
+                "Keep this checkpoint acknowledgement as evidence; "
+                "no new assessment or policy decision is supplied."
+            ),
+        }
+        compact_checkpoint = _receipt_checkpoint(receipt)
+        if compact_checkpoint is not None:
+            envelope["checkpoint"] = compact_checkpoint
+        error = _one_line(source.get("error"), limit=500)
+        if error is not None:
+            envelope["error"] = error
+        code = source.get("error_code")
+        if isinstance(code, str) and re.fullmatch(r"[A-Z0-9_]{1,64}", code):
+            envelope["error_code"] = code
+        if receipt is None or receipt.get("idempotent_replay") is not True:
+            persistence = _receipt_state_persistence(source.get("state_persistence"))
+            if persistence is not None:
+                envelope["state_persistence"] = persistence
+        return envelope
     envelope = {
         "success": source.get("success", True) is True,
         "tool": friendly_name,

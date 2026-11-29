@@ -331,7 +331,8 @@ INTERFACE_CONTRACT_SCHEMA = "unitares.interface-contract.v1"
 # 2.4.2 (2026-11-20): Imported-memory close-contest ranking_multiplier relaxes from 0.55 to 0.85 while channel_message stays 0.55.
 # 2.5.0 (2026-11-21): onboard accepts adapter-only harness_request and spawned_under; a server may decline a harness's identity request; GET /health reports the policy
 # 2.6.0 (2026-11-25): skills lists companion references/*.md files and accepts an optional reference parameter to fetch one safely without changing flat-skill behavior.
-INTERFACE_CONTRACT_VERSION = "2.6.0"
+# 2.7.0 (2026-11-28): sync_state accepts an opt-in response_mode='receipt' that returns a receipt-sized check-in reply; every existing mode is unchanged.
+INTERFACE_CONTRACT_VERSION = "2.7.0"
 LIFECYCLE_ENVELOPE_SCHEMA = "unitares.lifecycle-envelope.v1"
 SUPPORTED_MCP_SPECIFIER = ">=1.26.0,<3.0.0"
 FEDERATION_LIFECYCLE_CAPABILITIES = (
@@ -667,6 +668,18 @@ def build_interface_contract(mode: str = "full") -> dict[str, Any]:
                         "raw_governance": "object",
                     },
                     "optional_fields_may_be_omitted": True,
+                    # An opt-in shape whose caller asked for a reply without
+                    # the routine next step (#3435). Every other shape keeps
+                    # the required fields above.
+                    "opt_in_omissions": [
+                        {
+                            "tool": "sync_state",
+                            "arguments": {"response_mode": "receipt"},
+                            "schema": "sync_state.receipt.v1",
+                            "may_omit": ["next_action"],
+                            "absence_means": "keep the standard check-in cadence",
+                        },
+                    ],
                 },
                 "failure_envelope": {
                     "required": ["success"],

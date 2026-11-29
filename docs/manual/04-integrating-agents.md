@@ -175,6 +175,16 @@ recommendation and `enforcement.applied` for actual authority; the effective
 observation. Compatibility
 aliases are exact: `lite=compact`, `verbose=full`, and `interpreted=standard`.
 
+`response_mode="receipt"` is an opt-in `sync_state` shape for callers that want
+a receipt-sized reply (`schema: "sync_state.receipt.v1"`, about 500 characters
+on a routine check-in): `action` and `risk_score` once, the checkpoint as
+`{checkpoint_id, seq, status}`, a compact `caller_model`, `prediction_id` when
+one was minted, and `verdict_caveat` when an edge went unassessed or the
+verdict is provisional. A pause, guide or other non-routine action adds its
+`reason` and next step. A routine check-in carries no `next_action`, which
+means keep the standard cadence. It changes only the reply; `full` still
+returns everything the receipt leaves out.
+
 A consolidated router (`knowledge`, `dialectic`, `observe`, `agent`, and the
 rest) advertises one flat schema covering every action it routes, because the
 MCP wrapper builds a tool's argument model from top-level properties. That

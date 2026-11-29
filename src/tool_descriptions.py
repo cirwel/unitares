@@ -259,9 +259,10 @@ _DESCRIPTION_APPENDICES = {
     ),
     "process_agent_update": (
         "\n\nCURRENT HIGH-VALUE PARAMETERS:\n"
-        "- response_mode: auto | compact | standard | mirror | full "
+        "- response_mode: auto | compact | standard | mirror | full | receipt "
         "(interpreted->standard bounded summary; lite->compact; verbose->full; "
-        "legacy bare shape: minimal)\n"
+        "legacy bare shape: minimal; receipt: opt-in receipt-sized sync_state "
+        "reply, compact payload on this canonical name)\n"
         "- require_strong_identity: reject updates unless identity assurance is strong\n"
         "- recent_tool_results: list of ToolResultEvidence items, shaped as "
         "{tool, summary, is_bad}; kind is inferred when omitted\n"

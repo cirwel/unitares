@@ -1,6 +1,6 @@
 {
   "schema": "unitares.interface-contract.v1",
-  "version": "2.6.0",
+  "version": "2.7.0",
   "scope": "tool_surface_and_lifecycle_envelopes",
   "mode": "full",
   "advertisement": {
@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "123e94cc3d477e17202d7ff187dbd0b43cf494392528ac47e6a19021cafa4e78",
+  "surface_sha256": "daac173c3a33d03150f5bfff1e248ed0b456f7ed971fdffa644e7ec16724a32d",
   "capabilities": [
     {
       "name": "start_session",
@@ -37,7 +37,7 @@
       "name": "sync_state",
       "implementation": "process_agent_update",
       "kind": "workflow_alias",
-      "input_schema_sha256": "476bea4c642b769519148c581ef566d1d4b8b2e993831370f498ed07b5a1d4a1",
+      "input_schema_sha256": "e60286a60292b40e50f302b6530b48d830759e9940aa12c089560cdfc3610e9d",
       "transport_names": {
         "mcp_streamable_http": "sync_state",
         "rest_v1_tools": "sync_state",
@@ -136,7 +136,7 @@
       "name": "process_agent_update",
       "implementation": "process_agent_update",
       "kind": "canonical_tool",
-      "input_schema_sha256": "f2c51eac70cb5ccacbb8d1e580197cf9e49873c9b942e92b8ddc1bdc2709afa1",
+      "input_schema_sha256": "6d1d0c56f63a0830064e32f00ede8ce09cf266c471ac846c26ef77da3153733e",
       "transport_names": {
         "mcp_streamable_http": "process_agent_update",
         "rest_v1_tools": "process_agent_update",
@@ -628,7 +628,20 @@
           "recovery_hint": "string_or_object",
           "raw_governance": "object"
         },
-        "optional_fields_may_be_omitted": true
+        "optional_fields_may_be_omitted": true,
+        "opt_in_omissions": [
+          {
+            "tool": "sync_state",
+            "arguments": {
+              "response_mode": "receipt"
+            },
+            "schema": "sync_state.receipt.v1",
+            "may_omit": [
+              "next_action"
+            ],
+            "absence_means": "keep the standard check-in cadence"
+          }
+        ]
       },
       "failure_envelope": {
         "required": [

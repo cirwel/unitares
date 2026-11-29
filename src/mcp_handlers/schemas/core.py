@@ -755,6 +755,7 @@ class ProcessAgentUpdateParams(AgentIdentityMixin):
         "full",
         "minimal",
         "standard",
+        "receipt",
         "lite",
         "verbose",
         "interpreted",
@@ -771,7 +772,13 @@ class ProcessAgentUpdateParams(AgentIdentityMixin):
             "payload. 'standard' returns a bounded, explained summary for "
             "agent consumption. Compatibility aliases: 'lite' -> compact, "
             "'verbose' -> full, 'interpreted' -> standard. 'minimal' remains "
-            "the legacy bare action/EISV shape."
+            "the legacy bare action/EISV shape. 'receipt' (opt-in, on "
+            "sync_state) returns a receipt-sized reply: action, risk_score, "
+            "checkpoint, caller_model, and prediction_id, reason, next_action "
+            "and verdict_caveat when they apply. An absent next_action in "
+            "'receipt' means keep the standard check-in cadence; 'full' "
+            "returns everything else. On process_agent_update 'receipt' "
+            "returns the compact payload."
         ),
         json_schema_extra={
             "brief": (

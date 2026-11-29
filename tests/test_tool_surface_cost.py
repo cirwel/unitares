@@ -162,7 +162,12 @@ def test_hypothetical_null_cut_preserves_multi_type_unions():
 # which conversation a nested process ran under. Neither can ride an existing
 # field: onboard_origin must stay descriptive, and host_session names a
 # vendor session, not a conversation.
-PROGRESSIVE_SURFACE_CEILING_BYTES = 42_200
+# Raised 2026-11-28 to 42,300 B: sync_state's opt-in response_mode='receipt'
+# (#3435) measures 42,234 B, 77 B over the 42,157 B the enum value and its
+# schema text cost. The 77 B are one sentence in the sync_state description saying that a
+# missing next_action in a receipt means keep your cadence. Without it, an
+# agent reading only the listing could take the omission for a dropped field.
+PROGRESSIVE_SURFACE_CEILING_BYTES = 42_300
 # Two-sided: a cut this large that leaves the ceiling where it was would let
 # the surface grow back unnoticed, so the test asks for the ceiling to follow.
 PROGRESSIVE_SURFACE_SLACK_BYTES = 2_000
