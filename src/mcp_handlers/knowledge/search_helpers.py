@@ -111,6 +111,7 @@ _LEAN_DISCOVERY_FIELDS = (
     # envelope's digest budget decides how much of this survives.
     "by",
     "_agent_id",
+    "open_latest_note",
 )
 
 
@@ -1614,6 +1615,11 @@ def _serialize_search_discoveries(
                 item["provenance_chain"] = document.provenance_chain
         annotate_resolution_notes(item, document)
         annotate_imported_read(item, document)
+        if "resolution_notes" in item:
+            item["open_latest_note"] = {
+                "action": "details", "discovery_id": document.id,
+                "offset": item["resolution_notes"]["latest_offset"],
+            }
         if document.id in state.archived_cold_ids:
             item["retrieval_tier"] = ARCHIVED_COLD_TIER
         discoveries.append(item)

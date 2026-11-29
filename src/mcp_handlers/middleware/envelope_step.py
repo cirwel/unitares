@@ -360,6 +360,21 @@ def _inferred_binding_assurance() -> Optional[Dict[str, Any]]:
 
 
 
+def _fit_note_reads(rows, note_reads, available_bytes):
+    """Attach ready-to-pass knowledge arguments using only spare projection space."""
+    for row, args in zip(rows, note_reads):
+        if not isinstance(row, dict):
+            continue
+        if not isinstance(args, dict) or args.get("discovery_id") != row.get("discovery_id"):
+            continue
+        # Adding a field to a populated object replaces the two braces of the
+        # standalone object with a comma and a space in our JSON encoding.
+        cost = len(json.dumps({"open_latest_note": args}, ensure_ascii=False).encode("utf-8"))
+        if cost <= available_bytes:
+            row["open_latest_note"] = args
+            available_bytes -= cost
+
+
 def _append_more_results(
     envelope: Dict[str, Any],
     source_payload: Dict[str, Any],
@@ -383,6 +398,7 @@ def _append_more_results(
     if not isinstance(candidates, list):
         return
     rows: List[Dict[str, Any]] = []
+    note_reads = []
     used = 0
     window = candidates[_MEMORY_SUGGESTION_LIMIT:limit][:_SEARCH_MORE_ROW_LIMIT]
     for item in window:
@@ -403,8 +419,11 @@ def _append_more_results(
             break
         used += size
         rows.append(row)
+        note_reads.append(item.get("open_latest_note"))
     if not rows:
         return
+    space = _SEARCH_MORE_BUDGET_BYTES - len(json.dumps(rows, ensure_ascii=False).encode("utf-8"))
+    _fit_note_reads(rows, note_reads, space)
     envelope["more_results"] = rows
     state = envelope.get("state_summary")
     if isinstance(state, dict):
@@ -453,6 +472,7 @@ def _memory_suggestions(payload: Dict[str, Any]) -> Optional[List[Dict[str, Any]
                 "imported_memory",
                 "closure_class",
                 "closure_standard",
+                "open_latest_note",
                 "resolution_notes",
             )
             # A superseded row names what replaced it, so "prefer the newer
@@ -881,6 +901,7 @@ def _enforce_search_projection_budget(
     # identity alone, else neither. An identity is only ever whole. One
     # envelope-level marker says something was withheld.
     suggestions = envelope.get("memory_suggestions")
+    note_reads = []
     set_aside: List[Dict[str, Any]] = []
     if isinstance(suggestions, list):
         for item in suggestions:
@@ -889,6 +910,7 @@ def _enforce_search_projection_budget(
                 for key in _DIGEST_ATTRIBUTION_KEYS:
                     if key in item:
                         snap[key] = item.pop(key)
+            note_reads.append(item.pop("open_latest_note", None) if isinstance(item, dict) else None)
             set_aside.append(snap)
 
     # The staleness note is written before the budget steps so they measure
@@ -901,6 +923,17 @@ def _enforce_search_projection_budget(
         _note_stale_digests(envelope)
         _note_mixed_relevance(envelope)
     _restore_digest_attribution(envelope, set_aside, wire_bytes)
+    if any(note_reads):
+        options = envelope.get("discovery_retrieval_options") or {}
+        if options.get("open_one") and envelope.get("resolution_notes_hint"):
+            hint = (
+                "Use open_latest_note or open_one with latest_offset "
+                "(first_offset for history). Offsets count characters. Notes are unverified."
+            )
+            if len(hint) < len(envelope["resolution_notes_hint"]):
+                envelope["resolution_notes_hint"] = hint
+        _fit_note_reads(envelope.get("memory_suggestions") or [], note_reads,
+                        _SEARCH_LEAN_BUDGET_BYTES - wire_bytes())
 
 
 

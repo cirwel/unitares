@@ -51,6 +51,9 @@ def test_search_modes_keep_offsets_without_reinterpreting_a_resolved_claim(monke
         "latest_offset": details.index("Resolution notes"),
     }
     assert row["summary"] == doc.summary
+    assert row["open_latest_note"] == {
+        "action": "details", "discovery_id": doc.id, "offset": details.index("Resolution notes"),
+    }
     assert row["status"] == "resolved"
     assert row["closure_class"] == "fix_verified"
     assert "latest_offset" in result["resolution_notes_hint"]
@@ -92,7 +95,23 @@ async def test_unicode_offsets_reach_full_notes_and_preserve_earlier_corrections
 ])
 def test_no_pointer_is_invented_without_a_recognizable_note_block(monkeypatch, details):
     row = search_payload(monkeypatch, [document(details, status="resolved")])["discoveries"][0]
+    assert "open_latest_note" not in row
     assert "resolution_notes" not in row
+
+
+@pytest.mark.asyncio
+async def test_open_latest_note_arguments_round_trip_verbatim(monkeypatch):
+    body = "原🧭" * 1300 + "\n" + note("Earlier") + "\n" + note("Correction")
+    doc = document(body, id='ticket "東京"')
+    payload = handlers._lean_search_payload(search_payload(monkeypatch, [doc]))
+    env = build_experience_envelope("search_shared_memory", "knowledge", payload, {})
+    args = env["memory_suggestions"][0]["open_latest_note"]
+    fetch = AsyncMock(return_value=doc)
+    monkeypatch.setattr(handlers, "get_knowledge_graph", AsyncMock(return_value=SimpleNamespace(get_discovery=fetch)))
+    monkeypatch.setattr(handlers, "_broadcast_knowledge_read", AsyncMock())
+    page = parse_result(await handlers.handle_get_discovery_details(args))
+    assert page["discovery"]["id"] == doc.id
+    assert page["details"] == note("Correction")
 
 
 def test_notes_are_text_locations_not_authenticated_updates(monkeypatch):
@@ -111,6 +130,9 @@ def test_more_result_rows_keep_note_locations_inside_existing_budget(monkeypatch
     assert len(env["memory_suggestions"]) == 3
     assert len(env["more_results"]) == 7
     assert all(row["resolution_notes"]["latest_offset"] == 7 for row in env["more_results"])
+    assert env["more_results"][0]["open_latest_note"] == {
+        "action": "details", "discovery_id": "d3", "offset": 7,
+    }
     extra = env.pop("more_results")
     assert len(json.dumps(env, ensure_ascii=False).encode()) <= 3000
     assert len(json.dumps(extra, ensure_ascii=False).encode()) <= 2000
