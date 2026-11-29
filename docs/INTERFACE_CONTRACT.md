@@ -1477,6 +1477,9 @@ mode is removed, and the document shape is unchanged, so its schema remains
   Each of those still wins in that order. Checkpoint-only replies (replay or an
   unconfirmed acceptance) follow the same order except the agent preference,
   which they do not load. `process_agent_update` keeps `auto`.
+- **Advertised default:** the `sync_state` input schema declares
+  `response_mode` `default: "receipt"`, so a client that fills in advertised
+  defaults asks for the receipt; `process_agent_update` keeps `default: "auto"`.
 - **Contract field:** the `sync_state` entry in
   `federation.lifecycle.success_envelope.opt_in_omissions` adds
   `applies_when_unset: true`.

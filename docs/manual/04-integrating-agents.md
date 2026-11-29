@@ -158,9 +158,10 @@ To learn whether you are paused before writing anything, call
 `held` says which writes are refused when they are. This works for a fresh
 identity that has not checked in yet.
 
-`sync_state` defaults to `response_mode="auto"`, which resolves to `compact`
-for a steady check-in and to `mirror` (actionable self-signals) for a guide,
-pause, at-risk, degraded-identity or warning-bearing response.
+`sync_state` returns a receipt by default (below). `response_mode="auto"`, the
+default of `process_agent_update`, resolves to `compact` for a steady check-in
+and to `mirror` (actionable self-signals) for a guide, pause, at-risk,
+degraded-identity or warning-bearing response.
 
 For routine `proceed` / `approve` check-ins, `compact` omits the duplicated
 `policy_evaluation` and advisory-only `enforcement` blocks. A guide, raw pause
@@ -228,16 +229,18 @@ effect of governance check-in.
 # The default receipt carries action, sub_action and reason at the top level;
 # the compact envelope carries them in action_summary.
 summary = result.get("action_summary") or result
+# Only response_mode="full" carries the policy blocks, under raw_governance.
+raw = result.get("raw_governance", {})
+recommendation = raw.get("policy_evaluation", {}).get("action")
 if summary.get("action") == "pause":
-    # The effective action pauses only when the compatibility actuator
-    # committed a lifecycle hold. Read the reason and next_action, then
-    # inspect recovery.
-    handle_applied_pause(summary.get("reason"), result.get("next_action"))
+    # A compatibility stop under the enforce posture. raw["enforcement"]
+    # ["applied"] (full) or self_recovery(action="check") says whether a
+    # lifecycle hold was committed. Read the reason and next_action.
+    handle_pause(summary.get("reason"), result.get("next_action"))
+elif recommendation in {"pause", "reject"}:
+    inspect_recommendation(result)  # observational default; no hold to recover
 elif summary.get("sub_action") == "guide":
     adjust(summary.get("reason"))  # advisory; work may continue
-elif result.get("policy_evaluation", {}).get("action") in {"pause", "reject"}:
-    # Only response_mode="full" carries the raw recommendation.
-    inspect_recommendation(result)  # observational default; no hold to recover
 ```
 
 The effective action (`action` on a receipt, `action_summary.action` in the
@@ -245,9 +248,9 @@ compact envelope) is always `proceed` or `pause`. A guide verdict arrives
 as `proceed` with `sub_action: "guide"`, and a reject-severity decision as
 `pause` with `sub_action: "reject"` only when the compatibility actuator is in
 the explicit `enforce` posture. In the default `observe` posture, request
-`response_mode="full"` and inspect `policy_evaluation.action` for the raw
-recommendation and `enforcement.applied` for whether any authority was
-exercised.
+`response_mode="full"` and inspect `raw_governance.policy_evaluation.action`
+for the raw recommendation and `raw_governance.enforcement.applied` for whether
+any authority was exercised.
 
 Treat the response as a policy affordance, not a moral judgment or outcome
 label. For finer client behavior, read the E/I/S/V fields and the named risk

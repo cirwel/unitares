@@ -648,7 +648,9 @@ async def _resolved(name: str, arguments: dict):
 async def test_sync_state_defaults_to_the_receipt_without_disclosing_it():
     name, arguments, ctx = await _resolved("sync_state", {"complexity": 0.5})
     assert name == "process_agent_update"
-    assert arguments[ALIAS_RESPONSE_MODE_KEY] == "receipt"
+    assert ctx.alias_response_mode == "receipt"
+    # Handed to the handler only by validate_params, as trusted context.
+    assert ALIAS_RESPONSE_MODE_KEY not in arguments
     assert "response_mode" not in arguments
     # The documented default is not a reinterpretation of caller input.
     assert ctx.normalized_parameters is None
@@ -661,8 +663,9 @@ async def test_sync_state_defaults_to_the_receipt_without_disclosing_it():
     ("process_agent_update", {}),
 ])
 async def test_a_chosen_mode_or_the_canonical_name_gets_no_alias_default(name, arguments):
-    _, out, _ = await _resolved(name, arguments)
-    assert ALIAS_RESPONSE_MODE_KEY not in out
+    _, out, ctx = await _resolved(name, arguments)
+    assert ctx.alias_response_mode is None
+    assert ALIAS_RESPONSE_MODE_KEY not in await _validated(name, {"response_text": "x", **arguments})
 
 
 def test_alias_default_selects_the_receipt():
@@ -688,10 +691,12 @@ def test_checkpoint_only_reply_follows_the_alias_default(monkeypatch):
     from src.mcp_handlers.middleware.envelope_helpers import _receipt_requested
 
     monkeypatch.delenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE", raising=False)
-    assert _receipt_requested({ALIAS_RESPONSE_MODE_KEY: "receipt"}, {})
-    assert _receipt_requested({"response_mode": "auto", ALIAS_RESPONSE_MODE_KEY: "receipt"}, {})
-    assert not _receipt_requested({ALIAS_RESPONSE_MODE_KEY: "receipt", "response_mode": "compact"}, {})
-    assert not _receipt_requested({}, {})
+    assert _receipt_requested({ALIAS_RESPONSE_MODE_KEY: "receipt"}, None)
+    assert _receipt_requested({"response_mode": "auto", ALIAS_RESPONSE_MODE_KEY: "receipt"}, None)
+    assert not _receipt_requested({ALIAS_RESPONSE_MODE_KEY: "receipt", "response_mode": "compact"}, None)
+    assert not _receipt_requested({}, None)
+    # A formatted payload with no resolved label is decided by the call alone.
+    assert not _receipt_requested({ALIAS_RESPONSE_MODE_KEY: "receipt"}, {})
 
 
 async def _validated(name: str, arguments: dict) -> dict:
@@ -744,5 +749,36 @@ def test_checkpoint_only_reply_keeps_the_server_override(monkeypatch):
     from src.mcp_handlers.middleware.envelope_helpers import _receipt_requested
 
     monkeypatch.setenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE", "compact")
-    assert not _receipt_requested({"response_mode": "auto", ALIAS_RESPONSE_MODE_KEY: "receipt"}, {})
-    assert _receipt_requested({"response_mode": "receipt"}, {})
+    assert not _receipt_requested({"response_mode": "auto", ALIAS_RESPONSE_MODE_KEY: "receipt"}, None)
+    assert _receipt_requested({"response_mode": "receipt"}, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["sync_state", "process_agent_update"])
+async def test_a_caller_cannot_supply_the_alias_default(name):
+    """The key is trusted context: a caller-supplied copy is stripped, so it
+    cannot turn an explicit 'auto' into the receipt."""
+    from src.mcp_handlers.middleware.params_step import remove_reserved_dispatch_keys
+
+    arguments = {"response_text": "x", "response_mode": "auto", ALIAS_RESPONSE_MODE_KEY: "receipt"}
+    remove_reserved_dispatch_keys(arguments)
+    validated = await _validated(name, arguments)
+    assert ALIAS_RESPONSE_MODE_KEY not in validated
+    assert format_response(deepcopy(_source()), validated)["_mode"] == "compact"
+
+
+@pytest.mark.asyncio
+async def test_the_alias_default_does_not_count_against_the_extras_limit():
+    from src.mcp_handlers.schemas.core import EXTRA_PASSTHROUGH_MAX_KEYS
+
+    extras = {f"x_{i}": i for i in range(EXTRA_PASSTHROUGH_MAX_KEYS)}
+    validated = await _validated("sync_state", {"response_text": "x", **extras})
+    assert validated[ALIAS_RESPONSE_MODE_KEY] == "receipt"
+
+
+def test_sync_state_advertises_the_receipt_default():
+    from src.alias_schema import apply_alias_schema_property_overrides
+
+    schema = {"properties": {"response_mode": {"type": "string", "default": "auto"}}}
+    apply_alias_schema_property_overrides("sync_state", schema)
+    assert schema["properties"]["response_mode"]["default"] == "receipt"

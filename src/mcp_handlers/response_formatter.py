@@ -464,7 +464,8 @@ def format_response(
     """
     Apply response mode filtering to fully-built response_data.
 
-    Priority: per-call response_mode > agent preferences > env var > auto
+    Priority: per-call response_mode > agent preferences > env var > alias
+    default (sync_state: receipt) > auto
 
     Preferred modes:
     - "auto": compact for routine check-ins, mirror for actionable states
@@ -472,7 +473,7 @@ def format_response(
     - "standard": bounded agent-readable interpretation
     - "mirror": actionable self-awareness signals
     - "full": no filtering (return as-is)
-    - "receipt": opt-in, sync_state only (#3435). The canonical payload is the
+    - "receipt": sync_state's default (#3435). The canonical payload is the
       compact one labelled ``_mode="receipt"``; the friendly envelope projects
       it to a receipt-sized reply (envelope_step._project_sync_receipt).
 
@@ -519,8 +520,8 @@ def format_response(
     except Exception:
         pass
 
-    # Priority: per-call > agent pref > env var > auto
-    # ...then the calling alias's own default (sync_state: receipt, #3435).
+    # Priority: per-call > agent pref > env var > alias default (sync_state:
+    # receipt, #3435) > auto.
     raw_response_mode = (
         caller_response_mode(arguments) or
         agent_verbosity_pref or

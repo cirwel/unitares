@@ -762,8 +762,8 @@ class ProcessAgentUpdateParams(AgentIdentityMixin):
     ] = Field(
         default="auto",
         description=(
-            "Agent-facing response shape. Prefer 'auto' or 'compact' for routine "
-            "check-ins. 'auto' resolves to compact for steady states and mirror "
+            "Agent-facing response shape. sync_state defaults to 'receipt'; "
+            "process_agent_update to 'auto', which resolves to compact for steady states and mirror "
             "for actionable at-risk/guide/pause states, and also for a "
             "degraded identity binding (tier weak, degraded or refused, or "
             "caller_proven false) and for any response carrying warnings. "

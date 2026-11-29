@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "b3be57f62498c2b120e1aeab42e736c0b77b1cc77bb5a92e8f89033867e042b5",
+  "surface_sha256": "86a07abd2d02d124f4b0a5ba7a6c4094dba2ccd22d77da530628d4c0ac8500f9",
   "capabilities": [
     {
       "name": "start_session",
@@ -37,7 +37,7 @@
       "name": "sync_state",
       "implementation": "process_agent_update",
       "kind": "workflow_alias",
-      "input_schema_sha256": "01662e13a70897c4a7867376d9f5f6f9a00fe46e76c74ad5f32ffec6b88ade87",
+      "input_schema_sha256": "46cd591324211d437cf2427ff9d3947e22095e8130069cb45aff4557c7b759b4",
       "transport_names": {
         "mcp_streamable_http": "sync_state",
         "rest_v1_tools": "sync_state",

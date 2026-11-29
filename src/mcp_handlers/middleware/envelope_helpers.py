@@ -279,17 +279,18 @@ def _receipt_requested(arguments: Optional[Dict[str, Any]], payload: Optional[Di
 
     A formatted payload carries the mode the formatter resolved (``_mode``),
     which already ranks the call, the agent preference, the server override
-    and the alias default, so it decides. A receipt-only checkpoint reply (or
-    'full', which keeps no label) never got a resolved mode, so the request
-    argument and then the alias default decide there.
+    and the alias default, so it decides; with no label (``full`` keeps none)
+    only an explicit receipt request selects it. A checkpoint-only reply
+    (``payload is None``) never reached the formatter, so the call's mode, the
+    server override and then the alias default decide in that order; the
+    agent preference is not loaded on that path.
     """
-    resolved = (payload or {}).get("_mode")
-    if resolved:
-        # The formatter already resolved the shape (an agent preference or
-        # the server override may have outranked the alias default).
-        return resolved == "receipt"
     arguments = arguments or {}
-    # Same order as the formatter, less the agent preference (not loaded here).
+    if payload is not None:
+        resolved = payload.get("_mode")
+        if resolved:
+            return resolved == "receipt"
+        return canonical_response_mode(caller_response_mode(arguments) or "auto") == "receipt"
     requested = (
         caller_response_mode(arguments)
         or os.getenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE")

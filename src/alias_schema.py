@@ -188,6 +188,10 @@ ALIAS_SCHEMA_PROPERTY_OVERRIDES = {
                 {"type": "null"},
             ],
         },
+        # The alias's own default (ToolAlias.default_response_mode), so a
+        # client that fills in advertised defaults asks for the receipt rather
+        # than the canonical 'auto'.
+        "response_mode": {"default": "receipt"},
     },
     "search_shared_memory": {
         # The router's text for these cites get/list/update; this alias only

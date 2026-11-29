@@ -9,6 +9,7 @@ from src.logging_utils import get_logger
 from src.tool_call_sets import call_set
 from ..utils import error_response
 from ..shared import lazy_mcp_server as mcp_server
+from ..support.param_normalization import ALIAS_RESPONSE_MODE_KEY
 
 logger = get_logger(__name__)
 
@@ -89,6 +90,7 @@ _VALIDATION_CONTEXT_KEYS = frozenset({
     "_core_agent_row_status",
     "_mangled_s22_recovery_warnings",
     "_param_coercions",
+    ALIAS_RESPONSE_MODE_KEY,
 })
 
 
@@ -227,7 +229,6 @@ async def unwrap_kwargs(name: str, arguments: Dict[str, Any], ctx) -> Any:
 
 async def resolve_alias(name: str, arguments: Dict[str, Any], ctx) -> Any:
     """Resolve tool aliases, inject action parameters, normalize alias params."""
-    from ..support.param_normalization import ALIAS_RESPONSE_MODE_KEY
     from ..tool_stability import resolve_tool_alias
 
     ctx.original_name = name
@@ -246,7 +247,8 @@ async def resolve_alias(name: str, arguments: Dict[str, Any], ctx) -> Any:
             # override (response_formatter.format_response), so it is a private
             # hint rather than a response_mode argument. Not disclosed: it is
             # the documented default, not a reinterpretation of caller input.
-            arguments[ALIAS_RESPONSE_MODE_KEY] = alias_info.default_response_mode
+            # validate_params rebuilds it from ctx as trusted context.
+            ctx.alias_response_mode = alias_info.default_response_mode
 
         if alias_info.inject_defaults:
             from copy import deepcopy
@@ -420,6 +422,9 @@ async def validate_params(name: str, arguments: Dict[str, Any], ctx) -> Any:
     normalized_parameters = getattr(ctx, "normalized_parameters", None)
     if isinstance(normalized_parameters, dict) and normalized_parameters:
         trusted_context["_param_coercions"] = dict(normalized_parameters)
+    alias_response_mode = getattr(ctx, "alias_response_mode", None)
+    if alias_response_mode:
+        trusted_context[ALIAS_RESPONSE_MODE_KEY] = alias_response_mode
 
     # Step 3: Pydantic model validation (structural + range + enum validation)
     try:
