@@ -867,9 +867,8 @@ def _collect_checkin_kg_matches(
 
         # SQL-hydrated FTS nodes carry normalized ts_rank_cd(..., 32) = rank/(rank+1)
         # on `.relevance` so the unified `floor` (0.1 default) gates both semantic
-        # and FTS; bare test stubs / id-only hydrations omitting `.relevance`
-        # fall back to `floor` on FTS.
-        relevance: Any = (floor if is_fts else 0) if raw_rel is None else raw_rel
+        # and FTS; a rankless node (`None`) stays 0 and is dropped by `floor`.
+        relevance: Any = 0 if raw_rel is None else raw_rel
         try:
             rel_float = float(relevance)
             if rel_float <= 0.0 or rel_float < floor:

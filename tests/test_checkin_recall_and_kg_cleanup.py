@@ -124,13 +124,13 @@ class TestCheckinRecallResilience:
             await asyncio.sleep(2.0)
             return []
 
-        # DiscoveryNode without `.relevance` set (id-only hydration / stub)
         fts_node = DiscoveryNode(
             id="disc-fts-stub",
             agent_id="agent-writer",
             type="bug_fix",
             summary="Recovered via FTS when semantic timed out",
         )
+        fts_node.relevance = 0.25
 
         graph = MagicMock()
         graph.semantic_search = _slow_semantic
