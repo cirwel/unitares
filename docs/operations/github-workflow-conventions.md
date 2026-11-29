@@ -132,6 +132,27 @@ veto by removing the label.
   fences or block quotes do not count. The merge queue copies each field's last
   line into the squash body just above the `Model:` / `UNITARES agent:` lines.
   Like the signature, the values are self-reported, not verified provenance.
+- <a id="finding-lines"></a>**A PR may name the findings it acts on.** Any
+  PR, of any classification, may carry one line per shared-memory finding:
+
+  ```
+  Resolves-finding: <discovery id>     this PR fully fixes the finding
+  Addresses-finding: <discovery id>    this PR fixes part of it
+  ```
+
+  `Detection-record:` says where a defect was first written down; these lines
+  say what this PR does about a finding, and a PR may name several. Use
+  `Resolves-finding:` only when every item in the finding is fixed by this PR;
+  a finding with several items, some fixed here and some dispositioned
+  elsewhere, is `Addresses-finding:`. The id is the finding's discovery id
+  (the ISO time it was stored), and one id may not appear under both kinds.
+  The `detection-record` check validates the lines on every PR and re-runs
+  when the body is edited, with the same code-fence and block-quote rule.
+  A line never closes a finding. Deployment tooling reads the lines from the
+  commits the live server runs and links each finding to its deployed fix;
+  closing it as `fix_verified` still needs an observed effect, recorded by
+  whoever observed it. The merge queue does not copy these lines into the
+  squash commit yet, so until it does they exist only in the PR body.
 - <a id="branch-ownership"></a>**A PR branch belongs to its delivery owner.**
   The opening session is the
   initial delivery owner; a completed handover or adoption transfers delivery

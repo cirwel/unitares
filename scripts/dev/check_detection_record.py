@@ -24,8 +24,21 @@ do not count, so a quoted example cannot satisfy it. The values are
 self-reported, like the `Model:` line; the merge queue copies the block into
 the squash commit beside the signature.
 
+Any PR, of any classification, may also name the shared-memory findings it
+acts on, one line each:
+
+    Resolves-finding: <discovery id>     this PR fully fixes the finding
+    Addresses-finding: <discovery id>    this PR fixes part of it
+
+The id is the finding's ISO-time discovery id. The same id may not appear
+under both. The merge queue copies these lines into the squash commit, and the
+operator's deployment tooling reads them from the commits the live server
+runs to link each finding to its deployed fix. A line never closes a finding:
+closing it as fix_verified still needs an observed effect.
+
 Usage: check_detection_record.py [--body-file FILE]   (default: $PR_BODY, else stdin)
-Exit 0 when the PR is not a fix or its block is complete; 1 otherwise.
+Exit 0 when the PR is not a fix or its block is complete and every finding
+line is well formed; 1 otherwise.
 """
 
 from __future__ import annotations
@@ -43,6 +56,10 @@ FIELDS = REQUIRED + OPTIONAL
 _CLASSIFICATION = re.compile(r"\b(?:classification|class)\s*:\s*[*` ]*(fix|capability)\b", re.IGNORECASE)
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _FIELD = re.compile(r"^(" + "|".join(re.escape(f) for f in FIELDS) + r"):[ \t]*(.*?)[ \t]*$", re.IGNORECASE)
+_FINDING = re.compile(r"^(Resolves|Addresses)-finding:[ \t]*(.*?)[ \t]*$", re.IGNORECASE)
+# A discovery id is the ISO time it was stored: 2026-11-28T14:29:38.517716+00:00.
+# Older rows carry no offset.
+_DISCOVERY_ID = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})?$")
 _UUID = r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
 _TOKEN = r"[A-Za-z0-9][A-Za-z0-9._/+:@#-]{0,99}"
 
@@ -74,9 +91,8 @@ def is_fix(body: str) -> bool:
     return bool(found) and all(c == "fix" for c in found)
 
 
-def detection_fields(body: str) -> dict[str, str]:
-    """The last value of each detection field, outside fenced code and block quotes."""
-    fields: dict[str, str] = {}
+def _plain_lines(body: str):
+    """Lines outside fenced code and block quotes, where a quoted example lives."""
     fence = ""
     for line in (body or "").splitlines():
         run = _FENCE.match(line)
@@ -91,13 +107,47 @@ def detection_fields(body: str) -> dict[str, str]:
             continue
         if fence or line.lstrip().startswith(">"):
             continue
+        yield line
+
+
+def detection_fields(body: str) -> dict[str, str]:
+    """The last value of each detection field, outside fenced code and block quotes."""
+    fields: dict[str, str] = {}
+    for line in _plain_lines(body):
         match = _FIELD.match(line)
         if match:
             fields[match.group(1).lower()] = match.group(2)
     return fields
 
 
+def finding_lines(body: str) -> list[tuple[str, str]]:
+    """(kind, value) for each Resolves-/Addresses-finding line, in order; kind is lower case."""
+    return [(m.group(1).lower(), m.group(2)) for m in map(_FINDING.match, _plain_lines(body)) if m]
+
+
+def finding_problems(body: str) -> list[str]:
+    """What is wrong with the PR's finding lines; empty when they pass or there are none."""
+    out: list[str] = []
+    kinds: dict[str, set[str]] = {}
+    for kind, value in finding_lines(body):
+        if not _DISCOVERY_ID.match(value):
+            out.append(f"`{kind.capitalize()}-finding: {value}` is not a discovery id "
+                       "(the ISO time it was stored, e.g. 2026-11-28T14:29:38.517716+00:00)")
+            continue
+        kinds.setdefault(value, set()).add(kind)
+    for value, seen in kinds.items():
+        if len(seen) > 1:
+            out.append(f"`{value}` is named by both `Resolves-finding:` and `Addresses-finding:`; "
+                       "a PR fixes a finding fully or in part, not both")
+    return out
+
+
 def problems(body: str) -> list[str]:
+    """What the PR body gets wrong: finding lines on any PR, the detection block on a fix."""
+    return finding_problems(body) + detection_problems(body)
+
+
+def detection_problems(body: str) -> list[str]:
     """What a fix PR's detection block is missing or gets wrong; empty when it passes."""
     if not is_fix(body):
         return []
@@ -130,13 +180,19 @@ def main(argv: list[str] | None = None) -> int:
         body = os.environ["PR_BODY"]
     else:
         body = sys.stdin.read()
-    found = problems(body)
-    if not found:
+    findings, detection = finding_problems(body), detection_problems(body)
+    if not findings and not detection:
         print("detection record: ok" if is_fix(body) else "detection record: not a fix PR; nothing required")
+        if finding_lines(body):
+            print(f"finding lines: ok ({len(finding_lines(body))})")
         return 0
-    print("::error::A `Classification: fix` PR records who noticed the defect it fixes "
-          "(docs/operations/github-workflow-conventions.md, Detection record). `unknown` is accepted in every field.")
-    for p in found:
+    if detection:
+        print("::error::A `Classification: fix` PR records who noticed the defect it fixes "
+              "(docs/operations/github-workflow-conventions.md, Detection record). `unknown` is accepted in every field.")
+    if findings:
+        print("::error::Finding lines name a shared-memory discovery id each "
+              "(docs/operations/github-workflow-conventions.md, Finding lines).")
+    for p in findings + detection:
         print(f"::error::{p}")
     return 1
 
