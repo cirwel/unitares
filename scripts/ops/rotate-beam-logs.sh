@@ -11,20 +11,24 @@
 # LOG_DIR (with a serialized reclaim gate for stale locks). Each rotation copies
 # into a .copying.* temp file (ignored by recovery so a mid-copy crash never
 # archives a partial file), promotes the complete copy to
-# .pending.<utc-ts>.<suffix>, truncates the live log in place, compresses via
-# `gzip -c` into .pending.<utc-ts>.<suffix>.gz.tmp, promotes that archive to
+# .truncating.<utc-ts>.<suffix>, truncates the live log in place, promotes the
+# copy to .pending.<utc-ts>.<suffix>, compresses via `gzip -c` into
+# .pending.<utc-ts>.<suffix>.gz.tmp, promotes that archive to
 # .pending.<utc-ts>.<suffix>.gz and removes the uncompressed copy before
 # shifting generations (resumably from the lowest free slot) and atomically
-# renaming .pending.<utc-ts>.<suffix>.gz into .1.gz in a single mv. Because the
-# uncompressed copy is removed before shifting and the final install is a single
-# atomic rename, a crash or failure at any step neither loses data nor causes
-# recovery to double-shift or duplicate an installed snapshot. If compression,
-# shifting, or install fails, the preserved .pending.* or .pending.*.gz snapshot
-# is automatically recovered oldest-first by mtime on the next run; any recovery
-# failure stops further rotation of that log on that run to preserve
-# chronological slot order. Any lines emitted in the brief copy-to-truncate
-# window are lost, which is an acceptable tradeoff against restarting live OTP
-# supervision trees.
+# renaming .pending.<utc-ts>.<suffix>.gz into .1.gz in a single mv. On recovery,
+# any leftover .truncating.* file is compared against the live log's leading
+# bytes: if the live log was not yet truncated, the duplicate .truncating.* file
+# is discarded; if truncation already happened, it is promoted to .pending.* and
+# archived. Because the uncompressed copy is removed before shifting and the
+# final install is a single atomic rename, a crash or failure at any step
+# neither loses data nor causes recovery to double-shift or duplicate an
+# installed snapshot. If compression, shifting, or install fails, the preserved
+# .pending.* or .pending.*.gz snapshot is automatically recovered oldest-first
+# by mtime on the next run; any recovery failure stops further rotation of that
+# log on that run to preserve chronological slot order. Any lines emitted in the
+# brief copy-to-truncate window are lost, which is an acceptable tradeoff against
+# restarting live OTP supervision trees.
 #
 # Userspace by design — no root, no /etc/newsyslog.d. Driven daily by
 # scripts/ops/com.unitares.beam-logrotate.plist.template or invoked by hand:
@@ -381,6 +385,64 @@ cleanup_orphaned_copies() {
   return 0
 }
 
+reconcile_truncating() {
+  local log="$1"
+  local prev_nullglob=0
+  shopt -q nullglob && prev_nullglob=1
+  shopt -s nullglob
+  local truncs=("${log}".truncating.*)
+  [ "$prev_nullglob" -eq 0 ] && shopt -u nullglob
+
+  if [ "${#truncs[@]}" -eq 0 ]; then
+    return 0
+  fi
+
+  local f t_size l_size rest pending
+  for f in "${truncs[@]}"; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    t_size="$(size_of "$f")"
+    if [ "$t_size" -eq 0 ]; then
+      if [ "$dry_run" -eq 1 ]; then
+        echo "would discard empty pre-truncate copy $f"
+      elif ! rm -f "$f"; then
+        echo "ERROR: failed to remove empty pre-truncate copy $f" >&2
+        return 1
+      fi
+      continue
+    fi
+
+    # If the live log still begins with the exact bytes of $f, the process
+    # died before `: > "$log"` ran: discard $f so the live log is rotated once
+    # rather than archived twice (which would displace an older generation).
+    if [ -f "$log" ] && [ ! -L "$log" ]; then
+      l_size="$(size_of "$log")"
+      if [ "$l_size" -ge "$t_size" ] && head -c "$t_size" "$log" | cmp -s "$f" -; then
+        if [ "$dry_run" -eq 1 ]; then
+          echo "would discard pre-truncate copy $f (still present in $log)"
+        elif ! rm -f "$f"; then
+          echo "ERROR: failed to remove pre-truncate copy $f" >&2
+          return 1
+        fi
+        continue
+      fi
+    fi
+
+    # Truncation already happened (or the live log was replaced/removed):
+    # promote $f to .pending.* so recover_pending archives it in order.
+    rest="${f#"${log}.truncating."}"
+    pending="${log}.pending.${rest}"
+    if [ "$dry_run" -eq 1 ]; then
+      echo "would promote post-truncate copy $f -> $pending"
+      continue
+    fi
+    if ! mv -f "$f" "$pending"; then
+      echo "ERROR: failed to promote $f -> $pending" >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
 recover_pending() {
   local log="$1"
   local prev_nullglob=0
@@ -455,19 +517,29 @@ rotate() {
     return 1
   fi
 
-  # Promote the completed copy to .pending.<utc-ts>.<suffix> BEFORE truncating
-  # the live log: if killed after truncation, the complete copy is guaranteed
-  # recoverable; if truncation itself fails, remove $pending and leave $log alone.
+  # Promote the completed copy to .truncating.<utc-ts>.<suffix> BEFORE
+  # truncating the live log, then to .pending.<utc-ts>.<suffix> immediately
+  # after truncation completes. On crash, reconcile_truncating checks whether
+  # $log still starts with the exact bytes of $truncating: if un-truncated, it
+  # discards the duplicate; if truncated, it promotes $truncating to $pending.
   local suffix="${tmp##*.}"
-  local pending="${log}.pending.$(date -u +%Y%m%dT%H%M%SZ).${suffix}"
-  if ! mv -f "$tmp" "$pending"; then
+  local stamp
+  stamp="$(date -u +%Y%m%dT%H%M%SZ).${suffix}"
+  local truncating="${log}.truncating.${stamp}"
+  local pending="${log}.pending.${stamp}"
+  if ! mv -f "$tmp" "$truncating"; then
     rm -f "$tmp"
     return 1
   fi
 
   # Truncate IN PLACE. Never rm/mv "$log": a new inode orphans launchd's fd.
   if ! : > "$log"; then
-    rm -f "$pending"
+    rm -f "$truncating"
+    return 1
+  fi
+
+  if ! mv -f "$truncating" "$pending"; then
+    echo "ERROR: failed to promote $truncating -> $pending after truncating $log" >&2
     return 1
   fi
 
@@ -493,6 +565,10 @@ status=0
 for name in "${LOG_NAMES[@]}"; do
   log="$LOG_DIR/$name"
   cleanup_orphaned_copies "$log"
+  if ! reconcile_truncating "$log"; then
+    status=1
+    continue
+  fi
   if ! recover_pending "$log"; then
     status=1
     continue

@@ -281,6 +281,53 @@ def test_recovery_after_install_failure_and_mid_shift_crash_does_not_lose_archiv
     assert gzip.decompress((mid_dir / "unitares-sentinel-beam.log.3.gz").read_bytes()) == b"mid-B"
 
 
+def test_truncating_recovery_distinguishes_pre_vs_post_truncate_crash(tmp_path):
+    # Case 1: Crash BEFORE truncation completed. Live log still starts with the
+    # exact bytes of .truncating.* (plus a newly appended line). Recovery must
+    # discard .truncating.* and rotate the live log ONCE so .2.gz retains the
+    # previous archive rather than getting pushed out by a duplicate.
+    pre_dir = tmp_path / "pre-truncate"
+    pre_dir.mkdir()
+    pre_log = pre_dir / "unitares-sentinel-beam.log"
+    initial_bytes = "line-1-" + ("a" * 80) + "\n"
+    full_bytes = initial_bytes + "line-2-appended-after-crash\n"
+    pre_log.write_text(full_bytes, encoding="utf-8")
+    (pre_dir / "unitares-sentinel-beam.log.1.gz").write_bytes(gzip.compress(b"prev-archive"))
+    (pre_dir / "unitares-sentinel-beam.log.truncating.20261128T043000Z.abc123").write_text(
+        initial_bytes, encoding="utf-8"
+    )
+
+    pre_res = _run(pre_dir, max_bytes=50, keep=2)
+    assert pre_res.returncode == 0, pre_res.stderr + pre_res.stdout
+    assert list(pre_dir.glob("unitares-sentinel-beam.log.truncating.*")) == []
+    assert list(pre_dir.glob("unitares-sentinel-beam.log.pending.*")) == []
+    assert pre_log.stat().st_size == 0
+    assert gzip.decompress((pre_dir / "unitares-sentinel-beam.log.1.gz").read_bytes()).decode("utf-8") == full_bytes
+    assert gzip.decompress((pre_dir / "unitares-sentinel-beam.log.2.gz").read_bytes()) == b"prev-archive"
+
+    # Case 2: Crash AFTER truncation completed (before mv .truncating -> .pending).
+    # Live log now has new post-truncate bytes (different prefix). Recovery must
+    # promote .truncating.* to .pending.* and archive it without data loss.
+    post_dir = tmp_path / "post-truncate"
+    post_dir.mkdir()
+    post_log = post_dir / "unitares-sentinel-beam.log"
+    post_log.write_text("new-post-truncate-line\n", encoding="utf-8")
+    (post_dir / "unitares-sentinel-beam.log.1.gz").write_bytes(gzip.compress(b"prev-archive"))
+    (post_dir / "unitares-sentinel-beam.log.truncating.20261128T043000Z.def456").write_text(
+        "captured-before-truncate-" + ("b" * 80) + "\n", encoding="utf-8"
+    )
+
+    post_res = _run(post_dir, max_bytes=1024, keep=2)
+    assert post_res.returncode == 0, post_res.stderr + post_res.stdout
+    assert list(post_dir.glob("unitares-sentinel-beam.log.truncating.*")) == []
+    assert list(post_dir.glob("unitares-sentinel-beam.log.pending.*")) == []
+    assert post_log.read_text(encoding="utf-8") == "new-post-truncate-line\n"
+    assert gzip.decompress((post_dir / "unitares-sentinel-beam.log.1.gz").read_bytes()).decode("utf-8") == (
+        "captured-before-truncate-" + ("b" * 80) + "\n"
+    )
+    assert gzip.decompress((post_dir / "unitares-sentinel-beam.log.2.gz").read_bytes()) == b"prev-archive"
+
+
 def test_dry_run_and_force_flags(tmp_path):
     log = tmp_path / "unitares-dialectic-live.log"
     log.write_text("short\n", encoding="utf-8")
