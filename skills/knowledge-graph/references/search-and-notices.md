@@ -36,10 +36,12 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
   subagent reads `harness · subagent:<type> · model`, with the subagent's own
   model or none. Every part is reported, not verified, and parts that are
   unknown are left out. The identity to pass as `agent_id_filter` is
-  `agent_id` in lean and compact digests and `_agent_id` in a full-mode
-  result. When a lean digest cannot fit all three, the identity
-  gives way first, then `writer`, and `digest_attribution_omitted` says so; a
-  details read always has the full identity.
+  `agent_id` in `search_shared_memory`'s digests (`memory_suggestions`) and
+  `_agent_id` on result rows (`discoveries`, in any tier, including every
+  `knowledge(action="search")` response). When a `search_shared_memory`
+  digest cannot fit all three, the identity gives way first, then `writer`,
+  and `digest_attribution_omitted` says so; a details read always has the
+  full identity.
 - **Newest-first and recency**:
   - `sort_by="created_at"` orders FTS matches newest first (incompatible with
     `search_mode="semantic"`/`"hybrid"` or `semantic=true`). Multi-term FTS
