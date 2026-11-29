@@ -2225,6 +2225,92 @@ async def test_bounded_backend_failure_message_is_caller_only(
     assert "private backend detail" not in json.dumps(pg)
 
 
+def _no_answer_failure(adapter_status, **overrides):
+    """A host that ran to a terminal state without a usable answer."""
+    details = {
+        "adapter_status": adapter_status,
+        "dispatch_phase": "terminal",
+        "exit_status": 0,
+        "host_id": "codex:host-adapter",
+        "adapter_raw_excerpt": "RAW-EXCERPT-SENTINEL I cannot open /Users/x/repo",
+        **overrides.pop("details", {}),
+    }
+    return InferenceOutcome.failed(
+        "BACKEND-MESSAGE-SENTINEL Host CLI returned a malformed terminal answer envelope",
+        code=overrides.pop("code", "DELEGATED_INFERENCE_FAILED"),
+        category="system_error",
+        details=details,
+        recovery={},
+        execution_started=True,
+        possibly_running=overrides.pop("possibly_running", False),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("adapter_status", "hint"), [
+    ("needs_input", "host_needs_input"),
+    ("declined", "host_declined"),
+    ("malformed", "host_no_answer"),
+])
+async def test_compact_failure_names_why_a_host_gave_no_answer(
+    monkeypatch, audit_sinks, adapter_status, hint
+):
+    # A pinned host that ran but answered nothing usable used to be told to
+    # "retry when it is ready", which reads as an outage. The compact response
+    # now carries a closed hint and fixed guidance, never the backend's text.
+    monkeypatch.setattr(co, "run_delegated_inference",
+                        AsyncMock(return_value=_no_answer_failure(adapter_status)))
+    parsed = _payload(await co.handle_consult({
+        "brief": "q", "host_id": "codex:host-adapter", "privacy": "cloud_allowed",
+    }))
+
+    assert parsed["error_code"] == "DELEGATED_INFERENCE_FAILED"
+    assert parsed["failure"]["upstream"]["hint"] == hint
+    action = parsed["recovery"]["action"]
+    assert action.startswith(co._HINT_RECOVERY[hint])
+    assert "retry when it is ready" not in action
+    assert "brief" in action
+    text = json.dumps(parsed)
+    assert "BACKEND-MESSAGE-SENTINEL" not in text
+    assert "RAW-EXCERPT-SENTINEL" not in text
+    _, pg = await audit_sinks()
+    assert pg[0]["details"]["failure"]["upstream"]["hint"] == hint
+    assert "SENTINEL" not in json.dumps(pg)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [
+    _no_answer_failure("malformed", possibly_running=True),
+    _no_answer_failure("malformed", details={"dispatch_phase": "spawn"}),
+    _no_answer_failure("malformed", details={"provider_unavailable": {"reason": "quota"}}),
+    _no_answer_failure("complete"),
+    _no_answer_failure("malformed", code="DELEGATED_INFERENCE_TIMEOUT"),
+])
+async def test_no_hint_unless_the_host_finished_without_an_answer(monkeypatch, outcome):
+    monkeypatch.setattr(co, "run_delegated_inference", AsyncMock(return_value=outcome))
+    parsed = _payload(await co.handle_consult({
+        "brief": "q", "host_id": "codex:host-adapter", "privacy": "cloud_allowed",
+    }))
+    assert "hint" not in parsed["failure"]["upstream"]
+    assert not any(parsed["recovery"]["action"].startswith(t)
+                   for t in co._HINT_RECOVERY.values())
+
+
+@pytest.mark.asyncio
+async def test_council_member_failure_carries_its_hint(monkeypatch, audit_sinks):
+    _thorough_as(monkeypatch, caller=SessionSignals(), available=_ALL_HOSTS, results={
+        "codex:host-adapter": _no_answer_failure("needs_input"),
+        "antigravity:host-adapter": _no_answer_failure("malformed"),
+    })
+    parsed = _payload(await co.handle_consult(_council_args()))
+
+    codex, agy = parsed["members"]
+    assert codex["failure"]["upstream"]["hint"] == "host_needs_input"
+    assert agy["failure"]["upstream"]["hint"] == "host_no_answer"
+    assert codex["recovery"]["action"].startswith(co._HINT_RECOVERY["host_needs_input"])
+    assert "SENTINEL" not in json.dumps(parsed)
+
+
 # --- inference-hosts-config-v0 step 2: the consult.thorough job ------------------
 
 from src import inference_config as _ic

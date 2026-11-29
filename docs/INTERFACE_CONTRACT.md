@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `2.6.1`
+**Current contract:** `unitares.interface-contract.v1`, version `2.7.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1413,3 +1413,15 @@ A server's operator decides whether a harness may ask it for an identity, and `o
 - **Compatibility:** patch-level description and bounded-envelope refinement; existing callers are unaffected, and the default progressive advertisement remains 13 tools within the `42,200`-byte ceiling.
 - **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `update_finding` move; no other tool's digest moves.
 - **Client action:** none required unless a client pins `surface_sha256` or `update_finding`'s `input_schema_sha256`.
+
+## 2.7.0 (2026-11-29)
+
+`consult` failures from a host that ran to a terminal state without a usable answer carry a closed `hint` code and fixed guidance, and the `consult` and `delegate_inference` descriptions say that a host sees only the brief.
+
+- **New output:** when a thorough host finished (`dispatch_phase` terminal, nothing still running, no provider-unavailable classification) and the adapter reported `needs_input`, `declined` or a `malformed` answer envelope, `failure.upstream` (and the `primary`/`fallback` blocks, and each council member's `failure.upstream`) gains `hint`: one of `host_needs_input`, `host_declined`, `host_no_answer`. The hint is assigned from the adapter's structured status, never from backend text, and is stored in the consultation audit record as the constant it is.
+- **Changed recovery text:** for those failures `recovery.action` is fixed server-authored guidance (a host sees only the brief, so paste the material in; `response_mode='full'` shows the host's reply) instead of "inspect the selected host ... retry when it is ready", which read as an outage. Other failures keep their recovery text.
+- **Unchanged:** the backend message and the unvalidated CLI excerpt remain full-diagnostics-only and stay out of compact responses and the durable audit.
+- **Refined descriptions:** `consult` says the host cannot open the caller's files, repository or local paths, or run the caller's commands; its `brief` field says to paste the relevant file contents or diff. `delegate_inference` says the host sees only the prompt.
+- **Compatibility:** additive. Callers that ignore unknown fields are unaffected; callers matching the old recovery sentence for these failures see the new text.
+- **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `consult` move (the `brief` field description). The `delegate_inference` description is not part of its input schema, so its digest does not move.
+- **Client action:** none required unless a client pins `surface_sha256` or `consult`'s `input_schema_sha256`.
