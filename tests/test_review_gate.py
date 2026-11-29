@@ -2835,9 +2835,17 @@ def test_check_description_shows_the_round():
     assert rg.round_note(rg.CodexRounds(3)).endswith("(cap reached)")
 
 
-def test_round_cap_ships_enabled():
-    # Operator decision 2026-09-30 supersedes uncapped full-review loops.
-    assert shipped_round_cap_enabled is True
+def test_round_cap_ships_advisory():
+    # Operator 2026-11-29: "i shouldnt have to authorize, can you unrestrict?"
+    # supersedes the 2026-09-30 operator-authorized cap; the count is advisory.
+    assert shipped_round_cap_enabled is False
+
+
+def test_advisory_count_still_warns_at_the_convergence_threshold(monkeypatch):
+    monkeypatch.setattr(rg, "ROUND_CAP_ENABLED", False)
+    note = rg.round_note(rg.CodexRounds(rg.CONVERGENCE_WARNING_CYCLES))
+    assert note == (f" · review cycle {rg.CONVERGENCE_WARNING_CYCLES}"
+                    " (convergence warning: reassess scope)")
 
 
 def test_switched_off_cap_never_caps_a_p2_fix_loop(monkeypatch):

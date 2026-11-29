@@ -137,7 +137,12 @@ CONVERGENCE_WARNING_CYCLES = 10
 ROUND_BACKSTOP = CONVERGENCE_WARNING_CYCLES
 # Operator 2026-09-30: bounded full reviews across all sources; reaching a
 # budget never turns missing coverage or unresolved findings into approval.
-ROUND_CAP_ENABLED = True
+# Operator 2026-11-29: "i shouldnt have to authorize, can you unrestrict?" The
+# cycle count is advisory: no full review waits for --authorize-full-review or
+# a cycle grant. The count stays on every record, and CONVERGENCE_WARNING_CYCLES
+# still prompts scope reassessment. Coverage, findings and waivers gate as
+# before; only the operator authorization step is gone.
+ROUND_CAP_ENABLED = False
 # Codex renders severity as an image badge; plain `[P1]` titles occur too.
 SEVERE_BADGE_RE = re.compile(r"!\[P[01] Badge\]|\[P[01]\]")
 SEVERITY_LABEL_RE = re.compile(r"!\[P[0-3] Badge\]|\[P[0-3]\]")
@@ -4566,7 +4571,9 @@ def round_note(rounds: CodexRounds | None) -> str:
     if not rounds or not rounds.count:
         return ""
     if not ROUND_CAP_ENABLED:
-        return f" · review cycle {rounds.count}"
+        warning = (" (convergence warning: reassess scope)"
+                   if rounds.count >= CONVERGENCE_WARNING_CYCLES else "")
+        return f" · review cycle {rounds.count}{warning}"
     note = f" · review cycle {rounds.count} of {ROUND_CAP}"
     if rounds.spent != rounds.count:
         note = f" · review cycle {rounds.count} ({rounds.spent} of {ROUND_CAP} without a P0/P1)"

@@ -358,11 +358,12 @@ cannot add a publisher. This admission also applies to dispositions, review
 history and failure counts. It preserves the diff, provenance, findings and
 model-family checks; a shared bot identity does not prove reviewer independence.
 Bot comments cannot grant an operator waiver, even with a write association.
-The `--review-cycle-grant COMMENT_ID` path lets the App consume a bounded
-user-authored approval; it never lets the App issue one. The `waive` CLI path
+The `--review-cycle-grant COMMENT_ID` path (no longer needed: the cycle count
+is advisory) lets the App consume a user-authored approval; it never lets the
+App issue one. The `waive` CLI path
 verifies a user account via GitHub and refuses App credentials or an unreadable
-actor; `--authorize-full-review REASON` records an explicit reason for an
-additional full review cycle under either user or App credentials. All agents
+actor; `--authorize-full-review REASON` records a reason on the receipt under
+either user or App credentials. All agents
 use the shared App; the operator's user account is reserved for operator waivers.
 
 The purpose is another useful perspective on substantive work, not a required
@@ -555,12 +556,11 @@ scope and recurring findings; total count alone does not block verification of
 useful fixes. Narrow the work or change the independent perspective when a
 review is not converging; do not repeat unchanged review work.
 
-The three-cycle redundancy budget, provider cooldown/retry limits, actual
-findings and mandatory model-family coverage remain authoritative. A cycle starts with its first completed
+Provider cooldown/retry limits, actual findings and mandatory model-family
+coverage remain authoritative; the cycle count is advisory. A cycle starts with its first completed
 full review and can include one other, distinct model family on the same
 revision. Repeating a family, requesting a third family, or changing the
-revision/diff starts another cycle. The second family can finish cycle three
-without an extra approval. Unknown families cannot share a cycle. Native
+revision/diff starts another cycle. Unknown families cannot share a cycle. Native
 reviews group by their explicit reviewed commit; where both records carry
 diff keys those must match too. This spending ledger never establishes review
 coverage by itself.
@@ -607,7 +607,7 @@ A changed diff without an independent follow-up remains unreviewed, and open
 findings on the current diff remain blockers even if another reviewer is clean.
 Subsequent edits use the cumulative delta from a full review rather than a
 chain of unchecked receipts. Follow-ups do not consume full-review cycles,
-including when the full-cycle budget is exhausted.
+whatever the cycle count.
 
 A separate human or model may also record this coverage with
 `record <file> --independent --reviewer-name <who> --scope fix
@@ -617,26 +617,16 @@ confirmed a bounded correction or clarification without scope expansion.
 The optional `git config review.verifier ollama:<model>` route remains
 available for minor-finding verification; no verifier is required by default.
 
-After cycle three, a new full cycle requires an explicit reason (`review.sh --authorize-full-review "reason"`). P0/P1 and security findings remain blockers; exhausting the budget never turns an unreviewed diff into a passing review. When the first model family completed via a `scope=fix` follow-up and the second family has not yet run a full cycle on the PR, that missing second family can run directly on the current diff without extra flags. Agents running under `unitares-github` App credentials can pass `--authorize-full-review "reason"` directly without needing a separate operator account or comment.
-
-For compatibility, the capped CLI also supports a scoped PR comment (`--review-cycle-grant <comment-id>`):
-
-```text
-<!-- unitares-review-cycle v1 head=<40-hex-commit> key=<64-hex-diff-key> after=<current-cycle-count> expires=<unix-seconds> -->
-I authorize one additional full review cycle on this revision to finish validation.
-```
-
-The operator posts it on that PR using a trusted **user** account. The App then
-runs `review.sh --fresh --reviewer <provider> --review-cycle-grant <comment-id>`
-for each required family. GitHub supplies the author metadata; quoted markers,
-bot comments, a comment from another PR, mismatched work, unknown history, and
-expired grants are refused before a reviewer starts. The grant expires within
-24 hours of comment creation. Its fixed `after` position allows one additional
-cycle only; repeating a family, changing the revision, or completing that
-cycle exhausts it. The second family must use the same unexpired grant once
-the base budget is exceeded. Each review receipt links its authorization.
-Deleting the grant prevents future use. Approval in chat is not synthesized
-into a user-authored GitHub comment, and no human credential fallback is used.
+The full-cycle count is advisory (operator, 2026-11-29: "i shouldnt have to
+authorize, can you unrestrict?"). No full review waits for an operator
+authorization or a cycle grant: every record shows its cycle number, and ten
+cycles in all add a convergence warning that prompts scope reassessment.
+Keep reviewing while rounds find real issues that get fixed, and stop when
+they stop; a round of only rebutted or repeated points is disposed, not
+reviewed again. P0/P1 and security findings remain blockers, and a count
+never turns an unreviewed diff into a passing review. `--authorize-full-review
+REASON` and `--review-cycle-grant COMMENT_ID` are still accepted and recorded
+on the receipt, and do nothing more.
 
 `--fresh` and `--reviewer` alone never bypass the budget. Council/dialectic
 remains optional escalation. Deterministic tests, lint and CI remain required.
