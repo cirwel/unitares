@@ -255,6 +255,9 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
             discovery.closure_class,
             closure_evidence_to_json(discovery.closure_evidence),
         )
+        from src.knowledge_notices import set_notice_actor
+
+        await set_notice_actor(conn)
         if must_be_new:
             # RETURNING yields no row when ON CONFLICT DO NOTHING skipped the
             # insert, so the collision check is atomic with the write. Raising
@@ -951,6 +954,9 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         sql = f"UPDATE knowledge.discoveries SET {', '.join(set_parts)} WHERE id = ${len(params)} RETURNING id"
 
         async def _apply(tx_conn) -> bool:
+            from src.knowledge_notices import set_notice_actor
+
+            await set_notice_actor(tx_conn)
             result = await tx_conn.fetchval(sql, *params)
             if result is not None and "tags" in updates:
                 await self._sync_discovery_tags(tx_conn, discovery_id, updates.get("tags") or [])
@@ -1045,6 +1051,9 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                             f"{result[0].get('error')}"
                         )
                         return False
+                    from src.knowledge_notices import set_notice_actor
+
+                    await set_notice_actor(conn)
                     await self._sync_updated_discovery_row(conn, discovery_id, updates)
                     if "tags" in updates:
                         await self._sync_age_tag_edges(

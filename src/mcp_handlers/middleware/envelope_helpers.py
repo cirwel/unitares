@@ -636,6 +636,8 @@ def _is_routine_proceed(envelope: Dict[str, Any]) -> bool:
     if envelope.get("recovery_hint") or envelope.get("warnings"):
         # A warning is the formatter's own reason to expand auto to mirror.
         return False
+    if envelope.get("knowledge_surfacing_degraded"):
+        return False
     if envelope.get("review_suggested") or "request_review" in str(
         envelope.get("next_action") or ""
     ):

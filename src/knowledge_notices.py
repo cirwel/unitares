@@ -24,6 +24,22 @@ def proven_recipient() -> str | None:
     return get_context_agent_id()
 
 
+async def set_notice_actor(conn, actor_id: str | None = None) -> None:
+    """Bind the proven session writer to the active transaction so triggers skip self-echo.
+
+    No-op when there is no caller-asserted session binding, preserving raw SQL
+    and server-inferred write behavior while keeping unit-test connection mocks
+    untouched. Must be called inside ``conn.transaction()`` so ``is_local=true``
+    scopes the setting strictly to the current write transaction.
+    """
+    actor = actor_id if actor_id is not None else proven_recipient()
+    if actor:
+        await conn.execute(
+            "SELECT set_config('unitares.knowledge_actor_id', $1, true)",
+            str(actor),
+        )
+
+
 def _receipts(value) -> list[str]:
     if value is None:
         return []
