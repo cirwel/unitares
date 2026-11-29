@@ -75,7 +75,68 @@ def test_nothing_known_gives_no_line():
 def test_longest_line_fits_the_bound():
     facts = {"harness": "h" * 48, "model": "m" * 48, "purpose": "p" * 24}
     line = compose_writer_line(None, facts)
+    assert line is not None and len(line) <= WRITER_LINE_MAX
+    subagent = {"s22_context": {"harness_type": "h" * 48, "model": "m" * 48,
+                                "execution_scope": "subagent", "subagent_type": "t" * 48}}
+    line = compose_writer_line(subagent, facts)
     assert line is not None and len(line) == WRITER_LINE_MAX
+
+
+def test_row_model_at_write_wins_over_the_identity():
+    row = {"s22_context": {"harness_type": "claude_code", "model": "claude-fable-5-2"}}
+    facts = {"model": "claude-code", "purpose": "review"}
+    assert compose_writer_line(row, facts) == "claude-code · claude-fable-5-2 · review"
+    # A row recorded before the model was stamped falls back to the identity.
+    assert compose_writer_line(_prov("claude_code"), {"model": "gpt-6-terra"}) == (
+        "claude-code · gpt-6-terra")
+
+
+def test_subagent_row_names_the_subagent_not_the_driver():
+    row = {"s22_context": {"harness_type": "claude_code", "model": "claude-haiku-5-5",
+                           "execution_scope": "subagent", "subagent_type": "scout"}}
+    driver = {"model": "claude-opus-5-5", "purpose": "review"}
+    assert compose_writer_line(row, driver) == (
+        "claude-code · subagent:scout · claude-haiku-5-5")
+
+
+def test_subagent_row_without_a_model_never_borrows_the_drivers():
+    row = {"s22_context": {"harness_type": "claude_code", "execution_scope": "subagent"}}
+    assert compose_writer_line(row, {"model": "claude-opus-5-5", "purpose": "review"}) == (
+        "claude-code · subagent")
+
+
+@pytest.mark.parametrize("context_source,builder", [
+    ("knowledge.store", "store"), ("knowledge.note", "note"),
+])
+def test_creation_paths_record_the_reported_model(context_source, builder):
+    """Both KG creation paths persist the call's runtime model and subagent scope."""
+    from src.provenance_context import build_s22_write_context
+
+    arguments = {
+        "summary": "x",
+        "runtime_provenance": {"model": {
+            "identifier": "claude-haiku-5-5", "source": "harness_reported",
+            "exact": True, "reporting_channel": "host_hook_payload"}},
+        "execution_scope": "subagent",
+        "subagent_type": "scout",
+    }
+    context = build_s22_write_context(
+        arguments, context_source=context_source, include_runtime_provenance=True)
+    assert context["model"] == "claude-haiku-5-5"
+    assert context["model_source"] == "harness_reported"
+    assert context["runtime_provenance"]["model"]["reporting_channel"] == "host_hook_payload"
+    assert context["execution_scope"] == "subagent"
+    assert context["subagent_type"] == "scout"
+
+
+def test_store_and_note_handlers_ask_for_runtime_provenance():
+    import inspect
+
+    from src.mcp_handlers.knowledge import mutation_helpers
+
+    for fn in (mutation_helpers._capture_store_provenance,
+               mutation_helpers._capture_note_provenance):
+        assert "include_runtime_provenance=True" in inspect.getsource(fn), fn.__name__
 
 
 def test_load_writer_facts_batches_and_fails_soft(monkeypatch):

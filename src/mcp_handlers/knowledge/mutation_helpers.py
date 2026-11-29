@@ -1088,6 +1088,10 @@ async def _capture_store_provenance(arguments: Dict[str, Any], agent_id: str) ->
             default_governance_mode="explicit",
             episode_fork_kind=episode_fork_kind,
             identity_lineage_fork=identity_lineage_fork,
+            # The model that made this write, as its harness reported it on
+            # the call (the governance plugin stamps it per tool call). Only
+            # creation records it: an edit must not rewrite who wrote a row.
+            include_runtime_provenance=True,
         )
         provenance = attach_s22_context(provenance, s22_context)
     except Exception as exc:
@@ -1647,6 +1651,7 @@ def _capture_note_provenance(
             default_governance_mode="explicit",
             episode_fork_kind=episode_fork_kind,
             identity_lineage_fork=identity_lineage_fork,
+            include_runtime_provenance=True,
         )
         return attach_s22_context(provenance, s22_context)
     except Exception as exc:

@@ -34,6 +34,12 @@ _STRING_FIELDS: dict[str, tuple[str, ...]] = {
     "task_type": ("task_type",),
     "parent_agent_id": ("parent_agent_id",),
     "spawn_reason": ("spawn_reason",),
+    # Where in the caller's process the write ran. A subagent's tool calls
+    # carry the driver's session and identity, so a row a subagent wrote
+    # names the driver; these say a subagent of this type ran it, and its
+    # runtime_provenance then names the subagent's model, not the driver's.
+    "execution_scope": ("execution_scope",),
+    "subagent_type": ("subagent_type",),
 }
 
 _ALIAS_TO_STRING_FIELD = {

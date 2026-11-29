@@ -30,9 +30,12 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
   the display label at write time (often auto-minted, such as
   `claude-cirwel#621308ab`). `writer` is a readable line, `harness · model ·
   purpose` (for example `claude-code · claude-opus-5-5 · review`), built at
-  read time from the row's write-time harness and the identity's declared
-  model and purpose; every part is self-declared and unverified, and parts
-  that are unknown are left out. `agent_id` is the identity to pass as
+  read time. The model is the one the row recorded when it was created (the
+  harness reports it per call), else the identity's declared model; harness
+  and purpose come from the row and the identity. A row written inside a
+  subagent reads `harness · subagent:<type> · model`, with the subagent's own
+  model or none. Every part is reported, not verified, and parts that are
+  unknown are left out. `agent_id` is the identity to pass as
   `agent_id_filter`. When a lean digest cannot fit all three, the identity
   gives way first, then `writer`, and `digest_attribution_omitted` says so; a
   details read always has the full identity.
