@@ -560,6 +560,11 @@ def _topical_agent_tags(tags: list | None) -> list:
     ]
 
 
+# Tight 250ms cap on the topical-tag query fallback inside check-in recall
+# (third leg after 1.0s semantic + 0.5s FTS fallback = 1.75s worst-case).
+_KG_TAG_FALLBACK_TIMEOUT = 0.25
+
+
 @enrichment(order=130, lite_safe=True)
 async def enrich_knowledge_surfacing(ctx: UpdateContext) -> None:
     """Surface up to 3 prior discoveries when the caller explicitly opts in.
@@ -592,12 +597,11 @@ async def enrich_knowledge_surfacing(ctx: UpdateContext) -> None:
             )
             if agent_tags:
                 from src.knowledge_graph import get_knowledge_graph
-                from . import enrichment_helpers
 
                 graph = await get_knowledge_graph()
                 tag_matches = await asyncio.wait_for(
                     graph.query(tags=agent_tags, status="open", limit=10),
-                    timeout=enrichment_helpers._KG_SEARCH_TIMEOUT,
+                    timeout=_KG_TAG_FALLBACK_TIMEOUT,
                 )
                 agent_tags_set = set(agent_tags)
                 scored = [
