@@ -462,6 +462,7 @@ def _memory_suggestions(payload: Dict[str, Any]) -> Optional[List[Dict[str, Any]
                 "type",
                 "status",
                 "retrieval_tier",
+                "match_source",
                 "last_activity_days",
                 "imported_memory",
                 "closure_class",
@@ -542,8 +543,10 @@ def _memory_suggestions(payload: Dict[str, Any]) -> Optional[List[Dict[str, Any]
                 value = item.get(field)
                 if value is not None:
                     suggestion["relevance"] = value
-                    suggestion["relevance_basis"] = (
-                        item.get("relevance_basis") or default_basis
+                    suggestion["relevance_basis"] = item.get("relevance_basis") or (
+                        "fts_fallback"
+                        if item.get("match_source") == "fts_fallback"
+                        else default_basis
                     )
                     break
             if "relevance" not in suggestion and item.get("relevance_basis"):
@@ -1693,9 +1696,12 @@ def build_experience_envelope(
     if reflection:
         envelope["reflection"] = reflection
 
+    explicit_memory_opt_in = (
+        canonical_name == "process_agent_update"
+        and _as_bool((arguments or {}).get("include_memory_suggestions"), default=False)
+    )
     suggestions_enabled = (
-        canonical_name != "process_agent_update"
-        or _as_bool((arguments or {}).get("include_memory_suggestions"), default=False)
+        canonical_name != "process_agent_update" or explicit_memory_opt_in
     )
     suggestions = _memory_suggestions(payload) if suggestions_enabled else None
     # When the full canonical discoveries list is about to go out under
@@ -1704,6 +1710,14 @@ def build_experience_envelope(
     # than serialize the same results twice.
     if suggestions and not (is_knowledge_search and include_raw):
         envelope["memory_suggestions"] = suggestions
+    elif explicit_memory_opt_in and not include_raw:
+        # Guaranteed on non-replay bounded (lean/compact/mirror/standard)
+        # sync_state envelopes when include_memory_suggestions=true so callers
+        # can distinguish an explicit 0-hit recall ([] — including <10-char
+        # check-in text with no topical tags or 0 results clearing the floor)
+        # from default omission. Omitted on checkpoint-only idempotent replays
+        # (_checkpoint_only_envelope) and response_mode='full' (include_raw).
+        envelope["memory_suggestions"] = []
     if retrieval_options:
         envelope["discovery_retrieval_options"] = _friendly_action_hint(
             retrieval_options
@@ -1714,6 +1728,7 @@ def build_experience_envelope(
         "resolution_notes_hint",
         "search_degraded",
         "search_degraded_message",
+        "knowledge_surfacing_degraded",
     ):
         value = source_payload.get(key)
         if value is not None:
@@ -1721,6 +1736,11 @@ def build_experience_envelope(
             # name the way next_action is routed (a knowledge(...) read is
             # reachable on the progressive surface only through use_tool).
             envelope[key] = _friendly_action_hint(value) if isinstance(value, str) else value
+    if source_payload.get("knowledge_surfacing_degraded") is True:
+        envelope["knowledge_surfacing_note"] = (
+            "Check-in memory lookup timed out or degraded; "
+            "call search_shared_memory(query='...') directly."
+        )
 
     hint = _recovery_hint(source_payload, coherence, risk)
     if hint:
