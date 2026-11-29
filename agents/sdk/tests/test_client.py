@@ -1115,12 +1115,10 @@ async def test_delegate_omits_unspecified_host_in_mcp_payload():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("requested_mode", ["receipt", " Receipt ", "AUTO"])
-async def test_checkin_receipt_mode_token_rebind_retry_requests_compact_to_capture_session(
-    requested_mode,
-):
-    """PATH 2.8 token-rebind retry escalates receipt/auto to compact so the
-    rebound client_session_id is present for _capture_identity (#3435 step 2)."""
+async def test_checkin_receipt_mode_recovers_on_path28_token_rebind():
+    """PATH 2.8 rebinds the existing client_session_id server-side and returns a
+    receipt with no client_session_id; checkin(response_mode='receipt') succeeds
+    and preserves the rebound session id (#3435 step 2)."""
     session = AsyncMock()
     session.call_tool = AsyncMock(
         side_effect=[
@@ -1136,24 +1134,26 @@ async def test_checkin_receipt_mode_token_rebind_retry_requests_compact_to_captu
                 {
                     "success": True,
                     "tool": "sync_state",
-                    "agent_uuid": "u-rebound",
-                    "client_session_id": "sid-rebound",
-                    "action_summary": {"action": "proceed"},
-                    "state_summary": {"action": "proceed", "risk_score": 0.12},
+                    "schema": "sync_state.receipt.v1",
+                    "action": "proceed",
+                    "risk_score": 0.12,
+                    "checkpoint": {"checkpoint_id": "cp-1", "seq": 1, "status": "accepted"},
                 }
             ),
         ]
     )
     client = make_client_with_session(session)
-    client.client_session_id = "sid-expired"
+    client.client_session_id = "agent-deb879b6-4ff"
     client.continuity_token = "tok-live"
 
-    res = await client.checkin("milestone", response_mode=requested_mode)
+    res = await client.checkin("milestone", response_mode="receipt")
     assert res.verdict == "proceed"
-    assert client.client_session_id == "sid-rebound"
+    assert res.risk == 0.12
+    assert client.client_session_id == "agent-deb879b6-4ff"
     first_args = session.call_tool.call_args_list[0].args[1]
     retry_args = session.call_tool.call_args_list[1].args[1]
-    assert first_args["response_mode"] == requested_mode
+    assert first_args["response_mode"] == "receipt"
     assert "continuity_token" not in first_args
-    assert retry_args["response_mode"] == "compact"
+    assert retry_args["response_mode"] == "receipt"
+    assert retry_args["client_session_id"] == "agent-deb879b6-4ff"
     assert retry_args["continuity_token"] == "tok-live"

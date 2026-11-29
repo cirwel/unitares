@@ -651,12 +651,6 @@ class GovernanceClient:
             if self.continuity_token and not args.get("continuity_token"):
                 retry_args = dict(args)
                 retry_args["continuity_token"] = self.continuity_token
-                # Receipt replies omit client_session_id; request 'compact' on
-                # this rare token-rebind retry so _capture_identity records the
-                # newly minted session binding (#3435 step 2).
-                mode_norm = str(retry_args.get("response_mode") or "").strip().lower()
-                if mode_norm in ("", "auto", "receipt"):
-                    retry_args["response_mode"] = "compact"
                 raw = await self.call_tool("sync_state", retry_args)
                 self._raise_for_tool_failure("sync_state", raw)
                 # Capture the rebound session so later calls this run ride it
