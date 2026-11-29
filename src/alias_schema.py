@@ -90,6 +90,10 @@ ALIAS_SCHEMA_KEEP = {
         # before this, linking needed describe_tool plus
         # use_tool(tool_name='knowledge', action='store'), about 10.6 KB.
         "response_to",
+        # Supersede a stale finding in one direct store_finding(...) call
+        # instead of FastMCP silently discarding `supersedes` and forcing a
+        # two-step describe_tool + use_tool(knowledge, action='store') fallback.
+        "supersedes",
     }),
     "update_finding": frozenset({
         "discovery_id",

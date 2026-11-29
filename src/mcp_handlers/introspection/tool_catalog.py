@@ -287,14 +287,19 @@ COMMON_PATTERNS: Dict[str, Dict[str, str]] = {
         "lineage": "start_session(force_new=true, parent_agent_id=\"<EXITED predecessor>\", spawn_reason=\"explicit\")  # only for a real handoff; a live parent is rejected",
     },
     "sync_state": {
-        "basic": "sync_state(response_text=\"Fixed bug\", complexity=0.3, confidence=0.9)",
-        "compact": "sync_state(response_text=\"Finished task\", complexity=0.5, response_mode=\"compact\")",
-        "diagnostic_mirror": "sync_state(response_text=\"Reviewing drift\", complexity=0.5, response_mode=\"mirror\")",
+        "basic": "sync_state(response_text=\"Fixed bug\", complexity=0.3, client_session_id=\"<your client_session_id>\")",
+        "forecast": "sync_state(response_text=\"Expect migration tests to pass\", complexity=0.5, confidence=0.8, client_session_id=\"<your client_session_id>\")  # pass confidence only for a real forecast graded later via record_result(prediction_id=...)",
+        "compact": "sync_state(response_text=\"Finished task\", complexity=0.5, response_mode=\"compact\", client_session_id=\"<your client_session_id>\")",
+        "diagnostic_mirror": "sync_state(response_text=\"Reviewing drift\", complexity=0.5, response_mode=\"mirror\", client_session_id=\"<your client_session_id>\")",
     },
     "check_working_state": {
-        "basic": "check_working_state()",
-        "standard": "check_working_state(verbosity=\"standard\")",
-        "full": "check_working_state(verbosity=\"full\")",
+        "basic": "check_working_state(client_session_id=\"<your client_session_id>\")  # pass client_session_id; a bare call returns unbound",
+        "standard": "check_working_state(verbosity=\"standard\", client_session_id=\"<your client_session_id>\")",
+        "full": "check_working_state(verbosity=\"full\", client_session_id=\"<your client_session_id>\")",
+    },
+    "store_finding": {
+        "basic": "store_finding(summary=\"Root cause found\", discovery_type=\"bug_found\", tags=[\"topic\"], client_session_id=\"<your client_session_id>\")",
+        "supersede": "store_finding(summary=\"Corrected diagnosis\", supersedes=\"<prior discovery_id>\", tags=[\"topic\"], client_session_id=\"<your client_session_id>\")",
     },
     "search_shared_memory": {
         "by_query": "search_shared_memory(query=\"identity continuity\", limit=5)",
@@ -390,7 +395,7 @@ def getting_started_path() -> List[Dict[str, Any]]:
         {
             "step": 2,
             "tool": "sync_state",
-            "call": "sync_state(response_text='what changed', complexity=0.5)",
+            "call": "sync_state(response_text='what changed', complexity=0.5, client_session_id='<your client_session_id>')",
             "canonical_tool": "process_agent_update",
             "implementation_tool": "process_agent_update",
             "why": "Record meaningful work and receive a governance verdict.",
@@ -398,7 +403,7 @@ def getting_started_path() -> List[Dict[str, Any]]:
         {
             "step": 3,
             "tool": "check_working_state",
-            "call": "check_working_state()",
+            "call": "check_working_state(client_session_id='<your client_session_id>')",
             "canonical_tool": "get_governance_metrics",
             "implementation_tool": "get_governance_metrics",
             "why": "Inspect current EISV state without mutating history.",

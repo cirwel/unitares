@@ -1129,8 +1129,8 @@ async def execute_locked_update(ctx: UpdateContext) -> Optional[Sequence[TextCon
             return success_response(strict_identity_refusal_payload(
                 "process_agent_update",
                 hint=(
-                    "Agent is not registered. Call start_session() first to "
-                    "mint identity, then retry the update."
+                    "Agent is not registered. Call start_session(force_new=true) first to "
+                    "mint identity, then retry the update with the returned client_session_id."
                 ),
             ))
 
