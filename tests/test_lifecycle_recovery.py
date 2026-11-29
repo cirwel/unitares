@@ -939,8 +939,13 @@ class TestDetectStuckAgentsAutoRecover:
         return server
 
     @pytest.mark.asyncio
-    async def test_auto_recover_safe_paused_agent(self, server):
-        """Auto-resume uses risk/void even when legacy C(V) is low."""
+    async def test_sweep_never_lifts_a_durable_pause(self, server):
+        """The sweep does not resume a paused agent, even a safe one.
+
+        Detection admits only active agents, and the branch that once set a
+        paused agent active (in memory only, reverted on reload) is gone.
+        Forcing a paused agent through detection must leave it paused.
+        """
         old = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
         meta = make_agent_meta(status="paused", last_update=old, total_updates=5)
         meta.created_at = old
@@ -957,15 +962,14 @@ class TestDetectStuckAgentsAutoRecover:
              patch_agent_storage() as mock_storage:
             mock_storage.update_agent = AsyncMock()
             mock_storage.persist_runtime_state = AsyncMock()
-            # Mock the leave_note to prevent KG errors
             with patch("src.mcp_handlers.lifecycle.handlers.handle_leave_note", new_callable=AsyncMock, create=True):
                 from src.mcp_handlers.lifecycle.handlers import handle_detect_stuck_agents
                 result = await handle_detect_stuck_agents({"auto_recover": True})
                 data = _parse(result)
-                assert data["summary"]["total_stuck"] >= 1
-                assert len(data["recovered"]) >= 1
-                assert data["recovered"][0]["action"] == "auto_resumed"
-                assert meta.status == "active"
+                assert not any(
+                    r.get("action") == "auto_resumed" for r in data.get("recovered", [])
+                )
+                assert meta.status == "paused"
 
     @pytest.mark.asyncio
     async def test_auto_recover_unresponsive_triggers_dialectic(self, server):

@@ -25,7 +25,7 @@ from src.agent_monitor_state import monitors, save_monitor_state, save_monitor_s
 from src.agent_identity_auth import verify_agent_ownership
 from src.agent_metadata_persistence import load_metadata_async
 from src.perf_monitor import record_ms as _perf_record_ms
-from src.loop_rules import LoopWindow, evaluate_loop_rules
+from src.loop_rules import LoopWindow, evaluate_loop_rules, to_utc
 from src.mcp_handlers.lifecycle.recovery_policy import read_risk_authority, render_risk
 from src.cold_start_risk_confirmation import (
     CIRCUIT_BREAKER_DURABLE_EFFECT,
@@ -91,9 +91,11 @@ def apply_policy_actuation_posture(
     non-coercive guidance and cannot create a pause token or lifecycle hold.
 
     Returns ``True`` only when the compatibility posture authorizes the caller
-    to apply a policy-requested circuit breaker. Explicit operator/security
-    holds, authentication failures, archive state, and rapid-loop cooldowns do
-    not pass through this resolver and remain authoritative.
+    to apply a policy-requested circuit breaker. Authentication failures and
+    archive state do not pass through this resolver and refuse in both
+    postures. Rapid-loop cooldowns refuse only under enforce; under observe a
+    detected loop is recorded and returned as advice
+    (``validate_update_admission_async``).
     """
     posture = posture or policy_actuation_posture()
     if posture not in _POLICY_ACTUATION_MODES:
@@ -265,8 +267,8 @@ def _within_recovery_grace(meta, now: datetime) -> bool:
     if not recovery_attempt_at:
         return False
     try:
-        recovery_time = datetime.fromisoformat(recovery_attempt_at)
-        return (now - recovery_time).total_seconds() < 120.0
+        recovery_time = to_utc(recovery_attempt_at)
+        return (to_utc(now) - recovery_time).total_seconds() < 120.0
     except (ValueError, TypeError):
         return False
 
@@ -275,7 +277,7 @@ def _recent_rapid_timestamps(values: list[str], now: datetime) -> list[str]:
     recent = []
     for value in values:
         try:
-            if (now - datetime.fromisoformat(value)).total_seconds() <= 30.0:
+            if (to_utc(now) - to_utc(value)).total_seconds() <= 30.0:
                 recent.append(value)
         except (ValueError, TypeError):
             continue
@@ -310,15 +312,16 @@ def detect_loop_pattern(agent_id: str) -> tuple[bool, str]:
 
     meta = agent_metadata[agent_id]
     if meta.loop_cooldown_until:
-        cooldown_until = datetime.fromisoformat(meta.loop_cooldown_until)
-        if datetime.now() < cooldown_until:
-            remaining = (cooldown_until - datetime.now()).total_seconds()
+        cooldown_until = to_utc(meta.loop_cooldown_until)
+        now_utc = datetime.now(timezone.utc)
+        if now_utc < cooldown_until:
+            remaining = (cooldown_until - now_utc).total_seconds()
             return True, f"Loop cooldown active. Wait {remaining:.1f}s before retrying."
 
     if len(meta.recent_update_timestamps) < 3:
         return False, ""
 
-    now = datetime.now()
+    now = datetime.now(timezone.utc)
     timestamps = meta.recent_update_timestamps[-10:]
     decisions = meta.recent_decisions[-10:]
     tags = {tag.lower() for tag in (getattr(meta, "tags", None) or [])}
@@ -480,6 +483,29 @@ async def validate_update_admission_async(
     _t_loop = time.perf_counter()
     is_loop, loop_reason = await loop.run_in_executor(None, detect_loop_pattern, agent_id)
     _perf_record_ms("ode.loop_detect_ms", (time.perf_counter() - _t_loop) * 1000.0)
+    if is_loop and posture == "observe":
+        # Under observe a loop pattern is advice, not a refusal: record the
+        # incident (telemetry, and what enrich_warnings returns to the agent)
+        # and let the check-in through. No cooldown is set.
+        meta = agent_metadata[agent_id]
+        if "Loop cooldown active" not in loop_reason:
+            if not hasattr(meta, 'loop_incidents') or meta.loop_incidents is None:
+                meta.loop_incidents = []
+            meta.loop_incidents.append({
+                'detected_at': datetime.now(timezone.utc).isoformat(),
+                'reason': loop_reason,
+                'cooldown_seconds': 0,
+                'advisory': True,
+                'timestamp_history': meta.recent_update_timestamps.copy() if meta.recent_update_timestamps else [],
+            })
+            if len(meta.loop_incidents) > 20:
+                meta.loop_incidents = meta.loop_incidents[-20:]
+            logger.info(
+                "Loop pattern for agent '%s' recorded as advice (observe): %s",
+                agent_id, loop_reason,
+            )
+        is_loop = False
+
     if is_loop:
         meta = agent_metadata[agent_id]
 
@@ -502,14 +528,14 @@ async def validate_update_admission_async(
         else:
             cooldown_seconds = 30
 
-        cooldown_until = datetime.now() + timedelta(seconds=cooldown_seconds)
+        cooldown_until = datetime.now(timezone.utc) + timedelta(seconds=cooldown_seconds)
         meta.loop_cooldown_until = cooldown_until.isoformat()
 
         if not hasattr(meta, 'loop_incidents') or meta.loop_incidents is None:
             meta.loop_incidents = []
 
         incident = {
-            'detected_at': datetime.now().isoformat(),
+            'detected_at': datetime.now(timezone.utc).isoformat(),
             'reason': loop_reason,
             'cooldown_seconds': cooldown_seconds,
             'timestamp_history': meta.recent_update_timestamps.copy() if meta.recent_update_timestamps else []
@@ -520,14 +546,14 @@ async def validate_update_admission_async(
             meta.loop_incidents = meta.loop_incidents[-20:]
 
         if not meta.loop_detected_at:
-            meta.loop_detected_at = datetime.now().isoformat()
+            meta.loop_detected_at = datetime.now(timezone.utc).isoformat()
             meta.add_lifecycle_event("loop_detected", loop_reason)
             logger.warning(f"⚠️  Loop detected for agent '{agent_id}': {loop_reason} (cooldown: {cooldown_seconds}s)")
         else:
             incident_count = len(meta.loop_incidents)
             logger.warning(f"⚠️  Loop incident #{incident_count} for agent '{agent_id}': {loop_reason} (cooldown: {cooldown_seconds}s)")
 
-        cooldown_time_str = cooldown_until.strftime('%Y-%m-%d %H:%M:%S')
+        cooldown_time_str = cooldown_until.strftime('%Y-%m-%d %H:%M:%S UTC')
 
         recovery_tools = []
         if cooldown_seconds <= 5:
@@ -544,13 +570,12 @@ async def validate_update_admission_async(
         if len(recovery_tools) > 1:
             recovery_guidance += f"- Use {recovery_tools[1]} to get peer assistance\n"
         recovery_guidance += (
-            f"\n💡 Tip: These recovery tools can help you get unstuck faster. "
-            f"See AI_ASSISTANT_GUIDE.md for details."
+            "\n💡 self_recovery(action='check') lists your options."
         )
 
         raise ValueError(
             f"Self-monitoring loop detected: {loop_reason}. "
-            f"Updates blocked for {cooldown_seconds} seconds to prevent system crash. "
+            f"Under the enforce posture check-ins are refused for {cooldown_seconds} seconds. "
             f"Cooldown until: {cooldown_time_str} ({cooldown_seconds}s remaining)"
             + recovery_guidance
         )
@@ -755,8 +780,8 @@ async def execute_admitted_update_async(
 
         # Clear cooldown if it has passed
         if meta is not None and meta.loop_cooldown_until:
-            cooldown_until = datetime.fromisoformat(meta.loop_cooldown_until)
-            if datetime.now() >= cooldown_until:
+            cooldown_until = to_utc(meta.loop_cooldown_until)
+            if datetime.now(timezone.utc) >= cooldown_until:
                 meta.loop_cooldown_until = None
 
         eisv_instrument.advance(monitor)
@@ -885,8 +910,10 @@ async def _safety_net_resume(agent_id: str, reason: str) -> None:
 
     Thresholds mirror the fallback recovery path: risk < 0.60 and no active
     void. Legacy coherence remains diagnostic C(V) context and cannot authorize
-    or deny recovery. If the agent isn't safe, it stays paused for the
-    stuck-agent detector to pick up on its next sweep.
+    or deny recovery. If the agent isn't safe, it stays paused. The stuck-agent
+    sweep does not lift pauses (its detection admits only active agents); the
+    hold ends by expiry (pause_ttl), self_recovery, a dialectic review, or
+    operator_resume_agent.
     """
     try:
         meta = agent_metadata.get(agent_id)

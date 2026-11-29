@@ -313,8 +313,9 @@ def enrich_warnings(ctx: UpdateContext) -> None:
         ctx.loop_info = None
         if ctx.meta and hasattr(ctx.meta, 'loop_cooldown_until') and ctx.meta.loop_cooldown_until:
             try:
-                cooldown_until = datetime.fromisoformat(ctx.meta.loop_cooldown_until)
-                now = datetime.now()
+                from src.loop_rules import to_utc
+                cooldown_until = to_utc(ctx.meta.loop_cooldown_until)
+                now = datetime.now(timezone.utc)
                 if now < cooldown_until:
                     remaining_seconds = (cooldown_until - now).total_seconds()
                     ctx.loop_info = {
@@ -325,6 +326,30 @@ def enrich_warnings(ctx: UpdateContext) -> None:
                 else:
                     ctx.meta.loop_cooldown_until = None
             except (ValueError, TypeError, AttributeError):
+                pass
+        if ctx.loop_info is None and ctx.meta is not None:
+            # Under observe a loop pattern is recorded as advice and the
+            # check-in proceeds; give the agent back what was noticed.
+            try:
+                from src.loop_rules import to_utc
+                incidents = getattr(ctx.meta, 'loop_incidents', None) or []
+                last = incidents[-1] if incidents else None
+                if isinstance(last, dict) and last.get('advisory'):
+                    age = (
+                        datetime.now(timezone.utc) - to_utc(last['detected_at'])
+                    ).total_seconds()
+                    if age <= 60.0:
+                        ctx.loop_info = {
+                            "active": False,
+                            "advisory": True,
+                            "reason": last.get('reason'),
+                            "message": (
+                                f"Loop pattern noticed: {last.get('reason')}. "
+                                "Under the observe posture this is advice; "
+                                "nothing was refused."
+                            ),
+                        }
+            except (ValueError, TypeError, AttributeError, KeyError):
                 pass
 
         # Default agent_id warning

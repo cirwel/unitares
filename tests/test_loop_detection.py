@@ -515,3 +515,56 @@ class TestAutoInitiateDialecticRecovery:
         assert meta.paused_at == pause_token
         persist.assert_not_awaited()
         resume.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Timezone-aware timestamps (what production writes)
+# ---------------------------------------------------------------------------
+
+
+class TestAwareTimestamps:
+    """Production stores check-in timestamps timezone-aware. Until 2026-11-28
+    the detector subtracted them from a naive clock, the TypeError was
+    swallowed, and the rapid-fire and proceed-loop rules never fired. The
+    helpers above build naive timestamps, which hid it."""
+
+    @staticmethod
+    def _aware_spaced(count: int, spacing_seconds: float) -> list[str]:
+        from datetime import timezone
+
+        now = datetime.now(timezone.utc)
+        start = now - timedelta(seconds=spacing_seconds * (count - 1))
+        return [(start + timedelta(seconds=i * spacing_seconds)).isoformat() for i in range(count)]
+
+    def _detect(self, meta):
+        with (
+            patch("src.agent_loop_detection.agent_metadata", {"test-agent": meta}),
+            patch("src.agent_process_mgmt.SERVER_START_TIME", datetime.now() - timedelta(hours=1)),
+        ):
+            from src.agent_loop_detection import detect_loop_pattern
+            return detect_loop_pattern("test-agent")
+
+    def test_rapid_fire_fires_on_aware_timestamps(self):
+        meta = _make_metadata(
+            recent_timestamps=self._aware_spaced(3, 0.1),
+            recent_decisions=["proceed"] * 3,
+        )
+        is_loop, reason = self._detect(meta)
+        assert is_loop, reason
+        assert "Rapid-fire" in reason
+
+    def test_proceed_loop_fires_on_aware_timestamps(self):
+        meta = _make_metadata(
+            recent_timestamps=self._aware_spaced(10, 20),
+            recent_decisions=["proceed"] * 10,
+        )
+        is_loop, reason = self._detect(meta)
+        assert is_loop, reason
+        assert "Decision loop" in reason
+
+    def test_mixed_naive_and_aware_timestamps_compare(self):
+        from src.loop_rules import to_utc
+
+        aware = self._aware_spaced(1, 1)[0]
+        naive_local = datetime.now().isoformat()
+        assert abs((to_utc(aware) - to_utc(naive_local)).total_seconds()) < 5

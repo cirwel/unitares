@@ -924,14 +924,13 @@ async def _try_recover_agent(stuck: dict, note_cooldown_minutes: float) -> list:
             if not meta:
                 return results
 
-            if meta.status in ["paused", "waiting_input"]:
-                meta.status = "active"
-                meta.paused_at = None
-                # Clear loop detector state to prevent immediate re-pause
-                from .self_recovery import clear_loop_detector_state
-                clear_loop_detector_state(meta)
-                results.append({"agent_id": agent_id, "action": "auto_resumed", "reason": stuck["reason"]})
-            elif meta.status == "active":
+            # Detection admits only active agents (_detect_stuck_agents skips
+            # every other status), so the sweep never lifts a durable pause.
+            # An earlier branch here set a paused agent active in memory only,
+            # which the next reload reverted; it was unreachable and is gone.
+            # Pauses end by expiry (pause_ttl), self_recovery, a dialectic
+            # review, or operator_resume_agent.
+            if meta.status == "active":
                 results.extend(await _handle_safe_active_agent(
                     agent_id, meta, stuck, risk_score, coherence, void_active, note_cooldown_minutes
                 ))
