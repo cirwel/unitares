@@ -142,7 +142,8 @@ than a freeze: a change lands once its PR records the instrument-change time
   [decision record](proposals/archive/federation-trust-decisions-2026-09-25.md)
   (and its 2026-10-19 addendum)
   and [`docs/SCOPE_AND_THREAT_MODEL.md`](SCOPE_AND_THREAT_MODEL.md).
-- Broader policy enforcement or efficacy claims.
+- Efficacy claims for policy actuation, and any change to the default
+  `observe` posture (default since v4.0.0, #3131; `enforce` stays opt-in).
 - Stabilization commitments for a 1.0 server/API surface.
 
 ## Standing non-goals

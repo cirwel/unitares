@@ -1000,6 +1000,18 @@ _CONTESTED_CLAIMS: list[tuple[re.Pattern, str]] = [
         "EDITORIAL.md",
     ),
     (
+        re.compile(
+            r"Governed pauses are delivered"
+            r"|UNITARES governs any agent that checks in"
+            r"|self-hosted accountability infrastructure for operators running",
+            re.IGNORECASE,
+        ),
+        "corrected: since v4.0.0 (#3131) the default policy-actuation posture is "
+        "observe, so a pause is recorded, not delivered, unless an operator opts "
+        "into enforce; the old operator-first definition left the README in "
+        "#3380; see INTERFACE_CONTRACT.md, the glossary and the registry",
+    ),
+    (
         re.compile(r"that argument has a measured failure rate", re.IGNORECASE),
         "corrected: a static hint inventory has no observed failure-rate "
         "denominator; review caller/profile reachability and severity separately",

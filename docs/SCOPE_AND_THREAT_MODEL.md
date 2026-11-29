@@ -26,8 +26,10 @@ execution loop, and communicates with peers through its own transport or A2A.
 Nothing in UNITARES replicates state across independent servers.
 
 **Not designed for** teams that can't instrument their agent loop: automatic
-onboarding, check-ins, and policy actuation require host integration beyond
-connecting an MCP client.
+onboarding and check-ins require host integration beyond connecting an MCP
+client. Policy actuation additionally requires an operator to opt into the
+`enforce` posture; under the default `observe` posture a pause recommendation
+is recorded and no check-in is held.
 
 ### EISV scope: check-in count, not duration
 
@@ -234,8 +236,11 @@ them all arrive through agent-authored diffs. That is a second channel to the sa
 effect, and it is cheaper than runtime evasion: a monitored process does not need
 to fool the instrument if it can edit the instrument. The leverage is concrete —
 the `gap_suppress` cadence window downgraded 195 of 218 recorded pauses (89.4%) in
-the 2026-08-06 audit, so widening one constant disarms most of the enforcement
-surface in a one-line diff with a plausible performance rationale. **No instance of
+the 2026-08-06 audit, so under the `enforce` posture (the default before
+v4.0.0; opt-in since) widening one constant disarms most of the enforcement
+surface in a one-line diff with a plausible performance rationale. Under the
+default `observe` posture the same constants still shape the recorded
+recommendations that agents and operators read. **No instance of
 this is known and nothing here implies intent; the claim is structural.** The
 control was a human merge gate for exactly these PRs: from 2026-09-27 the
 merge queue landed most PRs on their owning agent's `approved-to-merge`
