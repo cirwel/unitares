@@ -554,11 +554,16 @@ class PostgresBackend(
             async def __aexit__(ctx_self, exc_type, exc_val, exc_tb):
                 try:
                     if exc_type is not None:
+                        ctx_self.backend._discard_age_prepared_conn(ctx_self.conn)
                         await ctx_self._txn.rollback()
                     else:
                         await ctx_self._txn.commit()
-                except Exception as e:
-                    logger.warning(f"Transaction cleanup error: {e}")
+                except BaseException as e:
+                    ctx_self.backend._discard_age_prepared_conn(ctx_self.conn)
+                    if isinstance(e, Exception):
+                        logger.warning(f"Transaction cleanup error: {e}")
+                    else:
+                        raise
                 finally:
                     # Release connection back to pool
                     await ctx_self._acquire_ctx.__aexit__(exc_type, exc_val, exc_tb)

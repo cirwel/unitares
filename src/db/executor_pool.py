@@ -149,12 +149,14 @@ class _Transaction:
         raw_txn: Any,
         loop: asyncio.AbstractEventLoop,
         *,
+        owner_conn: Any | None = None,
         dispatch_lock: threading.RLock | threading.Lock | None = None,
         is_accepting: Any | None = None,
         inflight: set[tuple[concurrent.futures.Future[Any], Any]] | None = None,
     ):
         self._raw = raw_txn
         self._loop = loop
+        self._owner_conn = owner_conn
         self._dispatch_kwargs = {
             "dispatch_lock": dispatch_lock,
             "is_accepting": is_accepting,
@@ -167,11 +169,18 @@ class _Transaction:
         )
 
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> Any:
-        return await _await_on_loop(
-            lambda: self._raw.__aexit__(exc_type, exc_val, exc_tb),
-            self._loop,
-            **self._dispatch_kwargs,
-        )
+        if exc_type is not None and self._owner_conn is not None:
+            self._owner_conn._txn_rollback_seq += 1
+        try:
+            return await _await_on_loop(
+                lambda: self._raw.__aexit__(exc_type, exc_val, exc_tb),
+                self._loop,
+                **self._dispatch_kwargs,
+            )
+        except BaseException:
+            if self._owner_conn is not None:
+                self._owner_conn._txn_rollback_seq += 1
+            raise
 
     async def start(self) -> Any:
         return await _await_on_loop(
@@ -184,6 +193,8 @@ class _Transaction:
         )
 
     async def rollback(self) -> Any:
+        if self._owner_conn is not None:
+            self._owner_conn._txn_rollback_seq += 1
         return await _await_on_loop(
             lambda: self._raw.rollback(), self._loop, **self._dispatch_kwargs
         )
@@ -203,6 +214,7 @@ class _Connection:
     ):
         self._raw = raw_conn
         self._loop = loop
+        self._txn_rollback_seq: int = 0
         self._dispatch_kwargs = {
             "dispatch_lock": dispatch_lock,
             "is_accepting": is_accepting,
@@ -251,6 +263,7 @@ class _Connection:
         return _Transaction(
             self._raw.transaction(*args, **kwargs),
             self._loop,
+            owner_conn=self,
             **self._dispatch_kwargs,
         )
 

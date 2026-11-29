@@ -6,7 +6,7 @@ import json
 import re
 import secrets
 from typing import Any, Dict, List, Optional
-from weakref import WeakSet
+from weakref import WeakKeyDictionary
 
 from src.logging_utils import get_logger
 
@@ -23,22 +23,33 @@ class GraphMixin:
     _graph_exists_confirmed: bool = False
     _is_superuser_cached: Optional[bool] = None
 
+    @staticmethod
+    def _conn_rollback_seq(conn: Any) -> int:
+        d = getattr(conn, "__dict__", None)
+        if isinstance(d, dict):
+            seq = d.get("_txn_rollback_seq", 0)
+            return seq if isinstance(seq, int) else 0
+        return 0
+
     def _is_age_conn_prepared(self, conn: Any) -> bool:
         prepared = getattr(self, "_age_prepared_conns", None)
         if prepared is None:
             return False
         try:
-            return conn in prepared
+            seq = prepared.get(conn)
         except TypeError:
             return False
+        if seq is None:
+            return False
+        return seq == self._conn_rollback_seq(conn)
 
     def _mark_age_conn_prepared(self, conn: Any) -> None:
         prepared = getattr(self, "_age_prepared_conns", None)
         if prepared is None:
-            prepared = WeakSet()
+            prepared = WeakKeyDictionary()
             self._age_prepared_conns = prepared
         try:
-            prepared.add(conn)
+            prepared[conn] = self._conn_rollback_seq(conn)
         except TypeError:
             pass
 
@@ -50,7 +61,7 @@ class GraphMixin:
             prepared.clear()
             return
         try:
-            prepared.discard(conn)
+            prepared.pop(conn, None)
         except TypeError:
             pass
 
@@ -399,6 +410,12 @@ class GraphMixin:
         async with self.acquire() as pooled_conn:
             return await self._run_cypher_on_conn(pooled_conn, cypher, params, external_conn=False)
 
+    @staticmethod
+    def _is_unprepared_age_error(error: Exception) -> bool:
+        """Detect missing AGE search_path/LOAD state (e.g. after subtransaction rollback)."""
+        message = str(error).lower()
+        return ("cypher" in message or "agtype" in message) and "does not exist" in message
+
     async def _run_cypher_on_conn(
         self,
         conn,
@@ -406,15 +423,17 @@ class GraphMixin:
         params: Optional[Dict[str, Any]],
         *,
         _allow_repair: bool = True,
+        _allow_reprepare: bool = True,
         external_conn: bool = False,
     ) -> List[Dict[str, Any]]:
         """Execute a Cypher query on a specific connection."""
+        was_prepared = self._is_age_conn_prepared(conn)
         try:
             # Skip redundant LOAD + SET round-trips when this exact connection
             # has already been prepared during the current checkout/transaction.
             # Pooled connections are discarded from _age_prepared_conns on release
-            # because asyncpg runs RESET ALL when returning a connection to the pool.
-            if not self._is_age_conn_prepared(conn):
+            # and on transaction/savepoint rollback.
+            if not was_prepared:
                 await self._prepare_age_connection(conn)
                 self._mark_age_conn_prepared(conn)
             await self._ensure_age_graph_exists(conn, external_conn=external_conn)
@@ -427,6 +446,18 @@ class GraphMixin:
 
         except Exception as e:
             self._discard_age_prepared_conn(conn)
+            if was_prepared and _allow_reprepare and self._is_unprepared_age_error(e):
+                try:
+                    return await self._run_cypher_on_conn(
+                        conn,
+                        cypher,
+                        params,
+                        _allow_repair=_allow_repair,
+                        _allow_reprepare=False,
+                        external_conn=external_conn,
+                    )
+                except Exception:
+                    raise e
             if self._is_column_arity_error(e):
                 # Do NOT log the query text — a caller-built cypher can carry
                 # inline sensitive literals (clear-text-logging). The message is
@@ -451,6 +482,9 @@ class GraphMixin:
                         external_conn=external_conn,
                     )
             logger.error(f"Cypher query failed: {e}")
+            raise
+        except BaseException:
+            self._discard_age_prepared_conn(conn)
             raise
 
     # Maximum character length for a single string parameter. Keep this above

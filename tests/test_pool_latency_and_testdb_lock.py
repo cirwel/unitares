@@ -159,7 +159,10 @@ def test_request_touches_live_postgres_skips_pure_unit_tests():
     )
     assert _request_touches_live_postgres(audit_unit_req) is False
 
-    # Direct string-constant DSN test inside test_audit_volume_route must return True
+    # Live test inside test_audit_volume_route uses central TEST_DB_URL and returns True
+    audit_src = (PROJECT_ROOT / "tests" / "test_audit_volume_route.py").read_text()
+    assert "from tests.test_db_utils import TEST_DB_URL" in audit_src
+    assert "5432/governance_test" not in audit_src
     audit_live_req = SimpleNamespace(
         fixturenames=[],
         node=SimpleNamespace(
@@ -170,6 +173,21 @@ def test_request_touches_live_postgres_skips_pure_unit_tests():
         module=test_audit_volume_route,
     )
     assert _request_touches_live_postgres(audit_live_req) is True
+
+    # Any test with an inline literal governance_test DSN constant also returns True
+    def _inline_literal_dsn():
+        return "postgresql://postgres:postgres@localhost:5432/governance_test"
+
+    literal_dsn_req = SimpleNamespace(
+        fixturenames=[],
+        node=SimpleNamespace(
+            nodeid="tests/test_inline_dsn.py::test_literal",
+            path=PROJECT_ROOT / "tests" / "test_inline_dsn.py",
+            obj=_inline_literal_dsn,
+        ),
+        module=types.ModuleType("fake_inline_dsn_mod"),
+    )
+    assert _request_touches_live_postgres(literal_dsn_req) is True
 
     live_request = SimpleNamespace(
         fixturenames=["live_postgres_backend"],
@@ -921,6 +939,80 @@ async def test_graph_mixin_caches_conn_prep_and_handles_non_weakref_conn():
     slotted = _SlottedConn()
     assert await backend.graph_query("RETURN 1", conn=slotted) == [1]
     assert slotted.executes == 2
+
+
+@pytest.mark.asyncio
+async def test_transaction_rollback_and_subtransaction_evict_age_prepared_conn():
+    from src.db.executor_pool import _Connection
+    from src.db.postgres_backend import PostgresBackend
+
+    backend = PostgresBackend()
+    backend._graph_exists_confirmed = True
+
+    conn = AsyncMock()
+    conn.fetchval = AsyncMock(return_value=False)
+    conn.fetch = AsyncMock(return_value=[{"result": "1"}])
+    raw_txn = MagicMock()
+    raw_txn.start = AsyncMock()
+    raw_txn.commit = AsyncMock()
+    raw_txn.rollback = AsyncMock()
+    conn.transaction = MagicMock(return_value=raw_txn)
+
+    # Stub acquire() without _AcquireContext's release-time eviction so we prove
+    # PostgresBackend.transaction() itself evicts _age_prepared_conns on rollback.
+    class _NoEvictAcquire:
+        async def __aenter__(self):
+            return conn
+
+        async def __aexit__(self, exc_type, exc_val, exc_tb):
+            return False
+
+    backend.acquire = lambda timeout=None: _NoEvictAcquire()
+
+    with pytest.raises(RuntimeError, match="boom"):
+        async with backend.transaction() as tx_conn:
+            await backend.graph_query("RETURN 1", conn=tx_conn)
+            assert backend._is_age_conn_prepared(tx_conn) is True
+            raise RuntimeError("boom")
+
+    raw_txn.rollback.assert_awaited_once()
+    assert backend._is_age_conn_prepared(conn) is False
+
+    # Nested savepoint rollback on ExecutorPool._Connection invalidates prep state
+    # while the outer connection remains checked out.
+    loop = asyncio.get_running_loop()
+    raw_inner_txn = MagicMock()
+    raw_inner_txn.__aenter__ = AsyncMock(return_value=raw_inner_txn)
+    raw_inner_txn.__aexit__ = AsyncMock(return_value=False)
+    raw_conn = MagicMock()
+    raw_conn.fetchval = AsyncMock(return_value=False)
+    raw_conn.execute = AsyncMock()
+    raw_conn.fetch = AsyncMock(return_value=[{"result": "1"}])
+    raw_conn.transaction = MagicMock(return_value=raw_inner_txn)
+
+    exec_conn = _Connection(raw_conn, loop)
+    with pytest.raises(ValueError, match="abort-savepoint"):
+        async with exec_conn.transaction():
+            await backend.graph_query("RETURN 1", conn=exec_conn)
+            assert backend._is_age_conn_prepared(exec_conn) is True
+            raise ValueError("abort-savepoint")
+
+    assert backend._is_age_conn_prepared(exec_conn) is False
+    await backend.graph_query("RETURN 1", conn=exec_conn)
+    assert raw_conn.execute.await_count == 4  # Re-ran LOAD 'age' + SET search_path
+
+    # Raw connection whose search_path was manually reset self-heals on cypher/agtype error
+    backend._mark_age_conn_prepared(conn)
+    conn.execute.reset_mock()
+    conn.fetch = AsyncMock(
+        side_effect=[
+            RuntimeError('type "agtype" does not exist'),
+            [{"result": "1"}],
+        ]
+    )
+    assert await backend.graph_query("RETURN 1", conn=conn) == [1]
+    assert conn.execute.await_count == 2
+    assert backend._is_age_conn_prepared(conn) is True
 
 
 @pytest.mark.asyncio
