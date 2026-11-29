@@ -230,9 +230,10 @@ describe("zero private vocabulary on default overview", () => {
 
     const visibleText = doc.body.textContent;
     const tooltips = [...doc.querySelectorAll("[title]")].map((el) => el.getAttribute("title")).join(" ");
-    const combined = `${visibleText} ${tooltips}`;
+    const pillLiterals = [...appSource.matchAll(/livePill\.title\s*=\s*"([^"]+)"/g)].map((m) => m[1]).join(" ");
+    const combined = `${visibleText} ${tooltips} ${pillLiterals}`;
     expect(combined).not.toMatch(/\b(eisv|basins?|dialectic|coh|coherence|void|ode_fallback|legacy_tanh_v)\b/i);
-    expect(appSource).not.toContain("Live event stream (/ws/eisv)");
+    expect(pillLiterals).toContain("Live event stream");
     expect(doc.querySelector('#pulseDetail a[href="#eisv"]')?.textContent).toContain("State telemetry");
     expect(doc.querySelector('nav a[data-section="dialectic"]')?.textContent).toBe("Reviews");
     expect(doc.querySelector('nav a[data-section="eisv"]')?.textContent).toBe("State");
