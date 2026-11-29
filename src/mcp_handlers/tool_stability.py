@@ -217,9 +217,8 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
     "search_shared_memory": ToolAlias(
         old_name="search_shared_memory", new_name="knowledge", reason="intuitive_alias",
         migration_note=(
-            "Search shared memory (the knowledge graph) before you write, or "
-            "pass discovery_id (omit query) to open one record's full details; "
-            "to add a finding use store_finding.\n\n"
+            "Search shared memory (the knowledge graph) before you write; to "
+            "add a finding use store_finding.\n\n"
             "Searches the cross-agent knowledge graph. Archived and cold rows "
             "appear only when you set status or include_archived / include_cold, "
             "or when a query finds under 3 other rows; resolved and closed ones "

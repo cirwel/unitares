@@ -54,13 +54,18 @@ _RELATED_DISCOVERY_RELEVANCE_FLOOR = 0.1
 #   3. Novelty — session-scoped dedup (Redis) so a given discovery is surfaced
 #      at most once per session; what reaches the agent is always new to it.
 _KG_PROACTIVE_FLOOR = 0.35
-# KG-search timeout for opt-in check-in recall and mirror-signals enrichment.
+# KG-search timeout legs for opt-in check-in recall and mirror-signals enrichment.
 # Check-ins only reach KG search when the caller explicitly passes
-# include_memory_suggestions=true; semantic search gets a 1.0s default budget
-# (enough to clear normal anyio-amplified pgvector + embedding latency) with a
-# bounded 0.5s FTS fallback if semantic times out, degrades, or finds nothing.
+# include_memory_suggestions=true. Worst-case sequential budget across all three
+# legs is 1.0s semantic + 0.5s reactive FTS fallback + 0.25s topical-tag fallback
+# (enrichments._KG_TAG_FALLBACK_TIMEOUT) = 1.75s total.
 _KG_SEARCH_TIMEOUT = float(os.getenv("UNITARES_KG_SEARCH_TIMEOUT_S", "1.0"))
 _KG_FTS_FALLBACK_TIMEOUT = float(os.getenv("UNITARES_KG_FTS_FALLBACK_TIMEOUT_S", "0.5"))
+# Damping applied to normalized ts_rank_cd = rank/(rank+1) scores on the reactive
+# FTS fallback path so weak 1-term OR hits (rank ~0.2 -> 0.167 normalized ->
+# 0.0835 damped) drop below the 0.1 floor while multi-term / title matches
+# (rank >= 0.25 -> >= 0.20 normalized -> >= 0.10 damped) survive.
+_KG_FTS_FALLBACK_DAMPING = 0.5
 # Session-scope TTL for the per-agent set of already-surfaced discovery_ids.
 _KG_SURFACED_TTL_SECONDS = 86400
 
@@ -866,21 +871,31 @@ def _collect_checkin_kg_matches(
             agent_id = getattr(disc, "agent_id", "unknown")
 
         # SQL-hydrated FTS nodes carry normalized ts_rank_cd(..., 32) = rank/(rank+1)
-        # on `.relevance` so the unified `floor` (0.1 default) gates both semantic
-        # and FTS; a rankless node (`None`) stays 0 and is dropped by `floor`.
-        relevance: Any = 0 if raw_rel is None else raw_rel
+        # on `.relevance`; a rankless node (`None`) stays 0 and is dropped by `floor`.
+        # On the reactive FTS fallback path, damp normalized FTS scores by 0.5 so
+        # weak 1-term OR noise (0.167 -> 0.0835) drops below `floor = 0.1` while
+        # multi-term / title hits (>= 0.20 -> >= 0.10) survive with explicit provenance.
+        if raw_rel is None:
+            continue
         try:
-            rel_float = float(relevance)
-            if rel_float <= 0.0 or rel_float < floor:
-                continue
+            rel_float = float(raw_rel)
         except (TypeError, ValueError):
             continue
-        kg_results.append({
+        effective_rel: Any = (
+            round(rel_float * _KG_FTS_FALLBACK_DAMPING, 4) if is_fts else raw_rel
+        )
+        effective_float = float(effective_rel)
+        if effective_float <= 0.0 or effective_float < floor:
+            continue
+        entry: dict[str, Any] = {
             "discovery_id": discovery_id,
             "summary": summary,
             "agent_id": agent_id,
-            "relevance": relevance,
-        })
+            "relevance": effective_rel,
+        }
+        if is_fts:
+            entry["match_source"] = "fts_fallback"
+        kg_results.append(entry)
     return kg_results
 
 
@@ -901,10 +916,11 @@ async def _search_kg_by_checkin_text(
         from src.knowledge_graph import get_knowledge_graph
         graph = await get_knowledge_graph()
 
-        # Try semantic search first, then fall back to bounded FTS when semantic
+        # Try semantic search first, then on the reactive recall path
+        # (floor < _KG_PROACTIVE_FLOOR) fall back to bounded FTS when semantic
         # times out, is unsupported, returns a degraded 2-tuple, or finds no
-        # qualifying matches. Only mark surfacing degraded when semantic or FTS
-        # failed AND no fallback matches survived.
+        # qualifying matches. Proactive nudges (floor >= _KG_PROACTIVE_FLOOR)
+        # stay strictly semantic-calibrated.
         semantic_failed = False
         fts_failed = False
         raw_semantic: Any = []
@@ -943,7 +959,7 @@ async def _search_kg_by_checkin_text(
             raw_semantic, floor=floor, is_fts=False
         )
 
-        if not kg_results:
+        if not kg_results and floor < _KG_PROACTIVE_FLOOR:
             fts_timeout = min(_KG_SEARCH_TIMEOUT, _KG_FTS_FALLBACK_TIMEOUT)
             try:
                 fts_results = await asyncio.wait_for(
@@ -1020,6 +1036,12 @@ async def _cached_kg_search_by_checkin_text(
 
     filtered = []
     for entry in results:
+        if (
+            floor >= _KG_PROACTIVE_FLOOR
+            and isinstance(entry, dict)
+            and entry.get("match_source") == "fts_fallback"
+        ):
+            continue
         try:
             if float(entry.get("relevance", 0)) >= floor:
                 filtered.append(entry)

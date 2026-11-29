@@ -30,6 +30,7 @@ ALIAS_SCHEMA_DROP = {
         "content",
         "summary",
         "details",
+        "discovery_id",
         "supersedes",
         "supersedes_id",
         "superseded_by",
@@ -46,6 +47,7 @@ ALIAS_SCHEMA_DROP = {
         "dry_run",
         "include_response_chain",
         "including_cold",
+        "length",
         "max_chain_depth",
         "response_chain_limit",
         "response_chain_offset",
@@ -55,10 +57,11 @@ ALIAS_SCHEMA_DROP = {
         "topic",
         "use_llm",
         "use_model",
-        # Read only by other actions' handlers: epoch_scope by list, scope by
-        # audit, and the three promotion receipt fields by promote. discovery_id,
-        # offset, and length are retained so search_shared_memory(discovery_id=...)
-        # can open one record's full details directly on the 13-tool surface.
+        # Read only by other actions' handlers (2026-09-25): offset by
+        # details, epoch_scope by list, scope by audit, and the three
+        # promotion receipt fields by promote. The search parser reads none
+        # of them, directly or through request.arguments.
+        "offset",
         "epoch_scope",
         "scope",
         "evidence_ids",
@@ -196,20 +199,7 @@ ALIAS_SCHEMA_PROPERTY_OVERRIDES = {
             "description": "Filter by status: open, resolved, archived, superseded.",
         },
         "query": {
-            "description": "Search text (omit when passing discovery_id to open one record's details).",
-            "brief": "Search text.",
-        },
-        "discovery_id": {
-            "description": "Open one discovery's full details by id instead of searching (omit query).",
-            "brief": "Open one discovery's details by id (omit query).",
-        },
-        "offset": {
-            "description": "Character offset into details when reading one discovery by discovery_id (default 0).",
-            "brief": "Character offset into details (with discovery_id).",
-        },
-        "length": {
-            "description": "Max details characters returned when reading one discovery by discovery_id (default 2000).",
-            "brief": "Max details characters to read (with discovery_id).",
+            "description": "Search text.",
         },
         "response_mode": {
             "default": "lean",
@@ -229,13 +219,12 @@ ALIAS_SCHEMA_PROPERTY_OVERRIDES = {
                 "Inline details require response_mode='full'; imports are capped at 2 KiB. "
                 "Compact/lean search suppresses detail serialization upstream "
                 "and returns bounded previews; open one result with "
-                "search_shared_memory(discovery_id='...') or "
                 "use_tool(tool_name='knowledge', arguments={'action': 'details', "
                 "'discovery_id': '...'})."
             ),
             "brief": (
                 "Inline details need response_mode='full'; else open one via "
-                "discovery_id='...'."
+                "use_tool(tool_name='knowledge', arguments={'action': 'details', ...})."
             ),
         },
         # The router's text for these describes the store action (discovery_type

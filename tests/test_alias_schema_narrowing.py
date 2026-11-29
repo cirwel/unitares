@@ -199,19 +199,11 @@ def test_dropped_params_are_never_read_by_the_injected_action():
     import ast
 
     pending = [knowledge_handlers.handle_search_knowledge_graph]
-    # A search call passing discovery_id delegates directly to the details
-    # action handler; stop at that action handoff (matching
-    # test_describe_lite_action_parameters._required_by_source) so chain-only
-    # details parameters stay omitted from search_shared_memory's wire schema.
-    stop = {
-        inspect.unwrap(knowledge_handlers.handle_get_discovery_details),
-        knowledge_handlers.handle_get_discovery_details,
-    }
     visited = set()
     reads = set()
     while pending:
         obj = pending.pop()
-        if obj in visited or obj in stop:
+        if obj in visited:
             continue
         visited.add(obj)
         source = inspect.getsource(obj)
@@ -343,16 +335,11 @@ def test_discovery_reads_disclose_the_call_gate():
 
 
 @pytest.mark.parametrize(
-    "lure", ["content", "summary", "details", "superseded_by", "resolution_notes"]
+    "lure", ["content", "summary", "discovery_id", "superseded_by"]
 )
 def test_write_lures_are_gone(lure):
-    """Write-only parameters stay off the read alias.
-
-    Note: discovery_id, offset, and length are deliberately retained as of
-    contract 2.7.0 so search_shared_memory(discovery_id=...) can read one
-    record's details directly on the 13-tool progressive surface.
-    """
+    """The parameters that actually misled a model, named individually."""
     assert lure in ALIAS_SCHEMA_DROP["search_shared_memory"], (
-        f"{lure} is back on the read alias; write fields must stay off "
-        "search_shared_memory"
+        f"{lure} is back on the read alias; this is the exact affordance that "
+        "made a local model choose search_shared_memory for an update task"
     )

@@ -221,10 +221,7 @@ def _lean_search_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     lean_payload["discoveries"] = lean_discoveries
     lean_payload["discovery_retrieval_options"] = {
         "current_tier": "lean_digest",
-        "open_one": (
-            "search_shared_memory(discovery_id='...') or "
-            "knowledge(action='details', discovery_id='...')"
-        ),
+        "open_one": "knowledge(action='details', discovery_id='...')",
     }
 
     signature = payload.get("agent_signature")

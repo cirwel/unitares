@@ -55,8 +55,7 @@ search_shared_memory(query="description of what you're looking for", tags=["rele
 ```
 
 - `search_shared_memory` is the lean workflow alias for `knowledge(action="search")`
-  (3 digests + up to 17 `more_results` summaries). Open any hit directly with
-  `search_shared_memory(discovery_id=...)` (with optional `offset`/`length`),
+  (3 digests + up to 17 `more_results` summaries). Open any hit with
   `use_tool(tool_name="knowledge", arguments={"action": "details", "discovery_id": ...})`,
   or pass `response_mode="full"` for inline details.
 - **Archived/cold visibility**: `archived` and `cold` rows are hidden by
@@ -145,15 +144,16 @@ non-owners may close them only via `resolved`, `closed`, or `wont_fix`.
 - Include domain (`identity`, `database`, `deployment`), type (`bug`, `insight`,
   `pattern`), and specific context (`pool-connection-leak` over generic `bug`).
 - Caps: max 50 tags, max 128 characters per tag after normalization.
-- **Lifecycle tags and types**: `ephemeral`, `temp`, `scratch`, `test`, `demo`
-  tags (and system types `recovery_reflection`, `trajectory_continuity_score`)
-  archive after 7 days, and open `channel-*` coordination messages archive after
-  14 days of inactivity — never tag a durable finding about tests with `test`.
+- **Lifecycle tags**: `ephemeral`, `temp`, `scratch`, `test`, `demo` archive
+  after 7 days — never tag a durable finding about tests with `test`.
   `permanent`, `foundational`, `architecture`, `decision` (and types
   `architectural_decision`, `learning`, `pattern`) prevent auto-archival
-  (permanence wins on tie). `store(..., supersedes=<older>)` refuses only when
-  the older row carries a permanent **tag** (`knowledge(action="supersede")`
-  does not check tags).
+  (permanence wins on tie). `knowledge(action="cleanup")` scans up to `5,000`
+  rows per status bucket across newest-first pages (`MAX_QUERY_PAGES = 5` at
+  `1,000` rows/page) and also sweeps stale open public
+  `trajectory_continuity_score` nodes after 30 days (`r1_scores_archived`).
+  `store(..., supersedes=<older>)` refuses only when the older row carries a
+  permanent **tag** (`knowledge(action="supersede")` does not check tags).
 
 ## Closing the Loop
 

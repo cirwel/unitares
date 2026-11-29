@@ -162,12 +162,7 @@ def test_hypothetical_null_cut_preserves_multi_type_unions():
 # which conversation a nested process ran under. Neither can ride an existing
 # field: onboard_origin must stay descriptive, and host_session names a
 # vendor session, not a conversation.
-# Raised 2026-11-28 to 42,650 B: search_shared_memory's discovery_id, offset,
-# and length measure 42,583 B (+436 B over master's 42,147 B) with concise
-# briefs. Exposing direct single-discovery detail reads on the 13-tool
-# progressive surface eliminates the ~10.6 KB describe_tool + use_tool('knowledge')
-# round trip per opened finding without adding a 14th advertised tool.
-PROGRESSIVE_SURFACE_CEILING_BYTES = 42_650
+PROGRESSIVE_SURFACE_CEILING_BYTES = 42_200
 # Two-sided: a cut this large that leaves the ceiling where it was would let
 # the surface grow back unnoticed, so the test asks for the ceiling to follow.
 PROGRESSIVE_SURFACE_SLACK_BYTES = 2_000

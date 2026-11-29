@@ -31,8 +31,10 @@ Storage tiers:
 """
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import inspect
 import logging
 from typing import List, Dict, Any, Optional, Set, Tuple
 
@@ -62,7 +64,6 @@ class PassOutcome:
     changed: List[str] = field(default_factory=list)
     failed: List[str] = field(default_factory=list)
     skipped_permanent: int = 0
-    coordination_changed: List[str] = field(default_factory=list)
 
 
 async def _apply_update(graph, discovery_id: str, updates: Dict[str, Any]) -> Optional[str]:
@@ -184,10 +185,41 @@ EPHEMERAL_TAGS: Set[str] = {
     "demo",
 }
 
-EPHEMERAL_TYPES: Set[str] = {
-    "recovery_reflection",
-    "trajectory_continuity_score",
-}
+
+class _NullR1Conn:
+    """In-memory empty SQL cursor for unit tests running with a mock KG graph."""
+
+    async def fetch(self, *_args: Any, **_kwargs: Any) -> list:
+        return []
+
+    async def fetchval(self, *_args: Any, **_kwargs: Any) -> int:
+        return 0
+
+
+class _NullR1Backend:
+    """No-op relational backend used only when ``graph`` has no real DB pool."""
+
+    @asynccontextmanager
+    async def acquire(self):
+        yield _NullR1Conn()
+
+
+class _BatchArchiveGraphAdapter:
+    """Provide ``archive_discoveries_batch`` for backends exposing ``update_discovery`` only."""
+
+    def __init__(self, lifecycle: "KnowledgeGraphLifecycle", graph: Any, now: datetime):
+        self._lifecycle = lifecycle
+        self._graph = graph
+        self._now = now
+
+    async def archive_discoveries_batch(
+        self, discovery_ids: List[str], reason: str = "r1_public_kg_ttl"
+    ) -> Dict[str, Any]:
+        del reason
+        moved, failed = await self._lifecycle._batch_update_status(
+            self._graph, discovery_ids, "archived", self._now
+        )
+        return {"success": not failed, "archived": len(moved), "errors": failed}
 
 
 def _parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
@@ -221,7 +253,7 @@ class KnowledgeGraphLifecycle:
     """Manages knowledge graph data lifecycle - NEVER DELETES"""
 
     QUERY_PAGE_LIMIT: int = 1000
-    MAX_QUERY_PAGES: int = 20
+    MAX_QUERY_PAGES: int = 5
 
     def __init__(self, graph=None):
         """
@@ -236,7 +268,7 @@ class KnowledgeGraphLifecycle:
         self.RESOLVED_TO_ARCHIVED_DAYS = 30   # Archive resolved after 30 days
         self.ARCHIVED_TO_COLD_DAYS = 90       # Move to cold after 90 days total
         self.EPHEMERAL_ARCHIVE_DAYS = 7       # Archive ephemeral after 7 days
-        self.COORDINATION_ARCHIVE_DAYS = 14   # Archive open channel-* messages after 14 days
+        self.R1_SCORE_ARCHIVE_DAYS = 30       # Archive public R1 scores after 30 days (v3.2-D)
         # NO DELETION - memories persist forever
 
     async def _get_graph(self):
@@ -247,14 +279,15 @@ class KnowledgeGraphLifecycle:
         return self._graph
 
     async def _query_status_candidates(self, graph, status: str) -> List[Any]:
-        """Fetch candidates across newest-first pages so older rows do not starve.
+        """Fetch up to ``MAX_QUERY_PAGES * QUERY_PAGE_LIMIT`` (5,000) rows per status bucket.
 
         ``graph.query`` orders newest first (`ORDER BY created_at DESC LIMIT N`),
-        so a fixed single-page `limit=1000` never reaches older rows once >1000
-        newer rows share the status. The first page uses `(status=..., limit=1000)`
-        for zero extra overhead on small tables and compatibility with mocks;
-        when a full page is returned, older pages are fetched via ``created_before``
-        (with a bounded larger-limit fallback if a test double omits ``created_before``).
+        so a single-page `limit=1000` misses older candidates once >1,000 newer
+        rows share the status. The first page uses `(status=..., limit=1000)` for
+        zero extra overhead on small tables and compatibility with mocks; when a
+        full page is returned, up to 4 additional older pages (5,000 rows total
+        per status bucket per cleanup run) are fetched via ``created_before``
+        (with a bounded `limit=5000` fallback if a test double omits ``created_before``).
         """
         page_limit = self.QUERY_PAGE_LIMIT
         first_page = list(await graph.query(status=status, limit=page_limit) or [])
@@ -384,8 +417,8 @@ class KnowledgeGraphLifecycle:
         if discovery_tags & PERMANENT_TAGS:
             return "permanent"
 
-        # Check for ephemeral types or tags
-        if discovery.type in EPHEMERAL_TYPES or (discovery_tags & EPHEMERAL_TAGS):
+        # Check for ephemeral tags
+        if discovery_tags & EPHEMERAL_TAGS:
             return "ephemeral"
 
         # Default to standard lifecycle
@@ -414,7 +447,7 @@ class KnowledgeGraphLifecycle:
             "discoveries_archived": 0,
             "discoveries_to_cold": 0,
             "ephemeral_archived": 0,
-            "coordination_archived": 0,
+            "r1_scores_archived": 0,
             "tags_canonicalized": 0,
             "skipped_permanent": 0,
             "discoveries_deleted": 0,  # Always 0 - we don't delete
@@ -440,10 +473,17 @@ class KnowledgeGraphLifecycle:
             # the active corpus, where the rewrite is visible and auditable.
             record("tags_canonicalized", await self._canonicalize_tags(now, dry_run))
 
-            # Step 1: Archive ephemeral discoveries (7d) and stale coordination messages (14d)
-            ephemeral_outcome = await self._archive_ephemeral(now, dry_run)
-            record("ephemeral_archived", ephemeral_outcome)
-            summary["coordination_archived"] = len(ephemeral_outcome.coordination_changed)
+            # Step 1: Archive ephemeral discoveries (7d)
+            record("ephemeral_archived", await self._archive_ephemeral(now, dry_run))
+
+            # Step 1b: Archive stale public R1 continuity scores (30d TTL, v3.2-D)
+            r1_count, r1_failed = await self._archive_r1_scores(graph, now, dry_run)
+            summary["r1_scores_archived"] = r1_count
+            if r1_failed:
+                summary["failed_updates"]["r1_scores_archived"] = {
+                    "count": len(r1_failed),
+                    "ids": r1_failed[:FAILED_ID_SAMPLE_LIMIT],
+                }
 
             # Step 2: Auto-archive old resolved discoveries (respecting permanent policy)
             archived = await self._archive_old_resolved(now, dry_run)
@@ -565,46 +605,73 @@ class KnowledgeGraphLifecycle:
         )
         return outcome
 
+    async def _archive_r1_scores(
+        self, graph: Any, now: datetime, dry_run: bool
+    ) -> Tuple[int, List[str]]:
+        """Archive stale public R1 continuity scores via ``r1_maintenance`` (30d TTL).
+
+        Honors the v3.2-D 30-day ``COALESCE(updated_at, created_at)`` contract
+        and dual-write archival in ``src.identity.r1_maintenance``. When ``graph``
+        is a unit-test mock without a real async-context DB pool, passes an
+        in-memory no-op backend so ``archive_stale_public_r1_scores`` never falls
+        back to a live database connection during mocked tests.
+        """
+        from src.identity.r1_maintenance import archive_stale_public_r1_scores
+
+        db: Any = _NullR1Backend()
+        get_db_fn = getattr(graph, "_get_db", None)
+        if callable(get_db_fn):
+            candidate_db = await get_db_fn()
+            acquire_fn = getattr(candidate_db, "acquire", None)
+            if callable(acquire_fn) and not inspect.iscoroutinefunction(acquire_fn):
+                db = candidate_db
+
+        kg_target: Any = (
+            graph
+            if hasattr(graph, "archive_discoveries_batch")
+            else _BatchArchiveGraphAdapter(self, graph, now)
+        )
+        r1_result = await archive_stale_public_r1_scores(
+            ttl_days=self.R1_SCORE_ARCHIVE_DAYS,
+            dry_run=dry_run,
+            db=db,
+            graph=kg_target,
+        )
+        count_key = "would_archive" if dry_run else "archived"
+        archived_count = int(r1_result.get(count_key, 0) or 0)
+        failed_ids = (
+            [str(item) for item in (r1_result.get("errors") or [])]
+            if not dry_run
+            else []
+        )
+        logger.info(
+            "%s %d stale public R1 continuity scores (ttl=%dd)",
+            "[DRY RUN] Would archive" if dry_run else "Archived",
+            archived_count,
+            self.R1_SCORE_ARCHIVE_DAYS,
+        )
+        return archived_count, failed_ids
+
     async def _archive_ephemeral(self, now: datetime, dry_run: bool) -> PassOutcome:
-        """Archive ephemeral discoveries (7d) and stale channel coordination messages (14d)."""
-        from src.knowledge_authority import is_channel_message
-
+        """Archive ephemeral discoveries older than threshold."""
         graph = await self._get_graph()
-        ephemeral_cutoff = now - timedelta(days=self.EPHEMERAL_ARCHIVE_DAYS)
-        coordination_cutoff = now - timedelta(days=self.COORDINATION_ARCHIVE_DAYS)
+        cutoff = now - timedelta(days=self.EPHEMERAL_ARCHIVE_DAYS)
 
-        # Query open discoveries across newest-first pages
+        # Query open discoveries across newest-first pages (up to 5,000 rows)
         open_discoveries = await self._query_status_candidates(graph, "open")
 
         to_archive = []
-        coordination_ids: Set[str] = set()
         for discovery in open_discoveries:
             policy = self.get_lifecycle_policy(discovery)
-            if policy == "permanent":
-                continue
-
             if policy == "ephemeral":
-                if _is_older_than(discovery.timestamp, ephemeral_cutoff):
+                if _is_older_than(discovery.timestamp, cutoff):
                     to_archive.append(discovery.id)
-                continue
-
-            if is_channel_message(discovery):
-                last_activity = (
-                    getattr(discovery, "updated_at", None)
-                    or getattr(discovery, "timestamp", None)
-                )
-                if _is_older_than(last_activity, coordination_cutoff):
-                    to_archive.append(discovery.id)
-                    coordination_ids.add(discovery.id)
 
         outcome = await self._move_candidates(graph, to_archive, "archived", now, dry_run)
-        outcome.coordination_changed = [
-            did for did in outcome.changed if did in coordination_ids
-        ]
 
         logger.info(
             f"{'[DRY RUN] Would archive' if dry_run else 'Archived'} "
-            f"{len(outcome.changed)} ephemeral/coordination discoveries{_failed_suffix(outcome)}"
+            f"{len(outcome.changed)} ephemeral discoveries{_failed_suffix(outcome)}"
         )
         return outcome
 

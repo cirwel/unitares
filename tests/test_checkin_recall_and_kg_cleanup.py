@@ -1,5 +1,5 @@
-"""Unit tests for check-in KG recall resilience, 13-tool discovery details readback,
-and KnowledgeGraphLifecycle mechanical cleanup policies + pagination.
+"""Unit tests for check-in KG recall resilience, update_finding field briefs,
+and KnowledgeGraphLifecycle R1 30-day archival + bounded 5,000-row pagination.
 """
 
 from __future__ import annotations
@@ -15,22 +15,22 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from src.checkpoints import CHECKPOINT_SCHEMA
 from src.knowledge_graph import DiscoveryNode
 from src.knowledge_graph_lifecycle import (
-    EPHEMERAL_TYPES,
+    EPHEMERAL_TAGS,
     PERMANENT_TAGS,
     KnowledgeGraphLifecycle,
 )
 from src.mcp_handlers.introspection.tool_introspection import handle_describe_tool
-from src.mcp_handlers.knowledge.handlers import (
-    handle_get_discovery_details,
-    handle_search_knowledge_graph,
-)
 from src.mcp_handlers.middleware.envelope_helpers import _is_routine_proceed
 from src.mcp_handlers.middleware.envelope_step import build_experience_envelope
 from src.mcp_handlers.response_formatter import format_response
-from src.mcp_handlers.updates import enrichment_helpers
-from src.mcp_handlers.updates.enrichment_helpers import _search_kg_by_checkin_text
+from src.mcp_handlers.updates import enrichment_helpers, enrichments
+from src.mcp_handlers.updates.enrichment_helpers import (
+    _cached_kg_search_by_checkin_text,
+    _search_kg_by_checkin_text,
+)
 from src.tool_modes import PROGRESSIVE_MODE_TOOLS
 
 
@@ -73,46 +73,68 @@ def _sync_source(**extra) -> dict[str, Any]:
 
 
 # ============================================================================
-# Task 1: Check-in KG recall timeout, degraded 2-tuple, FTS fallback & envelope
+# Task 1: Check-in KG recall timeouts, 0.5x damped FTS, proactive gate & envelope
 # ============================================================================
 
 
 class TestCheckinRecallResilience:
-    def test_default_timeouts_give_semantic_and_fts_bounded_headroom(self):
-        assert enrichment_helpers._KG_SEARCH_TIMEOUT >= 1.0
-        assert 0.1 <= enrichment_helpers._KG_FTS_FALLBACK_TIMEOUT <= 1.0
+    def test_default_timeouts_bound_all_three_legs_to_1_75s(self):
+        assert enrichment_helpers._KG_SEARCH_TIMEOUT == pytest.approx(1.0)
+        assert enrichment_helpers._KG_FTS_FALLBACK_TIMEOUT == pytest.approx(0.5)
+        assert enrichments._KG_TAG_FALLBACK_TIMEOUT == pytest.approx(0.25)
+        total_budget = (
+            enrichment_helpers._KG_SEARCH_TIMEOUT
+            + enrichment_helpers._KG_FTS_FALLBACK_TIMEOUT
+            + enrichments._KG_TAG_FALLBACK_TIMEOUT
+        )
+        assert total_budget == pytest.approx(1.75)
 
     @pytest.mark.asyncio
-    async def test_degraded_semantic_tuple_falls_back_to_fts_without_marking_degraded(self):
-        fts_node = DiscoveryNode(
-            id="disc-fts-1",
+    async def test_degraded_semantic_tuple_damps_fts_scores_and_filters_weak_or_noise(self):
+        fts_p50 = DiscoveryNode(
+            id="disc-fts-p50",
             agent_id="agent-writer",
             type="insight",
             summary="Coherence gate soak recovery pattern",
         )
-        # Normalized PostgreSQL ts_rank_cd(..., 32) = rank / (rank + 1) score
-        fts_node.relevance = 0.24
+        # Realistic p50 normalized ts_rank_cd score: 0.55 * 0.5 = 0.275 >= 0.1
+        fts_p50.relevance = 0.55
 
-        fts_noise = DiscoveryNode(
-            id="disc-fts-noise",
+        fts_multi = DiscoveryNode(
+            id="disc-fts-multi",
+            agent_id="agent-writer",
+            type="bug_fix",
+            summary="Multi-term title match at boundary",
+        )
+        # Raw rank 0.25 -> normalized 0.20 -> damped 0.10 >= 0.1
+        fts_multi.relevance = 0.20
+
+        fts_weak_or = DiscoveryNode(
+            id="disc-fts-weak-or",
             agent_id="agent-writer",
             type="note",
-            summary="Sub-floor lexical noise",
+            summary="Single-term OR lexical noise",
         )
-        fts_noise.relevance = 0.04
+        # Raw rank 0.20 -> normalized 0.167 -> damped 0.0835 < 0.1 (dropped!)
+        fts_weak_or.relevance = 0.167
 
         graph = MagicMock()
         graph.semantic_search = AsyncMock(
             return_value=([], {"error": "embeddings_unavailable", "message": "model offline"})
         )
-        graph.full_text_search = AsyncMock(return_value=[fts_node, fts_noise])
+        graph.full_text_search = AsyncMock(
+            return_value=[fts_p50, fts_multi, fts_weak_or]
+        )
 
         ctx = _checkin_ctx()
         with patch("src.knowledge_graph.get_knowledge_graph", AsyncMock(return_value=graph)):
             results = await _search_kg_by_checkin_text(ctx)
 
-        assert [r["discovery_id"] for r in results] == ["disc-fts-1"]
-        assert results[0]["relevance"] == pytest.approx(0.24)
+        assert [r["discovery_id"] for r in results] == ["disc-fts-p50", "disc-fts-multi"]
+        assert results[0]["relevance"] == pytest.approx(0.275)
+        assert results[0]["match_source"] == "fts_fallback"
+        assert results[1]["relevance"] == pytest.approx(0.10)
+        assert results[1]["match_source"] == "fts_fallback"
         assert "knowledge_surfacing_degraded" not in ctx.response_data
 
     @pytest.mark.asyncio
@@ -130,7 +152,7 @@ class TestCheckinRecallResilience:
             type="bug_fix",
             summary="Recovered via FTS when semantic timed out",
         )
-        fts_node.relevance = 0.25
+        fts_node.relevance = 0.55
 
         graph = MagicMock()
         graph.semantic_search = _slow_semantic
@@ -141,7 +163,45 @@ class TestCheckinRecallResilience:
             results = await _search_kg_by_checkin_text(ctx)
 
         assert [r["discovery_id"] for r in results] == ["disc-fts-stub"]
+        assert results[0]["relevance"] == pytest.approx(0.275)
+        assert results[0]["match_source"] == "fts_fallback"
         assert "knowledge_surfacing_degraded" not in ctx.response_data
+
+    @pytest.mark.asyncio
+    async def test_proactive_floor_skips_fts_fallback_and_excludes_cached_fts_hits(self):
+        fts_strong = DiscoveryNode(
+            id="disc-fts-high",
+            agent_id="agent-writer",
+            type="insight",
+            summary="High lexical score that would clear 0.35 even after 0.5x damping",
+        )
+        fts_strong.relevance = 0.90  # damped 0.45 >= 0.35, but lexical!
+
+        graph = MagicMock()
+        graph.semantic_search = AsyncMock(return_value=[])
+        graph.full_text_search = AsyncMock(return_value=[fts_strong])
+
+        # 1. Direct proactive call (floor = 0.35) does not invoke FTS fallback at all.
+        proactive_ctx = _checkin_ctx()
+        with patch("src.knowledge_graph.get_knowledge_graph", AsyncMock(return_value=graph)):
+            direct = await _search_kg_by_checkin_text(
+                proactive_ctx, floor=enrichment_helpers._KG_PROACTIVE_FLOOR
+            )
+        assert direct == []
+        graph.full_text_search.assert_not_awaited()
+
+        # 2. Shared per-context cache: reactive lookup (floor = 0.1) caches the
+        # damped FTS hit (0.45), then proactive lookup (floor = 0.35) excludes it.
+        shared_ctx = _checkin_ctx()
+        with patch("src.knowledge_graph.get_knowledge_graph", AsyncMock(return_value=graph)):
+            reactive_hits = await _cached_kg_search_by_checkin_text(shared_ctx)
+            assert [r["discovery_id"] for r in reactive_hits] == ["disc-fts-high"]
+            assert reactive_hits[0]["relevance"] == pytest.approx(0.45)
+
+            proactive_hits = await _cached_kg_search_by_checkin_text(
+                shared_ctx, floor=enrichment_helpers._KG_PROACTIVE_FLOOR
+            )
+            assert proactive_hits == []
 
     @pytest.mark.asyncio
     async def test_degraded_semantic_and_empty_fts_marks_surfacing_degraded(self):
@@ -173,15 +233,58 @@ class TestCheckinRecallResilience:
 
 
 class TestSyncStateRecallEnvelope:
-    def test_explicit_memory_opt_in_emits_empty_list_when_zero_matches(self):
+    def test_explicit_memory_opt_in_emits_empty_list_on_bounded_non_replay_envelopes(self):
         formatted = format_response(deepcopy(_sync_source()), {"response_mode": "auto"})
         env = build_experience_envelope(
             "sync_state",
             "process_agent_update",
             formatted,
-            {"response_mode": "auto", "include_memory_suggestions": True},
+            {
+                "response_mode": "auto",
+                "response_text": "short",  # <10 chars with no topical tags -> []
+                "include_memory_suggestions": True,
+            },
         )
         assert env["memory_suggestions"] == []
+
+    def test_explicit_memory_opt_in_omits_empty_list_on_full_mode_and_checkpoint_replay(self):
+        # 1. response_mode='full' includes raw_governance and omits empty memory_suggestions
+        full_formatted = format_response(deepcopy(_sync_source()), {"response_mode": "full"})
+        full_env = build_experience_envelope(
+            "sync_state",
+            "process_agent_update",
+            full_formatted,
+            {"response_mode": "full", "include_memory_suggestions": True},
+        )
+        assert "memory_suggestions" not in full_env
+
+        # 2. Checkpoint-only idempotent replay returns neutral acknowledgement without memory_suggestions
+        chk_id = "11111111-1111-4111-8111-111111111111"
+        att_id = "22222222-2222-4222-8222-222222222222"
+        replay_source = {
+            "success": True,
+            "checkpoint": {
+                "schema": CHECKPOINT_SCHEMA,
+                "status": "accepted",
+                "acceptance_retry_idempotent": True,
+                "checkpoint_id": chk_id,
+                "event_id": chk_id,
+                "prev_checkpoint_id": None,
+                "identity_id": 42,
+                "seq": 7,
+                "recorded_at": "2026-11-28T12:00:00+00:00",
+                "accepted_attempt_id": att_id,
+                "idempotent_replay": True,
+            },
+        }
+        replay_env = build_experience_envelope(
+            "sync_state",
+            "process_agent_update",
+            replay_source,
+            {"response_mode": "compact", "include_memory_suggestions": True},
+        )
+        assert replay_env["checkpoint"]["idempotent_replay"] is True
+        assert "memory_suggestions" not in replay_env
 
     def test_default_sync_state_omits_memory_suggestions_when_not_requested(self):
         formatted = format_response(deepcopy(_sync_source()), {"response_mode": "auto"})
@@ -213,19 +316,18 @@ class TestSyncStateRecallEnvelope:
 
 
 # ============================================================================
-# Task 2: 13-tool discovery_id details readback & update_finding field briefs
+# Task 2: Progressive surface write-lure guard & update_finding field briefs
 # ============================================================================
 
 
-class TestProgressiveDetailsReadbackAndUpdateBriefs:
-    def test_progressive_surface_stays_at_13_tools_and_exposes_discovery_id_on_search(self):
+class TestProgressiveSurfaceAndUpdateBriefs:
+    def test_progressive_surface_keeps_discovery_id_dropped_from_search_shared_memory(self):
         assert len(PROGRESSIVE_MODE_TOOLS) == 13
         schema_resp = json.loads(
             asyncio.run(handle_describe_tool({"tool_name": "search_shared_memory", "lite": False}))[0].text
         )
         props = schema_resp["tool"]["inputSchema"]["properties"]
-        assert {"discovery_id", "offset", "length"} <= set(props)
-        assert "details" in props["discovery_id"]["description"].lower()
+        assert {"discovery_id", "offset", "length"}.isdisjoint(props)
 
     def test_update_finding_carries_clean_alias_specific_descriptions(self):
         from src.alias_schema import ALIAS_SCHEMA_PROPERTY_OVERRIDES
@@ -259,136 +361,9 @@ class TestProgressiveDetailsReadbackAndUpdateBriefs:
         assert "At most 8 KiB" in overrides["closure_evidence"]["description"]
         assert "8 KiB" in props["closure_evidence"]["description"]
 
-    @pytest.mark.asyncio
-    async def test_search_rejects_simultaneous_discovery_id_and_query(self):
-        result = await handle_search_knowledge_graph(
-            {"discovery_id": "disc-123", "query": "conflicting query"}
-        )
-        payload = json.loads(result[0].text)
-        assert payload["success"] is False
-        assert payload["error_code"] == "INVALID_PARAM"
-        assert "Pass discovery_id alone" in payload["error"]
-
-    @pytest.mark.asyncio
-    async def test_search_delegates_discovery_id_to_details_and_shapes_envelope(self):
-        long_body = (
-            "Root cause analysis body.\n\n"
-            "---\nResolution notes (2026-11-28T12:00:00):\nVerified fix in staging.\n"
-            + ("Detail line padding. " * 140)
-        )
-        disc = DiscoveryNode(
-            id="disc-details-42",
-            agent_id="writer-uuid",
-            type="bug_found",
-            summary="Check-in recall dropped FTS lexical hits",
-            details=long_body,
-            severity="high",
-            status="resolved",
-            updated_at="2026-11-28T12:00:00+00:00",
-            resolved_at="2026-11-28T12:00:00+00:00",
-        )
-        graph = AsyncMock()
-        graph.get_discovery = AsyncMock(return_value=disc)
-
-        with (
-            patch("src.mcp_handlers.knowledge.handlers.get_knowledge_graph", AsyncMock(return_value=graph)),
-            patch("src.mcp_handlers.knowledge.handlers._broadcast_knowledge_read", AsyncMock()),
-        ):
-            raw_res = await handle_search_knowledge_graph(
-                {"discovery_id": "disc-details-42", "offset": 0, "length": 1800, "response_mode": "lean"}
-            )
-
-        source_payload = json.loads(raw_res[0].text)
-        env = build_experience_envelope(
-            "search_shared_memory",
-            "knowledge",
-            source_payload,
-            {"discovery_id": "disc-details-42", "offset": 0, "length": 1800, "response_mode": "lean"},
-        )
-
-        assert env["success"] is True
-        assert "memory_suggestions" not in env
-        assert "projection_truncated" not in env
-        assert env["state_summary"]["discovery_id"] == "disc-details-42"
-        assert env["state_summary"]["status"] == "resolved"
-        assert env["state_summary"]["has_more_details"] is True
-        assert env["state_summary"]["pagination"]["has_more"] is True
-        assert env["state_summary"]["pagination"]["next_offset"] == 1800
-        assert len(env["details"]) == 1800
-        assert "details" not in env["discovery"]
-        assert "resolution_notes_hint" in env
-        assert "offset=1800" in env["next_action"]
-
-    @pytest.mark.asyncio
-    async def test_unpaginated_details_envelope_reports_loaded(self):
-        disc = DiscoveryNode(
-            id="disc-short-1",
-            agent_id="writer-uuid",
-            type="insight",
-            summary="Short finding",
-            details="Concise details under 2000 chars.",
-            severity="medium",
-            status="open",
-        )
-        graph = AsyncMock()
-        graph.get_discovery = AsyncMock(return_value=disc)
-
-        with (
-            patch("src.mcp_handlers.knowledge.handlers.get_knowledge_graph", AsyncMock(return_value=graph)),
-            patch("src.mcp_handlers.knowledge.handlers._broadcast_knowledge_read", AsyncMock()),
-        ):
-            raw_res = await handle_get_discovery_details({"discovery_id": "disc-short-1"})
-
-        source_payload = json.loads(raw_res[0].text)
-        env = build_experience_envelope(
-            "search_shared_memory",
-            "knowledge",
-            source_payload,
-            {"discovery_id": "disc-short-1"},
-        )
-        assert env["details"] == "Concise details under 2000 chars."
-        assert env["discovery"]["id"] == "disc-short-1"
-        assert "details" not in env["discovery"]
-        assert env["next_action"] == "Discovery details loaded."
-
-    @pytest.mark.asyncio
-    async def test_final_page_of_paginated_details_sets_has_more_details_false(self):
-        disc = DiscoveryNode(
-            id="disc-paged-last",
-            agent_id="writer-uuid",
-            type="bug_found",
-            summary="Three-thousand-char finding",
-            details="X" * 3000,
-            severity="medium",
-            status="open",
-        )
-        graph = AsyncMock()
-        graph.get_discovery = AsyncMock(return_value=disc)
-
-        with (
-            patch("src.mcp_handlers.knowledge.handlers.get_knowledge_graph", AsyncMock(return_value=graph)),
-            patch("src.mcp_handlers.knowledge.handlers._broadcast_knowledge_read", AsyncMock()),
-        ):
-            raw_res = await handle_search_knowledge_graph(
-                {"discovery_id": "disc-paged-last", "offset": 2000, "length": 2000, "response_mode": "lean"}
-            )
-
-        source_payload = json.loads(raw_res[0].text)
-        env = build_experience_envelope(
-            "search_shared_memory",
-            "knowledge",
-            source_payload,
-            {"discovery_id": "disc-paged-last", "offset": 2000, "length": 2000, "response_mode": "lean"},
-        )
-        assert env["pagination"]["has_more"] is False
-        assert env["state_summary"]["pagination"]["has_more"] is False
-        assert env["state_summary"]["has_more_details"] is False
-        assert len(env["details"]) == 1000
-        assert env["next_action"] == "Discovery details loaded."
-
 
 # ============================================================================
-# Task 3: KG mechanical lifecycle cleanup policies & newest-first pagination
+# Task 3: KG lifecycle 30-day R1 archiver & bounded 5,000-row pagination
 # ============================================================================
 
 
@@ -404,114 +379,69 @@ class _LifecycleDoc:
     updated_at: Optional[str] = None
 
 
-class TestKgLifecyclePoliciesAndPagination:
-    def test_ephemeral_types_archive_unless_carrying_permanent_tags(self):
+class TestKgLifecycleR1AndPagination:
+    def test_policy_stays_tag_driven_for_ephemeral_and_bounds_pages_to_5000_rows(self):
         lifecycle = KnowledgeGraphLifecycle()
-        assert EPHEMERAL_TYPES == {"recovery_reflection", "trajectory_continuity_score"}
+        assert lifecycle.QUERY_PAGE_LIMIT == 1000
+        assert lifecycle.MAX_QUERY_PAGES == 5
+        assert lifecycle.QUERY_PAGE_LIMIT * lifecycle.MAX_QUERY_PAGES == 5000
+        assert lifecycle.R1_SCORE_ARCHIVE_DAYS == 30
 
-        for dtype in EPHEMERAL_TYPES:
+        # Untyped / untagged R1 and reflection rows are NOT 7-day ephemeral; R1 uses its dedicated 30d archiver
+        for dtype in ("recovery_reflection", "trajectory_continuity_score"):
             doc = _LifecycleDoc(id=f"d-{dtype}", type=dtype, tags=[])
-            assert lifecycle.get_lifecycle_policy(doc) == "ephemeral"
-
+            assert lifecycle.get_lifecycle_policy(doc) == "standard"
+            for etag in EPHEMERAL_TAGS:
+                tagged = _LifecycleDoc(id=f"e-{dtype}", type=dtype, tags=[etag])
+                assert lifecycle.get_lifecycle_policy(tagged) == "ephemeral"
             for ptag in PERMANENT_TAGS:
                 protected = _LifecycleDoc(id=f"p-{dtype}", type=dtype, tags=[ptag])
                 assert lifecycle.get_lifecycle_policy(protected) == "permanent"
 
     @pytest.mark.asyncio
-    async def test_cleanup_archives_ephemeral_types_at_7d_and_channel_messages_at_14d(self):
-        now = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
-        d_8d = (now - timedelta(days=8)).isoformat()
-        d_10d = (now - timedelta(days=10)).isoformat()
-        d_16d = (now - timedelta(days=16)).isoformat()
-        d_3d = (now - timedelta(days=3)).isoformat()
-
-        open_rows = [
-            # Legacy untagged reflection > 7d -> archive
-            _LifecycleDoc(id="refl-old", type="recovery_reflection", tags=[], timestamp=d_8d),
-            # Continuity score > 7d -> archive
-            _LifecycleDoc(id="r1-old", type="trajectory_continuity_score", tags=[], timestamp=d_8d),
-            # Continuity score carrying permanent tag -> keep
-            _LifecycleDoc(
-                id="r1-perm",
-                type="trajectory_continuity_score",
-                tags=["permanent"],
-                timestamp=d_16d,
-            ),
-            # Channel message > 14d -> archive
-            _LifecycleDoc(
-                id="chan-old-tags",
-                type="note",
-                tags=["channel-ops", "to-vigil"],
-                timestamp=d_16d,
-            ),
-            # Channel message by [channel:...] prefix > 14d -> archive
-            _LifecycleDoc(
-                id="chan-old-prefix",
-                type="note",
-                summary="[channel:handoff] status ping",
-                tags=[],
-                timestamp=d_16d,
-            ),
-            # Channel message with recent updated_at (3d ago) despite old timestamp -> keep
-            _LifecycleDoc(
-                id="chan-recently-updated",
-                type="note",
-                tags=["channel-ops", "to-vigil"],
-                timestamp=d_16d,
-                updated_at=d_3d,
-            ),
-            # Channel message 10d old (< 14d) -> keep
-            _LifecycleDoc(
-                id="chan-10d",
-                type="note",
-                tags=["channel-ops", "to-vigil"],
-                timestamp=d_10d,
-            ),
-            # Channel message > 14d with permanent tag -> keep
-            _LifecycleDoc(
-                id="chan-perm",
-                type="note",
-                tags=["channel-ops", "to-vigil", "decision"],
-                timestamp=d_16d,
-            ),
-            # Ordinary topic tag `channel-detection` without `to-*` -> NOT a channel message -> keep
-            _LifecycleDoc(
-                id="ordinary-topic",
-                type="note",
-                tags=["channel-detection"],
-                timestamp=d_16d,
-            ),
-        ]
-
+    async def test_cleanup_wires_30_day_r1_archiver_in_dry_run_and_apply_modes(self):
         graph = AsyncMock()
-        graph.query = AsyncMock(
-            side_effect=lambda status=None, limit=1000, **kw: open_rows if status == "open" else []
-        )
+        graph.query = AsyncMock(return_value=[])
         graph.update_discovery = AsyncMock(return_value=True)
-
         lifecycle = KnowledgeGraphLifecycle(graph=graph)
-        with patch("src.knowledge_graph_lifecycle.datetime") as mock_dt:
-            mock_dt.now.return_value = now.replace(tzinfo=None)
-            mock_dt.fromisoformat = datetime.fromisoformat
-            summary = await lifecycle.run_cleanup(dry_run=False)
 
-        archived_ids = [call.args[0] for call in graph.update_discovery.await_args_list]
-        assert archived_ids == [
-            "refl-old",
-            "r1-old",
-            "chan-old-tags",
-            "chan-old-prefix",
-        ]
-        assert summary["ephemeral_archived"] == 4
-        assert summary["coordination_archived"] == 2
+        with patch(
+            "src.identity.r1_maintenance.archive_stale_public_r1_scores",
+            AsyncMock(return_value={"dry_run": True, "ttl_days": 30, "would_archive": 4}),
+        ) as mock_dry:
+            dry_summary = await lifecycle.run_cleanup(dry_run=True)
+
+        assert dry_summary["r1_scores_archived"] == 4
+        assert dry_summary["failed_updates"] == {}
+        assert mock_dry.await_args.kwargs["ttl_days"] == 30
+        assert mock_dry.await_args.kwargs["dry_run"] is True
+
+        with patch(
+            "src.identity.r1_maintenance.archive_stale_public_r1_scores",
+            AsyncMock(
+                return_value={
+                    "dry_run": False,
+                    "ttl_days": 30,
+                    "archived": 3,
+                    "errors": ["r1-bad-1"],
+                }
+            ),
+        ) as mock_apply:
+            apply_summary = await lifecycle.run_cleanup(dry_run=False)
+
+        assert apply_summary["r1_scores_archived"] == 3
+        assert apply_summary["failed_updates"] == {
+            "r1_scores_archived": {"count": 1, "ids": ["r1-bad-1"]},
+        }
+        assert mock_apply.await_args.kwargs["ttl_days"] == 30
+        assert mock_apply.await_args.kwargs["dry_run"] is False
 
     @pytest.mark.asyncio
-    async def test_newest_first_pagination_prevents_limit_1000_starvation(self):
+    async def test_newest_first_pagination_reaches_older_pages_within_5_page_cap(self):
         """When >page_limit newer rows sit ahead of older candidates, cleanup paginates
-        via created_before across open, resolved, and archived passes."""
+        via created_before up to MAX_QUERY_PAGES (5 pages)."""
         base = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
 
-        # Use QUERY_PAGE_LIMIT = 5 so the multi-page cursor walk is exercised fast and deterministically
         fresh_open = [
             _LifecycleDoc(
                 id=f"fresh-open-{i}",
@@ -519,21 +449,32 @@ class TestKgLifecyclePoliciesAndPagination:
                 tags=[],
                 timestamp=(base - timedelta(hours=i + 1)).isoformat(),
             )
-            for i in range(5)
+            for i in range(4)
         ]
-        starved_open = [
+        older_open = [
             _LifecycleDoc(
-                id="starved-ephemeral",
-                type="recovery_reflection",
-                tags=["db"],  # synonym -> 'database' + ephemeral > 7d
+                id="older-ephemeral",
+                type="note",
+                tags=["ephemeral", "db"],  # synonym -> 'database' + ephemeral > 7d
                 timestamp=(base - timedelta(days=12)).isoformat(),
             ),
+        ]
+        # Beyond 5 pages (at QUERY_PAGE_LIMIT = 2 -> max 10 rows), row #11 is outside cap
+        beyond_cap_open = [
             _LifecycleDoc(
-                id="starved-channel",
+                id=f"filler-open-{i}",
                 type="note",
-                tags=["channel-fleet", "to-sentinel"],
-                timestamp=(base - timedelta(days=20)).isoformat(),
-            ),
+                tags=[],
+                timestamp=(base - timedelta(days=13, hours=i + 1)).isoformat(),
+            )
+            for i in range(5)
+        ] + [
+            _LifecycleDoc(
+                id="beyond-5-page-cap",
+                type="note",
+                tags=["ephemeral"],
+                timestamp=(base - timedelta(days=40)).isoformat(),
+            )
         ]
 
         fresh_resolved = [
@@ -544,11 +485,11 @@ class TestKgLifecyclePoliciesAndPagination:
                 timestamp=(base - timedelta(hours=i + 1)).isoformat(),
                 resolved_at=(base - timedelta(days=2)).isoformat(),
             )
-            for i in range(5)
+            for i in range(3)
         ]
-        starved_resolved = [
+        older_resolved = [
             _LifecycleDoc(
-                id="starved-resolved",
+                id="older-resolved",
                 type="bug_found",
                 status="resolved",
                 timestamp=(base - timedelta(days=50)).isoformat(),
@@ -564,11 +505,11 @@ class TestKgLifecyclePoliciesAndPagination:
                 timestamp=(base - timedelta(hours=i + 1)).isoformat(),
                 updated_at=(base - timedelta(days=5)).isoformat(),
             )
-            for i in range(5)
+            for i in range(3)
         ]
-        starved_archived = [
+        older_archived = [
             _LifecycleDoc(
-                id="starved-archived",
+                id="older-archived",
                 type="note",
                 status="archived",
                 timestamp=(base - timedelta(days=130)).isoformat(),
@@ -577,9 +518,9 @@ class TestKgLifecyclePoliciesAndPagination:
         ]
 
         by_status = {
-            "open": fresh_open + starved_open,
-            "resolved": fresh_resolved + starved_resolved,
-            "archived": fresh_archived + starved_archived,
+            "open": fresh_open + older_open + beyond_cap_open,
+            "resolved": fresh_resolved + older_resolved,
+            "archived": fresh_archived + older_archived,
         }
 
         async def _paged_query(status=None, limit=1000, created_before=None):
@@ -596,15 +537,17 @@ class TestKgLifecyclePoliciesAndPagination:
         graph.update_discovery = AsyncMock(return_value=True)
 
         lifecycle = KnowledgeGraphLifecycle(graph=graph)
-        lifecycle.QUERY_PAGE_LIMIT = 5
+        lifecycle.QUERY_PAGE_LIMIT = 2  # MAX_QUERY_PAGES=5 -> 10 rows per status bucket
 
         summary = await lifecycle.run_cleanup(dry_run=False)
 
         assert summary["tags_canonicalized"] == 1
-        assert summary["ephemeral_archived"] == 2
-        assert summary["coordination_archived"] == 1
+        assert summary["ephemeral_archived"] == 1
         assert summary["discoveries_archived"] == 1
         assert summary["discoveries_to_cold"] == 1
+        updated_ids = [call.args[0] for call in graph.update_discovery.await_args_list]
+        assert "older-ephemeral" in updated_ids
+        assert "beyond-5-page-cap" not in updated_ids
 
     @pytest.mark.asyncio
     async def test_boundary_timestamp_ties_and_multi_page_tie_groups_skip_zero_rows(self):
@@ -624,21 +567,22 @@ class TestKgLifecyclePoliciesAndPagination:
         open_rows = [
             _LifecycleDoc(id="recent-0", type="note", timestamp=t_recent),
             _LifecycleDoc(id="recent-1", type="note", timestamp=t_recent),
-            _LifecycleDoc(id="split-0", type="recovery_reflection", timestamp=t_split),
-            _LifecycleDoc(id="split-1", type="recovery_reflection", timestamp=t_split),
-            _LifecycleDoc(id="split-2", type="recovery_reflection", timestamp=t_split),
+            _LifecycleDoc(id="split-0", type="note", tags=["ephemeral"], timestamp=t_split),
+            _LifecycleDoc(id="split-1", type="note", tags=["ephemeral"], timestamp=t_split),
+            _LifecycleDoc(id="split-2", type="note", tags=["ephemeral"], timestamp=t_split),
             *[
                 _LifecycleDoc(
                     id=f"bulk-{i}",
-                    type="trajectory_continuity_score",
+                    type="note",
+                    tags=["temp"],
                     timestamp=t_bulk,
                 )
                 for i in range(7)
             ],
             _LifecycleDoc(
-                id="tail-channel",
+                id="tail-ephemeral",
                 type="note",
-                tags=["channel-ops", "to-vigil"],
+                tags=["scratch"],
                 timestamp=t_tail,
             ),
         ]
@@ -659,7 +603,7 @@ class TestKgLifecyclePoliciesAndPagination:
         graph.update_discovery = AsyncMock(return_value=True)
 
         lifecycle = KnowledgeGraphLifecycle(graph=graph)
-        lifecycle.QUERY_PAGE_LIMIT = 4
+        lifecycle.QUERY_PAGE_LIMIT = 4  # MAX_QUERY_PAGES=5 -> max_total_limit=20 covers all 13 rows
 
         with patch("src.knowledge_graph_lifecycle.datetime") as mock_dt:
             mock_dt.now.return_value = now.replace(tzinfo=None)
@@ -671,31 +615,8 @@ class TestKgLifecyclePoliciesAndPagination:
             "split-1",
             "split-2",
             *[f"bulk-{i}" for i in range(7)],
-            "tail-channel",
+            "tail-ephemeral",
         ]
         actual_archived = [call.args[0] for call in graph.update_discovery.await_args_list]
         assert actual_archived == expected_archived
         assert summary["ephemeral_archived"] == 11
-        assert summary["coordination_archived"] == 1
-
-    def test_lifecycle_constants_registered_in_governance_sensitivity_manifest(self):
-        from pathlib import Path
-
-        manifest = (
-            Path(__file__).resolve().parent.parent
-            / "scripts"
-            / "dev"
-            / "governance_sensitivity_manifest.tsv"
-        ).read_text()
-        lifecycle_lines = [
-            line
-            for line in manifest.splitlines()
-            if line.startswith("src/knowledge_graph_lifecycle.py\t")
-        ]
-        assert lifecycle_lines
-        symbols = {
-            sym
-            for line in lifecycle_lines
-            for sym in line.split("\t")[1].split("|")
-        }
-        assert {"EPHEMERAL_TAGS", "EPHEMERAL_TYPES", "COORDINATION_ARCHIVE_DAYS"} <= symbols

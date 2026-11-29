@@ -1,6 +1,6 @@
 {
   "schema": "unitares.interface-contract.v1",
-  "version": "2.7.0",
+  "version": "2.6.1",
   "scope": "tool_surface_and_lifecycle_envelopes",
   "mode": "full",
   "advertisement": {
@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "e529439701100ca12370460ca4884bf1c1e6c2ffec44dea5f8ca94e87b3ebb10",
+  "surface_sha256": "6a3dd92fffc215c1a8b373673e96b9dde80dd8748ab41a0e5f9d82e81bc2c266",
   "capabilities": [
     {
       "name": "start_session",
@@ -59,7 +59,7 @@
       "name": "search_shared_memory",
       "implementation": "knowledge",
       "kind": "workflow_alias",
-      "input_schema_sha256": "95df8462a26e3a69a0fe2955bda8f926f94b5ff79c4f575ccb8b7eddcd5fdf80",
+      "input_schema_sha256": "97994532ebc0a56ae74b4477331cffb440350afb28c0ade181ed45441303162c",
       "transport_names": {
         "mcp_streamable_http": "search_shared_memory",
         "rest_v1_tools": "search_shared_memory",

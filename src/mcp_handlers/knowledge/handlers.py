@@ -1016,27 +1016,6 @@ async def handle_search_knowledge_graph(
     # response reserve covers the difference.
     deadline = time.monotonic() + KNOWLEDGE_SEARCH_TIMEOUT_S
     arguments = apply_param_aliases("search_knowledge_graph", arguments)
-    discovery_id_raw = arguments.get("discovery_id")
-    if isinstance(discovery_id_raw, str) and discovery_id_raw and not discovery_id_raw.strip():
-        return [error_response(
-            "discovery_id cannot be blank.",
-            error_code="INVALID_PARAM",
-            error_category="validation_error",
-            arguments=arguments,
-        )]
-    discovery_id = str(discovery_id_raw).strip() if discovery_id_raw is not None else ""
-    if discovery_id:
-        query_raw = arguments.get("query") or arguments.get("text")
-        if query_raw is not None and str(query_raw).strip():
-            return [error_response(
-                "Pass discovery_id alone to read one discovery's details, or query without discovery_id to search.",
-                error_code="INVALID_PARAM",
-                error_category="validation_error",
-                arguments=arguments,
-            )]
-        details_args = dict(arguments)
-        details_args["discovery_id"] = discovery_id
-        return await handle_get_discovery_details(details_args)
     try:
         graph = await get_knowledge_graph()
         request = _parse_knowledge_search_request(arguments)

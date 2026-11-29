@@ -458,7 +458,7 @@ def test_next_sentence_does_not_exempt_a_stale_claim():
 
 def test_flags_stale_governance_lifecycle_skill_contract_version():
     stale = "Mostly Harmless Guide, verified against interface\ncontract `2.2.0` on 2026-10-26.\n"
-    failures = skill_contract_version_failures(_LIFECYCLE_SKILL, stale, "2.7.0")
+    failures = skill_contract_version_failures(_LIFECYCLE_SKILL, stale, "2.6.1")
     assert len(failures) == 1
-    assert "`2.2.0`" in failures[0] and "2.7.0" in failures[0]
+    assert "`2.2.0`" in failures[0] and "2.6.1" in failures[0]
     assert skill_contract_version_failures(_LIFECYCLE_SKILL, stale, "2.2.0") == []

@@ -415,7 +415,6 @@ class KnowledgeParams(AgentIdentityMixin):
                 "min_similarity", "operator", "include_provenance",
                 "agent_id_filter", "authority_mode", "semantic", "sort_by",
                 "created_after", "created_before", "recency_half_life_days",
-                "discovery_id", "offset", "length",
         ),
         "get": (
                 "discovery_id", "include_details", "include_provenance",

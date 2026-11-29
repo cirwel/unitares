@@ -1423,160 +1423,93 @@ def build_experience_envelope(
                 )
 
     elif canonical_name == "knowledge":
-        raw_discovery = source_payload.get("discovery")
-        if isinstance(raw_discovery, dict) and (
-            "details" in source_payload or "details" in raw_discovery
-        ):
-            is_knowledge_search = False
-            details_text = (
-                source_payload["details"]
-                if "details" in source_payload
-                else raw_discovery.get("details", "")
+        is_knowledge_search = True
+        candidates = source_payload.get("results") or source_payload.get("discoveries") or []
+        total = source_payload.get("total_count")
+        if total is None:
+            total = source_payload.get("count")
+        if total is None:
+            total = len(candidates)
+        low_confidence = bool(source_payload.get("low_confidence"))
+        if low_confidence:
+            next_action = (
+                f"{total} exploratory low-confidence discoveries surfaced. "
+                "Treat them as possible leads, not authoritative matches; "
+                "rephrase with distinctive terms or open details before using them."
             )
-            disc_clean = {k: v for k, v in raw_discovery.items() if k != "details"}
-            disc_id = (
-                raw_discovery.get("id")
-                or raw_discovery.get("discovery_id")
-                or (arguments or {}).get("discovery_id")
+        elif total:
+            next_action = (
+                f"{total} prior discoveries matched - read before redoing work. "
+                "Full context: knowledge(action='details', discovery_id=...). "
+                "Record new findings: knowledge(action='store', summary='...'). "
+                "Revise one: knowledge(action='update', discovery_id='...', "
+                "summary='...')."
             )
-            pagination = (
-                source_payload.get("pagination")
-                if isinstance(source_payload.get("pagination"), dict)
-                else None
-            )
-            state_summary = {}
-            if disc_id is not None:
-                state_summary["discovery_id"] = disc_id
-            state_summary.update(
-                _lift(
-                    raw_discovery,
-                    "type",
-                    "status",
-                    "severity",
-                    "summary",
-                    "updated_at",
-                    "resolved_at",
-                    "has_more_details",
-                )
-            )
-            if pagination is not None:
-                if "has_more" in pagination:
-                    state_summary["has_more_details"] = bool(pagination["has_more"])
-                state_summary["pagination"] = _lift(
-                    pagination,
-                    "offset",
-                    "length",
-                    "total_length",
-                    "has_more",
-                    "next_offset",
-                )
-            envelope["discovery"] = disc_clean
-            envelope["details"] = details_text
-            if pagination is not None:
-                envelope["pagination"] = pagination
-            if source_payload.get("response_chain") is not None:
-                envelope["response_chain"] = source_payload["response_chain"]
-            if (
-                pagination
-                and pagination.get("has_more")
-                and pagination.get("next_offset") is not None
-            ):
-                target = disc_id or "..."
-                next_action = (
-                    f"Read the next page with search_shared_memory(discovery_id='{target}', "
-                    f"offset={pagination['next_offset']})."
-                )
-            else:
-                next_action = "Discovery details loaded."
         else:
-            is_knowledge_search = True
-            candidates = source_payload.get("results") or source_payload.get("discoveries") or []
-            total = source_payload.get("total_count")
-            if total is None:
-                total = source_payload.get("count")
-            if total is None:
-                total = len(candidates)
-            low_confidence = bool(source_payload.get("low_confidence"))
-            if low_confidence:
-                next_action = (
-                    f"{total} exploratory low-confidence discoveries surfaced. "
-                    "Treat them as possible leads, not authoritative matches; "
-                    "rephrase with distinctive terms or open details before using them."
-                )
-            elif total:
-                next_action = (
-                    f"{total} prior discoveries matched - read before redoing work. "
-                    "Full context: search_shared_memory(discovery_id=...) or "
-                    "knowledge(action='details', discovery_id=...). "
-                    "Record new findings: knowledge(action='store', summary='...'). "
-                    "Revise one: knowledge(action='update', discovery_id='...', "
-                    "summary='...')."
-                )
-            else:
-                next_action = (
-                    "No prior discoveries matched. Broaden terms or search tags before "
-                    "recording a new finding."
-                )
-            if lean_search and total:
-                # Search is a read: write recipes belong in the write tools.
-                # The structured open_one/full routes below already explain
-                # expansion, while confidence_note keeps the actual caveat.
-                next_action = (
-                    "Verify these exploratory matches before acting."
-                    if low_confidence else "Read relevant details before acting."
-                )
-            state_summary = _lift(
-                source_payload,
-                "count",
-                "total_count",
-                "search_mode_used",
-                "search_mode_requested",
-                "operator_used",
-                "low_confidence",
-                "search_degraded",
-                "tag_filter_dropped",
-                # Present only when a queryless listing left imported memory out;
-                # the hint names the two ways to read that lane.
-                "imported_omitted",
-                "imported_omitted_hint",
-                # How the list was ordered and windowed. Present only when the
-                # caller changed the default, so the default digest is unchanged;
-                # without them the friendly alias silently dropped the echo.
-                "sort_by",
-                "created_after",
-                "created_before",
-                "recency_half_life_days",
-                # The limit the caller asked for, present only when the server
-                # clamped it to its maximum. The handler keeps it in the lean
-                # projection so a clamped caller can tell truncation from "that
-                # was all"; count alone cannot (#2125).
-                "limit_clamped_from",
+            next_action = (
+                "No prior discoveries matched. Broaden terms or search tags before "
+                "recording a new finding."
             )
-            # Present only when a short page was filled from archived/cold rows.
-            # The counts ride in the digest; the full note stays in full mode, and
-            # each such row carries retrieval_tier.
-            archived_cold = source_payload.get("archived_cold_fallback")
-            if isinstance(archived_cold, dict):
-                state_summary["archived_cold_fallback"] = _lift(
-                    archived_cold, "primary_count", "added", "statuses_searched", "score_penalty"
-                )
-            # Present only when the second pass failed, timed out or was skipped
-            # for lack of time: the page is first-pass rows alone, and says why.
-            archived_cold_error = source_payload.get("archived_cold_fallback_error")
-            if isinstance(archived_cold_error, str) and archived_cold_error:
-                state_summary["archived_cold_fallback_error"] = archived_cold_error
-            # `confidence_note` is not copied here: the envelope lifts it to the
-            # top level for every alias (next to search_degraded_message), and a
-            # second ~270 B copy was paid out of the lean digest's budget before
-            # attribution. The `low_confidence` flag stays in both places.
-            if retrieval_options and retrieval_options.get("current_tier"):
-                state_summary["result_tier"] = retrieval_options["current_tier"]
-            state_summary["results_shown_in_digest"] = min(
-                len(candidates),
-                _MEMORY_SUGGESTION_LIMIT,
+        if lean_search and total:
+            # Search is a read: write recipes belong in the write tools.
+            # The structured open_one/full routes below already explain
+            # expansion, while confidence_note keeps the actual caveat.
+            next_action = (
+                "Verify these exploratory matches before acting."
+                if low_confidence else "Read relevant details before acting."
             )
-            if len(candidates) > _MEMORY_SUGGESTION_LIMIT:
-                state_summary["result_set_truncated"] = True
+        state_summary = _lift(
+            source_payload,
+            "count",
+            "total_count",
+            "search_mode_used",
+            "search_mode_requested",
+            "operator_used",
+            "low_confidence",
+            "search_degraded",
+            "tag_filter_dropped",
+            # Present only when a queryless listing left imported memory out;
+            # the hint names the two ways to read that lane.
+            "imported_omitted",
+            "imported_omitted_hint",
+            # How the list was ordered and windowed. Present only when the
+            # caller changed the default, so the default digest is unchanged;
+            # without them the friendly alias silently dropped the echo.
+            "sort_by",
+            "created_after",
+            "created_before",
+            "recency_half_life_days",
+            # The limit the caller asked for, present only when the server
+            # clamped it to its maximum. The handler keeps it in the lean
+            # projection so a clamped caller can tell truncation from "that
+            # was all"; count alone cannot (#2125).
+            "limit_clamped_from",
+        )
+        # Present only when a short page was filled from archived/cold rows.
+        # The counts ride in the digest; the full note stays in full mode, and
+        # each such row carries retrieval_tier.
+        archived_cold = source_payload.get("archived_cold_fallback")
+        if isinstance(archived_cold, dict):
+            state_summary["archived_cold_fallback"] = _lift(
+                archived_cold, "primary_count", "added", "statuses_searched", "score_penalty"
+            )
+        # Present only when the second pass failed, timed out or was skipped
+        # for lack of time: the page is first-pass rows alone, and says why.
+        archived_cold_error = source_payload.get("archived_cold_fallback_error")
+        if isinstance(archived_cold_error, str) and archived_cold_error:
+            state_summary["archived_cold_fallback_error"] = archived_cold_error
+        # `confidence_note` is not copied here: the envelope lifts it to the
+        # top level for every alias (next to search_degraded_message), and a
+        # second ~270 B copy was paid out of the lean digest's budget before
+        # attribution. The `low_confidence` flag stays in both places.
+        if retrieval_options and retrieval_options.get("current_tier"):
+            state_summary["result_tier"] = retrieval_options["current_tier"]
+        state_summary["results_shown_in_digest"] = min(
+            len(candidates),
+            _MEMORY_SUGGESTION_LIMIT,
+        )
+        if len(candidates) > _MEMORY_SUGGESTION_LIMIT:
+            state_summary["result_set_truncated"] = True
 
     elif canonical_name == "outcome_event":
         state_summary = _lift(
@@ -1755,6 +1688,12 @@ def build_experience_envelope(
     if suggestions and not (is_knowledge_search and include_raw):
         envelope["memory_suggestions"] = suggestions
     elif explicit_memory_opt_in and not include_raw:
+        # Guaranteed on non-replay bounded (lean/compact/mirror/standard)
+        # sync_state envelopes when include_memory_suggestions=true so callers
+        # can distinguish an explicit 0-hit recall ([] — including <10-char
+        # check-in text with no topical tags or 0 results clearing the floor)
+        # from default omission. Omitted on checkpoint-only idempotent replays
+        # (_checkpoint_only_envelope) and response_mode='full' (include_raw).
         envelope["memory_suggestions"] = []
     if retrieval_options:
         envelope["discovery_retrieval_options"] = _friendly_action_hint(
