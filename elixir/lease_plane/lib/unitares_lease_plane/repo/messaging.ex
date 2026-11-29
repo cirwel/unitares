@@ -191,9 +191,10 @@ defmodule UnitaresLeasePlane.Repo.Messaging do
 
   # ---------- audit outbox ----------
 
-  # Explicit query/transaction timeout above Postgrex's 15s default so slow
-  # audit-outbox queries under host DB load do not time out prematurely while
-  # still remaining bounded inside the 30s forwarder interval.
+  # Per-query / per-event-transaction DBConnection timeout above Postgrex's 15s
+  # default so individual audit-outbox queries and per-event forwarding
+  # transactions do not time out prematurely under host DB load (not a bound on
+  # the full multi-event forwarder batch).
   @outbox_query_timeout_ms 20_000
 
   @spec unforwarded_events(pos_integer(), keyword()) :: {:ok, [event]} | {:error, term()}

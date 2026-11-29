@@ -80,9 +80,12 @@ defmodule UnitaresSentinel.ForcedReleasePoller do
   @max_deliveries_per_tick 5
   @max_consecutive_failures_before_alarm 3
   @default_http_timeout_ms 8_000
-  # Aligned with poller_tick_timeout_ms (45s): 25s DB budget + 15s max
-  # finding deliveries (5 * 3s) + 5s headroom, avoiding both Postgrex's 15s
-  # default timeout and premature tick kills under slow DB + findings load.
+  # Aligned with poller_tick_timeout_ms (45s): Postgrex.transaction/3 enforces
+  # timeout: as a single shared DBConnection checkout deadline covering all
+  # three queries combined (25s total), leaving 15s for max finding deliveries
+  # (5 * 3s) + 5s headroom while avoiding Postgrex's 15s default timeout.
+  # Inner Postgrex.query/4 calls pass the same timeout so socket recv does not
+  # default back to 15s inside the 25s transaction deadline.
   @db_query_timeout_ms 25_000
 
   alias UnitaresSentinel.{

@@ -150,7 +150,7 @@ config :unitares_sentinel,
   legacy_session_file_path: System.get_env("UNITARES_SENTINEL_LEGACY_SESSION_FILE"),
   poller_interval_ms: 30_000,
   poller_initial_delay_ms: 1_000,
-  # 25s DB query/transaction budget + 15s max finding deliveries (5 * 3s) + 5s headroom.
+  # 25s DBConnection transaction deadline + 15s max finding deliveries (5 * 3s) + 5s headroom.
   poller_tick_timeout_ms: 45_000,
   start_fleet_state: bool_env.("UNITARES_SENTINEL_START_FLEET_STATE", true),
   start_websocket: bool_env.("UNITARES_SENTINEL_START_WEBSOCKET", false),
