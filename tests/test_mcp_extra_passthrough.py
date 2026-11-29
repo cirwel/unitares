@@ -167,3 +167,18 @@ async def test_a_wrapped_provenance_context_keeps_the_top_level_stamp():
     _name, out, _ctx = await unwrap_kwargs("sync_state", arguments, SimpleNamespace())
     assert out["provenance_context"]["runtime_provenance"] == stamp
     assert out["provenance_context"]["harness_type"] == "inner"  # other keys: inner wins
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inner", ["not a mapping", None, ["x"]])
+async def test_a_non_mapping_wrapped_provenance_context_keeps_the_stamp(inner):
+    from types import SimpleNamespace
+
+    from src.mcp_handlers.middleware.params_step import unwrap_kwargs
+
+    stamp = {"model": {"identifier": "claude-opus-5-5", "source": "harness_reported"}}
+    arguments = {"provenance_context": {"runtime_provenance": stamp},
+                 "kwargs": {"provenance_context": inner}}
+    _name, out, _ctx = await unwrap_kwargs("sync_state", arguments, SimpleNamespace())
+    assert out["provenance_context"]["runtime_provenance"] == stamp

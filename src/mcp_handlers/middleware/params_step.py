@@ -252,14 +252,20 @@ def _merge_unwrapped(arguments: Dict[str, Any], wrapped: Dict[str, Any]) -> None
     outer_context = arguments.get("provenance_context")
     del arguments["kwargs"]
     arguments.update(wrapped)
-    inner_context = wrapped.get("provenance_context")
-    if isinstance(outer_context, dict) and isinstance(inner_context, dict):
-        kept = {
-            key: outer_context[key]
-            for key in _TOP_LEVEL_ONLY_PROVENANCE_KEYS
-            if key in outer_context
-        }
-        arguments["provenance_context"] = {**inner_context, **kept}
+    if not isinstance(outer_context, dict) or "provenance_context" not in wrapped:
+        return
+    kept = {
+        key: outer_context[key]
+        for key in _TOP_LEVEL_ONLY_PROVENANCE_KEYS
+        if key in outer_context
+    }
+    if not kept:
+        return
+    inner_context = wrapped["provenance_context"]
+    # A wrapped provenance_context that is not a mapping cannot hold the stamp,
+    # so it does not get to erase it either.
+    base = inner_context if isinstance(inner_context, dict) else {}
+    arguments["provenance_context"] = {**base, **kept}
 
 
 async def unwrap_kwargs(name: str, arguments: Dict[str, Any], ctx) -> Any:

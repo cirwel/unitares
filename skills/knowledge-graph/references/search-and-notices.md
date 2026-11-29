@@ -35,8 +35,9 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
   and purpose come from the row and the identity. A row written inside a
   subagent reads `harness · subagent:<type> · model`, with the subagent's own
   model or none. Every part is reported, not verified, and parts that are
-  unknown are left out. `agent_id` is the identity to pass as
-  `agent_id_filter`. When a lean digest cannot fit all three, the identity
+  unknown are left out. The identity to pass as `agent_id_filter` is
+  `agent_id` in lean and compact digests and `_agent_id` in a full-mode
+  result. When a lean digest cannot fit all three, the identity
   gives way first, then `writer`, and `digest_attribution_omitted` says so; a
   details read always has the full identity.
 - **Newest-first and recency**:
