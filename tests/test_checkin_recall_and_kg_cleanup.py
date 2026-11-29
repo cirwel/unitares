@@ -385,9 +385,8 @@ class TestKgLifecycleR1AndPagination:
         assert lifecycle.QUERY_PAGE_LIMIT == 1000
         assert lifecycle.MAX_QUERY_PAGES == 5
         assert lifecycle.QUERY_PAGE_LIMIT * lifecycle.MAX_QUERY_PAGES == 5000
-        assert lifecycle.R1_SCORE_ARCHIVE_DAYS == 30
 
-        # Untyped / untagged R1 and reflection rows are NOT 7-day ephemeral; R1 uses its dedicated 30d archiver
+        # Untyped / untagged R1 and reflection rows are NOT 7-day ephemeral; R1 uses its dedicated 30d sweep
         for dtype in ("recovery_reflection", "trajectory_continuity_score"):
             doc = _LifecycleDoc(id=f"d-{dtype}", type=dtype, tags=[])
             assert lifecycle.get_lifecycle_policy(doc) == "standard"
@@ -399,42 +398,100 @@ class TestKgLifecycleR1AndPagination:
                 assert lifecycle.get_lifecycle_policy(protected) == "permanent"
 
     @pytest.mark.asyncio
-    async def test_cleanup_wires_30_day_r1_archiver_in_dry_run_and_apply_modes(self):
+    async def test_cleanup_archives_stale_r1_scores_respecting_permanent_tags_and_failed_updates(self):
+        now = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+        d_45d = (now - timedelta(days=45)).isoformat()
+        d_10d = (now - timedelta(days=10)).isoformat()
+        d_5d = (now - timedelta(days=5)).isoformat()
+
+        open_rows = [
+            # Eligible >30d R1 score -> archived
+            _LifecycleDoc(
+                id="r1-ok",
+                type="trajectory_continuity_score",
+                tags=[],
+                timestamp=d_45d,
+            ),
+            # Eligible >30d R1 score whose backend update fails -> failed_updates["r1_scores_archived"]
+            _LifecycleDoc(
+                id="r1-fail",
+                type="trajectory_continuity_score",
+                tags=[],
+                timestamp=d_45d,
+            ),
+            # >30d R1 score tagged permanent -> must NOT be archived
+            _LifecycleDoc(
+                id="r1-permanent",
+                type="trajectory_continuity_score",
+                tags=["permanent"],
+                timestamp=d_45d,
+            ),
+            # >30d R1 score tagged decision -> must NOT be archived
+            _LifecycleDoc(
+                id="r1-decision",
+                type="trajectory_continuity_score",
+                tags=["decision"],
+                timestamp=d_45d,
+            ),
+            # Old created timestamp (45d) but recently updated (5d) -> must NOT be archived
+            _LifecycleDoc(
+                id="r1-recently-rescored",
+                type="trajectory_continuity_score",
+                tags=[],
+                timestamp=d_45d,
+                updated_at=d_5d,
+            ),
+            # Fresh (10d) R1 score -> must NOT be archived
+            _LifecycleDoc(
+                id="r1-fresh",
+                type="trajectory_continuity_score",
+                tags=[],
+                timestamp=d_10d,
+            ),
+            # Non-R1 open note >30d -> must NOT be archived by R1 sweep
+            _LifecycleDoc(
+                id="note-old",
+                type="note",
+                tags=[],
+                timestamp=d_45d,
+            ),
+        ]
+
+        async def _update_discovery(did: str, updates: dict[str, Any]) -> bool:
+            del updates
+            return did != "r1-fail"
+
         graph = AsyncMock()
-        graph.query = AsyncMock(return_value=[])
-        graph.update_discovery = AsyncMock(return_value=True)
+        graph.query = AsyncMock(
+            side_effect=lambda status=None, limit=1000, **kw: open_rows if status == "open" else []
+        )
+        graph.update_discovery = AsyncMock(side_effect=_update_discovery)
         lifecycle = KnowledgeGraphLifecycle(graph=graph)
 
-        with patch(
-            "src.identity.r1_maintenance.archive_stale_public_r1_scores",
-            AsyncMock(return_value={"dry_run": True, "ttl_days": 30, "would_archive": 4}),
-        ) as mock_dry:
+        with patch("src.knowledge_graph_lifecycle.datetime") as mock_dt:
+            mock_dt.now.return_value = now.replace(tzinfo=None)
+            mock_dt.fromisoformat = datetime.fromisoformat
             dry_summary = await lifecycle.run_cleanup(dry_run=True)
 
-        assert dry_summary["r1_scores_archived"] == 4
+        assert dry_summary["r1_scores_archived"] == 2
         assert dry_summary["failed_updates"] == {}
-        assert mock_dry.await_args.kwargs["ttl_days"] == 30
-        assert mock_dry.await_args.kwargs["dry_run"] is True
+        graph.update_discovery.assert_not_awaited()
 
-        with patch(
-            "src.identity.r1_maintenance.archive_stale_public_r1_scores",
-            AsyncMock(
-                return_value={
-                    "dry_run": False,
-                    "ttl_days": 30,
-                    "archived": 3,
-                    "errors": ["r1-bad-1"],
-                }
-            ),
-        ) as mock_apply:
+        with patch("src.knowledge_graph_lifecycle.datetime") as mock_dt:
+            mock_dt.now.return_value = now.replace(tzinfo=None)
+            mock_dt.fromisoformat = datetime.fromisoformat
             apply_summary = await lifecycle.run_cleanup(dry_run=False)
 
-        assert apply_summary["r1_scores_archived"] == 3
+        attempted_ids = [call.args[0] for call in graph.update_discovery.await_args_list]
+        assert attempted_ids == ["r1-ok", "r1-fail"]
+        assert "r1-permanent" not in attempted_ids
+        assert "r1-decision" not in attempted_ids
+        assert "r1-recently-rescored" not in attempted_ids
+        assert apply_summary["r1_scores_archived"] == 1
         assert apply_summary["failed_updates"] == {
-            "r1_scores_archived": {"count": 1, "ids": ["r1-bad-1"]},
+            "r1_scores_archived": {"count": 1, "ids": ["r1-fail"]},
         }
-        assert mock_apply.await_args.kwargs["ttl_days"] == 30
-        assert mock_apply.await_args.kwargs["dry_run"] is False
+        assert apply_summary["errors"] == []
 
     @pytest.mark.asyncio
     async def test_newest_first_pagination_reaches_older_pages_within_5_page_cap(self):

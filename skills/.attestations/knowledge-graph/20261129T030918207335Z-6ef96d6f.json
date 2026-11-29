@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "knowledge-graph",
-  "verified_at": "2026-11-29T02:57:12Z",
+  "verified_at": "2026-11-29T03:09:18Z",
   "verified_date": "2026-11-29",
-  "verifier": "gemini-4-carbon-high, UNITARES agent 3617a30a-c8d9-4e56-88cf-7e5541f5c5ff: verified skill claims against 2.6.1 contract, check-in recall FTS damping, and 30d R1 lifecycle cleanup",
+  "verifier": "gemini-4-carbon-high, UNITARES agent 3617a30a-c8d9-4e56-88cf-7e5541f5c5ff: verified knowledge-graph skill against _archive_stale_r1_scores 30d R1 cleanup and 5000-row pagination",
   "source_digests": {
     "unitares/db/postgres/migrations/074_knowledge_change_notices.sql": "af3d714755d077d4",
     "unitares/db/postgres/migrations/085_knowledge_notice_actor_and_chain_index.sql": "5ca440873e255e47",
@@ -13,7 +13,7 @@
     "unitares/src/db/mixins/knowledge_graph.py": "1fca58a3936891f0",
     "unitares/src/knowledge_authority.py": "e265e82153d9d911",
     "unitares/src/knowledge_graph.py": "3e0304cb7681a941",
-    "unitares/src/knowledge_graph_lifecycle.py": "179d798379572dba",
+    "unitares/src/knowledge_graph_lifecycle.py": "10c0be15f2802e1a",
     "unitares/src/knowledge_notices.py": "3bc429dde1269ec4",
     "unitares/src/mcp_handlers/consolidated.py": "7fb614d8e4d8bf4f",
     "unitares/src/mcp_handlers/knowledge/handlers.py": "3588df6d73fe9f1d",
