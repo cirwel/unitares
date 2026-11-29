@@ -300,9 +300,9 @@ holds automatic review, even when a request is present.
 The opted-in shared host reviews a quiet PR and posts the existing diff-bound
 review record on that PR. One provider attempt runs per scheduled tick. For
 an explicitly requested sensitive diff, a later tick selects an eligible
-missing model family from the host's configured choices; the normal cycle budget, provider pauses and retry
+missing model family from the host's configured choices; provider pauses and retry
 limits still apply. Findings require author action before another family is
-started. A request never authorizes extra cycles or an operator waiver.
+started. A request never grants an operator waiver.
 
 Read the PR's `review` check: **UNREVIEWED** means no completed coverage,
 **action_required** means findings or required coverage need attention, and
@@ -406,7 +406,7 @@ starting an automatic model review before its evidence has been recorded.
   that historical status until the next push. GitHub branch protections are
   separate and are not changed by this workflow.
 - Findings: fix and push (the new diff is reviewed; targeted minor-fix verification follows one full review; the
-  [round cap](#round-cap) bounds full cycles), or post rebuttals with
+  [round cap](#round-cap) count is advisory), or post rebuttals with
   `./scripts/dev/review.sh dispose <file>` — never drop one silently.
 - A separate human or model code review of the actual diff can be recorded
   with `./scripts/dev/review.sh record <file> --reviewer-name <who> --independent`,
@@ -545,8 +545,8 @@ second ritual.
 
 #### Round cap
 
-The full-cycle count is **advisory** (operator, 2026-11-29). Every record
-shows its cycle number, and a convergence warning at ten total cycles asks the
+The full-cycle count is **advisory** (operator, 2026-11-29). The `review`
+check's summary shows the cycle number, and a convergence warning at ten total cycles asks the
 agent to reassess scope and recurring findings; no count blocks a review.
 Keep reviewing while rounds find real issues that get fixed, and stop when
 they stop. Narrow the work or change the independent perspective when a
@@ -618,8 +618,8 @@ available for minor-finding verification; no verifier is required by default.
 
 The full-cycle count is advisory (operator, 2026-11-29: "i shouldnt have to
 authorize, can you unrestrict?"). No full review waits for an operator
-authorization or a cycle grant: every record shows its cycle number, and ten
-cycles in all add a convergence warning that prompts scope reassessment.
+authorization or a cycle grant: the `review` check's summary shows the cycle
+number, and ten cycles in all add a convergence warning that prompts scope reassessment.
 Keep reviewing while rounds find real issues that get fixed, and stop when
 they stop; a round of only rebutted or repeated points is disposed, not
 reviewed again. P0/P1 and security findings remain blockers, and a count
@@ -1316,7 +1316,6 @@ this entirely).
 | You have readiness-only authority | Mark an unlabeled draft ready, leave it unlabeled, and wait for a separate verified queue-entry grant before revalidation and labeling |
 | You pushed again after labelling (or its stacked parent merged) | once validation passes again: `gh pr edit <n> --remove-label approved-to-merge`, then `gh pr edit <n> --add-label approved-to-merge` (a label already present records no new approval) |
 | Tempted to stack a third PR on a stack | Fold it into the one below instead |
-| Third cycle without a P0/P1 done | Escalate redundant full-review requests; fixes of serious findings retain their exemption ([round cap](#round-cap)) |
 | Tenth total cycle or later | Reassess scope and recurring findings; total count warns without blocking useful fix verification |
 | Docs/tests-only, knowingly skipping the PR | `./scripts/dev/ship.sh --direct "msg"` (the opt-out) |
 
