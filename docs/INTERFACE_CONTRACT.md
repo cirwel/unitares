@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `2.6.0`
+**Current contract:** `unitares.interface-contract.v1`, version `2.7.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1403,3 +1403,13 @@ A server's operator decides whether a harness may ask it for an identity, and `o
 - **Compatibility:** purely additive. Callers omitting `reference` see identical behavior for flat skills and an extra `references` metadata list for split skills.
 - **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `skills` move; no other tool's digest moves.
 - **Client action:** none required for existing callers. Remote MCP clients following a `references/<file>.md` pointer in a split skill can call `skills(name="<skill>", reference="<file>.md")`.
+
+## 2.7.0 (2026-11-28)
+
+`store_finding` accepts an optional `supersedes` parameter (`discovery_id` of an older finding this one replaces), matching `knowledge(action='store')` directly on the workflow alias without forcing a `describe_tool` + `use_tool(tool_name='knowledge', arguments={'action': 'store', ...})` fallback.
+
+- **New input:** `store_finding` keeps `supersedes` in `ALIAS_SCHEMA_KEEP["store_finding"]` with a concise alias-only description (`"ID of an older finding this one replaces."`, free of router vocabulary).
+- **Refusal and discovery wording:** Path-C strict-identity refusals on `process_agent_update`/`sync_state` prescribe `start_session(force_new=true)` instead of bare `start_session()`; `_observe_operator_refusal` leads with `retry_with_client_session_id` and names progressive `use_tool(tool_name='observe', ...)` calls; `tool_catalog.py` drops synthetic `confidence=0.9` from `sync_state` basic patterns and passes `client_session_id` on `check_working_state` / `getting_started_path()` examples.
+- **Compatibility:** purely additive. Callers omitting `supersedes` see unchanged `store_finding` behavior.
+- **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `store_finding` move (one added optional property); no other tool's digest moves.
+- **Client action:** none required for existing callers. Callers that previously routed supersession through `use_tool(tool_name='knowledge', arguments={'action': 'store', 'supersedes': ...})` may call `store_finding(..., supersedes=...)` directly.

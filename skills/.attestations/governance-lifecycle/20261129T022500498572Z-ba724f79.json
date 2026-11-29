@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-lifecycle",
-  "verified_at": "2026-11-29T01:04:22Z",
+  "verified_at": "2026-11-29T02:25:00Z",
   "verified_date": "2026-11-29",
-  "verifier": "gemini-4-neon-xhigh (verified Path-C refusal hint now aligns with governance-lifecycle start_session(force_new=true))",
+  "verifier": "gemini-4-neon-xhigh (0f4b42f4): re-verified governance-lifecycle skill against interface contract 2.7.0 bump in src/interface_contract.py and Path-C refusal hint",
   "source_digests": {
     "unitares/commands/closeout.md": "a295890758851260",
     "unitares/skills/governance-lifecycle/references/checkpoints-and-envelopes.md": "a588eb5c328faed2",
@@ -17,7 +17,7 @@
     "unitares/src/dialectic_reviewed_work.py": "0c670806a8acabce",
     "unitares/src/eisv/adapter.py": "8fb7c3a47b9271fa",
     "unitares/src/governance_monitor.py": "06f64f6c5e944b2e",
-    "unitares/src/interface_contract.py": "e6bcf8522123b631",
+    "unitares/src/interface_contract.py": "414aaef094816018",
     "unitares/src/mcp_handlers/admin/handlers.py": "7f25c489f503ad22",
     "unitares/src/mcp_handlers/core.py": "4b908f81231708a4",
     "unitares/src/mcp_handlers/dialectic/handlers.py": "ea9e105273100b0f",
@@ -43,6 +43,9 @@
   },
   "skill_digest": "aefa9db2fc9febcd",
   "superseded_digests": {
+    "unitares/src/interface_contract.py": [
+      "e6bcf8522123b631"
+    ],
     "unitares/src/mcp_handlers/updates/phases.py": [
       "a4bb6bd9d19d89a9"
     ]
