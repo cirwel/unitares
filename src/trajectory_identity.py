@@ -383,17 +383,17 @@ class TrajectorySignature:
         """Whether a lineage score between two signatures means anything.
 
         Signatures of different schemas measure different things. Two schema-2
-        signatures taken under different EISV instrument eras compare one
-        version of the maths with another: the operating point moves when the
-        estimator is re-tuned, whatever the agent does. An era the stamp does
-        not name on either side is treated as the same unknown era.
+        signatures taken under different EISV instruments compare one version
+        of the maths with another: the operating point moves when the
+        estimator is re-tuned, whatever the agent does. The instrument is the
+        stamp's `id` (era plus effective-configuration hash, so a flag change
+        within an era counts), falling back to the era label; a stamp that
+        names neither on both sides is treated as the same unknown instrument.
         """
         if self.schema_version != other.schema_version:
             return False, "schema_version_differs"
         if self.schema_version >= 2:
-            era_self = (self.instrument or {}).get("era")
-            era_other = (other.instrument or {}).get("era")
-            if era_self != era_other:
+            if _instrument_key(self.instrument) != _instrument_key(other.instrument):
                 return False, "instrument_era_differs"
         return True, None
 
@@ -742,6 +742,13 @@ async def seed_genesis_from_parent(
             "parent_agent_id": parent_agent_id,
             "source": None,
         }
+
+
+def _instrument_key(instrument: Optional[Dict[str, Any]]) -> Optional[str]:
+    """The instrument a schema-2 signature was taken under: the stamp's `id`
+    (era and effective-configuration hash), or its era label without one."""
+    instrument = instrument or {}
+    return instrument.get("id") or instrument.get("era")
 
 
 def caller_signature_dict(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -1094,21 +1101,19 @@ async def update_behavioral_shadow(
         shadow["updated_at"] = now
         result: Dict[str, Any] = {"schema_version": signature.schema_version, "gates": False}
 
-        # Where this era begins in each axis's reading count, recorded the
-        # first time the shadow sees the era (_genesis_axes).
-        era = (signature.instrument or {}).get("era")
+        # Where this instrument begins in each axis's reading count (see
+        # _genesis_axes): recorded the first time the shadow sees the
+        # instrument, and for an axis the first time it appears under it.
+        instrument = _instrument_key(signature.instrument)
         era_start = shadow.get("era_start")
-        if not isinstance(era_start, dict) or era_start.get("era") != era:
-            era_start = {
-                "era": era,
-                "at": now,
-                "readings": {
-                    axis: a.get("readings_total")
-                    for axis, a in ((signature.attractor or {}).get("axes") or {}).items()
-                    if isinstance(a, dict) and isinstance(a.get("readings_total"), int)
-                },
-            }
-            shadow["era_start"] = era_start
+        if not isinstance(era_start, dict) or era_start.get("instrument") != instrument:
+            era_start = {"instrument": instrument, "at": now, "readings": {}}
+        starts = dict(era_start.get("readings") or {})
+        for axis, a in ((signature.attractor or {}).get("axes") or {}).items():
+            if axis not in starts and isinstance(a, dict) and isinstance(a.get("readings_total"), int):
+                starts[axis] = a["readings_total"]
+        era_start = dict(era_start, readings=starts)
+        shadow["era_start"] = era_start
 
         genesis_data = shadow.get("genesis")
         genesis = TrajectorySignature.from_dict(genesis_data) if genesis_data else None

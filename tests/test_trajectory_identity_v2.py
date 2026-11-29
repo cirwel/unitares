@@ -598,3 +598,35 @@ async def test_an_axis_whose_counter_restarted_counts_all_its_readings():
     db = _db_with({BEHAVIORAL_SHADOW_KEY: shadow})
     result = await _shadow_call(db, _v2({"E": 0.5}, readings=V2_WINDOW))  # counter reset, 20 new readings
     assert result["status"] == "genesis_created"
+
+
+def test_a_configuration_change_within_an_era_is_not_comparable():
+    a = TrajectorySignature.from_dict(_v2({"E": 0.5}, instrument={"era": "SH1", "id": "SH1:aaaa"}))
+    b = TrajectorySignature.from_dict(_v2({"E": 0.5}, instrument={"era": "SH1", "id": "SH1:bbbb"}))
+    assert a.comparability(b) == (False, "instrument_era_differs")
+
+
+@pytest.mark.asyncio
+async def test_an_axis_that_arrives_late_gets_its_own_start():
+    from src.trajectory_identity import BEHAVIORAL_SHADOW_KEY
+
+    def sig(e_reads, s_reads, with_s):
+        histories = {"E": [0.5] * V2_WINDOW}
+        counts = {"E": e_reads}
+        long_run = {"E": {"count": 500, "std": 0.0}}  # E has no measurable spread
+        if with_s:
+            histories["S"] = [0.2] * V2_WINDOW
+            counts["S"] = s_reads
+            long_run["S"] = {"count": 500, "std": 0.05}
+        return compute_behavioral_signature_v2(histories=histories, long_run=long_run, update_count=500,
+                                               instrument=ERA_A, reading_counts=counts)
+
+    db = _db_with({})
+    await _shadow_call(db, sig(400, None, with_s=False))  # S has no readings yet
+    db = _db_with({BEHAVIORAL_SHADOW_KEY: db.update_identity_metadata.call_args[0][1][BEHAVIORAL_SHADOW_KEY]})
+    await _shadow_call(db, sig(410, 30, with_s=True))  # S appears: its start is recorded now
+    db = _db_with({BEHAVIORAL_SHADOW_KEY: db.update_identity_metadata.call_args[0][1][BEHAVIORAL_SHADOW_KEY]})
+    result = await _shadow_call(db, sig(440, 30 + V2_WINDOW, with_s=True))
+    assert result["status"] == "genesis_created"
+    genesis = db.update_identity_metadata.call_args[0][1][BEHAVIORAL_SHADOW_KEY]["genesis"]
+    assert set(genesis["attractor"]["axes"]) == {"S"}

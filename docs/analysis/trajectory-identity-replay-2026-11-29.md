@@ -133,9 +133,11 @@ synthetic smoothed AR(1) series.
   question in #1407 stays open.
 - **Schema 2 runs as a shadow** under `metadata.trajectory_behavioral_v2`:
   per axis, the mean of the last 20 behavioral readings and, once the agent has
-  40 readings on it, the long-run spread; stamped with the instrument era. Its
-  own genesis is built from the axes with a full window and a spread *and* at
-  least a full window of readings counted since the shadow first saw the era
+  40 readings on it, the long-run spread; stamped with the instrument (era and
+  effective-configuration id; a configuration change within an era counts as a
+  new instrument). Its own genesis is built from the axes with a full window
+  and a spread *and* at least a full window of readings counted since the
+  shadow first saw that axis under this instrument
   (behavioral histories can survive a restart in the JSON snapshot, so a
   window stamped with a new era could otherwise hold old-era readings); it is
   archived and recreated when the era changes. The long-run spread itself is
