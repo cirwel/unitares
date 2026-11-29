@@ -18,14 +18,14 @@ what replaced it.
 
 </div>
 
-Agent work outlives the process that started it. Without a shared record, fresh
-sessions repeat dead ends, the operator becomes the human message bus across
-tools, and concurrent agents risk overwriting the same files. Git, scratchpads,
-and handoff notes carry code and in-flight task state; UNITARES keeps the shared
-record of claims, reviews, and outcomes across runs, alongside per-file edit
-leases for concurrent sessions. When a finding is corrected or a change is
-challenged, the next session reads the updated record instead of acting on a
-superseded claim.
+Agent work outlives the process that started it. Each agent client keeps its own
+conversation history and local scratchpad, so findings stay inside the session
+that wrote them and concurrent edits share no lock or claim state. Git,
+scratchpads, and handoff notes carry code and in-flight task state; UNITARES
+keeps the shared record of claims, reviews, and outcomes across runs, plus
+advisory per-file edit leases for concurrent Claude Code and Codex sessions via
+the companion plugin. When a finding is corrected or a change is challenged, the
+next session reads the updated record instead of acting on a superseded claim.
 
 Any agent or model that speaks MCP or HTTP can write its findings, reviews, and outcomes to one operator-owned record, with ready integrations for Claude Code, Codex, and Hermes Agent.
 
@@ -86,7 +86,7 @@ Then connect MCP clients at `http://localhost:8767/mcp/` and open the dashboard 
 
 ## Who it is for
 
-UNITARES is built for operators running long-lived AI agents across vendors on infrastructure they control, where work spans sessions, repositories, or runtimes. It works alongside Git, issue trackers, handoff notes, evals, and guardrails: each agent keeps its own loop and model, while UNITARES ties their identities, claims, reviews, and outcomes into one queryable record. For a single short session in one repository, Git and a scratchpad are lighter; UNITARES pays off once work crosses sessions, vendors, or concurrent agents. The operator is whoever administers a deployment, one person or a team holding its operator credentials, so "single-operator" means one administrative root, not one user.
+UNITARES is built for operators running long-lived AI agents across vendors on infrastructure they control, where work spans sessions, repositories, or runtimes. It works alongside Git, issue trackers, handoff notes, evals, and guardrails: each agent keeps its own loop and model, while UNITARES ties their identities, claims, reviews, and outcomes into one queryable record (see [scope and threat model](docs/SCOPE_AND_THREAT_MODEL.md)). The operator is whoever administers a deployment, one person or a team holding its operator credentials, so "single-operator" means one administrative root, not one user.
 
 ## How it fits together
 
