@@ -129,9 +129,11 @@ def test_test_db_lock_cross_process_contention_and_release(tmp_path):
 
 
 def test_request_touches_live_postgres_skips_pure_unit_tests():
+    from tests import test_audit_volume_route
     from tests.conftest import _request_touches_live_postgres
 
     def _pure_unit():
+        """Pure unit test whose docstring mentions governance_test."""
         return 42
 
     fake_request = SimpleNamespace(
@@ -144,6 +146,30 @@ def test_request_touches_live_postgres_skips_pure_unit_tests():
         module=types.ModuleType("fake_unit_mod"),
     )
     assert _request_touches_live_postgres(fake_request) is False
+
+    # Pure unit test inside test_audit_volume_route must remain False
+    audit_unit_req = SimpleNamespace(
+        fixturenames=["monkeypatch"],
+        node=SimpleNamespace(
+            nodeid="tests/test_audit_volume_route.py::test_audit_volume_route_strict_auth_and_floor_validation",
+            path=PROJECT_ROOT / "tests" / "test_audit_volume_route.py",
+            obj=test_audit_volume_route.test_audit_volume_route_strict_auth_and_floor_validation,
+        ),
+        module=test_audit_volume_route,
+    )
+    assert _request_touches_live_postgres(audit_unit_req) is False
+
+    # Direct string-constant DSN test inside test_audit_volume_route must return True
+    audit_live_req = SimpleNamespace(
+        fixturenames=[],
+        node=SimpleNamespace(
+            nodeid="tests/test_audit_volume_route.py::test_fetch_audit_volume_summary_sql_parity_with_elixir",
+            path=PROJECT_ROOT / "tests" / "test_audit_volume_route.py",
+            obj=test_audit_volume_route.test_fetch_audit_volume_summary_sql_parity_with_elixir,
+        ),
+        module=test_audit_volume_route,
+    )
+    assert _request_touches_live_postgres(audit_live_req) is True
 
     live_request = SimpleNamespace(
         fixturenames=["live_postgres_backend"],
@@ -983,38 +1009,118 @@ async def test_ensure_metadata_loaded_does_not_block_running_event_loop(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_schedule_embedding_refresh_discards_stale_initial_discovery_when_update_queued(
+    monkeypatch,
+):
+    import src.embeddings as emb_mod
+    from src.knowledge_graph import DiscoveryNode
+    from src.storage.knowledge_graph_age import KnowledgeGraphAGE
+
+    embedded_texts: list[str] = []
+
+    class _FakeEmbedService:
+        async def embed(self, text: str):
+            embedded_texts.append(text)
+            return [0.1, 0.2, 0.3]
+
+    monkeypatch.setattr(emb_mod, "embeddings_available", lambda: True)
+    monkeypatch.setattr(
+        emb_mod, "get_embeddings_service", AsyncMock(return_value=_FakeEmbedService())
+    )
+
+    kg = KnowledgeGraphAGE()
+    kg._pgvector_available = AsyncMock(return_value=True)
+    kg._store_embedding = AsyncMock()
+
+    stale_initial = DiscoveryNode(
+        id="disc-race-1",
+        agent_id="agent-1",
+        type="note",
+        summary="initial summary",
+        details="stale initial details",
+    )
+    updated_node = DiscoveryNode(
+        id="disc-race-1",
+        agent_id="agent-1",
+        type="note",
+        summary="updated summary",
+        details="fresh updated details",
+    )
+    kg.get_discovery = AsyncMock(return_value=updated_node)
+
+    # 1. add_discovery schedules initial refresh with stale_initial snapshot
+    kg._schedule_embedding_refresh(
+        "disc-race-1", initial_discovery=stale_initial, op="store"
+    )
+    # 2. Before the scheduled task starts its first pass, update_discovery
+    #    commits and queues _embedding_refresh_again for the same discovery!
+    kg._schedule_embedding_refresh("disc-race-1")
+    assert "disc-race-1" in kg._embedding_refresh_again
+
+    for _ in range(30):
+        if not kg._embedding_refresh_running:
+            break
+        await asyncio.sleep(0)
+
+    kg.get_discovery.assert_awaited_once_with("disc-race-1")
+    assert embedded_texts == ["updated summary\nfresh updated details"]
+    kg._store_embedding.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_run_stuck_agent_sweep_passes_copied_snapshots_to_real_detector():
     import functools
     from src.mcp_handlers.lifecycle import stuck as stuck_mod
 
     now_iso = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
-    live_meta = SimpleNamespace(
-        status="active",
-        label="SnapshotWorker",
-        display_name="SnapshotWorker",
-        public_agent_id="SnapshotWorker",
-        structured_id=None,
-        agent_uuid="agent-snap-1",
-        agent_id="agent-snap-1",
-        parent_agent_id=None,
-        spawn_reason=None,
-        tags=[],
-        total_updates=10,
-        last_update=now_iso,
-        created_at=now_iso,
-    )
-    fake_monitor = MagicMock()
-    fake_monitor.state = SimpleNamespace(void_active=False, S=0.2)
-    fake_monitor.get_metrics.return_value = {
-        "risk_score": 0.80,
-        "risk_score_source": "resolved",
-        "verdict": "pause",
-    }
+
+    def _make_meta(aid: str):
+        return SimpleNamespace(
+            status="active",
+            label=f"Worker-{aid}",
+            display_name=f"Worker-{aid}",
+            public_agent_id=f"Worker-{aid}",
+            structured_id=None,
+            agent_uuid=aid,
+            agent_id=aid,
+            parent_agent_id=None,
+            spawn_reason=None,
+            tags=[],
+            total_updates=10,
+            last_update=now_iso,
+            created_at=now_iso,
+        )
 
     fake_server = MagicMock()
     fake_server.load_metadata_async = AsyncMock()
-    fake_server.agent_metadata = {"agent-snap-1": live_meta}
-    fake_server.monitors = {"agent-snap-1": fake_monitor}
+    fake_server.agent_metadata = {
+        "agent-snap-1": _make_meta("agent-snap-1"),
+        "agent-snap-2": _make_meta("agent-snap-2"),
+    }
+
+    fake_monitor = MagicMock()
+    fake_monitor.state = SimpleNamespace(void_active=False, S=0.2)
+
+    def _mutating_get_metrics():
+        # Mutate the live server dicts MID-ITERATION (between agent-snap-1 and
+        # agent-snap-2) to prove run_stuck_agent_sweep passed detached event-loop
+        # copies (list(agent_metadata.items()) and dict(monitors)) and never
+        # raises "RuntimeError: dictionary changed size during iteration".
+        fake_server.agent_metadata[f"concurrent-{len(fake_server.agent_metadata)}"] = (
+            _make_meta("concurrent")
+        )
+        fake_server.monitors[f"concurrent-{len(fake_server.monitors)}"] = fake_monitor
+        return {
+            "risk_score": 0.80,
+            "risk_score_source": "resolved",
+            "verdict": "pause",
+        }
+
+    fake_monitor.get_metrics.side_effect = _mutating_get_metrics
+    fake_server.monitors = {
+        "agent-snap-1": fake_monitor,
+        "agent-snap-2": fake_monitor,
+    }
 
     real_detect = stuck_mod._detect_stuck_agents
     captured: dict = {}
@@ -1023,10 +1129,6 @@ async def test_run_stuck_agent_sweep_passes_copied_snapshots_to_real_detector():
     def _observing_detect(*args, **kwargs):
         captured["metadata_items"] = kwargs.get("metadata_items")
         captured["monitors_map"] = kwargs.get("monitors_map")
-        # Mutate the live server dicts from inside the executor thread to prove
-        # the detector iterates detached snapshots without raising RuntimeError.
-        fake_server.agent_metadata["concurrent-new-agent"] = live_meta
-        fake_server.monitors["concurrent-new-agent"] = fake_monitor
         return real_detect(*args, **kwargs)
 
     with patch.object(stuck_mod, "mcp_server", fake_server), patch.object(
@@ -1042,10 +1144,13 @@ async def test_run_stuck_agent_sweep_passes_copied_snapshots_to_real_detector():
     payload = json.loads(resp[0].text)
     assert payload["success"] is True
     assert isinstance(captured["metadata_items"], list)
-    assert len(captured["metadata_items"]) == 1
+    assert len(captured["metadata_items"]) == 2
     assert isinstance(captured["monitors_map"], dict)
     assert captured["monitors_map"] is not fake_server.monitors
-    assert any(s["agent_id"] == "agent-snap-1" for s in payload["stuck_agents"])
+    assert {s["agent_id"] for s in payload["stuck_agents"]} == {
+        "agent-snap-1",
+        "agent-snap-2",
+    }
 
 
 @pytest.mark.asyncio

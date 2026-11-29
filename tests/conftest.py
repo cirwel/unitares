@@ -925,6 +925,60 @@ def temp_db(tmp_path):
         db_path.unlink()
 
 
+def _code_touches_live_postgres(
+    code,
+    *,
+    doc: str | None = None,
+    module=None,
+    _seen: set[int] | None = None,
+) -> bool:
+    """Inspect a function code object ( closures + same-module helpers) for test-DB markers."""
+    import types as _types
+
+    if _seen is None:
+        _seen = set()
+    if id(code) in _seen:
+        return False
+    _seen.add(id(code))
+
+    if any(
+        sym in code.co_names
+        for sym in ("TEST_DB_URL", "ensure_test_database_schema", "truncate_test_tables")
+    ):
+        return True
+
+    for const in code.co_consts:
+        if isinstance(const, str):
+            if doc is not None and const == doc:
+                continue
+            if "governance_test" in const and (
+                "://" in const or const.startswith("governance_test")
+            ):
+                return True
+        elif isinstance(const, _types.CodeType):
+            if _code_touches_live_postgres(const, module=module, _seen=_seen):
+                return True
+
+    if module is not None:
+        mod_name = getattr(module, "__name__", None)
+        for sym in code.co_names:
+            helper = getattr(module, sym, None)
+            helper_code = getattr(helper, "__code__", None)
+            if (
+                helper_code is not None
+                and getattr(helper, "__module__", None) == mod_name
+                and _code_touches_live_postgres(
+                    helper_code,
+                    doc=getattr(helper, "__doc__", None),
+                    module=module,
+                    _seen=_seen,
+                )
+            ):
+                return True
+
+    return False
+
+
 def _request_touches_live_postgres(request) -> bool:
     """Return True when a test item touches the shared live PostgreSQL test DB."""
     fixturenames = getattr(request, "fixturenames", ())
@@ -940,17 +994,22 @@ def _request_touches_live_postgres(request) -> bool:
         return True
 
     module = getattr(request, "module", None)
-    if module is not None and (
-        hasattr(module, "TEST_DB_URL")
-        or hasattr(module, "ensure_test_database_schema")
-    ):
-        return True
+    if module is not None:
+        if hasattr(module, "TEST_DB_URL") or hasattr(module, "ensure_test_database_schema"):
+            return True
+        for attr_name, attr_val in vars(module).items():
+            if (
+                attr_name != "__doc__"
+                and isinstance(attr_val, str)
+                and "governance_test" in attr_val
+                and "://" in attr_val
+            ):
+                return True
 
     fn = getattr(request.node, "obj", None)
     code = getattr(fn, "__code__", None)
-    if code is not None and any(
-        sym in code.co_names
-        for sym in ("TEST_DB_URL", "ensure_test_database_schema", "truncate_test_tables")
+    if code is not None and _code_touches_live_postgres(
+        code, doc=getattr(fn, "__doc__", None), module=module
     ):
         return True
 

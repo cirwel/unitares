@@ -1310,9 +1310,15 @@ class KnowledgeGraphAGESearchMixin:
         first_pass = True
         try:
             while True:
+                had_pending_refresh = discovery_id in self._embedding_refresh_again
                 self._embedding_refresh_again.discard(discovery_id)
+                if had_pending_refresh:
+                    # Another edit committed before this pass started: discard
+                    # any pre-commit initial_discovery snapshot so the pass
+                    # reads the latest persisted row instead of stale text.
+                    initial_discovery = None
                 use_initial = initial_discovery if first_pass else None
-                use_op = op if first_pass else "refresh"
+                use_op = op if first_pass and not had_pending_refresh else "refresh"
                 if use_initial is None and use_op == "refresh":
                     await self._refresh_embedding(discovery_id)
                 else:
