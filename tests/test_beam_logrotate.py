@@ -182,6 +182,73 @@ def test_shift_failure_aborts_before_overwriting_gen1_and_preserves_staging(tmp_
     assert len(list(dir_case.glob("unitares-sentinel-beam.log.pending.*"))) == 1
 
 
+def test_recovery_after_install_failure_and_mid_shift_crash_does_not_lose_archives(tmp_path):
+    log = tmp_path / "unitares-sentinel-beam.log"
+    new_payload = "fresh-" + ("f" * 100) + "\n"
+    log.write_text(new_payload, encoding="utf-8")
+
+    gen1 = tmp_path / "unitares-sentinel-beam.log.1.gz"
+    gen2 = tmp_path / "unitares-sentinel-beam.log.2.gz"
+    gen3 = tmp_path / "unitares-sentinel-beam.log.3.gz"
+    gen1.write_bytes(gzip.compress(b"archive-A"))
+    gen2.write_bytes(gzip.compress(b"archive-B"))
+    gen3.write_bytes(gzip.compress(b"archive-C"))
+
+    real_mv = shutil.which("mv")
+    assert real_mv, "mv executable required for test"
+
+    # Let shifts (.2 -> .3, .1 -> .2) succeed, then fail ONLY the final install
+    # of .pending.*.gz -> .1.gz.
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    failing_install_mv = fake_bin / "mv"
+    failing_install_mv.write_text(
+        "#!/bin/sh\n"
+        f'case "$*" in *.pending.*.gz*.1.gz) exit 1 ;; *) exec "{real_mv}" "$@" ;; esac\n',
+        encoding="utf-8",
+    )
+    failing_install_mv.chmod(0o755)
+
+    env = os.environ.copy()
+    env.update(
+        PATH=f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}",
+        LOG_DIR=str(tmp_path),
+        MAX_BYTES="50",
+        KEEP="3",
+    )
+    failed = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False)
+    assert failed.returncode == 1
+    assert "failed to install" in failed.stderr
+    assert not gen1.exists()
+    assert gzip.decompress(gen2.read_bytes()) == b"archive-A"
+    assert gzip.decompress(gen3.read_bytes()) == b"archive-B"
+
+    # Recovery must see slot 1 is already free and install without double-shifting
+    # A -> 3 (which would overwrite and lose B).
+    recovered = _run(tmp_path, max_bytes=50, keep=3)
+    assert recovered.returncode == 0, recovered.stderr + recovered.stdout
+    assert gzip.decompress(gen1.read_bytes()).decode("utf-8") == new_payload
+    assert gzip.decompress(gen2.read_bytes()) == b"archive-A"
+    assert gzip.decompress(gen3.read_bytes()) == b"archive-B"
+
+    # Mid-shift crash case: slot 2 is free while 1=A and 3=B exist alongside a
+    # pending file. Recovery must shift only 1 -> 2 and preserve 3=B.
+    mid_dir = tmp_path / "mid-shift"
+    mid_dir.mkdir()
+    (mid_dir / "unitares-sentinel-beam.log").write_text("small\n", encoding="utf-8")
+    (mid_dir / "unitares-sentinel-beam.log.1.gz").write_bytes(gzip.compress(b"mid-A"))
+    (mid_dir / "unitares-sentinel-beam.log.3.gz").write_bytes(gzip.compress(b"mid-B"))
+    (mid_dir / "unitares-sentinel-beam.log.pending.20261128T000000Z.abc123").write_text(
+        "mid-new\n", encoding="utf-8"
+    )
+
+    mid_res = _run(mid_dir, max_bytes=1024, keep=3)
+    assert mid_res.returncode == 0, mid_res.stderr + mid_res.stdout
+    assert gzip.decompress((mid_dir / "unitares-sentinel-beam.log.1.gz").read_bytes()) == b"mid-new\n"
+    assert gzip.decompress((mid_dir / "unitares-sentinel-beam.log.2.gz").read_bytes()) == b"mid-A"
+    assert gzip.decompress((mid_dir / "unitares-sentinel-beam.log.3.gz").read_bytes()) == b"mid-B"
+
+
 def test_dry_run_and_force_flags(tmp_path):
     log = tmp_path / "unitares-dialectic-live.log"
     log.write_text("short\n", encoding="utf-8")

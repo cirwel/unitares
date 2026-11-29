@@ -289,16 +289,29 @@ archive_staging() {
     fi
   done
 
+  # Find the lowest free slot in 1..KEEP so shifting is idempotent and
+  # resumable across crashes or failed installs:
+  # - If .1.gz is already free (retry after a failed install or crash), zero
+  #   shifts run and .2.gz..KEEP.gz are not re-shifted or lost.
+  # - If a mid-shift failure left a gap at slot k <= KEEP, only slots (k-1)..1
+  #   shift into k..2, leaving slots (k+1)..KEEP untouched.
+  # - If all slots 1..KEEP are occupied, slots (KEEP-1)..1 shift into KEEP..2.
+  local top=$((KEEP - 1))
+  for (( i = 1; i <= KEEP; i++ )); do
+    if [ ! -e "$log.$i.gz" ]; then
+      top=$((i - 1))
+      break
+    fi
+  done
+
   # Age existing generations oldest-first so .1.gz is free. Abort before
   # overwriting .1.gz if any shift fails so retained logs are never destroyed.
-  for (( i = KEEP - 1; i >= 1; i-- )); do
-    if [ -f "$log.$i.gz" ]; then
-      dst="$log.$((i + 1)).gz"
-      if ! mv -f "$log.$i.gz" "$dst"; then
-        rm -f "$gz_tmp"
-        echo "ERROR: failed to shift $log.$i.gz -> $dst; preserved uncompressed copy $staging" >&2
-        return 1
-      fi
+  for (( i = top; i >= 1; i-- )); do
+    dst="$log.$((i + 1)).gz"
+    if ! mv -f "$log.$i.gz" "$dst"; then
+      rm -f "$gz_tmp"
+      echo "ERROR: failed to shift $log.$i.gz -> $dst; preserved uncompressed copy $staging" >&2
+      return 1
     fi
   done
 
