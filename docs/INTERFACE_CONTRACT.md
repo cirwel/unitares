@@ -1472,7 +1472,7 @@ mode is removed, and the document shape is unchanged, so its schema remains
 `unitares.interface-contract.v1`.
 
 - **Affected output:** `sync_state` uses `response_mode="receipt"` when the call
-  passes no `response_mode` (or passes only `lite`), the agent has no
+  passes no `response_mode` (a truthy `lite` still selects `compact`), the agent has no
   `verbosity` preference, and `UNITARES_PROCESS_UPDATE_RESPONSE_MODE` is unset.
   Each of those still wins in that order. Checkpoint-only replies (replay or an
   unconfirmed acceptance) follow the same order except the agent preference,
