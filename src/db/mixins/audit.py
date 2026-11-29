@@ -678,3 +678,145 @@ WHERE ts >= $1
 GROUP BY event_type
 ORDER BY event_type
 """
+
+LEDGER_HYGIENE_SUMMARY_SQL = """
+WITH hygiene_rows AS MATERIALIZED (
+    SELECT
+        event_type,
+        agent_id,
+        payload
+    FROM audit.events
+    WHERE ts >= now() - make_interval(days => $1)
+      AND event_type IN (
+          'ledger_hygiene.excerpt_redacted',
+          'ledger_hygiene.bound_rejected'
+      )
+),
+redaction_totals AS (
+    SELECT
+        COUNT(*)::bigint AS excerpt_redacted_events,
+        COUNT(DISTINCT NULLIF(agent_id, '')) FILTER (
+            WHERE agent_id IS NOT NULL AND agent_id <> 'unauthenticated'
+        )::bigint AS distinct_agents_redacted
+    FROM hygiene_rows
+    WHERE event_type = 'ledger_hygiene.excerpt_redacted'
+),
+redaction_cats AS (
+    SELECT
+        kv.key AS category,
+        SUM(
+            CASE WHEN jsonb_typeof(kv.value) = 'number'
+                 THEN LEAST(GREATEST(trunc((kv.value #>> '{}')::numeric), 0), 1000000000000)::bigint
+                 ELSE 0 END
+        )::bigint AS cnt
+    FROM hygiene_rows r,
+    LATERAL jsonb_each(
+        CASE WHEN jsonb_typeof(r.payload->'categories') = 'object'
+             THEN r.payload->'categories'
+             ELSE '{}'::jsonb END
+    ) AS kv(key, value)
+    WHERE r.event_type = 'ledger_hygiene.excerpt_redacted'
+    GROUP BY kv.key
+),
+bound_totals AS (
+    SELECT
+        COUNT(*) FILTER (
+            WHERE COALESCE(payload->>'resolution_source', '') <> 'throttle_flush'
+        )::bigint AS emitted_events,
+        COALESCE(SUM(
+            CASE WHEN jsonb_typeof(payload->'suppressed_since_last') = 'number'
+                 THEN LEAST(GREATEST(trunc((payload->>'suppressed_since_last')::numeric), 0), 1000000000000)::bigint
+                 ELSE 0 END
+        ) FILTER (
+            WHERE COALESCE(payload->>'resolution_source', '') <> 'throttle_flush'
+               OR (
+                   pg_input_is_valid(payload->>'suppressed_last_at', 'timestamptz')
+                   AND (payload->>'suppressed_last_at')::timestamptz >= now() - make_interval(days => $1)
+               )
+        ), 0)::bigint AS suppressed_events,
+        COUNT(*) FILTER (
+            WHERE COALESCE(payload->>'resolution_source', '') <> 'throttle_flush'
+              AND (
+                  payload->>'identity_state' = 'unresolved'
+                  OR agent_id = 'unauthenticated'
+              )
+        )::bigint AS unresolved_identity_events
+    FROM hygiene_rows
+    WHERE event_type = 'ledger_hygiene.bound_rejected'
+),
+bound_reasons AS (
+    SELECT
+        kv.key AS reason_code,
+        SUM(
+            CASE WHEN jsonb_typeof(kv.value) = 'number'
+                 THEN LEAST(GREATEST(trunc((kv.value #>> '{}')::numeric), 0), 1000000000000)::bigint
+                 ELSE 0 END
+        )::bigint AS cnt
+    FROM hygiene_rows r,
+    LATERAL jsonb_each(
+        CASE WHEN jsonb_typeof(r.payload->'reason_codes') = 'object'
+             THEN r.payload->'reason_codes'
+             ELSE '{}'::jsonb END
+    ) AS kv(key, value)
+    WHERE r.event_type = 'ledger_hygiene.bound_rejected'
+      AND COALESCE(r.payload->>'resolution_source', '') <> 'throttle_flush'
+    GROUP BY kv.key
+),
+bound_tools_ranked AS (
+    SELECT
+        COALESCE(NULLIF(payload->>'tool_name', ''), '<unknown>') AS tool_name,
+        COUNT(*)::bigint AS emitted_cnt,
+        ROW_NUMBER() OVER (
+            ORDER BY COUNT(*) DESC, COALESCE(NULLIF(payload->>'tool_name', ''), '<unknown>') ASC
+        ) AS rn
+    FROM hygiene_rows
+    WHERE event_type = 'ledger_hygiene.bound_rejected'
+      AND COALESCE(payload->>'resolution_source', '') <> 'throttle_flush'
+    GROUP BY 1
+),
+bound_tools_capped AS (
+    SELECT
+        CASE WHEN rn <= 10 THEN tool_name ELSE '<other>' END AS tool_bucket,
+        SUM(emitted_cnt)::bigint AS cnt
+    FROM bound_tools_ranked
+    GROUP BY 1
+)
+SELECT jsonb_build_object(
+    'excerpt_redacted_events', (SELECT excerpt_redacted_events FROM redaction_totals),
+    'distinct_agents_redacted', (SELECT distinct_agents_redacted FROM redaction_totals),
+    'by_category', COALESCE(
+        (SELECT jsonb_object_agg(category, cnt) FROM redaction_cats WHERE cnt > 0),
+        '{}'::jsonb
+    ),
+    'bound_rejected_emitted_events', (SELECT emitted_events FROM bound_totals),
+    'bound_rejected_suppressed_events', (SELECT suppressed_events FROM bound_totals),
+    'bound_rejected_unresolved_identity_events', (SELECT unresolved_identity_events FROM bound_totals),
+    'by_reason_code', COALESCE(
+        (SELECT jsonb_object_agg(reason_code, cnt) FROM bound_reasons WHERE cnt > 0),
+        '{}'::jsonb
+    ),
+    'by_tool', COALESCE(
+        (SELECT jsonb_object_agg(tool_bucket, cnt) FROM bound_tools_capped WHERE cnt > 0),
+        '{}'::jsonb
+    )
+) AS summary
+"""
+
+
+async def fetch_ledger_hygiene_summary(
+    conn: Any,
+    *,
+    window_days: int,
+) -> Dict[str, Any]:
+    """Aggregate discrete `ledger_hygiene.*` audit events over `window_days`."""
+    row = await conn.fetchrow(LEDGER_HYGIENE_SUMMARY_SQL, int(window_days))
+    if row is None:
+        raise ValueError("ledger hygiene summary query returned no row")
+    summary = row["summary"] if isinstance(row, dict) or hasattr(row, "__getitem__") else None
+    if isinstance(summary, str):
+        parsed = json.loads(summary)
+        if isinstance(parsed, dict):
+            return parsed
+    if isinstance(summary, dict):
+        return dict(summary)
+    raise TypeError("ledger hygiene summary query did not return a JSON object")
