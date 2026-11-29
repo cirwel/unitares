@@ -306,7 +306,7 @@ tick_base_sha=$(gh_read_once_retry gh api "repos/$REPO/commits/$BASE" --jq .sha)
 
 # gh pr list defaults to 30 results; the queue must see every open PR.
 prs=$(gh pr list -R "$REPO" --state open --limit 500 \
-  --json number,title,isDraft,mergeable,mergeStateStatus,autoMergeRequest,baseRefName,labels,statusCheckRollup,body,headRefOid,isCrossRepository,author) \
+  --json number,title,isDraft,mergeable,mergeStateStatus,autoMergeRequest,baseRefName,labels,statusCheckRollup,body,headRefOid,isCrossRepository,author,updatedAt) \
   || { log "gh pr list failed; nothing done"; exit 1; }
 
 # gh pr list caps statusCheckRollup at 100 entries per PR (no GraphQL pagination
@@ -829,10 +829,12 @@ load_review_policy  # likewise for auth_path
 # the step outright. The draft worked longest ago goes first
 # (DECLARED_TURNS_FILE records when each was last worked, and at which head).
 # A new declaration has never been worked, so it leads while its pin window
-# runs; so does a renewed one on a new head, which is how a renewal normally
-# comes (a push lapses the declaration). Each draft worked goes to the back
-# whatever it was told, so none can hold the turn and a long list is worked
-# through over a few ticks. A renewal on an unchanged head keeps its place.
+# runs. So does a draft on a new head, or one GitHub reports updated since its
+# turn: a renewal (the label removed and re-added) updates the PR, and the PR
+# list carries that time at no extra call. A comment updates it too, which only
+# moves that draft forward once. Each draft worked goes to the back whatever it
+# was told, so none can hold the turn and a long list is worked through over a
+# few ticks.
 READY_STATE_FILE="$STATE_FILE.declared"
 DECLARED_DEADLINE_SEC="${PR_QUEUE_DECLARED_DEADLINE_SEC:-120}"
 case "$DECLARED_DEADLINE_SEC" in
@@ -855,7 +857,8 @@ fi
 declared=$(q -c --arg b "$BASE" --arg r "$READY_LABEL" --argjson turns "$declared_turns" '
   map(select(.baseRefName == $b and labelled($r)))
   | sort_by($turns[.number | tostring] as $t
-            | if $t != null and $t.head == .headRefOid then $t.at else 0 end)
+            | ((.updatedAt // "") | try fromdateiso8601 catch 0) as $updated
+            | if $t != null and $t.head == .headRefOid and $updated <= $t.at then $t.at else 0 end)
   | .[]' <<<"$prs") \
   || { log "could not read the declared drafts; nothing done"; exit 1; }
 declared_deferred=0

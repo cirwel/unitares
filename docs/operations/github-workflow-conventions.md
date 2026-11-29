@@ -1179,10 +1179,10 @@ else, the script looks at every PR against `master` that carries
   in the same tick. Once the tick has run `PR_QUEUE_DECLARED_DEADLINE_SEC`
   seconds (default 120) it starts no further declared draft and leaves the
   rest for the next tick, though it always works at least one. The draft it
-  worked longest ago goes first. A newly declared draft, or one renewed on a
-  new head, has never been worked at that head, so it leads while its
-  15-minute pin window runs. Every draft worked goes to the back, so none can
-  hold the turn. A declared draft can therefore
+  worked longest ago goes first. A newly declared draft, one on a new head, or
+  one GitHub reports updated since its last turn (a renewed label updates the
+  PR) counts as not yet worked, so it leads while its 15-minute pin window
+  runs. Every draft worked goes to the back, so none can hold the turn. A declared draft can therefore
   take a few ticks to be promoted when many are waiting.
 
 Lasting refusals post one notice on the PR; waiting on CI or review posts

@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -2164,6 +2165,27 @@ def test_a_draft_renewed_on_a_new_head_goes_first_again(tmp_path: Path) -> None:
         PR_QUEUE_DECLARED_DEADLINE_SEC="0",
     )
     assert calls == _promote(2)
+
+
+def test_a_draft_renewed_on_the_same_head_goes_first_again(tmp_path: Path) -> None:
+    # Codex P2 on #3441 (fourth round): a same-head renewal updates the PR, and
+    # an update after the draft's last turn puts it back at the front.
+    state = tmp_path / "state"
+    state.mkdir()
+    worked_at = int(time.time()) - 600
+    (state / "approvals.declared-turns").write_text(f"1 sha1 1000\n2 sha2 {worked_at}\n")
+    renewed = _declared(2)
+    renewed["updatedAt"] = _iso(1)
+    calls, _ = _run(tmp_path, [_declared(1), renewed], timelines={1: _declaration(), 2: _declaration()},
+                    PR_QUEUE_DECLARED_DEADLINE_SEC="0")
+    assert calls == _promote(2)
+    # Not updated since its turn: it waits behind the draft worked longer ago.
+    stale = _declared(2)
+    stale["updatedAt"] = _iso(20)
+    (state / "approvals.declared-turns").write_text(f"1 sha1 1000\n2 sha2 {worked_at}\n")
+    calls, _ = _run(tmp_path, [_declared(1), stale], timelines={1: _declaration(), 2: _declaration()},
+                    PR_QUEUE_DECLARED_DEADLINE_SEC="0")
+    assert calls == _promote(1)
 
 
 def test_an_unpinnable_declaration_never_starves_a_pinned_draft(tmp_path: Path) -> None:
