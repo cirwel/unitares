@@ -306,13 +306,53 @@ class TestPreEmaInnovationTelemetry:
         assert d["innovation"] == {"E": None, "I": None, "S": None, "V": None}
 
     def test_innovation_captures_exact_unsmoothed_shock_across_all_axes(self):
+        from src.behavioral_state import BOOTSTRAP_UPDATES, DEFAULT_ALPHAS
+
         state = BehavioralEISV()
-        state.update(0.8, 0.7, 0.2)  # seeds E=0.8, I=0.7, S=0.2, V=0.1
+        for _ in range(BOOTSTRAP_UPDATES):
+            state.update(0.8, 0.7, 0.2)  # converge post-bootstrap to E=0.8, I=0.7, S=0.2, V=0.1
+        prior_e = state.E
         state.update(0.3, 0.4, 0.85)  # raw_V = -0.1 -> V innovation = -0.1 - 0.1 = -0.2
         d = state.to_dict_for_persistence()
         assert d["innovation"] == {"E": -0.5, "I": -0.3, "S": 0.65, "V": -0.2}
-        # Smoothed E moved by less than the full -0.5 innovation due to EMA damping
-        assert abs(state.E - 0.8) < 0.5
+        # Post-bootstrap EMA alpha_E = 0.12 attenuates the -0.5 shock by 88% (-0.06 move)
+        assert state.E == pytest.approx(prior_e + DEFAULT_ALPHAS["E"] * (-0.5), abs=1e-6)
+
+    def test_runtime_queries_build_eisv_semantics_surfaces_and_sanitizes_innovation(self):
+        from types import SimpleNamespace
+        from src.services.runtime_queries import build_eisv_semantics
+
+        metrics = {"E": 0.75, "I": 0.7, "S": 0.2, "V": 0.05}
+        state = BehavioralEISV()
+        state.update(0.8, 0.7, 0.2)
+        mon = SimpleNamespace(_behavioral_state=state, _behavioral_obs_source="behavioral_sensor")
+        seed_view = build_eisv_semantics(metrics, mon)
+        assert seed_view["behavioral_eisv"]["innovation"] == {
+            "E": None, "I": None, "S": None, "V": None,
+        }
+
+        state.update(0.3, 0.4, 0.85)
+        shock_view = build_eisv_semantics(metrics, mon)
+        assert shock_view["behavioral_eisv"]["innovation"] == {
+            "E": -0.5, "I": -0.3, "S": 0.65, "V": -0.2,
+        }
+
+        # Legacy *_state.json restore (obs_history present, last_innovation None) -> None
+        legacy = BehavioralEISV.from_dict({
+            "E": 0.7, "I": 0.8, "S": 0.2, "V": -0.1, "updates": 5,
+            "obs_history": [[0.7, 0.8, 0.2]],
+        })
+        legacy_view = build_eisv_semantics(
+            metrics, SimpleNamespace(_behavioral_state=legacy, _behavioral_obs_source="behavioral_sensor")
+        )
+        assert legacy_view["behavioral_eisv"]["innovation"] is None
+
+        # Corrupt bool / NaN / inf values sanitize to None without dropping behavioral_eisv
+        state.last_innovation = {
+            "E": True, "I": float("nan"), "S": float("inf"), "V": -0.123456, "extra": 9.9,
+        }
+        sanitized = build_eisv_semantics(metrics, mon)["behavioral_eisv"]["innovation"]
+        assert sanitized == {"E": None, "I": None, "S": None, "V": -0.1235}
 
     def test_held_axes_reset_innovation_to_none_not_stale_surprise(self):
         state = BehavioralEISV(hold_unread=True)
