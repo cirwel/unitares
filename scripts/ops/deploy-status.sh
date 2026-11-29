@@ -98,9 +98,9 @@ is_ghost() {
   [ -z "$(git -C "$d" diff --stat "$base..HEAD" 2>/dev/null)" ]
 }
 
-# One `launchctl list` per run, read before the rows fan out: every row then
-# sees the same snapshot, and ~20 identical launchctl calls become one.
-LAUNCHCTL_LIST="$(launchctl list 2>/dev/null)"
+# One `launchctl list` per run (LAUNCHCTL_LIST, read below after any --fetch
+# and just before the rows fan out): every row sees the same snapshot, and ~20
+# identical launchctl calls become one.
 proc_pid() { [ -z "$1" ] && return; printf '%s\n' "$LAUNCHCTL_LIST" | awk -v l="$1" '$3==l && $1!="-"{print $1}'; }
 proc_start_epoch() {
   local pid="$1" ls
@@ -153,24 +153,28 @@ build_sha() { # port -> sha or ""
     | head -1
 }
 
-# Read-only git from here on. Rows run concurrently against shared checkouts,
-# so never let a read refresh an index another process may be writing.
-export GIT_OPTIONAL_LOCKS=0
-
 # --fetch: once per underlying repository, serially, BEFORE the rows fan out.
 # Several services share one checkout (and worktrees share one git dir), so
 # fetching per row repeated the same fetch and, run concurrently, would race
-# on ref locks.
+# on ref locks. Newline-delimited: a path may contain spaces, never a newline
+# (the inventory refuses field delimiters in paths).
 if [ "$FETCH" = 1 ]; then
-  fetched=" "
+  fetched=$'\n'
   for c in ${COMPONENTS+"${COMPONENTS[@]}"}; do
     IFS='|' read -r _ _ repo _ <<< "$c"
     common="$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || printf '%s' "$repo")"
-    case "$fetched" in *" $common "*) continue ;; esac
-    fetched="$fetched$common "
+    case "$fetched" in *$'\n'"$common"$'\n'*) continue ;; esac
+    fetched="$fetched$common"$'\n'
     git -C "$repo" fetch -q origin 2>/dev/null
   done
 fi
+
+# Read-only git from here on. Rows run concurrently against shared checkouts,
+# so never let a read refresh an index another process may be writing.
+export GIT_OPTIONAL_LOCKS=0
+# Taken after any fetch, so a service that stops or starts during a slow
+# fetch is not reported from a snapshot older than the fetch.
+LAUNCHCTL_LIST="$(launchctl list 2>/dev/null)"
 
 # status_row COMPONENT -> prints one row. Runs in its own subshell, so every
 # assignment below is private to the row; nothing it sets is read outside.
@@ -193,8 +197,12 @@ status_row() {
   # Fill the /health cache HERE, in the row's own shell. build_sha and health
   # are read through $(...), and each command substitution is a subshell whose
   # cache writes vanish, so probing inside them would curl twice again. Only a
-  # running service is probed, exactly as before: both readers need a pid.
-  [ -n "$port" ] && [ -n "$(proc_pid "$label")" ] && probe_health "$port"
+  # running service is probed, and only for the pickups that set a pid and so
+  # read /health before.
+  case "$pickup" in
+    restart|restart-DEV|hot-reload|unregistered)
+      [ -n "$port" ] && [ -n "$(proc_pid "$label")" ] && probe_health "$port" ;;
+  esac
   case "$pickup" in
     live-from-checkout) verdict="LIVE" ;;
     library)            verdict="n/a" ;;
@@ -361,8 +369,17 @@ status_row() {
 # is the inventory's order regardless of which row finishes first. Any row
 # that fails (an unavailable external status exits 2) fails the whole run.
 ROW_DIR="$(mktemp -d "${TMPDIR:-/tmp}/deploy-status.XXXXXX")" || exit 2
-trap 'rm -rf "$ROW_DIR"' EXIT
 row_pids=(); n_rows=0
+trap 'rm -rf "$ROW_DIR"' EXIT
+# A signal ends bash without the EXIT trap's cleanup unless we exit ourselves;
+# stop the in-flight rows too, so a Ctrl-C or a caller's timeout leaves no
+# orphaned git/curl/adapter work behind.
+stop_rows() {
+  [ "${#row_pids[@]}" -gt 0 ] && kill "${row_pids[@]}" 2>/dev/null
+  exit "$1"
+}
+trap 'stop_rows 130' INT
+trap 'stop_rows 143' TERM
 for c in ${COMPONENTS+"${COMPONENTS[@]}"}; do
   ( status_row "$c" ) > "$ROW_DIR/$n_rows" &
   row_pids+=("$!"); n_rows=$((n_rows + 1))
