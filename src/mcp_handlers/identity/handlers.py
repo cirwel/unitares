@@ -1906,6 +1906,16 @@ async def handle_bind_session(arguments: Dict[str, Any]) -> Sequence[TextContent
     mcp_session_key, mcp_key_source = await derive_session_key_with_source(
         signals, stamp=False
     )
+    if (
+        mcp_key_source == "pinned_onboard_session"
+        and signals is not None
+        and signals.oauth_client_id
+    ):
+        # Step 5 checks any live OAuth onboard pin before returning
+        # signals.oauth_client_id; for bind_session the transport slot being
+        # rebound is the OAuth connector itself, not another chat's pinned CSID.
+        mcp_session_key = signals.oauth_client_id
+        mcp_key_source = "oauth_client_id"
 
     # Resolve the agent from the provided client_session_id
     # resume=True is correct here — bind_session is explicitly resuming an existing identity
@@ -2014,6 +2024,19 @@ async def handle_bind_session(arguments: Dict[str, Any]) -> Sequence[TextContent
         )
         if bound_info.get("bind_refused"):
             rebind_refused = bound_info["bind_refused"]
+        elif mcp_key_source == "oauth_client_id" and mcp_session_key.startswith("oauth:"):
+            try:
+                from .shared import make_client_session_id
+                await set_onboard_pin(
+                    mcp_session_key,
+                    target_uuid,
+                    make_client_session_id(target_uuid),
+                    client_hint=signals.client_hint if signals else None,
+                    model_type=target_identity.get("model_type"),
+                    user_agent=signals.user_agent if signals else None,
+                )
+            except Exception as e:
+                logger.debug(f"[BIND_SESSION] OAuth pin refresh skipped: {e}")
 
     # Update request context so subsequent calls in this request use the correct agent
     try:
@@ -3240,11 +3263,13 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             len(base_session_key) if base_session_key else 0,
         )
         base_fp = _extract_base_fingerprint(base_session_key)
-        if base_fp is None and _derived_source == "pinned_onboard_session" and signals is not None:
-            if signals.oauth_client_id:
-                base_fp = _extract_base_fingerprint(signals.oauth_client_id)
-            elif not signals.x_client_id and signals.ip_ua_fingerprint:
-                base_fp = _extract_base_fingerprint(signals.ip_ua_fingerprint)
+        if (
+            base_fp is None
+            and _derived_source == "pinned_onboard_session"
+            and signals is not None
+            and signals.oauth_client_id
+        ):
+            base_fp = _extract_base_fingerprint(signals.oauth_client_id)
         from .session import DISPATCHED_CHILD_PIN_NX_SPAWN_REASONS
         await set_onboard_pin(
             base_fp,

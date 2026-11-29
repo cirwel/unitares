@@ -913,12 +913,14 @@ async def _derive_session_key_impl(
         except Exception:
             pass
 
-    # Sources where the caller TRANSMITTED per-session or client-header proof in
-    # this request. oauth_client_id identifies an OAuth application principal
-    # shared across every chat/tab/model using that connector (matching
-    # credential_issuance._PER_SESSION_SOURCES), so a stateless OAuth request
-    # that omits client_session_id, continuity_token, Mcp-Session-Id, and
-    # X-Session-ID is server_inferred and must not cross-write under strict.
+    # Sources where the caller TRANSMITTED per-session or explicit client-header
+    # proof in this request. x_client_id stays caller_asserted at medium tier for
+    # explicit X-Client-Id header callers; oauth_client_id is excluded (as in
+    # credential_issuance._PER_SESSION_SOURCES) because an OAuth bearer
+    # identifies a shared connector principal across every chat/tab/model rather
+    # than a caller-chosen session header, so stateless OAuth requests omitting
+    # client_session_id, continuity_token, Mcp-Session-Id, and X-Session-ID are
+    # server_inferred and must not cross-write under strict.
     _CALLER_ASSERTED_SOURCES = {
         "continuity_token",
         "mcp_session_id",
