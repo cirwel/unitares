@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `2.6.0`
+**Current contract:** `unitares.interface-contract.v1`, version `2.6.1`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1403,3 +1403,12 @@ A server's operator decides whether a harness may ask it for an identity, and `o
 - **Compatibility:** purely additive. Callers omitting `reference` see identical behavior for flat skills and an extra `references` metadata list for split skills.
 - **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `skills` move; no other tool's digest moves.
 - **Client action:** none required for existing callers. Remote MCP clients following a `references/<file>.md` pointer in a split skill can call `skills(name="<skill>", reference="<file>.md")`.
+
+## 2.6.1 (2026-11-28)
+
+self_recovery describes frozen risk and request_review; review accepts conditions or proposed_conditions; reflection prompt no longer presumes fault.
+
+- **Affected descriptions and outputs:** the `self_recovery` tool description says a paused agent's risk is frozen and names `request_review` and the 72-hour default expiry. The `reflection` parameter asks what happened and says the text is stored in shared memory; `conditions` names `proposed_conditions` as an alias. A refused `review` for a paused agent returns guidance and `next_steps` naming `request_review`, the expiry and an operator resume instead of "wait for metrics to improve". Agent-facing wording elsewhere (high-risk `next_action`, the cold-start hint, the meaning of `pause`, loop refusals) now depends on the policy-actuation posture; those are outputs, not schema.
+- **Compatibility:** additive. `review` now also reads `conditions`, which the schema always advertised and the handler silently dropped; `proposed_conditions` still works.
+- **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `self_recovery` move; no other tool's digest moves.
+- **Client action:** none required.
