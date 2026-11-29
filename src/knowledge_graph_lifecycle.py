@@ -288,21 +288,28 @@ class KnowledgeGraphLifecycle:
             return oldest
 
         _append_unseen(first_page)
+        max_total_limit = page_limit * self.MAX_QUERY_PAGES
         cursor_dt = _oldest_cursor(first_page)
         if cursor_dt is None:
             wider = list(
-                await graph.query(status=status, limit=page_limit * self.MAX_QUERY_PAGES) or []
+                await graph.query(status=status, limit=max_total_limit) or []
             )
             _append_unseen(wider)
             return collected
 
-        for _ in range(self.MAX_QUERY_PAGES - 1):
+        fetch_limit = page_limit
+        pages_used = 1
+        while pages_used < self.MAX_QUERY_PAGES and len(collected) < max_total_limit:
+            # created_before executes strict `created_at < $n`; add 1us so rows
+            # sharing the boundary timestamp across pages are re-included and
+            # deduplicated via `seen_ids` instead of skipped.
+            inclusive_before = cursor_dt + timedelta(microseconds=1)
             try:
                 next_page = list(
                     await graph.query(
                         status=status,
-                        limit=page_limit,
-                        created_before=cursor_dt,
+                        limit=fetch_limit,
+                        created_before=inclusive_before,
                     )
                     or []
                 )
@@ -310,21 +317,32 @@ class KnowledgeGraphLifecycle:
                 wider = list(
                     await graph.query(
                         status=status,
-                        limit=page_limit * self.MAX_QUERY_PAGES,
+                        limit=max_total_limit,
                     )
                     or []
                 )
                 _append_unseen(wider)
                 break
+            pages_used += 1
             if not next_page:
                 break
-            added = _append_unseen(next_page)
-            if len(next_page) < page_limit or added == 0:
+            _append_unseen(next_page)
+            if len(next_page) < fetch_limit:
                 break
             next_cursor = _oldest_cursor(next_page)
-            if next_cursor is None or next_cursor >= cursor_dt:
+            if next_cursor is None:
                 break
-            cursor_dt = next_cursor
+            if next_cursor < cursor_dt:
+                cursor_dt = next_cursor
+                fetch_limit = page_limit
+            elif fetch_limit < max_total_limit:
+                # An entire `fetch_limit` window shares `cursor_dt`; double the
+                # window (up to `max_total_limit`) to sweep the whole tie-group
+                # before advancing strictly past `cursor_dt`.
+                fetch_limit = min(fetch_limit * 2, max_total_limit)
+            else:
+                cursor_dt = cursor_dt - timedelta(microseconds=1)
+                fetch_limit = page_limit
 
         return collected
 

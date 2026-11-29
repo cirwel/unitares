@@ -90,22 +90,29 @@ class TestCheckinRecallResilience:
             type="insight",
             summary="Coherence gate soak recovery pattern",
         )
-        # Simulate PostgreSQL ts_rank_cd(..., 32) cover-density score (< 0.1 semantic floor)
-        fts_node.relevance = 0.045
+        # Normalized PostgreSQL ts_rank_cd(..., 32) = rank / (rank + 1) score
+        fts_node.relevance = 0.24
+
+        fts_noise = DiscoveryNode(
+            id="disc-fts-noise",
+            agent_id="agent-writer",
+            type="note",
+            summary="Sub-floor lexical noise",
+        )
+        fts_noise.relevance = 0.04
 
         graph = MagicMock()
         graph.semantic_search = AsyncMock(
             return_value=([], {"error": "embeddings_unavailable", "message": "model offline"})
         )
-        graph.full_text_search = AsyncMock(return_value=[fts_node])
+        graph.full_text_search = AsyncMock(return_value=[fts_node, fts_noise])
 
         ctx = _checkin_ctx()
         with patch("src.knowledge_graph.get_knowledge_graph", AsyncMock(return_value=graph)):
             results = await _search_kg_by_checkin_text(ctx)
 
-        assert len(results) == 1
-        assert results[0]["discovery_id"] == "disc-fts-1"
-        assert results[0]["relevance"] == pytest.approx(0.045)
+        assert [r["discovery_id"] for r in results] == ["disc-fts-1"]
+        assert results[0]["relevance"] == pytest.approx(0.24)
         assert "knowledge_surfacing_degraded" not in ctx.response_data
 
     @pytest.mark.asyncio
@@ -344,6 +351,41 @@ class TestProgressiveDetailsReadbackAndUpdateBriefs:
         assert "details" not in env["discovery"]
         assert env["next_action"] == "Discovery details loaded."
 
+    @pytest.mark.asyncio
+    async def test_final_page_of_paginated_details_sets_has_more_details_false(self):
+        disc = DiscoveryNode(
+            id="disc-paged-last",
+            agent_id="writer-uuid",
+            type="bug_found",
+            summary="Three-thousand-char finding",
+            details="X" * 3000,
+            severity="medium",
+            status="open",
+        )
+        graph = AsyncMock()
+        graph.get_discovery = AsyncMock(return_value=disc)
+
+        with (
+            patch("src.mcp_handlers.knowledge.handlers.get_knowledge_graph", AsyncMock(return_value=graph)),
+            patch("src.mcp_handlers.knowledge.handlers._broadcast_knowledge_read", AsyncMock()),
+        ):
+            raw_res = await handle_search_knowledge_graph(
+                {"discovery_id": "disc-paged-last", "offset": 2000, "length": 2000, "response_mode": "lean"}
+            )
+
+        source_payload = json.loads(raw_res[0].text)
+        env = build_experience_envelope(
+            "search_shared_memory",
+            "knowledge",
+            source_payload,
+            {"discovery_id": "disc-paged-last", "offset": 2000, "length": 2000, "response_mode": "lean"},
+        )
+        assert env["pagination"]["has_more"] is False
+        assert env["state_summary"]["pagination"]["has_more"] is False
+        assert env["state_summary"]["has_more_details"] is False
+        assert len(env["details"]) == 1000
+        assert env["next_action"] == "Discovery details loaded."
+
 
 # ============================================================================
 # Task 3: KG mechanical lifecycle cleanup policies & newest-first pagination
@@ -563,3 +605,97 @@ class TestKgLifecyclePoliciesAndPagination:
         assert summary["coordination_archived"] == 1
         assert summary["discoveries_archived"] == 1
         assert summary["discoveries_to_cold"] == 1
+
+    @pytest.mark.asyncio
+    async def test_boundary_timestamp_ties_and_multi_page_tie_groups_skip_zero_rows(self):
+        """Rows sharing an exact microsecond timestamp across a page boundary —
+        including a bulk-import tie-group larger than QUERY_PAGE_LIMIT — are
+        never skipped by strict `created_at < created_before` pagination."""
+        now = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+        t_recent = (now - timedelta(hours=1)).isoformat()
+        # Boundary tie-group of 3 ephemeral rows (>7d) split across page 1 (limit=4):
+        # 2 recent + 2 at t_split on page 1, 1 at t_split left for page 2
+        t_split = (now - timedelta(days=9)).isoformat()
+        # Bulk tie-group of 7 ephemeral rows (>7d) all sharing identical microsecond (> 1 page!)
+        t_bulk = (now - timedelta(days=11, microseconds=123456)).isoformat()
+        # Tail row strictly older than the bulk tie-group
+        t_tail = (now - timedelta(days=15)).isoformat()
+
+        open_rows = [
+            _LifecycleDoc(id="recent-0", type="note", timestamp=t_recent),
+            _LifecycleDoc(id="recent-1", type="note", timestamp=t_recent),
+            _LifecycleDoc(id="split-0", type="recovery_reflection", timestamp=t_split),
+            _LifecycleDoc(id="split-1", type="recovery_reflection", timestamp=t_split),
+            _LifecycleDoc(id="split-2", type="recovery_reflection", timestamp=t_split),
+            *[
+                _LifecycleDoc(
+                    id=f"bulk-{i}",
+                    type="trajectory_continuity_score",
+                    timestamp=t_bulk,
+                )
+                for i in range(7)
+            ],
+            _LifecycleDoc(
+                id="tail-channel",
+                type="note",
+                tags=["channel-ops", "to-vigil"],
+                timestamp=t_tail,
+            ),
+        ]
+
+        async def _strict_lt_query(status=None, limit=1000, created_before=None):
+            if status != "open":
+                return []
+            rows = list(open_rows)
+            if created_before is not None:
+                rows = [
+                    r for r in rows
+                    if datetime.fromisoformat(r.timestamp) < created_before
+                ]
+            return rows[:limit]
+
+        graph = AsyncMock()
+        graph.query = AsyncMock(side_effect=_strict_lt_query)
+        graph.update_discovery = AsyncMock(return_value=True)
+
+        lifecycle = KnowledgeGraphLifecycle(graph=graph)
+        lifecycle.QUERY_PAGE_LIMIT = 4
+
+        with patch("src.knowledge_graph_lifecycle.datetime") as mock_dt:
+            mock_dt.now.return_value = now.replace(tzinfo=None)
+            mock_dt.fromisoformat = datetime.fromisoformat
+            summary = await lifecycle.run_cleanup(dry_run=False)
+
+        expected_archived = [
+            "split-0",
+            "split-1",
+            "split-2",
+            *[f"bulk-{i}" for i in range(7)],
+            "tail-channel",
+        ]
+        actual_archived = [call.args[0] for call in graph.update_discovery.await_args_list]
+        assert actual_archived == expected_archived
+        assert summary["ephemeral_archived"] == 11
+        assert summary["coordination_archived"] == 1
+
+    def test_lifecycle_constants_registered_in_governance_sensitivity_manifest(self):
+        from pathlib import Path
+
+        manifest = (
+            Path(__file__).resolve().parent.parent
+            / "scripts"
+            / "dev"
+            / "governance_sensitivity_manifest.tsv"
+        ).read_text()
+        lifecycle_lines = [
+            line
+            for line in manifest.splitlines()
+            if line.startswith("src/knowledge_graph_lifecycle.py\t")
+        ]
+        assert lifecycle_lines
+        symbols = {
+            sym
+            for line in lifecycle_lines
+            for sym in line.split("\t")[1].split("|")
+        }
+        assert {"EPHEMERAL_TAGS", "EPHEMERAL_TYPES", "COORDINATION_ARCHIVE_DAYS"} <= symbols

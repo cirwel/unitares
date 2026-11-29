@@ -61,10 +61,6 @@ _KG_PROACTIVE_FLOOR = 0.35
 # bounded 0.5s FTS fallback if semantic times out, degrades, or finds nothing.
 _KG_SEARCH_TIMEOUT = float(os.getenv("UNITARES_KG_SEARCH_TIMEOUT_S", "1.0"))
 _KG_FTS_FALLBACK_TIMEOUT = float(os.getenv("UNITARES_KG_FTS_FALLBACK_TIMEOUT_S", "0.5"))
-# PostgreSQL ts_rank_cd(..., 32) maps raw cover-density rank to rank/(rank+1),
-# which on multi-term cover spans frequently lands in 0.02..0.09 — below the
-# semantic blended-similarity floor (0.1) even when all query terms matched.
-_FTS_DISCOVERY_RELEVANCE_FLOOR = 0.01
 # Session-scope TTL for the per-agent set of already-surfaced discovery_ids.
 _KG_SURFACED_TTL_SECONDS = 86400
 
@@ -834,11 +830,6 @@ def _collect_checkin_kg_matches(
     """Filter and project semantic or FTS check-in recall candidates."""
     if not results:
         return []
-    effective_floor = (
-        _FTS_DISCOVERY_RELEVANCE_FLOOR
-        if is_fts and floor <= _RELATED_DISCOVERY_RELEVANCE_FLOOR
-        else floor
-    )
     kg_results = []
     for item in results:
         # semantic_search returns (DiscoveryNode, score) tuples
@@ -874,20 +865,14 @@ def _collect_checkin_kg_matches(
             summary = getattr(disc, "summary", "")[:200]
             agent_id = getattr(disc, "agent_id", "unknown")
 
-        # SQL-hydrated FTS nodes carry normalized ts_rank_cd on `.relevance`,
-        # while id-only hydrations or stub DiscoveryNodes omit it.
-        relevance: Any = (
-            (_RELATED_DISCOVERY_RELEVANCE_FLOOR if is_fts else 0)
-            if raw_rel is None
-            else raw_rel
-        )
-        # Drop noise-floor matches. On semantic_search the surfaced relevance is
-        # the blended score (similarity*0.7 + connectivity*0.3, then decay); on
-        # FTS fallback `@@` already enforced term matching and ts_rank_cd(..., 32)
-        # sits on the narrower rank/(rank+1) lexical scale.
+        # SQL-hydrated FTS nodes carry normalized ts_rank_cd(..., 32) = rank/(rank+1)
+        # on `.relevance` so the unified `floor` (0.1 default) gates both semantic
+        # and FTS; bare test stubs / id-only hydrations omitting `.relevance`
+        # fall back to `floor` on FTS.
+        relevance: Any = (floor if is_fts else 0) if raw_rel is None else raw_rel
         try:
             rel_float = float(relevance)
-            if rel_float <= 0.0 or rel_float < effective_floor:
+            if rel_float <= 0.0 or rel_float < floor:
                 continue
         except (TypeError, ValueError):
             continue

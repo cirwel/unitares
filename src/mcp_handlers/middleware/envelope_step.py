@@ -1460,8 +1460,8 @@ def build_experience_envelope(
                 )
             )
             if pagination is not None:
-                if "has_more" in pagination and "has_more_details" not in state_summary:
-                    state_summary["has_more_details"] = bool(pagination.get("has_more"))
+                if "has_more" in pagination:
+                    state_summary["has_more_details"] = bool(pagination["has_more"])
                 state_summary["pagination"] = _lift(
                     pagination,
                     "offset",
