@@ -5,8 +5,9 @@ identity binding, check-in receipts, shared memory, self-recovery, and
 lease-plane attestations for long-running AI agents. Use `GovernanceClient`
 (or `SyncGovernanceClient`) from any Python runtime, or subclass
 `GovernanceAgent` to run a **resident** — an operator-registered daemon or
-scheduled process whose identity survives restarts. Vigil, Sentinel, and
-Chronicler are reference implementations.
+scheduled process whose identity survives restarts.
+[Sentinel](https://github.com/cirwel/unitares/blob/master/agents/sentinel/agent.py)
+is the shipped reference implementation.
 
 ## Install
 
