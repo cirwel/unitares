@@ -2130,7 +2130,7 @@ def test_a_draft_never_worked_goes_before_one_worked_recently(tmp_path: Path) ->
     # A new declaration's pin window is running; one worked last tick can wait.
     state = tmp_path / "state"
     state.mkdir()
-    (state / "approvals.declared-turns").write_text("2 1900000000\n")
+    (state / "approvals.declared-turns").write_text("2 sha2 1900000000\n")
     calls, _ = _run(
         tmp_path,
         [_declared(2), _declared(1)],
@@ -2149,6 +2149,21 @@ def test_a_declaration_that_cannot_be_pinned_does_not_keep_the_only_turn(tmp_pat
     calls, _ = _run(tmp_path, [_declared(1), _declared(3)], timelines=timelines,
                     PR_QUEUE_DECLARED_DEADLINE_SEC="0")
     assert calls == _promote(3)
+
+
+def test_a_draft_renewed_on_a_new_head_goes_first_again(tmp_path: Path) -> None:
+    # Codex P2 on #3441: turns are per head, so a renewal after a push is not
+    # left behind drafts worked longer ago while its pin window runs.
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "approvals.declared-turns").write_text("1 sha1 1000\n2 oldsha2 1900000000\n")
+    calls, _ = _run(
+        tmp_path,
+        [_declared(1), _declared(2)],
+        timelines={1: _declaration(), 2: _declaration()},
+        PR_QUEUE_DECLARED_DEADLINE_SEC="0",
+    )
+    assert calls == _promote(2)
 
 
 def test_an_unpinnable_declaration_never_starves_a_pinned_draft(tmp_path: Path) -> None:

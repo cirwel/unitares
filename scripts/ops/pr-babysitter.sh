@@ -827,30 +827,35 @@ load_review_policy  # likewise for auth_path
 # 120) this step starts no further draft and leaves the rest for the next
 # tick. It always works at least one, so the reads before it can never starve
 # the step outright. The draft worked longest ago goes first
-# (DECLARED_TURNS_FILE records when each was last worked; a new one has never
-# been worked, so it leads, while its pin window runs). Each draft worked goes
-# to the back whatever it was told, so none can hold the turn and a long list is
-# worked through over a few ticks.
+# (DECLARED_TURNS_FILE records when each was last worked, and at which head).
+# A new declaration has never been worked, so it leads while its pin window
+# runs; so does a renewed one on a new head, which is how a renewal normally
+# comes (a push lapses the declaration). Each draft worked goes to the back
+# whatever it was told, so none can hold the turn and a long list is worked
+# through over a few ticks. A renewal on an unchanged head keeps its place.
 READY_STATE_FILE="$STATE_FILE.declared"
 DECLARED_DEADLINE_SEC="${PR_QUEUE_DECLARED_DEADLINE_SEC:-120}"
 case "$DECLARED_DEADLINE_SEC" in
   ''|*[!0-9]*) log "PR_QUEUE_DECLARED_DEADLINE_SEC must be a whole number of seconds; nothing done"; exit 1 ;;
 esac
 DECLARED_TURNS_FILE="$STATE_FILE.declared-turns"
-# "<pr> <epoch seconds>" per line, the last line per PR winning; an unreadable
-# or missing file only means every draft looks unworked, which is fair.
-declared_turns=$(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ { t[$1] = $2 }
-  END { printf "{"; sep = ""; for (k in t) { printf "%s\"%s\":%s", sep, k, t[k]; sep = "," }; printf "}" }' \
+# "<pr> <head> <epoch seconds>" per line, the last line per PR winning; an
+# unreadable or missing file only means every draft looks unworked, which is fair.
+declared_turns=$(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9A-Za-z]+$/ && $3 ~ /^[0-9]+$/ { h[$1] = $2; t[$1] = $3 }
+  END { printf "{"; sep = ""
+        for (k in t) { printf "%s\"%s\":{\"head\":\"%s\",\"at\":%s}", sep, k, h[k], t[k]; sep = "," }
+        printf "}" }' \
   "$DECLARED_TURNS_FILE" 2>/dev/null) || declared_turns="{}"
 jq -e 'type == "object"' >/dev/null 2>&1 <<<"$declared_turns" || declared_turns="{}"
 if [ "$DRY_RUN" != "1" ] && [ "$declared_turns" != "{}" ]; then
   # One line per PR: the file stays as long as the list of PRs ever declared.
-  jq -r 'to_entries[] | "\(.key) \(.value)"' <<<"$declared_turns" >"$DECLARED_TURNS_FILE.tmp" 2>/dev/null \
+  jq -r 'to_entries[] | "\(.key) \(.value.head) \(.value.at)"' <<<"$declared_turns" >"$DECLARED_TURNS_FILE.tmp" 2>/dev/null \
     && mv "$DECLARED_TURNS_FILE.tmp" "$DECLARED_TURNS_FILE" 2>/dev/null || true
 fi
 declared=$(q -c --arg b "$BASE" --arg r "$READY_LABEL" --argjson turns "$declared_turns" '
   map(select(.baseRefName == $b and labelled($r)))
-  | sort_by($turns[.number | tostring] // 0)
+  | sort_by($turns[.number | tostring] as $t
+            | if $t != null and $t.head == .headRefOid then $t.at else 0 end)
   | .[]' <<<"$prs") \
   || { log "could not read the declared drafts; nothing done"; exit 1; }
 declared_deferred=0
@@ -865,7 +870,7 @@ while read -r pr; do
   declared_worked=$((declared_worked + 1))
   if [ "$DRY_RUN" != "1" ]; then
     mkdir -p "$(dirname "$DECLARED_TURNS_FILE")" 2>/dev/null \
-      && echo "$n $(date +%s)" >>"$DECLARED_TURNS_FILE" 2>/dev/null || true
+      && echo "$n $(jq -r .headRefOid <<<"$pr") $(date +%s)" >>"$DECLARED_TURNS_FILE" 2>/dev/null || true
   fi
   head=$(jq -r .headRefOid <<<"$pr")
   if q -e --arg l "$LABEL" 'labelled($l)' <<<"$pr" >/dev/null; then
