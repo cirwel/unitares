@@ -238,6 +238,15 @@ def test_pre_push_preflight_fails_closed_on_non_head_unstaged_outside_diff_and_u
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(read=lambda: f"(delete) {zero} refs/heads/old {feat_sha}\n"))
     assert pf.main(["--repo", str(repo), "--stdin-pre-push"]) == 0
 
+    # (f) Invalid/nonexistent --base ref fails closed (exit 1) instead of silently passing as 0 paths!
+    assert pf.main(["--repo", str(repo), "--base", "refs/heads/nonexistent"]) == 1
+    assert "base ref 'refs/heads/nonexistent' does not resolve" in capsys.readouterr().err
+
+    # (g) Unpeelable <lsha> on pre-push fails closed (exit 1).
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(read=lambda: f"refs/heads/feat/clean-doc {'deadbeef' * 5} refs/heads/feat/clean-doc {setup_sha}\n"))
+    assert pf.main(["--repo", str(repo), "--stdin-pre-push"]) == 1
+    assert "does not resolve to a valid commit" in capsys.readouterr().err
+
 
 def test_tool_surface_check_reports_headroom_contract_recovery_and_zero_arg_edge_main(tmp_path, monkeypatch, capsys):
     import scripts.diagnostics.tool_surface_cost as cost
@@ -373,16 +382,20 @@ def test_install_git_hooks_and_pre_push_fast_exits_and_dirty_tree_guard(temp_git
     shutil.copy2(PREFLIGHT_PATH, repo / "scripts" / "dev" / "preflight.py")
     shutil.copy2(TEST_CACHE_SH, repo / "scripts" / "dev" / "test-cache.sh")
 
-    # Configure core.hooksPath to an external directory to verify install_git_hooks.sh
-    # still writes into $(git rev-parse --git-common-dir)/hooks and never clobbers global hooks!
+    # External core.hooksPath must fail clearly (exit 1) without touching global_hooks,
+    # because git ignores .git/hooks when core.hooksPath points elsewhere!
     global_hooks = tmp_path / "global-hooks"
     global_hooks.mkdir()
     _git(repo, "config", "core.hooksPath", str(global_hooks))
+    bad_hooks_path = subprocess.run(["bash", "scripts/ops/install_git_hooks.sh"], cwd=repo, text=True, capture_output=True)
+    assert bad_hooks_path.returncode == 1
+    assert "core.hooksPath" in bad_hooks_path.stderr
+    assert list(global_hooks.iterdir()) == [], "must not write into external core.hooksPath"
+    _git(repo, "config", "--unset", "core.hooksPath")
 
     # 1) Without fleet-ops stub -> installs into .git/hooks/pre-push with zero self-name tokens.
     res1 = subprocess.run(["bash", "scripts/ops/install_git_hooks.sh"], cwd=repo, text=True, capture_output=True)
     assert res1.returncode == 0, res1.stderr + res1.stdout
-    assert list(global_hooks.iterdir()) == [], "must not write into core.hooksPath"
     pp = repo / ".git" / "hooks" / "pre-push"
     assert pp.is_file() and os.access(pp, os.X_OK)
     wrapper_text = pp.read_text()
@@ -411,9 +424,6 @@ def test_install_git_hooks_and_pre_push_fast_exits_and_dirty_tree_guard(temp_git
     pp_local = repo / ".git" / "hooks" / "pre-push.local"
     assert pp_local.is_file() and os.access(pp_local, os.X_OK)
     assert not forbidden.search(pp_local.read_text())
-
-    # Restore default hooksPath so git hooks behave normally.
-    _git(repo, "config", "--unset", "core.hooksPath")
 
     # 3) Docs-only commit on clean HEAD skips pytest smoke suite via pre-push-local.sh!
     _git(repo, "add", ".")
@@ -500,3 +510,87 @@ def test_install_git_hooks_and_pre_push_fast_exits_and_dirty_tree_guard(temp_git
     )
     assert clean_run.returncode == 0, clean_run.stderr + clean_run.stdout
     assert "Running smoke tests" in clean_run.stdout
+
+    # 5) Annotated tags (whose <lsha> is a tag object, not a commit object):
+    #    (a) annotated tag on HEAD passes both preflight.py --stdin-pre-push and pre-push-local.sh!
+    #    (b) annotated tag on an ancestor commit of origin/master (while HEAD is ahead at code_sha)
+    #        passes both preflight.py --stdin-pre-push and pre-push-local.sh and skips with 0 changed paths!
+    #    (c) annotated tag on an unmerged non-HEAD commit fails closed (exit 1)!
+    zero = "0" * 40
+    _git(repo, "tag", "-a", "v0.0.2", "-m", "release on HEAD", code_sha)
+    tag_head_obj = _git(repo, "rev-parse", "v0.0.2")
+    assert tag_head_obj != code_sha  # real tag object SHA!
+    tag_head_stdin = f"refs/tags/v0.0.2 {tag_head_obj} refs/tags/v0.0.2 {zero}\n"
+
+    pf_tag_head = subprocess.run(
+        [sys.executable, "scripts/dev/preflight.py", "--repo", str(repo), "--stdin-pre-push"],
+        cwd=repo,
+        input=tag_head_stdin,
+        text=True,
+        capture_output=True,
+    )
+    assert pf_tag_head.returncode == 0, pf_tag_head.stderr + pf_tag_head.stdout
+
+    sh_tag_head = subprocess.run(
+        ["bash", str(pp_local)],
+        cwd=repo,
+        env=env,
+        input=tag_head_stdin,
+        text=True,
+        capture_output=True,
+    )
+    assert sh_tag_head.returncode == 0, sh_tag_head.stderr + sh_tag_head.stdout
+
+    # Tag on ancestor of origin/master (setup_sha) while checked-out HEAD is ahead at code_sha:
+    _git(repo, "tag", "-a", "v0.0.1", "-m", "release on merged master", setup_sha)
+    tag_anc_obj = _git(repo, "rev-parse", "v0.0.1")
+    assert tag_anc_obj != setup_sha
+    tag_anc_stdin = f"refs/tags/v0.0.1 {tag_anc_obj} refs/tags/v0.0.1 {zero}\n"
+
+    pf_tag_anc = subprocess.run(
+        [sys.executable, "scripts/dev/preflight.py", "--repo", str(repo), "--stdin-pre-push"],
+        cwd=repo,
+        input=tag_anc_stdin,
+        text=True,
+        capture_output=True,
+    )
+    assert pf_tag_anc.returncode == 0, pf_tag_anc.stderr + pf_tag_anc.stdout
+    assert "no changed paths to check" in pf_tag_anc.stdout
+
+    sh_tag_anc = subprocess.run(
+        ["bash", str(pp_local)],
+        cwd=repo,
+        env=env,
+        input=tag_anc_stdin,
+        text=True,
+        capture_output=True,
+    )
+    assert sh_tag_anc.returncode == 0, sh_tag_anc.stderr + sh_tag_anc.stdout
+    assert "0 changed paths" in sh_tag_anc.stdout
+    assert "Running smoke tests" not in sh_tag_anc.stdout
+
+    # Tag on unmerged non-HEAD commit (doc_sha != HEAD code_sha, and doc_sha is not in origin/master):
+    _git(repo, "tag", "-a", "v0.0.9", "-m", "unmerged non-head tag", doc_sha)
+    tag_unmerged_obj = _git(repo, "rev-parse", "v0.0.9")
+    tag_unmerged_stdin = f"refs/tags/v0.0.9 {tag_unmerged_obj} refs/tags/v0.0.9 {zero}\n"
+
+    pf_tag_bad = subprocess.run(
+        [sys.executable, "scripts/dev/preflight.py", "--repo", str(repo), "--stdin-pre-push"],
+        cwd=repo,
+        input=tag_unmerged_stdin,
+        text=True,
+        capture_output=True,
+    )
+    assert pf_tag_bad.returncode == 1
+    assert "not an ancestor of origin/master" in pf_tag_bad.stderr
+
+    sh_tag_bad = subprocess.run(
+        ["bash", str(pp_local)],
+        cwd=repo,
+        env=env,
+        input=tag_unmerged_stdin,
+        text=True,
+        capture_output=True,
+    )
+    assert sh_tag_bad.returncode == 1
+    assert "not an ancestor of origin/master" in sh_tag_bad.stderr

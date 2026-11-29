@@ -296,6 +296,7 @@ def main(argv=None) -> int:
         family = gate.model_family(architecture)
         family_lock_key = f'pr-{args.pr}-{family or "local"}'
         command('git', 'fetch', '--quiet', 'origin', head, base, cwd=repo)
+        review_id = uuid.uuid4().hex
         old = Path.cwd()
         try:
             os.chdir(repo)
@@ -337,6 +338,7 @@ def main(argv=None) -> int:
                     raise ValueError('Recording requires provenance-aware gate (PR #2596); review without --record')
                 if hasattr(exec_lock, 'write_meta'):
                     exec_lock.write_meta({
+                        'run_id': review_id,
                         'head': head, 'key': key, 'family': family,
                         'reviewer': f'{architecture}-local', 'scope': 'full',
                         'started_at': time.time(), 'pid': os.getpid(),
@@ -362,7 +364,7 @@ def main(argv=None) -> int:
         print(f'Local full review: {model}, PR #{args.pr}, artifacts {run}', flush=True)
         manifest = {'pr': args.pr, 'head': head, 'base': base, 'model': model,
                     'started_at': time.time(), 'cycle_grant': grant_url,
-                    'context': args.context, 'budget': args.budget, 'architecture': architecture, 'review_id': uuid.uuid4().hex,
+                    'context': args.context, 'budget': args.budget, 'architecture': architecture, 'review_id': review_id,
                     'diff_sha256': hashlib.sha256(diff.encode()).hexdigest(), 'seeded_source_paths': list(source_context), 'status': 'UNREVIEWED'}
         try:
             text, transcript, metrics = review(repo, head, diff, model, url, args.context, args.budget, transcript_path=staging / 'transcript.json', source_context=source_context)
