@@ -179,42 +179,64 @@ def test_doc_checks_catch_contract_version_drift_dead_refs_and_standalone_pyproj
     assert rc_pyproj == 1
 
 
-def test_pre_push_preflight_validates_committed_snapshot_not_dirty_worktree_or_other_head(temp_git_repo, monkeypatch):
-    repo, base_sha = temp_git_repo
+def test_pre_push_preflight_fails_closed_on_non_head_unstaged_outside_diff_and_untracked(temp_git_repo, monkeypatch, capsys):
+    repo, _ = temp_git_repo
     (repo / "scripts" / "diagnostics").mkdir(parents=True)
     shutil.copy2(DOC_HEALTH_PATH, repo / "scripts" / "diagnostics" / "check_doc_health.py")
+    (repo / "docs").mkdir(parents=True)
+    (repo / "docs" / "FLAGS.md").write_text("# Flags\n")
     _git(repo, "add", ".")
-    _git(repo, "commit", "-q", "-m", "add doc_health")
+    _git(repo, "commit", "-q", "-m", "add doc_health and FLAGS.md")
     setup_sha = _git(repo, "rev-parse", "HEAD")
     _git(repo, "update-ref", "refs/remotes/origin/master", setup_sha)
 
-    # Create a commit with a broken dead ref in docs/BROKEN.md
-    _git(repo, "checkout", "-q", "-b", "feat/broken-doc")
-    (repo / "docs").mkdir()
-    (repo / "docs" / "BROKEN.md").write_text("See `src/missing_in_commit.py`.\n")
-    _git(repo, "add", "docs/BROKEN.md")
-    _git(repo, "commit", "-q", "-m", "broken doc commit")
-    broken_sha = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "-b", "feat/clean-doc")
+    (repo / "docs" / "GUIDE.md").write_text("# Guide\n\nSee `src/app.py`.\n")
+    (repo / "README.md").write_text("# Demo\n\n- [Guide](docs/GUIDE.md)\n")
+    _git(repo, "add", "docs/GUIDE.md", "README.md")
+    _git(repo, "commit", "-q", "-m", "clean doc commit")
+    feat_sha = _git(repo, "rev-parse", "HEAD")
+    stdin_line = f"refs/heads/feat/clean-doc {feat_sha} refs/heads/feat/clean-doc {setup_sha}\n"
 
-    # 1) Author fixes docs/BROKEN.md ONLY in the unstaged working tree without amending!
-    (repo / "docs" / "BROKEN.md").write_text("See `src/app.py`.\n")
-    monkeypatch.setattr(
-        sys, "stdin",
-        SimpleNamespace(read=lambda: f"refs/heads/feat/broken-doc {broken_sha} refs/heads/feat/broken-doc {setup_sha}\n"),
-    )
-    assert pf.main(["--repo", str(repo), "--stdin-pre-push"]) == 1, (
-        "unstaged working-tree fix must NOT mask broken committed blob on pre-push"
-    )
+    # (a) Pushing a non-HEAD commit/branch fails closed (exit 1).
+    _git(repo, "checkout", "-q", "master")
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(read=lambda: stdin_line))
+    assert pf.main(["--repo", str(repo), "--stdin-pre-push"]) == 1
+    err_non_head = capsys.readouterr().err
+    assert "Pre-push refused: pushed ref refs/heads/feat/clean-doc" in err_non_head
+    assert "differs from checked-out HEAD" in err_non_head
 
-    # 2) Checkout clean master (HEAD != broken_sha) and push feat/broken-doc -> must still fail!
-    _git(repo, "checkout", "-q", "-f", "master")
-    monkeypatch.setattr(
-        sys, "stdin",
-        SimpleNamespace(read=lambda: f"refs/heads/feat/broken-doc {broken_sha} refs/heads/feat/broken-doc {setup_sha}\n"),
-    )
-    assert pf.main(["--repo", str(repo), "--stdin-pre-push"]) == 1, (
-        "pushing a non-HEAD ref must validate that ref's committed snapshot"
-    )
+    # Switch back to feat/clean-doc so local_sha == HEAD.
+    _git(repo, "checkout", "-q", "feat/clean-doc")
+
+    # (b) Unstaged edit on a file OUTSIDE sub_diff.paths (docs/FLAGS.md) fails closed (exit 1).
+    (repo / "docs" / "FLAGS.md").write_text("# Dirty unstaged edit\n")
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(read=lambda: stdin_line))
+    assert pf.main(["--repo", str(repo), "--stdin-pre-push"]) == 1
+    err_unstaged = capsys.readouterr().err
+    assert "Pre-push refused: working tree has uncommitted or untracked changes" in err_unstaged
+    assert "docs/FLAGS.md" in err_unstaged
+    _git(repo, "checkout", "-q", "--", "docs/FLAGS.md")
+
+    # (c) Untracked non-ignored file (src/untracked_helper.py) fails closed (exit 1).
+    untracked = repo / "src" / "untracked_helper.py"
+    untracked.write_text("x = 1\n")
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(read=lambda: stdin_line))
+    assert pf.main(["--repo", str(repo), "--stdin-pre-push"]) == 1
+    err_untracked = capsys.readouterr().err
+    assert "Pre-push refused: working tree has uncommitted or untracked changes" in err_untracked
+    assert "src/untracked_helper.py" in err_untracked
+    untracked.unlink()
+
+    # (d) Clean working tree with local_sha == HEAD passes cleanly (exit 0)!
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(read=lambda: stdin_line))
+    assert pf.main(["--repo", str(repo), "--stdin-pre-push"]) == 0
+    capsys.readouterr()
+
+    # (e) Remote branch deletion ((delete) 0000...) passes cleanly (exit 0).
+    zero = "0" * 40
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(read=lambda: f"(delete) {zero} refs/heads/old {feat_sha}\n"))
+    assert pf.main(["--repo", str(repo), "--stdin-pre-push"]) == 0
 
 
 def test_tool_surface_check_reports_headroom_contract_recovery_and_zero_arg_edge_main(tmp_path, monkeypatch, capsys):
@@ -334,11 +356,13 @@ def test_test_cache_has_pass_detects_coverage_and_quick_entries(temp_git_repo):
     assert "[test-cache] HIT" in hit.stdout and "profile quick" in hit.stdout
 
 
-def test_install_git_hooks_and_pre_push_fast_exits_and_dirty_tree_guard(temp_git_repo):
+def test_install_git_hooks_and_pre_push_fast_exits_and_dirty_tree_guard(temp_git_repo, tmp_path):
     repo, _ = temp_git_repo
     (repo / "scripts" / "git-hooks").mkdir(parents=True)
     (repo / "scripts" / "ops").mkdir(parents=True)
     (repo / "scripts" / "dev").mkdir(parents=True)
+    (repo / "docs").mkdir(parents=True)
+    (repo / "docs" / "FLAGS.md").write_text("# Flags\n")
     (repo / "tests").mkdir(parents=True)
     (repo / "tests" / "smoke_test.py").write_text(
         "import pytest\n@pytest.mark.smoke\ndef test_ok():\n    assert True\n"
@@ -349,16 +373,37 @@ def test_install_git_hooks_and_pre_push_fast_exits_and_dirty_tree_guard(temp_git
     shutil.copy2(PREFLIGHT_PATH, repo / "scripts" / "dev" / "preflight.py")
     shutil.copy2(TEST_CACHE_SH, repo / "scripts" / "dev" / "test-cache.sh")
 
+    # Configure core.hooksPath to an external directory to verify install_git_hooks.sh
+    # still writes into $(git rev-parse --git-common-dir)/hooks and never clobbers global hooks!
+    global_hooks = tmp_path / "global-hooks"
+    global_hooks.mkdir()
+    _git(repo, "config", "core.hooksPath", str(global_hooks))
+
     # 1) Without fleet-ops stub -> installs into .git/hooks/pre-push with zero self-name tokens.
     res1 = subprocess.run(["bash", "scripts/ops/install_git_hooks.sh"], cwd=repo, text=True, capture_output=True)
     assert res1.returncode == 0, res1.stderr + res1.stdout
+    assert list(global_hooks.iterdir()) == [], "must not write into core.hooksPath"
     pp = repo / ".git" / "hooks" / "pre-push"
     assert pp.is_file() and os.access(pp, os.X_OK)
     wrapper_text = pp.read_text()
     forbidden = re.compile(r"\$0|\$\{0|BASH_SOURCE|argv\[0\]|process\.argv|__file__|__FILE__|PROGRAM_NAME|basename")
     assert not forbidden.search(wrapper_text), f"forbidden self-name token in wrapper:\n{wrapper_text}"
 
-    # 2) With fleet-ops pre-push stub -> installs into .git/hooks/pre-push.local.
+    # 1b) Foreign hook in non-TTY shell refuses to overwrite without --force, and succeeds with --force!
+    pp.write_text("#!/bin/bash\n# custom foreign pre-push\nexit 0\n")
+    refused = subprocess.run(["bash", "scripts/ops/install_git_hooks.sh"], cwd=repo, text=True, capture_output=True)
+    assert refused.returncode == 1
+    assert "Non-interactive shell: refusing to overwrite existing hook (pass --force to replace)" in refused.stdout
+    assert "custom foreign pre-push" in pp.read_text()
+
+    forced = subprocess.run(["bash", "scripts/ops/install_git_hooks.sh", "--force"], cwd=repo, text=True, capture_output=True)
+    assert forced.returncode == 0, forced.stderr + forced.stdout
+    assert "scripts/git-hooks/pre-push-local.sh" in pp.read_text()
+    # Remove backup files created inside .git/hooks during force test
+    for bkp in (repo / ".git" / "hooks").glob("*.backup.*"):
+        bkp.unlink()
+
+    # 2) With fleet-ops pre-push stub -> installs into .git/hooks/pre-push.local (idempotently when no foreign pre-push.local).
     pp.write_text('#!/bin/bash\n# fleet-ops pre-push stub\nexec "$(dirname "$0")/pre-push.local" "$@"\n')
     pp.chmod(0o755)
     res2 = subprocess.run(["bash", "scripts/ops/install_git_hooks.sh"], cwd=repo, text=True, capture_output=True)
@@ -367,7 +412,10 @@ def test_install_git_hooks_and_pre_push_fast_exits_and_dirty_tree_guard(temp_git
     assert pp_local.is_file() and os.access(pp_local, os.X_OK)
     assert not forbidden.search(pp_local.read_text())
 
-    # 3) Docs-only commit skips pytest smoke suite via pre-push-local.sh!
+    # Restore default hooksPath so git hooks behave normally.
+    _git(repo, "config", "--unset", "core.hooksPath")
+
+    # 3) Docs-only commit on clean HEAD skips pytest smoke suite via pre-push-local.sh!
     _git(repo, "add", ".")
     _git(repo, "commit", "-q", "-m", "setup scripts")
     setup_sha = _git(repo, "rev-parse", "HEAD")
@@ -377,10 +425,11 @@ def test_install_git_hooks_and_pre_push_fast_exits_and_dirty_tree_guard(temp_git
     _git(repo, "commit", "-qam", "docs only")
     doc_sha = _git(repo, "rev-parse", "HEAD")
 
+    env = {**os.environ, "UNITARES_PYTHON": sys.executable}
     hook_run = subprocess.run(
         ["bash", str(pp_local)],
         cwd=repo,
-        env={**os.environ, "UNITARES_PYTHON": sys.executable},
+        env=env,
         input=f"refs/heads/feat {doc_sha} refs/heads/feat {setup_sha}\n",
         text=True,
         capture_output=True,
@@ -388,23 +437,66 @@ def test_install_git_hooks_and_pre_push_fast_exits_and_dirty_tree_guard(temp_git
     assert hook_run.returncode == 0, hook_run.stderr + hook_run.stdout
     assert "docs-only diff — skipping pytest smoke suite" in hook_run.stdout
 
-    # 4) Code commit with dirty/untracked file bypasses test-cache.sh --has-pass and runs smoke tests!
+    # 4) pre-push-local.sh fails closed (exit 1) on:
+    #    (a) non-HEAD push, (b) unstaged edit outside diff (docs/FLAGS.md), (c) untracked file (src/untracked_helper.py),
+    #    and passes (exit 0) when local_sha == HEAD and working tree is clean!
     (repo / "src" / "app.py").write_text("def real_helper():\n    return 2\n")
     _git(repo, "commit", "-qam", "code change")
     code_sha = _git(repo, "rev-parse", "HEAD")
-    # Make test-cache.sh --has-pass artificially return 0 if called, and dirty the working tree:
-    (repo / "scripts" / "dev" / "test-cache.sh").write_text("#!/bin/bash\nexit 0\n")
-    (repo / "scripts" / "dev" / "test-cache.sh").chmod(0o755)
-    (repo / "untracked_dirty.py").write_text("x = 1\n")
+    code_stdin = f"refs/heads/feat {code_sha} refs/heads/feat {doc_sha}\n"
 
-    dirty_run = subprocess.run(
+    # (a) Non-HEAD push (pushing doc_sha while checked out at code_sha)
+    non_head_run = subprocess.run(
         ["bash", str(pp_local)],
         cwd=repo,
-        env={**os.environ, "UNITARES_PYTHON": sys.executable},
-        input=f"refs/heads/feat {code_sha} refs/heads/feat {doc_sha}\n",
+        env=env,
+        input=f"refs/heads/feat {doc_sha} refs/heads/feat {setup_sha}\n",
         text=True,
         capture_output=True,
     )
-    assert dirty_run.returncode == 0, dirty_run.stderr + dirty_run.stdout
-    assert "bypassing working-tree test-cache" in dirty_run.stdout
-    assert "Running smoke tests" in dirty_run.stdout
+    assert non_head_run.returncode == 1
+    assert "Pre-push refused: pushed ref refs/heads/feat" in non_head_run.stderr
+    assert "differs from checked-out HEAD" in non_head_run.stderr
+
+    # (b) Unstaged edit on docs/FLAGS.md (outside diff doc_sha..code_sha)
+    (repo / "docs" / "FLAGS.md").write_text("# Unstaged edit\n")
+    unstaged_run = subprocess.run(
+        ["bash", str(pp_local)],
+        cwd=repo,
+        env=env,
+        input=code_stdin,
+        text=True,
+        capture_output=True,
+    )
+    assert unstaged_run.returncode == 1
+    assert "Pre-push refused: working tree has uncommitted or untracked changes" in unstaged_run.stderr
+    assert "docs/FLAGS.md" in unstaged_run.stderr
+    _git(repo, "checkout", "-q", "--", "docs/FLAGS.md")
+
+    # (c) Untracked non-ignored file (src/untracked_helper.py)
+    untracked = repo / "src" / "untracked_helper.py"
+    untracked.write_text("x = 1\n")
+    untracked_run = subprocess.run(
+        ["bash", str(pp_local)],
+        cwd=repo,
+        env=env,
+        input=code_stdin,
+        text=True,
+        capture_output=True,
+    )
+    assert untracked_run.returncode == 1
+    assert "Pre-push refused: working tree has uncommitted or untracked changes" in untracked_run.stderr
+    assert "src/untracked_helper.py" in untracked_run.stderr
+    untracked.unlink()
+
+    # (d) Clean working tree at HEAD runs smoke tests and passes cleanly (exit 0)!
+    clean_run = subprocess.run(
+        ["bash", str(pp_local)],
+        cwd=repo,
+        env=env,
+        input=code_stdin,
+        text=True,
+        capture_output=True,
+    )
+    assert clean_run.returncode == 0, clean_run.stderr + clean_run.stdout
+    assert "Running smoke tests" in clean_run.stdout

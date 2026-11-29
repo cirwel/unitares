@@ -1,49 +1,59 @@
 #!/usr/bin/env bash
 # pre-push-local.sh — fast diff-aware pre-push hook for unitares
 #
-# 1. Runs path-scoped scripts/dev/preflight.py (<2s on non-tool-surface diffs,
-#    materializing pushed commits via git archive when HEAD or working tree differs)
-# 2. Skips pytest smoke suite on docs-only pushes
-# 3. Skips pytest smoke suite on valid test-cache hit ONLY when working tree == pushed commit
-# 4. Otherwise runs smoke tests only on explicit smoke-marked files (no 1,110-file scan)
+# 1. Fails closed unless pushed ref(s) match checked-out HEAD on a clean working tree
+# 2. Runs path-scoped scripts/dev/preflight.py (<2s on non-tool-surface diffs)
+# 3. Skips pytest smoke suite on docs-only pushes
+# 4. Skips pytest smoke suite on valid test-cache hit for the clean HEAD tree
+# 5. Otherwise runs smoke tests only on explicit smoke-marked files (no 1,110-file scan)
 
 set -uo pipefail
 
 PROJECT_ROOT="$(git rev-parse --show-toplevel)"
 cd "$PROJECT_ROOT" || exit 1
 
+HAD_STDIN=false
 STDIN=""
 if [[ ! -t 0 ]]; then
+    HAD_STDIN=true
     STDIN="$(cat)"
 fi
 
 HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || echo "")"
-PUSHING_ONLY_HEAD=true
 HAS_NON_DELETE_REF=false
-if [[ -n "$STDIN" ]]; then
-    while read -r _lref lsha _rref _rsha; do
-        [[ -n "${lsha:-}" ]] || continue
-        if [[ "$lsha" =~ ^0+$ ]]; then
-            continue
-        fi
-        HAS_NON_DELETE_REF=true
-        if [[ "$lsha" != "$HEAD_SHA" ]]; then
-            PUSHING_ONLY_HEAD=false
-        fi
-    done <<< "$STDIN"
+if [[ "$HAD_STDIN" == true ]]; then
+    if [[ -n "$STDIN" ]]; then
+        while read -r lref lsha _rref _rsha; do
+            [[ -n "${lsha:-}" ]] || continue
+            if [[ "$lsha" =~ ^0+$ ]]; then
+                continue
+            fi
+            HAS_NON_DELETE_REF=true
+            if [[ -z "$HEAD_SHA" || "$lsha" != "$HEAD_SHA" ]]; then
+                echo "❌ Pre-push refused: pushed ref $lref ($lsha) differs from checked-out HEAD (${HEAD_SHA:-unborn}). Check out the commit being pushed (or use git push --no-verify if intentional) so preflight and smoke tests validate the exact pushed tree." >&2
+                exit 1
+            fi
+        done <<< "$STDIN"
+    fi
+    # Pure remote deletion or zero-ref push: nothing to validate.
+    if [[ "$HAS_NON_DELETE_REF" == false ]]; then
+        exit 0
+    fi
 else
-    HAS_NON_DELETE_REF=true
+    if [[ -z "$HEAD_SHA" ]]; then
+        echo "❌ Pre-push refused: cannot resolve checked-out HEAD." >&2
+        exit 1
+    fi
 fi
 
-# Pure remote deletion push: nothing to validate.
-if [[ -n "$STDIN" && "$HAS_NON_DELETE_REF" == false ]]; then
-    exit 0
+if ! DIRTY="$(git status --porcelain --untracked-files=normal 2>/dev/null)"; then
+    echo "❌ Pre-push refused: working tree status check failed. Commit or stash changes before pushing so preflight and smoke tests validate the exact pushed commit." >&2
+    exit 1
 fi
-
-PORCELAIN="$(git status --porcelain --untracked-files=normal 2>/dev/null || echo "dirty")"
-TREE_MATCHES_PUSH=false
-if [[ "$PUSHING_ONLY_HEAD" == true && -z "$PORCELAIN" ]]; then
-    TREE_MATCHES_PUSH=true
+if [[ -n "$DIRTY" ]]; then
+    DIRTY_PREVIEW="$(printf '%s\n' "$DIRTY" | sed 's/^[[:space:]]*//' | head -n 5 | paste -sd ';' - | sed 's/;/; /g')"
+    echo "❌ Pre-push refused: working tree has uncommitted or untracked changes ($DIRTY_PREVIEW). Commit or stash them before pushing so preflight and smoke tests validate the exact pushed commit." >&2
+    exit 1
 fi
 
 _usable() {
@@ -68,30 +78,37 @@ if [[ -z "$PY" ]]; then
 fi
 
 # Step 1: Fast path-scoped preflight checks against pushed commit(s) (blocking on failure)
-if ! "$PY" scripts/dev/preflight.py --stdin-pre-push <<< "$STDIN"; then
-    echo ""
-    echo "❌ Pre-push blocked by preflight checks."
-    exit 1
+if [[ "$HAD_STDIN" == true ]]; then
+    if ! "$PY" scripts/dev/preflight.py --stdin-pre-push <<< "$STDIN"; then
+        echo ""
+        echo "❌ Pre-push blocked by preflight checks."
+        exit 1
+    fi
+else
+    if ! "$PY" scripts/dev/preflight.py; then
+        echo ""
+        echo "❌ Pre-push blocked by preflight checks."
+        exit 1
+    fi
 fi
 
 # Step 2: Docs-only fast exit
-if "$PY" scripts/dev/preflight.py --docs-only-query --stdin-pre-push <<< "$STDIN"; then
-    echo "⚡ Pre-push: docs-only diff — skipping pytest smoke suite"
-    exit 0
-fi
-
-# Step 3: Tree-hash test-cache fast exit (trusted ONLY when working tree == pushed commit)
-if [[ "$TREE_MATCHES_PUSH" == true ]]; then
-    if UNITARES_PYTHON="${UNITARES_PYTHON:-$PY}" ./scripts/dev/test-cache.sh --has-pass || ./scripts/dev/test-cache.sh --has-pass; then
-        echo "⚡ Pre-push: test-cache hit for current tree — skipping pytest smoke suite"
+if [[ "$HAD_STDIN" == true ]]; then
+    if "$PY" scripts/dev/preflight.py --docs-only-query --stdin-pre-push <<< "$STDIN"; then
+        echo "⚡ Pre-push: docs-only diff — skipping pytest smoke suite"
         exit 0
     fi
 else
-    if [[ "$PUSHING_ONLY_HEAD" == false ]]; then
-        echo "ℹ️  Pre-push: pushed commit differs from checked-out HEAD — bypassing working-tree test-cache"
-    else
-        echo "ℹ️  Pre-push: working tree has uncommitted files — bypassing working-tree test-cache"
+    if "$PY" scripts/dev/preflight.py --docs-only-query; then
+        echo "⚡ Pre-push: docs-only diff — skipping pytest smoke suite"
+        exit 0
     fi
+fi
+
+# Step 3: Tree-hash test-cache fast exit (working tree is verified clean at HEAD)
+if UNITARES_PYTHON="${UNITARES_PYTHON:-$PY}" ./scripts/dev/test-cache.sh --has-pass || ./scripts/dev/test-cache.sh --has-pass; then
+    echo "⚡ Pre-push: test-cache hit for current tree — skipping pytest smoke suite"
+    exit 0
 fi
 
 # Step 4: Targeted smoke tests (explicit files only, avoiding 1,110-file collection)

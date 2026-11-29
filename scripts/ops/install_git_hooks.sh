@@ -2,6 +2,11 @@
 # Install git hooks for unitares
 # Override project root via UNITARES_ROOT env var; otherwise auto-derived.
 
+FORCE=false
+if [ "${1:-}" = "--force" ]; then
+    FORCE=true
+fi
+
 PROJECT_DIR="${UNITARES_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 cd "$PROJECT_DIR" || exit 1
 
@@ -16,13 +21,19 @@ if [ ! -e ".git" ]; then
     exit 1
 fi
 
-HOOKS_DIR="$(git rev-parse --git-path hooks 2>/dev/null || echo ".git/hooks")"
+COMMON_DIR="$(git rev-parse --git-common-dir 2>/dev/null || echo ".git")"
+HOOKS_DIR="$COMMON_DIR/hooks"
 mkdir -p "$HOOKS_DIR"
 
 # Install pre-commit hook
-if [ -f "$HOOKS_DIR/pre-commit" ]; then
+if [ -f "$HOOKS_DIR/pre-commit" ] && ! cmp -s scripts/git-hooks/pre-commit-combined "$HOOKS_DIR/pre-commit"; then
     echo "⚠️  Existing pre-commit hook found"
-    if [ -t 0 ]; then
+    if [ "$FORCE" = true ]; then
+        :
+    elif [ ! -t 0 ]; then
+        echo "   ❌ Non-interactive shell: refusing to overwrite existing hook (pass --force to replace)"
+        exit 1
+    else
         read -p "Backup and replace? [y/N] " -n 1 -r
         echo ""
         if [[ ! $REPLY =~ ^[Yy]$ ]]; then
@@ -49,7 +60,12 @@ fi
 
 if [ -f "$PRE_PUSH_TARGET" ] && ! grep -q "scripts/git-hooks/pre-push-local.sh" "$PRE_PUSH_TARGET" 2>/dev/null; then
     echo "⚠️  Existing $( [ "$PRE_PUSH_TARGET" = "$HOOKS_DIR/pre-push.local" ] && echo "pre-push.local" || echo "pre-push" ) hook found"
-    if [ -t 0 ]; then
+    if [ "$FORCE" = true ]; then
+        :
+    elif [ ! -t 0 ]; then
+        echo "   ❌ Non-interactive shell: refusing to overwrite existing hook (pass --force to replace)"
+        exit 1
+    else
         read -p "Backup and replace? [y/N] " -n 1 -r
         echo ""
         if [[ ! $REPLY =~ ^[Yy]$ ]]; then

@@ -2,8 +2,9 @@
 """Fast (<2s on non-tool-surface diffs) path-scoped local preflight checks.
 
 Runs only the checks relevant to the changed paths between the push base and
-HEAD (or exact pushed commit snapshots on pre-push), failing fast with
-copy-pasteable fix commands before CI has to tell you.
+HEAD, failing fast with copy-pasteable fix commands before CI has to tell you.
+In `--stdin-pre-push` mode, fails closed if any pushed ref differs from the
+checked-out `HEAD` or if the working tree has uncommitted/untracked changes.
 """
 from __future__ import annotations
 
@@ -18,8 +19,6 @@ import os
 import re
 import subprocess
 import sys
-import tarfile
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Iterable, Sequence
@@ -72,7 +71,7 @@ class DiffResolution:
     paths: list[str]
     md_added_or_renamed: bool = False
     md_deleted: bool = False
-    pushed_tips: list[tuple[str, "DiffResolution"]] = field(default_factory=list)
+    pushed_tips: list[tuple[str, str, "DiffResolution"]] = field(default_factory=list)
 
     @property
     def md_topology_changed(self) -> bool:
@@ -218,7 +217,7 @@ def resolve_changed_paths(
         all_paths: set[str] = set()
         md_add_ren = False
         md_del = False
-        pushed_tips: list[tuple[str, DiffResolution]] = []
+        pushed_tips: list[tuple[str, str, DiffResolution]] = []
         for raw_line in stdin_lines:
             line = raw_line.strip()
             if not line:
@@ -226,7 +225,7 @@ def resolve_changed_paths(
             parts = line.split()
             if len(parts) < 4:
                 continue
-            _lref, lsha, _rref, rsha = parts[:4]
+            lref, lsha, _rref, rsha = parts[:4]
             if _ZERO_OID_RE.match(lsha):
                 # Remote branch/tag deletion — nothing pushed to lint.
                 continue
@@ -238,7 +237,7 @@ def resolve_changed_paths(
             all_paths.update(sub.paths)
             md_add_ren |= sub.md_added_or_renamed
             md_del |= sub.md_deleted
-            pushed_tips.append((lsha, sub))
+            pushed_tips.append((lref, lsha, sub))
         return DiffResolution(
             paths=sorted(all_paths),
             md_added_or_renamed=md_add_ren,
@@ -250,27 +249,6 @@ def resolve_changed_paths(
     if mb is None:
         return DiffResolution(paths=[])
     return _diff_range(root, mb, "HEAD")
-
-
-def _materialize_commit_tree(root: Path, oid: str, dest: Path) -> None:
-    """Extract tracked files of `oid` into `dest` via streaming `git archive`."""
-    proc = subprocess.Popen(
-        ["git", "-C", str(root), "archive", "--format=tar", oid],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    assert proc.stdout is not None
-    try:
-        with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
-            tf.extractall(dest, filter="data")
-    finally:
-        proc.stdout.close()
-        stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-        if proc.stderr:
-            proc.stderr.close()
-        rc = proc.wait()
-    if rc != 0:
-        raise RuntimeError(f"git archive {oid} failed (exit {rc}): {stderr.strip()}")
 
 
 def is_doc_or_metadata_path(rel: str) -> bool:
@@ -671,27 +649,7 @@ def run_preflight(root: Path, diff: DiffResolution) -> int:
         errors.extend(run_doc_checks(root, diff))
 
     if any(is_tool_surface_path(p) for p in diff.paths):
-        if root.resolve() == REPO_ROOT.resolve():
-            errors.extend(check_tool_surface_in_process(root))
-        else:
-            # Snapshot tree (e.g. git archive of non-HEAD/dirty push): run in a
-            # clean interpreter with PYTHONPATH rooted at the snapshot so src.*
-            # imports resolve to the pushed commit rather than the live checkout.
-            script_self = Path(__file__).resolve()
-            env = {**os.environ, "PYTHONPATH": str(root)}
-            errors.extend(_run_cmd(
-                [sys.executable, "-c",
-                 "import importlib.util, pathlib, sys; "
-                 f"spec = importlib.util.spec_from_file_location('pf_snap', {str(script_self)!r}); "
-                 "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
-                 f"errs = m.check_tool_surface_in_process(pathlib.Path({str(root)!r})); "
-                 "sys.stderr.write('\\n'.join(errs) + ('\\n' if errs else '')); "
-                 "raise SystemExit(1 if errs else 0)"],
-                cwd=root,
-                env=env,
-                label="tool-surface-snapshot",
-                fix_hint="",
-            ))
+        errors.extend(check_tool_surface_in_process(root))
 
     errors.extend(run_catalog_checks(root, diff.paths))
 
@@ -705,45 +663,53 @@ def run_preflight(root: Path, diff: DiffResolution) -> int:
     return 0
 
 
+def _format_dirty_preview(porcelain_text: str, max_lines: int = 5) -> str:
+    lines = [ln.strip() for ln in porcelain_text.splitlines() if ln.strip()]
+    if not lines:
+        return "git status failed"
+    preview = "; ".join(lines[:max_lines])
+    if len(lines) > max_lines:
+        preview += f"; ... (+{len(lines) - max_lines} more)"
+    return preview
+
+
 def run_pre_push_preflight(root: Path, diff: DiffResolution) -> int:
-    """Validate pushed commit snapshots cleanly even when HEAD != lsha or working tree is dirty."""
-    if not diff.paths or not diff.pushed_tips:
+    """Fail closed unless pushed refs match HEAD on a clean working tree, then run preflight."""
+    if not diff.pushed_tips:
         print("⚡ Preflight: no changed paths to check")
         return 0
 
     head_proc = _git(root, "rev-parse", "HEAD", check=False)
-    head_oid = head_proc.stdout.decode("utf-8", errors="replace").strip() if head_proc.returncode == 0 else ""
+    head_oid = (
+        head_proc.stdout.decode("utf-8", errors="replace").strip()
+        if head_proc.returncode == 0
+        else ""
+    )
 
-    for lsha, sub_diff in diff.pushed_tips:
-        if not sub_diff.paths:
-            continue
-        same_as_head = (lsha == head_oid)
-        dirty_changed = False
-        if same_as_head:
-            st = _git(root, "status", "--porcelain", "--", *sub_diff.paths, check=False)
-            dirty_changed = bool(st.stdout.strip())
-        if same_as_head and not dirty_changed:
-            rc = run_preflight(root, sub_diff)
-        else:
-            if dirty_changed:
-                print(
-                    f"⚠️  Preflight: uncommitted working-tree edits on pushed path(s); "
-                    f"validating committed tree {lsha[:12]} (commit or stash edits so disk matches HEAD)",
-                    file=sys.stderr,
-                )
-            else:
-                print(
-                    f"ℹ️  Preflight: pushed commit {lsha[:12]} differs from checked-out HEAD; "
-                    f"validating committed tree {lsha[:12]}",
-                    file=sys.stderr,
-                )
-            with tempfile.TemporaryDirectory(prefix="unitares-preflight-") as tmp:
-                snap_root = Path(tmp)
-                _materialize_commit_tree(root, lsha, snap_root)
-                rc = run_preflight(snap_root, sub_diff)
-        if rc != 0:
-            return rc
-    return 0
+    for lref, lsha, _sub_diff in diff.pushed_tips:
+        if not head_oid or lsha != head_oid:
+            print(
+                f"Pre-push refused: pushed ref {lref} ({lsha}) differs from checked-out HEAD "
+                f"({head_oid or 'detached/unborn'}). Check out the commit being pushed "
+                "(or use git push --no-verify if intentional) so preflight and smoke tests "
+                "validate the exact pushed tree.",
+                file=sys.stderr,
+            )
+            return 1
+
+    dirty_proc = _git(root, "status", "--porcelain", "--untracked-files=normal", check=False)
+    dirty_text = dirty_proc.stdout.decode("utf-8", errors="replace") if dirty_proc.returncode == 0 else ""
+    if dirty_proc.returncode != 0 or dirty_text.strip():
+        preview = _format_dirty_preview(dirty_text)
+        print(
+            f"Pre-push refused: working tree has uncommitted or untracked changes ({preview}). "
+            "Commit or stash them before pushing so preflight and smoke tests validate the "
+            "exact pushed commit.",
+            file=sys.stderr,
+        )
+        return 1
+
+    return run_preflight(root, diff)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -1385,6 +1385,8 @@ def count_review_cycles(runs: list[tuple[float, str, list[dict], str, str | None
 def local_completed_rounds(cache: Path, pr: int, posted_ids: set[str]) -> int:
     count = 0
     for run in cache.glob(f'pr-{pr}-*'):
+        if run.name.startswith('.'):
+            continue
         try:
             receipt = json.loads((run / 'manifest.json').read_text())
             if receipt['pr'] != pr or receipt['status'] not in ('CLEAN', 'FINDINGS', 'UNREVIEWED'):
@@ -1405,6 +1407,8 @@ def local_budget_rounds(rounds, cache: Path, pr: int, posted_ids: set[str]):
         return rounds
     runs, seen = list(rounds.runs), set(posted_ids)
     for run in sorted(cache.glob(f'pr-{pr}-*')):
+        if run.name.startswith('.'):
+            continue
         receipt = json.loads((run / 'manifest.json').read_text())
         identity = receipt.get('review_id', run.name)
         if receipt['status'] not in ('CLEAN', 'FINDINGS') or identity in seen:

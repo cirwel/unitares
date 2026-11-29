@@ -593,13 +593,20 @@ def test_review_local_releases_pr_lock_during_ollama_inference(repo, monkeypatch
     monkeypatch.setattr(rl, "command", check_fetch_outside_lock)
     monkeypatch.setattr(Path, "home", lambda: repo)
 
-    seen_locks: dict[str, bool] = {}
+    seen_locks: dict[str, object] = {}
+    cache_dir = repo / ".git" / "local-reviews"
 
     def fake_ollama_review(*a, **kw):
         with rg.review_lock("pr-31", blocking=False) as coord_probe:
             seen_locks["coord_free"] = coord_probe.held
         with rg.review_lock("pr-31-google", blocking=False) as fam_probe:
             seen_locks["family_held"] = not fam_probe.held
+        # Mid-flight staging dir is dot-prefixed (.in-progress-pr-31-...), so concurrent
+        # review_gate.py calls to local_completed_rounds / review_budget succeed cleanly!
+        entries = [p.name for p in cache_dir.iterdir()]
+        seen_locks["midflight_entries"] = entries
+        seen_locks["midflight_completed_rounds"] = rg.local_completed_rounds(cache_dir, 31, set())
+        seen_locks["midflight_budget_count"] = rg.review_budget(rg.CodexRounds(), 31, []).count
         return "Inspected changed files and callers.\nVERDICT: CLEAN", [], {}
 
     monkeypatch.setattr(rl, "review", fake_ollama_review)
@@ -607,7 +614,17 @@ def test_review_local_releases_pr_lock_during_ollama_inference(repo, monkeypatch
     monkeypatch.setattr(rg, "post_record", lambda pr, rec, *a: posted.append(rec))
 
     assert rl.cli(["--repo", str(repo), "--pr", "31", "--model", "gemma4", "--record"]) == 0
-    assert seen_locks == {"coord_free": True, "family_held": True}
+    assert seen_locks["coord_free"] is True
+    assert seen_locks["family_held"] is True
+    mid_entries = seen_locks["midflight_entries"]
+    assert isinstance(mid_entries, list) and len(mid_entries) == 1
+    assert mid_entries[0].startswith(".in-progress-pr-31-")
+    assert seen_locks["midflight_completed_rounds"] == 0
+    assert seen_locks["midflight_budget_count"] == 0
+    # After completion, staging dir is atomically replaced by pr-31-* with manifest.json!
+    final_entries = list(cache_dir.iterdir())
+    assert len(final_entries) == 1 and final_entries[0].name.startswith("pr-31-")
+    assert (final_entries[0] / "manifest.json").is_file()
     assert len(posted) == 1 and posted[0].reviewer == "gemma-local"
 
 

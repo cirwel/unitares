@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
@@ -349,18 +350,24 @@ def main(argv=None) -> int:
         paths = command('git', 'diff', '--name-only', '-z', '--diff-filter=ACMR',
                         f'{base}...{head}', cwd=repo).rstrip('\x00').split('\x00')
         source_context = seed_source(repo, head, paths)
-        run = cache / f'pr-{args.pr}-{head[:12]}-{time.time_ns()}'
-        run.mkdir()
-        (run / 'diff.patch').write_text(diff)
+        run_name = f'pr-{args.pr}-{head[:12]}-{time.time_ns()}'
+        run = cache / run_name
+        staging = cache / f'.in-progress-{run_name}'
+        staging.mkdir()
+        try:
+            (staging / 'diff.patch').write_text(diff)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
         print(f'Local full review: {model}, PR #{args.pr}, artifacts {run}', flush=True)
         manifest = {'pr': args.pr, 'head': head, 'base': base, 'model': model,
                     'started_at': time.time(), 'cycle_grant': grant_url,
                     'context': args.context, 'budget': args.budget, 'architecture': architecture, 'review_id': uuid.uuid4().hex,
                     'diff_sha256': hashlib.sha256(diff.encode()).hexdigest(), 'seeded_source_paths': list(source_context), 'status': 'UNREVIEWED'}
         try:
-            text, transcript, metrics = review(repo, head, diff, model, url, args.context, args.budget, transcript_path=run / 'transcript.json', source_context=source_context)
-            (run / 'transcript.json').write_text(json.dumps(transcript, indent=2))
-            (run / 'review.txt').write_text(text)
+            text, transcript, metrics = review(repo, head, diff, model, url, args.context, args.budget, transcript_path=staging / 'transcript.json', source_context=source_context)
+            (staging / 'transcript.json').write_text(json.dumps(transcript, indent=2))
+            (staging / 'review.txt').write_text(text)
             parsed = gate.parse_verdict(text)
             if (parsed is None or not gate.has_reasoning(text) or
                     not re.fullmatch(r'VERDICT: (CLEAN|FINDINGS\(\d+\))', text.strip().splitlines()[-1])):
@@ -400,11 +407,16 @@ def main(argv=None) -> int:
                 finally:
                     os.chdir(old)
             return 0 if parsed[0] == 'CLEAN' else 1
-        except Exception as exc:
-            manifest['error'] = str(exc)
+        except BaseException as exc:
+            manifest['error'] = str(exc) or type(exc).__name__
             raise
         finally:
-            (run / 'manifest.json').write_text(json.dumps(manifest, indent=2))
+            try:
+                (staging / 'manifest.json').write_text(json.dumps(manifest, indent=2))
+                os.replace(staging, run)
+            except BaseException:
+                shutil.rmtree(staging, ignore_errors=True)
+                raise
 
 
 def cli(argv=None) -> int:
