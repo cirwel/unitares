@@ -6,6 +6,7 @@ import json
 import re
 import secrets
 from typing import Any, Dict, List, Optional
+from weakref import WeakSet
 
 from src.logging_utils import get_logger
 
@@ -20,6 +21,38 @@ class GraphMixin:
     # existence round-trip. Reset by the stale-graph repair path so existence
     # is re-validated after a drop/recreate.
     _graph_exists_confirmed: bool = False
+    _is_superuser_cached: Optional[bool] = None
+
+    def _is_age_conn_prepared(self, conn: Any) -> bool:
+        prepared = getattr(self, "_age_prepared_conns", None)
+        if prepared is None:
+            return False
+        try:
+            return conn in prepared
+        except TypeError:
+            return False
+
+    def _mark_age_conn_prepared(self, conn: Any) -> None:
+        prepared = getattr(self, "_age_prepared_conns", None)
+        if prepared is None:
+            prepared = WeakSet()
+            self._age_prepared_conns = prepared
+        try:
+            prepared.add(conn)
+        except TypeError:
+            pass
+
+    def _discard_age_prepared_conn(self, conn: Any = None) -> None:
+        prepared = getattr(self, "_age_prepared_conns", None)
+        if prepared is None:
+            return
+        if conn is None:
+            prepared.clear()
+            return
+        try:
+            prepared.discard(conn)
+        except TypeError:
+            pass
 
     async def graph_available(self) -> bool:
         """Check if AGE graph queries are available."""
@@ -70,8 +103,10 @@ class GraphMixin:
         # session_preload_libraries itself is a privileged setting to read.
         # Non-superusers rely on administrator preload; the ensuing graph
         # operation/probe establishes readiness, rather than assuming it here.
-        unprivileged = await conn.fetchval("SELECT current_setting('is_superuser') = 'off'")
-        if unprivileged is not True:
+        if self._is_superuser_cached is None:
+            unprivileged = await conn.fetchval("SELECT current_setting('is_superuser') = 'off'")
+            self._is_superuser_cached = unprivileged is not True
+        if self._is_superuser_cached:
             await conn.execute("LOAD 'age'")
         await conn.execute("SET search_path = ag_catalog, core, audit, public")
 
@@ -305,6 +340,7 @@ class GraphMixin:
         logger.warning(
             f"Repairing stale AGE graph '{self._age_graph}' after error: {error}"
         )
+        self._is_superuser_cached = None
         async with self.acquire() as fresh_conn:
             await self._prepare_age_connection(fresh_conn)
             if await self._age_graph_schema_exists(fresh_conn):
@@ -316,6 +352,7 @@ class GraphMixin:
             await fresh_conn.execute("SELECT * FROM ag_catalog.create_graph($1)", self._age_graph)
         # OID changed; force the next query to re-validate existence.
         self._graph_exists_confirmed = False
+        self._discard_age_prepared_conn()
         return True
 
     async def graph_query(
@@ -373,10 +410,13 @@ class GraphMixin:
     ) -> List[Dict[str, Any]]:
         """Execute a Cypher query on a specific connection."""
         try:
-            # Always LOAD + SET before every query. asyncpg's pool runs
-            # RESET ALL on connection release, which clears search_path.
-            # The 2 extra round-trips per query are worth correctness.
-            await self._prepare_age_connection(conn)
+            # Skip redundant LOAD + SET round-trips when this exact connection
+            # has already been prepared during the current checkout/transaction.
+            # Pooled connections are discarded from _age_prepared_conns on release
+            # because asyncpg runs RESET ALL when returning a connection to the pool.
+            if not self._is_age_conn_prepared(conn):
+                await self._prepare_age_connection(conn)
+                self._mark_age_conn_prepared(conn)
             await self._ensure_age_graph_exists(conn, external_conn=external_conn)
 
             safe_cypher = self._interpolate_params(cypher, params)
@@ -386,6 +426,7 @@ class GraphMixin:
             return [self._decode_agtype_value(row["result"]) for row in rows]
 
         except Exception as e:
+            self._discard_age_prepared_conn(conn)
             if self._is_column_arity_error(e):
                 # Do NOT log the query text — a caller-built cypher can carry
                 # inline sensitive literals (clear-text-logging). The message is

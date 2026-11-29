@@ -40,9 +40,11 @@ logger = get_logger(__name__)
 # Bounded timeout for the recovery-path failed_pool.close() call. close()
 # can hang indefinitely against a wedged executor loop (asyncpg released
 # connections but DISCARD ALL responses unread, observed 2026-04-27 →
-# "Pool.close() is taking over 60 seconds"). Module-level so tests can
-# patch.
-POOL_CLOSE_TIMEOUT_SECONDS = 10.0
+# "Pool.close() is taking over 60 seconds"). Must exceed
+# ExecutorPool.CLOSE_TIMEOUT_SECONDS (10.0s) so ExecutorPool.close() can hit
+# its own inner timeout and force-terminate raw sockets before this outer guard
+# cancels it. Module-level so tests can patch.
+POOL_CLOSE_TIMEOUT_SECONDS = 12.0
 
 # asyncpg's per-statement command timeout for the pool. It also bounds how long
 # a statement still running when a tool times out can take to finish, which the
@@ -167,6 +169,23 @@ def _emit_runtime_coord_failure(
         )
 
 
+def _pool_is_busy_no_idle(pool: Any) -> bool:
+    """Return True when integer pool counters report active load with zero idle connections."""
+    try:
+        size = pool.get_size()
+        idle = pool.get_idle_size()
+    except Exception:
+        return False
+    return (
+        isinstance(size, int)
+        and not isinstance(size, bool)
+        and isinstance(idle, int)
+        and not isinstance(idle, bool)
+        and size > 0
+        and idle == 0
+    )
+
+
 class PostgresBackend(
     IdentityMixin,
     AgentMixin,
@@ -237,23 +256,41 @@ class PostgresBackend(
                 # Periodic health check (every 60s)
                 now = time.time()
                 if now - self._last_pool_check > 60:
-                    try:
-                        async with pool.acquire(timeout=5) as conn:
-                            await conn.fetchval("SELECT 1")
+                    if _pool_is_busy_no_idle(pool):
+                        # Every pooled connection is actively executing work —
+                        # skip the active probe instead of competing for a busy
+                        # pool and mistaking saturation for a dead pool.
                         self._last_pool_check = now
+                    else:
+                        try:
+                            async with pool.acquire(timeout=5) as conn:
+                                await conn.fetchval("SELECT 1")
+                            self._last_pool_check = now
 
-                        # Check pool size and warn if getting full
-                        pool_size = pool.get_size()
-                        pool_max = pool.get_max_size()
-                        if pool_size >= pool_max * 0.9:  # 90% full
-                            logger.warning(
-                                f"Connection pool nearly full: {pool_size}/{pool_max}. "
-                                f"Consider increasing DB_POSTGRES_MAX_CONN or checking for connection leaks."
+                            # Check pool size and warn if getting full
+                            pool_size = pool.get_size()
+                            pool_max = pool.get_max_size()
+                            if pool_size >= pool_max * 0.9:  # 90% full
+                                logger.warning(
+                                    f"Connection pool nearly full: {pool_size}/{pool_max}. "
+                                    f"Consider increasing DB_POSTGRES_MAX_CONN or checking for connection leaks."
+                                )
+                        except asyncio.TimeoutError as e:
+                            if _pool_is_busy_no_idle(pool):
+                                self._last_pool_check = now
+                                logger.warning(
+                                    f"Pool health check acquire timed out under load "
+                                    f"(size={pool.get_size()}, idle=0); keeping active pool "
+                                    f"(backend={id(self)})"
+                                )
+                            else:
+                                destroy_message = (
+                                    f"Pool health check failed, destroying pool (backend={id(self)}): {e}"
+                                )
+                        except Exception as e:
+                            destroy_message = (
+                                f"Pool health check failed, destroying pool (backend={id(self)}): {e}"
                             )
-                    except Exception as e:
-                        destroy_message = (
-                            f"Pool health check failed, destroying pool (backend={id(self)}): {e}"
-                        )
 
             if destroy_message is not None:
                 # Health check failed (or wrapper already closed) — acquire lock,
@@ -287,7 +324,7 @@ class PostgresBackend(
                             )
                         except asyncio.TimeoutError:
                             logger.warning(
-                                f"Pool close timed out after 10s "
+                                f"Pool close timed out after {POOL_CLOSE_TIMEOUT_SECONDS}s "
                                 f"(backend={id(self)}); orphaning pool "
                                 f"and proceeding to recreate. The "
                                 f"executor loop is likely wedged; the "
@@ -409,6 +446,8 @@ class PostgresBackend(
                     raise
 
             async def __aexit__(ctx_self, exc_type, exc_val, exc_tb):
+                if ctx_self.conn is not None:
+                    ctx_self.backend._discard_age_prepared_conn(ctx_self.conn)
                 if ctx_self.conn and ctx_self.acquired_pool:
                     # Only release to the SAME pool we acquired from
                     # If pool was recreated, current_pool will differ from acquired_pool

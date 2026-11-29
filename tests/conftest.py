@@ -163,6 +163,7 @@ def _isolate_db_backend(monkeypatch):
     mock_backend.get_latest_agent_state.return_value = None
     mock_backend.get_agent_state_history.return_value = []
     mock_backend.get_all_latest_agent_states.return_value = []
+    mock_backend.get_latest_agent_list_summaries.return_value = []
     mock_backend.reconstruct_eisv_series.return_value = {
         "E": [], "I": [], "S": [], "V": [],
     }
@@ -922,6 +923,56 @@ def temp_db(tmp_path):
     # Cleanup
     if db_path.exists():
         db_path.unlink()
+
+
+def _request_touches_live_postgres(request) -> bool:
+    """Return True when a test item touches the shared live PostgreSQL test DB."""
+    fixturenames = getattr(request, "fixturenames", ())
+    if "live_postgres_backend" in fixturenames or "preservation_db" in fixturenames:
+        return True
+
+    nodeid = (getattr(request.node, "nodeid", "") or "").replace("\\", "/")
+    if "tests/db/" in nodeid or "tests/resident_progress/" in nodeid:
+        return True
+
+    fspath = str(getattr(request.node, "path", None) or getattr(request, "fspath", "") or "").replace("\\", "/")
+    if "/tests/db/" in fspath or "/tests/resident_progress/" in fspath:
+        return True
+
+    module = getattr(request, "module", None)
+    if module is not None and (
+        hasattr(module, "TEST_DB_URL")
+        or hasattr(module, "ensure_test_database_schema")
+    ):
+        return True
+
+    fn = getattr(request.node, "obj", None)
+    code = getattr(fn, "__code__", None)
+    if code is not None and any(
+        sym in code.co_names
+        for sym in ("TEST_DB_URL", "ensure_test_database_schema", "truncate_test_tables")
+    ):
+        return True
+
+    return False
+
+
+@pytest.fixture(autouse=True)
+def _serialize_live_postgres_tests(request):
+    """Hold a cross-process flock across setup -> test -> teardown for live-DB tests.
+
+    Prevents a concurrent pytest run in another worktree/process from issuing
+    ``TRUNCATE ... CASCADE`` on ``governance_test`` mid-test. Pure unit tests do
+    not touch ``governance_test`` and skip the lock completely.
+    """
+    if not _request_touches_live_postgres(request):
+        yield
+        return
+
+    from tests.test_db_utils import test_db_lock
+
+    with test_db_lock():
+        yield
 
 
 @pytest_asyncio.fixture

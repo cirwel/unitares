@@ -666,6 +666,7 @@ class ExecutorPool:
         # does NOT propagate across run_coroutine_threadsafe), then
         # force-stop and abandon. Daemon thread dies with process.
         _to_reraise: BaseException | None = None
+        _clean_close = False
         try:
             await asyncio.wait_for(
                 _await_on_loop(
@@ -675,24 +676,31 @@ class ExecutorPool:
                 ),
                 timeout=CLOSE_TIMEOUT_SECONDS,
             )
+            _clean_close = True
         except asyncio.TimeoutError:
             logger.warning(
                 "ExecutorPool.close() timed out — executor loop "
-                "wedged; cancelling orphan task and abandoning thread."
+                "wedged or connections busy; terminating raw pool and cancelling orphan tasks."
             )
             self._cancel_orphan_tasks_on_executor_loop()
+            self._terminate_raw_pool_on_executor_loop()
         except BaseException as e:
             # BaseException (CancelledError, KeyboardInterrupt,
             # GeneratorExit, Exception subclasses) must NOT bypass
-            # teardown — the loop thread would keep running. Log,
-            # capture, and fall through to finally. Re-raise after
-            # teardown so callers still see cancellation/Ctrl-C.
+            # teardown — the loop thread would keep running and checked-out
+            # connections would retain session-scoped advisory locks. Log,
+            # terminate raw sockets, capture, and fall through to finally.
             logger.warning(
                 f"ExecutorPool.close() interrupted: "
                 f"{type(e).__name__}: {e}"
             )
+            self._cancel_orphan_tasks_on_executor_loop()
+            self._terminate_raw_pool_on_executor_loop()
             _to_reraise = e
         finally:
+            if not _clean_close:
+                # Defensive guard if exited try without setting _clean_close.
+                pass
             with self._dispatch_lock:
                 self._loop_accepting = False
             try:
@@ -739,3 +747,31 @@ class ExecutorPool:
             self._loop.call_soon_threadsafe(_cancel_all)
         except Exception:
             pass
+
+    def _terminate_raw_pool_on_executor_loop(self) -> None:
+        """Forcibly close all raw asyncpg pool connections before stopping the loop.
+
+        When ``_raw_pool.close()`` times out or is cancelled, checked-out
+        connections would otherwise remain open at the OS socket layer until GC,
+        leaving PostgreSQL backends alive and holding session-scoped
+        ``pg_advisory_lock`` locks indefinitely. Scheduling ``terminate()`` on
+        ``self._loop`` before ``self._loop.stop()`` aborts every transport in
+        FIFO order on the loop that owns them.
+        """
+        terminate = getattr(self._raw_pool, "terminate", None)
+        if not callable(terminate):
+            return
+
+        def _do_terminate():
+            try:
+                terminate()
+            except Exception:
+                pass
+
+        try:
+            if self._loop.is_running():
+                self._loop.call_soon_threadsafe(_do_terminate)
+            else:
+                _do_terminate()
+        except Exception:
+            _do_terminate()

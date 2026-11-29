@@ -8,7 +8,6 @@ Uses PostgreSQL + AGE for native graph queries.
 from __future__ import annotations
 
 import asyncio
-import functools
 import json
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set
@@ -22,7 +21,6 @@ from src.knowledge_graph import (
     closure_evidence_from_stored,
     closure_evidence_to_json,
 )
-from src.mcp_handlers.knowledge.limits import EMBED_DETAILS_WINDOW
 import src.db as db_module
 from src.storage.knowledge_graph_age_search import KnowledgeGraphAGESearchMixin
 from src.db.age_queries import (
@@ -125,6 +123,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         # (_schedule_embedding_refresh).
         self._embedding_refresh_running: set[str] = set()
         self._embedding_refresh_again: set[str] = set()
+        self._pgvector_available_cached: Optional[bool] = None
 
     @staticmethod
     def _parse_optional_datetime(value: Any) -> Optional[datetime]:
@@ -778,31 +777,13 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                 )
                 await db.graph_query(tagged_cypher, tagged_params, conn=conn)
 
-        # Store embedding for semantic search (async, best-effort)
-        if await self._pgvector_available():
-            try:
-                from src.embeddings import get_embeddings_service, embeddings_available
-                if embeddings_available():
-                    embeddings = await get_embeddings_service()
-                    text = f"{discovery.summary}\n{discovery.details[:EMBED_DETAILS_WINDOW] if discovery.details else ''}"
-                    emb = await embeddings.embed(text)
-                    if emb is not None:
-                        task = asyncio.create_task(self._store_embedding(discovery.id, emb))
-                        task.add_done_callback(
-                            functools.partial(_log_store_task_failure, discovery.id)
-                        )
-                    else:
-                        logger.warning(
-                            f"Embedding returned None for {discovery.id}; stored "
-                            f"without a vector, so {_BACKFILL_MISSING_HINT}"
-                        )
-                else:
-                    _log_embedding_skipped(discovery.id, "store")
-            except Exception as e:
-                logger.warning(
-                    f"Failed to create embedding for {discovery.id}: {e}; "
-                    f"{_BACKFILL_MISSING_HINT}"
-                )
+        # Defer embedding generation + storage off the critical write path so
+        # cold-start model loads or encode latency never stall store_finding.
+        self._schedule_embedding_refresh(
+            discovery.id,
+            initial_discovery=discovery,
+            op="store",
+        )
 
         logger.debug(f"Added discovery {discovery.id} to AGE graph")
 
