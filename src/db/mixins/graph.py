@@ -24,14 +24,28 @@ class GraphMixin:
     _is_superuser_cached: Optional[bool] = None
 
     @staticmethod
-    def _conn_rollback_seq(conn: Any) -> int:
+    def _conn_rollback_seq(conn: Any) -> Optional[int]:
+        """Return integer rollback sequence for instrumented connections, else None.
+
+        Only instrumented wrappers (such as ``ExecutorPool._Connection``) expose
+        an integer ``_txn_rollback_seq`` that increments on savepoint/transaction
+        rollback. Uninstrumented raw ``asyncpg.Connection`` instances return
+        ``None`` so AGE ``SET search_path`` is never cached across raw savepoints
+        whose rollback could otherwise abort an outer transaction.
+        """
         d = getattr(conn, "__dict__", None)
         if isinstance(d, dict):
-            seq = d.get("_txn_rollback_seq", 0)
-            return seq if isinstance(seq, int) else 0
-        return 0
+            seq = d.get("_txn_rollback_seq")
+        else:
+            seq = getattr(conn, "_txn_rollback_seq", None)
+        if isinstance(seq, int) and not isinstance(seq, bool):
+            return seq
+        return None
 
     def _is_age_conn_prepared(self, conn: Any) -> bool:
+        cur_seq = self._conn_rollback_seq(conn)
+        if cur_seq is None:
+            return False
         prepared = getattr(self, "_age_prepared_conns", None)
         if prepared is None:
             return False
@@ -41,15 +55,18 @@ class GraphMixin:
             return False
         if seq is None:
             return False
-        return seq == self._conn_rollback_seq(conn)
+        return seq == cur_seq
 
     def _mark_age_conn_prepared(self, conn: Any) -> None:
+        cur_seq = self._conn_rollback_seq(conn)
+        if cur_seq is None:
+            return
         prepared = getattr(self, "_age_prepared_conns", None)
         if prepared is None:
             prepared = WeakKeyDictionary()
             self._age_prepared_conns = prepared
         try:
-            prepared[conn] = self._conn_rollback_seq(conn)
+            prepared[conn] = cur_seq
         except TypeError:
             pass
 

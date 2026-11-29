@@ -902,6 +902,7 @@ async def test_graph_mixin_caches_conn_prep_and_handles_non_weakref_conn():
     backend._graph_exists_confirmed = True
 
     conn = AsyncMock()
+    conn._txn_rollback_seq = 0
     conn.fetchval = AsyncMock(return_value=False)  # superuser enabled -> LOAD 'age'
     conn.fetch = AsyncMock(return_value=[{"result": "1"}])
 
@@ -909,7 +910,7 @@ async def test_graph_mixin_caches_conn_prep_and_handles_non_weakref_conn():
     await backend.graph_query("RETURN 1", conn=conn)
     await backend.graph_query("RETURN 1", conn=conn)
 
-    # Prepared only once for all 3 queries on the same transaction connection
+    # Prepared only once for all 3 queries on the same instrumented connection
     conn.fetchval.assert_awaited_once()
     assert conn.execute.await_count == 2  # LOAD 'age' + SET search_path once
 
@@ -920,12 +921,24 @@ async def test_graph_mixin_caches_conn_prep_and_handles_non_weakref_conn():
     conn.fetchval.assert_awaited_once()
     assert conn.execute.await_count == 4
 
-    # Non-weakrefable connection object (__slots__ = ()) must not raise TypeError
+    # Uninstrumented raw connections (lacking integer _txn_rollback_seq) are NEVER
+    # cached so raw savepoint rollbacks cannot leave stale search_path state inside
+    # an outer transaction.
+    raw_uninstrumented = AsyncMock()
+    raw_uninstrumented.fetchval = AsyncMock(return_value=False)
+    raw_uninstrumented.fetch = AsyncMock(return_value=[{"result": "1"}])
+    await backend.graph_query("RETURN 1", conn=raw_uninstrumented)
+    assert backend._is_age_conn_prepared(raw_uninstrumented) is False
+    await backend.graph_query("RETURN 1", conn=raw_uninstrumented)
+    assert raw_uninstrumented.execute.await_count == 4
+
+    # Non-weakrefable slotted connection object must not raise TypeError
     class _SlottedConn:
-        __slots__ = ("executes",)
+        __slots__ = ("executes", "_txn_rollback_seq")
 
         def __init__(self):
             self.executes = 0
+            self._txn_rollback_seq = 0
 
         async def fetchval(self, sql, *args):
             return False
@@ -950,6 +963,7 @@ async def test_transaction_rollback_and_subtransaction_evict_age_prepared_conn()
     backend._graph_exists_confirmed = True
 
     conn = AsyncMock()
+    conn._txn_rollback_seq = 0
     conn.fetchval = AsyncMock(return_value=False)
     conn.fetch = AsyncMock(return_value=[{"result": "1"}])
     raw_txn = MagicMock()
@@ -1001,7 +1015,12 @@ async def test_transaction_rollback_and_subtransaction_evict_age_prepared_conn()
     await backend.graph_query("RETURN 1", conn=exec_conn)
     assert raw_conn.execute.await_count == 4  # Re-ran LOAD 'age' + SET search_path
 
-    # Raw connection whose search_path was manually reset self-heals on cypher/agtype error
+    # Uninstrumented raw connections are never marked prepared
+    uninstrumented = AsyncMock()
+    backend._mark_age_conn_prepared(uninstrumented)
+    assert backend._is_age_conn_prepared(uninstrumented) is False
+
+    # Instrumented connection whose search_path was manually reset self-heals on cypher/agtype error
     backend._mark_age_conn_prepared(conn)
     conn.execute.reset_mock()
     conn.fetch = AsyncMock(
