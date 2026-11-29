@@ -32,7 +32,7 @@ Storage tiers:
 
 import asyncio
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import logging
 from typing import List, Dict, Any, Optional, Set, Tuple
 
@@ -62,6 +62,7 @@ class PassOutcome:
     changed: List[str] = field(default_factory=list)
     failed: List[str] = field(default_factory=list)
     skipped_permanent: int = 0
+    coordination_changed: List[str] = field(default_factory=list)
 
 
 async def _apply_update(graph, discovery_id: str, updates: Dict[str, Any]) -> Optional[str]:
@@ -183,9 +184,44 @@ EPHEMERAL_TAGS: Set[str] = {
     "demo",
 }
 
+EPHEMERAL_TYPES: Set[str] = {
+    "recovery_reflection",
+    "trajectory_continuity_score",
+}
+
+
+def _parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
+    """Parse an ISO-8601 timestamp string, returning None if missing or malformed."""
+    if not value or not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _is_older_than(ts_value: Optional[str], cutoff: datetime) -> bool:
+    """Compare an ISO timestamp string against ``cutoff`` across naive/aware forms."""
+    if not ts_value:
+        return False
+    parsed = _parse_iso_dt(ts_value)
+    if parsed is None:
+        return ts_value < cutoff.isoformat()
+    if parsed.tzinfo is not None and cutoff.tzinfo is None:
+        return parsed < cutoff.astimezone(parsed.tzinfo)
+    if parsed.tzinfo is None and cutoff.tzinfo is not None:
+        return parsed < cutoff.replace(tzinfo=None)
+    return parsed < cutoff
+
 
 class KnowledgeGraphLifecycle:
     """Manages knowledge graph data lifecycle - NEVER DELETES"""
+
+    QUERY_PAGE_LIMIT: int = 1000
+    MAX_QUERY_PAGES: int = 20
 
     def __init__(self, graph=None):
         """
@@ -200,6 +236,7 @@ class KnowledgeGraphLifecycle:
         self.RESOLVED_TO_ARCHIVED_DAYS = 30   # Archive resolved after 30 days
         self.ARCHIVED_TO_COLD_DAYS = 90       # Move to cold after 90 days total
         self.EPHEMERAL_ARCHIVE_DAYS = 7       # Archive ephemeral after 7 days
+        self.COORDINATION_ARCHIVE_DAYS = 14   # Archive open channel-* messages after 14 days
         # NO DELETION - memories persist forever
 
     async def _get_graph(self):
@@ -208,6 +245,88 @@ class KnowledgeGraphLifecycle:
             from src.knowledge_graph import get_knowledge_graph
             self._graph = await get_knowledge_graph()
         return self._graph
+
+    async def _query_status_candidates(self, graph, status: str) -> List[Any]:
+        """Fetch candidates across newest-first pages so older rows do not starve.
+
+        ``graph.query`` orders newest first (`ORDER BY created_at DESC LIMIT N`),
+        so a fixed single-page `limit=1000` never reaches older rows once >1000
+        newer rows share the status. The first page uses `(status=..., limit=1000)`
+        for zero extra overhead on small tables and compatibility with mocks;
+        when a full page is returned, older pages are fetched via ``created_before``
+        (with a bounded larger-limit fallback if a test double omits ``created_before``).
+        """
+        page_limit = self.QUERY_PAGE_LIMIT
+        first_page = list(await graph.query(status=status, limit=page_limit) or [])
+        if len(first_page) < page_limit or self.MAX_QUERY_PAGES <= 1:
+            return first_page
+
+        collected: List[Any] = []
+        seen_ids: Set[Any] = set()
+
+        def _append_unseen(rows: List[Any]) -> int:
+            added = 0
+            for item in rows:
+                did = getattr(item, "id", None)
+                key = did if did is not None else id(item)
+                if key not in seen_ids:
+                    seen_ids.add(key)
+                    collected.append(item)
+                    added += 1
+            return added
+
+        def _oldest_cursor(rows: List[Any]) -> Optional[datetime]:
+            oldest: Optional[datetime] = None
+            for item in rows:
+                raw_ts = getattr(item, "timestamp", None) or getattr(item, "created_at", None)
+                dt = _parse_iso_dt(raw_ts)
+                if dt is None:
+                    continue
+                dt_utc = dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+                if oldest is None or dt_utc < oldest:
+                    oldest = dt_utc
+            return oldest
+
+        _append_unseen(first_page)
+        cursor_dt = _oldest_cursor(first_page)
+        if cursor_dt is None:
+            wider = list(
+                await graph.query(status=status, limit=page_limit * self.MAX_QUERY_PAGES) or []
+            )
+            _append_unseen(wider)
+            return collected
+
+        for _ in range(self.MAX_QUERY_PAGES - 1):
+            try:
+                next_page = list(
+                    await graph.query(
+                        status=status,
+                        limit=page_limit,
+                        created_before=cursor_dt,
+                    )
+                    or []
+                )
+            except TypeError:
+                wider = list(
+                    await graph.query(
+                        status=status,
+                        limit=page_limit * self.MAX_QUERY_PAGES,
+                    )
+                    or []
+                )
+                _append_unseen(wider)
+                break
+            if not next_page:
+                break
+            added = _append_unseen(next_page)
+            if len(next_page) < page_limit or added == 0:
+                break
+            next_cursor = _oldest_cursor(next_page)
+            if next_cursor is None or next_cursor >= cursor_dt:
+                break
+            cursor_dt = next_cursor
+
+        return collected
 
     def is_permanent_by_tag(self, discovery) -> bool:
         """Whether a human explicitly marked this entry permanent.
@@ -247,8 +366,8 @@ class KnowledgeGraphLifecycle:
         if discovery_tags & PERMANENT_TAGS:
             return "permanent"
 
-        # Check for ephemeral tags
-        if discovery_tags & EPHEMERAL_TAGS:
+        # Check for ephemeral types or tags
+        if discovery.type in EPHEMERAL_TYPES or (discovery_tags & EPHEMERAL_TAGS):
             return "ephemeral"
 
         # Default to standard lifecycle
@@ -277,6 +396,7 @@ class KnowledgeGraphLifecycle:
             "discoveries_archived": 0,
             "discoveries_to_cold": 0,
             "ephemeral_archived": 0,
+            "coordination_archived": 0,
             "tags_canonicalized": 0,
             "skipped_permanent": 0,
             "discoveries_deleted": 0,  # Always 0 - we don't delete
@@ -302,8 +422,10 @@ class KnowledgeGraphLifecycle:
             # the active corpus, where the rewrite is visible and auditable.
             record("tags_canonicalized", await self._canonicalize_tags(now, dry_run))
 
-            # Step 1: Archive ephemeral discoveries (fastest deprecation)
-            record("ephemeral_archived", await self._archive_ephemeral(now, dry_run))
+            # Step 1: Archive ephemeral discoveries (7d) and stale coordination messages (14d)
+            ephemeral_outcome = await self._archive_ephemeral(now, dry_run)
+            record("ephemeral_archived", ephemeral_outcome)
+            summary["coordination_archived"] = len(ephemeral_outcome.coordination_changed)
 
             # Step 2: Auto-archive old resolved discoveries (respecting permanent policy)
             archived = await self._archive_old_resolved(now, dry_run)
@@ -394,7 +516,7 @@ class KnowledgeGraphLifecycle:
         # Active corpus only — archived/cold rows are not re-queried.
         candidates = []
         for status in ("open", "resolved"):
-            candidates.extend(await graph.query(status=status, limit=1000))
+            candidates.extend(await self._query_status_candidates(graph, status))
 
         for discovery in candidates:
             current = list(discovery.tags or [])
@@ -426,30 +548,45 @@ class KnowledgeGraphLifecycle:
         return outcome
 
     async def _archive_ephemeral(self, now: datetime, dry_run: bool) -> PassOutcome:
-        """Archive ephemeral discoveries older than threshold."""
-        graph = await self._get_graph()
-        cutoff = now - timedelta(days=self.EPHEMERAL_ARCHIVE_DAYS)
-        cutoff_iso = cutoff.isoformat()
+        """Archive ephemeral discoveries (7d) and stale channel coordination messages (14d)."""
+        from src.knowledge_authority import is_channel_message
 
-        # Query open discoveries
-        open_discoveries = await graph.query(status="open", limit=1000)
+        graph = await self._get_graph()
+        ephemeral_cutoff = now - timedelta(days=self.EPHEMERAL_ARCHIVE_DAYS)
+        coordination_cutoff = now - timedelta(days=self.COORDINATION_ARCHIVE_DAYS)
+
+        # Query open discoveries across newest-first pages
+        open_discoveries = await self._query_status_candidates(graph, "open")
 
         to_archive = []
+        coordination_ids: Set[str] = set()
         for discovery in open_discoveries:
-            # Check if ephemeral
             policy = self.get_lifecycle_policy(discovery)
-            if policy != "ephemeral":
+            if policy == "permanent":
                 continue
 
-            # Check age
-            if discovery.timestamp and discovery.timestamp < cutoff_iso:
-                to_archive.append(discovery.id)
+            if policy == "ephemeral":
+                if _is_older_than(discovery.timestamp, ephemeral_cutoff):
+                    to_archive.append(discovery.id)
+                continue
+
+            if is_channel_message(discovery):
+                last_activity = (
+                    getattr(discovery, "updated_at", None)
+                    or getattr(discovery, "timestamp", None)
+                )
+                if _is_older_than(last_activity, coordination_cutoff):
+                    to_archive.append(discovery.id)
+                    coordination_ids.add(discovery.id)
 
         outcome = await self._move_candidates(graph, to_archive, "archived", now, dry_run)
+        outcome.coordination_changed = [
+            did for did in outcome.changed if did in coordination_ids
+        ]
 
         logger.info(
             f"{'[DRY RUN] Would archive' if dry_run else 'Archived'} "
-            f"{len(outcome.changed)} ephemeral discoveries{_failed_suffix(outcome)}"
+            f"{len(outcome.changed)} ephemeral/coordination discoveries{_failed_suffix(outcome)}"
         )
         return outcome
 
@@ -466,10 +603,9 @@ class KnowledgeGraphLifecycle:
         """Archive resolved discoveries older than threshold, respecting permanent policy."""
         graph = await self._get_graph()
         cutoff = now - timedelta(days=self.RESOLVED_TO_ARCHIVED_DAYS)
-        cutoff_iso = cutoff.isoformat()
 
-        # Query resolved discoveries
-        resolved = await graph.query(status="resolved", limit=1000)
+        # Query resolved discoveries across newest-first pages
+        resolved = await self._query_status_candidates(graph, "resolved")
 
         to_archive = []
         skipped = 0
@@ -482,7 +618,7 @@ class KnowledgeGraphLifecycle:
                 continue
 
             # Check if resolved_at is old enough
-            if discovery.resolved_at and discovery.resolved_at < cutoff_iso:
+            if _is_older_than(discovery.resolved_at, cutoff):
                 to_archive.append(discovery.id)
 
         outcome = await self._move_candidates(graph, to_archive, "archived", now, dry_run)
@@ -508,10 +644,9 @@ class KnowledgeGraphLifecycle:
         """
         graph = await self._get_graph()
         cutoff = now - timedelta(days=self.ARCHIVED_TO_COLD_DAYS)
-        cutoff_iso = cutoff.isoformat()
 
-        # Query archived discoveries
-        archived = await graph.query(status="archived", limit=1000)
+        # Query archived discoveries across newest-first pages
+        archived = await self._query_status_candidates(graph, "archived")
 
         to_cold = []
         for discovery in archived:
@@ -519,7 +654,7 @@ class KnowledgeGraphLifecycle:
             if self.get_lifecycle_policy(discovery) == "permanent":
                 continue
             # Check if updated_at (when it was archived) is old enough
-            if discovery.updated_at and discovery.updated_at < cutoff_iso:
+            if _is_older_than(discovery.updated_at, cutoff):
                 to_cold.append(discovery.id)
 
         outcome = await self._move_candidates(graph, to_cold, "cold", now, dry_run)

@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `2.6.0`
+**Current contract:** `unitares.interface-contract.v1`, version `2.7.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1403,3 +1403,13 @@ A server's operator decides whether a harness may ask it for an identity, and `o
 - **Compatibility:** purely additive. Callers omitting `reference` see identical behavior for flat skills and an extra `references` metadata list for split skills.
 - **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `skills` move; no other tool's digest moves.
 - **Client action:** none required for existing callers. Remote MCP clients following a `references/<file>.md` pointer in a split skill can call `skills(name="<skill>", reference="<file>.md")`.
+
+## 2.7.0 (2026-11-28)
+
+`search_shared_memory` accepts `discovery_id`, `offset`, and `length` to read one discovery's full details directly on the 13-tool progressive surface; `update_finding` carries alias-specific field descriptions; and `sync_state(include_memory_suggestions=true)` surfaces explicit empty recall (`memory_suggestions: []`) and degraded-recall diagnostics (`knowledge_surfacing_degraded`, `knowledge_surfacing_note`).
+
+- **New inputs and descriptions:** `search_shared_memory` (and `knowledge(action="search")` / `search_knowledge_graph`) accepts optional `discovery_id`, `offset` (default `0`), and `length` (default `2000`). Passing `discovery_id` without `query` delegates directly to `details` readback and projects `{state_summary, discovery, details, pagination?, response_chain?, resolution_notes_hint?, next_action}` on the experience envelope; passing both non-empty `discovery_id` and `query` returns `INVALID_PARAM`. `update_finding` declares alias-specific `description` and `brief` texts across its editable fields rather than inheriting multi-action router prose.
+- **Affected outputs:** when `sync_state` is called with `include_memory_suggestions=true` on bounded response modes, `memory_suggestions` is always present (`[]` when zero discoveries match cleanly). When check-in recall times out or degrades and full-text fallback yields no matches, the envelope lifts `knowledge_surfacing_degraded: true` and `knowledge_surfacing_note` and does not collapse into `response_shape: "routine"`.
+- **Compatibility:** purely additive for existing search callers omitting `discovery_id` and check-in callers omitting `include_memory_suggestions=true`. The default progressive advertisement stays at 13 tools.
+- **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `search_shared_memory` and `update_finding` move (`search_shared_memory`'s tool description also mentions `discovery_id`).
+- **Client action:** none required for existing callers; progressive MCP callers can open one finding directly via `search_shared_memory(discovery_id="...")` without `use_tool(tool_name="knowledge", ...)`.

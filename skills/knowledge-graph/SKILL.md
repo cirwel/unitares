@@ -3,7 +3,7 @@ name: knowledge-graph
 description: >
   Use when an agent needs to search the shared knowledge graph, contribute a discovery,
   or update existing entries. Covers search, tagging, discovery types, and status lifecycle.
-last_verified: "2026-10-16"
+last_verified: "2026-11-28"
 freshness_days: 21
 source_files:
   - unitares/src/knowledge_notices.py
@@ -55,7 +55,8 @@ search_shared_memory(query="description of what you're looking for", tags=["rele
 ```
 
 - `search_shared_memory` is the lean workflow alias for `knowledge(action="search")`
-  (3 digests + up to 17 `more_results` summaries). Open any hit with
+  (3 digests + up to 17 `more_results` summaries). Open any hit directly with
+  `search_shared_memory(discovery_id=...)` (with optional `offset`/`length`),
   `use_tool(tool_name="knowledge", arguments={"action": "details", "discovery_id": ...})`,
   or pass `response_mode="full"` for inline details.
 - **Archived/cold visibility**: `archived` and `cold` rows are hidden by
@@ -144,8 +145,10 @@ non-owners may close them only via `resolved`, `closed`, or `wont_fix`.
 - Include domain (`identity`, `database`, `deployment`), type (`bug`, `insight`,
   `pattern`), and specific context (`pool-connection-leak` over generic `bug`).
 - Caps: max 50 tags, max 128 characters per tag after normalization.
-- **Lifecycle tags**: `ephemeral`, `temp`, `scratch`, `test`, `demo` archive
-  after 7 days — never tag a durable finding about tests with `test`.
+- **Lifecycle tags and types**: `ephemeral`, `temp`, `scratch`, `test`, `demo`
+  tags (and system types `recovery_reflection`, `trajectory_continuity_score`)
+  archive after 7 days, and open `channel-*` coordination messages archive after
+  14 days of inactivity — never tag a durable finding about tests with `test`.
   `permanent`, `foundational`, `architecture`, `decision` (and types
   `architectural_decision`, `learning`, `pattern`) prevent auto-archival
   (permanence wins on tie). `store(..., supersedes=<older>)` refuses only when

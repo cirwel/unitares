@@ -627,6 +627,8 @@ def _is_routine_proceed(envelope: Dict[str, Any]) -> bool:
     if envelope.get("recovery_hint") or envelope.get("warnings"):
         # A warning is the formatter's own reason to expand auto to mirror.
         return False
+    if envelope.get("knowledge_surfacing_degraded"):
+        return False
     if envelope.get("review_suggested") or "request_review" in str(
         envelope.get("next_action") or ""
     ):
@@ -1824,7 +1826,8 @@ def _effective_discovery_retrieval_options(
                 "Digest-mode friendly search keeps the upstream result bounded, "
                 "even when include_details=true. Use response_mode='full' with "
                 "include_details=true for inline previews (imports capped at 2 KiB), or open one record "
-                "with knowledge(action='details', discovery_id='...')."
+                "with search_shared_memory(discovery_id='...') "
+                "(or knowledge(action='details', discovery_id='...'))."
             )
         return result
 
@@ -1842,7 +1845,8 @@ def _effective_discovery_retrieval_options(
             "The digest friendly response returns bounded previews even when "
             "include_details=true. Use response_mode='full' with "
             "include_details=true for inline previews (imports capped at 2 KiB), or open one record "
-            "with knowledge(action='details', discovery_id='...')."
+            "with search_shared_memory(discovery_id='...') "
+            "(or knowledge(action='details', discovery_id='...'))."
         )
     return result
 
@@ -1968,8 +1972,8 @@ def _attach_response_size(
             # normalize_compact_search_details already forces
             # include_details=false, so it can matter only in full.
             open_one = (
-                "open one discovery with knowledge(action='details', "
-                "discovery_id='...')"
+                "open one discovery with search_shared_memory(discovery_id='...') "
+                "or knowledge(action='details', discovery_id='...')"
             )
             if current == "full":
                 # Name include_details=false only when details are actually
@@ -2013,9 +2017,12 @@ def _attach_response_size(
 
 
 def _prune_resolution_notes_hint(envelope: Dict[str, Any], notes_in_more: bool) -> None:
-    """Keep note coaching only while a digest or bounded extra row uses it."""
+    """Keep note coaching only while a digest, details record, or bounded extra row uses it."""
     from .envelope_step import _MEMORY_SUGGESTION_LIMIT
 
+    discovery = envelope.get("discovery")
+    if isinstance(discovery, dict) and "resolution_notes" in discovery:
+        return
     suggestions = envelope.get("memory_suggestions") or []
     if any(isinstance(row, dict) and "resolution_notes" in row for row in suggestions):
         return
@@ -2100,6 +2107,8 @@ def _truncate_search_projection(
 ) -> None:
     """The budget steps proper, run on the attribution-free envelope: drop
     optional coaching, then lower-ranked digests, then compact the last."""
+    if "details" in envelope and isinstance(envelope.get("discovery"), dict):
+        return
     envelope["projection_truncated"] = True
     envelope["expand_with"] = "search_shared_memory(..., response_mode='full')"
     envelope.pop("response_options", None)

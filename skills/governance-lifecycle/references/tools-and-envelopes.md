@@ -45,7 +45,8 @@ callable.
 - `health_check()` — operator-facing server health check; discover and invoke
   through `use_tool` under progressive advertisement.
 - `search_shared_memory(query=...)` — search existing knowledge before creating
-  new entries.
+  new entries, or pass `discovery_id=...` (omit `query`) to open one finding's
+  full details directly.
 - `store_finding(...)` — store a durable discovery, root cause, or correction.
 - `update_finding(discovery_id=..., ...)` — revise or close an existing finding.
 - `knowledge(action="note", ...)` — quick contribution to the knowledge graph.

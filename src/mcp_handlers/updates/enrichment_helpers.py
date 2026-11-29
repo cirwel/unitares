@@ -5,6 +5,7 @@ Extracted from ``updates/enrichments.py`` to keep phase-6 enrichment pipelines m
 
 import asyncio
 import hashlib
+import inspect
 import os
 import re
 from datetime import datetime, timezone
@@ -53,13 +54,17 @@ _RELATED_DISCOVERY_RELEVANCE_FLOOR = 0.1
 #   3. Novelty — session-scoped dedup (Redis) so a given discovery is surfaced
 #      at most once per session; what reaches the agent is always new to it.
 _KG_PROACTIVE_FLOOR = 0.35
-# KG-search timeout for the mirror-signals enrichment. The KG semantic/full-text
-# search is the dominant check-in tail: per-enrichment telemetry (2026-06-28,
-# n=2133) put enrich_mirror_signals at p99=281ms / max=2624ms while every other
-# enrichment was <16ms mean — the cost is this anyio-amplified KG I/O (see
-# CLAUDE.md "Substrate Tax"). KG surfacing is advisory, so a slow search degrades
-# to "no surfacing this turn" (return []) instead of blocking the response.
-_KG_SEARCH_TIMEOUT = float(os.getenv("UNITARES_KG_SEARCH_TIMEOUT_S", "0.25"))
+# KG-search timeout for opt-in check-in recall and mirror-signals enrichment.
+# Check-ins only reach KG search when the caller explicitly passes
+# include_memory_suggestions=true; semantic search gets a 1.0s default budget
+# (enough to clear normal anyio-amplified pgvector + embedding latency) with a
+# bounded 0.5s FTS fallback if semantic times out, degrades, or finds nothing.
+_KG_SEARCH_TIMEOUT = float(os.getenv("UNITARES_KG_SEARCH_TIMEOUT_S", "1.0"))
+_KG_FTS_FALLBACK_TIMEOUT = float(os.getenv("UNITARES_KG_FTS_FALLBACK_TIMEOUT_S", "0.5"))
+# PostgreSQL ts_rank_cd(..., 32) maps raw cover-density rank to rank/(rank+1),
+# which on multi-term cover spans frequently lands in 0.02..0.09 — below the
+# semantic blended-similarity floor (0.1) even when all query terms matched.
+_FTS_DISCOVERY_RELEVANCE_FLOOR = 0.01
 # Session-scope TTL for the per-agent set of already-surfaced discovery_ids.
 _KG_SURFACED_TTL_SECONDS = 86400
 
@@ -823,6 +828,78 @@ def _mark_surfacing_degraded(ctx: UpdateContext) -> None:
         pass
 
 
+def _collect_checkin_kg_matches(
+    results: Any, *, floor: float, is_fts: bool = False
+) -> list:
+    """Filter and project semantic or FTS check-in recall candidates."""
+    if not results:
+        return []
+    effective_floor = (
+        _FTS_DISCOVERY_RELEVANCE_FLOOR
+        if is_fts and floor <= _RELATED_DISCOVERY_RELEVANCE_FLOOR
+        else floor
+    )
+    kg_results = []
+    for item in results:
+        # semantic_search returns (DiscoveryNode, score) tuples
+        if isinstance(item, (tuple, list)) and len(item) == 2:
+            disc, score = item
+        else:
+            disc, score = item, None
+        # A surfaced entry carries only id, summary, writer and relevance,
+        # so an unpromoted import would arrive as "build on this" with
+        # nothing to mark it as one harness's unreviewed claim. Leave it to
+        # explicit search, where it is labelled and down-ranked.
+        if is_imported_context(disc):
+            continue
+
+        if isinstance(disc, dict):
+            raw_rel = score
+            if raw_rel is None:
+                raw_rel = disc.get("relevance")
+            if raw_rel is None:
+                raw_rel = disc.get("score")
+            if raw_rel is None and is_fts:
+                raw_rel = disc.get("rank")
+            discovery_id = disc.get("id") or disc.get("discovery_id")
+            summary = disc.get("summary", "")[:200]
+            agent_id = disc.get("agent_id", "unknown")
+        else:
+            raw_rel = score
+            if raw_rel is None:
+                raw_rel = getattr(disc, "relevance", None)
+            if raw_rel is None and is_fts:
+                raw_rel = getattr(disc, "score", None)
+            discovery_id = getattr(disc, "id", None)
+            summary = getattr(disc, "summary", "")[:200]
+            agent_id = getattr(disc, "agent_id", "unknown")
+
+        # SQL-hydrated FTS nodes carry normalized ts_rank_cd on `.relevance`,
+        # while id-only hydrations or stub DiscoveryNodes omit it.
+        relevance: Any = (
+            (_RELATED_DISCOVERY_RELEVANCE_FLOOR if is_fts else 0)
+            if raw_rel is None
+            else raw_rel
+        )
+        # Drop noise-floor matches. On semantic_search the surfaced relevance is
+        # the blended score (similarity*0.7 + connectivity*0.3, then decay); on
+        # FTS fallback `@@` already enforced term matching and ts_rank_cd(..., 32)
+        # sits on the narrower rank/(rank+1) lexical scale.
+        try:
+            rel_float = float(relevance)
+            if rel_float <= 0.0 or rel_float < effective_floor:
+                continue
+        except (TypeError, ValueError):
+            continue
+        kg_results.append({
+            "discovery_id": discovery_id,
+            "summary": summary,
+            "agent_id": agent_id,
+            "relevance": relevance,
+        })
+    return kg_results
+
+
 async def _search_kg_by_checkin_text(
     ctx: UpdateContext, floor: float = 0.1
 ) -> list:
@@ -840,76 +917,72 @@ async def _search_kg_by_checkin_text(
         from src.knowledge_graph import get_knowledge_graph
         graph = await get_knowledge_graph()
 
-        # Try semantic search first, fall back to full-text. Both are wrapped in
-        # a tight timeout: KG search is the dominant check-in tail (anyio-amplified
-        # I/O), and surfacing is advisory — a slow/contended search degrades to
-        # "no surfacing this turn" rather than blocking the response up to seconds.
-        results = []
+        # Try semantic search first, then fall back to bounded FTS when semantic
+        # times out, is unsupported, returns a degraded 2-tuple, or finds no
+        # qualifying matches. Only mark surfacing degraded when semantic or FTS
+        # failed AND no fallback matches survived.
+        semantic_failed = False
+        fts_failed = False
+        raw_semantic: Any = []
         try:
-            results = await asyncio.wait_for(
-                graph.semantic_search(response_text, limit=3), timeout=_KG_SEARCH_TIMEOUT
+            raw_semantic = await asyncio.wait_for(
+                graph.semantic_search(response_text, limit=3),
+                timeout=_KG_SEARCH_TIMEOUT,
             )
         except asyncio.TimeoutError:
-            logger.debug("KG semantic_search exceeded %.0fms budget; skipping surfacing", _KG_SEARCH_TIMEOUT * 1000)
-            _mark_surfacing_degraded(ctx)
-            return []
+            logger.debug(
+                "KG semantic_search exceeded %.0fms budget; trying FTS fallback",
+                _KG_SEARCH_TIMEOUT * 1000,
+            )
+            semantic_failed = True
         except (AttributeError, NotImplementedError):
+            pass
+        except Exception as exc:
+            logger.debug("KG semantic_search failed (%s); trying FTS fallback", exc)
+            semantic_failed = True
+
+        # KnowledgeGraphAGE.semantic_search returns ([], {"error": ..., ...})
+        # when embeddings are unavailable or fail rather than raising.
+        if (
+            isinstance(raw_semantic, tuple)
+            and len(raw_semantic) == 2
+            and isinstance(raw_semantic[1], dict)
+        ):
+            logger.debug(
+                "KG semantic_search degraded (%s); trying FTS fallback",
+                raw_semantic[1].get("error", "unknown"),
+            )
+            semantic_failed = True
+            raw_semantic = []
+
+        kg_results = _collect_checkin_kg_matches(
+            raw_semantic, floor=floor, is_fts=False
+        )
+
+        if not kg_results:
+            fts_timeout = min(_KG_SEARCH_TIMEOUT, _KG_FTS_FALLBACK_TIMEOUT)
             try:
-                results = await asyncio.wait_for(
+                fts_results = await asyncio.wait_for(
                     _full_text_search_with_recall(graph, response_text),
-                    timeout=_KG_SEARCH_TIMEOUT,
+                    timeout=fts_timeout,
+                )
+                kg_results = _collect_checkin_kg_matches(
+                    fts_results, floor=floor, is_fts=True
                 )
             except asyncio.TimeoutError:
-                logger.debug("KG full_text_search exceeded %.0fms budget; skipping surfacing", _KG_SEARCH_TIMEOUT * 1000)
-                _mark_surfacing_degraded(ctx)
-                return []
+                logger.debug(
+                    "KG full_text_search exceeded %.0fms budget; skipping surfacing",
+                    fts_timeout * 1000,
+                )
+                fts_failed = True
             except (AttributeError, NotImplementedError):
                 pass
+            except Exception as exc:
+                logger.debug("KG full_text_search failed: %s", exc)
+                fts_failed = True
 
-        if not results:
-            return []
-
-        kg_results = []
-        for item in results:
-            # semantic_search returns (DiscoveryNode, score) tuples
-            if isinstance(item, (tuple, list)) and len(item) == 2:
-                disc, score = item
-            else:
-                disc, score = item, 0
-            # A surfaced entry carries only id, summary, writer and relevance,
-            # so an unpromoted import would arrive as "build on this" with
-            # nothing to mark it as one harness's unreviewed claim. Leave it to
-            # explicit search, where it is labelled and down-ranked.
-            if is_imported_context(disc):
-                continue
-
-            if isinstance(disc, dict):
-                relevance = score or disc.get("relevance", disc.get("score", 0))
-                entry = {
-                    "discovery_id": disc.get("id") or disc.get("discovery_id"),
-                    "summary": disc.get("summary", "")[:200],
-                    "agent_id": disc.get("agent_id", "unknown"),
-                    "relevance": relevance,
-                }
-            else:
-                relevance = score or getattr(disc, 'relevance', 0)
-                entry = {
-                    "discovery_id": getattr(disc, 'id', None),
-                    "summary": getattr(disc, 'summary', "")[:200],
-                    "agent_id": getattr(disc, 'agent_id', "unknown"),
-                    "relevance": relevance,
-                }
-            # Drop noise-floor matches. The surfaced relevance is the *blended*
-            # score (similarity*0.7 + connectivity*0.3, then temporal/status
-            # decay), so an entry can clear semantic_search's similarity gate yet
-            # collapse to ~0.05 — surfacing it as "build on these" is noise, not
-            # signal (dogfood 2026-06-13).
-            try:
-                if float(relevance) < floor:
-                    continue
-            except (TypeError, ValueError):
-                continue
-            kg_results.append(entry)
+        if not kg_results and (semantic_failed or fts_failed):
+            _mark_surfacing_degraded(ctx)
         return kg_results
     except Exception as e:
         logger.warning(f"KG text search failed: {e}")
@@ -923,11 +996,19 @@ async def _full_text_search_with_recall(graph: Any, response_text: str) -> list:
     The caller wraps this whole sequence in one timeout, so the fallback does
     not double the advisory path's latency budget.
     """
+    fts_fn = getattr(graph, "full_text_search", None)
+    if fts_fn is None:
+        raise AttributeError("full_text_search")
     terms = _distinctive_terms(response_text)
     query = " ".join(terms) or response_text
-    results = await graph.full_text_search(query, limit=3)
+    first_call = fts_fn(query, limit=3)
+    if not inspect.isawaitable(first_call):
+        raise AttributeError("full_text_search is not async")
+    results = await first_call
     if not results and len(terms) > 1:
-        results = await graph.full_text_search(query, limit=3, operator="OR")
+        second_call = fts_fn(query, limit=3, operator="OR")
+        if inspect.isawaitable(second_call):
+            results = await second_call
     return list(results or [])
 
 
