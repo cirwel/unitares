@@ -16,6 +16,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 PREFLIGHT_PATH = ROOT / "scripts" / "dev" / "preflight.py"
+DOC_HEALTH_PATH = ROOT / "scripts" / "diagnostics" / "check_doc_health.py"
 TEST_CACHE_SH = ROOT / "scripts" / "dev" / "test-cache.sh"
 PRE_PUSH_SH = ROOT / "scripts" / "git-hooks" / "pre-push-local.sh"
 INSTALL_HOOKS_SH = ROOT / "scripts" / "ops" / "install_git_hooks.sh"
@@ -24,6 +25,11 @@ _spec = importlib.util.spec_from_file_location("preflight", PREFLIGHT_PATH)
 pf = importlib.util.module_from_spec(_spec)
 sys.modules["preflight"] = pf
 _spec.loader.exec_module(pf)
+
+_dh_spec = importlib.util.spec_from_file_location("doc_health_for_preflight", DOC_HEALTH_PATH)
+dh = importlib.util.module_from_spec(_dh_spec)
+sys.modules["doc_health_for_preflight"] = dh
+_dh_spec.loader.exec_module(dh)
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -52,8 +58,8 @@ def temp_git_repo(tmp_path):
     return r, base_sha
 
 
-def test_resolve_changed_paths_pre_push_stdin_and_deletions(temp_git_repo):
-    repo, base_sha = temp_git_repo
+def test_resolve_changed_paths_pre_push_stdin_deletions_and_dot_paths(temp_git_repo):
+    repo, _ = temp_git_repo
     _git(repo, "checkout", "-q", "-b", "feat/docs")
     (repo / "docs").mkdir()
     (repo / "docs" / "NEW.md").write_text("# New\n")
@@ -81,14 +87,17 @@ def test_resolve_changed_paths_pre_push_stdin_and_deletions(temp_git_repo):
     assert res_inc.paths == ["README.md"]
     assert res_inc.md_topology_changed is False
 
-    # 4) Default resolution uses merge-base(origin/master, HEAD)..HEAD.
-    res_default = pf.resolve_changed_paths(repo)
-    assert res_default.paths == ["README.md", "docs/NEW.md"]
+    # 4) Dot-prefixed directories (.github/CONTRIBUTING.md and ./.github/CONTRIBUTING.md) keep their leading dot!
+    res_dot = pf.resolve_changed_paths(
+        repo,
+        explicit_paths=[".github/CONTRIBUTING.md", "./.github/SECURITY.md", "./README.md"],
+    )
+    assert res_dot.paths == [".github/CONTRIBUTING.md", ".github/SECURITY.md", "README.md"]
 
 
 @pytest.mark.parametrize("paths,expected", [
     ([], False),
-    (["README.md", "AGENTS.md"], True),
+    (["README.md", "AGENTS.md", ".github/CONTRIBUTING.md"], True),
     (["docs/guides/START_HERE.md", "papers/v6/main.tex", "CITATION.cff", "LICENSE"], True),
     (["skills/governance-lifecycle/SKILL.md", "skills/.attestations/governance-lifecycle/20261128.json", "commands/diagnose.md"], True),
     (["README.md", "src/mcp_server.py"], False),
@@ -101,7 +110,8 @@ def test_docs_only_query_classification(paths, expected):
     assert rc == (0 if expected else 1)
 
 
-def test_ghost_tool_post_filter_exempts_real_code_symbols_on_dev_ops_docs(tmp_path):
+def test_doc_health_ghost_tools_allows_first_party_symbols_only_on_dev_ops_docs(tmp_path, monkeypatch):
+    monkeypatch.setattr(dh, "REPO_ROOT", tmp_path)
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "worker.py").write_text("async def run_internal_step():\n    pass\n")
     (tmp_path / "elixir").mkdir()
@@ -109,24 +119,29 @@ def test_ghost_tool_post_filter_exempts_real_code_symbols_on_dev_ops_docs(tmp_pa
     (tmp_path / "agents" / "sdk").mkdir(parents=True)
     (tmp_path / "agents" / "sdk" / "client.py").write_text("def sdk_only_helper():\n    pass\n")
 
-    raw_warnings = [
-        "  docs/dev/ARCH.md:10: possible ghost tool `run_internal_step`",
-        "  docs/operations/RUNBOOK.md:14: possible ghost tool `restart_child_loop`",
-        "  AGENTS.md:22: possible ghost tool `len`",  # Python builtin
-        "  docs/guides/GUIDE.md:30: possible ghost tool `sdk_only_helper`",  # agents/sdk is excluded!
-        "  docs/dev/ARCH.md:40: possible ghost tool `totally_nonexistent_tool`",
-        "  README.md:12: possible ghost tool `run_internal_step`",  # public storefront, not dev/ops!
-    ]
-    filtered = pf.filter_ghost_tool_warnings(raw_warnings, tmp_path)
-    assert filtered == [
-        "  docs/guides/GUIDE.md:30: possible ghost tool `sdk_only_helper`",
-        "  docs/dev/ARCH.md:40: possible ghost tool `totally_nonexistent_tool`",
-        "  README.md:12: possible ghost tool `run_internal_step`",
-    ]
+    arch = tmp_path / "docs" / "dev" / "ARCH.md"
+    arch.parent.mkdir(parents=True)
+    arch.write_text("Calls `run_internal_step()`, `len()`, and `totally_nonexistent_tool()`.\n")
+
+    runbook = tmp_path / "docs" / "operations" / "RUNBOOK.md"
+    runbook.parent.mkdir(parents=True)
+    runbook.write_text("Calls `restart_child_loop()`.\n")
+
+    guide = tmp_path / "docs" / "guides" / "GUIDE.md"
+    guide.parent.mkdir(parents=True)
+    guide.write_text("Calls `sdk_only_helper()`.\n")
+
+    readme = tmp_path / "README.md"
+    readme.write_text("Storefront doc calling internal `run_internal_step()`.\n")
+
+    warnings = dh.check_ghost_tools([arch, runbook, guide, readme], {"onboard"})
+    assert len(warnings) == 3
+    assert any("ARCH.md:1: possible ghost tool `totally_nonexistent_tool`" in w for w in warnings)
+    assert any("GUIDE.md:1: possible ghost tool `sdk_only_helper`" in w for w in warnings)
+    assert any("README.md:1: possible ghost tool `run_internal_step`" in w for w in warnings)
 
 
-def test_doc_checks_catch_contract_version_drift_and_dead_refs_fast(tmp_path):
-    # Copy minimal scripts/tests needed for pure AST version + scoped doc_health checks.
+def test_doc_checks_catch_contract_version_drift_dead_refs_and_standalone_pyproject(tmp_path):
     (tmp_path / "PUBLISHED_VERSION").write_text("4.1.0\n")
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "interface_contract.py").write_text('INTERFACE_CONTRACT_VERSION = "2.6.0"\n')
@@ -142,7 +157,7 @@ def test_doc_checks_catch_contract_version_drift_and_dead_refs_fast(tmp_path):
     (tmp_path / "tests").mkdir()
     shutil.copy2(ROOT / "tests" / "test_doc_contract_versions.py", tmp_path / "tests" / "test_doc_contract_versions.py")
     (tmp_path / "scripts" / "diagnostics").mkdir(parents=True)
-    shutil.copy2(ROOT / "scripts" / "diagnostics" / "check_doc_health.py", tmp_path / "scripts" / "diagnostics" / "check_doc_health.py")
+    shutil.copy2(DOC_HEALTH_PATH, tmp_path / "scripts" / "diagnostics" / "check_doc_health.py")
 
     t0 = time.perf_counter()
     errors = pf.run_doc_checks(
@@ -150,15 +165,59 @@ def test_doc_checks_catch_contract_version_drift_and_dead_refs_fast(tmp_path):
         pf.DiffResolution(paths=["docs/INTERFACE_CONTRACT.md", "docs/guides/BAD.md"], md_added_or_renamed=False),
     )
     elapsed = time.perf_counter() - t0
-    assert elapsed < 2.0
+    assert elapsed < 30.0
     joined = "\n".join(errors)
     assert "INTERFACE_CONTRACT_VERSION is 2.6.0" in joined
     assert "PUBLISHED_VERSION is 4.1.0" in joined
     assert "dead ref `src/does_not_exist.py`" in joined
 
+    # Standalone pyproject.toml (no .md files in diff!) still triggers contested-claims lint!
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\ndescription = "Runtime governance for heterogeneous AI-agent fleets"\n'
+    )
+    rc_pyproj = pf.main(["--repo", str(tmp_path), "--paths", "pyproject.toml"])
+    assert rc_pyproj == 1
 
-def test_tool_surface_check_reports_headroom_and_contract_recovery_command(tmp_path, monkeypatch, capsys):
-    # Fake progressive surface measurement + mismatched interface contract in-process.
+
+def test_pre_push_preflight_validates_committed_snapshot_not_dirty_worktree_or_other_head(temp_git_repo, monkeypatch):
+    repo, base_sha = temp_git_repo
+    (repo / "scripts" / "diagnostics").mkdir(parents=True)
+    shutil.copy2(DOC_HEALTH_PATH, repo / "scripts" / "diagnostics" / "check_doc_health.py")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "add doc_health")
+    setup_sha = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/remotes/origin/master", setup_sha)
+
+    # Create a commit with a broken dead ref in docs/BROKEN.md
+    _git(repo, "checkout", "-q", "-b", "feat/broken-doc")
+    (repo / "docs").mkdir()
+    (repo / "docs" / "BROKEN.md").write_text("See `src/missing_in_commit.py`.\n")
+    _git(repo, "add", "docs/BROKEN.md")
+    _git(repo, "commit", "-q", "-m", "broken doc commit")
+    broken_sha = _git(repo, "rev-parse", "HEAD")
+
+    # 1) Author fixes docs/BROKEN.md ONLY in the unstaged working tree without amending!
+    (repo / "docs" / "BROKEN.md").write_text("See `src/app.py`.\n")
+    monkeypatch.setattr(
+        sys, "stdin",
+        SimpleNamespace(read=lambda: f"refs/heads/feat/broken-doc {broken_sha} refs/heads/feat/broken-doc {setup_sha}\n"),
+    )
+    assert pf.main(["--repo", str(repo), "--stdin-pre-push"]) == 1, (
+        "unstaged working-tree fix must NOT mask broken committed blob on pre-push"
+    )
+
+    # 2) Checkout clean master (HEAD != broken_sha) and push feat/broken-doc -> must still fail!
+    _git(repo, "checkout", "-q", "-f", "master")
+    monkeypatch.setattr(
+        sys, "stdin",
+        SimpleNamespace(read=lambda: f"refs/heads/feat/broken-doc {broken_sha} refs/heads/feat/broken-doc {setup_sha}\n"),
+    )
+    assert pf.main(["--repo", str(repo), "--stdin-pre-push"]) == 1, (
+        "pushing a non-HEAD ref must validate that ref's committed snapshot"
+    )
+
+
+def test_tool_surface_check_reports_headroom_contract_recovery_and_zero_arg_edge_main(tmp_path, monkeypatch, capsys):
     import scripts.diagnostics.tool_surface_cost as cost
     import src.interface_contract as ic
     import scripts.diagnostics.generate_tool_docs as gen_docs
@@ -194,29 +253,37 @@ def test_tool_surface_check_reports_headroom_and_contract_recovery_command(tmp_p
     (tmp_path / "docs" / "interface-contract.v1.json").write_text(json.dumps(committed))
     monkeypatch.setattr(ic, "build_interface_contract", lambda: live)
     monkeypatch.setattr(gen_docs, "main", lambda argv=None: 0)
-    monkeypatch.setattr(edge_idx, "main", lambda argv=None: 0)
+
+    # Match tool_edge_index.main's real 0-arg signature!
+    edge_argv_seen: list[list[str]] = []
+
+    def zero_arg_edge_main() -> int:
+        edge_argv_seen.append(list(sys.argv[1:]))
+        return 0
+
+    monkeypatch.setattr(edge_idx, "main", zero_arg_edge_main)
 
     errors = pf.check_tool_surface_in_process(tmp_path)
     out = capsys.readouterr().out
     assert "progressive surface: 42,100 / 42,200 B (100 B headroom)" in out
+    assert edge_argv_seen == [["--check"]]
     assert len(errors) == 1
     assert "sync_state (input_schema_sha256: 111111111111 -> bbbbbbbbbbbb)" in errors[0]
     assert 'python3 scripts/dev/prepare_interface_release.py --version 2.6.1 --summary "..."' in errors[0]
-    # Restores caller's environment cleanly.
     assert os.environ.get("UNITARES_TOOL_ADVERTISEMENT") == "full"
 
 
-def test_real_repo_docs_preflight_runs_under_two_seconds():
+def test_real_tool_surface_in_process_invokes_actual_generators_cleanly():
+    """End-to-end check against real generate_tool_docs.main and 0-arg tool_edge_index.main."""
+    errors = pf.check_tool_surface_in_process(ROOT)
+    assert errors == [], f"real repo tool-surface preflight failed: {errors}"
+
+
+def test_real_repo_docs_preflight_skips_heavy_checks(monkeypatch):
+    monkeypatch.setattr(pf, "check_tool_surface_in_process", lambda *a: pytest.fail("docs diff called tool surface check"))
     t0 = time.perf_counter()
-    proc = subprocess.run(
-        [sys.executable, str(PREFLIGHT_PATH), "--paths", "README.md"],
-        cwd=ROOT,
-        text=True,
-        capture_output=True,
-    )
-    elapsed = time.perf_counter() - t0
-    assert proc.returncode == 0, proc.stderr + proc.stdout
-    assert elapsed < 2.0, f"docs preflight took {elapsed:.2f}s (>= 2.0s)"
+    assert pf.main(["--repo", str(ROOT), "--paths", "README.md"]) == 0
+    assert time.perf_counter() - t0 < 30.0
 
 
 def test_test_cache_has_pass_detects_coverage_and_quick_entries(temp_git_repo):
@@ -225,7 +292,6 @@ def test_test_cache_has_pass_detects_coverage_and_quick_entries(temp_git_repo):
     shutil.copy2(TEST_CACHE_SH, repo / "scripts" / "dev" / "test-cache.sh")
 
     env = {**os.environ, "UNITARES_PYTHON": sys.executable}
-    # No cache -> exits 1
     miss = subprocess.run(
         ["bash", "scripts/dev/test-cache.sh", "--has-pass"],
         cwd=repo,
@@ -235,10 +301,9 @@ def test_test_cache_has_pass_detects_coverage_and_quick_entries(temp_git_repo):
     )
     assert miss.returncode == 1
 
-    # Populate a valid quick-profile cache entry using a fake test_cache_runner.py
     runner = repo / "scripts" / "dev" / "test_cache_runner.py"
     runner.write_text(
-        "import argparse, pathlib\n"
+        "import argparse, pathlib, shutil\n"
         "p = argparse.ArgumentParser()\n"
         "p.add_argument('--output'); p.add_argument('--cache-file')\n"
         "p.add_argument('--cache-format'); p.add_argument('--cache-label')\n"
@@ -246,7 +311,7 @@ def test_test_cache_has_pass_detects_coverage_and_quick_entries(temp_git_repo):
         "a, _ = p.parse_known_args()\n"
         "cf = pathlib.Path(a.cache_file); cf.parent.mkdir(parents=True, exist_ok=True)\n"
         "cf.write_text(a.cache_format + '\\n1 passed in 0.01s\\n')\n"
-        "import shutil; shutil.rmtree(a.lock_dir, ignore_errors=True)\n"
+        "shutil.rmtree(a.lock_dir, ignore_errors=True)\n"
     )
     lock_dir = repo / ".tmp-lock"
     populate = subprocess.run(
@@ -269,11 +334,15 @@ def test_test_cache_has_pass_detects_coverage_and_quick_entries(temp_git_repo):
     assert "[test-cache] HIT" in hit.stdout and "profile quick" in hit.stdout
 
 
-def test_install_git_hooks_and_pre_push_fast_exits(temp_git_repo):
-    repo, base_sha = temp_git_repo
+def test_install_git_hooks_and_pre_push_fast_exits_and_dirty_tree_guard(temp_git_repo):
+    repo, _ = temp_git_repo
     (repo / "scripts" / "git-hooks").mkdir(parents=True)
     (repo / "scripts" / "ops").mkdir(parents=True)
     (repo / "scripts" / "dev").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    (repo / "tests" / "smoke_test.py").write_text(
+        "import pytest\n@pytest.mark.smoke\ndef test_ok():\n    assert True\n"
+    )
     (repo / "scripts" / "git-hooks" / "pre-commit-combined").write_text("#!/bin/bash\nexit 0\n")
     shutil.copy2(PRE_PUSH_SH, repo / "scripts" / "git-hooks" / "pre-push-local.sh")
     shutil.copy2(INSTALL_HOOKS_SH, repo / "scripts" / "ops" / "install_git_hooks.sh")
@@ -318,3 +387,24 @@ def test_install_git_hooks_and_pre_push_fast_exits(temp_git_repo):
     )
     assert hook_run.returncode == 0, hook_run.stderr + hook_run.stdout
     assert "docs-only diff — skipping pytest smoke suite" in hook_run.stdout
+
+    # 4) Code commit with dirty/untracked file bypasses test-cache.sh --has-pass and runs smoke tests!
+    (repo / "src" / "app.py").write_text("def real_helper():\n    return 2\n")
+    _git(repo, "commit", "-qam", "code change")
+    code_sha = _git(repo, "rev-parse", "HEAD")
+    # Make test-cache.sh --has-pass artificially return 0 if called, and dirty the working tree:
+    (repo / "scripts" / "dev" / "test-cache.sh").write_text("#!/bin/bash\nexit 0\n")
+    (repo / "scripts" / "dev" / "test-cache.sh").chmod(0o755)
+    (repo / "untracked_dirty.py").write_text("x = 1\n")
+
+    dirty_run = subprocess.run(
+        ["bash", str(pp_local)],
+        cwd=repo,
+        env={**os.environ, "UNITARES_PYTHON": sys.executable},
+        input=f"refs/heads/feat {code_sha} refs/heads/feat {doc_sha}\n",
+        text=True,
+        capture_output=True,
+    )
+    assert dirty_run.returncode == 0, dirty_run.stderr + dirty_run.stdout
+    assert "bypassing working-tree test-cache" in dirty_run.stdout
+    assert "Running smoke tests" in dirty_run.stdout

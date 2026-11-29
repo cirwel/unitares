@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # pre-push-local.sh — fast diff-aware pre-push hook for unitares
 #
-# 1. Runs path-scoped scripts/dev/preflight.py (<2s on non-tool-surface diffs)
+# 1. Runs path-scoped scripts/dev/preflight.py (<2s on non-tool-surface diffs,
+#    materializing pushed commits via git archive when HEAD or working tree differs)
 # 2. Skips pytest smoke suite on docs-only pushes
-# 3. Skips pytest smoke suite on valid test-cache hit for the current tree
+# 3. Skips pytest smoke suite on valid test-cache hit ONLY when working tree == pushed commit
 # 4. Otherwise runs smoke tests only on explicit smoke-marked files (no 1,110-file scan)
 
 set -uo pipefail
@@ -14,6 +15,35 @@ cd "$PROJECT_ROOT" || exit 1
 STDIN=""
 if [[ ! -t 0 ]]; then
     STDIN="$(cat)"
+fi
+
+HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || echo "")"
+PUSHING_ONLY_HEAD=true
+HAS_NON_DELETE_REF=false
+if [[ -n "$STDIN" ]]; then
+    while read -r _lref lsha _rref _rsha; do
+        [[ -n "${lsha:-}" ]] || continue
+        if [[ "$lsha" =~ ^0+$ ]]; then
+            continue
+        fi
+        HAS_NON_DELETE_REF=true
+        if [[ "$lsha" != "$HEAD_SHA" ]]; then
+            PUSHING_ONLY_HEAD=false
+        fi
+    done <<< "$STDIN"
+else
+    HAS_NON_DELETE_REF=true
+fi
+
+# Pure remote deletion push: nothing to validate.
+if [[ -n "$STDIN" && "$HAS_NON_DELETE_REF" == false ]]; then
+    exit 0
+fi
+
+PORCELAIN="$(git status --porcelain --untracked-files=normal 2>/dev/null || echo "dirty")"
+TREE_MATCHES_PUSH=false
+if [[ "$PUSHING_ONLY_HEAD" == true && -z "$PORCELAIN" ]]; then
+    TREE_MATCHES_PUSH=true
 fi
 
 _usable() {
@@ -37,7 +67,7 @@ if [[ -z "$PY" ]]; then
     exit 1
 fi
 
-# Step 1: Fast path-scoped preflight checks (blocking on failure)
+# Step 1: Fast path-scoped preflight checks against pushed commit(s) (blocking on failure)
 if ! "$PY" scripts/dev/preflight.py --stdin-pre-push <<< "$STDIN"; then
     echo ""
     echo "❌ Pre-push blocked by preflight checks."
@@ -50,10 +80,18 @@ if "$PY" scripts/dev/preflight.py --docs-only-query --stdin-pre-push <<< "$STDIN
     exit 0
 fi
 
-# Step 3: Tree-hash test-cache fast exit
-if UNITARES_PYTHON="${UNITARES_PYTHON:-$PY}" ./scripts/dev/test-cache.sh --has-pass || ./scripts/dev/test-cache.sh --has-pass; then
-    echo "⚡ Pre-push: test-cache hit for current tree — skipping pytest smoke suite"
-    exit 0
+# Step 3: Tree-hash test-cache fast exit (trusted ONLY when working tree == pushed commit)
+if [[ "$TREE_MATCHES_PUSH" == true ]]; then
+    if UNITARES_PYTHON="${UNITARES_PYTHON:-$PY}" ./scripts/dev/test-cache.sh --has-pass || ./scripts/dev/test-cache.sh --has-pass; then
+        echo "⚡ Pre-push: test-cache hit for current tree — skipping pytest smoke suite"
+        exit 0
+    fi
+else
+    if [[ "$PUSHING_ONLY_HEAD" == false ]]; then
+        echo "ℹ️  Pre-push: pushed commit differs from checked-out HEAD — bypassing working-tree test-cache"
+    else
+        echo "ℹ️  Pre-push: working tree has uncommitted files — bypassing working-tree test-cache"
+    fi
 fi
 
 # Step 4: Targeted smoke tests (explicit files only, avoiding 1,110-file collection)

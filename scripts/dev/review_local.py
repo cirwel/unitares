@@ -294,6 +294,7 @@ def main(argv=None) -> int:
         gate = gate_module()
         family = gate.model_family(architecture)
         family_lock_key = f'pr-{args.pr}-{family or "local"}'
+        command('git', 'fetch', '--quiet', 'origin', head, base, cwd=repo)
         old = Path.cwd()
         try:
             os.chdir(repo)
@@ -307,7 +308,6 @@ def main(argv=None) -> int:
                 exec_lock = locks.enter_context(gate.review_lock(family_lock_key))
                 if not exec_lock.held:
                     raise ValueError('Another review of this PR is running; join it before starting a local review')
-                command('git', 'fetch', '--quiet', 'origin', head, base, cwd=repo)
                 key = gate.diff_key(base, head)
                 slug = gate.repo_slug()
                 comments = gate.pr_comments(slug, args.pr)
@@ -342,7 +342,6 @@ def main(argv=None) -> int:
                     })
         finally:
             os.chdir(old)
-        command('git', 'fetch', '--quiet', 'origin', head, base, cwd=repo)
         diff = command('git', 'diff', '--no-ext-diff', '--no-renames', '--binary',
                        f'{base}...{head}', cwd=repo)
         if binary_diff(diff):
@@ -374,13 +373,19 @@ def main(argv=None) -> int:
                 old = Path.cwd()
                 try:
                     os.chdir(repo)
+                    post_timeout = getattr(gate, 'POST_LOCK_TIMEOUT_S', 120.0)
                     try:
-                        post_ctx = gate.review_lock(f'pr-{args.pr}', blocking=True, timeout=30.0)
+                        post_ctx = gate.review_lock(f'pr-{args.pr}', blocking=True, timeout=post_timeout)
                     except TypeError:
                         post_ctx = gate.review_lock(f'pr-{args.pr}')
                     with post_ctx as post_lock:
                         if not post_lock.held:
-                            raise ValueError('Timed out waiting for PR coordination lock before posting local review')
+                            print(
+                                f'[review-local] WARNING: timed out waiting {post_timeout:.0f}s for pr-{args.pr} lock; '
+                                'posting completed local review anyway',
+                                file=sys.stderr,
+                                flush=True,
+                            )
                         assert_current(info, pr_info(repo, args.pr))
                         key = gate.diff_key(base, head)
                         reviewer = ('gemma-local' if architecture.startswith('gemma') else

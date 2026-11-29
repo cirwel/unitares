@@ -448,7 +448,7 @@ def test_third_family_blocked_atomically_at_round_cap_and_single_cycle_grant(rep
     assert res == {"claude": 0, "codex": 0}
 
 
-def test_fresh_preserves_followup_delta_and_slims_prompt_while_full_forces_full_scope(repo, monkeypatch):
+def test_default_followup_slims_prompt_while_fresh_and_full_force_full_scope(repo, monkeypatch):
     anchor_head = _git(repo, "rev-parse", "HEAD")
     base = _git(repo, "rev-parse", "master")
     anchor_key = rg.diff_key(base, anchor_head)
@@ -492,29 +492,34 @@ def test_fresh_preserves_followup_delta_and_slims_prompt_while_full_forces_full_
 
     monkeypatch.setattr(rg, "run_reviewer", fake_run_reviewer)
 
-    # 1) --fresh WITHOUT --full preserves followup_candidate (scope="fix"), retains both anchor families,
-    #    and omits redundant "Original PR diff:" when there is no base merge integration!
-    rc_fresh = rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=True, full=False, reviewer="codex"))
-    assert rc_fresh == 0
+    # 1) Normal review.sh --reviewer codex (without --fresh or --full) runs followup_candidate (scope="fix"),
+    #    retains both anchor families, and omits redundant "Original PR diff:" when conflict-free!
+    rc_default = rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=False, full=False, reviewer="codex"))
+    assert rc_default == 0
     assert len(posted) == 1 and posted[0].scope == "fix"
     assert rg.passing_families(comments, key) == {"openai", "anthropic"}
     assert "Current PR diff:" in captured_contexts[0]
     assert "Original PR diff:" not in captured_contexts[0]
 
-    # 2) --full forces a full review pass even when a follow-up candidate exists!
+    # 2) --fresh forces a full review pass (consistent with github-workflow-conventions.md:598)!
     captured_contexts.clear()
     monkeypatch.setattr(rg, "run_reviewer", lambda reviewer, prompt, out_dir, *a: (
         captured_contexts.append("full" if not (out_dir / "prior-review.txt").exists() else "followup")
-        or ("Full review of entire diff.\nVERDICT: CLEAN", "exit 0")
+        or ("Full review via --fresh.\nVERDICT: CLEAN", "exit 0")
     ))
-    # Clear cached out_dir prior-review.txt by using claude
-    rc_full = rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=False, full=True, reviewer="claude"))
-    assert rc_full == 0
+    rc_fresh = rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=True, full=False, reviewer="claude"))
+    assert rc_fresh == 0
     assert posted[-1].scope == "full"
     assert captured_contexts == ["full"]
 
+    # 3) --full also forces a full review pass!
+    captured_contexts.clear()
+    rc_full = rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=False, full=True, reviewer="antigravity"))
+    # Author family on sensitive diff returns NEEDS_SECOND_FAMILY or 0 depending on prior two families (already have openai + anthropic -> 0!).
+    assert rc_full == 0
+    assert posted[-1].scope == "full"
+
     # CLI parser accepts --full
-    parsed = None
     monkeypatch.setattr(rg, "cmd_review", lambda a: setattr(sys.modules[__name__], "_parsed_full", a.full) or 0)
     assert rg.main(["review", "--reviewer", "codex", "--full"]) == 0
     assert getattr(sys.modules[__name__], "_parsed_full") is True
@@ -577,7 +582,15 @@ def test_review_local_releases_pr_lock_during_ollama_inference(repo, monkeypatch
     monkeypatch.setattr(rg, "pr_rounds", lambda *a: rg.CodexRounds())
 
     orig_cmd = rl.command
-    monkeypatch.setattr(rl, "command", lambda *a, **kw: "" if a[:2] == ("git", "fetch") else orig_cmd(*a, **kw))
+
+    def check_fetch_outside_lock(*a, **kw):
+        if a[:2] == ("git", "fetch"):
+            with rg.review_lock("pr-31", blocking=False) as fetch_probe:
+                assert fetch_probe.held, "git fetch must not hold pr-31 coordination lock"
+            return ""
+        return orig_cmd(*a, **kw)
+
+    monkeypatch.setattr(rl, "command", check_fetch_outside_lock)
     monkeypatch.setattr(Path, "home", lambda: repo)
 
     seen_locks: dict[str, bool] = {}
@@ -596,3 +609,24 @@ def test_review_local_releases_pr_lock_during_ollama_inference(repo, monkeypatch
     assert rl.cli(["--repo", str(repo), "--pr", "31", "--model", "gemma4", "--record"]) == 0
     assert seen_locks == {"coord_free": True, "family_held": True}
     assert len(posted) == 1 and posted[0].reviewer == "gemma-local"
+
+
+def test_post_inference_lock_timeout_still_publishes_completed_review(repo, monkeypatch, capsys):
+    head = _git(repo, "rev-parse", "HEAD")
+    base = _git(repo, "rev-parse", "master")
+    key = rg.diff_key(base, head)
+
+    monkeypatch.setattr(rg, "POST_LOCK_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a: ("Completed expensive review.\nVERDICT: CLEAN", "exit 0"))
+    posted: list[rg.Record] = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, rec, *a: posted.append(rec))
+
+    # Hold pr-55 coordination lock past POST_LOCK_TIMEOUT_S; completed review MUST still post!
+    with rg.review_lock("pr-55") as stuck:
+        assert stuck.held
+        rc = rg._review_locked(SimpleNamespace(base="master", budget=30, _keep_pub_lock=True), 55, key, "claude")
+    err = capsys.readouterr().err
+    assert rc == 0
+    assert len(posted) == 1 and posted[0].verdict == "CLEAN"
+    assert "posting completed review record anyway" in err
+

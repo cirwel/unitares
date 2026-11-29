@@ -2,22 +2,25 @@
 """Fast (<2s on non-tool-surface diffs) path-scoped local preflight checks.
 
 Runs only the checks relevant to the changed paths between the push base and
-HEAD, failing fast with copy-pasteable fix commands before CI has to tell you.
+HEAD (or exact pushed commit snapshots on pre-push), failing fast with
+copy-pasteable fix commands before CI has to tell you.
 """
 from __future__ import annotations
 
 import argparse
-import builtins
 import contextlib
 import fnmatch
 import importlib.util
+import inspect
 import io
 import json
 import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass
+import tarfile
+import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Iterable, Sequence
 
@@ -44,8 +47,24 @@ CODE_EXTENSIONS = frozenset({
     ".py", ".sh", ".ex", ".exs", ".js", ".ts", ".mjs", ".cjs", ".sql", ".toml", ".yml", ".yaml",
 })
 
+VERSION_TRACKED_SURFACES = frozenset({
+    "VERSION",
+    "PUBLISHED_VERSION",
+    "pyproject.toml",
+    "server.json",
+    "CITATION.cff",
+    "docker-compose.yml",
+})
+
+CONTESTED_EXTRA_SURFACES = frozenset({
+    "CITATION.cff",
+    "pyproject.toml",
+    "src/tool_modes.py",
+    "src/cache/redis_client.py",
+    "scripts/dev/brand/render_social_preview.py",
+})
+
 _ZERO_OID_RE = re.compile(r"^0+$")
-_GHOST_WARNING_RE = re.compile(r"^\s*(?P<rel>[^:]+):(?P<line>\d+): possible ghost tool `(?P<name>\w+)`\s*$")
 
 
 @dataclass
@@ -53,10 +72,18 @@ class DiffResolution:
     paths: list[str]
     md_added_or_renamed: bool = False
     md_deleted: bool = False
+    pushed_tips: list[tuple[str, "DiffResolution"]] = field(default_factory=list)
 
     @property
     def md_topology_changed(self) -> bool:
         return self.md_added_or_renamed or self.md_deleted
+
+
+def _normalize_rel_path(raw: str) -> str:
+    p = raw.strip()
+    while p.startswith("./"):
+        p = p[2:]
+    return p.strip("/")
 
 
 def _load_module(name: str, path: Path):
@@ -67,6 +94,30 @@ def _load_module(name: str, path: Path):
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
+
+
+def _invoke_cli_main(fn, prog: str, argv: Sequence[str]) -> int:
+    """Invoke a module `main` whether it takes `(argv)` or `()` via `sys.argv`."""
+    saved_argv = list(sys.argv)
+    try:
+        sys.argv = [prog, *argv]
+        sig = inspect.signature(fn)
+        positional = [
+            p for p in sig.parameters.values()
+            if p.kind in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.VAR_POSITIONAL,
+            )
+        ]
+        try:
+            rc = fn(list(argv)) if positional else fn()
+        except SystemExit as exc:
+            code = exc.code
+            return 0 if code is None else (code if isinstance(code, int) else 1)
+        return int(rc or 0)
+    finally:
+        sys.argv = saved_argv
 
 
 def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
@@ -155,7 +206,9 @@ def resolve_changed_paths(
     explicit_paths: Sequence[str] | None = None,
 ) -> DiffResolution:
     if explicit_paths is not None:
-        cleaned = sorted({p.strip().lstrip("./") for p in explicit_paths if p and p.strip()})
+        cleaned = sorted(
+            {norm for p in explicit_paths if p and (norm := _normalize_rel_path(p))}
+        )
         md_deleted = any(p.endswith(".md") and not (root / p).exists() for p in cleaned)
         return DiffResolution(paths=cleaned, md_deleted=md_deleted)
 
@@ -165,6 +218,7 @@ def resolve_changed_paths(
         all_paths: set[str] = set()
         md_add_ren = False
         md_del = False
+        pushed_tips: list[tuple[str, DiffResolution]] = []
         for raw_line in stdin_lines:
             line = raw_line.strip()
             if not line:
@@ -184,10 +238,12 @@ def resolve_changed_paths(
             all_paths.update(sub.paths)
             md_add_ren |= sub.md_added_or_renamed
             md_del |= sub.md_deleted
+            pushed_tips.append((lsha, sub))
         return DiffResolution(
             paths=sorted(all_paths),
             md_added_or_renamed=md_add_ren,
             md_deleted=md_del,
+            pushed_tips=pushed_tips,
         )
 
     mb = _merge_base(root, base_ref, "HEAD")
@@ -196,8 +252,29 @@ def resolve_changed_paths(
     return _diff_range(root, mb, "HEAD")
 
 
+def _materialize_commit_tree(root: Path, oid: str, dest: Path) -> None:
+    """Extract tracked files of `oid` into `dest` via streaming `git archive`."""
+    proc = subprocess.Popen(
+        ["git", "-C", str(root), "archive", "--format=tar", oid],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdout is not None
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+            tf.extractall(dest, filter="data")
+    finally:
+        proc.stdout.close()
+        stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+        if proc.stderr:
+            proc.stderr.close()
+        rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f"git archive {oid} failed (exit {rc}): {stderr.strip()}")
+
+
 def is_doc_or_metadata_path(rel: str) -> bool:
-    rel = rel.strip().strip("/")
+    rel = _normalize_rel_path(rel)
     if not rel:
         return False
     p = PurePosixPath(rel)
@@ -219,15 +296,8 @@ def is_docs_only_diff(paths: Sequence[str]) -> bool:
     return bool(paths) and all(is_doc_or_metadata_path(p) for p in paths)
 
 
-def is_dev_ops_doc(rel: str) -> bool:
-    rel = rel.strip("/")
-    return rel in {"AGENTS.md", "CLAUDE.md"} or rel.startswith(
-        ("docs/dev/", "docs/operations/", "docs/guides/")
-    )
-
-
 def is_tool_surface_path(rel: str) -> bool:
-    rel = rel.strip("/")
+    rel = _normalize_rel_path(rel)
     if fnmatch.fnmatchcase(rel, "src/tool_*.py"):
         return True
     if rel in {
@@ -244,7 +314,7 @@ def is_tool_surface_path(rel: str) -> bool:
 
 
 def touches_flag_catalog(rel: str) -> bool:
-    rel = rel.strip("/")
+    rel = _normalize_rel_path(rel)
     name = PurePosixPath(rel).name.lower()
     return (
         rel.startswith(("src/", "config/", "scripts/", "governance_core/", "agents/"))
@@ -255,7 +325,7 @@ def touches_flag_catalog(rel: str) -> bool:
 
 
 def touches_ports_catalog(rel: str) -> bool:
-    rel = rel.strip("/")
+    rel = _normalize_rel_path(rel)
     name = PurePosixPath(rel).name.lower()
     return (
         rel.startswith(("src/", "config/", "scripts/ops/"))
@@ -263,92 +333,6 @@ def touches_ports_catalog(rel: str) -> bool:
         or name.startswith("docker")
         or rel in {"docs/PORTS.md", "docs/operations/DEFINITIVE_PORTS.md", "scripts/dev/ports_catalog.py"}
     )
-
-
-def symbol_defined_in_codebase(name: str, root: Path = REPO_ROOT) -> bool:
-    """Return True when `name` is a Python builtin or a real symbol in first-party code
-    (`src/`, `governance_core/`, `scripts/`, `dashboard/`, `elixir/`, excluding `agents/sdk/`).
-    """
-    if not name or not name.isidentifier() and not re.fullmatch(r"\w+", name):
-        return False
-    if hasattr(builtins, name):
-        return True
-
-    escaped = re.escape(name)
-    py_pat = re.compile(rf"(?m)^[ \t]*(?:(?:async[ \t]+)?def|class)[ \t]+{escaped}\b")
-    ex_pat = re.compile(rf"(?m)^[ \t]*(?:def|defp|defmacro)[ \t]+{escaped}\b")
-    js_pat = re.compile(
-        rf"(?m)(?:\bfunction[ \t]+{escaped}\b|\b(?:const|let|var)[ \t]+{escaped}[ \t]*=[ \t]*(?:async[ \t]*)?\()"
-    )
-
-    search_roots = ("src", "governance_core", "scripts", "dashboard", "elixir")
-    existing_dirs = [d for d in search_roots if (root / d).is_dir()]
-    if not existing_dirs:
-        return False
-
-    # Fast tracked search when inside a git repo, then disk fallback for untracked/temp trees.
-    if (root / ".git").exists():
-        grep_re = (
-            rf"(^[[:space:]]*(async[[:space:]]+)?(def|class|defp|defmacro)[[:space:]]+{escaped}\b"
-            rf"|function[[:space:]]+{escaped}\b"
-            rf"|(const|let|var)[[:space:]]+{escaped}[[:space:]]*=)"
-        )
-        proc = subprocess.run(
-            ["git", "-C", str(root), "grep", "-I", "-q", "-E", grep_re, "--", *existing_dirs],
-            capture_output=True,
-        )
-        if proc.returncode == 0:
-            return True
-
-    skip_dirs = {"__pycache__", ".git", ".venv", "node_modules", "_build", "deps"}
-    for sub in existing_dirs:
-        base_dir = root / sub
-        for dirpath, dirs, files in os.walk(base_dir):
-            dirs[:] = [d for d in dirs if d not in skip_dirs]
-            rel_dir = Path(dirpath).relative_to(root).as_posix()
-            if rel_dir.startswith("agents/sdk"):
-                dirs[:] = []
-                continue
-            for fn in files:
-                ext = Path(fn).suffix.lower()
-                if ext == ".py":
-                    pat = py_pat
-                elif ext in {".ex", ".exs"}:
-                    pat = ex_pat
-                elif ext in {".js", ".mjs", ".ts", ".html"}:
-                    pat = js_pat
-                else:
-                    continue
-                try:
-                    text = (Path(dirpath) / fn).read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    continue
-                if pat.search(text):
-                    return True
-    return False
-
-
-def filter_ghost_tool_warnings(
-    warnings: Sequence[str],
-    root: Path = REPO_ROOT,
-    symbol_cache: dict[str, bool] | None = None,
-) -> list[str]:
-    cache = symbol_cache if symbol_cache is not None else {}
-    kept: list[str] = []
-    for item in warnings:
-        m = _GHOST_WARNING_RE.match(item)
-        if not m:
-            kept.append(item)
-            continue
-        rel = Path(m.group("rel")).as_posix()
-        name = m.group("name")
-        if is_dev_ops_doc(rel):
-            if name not in cache:
-                cache[name] = symbol_defined_in_codebase(name, root)
-            if cache[name]:
-                continue
-        kept.append(item)
-    return kept
 
 
 def next_contract_version(version: str) -> str:
@@ -387,8 +371,8 @@ def diff_interface_contract(live: dict, committed: dict) -> tuple[list[str], lis
     return changed_tools, changed_fields
 
 
-def _run_cmd(cmd: list[str], cwd: Path, label: str, fix_hint: str) -> list[str]:
-    proc = subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
+def _run_cmd(cmd: list[str], cwd: Path, label: str, fix_hint: str, env: dict[str, str] | None = None) -> list[str]:
+    proc = subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True)
     if proc.returncode == 0:
         return []
     detail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
@@ -403,20 +387,29 @@ def _run_cmd(cmd: list[str], cwd: Path, label: str, fix_hint: str) -> list[str]:
 def run_doc_checks(root: Path, diff: DiffResolution) -> list[str]:
     errors: list[str] = []
     changed_set = set(diff.paths)
+    has_doc_or_version = any(
+        is_doc_or_metadata_path(p) or p in {"PUBLISHED_VERSION", "VERSION", "src/interface_contract.py"}
+        for p in diff.paths
+    )
+    has_version_surface = any(
+        is_doc_or_metadata_path(p) or p in VERSION_TRACKED_SURFACES
+        for p in diff.paths
+    )
 
-    drift_script = root / "scripts" / "diagnostics" / "check_doc_drift.py"
-    if drift_script.is_file():
-        dd = _load_module("_preflight_doc_drift", drift_script)
-        dd.REPO_ROOT = root
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-            rc = dd.main()
-        if rc != 0:
-            detail = buf.getvalue().strip()
-            errors.append(
-                f"[doc-drift] failed:\n{detail}\n"
-                "  Fix: Update stale phrasing or freshness stamps reported by python3 scripts/diagnostics/check_doc_drift.py"
-            )
+    if has_doc_or_version:
+        drift_script = root / "scripts" / "diagnostics" / "check_doc_drift.py"
+        if drift_script.is_file():
+            dd = _load_module("_preflight_doc_drift", drift_script)
+            dd.REPO_ROOT = root
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                rc = dd.main()
+            if rc != 0:
+                detail = buf.getvalue().strip()
+                errors.append(
+                    f"[doc-drift] failed:\n{detail}\n"
+                    "  Fix: Update stale phrasing or freshness stamps reported by python3 scripts/diagnostics/check_doc_drift.py"
+                )
 
     if {"AGENTS.md", "CLAUDE.md"} & changed_set:
         shared_script = root / "scripts" / "dev" / "check-shared-contract.sh"
@@ -428,35 +421,36 @@ def run_doc_checks(root: Path, diff: DiffResolution) -> list[str]:
                 fix_hint="Sync the <!-- BEGIN SHARED CONTRACT --> block in AGENTS.md and CLAUDE.md (./scripts/dev/check-shared-contract.sh)",
             ))
 
-    ops_vm_script = root / "scripts" / "ops" / "version_manager.py"
-    vm_script = root / "scripts" / "dev" / "version_manager.py"
-    if ops_vm_script.is_file():
-        vm = _load_module("_preflight_version_manager", ops_vm_script)
-        vm.PROJECT_ROOT = root
-        vm.VERSION_FILE = root / "VERSION"
-        vm.PUBLISHED_VERSION_FILE = root / "PUBLISHED_VERSION"
-        vm_issues = []
-        for expected, references in vm.version_reference_groups():
-            for doc_file, patterns in references:
-                vm_issues.extend(vm.check_file_versions(root / doc_file, patterns, expected))
-        if vm_issues:
-            lines = [f"  {iss['file']}:{iss['line']} (found {iss['found']}, expected {iss['expected']})" for iss in vm_issues]
-            errors.append(
-                "[version-manager] version reference mismatch:\n"
-                + "\n".join(lines)
-                + "\n  Fix: Run python3 scripts/ops/version_manager.py --update"
-            )
-    elif vm_script.is_file():
-        errors.extend(_run_cmd(
-            [sys.executable, str(vm_script), "--check"],
-            cwd=root,
-            label="version-manager",
-            fix_hint="Run python3 scripts/ops/version_manager.py --update",
-        ))
+    if has_version_surface:
+        ops_vm_script = root / "scripts" / "ops" / "version_manager.py"
+        vm_script = root / "scripts" / "dev" / "version_manager.py"
+        if ops_vm_script.is_file():
+            vm = _load_module("_preflight_version_manager", ops_vm_script)
+            vm.PROJECT_ROOT = root
+            vm.VERSION_FILE = root / "VERSION"
+            vm.PUBLISHED_VERSION_FILE = root / "PUBLISHED_VERSION"
+            vm_issues = []
+            for expected, references in vm.version_reference_groups():
+                for doc_file, patterns in references:
+                    vm_issues.extend(vm.check_file_versions(root / doc_file, patterns, expected))
+            if vm_issues:
+                lines = [f"  {iss['file']}:{iss['line']} (found {iss['found']}, expected {iss['expected']})" for iss in vm_issues]
+                errors.append(
+                    "[version-manager] version reference mismatch:\n"
+                    + "\n".join(lines)
+                    + "\n  Fix: Run python3 scripts/ops/version_manager.py --update"
+                )
+        elif vm_script.is_file():
+            errors.extend(_run_cmd(
+                [sys.executable, str(vm_script), "--check"],
+                cwd=root,
+                label="version-manager",
+                fix_hint="Run python3 scripts/ops/version_manager.py --update",
+            ))
 
     # Pure AST doc/contract version checks (<0.2s, no runtime imports).
     dcv_path = root / "tests" / "test_doc_contract_versions.py"
-    if dcv_path.is_file():
+    if has_doc_or_version and dcv_path.is_file():
         dcv = _load_module("_preflight_doc_contract_versions", dcv_path)
         try:
             published = dcv.published_version(root)
@@ -496,7 +490,7 @@ def run_doc_checks(root: Path, diff: DiffResolution) -> list[str]:
                     + "\n  Fix: align version claims with PUBLISHED_VERSION and src/interface_contract.py INTERFACE_CONTRACT_VERSION"
                 )
 
-    # Scoped check_doc_health on changed .md files only (+ ghost-tool dev/ops post-filter).
+    # Scoped check_doc_health on changed .md files + extra contested surfaces.
     dh_path = root / "scripts" / "diagnostics" / "check_doc_health.py"
     if dh_path.is_file():
         dh = _load_module("_preflight_doc_health", dh_path)
@@ -541,8 +535,7 @@ def run_doc_checks(root: Path, diff: DiffResolution) -> list[str]:
                 call_pat.search(fp.read_text(errors="replace")) for fp in existing_md
             )
             if has_tool_call_syntax:
-                ghosts = dh.check_ghost_tools(existing_md, dh._load_tool_names())
-                dh_warnings.extend(filter_ghost_tool_warnings(ghosts, root))
+                dh_warnings.extend(dh.check_ghost_tools(existing_md, dh._load_tool_names()))
             dh_warnings.extend(dh.check_hardcoded_ips(existing_md))
             dh_warnings.extend(dh.check_hardcoded_counts(existing_md))
             dh_warnings.extend(dh.check_pitch_vocabulary(existing_md))
@@ -626,12 +619,12 @@ def check_tool_surface_in_process(root: Path = REPO_ROOT) -> list[str]:
                 )
 
         from scripts.diagnostics import generate_tool_docs
-        if generate_tool_docs.main(["--check"]) != 0:
+        if _invoke_cli_main(generate_tool_docs.main, "generate_tool_docs.py", ["--check"]) != 0:
             errors.append(
                 "[tool-docs] docs/dev/TOOL_REFERENCE.md is out of date.\n"
                 "  Fix: python3 scripts/diagnostics/generate_tool_docs.py"
             )
-        if tool_edge_index.main(["--check"]) != 0:
+        if _invoke_cli_main(tool_edge_index.main, "tool_edge_index.py", ["--check"]) != 0:
             errors.append(
                 "[tool-edge-index] docs/dev/TOOL_EDGE_INDEX.md is out of date.\n"
                 "  Fix: python3 scripts/dev/tool_edge_index.py"
@@ -671,11 +664,34 @@ def run_preflight(root: Path, diff: DiffResolution) -> int:
         return 0
 
     errors: list[str] = []
-    if any(is_doc_or_metadata_path(p) or p in {"PUBLISHED_VERSION", "VERSION"} for p in diff.paths):
+    if any(
+        is_doc_or_metadata_path(p) or p in VERSION_TRACKED_SURFACES or p in CONTESTED_EXTRA_SURFACES
+        for p in diff.paths
+    ):
         errors.extend(run_doc_checks(root, diff))
 
     if any(is_tool_surface_path(p) for p in diff.paths):
-        errors.extend(check_tool_surface_in_process(root))
+        if root.resolve() == REPO_ROOT.resolve():
+            errors.extend(check_tool_surface_in_process(root))
+        else:
+            # Snapshot tree (e.g. git archive of non-HEAD/dirty push): run in a
+            # clean interpreter with PYTHONPATH rooted at the snapshot so src.*
+            # imports resolve to the pushed commit rather than the live checkout.
+            script_self = Path(__file__).resolve()
+            env = {**os.environ, "PYTHONPATH": str(root)}
+            errors.extend(_run_cmd(
+                [sys.executable, "-c",
+                 "import importlib.util, pathlib, sys; "
+                 f"spec = importlib.util.spec_from_file_location('pf_snap', {str(script_self)!r}); "
+                 "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+                 f"errs = m.check_tool_surface_in_process(pathlib.Path({str(root)!r})); "
+                 "sys.stderr.write('\\n'.join(errs) + ('\\n' if errs else '')); "
+                 "raise SystemExit(1 if errs else 0)"],
+                cwd=root,
+                env=env,
+                label="tool-surface-snapshot",
+                fix_hint="",
+            ))
 
     errors.extend(run_catalog_checks(root, diff.paths))
 
@@ -686,6 +702,47 @@ def run_preflight(root: Path, diff: DiffResolution) -> int:
         return 1
 
     print(f"✅ Preflight passed ({len(diff.paths)} changed path(s))")
+    return 0
+
+
+def run_pre_push_preflight(root: Path, diff: DiffResolution) -> int:
+    """Validate pushed commit snapshots cleanly even when HEAD != lsha or working tree is dirty."""
+    if not diff.paths or not diff.pushed_tips:
+        print("⚡ Preflight: no changed paths to check")
+        return 0
+
+    head_proc = _git(root, "rev-parse", "HEAD", check=False)
+    head_oid = head_proc.stdout.decode("utf-8", errors="replace").strip() if head_proc.returncode == 0 else ""
+
+    for lsha, sub_diff in diff.pushed_tips:
+        if not sub_diff.paths:
+            continue
+        same_as_head = (lsha == head_oid)
+        dirty_changed = False
+        if same_as_head:
+            st = _git(root, "status", "--porcelain", "--", *sub_diff.paths, check=False)
+            dirty_changed = bool(st.stdout.strip())
+        if same_as_head and not dirty_changed:
+            rc = run_preflight(root, sub_diff)
+        else:
+            if dirty_changed:
+                print(
+                    f"⚠️  Preflight: uncommitted working-tree edits on pushed path(s); "
+                    f"validating committed tree {lsha[:12]} (commit or stash edits so disk matches HEAD)",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"ℹ️  Preflight: pushed commit {lsha[:12]} differs from checked-out HEAD; "
+                    f"validating committed tree {lsha[:12]}",
+                    file=sys.stderr,
+                )
+            with tempfile.TemporaryDirectory(prefix="unitares-preflight-") as tmp:
+                snap_root = Path(tmp)
+                _materialize_commit_tree(root, lsha, snap_root)
+                rc = run_preflight(snap_root, sub_diff)
+        if rc != 0:
+            return rc
     return 0
 
 
@@ -710,6 +767,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.docs_only_query:
         return 0 if is_docs_only_diff(diff.paths) else 1
+
+    if args.stdin_pre_push:
+        return run_pre_push_preflight(root, diff)
 
     return run_preflight(root, diff)
 

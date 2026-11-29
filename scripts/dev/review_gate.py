@@ -3512,6 +3512,7 @@ class review_lock:
 
 
 _REVIEW_LOCK_CLASS = review_lock
+POST_LOCK_TIMEOUT_S = 120.0
 
 
 def _open_review_lock(key: str, *, blocking: bool = False, timeout: float = 30.0):
@@ -3533,7 +3534,7 @@ def cmd_review(args) -> int:
     args.branch = branch
     head = git("rev-parse", "HEAD").strip()
     grant_id = getattr(args, "review_cycle_grant", None)
-    force_full = bool(getattr(args, "full", False))
+    force_full = bool(args.fresh or getattr(args, "full", False))
     deadline = time.monotonic() + args.budget
     joined_same_family = False
     joined_announced = False
@@ -3626,7 +3627,7 @@ def cmd_review(args) -> int:
                                                      if failed_runs(comments, key, p) >= SWEEP_MAX_FAILED}
                             # A small follow-up extends prior work instead of resetting it.
                             # Try this before the cycle cap: it spends no full cycle.
-                            # --full explicitly asks for a full pass; --fresh keeps delta follow-ups.
+                            # --fresh / --full explicitly ask for a full pass.
                             followup_declined = bool(
                                 prior_existing and prior_existing.verdict == "FAILED"
                                 and (prior_existing.scope == "full-required"
@@ -3777,18 +3778,24 @@ def cmd_review(args) -> int:
             try:
                 if action[0] == "followup":
                     args._keep_pub_lock = True
+                    args._pub_timed_out = False
                     result = review_with_fallback(args, pr, key, reviewer)
                     pub_lock = getattr(args, "_pub_lock", None)
-                    if pub_lock is None:
-                        pub_lock = _open_review_lock(f"pr-{pr}", blocking=True, timeout=30.0)
+                    if pub_lock is None and not getattr(args, "_pub_timed_out", False):
+                        pub_lock = _open_review_lock(f"pr-{pr}", blocking=True, timeout=POST_LOCK_TIMEOUT_S)
                         pub_lock.__enter__()
+                        if not pub_lock.held:
+                            print(f"[review] WARNING: timed out waiting {POST_LOCK_TIMEOUT_S:.0f}s for pr-{pr} lock; "
+                                  "completing follow-up check anyway", file=sys.stderr, flush=True)
                     try:
                         return second_family_pass(
                             args, repo, pr, key, head,
                             completed_review_exit(repo, pr, key, head, result))
                     finally:
                         args._pub_lock = None
-                        pub_lock.__exit__(None, None, None)
+                        args._pub_timed_out = False
+                        if pub_lock is not None:
+                            pub_lock.__exit__(None, None, None)
                 if action[0] == "capped":
                     return capped_review(args, repo, pr, key, head, action[1])
                 _, use_native = action
@@ -3804,7 +3811,10 @@ def cmd_review(args) -> int:
                         rec = None
                     if rec:
                         print(f"[review] {rec.status()[1]}\n{rec.url}\n{rec.text}")
-                        with _open_review_lock(f"pr-{pr}", blocking=True, timeout=30.0):
+                        with _open_review_lock(f"pr-{pr}", blocking=True, timeout=POST_LOCK_TIMEOUT_S) as nat_lock:
+                            if not nat_lock.held:
+                                print(f"[review] WARNING: timed out waiting {POST_LOCK_TIMEOUT_S:.0f}s for pr-{pr} lock; "
+                                      "publishing native review receipt anyway", file=sys.stderr, flush=True)
                             # Only a native record is credited here (its family is
                             # unambiguous); any other joined record was read from
                             # the PR, so passing_families weighs it by its own model.
@@ -3815,11 +3825,15 @@ def cmd_review(args) -> int:
                                 passed_by=rec.reviewer if rec.reviewer == "codex-native" else None)
                     args.budget = max(0, args.budget - int(time.monotonic() - native_start))
                 args._keep_pub_lock = True
+                args._pub_timed_out = False
                 result = review_with_fallback(args, pr, key, reviewer)
                 pub_lock = getattr(args, "_pub_lock", None)
-                if pub_lock is None:
-                    pub_lock = _open_review_lock(f"pr-{pr}", blocking=True, timeout=30.0)
+                if pub_lock is None and not getattr(args, "_pub_timed_out", False):
+                    pub_lock = _open_review_lock(f"pr-{pr}", blocking=True, timeout=POST_LOCK_TIMEOUT_S)
                     pub_lock.__enter__()
+                    if not pub_lock.held:
+                        print(f"[review] WARNING: timed out waiting {POST_LOCK_TIMEOUT_S:.0f}s for pr-{pr} lock; "
+                              "completing review check anyway", file=sys.stderr, flush=True)
                 try:
                     # A cloud or parallel sibling review can finish while this reviewer runs.
                     # Re-fetch PR comments inside the post-inference pr-{pr} critical section
@@ -3838,7 +3852,9 @@ def cmd_review(args) -> int:
                         completed_review_exit(repo, pr, key, head, result))
                 finally:
                     args._pub_lock = None
-                    pub_lock.__exit__(None, None, None)
+                    args._pub_timed_out = False
+                    if pub_lock is not None:
+                        pub_lock.__exit__(None, None, None)
             finally:
                 exec_lock.__exit__(None, None, None)
         if not joined_announced:
@@ -4114,7 +4130,10 @@ def capped_review(args, repo: str, pr: int, key: str, head: str, rounds: CodexRo
     stamp_record(rec, reviewed_base_oid, "fix", "\n".join(lines),
                  argparse.Namespace(reviewed_from=last, fixes_only=True),
                  head=head, base_oid=reviewed_base_oid)
-    with _open_review_lock(f"pr-{pr}", blocking=True, timeout=30.0):
+    with _open_review_lock(f"pr-{pr}", blocking=True, timeout=POST_LOCK_TIMEOUT_S) as cap_lock:
+        if not cap_lock.held:
+            print(f"[review] WARNING: timed out waiting {POST_LOCK_TIMEOUT_S:.0f}s for pr-{pr} coordination lock; "
+                  "publishing targeted fix verification anyway", file=sys.stderr, flush=True)
         if not open_ and not targeted_coverage_valid(repo, pr, rec, pr_comments(repo, pr)):
             print("[review] UNREVIEWED: prior full review lacks matching head/base/scope evidence; record a full review or escalate")
             return UNREVIEWED
@@ -4161,6 +4180,8 @@ def review_with_fallback(args, pr: int, key: str, preferred: str) -> int:
         result = _review_locked(attempt, pr, key, provider)
         if getattr(attempt, "_pub_lock", None) is not None:
             args._pub_lock = attempt._pub_lock
+        if getattr(attempt, "_pub_timed_out", False):
+            args._pub_timed_out = True
         if result != UNREVIEWED:
             # second_family_pass needs to know this without re-reading the
             # comment it just posted (GitHub reads can lag a fresh write).
@@ -4296,15 +4317,16 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
         text = f"Additional review cycle authorized by the operator: {grant_url}\n\n" + text
     heading += f" · {minutes:.1f} min"
     (out_dir / "review.txt").write_text(text)
-    pub_lock = _open_review_lock(f"pr-{pr}", blocking=True, timeout=30.0)
+    pub_lock = _open_review_lock(f"pr-{pr}", blocking=True, timeout=POST_LOCK_TIMEOUT_S)
     pub_lock.__enter__()
     keep_pub = False
     try:
         if not pub_lock.held:
-            print("[review] UNREVIEWED: timed out waiting for PR coordination lock before posting record")
-            return UNREVIEWED
+            args._pub_timed_out = True
+            print(f"[review] WARNING: timed out waiting {POST_LOCK_TIMEOUT_S:.0f}s for pr-{pr} coordination lock; "
+                  "posting completed review record anyway", file=sys.stderr, flush=True)
         post_record(pr, rec, heading, text)
-        if getattr(args, "_keep_pub_lock", False):
+        if getattr(args, "_keep_pub_lock", False) and pub_lock.held:
             args._pub_lock = pub_lock
             keep_pub = True
     finally:
