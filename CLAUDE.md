@@ -388,7 +388,11 @@ Shared-memory (KG) write discipline: search before writing. If a related entry
 exists, prefer a linked correction or `supersede` over a fresh note. Store when
 a future agent would search for this and not already find it: a correction to a
 prior conclusion, a non-obvious failure mode plus its fingerprint, or a closed
-mystery. Operational runbooks and step lists belong in `docs/`, not KG notes.
+mystery. Tag `operator-decision` only when the operator stated the constraint in
+their own words or selected a named option (quote it in `details`); agent or
+council recommendations ratified only by `"proceed"` / `"proceed best"` are
+`agent-advisory` (with concrete revisit triggers, never operator-owned bans).
+Operational runbooks and step lists belong in `docs/`, not KG notes.
 
 Tag recurring point-in-time snapshots `ephemeral`. This is a claim about the
 content's shelf life, never about the writer's. A session that ends in an hour
