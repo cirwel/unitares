@@ -250,3 +250,40 @@ def test_more_results_rows_name_their_writer_with_a_bounded_label():
     long_row = more[1]
     assert len(long_row["by"]) == _SEARCH_MORE_BY_CHARS and long_row["by"].endswith("…")
     assert all("agent_id" not in row and "writer" not in row for row in more)
+
+
+def test_batch_rows_carry_the_calls_write_provenance():
+    """Review on #3454: a batch store captured no write context at all, so its
+    rows lost the creation model and the subagent marker. Each row now gets the
+    call's own capture, which wins over provenance an item supplies."""
+    from src.mcp_handlers.knowledge import mutation_helpers as mh
+
+    call = {
+        "writer_label_at_write": "claude-cirwel#621308ab",
+        "s22_context": {"harness_type": "claude_code", "model": "claude-haiku-5-5",
+                        "execution_scope": "subagent", "subagent_type": "scout"},
+    }
+    item = {"discovery_type": "note", "summary": "s",
+            "provenance": {"s22_context": {"model": "forged"}, "note": "kept"}}
+    prepared = mh._prepare_batch_discovery(item, 0, "agent-a", mh._BatchStoreResult(), call)
+    provenance = prepared.discovery.provenance
+    assert provenance["s22_context"]["model"] == "claude-haiku-5-5"
+    assert provenance["s22_context"]["execution_scope"] == "subagent"
+    assert provenance["writer_label_at_write"] == "claude-cirwel#621308ab"
+    assert provenance["note"] == "kept"
+    assert provenance["source"] == "explicit_store"
+    assert compose_writer_line(provenance, {"model": "claude-opus-5-5"}) == (
+        "claude-code · subagent:scout · claude-haiku-5-5")
+    # Without a capture, an item keeps what it supplied.
+    bare = mh._prepare_batch_discovery(
+        {"discovery_type": "note", "summary": "s"}, 1, "agent-a", mh._BatchStoreResult())
+    assert bare.discovery.provenance["source"] == "explicit_store"
+
+
+def test_batch_handler_captures_provenance_once_for_the_call():
+    import inspect
+
+    from src.mcp_handlers.knowledge import mutation_helpers as mh
+
+    source = inspect.getsource(mh._handle_store_knowledge_graph_batch)
+    assert "_capture_store_provenance(arguments, agent_id)" in source

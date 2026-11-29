@@ -1412,6 +1412,7 @@ def _prepare_batch_discovery(
     idx: int,
     agent_id: str,
     result: _BatchStoreResult,
+    call_provenance: Optional[Dict[str, Any]] = None,
 ) -> _PreparedBatchDiscovery:
     """Validate and materialize one batch discovery."""
     if not isinstance(disc_data, dict):
@@ -1453,6 +1454,9 @@ def _prepare_batch_discovery(
 
     from src.knowledge_graph import tag_provenance_source as _tag_src
 
+    item_provenance = disc_data.get("provenance")
+    if not isinstance(item_provenance, dict):
+        item_provenance = {}
     discovery = DiscoveryNode(
         id=discovery_id,
         agent_id=agent_id,
@@ -1465,7 +1469,10 @@ def _prepare_batch_discovery(
         references_files=disc_data.get("related_files", []),
         confidence=confidence,
         provenance=_tag_src(
-            disc_data.get("provenance"), "explicit_store"
+            # The call's own capture (write-time label, S22 context with the
+            # runtime model) wins over anything an item supplies.
+            {**item_provenance, **(call_provenance or {})},
+            "explicit_store",
         ),
     )
     return _PreparedBatchDiscovery(
@@ -1522,11 +1529,12 @@ async def _process_batch_discovery(
     agent_id: str,
     arguments: Dict[str, Any],
     result: _BatchStoreResult,
+    call_provenance: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Process one item while isolating its errors from the rest of the batch."""
     try:
         prepared = _prepare_batch_discovery(
-            disc_data, idx, agent_id, result
+            disc_data, idx, agent_id, result, call_provenance
         )
         stored_item = await _persist_batch_discovery(
             prepared,
@@ -1598,6 +1606,10 @@ async def _handle_store_knowledge_graph_batch(
     try:
         graph = await get_knowledge_graph()
         result = _BatchStoreResult()
+        # One capture for the call, shared by every row it creates: the batch
+        # path used to record none, so its rows had no write-time label and no
+        # runtime model (review on #3454).
+        call_provenance, _chain = await _capture_store_provenance(arguments, agent_id)
         for idx, disc_data in enumerate(discoveries):
             await _process_batch_discovery(
                 disc_data,
@@ -1606,6 +1618,7 @@ async def _handle_store_knowledge_graph_batch(
                 agent_id,
                 arguments,
                 result,
+                call_provenance,
             )
         return _build_batch_store_response(arguments, discoveries, result)
     except Exception as error:
