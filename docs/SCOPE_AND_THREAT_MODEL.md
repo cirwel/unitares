@@ -234,8 +234,8 @@ them all arrive through agent-authored diffs. That is a second channel to the sa
 effect, and it is cheaper than runtime evasion: a monitored process does not need
 to fool the instrument if it can edit the instrument. The leverage is concrete —
 the `gap_suppress` cadence window downgraded 195 of 218 recorded pauses (89.4%) in
-the 2026-08-06 audit, so widening one constant disarms most of the enforcement
-surface in a one-line diff with a plausible performance rationale. **No instance of
+the 2026-08-06 audit, so under the enforce posture, widening one constant disarms most of the
+pause surface in a one-line diff with a plausible performance rationale. **No instance of
 this is known and nothing here implies intent; the claim is structural.** The
 control was a human merge gate for exactly these PRs: from 2026-09-27 the
 merge queue landed most PRs on their owning agent's `approved-to-merge`

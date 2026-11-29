@@ -1,0 +1,1 @@
+- **docs:** the evidence ledger's Pause delivery section now dates the 370+ delivered pauses to before 4.0.0 and states the `observe` default, and the threat model's `gap_suppress` sentence is scoped to the `enforce` posture. Wording only; no behavior changes.

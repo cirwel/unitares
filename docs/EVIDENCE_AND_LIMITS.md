@@ -236,7 +236,7 @@ present the task as a test.
 
 ### Pause delivery
 
-Governed pauses are delivered. The audit log holds 370+ `lifecycle_paused`
+Before UNITARES 4.0.0, governed pauses were delivered. The audit log holds 370+ `lifecycle_paused`
 events since April 2026, every one triggered by governance (energy-integrity
 imbalance, high-risk verdicts, CIRS oscillation and risk-ceiling checks, low
 basin) and none by an operator; 19 fell between 2026-08-09 and 2026-09-21, the
@@ -246,6 +246,10 @@ accounts for 41% of the events (queried 2026-10-21; retention starts
 of 218 recorded pause decisions (89.4%) before delivery; the current rate has
 not been re-measured. See
 [ledger rows 24, 27, and 28](ontology/eisv-proprioception-contract.md).
+Since 4.0.0 the default posture is observe: a recommended pause is recorded
+and the check-in proceeds, and a pause is applied only when the operator
+enables enforce. Authentication, archive state, existing pauses and loop
+cooldowns are enforced either way.
 Whether pausing changes outcomes is an open research question; answering it
 takes a governed-versus-ungoverned comparison.
 
