@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # pre-push-local.sh — fast diff-aware pre-push hook for unitares
 #
-# 1. Fails closed unless pushed ref(s) match checked-out HEAD on a clean working tree
+# 1. Peels pushed <lsha>^{commit} and fails closed unless pushed ref(s) match
+#    checked-out HEAD on a clean working tree (or are refs/tags/* on an ancestor
+#    of origin/master, which skip with 0 changed paths)
 # 2. Runs path-scoped scripts/dev/preflight.py (<2s on non-tool-surface diffs)
 # 3. Skips pytest smoke suite on docs-only pushes
 # 4. Skips pytest smoke suite on valid test-cache hit for the clean HEAD tree
@@ -21,6 +23,7 @@ fi
 
 HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || echo "")"
 HAS_NON_DELETE_REF=false
+ONLY_MERGED_TAGS=true
 if [[ "$HAD_STDIN" == true ]]; then
     if [[ -n "$STDIN" ]]; then
         while read -r lref lsha _rref _rsha; do
@@ -29,9 +32,26 @@ if [[ "$HAD_STDIN" == true ]]; then
                 continue
             fi
             HAS_NON_DELETE_REF=true
-            if [[ -z "$HEAD_SHA" || "$lsha" != "$HEAD_SHA" ]]; then
-                echo "❌ Pre-push refused: pushed ref $lref ($lsha) differs from checked-out HEAD (${HEAD_SHA:-unborn}). Check out the commit being pushed (or use git push --no-verify if intentional) so preflight and smoke tests validate the exact pushed tree." >&2
+            peeled_sha="$(git rev-parse --verify --quiet "${lsha}^{commit}" 2>/dev/null || echo "")"
+            if [[ -z "$peeled_sha" ]]; then
+                echo "❌ Pre-push refused: pushed ref $lref ($lsha) does not resolve to a valid commit." >&2
                 exit 1
+            fi
+            if [[ "$lref" == refs/tags/* ]]; then
+                if git merge-base --is-ancestor "$peeled_sha" origin/master 2>/dev/null; then
+                    continue
+                elif [[ -n "$HEAD_SHA" && "$peeled_sha" == "$HEAD_SHA" ]]; then
+                    ONLY_MERGED_TAGS=false
+                else
+                    echo "❌ Pre-push refused: pushed ref $lref ($lsha -> $peeled_sha) differs from checked-out HEAD (${HEAD_SHA:-unborn}) and is not an ancestor of origin/master. Check out the commit being pushed (or use git push --no-verify if intentional) so preflight and smoke tests validate the exact pushed tree." >&2
+                    exit 1
+                fi
+            else
+                ONLY_MERGED_TAGS=false
+                if [[ -z "$HEAD_SHA" || "$peeled_sha" != "$HEAD_SHA" ]]; then
+                    echo "❌ Pre-push refused: pushed ref $lref ($lsha) differs from checked-out HEAD (${HEAD_SHA:-unborn}). Check out the commit being pushed (or use git push --no-verify if intentional) so preflight and smoke tests validate the exact pushed tree." >&2
+                    exit 1
+                fi
             fi
         done <<< "$STDIN"
     fi
@@ -40,10 +60,18 @@ if [[ "$HAD_STDIN" == true ]]; then
         exit 0
     fi
 else
+    ONLY_MERGED_TAGS=false
     if [[ -z "$HEAD_SHA" ]]; then
         echo "❌ Pre-push refused: cannot resolve checked-out HEAD." >&2
         exit 1
     fi
+fi
+
+# Pushing only release/SDK tags pointing at already-merged origin/master commits:
+# 0 unmerged changed paths, skip working-tree preflight & smoke tests cleanly.
+if [[ "$ONLY_MERGED_TAGS" == true ]]; then
+    echo "⚡ Pre-push: tag(s) target origin/master ancestor (0 changed paths) — skipping preflight and smoke suite"
+    exit 0
 fi
 
 if ! DIRTY="$(git status --porcelain --untracked-files=normal 2>/dev/null)"; then

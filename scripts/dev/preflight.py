@@ -67,11 +67,20 @@ _ZERO_OID_RE = re.compile(r"^0+$")
 
 
 @dataclass
+class PushedTip:
+    ref: str
+    raw_oid: str
+    commit_oid: str
+    merged_tag: bool
+    diff: "DiffResolution"
+
+
+@dataclass
 class DiffResolution:
     paths: list[str]
     md_added_or_renamed: bool = False
     md_deleted: bool = False
-    pushed_tips: list[tuple[str, str, "DiffResolution"]] = field(default_factory=list)
+    pushed_tips: list[PushedTip] = field(default_factory=list)
 
     @property
     def md_topology_changed(self) -> bool:
@@ -127,26 +136,47 @@ def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
     )
 
 
-def _commit_exists(root: Path, oid: str) -> bool:
+def _peel_commit(root: Path, oid: str) -> str | None:
     if not oid or _ZERO_OID_RE.match(oid):
-        return False
-    return _git(root, "cat-file", "-e", f"{oid}^{{commit}}", check=False).returncode == 0
+        return None
+    proc = _git(root, "rev-parse", "--verify", "--quiet", f"{oid}^{{commit}}", check=False)
+    if proc.returncode != 0:
+        return None
+    peeled = proc.stdout.decode("utf-8", errors="replace").strip()
+    return peeled or None
+
+
+def _commit_exists(root: Path, oid: str) -> bool:
+    return _peel_commit(root, oid) is not None
+
+
+def _is_ancestor(root: Path, ancestor: str, descendant: str) -> bool:
+    return _git(root, "merge-base", "--is-ancestor", ancestor, descendant, check=False).returncode == 0
 
 
 def _resolve_base_ref(root: Path, requested_base: str | None) -> str:
-    candidates = [requested_base] if requested_base else ["origin/master", "master", "origin/main", "main"]
-    for ref in candidates:
-        if ref and _commit_exists(root, ref):
+    if requested_base is not None:
+        if not _commit_exists(root, requested_base):
+            raise ValueError(f"base ref {requested_base!r} does not resolve to a valid commit")
+        return requested_base
+    for ref in ("origin/master", "master", "origin/main", "main"):
+        if _commit_exists(root, ref):
             return ref
-    return requested_base or "origin/master"
+    raise ValueError("could not resolve default base ref (tried origin/master, master, origin/main, main)")
 
 
-def _merge_base(root: Path, base_ref: str, tip: str) -> str | None:
+def _merge_base(root: Path, base_ref: str, tip: str) -> str:
     proc = _git(root, "merge-base", base_ref, tip, check=False)
     if proc.returncode != 0:
-        return None
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(
+            f"git merge-base {base_ref} {tip} failed (exit {proc.returncode})"
+            + (f": {detail}" if detail else "")
+        )
     mb = proc.stdout.decode("utf-8", errors="replace").strip()
-    return mb or None
+    if not mb:
+        raise ValueError(f"git merge-base {base_ref} {tip} returned empty result")
+    return mb
 
 
 def _parse_name_status_z(raw: bytes) -> DiffResolution:
@@ -193,7 +223,11 @@ def _parse_name_status_z(raw: bytes) -> DiffResolution:
 def _diff_range(root: Path, left: str, right: str) -> DiffResolution:
     proc = _git(root, "diff", "--name-status", "-z", left, right, check=False)
     if proc.returncode != 0:
-        return DiffResolution(paths=[])
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(
+            f"git diff {left} {right} failed (exit {proc.returncode})"
+            + (f": {detail}" if detail else "")
+        )
     return _parse_name_status_z(proc.stdout)
 
 
@@ -217,27 +251,47 @@ def resolve_changed_paths(
         all_paths: set[str] = set()
         md_add_ren = False
         md_del = False
-        pushed_tips: list[tuple[str, str, DiffResolution]] = []
+        pushed_tips: list[PushedTip] = []
+        has_origin_master = _commit_exists(root, "origin/master")
         for raw_line in stdin_lines:
             line = raw_line.strip()
             if not line:
                 continue
             parts = line.split()
             if len(parts) < 4:
-                continue
+                raise ValueError(f"malformed pre-push ref line: {line!r}")
             lref, lsha, _rref, rsha = parts[:4]
             if _ZERO_OID_RE.match(lsha):
                 # Remote branch/tag deletion — nothing pushed to lint.
                 continue
-            if not _ZERO_OID_RE.match(rsha) and _commit_exists(root, rsha):
-                left = rsha
+            peeled_lsha = _peel_commit(root, lsha)
+            if peeled_lsha is None:
+                raise ValueError(
+                    f"pushed ref {lref} ({lsha}) does not resolve to a valid commit"
+                )
+            merged_tag = (
+                lref.startswith("refs/tags/")
+                and has_origin_master
+                and _is_ancestor(root, peeled_lsha, "origin/master")
+            )
+            if merged_tag:
+                sub = DiffResolution(paths=[])
             else:
-                left = _merge_base(root, base_ref, lsha) or base_ref
-            sub = _diff_range(root, left, lsha)
-            all_paths.update(sub.paths)
-            md_add_ren |= sub.md_added_or_renamed
-            md_del |= sub.md_deleted
-            pushed_tips.append((lref, lsha, sub))
+                peeled_rsha = None if _ZERO_OID_RE.match(rsha) else _peel_commit(root, rsha)
+                left = peeled_rsha if peeled_rsha is not None else _merge_base(root, base_ref, peeled_lsha)
+                sub = _diff_range(root, left, peeled_lsha)
+                all_paths.update(sub.paths)
+                md_add_ren |= sub.md_added_or_renamed
+                md_del |= sub.md_deleted
+            pushed_tips.append(
+                PushedTip(
+                    ref=lref,
+                    raw_oid=lsha,
+                    commit_oid=peeled_lsha,
+                    merged_tag=merged_tag,
+                    diff=sub,
+                )
+            )
         return DiffResolution(
             paths=sorted(all_paths),
             md_added_or_renamed=md_add_ren,
@@ -246,8 +300,6 @@ def resolve_changed_paths(
         )
 
     mb = _merge_base(root, base_ref, "HEAD")
-    if mb is None:
-        return DiffResolution(paths=[])
     return _diff_range(root, mb, "HEAD")
 
 
@@ -674,7 +726,7 @@ def _format_dirty_preview(porcelain_text: str, max_lines: int = 5) -> str:
 
 
 def run_pre_push_preflight(root: Path, diff: DiffResolution) -> int:
-    """Fail closed unless pushed refs match HEAD on a clean working tree, then run preflight."""
+    """Fail closed unless pushed refs match HEAD (or merged tags) on a clean working tree."""
     if not diff.pushed_tips:
         print("⚡ Preflight: no changed paths to check")
         return 0
@@ -686,16 +738,32 @@ def run_pre_push_preflight(root: Path, diff: DiffResolution) -> int:
         else ""
     )
 
-    for lref, lsha, _sub_diff in diff.pushed_tips:
-        if not head_oid or lsha != head_oid:
+    for tip in diff.pushed_tips:
+        if tip.ref.startswith("refs/tags/"):
+            if (head_oid and tip.commit_oid == head_oid) or tip.merged_tag:
+                continue
             print(
-                f"Pre-push refused: pushed ref {lref} ({lsha}) differs from checked-out HEAD "
+                f"Pre-push refused: pushed ref {tip.ref} ({tip.raw_oid} -> {tip.commit_oid}) "
+                f"differs from checked-out HEAD ({head_oid or 'detached/unborn'}) and is not an "
+                "ancestor of origin/master. Check out the commit being pushed (or use git push "
+                "--no-verify if intentional) so preflight and smoke tests validate the exact "
+                "pushed tree.",
+                file=sys.stderr,
+            )
+            return 1
+        if not head_oid or tip.commit_oid != head_oid:
+            print(
+                f"Pre-push refused: pushed ref {tip.ref} ({tip.raw_oid}) differs from checked-out HEAD "
                 f"({head_oid or 'detached/unborn'}). Check out the commit being pushed "
                 "(or use git push --no-verify if intentional) so preflight and smoke tests "
                 "validate the exact pushed tree.",
                 file=sys.stderr,
             )
             return 1
+
+    if all(tip.merged_tag for tip in diff.pushed_tips):
+        print("⚡ Preflight: no changed paths to check")
+        return 0
 
     dirty_proc = _git(root, "status", "--porcelain", "--untracked-files=normal", check=False)
     dirty_text = dirty_proc.stdout.decode("utf-8", errors="replace") if dirty_proc.returncode == 0 else ""
@@ -724,12 +792,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     root = args.repo.resolve()
     stdin_lines = sys.stdin.read().splitlines() if args.stdin_pre_push else None
-    diff = resolve_changed_paths(
-        root,
-        base=args.base,
-        stdin_lines=stdin_lines,
-        explicit_paths=args.paths,
-    )
+    try:
+        diff = resolve_changed_paths(
+            root,
+            base=args.base,
+            stdin_lines=stdin_lines,
+            explicit_paths=args.paths,
+        )
+    except ValueError as exc:
+        print(f"Pre-push/preflight refused: {exc}", file=sys.stderr)
+        return 1
 
     if args.docs_only_query:
         return 0 if is_docs_only_diff(diff.paths) else 1

@@ -22,7 +22,27 @@ if [ ! -e ".git" ]; then
 fi
 
 COMMON_DIR="$(git rev-parse --git-common-dir 2>/dev/null || echo ".git")"
-HOOKS_DIR="$COMMON_DIR/hooks"
+COMMON_ABS="$(cd "$COMMON_DIR" && pwd -P)"
+HOOKS_DIR="$COMMON_ABS/hooks"
+
+CUSTOM_HOOKS="$(git config --get core.hooksPath || true)"
+if [ -n "$CUSTOM_HOOKS" ]; then
+    EXPANDED_HOOKS="${CUSTOM_HOOKS/#\~/$HOME}"
+    if [ -d "$EXPANDED_HOOKS" ]; then
+        RESOLVED_CUSTOM="$(cd "$EXPANDED_HOOKS" && pwd -P)"
+    elif [ -d "$(dirname "$EXPANDED_HOOKS")" ]; then
+        RESOLVED_CUSTOM="$(cd "$(dirname "$EXPANDED_HOOKS")" && pwd -P)/$(basename "$EXPANDED_HOOKS")"
+    else
+        RESOLVED_CUSTOM="$EXPANDED_HOOKS"
+    fi
+    if [ "${RESOLVED_CUSTOM%/}" != "$HOOKS_DIR" ]; then
+        echo "❌ Error: git core.hooksPath is configured to '$CUSTOM_HOOKS'" >&2
+        echo "   core.hooksPath overrides $HOOKS_DIR, so hooks installed into .git/hooks would never run." >&2
+        echo "   Unset core.hooksPath or point it at '$HOOKS_DIR' before running install_git_hooks.sh." >&2
+        exit 1
+    fi
+fi
+
 mkdir -p "$HOOKS_DIR"
 
 # Install pre-commit hook

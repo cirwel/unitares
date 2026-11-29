@@ -153,10 +153,22 @@ def test_holder_alive_and_active_family_locks_detect_per_family_locks(repo, monk
         )
         assert rg.cmd_sweep(SimpleNamespace(reviewer=["codex"], quiet_minutes=0, dry_run=False, worktree=str(repo))) == 0
 
-    # Once released, lock file remains on disk as idle and is ignored by active_family_locks & holder_alive.
+    # Once released, pr-42-anthropic.lock is truncated to 0 bytes so active_family_locks skips it in O(1) stat()!
     assert fam_lock.path.exists()
-    assert rg.active_family_locks(42) == []
+    assert fam_lock.path.stat().st_size == 0
+    real_flock = rg.fcntl.flock
+    monkeypatch.setattr(rg.fcntl, "flock", lambda *a: pytest.fail("idle 0-byte family lock must not be probed with flock"))
+    try:
+        assert rg.active_family_locks(42) == []
+    finally:
+        monkeypatch.setattr(rg.fcntl, "flock", real_flock)
     assert not rg.review_lock("pr-42").holder_alive()
+
+    # Simulated SIGKILL orphan (st_size > 0 with no live flock holder) is cleaned up & truncated to 0!
+    fam_lock.path.write_text('{"family": "anthropic", "scope": "full"}')
+    assert fam_lock.path.stat().st_size > 0
+    assert rg.active_family_locks(42) == []
+    assert fam_lock.path.stat().st_size == 0
 
 
 def test_blocking_review_lock_polls_and_times_out_cleanly(repo):
@@ -446,6 +458,98 @@ def test_third_family_blocked_atomically_at_round_cap_and_single_cycle_grant(rep
     t_c1.join(timeout=5.0)
     t_c2.join(timeout=5.0)
     assert res == {"claude": 0, "codex": 0}
+
+
+def test_fresh_reruns_with_run_id_spend_third_cycle_and_block_fourth_cycle(repo, monkeypatch):
+    """After 2 completed anthropic+openai cycles on (head, key), concurrent --fresh
+    reruns of anthropic and openai must reserve Cycle 3 via unique run_id (not be
+    deduplicated against historical (head, key, family)), blocking a 4th cycle by google!
+    """
+    head = _git(repo, "rev-parse", "HEAD")
+    base = _git(repo, "rev-parse", "master")
+    key = rg.diff_key(base, head)
+
+    # 2 completed clean cycles of anthropic + openai on the exact same (head, key):
+    comments = [
+        _app_comment(_full_rec(key, "CLEAN", 0, False, "claude", head=head, base=base, review_id="hist-c1"),
+                     created_at="2026-11-28T00:01:00Z"),
+        _app_comment(_full_rec(key, "CLEAN", 0, False, "codex", head=head, base=base, review_id="hist-o1"),
+                     created_at="2026-11-28T00:01:10Z"),
+        _app_comment(_full_rec(key, "CLEAN", 0, False, "claude", head=head, base=base, review_id="hist-c2"),
+                     created_at="2026-11-28T00:02:00Z"),
+        _app_comment(_full_rec(key, "CLEAN", 0, False, "codex", head=head, base=base, review_id="hist-o2"),
+                     created_at="2026-11-28T00:02:10Z"),
+    ]
+
+    monkeypatch.setattr(rg, "_resolve", lambda a: (16, "o/r", key, "gemini/feature"))
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: [])
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: list(comments))
+    monkeypatch.setattr(rg, "read_native", lambda _r, _p, _k, _h, c: rg.NativeReview([], rounds=rg.codex_rounds(c, [], [])))
+
+    base_rounds = rg.pr_rounds("o/r", 16, key, head, comments)
+    assert base_rounds.count == 2 and base_rounds.spent == 2
+
+    two_running = threading.Barrier(2, timeout=5.0)
+    allow_exit = threading.Event()
+    posted_ids: list[str] = []
+
+    def fake_run_reviewer(reviewer, *a):
+        two_running.wait()
+        allow_exit.wait(timeout=5.0)
+        return "Fresh full rerun.\nVERDICT: CLEAN", "exit 0"
+
+    def fake_post_record(pr, rec, heading, text):
+        posted_ids.append(rec.review_id)
+        body = rg.render_body(rec, heading, text)
+        rec.text = body
+        comments.append(_app_comment(rec, text=text, created_at="2026-11-28T00:03:00Z"))
+
+    monkeypatch.setattr(rg, "run_reviewer", fake_run_reviewer)
+    monkeypatch.setattr(rg, "post_record", fake_post_record)
+
+    res: dict[str, int] = {}
+
+    def start_fresh(provider: str):
+        res[provider] = rg.cmd_review(
+            SimpleNamespace(base="master", budget=15, fresh=True, full=True, reviewer=provider)
+        )
+
+    t_claude = threading.Thread(target=start_fresh, args=("claude",))
+    t_codex = threading.Thread(target=start_fresh, args=("codex",))
+    t_claude.start()
+    t_codex.start()
+    try:
+        deadline = time.monotonic() + 3.0
+        active: list[dict] = []
+        while time.monotonic() < deadline:
+            active = rg.active_family_locks(16)
+            if len(active) == 2 and all(m.get("run_id") for m in active):
+                break
+            time.sleep(0.02)
+        assert {m["family"] for m in active} == {"anthropic", "openai"}
+        inflight_run_ids = {m["run_id"] for m in active}
+        assert len(inflight_run_ids) == 2
+
+        # Verify inflight_budget_rounds counts the active --fresh pair as Cycle 3 (spent == 3):
+        mid_rounds = rg.review_budget(rg.pr_rounds("o/r", 16, key, head, comments), 16, comments)
+        mid_rounds = rg.inflight_budget_rounds(mid_rounds, 16, "google", comments)
+        assert mid_rounds.count == 3 and mid_rounds.spent == 3
+
+        # Concurrent 3rd family (google) attempting to start Cycle 4 is blocked at ROUND_CAP!
+        rc_google = rg.cmd_review(
+            SimpleNamespace(base="master", budget=15, fresh=True, full=True, reviewer="antigravity")
+        )
+        assert rc_google == rg.UNREVIEWED
+    finally:
+        allow_exit.set()
+        t_claude.join(timeout=5.0)
+        t_codex.join(timeout=5.0)
+
+    assert res == {"claude": 0, "codex": 0}
+    # Posted records reuse the exact in-flight run_id -> zero double-counting during post-to-unlock transition!
+    assert set(posted_ids) == inflight_run_ids
+    final_rounds = rg.review_budget(rg.pr_rounds("o/r", 16, key, head, comments), 16, comments)
+    assert final_rounds.count == 3 and final_rounds.spent == 3
 
 
 def test_default_followup_slims_prompt_while_fresh_and_full_force_full_scope(repo, monkeypatch):

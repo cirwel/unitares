@@ -1173,6 +1173,7 @@ class CodexRounds:
     cycles: list[ReviewCycle] = field(default_factory=list)
     # Spending evidence only, also used to include unposted local reviews.
     runs: list[tuple[float, str, list[dict], str, str | None]] = field(default_factory=list)
+    completed_ids: set[str] = field(default_factory=set)
 
     def can_join(self, head: str, key: str, family: str | None) -> bool:
         return bool(self.cycles and self.cycles[-1].accepts(head, key, family))
@@ -1301,6 +1302,7 @@ def codex_rounds(comments: list[dict], reviews: list[dict], inline: list[dict],
     # Local/external complete runs carry explicit provenance. Receipts and
     # dispositions do not spend rounds; native receipts share the native head
     # identity so the same run is not counted again as a comment.
+    completed_ids: set[str] = set()
     for c in comments:
         if not trusted_review_comment(c):
             continue
@@ -1310,6 +1312,8 @@ def codex_rounds(comments: list[dict], reviews: list[dict], inline: list[dict],
             unknown_history = True
         if not rec or not rec.full() or rec.disposed or rec.verdict == "FAILED":
             continue
+        if rec.review_id:
+            completed_ids.add(rec.review_id)
         if rec.reviewer == "codex-native":
             seen(rec.head, c.get("created_at", ""), [], rec.original_key or rec.key)
             continue
@@ -1327,8 +1331,9 @@ def codex_rounds(comments: list[dict], reviews: list[dict], inline: list[dict],
             answered_at = max(answered_at, timestamp(c.get("created_at", "")))
             continue  # an answer to a round, never a run of its own
     if not runs:
-        return CodexRounds(unknown_history=unknown_history)
-    return count_review_cycles(list(runs.values()), unknown_history, answered_at)
+        return CodexRounds(unknown_history=unknown_history, completed_ids=completed_ids)
+    counted = count_review_cycles(list(runs.values()), unknown_history, answered_at)
+    return dc_replace(counted, completed_ids=completed_ids)
 
 
 # A finding's title leads with its label, after list or markup characters
@@ -1436,7 +1441,8 @@ def local_budget_rounds(rounds, cache: Path, pr: int, posted_ids: set[str]):
     # answers (its head, findings and whether it was answered) stays the one
     # the posted records describe.
     recount = count_review_cycles(runs, rounds.unknown_history)
-    return dc_replace(rounds, count=recount.count, cycles=recount.cycles, runs=recount.runs)
+    return dc_replace(rounds, count=recount.count, cycles=recount.cycles, runs=recount.runs,
+                      completed_ids=set(rounds.completed_ids) | {i for i in seen if i})
 
 
 def review_budget(rounds: CodexRounds, pr: int, comments: list[dict]) -> CodexRounds:
@@ -1445,12 +1451,17 @@ def review_budget(rounds: CodexRounds, pr: int, comments: list[dict]) -> CodexRo
         return rounds
     cache = Path(git("rev-parse", "--git-common-dir").strip()).resolve() / "local-reviews"
     posted_ids = {rec.review_id for c in comments if trusted_review_comment(c)
-                  if (rec := parse_record(c.get("body", ""))) and rec.scope == "full"}
-    return local_budget_rounds(rounds, cache, pr, posted_ids)
+                  if (rec := parse_record(c.get("body", ""))) and rec.scope == "full" and rec.review_id}
+    merged = dc_replace(rounds, completed_ids=set(rounds.completed_ids) | posted_ids)
+    result = local_budget_rounds(merged, cache, pr, posted_ids)
+    if result is merged and not posted_ids.difference(rounds.completed_ids):
+        return rounds
+    return result
 
 
 def inflight_budget_rounds(rounds: CodexRounds, pr: int,
-                           exclude_family: str | None = None) -> CodexRounds:
+                           exclude_family: str | None = None,
+                           comments: list[dict] | None = None) -> CodexRounds:
     """Reserve cycle budget across concurrent in-flight full-review families."""
     if not ROUND_CAP_ENABLED:
         return rounds
@@ -1472,9 +1483,16 @@ def inflight_budget_rounds(rounds: CodexRounds, pr: int,
         for extra_idx in range(rounds.count - len(rounds.cycles)):
             runs.insert(extra_idx, (0.1 * (extra_idx + 1), f"{extra_idx:040x}", [],
                                     f"prior-{extra_idx}", "openai"))
-    known = {(r_head, r_key, r_fam) for _, r_head, _, r_key, r_fam in runs}
+    seen_ids = set(rounds.completed_ids)
+    if comments:
+        seen_ids |= {
+            rec.review_id for c in comments if trusted_review_comment(c)
+            if (rec := parse_record(c.get("body", ""))) and rec.scope == "full" and rec.review_id
+        }
+    legacy_known = {(r_head, r_key, r_fam) for _, r_head, _, r_key, r_fam in runs}
+    floor_ts = max((r[0] for r in runs), default=0.0)
     added = False
-    for meta in active:
+    for offset, meta in enumerate(active, 1):
         if meta.get("scope") != "full":
             continue
         fam = meta.get("family")
@@ -1482,17 +1500,27 @@ def inflight_budget_rounds(rounds: CodexRounds, pr: int,
             continue
         m_head = str(meta.get("head") or "")
         m_key = str(meta.get("key") or "")
-        if not m_head or (m_head, m_key, fam) in known:
+        if not m_head:
             continue
-        when = meta.get("started_at")
-        when = float(when) if isinstance(when, (int, float)) and when > 0 else time.time()
+        run_id = str(meta.get("run_id") or "")
+        if run_id:
+            if run_id in seen_ids:
+                continue
+            seen_ids.add(run_id)
+        else:
+            if (m_head, m_key, fam) in legacy_known:
+                continue
+            legacy_known.add((m_head, m_key, fam))
+        raw_when = meta.get("started_at")
+        when = float(raw_when) if isinstance(raw_when, (int, float)) and raw_when > 0 else time.time()
+        when = max(when, floor_ts + offset * 1e-6)
         runs.append((when, m_head, [], m_key, fam))
-        known.add((m_head, m_key, fam))
         added = True
     if not added:
         return rounds
     recount = count_review_cycles(runs, rounds.unknown_history)
-    return dc_replace(rounds, count=recount.count, cycles=recount.cycles, runs=recount.runs)
+    return dc_replace(rounds, count=recount.count, cycles=recount.cycles,
+                      runs=recount.runs, completed_ids=seen_ids)
 
 
 CYCLE_GRANT_MARKER = "unitares-review-cycle v1"
@@ -3422,11 +3450,19 @@ def active_family_locks(pr: int) -> list[dict]:
         if not family_hint:
             continue
         try:
+            if path.stat().st_size == 0:
+                continue
             fd = os.open(path, os.O_RDWR)
         except OSError:
             continue
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Orphaned non-empty lock file from an abrupt SIGKILL: truncate to 0
+            # while holding the probe lock so future calls skip in O(1) stat().
+            try:
+                os.ftruncate(fd, 0)
+            except OSError:
+                pass
         except BlockingIOError:
             try:
                 raw = os.pread(fd, 65536, 0).decode("utf-8", errors="replace").strip()
@@ -3462,6 +3498,7 @@ class review_lock:
         self.path = common / "review-gate" / f"{key}.lock"
         self.held = False
         self._fd = None
+        self._wrote_meta = False
 
     def _try(self) -> int | None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -3470,6 +3507,13 @@ class review_lock:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return fd
         except BlockingIOError:
+            if not self.blocking:
+                time.sleep(0.005)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return fd
+                except BlockingIOError:
+                    pass
             os.close(fd)
             return None
 
@@ -3482,6 +3526,7 @@ class review_lock:
         view = memoryview(payload)
         while view:
             view = view[os.write(self._fd, view):]
+        self._wrote_meta = True
 
     def holder_alive(self) -> bool:
         if self.held:
@@ -3506,13 +3551,26 @@ class review_lock:
                 time.sleep(min(0.1, remaining))
                 self._fd = self._try()
         self.held = self._fd is not None
+        if self.held and self._fd is not None and re.match(r"^pr-\d+-", self.key):
+            try:
+                if os.fstat(self._fd).st_size == 0:
+                    os.write(self._fd, b"{}")
+                    self._wrote_meta = True
+            except OSError:
+                pass
         return self
 
     def __exit__(self, *exc):
         if self._fd is not None:
+            if self.held and (self._wrote_meta or re.match(r"^pr-\d+-", self.key)):
+                try:
+                    os.ftruncate(self._fd, 0)
+                except OSError:
+                    pass
             os.close(self._fd)
             self._fd = None
             self.held = False
+            self._wrote_meta = False
 
 
 _REVIEW_LOCK_CLASS = review_lock
@@ -3673,7 +3731,7 @@ def cmd_review(args) -> int:
                                         elif req_family and req_family not in req_authors and req_family not in anchor_independent:
                                             try:
                                                 pre_rounds = review_budget(pr_rounds(repo, pr, key, head, comments), pr, comments)
-                                                pre_rounds = inflight_budget_rounds(pre_rounds, pr, req_family)
+                                                pre_rounds = inflight_budget_rounds(pre_rounds, pr, req_family, comments)
                                             except (ValueError, OSError, subprocess.SubprocessError):
                                                 pre_rounds = None
                                             if (pre_rounds is not None and not pre_rounds.unknown_history
@@ -3688,8 +3746,11 @@ def cmd_review(args) -> int:
                                         if trusted_review_comment(c)
                                         and parse_record(c.get("body", "")))
                                     args.followup_reviews += "\n\n" + "\n\n".join(r.text for r in snapshot.records)
+                                    run_id = uuid.uuid4().hex
+                                    args._review_run_id = run_id
                                     if hasattr(candidate_exec, "write_meta"):
                                         candidate_exec.write_meta({
+                                            "run_id": run_id,
                                             "head": head, "key": key, "family": family,
                                             "reviewer": reviewer, "scope": "fix",
                                             "started_at": time.time(), "pid": os.getpid(),
@@ -3704,7 +3765,7 @@ def cmd_review(args) -> int:
                                 rounds = pr_rounds(repo, pr, key, head, comments)
                                 try:
                                     rounds = review_budget(rounds, pr, comments)
-                                    rounds = inflight_budget_rounds(rounds, pr, family)
+                                    rounds = inflight_budget_rounds(rounds, pr, family, comments)
                                 except (ValueError, OSError, subprocess.SubprocessError) as exc:
                                     print(f"[review] UNREVIEWED: {exc}")
                                     return UNREVIEWED
@@ -3766,8 +3827,11 @@ def cmd_review(args) -> int:
                                     scope_kind = "full"
                                     use_native = bool(native and reviewer == "codex" and not args.reviewer and not args.fresh and not force_full)
                                     action = ("full", use_native)
+                                run_id = uuid.uuid4().hex
+                                args._review_run_id = run_id
                                 if hasattr(candidate_exec, "write_meta"):
                                     candidate_exec.write_meta({
+                                        "run_id": run_id,
                                         "head": head, "key": key, "family": family,
                                         "reviewer": reviewer, "scope": scope_kind,
                                         "started_at": time.time(), "pid": os.getpid(),
@@ -4211,7 +4275,7 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
     out_dir = Path(CACHE_DIR) / key / reviewer
     out_dir.mkdir(parents=True, exist_ok=True)
     diff_path = (out_dir / "diff.txt").resolve()
-    review_run_id = uuid.uuid4().hex  # every actual invocation is a distinct review run
+    review_run_id = getattr(args, "_review_run_id", None) or uuid.uuid4().hex  # every actual invocation is a distinct review run
     reviewed_head_oid = git("rev-parse", "HEAD").strip()
     reviewed_base_oid = git("rev-parse", args.base).strip()
     if diff_key(reviewed_base_oid, reviewed_head_oid) != key:
