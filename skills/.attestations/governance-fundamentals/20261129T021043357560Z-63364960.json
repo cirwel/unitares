@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-fundamentals",
-  "verified_at": "2026-11-29T01:50:32Z",
+  "verified_at": "2026-11-29T02:10:43Z",
   "verified_date": "2026-11-29",
-  "verifier": "gemini-4-carbon (verified monitor_decision CIRS hard_block cause attribution and verdicts-and-margin oscillation note)",
+  "verifier": "gemini-4-carbon (verified monitor_decision CIRS hard_block cause attribution, governance_monitor warmup resonance exemption, and verdicts-and-margin oscillation note)",
   "source_digests": {
     "unitares/config/governance_config.py": "6112deea9bd0c7e9",
     "unitares/docs/EISV_COMPUTATION.md": "95d7d8a248ee2c31",
@@ -21,7 +21,7 @@
     "unitares/src/confidence.py": "dbdcb394613325fd",
     "unitares/src/eisv_telemetry.py": "4c86d7dfbb76fe86",
     "unitares/src/governance_glossary.py": "9cf70dff34b9b593",
-    "unitares/src/governance_monitor.py": "06f64f6c5e944b2e",
+    "unitares/src/governance_monitor.py": "b437d1732b1a99f9",
     "unitares/src/mcp_handlers/dialectic/enforcement.py": "ca82f85aba03b159",
     "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
     "unitares/src/mcp_handlers/middleware/envelope_step.py": "b29ee309a24eee2b",
@@ -40,6 +40,9 @@
   "superseded_digests": {
     "unitares/skills/governance-fundamentals/references/verdicts-and-margin.md": [
       "6ffe4b19b1537c52"
+    ],
+    "unitares/src/governance_monitor.py": [
+      "06f64f6c5e944b2e"
     ],
     "unitares/src/monitor_decision.py": [
       "059d229f8f3a3f90"
