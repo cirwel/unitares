@@ -149,10 +149,10 @@ veto by removing the label.
   The `detection-record` check validates the lines on every PR and re-runs
   when the body is edited, with the same code-fence and block-quote rule.
   A line never closes a finding. Deployment tooling reads the lines from the
-  commits the live server runs and links each finding to its deployed fix;
-  closing it as `fix_verified` still needs an observed effect, recorded by
-  whoever observed it. The merge queue does not copy these lines into the
-  squash commit yet, so until it does they exist only in the PR body.
+  merged PR body and links each finding to its fix once the PR's merge commit
+  is in the live build; closing it as `fix_verified` still needs an observed
+  effect, recorded by whoever observed it. A body edited after its merge is
+  ignored, so add or correct finding lines before the PR merges.
 - <a id="branch-ownership"></a>**A PR branch belongs to its delivery owner.**
   The opening session is the
   initial delivery owner; a completed handover or adoption transfers delivery

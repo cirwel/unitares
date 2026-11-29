@@ -31,10 +31,10 @@ acts on, one line each:
     Addresses-finding: <discovery id>    this PR fixes part of it
 
 The id is the finding's ISO-time discovery id. The same id may not appear
-under both. The merge queue copies these lines into the squash commit, and the
-operator's deployment tooling reads them from the commits the live server
-runs to link each finding to its deployed fix. A line never closes a finding:
-closing it as fix_verified still needs an observed effect.
+under both. Deployment tooling reads the lines from the merged PR body (a body
+edited after its merge is ignored) and links each finding to its fix once the
+merge commit is in the live build. A line never closes a finding: closing it
+as fix_verified still needs an observed effect.
 
 Usage: check_detection_record.py [--body-file FILE]   (default: $PR_BODY, else stdin)
 Exit 0 when the PR is not a fix or its block is complete and every finding
