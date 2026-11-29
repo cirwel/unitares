@@ -912,6 +912,7 @@ async def ensure_agent_persisted(
                 agent_id=agent_uuid,
                 api_key="",
                 status="active",
+                label=label,
                 parent_agent_id=parent_agent_id,
                 spawn_reason=spawn_reason,
                 thread_id=thread_id,

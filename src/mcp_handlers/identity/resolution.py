@@ -1997,20 +1997,26 @@ async def resolve_session_identity(
             # mint that skipped PATH 1/2): binding it to this new uuid would
             # either record a mapping the resolver never uses or diverge Redis
             # from the durable PG session row.
+            from .shared import make_client_session_id
             from .stable_session import classify as _csid_kind
             from .stable_session import verifies_for as _csid_verifies
 
+            _effective_mint_key = (
+                make_client_session_id(agent_uuid)
+                if str(session_key or "").startswith("oauth:")
+                else session_key
+            )
             _foreign_stable_mint = (
-                (_csid_kind(session_key) == "keyed" and not _csid_verifies(session_key, agent_uuid))
+                (_csid_kind(_effective_mint_key) == "keyed" and not _csid_verifies(_effective_mint_key, agent_uuid))
                 or (
-                    _csid_kind(session_key) == "legacy"
-                    and session_key != f"agent-{str(agent_uuid).lower()[:12]}"
+                    _csid_kind(_effective_mint_key) == "legacy"
+                    and _effective_mint_key != f"agent-{str(agent_uuid).lower()[:12]}"
                 )
             )
             _pg_mint_conflict = False
             if force_new and not _foreign_stable_mint:
                 try:
-                    _existing_pg_sess = await db.get_session(session_key)
+                    _existing_pg_sess = await db.get_session(_effective_mint_key)
                     _existing_pg_owner = (
                         getattr(_existing_pg_sess, "agent_id", None)
                         if _existing_pg_sess
@@ -2024,7 +2030,7 @@ async def resolve_session_identity(
             identity = await db.get_identity(agent_uuid) if _bind_mint_key else None
             if identity:
                 await db.create_session(
-                    session_id=session_key,
+                    session_id=_effective_mint_key,
                     identity_id=identity.identity_id,
                     expires_at=datetime.now() + timedelta(hours=GovernanceConfig.SESSION_TTL_HOURS),
                     client_type="mcp",
@@ -2036,7 +2042,8 @@ async def resolve_session_identity(
             # existing live binding for the same session_key (S21-a).
             if _bind_mint_key:
                 await _cache_session(
-                    session_key, agent_uuid, display_agent_id=agent_id,
+                    _effective_mint_key, agent_uuid, display_agent_id=agent_id,
+                    label=label,
                     spawn_reason=spawn_reason,
                     mint_guard=True,
                 )
@@ -2079,7 +2086,8 @@ async def resolve_session_identity(
 
     _own_lazy_key = make_client_session_id(agent_uuid)
     _foreign_stable_session = (
-        (_csid_kind(session_key) == "keyed" and not _csid_verifies(session_key, agent_uuid))
+        str(session_key or "").startswith("oauth:")
+        or (_csid_kind(session_key) == "keyed" and not _csid_verifies(session_key, agent_uuid))
         or (
             _csid_kind(session_key) == "legacy"
             and session_key != f"agent-{str(agent_uuid).lower()[:12]}"

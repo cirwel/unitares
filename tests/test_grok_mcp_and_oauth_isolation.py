@@ -314,6 +314,7 @@ async def test_two_fresh_oauth_onboards_get_distinct_threads_and_never_bind_shar
     )
 
     from src.mcp_handlers.identity import persistence as id_persistence
+    from src.mcp_handlers.identity import resolution as id_resolution
 
     identities_by_uuid: dict[str, SimpleNamespace] = {}
     agents_by_uuid: dict[str, dict] = {}
@@ -357,6 +358,7 @@ async def test_two_fresh_oauth_onboards_get_distinct_threads_and_never_bind_shar
     try:
         with patch.object(handlers, "get_db", return_value=db), \
              patch.object(id_persistence, "get_db", return_value=db), \
+             patch.object(id_resolution, "get_db", return_value=db), \
              patch("src.mcp_handlers.shared.get_mcp_server", return_value=srv), \
              patch.object(id_persistence, "mcp_server", srv), \
              patch.object(handlers, "_perform_session_bind", AsyncMock(return_value=True)), \
@@ -365,31 +367,49 @@ async def test_two_fresh_oauth_onboards_get_distinct_threads_and_never_bind_shar
              patch.object(handlers, "_get_recorded_onboard_provenance", AsyncMock(return_value=(None, None))):
             r1 = await handlers.handle_onboard_v2({"force_new": True, "model_type": "claude-opus-5-5"})
             r2 = await handlers.handle_onboard_v2({"force_new": True, "model_type": "grok-4"})
+            r_bare = await handlers.handle_onboard_v2({"resume": False, "model_type": "grok-4"})
+            lazy = await id_resolution.resolve_session_identity(
+                "oauth:grok-web-connector",
+                persist=False,
+                force_new=True,
+                model_type="grok-4",
+            )
+            lazy_csid = id_shared.make_client_session_id(lazy["agent_uuid"])
+            await id_persistence.ensure_agent_persisted(
+                lazy["agent_uuid"], lazy_csid, thread_id="t-lazy-oauth", thread_position=1
+            )
     finally:
         reset_csid_transport_injected(csid_tok)
         reset_session_signals(sig_tok)
 
     p1 = json.loads(r1[0].text)
     p2 = json.loads(r2[0].text)
-    assert p1["success"] is True and p2["success"] is True
-    assert p1["client_session_id"] and p2["client_session_id"]
+    p_bare = json.loads(r_bare[0].text)
+    assert p_bare["status"] == "lineage_declaration_required"
+    for p in (p1, p2):
+        assert p["success"] is True
+        assert p["client_session_id"]
+        assert p["continuity_token"]
     assert p1["client_session_id"] != p2["client_session_id"]
-    assert p1["continuity_token"] and p2["continuity_token"]
 
-    assert len(sessions_by_key) == 2
-    (sk1, info1), (sk2, info2) = sessions_by_key
-    assert not sk1.startswith(("oauth:", "oauth-mint:"))
-    assert not sk2.startswith(("oauth:", "oauth-mint:"))
-    tid1 = agents_by_uuid[p1["uuid"]]["thread_id"]
-    tid2 = agents_by_uuid[p2["uuid"]]["thread_id"]
-    assert tid1 and tid2 and tid1 != tid2, "two OAuth chats must not share one thread_id"
+    assert len(sessions_by_key) == 3
+    for sk, _ in sessions_by_key:
+        assert not sk.startswith(("oauth:", "oauth-mint:", "oauth-thread:"))
+    tids = [agents_by_uuid[p["uuid"]]["thread_id"] for p in (p1, p2)]
+    assert all(tids) and len(set(tids)) == 2, "OAuth chats must not share one thread_id"
     assert all(not k.startswith(("oauth:", "oauth-mint:")) for k in id_shared._session_identities)
 
-    # Durable core.identities metadata AND client_info preserve generated public_agent_id and label!
-    for payload, info in ((p1, info1), (p2, info2)):
-        uid = payload["uuid"]
+    # Durable core.agents.label AND core.identities.metadata preserve generated public_agent_id and label
+    # on BOTH resolve_session_identity(persist=True) and resolve_session_identity(persist=False)+ensure_agent_persisted!
+    checked = [
+        (p1["uuid"], p1["agent_id"], sessions_by_key[0][1]),
+        (p2["uuid"], p2["agent_id"], sessions_by_key[1][1]),
+        (lazy["agent_uuid"], lazy["agent_id"], sessions_by_key[2][1]),
+    ]
+    for uid, expected_agent_id, info in checked:
         meta = identities_by_uuid[uid].metadata
-        assert meta.get("public_agent_id") == payload["agent_id"]
+        assert meta.get("public_agent_id") == expected_agent_id
         assert meta.get("public_agent_id") != uid
         assert meta.get("label"), meta
-        assert info.get("public_agent_id") == payload["agent_id"]
+        assert agents_by_uuid[uid].get("label") == meta.get("label")
+        assert (info.get("public_agent_id") or info.get("agent_id")) == expected_agent_id
