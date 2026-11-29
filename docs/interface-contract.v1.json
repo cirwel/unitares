@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "123e94cc3d477e17202d7ff187dbd0b43cf494392528ac47e6a19021cafa4e78",
+  "surface_sha256": "91ff76ae90fe539e8eda7910502d177fba7acfb2556c442e941163c27a51a163",
   "capabilities": [
     {
       "name": "start_session",
@@ -70,7 +70,7 @@
       "name": "store_finding",
       "implementation": "knowledge",
       "kind": "workflow_alias",
-      "input_schema_sha256": "4217df4470d0b7c35163c4f2c5b8ad410c4a5a6a6cb65360515bf3678b1c1e06",
+      "input_schema_sha256": "b9e93f076d28465c117bd062f4dc93533aad43ed02fca547c9927d9f0b302395",
       "transport_names": {
         "mcp_streamable_http": "store_finding",
         "rest_v1_tools": "store_finding",

@@ -386,6 +386,9 @@ ALIAS_SCHEMA_PROPERTY_OVERRIDES = {
                 "elaboration, supersedes."
             ),
         },
+        "supersedes": {
+            "description": "ID of an older finding this one replaces.",
+        },
         "task_label": {"description": "Optional readable label for the bounded task."},
         "task_outcome": {"description": "Optional outcome label for the bounded task."},
         "memory_context": {

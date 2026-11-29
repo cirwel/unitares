@@ -1,15 +1,15 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "knowledge-graph",
-  "verified_at": "2026-11-29T01:03:24Z",
+  "verified_at": "2026-11-29T02:15:17Z",
   "verified_date": "2026-11-29",
-  "verifier": "gemini-4-neon-xhigh (verified store_finding supersedes wire schema + consolidated observe refusal + SKILL.md note)",
+  "verifier": "gemini-4-neon-xhigh (0f4b42f4): re-verified knowledge-graph skill against store_finding supersedes description override in src/alias_schema.py",
   "source_digests": {
     "unitares/db/postgres/migrations/074_knowledge_change_notices.sql": "af3d714755d077d4",
     "unitares/db/postgres/migrations/085_knowledge_notice_actor_and_chain_index.sql": "5ca440873e255e47",
     "unitares/skills/knowledge-graph/references/authority-and-synthesis.md": "0476d1f5cf606699",
     "unitares/skills/knowledge-graph/references/search-and-notices.md": "8fcac871695ef381",
-    "unitares/src/alias_schema.py": "9c541a90905e13cc",
+    "unitares/src/alias_schema.py": "e02fef7ae1543831",
     "unitares/src/db/mixins/knowledge_graph.py": "1fca58a3936891f0",
     "unitares/src/knowledge_authority.py": "e265e82153d9d911",
     "unitares/src/knowledge_graph.py": "3e0304cb7681a941",
