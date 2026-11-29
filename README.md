@@ -104,10 +104,10 @@ them, and a superseded claim links forward to its replacement.
 
 Two instruments work on that record:
 
-- **EISV** runs on each check-in (whether from agent-authored `sync_state`
-  milestone calls or host lifecycle hooks), while search, findings, reviews,
-  and edit leases operate directly. It summarizes behavioral observations over
-  time and returns state feedback and a policy recommendation
+- **EISV** runs on each successful fresh check-in (whether from agent-authored
+  `sync_state` milestone calls or host lifecycle hooks), while search, findings,
+  reviews, and edit leases operate directly. It summarizes behavioral
+  observations over time and returns state feedback and a policy recommendation
   ([computation contract](docs/EISV_COMPUTATION.md#role-runtime-and-evidence)).
   The project calls this **Digital proprioception**: it gives an agent
   runtime [proprioception](docs/ontology/eisv-proprioception-contract.md), a

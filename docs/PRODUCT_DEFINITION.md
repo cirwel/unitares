@@ -99,7 +99,7 @@ a new process:
 Search, findings, structured review, outcome recording, and coordination leases
 operate directly; agents are guided to call `sync_state` only at meaningful
 milestones when holding a judgment the substrate cannot infer, while EISV
-evaluates every check-in received (including hook or adapter check-ins). Check-ins return an EISV behavioral state estimate and preserve the policy
+evaluates every successful fresh check-in (including hook or adapter check-ins). Check-ins return an EISV behavioral state estimate and preserve the policy
 engine's raw recommendation under `policy_evaluation`. The default
 `UNITARES_POLICY_ACTUATION=observe` posture projects a recommended pause into
 non-coercive guidance: it creates no lifecycle hold and blocks no write.
