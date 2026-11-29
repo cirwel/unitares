@@ -35,7 +35,11 @@ Transport adapters can report values with the following headers:
 The same shape can ride the public `provenance_context.runtime_provenance`
 slot for hook/adapter check-ins, and a top-level `runtime_provenance` argument
 on knowledge-graph creation (`knowledge` `store`, `store_finding`,
-`leave_note`), which persists it in the row's `provenance.s22_context`. Edits
+`leave_note`), which persists it in the row's `provenance.s22_context`.
+Only the call's own top-level argument counts: a `runtime_provenance`,
+`execution_scope` or `subagent_type` inside a `kwargs` wrapper is dropped
+before the wrapper is merged, so it can neither override a harness stamp nor
+stand in for one. Edits
 do not re-record it, so a row keeps the model that created it. A write made
 inside a subagent also carries `execution_scope="subagent"` and
 `subagent_type`: the row is attributed to the driver identity whose session it

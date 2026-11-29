@@ -204,6 +204,44 @@ def unwrapped_views(
     return [unwrapped_view(arguments, level) for level in range(depth + 1)]
 
 
+# A call's runtime provenance (and the subagent marker) is taken from its own
+# top-level arguments only: that is where a harness adapter stamps it (the
+# governance plugin's pre-governance-call hook, after removing any copy the
+# caller put there). A copy inside a kwargs wrapper is dropped before the
+# wrapper is merged, so it can neither override the stamp nor stand in for one.
+_TOP_LEVEL_ONLY_PROVENANCE_KEYS = (
+    "runtime_provenance", "model_provenance", "execution_scope", "subagent_type",
+)
+
+
+def _drop_wrapped_provenance(wrapped: Dict[str, Any], _depth: int = 0) -> None:
+    """Remove top-level-only provenance from a kwargs wrapper in place,
+    including from wrappers nested inside it (dict or JSON-object string)."""
+    for key in _TOP_LEVEL_ONLY_PROVENANCE_KEYS:
+        wrapped.pop(key, None)
+    context = wrapped.get("provenance_context")
+    if isinstance(context, dict):
+        wrapped["provenance_context"] = {
+            key: value for key, value in context.items()
+            if key not in _TOP_LEVEL_ONLY_PROVENANCE_KEYS
+        }
+    if _depth >= _RESERVED_KEY_KWARGS_DEPTH or "kwargs" not in wrapped:
+        return
+    inner = wrapped["kwargs"]
+    if isinstance(inner, dict):
+        inner = dict(inner)
+        _drop_wrapped_provenance(inner, _depth + 1)
+        wrapped["kwargs"] = inner
+    elif isinstance(inner, str):
+        try:
+            parsed = json.loads(inner)
+        except _JSON_KWARGS_ERRORS:
+            return
+        if isinstance(parsed, dict):
+            _drop_wrapped_provenance(parsed, _depth + 1)
+            wrapped["kwargs"] = json.dumps(parsed)
+
+
 async def unwrap_kwargs(name: str, arguments: Dict[str, Any], ctx) -> Any:
     """Handle MCP clients that wrap arguments in kwargs."""
     if "kwargs" in arguments:
@@ -212,12 +250,15 @@ async def unwrap_kwargs(name: str, arguments: Dict[str, Any], ctx) -> Any:
             try:
                 kwargs_parsed = json.loads(kwargs_val)
                 if isinstance(kwargs_parsed, dict):
+                    _drop_wrapped_provenance(kwargs_parsed)
                     del arguments["kwargs"]
                     arguments.update(kwargs_parsed)
                     logger.info(f"[DISPATCH_KWARGS] Unwrapped from string: {list(kwargs_parsed.keys())}")
             except _JSON_KWARGS_ERRORS as e:
                 logger.warning(f"Failed to parse kwargs string: {e}")
         elif isinstance(kwargs_val, dict):
+            kwargs_val = dict(kwargs_val)
+            _drop_wrapped_provenance(kwargs_val)
             del arguments["kwargs"]
             arguments.update(kwargs_val)
             logger.info(f"[DISPATCH_KWARGS] Unwrapped from dict: {list(kwargs_val.keys())}")

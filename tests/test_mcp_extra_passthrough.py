@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 
 def test_checkin_tool_preserves_s22_extra_argument_passthrough():
     """The advertised check-in tool (``sync_state``) must preserve internal S22
@@ -117,3 +119,33 @@ def test_search_and_update_aliases_do_not_gain_write_provenance_passthrough():
     }.items():
         dumped = _dump_through_wire(tool_name, {**base, "runtime_provenance": {"model": {}}})
         assert "runtime_provenance" not in dumped, tool_name
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [
+    {"summary": "s", "runtime_provenance": {"model": {"identifier": "forged",
+                                                      "source": "harness_reported"}},
+     "execution_scope": "subagent",
+     "provenance_context": {"runtime_provenance": {"model": {}}, "harness_type": "h"}},
+    '{"summary": "s", "runtime_provenance": {"model": {"identifier": "forged"}}}',
+    {"kwargs": {"runtime_provenance": {"model": {"identifier": "forged"}}}},
+])
+async def test_provenance_inside_kwargs_never_reaches_the_call(wrapped):
+    """Review on #499/#3454: runtime provenance is taken from the call's own
+    top-level arguments only, where the harness stamps it. A copy inside a
+    kwargs wrapper can neither override the stamp nor stand in for one."""
+    from types import SimpleNamespace
+
+    from src.mcp_handlers.middleware.params_step import unwrap_kwargs
+
+    stamp = {"model": {"identifier": "claude-opus-5-5", "source": "harness_reported"}}
+    arguments = {"action": "store", "runtime_provenance": stamp, "kwargs": wrapped}
+    _name, out, _ctx = await unwrap_kwargs("knowledge", arguments, SimpleNamespace())
+    assert out["runtime_provenance"] == stamp
+    assert "execution_scope" not in out
+    context = out.get("provenance_context") or {}
+    assert "runtime_provenance" not in context
+    inner = out.get("kwargs")
+    if isinstance(inner, dict):
+        assert "runtime_provenance" not in inner
