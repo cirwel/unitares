@@ -826,19 +826,17 @@ load_review_policy  # likewise for auth_path
 # So once the tick has run PR_QUEUE_DECLARED_DEADLINE_SEC seconds (default
 # 120) this step starts no further draft and leaves the rest for the next
 # tick. It always works at least one, so the reads before it can never starve
-# the step outright. Drafts with no declaration on record come first, because
-# their pin window is running. Within each group the draft worked longest ago
-# goes first (DECLARED_TURNS_FILE records when each was last worked), so every
-# draft gets a turn whatever it was told, and a long list is worked through
-# over a few ticks.
+# the step outright. The draft worked longest ago goes first
+# (DECLARED_TURNS_FILE records when each was last worked; a new one has never
+# been worked, so it leads, while its pin window runs). Each draft worked goes
+# to the back whatever it was told, so none can hold the turn and a long list is
+# worked through over a few ticks.
 READY_STATE_FILE="$STATE_FILE.declared"
 DECLARED_DEADLINE_SEC="${PR_QUEUE_DECLARED_DEADLINE_SEC:-120}"
 case "$DECLARED_DEADLINE_SEC" in
   ''|*[!0-9]*) log "PR_QUEUE_DECLARED_DEADLINE_SEC must be a whole number of seconds; nothing done"; exit 1 ;;
 esac
 DECLARED_TURNS_FILE="$STATE_FILE.declared-turns"
-declared_seen=$(awk '{ print $1 }' "$READY_STATE_FILE" 2>/dev/null | grep -E '^[0-9]+$' | sort -un | paste -sd, -) \
-  || declared_seen=""
 # "<pr> <epoch seconds>" per line, the last line per PR winning; an unreadable
 # or missing file only means every draft looks unworked, which is fair.
 declared_turns=$(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ { t[$1] = $2 }
@@ -850,11 +848,9 @@ if [ "$DRY_RUN" != "1" ] && [ "$declared_turns" != "{}" ]; then
   jq -r 'to_entries[] | "\(.key) \(.value)"' <<<"$declared_turns" >"$DECLARED_TURNS_FILE.tmp" 2>/dev/null \
     && mv "$DECLARED_TURNS_FILE.tmp" "$DECLARED_TURNS_FILE" 2>/dev/null || true
 fi
-declared=$(q -c --arg b "$BASE" --arg r "$READY_LABEL" \
-  --argjson seen "[$declared_seen]" --argjson turns "$declared_turns" '
+declared=$(q -c --arg b "$BASE" --arg r "$READY_LABEL" --argjson turns "$declared_turns" '
   map(select(.baseRefName == $b and labelled($r)))
-  | sort_by([(.number as $n | $seen | index($n) | if . == null then 0 else 1 end),
-             ($turns[.number | tostring] // 0)])
+  | sort_by($turns[.number | tostring] // 0)
   | .[]' <<<"$prs") \
   || { log "could not read the declared drafts; nothing done"; exit 1; }
 declared_deferred=0

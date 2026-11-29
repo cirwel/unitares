@@ -2126,11 +2126,11 @@ def test_declared_drafts_past_the_deadline_wait_and_the_queue_still_arms(tmp_pat
     assert calls[:3] == _promote(3)
 
 
-def test_a_declaration_with_no_record_is_worked_before_known_ones(tmp_path: Path) -> None:
-    # Its pin window is running; a draft the step has already recorded is not in a hurry.
+def test_a_draft_never_worked_goes_before_one_worked_recently(tmp_path: Path) -> None:
+    # A new declaration's pin window is running; one worked last tick can wait.
     state = tmp_path / "state"
     state.mkdir()
-    (state / "approvals.declared").write_text(f"2 oldsha {_iso(600)} oldfp\n")
+    (state / "approvals.declared-turns").write_text("2 1900000000\n")
     calls, _ = _run(
         tmp_path,
         [_declared(2), _declared(1)],
@@ -2147,6 +2147,27 @@ def test_a_declaration_that_cannot_be_pinned_does_not_keep_the_only_turn(tmp_pat
                   PR_QUEUE_DECLARED_DEADLINE_SEC="0")
     assert "#1 declaration" in out and "never pinned" in out and "#3 " not in out
     calls, _ = _run(tmp_path, [_declared(1), _declared(3)], timelines=timelines,
+                    PR_QUEUE_DECLARED_DEADLINE_SEC="0")
+    assert calls == _promote(3)
+
+
+def test_an_unpinnable_declaration_never_starves_a_pinned_draft(tmp_path: Path) -> None:
+    # Codex P1 on #3441 (second round): an expired declaration is never pinned,
+    # so a rule that favoured unpinned drafts kept it first for ever.
+    expired = _declaration(declared_min_ago=60, pushed_min_ago=90)
+    waiting = _declared(3)
+    waiting["statusCheckRollup"] = [_check("test", status="IN_PROGRESS", conclusion=None)]
+    timelines = {1: expired, 3: _declaration()}
+    # Tick 1 works #3 first (both unworked, list order), pins it, and leaves it waiting on CI.
+    _run(tmp_path, [_declared(3) | waiting, _declared(1)], timelines=timelines,
+         PR_QUEUE_DECLARED_DEADLINE_SEC="0")
+    assert _state(tmp_path, ".declared").split()[:1] == ["3"]
+    # Tick 2 works #1 (never worked), which is refused without a pin.
+    _, out = _run(tmp_path, [_declared(3) | waiting, _declared(1)], timelines=timelines,
+                  PR_QUEUE_DECLARED_DEADLINE_SEC="0")
+    assert "#1 declaration" in out
+    # Tick 3: #3's CI has passed and it was worked longest ago, so it is promoted.
+    calls, _ = _run(tmp_path, [_declared(3), _declared(1)], timelines=timelines,
                     PR_QUEUE_DECLARED_DEADLINE_SEC="0")
     assert calls == _promote(3)
 
