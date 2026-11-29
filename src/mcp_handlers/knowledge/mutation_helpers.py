@@ -1407,22 +1407,44 @@ def _validate_batch_discoveries(arguments: Dict[str, Any]) -> list[Any]:
     return discoveries
 
 
+# Write attribution in a batch row comes from the call alone.
+_BATCH_CALL_OWNED_KEYS = frozenset(
+    {"writer_label_at_write", "writer_session_id_at_write", "source"}
+)
+_BATCH_CALL_OWNED_S22_KEYS = frozenset({
+    "runtime_provenance", "model", "model_source", "model_provider",
+    "harness_type", "harness_id", "harness_version",
+    "execution_scope", "subagent_type",
+})
+
+
 def _merge_batch_provenance(
     item: Dict[str, Any], call: Optional[Dict[str, Any]]
 ) -> Dict[str, Any]:
     """An item's provenance with the call's capture laid over it.
 
-    The call's write attribution (write-time label, S22 fields such as the
-    runtime model) wins where both name a key; an item's other S22 fields
-    (comparison_key, task_label, memory_context ...) are kept.
+    Who wrote the row is the call's to say: an item's own write-attribution
+    keys are dropped, so an item cannot fill in a model, harness, scope or
+    writer label the call left empty. Its other S22 fields (comparison_key,
+    task_label, memory_context ...) are kept.
     """
-    if not call:
-        return dict(item)
-    merged = {**item, **call}
+    merged = {
+        key: value for key, value in item.items()
+        if key not in _BATCH_CALL_OWNED_KEYS
+    }
     item_context = item.get("s22_context")
+    if isinstance(item_context, dict):
+        merged["s22_context"] = {
+            key: value for key, value in item_context.items()
+            if key not in _BATCH_CALL_OWNED_S22_KEYS
+        }
+    if not call:
+        return merged
+    item_s22 = merged.get("s22_context")
     call_context = call.get("s22_context")
-    if isinstance(item_context, dict) and isinstance(call_context, dict):
-        merged["s22_context"] = {**item_context, **call_context}
+    merged.update(call)
+    if isinstance(item_s22, dict) and isinstance(call_context, dict):
+        merged["s22_context"] = {**item_s22, **call_context}
     return merged
 
 

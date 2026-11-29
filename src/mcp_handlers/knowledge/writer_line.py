@@ -114,7 +114,11 @@ def compose_writer_line(provenance: Any, facts: Optional[Mapping[str, str]]) -> 
     # cannot be displayed (too long for the line), the model is left out
     # rather than replaced by the identity's.
     recorded = context.get("model")
-    row_has_model = isinstance(recorded, str) and bool(recorded.strip())
+    row_has_model = (
+        isinstance(recorded, str)
+        and bool(recorded.strip())
+        and recorded.strip().lower() not in _PLACEHOLDER_VALUES
+    )
     model = _token(recorded)
     if context.get("execution_scope") == "subagent":
         subagent_type = _token(context.get("subagent_type"))

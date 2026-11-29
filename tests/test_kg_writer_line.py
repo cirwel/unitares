@@ -299,3 +299,33 @@ def test_a_recorded_model_too_long_to_show_is_omitted_not_replaced():
     long_model = "provider/" + "m" * 48
     row = {"s22_context": {"harness_type": "codex", "model": long_model}}
     assert compose_writer_line(row, {"model": "gpt-6-terra"}) == "codex"
+
+
+def test_a_batch_item_cannot_supply_attribution_the_call_left_empty():
+    """Review on #3454: with no runtime model on the call, an item's own
+    s22_context.model (or writer label, scope) must not become the row's."""
+    from src.mcp_handlers.knowledge import mutation_helpers as mh
+
+    call = {"writer_label_at_write": "claude-cirwel#621308ab",
+            "s22_context": {"harness_type": "claude_code"}}
+    item = {"discovery_type": "note", "summary": "s", "provenance": {
+        "writer_label_at_write": "someone-else",
+        "s22_context": {"model": "forged", "execution_scope": "subagent",
+                        "harness_type": "codex", "comparison_key": "k1"}}}
+    provenance = mh._prepare_batch_discovery(
+        item, 0, "agent-a", mh._BatchStoreResult(), call).discovery.provenance
+    context = provenance["s22_context"]
+    assert "model" not in context and "execution_scope" not in context
+    assert context["harness_type"] == "claude_code"
+    assert context["comparison_key"] == "k1"
+    assert provenance["writer_label_at_write"] == "claude-cirwel#621308ab"
+    # With no capture at all, an item still cannot claim attribution.
+    bare = mh._prepare_batch_discovery(item, 1, "agent-a", mh._BatchStoreResult())
+    assert "model" not in bare.discovery.provenance["s22_context"]
+    assert "writer_label_at_write" not in bare.discovery.provenance
+
+
+@pytest.mark.parametrize("placeholder", ["unknown", "unavailable", "None", "null"])
+def test_a_placeholder_row_model_falls_back_to_the_identity(placeholder):
+    row = {"s22_context": {"harness_type": "codex", "model": placeholder}}
+    assert compose_writer_line(row, {"model": "gpt-6-terra"}) == "codex · gpt-6-terra"
