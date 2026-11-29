@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "551ccf5d38e2844c123c5ddaccfbfd98d8b09fc79ab45cd9efff3887f776e0a7",
+  "surface_sha256": "e00e38c416faa9c62953332055bcd1187373d156b529fbbecc77bfb64b06b555",
   "capabilities": [
     {
       "name": "start_session",
@@ -466,7 +466,7 @@
       "name": "self_recovery",
       "implementation": "self_recovery",
       "kind": "canonical_tool",
-      "input_schema_sha256": "3f093915f9a53723d5f7616b43f5dfca44ce812011bb24c5ee4785a3d598bbd3",
+      "input_schema_sha256": "a7667c0af6d0c98ab9682df27b4df5c69aa720de1373b2cacde5dc41e34abc8d",
       "transport_names": {
         "mcp_streamable_http": "self_recovery",
         "rest_v1_tools": "self_recovery",
