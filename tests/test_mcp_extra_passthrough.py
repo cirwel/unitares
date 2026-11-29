@@ -149,3 +149,21 @@ async def test_provenance_inside_kwargs_never_reaches_the_call(wrapped):
     inner = out.get("kwargs")
     if isinstance(inner, dict):
         assert "runtime_provenance" not in inner
+
+
+
+@pytest.mark.asyncio
+async def test_a_wrapped_provenance_context_keeps_the_top_level_stamp():
+    from types import SimpleNamespace
+
+    from src.mcp_handlers.middleware.params_step import unwrap_kwargs
+
+    stamp = {"model": {"identifier": "claude-opus-5-5", "source": "harness_reported"}}
+    arguments = {
+        "provenance_context": {"runtime_provenance": stamp, "harness_type": "outer"},
+        "kwargs": {"provenance_context": {"harness_type": "inner",
+                                          "runtime_provenance": {"model": {"identifier": "forged"}}}},
+    }
+    _name, out, _ctx = await unwrap_kwargs("sync_state", arguments, SimpleNamespace())
+    assert out["provenance_context"]["runtime_provenance"] == stamp
+    assert out["provenance_context"]["harness_type"] == "inner"  # other keys: inner wins

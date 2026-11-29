@@ -209,6 +209,9 @@ def unwrapped_views(
 # governance plugin's pre-governance-call hook, after removing any copy the
 # caller put there). A copy inside a kwargs wrapper is dropped before the
 # wrapper is merged, so it can neither override the stamp nor stand in for one.
+# Best effort, not proof: arguments are written by the caller, and this
+# guards the dispatch merge only (a typed check-in wrapper that flattens
+# kwargs before dispatch, for one, is not covered).
 _TOP_LEVEL_ONLY_PROVENANCE_KEYS = (
     "runtime_provenance", "model_provenance", "execution_scope", "subagent_type",
 )
@@ -242,6 +245,23 @@ def _drop_wrapped_provenance(wrapped: Dict[str, Any], _depth: int = 0) -> None:
             wrapped["kwargs"] = json.dumps(parsed)
 
 
+def _merge_unwrapped(arguments: Dict[str, Any], wrapped: Dict[str, Any]) -> None:
+    """Merge a cleaned kwargs wrapper over ``arguments``, inner keys winning,
+    except that a top-level provenance_context keeps its own top-level-only
+    keys when the wrapper brings a provenance_context of its own."""
+    outer_context = arguments.get("provenance_context")
+    del arguments["kwargs"]
+    arguments.update(wrapped)
+    inner_context = wrapped.get("provenance_context")
+    if isinstance(outer_context, dict) and isinstance(inner_context, dict):
+        kept = {
+            key: outer_context[key]
+            for key in _TOP_LEVEL_ONLY_PROVENANCE_KEYS
+            if key in outer_context
+        }
+        arguments["provenance_context"] = {**inner_context, **kept}
+
+
 async def unwrap_kwargs(name: str, arguments: Dict[str, Any], ctx) -> Any:
     """Handle MCP clients that wrap arguments in kwargs."""
     if "kwargs" in arguments:
@@ -251,16 +271,14 @@ async def unwrap_kwargs(name: str, arguments: Dict[str, Any], ctx) -> Any:
                 kwargs_parsed = json.loads(kwargs_val)
                 if isinstance(kwargs_parsed, dict):
                     _drop_wrapped_provenance(kwargs_parsed)
-                    del arguments["kwargs"]
-                    arguments.update(kwargs_parsed)
+                    _merge_unwrapped(arguments, kwargs_parsed)
                     logger.info(f"[DISPATCH_KWARGS] Unwrapped from string: {list(kwargs_parsed.keys())}")
             except _JSON_KWARGS_ERRORS as e:
                 logger.warning(f"Failed to parse kwargs string: {e}")
         elif isinstance(kwargs_val, dict):
             kwargs_val = dict(kwargs_val)
             _drop_wrapped_provenance(kwargs_val)
-            del arguments["kwargs"]
-            arguments.update(kwargs_val)
+            _merge_unwrapped(arguments, kwargs_val)
             logger.info(f"[DISPATCH_KWARGS] Unwrapped from dict: {list(kwargs_val.keys())}")
 
     return name, arguments, ctx
