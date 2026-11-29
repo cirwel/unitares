@@ -37,6 +37,7 @@ defmodule UnitaresSentinel.ConfigEnvTest do
   @start_poller_var "UNITARES_SENTINEL_START_POLLER"
   @lease_advisory_var "UNITARES_SENTINEL_LEASE_ADVISORY_ENABLED"
   @gov_rest_var "GOV_REST_URL"
+  @pool_size_var "UNITARES_SENTINEL_DB_POOL_SIZE"
 
   @default_alert_after_seconds 720
   @default_lookback_seconds 7 * 24 * 60 * 60
@@ -49,6 +50,7 @@ defmodule UnitaresSentinel.ConfigEnvTest do
       System.delete_env(@start_poller_var)
       System.delete_env(@lease_advisory_var)
       System.delete_env(@gov_rest_var)
+      System.delete_env(@pool_size_var)
     end)
 
     :ok
@@ -156,5 +158,20 @@ defmodule UnitaresSentinel.ConfigEnvTest do
     assert config[:unitares_sentinel][:websocket_url] == "wss://gov.cirwel.org/ws/eisv"
     assert config[:unitares_sentinel][:findings_url] == "https://gov.cirwel.org/api/findings"
     assert config[:unitares_sentinel][:governance_tools_url] == "https://gov.cirwel.org/v1/tools/call"
+  end
+
+  test "UNITARES_SENTINEL_DB_POOL_SIZE defaults to 4, accepts overrides, and falls back on invalid values" do
+    System.delete_env(@pool_size_var)
+    base = read_base_config()
+    assert base[:unitares_sentinel][:pool_size] == 4
+    assert base[:logger][:level] == :info
+
+    System.put_env(@pool_size_var, "6")
+    assert read_base_config()[:unitares_sentinel][:pool_size] == 6
+
+    System.put_env(@pool_size_var, "0")
+    {config, warning} = with_io(:stderr, fn -> read_base_config() end)
+    assert config[:unitares_sentinel][:pool_size] == 4
+    assert warning =~ @pool_size_var
   end
 end

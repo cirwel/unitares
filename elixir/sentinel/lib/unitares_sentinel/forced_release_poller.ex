@@ -79,6 +79,9 @@ defmodule UnitaresSentinel.ForcedReleasePoller do
   @max_deliveries_per_tick 5
   @max_consecutive_failures_before_alarm 3
   @default_http_timeout_ms 8_000
+  # Aligned inside poller_tick_timeout_ms (30s) so the 3-query poll snapshot
+  # stops timing out prematurely at Postgrex's 15s default under host load.
+  @db_query_timeout_ms 25_000
 
   alias UnitaresSentinel.{
     BearerClient,
@@ -234,15 +237,19 @@ defmodule UnitaresSentinel.ForcedReleasePoller do
   # is called → outer transaction returns {:error, _} → §B6 all-or-nothing
   # cursor advance kicks in (no partial advance possible).
   defp query_all_rows_in_transaction(db, prior_cursor) do
-    Postgrex.transaction(db, fn conn ->
-      with {:ok, ad_hoc} <- query_forced_rows(conn, prior_cursor),
-           {:ok, dep} <- query_deprecation_batch_rows(conn, prior_cursor),
-           {:ok, conf} <- query_conflict_batch_rows(conn, prior_cursor) do
-        %{ad_hoc: ad_hoc, deprecation: dep, conflict: conf}
-      else
-        {:error, e} -> Postgrex.rollback(conn, e)
-      end
-    end)
+    Postgrex.transaction(
+      db,
+      fn conn ->
+        with {:ok, ad_hoc} <- query_forced_rows(conn, prior_cursor),
+             {:ok, dep} <- query_deprecation_batch_rows(conn, prior_cursor),
+             {:ok, conf} <- query_conflict_batch_rows(conn, prior_cursor) do
+          %{ad_hoc: ad_hoc, deprecation: dep, conflict: conf}
+        else
+          {:error, e} -> Postgrex.rollback(conn, e)
+        end
+      end,
+      timeout: @db_query_timeout_ms
+    )
   end
 
   defp query_forced_rows(conn, prior_cursor) do
@@ -258,7 +265,7 @@ defmodule UnitaresSentinel.ForcedReleasePoller do
     ORDER BY ts
     """
 
-    case Postgrex.query(conn, sql, [prior_cursor]) do
+    case Postgrex.query(conn, sql, [prior_cursor], timeout: @db_query_timeout_ms) do
       {:ok, %{rows: rows, columns: cols}} -> {:ok, Enum.map(rows, &row_to_map(cols, &1))}
       {:error, _} = err -> err
     end
@@ -285,7 +292,7 @@ defmodule UnitaresSentinel.ForcedReleasePoller do
     GROUP BY ds.deprecation_id, ds.surface_kind, ds.sweep_completed_at
     """
 
-    case Postgrex.query(conn, sql, [prior_cursor]) do
+    case Postgrex.query(conn, sql, [prior_cursor], timeout: @db_query_timeout_ms) do
       {:ok, %{rows: rows, columns: cols}} ->
         {:ok, Enum.map(rows, &row_to_map(cols, &1)) |> Enum.map(&coerce_event_count/1)}
 
@@ -310,7 +317,7 @@ defmodule UnitaresSentinel.ForcedReleasePoller do
     GROUP BY surface_id, surface_kind
     """
 
-    case Postgrex.query(conn, sql, [prior_cursor]) do
+    case Postgrex.query(conn, sql, [prior_cursor], timeout: @db_query_timeout_ms) do
       {:ok, %{rows: rows, columns: cols}} ->
         {:ok, Enum.map(rows, &row_to_map(cols, &1)) |> Enum.map(&coerce_event_count/1)}
 

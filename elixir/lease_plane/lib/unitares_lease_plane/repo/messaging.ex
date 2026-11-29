@@ -191,6 +191,11 @@ defmodule UnitaresLeasePlane.Repo.Messaging do
 
   # ---------- audit outbox ----------
 
+  # Explicit query/transaction timeout above Postgrex's 15s default so slow
+  # audit-outbox queries under host DB load do not time out prematurely while
+  # still remaining bounded inside the 30s forwarder interval.
+  @outbox_query_timeout_ms 20_000
+
   @spec unforwarded_events(pos_integer(), keyword()) :: {:ok, [event]} | {:error, term()}
   def unforwarded_events(limit, opts \\ []) when is_integer(limit) and limit > 0 do
     {where, args} =
@@ -219,7 +224,7 @@ defmodule UnitaresLeasePlane.Repo.Messaging do
     LIMIT $1
     """
 
-    case Postgrex.query(DB, sql, args) do
+    case Postgrex.query(DB, sql, args, timeout: @outbox_query_timeout_ms) do
       {:ok, %{rows: rows, columns: cols}} ->
         {:ok, Enum.map(rows, &EffectsAndHandoffs.row_to_map(cols, &1))}
 
@@ -231,15 +236,19 @@ defmodule UnitaresLeasePlane.Repo.Messaging do
   @spec forward_outbox_event(binary()) :: :ok | {:error, term()}
   def forward_outbox_event(event_id) when is_binary(event_id) do
     result =
-      Postgrex.transaction(DB, fn conn ->
-        with {:ok, event} <- lock_unforwarded_event(conn, event_id),
-             :ok <- insert_tool_usage(conn, event),
-             :ok <- mark_forwarded(conn, event.event_id) do
-          :ok
-        else
-          {:error, reason} -> Postgrex.rollback(conn, reason)
-        end
-      end)
+      Postgrex.transaction(
+        DB,
+        fn conn ->
+          with {:ok, event} <- lock_unforwarded_event(conn, event_id),
+               :ok <- insert_tool_usage(conn, event),
+               :ok <- mark_forwarded(conn, event.event_id) do
+            :ok
+          else
+            {:error, reason} -> Postgrex.rollback(conn, reason)
+          end
+        end,
+        timeout: @outbox_query_timeout_ms
+      )
 
     case result do
       {:ok, :ok} ->
@@ -264,7 +273,12 @@ defmodule UnitaresLeasePlane.Repo.Messaging do
     FOR UPDATE
     """
 
-    case Postgrex.query(conn, sql, [EffectsAndHandoffs.uuid_to_binary(event_id)]) do
+    case Postgrex.query(
+           conn,
+           sql,
+           [EffectsAndHandoffs.uuid_to_binary(event_id)],
+           timeout: @outbox_query_timeout_ms
+         ) do
       {:ok, %{rows: [row], columns: cols}} -> {:ok, EffectsAndHandoffs.row_to_map(cols, row)}
       {:ok, %{rows: []}} -> {:error, :not_found}
       {:error, e} -> {:error, e}
@@ -295,7 +309,7 @@ defmodule UnitaresLeasePlane.Repo.Messaging do
       Jason.encode!(payload)
     ]
 
-    case Postgrex.query(conn, sql, args) do
+    case Postgrex.query(conn, sql, args, timeout: @outbox_query_timeout_ms) do
       {:ok, _} -> :ok
       {:error, e} -> {:error, e}
     end
@@ -308,7 +322,12 @@ defmodule UnitaresLeasePlane.Repo.Messaging do
     WHERE event_id = $1
     """
 
-    case Postgrex.query(conn, sql, [EffectsAndHandoffs.uuid_to_binary(event_id)]) do
+    case Postgrex.query(
+           conn,
+           sql,
+           [EffectsAndHandoffs.uuid_to_binary(event_id)],
+           timeout: @outbox_query_timeout_ms
+         ) do
       {:ok, _} -> :ok
       {:error, e} -> {:error, e}
     end
@@ -318,7 +337,8 @@ defmodule UnitaresLeasePlane.Repo.Messaging do
     Postgrex.query(
       DB,
       "UPDATE lease_plane.lease_plane_events SET forward_attempts = forward_attempts + 1 WHERE event_id = $1",
-      [EffectsAndHandoffs.uuid_to_binary(event_id)]
+      [EffectsAndHandoffs.uuid_to_binary(event_id)],
+      timeout: @outbox_query_timeout_ms
     )
   end
 

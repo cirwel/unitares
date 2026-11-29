@@ -40,6 +40,11 @@ defmodule UnitaresLeasePlane.HandoffServer do
           expires_at: DateTime.t()
         }
 
+  # Strictly above Postgrex's 15s default query/transaction timeout so DB
+  # calls inside handle_call({:offer | :accept, ...}) finish or return a DB
+  # error instead of tripping GenServer.call's 5s default timeout under load.
+  @call_timeout_ms 20_000
+
   # ---------- public API ----------
 
   def start_link(_args), do: GenServer.start_link(__MODULE__, %{}, name: __MODULE__)
@@ -48,12 +53,20 @@ defmodule UnitaresLeasePlane.HandoffServer do
   def offer(lease_id, to_holder_agent_uuid, ttl_s, opts \\ [])
       when is_binary(lease_id) and is_binary(to_holder_agent_uuid) and is_integer(ttl_s) and
              ttl_s > 0 and is_list(opts) do
-    GenServer.call(__MODULE__, {:offer, lease_id, to_holder_agent_uuid, ttl_s, opts})
+    GenServer.call(
+      __MODULE__,
+      {:offer, lease_id, to_holder_agent_uuid, ttl_s, opts},
+      call_timeout_ms()
+    )
   end
 
   @spec accept(binary(), principal() | nil) :: :ok | {:error, term()}
   def accept(handoff_id, principal \\ nil) when is_binary(handoff_id) do
-    GenServer.call(__MODULE__, {:accept, handoff_id, principal})
+    GenServer.call(__MODULE__, {:accept, handoff_id, principal}, call_timeout_ms())
+  end
+
+  defp call_timeout_ms do
+    Application.get_env(:lease_plane, :handoff_call_timeout_ms, @call_timeout_ms)
   end
 
   @doc "Return the immutable recipient and source lease for an active offer."

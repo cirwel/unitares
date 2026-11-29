@@ -20,6 +20,11 @@ defmodule UnitaresLeasePlane.LeaseHolder do
 
   defstruct [:lease, :tick_ms]
 
+  # Strictly above Postgrex's 15s default query/transaction timeout so
+  # handle_call({:release | :renew, ...}) surfaces the DB error cleanly
+  # instead of hitting GenServer.call's 5s default timeout under DB load.
+  @call_timeout_ms 20_000
+
   # ---------- public API ----------
 
   def start_link(%{lease_id: lease_id} = lease) do
@@ -27,11 +32,15 @@ defmodule UnitaresLeasePlane.LeaseHolder do
   end
 
   @spec renew(pid()) :: :ok | {:error, term()}
-  def renew(pid), do: GenServer.call(pid, :renew)
+  def renew(pid), do: GenServer.call(pid, :renew, call_timeout_ms())
 
   @spec release(pid(), String.t()) :: :ok | {:error, term()}
   def release(pid, reason) when is_binary(reason) do
-    GenServer.call(pid, {:release, reason})
+    GenServer.call(pid, {:release, reason}, call_timeout_ms())
+  end
+
+  defp call_timeout_ms do
+    Application.get_env(:lease_plane, :holder_call_timeout_ms, @call_timeout_ms)
   end
 
   @spec lease(pid()) :: map()
