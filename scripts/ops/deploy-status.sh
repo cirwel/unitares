@@ -111,8 +111,10 @@ proc_start_epoch() {
 # One /health request per row. build_sha and health used to curl the same
 # endpoint separately, so a service that stalled for ~2s (seen on the
 # governance MCP, 2026-11-29) cost every status run up to 4s and could
-# disagree with itself between the two reads. Each row runs in its own
-# subshell (see status_row), so this cache never crosses rows.
+# disagree with itself between the two reads. status_row fills the cache
+# in its own shell before either reader runs (both are called through $(...),
+# whose writes would not survive), and each row runs in its own subshell, so
+# the cache never crosses rows.
 HEALTH_PORT=""; HEALTH_OUT=""; HEALTH_RC=1
 probe_health() { # port -> fills HEALTH_OUT / HEALTH_RC once per port
   [ "$HEALTH_PORT" = "$1" ] && return
@@ -188,6 +190,11 @@ status_row() {
   ghost="no"; is_ghost "$repo" "$base" && ghost="yes"
 
   pid=""; start=""; verdict=""; hz=""
+  # Fill the /health cache HERE, in the row's own shell. build_sha and health
+  # are read through $(...), and each command substitution is a subshell whose
+  # cache writes vanish, so probing inside them would curl twice again. Only a
+  # running service is probed, exactly as before: both readers need a pid.
+  [ -n "$port" ] && [ -n "$(proc_pid "$label")" ] && probe_health "$port"
   case "$pickup" in
     live-from-checkout) verdict="LIVE" ;;
     library)            verdict="n/a" ;;
