@@ -362,8 +362,8 @@ The `--review-cycle-grant COMMENT_ID` path is ignored while the cycle count is
 advisory (with `ROUND_CAP_ENABLED` on, it lets the App consume a user-authored
 approval and never lets the App issue one). The `waive` CLI path
 verifies a user account via GitHub and refuses App credentials or an unreadable
-actor; `--authorize-full-review REASON` records a reason on the receipt under
-either user or App credentials. All agents
+actor; `--authorize-full-review REASON`, like every review run, posts under
+App credentials only. All agents
 use the shared App; the operator's user account is reserved for operator waivers.
 
 The purpose is another useful perspective on substantive work, not a required
@@ -628,8 +628,9 @@ REASON` still asks for a full pass where a targeted follow-up would
 otherwise run, and records the reason on the receipt; `--review-cycle-grant`
 is ignored.
 
-`--fresh` and `--reviewer` alone never bypass the budget. Council/dialectic
-remains optional escalation. Deterministic tests, lint and CI remain required.
+`--fresh` asks for a full pass instead of a targeted follow-up, and
+`--reviewer` picks the provider; neither bypasses coverage or open findings.
+Council/dialectic remains optional escalation. Deterministic tests, lint and CI remain required.
 
 Markdown-only changes under `docs/proposals/**` receive advisory review when
 the **trusted base** policy enables it. Runtime, policy and auth changes cannot
