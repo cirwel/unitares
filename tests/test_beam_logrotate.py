@@ -123,7 +123,52 @@ def test_lowering_keep_prunes_all_excess_generations_including_keep_zero(tmp_pat
         assert not (tmp_path / f"unitares-portal.log.{n}.gz").exists()
 
 
-def test_shift_failure_aborts_before_overwriting_gen1_and_preserves_staging(tmp_path):
+def test_gzip_failure_leaves_live_log_and_existing_generations_untouched(tmp_path):
+    log = tmp_path / "unitares-lease-plane.log"
+    payload = "critical-log-line-" + ("x" * 100) + "\n"
+    log.write_text(payload, encoding="utf-8")
+
+    # Seed existing rotated generations that must not be shifted/overwritten on failure.
+    gen1 = tmp_path / "unitares-lease-plane.log.1.gz"
+    gen2 = tmp_path / "unitares-lease-plane.log.2.gz"
+    gen1.write_bytes(gzip.compress(b"old-gen-1"))
+    gen2.write_bytes(gzip.compress(b"old-gen-2"))
+
+    # Shadow gzip with a failing stub while keeping standard utilities reachable.
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    bad_gzip = fake_bin / "gzip"
+    bad_gzip.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    bad_gzip.chmod(0o755)
+
+    env = os.environ.copy()
+    env.update(
+        PATH=f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}",
+        LOG_DIR=str(tmp_path),
+        MAX_BYTES="50",
+        KEEP="2",
+    )
+    res = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False)
+    assert res.returncode == 1
+    assert "gzip failed" in res.stderr
+
+    # Live log, existing generations, and temp directory must remain clean/intact.
+    assert log.read_text(encoding="utf-8") == payload
+    assert gzip.decompress(gen1.read_bytes()) == b"old-gen-1"
+    assert gzip.decompress(gen2.read_bytes()) == b"old-gen-2"
+    assert not (tmp_path / "unitares-lease-plane.log.3.gz").exists()
+    assert list(tmp_path.glob("unitares-lease-plane.log.rotating.*")) == []
+
+    # Once gzip works again, the next run rotates the live log cleanly.
+    retry = _run(tmp_path, max_bytes=50, keep=2)
+    assert retry.returncode == 0, retry.stderr + retry.stdout
+    assert log.stat().st_size == 0
+    assert gzip.decompress(gen1.read_bytes()).decode("utf-8") == payload
+    assert gzip.decompress(gen2.read_bytes()) == b"old-gen-1"
+    assert not (tmp_path / "unitares-lease-plane.log.3.gz").exists()
+
+
+def test_shift_failure_aborts_before_overwriting_gen1_or_truncating_live_log(tmp_path):
     log = tmp_path / "unitares-sentinel-beam.log"
     new_payload = "new-payload-" + ("n" * 100) + "\n"
     log.write_text(new_payload, encoding="utf-8")
@@ -158,26 +203,18 @@ def test_shift_failure_aborts_before_overwriting_gen1_and_preserves_staging(tmp_
     assert res.returncode == 1
     assert "failed to shift" in res.stderr
 
-    # Existing .1.gz and .2.gz must remain untouched; finalized compressed
-    # staging archive must be preserved and recovered on the next healthy run.
+    # Live log, .1.gz, and .2.gz must all remain untouched; temp file cleaned up.
+    assert log.read_text(encoding="utf-8") == new_payload
     assert gzip.decompress(gen1.read_bytes()) == b"retained-gen-1"
     assert gzip.decompress(gen2.read_bytes()) == b"retained-gen-2"
-    pending_gz = list(tmp_path.glob("unitares-sentinel-beam.log.pending.*.gz"))
-    assert len(pending_gz) == 1
-    assert gzip.decompress(pending_gz[0].read_bytes()).decode("utf-8") == new_payload
-    assert [p for p in tmp_path.glob("unitares-sentinel-beam.log.pending.*") if not p.name.endswith(".gz")] == []
+    assert list(tmp_path.glob("unitares-sentinel-beam.log.rotating.*")) == []
 
-    recovered_shift = _run(tmp_path, max_bytes=50, keep=2)
-    assert recovered_shift.returncode == 0, recovered_shift.stderr + recovered_shift.stdout
-    assert list(tmp_path.glob("unitares-sentinel-beam.log.pending.*")) == []
-    assert gzip.decompress(gen1.read_bytes()).decode("utf-8") == new_payload
-    assert gzip.decompress(gen2.read_bytes()) == b"retained-gen-1"
-
-    # Directory blocking an archive slot must also fail before overwriting .1.gz.
+    # Directory blocking an archive slot must also fail before shifting or truncating.
     dir_case = tmp_path / "dir-slot"
     dir_case.mkdir()
     dir_log = dir_case / "unitares-sentinel-beam.log"
-    dir_log.write_text("dir-test-" + ("d" * 100) + "\n", encoding="utf-8")
+    dir_payload = "dir-test-" + ("d" * 100) + "\n"
+    dir_log.write_text(dir_payload, encoding="utf-8")
     dir_gen1 = dir_case / "unitares-sentinel-beam.log.1.gz"
     dir_gen1.write_bytes(gzip.compress(b"keep-gen-1"))
     (dir_case / "unitares-sentinel-beam.log.2.gz").mkdir()
@@ -185,11 +222,12 @@ def test_shift_failure_aborts_before_overwriting_gen1_and_preserves_staging(tmp_
     dir_res = _run(dir_case, max_bytes=50, keep=2)
     assert dir_res.returncode == 1
     assert "is a directory" in dir_res.stderr
+    assert dir_log.read_text(encoding="utf-8") == dir_payload
     assert gzip.decompress(dir_gen1.read_bytes()) == b"keep-gen-1"
-    assert len(list(dir_case.glob("unitares-sentinel-beam.log.pending.*.gz"))) == 1
+    assert list(dir_case.glob("unitares-sentinel-beam.log.rotating.*")) == []
 
 
-def test_recovery_after_install_failure_and_mid_shift_crash_does_not_lose_archives(tmp_path):
+def test_retry_after_install_failure_and_mid_shift_crash_does_not_lose_archives(tmp_path):
     log = tmp_path / "unitares-sentinel-beam.log"
     new_payload = "fresh-" + ("f" * 100) + "\n"
     log.write_text(new_payload, encoding="utf-8")
@@ -204,14 +242,14 @@ def test_recovery_after_install_failure_and_mid_shift_crash_does_not_lose_archiv
     real_mv = shutil.which("mv")
     assert real_mv, "mv executable required for test"
 
-    # Let finalize (.gz.tmp -> .gz) and shifts (.2 -> .3, .1 -> .2) succeed,
-    # then fail ONLY the final atomic install of .pending.*.gz -> .1.gz.
+    # Let shifts (.2 -> .3, .1 -> .2) succeed, then fail ONLY the final install
+    # of .rotating.* -> .1.gz.
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
     failing_install_mv = fake_bin / "mv"
     failing_install_mv.write_text(
         "#!/bin/sh\n"
-        f'case "$*" in *.pending.*.gz*.1.gz) exit 1 ;; *) exec "{real_mv}" "$@" ;; esac\n',
+        f'case "$*" in *.rotating.*.1.gz) exit 1 ;; *) exec "{real_mv}" "$@" ;; esac\n',
         encoding="utf-8",
     )
     failing_install_mv.chmod(0o755)
@@ -226,106 +264,41 @@ def test_recovery_after_install_failure_and_mid_shift_crash_does_not_lose_archiv
     failed = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False)
     assert failed.returncode == 1
     assert "failed to install" in failed.stderr
+    assert log.read_text(encoding="utf-8") == new_payload
     assert not gen1.exists()
     assert gzip.decompress(gen2.read_bytes()) == b"archive-A"
     assert gzip.decompress(gen3.read_bytes()) == b"archive-B"
-    # Uncompressed copy is already gone; only the single finalized .pending.*.gz remains.
-    assert [p for p in tmp_path.glob("unitares-sentinel-beam.log.pending.*") if not p.name.endswith(".gz")] == []
-    assert len(list(tmp_path.glob("unitares-sentinel-beam.log.pending.*.gz"))) == 1
+    assert list(tmp_path.glob("unitares-sentinel-beam.log.rotating.*")) == []
 
-    # Recovery must see slot 1 is already free and atomically rename the single
-    # .pending.*.gz into .1.gz without double-shifting A -> 3 (preserving B).
+    # Retry must see slot 1 is already free and install without double-shifting
+    # A -> 3 (which would overwrite and lose B).
     recovered = _run(tmp_path, max_bytes=50, keep=3)
     assert recovered.returncode == 0, recovered.stderr + recovered.stdout
-    assert list(tmp_path.glob("unitares-sentinel-beam.log.pending.*")) == []
+    assert log.stat().st_size == 0
     assert gzip.decompress(gen1.read_bytes()).decode("utf-8") == new_payload
     assert gzip.decompress(gen2.read_bytes()) == b"archive-A"
     assert gzip.decompress(gen3.read_bytes()) == b"archive-B"
 
-    # Crash between finalizing .pending.T.gz and unlinking .pending.T: both
-    # exist on disk alongside an orphaned .gz.tmp. Recovery must clean up the
-    # duplicate and install the snapshot ONCE (never shifting twice).
-    dup_dir = tmp_path / "post-compress-crash"
-    dup_dir.mkdir()
-    (dup_dir / "unitares-sentinel-beam.log").write_text("small\n", encoding="utf-8")
-    (dup_dir / "unitares-sentinel-beam.log.1.gz").write_bytes(gzip.compress(b"dup-A"))
-    (dup_dir / "unitares-sentinel-beam.log.2.gz").write_bytes(gzip.compress(b"dup-B"))
-    stem = dup_dir / "unitares-sentinel-beam.log.pending.20261128T000000Z.xyz999"
-    stem.write_text("dup-new\n", encoding="utf-8")
-    (dup_dir / f"{stem.name}.gz").write_bytes(gzip.compress(b"dup-new\n"))
-    (dup_dir / f"{stem.name}.gz.tmp").write_bytes(b"partial-garbage")
-
-    dup_res = _run(dup_dir, max_bytes=1024, keep=3)
-    assert dup_res.returncode == 0, dup_res.stderr + dup_res.stdout
-    assert list(dup_dir.glob("unitares-sentinel-beam.log.pending.*")) == []
-    assert gzip.decompress((dup_dir / "unitares-sentinel-beam.log.1.gz").read_bytes()) == b"dup-new\n"
-    assert gzip.decompress((dup_dir / "unitares-sentinel-beam.log.2.gz").read_bytes()) == b"dup-A"
-    assert gzip.decompress((dup_dir / "unitares-sentinel-beam.log.3.gz").read_bytes()) == b"dup-B"
-
     # Mid-shift crash case: slot 2 is free while 1=A and 3=B exist alongside a
-    # finalized pending archive. Recovery must shift only 1 -> 2 and preserve 3=B.
+    # live log and leftover .rotating.* temp file. Retry must clean the temp,
+    # shift only 1 -> 2, and preserve 3=B.
     mid_dir = tmp_path / "mid-shift"
     mid_dir.mkdir()
-    (mid_dir / "unitares-sentinel-beam.log").write_text("small\n", encoding="utf-8")
+    mid_log = mid_dir / "unitares-sentinel-beam.log"
+    mid_payload = "mid-new-" + ("m" * 100) + "\n"
+    mid_log.write_text(mid_payload, encoding="utf-8")
     (mid_dir / "unitares-sentinel-beam.log.1.gz").write_bytes(gzip.compress(b"mid-A"))
     (mid_dir / "unitares-sentinel-beam.log.3.gz").write_bytes(gzip.compress(b"mid-B"))
-    (mid_dir / "unitares-sentinel-beam.log.pending.20261128T000000Z.abc123.gz").write_bytes(
-        gzip.compress(b"mid-new\n")
-    )
+    leftover = mid_dir / "unitares-sentinel-beam.log.rotating.abc123"
+    leftover.write_bytes(b"partial-interrupted-gzip")
 
-    mid_res = _run(mid_dir, max_bytes=1024, keep=3)
+    mid_res = _run(mid_dir, max_bytes=50, keep=3)
     assert mid_res.returncode == 0, mid_res.stderr + mid_res.stdout
-    assert list(mid_dir.glob("unitares-sentinel-beam.log.pending.*")) == []
-    assert gzip.decompress((mid_dir / "unitares-sentinel-beam.log.1.gz").read_bytes()) == b"mid-new\n"
+    assert not leftover.exists()
+    assert mid_log.stat().st_size == 0
+    assert gzip.decompress((mid_dir / "unitares-sentinel-beam.log.1.gz").read_bytes()).decode("utf-8") == mid_payload
     assert gzip.decompress((mid_dir / "unitares-sentinel-beam.log.2.gz").read_bytes()) == b"mid-A"
     assert gzip.decompress((mid_dir / "unitares-sentinel-beam.log.3.gz").read_bytes()) == b"mid-B"
-
-
-def test_truncating_recovery_distinguishes_pre_vs_post_truncate_crash(tmp_path):
-    # Case 1: Crash BEFORE truncation completed. Live log still starts with the
-    # exact bytes of .truncating.* (plus a newly appended line). Recovery must
-    # discard .truncating.* and rotate the live log ONCE so .2.gz retains the
-    # previous archive rather than getting pushed out by a duplicate.
-    pre_dir = tmp_path / "pre-truncate"
-    pre_dir.mkdir()
-    pre_log = pre_dir / "unitares-sentinel-beam.log"
-    initial_bytes = "line-1-" + ("a" * 80) + "\n"
-    full_bytes = initial_bytes + "line-2-appended-after-crash\n"
-    pre_log.write_text(full_bytes, encoding="utf-8")
-    (pre_dir / "unitares-sentinel-beam.log.1.gz").write_bytes(gzip.compress(b"prev-archive"))
-    (pre_dir / "unitares-sentinel-beam.log.truncating.20261128T043000Z.abc123").write_text(
-        initial_bytes, encoding="utf-8"
-    )
-
-    pre_res = _run(pre_dir, max_bytes=50, keep=2)
-    assert pre_res.returncode == 0, pre_res.stderr + pre_res.stdout
-    assert list(pre_dir.glob("unitares-sentinel-beam.log.truncating.*")) == []
-    assert list(pre_dir.glob("unitares-sentinel-beam.log.pending.*")) == []
-    assert pre_log.stat().st_size == 0
-    assert gzip.decompress((pre_dir / "unitares-sentinel-beam.log.1.gz").read_bytes()).decode("utf-8") == full_bytes
-    assert gzip.decompress((pre_dir / "unitares-sentinel-beam.log.2.gz").read_bytes()) == b"prev-archive"
-
-    # Case 2: Crash AFTER truncation completed (before mv .truncating -> .pending).
-    # Live log now has new post-truncate bytes (different prefix). Recovery must
-    # promote .truncating.* to .pending.* and archive it without data loss.
-    post_dir = tmp_path / "post-truncate"
-    post_dir.mkdir()
-    post_log = post_dir / "unitares-sentinel-beam.log"
-    post_log.write_text("new-post-truncate-line\n", encoding="utf-8")
-    (post_dir / "unitares-sentinel-beam.log.1.gz").write_bytes(gzip.compress(b"prev-archive"))
-    (post_dir / "unitares-sentinel-beam.log.truncating.20261128T043000Z.def456").write_text(
-        "captured-before-truncate-" + ("b" * 80) + "\n", encoding="utf-8"
-    )
-
-    post_res = _run(post_dir, max_bytes=1024, keep=2)
-    assert post_res.returncode == 0, post_res.stderr + post_res.stdout
-    assert list(post_dir.glob("unitares-sentinel-beam.log.truncating.*")) == []
-    assert list(post_dir.glob("unitares-sentinel-beam.log.pending.*")) == []
-    assert post_log.read_text(encoding="utf-8") == "new-post-truncate-line\n"
-    assert gzip.decompress((post_dir / "unitares-sentinel-beam.log.1.gz").read_bytes()).decode("utf-8") == (
-        "captured-before-truncate-" + ("b" * 80) + "\n"
-    )
-    assert gzip.decompress((post_dir / "unitares-sentinel-beam.log.2.gz").read_bytes()) == b"prev-archive"
 
 
 def test_dry_run_and_force_flags(tmp_path):
@@ -342,83 +315,6 @@ def test_dry_run_and_force_flags(tmp_path):
     assert forced.returncode == 0
     assert log.stat().st_size == 0
     assert gzip.decompress((tmp_path / "unitares-dialectic-live.log.1.gz").read_bytes()) == b"short\n"
-
-
-def test_gzip_failure_preserves_staging_copy_and_existing_generations(tmp_path):
-    log = tmp_path / "unitares-lease-plane.log"
-    payload = "critical-log-line-" + ("x" * 100) + "\n"
-    log.write_text(payload, encoding="utf-8")
-
-    # Seed existing rotated generations that must not be shifted/overwritten on failure.
-    gen1 = tmp_path / "unitares-lease-plane.log.1.gz"
-    gen2 = tmp_path / "unitares-lease-plane.log.2.gz"
-    gen1.write_bytes(gzip.compress(b"old-gen-1"))
-    gen2.write_bytes(gzip.compress(b"old-gen-2"))
-
-    # Shadow gzip with a failing stub while keeping standard utilities reachable.
-    fake_bin = tmp_path / "fake-bin"
-    fake_bin.mkdir()
-    bad_gzip = fake_bin / "gzip"
-    bad_gzip.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-    bad_gzip.chmod(0o755)
-
-    env = os.environ.copy()
-    env.update(
-        PATH=f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}",
-        LOG_DIR=str(tmp_path),
-        MAX_BYTES="50",
-        KEEP="2",
-    )
-    res = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False)
-    assert res.returncode == 1
-    assert "preserved uncompressed copy" in res.stderr
-
-    # Existing generations must remain intact (not shifted/lost).
-    assert gzip.decompress(gen1.read_bytes()) == b"old-gen-1"
-    assert gzip.decompress(gen2.read_bytes()) == b"old-gen-2"
-    assert not (tmp_path / "unitares-lease-plane.log.3.gz").exists()
-
-    # The uncompressed staging copy must still exist with the original content.
-    preserved = list(tmp_path.glob("unitares-lease-plane.log.pending.*"))
-    assert len(preserved) == 1
-    assert preserved[0].read_text(encoding="utf-8") == payload
-
-    # Once gzip works again, the next run automatically recovers the preserved
-    # staging copy into .1.gz even when the live log is still empty/small.
-    recovery = _run(tmp_path, max_bytes=50, keep=2)
-    assert recovery.returncode == 0, recovery.stderr + recovery.stdout
-    assert list(tmp_path.glob("unitares-lease-plane.log.pending.*")) == []
-    assert gzip.decompress(gen1.read_bytes()).decode("utf-8") == payload
-    assert gzip.decompress(gen2.read_bytes()) == b"old-gen-1"
-    assert not (tmp_path / "unitares-lease-plane.log.3.gz").exists()
-
-
-def test_recovery_orders_multiple_pending_files_oldest_first_and_ignores_partial_copies(tmp_path):
-    log = tmp_path / "unitares-wave3a-handlers.log"
-    log.write_text("small\n", encoding="utf-8")
-
-    # Seed two pending files whose lexicographic names contradict their mtimes:
-    # "zzzzzz" sorts AFTER "aaaaaa" by name, but has an older mtime. Recovery
-    # must sort by mtime oldest-first so the newer copy lands in .1.gz and the
-    # older one in .2.gz.
-    older = tmp_path / "unitares-wave3a-handlers.log.pending.zzzzzz"
-    newer = tmp_path / "unitares-wave3a-handlers.log.pending.aaaaaa"
-    partial = tmp_path / "unitares-wave3a-handlers.log.copying.abcdef"
-    older.write_text("older-log-body\n", encoding="utf-8")
-    newer.write_text("newer-log-body\n", encoding="utf-8")
-    partial.write_text("partial-interrupted-copy\n", encoding="utf-8")
-
-    os.utime(older, (1_700_000_100, 1_700_000_100))
-    os.utime(newer, (1_700_000_200, 1_700_000_200))
-
-    res = _run(tmp_path, max_bytes=1024, keep=2)
-    assert res.returncode == 0, res.stderr + res.stdout
-
-    # Partial .copying.* file is removed without being archived.
-    assert not partial.exists()
-    assert list(tmp_path.glob("unitares-wave3a-handlers.log.pending.*")) == []
-    assert gzip.decompress((tmp_path / "unitares-wave3a-handlers.log.1.gz").read_bytes()) == b"newer-log-body\n"
-    assert gzip.decompress((tmp_path / "unitares-wave3a-handlers.log.2.gz").read_bytes()) == b"older-log-body\n"
 
 
 def test_lock_prevents_concurrent_runs_without_disturbing_active_holder(tmp_path):
@@ -554,58 +450,17 @@ def test_lock_error_exits_nonzero_and_stale_locks_are_reclaimed(tmp_path):
         assert "invalid LOCK_STALE_SECONDS" in bad_res.stderr
 
 
-def test_partial_recovery_failure_stops_before_newer_pending_and_live_log(tmp_path):
-    log = tmp_path / "unitares-sentinel-beam.log"
-    live_payload = "live-" + ("y" * 100) + "\n"
-    log.write_text(live_payload, encoding="utf-8")
-
-    older = tmp_path / "unitares-sentinel-beam.log.pending.zzzzzz"
-    newer = tmp_path / "unitares-sentinel-beam.log.pending.aaaaaa"
-    older.write_text("older-body\n", encoding="utf-8")
-    newer.write_text("newer-body\n", encoding="utf-8")
-    os.utime(older, (1_700_000_100, 1_700_000_100))
-    os.utime(newer, (1_700_000_200, 1_700_000_200))
-
-    real_gzip = shutil.which("gzip")
-    assert real_gzip, "gzip executable required for test"
-
-    # Fail only on the older file; succeed on anything else. If recovery kept
-    # going, newer or live_payload would be archived ahead of older.
-    fake_bin = tmp_path / "fake-bin"
-    fake_bin.mkdir()
-    selective_gzip = fake_bin / "gzip"
-    selective_gzip.write_text(
-        "#!/bin/sh\n"
-        f'case "$2" in *zzzzzz) exit 1 ;; *) exec "{real_gzip}" "$@" ;; esac\n',
-        encoding="utf-8",
-    )
-    selective_gzip.chmod(0o755)
-
-    env = os.environ.copy()
-    env.update(
-        PATH=f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}",
-        LOG_DIR=str(tmp_path),
-        MAX_BYTES="50",
-        KEEP="2",
-    )
-    res = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False)
-    assert res.returncode == 1
-    assert older.is_file()
-    assert newer.is_file()
-    assert log.read_text(encoding="utf-8") == live_payload
-    assert not (tmp_path / "unitares-sentinel-beam.log.1.gz").exists()
-
-
-def test_non_regular_copying_entry_does_not_abort_rotation(tmp_path):
+def test_non_regular_rotating_temp_entry_does_not_abort_rotation(tmp_path):
     first = tmp_path / "unitares-sentinel-beam.log"
     second = tmp_path / "unitares-lease-plane.log"
     first.write_text("a" * 100, encoding="utf-8")
     second.write_text("b" * 100, encoding="utf-8")
 
-    # A symlink named *.copying.* must be skipped cleanly without aborting the run.
+    # A symlink named *.rotating.* must be skipped cleanly without deleting its
+    # target or aborting the run.
     target = tmp_path / "elsewhere.txt"
     target.write_text("keep-me\n", encoding="utf-8")
-    (tmp_path / "unitares-sentinel-beam.log.copying.link").symlink_to(target)
+    (tmp_path / "unitares-sentinel-beam.log.rotating.link").symlink_to(target)
 
     res = _run(tmp_path, max_bytes=50, keep=2)
     assert res.returncode == 0, res.stderr + res.stdout

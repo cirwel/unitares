@@ -8,27 +8,19 @@
 #
 # Truncating in place preserves the inode so launchd's held fd stays valid and
 # writes continue into the same path. An atomic mkdir lock serializes runs per
-# LOG_DIR (with a serialized reclaim gate for stale locks). Each rotation copies
-# into a .copying.* temp file (ignored by recovery so a mid-copy crash never
-# archives a partial file), promotes the complete copy to
-# .truncating.<utc-ts>.<suffix>, truncates the live log in place, promotes the
-# copy to .pending.<utc-ts>.<suffix>, compresses via `gzip -c` into
-# .pending.<utc-ts>.<suffix>.gz.tmp, promotes that archive to
-# .pending.<utc-ts>.<suffix>.gz and removes the uncompressed copy before
-# shifting generations (resumably from the lowest free slot) and atomically
-# renaming .pending.<utc-ts>.<suffix>.gz into .1.gz in a single mv. On recovery,
-# any leftover .truncating.* file is compared against the live log's leading
-# bytes: if the live log was not yet truncated, the duplicate .truncating.* file
-# is discarded; if truncation already happened, it is promoted to .pending.* and
-# archived. Because the uncompressed copy is removed before shifting and the
-# final install is a single atomic rename, a crash or failure at any step
-# neither loses data nor causes recovery to double-shift or duplicate an
-# installed snapshot. If compression, shifting, or install fails, the preserved
-# .pending.* or .pending.*.gz snapshot is automatically recovered oldest-first
-# by mtime on the next run; any recovery failure stops further rotation of that
-# log on that run to preserve chronological slot order. Any lines emitted in the
-# brief copy-to-truncate window are lost, which is an acceptable tradeoff against
-# restarting live OTP supervision trees.
+# LOG_DIR (with a serialized reclaim gate for stale locks). Each rotation
+# compresses the live log into a temporary .rotating.* archive BEFORE shifting
+# generations or truncating the live log: if compression or shifting fails
+# (e.g. full disk or immutable archive), the temp file is removed and both the
+# live log and existing .gz generations remain intact. Generation shifting
+# scans for the lowest free slot in 1..KEEP so a retry after a mid-shift crash
+# or failed install resumes cleanly without double-shifting or losing retained
+# archives. Once .1.gz is atomically installed, the live log is truncated in
+# place and any numbered generations above KEEP are pruned. Lines written in
+# the brief window between gzip EOF and truncation are lost, which is an
+# acceptable tradeoff against restarting live OTP supervision trees; an abrupt
+# kill between installing .1.gz and truncating leaves the live log intact for
+# the next run without losing log data.
 #
 # Userspace by design — no root, no /etc/newsyslog.d. Driven daily by
 # scripts/ops/com.unitares.beam-logrotate.plist.template or invoked by hand:
@@ -44,8 +36,8 @@ LOG_DIR="${LOG_DIR:-$HOME/Library/Logs}"
 MAX_BYTES="${MAX_BYTES:-33554432}"
 # Number of compressed .gz generations to retain per log file.
 KEEP="${KEEP:-5}"
-# Age threshold (seconds) after which a lock is treated as stale even if its
-# PID was reused by an unrelated process (default 1 hour).
+# Age threshold (seconds) after which a lock is checked for PID reuse by an
+# unrelated process (default 1 hour; minimum 60 seconds).
 LOCK_STALE_SECONDS="${LOCK_STALE_SECONDS:-3600}"
 
 case "$MAX_BYTES" in
@@ -267,233 +259,28 @@ prune_excess_generations() {
   return "$prune_status"
 }
 
-archive_staging() {
-  local log="$1" staging="$2" label="$3"
-
-  if [ "$KEEP" -eq 0 ]; then
-    if ! rm -f "$staging" "${staging}.gz"; then
-      echo "ERROR: failed to remove staging snapshot $staging" >&2
-      return 1
-    fi
-    if ! prune_excess_generations "$log"; then
-      return 1
-    fi
-    echo "${label} $log -> truncated (KEEP=0)"
+cleanup_orphaned_temps() {
+  local log="$1"
+  if [ "$dry_run" -eq 1 ]; then
     return 0
   fi
-
-  # Produce a single finalized compressed snapshot (.pending.<ts>.<suffix>.gz)
-  # and remove the uncompressed copy BEFORE shifting or installing .1.gz. That
-  # way the final `mv -f "$gz_ready" "$log.1.gz"` atomically installs .1.gz and
-  # consumes the pending snapshot in one rename, eliminating any window where
-  # .1.gz is installed while a pending duplicate still remains on disk.
-  local gz_ready=""
-  case "$staging" in
-    *.gz)
-      gz_ready="$staging"
-      ;;
-    *)
-      gz_ready="${staging}.gz"
-      if [ -f "$gz_ready" ] && [ ! -L "$gz_ready" ]; then
-        # Recovering a crash between finalizing $gz_ready and removing $staging.
-        touch -r "$staging" "$gz_ready" 2>/dev/null || true
-      else
-        local gz_tmp="${gz_ready}.tmp"
-        if ! gzip -c "$staging" > "$gz_tmp"; then
-          rm -f "$gz_tmp"
-          echo "ERROR: gzip failed for $staging; preserved uncompressed copy and kept existing generations" >&2
-          return 1
-        fi
-        touch -r "$staging" "$gz_tmp" 2>/dev/null || true
-        if ! mv -f "$gz_tmp" "$gz_ready"; then
-          rm -f "$gz_tmp"
-          echo "ERROR: failed to finalize $gz_ready; preserved uncompressed copy $staging" >&2
-          return 1
-        fi
-      fi
-      if ! rm -f "$staging"; then
-        echo "ERROR: failed to remove uncompressed staging copy $staging after finalizing $gz_ready" >&2
-        return 1
-      fi
-      ;;
-  esac
-
-  # Verify no active archive slot is a directory before shifting any files.
-  local i dst
-  for (( i = 1; i <= KEEP; i++ )); do
-    if [ -d "$log.$i.gz" ]; then
-      echo "ERROR: archive slot $log.$i.gz is a directory; preserved archive $gz_ready" >&2
-      return 1
-    fi
-  done
-
-  # Find the lowest free slot in 1..KEEP so shifting is idempotent and
-  # resumable across crashes or failed installs:
-  # - If .1.gz is already free (retry after a failed install or crash), zero
-  #   shifts run and .2.gz..KEEP.gz are not re-shifted or lost.
-  # - If a mid-shift failure left a gap at slot k <= KEEP, only slots (k-1)..1
-  #   shift into k..2, leaving slots (k+1)..KEEP untouched.
-  # - If all slots 1..KEEP are occupied, slots (KEEP-1)..1 shift into KEEP..2.
-  local top=$((KEEP - 1))
-  for (( i = 1; i <= KEEP; i++ )); do
-    if [ ! -e "$log.$i.gz" ]; then
-      top=$((i - 1))
-      break
-    fi
-  done
-
-  # Age existing generations oldest-first so .1.gz is free. Abort before
-  # overwriting .1.gz if any shift fails so retained logs are never destroyed.
-  for (( i = top; i >= 1; i-- )); do
-    dst="$log.$((i + 1)).gz"
-    if ! mv -f "$log.$i.gz" "$dst"; then
-      echo "ERROR: failed to shift $log.$i.gz -> $dst; preserved archive $gz_ready" >&2
-      return 1
-    fi
-  done
-
-  if ! mv -f "$gz_ready" "$log.1.gz"; then
-    echo "ERROR: failed to install $gz_ready -> $log.1.gz; preserved archive $gz_ready" >&2
-    return 1
-  fi
-  if ! prune_excess_generations "$log"; then
-    return 1
-  fi
-  echo "${label} $log -> $log.1.gz"
-}
-
-cleanup_orphaned_copies() {
-  local log="$1"
-  [ "$dry_run" -eq 1 ] && return 0
 
   local prev_nullglob=0
   shopt -q nullglob && prev_nullglob=1
   shopt -s nullglob
-  local copies=("${log}".copying.* "${log}".pending.*.gz.tmp)
+  local temps=("${log}".rotating.*)
   [ "$prev_nullglob" -eq 0 ] && shopt -u nullglob
 
-  if [ "${#copies[@]}" -eq 0 ]; then
+  if [ "${#temps[@]}" -eq 0 ]; then
     return 0
   fi
 
   local f
-  for f in "${copies[@]}"; do
+  for f in "${temps[@]}"; do
     if [ -f "$f" ] && [ ! -L "$f" ]; then
       rm -f "$f"
     fi
   done
-  return 0
-}
-
-reconcile_truncating() {
-  local log="$1"
-  local prev_nullglob=0
-  shopt -q nullglob && prev_nullglob=1
-  shopt -s nullglob
-  local truncs=("${log}".truncating.*)
-  [ "$prev_nullglob" -eq 0 ] && shopt -u nullglob
-
-  if [ "${#truncs[@]}" -eq 0 ]; then
-    return 0
-  fi
-
-  local f t_size l_size rest pending
-  for f in "${truncs[@]}"; do
-    [ -f "$f" ] && [ ! -L "$f" ] || continue
-    t_size="$(size_of "$f")"
-    if [ "$t_size" -eq 0 ]; then
-      if [ "$dry_run" -eq 1 ]; then
-        echo "would discard empty pre-truncate copy $f"
-      elif ! rm -f "$f"; then
-        echo "ERROR: failed to remove empty pre-truncate copy $f" >&2
-        return 1
-      fi
-      continue
-    fi
-
-    # If the live log still begins with the exact bytes of $f, the process
-    # died before `: > "$log"` ran: discard $f so the live log is rotated once
-    # rather than archived twice (which would displace an older generation).
-    if [ -f "$log" ] && [ ! -L "$log" ]; then
-      l_size="$(size_of "$log")"
-      if [ "$l_size" -ge "$t_size" ] && head -c "$t_size" "$log" | cmp -s "$f" -; then
-        if [ "$dry_run" -eq 1 ]; then
-          echo "would discard pre-truncate copy $f (still present in $log)"
-        elif ! rm -f "$f"; then
-          echo "ERROR: failed to remove pre-truncate copy $f" >&2
-          return 1
-        fi
-        continue
-      fi
-    fi
-
-    # Truncation already happened (or the live log was replaced/removed):
-    # promote $f to .pending.* so recover_pending archives it in order.
-    rest="${f#"${log}.truncating."}"
-    pending="${log}.pending.${rest}"
-    if [ "$dry_run" -eq 1 ]; then
-      echo "would promote post-truncate copy $f -> $pending"
-      continue
-    fi
-    if ! mv -f "$f" "$pending"; then
-      echo "ERROR: failed to promote $f -> $pending" >&2
-      return 1
-    fi
-  done
-  return 0
-}
-
-recover_pending() {
-  local log="$1"
-  local prev_nullglob=0
-  shopt -q nullglob && prev_nullglob=1
-  shopt -s nullglob
-  local pending=("${log}".pending.*)
-  [ "$prev_nullglob" -eq 0 ] && shopt -u nullglob
-
-  if [ "${#pending[@]}" -eq 0 ]; then
-    return 0
-  fi
-
-  # Recover oldest-first by mtime (tie-breaking on filename, which includes the
-  # UTC timestamp) so newer snapshots always land in lower .N.gz slots and KEEP
-  # prunes the oldest generations, never newer ones. Stop at the first failure
-  # so a newer snapshot is never archived ahead of a failed older one.
-  local ordered=""
-  local f
-  for f in "${pending[@]}"; do
-    case "$f" in
-      *.gz.tmp) continue ;;
-      *.gz)
-        # If the uncompressed counterpart still exists (crash between finalizing
-        # .gz and removing the uncompressed file), process only the uncompressed
-        # entry so the snapshot is installed once in its original mtime order.
-        if [ -f "${f%.gz}" ] && [ ! -L "${f%.gz}" ]; then
-          continue
-        fi
-        ;;
-    esac
-    [ -f "$f" ] && [ ! -L "$f" ] || continue
-    ordered="${ordered}$(mtime_of "$f")	${f}
-"
-  done
-
-  [ -z "$ordered" ] && return 0
-
-  local staging
-  while IFS= read -r staging; do
-    [ -n "$staging" ] || continue
-    if [ "$dry_run" -eq 1 ]; then
-      echo "would recover $staging -> $log.1.gz"
-      continue
-    fi
-    local st_size
-    st_size="$(size_of "$staging")"
-    if ! archive_staging "$log" "$staging" "recovered (${st_size} bytes)"; then
-      return 1
-    fi
-  done < <(printf '%s' "$ordered" | sort -t$'\t' -k1,1n -k2,2 | cut -f2-)
-
   return 0
 }
 
@@ -505,45 +292,90 @@ rotate() {
     return 0
   fi
 
-  # Copy into a .copying.* temp file first (ignored by recover_pending) so a
-  # process killed mid-copy never leaves a partial file that looks complete.
-  local tmp
-  if ! tmp="$(mktemp "${log}.copying.XXXXXX")"; then
+  if [ ! -r "$log" ] || [ ! -w "$log" ]; then
+    echo "ERROR: $log is not readable and writable; skipping rotation" >&2
     return 1
   fi
 
-  if ! cp "$log" "$tmp"; then
-    rm -f "$tmp"
+  if [ "$KEEP" -eq 0 ]; then
+    # Truncate IN PLACE. Never rm/mv "$log": a new inode orphans launchd's fd.
+    if ! : > "$log"; then
+      echo "ERROR: failed to truncate $log" >&2
+      return 1
+    fi
+    if ! prune_excess_generations "$log"; then
+      return 1
+    fi
+    echo "rotated (${size} bytes) $log -> truncated (KEEP=0)"
+    return 0
+  fi
+
+  # Compress into a temporary archive BEFORE shifting existing generations or
+  # truncating $log. On failure (e.g. full disk), both $log and all existing
+  # archives remain intact with no stranded uncompressed copy.
+  local gz_tmp
+  if ! gz_tmp="$(mktemp "${log}.rotating.XXXXXX")"; then
+    return 1
+  fi
+  if ! gzip -c "$log" > "$gz_tmp"; then
+    rm -f "$gz_tmp"
+    echo "ERROR: gzip failed for $log; left live log and existing generations untouched" >&2
     return 1
   fi
 
-  # Promote the completed copy to .truncating.<utc-ts>.<suffix> BEFORE
-  # truncating the live log, then to .pending.<utc-ts>.<suffix> immediately
-  # after truncation completes. On crash, reconcile_truncating checks whether
-  # $log still starts with the exact bytes of $truncating: if un-truncated, it
-  # discards the duplicate; if truncated, it promotes $truncating to $pending.
-  local suffix="${tmp##*.}"
-  local stamp
-  stamp="$(date -u +%Y%m%dT%H%M%SZ).${suffix}"
-  local truncating="${log}.truncating.${stamp}"
-  local pending="${log}.pending.${stamp}"
-  if ! mv -f "$tmp" "$truncating"; then
-    rm -f "$tmp"
+  # Verify no active archive slot is a directory before shifting any files.
+  local i dst
+  for (( i = 1; i <= KEEP; i++ )); do
+    if [ -d "$log.$i.gz" ]; then
+      rm -f "$gz_tmp"
+      echo "ERROR: archive slot $log.$i.gz is a directory; left live log untouched" >&2
+      return 1
+    fi
+  done
+
+  # Find the lowest free slot in 1..KEEP so shifting is idempotent and
+  # resumable across crashes or failed installs:
+  # - If .1.gz is already free (retry after a failed install or crash), zero
+  #   shifts run and .2.gz..KEEP.gz are not re-shifted or lost.
+  # - If a mid-shift crash left a gap at slot k <= KEEP, only slots (k-1)..1
+  #   shift into k..2, leaving slots (k+1)..KEEP untouched.
+  # - If all slots 1..KEEP are occupied, slots (KEEP-1)..1 shift into KEEP..2.
+  local top=$((KEEP - 1))
+  for (( i = 1; i <= KEEP; i++ )); do
+    if [ ! -e "$log.$i.gz" ]; then
+      top=$((i - 1))
+      break
+    fi
+  done
+
+  # Age existing generations oldest-first so .1.gz is free. Abort before
+  # overwriting .1.gz or truncating $log if any shift fails.
+  for (( i = top; i >= 1; i-- )); do
+    dst="$log.$((i + 1)).gz"
+    if ! mv -f "$log.$i.gz" "$dst"; then
+      rm -f "$gz_tmp"
+      echo "ERROR: failed to shift $log.$i.gz -> $dst; left live log untouched" >&2
+      return 1
+    fi
+  done
+
+  if ! mv -f "$gz_tmp" "$log.1.gz"; then
+    rm -f "$gz_tmp"
+    echo "ERROR: failed to install $gz_tmp -> $log.1.gz; left live log untouched" >&2
     return 1
   fi
 
   # Truncate IN PLACE. Never rm/mv "$log": a new inode orphans launchd's fd.
   if ! : > "$log"; then
-    rm -f "$truncating"
+    echo "ERROR: installed $log.1.gz but failed to truncate $log" >&2
     return 1
   fi
 
-  if ! mv -f "$truncating" "$pending"; then
-    echo "ERROR: failed to promote $truncating -> $pending after truncating $log" >&2
+  if ! prune_excess_generations "$log"; then
     return 1
   fi
 
-  archive_staging "$log" "$pending" "rotated (${size} bytes)"
+  echo "rotated (${size} bytes) $log -> $log.1.gz"
 }
 
 if [ ! -d "$LOG_DIR" ]; then
@@ -564,15 +396,7 @@ fi
 status=0
 for name in "${LOG_NAMES[@]}"; do
   log="$LOG_DIR/$name"
-  cleanup_orphaned_copies "$log"
-  if ! reconcile_truncating "$log"; then
-    status=1
-    continue
-  fi
-  if ! recover_pending "$log"; then
-    status=1
-    continue
-  fi
+  cleanup_orphaned_temps "$log"
 
   if [ -L "$log" ] || [ ! -f "$log" ]; then
     echo "skip $log (missing or symlink)"
