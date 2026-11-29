@@ -2047,6 +2047,64 @@ def passing_families(comments: list[dict], key: str, native: list[Record] = ()) 
     return families
 
 
+def key_review_coverage(
+    comments: list[dict],
+    key: str,
+    native: list[Record] = (),
+    *,
+    sensitive: bool = False,
+) -> tuple[set[str], set[str], set[str]]:
+    """Return (completed_families, blocked_families, blocked_reviewers) for `key`.
+
+    - `completed_families`: model families with a completed full review or valid
+      follow-up anchor on `key` (`passing_families` plus completed undisposed
+      `FINDINGS` reviews, excluding `scope == "full-required"`).
+    - `blocked_families` / `blocked_reviewers`: families and reviewer names that
+      have already reviewed `key` or hold open `FINDINGS` on `key`, so asking the
+      same family/reviewer again does not reroll findings or duplicate work. On
+      `sensitive` diffs, a clean `scope="fix"` follow-up blocks only its anchor
+      families so a reviewer without a full pass can still supply one when authorized.
+    """
+    completed = set(passing_families(comments, key, native))
+    blocked_fams = set(completed)
+    blocked_revs: set[str] = set()
+    for c in comments:
+        if not trusted_review_comment(c):
+            continue
+        body = c.get("body", "")
+        rec = comment_record(c)
+        if rec is None or rec.key != key:
+            continue
+        if rec.verdict == "FAILED" and (partial := partial_finding_count(body)):
+            rec.verdict, rec.findings, rec.scope = "FINDINGS", partial, "full-required"
+        if rec.disposed and not dispositions_complete(body, rec.findings):
+            rec.disposed = False
+        if rec.verdict == "FINDINGS" and not rec.disposed:
+            blocked_revs.add(rec.reviewer)
+            if fam := record_family(rec):
+                blocked_fams.add(fam)
+                if rec.full():
+                    completed.add(fam)
+            if rec.scope == "fix" and followup_objects_valid(rec):
+                for source in followup_sources(rec, comments, native):
+                    if sfam := record_family(source):
+                        completed.add(sfam)
+                        blocked_fams.add(sfam)
+        elif rec.verdict == "CLEAN" and not rec.disposed:
+            is_followup = rec.scope == "fix" or rec.reviewer.startswith("fix-verify:")
+            if rec.full() or (is_followup and not sensitive):
+                blocked_revs.add(rec.reviewer)
+    for rec in native:
+        if rec.key == key and rec.scope == "full" and rec.head and rec.verdict in {"CLEAN", "FINDINGS"}:
+            blocked_revs.add(rec.reviewer)
+            if nfam := record_family(rec):
+                completed.add(nfam)
+                blocked_fams.add(nfam)
+    completed.discard(None)
+    blocked_fams.discard(None)
+    return completed, blocked_fams, blocked_revs
+
+
 _UNKNOWN_AUTHORS_GUIDANCE = (
     "no classified Model signature or claude/codex/gemini branch prefix; "
     "if written by Anthropic, OpenAI, or Google, record its Model in the PR "
@@ -3535,6 +3593,13 @@ def cmd_review(args) -> int:
     require_agent_credential()  # before a reviewer spends minutes on a record it cannot post
     choices = selected_reviewers(args.reviewer)
     reviewer = choices[0] if choices else None
+    if getattr(args, "preflight", False):
+        if reviewer is None:
+            print("[review] UNREVIEWED: choose a reviewer explicitly with --reviewer "
+                  "or UNITARES_REVIEWER; no model was started.")
+            print("[review] available choices: " + ", ".join(reviewer_candidates(branch)))
+            return UNREVIEWED
+        return 0
     args.branch = branch
     head = git("rev-parse", "HEAD").strip()
     grant_id = getattr(args, "review_cycle_grant", None)
@@ -3566,33 +3631,97 @@ def cmd_review(args) -> int:
                     print("[review] proposal-only diff: findings advisory; implementation requires correctness review")
                     return 0
                 prior_existing = existing
+                running_unrun_family = False
+                skip_note = ""
                 # --fresh / --full can re-review a clean result; neither can hide findings.
                 if ((args.fresh or force_full) and not joined_same_family and existing
                         and not (existing.verdict == "FINDINGS" and not existing.disposed)):
                     existing = None
-                # Missing second family on a sensitive diff: an explicit classified
-                # non-author reviewer whose family has not passed runs directly
-                # without requiring --fresh.
-                if (existing and not joined_same_family and existing.status()[0] == "success"
-                        and args.reviewer and reviewer):
+                # Unrun non-author reviewer family: when an explicit --reviewer names
+                # an eligible classified family that has not yet reviewed this diff
+                # (and fewer than two non-author families have), run it even when
+                # another family already posted CLEAN or FINDINGS so both families'
+                # findings surface in one round (latest_matching keeps earlier open
+                # findings active).
+                if (existing and not joined_same_family and existing.verdict != "FAILED"
+                        and getattr(args, "reviewer", None) and reviewer):
                     req_fam = provider_family(reviewer)
                     req_sens = (sensitive_paths(changed, base_policy_paths(args.base))
                                 if changed is not None else ["(changed paths unreadable)"])
-                    if req_fam and req_sens:
-                        req_auth = pr_authors_or_unknown(repo, pr)
-                        if req_auth and req_fam not in req_auth:
-                            try:
-                                snap_recs = read_native(repo, pr, key, head, comments).records
-                            except SystemExit as exc:
-                                print(f"[review] UNREVIEWED: review evidence is incomplete: {exc}; retry review.sh")
-                                return UNREVIEWED
-                            cur_fams = passing_families(comments, key, snap_recs)
-                            cur_ind = independent_families(cur_fams, req_auth)
-                            if (len(cur_ind) < 2 and req_fam not in cur_fams
-                                    and not waiver_reason_for(comments, key, changed, req_sens,
-                                                              cur_fams, args.base, head, req_auth)):
-                                existing = None
+                    req_auth = pr_authors_or_unknown(repo, pr)
+                    if not req_sens and not req_auth:
+                        branch_fam = branch_author_family(branch)
+                        if branch_fam:
+                            req_auth = {branch_fam}
+                    try:
+                        snap_recs = read_native(repo, pr, key, head, comments).records
+                    except SystemExit as exc:
+                        print(f"[review] UNREVIEWED: review evidence is incomplete: {exc}; retry review.sh")
+                        return UNREVIEWED
+                    comp_fams, blocked_fams, blocked_revs = key_review_coverage(
+                        comments, key, snap_recs, sensitive=bool(req_sens)
+                    )
+                    inflight_other = {
+                        m.get("family") for m in active_family_locks(pr)
+                        if m.get("family") and m.get("family") != req_fam
+                        and (not m.get("key") or m.get("key") == key)
+                        and (not m.get("head") or m.get("head") == head)
+                    }
+                    ind_done_or_inflight = (comp_fams | inflight_other) - req_auth
+                    author_ok = (bool(req_auth) and req_fam not in req_auth) if req_sens else (req_fam not in req_auth)
+                    cur_fams = passing_families(comments, key, snap_recs) if req_sens else set()
+                    waived = bool(
+                        req_sens and req_auth and waiver_reason_for(
+                            comments, key, changed, req_sens,
+                            cur_fams, args.base, head, req_auth
+                        )
+                    )
+                    if (req_fam and author_ok and req_fam not in blocked_fams
+                            and reviewer not in blocked_revs
+                            and len(ind_done_or_inflight) < 2 and not waived):
+                        existing = None
+                        running_unrun_family = True
+                    else:
+                        open_existing = existing.verdict == "FINDINGS" and not existing.disposed
+                        if req_sens and not req_auth:
+                            why = "PR author families are unknown on sensitive path"
+                        elif req_fam and req_fam in req_auth:
+                            why = (f"{req_fam} is a PR author family and {existing.reviewer} has unresolved findings"
+                                   if open_existing else
+                                   f"{req_fam} is a PR author family; pass --fresh to force a run")
+                        elif open_existing and (reviewer in blocked_revs or (req_fam and req_fam in blocked_fams)):
+                            why = "unresolved findings must be fixed or disposed before re-running this reviewer family"
+                        elif waived:
+                            why = "second family is already waived on this diff; pass --fresh to force a run"
+                        elif len(ind_done_or_inflight) >= 2:
+                            why = ("two reviewer families already recorded for this diff"
+                                   if open_existing else
+                                   "two reviewer families already recorded; pass --fresh to re-run")
+                        else:
+                            why = ("unresolved findings remain open on this diff"
+                                   if open_existing else "pass --fresh to re-run")
+                        skip_note = (f"[review] NOT RUN: --reviewer {reviewer} skipped "
+                                     f"(showing existing {existing.reviewer} record; {why})")
+                elif (existing and joined_same_family and getattr(args, "reviewer", None)
+                        and reviewer and existing.reviewer != reviewer):
+                    try:
+                        snap_recs = read_native(repo, pr, key, head, comments).records
+                    except SystemExit as exc:
+                        print(f"[review] UNREVIEWED: review evidence is incomplete: {exc}; retry review.sh")
+                        return UNREVIEWED
+                    _, joined_fams, joined_revs = key_review_coverage(
+                        comments, key, snap_recs, sensitive=False
+                    )
+                    req_fam = provider_family(reviewer)
+                    if reviewer in joined_revs or (req_fam and req_fam in joined_fams):
+                        skip_note = (f"[review] joined {reviewer} review completed; "
+                                     f"showing active {existing.reviewer} record on this diff")
+                    else:
+                        skip_note = (f"[review] NOT RUN: --reviewer {reviewer} skipped "
+                                     f"(showing existing {existing.reviewer} record)")
                 if existing and (joined_same_family or existing.verdict != "FAILED"):
+                    if skip_note:
+                        print(skip_note)
                     state, desc = existing.status()
                     print(f"[review] already recorded for this diff: {desc}\n{existing.url}")
                     print(existing.text)
@@ -3649,38 +3778,42 @@ def cmd_review(args) -> int:
                                 source = followup_candidate(args.base, head, key, comments, snapshot.records)
                                 if source:
                                     # On a sensitive diff, a follow-up only preserves its
-                                    # anchor families and never credits a new family. If
-                                    # authors are known, the anchor carries fewer than two
-                                    # independent families, the chosen reviewer is an
-                                    # eligible missing family, AND the full-review budget
-                                    # permits a full pass without failing at the cap, skip
-                                    # follow-up so the full pass below can supply that family.
+                                    # anchor families and never credits a new family. The same
+                                    # holds when running_unrun_family admitted a second family
+                                    # over an existing record on this diff: a delta follow-up
+                                    # would only re-check the first family's anchor.
                                     req_family = family
-                                    req_sensitive = sensitive_paths(changed or ["(unreadable)"], base_policy_paths(args.base))
-                                    req_authors = pr_authors_or_unknown(repo, pr) if req_sensitive else set()
-                                    anchor_families = (
-                                        {record_family(r) for r in followup_sources(source, comments, snapshot.records)} - {None}
-                                        if req_sensitive and req_authors else set()
-                                    )
-                                    anchor_independent = independent_families(anchor_families, req_authors) if req_authors else set()
-                                    if (req_sensitive and req_authors and len(anchor_independent) < 2
-                                            and not waiver_reason_for(comments, key, changed, req_sensitive,
-                                                                      anchor_families, args.base, head, req_authors)):
-                                        if had_passing_followup:
-                                            # A follow-up already preserved the single anchor family on
-                                            # this diff; only a full pass can supply the second family.
-                                            source = None
-                                        elif req_family and req_family not in req_authors and req_family not in anchor_independent:
-                                            try:
-                                                pre_rounds = review_budget(pr_rounds(repo, pr, key, head, comments), pr, comments)
-                                                pre_rounds = inflight_budget_rounds(pre_rounds, pr, req_family)
-                                            except (ValueError, OSError, subprocess.SubprocessError):
-                                                pre_rounds = None
-                                            if (pre_rounds is not None and not pre_rounds.unknown_history
-                                                    and not pre_rounds.exhausted(pre_rounds.can_join(head, key, req_family), key, head)):
-                                                print(f"[review] skipping follow-up: {req_family} has no full-review anchor "
-                                                      "on this sensitive diff; running full pass")
+                                    all_anchor_families = {
+                                        record_family(r)
+                                        for r in followup_sources(source, comments, snapshot.records)
+                                    } - {None}
+                                    if running_unrun_family and req_family and req_family not in all_anchor_families:
+                                        print(f"[review] skipping follow-up: {req_family} has no full-review anchor "
+                                              "on this diff; running full pass")
+                                        source = None
+                                    else:
+                                        req_sensitive = sensitive_paths(changed or ["(unreadable)"], base_policy_paths(args.base))
+                                        req_authors = pr_authors_or_unknown(repo, pr) if req_sensitive else set()
+                                        anchor_families = all_anchor_families if req_sensitive and req_authors else set()
+                                        anchor_independent = independent_families(anchor_families, req_authors) if req_authors else set()
+                                        if (req_sensitive and req_authors and len(anchor_independent) < 2
+                                                and not waiver_reason_for(comments, key, changed, req_sensitive,
+                                                                          anchor_families, args.base, head, req_authors)):
+                                            if had_passing_followup:
+                                                # A follow-up already preserved the single anchor family on
+                                                # this diff; only a full pass can supply the second family.
                                                 source = None
+                                            elif req_family and req_family not in req_authors and req_family not in anchor_independent:
+                                                try:
+                                                    pre_rounds = review_budget(pr_rounds(repo, pr, key, head, comments), pr, comments)
+                                                    pre_rounds = inflight_budget_rounds(pre_rounds, pr, req_family)
+                                                except (ValueError, OSError, subprocess.SubprocessError):
+                                                    pre_rounds = None
+                                                if (pre_rounds is not None and not pre_rounds.unknown_history
+                                                        and not pre_rounds.exhausted(pre_rounds.can_join(head, key, req_family), key, head)):
+                                                    print(f"[review] skipping follow-up: {req_family} has no full-review anchor "
+                                                          "on this sensitive diff; running full pass")
+                                                    source = None
                                 if source:
                                     args.followup = source
                                     args.followup_reviews = "\n\n".join(
@@ -3758,7 +3891,8 @@ def cmd_review(args) -> int:
                                 # automatically commissioning another full pass. A clean last
                                 # round followed by new work still needs a fresh full review.
                                 if (rounds.last_findings and not rounds.answered_since and not args.fresh and not force_full
-                                        and not joining_cycle and not grant_id and not getattr(args, "authorize_full_review", None)
+                                        and not joining_cycle and not running_unrun_family
+                                        and not grant_id and not getattr(args, "authorize_full_review", None)
                                         and not sensitive and not rounds.last_severe):
                                     scope_kind = "fix"
                                     action = ("capped", rounds)
@@ -3849,6 +3983,14 @@ def cmd_review(args) -> int:
                         print(f"[review] UNREVIEWED: completion evidence is incomplete: {exc}; retry review.sh")
                         return UNREVIEWED
                     if latest and latest.verdict == "FINDINGS" and not latest.disposed:
+                        if result == UNREVIEWED:
+                            print(f"[review] {reviewer} did not complete (UNREVIEWED); "
+                                  f"open findings from {latest.reviewer} also remain on this diff:")
+                            print(f"[review] {latest.status()[1]}\n{latest.url}\n{latest.text}")
+                            return UNREVIEWED
+                        if result != 1 and latest.reviewer != reviewer:
+                            print(f"[review] {reviewer} review completed; "
+                                  f"open findings from {latest.reviewer} still need fixes or dispositions:")
                         print(f"[review] {latest.status()[1]}\n{latest.url}\n{latest.text}")
                         return 1
                     return second_family_pass(
@@ -4947,6 +5089,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--fresh", action="store_true", help="ignore an existing record")
     r.add_argument("--full", action="store_true",
                    help="force a full review pass even when a follow-up delta review is eligible")
+    r.add_argument("--preflight", action="store_true", help=argparse.SUPPRESS)
     r.add_argument("--respect-provider-cooldown", action="store_true",
                    help="select a provider without overriding cooldown or exhausted retries (resumable delivery)")
 

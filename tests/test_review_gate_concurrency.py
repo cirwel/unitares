@@ -647,3 +647,248 @@ def test_post_inference_lock_timeout_still_publishes_completed_review(repo, monk
     assert len(posted) == 1 and posted[0].verdict == "CLEAN"
     assert "posting completed review record anyway" in err
 
+
+def test_second_family_runs_over_open_findings_without_hiding_them_and_labels_skips(repo, monkeypatch, capsys):
+    head = _git(repo, "rev-parse", "HEAD")
+    base = _git(repo, "rev-parse", "master")
+    key = rg.diff_key(base, head)
+
+    codex_finding = _full_rec(key, "FINDINGS", 1, False, "codex", head=head, base=base, review_id="r-codex")
+    comments = [
+        _app_comment(
+            codex_finding,
+            text="[P1] a.txt:1 unhandled pause receipt.\nVERDICT: FINDINGS(1)",
+            url="https://github.com/o/r/pull/60#issuecomment-1",
+            created_at="2026-11-28T00:00:01Z",
+        ),
+    ]
+
+    monkeypatch.setattr(rg, "_resolve", lambda a: (60, "o/r", key, "claude/sync-state-receipt-mode"))
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: ["a.txt"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda *a: [])
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: set())
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: list(comments))
+
+    ran: list[str] = []
+    next_outcome: dict[str, tuple[str, int, int]] = {}
+
+    def fake_review_with_fallback(args, pr, k, reviewer):
+        ran.append(reviewer)
+        verdict, count, rc = next_outcome[reviewer]
+        if verdict != "FAILED":
+            rec = _full_rec(
+                key, verdict, count, False, reviewer,
+                model="gemini-4-neon-high" if reviewer == "antigravity" else "",
+                head=head, base=base, review_id=f"r-{reviewer}-{len(comments)}",
+            )
+            comments.append(
+                _app_comment(
+                    rec,
+                    text=f"[P2] a.txt:1 issue.\nVERDICT: FINDINGS({count})" if count else "All good.\nVERDICT: CLEAN",
+                    url=f"https://github.com/o/r/pull/60#issuecomment-{len(comments) + 1}",
+                    created_at=f"2026-11-28T00:00:0{len(comments) + 1}Z",
+                )
+            )
+            args.completed_by = reviewer
+        return rc
+
+    monkeypatch.setattr(rg, "review_with_fallback", fake_review_with_fallback)
+
+    # 1) Same family (codex) with or without --fresh NEVER rerolls open findings and prints NOT RUN.
+    for fresh in (False, True):
+        rc_same = rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=fresh, full=False, reviewer="codex"))
+        out_same = capsys.readouterr().out
+        assert rc_same == 1
+        assert ran == []
+        assert "NOT RUN: --reviewer codex skipped" in out_same
+        assert "unresolved findings must be fixed or disposed" in out_same
+
+    # 2) PR author family (claude -> anthropic from branch prefix) is skipped with explicit NOT RUN banner.
+    rc_author = rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=False, full=False, reviewer="claude"))
+    out_author = capsys.readouterr().out
+    assert rc_author == 1
+    assert ran == []
+    assert "NOT RUN: --reviewer claude skipped" in out_author
+    assert "anthropic is a PR author family" in out_author
+
+    # 3) If the unrun second family (antigravity -> google) fails (UNREVIEWED = 2), preserve exit 2
+    #    rather than masquerading codex's open finding as an antigravity exit-1 review!
+    next_outcome["antigravity"] = ("FAILED", 0, rg.UNREVIEWED)
+    rc_fail = rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=False, full=False, reviewer="antigravity"))
+    out_fail = capsys.readouterr().out
+    assert rc_fail == rg.UNREVIEWED
+    assert ran == ["antigravity"]
+    assert "antigravity did not complete (UNREVIEWED)" in out_fail
+
+    # 4) Eligible unrun second family (antigravity -> google) runs over codex's open FINDINGS:
+    #    when antigravity is CLEAN, google is recorded while codex's finding stays open (exit 1)!
+    ran.clear()
+    next_outcome["antigravity"] = ("CLEAN", 0, 0)
+    rc_clean_second = rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=False, full=False, reviewer="antigravity"))
+    out_clean_second = capsys.readouterr().out
+    assert rc_clean_second == 1
+    assert ran == ["antigravity"]
+    assert "antigravity review completed; open findings from codex still need fixes or dispositions" in out_clean_second
+    assert rg.passing_families(comments, key) == {"google"}
+    assert rg.latest_matching(comments, key).reviewer == "codex"
+
+    # 5) Calling antigravity again now that google already reviewed this key skips with NOT RUN.
+    ran.clear()
+    rc_repeat = rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=False, full=False, reviewer="antigravity"))
+    out_repeat = capsys.readouterr().out
+    assert rc_repeat == 1
+    assert ran == []
+    assert "NOT RUN: --reviewer antigravity skipped" in out_repeat
+
+
+def test_second_family_runs_full_pass_after_non_sensitive_followup_without_fresh(repo, monkeypatch, capsys):
+    anchor_head = _git(repo, "rev-parse", "HEAD")
+    base = _git(repo, "rev-parse", "master")
+    anchor_key = rg.diff_key(base, anchor_head)
+
+    # Commit 1: codex (openai) full review had a minor [P2] finding.
+    comments = [
+        _app_comment(
+            _full_rec(anchor_key, "FINDINGS", 1, False, "codex", head=anchor_head, base=base, review_id="r1"),
+            text="[P2] README.md:1 clarify wording.\nVERDICT: FINDINGS(1)",
+            url="https://github.com/o/r/pull/61#issuecomment-1",
+            created_at="2026-11-28T00:00:01Z",
+        ),
+    ]
+
+    # Commit 2: author fixes the [P2], and codex posts a CLEAN scope="fix" follow-up.
+    (repo / "README.md").write_text("Intro.\nClarified wording.\n")
+    _git(repo, "commit", "-qam", "fix p2")
+    head = _git(repo, "rev-parse", "HEAD")
+    key = rg.diff_key(base, head)
+
+    fix_rec = rg.Record(
+        key, "CLEAN", 0, False, "codex",
+        head=head, base=base, scope="fix", review_id="r2",
+        from_head=anchor_head, from_key=anchor_key,
+    )
+    comments.append(
+        _app_comment(
+            fix_rec,
+            text="Verified fix.\nSCOPE: FOLLOWUP\nVERDICT: CLEAN",
+            url="https://github.com/o/r/pull/61#issuecomment-2",
+            created_at="2026-11-28T00:00:02Z",
+        )
+    )
+
+    monkeypatch.setattr(rg, "_resolve", lambda a: (61, "o/r", key, "claude/sync-state-receipt-mode"))
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: ["a.txt", "README.md"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda *a: [])
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"anthropic"})
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: list(comments))
+
+    seen_scopes: list[tuple[str, str]] = []
+
+    def fake_review_with_fallback(args, pr, k, reviewer):
+        followup = getattr(args, "followup", None)
+        seen_scopes.append((reviewer, "fix" if followup else "full"))
+        rec = _full_rec(
+            key, "FINDINGS", 2, False, reviewer,
+            model="gemini-4-neon-high" if reviewer == "antigravity" else "",
+            head=head, base=base, review_id="r3",
+        )
+        comments.append(
+            _app_comment(
+                rec,
+                text="[P2] a.txt:1 first.\n[P2] README.md:2 second.\nVERDICT: FINDINGS(2)",
+                url="https://github.com/o/r/pull/61#issuecomment-3",
+                created_at="2026-11-28T00:00:03Z",
+            )
+        )
+        return 1
+
+    monkeypatch.setattr(rg, "review_with_fallback", fake_review_with_fallback)
+    monkeypatch.setattr(rg, "capped_review", lambda *a: pytest.fail("must not divert second family into capped_review"))
+
+    # Same family (codex) without --fresh skips cleanly with NOT RUN banner.
+    assert rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=False, full=False, reviewer="codex")) == 0
+    assert "NOT RUN: --reviewer codex skipped" in capsys.readouterr().out
+    assert seen_scopes == []
+
+    # Second family (antigravity -> google) WITHOUT --fresh skips follow-up and runs a FULL pass!
+    assert rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=False, full=False, reviewer="antigravity")) == 1
+    out = capsys.readouterr().out
+    assert "skipping follow-up: google has no full-review anchor on this diff; running full pass" in out
+    assert seen_scopes == [("antigravity", "full")]
+
+    # Preflight mode validates reviewer selection without launching any model.
+    assert rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=False, full=False, reviewer="codex", preflight=True)) == 0
+    assert rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=False, full=False, reviewer=None, preflight=True)) == rg.UNREVIEWED
+
+
+def test_review_sh_background_token_guard_sync_preflight_and_unique_logs(tmp_path):
+    import os
+    import shutil
+
+    proj = tmp_path / "proj"
+    dev_dir = proj / "scripts" / "dev"
+    dev_dir.mkdir(parents=True)
+    review_sh = dev_dir / "review.sh"
+    shutil.copy2(ROOT / "scripts" / "dev" / "review.sh", review_sh)
+
+    stub_gate = dev_dir / "review_gate.py"
+    stub_gate.write_text(
+        "import os, sys\n"
+        "if '--preflight' in sys.argv:\n"
+        "    if os.environ.get('FAIL_PREFLIGHT') == '1':\n"
+        "        sys.stderr.write('review_gate: refusing to post as user account\\n')\n"
+        "        sys.exit(1)\n"
+        "    sys.exit(0)\n"
+        "print('stub background run:', ' '.join(sys.argv[1:]))\n"
+    )
+
+    base_env = {k: v for k, v in os.environ.items() if k != "UNITARES_GITHUB_CHILD"}
+
+    # 1) Inside unitares-github (UNITARES_GITHUB_CHILD=1), --background refuses synchronously (exit 2).
+    res_child = subprocess.run(
+        ["bash", str(review_sh), "--background", "--reviewer", "codex"],
+        cwd=proj,
+        env={**base_env, "UNITARES_GITHUB_CHILD": "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert res_child.returncode == 2
+    assert "cannot detach inside unitares-github" in res_child.stderr
+    assert not (proj / ".review-cache").exists()
+
+    # 2) Unwrapped credential preflight failure exits 1 synchronously BEFORE detaching or creating a log.
+    res_fail = subprocess.run(
+        ["bash", str(review_sh), "--background", "--reviewer", "codex"],
+        cwd=proj,
+        env={**base_env, "FAIL_PREFLIGHT": "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert res_fail.returncode == 1
+    assert "refusing to post as user account" in res_fail.stderr
+    assert "running in background" not in res_fail.stdout
+    assert not (proj / ".review-cache").exists()
+
+    # 3) Multiple background launches in the same second produce distinct log files (both cross-provider and same-provider).
+    r1 = subprocess.run(
+        ["bash", str(review_sh), "--background", "--reviewer", "codex"],
+        cwd=proj, env=base_env, capture_output=True, text=True, check=True,
+    )
+    r2 = subprocess.run(
+        ["bash", str(review_sh), "--background", "--reviewer", "antigravity"],
+        cwd=proj, env=base_env, capture_output=True, text=True, check=True,
+    )
+    r3 = subprocess.run(
+        ["bash", str(review_sh), "--background", "--reviewer", "codex"],
+        cwd=proj, env=base_env, capture_output=True, text=True, check=True,
+    )
+    assert "running in background" in r1.stdout
+    assert "running in background" in r2.stdout
+    assert "running in background" in r3.stdout
+    time.sleep(0.2)
+    logs = sorted(p.name for p in (proj / ".review-cache").glob("review-*.log"))
+    assert len(logs) == 3, f"expected 3 distinct log files, got {logs}"
+    assert any("-codex" in name for name in logs)
+    assert any("-antigravity" in name for name in logs)
+
+

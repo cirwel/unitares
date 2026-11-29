@@ -7,7 +7,8 @@
 #   ./scripts/dev/review.sh --reviewer antigravity --agy-model claude-opus-5-5-high
 #   UNITARES_REVIEWER=antigravity ./scripts/dev/review.sh
 #   ./scripts/dev/review.sh                     # read existing review; no implicit provider
-#   ./scripts/dev/review.sh --background --reviewer claude  # detach; join before readiness
+#   ./scripts/dev/review.sh --background --reviewer claude  # detach (standing App token); under unitares-github, background the outer command
+
 #   ./scripts/dev/review.sh --fresh --reviewer claude  # re-review even if recorded
 #   ./scripts/dev/review.sh --reviewer claude   # explicit choice also retries cooldown
 #   ./scripts/dev/review.sh record FILE --reviewer-name NAME --independent
@@ -26,10 +27,18 @@ PROJECT_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$PROJECT_ROOT"
 
 BACKGROUND=false
+REVIEWER_TAG=""
+PREV_REVIEWER=false
 ARGS=()
 for a in "$@"; do
+    if [[ "$PREV_REVIEWER" == true ]]; then
+        REVIEWER_TAG="$a"
+        PREV_REVIEWER=false
+    fi
     case "$a" in
         --background) BACKGROUND=true ;;
+        --reviewer) PREV_REVIEWER=true; ARGS+=("$a") ;;
+        --reviewer=*) REVIEWER_TAG="${a#--reviewer=}"; ARGS+=("$a") ;;
         *) ARGS+=("$a") ;;
     esac
 done
@@ -40,8 +49,29 @@ case "${ARGS[0]:-}" in
 esac
 
 if [[ "$BACKGROUND" == true ]]; then
+    if [[ "${CMD[0]}" != "review" ]]; then
+        echo "review_gate: --background is only supported for the review subcommand" >&2
+        exit 2
+    fi
+    if [[ "${UNITARES_GITHUB_CHILD:-}" == "1" ]]; then
+        echo "review_gate: --background cannot detach inside unitares-github (exiting revokes the per-command App token before the review finishes). Run unitares-github itself in the background instead." >&2
+        exit 2
+    fi
+    # Validate PR resolution, App posting credentials, and reviewer selection
+    # synchronously before detaching so unwrapped user-login refusals never
+    # fail silently after printing "running in background".
+    python3 scripts/dev/review_gate.py "${CMD[@]}" --preflight
     mkdir -p .review-cache
-    log=".review-cache/review-$(date +%Y%m%d-%H%M%S).log"
+    SAFE_TAG="$(printf '%s' "$REVIEWER_TAG" | tr -cd 'A-Za-z0-9_.-')"
+    base=".review-cache/review-$(date +%Y%m%d-%H%M%S)${SAFE_TAG:+-${SAFE_TAG}}"
+    log="${base}.log"
+    if ! ( set -o noclobber; : >"$log" ) 2>/dev/null; then
+        n=2
+        while ! ( set -o noclobber; : >"${base}-${n}.log" ) 2>/dev/null; do
+            n=$((n + 1))
+        done
+        log="${base}-${n}.log"
+    fi
     # nohup + setsid-equivalent: the review must outlive the shell (and the
     # agent session) that shipped the PR. Its record lands on the PR itself.
     nohup python3 scripts/dev/review_gate.py "${CMD[@]}" >"$log" 2>&1 </dev/null &
