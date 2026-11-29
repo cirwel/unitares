@@ -240,23 +240,23 @@ this is known and nothing here implies intent; the claim is structural.** The
 control was a human merge gate for exactly these PRs: from 2026-09-27 the
 merge queue landed most PRs on their owning agent's `approved-to-merge`
 label and never armed a governance-sensitive one, which the operator merged
-by hand. Since the operator ruling of 2026-11-16 that approval is a veto
-window. The operator no longer merges, so the queue lands a
-governance-sensitive PR once three things hold: its `review` check has
-passed on the final head with two model families, its body states the
-expected effect on pause and verdict rates, and 24 hours have passed since
-its `approved-to-merge` label went on. Removing the label inside that window
-is the veto. A diff touching the sensitivity manifest, its checker or its CI
-workflow is outside the delegation and is still merged by hand. The queue
+by hand. The operator no longer merges. The ruling of 2026-11-16 let the
+queue land one after an effect statement and a 24-hour veto window; the
+ruling of 2026-11-29 ("agents can land") dropped both, so the queue lands a
+governance-sensitive PR once its `review` check has passed on the final head
+with two model families. Removing the label before the merge is still a
+veto. The queue never arms a diff touching the sensitivity manifest, its
+checker or its CI workflow; an agent lands it directly after the same CI and
+two-family review. The queue
 does not rely on CI's `governance-sensitive` label alone, which is
 best-effort (a fork's read-only token cannot apply it): before arming, it
-matches the diff against the same manifest itself and fails closed to a hand
-merge, and it never arms a PR from a fork. This is a weaker control than the
+matches the diff against the same manifest itself and fails closed to an
+agent's direct landing after review, and it never arms a PR from a fork. This is a weaker control than the
 gate it replaces, and the difference should be stated plainly. Two-family
 review means two independent model families read the diff; it does not mean
-a human did. The veto window gives the operator time to object; it does not
-show that the operator looked. And the window holds only because agents
-follow the rules: agents can act under the operator's GitHub login, so
+a human did, and since 2026-11-29 no operator step stands between that
+review and the merge. The label veto holds only because agents follow the
+rules: agents can act under the operator's GitHub login, so
 nothing technical stops one from applying the label early, arming a PR
 itself, or changing the queue. Around it sit CI gates aimed elsewhere (`unitares_doctor.py` for
 migration drift, `check-repo-scope.sh` for scope leakage). The latter is precedent
@@ -268,8 +268,8 @@ aimed at this channel specifically: the [governance-sensitivity
 inventory](dev/GOVERNANCE_SENSITIVITY.md) enumerates the constants and
 anti-gaming tests whose movement materially changes enforcement, and CI labels
 any PR touching them and asks for the expected effect on pause/verdict rates —
-conspicuousness, deliberately not a block, so the review and the veto window
-stay the control rather than being routed around. That label, like a manifest
+conspicuousness, deliberately not a block, so two-family review stays
+the control rather than being routed around. That label, like a manifest
 match, is also what puts such a PR on the queue's delegated route. **This
 binds hardest on cross-operator
 trust.** A

@@ -10,9 +10,10 @@ would. This file makes that list explicit instead of tacit.
 **No instance of a governance-weakening diff is known; the claim is
 structural.** Until 2026-11-16 the control was a human merge gate: the merge
 queue never armed a governance-sensitive PR, and the operator merged it by
-hand. The operator no longer merges PRs, and ruled on 2026-11-16 that the
-queue may land these under the conditions in [How a sensitive PR
-lands](#how-a-sensitive-pr-lands). Approval became a veto window.
+hand. The operator no longer merges PRs. The 2026-11-16 ruling let the
+queue land these after a veto window; the 2026-11-29 ruling ("agents can
+land", after green CI and two-family review) dropped the window, so they land
+under the conditions in [How a sensitive PR lands](#how-a-sensitive-pr-lands).
 What this inventory adds is conspicuousness: a PR touching any entry gets a
 `governance-sensitive` label and one advisory comment asking the author to
 state the expected effect on pause/verdict rates. The check never blocks —
@@ -25,7 +26,7 @@ A PR is governance-sensitive when its diff matches the manifest or it carries
 the `governance-sensitive` label. The merge queue
 (`scripts/ops/pr-babysitter.sh`) checks the diff against the manifest on the
 base branch itself, since CI applies the label best-effort. It arms such a PR
-only when all of these hold:
+once this holds:
 
 1. **Two-family review, passed on the final head.** The diff touches a file
    on `scripts/dev/review_policy.json` `second_family_paths`, and the PR's
@@ -35,29 +36,38 @@ only when all of these hold:
    delegated. Neither is one whose `review` passed on an operator waiver of
    the second family: the check is green there on one family, the queue
    reads that from the check's title, and the PR is a hand merge.
-2. **A stated effect.** The PR body has a line starting `Expected effect:`
-   that says what the change is expected to do to pause and verdict rates.
-   The queue requires at least 20 characters that are not a placeholder; it
-   does not judge whether the statement is right.
-3. **A 24-hour veto window.** 24 hours have passed since the current
-   `approved-to-merge` label was applied. Removing the label is the veto.
-   Re-adding it starts the 24 hours again, and so does the renewal a later
-   push requires.
+
+Until 2026-11-29 two more conditions applied, and either can be switched back
+on in the queue's environment:
+
+- **A stated effect** (`PR_QUEUE_REQUIRE_EFFECT=1`). The PR body has a line
+  starting `Expected effect:` that says what the change is expected to do to
+  pause and verdict rates: at least 20 characters that are not a placeholder.
+  The queue does not judge whether the statement is right. Authors may still
+  state the effect; with the setting off it is not checked.
+- **A veto window** (`PR_QUEUE_VETO_WINDOW_MIN=<minutes>`, 1440 before
+  2026-11-29). That many minutes must pass after the current
+  `approved-to-merge` label was applied, and re-adding the label starts the
+  window again.
+
+Removing the label is a veto at any time before the merge.
 
 The delivery owner marks the PR ready and applies `approved-to-merge` as for
 any other PR. `ready-when-validated` does not apply to a sensitive diff: a
 declared draft on one is not promoted. While a PR waits on any condition the
 queue skips it and keeps landing the PRs behind it. It posts one notice per
-head: the veto window is open and when it ends, the body has no
-`Expected effect:` line, or the diff is hand-merge only. An armed PR is
+head: what is missing, or that the queue will not arm the diff and an agent
+lands it directly. An armed PR is
 checked again on every tick and disarmed if a condition stops holding.
 
-**Hand-merge only.** A diff touching
+**Landed directly by an agent.** A diff touching
 `scripts/dev/governance_sensitivity_manifest.tsv`,
 `scripts/dev/check_governance_sensitivity.sh` or
 `.github/workflows/governance-sensitivity.yml` is never armed by the queue,
 whatever else holds, and whether or not the manifest still lists that file.
-The operator merges it by hand. So does a 300+-file diff that could be
+An agent lands it directly once CI is green and two model families outside
+its authors have reviewed the current head (operator ruling 2026-11-29). So
+does a 300+-file diff that could be
 truncated, an unreadable review policy or label time, or a matched file whose
 patch GitHub does not return. A failure to read the base manifest or a PR's
 compare is retried once in-tick and held quietly (disarming an armed PR without
@@ -70,12 +80,12 @@ either.
 `PR_QUEUE_SENSITIVE_DELEGATED=0` in the queue's environment restores the
 earlier rule: no governance-sensitive PR is armed.
 
-**What the veto window is not.** It is a convention among cooperating agents,
-not a security boundary. Agents can act under the operator's GitHub login, so
+**What this control is not.** The label veto is a convention among
+cooperating agents, not a security boundary. Agents can act under the operator's GitHub login, so
 nothing technical stops one from labelling early, arming a PR itself, or
 editing the queue. Two-family review shows that two independent model
-families read the diff, not that a person did, and a window that passes in
-silence shows that nobody objected, not that the operator looked.
+families read the diff, not that a person did. Since 2026-11-29 no operator
+step stands between that review and the merge.
 
 ## Mechanism
 
