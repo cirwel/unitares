@@ -1115,7 +1115,10 @@ async def test_delegate_omits_unspecified_host_in_mcp_payload():
 
 
 @pytest.mark.asyncio
-async def test_checkin_receipt_mode_token_rebind_retry_requests_compact_to_capture_session():
+@pytest.mark.parametrize("requested_mode", ["receipt", " Receipt ", "AUTO"])
+async def test_checkin_receipt_mode_token_rebind_retry_requests_compact_to_capture_session(
+    requested_mode,
+):
     """PATH 2.8 token-rebind retry escalates receipt/auto to compact so the
     rebound client_session_id is present for _capture_identity (#3435 step 2)."""
     session = AsyncMock()
@@ -1145,12 +1148,12 @@ async def test_checkin_receipt_mode_token_rebind_retry_requests_compact_to_captu
     client.client_session_id = "sid-expired"
     client.continuity_token = "tok-live"
 
-    res = await client.checkin("milestone", response_mode="receipt")
+    res = await client.checkin("milestone", response_mode=requested_mode)
     assert res.verdict == "proceed"
     assert client.client_session_id == "sid-rebound"
     first_args = session.call_tool.call_args_list[0].args[1]
     retry_args = session.call_tool.call_args_list[1].args[1]
-    assert first_args["response_mode"] == "receipt"
+    assert first_args["response_mode"] == requested_mode
     assert "continuity_token" not in first_args
     assert retry_args["response_mode"] == "compact"
     assert retry_args["continuity_token"] == "tok-live"

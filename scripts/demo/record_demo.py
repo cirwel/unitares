@@ -455,11 +455,8 @@ def run_record_demo(
         verdict_confidence = action_summary.get("verdict_confidence")
         if verdict_confidence is None and checkin_b.get("schema") == "sync_state.receipt.v1":
             caveat = str(checkin_b.get("verdict_caveat") or "").lower()
-            verdict_confidence = (
-                "provisional"
-                if ("provisional" in caveat or "no verdict was drawn" in caveat)
-                else "assessed"
-            )
+            if "provisional" in caveat or "no verdict was drawn" in caveat:
+                verdict_confidence = "provisional"
 
         outcome_b: dict[str, Any] = {}
         outcome_ok = False

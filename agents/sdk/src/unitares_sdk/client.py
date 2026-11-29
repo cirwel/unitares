@@ -654,7 +654,8 @@ class GovernanceClient:
                 # Receipt replies omit client_session_id; request 'compact' on
                 # this rare token-rebind retry so _capture_identity records the
                 # newly minted session binding (#3435 step 2).
-                if retry_args.get("response_mode") in (None, "auto", "receipt"):
+                mode_norm = str(retry_args.get("response_mode") or "").strip().lower()
+                if mode_norm in ("", "auto", "receipt"):
                     retry_args["response_mode"] = "compact"
                 raw = await self.call_tool("sync_state", retry_args)
                 self._raise_for_tool_failure("sync_state", raw)

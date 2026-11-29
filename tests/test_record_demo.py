@@ -418,14 +418,16 @@ def test_cli_json_output_via_monkeypatch(monkeypatch, capsys):
 
 
 @pytest.mark.parametrize(
-    ("receipt_caveat", "expected_confidence"),
+    ("receipt_caveat", "expected_confidence", "expected_display"),
     [
-        ("Verdict is provisional: behavioral confidence is below threshold.", "provisional"),
-        ("Verdict covers measured edges only; unassessed: stability.", "assessed"),
-        (None, "assessed"),
+        ("Verdict is provisional: behavioral confidence is below threshold.", "provisional", "provisional"),
+        ("Verdict covers measured edges only; unassessed: stability.", None, "-"),
+        (None, None, "-"),
     ],
 )
-def test_run_record_demo_accepts_sync_state_receipt_v1(receipt_caveat, expected_confidence):
+def test_run_record_demo_accepts_sync_state_receipt_v1(
+    receipt_caveat, expected_confidence, expected_display
+):
     server = _FakeRecordServer(age_enabled=True)
 
     def receipt_server(tool, args):
@@ -451,4 +453,4 @@ def test_run_record_demo_accepts_sync_state_receipt_v1(receipt_caveat, expected_
     assert summary["agent_b"]["verdict_confidence"] == expected_confidence
     assert summary["checks"]["outcome_bound_to_prediction"] is True
     report = record_demo.format_report(summary)
-    assert f"action=proceed ({expected_confidence})" in report
+    assert f"action=proceed ({expected_display})" in report
