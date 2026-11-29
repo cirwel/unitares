@@ -7,11 +7,13 @@
 # unlinked/renamed inode while the newly created log stays empty until restart.
 #
 # Truncating in place preserves the inode so launchd's held fd stays valid and
-# writes continue into the same path. Copy to a staging file first, truncate in
-# place, compress the copy, then shift existing .gz generations and install
-# .1.gz (preserving the staging copy and old generations if compression fails).
-# Any lines emitted in the brief copy-to-truncate window are lost, which is an
-# acceptable tradeoff against restarting live OTP supervision trees.
+# writes continue into the same path. Copy to a unique staging file first,
+# truncate in place, compress via `gzip -c` (never unlinking the staging copy
+# until the archive is installed as .1.gz), then shift existing .gz generations
+# and install .1.gz. If compression fails (e.g. full disk), the staging file is
+# preserved untouched and automatically archived on the next run once space
+# returns. Any lines emitted in the brief copy-to-truncate window are lost,
+# which is an acceptable tradeoff against restarting live OTP supervision trees.
 #
 # Userspace by design — no root, no /etc/newsyslog.d. Driven daily by
 # scripts/ops/com.unitares.beam-logrotate.plist.template or invoked by hand:
@@ -59,38 +61,22 @@ size_of() {
   stat -f%z "$1" 2>/dev/null || stat -c%s "$1"
 }
 
-rotate() {
-  local log="$1" size="$2"
-
-  if [ "$dry_run" -eq 1 ]; then
-    echo "would rotate $log (${size} bytes)"
-    return 0
-  fi
-
-  local tmp="${log}.rotating.$$"
-  if ! cp -p "$log" "$tmp"; then
-    rm -f "$tmp"
-    return 1
-  fi
-
-  # Truncate IN PLACE. Never rm/mv "$log": a new inode orphans launchd's fd.
-  if ! : > "$log"; then
-    rm -f "$tmp"
-    return 1
-  fi
+archive_staging() {
+  local log="$1" staging="$2" label="$3"
 
   if [ "$KEEP" -eq 0 ]; then
-    rm -f "$tmp"
-    echo "rotated $log (${size} bytes) -> truncated (KEEP=0)"
+    rm -f "$staging"
+    echo "${label} $log -> truncated (KEEP=0)"
     return 0
   fi
 
-  # Compress BEFORE shifting existing generations. If gzip fails (e.g. disk
-  # full), keep the uncompressed staging copy intact and leave existing .gz
-  # generations untouched rather than destroying the only copy of the log.
-  if ! gzip -f "$tmp"; then
-    rm -f "${tmp}.gz"
-    echo "ERROR: gzip failed for $tmp; preserved uncompressed copy and kept existing generations" >&2
+  # Compress with `gzip -c` into a sibling .gz so $staging is never unlinked
+  # by gzip itself, even if gzip exits non-zero on a warning. Remove $staging
+  # only after .1.gz is installed.
+  local gz_tmp="${staging}.gz"
+  if ! gzip -c "$staging" > "$gz_tmp"; then
+    rm -f "$gz_tmp"
+    echo "ERROR: gzip failed for $staging; preserved uncompressed copy and kept existing generations" >&2
     return 1
   fi
 
@@ -101,17 +87,81 @@ rotate() {
   done
   rm -f "$log.$((KEEP + 1)).gz"
 
-  if mv -f "${tmp}.gz" "$log.1.gz"; then
-    echo "rotated $log (${size} bytes) -> $log.1.gz"
+  if mv -f "$gz_tmp" "$log.1.gz"; then
+    rm -f "$staging"
+    echo "${label} $log -> $log.1.gz"
   else
-    echo "ERROR: failed to install ${tmp}.gz -> $log.1.gz; archive left at ${tmp}.gz" >&2
+    rm -f "$gz_tmp"
+    echo "ERROR: failed to install $gz_tmp -> $log.1.gz; preserved uncompressed copy $staging" >&2
     return 1
   fi
+}
+
+recover_pending() {
+  local log="$1"
+  local rc=0
+  local prev_nullglob=0
+  shopt -q nullglob && prev_nullglob=1
+  shopt -s nullglob
+  local pending=("${log}".rotating.*)
+  [ "$prev_nullglob" -eq 0 ] && shopt -u nullglob
+
+  if [ "${#pending[@]}" -eq 0 ]; then
+    return 0
+  fi
+
+  local staging
+  for staging in "${pending[@]}"; do
+    case "$staging" in
+      *.gz) continue ;;
+    esac
+    [ -f "$staging" ] && [ ! -L "$staging" ] || continue
+    if [ "$dry_run" -eq 1 ]; then
+      echo "would recover $staging -> $log.1.gz"
+      continue
+    fi
+    local st_size
+    st_size="$(size_of "$staging")"
+    archive_staging "$log" "$staging" "recovered (${st_size} bytes)" || rc=1
+  done
+
+  return "$rc"
+}
+
+rotate() {
+  local log="$1" size="$2"
+
+  if [ "$dry_run" -eq 1 ]; then
+    echo "would rotate $log (${size} bytes)"
+    return 0
+  fi
+
+  # Unique filename per attempt so a later run (even with a reused PID) never
+  # overwrites a staging copy preserved from an earlier failed compression.
+  local tmp
+  if ! tmp="$(mktemp "${log}.rotating.XXXXXX")"; then
+    return 1
+  fi
+
+  if ! cp "$log" "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+
+  # Truncate IN PLACE. Never rm/mv "$log": a new inode orphans launchd's fd.
+  if ! : > "$log"; then
+    rm -f "$tmp"
+    return 1
+  fi
+
+  archive_staging "$log" "$tmp" "rotated (${size} bytes)"
 }
 
 status=0
 for name in "${LOG_NAMES[@]}"; do
   log="$LOG_DIR/$name"
+  recover_pending "$log" || status=1
+
   if [ -L "$log" ] || [ ! -f "$log" ]; then
     echo "skip $log (missing or symlink)"
     continue

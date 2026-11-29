@@ -148,6 +148,15 @@ def test_gzip_failure_preserves_staging_copy_and_existing_generations(tmp_path):
     assert len(preserved) == 1
     assert preserved[0].read_text(encoding="utf-8") == payload
 
+    # Once gzip works again, the next run automatically recovers the preserved
+    # staging copy into .1.gz even when the live log is still empty/small.
+    recovery = _run(tmp_path, max_bytes=50, keep=2)
+    assert recovery.returncode == 0, recovery.stderr + recovery.stdout
+    assert list(tmp_path.glob("unitares-lease-plane.log.rotating.*")) == []
+    assert gzip.decompress(gen1.read_bytes()).decode("utf-8") == payload
+    assert gzip.decompress(gen2.read_bytes()) == b"old-gen-1"
+    assert not (tmp_path / "unitares-lease-plane.log.3.gz").exists()
+
 
 def test_plist_template_is_valid_and_operator_neutral():
     raw = PLIST_TEMPLATE.read_text(encoding="utf-8")
