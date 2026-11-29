@@ -1,0 +1,347 @@
+"""Regression tests for Grok MCP interoperability and OAuth principal isolation.
+
+Covers:
+1. ``use_tool`` top-level ``continuity_token`` and self-scoped ``agent_id``
+   forwarding, outer/inner conflict rejection, browse/target exclusions, and
+   transport-injected session non-laundering.
+2. ``describe_tool(lite=true)`` inline enum rendering (top-level, nullable
+   ``anyOf``, ``$defs`` refs, overflow cap) and <20 KB payload bound across all
+   registered tools.
+3. ``grok-cli`` / ``grok`` / ``xai`` User-Agent detection and harness version /
+   coarse family provenance without substring false positives or ``review_gate``
+   family promotion.
+4. Shared ``oauth:<client_id>`` application-principal isolation: un-keyed writes
+   refuse under ``STRICT_IDENTITY_REQUIRED=true`` instead of cross-writing into
+   another chat's identity, stateful ``Mcp-Session-Id`` still wins at step 3,
+   and concurrent ``start_session(force_new=true)`` calls under one OAuth
+   client receive distinct ``thread_id``s without binding ``oauth:<client_id>``.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from src.mcp_handlers.context import (
+    SessionSignals,
+    detect_client_from_user_agent,
+    get_session_proof_origin,
+    get_session_resolution_source,
+    reset_csid_transport_injected,
+    reset_session_signals,
+    set_csid_transport_injected,
+    set_session_signals,
+)
+from src.mcp_handlers.identity.session import create_continuity_token
+from src.mcp_handlers.introspection import tool_introspection
+from src.model_harness_provenance import _infer_model_family, infer_harness_version
+from tests.no_live_redis import no_live_redis  # noqa: F401
+from tests.test_use_tool_session_parity import AGENT_UUID, FINGERPRINT, _call
+
+pytestmark = pytest.mark.usefixtures("no_live_redis")
+
+OTHER_UUID = "99999999-d559-5672-b12d-f432057387a5"
+
+
+def _oauth_signals(**overrides) -> SessionSignals:
+    fields = {
+        "x_session_id": None,
+        "oauth_client_id": "oauth:grok-web-connector",
+        "ip_ua_fingerprint": FINGERPRINT,
+        "user_agent": "xai-mcp-connector/1.0",
+        "transport": "mcp",
+    }
+    fields.update(overrides)
+    return SessionSignals(**fields)
+
+
+@pytest.mark.asyncio
+async def test_use_tool_forwards_outer_continuity_token_like_direct_call(monkeypatch):
+    import src.continuity_secret as continuity_secret
+
+    monkeypatch.setattr(continuity_secret, "_held", None)
+    monkeypatch.setenv(
+        "UNITARES_CONTINUITY_TOKEN_SECRET", "grok-test-continuity-secret-32b!!"
+    )
+    token = create_continuity_token(AGENT_UUID, "csid:grok-test-token")
+    assert token is not None
+    signals = _oauth_signals()
+
+    direct = await _call(
+        monkeypatch,
+        "direct",
+        "sync_state",
+        signals,
+        target_arguments={"continuity_token": token},
+        strict=True,
+    )
+    nested = await _call(
+        monkeypatch,
+        "use_tool",
+        "sync_state",
+        signals,
+        outer_arguments={"continuity_token": token},
+        strict=True,
+    )
+
+    for seen in (direct, nested):
+        assert seen["source"] == "continuity_token"
+        assert seen["proof_origin"] == "caller_asserted"
+        assert seen["caller_proven"] is True
+        assert seen["strict_gate"] == "AGENT_PAUSED"
+
+
+@pytest.mark.asyncio
+async def test_use_tool_outer_agent_id_reads_unbound_metrics_and_trips_mismatch_when_bound(
+    monkeypatch,
+):
+    # 1) Unbound check_working_state with outer agent_id reads that agent's state
+    #    just like nested arguments={"agent_id": AGENT_UUID}.
+    unbound_outer = await _call(
+        monkeypatch,
+        "use_tool",
+        "check_working_state",
+        _oauth_signals(),
+        outer_arguments={"agent_id": AGENT_UUID},
+    )
+    assert unbound_outer["metrics_served"] is True
+
+    # 2) When bound as AGENT_UUID via X-Session-ID, passing outer agent_id=OTHER_UUID
+    #    must still trip inject_identity's identity_mismatch guard!
+    mismatch = await _call(
+        monkeypatch,
+        "use_tool",
+        "check_working_state",
+        _oauth_signals(x_session_id="proc-grok-1"),
+        outer_arguments={"agent_id": OTHER_UUID},
+    )
+    assert mismatch["metrics_served"] is False
+    assert mismatch["result"]["success"] is False
+    assert (
+        mismatch["result"].get("error_type") == "identity_mismatch"
+        or mismatch["result"].get("details", {}).get("error_type") == "identity_mismatch"
+    ), mismatch["result"]
+
+
+def test_merge_use_tool_outer_identity_skips_browsable_and_target_tools_and_rejects_conflicts():
+    # Browsable search: outer agent_id MUST NOT become an author filter!
+    merged_search, err = tool_introspection.merge_use_tool_outer_identity(
+        "search_shared_memory",
+        {"query": "grok"},
+        {"agent_id": AGENT_UUID, "client_session_id": "csid:abc"},
+    )
+    assert err is None
+    assert "agent_id" not in merged_search
+    assert merged_search["client_session_id"] == "csid:abc"
+
+    # Destructive / operator target tool: outer agent_id MUST NOT become deletion target!
+    merged_del, err = tool_introspection.merge_use_tool_outer_identity(
+        "agent",
+        {"action": "delete", "confirm": True},
+        {"agent_id": AGENT_UUID},
+    )
+    assert err is None
+    assert "agent_id" not in merged_del
+
+    # Transport-injected outer client_session_id MUST NOT be copied into nested as explicit!
+    merged_inj, err = tool_introspection.merge_use_tool_outer_identity(
+        "sync_state",
+        {"response_text": "hi"},
+        {"client_session_id": "injected-from-rest"},
+        csid_transport_injected=True,
+    )
+    assert err is None
+    assert "client_session_id" not in merged_inj
+
+    # Conflicting outer vs inner continuity_token is rejected without echoing secret token!
+    secret_outer = "v1.secret-outer-token-value"
+    secret_inner = "v1.secret-inner-token-value"
+    _, conflict = tool_introspection.merge_use_tool_outer_identity(
+        "sync_state",
+        {"continuity_token": secret_inner},
+        {"continuity_token": secret_outer},
+    )
+    assert conflict is not None
+    payload = json.loads(conflict[0].text)
+    assert payload["error_code"] == "IDENTITY_CONFLICT"
+    raw_text = conflict[0].text
+    assert secret_outer not in raw_text
+    assert secret_inner not in raw_text
+
+
+@pytest.mark.asyncio
+async def test_describe_tool_lite_surfaces_enums_and_stays_under_20kb_cap():
+    from src.mcp_handlers.decorators import get_tool_registry
+    from src.mcp_handlers.tool_stability import AGENT_WORKFLOW_ALIASES
+
+    res = await tool_introspection.handle_describe_tool(
+        {"tool_name": "sync_state", "lite": True}
+    )
+    payload = json.loads(res[0].text)
+    assert payload["success"] is True
+    params = payload["parameters"]
+    task_type_entries = [p for p in params if p.startswith("task_type:")]
+    assert len(task_type_entries) == 1
+    assert "exploration" in task_type_entries[0]
+    assert "convergent" in task_type_entries[0]
+
+    # Required enum (outcome_type on record_result) renders both valid literals and (required).
+    rr_res = await tool_introspection.handle_describe_tool(
+        {"tool_name": "record_result", "lite": True}
+    )
+    rr_params = json.loads(rr_res[0].text)["parameters"]
+    ot_entries = [p for p in rr_params if p.startswith("outcome_type:")]
+    assert len(ot_entries) == 1
+    assert "task_completed" in ot_entries[0]
+    assert ot_entries[0].endswith("(required)")
+
+    # Nullable anyOf enum and $defs $ref enum both render valid literals.
+    nullable_type = tool_introspection._resolve_json_schema_type(
+        {"anyOf": [{"type": "string", "enum": ["lite", "full"]}, {"type": "null"}]}
+    )
+    assert nullable_type == "string (lite | full)"
+    ref_type = tool_introspection._resolve_json_schema_type(
+        {"anyOf": [{"$ref": "#/$defs/ClosureClass"}, {"type": "null"}]},
+        defs={"ClosureClass": {"type": "string", "enum": ["verified", "superseded"]}},
+    )
+    assert ref_type == "string (verified | superseded)"
+
+    # Oversized enum (>20 values) falls back to count notice without blowing up output size.
+    big_type = tool_introspection._resolve_json_schema_type(
+        {"type": "string", "enum": [f"opt_{i}" for i in range(25)]}
+    )
+    assert big_type == "string (25 enum values; use lite=false)"
+
+    # Every registered tool and workflow alias stays well below Grok Web's 20,000-byte cap.
+    all_names = sorted(set(get_tool_registry().keys()) | set(AGENT_WORKFLOW_ALIASES))
+    for name in all_names:
+        out = await tool_introspection.handle_describe_tool({"tool_name": name, "lite": True})
+        assert len(out[0].text.encode("utf-8")) < 20_000, name
+
+
+def test_grok_user_agent_and_provenance_without_false_positives_or_review_gate_promotion():
+    assert detect_client_from_user_agent("grok-cli/0.4.2") == "grok_cli"
+    assert detect_client_from_user_agent("Mozilla/5.0 xai-connector/1.2") == "grok"
+    assert detect_client_from_user_agent("grokking-python/1.0") is None
+    assert detect_client_from_user_agent("my-xaiserver/1.0") is None
+
+    assert infer_harness_version("grok-cli/0.4.2", "grok_cli") == "0.4.2"
+    assert infer_harness_version("grok-cli/0.4.2", "grok-cli") == "0.4.2"
+    assert infer_harness_version("Mozilla/5.0 (Macintosh) AppleWebKit/537.36", "grok") is None
+    assert _infer_model_family("grok-cli/0.4.2") == "grok-family"
+    assert _infer_model_family("grokking-python/1.0") is None
+
+    # review_gate keeps _FAMILY_TOKENS strictly at anthropic/openai/google.
+    rg_path = Path(__file__).resolve().parents[1] / "scripts" / "dev" / "review_gate.py"
+    spec = importlib.util.spec_from_file_location("rg_grok_check", rg_path)
+    rg = importlib.util.module_from_spec(spec)
+    sys.modules["rg_grok_check"] = rg
+    try:
+        spec.loader.exec_module(rg)
+    finally:
+        sys.modules.pop("rg_grok_check", None)
+    assert rg.reviewer_family("grok-4") is None
+    assert rg.branch_author_family("grok/fix-1") is None
+
+
+@pytest.mark.asyncio
+async def test_stateless_oauth_principal_refuses_unkeyed_strict_writes_while_mcp_session_wins(
+    monkeypatch,
+):
+    # 1) Stateless OAuth request with no client_session_id / continuity_token / Mcp-Session-Id:
+    #    both direct and use_tool sync_state MUST refuse under STRICT_IDENTITY_REQUIRED=true
+    #    rather than cross-writing into another chat's identity!
+    direct = await _call(monkeypatch, "direct", "sync_state", _oauth_signals(), strict=True)
+    nested = await _call(monkeypatch, "use_tool", "sync_state", _oauth_signals(), strict=True)
+    for seen in (direct, nested):
+        assert seen["source"] == "oauth_client_id"
+        assert seen["proof_origin"] == "server_inferred"
+        assert seen["caller_proven"] is False
+        assert seen["strict_gate"] == "refused_strict"
+
+    # 2) Stateful MCP client on the same OAuth connector that echoes Mcp-Session-Id
+    #    still resolves at step 3 (mcp_session_id) as caller_asserted / strong!
+    stateful = await _call(
+        monkeypatch,
+        "direct",
+        "sync_state",
+        _oauth_signals(mcp_session_id="mcp-conn-42"),
+        strict=True,
+    )
+    assert stateful["source"] == "mcp_session_id"
+    assert stateful["proof_origin"] == "caller_asserted"
+    assert stateful["caller_proven"] is True
+    assert stateful["strict_gate"] == "AGENT_PAUSED"
+
+
+@pytest.mark.asyncio
+async def test_two_fresh_oauth_onboards_get_distinct_threads_and_never_bind_shared_oauth_key(
+    monkeypatch,
+):
+    import src.continuity_secret as continuity_secret
+    from src.mcp_handlers.identity import handlers
+    from src.mcp_handlers.identity import shared as id_shared
+
+    monkeypatch.setattr(continuity_secret, "_held", None)
+    monkeypatch.setenv(
+        "UNITARES_CONTINUITY_TOKEN_SECRET", "grok-test-continuity-secret-32b!!"
+    )
+
+    db = MagicMock()
+    db.create_or_get_thread = AsyncMock(side_effect=lambda tid, *a, **k: {"thread_id": tid, "created": True, "next_node_seq": 1})
+    db.claim_thread_position = AsyncMock(return_value=1)
+    db.get_thread_nodes = AsyncMock(return_value=[])
+    db.get_agent_thread_info = AsyncMock(return_value=None)
+    db.get_identity = AsyncMock(return_value=None)
+    db.get_session = AsyncMock(return_value=None)
+
+    persisted_sessions: list[tuple[str, str, str | None]] = []
+    cached_keys: list[str] = []
+
+    async def fake_ensure_persisted(agent_uuid, session_key, **kw):
+        persisted_sessions.append((agent_uuid, session_key, kw.get("thread_id")))
+        return True
+
+    async def fake_cache_session(session_key, agent_uuid, **kw):
+        cached_keys.append(session_key)
+        return True
+
+    srv = SimpleNamespace(agent_metadata={}, load_metadata_async=AsyncMock())
+    monkeypatch.setattr(id_shared, "_session_identities", {})
+
+    sig_tok = set_session_signals(_oauth_signals())
+    csid_tok = set_csid_transport_injected(False)
+    try:
+        with patch.object(handlers, "get_db", return_value=db), \
+             patch("src.mcp_handlers.shared.get_mcp_server", return_value=srv), \
+             patch.object(handlers, "ensure_agent_persisted", fake_ensure_persisted), \
+             patch.object(handlers, "_cache_session", fake_cache_session), \
+             patch.object(handlers, "_perform_session_bind", AsyncMock(return_value=True)), \
+             patch.object(handlers, "_finalize_onboard_lineage", AsyncMock(return_value=(None, "no_lineage_declared"))), \
+             patch.object(handlers, "_stamp_default_tags_on_onboard", AsyncMock(return_value=["ephemeral"])), \
+             patch.object(handlers, "_get_recorded_onboard_provenance", AsyncMock(return_value=(None, None))):
+            r1 = await handlers.handle_onboard_v2({"force_new": True, "model_type": "claude-opus-5-5"})
+            r2 = await handlers.handle_onboard_v2({"force_new": True, "model_type": "grok-4"})
+    finally:
+        reset_csid_transport_injected(csid_tok)
+        reset_session_signals(sig_tok)
+
+    p1 = json.loads(r1[0].text)
+    p2 = json.loads(r2[0].text)
+    assert p1["success"] is True and p2["success"] is True
+    assert p1["client_session_id"] and p2["client_session_id"]
+    assert p1["client_session_id"] != p2["client_session_id"]
+    assert p1["continuity_token"] and p2["continuity_token"]
+
+    assert len(persisted_sessions) == 2
+    (_, sk1, tid1), (_, sk2, tid2) = persisted_sessions
+    assert not sk1.startswith("oauth:") and not sk2.startswith("oauth:")
+    assert tid1 and tid2 and tid1 != tid2, "two OAuth chats must not share one thread_id"
+    assert all(not k.startswith("oauth:") for k in cached_keys)
+    assert all(not k.startswith("oauth:") for k in id_shared._session_identities)

@@ -909,15 +909,16 @@ async def _derive_session_key_impl(
         except Exception:
             pass
 
-    # Sources where the caller TRANSMITTED the proof in this request. Everything
-    # else (pin, fingerprint, context fallback, stdio, invalid token, and an
-    # INJECTED client_session_id) is server-inferred and must not satisfy strict
-    # for a write. continuity_token is verified above before it is marked.
+    # Sources where the caller TRANSMITTED per-session or client-header proof in
+    # this request. oauth_client_id identifies an OAuth application principal
+    # shared across every chat/tab/model using that connector (matching
+    # credential_issuance._PER_SESSION_SOURCES), so a stateless OAuth request
+    # that omits client_session_id, continuity_token, Mcp-Session-Id, and
+    # X-Session-ID is server_inferred and must not cross-write under strict.
     _CALLER_ASSERTED_SOURCES = {
         "continuity_token",
         "mcp_session_id",
         "x_session_id",
-        "oauth_client_id",
         "x_client_id",
     }
 

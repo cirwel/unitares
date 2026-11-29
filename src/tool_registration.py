@@ -603,26 +603,25 @@ async def _invoke_mcp_nested_tool(
     a nested target.
     """
     from src.mcp_handlers.context import (
+        get_csid_transport_injected,
         reset_csid_transport_injected,
         set_csid_transport_injected,
     )
+    from src.mcp_handlers.introspection.tool_introspection import (
+        merge_use_tool_outer_identity,
+    )
 
-    nested = dict(arguments or {})
-    # The target starts from what the caller sent, as a direct call does: the
-    # typed wrapper resets this flag on every direct call, and nothing on this
-    # path sets it.
-    csid_token = set_csid_transport_injected(False)
+    inherited_injected = get_csid_transport_injected()
+    nested, conflict_error = merge_use_tool_outer_identity(
+        tool_name,
+        dict(arguments or {}),
+        dict(outer_arguments or {}),
+        csid_transport_injected=inherited_injected,
+    )
+    if conflict_error is not None:
+        return json.loads(conflict_error[0].text)
+    csid_token = set_csid_transport_injected(inherited_injected)
     try:
-        # ``use_tool`` itself is not session-injected, so an outer
-        # client_session_id reached these arguments only because the caller
-        # sent it. It is caller input and behaves exactly as if it had
-        # appeared on a directly named target. An explicit nested value,
-        # including an explicit empty one, wins.
-        if (
-            "client_session_id" not in nested
-            and "client_session_id" in outer_arguments
-        ):
-            nested["client_session_id"] = outer_arguments.get("client_session_id")
         return await get_tool_wrapper(tool_name)(**nested)
     finally:
         reset_csid_transport_injected(csid_token)

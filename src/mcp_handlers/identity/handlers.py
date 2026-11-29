@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 import asyncio
 import os
 import re
+import uuid
 
 from mcp.types import TextContent
 from . import credential_issuance as _credential_issuance  # noqa: F401  (load operator.py at import time)
@@ -665,7 +666,8 @@ async def _choose_fresh_persist_session_key(session_key: str, agent_uuid: str) -
 
     sk_entry = _session_identities.get(session_key)
     sk_foreign_stable = (
-        (_csid_kind(session_key) == "keyed" and not _csid_verifies(session_key, agent_uuid))
+        str(session_key).startswith("oauth:")
+        or (_csid_kind(session_key) == "keyed" and not _csid_verifies(session_key, agent_uuid))
         or (
             _csid_kind(session_key) == "legacy"
             and session_key != f"agent-{str(agent_uuid).lower()[:12]}"
@@ -2774,8 +2776,13 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                 # uniformly. The mint_guard inside _cache_session prevents
                 # this fresh UUID from ratifying itself over a concurrently-
                 # bound legitimate session in Redis.
+                _mint_key = (
+                    f"oauth-mint:{uuid.uuid4().hex}"
+                    if str(base_session_key or "").startswith("oauth:")
+                    else base_session_key
+                )
                 existing_identity = await resolve_session_identity(
-                    base_session_key,
+                    _mint_key,
                     persist=False,
                     model_type=model_type,
                     client_hint=client_hint,
@@ -2783,6 +2790,9 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                     parent_agent_id=_parent_agent_id,
                     spawn_reason=_spawn_reason,
                 )
+                if _mint_key.startswith("oauth-mint:"):
+                    from .shared import _session_identities
+                    _session_identities.pop(_mint_key, None)
             else:
                 return error_response(
                     existing_identity.get("message", "Could not resume identity"),
@@ -2875,8 +2885,14 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             agent_id = existing_identity.get("agent_id", agent_uuid)
             logger.info(f"[ONBOARD] Created fresh identity {agent_uuid[:8]}... (will persist)")
 
-            # Use base session key — model_type goes into metadata, not session key
-            session_key = base_session_key
+            # Use base session key unless base_session_key is a shared OAuth
+            # application principal (oauth:<client_id>), which must never be
+            # pinned to one chat's UUID or shared thread.
+            if str(base_session_key or "").startswith("oauth:") and agent_uuid:
+                from .shared import make_client_session_id
+                session_key = make_client_session_id(agent_uuid)
+            else:
+                session_key = base_session_key
     else:
         # force_new requested — use base session key
         session_key = base_session_key
@@ -2955,32 +2971,73 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         # lineage. parent_agent_id / spawn_reason are now threaded through so
         # the create path mirrors ensure_agent_persisted's write.
         try:
-            _thread_id, _thread_position, _spawn_reason = await _assign_onboard_thread(
-                arguments=arguments,
-                session_key=session_key,
-                agent_uuid=None,
-                parent_agent_id=_parent_agent_id,
-                spawn_reason=_spawn_reason,
-                thread_id_hint=_thread_id_hint,
-            )
+            if (force_new or not resume) and str(session_key or "").startswith("oauth:"):
+                identity = await resolve_session_identity(
+                    f"oauth-mint:{uuid.uuid4().hex}",
+                    persist=False,
+                    model_type=model_type,
+                    client_hint=client_hint,
+                    force_new=True,
+                    parent_agent_id=_parent_agent_id,
+                    spawn_reason=_spawn_reason,
+                )
+                agent_uuid = identity["agent_uuid"]
+                agent_id = identity.get("agent_id", agent_uuid)
+                from .shared import _session_identities, make_client_session_id
+                for _k, _v in list(_session_identities.items()):
+                    if _k.startswith("oauth-mint:") and isinstance(_v, dict) and _v.get("agent_uuid") == agent_uuid:
+                        _session_identities.pop(_k, None)
+                session_key = make_client_session_id(agent_uuid)
+                _thread_id, _thread_position, _spawn_reason = await _assign_onboard_thread(
+                    arguments=arguments,
+                    session_key=session_key,
+                    agent_uuid=agent_uuid,
+                    parent_agent_id=_parent_agent_id,
+                    spawn_reason=_spawn_reason,
+                    thread_id_hint=_thread_id_hint,
+                )
+                newly_persisted = await ensure_agent_persisted(
+                    agent_uuid,
+                    session_key,
+                    parent_agent_id=_parent_agent_id,
+                    spawn_reason=_spawn_reason,
+                    thread_id=_thread_id,
+                    thread_position=_thread_position,
+                    onboard_origin=onboard_origin,
+                    onboard_origin_basis=onboard_origin_basis,
+                )
+                await _cache_session(session_key, agent_uuid, display_agent_id=agent_id)
+                identity["persisted"] = bool(newly_persisted)
+                identity["source"] = "created"
+                is_new = True
+                agent_label = identity.get("label")
+            else:
+                _thread_id, _thread_position, _spawn_reason = await _assign_onboard_thread(
+                    arguments=arguments,
+                    session_key=session_key,
+                    agent_uuid=None,
+                    parent_agent_id=_parent_agent_id,
+                    spawn_reason=_spawn_reason,
+                    thread_id_hint=_thread_id_hint,
+                )
 
-            identity = await resolve_session_identity(
-                session_key,
-                persist=True,  # Onboard always persists (it's an explicit "I am here" action)
-                model_type=model_type,
-                client_hint=client_hint,
-                force_new=force_new,
-                parent_agent_id=_parent_agent_id,
-                spawn_reason=_spawn_reason,
-                thread_id=_thread_id,
-                thread_position=_thread_position,
-                onboard_origin=onboard_origin,
-                onboard_origin_basis=onboard_origin_basis,
-            )
-            agent_uuid = identity["agent_uuid"]
-            agent_id = identity.get("agent_id", agent_uuid)
-            is_new = identity.get("created", False) or force_new
-            agent_label = identity.get("label")
+                identity = await resolve_session_identity(
+                    session_key,
+                    persist=True,  # Onboard always persists (it's an explicit "I am here" action)
+                    model_type=model_type,
+                    client_hint=client_hint,
+                    force_new=force_new,
+                    parent_agent_id=_parent_agent_id,
+                    spawn_reason=_spawn_reason,
+                    thread_id=_thread_id,
+                    thread_position=_thread_position,
+                    onboard_origin=onboard_origin,
+                    onboard_origin_basis=onboard_origin_basis,
+                )
+                agent_uuid = identity["agent_uuid"]
+                agent_id = identity.get("agent_id", agent_uuid)
+                is_new = identity.get("created", False) or force_new
+                agent_label = identity.get("label")
 
             if is_new:
                 _parent_agent_id, _lineage_for_response = await _finalize_onboard_lineage(

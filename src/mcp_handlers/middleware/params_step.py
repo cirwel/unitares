@@ -80,6 +80,19 @@ _EXPLICIT_TARGET_CALLS = call_set(
 EXPLICIT_TARGET_CALLS = _EXPLICIT_TARGET_CALLS
 
 
+def treats_agent_id_as_filter_or_target(
+    canonical_name: str, arguments: Dict[str, Any]
+) -> bool:
+    """Return True when ``agent_id`` on ``canonical_name`` is an author filter
+    or another-agent target rather than the caller's own identity."""
+    return (
+        canonical_name == "bind_session"
+        or _BROWSABLE_CALLS.matches(canonical_name, arguments)
+        or _OPERATOR_TARGET_CALLS.matches(canonical_name, arguments)
+        or _EXPLICIT_TARGET_CALLS.matches(canonical_name, arguments)
+    )
+
+
 # Reserved dispatch metadata must never be trusted merely because a caller used
 # the right private-looking key. ``validate_params`` strips these values and
 # reconstructs the trusted subset from DispatchContext after public validation.
@@ -324,9 +337,11 @@ async def inject_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
                     f"browsable={is_browsable}, "
                     f"bound_id={bound_id[:8] if bound_id else None}..."
                 )
-                # bind_session handles its own identity resolution — injecting
-                # the middleware-resolved agent_id overwrites its validation.
-                identity_internal_tools = {"bind_session"}
+                # bind_session handles its own identity resolution, and use_tool
+                # forwards only caller-supplied outer identity keys to its target —
+                # injecting bound_id onto use_tool would disguise a session binding
+                # as an explicit outer agent_id argument.
+                identity_internal_tools = {"bind_session", "use_tool"}
                 if (
                     not is_browsable
                     and name not in identity_internal_tools
