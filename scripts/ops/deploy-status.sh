@@ -374,16 +374,26 @@ trap 'rm -rf "$ROW_DIR"' EXIT
 # A signal ends bash without the EXIT trap's cleanup unless we exit ourselves.
 # Stop the in-flight rows AND the git/curl/adapter call each is running, so a
 # Ctrl-C or a caller's timeout leaves no orphaned work behind. Each row is
-# frozen first, so it cannot start its next command between its children
-# being signalled and itself. Not a process-group kill: the caller (cirwel
-# status) shares this group. row_pids holds only rows not yet reaped, so a
-# finished row's pid, which the OS may reuse, is never signalled.
+# frozen first, so it cannot start its next command while its descendants
+# (the whole tree, deepest first: a $(...) or pipeline puts git one level
+# down) are signalled, then the row itself. Not a process-group kill: the
+# caller (cirwel status) shares this group. row_pids holds only rows not yet
+# reaped, so a finished row's pid, which the OS may reuse, is never
+# signalled. The traps stay set until exit: once every row is reaped, a late
+# signal still exits through the EXIT trap and removes ROW_DIR.
+descendants() { # pid -> its descendant pids, deepest first
+  local c
+  for c in $(pgrep -P "$1" 2>/dev/null); do
+    descendants "$c"
+    echo "$c"
+  done
+}
 stop_rows() {
-  local p
+  local p d
   if [ "${#row_pids[@]}" -gt 0 ]; then
     for p in "${row_pids[@]}"; do
       kill -STOP "$p" 2>/dev/null || continue
-      pkill -TERM -P "$p" 2>/dev/null
+      for d in $(descendants "$p"); do kill -TERM "$d" 2>/dev/null; done
       kill -TERM "$p" 2>/dev/null
       kill -CONT "$p" 2>/dev/null
     done
@@ -404,7 +414,6 @@ while [ "$k" -lt "$n_rows" ]; do
   [ "$rc" = 0 ] || [ "$row_rc" != 0 ] || row_rc=$rc
   k=$((k + 1))
 done
-trap - INT TERM
 [ "$row_rc" = 0 ] || exit "$row_rc"
 rows=()
 i=0
