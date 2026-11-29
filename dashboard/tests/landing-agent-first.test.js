@@ -55,7 +55,7 @@ describe("overview headline row", () => {
   it("leads with agents and check-ins; no fleet coherence card", async () => {
     const { doc } = await boot();
     const titles = [...doc.querySelectorAll(".card h3")].map((h) => h.textContent);
-    expect(titles).toEqual(["Agents", "Check-ins", "Dialectic", "Discoveries", "System Health"]);
+    expect(titles).toEqual(["Agents", "Check-ins", "Reviews", "Discoveries", "System Health"]);
   });
 
   it("counts agents that checked in within the hour, of the 30-day total", async () => {
@@ -81,11 +81,11 @@ describe("overview headline row", () => {
     expect(paused.sub.className).toContain("warn");
   });
 
-  it("leads the dialectic card with the failure rate, in warning colour", async () => {
-    const c = (await boot()).card("Dialectic");
+  it("leads the reviews card with the failure rate, in warning colour", async () => {
+    const c = (await boot()).card("Reviews");
     expect(c.sub.textContent).toBe("23 of 50 recent failed (46%) · none open");
     expect(c.sub.className).toContain("warn");
-    const clean = (await boot({ stats: { dialecticFailed: 0 } })).card("Dialectic");
+    const clean = (await boot({ stats: { dialecticFailed: 0 } })).card("Reviews");
     expect(clean.sub.textContent).toBe("none open · 50 recent");
     expect(clean.sub.className).not.toContain("warn");
   });
@@ -161,9 +161,9 @@ describe("resident block", () => {
   });
 
   it("updates a resident's chip from a pushed check-in", async () => {
-    const { dom, doc } = await boot({ residents: [R({ name: "A", coherence: 0.4 })] });
-    dom.window.Landing.applyEvent({ type: "eisv_update", agent_id: "u", agent_name: "A", coherence: 0.47 });
-    expect(doc.getElementById("residents").textContent).toContain("coh 0.47");
+    const { dom, doc } = await boot({ residents: [R({ name: "A", coherence: 0.4, risk: 0.1, verdict: "proceed" })] });
+    dom.window.Landing.applyEvent({ type: "eisv_update", agent_id: "u", agent_name: "A", coherence: 0.47, risk: 0.25, decision: { action: "guide" } });
+    expect(doc.getElementById("residents").textContent).toContain("guide · risk 0.25");
   });
 });
 
@@ -187,11 +187,31 @@ describe("review follow-ups (#2502)", () => {
   it("clears the latest-check-in detail when the ring empties", async () => {
     const { dom, doc } = await boot({ agents: [A("a", 30, { risk: 0.5, action: "pause" })] });
     expect(doc.getElementById("riskVal").textContent).toBe("0.50");
+    expect(doc.getElementById("pulseDetail").textContent).toContain("Threshold crossed");
     dom.window.DATA.recentAgents = async () => ({ source: "live", data: { agents: [], coverageStart: Date.now() / 1000 } });
     await dom.window.Landing.refresh();
     expect(doc.getElementById("pulseWho").textContent).toBe("no check-ins yet");
     expect(doc.getElementById("riskVal").textContent).toBe("—");
     expect(doc.getElementById("pulseVerdict").className).toBe("verdict");
-    expect(doc.getElementById("eisv").innerHTML).toBe("");
+    expect(doc.getElementById("pulseDetail").innerHTML).toBe("");
+  });
+});
+
+describe("zero private vocabulary on default overview", () => {
+  it("renders agents, check-ins, reviews, and residents without requiring EISV, basin, coherence, void, or dialectic vocabulary", async () => {
+    const { doc } = await boot({
+      agents: [A("a", 15, { action: "guide", risk: 0.42, checkins: 4 }), A("b", 120)],
+      residents: [
+        R({ name: "R1", coherence: 0.49, risk: 0.12, verdict: "proceed" }),
+        R({ name: "R2", status: "healthy", coherence: null, risk: null, verdict: null }),
+      ],
+    });
+    const visibleText = doc.body.textContent;
+    const tooltips = [...doc.querySelectorAll("[title]")].map((el) => el.getAttribute("title")).join(" ");
+    const combined = `${visibleText} ${tooltips}`;
+    expect(combined).not.toMatch(/\b(eisv|basins?|dialectic|coh|coherence|void|ode_fallback|legacy_tanh_v)\b/i);
+    expect(doc.querySelector('#pulseDetail a[href="#eisv"]')?.textContent).toContain("State telemetry");
+    const navDialectic = appSource.match(/<a[^>]*data-section="dialectic"[^>]*>([^<]+)<\/a>/);
+    expect(navDialectic?.[1]).toBe("Reviews");
   });
 });
