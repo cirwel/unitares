@@ -384,6 +384,8 @@ class TestProgressiveSurfaceAndUpdateBriefs:
         )
         props = schema_resp["tool"]["inputSchema"]["properties"]
         overrides = ALIAS_SCHEMA_PROPERTY_OVERRIDES["update_finding"]
+        assert "closure_class" not in overrides
+        assert "closure_evidence" not in overrides
         for field in (
             "discovery_id",
             "status",
@@ -395,8 +397,6 @@ class TestProgressiveSurfaceAndUpdateBriefs:
             "discovery_type",
             "tags",
             "superseded_by",
-            "closure_class",
-            "closure_evidence",
         ):
             assert field in overrides
             for text in (
@@ -405,8 +405,7 @@ class TestProgressiveSurfaceAndUpdateBriefs:
             ):
                 assert "for action=store or promote" not in text, (field, text)
                 assert "for get/details/update" not in text, (field, text)
-        assert "At most 8 KiB" in overrides["closure_evidence"]["description"]
-        assert "8 KiB" in props["closure_evidence"]["description"]
+        assert props["closure_evidence"]["description"]
 
 
 # ============================================================================

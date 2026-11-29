@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "6a3dd92fffc215c1a8b373673e96b9dde80dd8748ab41a0e5f9d82e81bc2c266",
+  "surface_sha256": "7e4a55e18a0690371b76f624b6ccc40fd24448f7c5cd05440f13db9f65e7a670",
   "capabilities": [
     {
       "name": "start_session",
@@ -81,7 +81,7 @@
       "name": "update_finding",
       "implementation": "knowledge",
       "kind": "workflow_alias",
-      "input_schema_sha256": "3e120d41f7cf72662c733535e93156bef936221a70ae6d193f8fab6145ac597f",
+      "input_schema_sha256": "eab1fd6d353593b556f6f7e0c18fe256bac8704d33e6d57bb6a28c61c0de19d7",
       "transport_names": {
         "mcp_streamable_http": "update_finding",
         "rest_v1_tools": "update_finding",

@@ -387,24 +387,6 @@ ALIAS_SCHEMA_PROPERTY_OVERRIDES = {
             ),
             "brief": "Replacement discovery ID (with status='superseded').",
         },
-        "closure_class": {
-            "description": (
-                "Closing standard for this finding: fix_verified | unobserved | "
-                "not_reproducible | obsolete | duplicate. Admitted on resolved, "
-                "closed, wont_fix, superseded, archived and cold (with one of "
-                "those statuses, or alone on a finding that already has one); "
-                "refused on open or disputed, and reopening clears it."
-            ),
-            "brief": "Closing standard: fix_verified | unobserved | not_reproducible | obsolete | duplicate.",
-        },
-        "closure_evidence": {
-            "description": (
-                "Evidence for closure_class: fix_verified requires {deployed, "
-                "observed}; unobserved requires {window, instrument_check}. At "
-                "most 8 KiB as JSON; longer material goes in resolution_notes."
-            ),
-            "brief": "Evidence dict for closure_class (max 8 KiB JSON).",
-        },
     },
     # The router's agent_id text describes the read actions ("Filter by
     # agent"). On the store alias it names the writer, and an unbound call

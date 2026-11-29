@@ -1,15 +1,15 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "knowledge-graph",
-  "verified_at": "2026-11-29T03:21:32Z",
+  "verified_at": "2026-11-29T04:14:15Z",
   "verified_date": "2026-11-29",
-  "verifier": "gemini-4-carbon-high, UNITARES agent 3617a30a-c8d9-4e56-88cf-7e5541f5c5ff: verified skill claims against match_source provenance in _format_mirror/_memory_suggestions and 5000-row _query_status_candidates cap",
+  "verifier": "gemini-4-carbon-high, UNITARES agent 3617a30a-c8d9-4e56-88cf-7e5541f5c5ff: verified knowledge-graph skill against update_finding router closure descriptions in alias_schema.py",
   "source_digests": {
     "unitares/db/postgres/migrations/074_knowledge_change_notices.sql": "af3d714755d077d4",
     "unitares/db/postgres/migrations/085_knowledge_notice_actor_and_chain_index.sql": "5ca440873e255e47",
     "unitares/skills/knowledge-graph/references/authority-and-synthesis.md": "0476d1f5cf606699",
     "unitares/skills/knowledge-graph/references/search-and-notices.md": "8fcac871695ef381",
-    "unitares/src/alias_schema.py": "6d6cd49262501ceb",
+    "unitares/src/alias_schema.py": "360ec96297c6a973",
     "unitares/src/db/mixins/knowledge_graph.py": "1fca58a3936891f0",
     "unitares/src/knowledge_authority.py": "e265e82153d9d911",
     "unitares/src/knowledge_graph.py": "3e0304cb7681a941",
