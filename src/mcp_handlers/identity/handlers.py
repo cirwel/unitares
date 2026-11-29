@@ -2005,6 +2005,21 @@ async def handle_bind_session(arguments: Dict[str, Any]) -> Sequence[TextContent
             "which is not this caller's own transport key",
             mcp_key_source,
         )
+    elif mcp_session_key and mcp_key_source == "oauth_client_id" and mcp_session_key.startswith("oauth:"):
+        # For a shared OAuth connector principal, refresh only the TTL-bounded
+        # onboard pin rather than writing a durable session row on oauth:<client>,
+        # so an idle sibling chat never falls back onto this agent after the pin TTL.
+        from .shared import make_client_session_id
+        _pinned_ok = await set_onboard_pin(
+            mcp_session_key,
+            target_uuid,
+            make_client_session_id(target_uuid),
+            client_hint=signals.client_hint if signals else None,
+            model_type=target_identity.get("model_type"),
+            user_agent=signals.user_agent if signals else None,
+        )
+        if not _pinned_ok:
+            rebind_refused = "pin_store_unavailable"
     elif mcp_session_key:
         # The helper applies the same predicate itself (#2147), and the two
         # differ. The guard above is stricter on the agent's own stable id
@@ -2024,19 +2039,6 @@ async def handle_bind_session(arguments: Dict[str, Any]) -> Sequence[TextContent
         )
         if bound_info.get("bind_refused"):
             rebind_refused = bound_info["bind_refused"]
-        elif mcp_key_source == "oauth_client_id" and mcp_session_key.startswith("oauth:"):
-            try:
-                from .shared import make_client_session_id
-                await set_onboard_pin(
-                    mcp_session_key,
-                    target_uuid,
-                    make_client_session_id(target_uuid),
-                    client_hint=signals.client_hint if signals else None,
-                    model_type=target_identity.get("model_type"),
-                    user_agent=signals.user_agent if signals else None,
-                )
-            except Exception as e:
-                logger.debug(f"[BIND_SESSION] OAuth pin refresh skipped: {e}")
 
     # Update request context so subsequent calls in this request use the correct agent
     try:

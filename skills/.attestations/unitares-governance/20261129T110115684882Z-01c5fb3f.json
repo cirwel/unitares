@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "unitares-governance",
-  "verified_at": "2026-11-29T10:50:59Z",
+  "verified_at": "2026-11-29T11:01:15Z",
   "verified_date": "2026-11-29",
-  "verifier": "gemini-4-carbon-high (agent e25692ea-4878-48fd-a1d0-3e419ff5291f): re-verified skill claims against PR #3456 OAuth session/pin/bind_session isolation, use_tool identity forwarding, and describe_tool lite enum formatting",
+  "verifier": "gemini-4-carbon-high (agent e25692ea-4878-48fd-a1d0-3e419ff5291f): re-verified skill claims against PR #3456 OAuth pin-only bind_session, use_tool identity forwarding, and describe_tool lite enum formatting",
   "source_digests": {
     "unitares/docs/EISV_COMPUTATION.md": "95d7d8a248ee2c31",
     "unitares/skills/dialectic-reasoning/SKILL.md": "e514b9d8e1492c69",
@@ -16,7 +16,7 @@
     "unitares/src/eisv/adapter.py": "8fb7c3a47b9271fa",
     "unitares/src/identity/lineage_semantics.py": "a6613f2493f6b97c",
     "unitares/src/mcp_handlers/core.py": "4b908f81231708a4",
-    "unitares/src/mcp_handlers/identity/handlers.py": "27661ea85890b4dc",
+    "unitares/src/mcp_handlers/identity/handlers.py": "9468bbd07e2cdd85",
     "unitares/src/mcp_handlers/identity/session.py": "632e890270578845",
     "unitares/src/mcp_handlers/introspection/tool_introspection.py": "c81d6841d26f32c6",
     "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",

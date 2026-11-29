@@ -738,23 +738,26 @@ async def test_live_redis_same_model_oauth_chats_rotate_pin_and_never_share_thre
 
             assert len(set(seen_threads)) == 3, f"threads collided across same-model chats: {seen_threads}"
 
-            # Chat 0 calling bind_session(client_session_id=csid_0) while Chat 2 holds the live
-            # OAuth pin must succeed (not refuse with pinned_onboard_session) and move the pin back!
-            uid_0, csid_0 = onboarded_chats[0]
+            # Chat 1 calling bind_session(client_session_id=csid_1) while Chat 2 holds the live
+            # OAuth pin must succeed via TTL-bounded pin refresh WITHOUT overwriting the durable
+            # oauth:<client> session row!
+            uid_0, _ = onboarded_chats[0]
+            uid_1, csid_1 = onboarded_chats[1]
             bind_res = await handlers.handle_bind_session(
-                {"client_session_id": csid_0, "resume": True}
+                {"client_session_id": csid_1, "resume": True}
             )
             bind_payload = json.loads(bind_res[0].text)
             assert bind_payload["bound"] is True, bind_payload
             assert bind_payload.get("rebind_refused") is None
+            assert sessions_by_key["oauth:grok-live-pin-test"].agent_id == uid_0
 
             identity_step._transport_identity_cache.clear()
             _, _, rebound_ctx = await identity_step.resolve_identity(
                 "process_agent_update",
-                {"response_text": "chat 0 after bind_session"},
+                {"response_text": "chat 1 after bind_session"},
                 DispatchContext(),
             )
-            assert rebound_ctx.bound_agent_id == uid_0
+            assert rebound_ctx.bound_agent_id == uid_1
     finally:
         reset_csid_transport_injected(csid_tok)
         reset_session_signals(sig_tok)
