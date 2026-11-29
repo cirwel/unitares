@@ -264,13 +264,17 @@ def test_batch_rows_carry_the_calls_write_provenance():
                         "execution_scope": "subagent", "subagent_type": "scout"},
     }
     item = {"discovery_type": "note", "summary": "s",
-            "provenance": {"s22_context": {"model": "forged"}, "note": "kept"}}
+            "provenance": {"s22_context": {"model": "forged", "comparison_key": "k1",
+                                           "task_label": "t1"}, "note": "kept"}}
     prepared = mh._prepare_batch_discovery(item, 0, "agent-a", mh._BatchStoreResult(), call)
     provenance = prepared.discovery.provenance
     assert provenance["s22_context"]["model"] == "claude-haiku-5-5"
     assert provenance["s22_context"]["execution_scope"] == "subagent"
     assert provenance["writer_label_at_write"] == "claude-cirwel#621308ab"
     assert provenance["note"] == "kept"
+    # Item S22 fields the call does not name survive the merge.
+    assert provenance["s22_context"]["comparison_key"] == "k1"
+    assert provenance["s22_context"]["task_label"] == "t1"
     assert provenance["source"] == "explicit_store"
     assert compose_writer_line(provenance, {"model": "claude-opus-5-5"}) == (
         "claude-code · subagent:scout · claude-haiku-5-5")
@@ -287,3 +291,11 @@ def test_batch_handler_captures_provenance_once_for_the_call():
 
     source = inspect.getsource(mh._handle_store_knowledge_graph_batch)
     assert "_capture_store_provenance(arguments, agent_id)" in source
+
+
+def test_a_recorded_model_too_long_to_show_is_omitted_not_replaced():
+    """Review on #3454: a valid long write-time model must not display as the
+    identity's model."""
+    long_model = "provider/" + "m" * 48
+    row = {"s22_context": {"harness_type": "codex", "model": long_model}}
+    assert compose_writer_line(row, {"model": "gpt-6-terra"}) == "codex"

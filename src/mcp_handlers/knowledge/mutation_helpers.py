@@ -1407,6 +1407,25 @@ def _validate_batch_discoveries(arguments: Dict[str, Any]) -> list[Any]:
     return discoveries
 
 
+def _merge_batch_provenance(
+    item: Dict[str, Any], call: Optional[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """An item's provenance with the call's capture laid over it.
+
+    The call's write attribution (write-time label, S22 fields such as the
+    runtime model) wins where both name a key; an item's other S22 fields
+    (comparison_key, task_label, memory_context ...) are kept.
+    """
+    if not call:
+        return dict(item)
+    merged = {**item, **call}
+    item_context = item.get("s22_context")
+    call_context = call.get("s22_context")
+    if isinstance(item_context, dict) and isinstance(call_context, dict):
+        merged["s22_context"] = {**item_context, **call_context}
+    return merged
+
+
 def _prepare_batch_discovery(
     disc_data: Any,
     idx: int,
@@ -1469,9 +1488,7 @@ def _prepare_batch_discovery(
         references_files=disc_data.get("related_files", []),
         confidence=confidence,
         provenance=_tag_src(
-            # The call's own capture (write-time label, S22 context with the
-            # runtime model) wins over anything an item supplies.
-            {**item_provenance, **(call_provenance or {})},
+            _merge_batch_provenance(item_provenance, call_provenance),
             "explicit_store",
         ),
     )

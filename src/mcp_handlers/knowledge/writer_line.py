@@ -110,12 +110,17 @@ def compose_writer_line(provenance: Any, facts: Optional[Mapping[str, str]]) -> 
     if harness:
         harness = harness.replace("_", "-")
     scope = None
-    model = _token(context.get("model"))
+    # A row that recorded a model never shows another one: when its own value
+    # cannot be displayed (too long for the line), the model is left out
+    # rather than replaced by the identity's.
+    recorded = context.get("model")
+    row_has_model = isinstance(recorded, str) and bool(recorded.strip())
+    model = _token(recorded)
     if context.get("execution_scope") == "subagent":
         subagent_type = _token(context.get("subagent_type"))
         scope = f"{_SUBAGENT_PREFIX}{subagent_type}" if subagent_type else "subagent"
         # The identity is the driver's; its declared model is not this row's.
-    elif not model:
+    elif not row_has_model:
         model = facts.get("model")
     if model and harness and _same(model, harness):
         model = None
