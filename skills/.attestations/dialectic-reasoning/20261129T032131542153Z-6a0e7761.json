@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "dialectic-reasoning",
-  "verified_at": "2026-11-29T02:57:11Z",
+  "verified_at": "2026-11-29T03:21:31Z",
   "verified_date": "2026-11-29",
-  "verifier": "gemini-4-carbon-high, UNITARES agent 3617a30a-c8d9-4e56-88cf-7e5541f5c5ff: verified skill claims against 2.6.1 contract, check-in recall FTS damping, and 30d R1 lifecycle cleanup",
+  "verifier": "gemini-4-carbon-high, UNITARES agent 3617a30a-c8d9-4e56-88cf-7e5541f5c5ff: verified skill claims against match_source provenance in _format_mirror/_memory_suggestions and 5000-row _query_status_candidates cap",
   "source_digests": {
     "unitares/db/postgres/migrations/075_dialectic_resolution_effects.sql": "7c3ad9308fb77a3e",
     "unitares/db/postgres/migrations/077_dialectic_transcript_revision.sql": "c74d05125d80f7b2",
@@ -25,14 +25,14 @@
     "unitares/src/mcp_handlers/dialectic/session.py": "2670687b939fc7e4",
     "unitares/src/mcp_handlers/identity/operator.py": "b5d86906c9800f00",
     "unitares/src/mcp_handlers/lifecycle/query.py": "13b51835552f7a1b",
-    "unitares/src/mcp_handlers/middleware/envelope_step.py": "0bd842d194c4acb4",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py": "e8b97cbba63fb5a1",
     "unitares/src/mcp_handlers/schemas/dialectic.py": "283c8ce971b1556c",
     "unitares/src/mcp_handlers/tool_stability.py": "fb036bb4d81ca9de"
   },
   "skill_digest": "e514b9d8e1492c69",
   "superseded_digests": {
     "unitares/src/mcp_handlers/middleware/envelope_step.py": [
-      "1a98640bbf9184b5"
+      "b29ee309a24eee2b"
     ]
   }
 }

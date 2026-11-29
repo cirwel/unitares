@@ -449,6 +449,7 @@ def _memory_suggestions(payload: Dict[str, Any]) -> Optional[List[Dict[str, Any]
                 "type",
                 "status",
                 "retrieval_tier",
+                "match_source",
                 "last_activity_days",
                 "imported_memory",
                 "closure_class",
@@ -523,8 +524,10 @@ def _memory_suggestions(payload: Dict[str, Any]) -> Optional[List[Dict[str, Any]
                 value = item.get(field)
                 if value is not None:
                     suggestion["relevance"] = value
-                    suggestion["relevance_basis"] = (
-                        item.get("relevance_basis") or default_basis
+                    suggestion["relevance_basis"] = item.get("relevance_basis") or (
+                        "fts_fallback"
+                        if item.get("match_source") == "fts_fallback"
+                        else default_basis
                     )
                     break
             if "relevance" not in suggestion and item.get("relevance_basis"):

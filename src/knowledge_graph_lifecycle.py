@@ -255,12 +255,15 @@ class KnowledgeGraphLifecycle:
         if len(first_page) < page_limit or self.MAX_QUERY_PAGES <= 1:
             return first_page
 
+        max_total_limit = page_limit * self.MAX_QUERY_PAGES
         collected: List[Any] = []
         seen_ids: Set[Any] = set()
 
         def _append_unseen(rows: List[Any]) -> int:
             added = 0
             for item in rows:
+                if len(collected) >= max_total_limit:
+                    break
                 did = getattr(item, "id", None)
                 key = did if did is not None else id(item)
                 if key not in seen_ids:
@@ -282,14 +285,13 @@ class KnowledgeGraphLifecycle:
             return oldest
 
         _append_unseen(first_page)
-        max_total_limit = page_limit * self.MAX_QUERY_PAGES
         cursor_dt = _oldest_cursor(first_page)
         if cursor_dt is None:
             wider = list(
                 await graph.query(status=status, limit=max_total_limit) or []
             )
             _append_unseen(wider)
-            return collected
+            return collected[:max_total_limit]
 
         fetch_limit = page_limit
         pages_used = 1
@@ -338,7 +340,7 @@ class KnowledgeGraphLifecycle:
                 cursor_dt = cursor_dt - timedelta(microseconds=1)
                 fetch_limit = page_limit
 
-        return collected
+        return collected[:max_total_limit]
 
     def is_permanent_by_tag(self, discovery) -> bool:
         """Whether a human explicitly marked this entry permanent.

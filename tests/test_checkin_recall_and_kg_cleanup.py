@@ -314,6 +314,53 @@ class TestSyncStateRecallEnvelope:
         assert _is_routine_proceed(env) is False
         assert env.get("response_shape") != "routine"
 
+    def test_fts_fallback_preserves_match_source_and_relevance_basis_across_formatters_and_envelope(self):
+        fts_hit = {
+            "discovery_id": "disc-fts-provenance",
+            "summary": "Coherence gate soak recovery pattern",
+            "agent_id": "writer-1",
+            "relevance": 0.275,
+            "match_source": "fts_fallback",
+        }
+        source = _sync_source(
+            relevant_discoveries={
+                "message": "Found 1 relevant discovery/discoveries matching your check-in text",
+                "discoveries": [fts_hit],
+                "match_basis": "your check-in text",
+            }
+        )
+
+        # 1. Compact mode -> build_experience_envelope preserves match_source + relevance_basis="fts_fallback"
+        compact_formatted = format_response(deepcopy(source), {"response_mode": "compact"})
+        compact_env = build_experience_envelope(
+            "sync_state",
+            "process_agent_update",
+            compact_formatted,
+            {"response_mode": "compact", "include_memory_suggestions": True},
+        )
+        assert compact_env["memory_suggestions"][0]["discovery_id"] == "disc-fts-provenance"
+        assert compact_env["memory_suggestions"][0]["relevance"] == pytest.approx(0.275)
+        assert compact_env["memory_suggestions"][0]["match_source"] == "fts_fallback"
+        assert compact_env["memory_suggestions"][0]["relevance_basis"] == "fts_fallback"
+
+        # 2. Mirror formatter preserves match_source on relevant_prior_work, and routing strictly
+        # via relevant_prior_work into build_experience_envelope preserves both fields too.
+        mirror_formatted = format_response(deepcopy(source), {"response_mode": "mirror"})
+        assert mirror_formatted["relevant_prior_work"][0]["match_source"] == "fts_fallback"
+
+        mirror_only_prior = deepcopy(mirror_formatted)
+        mirror_only_prior.pop("relevant_discoveries", None)
+        mirror_env = build_experience_envelope(
+            "sync_state",
+            "process_agent_update",
+            mirror_only_prior,
+            {"response_mode": "mirror", "include_memory_suggestions": True},
+        )
+        assert mirror_env["memory_suggestions"][0]["discovery_id"] == "disc-fts-provenance"
+        assert mirror_env["memory_suggestions"][0]["relevance"] == pytest.approx(0.275)
+        assert mirror_env["memory_suggestions"][0]["match_source"] == "fts_fallback"
+        assert mirror_env["memory_suggestions"][0]["relevance_basis"] == "fts_fallback"
+
 
 # ============================================================================
 # Task 2: Progressive surface write-lure guard & update_finding field briefs
@@ -677,3 +724,53 @@ class TestKgLifecycleR1AndPagination:
         actual_archived = [call.args[0] for call in graph.update_discovery.await_args_list]
         assert actual_archived == expected_archived
         assert summary["ephemeral_archived"] == 11
+
+    @pytest.mark.asyncio
+    async def test_query_status_candidates_hard_caps_at_5000_rows_across_timestamp_ties(self):
+        """999 newer rows followed by 5,000 rows sharing one timestamp must return
+        at most 5,000 candidates (MAX_QUERY_PAGES * QUERY_PAGE_LIMIT), never 5,999."""
+        now = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+        tie_ts = (now - timedelta(days=20)).isoformat()
+
+        newer_rows = [
+            _LifecycleDoc(
+                id=f"newer-{i}",
+                type="note",
+                timestamp=(now - timedelta(seconds=i + 1)).isoformat(),
+            )
+            for i in range(999)
+        ]
+        tie_rows = [
+            _LifecycleDoc(
+                id=f"tie-{i}",
+                type="note",
+                timestamp=tie_ts,
+            )
+            for i in range(5000)
+        ]
+        all_rows = newer_rows + tie_rows
+        assert len(all_rows) == 5999
+
+        # Precompute parsed timestamps once so 5,999-row mock slices run in <10ms
+        row_dts = [datetime.fromisoformat(r.timestamp) for r in all_rows]
+
+        async def _strict_lt_query(status=None, limit=1000, created_before=None):
+            if status != "open":
+                return []
+            if created_before is None:
+                return all_rows[:limit]
+            out = []
+            for r, dt in zip(all_rows, row_dts):
+                if dt < created_before:
+                    out.append(r)
+                    if len(out) >= limit:
+                        break
+            return out
+
+        graph = AsyncMock()
+        graph.query = AsyncMock(side_effect=_strict_lt_query)
+        lifecycle = KnowledgeGraphLifecycle(graph=graph)
+
+        candidates = await lifecycle._query_status_candidates(graph, "open")
+        assert len(candidates) == 5000
+        assert len({c.id for c in candidates}) == 5000
