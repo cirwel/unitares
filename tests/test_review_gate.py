@@ -6776,3 +6776,16 @@ def test_cmd_sweep_keeps_dispatching_when_only_one_independent_family_passed(mon
     assert rg.cmd_sweep(SimpleNamespace(reviewer=["claude", "codex", "antigravity"], quiet_minutes=0,
                                         dry_run=False, worktree=str(tmp_path / "wt"))) == 0
     assert calls == []
+
+
+
+def test_advisory_count_does_not_hold_a_review_on_unknown_history(monkeypatch, capsys):
+    """Review on #3458: with the count advisory, a legacy history the gate
+    cannot count is reported, not turned into an authorization step."""
+    import inspect
+
+    source = inspect.getsource(rg)
+    block = source[source.index("if rounds.unknown_history and not getattr(args, \"authorize_full_review\", None):"):]
+    block = block[:block.index("if (rounds.exhausted(")]
+    assert "if ROUND_CAP_ENABLED:" in block
+    assert block.index("if ROUND_CAP_ENABLED:") < block.index("return UNREVIEWED")

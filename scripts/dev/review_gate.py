@@ -3559,9 +3559,14 @@ def cmd_review(args) -> int:
                         return UNREVIEWED
                     args.cycle_grant_url = f"https://github.com/{repo}/pull/{pr}#issuecomment-{grant_id}"
                 if rounds.unknown_history and not getattr(args, "authorize_full_review", None):
-                    print("[review] UNREVIEWED: legacy full-review history lacks provenance; no count reset. "
-                          "Escalate or pass --authorize-full-review REASON.")
-                    return UNREVIEWED
+                    if ROUND_CAP_ENABLED:
+                        print("[review] UNREVIEWED: legacy full-review history lacks provenance; no count reset. "
+                              "Escalate or pass --authorize-full-review REASON.")
+                        return UNREVIEWED
+                    # The count is advisory, so a history it cannot count does
+                    # not hold the review back; it is only reported.
+                    print("[review] note: legacy full-review history lacks provenance; "
+                          "its cycles are not counted")
                 if (rounds.exhausted(joining_cycle, key, head)
                         and not missing_required_family
                         and not grant_id and not getattr(args, "authorize_full_review", None)):
