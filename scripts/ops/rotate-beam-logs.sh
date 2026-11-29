@@ -126,7 +126,7 @@ lock_is_stale() {
   # was reused by an unrelated process, never while rotate-beam-logs.sh itself
   # is still running (e.g. after machine sleep or slow I/O).
   local cmd=""
-  if cmd="$(ps -p "$holder_pid" -o args= 2>/dev/null)"; then
+  if cmd="$(ps -ww -p "$holder_pid" -o args= 2>/dev/null)"; then
     case "$cmd" in
       *rotate-beam-logs*) return 1 ;;
       '') ! kill -0 "$holder_pid" 2>/dev/null; return $? ;;

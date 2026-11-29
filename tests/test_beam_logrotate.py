@@ -284,9 +284,10 @@ def test_lock_error_exits_nonzero_and_stale_locks_are_reclaimed(tmp_path):
         reused_proc.wait()
 
     # Aged lock whose PID is still a live rotate-beam-logs process must NOT be
-    # reclaimed (e.g. after machine sleep or slow disk I/O).
+    # reclaimed (e.g. after machine sleep or slow disk I/O), even when the
+    # command line exceeds 80 columns under a narrow terminal width.
     slow_holder = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(60)", "rotate-beam-logs.sh"]
+        [sys.executable, "-c", "import time; time.sleep(60)", ("/" + "x" * 90 + "/rotate-beam-logs.sh")]
     )
     try:
         slow_dir = tmp_path / "slow-holder"
@@ -299,7 +300,9 @@ def test_lock_error_exits_nonzero_and_stale_locks_are_reclaimed(tmp_path):
         (slow_lock / "pid").write_text(f"{slow_holder.pid}\n", encoding="utf-8")
         os.utime(slow_lock, (old_ts, old_ts))
 
-        slow_res = _run(slow_dir, max_bytes=50, keep=2)
+        slow_env = os.environ.copy()
+        slow_env.update(LOG_DIR=str(slow_dir), MAX_BYTES="50", KEEP="2", COLUMNS="40")
+        slow_res = subprocess.run(["bash", str(SCRIPT)], env=slow_env, capture_output=True, text=True, check=False)
         assert slow_res.returncode == 0
         assert "already running" in slow_res.stderr
         assert slow_lock.is_dir()
