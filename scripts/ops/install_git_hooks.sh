@@ -9,35 +9,67 @@ echo "🪝 Installing Git Hooks"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo ""
 
-# Check if .git directory exists
-if [ ! -d ".git" ]; then
+# Check if .git exists (directory in main checkout, file in linked worktree)
+if [ ! -e ".git" ]; then
     echo "❌ Error: Not a git repository"
     echo "   Run 'git init' first"
     exit 1
 fi
 
-# Create hooks directory if it doesn't exist
-mkdir -p .git/hooks
+HOOKS_DIR="$(git rev-parse --git-path hooks 2>/dev/null || echo ".git/hooks")"
+mkdir -p "$HOOKS_DIR"
 
 # Install pre-commit hook
-if [ -f ".git/hooks/pre-commit" ]; then
+if [ -f "$HOOKS_DIR/pre-commit" ]; then
     echo "⚠️  Existing pre-commit hook found"
-    read -p "Backup and replace? [y/N] " -n 1 -r
-    echo ""
-    if [[ $REPLY =~ ^[Yy]$ ]]; then
-        mv .git/hooks/pre-commit ".git/hooks/pre-commit.backup.$(date +%Y%m%d_%H%M%S)"
-        echo "   ✅ Backed up existing hook"
-    else
-        echo "   ❌ Installation cancelled"
-        exit 1
+    if [ -t 0 ]; then
+        read -p "Backup and replace? [y/N] " -n 1 -r
+        echo ""
+        if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+            echo "   ❌ Installation cancelled"
+            exit 1
+        fi
     fi
+    mv "$HOOKS_DIR/pre-commit" "$HOOKS_DIR/pre-commit.backup.$(date +%Y%m%d_%H%M%S)"
+    echo "   ✅ Backed up existing pre-commit hook"
 fi
 
 # Copy and make executable
-cp scripts/git-hooks/pre-commit-combined .git/hooks/pre-commit
-chmod +x .git/hooks/pre-commit
-
+cp scripts/git-hooks/pre-commit-combined "$HOOKS_DIR/pre-commit"
+chmod +x "$HOOKS_DIR/pre-commit"
 echo "✅ Pre-commit hook installed"
+
+# Install pre-push hook wrapper (chains cleanly with fleet-ops pre-push stub;
+# avoids self-name tokens so ~/scripts/git-hooks/install.sh can relocate it cleanly)
+if [ -f "$HOOKS_DIR/pre-push" ] && grep -q "fleet-ops pre-push stub" "$HOOKS_DIR/pre-push" 2>/dev/null; then
+    PRE_PUSH_TARGET="$HOOKS_DIR/pre-push.local"
+else
+    PRE_PUSH_TARGET="$HOOKS_DIR/pre-push"
+fi
+
+if [ -f "$PRE_PUSH_TARGET" ] && ! grep -q "scripts/git-hooks/pre-push-local.sh" "$PRE_PUSH_TARGET" 2>/dev/null; then
+    echo "⚠️  Existing $( [ "$PRE_PUSH_TARGET" = "$HOOKS_DIR/pre-push.local" ] && echo "pre-push.local" || echo "pre-push" ) hook found"
+    if [ -t 0 ]; then
+        read -p "Backup and replace? [y/N] " -n 1 -r
+        echo ""
+        if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+            echo "   ❌ Installation cancelled"
+            exit 1
+        fi
+    fi
+    mv "$PRE_PUSH_TARGET" "${PRE_PUSH_TARGET}.backup.$(date +%Y%m%d_%H%M%S)"
+    echo "   ✅ Backed up existing pre-push hook"
+fi
+
+cat > "$PRE_PUSH_TARGET" <<'EOF'
+#!/bin/bash
+# Installed by scripts/ops/install_git_hooks.sh — delegates to tracked pre-push hook.
+TARGET_HOOK="$(git rev-parse --show-toplevel)/scripts/git-hooks/pre-push-local.sh"
+[ -x "$TARGET_HOOK" ] && exec "$TARGET_HOOK" "$@"
+exit 0
+EOF
+chmod +x "$PRE_PUSH_TARGET"
+echo "✅ Pre-push hook wrapper installed ($PRE_PUSH_TARGET)"
 echo ""
 echo "Hook functionality:"
 echo "  • Warns when new scripts are added to scripts/"

@@ -1,0 +1,718 @@
+#!/usr/bin/env python3
+"""Fast (<2s on non-tool-surface diffs) path-scoped local preflight checks.
+
+Runs only the checks relevant to the changed paths between the push base and
+HEAD, failing fast with copy-pasteable fix commands before CI has to tell you.
+"""
+from __future__ import annotations
+
+import argparse
+import builtins
+import contextlib
+import fnmatch
+import importlib.util
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Iterable, Sequence
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+PROGRESSIVE_FLOOR_BYTES = 40_200
+PROGRESSIVE_CEILING_BYTES = 42_200
+
+SURFACE_POLICY_ENV = (
+    "UNITARES_TOOL_SCHEMA_FIELD_DESCRIPTIONS",
+    "UNITARES_TOOL_SCHEMA_STRIP_FIELD_DESCRIPTIONS",
+    "UNITARES_TOOL_SCHEMA_PROPERTY_TITLES",
+    "UNITARES_TOOL_SCHEMA_NULL_DEFAULTS",
+    "UNITARES_TOOL_SCHEMA_BRIEF_BUDGET",
+    "UNITARES_TOOL_SCHEMA_VERBOSITY",
+    "UNITARES_TOOL_ADVERTISEMENT",
+    "CLAUDE_DESKTOP",
+    "ANTHROPIC_CLAUDE",
+)
+
+CODE_EXTENSIONS = frozenset({
+    ".py", ".sh", ".ex", ".exs", ".js", ".ts", ".mjs", ".cjs", ".sql", ".toml", ".yml", ".yaml",
+})
+
+_ZERO_OID_RE = re.compile(r"^0+$")
+_GHOST_WARNING_RE = re.compile(r"^\s*(?P<rel>[^:]+):(?P<line>\d+): possible ghost tool `(?P<name>\w+)`\s*$")
+
+
+@dataclass
+class DiffResolution:
+    paths: list[str]
+    md_added_or_renamed: bool = False
+    md_deleted: bool = False
+
+    @property
+    def md_topology_changed(self) -> bool:
+        return self.md_added_or_renamed or self.md_deleted
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load module {name} from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", "-C", str(root), *args],
+        check=check,
+        capture_output=True,
+    )
+
+
+def _commit_exists(root: Path, oid: str) -> bool:
+    if not oid or _ZERO_OID_RE.match(oid):
+        return False
+    return _git(root, "cat-file", "-e", f"{oid}^{{commit}}", check=False).returncode == 0
+
+
+def _resolve_base_ref(root: Path, requested_base: str | None) -> str:
+    candidates = [requested_base] if requested_base else ["origin/master", "master", "origin/main", "main"]
+    for ref in candidates:
+        if ref and _commit_exists(root, ref):
+            return ref
+    return requested_base or "origin/master"
+
+
+def _merge_base(root: Path, base_ref: str, tip: str) -> str | None:
+    proc = _git(root, "merge-base", base_ref, tip, check=False)
+    if proc.returncode != 0:
+        return None
+    mb = proc.stdout.decode("utf-8", errors="replace").strip()
+    return mb or None
+
+
+def _parse_name_status_z(raw: bytes) -> DiffResolution:
+    tokens = raw.split(b"\0")
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+    paths: set[str] = set()
+    md_added_or_renamed = False
+    md_deleted = False
+    i = 0
+    while i < len(tokens):
+        status = tokens[i].decode("utf-8", errors="replace")
+        i += 1
+        if not status:
+            continue
+        code = status[0]
+        if code in ("R", "C") and i + 1 < len(tokens):
+            old_p = tokens[i].decode("utf-8", errors="surrogateescape")
+            new_p = tokens[i + 1].decode("utf-8", errors="surrogateescape")
+            i += 2
+            if old_p:
+                paths.add(old_p)
+            if new_p:
+                paths.add(new_p)
+            if code == "R" and (old_p.endswith(".md") or new_p.endswith(".md")):
+                md_added_or_renamed = True
+        elif i < len(tokens):
+            p = tokens[i].decode("utf-8", errors="surrogateescape")
+            i += 1
+            if p:
+                paths.add(p)
+                if p.endswith(".md"):
+                    if code == "A":
+                        md_added_or_renamed = True
+                    elif code == "D":
+                        md_deleted = True
+    return DiffResolution(
+        paths=sorted(paths),
+        md_added_or_renamed=md_added_or_renamed,
+        md_deleted=md_deleted,
+    )
+
+
+def _diff_range(root: Path, left: str, right: str) -> DiffResolution:
+    proc = _git(root, "diff", "--name-status", "-z", left, right, check=False)
+    if proc.returncode != 0:
+        return DiffResolution(paths=[])
+    return _parse_name_status_z(proc.stdout)
+
+
+def resolve_changed_paths(
+    root: Path,
+    *,
+    base: str | None = None,
+    stdin_lines: Iterable[str] | None = None,
+    explicit_paths: Sequence[str] | None = None,
+) -> DiffResolution:
+    if explicit_paths is not None:
+        cleaned = sorted({p.strip().lstrip("./") for p in explicit_paths if p and p.strip()})
+        md_deleted = any(p.endswith(".md") and not (root / p).exists() for p in cleaned)
+        return DiffResolution(paths=cleaned, md_deleted=md_deleted)
+
+    base_ref = _resolve_base_ref(root, base)
+
+    if stdin_lines is not None:
+        all_paths: set[str] = set()
+        md_add_ren = False
+        md_del = False
+        for raw_line in stdin_lines:
+            line = raw_line.strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            _lref, lsha, _rref, rsha = parts[:4]
+            if _ZERO_OID_RE.match(lsha):
+                # Remote branch/tag deletion — nothing pushed to lint.
+                continue
+            if not _ZERO_OID_RE.match(rsha) and _commit_exists(root, rsha):
+                left = rsha
+            else:
+                left = _merge_base(root, base_ref, lsha) or base_ref
+            sub = _diff_range(root, left, lsha)
+            all_paths.update(sub.paths)
+            md_add_ren |= sub.md_added_or_renamed
+            md_del |= sub.md_deleted
+        return DiffResolution(
+            paths=sorted(all_paths),
+            md_added_or_renamed=md_add_ren,
+            md_deleted=md_del,
+        )
+
+    mb = _merge_base(root, base_ref, "HEAD")
+    if mb is None:
+        return DiffResolution(paths=[])
+    return _diff_range(root, mb, "HEAD")
+
+
+def is_doc_or_metadata_path(rel: str) -> bool:
+    rel = rel.strip().strip("/")
+    if not rel:
+        return False
+    p = PurePosixPath(rel)
+    suffix = p.suffix.lower()
+    if suffix == ".md":
+        return True
+    if rel in {"CITATION.cff", "LICENSE"}:
+        return True
+    if rel.startswith("skills/.attestations/") and suffix == ".json":
+        return True
+    if suffix in CODE_EXTENSIONS:
+        return False
+    if rel.startswith(("docs/", "papers/")):
+        return True
+    return False
+
+
+def is_docs_only_diff(paths: Sequence[str]) -> bool:
+    return bool(paths) and all(is_doc_or_metadata_path(p) for p in paths)
+
+
+def is_dev_ops_doc(rel: str) -> bool:
+    rel = rel.strip("/")
+    return rel in {"AGENTS.md", "CLAUDE.md"} or rel.startswith(
+        ("docs/dev/", "docs/operations/", "docs/guides/")
+    )
+
+
+def is_tool_surface_path(rel: str) -> bool:
+    rel = rel.strip("/")
+    if fnmatch.fnmatchcase(rel, "src/tool_*.py"):
+        return True
+    if rel in {
+        "src/tool_descriptions.json",
+        "src/schema_brief.py",
+        "src/interface_contract.py",
+        "src/alias_schema.py",
+        "docs/interface-contract.v1.json",
+        "docs/dev/TOOL_REFERENCE.md",
+        "docs/dev/TOOL_EDGE_INDEX.md",
+    }:
+        return True
+    return rel.startswith("src/mcp_handlers/")
+
+
+def touches_flag_catalog(rel: str) -> bool:
+    rel = rel.strip("/")
+    name = PurePosixPath(rel).name.lower()
+    return (
+        rel.startswith(("src/", "config/", "scripts/", "governance_core/", "agents/"))
+        or rel.lower().startswith("docker")
+        or name.startswith("docker")
+        or rel == "docs/FLAGS.md"
+    )
+
+
+def touches_ports_catalog(rel: str) -> bool:
+    rel = rel.strip("/")
+    name = PurePosixPath(rel).name.lower()
+    return (
+        rel.startswith(("src/", "config/", "scripts/ops/"))
+        or rel.lower().startswith("docker")
+        or name.startswith("docker")
+        or rel in {"docs/PORTS.md", "docs/operations/DEFINITIVE_PORTS.md", "scripts/dev/ports_catalog.py"}
+    )
+
+
+def symbol_defined_in_codebase(name: str, root: Path = REPO_ROOT) -> bool:
+    """Return True when `name` is a Python builtin or a real symbol in first-party code
+    (`src/`, `governance_core/`, `scripts/`, `dashboard/`, `elixir/`, excluding `agents/sdk/`).
+    """
+    if not name or not name.isidentifier() and not re.fullmatch(r"\w+", name):
+        return False
+    if hasattr(builtins, name):
+        return True
+
+    escaped = re.escape(name)
+    py_pat = re.compile(rf"(?m)^[ \t]*(?:(?:async[ \t]+)?def|class)[ \t]+{escaped}\b")
+    ex_pat = re.compile(rf"(?m)^[ \t]*(?:def|defp|defmacro)[ \t]+{escaped}\b")
+    js_pat = re.compile(
+        rf"(?m)(?:\bfunction[ \t]+{escaped}\b|\b(?:const|let|var)[ \t]+{escaped}[ \t]*=[ \t]*(?:async[ \t]*)?\()"
+    )
+
+    search_roots = ("src", "governance_core", "scripts", "dashboard", "elixir")
+    existing_dirs = [d for d in search_roots if (root / d).is_dir()]
+    if not existing_dirs:
+        return False
+
+    # Fast tracked search when inside a git repo, then disk fallback for untracked/temp trees.
+    if (root / ".git").exists():
+        grep_re = (
+            rf"(^[[:space:]]*(async[[:space:]]+)?(def|class|defp|defmacro)[[:space:]]+{escaped}\b"
+            rf"|function[[:space:]]+{escaped}\b"
+            rf"|(const|let|var)[[:space:]]+{escaped}[[:space:]]*=)"
+        )
+        proc = subprocess.run(
+            ["git", "-C", str(root), "grep", "-I", "-q", "-E", grep_re, "--", *existing_dirs],
+            capture_output=True,
+        )
+        if proc.returncode == 0:
+            return True
+
+    skip_dirs = {"__pycache__", ".git", ".venv", "node_modules", "_build", "deps"}
+    for sub in existing_dirs:
+        base_dir = root / sub
+        for dirpath, dirs, files in os.walk(base_dir):
+            dirs[:] = [d for d in dirs if d not in skip_dirs]
+            rel_dir = Path(dirpath).relative_to(root).as_posix()
+            if rel_dir.startswith("agents/sdk"):
+                dirs[:] = []
+                continue
+            for fn in files:
+                ext = Path(fn).suffix.lower()
+                if ext == ".py":
+                    pat = py_pat
+                elif ext in {".ex", ".exs"}:
+                    pat = ex_pat
+                elif ext in {".js", ".mjs", ".ts", ".html"}:
+                    pat = js_pat
+                else:
+                    continue
+                try:
+                    text = (Path(dirpath) / fn).read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if pat.search(text):
+                    return True
+    return False
+
+
+def filter_ghost_tool_warnings(
+    warnings: Sequence[str],
+    root: Path = REPO_ROOT,
+    symbol_cache: dict[str, bool] | None = None,
+) -> list[str]:
+    cache = symbol_cache if symbol_cache is not None else {}
+    kept: list[str] = []
+    for item in warnings:
+        m = _GHOST_WARNING_RE.match(item)
+        if not m:
+            kept.append(item)
+            continue
+        rel = Path(m.group("rel")).as_posix()
+        name = m.group("name")
+        if is_dev_ops_doc(rel):
+            if name not in cache:
+                cache[name] = symbol_defined_in_codebase(name, root)
+            if cache[name]:
+                continue
+        kept.append(item)
+    return kept
+
+
+def next_contract_version(version: str) -> str:
+    parts = version.strip().split(".")
+    if len(parts) == 3 and all(p.isdigit() for p in parts):
+        return f"{parts[0]}.{parts[1]}.{int(parts[2]) + 1}"
+    return "X.Y.Z"
+
+
+def diff_interface_contract(live: dict, committed: dict) -> tuple[list[str], list[str]]:
+    """Return `(changed_tool_descriptions, changed_contract_fields)`."""
+    live_caps = {c["name"]: c for c in live.get("capabilities", []) if isinstance(c, dict) and "name" in c}
+    comm_caps = {c["name"]: c for c in committed.get("capabilities", []) if isinstance(c, dict) and "name" in c}
+
+    changed_tools: list[str] = []
+    for name in sorted(set(live_caps) | set(comm_caps)):
+        if name not in comm_caps:
+            changed_tools.append(f"{name} (added)")
+        elif name not in live_caps:
+            changed_tools.append(f"{name} (removed)")
+        elif live_caps[name] != comm_caps[name]:
+            old_sha = str(comm_caps[name].get("input_schema_sha256", ""))[:12]
+            new_sha = str(live_caps[name].get("input_schema_sha256", ""))[:12]
+            if old_sha != new_sha:
+                changed_tools.append(f"{name} (input_schema_sha256: {old_sha} -> {new_sha})")
+            else:
+                changed_tools.append(f"{name} (capability metadata changed)")
+
+    changed_fields: list[str] = []
+    for field_name in sorted((set(live) | set(committed)) - {"capabilities"}):
+        if field_name == "surface_sha256" and changed_tools:
+            continue
+        if live.get(field_name) != committed.get(field_name):
+            changed_fields.append(field_name)
+
+    return changed_tools, changed_fields
+
+
+def _run_cmd(cmd: list[str], cwd: Path, label: str, fix_hint: str) -> list[str]:
+    proc = subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
+    if proc.returncode == 0:
+        return []
+    detail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    msg = f"[{label}] failed (exit {proc.returncode})"
+    if detail:
+        msg += f":\n{detail}"
+    if fix_hint:
+        msg += f"\n  Fix: {fix_hint}"
+    return [msg]
+
+
+def run_doc_checks(root: Path, diff: DiffResolution) -> list[str]:
+    errors: list[str] = []
+    changed_set = set(diff.paths)
+
+    drift_script = root / "scripts" / "diagnostics" / "check_doc_drift.py"
+    if drift_script.is_file():
+        dd = _load_module("_preflight_doc_drift", drift_script)
+        dd.REPO_ROOT = root
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = dd.main()
+        if rc != 0:
+            detail = buf.getvalue().strip()
+            errors.append(
+                f"[doc-drift] failed:\n{detail}\n"
+                "  Fix: Update stale phrasing or freshness stamps reported by python3 scripts/diagnostics/check_doc_drift.py"
+            )
+
+    if {"AGENTS.md", "CLAUDE.md"} & changed_set:
+        shared_script = root / "scripts" / "dev" / "check-shared-contract.sh"
+        if shared_script.is_file():
+            errors.extend(_run_cmd(
+                ["bash", str(shared_script)],
+                cwd=root,
+                label="shared-contract",
+                fix_hint="Sync the <!-- BEGIN SHARED CONTRACT --> block in AGENTS.md and CLAUDE.md (./scripts/dev/check-shared-contract.sh)",
+            ))
+
+    ops_vm_script = root / "scripts" / "ops" / "version_manager.py"
+    vm_script = root / "scripts" / "dev" / "version_manager.py"
+    if ops_vm_script.is_file():
+        vm = _load_module("_preflight_version_manager", ops_vm_script)
+        vm.PROJECT_ROOT = root
+        vm.VERSION_FILE = root / "VERSION"
+        vm.PUBLISHED_VERSION_FILE = root / "PUBLISHED_VERSION"
+        vm_issues = []
+        for expected, references in vm.version_reference_groups():
+            for doc_file, patterns in references:
+                vm_issues.extend(vm.check_file_versions(root / doc_file, patterns, expected))
+        if vm_issues:
+            lines = [f"  {iss['file']}:{iss['line']} (found {iss['found']}, expected {iss['expected']})" for iss in vm_issues]
+            errors.append(
+                "[version-manager] version reference mismatch:\n"
+                + "\n".join(lines)
+                + "\n  Fix: Run python3 scripts/ops/version_manager.py --update"
+            )
+    elif vm_script.is_file():
+        errors.extend(_run_cmd(
+            [sys.executable, str(vm_script), "--check"],
+            cwd=root,
+            label="version-manager",
+            fix_hint="Run python3 scripts/ops/version_manager.py --update",
+        ))
+
+    # Pure AST doc/contract version checks (<0.2s, no runtime imports).
+    dcv_path = root / "tests" / "test_doc_contract_versions.py"
+    if dcv_path.is_file():
+        dcv = _load_module("_preflight_doc_contract_versions", dcv_path)
+        try:
+            published = dcv.published_version(root)
+            current_contract = dcv.contract_version(root)
+            tagged = dcv.tagged_releases(root)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"[doc-contract-versions] could not read version sources: {exc}")
+        else:
+            version_failures: list[str] = []
+            historical = getattr(dcv, "_HISTORICAL_PREFIXES", ("docs/proposals/", "docs/releases/", "papers/"))
+            for rel in diff.paths:
+                if not rel.endswith(".md") or rel.startswith(historical) or rel.startswith("docs/changelog.d/"):
+                    continue
+                if Path(rel).name in {"CHANGELOG.md"}:
+                    continue
+                fpath = root / rel
+                if not fpath.is_file():
+                    continue
+                text = fpath.read_text(encoding="utf-8", errors="replace")
+                if hasattr(dcv, "latest_release_failures"):
+                    version_failures.extend(dcv.latest_release_failures(rel, text, published))
+                if hasattr(dcv, "candidate_heading_failures"):
+                    version_failures.extend(dcv.candidate_heading_failures(rel, text, published, tagged))
+            contract_doc = root / getattr(dcv, "_CONTRACT_DOC", "docs/INTERFACE_CONTRACT.md")
+            if contract_doc.is_file() and hasattr(dcv, "contract_version_failures"):
+                version_failures.extend(
+                    dcv.contract_version_failures(
+                        "docs/INTERFACE_CONTRACT.md",
+                        contract_doc.read_text(encoding="utf-8", errors="replace"),
+                        current_contract,
+                    )
+                )
+            if version_failures:
+                errors.append(
+                    "[doc-contract-versions] stale release or interface-contract version in docs:\n  "
+                    + "\n  ".join(version_failures)
+                    + "\n  Fix: align version claims with PUBLISHED_VERSION and src/interface_contract.py INTERFACE_CONTRACT_VERSION"
+                )
+
+    # Scoped check_doc_health on changed .md files only (+ ghost-tool dev/ops post-filter).
+    dh_path = root / "scripts" / "diagnostics" / "check_doc_health.py"
+    if dh_path.is_file():
+        dh = _load_module("_preflight_doc_health", dh_path)
+        dh.REPO_ROOT = root
+        existing_md: list[Path] = []
+        archive_rel_md: list[Path] = []
+        proposal_archive = root / "docs" / "proposals" / "archive"
+        for rel in diff.paths:
+            if not rel.endswith(".md"):
+                continue
+            fpath = root / rel
+            if not fpath.is_file():
+                continue
+            rel_path = Path(rel)
+            if rel_path.name in dh.SKIP_FILES or any(rel_path.is_relative_to(d) for d in dh.SKIP_DIRS_EXACT):
+                continue
+            in_skipped_dir = any(
+                dh._skip_scan_dir(root / Path(*rel_path.parts[:idx]))
+                for idx in range(1, len(rel_path.parts))
+            )
+            if in_skipped_dir:
+                if (
+                    rel_path.parts
+                    and rel_path.parts[0] == "docs"
+                    and not fpath.is_relative_to(proposal_archive)
+                    and "archive" in rel_path.parts
+                    and not any(d in rel_path.parts for d in dh._REL_LINK_SKIP_DIRS)
+                ):
+                    archive_rel_md.append(fpath)
+                continue
+            existing_md.append(fpath)
+
+        dh_warnings: list[str] = []
+        if existing_md:
+            dh_warnings.extend(dh.check_dead_refs(existing_md))
+        if existing_md or archive_rel_md:
+            dh_warnings.extend(dh.check_relative_links(existing_md + archive_rel_md))
+        if existing_md:
+            dh_warnings.extend(dh.check_github_master_links(existing_md))
+            call_pat = re.compile(r"`\w+\(\)`")
+            has_tool_call_syntax = any(
+                call_pat.search(fp.read_text(errors="replace")) for fp in existing_md
+            )
+            if has_tool_call_syntax:
+                ghosts = dh.check_ghost_tools(existing_md, dh._load_tool_names())
+                dh_warnings.extend(filter_ghost_tool_warnings(ghosts, root))
+            dh_warnings.extend(dh.check_hardcoded_ips(existing_md))
+            dh_warnings.extend(dh.check_hardcoded_counts(existing_md))
+            dh_warnings.extend(dh.check_pitch_vocabulary(existing_md))
+        extra_contested = set(getattr(dh, "_CONTESTED_EXTRA_SURFACES", ()))
+        if existing_md or (extra_contested & changed_set):
+            dh_warnings.extend(dh.check_contested_claims(existing_md))
+        if diff.md_topology_changed:
+            orphan_targets = dh.collect_md_files() if diff.md_deleted else existing_md
+            if orphan_targets:
+                dh_warnings.extend(dh.check_index_orphans(orphan_targets))
+
+        if dh_warnings:
+            errors.append(
+                "[doc-health] documentation health issues in touched files:\n"
+                + "\n".join(dh_warnings)
+                + "\n  Fix: resolve broken links/refs, retired claims, or unindexed docs (python3 scripts/diagnostics/check_doc_health.py --strict)"
+            )
+
+    return errors
+
+
+def check_tool_surface_in_process(root: Path = REPO_ROOT) -> list[str]:
+    errors: list[str] = []
+    saved_env = dict(os.environ)
+    for k in SURFACE_POLICY_ENV:
+        os.environ.pop(k, None)
+    try:
+        from scripts.dev import tool_edge_index
+        tool_edge_index.pin_timeout_environment()
+
+        from scripts.diagnostics import tool_surface_cost as cost
+        from src.interface_contract import INTERFACE_CONTRACT_VERSION, build_interface_contract
+
+        measured = cost.measure_profile("progressive", "catalog")
+        if not measured.available or measured.total_bytes is None:
+            errors.append(
+                f"[tool-surface] progressive catalog measurement unavailable ({measured.reason or 'missing runtime deps'})."
+            )
+        else:
+            total = measured.total_bytes
+            headroom = PROGRESSIVE_CEILING_BYTES - total
+            print(f"progressive surface: {total:,} / {PROGRESSIVE_CEILING_BYTES:,} B ({headroom:,} B headroom)")
+            if total > PROGRESSIVE_CEILING_BYTES:
+                errors.append(
+                    f"[tool-surface] progressive tools/list is {total:,} B, exceeding the "
+                    f"{PROGRESSIVE_CEILING_BYTES:,} B ratchet by {total - PROGRESSIVE_CEILING_BYTES:,} B.\n"
+                    "  Fix: shorten parameter briefs/descriptions or raise PROGRESSIVE_SURFACE_CEILING_BYTES in tests/test_tool_surface_cost.py with justification."
+                )
+            elif total < PROGRESSIVE_FLOOR_BYTES:
+                errors.append(
+                    f"[tool-surface] progressive tools/list is {total:,} B, below the "
+                    f"{PROGRESSIVE_FLOOR_BYTES:,} B lower bound (>2,000 B slack).\n"
+                    "  Fix: lower PROGRESSIVE_SURFACE_CEILING_BYTES in tests/test_tool_surface_cost.py (and preflight.py) to lock in the cut."
+                )
+
+        contract_file = root / "docs" / "interface-contract.v1.json"
+        live_contract = build_interface_contract()
+        if not contract_file.is_file():
+            errors.append(
+                f"[interface-contract] missing {contract_file.relative_to(root)}.\n"
+                "  Fix: python3 -m src.interface_contract > docs/interface-contract.v1.json"
+            )
+        else:
+            committed_contract = json.loads(contract_file.read_text(encoding="utf-8"))
+            if live_contract != committed_contract:
+                changed_tools, changed_fields = diff_interface_contract(live_contract, committed_contract)
+                next_ver = next_contract_version(str(committed_contract.get("version") or INTERFACE_CONTRACT_VERSION))
+                details: list[str] = []
+                if changed_tools:
+                    details.append("Changed tools: " + ", ".join(changed_tools))
+                if changed_fields:
+                    details.append("Changed contract fields: " + ", ".join(changed_fields))
+                recovery = (
+                    f'python3 scripts/dev/prepare_interface_release.py --version {next_ver} '
+                    f'--summary "..." --slug <topic-slug>'
+                )
+                errors.append(
+                    "[interface-contract] live tool contract differs from docs/interface-contract.v1.json:\n  "
+                    + "\n  ".join(details or ["surface_sha256 mismatch"])
+                    + f"\n  Fix: {recovery}"
+                )
+
+        from scripts.diagnostics import generate_tool_docs
+        if generate_tool_docs.main(["--check"]) != 0:
+            errors.append(
+                "[tool-docs] docs/dev/TOOL_REFERENCE.md is out of date.\n"
+                "  Fix: python3 scripts/diagnostics/generate_tool_docs.py"
+            )
+        if tool_edge_index.main(["--check"]) != 0:
+            errors.append(
+                "[tool-edge-index] docs/dev/TOOL_EDGE_INDEX.md is out of date.\n"
+                "  Fix: python3 scripts/dev/tool_edge_index.py"
+            )
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_env)
+    return errors
+
+
+def run_catalog_checks(root: Path, paths: Sequence[str]) -> list[str]:
+    errors: list[str] = []
+    if any(touches_flag_catalog(p) for p in paths):
+        flag_script = root / "scripts" / "dev" / "flag_catalog.py"
+        if flag_script.is_file():
+            errors.extend(_run_cmd(
+                [sys.executable, str(flag_script), "--check"],
+                cwd=root,
+                label="flag-catalog",
+                fix_hint="python3 scripts/dev/flag_catalog.py",
+            ))
+    if any(touches_ports_catalog(p) for p in paths):
+        ports_script = root / "scripts" / "dev" / "ports_catalog.py"
+        if ports_script.is_file():
+            errors.extend(_run_cmd(
+                [sys.executable, str(ports_script), "--check"],
+                cwd=root,
+                label="ports-catalog",
+                fix_hint="python3 scripts/dev/ports_catalog.py",
+            ))
+    return errors
+
+
+def run_preflight(root: Path, diff: DiffResolution) -> int:
+    if not diff.paths:
+        print("⚡ Preflight: no changed paths to check")
+        return 0
+
+    errors: list[str] = []
+    if any(is_doc_or_metadata_path(p) or p in {"PUBLISHED_VERSION", "VERSION"} for p in diff.paths):
+        errors.extend(run_doc_checks(root, diff))
+
+    if any(is_tool_surface_path(p) for p in diff.paths):
+        errors.extend(check_tool_surface_in_process(root))
+
+    errors.extend(run_catalog_checks(root, diff.paths))
+
+    if errors:
+        print("❌ Preflight failed:", file=sys.stderr)
+        for err in errors:
+            print(f"\n{err}", file=sys.stderr)
+        return 1
+
+    print(f"✅ Preflight passed ({len(diff.paths)} changed path(s))")
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--base", default=None, help="Base git ref (default: origin/master)")
+    parser.add_argument("--stdin-pre-push", action="store_true", help="Read git pre-push ref lines from stdin")
+    parser.add_argument("--paths", nargs="*", default=None, help="Explicit repo-relative paths to check")
+    parser.add_argument("--docs-only-query", action="store_true",
+                        help="Exit 0 iff changed paths are non-empty and exclusively non-code docs/metadata")
+    parser.add_argument("--repo", type=Path, default=REPO_ROOT, help="Repository root (default: auto-detected)")
+    args = parser.parse_args(argv)
+
+    root = args.repo.resolve()
+    stdin_lines = sys.stdin.read().splitlines() if args.stdin_pre_push else None
+    diff = resolve_changed_paths(
+        root,
+        base=args.base,
+        stdin_lines=stdin_lines,
+        explicit_paths=args.paths,
+    )
+
+    if args.docs_only_query:
+        return 0 if is_docs_only_diff(diff.paths) else 1
+
+    return run_preflight(root, diff)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

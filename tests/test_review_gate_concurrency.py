@@ -1,0 +1,598 @@
+"""Concurrency, two-tier flock, and --fresh/--full tests for review_gate.py."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts" / "dev" / "review_gate.py"
+LOCAL_SCRIPT = ROOT / "scripts" / "dev" / "review_local.py"
+
+_spec = importlib.util.spec_from_file_location("review_gate_conc", SCRIPT)
+rg = importlib.util.module_from_spec(_spec)
+sys.modules["review_gate_conc"] = rg
+_spec.loader.exec_module(rg)
+
+_local_spec = importlib.util.spec_from_file_location("review_local_conc", LOCAL_SCRIPT)
+rl = importlib.util.module_from_spec(_local_spec)
+_local_spec.loader.exec_module(rl)
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _full_rec(key: str, verdict: str = "CLEAN", findings: int = 0, disposed: bool = False,
+              reviewer: str = "codex", **kwargs) -> rg.Record:
+    kwargs.setdefault("head", "a" * 40)
+    kwargs.setdefault("base", "b" * 40)
+    kwargs.setdefault("scope", "full")
+    return rg.Record(key, verdict, findings, disposed, reviewer, **kwargs)
+
+
+def _app_comment(rec: rg.Record, text: str = "Reviewed implementation and callers.\nVERDICT: CLEAN",
+                 url: str = "https://github.com/o/r/pull/1#issuecomment-1",
+                 created_at: str = "2026-11-28T00:00:00Z") -> dict:
+    app_id, actor_id = next(iter(rg.TRUSTED_REVIEW_APPS.items()))
+    body = rg.render_body(rec, rec.verdict, text)
+    return {
+        "id": 100,
+        "author_association": "NONE",
+        "performed_via_github_app": {"id": app_id},
+        "user": {"id": actor_id, "login": "unitares-agents[bot]", "type": "Bot"},
+        "body": body,
+        "html_url": url,
+        "created_at": created_at,
+    }
+
+
+def _operator_grant(comment_id: int, head: str, key: str, after: int, now: float) -> dict:
+    expires = int(now + 3600)
+    return {
+        "id": comment_id,
+        "author_association": "OWNER",
+        "user": {"login": "cirwel", "type": "User"},
+        "created_at": "2026-11-28T00:00:00Z",
+        "body": (
+            f"<!-- {rg.CYCLE_GRANT_MARKER} head={head} key={key} after={after} expires={expires} -->\n"
+            "Authorized one additional full review cycle on this revision."
+        ),
+    }
+
+
+@pytest.fixture(autouse=True)
+def _isolated_gate(monkeypatch):
+    monkeypatch.delenv("UNITARES_REVIEWER", raising=False)
+    monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
+    monkeypatch.setattr(rg, "_CARRY", {})
+    monkeypatch.setattr(rg, "_CARRY_BASES", {})
+    monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview([]))
+    monkeypatch.setattr(rg, "native_enabled", lambda: False)
+    monkeypatch.setattr(rg, "completed_review_exit", lambda repo, pr, key, head, result: result)
+    monkeypatch.setattr(rg, "require_open", lambda *a: None)
+    monkeypatch.setattr(rg, "require_agent_credential", lambda: None)
+    monkeypatch.setattr(rg, "disabled_providers", lambda: {})
+    monkeypatch.setattr(rg, "provider_cooldown", lambda *a: None)
+    monkeypatch.setattr(rg, "clear_provider_cooldown", lambda *a: None)
+    monkeypatch.setattr(rg, "remember_unavailable", lambda *a: None)
+    monkeypatch.setattr(rg, "ROUND_CAP_ENABLED", True)
+    monkeypatch.setattr(rg, "REVIEW_MIN_REASONING_CHARS", 0)
+    monkeypatch.setattr(rg, "optional_cli_installed", lambda p: True)
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    r = tmp_path / "repo"
+    r.mkdir()
+    _git(r, "init", "-q", "-b", "master")
+    _git(r, "config", "user.email", "t@example.invalid")
+    _git(r, "config", "user.name", "t")
+    (r / "a.txt").write_text("base line\n")
+    (r / "README.md").write_text("Intro.\n")
+    _git(r, "add", ".")
+    _git(r, "commit", "-q", "-m", "base")
+    _git(r, "checkout", "-q", "-b", "gemini/feature")
+    (r / "a.txt").write_text("feature change\n")
+    _git(r, "commit", "-q", "-am", "feature")
+    monkeypatch.chdir(r)
+    return r
+
+
+def test_holder_alive_and_active_family_locks_detect_per_family_locks(repo, monkeypatch):
+    assert not rg.review_lock("pr-42").holder_alive()
+    assert rg.active_family_locks(42) == []
+
+    with rg.review_lock("pr-42-anthropic") as fam_lock:
+        assert fam_lock.held
+        fam_lock.write_meta({"head": "a" * 40, "key": "k" * 64, "family": "anthropic", "scope": "full"})
+        # Coordination lock pr-42 itself is free, yet holder_alive("pr-42") sees pr-42-anthropic!
+        assert rg.review_lock("pr-42").holder_alive()
+        assert not rg.review_lock("pr-99").holder_alive()
+        active = rg.active_family_locks(42)
+        assert len(active) == 1
+        assert active[0]["family"] == "anthropic"
+        assert active[0]["scope"] == "full"
+
+        # cmd_sweep skips PR #42 via holder_alive() without touching cmd_sweep.
+        pr = {
+            "number": 42,
+            "state": "OPEN",
+            "isDraft": False,
+            "author": {"login": "owner"},
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "headRefOid": "a" * 40,
+            "headRefName": "gemini/feature",
+            "baseRefName": "master",
+            "labels": [{"name": "review-requested"}],
+            "body": "",
+        }
+        orig_subproc_run = rg.subprocess.run
+        monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
+        monkeypatch.setattr(rg, "open_prs", lambda *a: [pr])
+        monkeypatch.setattr(rg, "changed_paths", lambda *a: [])
+        monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
+        monkeypatch.setattr(rg, "current_record", lambda *a: None)
+        monkeypatch.setattr(
+            rg.subprocess,
+            "run",
+            lambda cmd, **kw: pytest.fail("cmd_sweep overlapped active family lock")
+            if cmd and cmd[0] == sys.executable else orig_subproc_run(cmd, **kw),
+        )
+        assert rg.cmd_sweep(SimpleNamespace(reviewer=["codex"], quiet_minutes=0, dry_run=False, worktree=str(repo))) == 0
+
+    # Once released, lock file remains on disk as idle and is ignored by active_family_locks & holder_alive.
+    assert fam_lock.path.exists()
+    assert rg.active_family_locks(42) == []
+    assert not rg.review_lock("pr-42").holder_alive()
+
+
+def test_blocking_review_lock_polls_and_times_out_cleanly(repo):
+    with rg.review_lock("pr-7", blocking=False) as holder:
+        assert holder.held
+        t0 = time.monotonic()
+        with rg.review_lock("pr-7", blocking=True, timeout=0.15) as waiter:
+            assert not waiter.held
+        assert time.monotonic() - t0 >= 0.12
+
+    # Releases in background thread -> blocking waiter acquires cleanly.
+    ready = threading.Event()
+
+    def hold_briefly():
+        with rg.review_lock("pr-8") as lk:
+            assert lk.held
+            ready.set()
+            time.sleep(0.15)
+
+    t = threading.Thread(target=hold_briefly)
+    t.start()
+    ready.wait(timeout=2.0)
+    with rg.review_lock("pr-8", blocking=True, timeout=2.0) as acquired:
+        assert acquired.held
+    t.join(timeout=2.0)
+
+
+def test_parallel_anthropic_and_openai_run_concurrently_and_refresh_comments_on_finish(repo, monkeypatch):
+    head = _git(repo, "rev-parse", "HEAD")
+    base = _git(repo, "rev-parse", "master")
+    key = rg.diff_key(base, head)
+
+    comments_lock = threading.Lock()
+    comments: list[dict] = []
+
+    monkeypatch.setattr(rg, "_resolve", lambda a: (11, "o/r", key, "gemini/feature"))
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: ["src/oauth_provider.py"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda *a: ["src/oauth_provider.py"])
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"google"})
+    monkeypatch.setattr(rg, "waiver_reason_for", lambda *a: None)
+
+    def read_comments(r, p):
+        with comments_lock:
+            return list(comments)
+
+    def fake_post_record(pr, rec, heading, text):
+        # Coordination lock pr-11 MUST be held while posting!
+        with rg.review_lock("pr-11", blocking=False) as probe:
+            assert not probe.held, "post_record ran outside pr-11 coordination lock"
+        app_id, actor_id = next(iter(rg.TRUSTED_REVIEW_APPS.items()))
+        body = rg.render_body(rec, heading, text)
+        rec.text = body
+        with comments_lock:
+            comments.append({
+                "id": len(comments) + 1,
+                "author_association": "NONE",
+                "performed_via_github_app": {"id": app_id},
+                "user": {"id": actor_id, "login": "unitares-agents[bot]", "type": "Bot"},
+                "body": body,
+                "html_url": f"https://github.com/o/r/pull/11#issuecomment-{len(comments) + 1}",
+                "created_at": f"2026-11-28T00:00:0{len(comments) + 1}Z",
+            })
+
+    monkeypatch.setattr(rg, "pr_comments", read_comments)
+    monkeypatch.setattr(rg, "post_record", fake_post_record)
+
+    both_in_inference = threading.Barrier(2, timeout=5.0)
+    claude_posts_first = threading.Event()
+    coord_free_during_inference: list[bool] = []
+
+    def fake_run_reviewer(reviewer, prompt, out_dir, budget_s, *extra):
+        # Both reviewers must reach run_reviewer simultaneously (proving true concurrency!).
+        both_in_inference.wait()
+        with rg.review_lock("pr-11", blocking=False) as probe:
+            # At least when probed cleanly, pr-11 is NOT held across inference.
+            coord_free_during_inference.append(probe.held)
+        if reviewer == "claude":
+            return "Reviewed auth flow thoroughly.\nVERDICT: CLEAN", "exit 0"
+        # Let claude finish and post first so codex is deterministically the second finisher.
+        claude_posts_first.wait(timeout=5.0)
+        return "Reviewed token boundaries thoroughly.\nVERDICT: CLEAN", "exit 0"
+
+    monkeypatch.setattr(rg, "run_reviewer", fake_run_reviewer)
+
+    results: dict[str, int] = {}
+
+    def run_one(provider: str):
+        args = SimpleNamespace(base="master", budget=30, fresh=False, full=False, reviewer=provider)
+        rc = rg.cmd_review(args)
+        results[provider] = rc
+        if provider == "claude":
+            claude_posts_first.set()
+
+    t1 = threading.Thread(target=run_one, args=("claude",))
+    t2 = threading.Thread(target=run_one, args=("codex",))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+
+    assert any(coord_free_during_inference), "pr-11 lock should be free during inference"
+    # First finisher (claude -> anthropic) sees 1 family -> NEEDS_SECOND_FAMILY (3).
+    # Second finisher (codex -> openai) refreshes comments inside pr-11 lock, sees anthropic + openai -> 0!
+    assert results["claude"] == rg.NEEDS_SECOND_FAMILY
+    assert results["codex"] == 0
+    assert rg.passing_families(comments, key) == {"anthropic", "openai"}
+
+
+def test_same_family_deduplicates_while_brief_coord_lock_never_sets_joined(repo, monkeypatch):
+    head = _git(repo, "rev-parse", "HEAD")
+    base = _git(repo, "rev-parse", "master")
+    key = rg.diff_key(base, head)
+
+    comments_lock = threading.Lock()
+    comments: list[dict] = []
+
+    monkeypatch.setattr(rg, "_resolve", lambda a: (12, "o/r", key, "gemini/feature"))
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: [])
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: list(comments))
+
+    def fake_post_record(pr, rec, heading, text):
+        app_id, actor_id = next(iter(rg.TRUSTED_REVIEW_APPS.items()))
+        body = rg.render_body(rec, heading, text)
+        rec.text = body
+        with comments_lock:
+            comments.append({
+                "id": len(comments) + 1,
+                "author_association": "NONE",
+                "performed_via_github_app": {"id": app_id},
+                "user": {"id": actor_id, "login": "unitares-agents[bot]", "type": "Bot"},
+                "body": body,
+                "html_url": "https://github.com/o/r/pull/12#issuecomment-1",
+                "created_at": "2026-11-28T00:00:01Z",
+            })
+
+    monkeypatch.setattr(rg, "post_record", fake_post_record)
+
+    started = threading.Event()
+    release = threading.Event()
+    invocations: list[str] = []
+
+    def fake_run_reviewer(reviewer, *a):
+        invocations.append(reviewer)
+        started.set()
+        release.wait(timeout=5.0)
+        return "Examined change.\nVERDICT: CLEAN", "exit 0"
+
+    monkeypatch.setattr(rg, "run_reviewer", fake_run_reviewer)
+    orig_sleep = time.sleep
+    monkeypatch.setattr(rg.time, "sleep", lambda s: orig_sleep(min(s, 0.05)))
+
+    out: list[int] = []
+
+    def worker():
+        out.append(rg.cmd_review(SimpleNamespace(base="master", budget=10, fresh=False, full=False, reviewer="claude")))
+
+    t1 = threading.Thread(target=worker)
+    t1.start()
+    assert started.wait(timeout=3.0)
+
+    # Start second same-family caller while first holds pr-12-anthropic.
+    t2 = threading.Thread(target=worker)
+    t2.start()
+    orig_sleep(0.12)
+    release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert out == [0, 0]
+    assert invocations == ["claude"], "second same-family caller must join instead of duplicating inference"
+
+    # Also verify: waiting briefly on coordination lock pr-12 when another family posted FAILED
+    # does NOT hijack codex via joined_same_family!
+    comments.clear()
+    failed_claude = _full_rec(key, "FAILED", 0, False, "claude", head=head, base=base)
+    comments.append(_app_comment(failed_claude, text="Claude timed out"))
+    invocations.clear()
+
+    hold_ready = threading.Event()
+
+    def brief_coord_holder():
+        with rg.review_lock("pr-12") as lk:
+            assert lk.held
+            hold_ready.set()
+            orig_sleep(0.12)
+
+    th = threading.Thread(target=brief_coord_holder)
+    th.start()
+    hold_ready.wait(timeout=2.0)
+    rc = rg.cmd_review(SimpleNamespace(base="master", budget=10, fresh=False, full=False, reviewer="codex"))
+    th.join(timeout=2.0)
+    assert rc == 0
+    assert invocations == ["codex"], "brief coordination lock wait must not set joined_same_family and abort on claude's FAILED"
+
+
+def test_third_family_blocked_atomically_at_round_cap_and_single_cycle_grant(repo, monkeypatch):
+    head = _git(repo, "rev-parse", "HEAD")
+    base = _git(repo, "rev-parse", "master")
+    key = rg.diff_key(base, head)
+    now = 1_800_000_000.0
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+
+    monkeypatch.setattr(rg, "_resolve", lambda a: (15, "o/r", key, "gemini/feature"))
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: [])
+
+    # Case 1: 2 prior unproductive cycles on earlier diffs -> Cycle 3 allows 2 concurrent families, blocks 3rd!
+    prior_runs = [
+        (now - 300, "1" * 40, [], "oldkey1", "openai"),
+        (now - 200, "2" * 40, [], "oldkey2", "openai"),
+    ]
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
+    monkeypatch.setattr(rg, "pr_rounds", lambda *a: rg.count_review_cycles(list(prior_runs)))
+
+    two_running = threading.Barrier(2, timeout=5.0)
+    allow_exit = threading.Event()
+    ran_families: list[str] = []
+
+    def fake_review_with_fallback(args, pr, k, reviewer):
+        ran_families.append(reviewer)
+        two_running.wait()
+        allow_exit.wait(timeout=5.0)
+        return 0
+
+    monkeypatch.setattr(rg, "review_with_fallback", fake_review_with_fallback)
+
+    res: dict[str, int] = {}
+
+    def start_reviewer(provider: str, grant_id: int | None = None):
+        res[provider] = rg.cmd_review(
+            SimpleNamespace(base="master", budget=10, fresh=True, full=True,
+                            reviewer=provider, review_cycle_grant=grant_id)
+        )
+
+    t_claude = threading.Thread(target=start_reviewer, args=("claude",))
+    t_codex = threading.Thread(target=start_reviewer, args=("codex",))
+    t_claude.start()
+    t_codex.start()
+
+    # Wait until both pr-15-anthropic and pr-15-openai are in-flight.
+    deadline = time.monotonic() + 3.0
+    while len(rg.active_family_locks(15)) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert {m["family"] for m in rg.active_family_locks(15)} == {"anthropic", "openai"}
+
+    # 3rd family (antigravity -> google) arriving concurrently at ROUND_CAP (3) is blocked!
+    rc_third = rg.cmd_review(
+        SimpleNamespace(base="master", budget=10, fresh=True, full=True, reviewer="antigravity")
+    )
+    assert rc_third == rg.UNREVIEWED
+
+    allow_exit.set()
+    t_claude.join(timeout=5.0)
+    t_codex.join(timeout=5.0)
+    assert res == {"claude": 0, "codex": 0}
+    assert sorted(ran_families) == ["claude", "codex"]
+
+    # Case 2: 3 prior unproductive cycles + a single --review-cycle-grant (after=3):
+    # allows 2 concurrent families in Cycle 4, blocks 3rd family!
+    prior_three = prior_runs + [(now - 100, "3" * 40, [], "oldkey3", "openai")]
+    grant_comment = _operator_grant(77, head, key, after=3, now=now)
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [grant_comment])
+    monkeypatch.setattr(rg, "pr_rounds", lambda *a: rg.count_review_cycles(list(prior_three)))
+    monkeypatch.setattr(rg, "timestamp", lambda *a: now - 10)
+
+    ran_families.clear()
+    res.clear()
+    allow_exit.clear()
+    two_running = threading.Barrier(2, timeout=5.0)
+
+    t_c1 = threading.Thread(target=start_reviewer, args=("claude", 77))
+    t_c2 = threading.Thread(target=start_reviewer, args=("codex", 77))
+    t_c1.start()
+    t_c2.start()
+
+    deadline = time.monotonic() + 3.0
+    while len(rg.active_family_locks(15)) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert {m["family"] for m in rg.active_family_locks(15)} == {"anthropic", "openai"}
+
+    rc_grant_third = rg.cmd_review(
+        SimpleNamespace(base="master", budget=10, fresh=True, full=True,
+                        reviewer="antigravity", review_cycle_grant=77)
+    )
+    assert rc_grant_third == rg.UNREVIEWED
+
+    allow_exit.set()
+    t_c1.join(timeout=5.0)
+    t_c2.join(timeout=5.0)
+    assert res == {"claude": 0, "codex": 0}
+
+
+def test_fresh_preserves_followup_delta_and_slims_prompt_while_full_forces_full_scope(repo, monkeypatch):
+    anchor_head = _git(repo, "rev-parse", "HEAD")
+    base = _git(repo, "rev-parse", "master")
+    anchor_key = rg.diff_key(base, anchor_head)
+
+    comments = [
+        _app_comment(_full_rec(anchor_key, "CLEAN", 0, False, "codex", head=anchor_head, base=base, review_id="r1"),
+                     url="https://github.com/o/r/pull/20#issuecomment-1"),
+        _app_comment(_full_rec(anchor_key, "CLEAN", 0, False, "claude", head=anchor_head, base=base, review_id="r2"),
+                     url="https://github.com/o/r/pull/20#issuecomment-2"),
+    ]
+
+    # Commit a 1-line follow-up edit.
+    (repo / "README.md").write_text("Intro.\nOne-line clarification.\n")
+    _git(repo, "commit", "-qam", "1-line doc follow-up")
+    head = _git(repo, "rev-parse", "HEAD")
+    key = rg.diff_key(base, head)
+
+    monkeypatch.setattr(rg, "_resolve", lambda a: (20, "o/r", key, "gemini/feature"))
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: ["a.txt", "README.md"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda *a: ["a.txt"])
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"google"})
+    monkeypatch.setattr(rg, "waiver_reason_for", lambda *a: None)
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: list(comments))
+
+    posted: list[rg.Record] = []
+
+    def fake_post(pr, rec, heading, text):
+        body = rg.render_body(rec, heading, text)
+        rec.text = body
+        posted.append(rec)
+        comments.append(_app_comment(rec, text=text, url=f"https://github.com/o/r/pull/20#issuecomment-{len(comments)+1}"))
+
+    monkeypatch.setattr(rg, "post_record", fake_post)
+
+    captured_contexts: list[str] = []
+
+    def fake_run_reviewer(reviewer, prompt, out_dir, budget_s, materials=None, *extra):
+        prior_file = out_dir / "prior-review.txt"
+        captured_contexts.append(prior_file.read_text() if prior_file.exists() else "")
+        return "Verified 1-line follow-up delta.\nSCOPE: FOLLOWUP\nVERDICT: CLEAN", "exit 0"
+
+    monkeypatch.setattr(rg, "run_reviewer", fake_run_reviewer)
+
+    # 1) --fresh WITHOUT --full preserves followup_candidate (scope="fix"), retains both anchor families,
+    #    and omits redundant "Original PR diff:" when there is no base merge integration!
+    rc_fresh = rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=True, full=False, reviewer="codex"))
+    assert rc_fresh == 0
+    assert len(posted) == 1 and posted[0].scope == "fix"
+    assert rg.passing_families(comments, key) == {"openai", "anthropic"}
+    assert "Current PR diff:" in captured_contexts[0]
+    assert "Original PR diff:" not in captured_contexts[0]
+
+    # 2) --full forces a full review pass even when a follow-up candidate exists!
+    captured_contexts.clear()
+    monkeypatch.setattr(rg, "run_reviewer", lambda reviewer, prompt, out_dir, *a: (
+        captured_contexts.append("full" if not (out_dir / "prior-review.txt").exists() else "followup")
+        or ("Full review of entire diff.\nVERDICT: CLEAN", "exit 0")
+    ))
+    # Clear cached out_dir prior-review.txt by using claude
+    rc_full = rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=False, full=True, reviewer="claude"))
+    assert rc_full == 0
+    assert posted[-1].scope == "full"
+    assert captured_contexts == ["full"]
+
+    # CLI parser accepts --full
+    parsed = None
+    monkeypatch.setattr(rg, "cmd_review", lambda a: setattr(sys.modules[__name__], "_parsed_full", a.full) or 0)
+    assert rg.main(["review", "--reviewer", "codex", "--full"]) == 0
+    assert getattr(sys.modules[__name__], "_parsed_full") is True
+
+
+def test_missing_second_family_runs_without_fresh_flag(repo, monkeypatch):
+    head = _git(repo, "rev-parse", "HEAD")
+    base = _git(repo, "rev-parse", "master")
+    key = rg.diff_key(base, head)
+
+    # First family (openai via codex) already passed CLEAN on a sensitive diff authored by google.
+    comments = [
+        _app_comment(_full_rec(key, "CLEAN", 0, False, "codex", head=head, base=base, review_id="r1")),
+    ]
+
+    monkeypatch.setattr(rg, "_resolve", lambda a: (25, "o/r", key, "gemini/feature"))
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: ["src/oauth_provider.py"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda *a: ["src/oauth_provider.py"])
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"google"})
+    monkeypatch.setattr(rg, "waiver_reason_for", lambda *a: None)
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: list(comments))
+
+    ran: list[str] = []
+
+    def fake_review_with_fallback(args, pr, k, reviewer):
+        ran.append(reviewer)
+        rec = _full_rec(key, "CLEAN", 0, False, reviewer, head=head, base=base, review_id="r2")
+        comments.append(_app_comment(rec, url="https://github.com/o/r/pull/25#issuecomment-2"))
+        args.completed_by = reviewer
+        return 0
+
+    monkeypatch.setattr(rg, "review_with_fallback", fake_review_with_fallback)
+
+    # Same already-passing family (codex) without --fresh does NOT re-run; returns NEEDS_SECOND_FAMILY.
+    assert rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=False, full=False, reviewer="codex")) == rg.NEEDS_SECOND_FAMILY
+    assert ran == []
+
+    # Author family (antigravity -> google) without --fresh does NOT clear existing.
+    assert rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=False, full=False, reviewer="antigravity")) == rg.NEEDS_SECOND_FAMILY
+    assert ran == []
+
+    # Missing eligible second family (claude -> anthropic) WITHOUT --fresh runs and completes 2-family coverage!
+    assert rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=False, full=False, reviewer="claude")) == 0
+    assert ran == ["claude"]
+
+
+def test_review_local_releases_pr_lock_during_ollama_inference(repo, monkeypatch):
+    head = _git(repo, "rev-parse", "HEAD")
+    base = _git(repo, "rev-parse", "master")
+
+    monkeypatch.setattr(rl, "gate_module", lambda: rg)
+    monkeypatch.setattr(rl, "pr_info", lambda *a: {"state": "OPEN", "headRefOid": head, "baseRefOid": base})
+    monkeypatch.setattr(rl, "api", lambda *a: {
+        "details": {"format": "gguf"},
+        "capabilities": ["tools"],
+        "model_info": {"general.architecture": "gemma4", "gemma4.context_length": 131072},
+    })
+    monkeypatch.setattr(rg, "repo_slug", lambda: "o/r")
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
+    monkeypatch.setattr(rg, "pr_rounds", lambda *a: rg.CodexRounds())
+
+    orig_cmd = rl.command
+    monkeypatch.setattr(rl, "command", lambda *a, **kw: "" if a[:2] == ("git", "fetch") else orig_cmd(*a, **kw))
+    monkeypatch.setattr(Path, "home", lambda: repo)
+
+    seen_locks: dict[str, bool] = {}
+
+    def fake_ollama_review(*a, **kw):
+        with rg.review_lock("pr-31", blocking=False) as coord_probe:
+            seen_locks["coord_free"] = coord_probe.held
+        with rg.review_lock("pr-31-google", blocking=False) as fam_probe:
+            seen_locks["family_held"] = not fam_probe.held
+        return "Inspected changed files and callers.\nVERDICT: CLEAN", [], {}
+
+    monkeypatch.setattr(rl, "review", fake_ollama_review)
+    posted: list[rg.Record] = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, rec, *a: posted.append(rec))
+
+    assert rl.cli(["--repo", str(repo), "--pr", "31", "--model", "gemma4", "--record"]) == 0
+    assert seen_locks == {"coord_free": True, "family_held": True}
+    assert len(posted) == 1 and posted[0].reviewer == "gemma-local"
