@@ -398,3 +398,139 @@ async def test_concurrent_requests_isolate_advertisement_mode_contextvar():
             assert reported_mode == "full"
 
     assert get_request_advertisement_mode() is None
+
+
+@pytest.mark.parametrize(
+    ("root_path", "raw_path", "expected_mode", "expected_error"),
+    [
+        ("/gov/mcp", "/gov/mcp/", None, None),
+        ("/gov/mcp", "/gov/mcp", None, None),
+        ("/gov/mcp", "/gov/mcp/full/", "full", None),
+        ("/gov/mcp", "/gov/mcp/full", "full", None),
+        ("/gov", "/gov/mcp/full/", "full", None),
+        ("/gov/mcp", "/gov/mcp/progressive/", "progressive", None),
+        ("/gov/mcp", "/gov/mcp/unknown", None, (404, {"error": "Not found"})),
+        ("/gov", "/governance/mcp/", None, (404, {"error": "Not found"})),
+    ],
+)
+def test_resolve_mcp_request_mode_strips_asgi_root_path_prefix(
+    root_path: str,
+    raw_path: str,
+    expected_mode: str | None,
+    expected_error: tuple[int, dict[str, str]] | None,
+):
+    mode, err = resolve_mcp_request_mode(
+        {"root_path": root_path, "path": raw_path, "query_string": b""}
+    )
+    assert mode == expected_mode
+    assert err == expected_error
+
+
+@pytest.mark.asyncio
+async def test_wave3a_list_tools_on_beam_bypasses_beam_on_request_mode_override(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+    from src import tool_registration, wave3a_routing
+
+    beam_calls: list[str] = []
+
+    async def fake_proxy_to_beam(*, tool_name, beam_url, kwargs):
+        beam_calls.append(f"{tool_name}@{beam_url}")
+        return SimpleNamespace(
+            ok=True,
+            response={
+                "success": True,
+                "served_by": "beam_stub",
+                "advertisement": {"mode": "progressive", "direct_count": 13},
+            },
+            fallback_reason=None,
+        )
+
+    for env_var in wave3a_routing._ENV_FLAG_ROUTES:
+        monkeypatch.delenv(env_var, raising=False)
+    monkeypatch.setenv("WAVE_3A_LIST_TOOLS_ON_BEAM", "1")
+    monkeypatch.setattr(tool_registration, "_wave3a_proxy_to_beam", fake_proxy_to_beam)
+    prior_routes = wave3a_routing.list_routes()
+    wave3a_routing.clear_routes()
+    try:
+        added = wave3a_routing.apply_env_flag_routes()
+        assert added == ["list_tools"]
+
+        async with _mounted_mcp_app() as app:
+            # Default /mcp/ matches process TOOL_MODE ('progressive'), so BEAM serves it.
+            async with _open_mcp_session(app, "/mcp/") as default_session:
+                await default_session.initialize()
+                default_res = await default_session.call_tool("list_tools", {"lite": True})
+            default_payload = json.loads(default_res.content[0].text)
+            assert default_payload["served_by"] == "beam_stub"
+            assert len(beam_calls) == 1
+
+            # /mcp/full/ overrides advertisement mode to 'full' (!= TOOL_MODE),
+            # so wave3a_routing.get_route('list_tools') falls back to Python.
+            async with _open_mcp_session(app, "/mcp/full/") as full_session:
+                await full_session.initialize()
+                full_res = await full_session.call_tool("list_tools", {"lite": True})
+            full_payload = json.loads(full_res.content[0].text)
+            assert len(beam_calls) == 1
+            assert "served_by" not in full_payload
+            assert full_payload["advertisement"]["mode"] == "full"
+            assert full_payload["advertisement"]["direct_count"] == 51
+    finally:
+        wave3a_routing.clear_routes()
+        for name, url in prior_routes.items():
+            wave3a_routing.set_route(name, url)
+
+
+@pytest.mark.asyncio
+async def test_streamable_mcp_asgi_resets_advertisement_mode_in_same_task():
+    observed_in_handler: list[str | None] = []
+    should_raise = False
+
+    class InlineSessionManager:
+        async def handle_request(self, _scope, _receive, send):
+            observed_in_handler.append(get_request_advertisement_mode())
+            if should_raise:
+                raise RuntimeError("simulated transport failure")
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+    async def receive():
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    sent: list[dict] = []
+
+    async def send(msg):
+        sent.append(msg)
+
+    asgi_app = make_streamable_mcp_asgi(
+        InlineSessionManager(),
+        auth_config=McpAuthConfig(),
+    )
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/mcp/full/",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 50000),
+    }
+
+    assert get_request_advertisement_mode() is None
+    await asgi_app(scope, receive, send)
+    assert observed_in_handler == ["full"]
+    assert sent[0]["status"] == 200
+    assert get_request_advertisement_mode() is None
+
+    # Exception path inside the same task must also reset via finally.
+    sent.clear()
+    should_raise = True
+    outer_token = set_request_advertisement_mode("progressive")
+    try:
+        await asgi_app(scope, receive, send)
+        assert observed_in_handler == ["full", "full"]
+        assert sent[0]["status"] == 500
+        assert get_request_advertisement_mode() == "progressive"
+    finally:
+        reset_request_advertisement_mode(outer_token)
+    assert get_request_advertisement_mode() is None

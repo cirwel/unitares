@@ -379,6 +379,9 @@ def resolve_mcp_request_mode(
 ) -> tuple[Optional[str], Optional[tuple[int, dict[str, Any]]]]:
     """Resolve per-request MCP advertisement mode from path and query string."""
     raw_path = scope.get("path", "") or ""
+    root_path = (scope.get("root_path", "") or "").rstrip("/")
+    if root_path and (raw_path == root_path or raw_path.startswith(root_path + "/")):
+        raw_path = raw_path[len(root_path) :]
     if raw_path not in _MCP_PATH_MODES:
         return None, (404, {"error": "Not found"})
     path_mode = _MCP_PATH_MODES[raw_path]
