@@ -2007,8 +2007,9 @@ async def handle_bind_session(arguments: Dict[str, Any]) -> Sequence[TextContent
         )
     elif mcp_session_key and mcp_key_source == "oauth_client_id" and mcp_session_key.startswith("oauth:"):
         # For a shared OAuth connector principal, refresh only the TTL-bounded
-        # onboard pin rather than writing a durable session row on oauth:<client>,
-        # so an idle sibling chat never falls back onto this agent after the pin TTL.
+        # onboard pin rather than overwriting the initial oauth:<client> session
+        # slot (which stays conflict-guarded as the Redis-less non-strict fallback
+        # for the first minter; strict mode refuses un-keyed oauth:<client> writes).
         from .shared import make_client_session_id
         _pinned_ok = await set_onboard_pin(
             mcp_session_key,
@@ -2076,6 +2077,10 @@ async def handle_bind_session(arguments: Dict[str, Any]) -> Sequence[TextContent
             f"session id, so it cannot be yours. Your identity is unchanged."
             if rebind_refused == FOREIGN_STABLE_SESSION_ID
             else f"Resolved agent '{target_label or target_agent_id}', but declined to "
+            f"bind this OAuth connector: the Redis onboard-pin store is unavailable, "
+            f"and shared OAuth connectors only rebind via TTL-bounded pins. Your identity is unchanged."
+            if rebind_refused == "pin_store_unavailable"
+            else f"Resolved agent '{target_label or target_agent_id}', but declined to "
             f"bind this transport: the destination key resolved via "
             f"'{rebind_refused}', which is keyed on the User-Agent alone and can "
             f"belong to another caller. Your identity is unchanged."
@@ -2090,6 +2095,9 @@ async def handle_bind_session(arguments: Dict[str, Any]) -> Sequence[TextContent
                 "Pass the client_session_id your process received from "
                 "start_session, or a continuity_token bound to the agent."
                 if rebind_refused == "ownership_unproven"
+                else "Pass client_session_id directly on subsequent tool calls while "
+                "the Redis pin store is unavailable."
+                if rebind_refused == "pin_store_unavailable"
                 else "Retry from a client that carries its own session identifier "
                 "(Mcp-Session-Id or X-Session-ID), or rebind out of band."
             ),

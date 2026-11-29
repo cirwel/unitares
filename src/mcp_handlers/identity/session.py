@@ -1209,7 +1209,7 @@ async def lookup_onboard_pin(base_fingerprint: str, *, refresh_ttl: bool = True)
     except asyncio.TimeoutError:
         logger.warning(
             f"[ONBOARD_PIN] Lookup timed out after {_PIN_REDIS_TIMEOUT}s "
-            f"for {base_fingerprint} — falling back to cold path"
+            "— falling back to cold path"
         )
         return None
     except Exception as e:
@@ -1235,7 +1235,7 @@ async def _lookup_onboard_pin_record_inner(
     pin_key = f"recent_onboard:{base_fingerprint}"
     pin_data = await raw_redis.get(pin_key)
     if not pin_data:
-        logger.debug(f"[ONBOARD_PIN] No pin at {pin_key}")
+        logger.debug("[ONBOARD_PIN] Pin miss")
         return None
     pin = _json.loads(pin_data if isinstance(pin_data, str) else pin_data.decode())
     if not isinstance(pin, dict):
@@ -1269,8 +1269,7 @@ async def lookup_onboard_pin_record(
         )
     except asyncio.TimeoutError:
         logger.warning(
-            f"[ONBOARD_PIN] Record lookup timed out after {_PIN_REDIS_TIMEOUT}s "
-            f"for {base_fingerprint}"
+            f"[ONBOARD_PIN] Record lookup timed out after {_PIN_REDIS_TIMEOUT}s"
         )
         return None
     except Exception as e:
@@ -1403,8 +1402,7 @@ async def lookup_identity_anchor(base_fingerprint: str) -> Optional[Dict[str, An
         )
     except asyncio.TimeoutError:
         logger.warning(
-            f"[IDENTITY_ANCHOR] lookup timed out after {_PIN_REDIS_TIMEOUT}s "
-            f"for {base_fingerprint}"
+            f"[IDENTITY_ANCHOR] lookup timed out after {_PIN_REDIS_TIMEOUT}s"
         )
         return None
     except Exception as e:
