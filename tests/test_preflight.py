@@ -48,6 +48,8 @@ def temp_git_repo(tmp_path):
     _git(r, "init", "-q", "-b", "master")
     _git(r, "config", "user.email", "t@example.invalid")
     _git(r, "config", "user.name", "t")
+    _git(r, "config", "core.excludesfile", "/dev/null")
+    (r / ".gitignore").write_text("__pycache__/\n*.py[cod]\n.pytest_cache/\n.coverage*\n")
     (r / "README.md").write_text("# Demo\n")
     (r / "src").mkdir()
     (r / "src" / "app.py").write_text("def real_helper():\n    return 1\n")
