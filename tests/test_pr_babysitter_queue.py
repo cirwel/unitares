@@ -2239,6 +2239,18 @@ def test_the_steps_own_writes_and_clock_skew_do_not_reset_a_turn(tmp_path: Path)
     assert int(lines[-1][2]) >= int(lines[-2][2])
 
 
+def test_turns_are_kept_only_for_drafts_declared_now(tmp_path: Path) -> None:
+    # Antigravity finding on #3441: the turns file feeds a jq argument, so it
+    # must not grow with every PR ever declared.
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "approvals.declared-turns").write_text(
+        "".join(f"{n} sha{n} {1000 + n}\n" for n in range(100, 3100)))
+    _run(tmp_path, [_declared(1), _declared(150)], timelines={1: _declaration(), 150: _declaration()})
+    kept = {line.split()[0] for line in _state(tmp_path, ".declared-turns").splitlines()}
+    assert kept == {"1", "150"}
+
+
 @pytest.mark.parametrize("value", ["soon", "-5", "1.5"])
 def test_a_malformed_declared_deadline_does_nothing(tmp_path: Path, value: str) -> None:
     calls, out = _run(tmp_path, [_declared(1), _pr(2)], timelines={1: _declaration()},

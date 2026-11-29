@@ -854,14 +854,20 @@ record_turn() {  # <pr> <head>
 }
 # "<pr> <head> <epoch seconds>" per line, the last line per PR winning; an
 # unreadable or missing file only means every draft looks unworked, which is fair.
-declared_turns=$(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9A-Za-z]+$/ && $3 ~ /^[0-9]+$/ { h[$1] = $2; t[$1] = $3 }
+# Only PRs declared right now are kept, so the file and the jq argument built
+# from it stay as small as the list of declared drafts.
+declared_open=$(q -r --arg b "$BASE" --arg r "$READY_LABEL" \
+  '.[] | select(.baseRefName == $b and labelled($r)) | .number' <<<"$prs" | paste -sd' ' -) \
+  || declared_open=""
+declared_turns=$(awk -v keep=" $declared_open " '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9A-Za-z]+$/ && $3 ~ /^[0-9]+$/ \
+    && index(keep, " " $1 " ") { h[$1] = $2; t[$1] = $3 }
   END { printf "{"; sep = ""
         for (k in t) { printf "%s\"%s\":{\"head\":\"%s\",\"at\":%s}", sep, k, h[k], t[k]; sep = "," }
         printf "}" }' \
   "$DECLARED_TURNS_FILE" 2>/dev/null) || declared_turns="{}"
 jq -e 'type == "object"' >/dev/null 2>&1 <<<"$declared_turns" || declared_turns="{}"
-if [ "$DRY_RUN" != "1" ] && [ "$declared_turns" != "{}" ]; then
-  # One line per PR: the file stays as long as the list of PRs ever declared.
+if [ "$DRY_RUN" != "1" ] && [ -s "$DECLARED_TURNS_FILE" ]; then
+  # One line per PR declared now; an empty object empties the file.
   jq -r 'to_entries[] | "\(.key) \(.value.head) \(.value.at)"' <<<"$declared_turns" >"$DECLARED_TURNS_FILE.tmp" 2>/dev/null \
     && mv "$DECLARED_TURNS_FILE.tmp" "$DECLARED_TURNS_FILE" 2>/dev/null || true
 fi
