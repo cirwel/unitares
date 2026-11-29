@@ -329,6 +329,10 @@ def _clean_receipt_text(text: str) -> str:
     cleaned = text
     cleaned = cleaned.replace(" under the cold-start prior", "")
     cleaned = cleaned.replace(" under the ODE cold-start prior", "")
+    cleaned = cleaned.replace(
+        "issued on the ODE cold-start prior",
+        "issued on the initial cold-start estimate",
+    )
     cleaned = re.sub(r" Evidence basis: [A-Za-z0-9_-]+\.", "", cleaned)
     cleaned = cleaned.replace(
         "unless a void is active", "unless an active stability block applies"
@@ -337,7 +341,7 @@ def _clean_receipt_text(text: str) -> str:
         "and no void is active", "and no stability block is active"
     )
     if "Boundary basin" in cleaned:
-        cleaned = "Near decision threshold — narrow scope or inspect response_mode='full'."
+        cleaned = "Transitional state estimate — maintain current approach or inspect response_mode='full'."
     elif "Low policy basin" in cleaned:
         cleaned = "Degraded state estimate — inspect response_mode='full'."
     elif "CIRS resonance detected" in cleaned:
@@ -980,8 +984,13 @@ def _metrics_state_summary(
     if operational_only:
         state.pop("evidence", None)
         if isinstance(state.get("meaning"), str):
-            state["meaning"] = state["meaning"].replace(
-                " under the ODE cold-start prior", " (early estimate)"
+            state["meaning"] = (
+                state["meaning"]
+                .replace(" under the ODE cold-start prior", " (early estimate)")
+                .replace(
+                    "issued on the ODE cold-start prior",
+                    "issued on the initial cold-start estimate",
+                )
             )
         keys: tuple[str, ...] = ("status", "risk_score")
     else:

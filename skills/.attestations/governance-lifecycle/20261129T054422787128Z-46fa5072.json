@@ -1,7 +1,7 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-lifecycle",
-  "verified_at": "2026-11-29T05:32:35Z",
+  "verified_at": "2026-11-29T05:44:22Z",
   "verified_date": "2026-11-29",
   "verifier": "gemini-4-carbon-high, UNITARES agent 82aa3dae: aligned SKILL.md and companion references with interface contract 2.8.0 plain-vocabulary progressive surface and operational-only check_working_state minimal / record_result default",
   "source_digests": {
@@ -25,7 +25,7 @@
     "unitares/src/mcp_handlers/introspection/tool_introspection.py": "7977319dd6ae7689",
     "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
     "unitares/src/mcp_handlers/lifecycle/self_recovery.py": "1ee178b6f547c2be",
-    "unitares/src/mcp_handlers/middleware/envelope_step.py": "729d5136a31bb781",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py": "438c453ef62b7ca8",
     "unitares/src/mcp_handlers/middleware/identity_step.py": "3ec16c3c9dff6797",
     "unitares/src/mcp_handlers/support/agent_auth.py": "3af412ee96fda594",
     "unitares/src/mcp_handlers/support/pause_ttl.py": "e794ac7a6f1644a0",

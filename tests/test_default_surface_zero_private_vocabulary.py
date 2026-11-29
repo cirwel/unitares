@@ -32,7 +32,7 @@ from tests.helpers.metrics_producer import real_metrics_payload
 PRIVATE_VOCAB_RE = re.compile(
     r"(?<![A-Za-z0-9])"
     r"(?:eisv|basins?|ode_fallback|phi_cold_start|non_discriminative_cold_start"
-    r"|legacy_tanh_v|ode_control_feedback|void_active|void|cirs)"
+    r"|legacy_tanh_v|ode_control_feedback|ode|void_active|void|cirs)"
     r"(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
@@ -138,6 +138,29 @@ async def test_paused_high_risk_check_working_state_envelope_has_zero_private_vo
     assert env.get("recovery_hint")
     hits = _find_private_vocab(env, "check_working_state(paused, risk=0.72)")
     assert not hits, "\n".join(hits)
+
+
+def test_cold_start_ode_fallback_check_working_state_envelope_has_zero_private_vocabulary():
+    """explain_verdict(evidence_source='ode_fallback') wording is translated on minimal read."""
+    from src.governance_glossary import explain_verdict
+
+    payload = {
+        "success": True,
+        "status": "ok",
+        "verdict": explain_verdict("safe", evidence_source="ode_fallback"),
+        "risk_score": 0.18,
+        "primary_eisv_source": "ode_fallback",
+        "E": 0.72,
+        "I": 0.80,
+        "S": 0.18,
+        "V": 0.0,
+    }
+    env = build_experience_envelope(
+        "check_working_state", "get_governance_metrics", payload, {}
+    )
+    hits = _find_private_vocab(env, "check_working_state(ode_fallback)")
+    assert not hits, "\n".join(hits)
+    assert "initial cold-start estimate" in env["state_summary"]["meaning"]
 
 
 @pytest.mark.parametrize("bound", [True, False])
@@ -267,6 +290,8 @@ def test_sync_state_receipt_envelopes_have_zero_private_vocabulary():
         hits = _find_private_vocab(env, f"sync_state.receipt.{label}")
         assert not hits, "\n".join(hits)
         assert "coherence" not in json.dumps(env).lower()
+        if label == "guided":
+            assert "threshold" not in env.get("reason", "").lower()
 
 
 def test_governance_lifecycle_skill_body_has_zero_private_vocabulary():

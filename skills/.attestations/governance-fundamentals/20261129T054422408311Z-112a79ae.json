@@ -1,7 +1,7 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-fundamentals",
-  "verified_at": "2026-11-29T05:32:34Z",
+  "verified_at": "2026-11-29T05:44:22Z",
   "verified_date": "2026-11-29",
   "verifier": "gemini-4-carbon-high, UNITARES agent 82aa3dae: updated Diagnostics check_working_state bullet to pass verbosity='standard' for EISV/coherence/provenance since minimal is now operational-only; verified envelope_step.py and tool_stability.py claims",
   "source_digests": {
@@ -24,7 +24,7 @@
     "unitares/src/governance_monitor.py": "06f64f6c5e944b2e",
     "unitares/src/mcp_handlers/dialectic/enforcement.py": "ca82f85aba03b159",
     "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
-    "unitares/src/mcp_handlers/middleware/envelope_step.py": "729d5136a31bb781",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py": "438c453ef62b7ca8",
     "unitares/src/mcp_handlers/observability/outcome_events.py": "4ee47d956251cbb9",
     "unitares/src/mcp_handlers/response_formatter.py": "c1f5e858e5af530f",
     "unitares/src/mcp_handlers/tool_stability.py": "0a7cdc627acf6f4c",

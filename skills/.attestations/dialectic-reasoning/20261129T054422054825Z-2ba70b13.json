@@ -1,7 +1,7 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "dialectic-reasoning",
-  "verified_at": "2026-11-29T05:32:34Z",
+  "verified_at": "2026-11-29T05:44:22Z",
   "verified_date": "2026-11-29",
   "verifier": "gemini-4-carbon-high, UNITARES agent 82aa3dae: updated check_working_state inspection example to pass verbosity='standard' for EISV and risk_score_source/verdict_source; verified envelope_step.py and tool_stability.py claims",
   "source_digests": {
@@ -25,7 +25,7 @@
     "unitares/src/mcp_handlers/dialectic/session.py": "2670687b939fc7e4",
     "unitares/src/mcp_handlers/identity/operator.py": "b5d86906c9800f00",
     "unitares/src/mcp_handlers/lifecycle/query.py": "13b51835552f7a1b",
-    "unitares/src/mcp_handlers/middleware/envelope_step.py": "729d5136a31bb781",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py": "438c453ef62b7ca8",
     "unitares/src/mcp_handlers/schemas/dialectic.py": "283c8ce971b1556c",
     "unitares/src/mcp_handlers/tool_stability.py": "0a7cdc627acf6f4c"
   },

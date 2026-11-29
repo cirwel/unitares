@@ -1020,8 +1020,13 @@ def build_experience_envelope(
             if operational_metrics_read:
                 summary.pop("evidence_basis", None)
                 if isinstance(summary.get("reason"), str):
-                    summary["reason"] = summary["reason"].replace(
-                        " under the ODE cold-start prior", " (early estimate)"
+                    summary["reason"] = (
+                        summary["reason"]
+                        .replace(" under the ODE cold-start prior", " (early estimate)")
+                        .replace(
+                            "issued on the ODE cold-start prior",
+                            "issued on the initial cold-start estimate",
+                        )
                     )
             envelope["action_summary"] = summary
         legacy = None if operational_metrics_read else _legacy_diagnostics(source_payload)
