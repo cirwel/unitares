@@ -66,8 +66,15 @@ if [[ "$BACKGROUND" == true ]]; then
     base=".review-cache/review-$(date +%Y%m%d-%H%M%S)${SAFE_TAG:+-${SAFE_TAG}}"
     log="${base}.log"
     if ! ( set -o noclobber; : >"$log" ) 2>/dev/null; then
+        if [[ ! -e "$log" ]]; then
+            : >"$log"
+        fi
         n=2
         while ! ( set -o noclobber; : >"${base}-${n}.log" ) 2>/dev/null; do
+            if [[ ! -e "${base}-${n}.log" ]] || (( n >= 1000 )); then
+                : >"${base}-${n}.log"
+                exit 1
+            fi
             n=$((n + 1))
         done
         log="${base}-${n}.log"

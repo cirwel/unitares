@@ -1495,8 +1495,9 @@ def inflight_budget_rounds(rounds: CodexRounds, pr: int,
     for offset, meta in enumerate(active, 1):
         if meta.get("scope") != "full":
             continue
-        fam = meta.get("family")
-        if not fam or fam == exclude_family:
+        raw_fam = meta.get("family")
+        fam = raw_fam if raw_fam in _FAMILY_TOKENS else None
+        if fam == exclude_family:
             continue
         m_head = str(meta.get("head") or "")
         m_key = str(meta.get("key") or "")
@@ -3736,12 +3737,16 @@ def cmd_review(args) -> int:
                         )
                         inflight_other = {
                             m.get("family") for m in active_family_locks(pr)
-                            if m.get("family") and m.get("family") != req_fam
+                            if m.get("family") in _FAMILY_TOKENS and m.get("family") != req_fam
                             and (not m.get("key") or m.get("key") == key)
                             and (not m.get("head") or m.get("head") == head)
                         }
                         ind_done_or_inflight = (comp_fams | inflight_other) - req_auth
                         author_ok = (bool(req_auth) and req_fam not in req_auth) if req_sens else (req_fam not in req_auth)
+                        resumable_only = bool(getattr(args, "respect_provider_cooldown", False))
+                        resumable_allows = (not resumable_only) or (
+                            bool(req_sens) and existing.status()[0] == "success"
+                        )
                         cur_fams = passing_families(comments, key, snap_recs) if req_sens else set()
                         waived = bool(
                             req_sens and req_auth and waiver_reason_for(
@@ -3749,14 +3754,18 @@ def cmd_review(args) -> int:
                                 cur_fams, args.base, head, req_auth
                             )
                         )
-                        if (req_fam and author_ok and req_fam not in blocked_fams
+                        if (req_fam and author_ok and resumable_allows and req_fam not in blocked_fams
                                 and reviewer not in blocked_revs
                                 and len(ind_done_or_inflight) < 2 and not waived):
                             existing = None
                             running_unrun_family = True
                         else:
                             open_existing = existing.verdict == "FINDINGS" and not existing.disposed
-                            if req_sens and not req_auth:
+                            if resumable_only and not resumable_allows:
+                                why = ("resumable delivery returns open findings without starting another family"
+                                       if open_existing else
+                                       "resumable delivery keeps existing review on non-sensitive diffs")
+                            elif req_sens and not req_auth:
                                 why = "PR author families are unknown on sensitive path"
                             elif req_fam and req_fam in req_auth:
                                 why = (f"{req_fam} is a PR author family and {existing.reviewer} has unresolved findings"
@@ -3936,7 +3945,7 @@ def cmd_review(args) -> int:
                                     inflight_current = {
                                         m.get("family") for m in active_family_locks(pr)
                                         if m.get("scope") == "full"
-                                        and m.get("family") and m.get("family") != family
+                                        and m.get("family") in _FAMILY_TOKENS and m.get("family") != family
                                         and m.get("key") == key and m.get("head") == head
                                     } if sensitive else set()
                                     already_attempted = bool(

@@ -1096,4 +1096,100 @@ def test_joining_busy_second_family_waits_for_completion_not_first_family_record
     assert "joined claude review did not record a completed result" in capsys.readouterr().out
 
 
+def test_unclassified_inflight_budget_resumable_delivery_and_unwritable_cache(repo, tmp_path, monkeypatch, capsys):
+    import os
+    import shutil
+
+    head = _git(repo, "rev-parse", "HEAD")
+    base = _git(repo, "rev-parse", "master")
+    key = rg.diff_key(base, head)
+
+    # 1) Unclassified active local review (e.g. Qwen with family=None on pr-80-local) MUST reserve a full cycle!
+    prior_two = rg.count_review_cycles([
+        (100.0, "1" * 40, [], "old1", "openai"),
+        (200.0, "2" * 40, [], "old2", "openai"),
+    ])
+    monkeypatch.setattr(rg, "_resolve", lambda a: (80, "o/r", key, "gemini/feature"))
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: ["a.txt"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda *a: [])
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
+    monkeypatch.setattr(rg, "pr_rounds", lambda *a: prior_two)
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a: pytest.fail("must not bypass 3-cycle cap while Qwen holds cycle 3"))
+
+    with rg.review_lock("pr-80-local") as qwen_lock:
+        assert qwen_lock.held
+        qwen_lock.write_meta({
+            "run_id": "qwen-run-1",
+            "head": head, "key": key, "family": None,
+            "reviewer": "qwen-local", "scope": "full", "started_at": 300.0,
+        })
+        budgeted = rg.inflight_budget_rounds(prior_two, 80, "anthropic")
+        assert budgeted.count == 3, "unclassified active run must reserve cycle 3"
+        rc_capped = rg.cmd_review(SimpleNamespace(base="master", budget=10, fresh=True, full=True, reviewer="claude"))
+        assert rc_capped == rg.UNREVIEWED
+        assert "cycle budget exhausted" in capsys.readouterr().out
+
+    # 2) --respect-provider-cooldown (ship.sh --resume) keeps existing review on ordinary PRs and open FINDINGS,
+    #    while still running a missing required family on sensitive diffs after CLEAN!
+    clean_codex = _app_comment(_full_rec(key, "CLEAN", 0, False, "codex", head=head, base=base, review_id="r-c1"))
+    finding_codex = _app_comment(
+        _full_rec(key, "FINDINGS", 1, False, "codex", head=head, base=base, review_id="r-f1"),
+        text="[P2] a.txt:1 minor.\nVERDICT: FINDINGS(1)",
+    )
+    ran: list[str] = []
+    monkeypatch.setattr(rg, "review_with_fallback", lambda args, pr, k, rev: ran.append(rev) or 0)
+    monkeypatch.setattr(rg, "pr_rounds", lambda *a: rg.CodexRounds())
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"google"})
+
+    # Ordinary PR + CLEAN codex + --respect-provider-cooldown --reviewer claude -> keeps codex CLEAN (0), runs nothing!
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [clean_codex])
+    rc_res_clean = rg.cmd_review(SimpleNamespace(
+        base="master", budget=10, fresh=False, full=False, reviewer="claude", respect_provider_cooldown=True,
+    ))
+    assert rc_res_clean == 0 and ran == []
+    assert "resumable delivery keeps existing review" in capsys.readouterr().out
+
+    # Sensitive PR + open FINDINGS codex + --respect-provider-cooldown --reviewer claude -> returns open finding (1), runs nothing!
+    monkeypatch.setattr(rg, "base_policy_paths", lambda *a: ["a.txt"])
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [finding_codex])
+    rc_res_find = rg.cmd_review(SimpleNamespace(
+        base="master", budget=10, fresh=False, full=False, reviewer="claude", respect_provider_cooldown=True,
+    ))
+    assert rc_res_find == 1 and ran == []
+    assert "resumable delivery returns open findings" in capsys.readouterr().out
+
+    # Sensitive PR + CLEAN codex + --respect-provider-cooldown --reviewer claude -> runs claude for required 2nd family!
+    def post_clean_claude(args, pr, k, rev):
+        ran.append(rev)
+        args.completed_by = rev
+        return 0
+
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [clean_codex])
+    monkeypatch.setattr(rg, "review_with_fallback", post_clean_claude)
+    rc_res_sens = rg.cmd_review(SimpleNamespace(
+        base="master", budget=10, fresh=False, full=False, reviewer="claude", respect_provider_cooldown=True,
+    ))
+    assert rc_res_sens == 0 and ran == ["claude"]
+
+    # 3) review.sh --background fails immediately (no hang!) when .review-cache is unwritable.
+    proj = tmp_path / "ro_proj"
+    dev_dir = proj / "scripts" / "dev"
+    dev_dir.mkdir(parents=True)
+    shutil.copy2(ROOT / "scripts" / "dev" / "review.sh", dev_dir / "review.sh")
+    (dev_dir / "review_gate.py").write_text("import sys\nsys.exit(0)\n")
+    cache_dir = proj / ".review-cache"
+    cache_dir.mkdir()
+    cache_dir.chmod(0o500)
+    try:
+        base_env = {k: v for k, v in os.environ.items() if k != "UNITARES_GITHUB_CHILD"}
+        proc = subprocess.run(
+            ["bash", str(dev_dir / "review.sh"), "--background", "--reviewer", "codex"],
+            cwd=proj, env=base_env, capture_output=True, text=True, timeout=5.0,
+        )
+        assert proc.returncode != 0
+        assert "running in background" not in proc.stdout
+    finally:
+        cache_dir.chmod(0o700)
+
+
 
