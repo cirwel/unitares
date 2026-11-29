@@ -816,12 +816,44 @@ load_review_policy  # likewise for auth_path
 # nothing. A promotion is three calls (ready, approval on, declaration off) and
 # may stop between any two; the declaration label staying on is what marks it
 # unfinished, and the approvals step never pins an approval while it is there.
+#
+# Time budget. Every declared draft costs several GitHub reads (about 10 s per
+# draft through a per-command credential wrapper), and a host may kill the tick
+# (the fleet coordinator allows 240 s). Steps 1-4 come after this one, so with
+# a dozen declared drafts the tick used to die here, every tick, before any
+# approval was pinned or anything armed: approvals then aged past
+# PR_QUEUE_PIN_WINDOW_MIN unpinned and nothing merged (2026-11-28, 9 hours).
+# So once the tick has run PR_QUEUE_DECLARED_DEADLINE_SEC seconds (default
+# 120) this step starts no further draft and leaves the rest for the next
+# tick. It always works at least one, so the reads before it can never starve
+# the step outright. Drafts with no declaration on record come first, because
+# their pin window is running; the others rotate by the minute, so a long list
+# is still worked through over a few ticks.
 READY_STATE_FILE="$STATE_FILE.declared"
+DECLARED_DEADLINE_SEC="${PR_QUEUE_DECLARED_DEADLINE_SEC:-120}"
+case "$DECLARED_DEADLINE_SEC" in
+  ''|*[!0-9]*) log "PR_QUEUE_DECLARED_DEADLINE_SEC must be a whole number of seconds; nothing done"; exit 1 ;;
+esac
+declared_seen=$(awk '{ print $1 }' "$READY_STATE_FILE" 2>/dev/null | grep -E '^[0-9]+$' | sort -un | paste -sd, -) \
+  || declared_seen=""
 declared=$(q -c --arg b "$BASE" --arg r "$READY_LABEL" \
-  'map(select(.baseRefName == $b and labelled($r))) | .[]' <<<"$prs") \
+  --argjson seen "[$declared_seen]" --argjson turn "$(( $(date +%s) / 60 ))" '
+  map(select(.baseRefName == $b and labelled($r)))
+  | map(select(.number as $n | $seen | index($n) | not)) as $fresh
+  | map(select(.number as $n | $seen | index($n))) as $known
+  | ($known | length) as $k
+  | ($fresh + (if $k > 0 then $known[($turn % $k):] + $known[:($turn % $k)] else [] end))
+  | .[]' <<<"$prs") \
   || { log "could not read the declared drafts; nothing done"; exit 1; }
+declared_deferred=0
+declared_worked=0
 while read -r pr; do
   [ -n "$pr" ] || continue
+  if [ "$declared_worked" -gt 0 ] && [ "$SECONDS" -ge "$DECLARED_DEADLINE_SEC" ]; then
+    declared_deferred=$((declared_deferred + 1))
+    continue
+  fi
+  declared_worked=$((declared_worked + 1))
   n=$(jq -r .number <<<"$pr")
   head=$(jq -r .headRefOid <<<"$pr")
   if q -e --arg l "$LABEL" 'labelled($l)' <<<"$pr" >/dev/null; then
@@ -1063,6 +1095,8 @@ while read -r pr; do
       || log "#$n $LABEL could not be withdrawn; the next tick withdraws it"
   fi
 done <<<"$declared"
+[ "$declared_deferred" -eq 0 ] \
+  || log "$declared_deferred declared draft(s) left for the next tick: ${SECONDS}s in, past PR_QUEUE_DECLARED_DEADLINE_SEC=$DECLARED_DEADLINE_SEC, so the approved PRs keep their time"
 
 # --- 1. tidy the slot -----------------------------------------------------------
 # Arms this script made: "<pr> <armed-at> <subject-key>" per line. An armed PR

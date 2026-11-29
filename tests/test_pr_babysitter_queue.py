@@ -2103,6 +2103,50 @@ def test_an_unfinished_promotion_is_finished_or_withdrawn_never_repinned(tmp_pat
     assert "during its promotion" in out
 
 
+def _promote(n: int) -> list[str]:
+    return [f"pr ready {n} -R o/r", f"pr edit {n} -R o/r --add-label {LABEL}", f"pr edit {n} -R o/r --remove-label {READY}"]
+
+
+def test_declared_drafts_past_the_deadline_wait_and_the_queue_still_arms(tmp_path: Path) -> None:
+    # A tick killed inside the declared step pinned and armed nothing for
+    # 9 hours on 2026-11-28; past the deadline the step stops and steps 1-4 run.
+    # One draft is always worked, so the step is never starved outright.
+    calls, out = _run(
+        tmp_path,
+        [_declared(1), _declared(3), _pr(2)],
+        timelines={1: _declaration(), 3: _declaration(), 2: _timeline(10)},
+        PR_QUEUE_DECLARED_DEADLINE_SEC="0",
+    )
+    assert calls == [*PROMOTE, _arm(2)]
+    assert "1 declared draft(s) left for the next tick" in out
+    assert "3" not in {line.split()[0] for line in _state(tmp_path, ".declared").splitlines()}
+    # The next tick takes it, first, because it has no declaration on record.
+    calls, _ = _run(tmp_path, [_declared(1, draft=False, labels=(LABEL,)), _declared(3)],
+                    timelines={1: _timeline(1), 3: _declaration()}, PR_QUEUE_DECLARED_DEADLINE_SEC="0")
+    assert calls[:3] == _promote(3)
+
+
+def test_a_declaration_with_no_record_is_worked_before_known_ones(tmp_path: Path) -> None:
+    # Its pin window is running; a draft the step has already recorded is not in a hurry.
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "approvals.declared").write_text(f"2 oldsha {_iso(600)} oldfp\n")
+    calls, _ = _run(
+        tmp_path,
+        [_declared(2), _declared(1)],
+        timelines={1: _declaration(), 2: _declaration()},
+    )
+    assert calls[:3] == _promote(1)
+
+
+@pytest.mark.parametrize("value", ["soon", "-5", "1.5"])
+def test_a_malformed_declared_deadline_does_nothing(tmp_path: Path, value: str) -> None:
+    calls, out = _run(tmp_path, [_declared(1), _pr(2)], timelines={1: _declaration()},
+                      PR_QUEUE_DECLARED_DEADLINE_SEC=value, expect_rc=1)
+    assert calls == []
+    assert "must be a whole number of seconds" in out
+
+
 def test_review_is_required_on_the_declared_route_even_where_it_is_advisory(tmp_path: Path) -> None:
     for review in ("NEUTRAL", "ACTION_REQUIRED", None):
         calls, out = _run(tmp_path, [_declared(review=review)], timelines={1: _declaration()},

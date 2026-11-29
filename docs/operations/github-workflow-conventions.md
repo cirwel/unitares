@@ -1175,6 +1175,13 @@ else, the script looks at every PR against `master` that carries
   or passed `review` on a waiver.
   The veto-window route for a governance-sensitive PR starts from a PR its owner
   marked ready and labelled, never from a declaration.
+- It works within a time budget, so approved PRs are always pinned and armed
+  in the same tick. Once the tick has run `PR_QUEUE_DECLARED_DEADLINE_SEC`
+  seconds (default 120) it starts no further declared draft and leaves the
+  rest for the next tick, though it always works at least one. Drafts with no
+  declaration on record go first, because their 15-minute pin window is
+  running; the rest take turns. A declared draft can therefore take a few
+  ticks to be promoted when many are waiting.
 
 Lasting refusals post one notice on the PR; waiting on CI or review posts
 nothing. Findings still need their author: the route removes the wait for a
