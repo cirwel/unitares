@@ -40,10 +40,11 @@ defmodule UnitaresLeasePlane.HandoffServer do
           expires_at: DateTime.t()
         }
 
-  # Strictly above Postgrex's 15s default query/transaction timeout so DB
-  # calls inside handle_call({:offer | :accept, ...}) finish or return a DB
-  # error instead of tripping GenServer.call's 5s default timeout under load.
-  @call_timeout_ms 20_000
+  # Exceeds Postgrex's 15s query/transaction timeout (and two sequential 15s DB
+  # calls in :offer), replacing GenServer.call's 5s default. Because
+  # HandoffServer is serialized, a call queued behind another slow DB call can
+  # still hit this ceiling; callers catch :timeout and return {:error, :timeout}.
+  @call_timeout_ms 35_000
 
   # ---------- public API ----------
 

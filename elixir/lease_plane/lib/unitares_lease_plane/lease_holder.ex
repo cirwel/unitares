@@ -20,9 +20,10 @@ defmodule UnitaresLeasePlane.LeaseHolder do
 
   defstruct [:lease, :tick_ms]
 
-  # Strictly above Postgrex's 15s default query/transaction timeout so
-  # handle_call({:release | :renew, ...}) surfaces the DB error cleanly
-  # instead of hitting GenServer.call's 5s default timeout under DB load.
+  # Exceeds a single Postgrex 15s query/transaction timeout (replacing
+  # GenServer.call's 5s default). Because the holder GenServer is serialized,
+  # a call queued behind a slow :tick renew can still hit this ceiling; callers
+  # catch :timeout and return {:error, :timeout} (503) rather than crashing.
   @call_timeout_ms 20_000
 
   # ---------- public API ----------

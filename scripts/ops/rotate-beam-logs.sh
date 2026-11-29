@@ -8,7 +8,8 @@
 #
 # Truncating in place preserves the inode so launchd's held fd stays valid and
 # writes continue into the same path. Copy to a staging file first, truncate in
-# place, then shift existing .gz generations and compress the copy into .1.gz.
+# place, compress the copy, then shift existing .gz generations and install
+# .1.gz (preserving the staging copy and old generations if compression fails).
 # Any lines emitted in the brief copy-to-truncate window are lost, which is an
 # acceptable tradeoff against restarting live OTP supervision trees.
 #
@@ -84,6 +85,15 @@ rotate() {
     return 0
   fi
 
+  # Compress BEFORE shifting existing generations. If gzip fails (e.g. disk
+  # full), keep the uncompressed staging copy intact and leave existing .gz
+  # generations untouched rather than destroying the only copy of the log.
+  if ! gzip -f "$tmp"; then
+    rm -f "${tmp}.gz"
+    echo "ERROR: gzip failed for $tmp; preserved uncompressed copy and kept existing generations" >&2
+    return 1
+  fi
+
   # Age existing generations oldest-first so .1.gz is free.
   local i
   for (( i = KEEP - 1; i >= 1; i-- )); do
@@ -91,10 +101,10 @@ rotate() {
   done
   rm -f "$log.$((KEEP + 1)).gz"
 
-  if mv -f "$tmp" "$log.1" && gzip -f "$log.1"; then
+  if mv -f "${tmp}.gz" "$log.1.gz"; then
     echo "rotated $log (${size} bytes) -> $log.1.gz"
   else
-    rm -f "$tmp" "$log.1"
+    echo "ERROR: failed to install ${tmp}.gz -> $log.1.gz; archive left at ${tmp}.gz" >&2
     return 1
   fi
 }

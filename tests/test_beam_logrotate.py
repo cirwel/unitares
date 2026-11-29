@@ -109,6 +109,46 @@ def test_dry_run_and_force_flags(tmp_path):
     assert gzip.decompress((tmp_path / "unitares-dialectic-live.log.1.gz").read_bytes()) == b"short\n"
 
 
+def test_gzip_failure_preserves_staging_copy_and_existing_generations(tmp_path):
+    log = tmp_path / "unitares-lease-plane.log"
+    payload = "critical-log-line-" + ("x" * 100) + "\n"
+    log.write_text(payload, encoding="utf-8")
+
+    # Seed existing rotated generations that must not be shifted/overwritten on failure.
+    gen1 = tmp_path / "unitares-lease-plane.log.1.gz"
+    gen2 = tmp_path / "unitares-lease-plane.log.2.gz"
+    gen1.write_bytes(gzip.compress(b"old-gen-1"))
+    gen2.write_bytes(gzip.compress(b"old-gen-2"))
+
+    # Shadow gzip with a failing stub while keeping standard utilities reachable.
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    bad_gzip = fake_bin / "gzip"
+    bad_gzip.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    bad_gzip.chmod(0o755)
+
+    env = os.environ.copy()
+    env.update(
+        PATH=f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}",
+        LOG_DIR=str(tmp_path),
+        MAX_BYTES="50",
+        KEEP="2",
+    )
+    res = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False)
+    assert res.returncode == 1
+    assert "preserved uncompressed copy" in res.stderr
+
+    # Existing generations must remain intact (not shifted/lost).
+    assert gzip.decompress(gen1.read_bytes()) == b"old-gen-1"
+    assert gzip.decompress(gen2.read_bytes()) == b"old-gen-2"
+    assert not (tmp_path / "unitares-lease-plane.log.3.gz").exists()
+
+    # The uncompressed staging copy must still exist with the original content.
+    preserved = list(tmp_path.glob("unitares-lease-plane.log.rotating.*"))
+    assert len(preserved) == 1
+    assert preserved[0].read_text(encoding="utf-8") == payload
+
+
 def test_plist_template_is_valid_and_operator_neutral():
     raw = PLIST_TEMPLATE.read_text(encoding="utf-8")
     for value in re.findall(r"<string>([^<]*)</string>", raw):
