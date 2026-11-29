@@ -301,11 +301,13 @@ async def test_stateless_oauth_principal_refuses_unkeyed_strict_writes_while_mcp
 
 
 @pytest.mark.asyncio
-async def test_two_fresh_oauth_onboards_get_distinct_threads_and_never_bind_shared_oauth_key(
+async def test_two_fresh_oauth_onboards_get_distinct_threads_preserve_labels_and_protect_first_binding(
     monkeypatch,
 ):
     import src.continuity_secret as continuity_secret
     from src.mcp_handlers.identity import handlers
+    from src.mcp_handlers.identity import persistence as id_persistence
+    from src.mcp_handlers.identity import resolution as id_resolution
     from src.mcp_handlers.identity import shared as id_shared
 
     monkeypatch.setattr(continuity_secret, "_held", None)
@@ -313,12 +315,10 @@ async def test_two_fresh_oauth_onboards_get_distinct_threads_and_never_bind_shar
         "UNITARES_CONTINUITY_TOKEN_SECRET", "grok-test-continuity-secret-32b!!"
     )
 
-    from src.mcp_handlers.identity import persistence as id_persistence
-    from src.mcp_handlers.identity import resolution as id_resolution
-
     identities_by_uuid: dict[str, SimpleNamespace] = {}
     agents_by_uuid: dict[str, dict] = {}
-    sessions_by_key: list[tuple[str, dict]] = []
+    sessions_by_key: dict[str, SimpleNamespace] = {}
+    pin_calls: list[tuple[str | None, str, str]] = []
 
     async def fake_upsert_identity(*, agent_id, metadata=None, **kw):
         row = SimpleNamespace(
@@ -335,8 +335,18 @@ async def test_two_fresh_oauth_onboards_get_distinct_threads_and_never_bind_shar
         return True
 
     async def fake_create_session(*, session_id, client_info=None, **kw):
-        sessions_by_key.append((session_id, dict(client_info or {})))
+        info = dict(client_info or {})
+        if session_id in sessions_by_key:
+            return False
+        sessions_by_key[session_id] = SimpleNamespace(
+            session_id=session_id,
+            agent_id=info.get("agent_uuid") or info.get("agent_id"),
+            client_info=info,
+        )
         return True
+
+    async def fake_set_pin(base_fp, agent_uuid, stable_sid, **kw):
+        pin_calls.append((base_fp, agent_uuid, stable_sid))
 
     db = MagicMock()
     db.create_or_get_thread = AsyncMock(side_effect=lambda tid, *a, **k: {"thread_id": tid, "created": True, "next_node_seq": 1})
@@ -345,7 +355,7 @@ async def test_two_fresh_oauth_onboards_get_distinct_threads_and_never_bind_shar
     db.get_agent_thread_info = AsyncMock(return_value=None)
     db.get_identity = AsyncMock(side_effect=lambda uid: identities_by_uuid.get(uid))
     db.get_agent = AsyncMock(side_effect=lambda uid: agents_by_uuid.get(uid))
-    db.get_session = AsyncMock(return_value=None)
+    db.get_session = AsyncMock(side_effect=lambda sk: sessions_by_key.get(sk))
     db.upsert_identity = AsyncMock(side_effect=fake_upsert_identity)
     db.upsert_agent = AsyncMock(side_effect=fake_upsert_agent)
     db.create_session = AsyncMock(side_effect=fake_create_session)
@@ -361,6 +371,7 @@ async def test_two_fresh_oauth_onboards_get_distinct_threads_and_never_bind_shar
              patch.object(id_resolution, "get_db", return_value=db), \
              patch("src.mcp_handlers.shared.get_mcp_server", return_value=srv), \
              patch.object(id_persistence, "mcp_server", srv), \
+             patch.object(handlers, "set_onboard_pin", fake_set_pin), \
              patch.object(handlers, "_perform_session_bind", AsyncMock(return_value=True)), \
              patch.object(handlers, "_finalize_onboard_lineage", AsyncMock(return_value=(None, "no_lineage_declared"))), \
              patch.object(handlers, "_stamp_default_tags_on_onboard", AsyncMock(return_value=["ephemeral"])), \
@@ -392,19 +403,26 @@ async def test_two_fresh_oauth_onboards_get_distinct_threads_and_never_bind_shar
         assert p["continuity_token"]
     assert p1["client_session_id"] != p2["client_session_id"]
 
-    assert len(sessions_by_key) == 3
-    for sk, _ in sessions_by_key:
-        assert not sk.startswith(("oauth:", "oauth-mint:", "oauth-thread:"))
     tids = [agents_by_uuid[p["uuid"]]["thread_id"] for p in (p1, p2)]
     assert all(tids) and len(set(tids)) == 2, "OAuth chats must not share one thread_id"
-    assert all(not k.startswith(("oauth:", "oauth-mint:")) for k in id_shared._session_identities)
+
+    # Chat 1 records oauth:grok-web-connector -> p1["uuid"] (non-strict fallback),
+    # Chat 2 does NOT overwrite Chat 1's row and instead creates its own CSID session row,
+    # and set_onboard_pin pins under "oauth:grok-web-connector"!
+    assert sessions_by_key["oauth:grok-web-connector"].agent_id == p1["uuid"]
+    assert sessions_by_key[p2["client_session_id"]].agent_id == p2["uuid"]
+    assert id_shared._session_identities["oauth:grok-web-connector"]["agent_uuid"] == p1["uuid"]
+    assert [fp for fp, _, _ in pin_calls] == [
+        "oauth:grok-web-connector",
+        "oauth:grok-web-connector",
+    ]
 
     # Durable core.agents.label AND core.identities.metadata preserve generated public_agent_id and label
     # on BOTH resolve_session_identity(persist=True) and resolve_session_identity(persist=False)+ensure_agent_persisted!
     checked = [
-        (p1["uuid"], p1["agent_id"], sessions_by_key[0][1]),
-        (p2["uuid"], p2["agent_id"], sessions_by_key[1][1]),
-        (lazy["agent_uuid"], lazy["agent_id"], sessions_by_key[2][1]),
+        (p1["uuid"], p1["agent_id"], sessions_by_key["oauth:grok-web-connector"].client_info),
+        (p2["uuid"], p2["agent_id"], sessions_by_key[p2["client_session_id"]].client_info),
+        (lazy["agent_uuid"], lazy["agent_id"], sessions_by_key[lazy_csid].client_info),
     ]
     for uid, expected_agent_id, info in checked:
         meta = identities_by_uuid[uid].metadata
@@ -413,3 +431,150 @@ async def test_two_fresh_oauth_onboards_get_distinct_threads_and_never_bind_shar
         assert meta.get("label"), meta
         assert agents_by_uuid[uid].get("label") == meta.get("label")
         assert (info.get("public_agent_id") or info.get("agent_id")) == expected_agent_id
+
+
+@pytest.mark.asyncio
+async def test_nonstrict_stateless_oauth_followup_writes_do_not_fragment_identities(
+    monkeypatch,
+):
+    """Regression test for Claude [P1]: under STRICT_IDENTITY_REQUIRED=false,
+    a stateless OAuth caller that omits client_session_id on follow-up writes
+    must reuse its onboarded/pinned/initial identity rather than auto-minting a
+    fresh ephemeral identity on every call."""
+    import src.continuity_secret as continuity_secret
+    from src.mcp_handlers.identity import handlers
+    from src.mcp_handlers.identity import persistence as id_persistence
+    from src.mcp_handlers.identity import resolution as id_resolution
+    from src.mcp_handlers.identity import shared as id_shared
+    from src.mcp_handlers.middleware import DispatchContext, identity_step
+
+    monkeypatch.setattr(continuity_secret, "_held", None)
+    monkeypatch.setenv(
+        "UNITARES_CONTINUITY_TOKEN_SECRET", "grok-test-continuity-secret-32b!!"
+    )
+    monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "false")
+    monkeypatch.setattr(id_shared, "_session_identities", {})
+    monkeypatch.setattr(identity_step, "_transport_identity_cache", {})
+
+    identities_by_uuid: dict[str, SimpleNamespace] = {}
+    agents_by_uuid: dict[str, dict] = {}
+    sessions_by_key: dict[str, SimpleNamespace] = {}
+
+    async def fake_upsert_identity(*, agent_id, metadata=None, **kw):
+        row = SimpleNamespace(
+            identity_id=len(identities_by_uuid) + 1,
+            agent_id=agent_id,
+            status="active",
+            metadata=dict(metadata or {}),
+        )
+        identities_by_uuid[agent_id] = row
+        return row.identity_id
+
+    async def fake_upsert_agent(*, agent_id, **kw):
+        agents_by_uuid[agent_id] = {"agent_id": agent_id, "status": "active", **kw}
+        return True
+
+    async def fake_create_session(*, session_id, client_info=None, **kw):
+        info = dict(client_info or {})
+        if session_id in sessions_by_key:
+            return False
+        sessions_by_key[session_id] = SimpleNamespace(
+            session_id=session_id,
+            agent_id=info.get("agent_uuid") or info.get("agent_id"),
+            client_info=info,
+        )
+        return True
+
+    db = MagicMock()
+    db.create_or_get_thread = AsyncMock(side_effect=lambda tid, *a, **k: {"thread_id": tid, "created": True, "next_node_seq": 1})
+    db.claim_thread_position = AsyncMock(return_value=1)
+    db.get_thread_nodes = AsyncMock(return_value=[])
+    db.get_agent_thread_info = AsyncMock(return_value=None)
+    db.get_identity = AsyncMock(side_effect=lambda uid: identities_by_uuid.get(uid))
+    db.get_agent = AsyncMock(side_effect=lambda uid: agents_by_uuid.get(uid))
+    db.get_session = AsyncMock(side_effect=lambda sk: sessions_by_key.get(sk))
+    db.upsert_identity = AsyncMock(side_effect=fake_upsert_identity)
+    db.upsert_agent = AsyncMock(side_effect=fake_upsert_agent)
+    db.create_session = AsyncMock(side_effect=fake_create_session)
+    db.update_session_activity = AsyncMock(return_value=True)
+    db.is_substrate_earned = AsyncMock(return_value=False)
+
+    srv = SimpleNamespace(agent_metadata={}, load_metadata_async=AsyncMock())
+    sig_tok = set_session_signals(_oauth_signals(oauth_client_id="oauth:grok-nonstrict-test"))
+    csid_tok = set_csid_transport_injected(False)
+    try:
+        with patch.object(handlers, "get_db", return_value=db), \
+             patch.object(id_persistence, "get_db", return_value=db), \
+             patch.object(id_resolution, "get_db", return_value=db), \
+             patch("src.db.get_db", return_value=db), \
+             patch("src.mcp_handlers.shared.get_mcp_server", return_value=srv), \
+             patch.object(id_persistence, "mcp_server", srv), \
+             patch("src.substrate.verification.fetch_substrate_claim", AsyncMock(return_value=None)), \
+             patch.object(identity_step, "_load_binding_from_redis", AsyncMock(return_value=None)), \
+             patch.object(identity_step, "_anchor_resolved_identity"), \
+             patch.object(handlers, "_perform_session_bind", AsyncMock(return_value=True)), \
+             patch.object(handlers, "_finalize_onboard_lineage", AsyncMock(return_value=(None, "no_lineage_declared"))), \
+             patch.object(handlers, "_stamp_default_tags_on_onboard", AsyncMock(return_value=["ephemeral"])), \
+             patch.object(handlers, "_get_recorded_onboard_provenance", AsyncMock(return_value=(None, None))):
+            # 1) start_session(force_new=true) under OAuth (even with no Redis pin!)
+            r1 = await handlers.handle_onboard_v2({"force_new": True, "model_type": "grok-4"})
+            onboarded_uuid = json.loads(r1[0].text)["uuid"]
+
+            # 2) Two follow-up sync_state calls omitting client_session_id must BOTH
+            #    resolve to onboarded_uuid without minting dispatch_auto_mint phantoms!
+            _, _, ctx1 = await identity_step.resolve_identity(
+                "process_agent_update", {"response_text": "step 1"}, DispatchContext()
+            )
+            _, _, ctx2 = await identity_step.resolve_identity(
+                "process_agent_update", {"response_text": "step 2"}, DispatchContext()
+            )
+            assert ctx1.bound_agent_id == onboarded_uuid
+            assert ctx2.bound_agent_id == onboarded_uuid
+            assert set(agents_by_uuid.keys()) == {onboarded_uuid}
+
+            # 3) Cold non-strict OAuth client (never called start_session): first write
+            #    auto-mints once and second write reuses that same identity!
+            cold_tok = set_session_signals(
+                _oauth_signals(oauth_client_id="oauth:grok-cold-nonstrict-test")
+            )
+            try:
+                identity_step._transport_identity_cache.clear()
+                _, _, cold1 = await identity_step.resolve_identity(
+                    "process_agent_update", {"response_text": "cold 1"}, DispatchContext()
+                )
+                _, _, cold2 = await identity_step.resolve_identity(
+                    "process_agent_update", {"response_text": "cold 2"}, DispatchContext()
+                )
+                assert cold1.bound_agent_id is not None
+                assert cold1.bound_agent_id != onboarded_uuid
+                assert cold2.bound_agent_id == cold1.bound_agent_id
+            finally:
+                reset_session_signals(cold_tok)
+    finally:
+        reset_csid_transport_injected(csid_tok)
+        reset_session_signals(sig_tok)
+
+    # 4) And when a live onboard pin exists for oauth:<client_id>, derive_session_key
+    #    resolves to the pinned session (server_inferred: allowed in non-strict, refused in strict).
+    pinned_nonstrict = await _call(
+        monkeypatch,
+        "direct",
+        "sync_state",
+        _oauth_signals(),
+        pinned="agent-pinned-oauth-2",
+        strict=False,
+    )
+    assert pinned_nonstrict["source"] == "pinned_onboard_session"
+    assert pinned_nonstrict["proof_origin"] == "server_inferred"
+    assert pinned_nonstrict["session_key"] == "agent-pinned-oauth-2"
+
+    pinned_strict = await _call(
+        monkeypatch,
+        "direct",
+        "sync_state",
+        _oauth_signals(),
+        pinned="agent-pinned-oauth-2",
+        strict=True,
+    )
+    assert pinned_strict["source"] == "pinned_onboard_session"
+    assert pinned_strict["strict_gate"] == "refused_strict"

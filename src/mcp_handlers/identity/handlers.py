@@ -666,8 +666,7 @@ async def _choose_fresh_persist_session_key(session_key: str, agent_uuid: str) -
 
     sk_entry = _session_identities.get(session_key)
     sk_foreign_stable = (
-        str(session_key).startswith("oauth:")
-        or (_csid_kind(session_key) == "keyed" and not _csid_verifies(session_key, agent_uuid))
+        (_csid_kind(session_key) == "keyed" and not _csid_verifies(session_key, agent_uuid))
         or (
             _csid_kind(session_key) == "legacy"
             and session_key != f"agent-{str(agent_uuid).lower()[:12]}"
@@ -2883,14 +2882,9 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             agent_id = existing_identity.get("agent_id", agent_uuid)
             logger.info(f"[ONBOARD] Created fresh identity {agent_uuid[:8]}... (will persist)")
 
-            # Use base session key unless base_session_key is a shared OAuth
-            # application principal (oauth:<client_id>), which must never be
-            # pinned to one chat's UUID or shared thread.
-            if str(base_session_key or "").startswith("oauth:") and agent_uuid:
-                from .shared import make_client_session_id
-                session_key = make_client_session_id(agent_uuid)
-            else:
-                session_key = base_session_key
+            session_key = await _choose_fresh_persist_session_key(
+                base_session_key, agent_uuid
+            )
     else:
         # force_new requested — use base session key
         session_key = base_session_key
@@ -2918,9 +2912,14 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         # CRITICAL FIX (v2.5.7): Persist the fresh identity we already created
         # instead of calling resolve_session_identity again (which could create a different UUID)
         try:
+            _fresh_thread_seed = (
+                f"oauth-thread:{uuid.uuid4().hex}"
+                if str(base_session_key or "").startswith("oauth:")
+                else session_key
+            )
             _thread_id, _thread_position, _spawn_reason = await _assign_onboard_thread(
                 arguments=arguments,
-                session_key=session_key,
+                session_key=_fresh_thread_seed,
                 agent_uuid=agent_uuid,
                 parent_agent_id=_parent_agent_id,
                 spawn_reason=_spawn_reason,
@@ -3006,9 +3005,10 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             agent_id = identity.get("agent_id", agent_uuid)
             is_new = identity.get("created", False) or force_new
             agent_label = identity.get("label")
-            if is_new and str(session_key or "").startswith("oauth:") and agent_uuid:
-                from .shared import make_client_session_id
-                session_key = make_client_session_id(agent_uuid)
+            if is_new and agent_uuid:
+                session_key = await _choose_fresh_persist_session_key(
+                    session_key, agent_uuid
+                )
 
             if is_new:
                 _parent_agent_id, _lineage_for_response = await _finalize_onboard_lineage(

@@ -582,14 +582,14 @@ FOREIGN_DESTINATION_SOURCES = frozenset({"pinned_onboard_session"})
 # Explicit allowlist of ladder sources that name the caller's own request or
 # transport slot rather than a store lookup of another agent's session (#2147):
 # - Caller-supplied transport/argument sources (`mcp_session_id`, `x_session_id`,
-#   `oauth_client_id`, `x_client_id`, `explicit_client_session_id`,
+#   `x_client_id`, `explicit_client_session_id`,
 #   `explicit_client_session_id_scoped`, `continuity_token`): if a caller places
 #   another agent's `agent-{uuid12}` into one of these, `FOREIGN_STABLE_SESSION_ID`
 #   below still refuses it independent of source.
-# - Transport-slot fallbacks (`ip_ua_fingerprint`, `context_mcp_session_id`,
-#   `context_session_key`, `stdio_fallback`): `bind_session` derives its
-#   destination with `arguments=None` after verifying `credentials_issuable` to
-#   bridge headerless transports onto the caller's slot.
+# - Transport-slot fallbacks (`oauth_client_id`, `ip_ua_fingerprint`,
+#   `context_mcp_session_id`, `context_session_key`, `stdio_fallback`):
+#   `bind_session` derives its destination with `arguments=None` after verifying
+#   `credentials_issuable` to bridge headerless transports onto the caller's slot.
 # Any new ladder step not added here fails closed in `bind_destination_refusal`.
 OWN_TRANSPORT_SOURCES = frozenset({
     "mcp_session_id",
@@ -1027,8 +1027,24 @@ async def _derive_session_key_impl(
         _mark("x_session_id")
         return signals.x_session_id
 
-    # 5. OAuth client identity (stable, no pin needed)
+    # 5. OAuth client identity (shared client principal; check recent onboard pin first)
     if signals and signals.oauth_client_id:
+        hint = (arguments.get("client_hint") or signals.client_hint) if arguments else signals.client_hint
+        model = arguments.get("model_type") if arguments else None
+        oauth_candidates = _build_pin_fingerprint_candidates(
+            signals.oauth_client_id,
+            client_hint=hint,
+            model_type=model,
+            user_agent=signals.user_agent,
+            include_unscoped_fallback=not bool(hint or model),
+        )
+        for candidate in oauth_candidates:
+            pinned = await lookup_onboard_pin(candidate, refresh_ttl=stamp)
+            if pinned:
+                _mark("pinned_onboard_session")
+                if stamp:
+                    _mark_pin_scope(candidate, signals.oauth_client_id, hint, model, signals.user_agent)
+                return pinned
         _mark("oauth_client_id")
         return signals.oauth_client_id
 
@@ -1114,12 +1130,17 @@ def _extract_base_fingerprint(session_key: str) -> Optional[str]:
     """
     if not session_key:
         return None
-    # Keys with stable identity don't need pinning
-    if session_key.startswith(("mcp:", "stdio:", "agent-", "oauth:")):
+    # Keys with per-session stable identity don't need pinning
+    if session_key.startswith(("mcp:", "stdio:", "agent-")):
         logger.debug(
             "[ONBOARD_PIN] Skipping stable key (length=%s)", len(session_key)
         )
         return None
+    # Shared OAuth application principals (oauth:<client_id>) keep their full
+    # prefix as a pin base so recent-onboard pinning works without colliding
+    # with ua:<hash> fingerprints.
+    if session_key.startswith("oauth:"):
+        return session_key
     # Pattern: IP:UA_hash or IP:UA_hash:random_suffix or IP:UA_hash:model_hint
     # Pin by UA_hash only (parts[1]) — IP rotates across Claude.ai proxy pool
     parts = session_key.split(":")
