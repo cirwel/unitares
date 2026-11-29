@@ -628,7 +628,7 @@ The systemic follow-up audits all 45 ledger rows, the outcome-test design, and
 the recurring read protocol in
 [`falsification-design-system-audit-2026-08-23.md`](falsification-design-system-audit-2026-08-23.md).
 
-Full 54-row source-cited audit ledger, wave notes, and dated SQL snapshots:
+Full 55-row source-cited audit ledger, wave notes, and dated SQL snapshots:
 **[`eisv-tested-claims-ledger.md`](eisv-tested-claims-ledger.md)**.
 
 ### Summary of core audited claims (rows 1–5)
@@ -675,11 +675,12 @@ audit `TrajectorySignature.similarity()` and `lineage_similarity`:
   row 55 corrects the double-eps attribution).
 - **Row 55 (`IMPLEMENTATION MISMATCH`, repaired in part 2026-11-29):**
   schema-1 lineage with a server-made signature on either side no longer
-  gates anything (anomaly, drift events, tier conditions, reseed,
-  verification). Signature schema 2
+  gates (anomaly, drift events, reseed, verification); the trust tier treats
+  it as unknown, so tier 3 is kept if held but not newly reached. Signature schema 2
   (behavioral readings, drift scaled by the long-run spread, era-stamped) runs
   as a measurement-only shadow under its own key and never touches the anchor
-  genesis. It passes a no-drift control and separates agents weakly
+  genesis. It does better than window variance on a no-drift control (2 of 5
+  scored identities still fail it) and separates agents weakly
   (P(same > cross) 0.86 on 5 same-agent pairs); it is not validated.
 - **Rows 10–12 (`IMPLEMENTATION MISMATCH` / `DEPLOYMENT SNAPSHOT`):**
   `lineage_similarity` is live-affecting (`@enrichment(order=170)` shifts

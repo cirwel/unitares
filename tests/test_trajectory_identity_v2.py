@@ -133,8 +133,9 @@ def test_no_drift_control_passes_where_window_variance_fails():
     Nothing about the agent changed, so a continuity score should be near 1.
     Scaling by the window's own variance (schema 1's method) reads ordinary
     wander as many-sigma drift; scaling by the long-run spread does not. The
-    live replay found the same: adjacent windows scored a median 0.056 under
-    window variance and 0.98-1.00 under the long-run spread.
+    live replay found the same: adjacent windows scored a median 0.073 under
+    window variance and 0.985 under the long-run spread, though 2 of the 5
+    identities it could score still fell below 0.6.
     """
     rng = random.Random(7)
     series, x, ema = [], 0.0, 0.5
@@ -630,3 +631,28 @@ async def test_an_axis_that_arrives_late_gets_its_own_start():
     assert result["status"] == "genesis_created"
     genesis = db.update_identity_metadata.call_args[0][1][BEHAVIORAL_SHADOW_KEY]["genesis"]
     assert set(genesis["attractor"]["axes"]) == {"S"}
+
+
+@pytest.mark.asyncio
+async def test_axes_that_qualify_later_join_the_shadow_genesis():
+    from src.trajectory_identity import BEHAVIORAL_SHADOW_KEY
+
+    def sig(e_reads, s_reads):
+        return compute_behavioral_signature_v2(
+            histories={"E": [0.5] * V2_WINDOW, "S": [0.2] * V2_WINDOW},
+            long_run=_long_run(), update_count=500, instrument=ERA_A,
+            reading_counts={"E": e_reads, "S": s_reads})
+
+    def stored(db):
+        return db.update_identity_metadata.call_args[0][1][BEHAVIORAL_SHADOW_KEY]
+
+    db = _db_with({})
+    await _shadow_call(db, sig(100, 100))  # instrument first seen: both start at 100
+    db = _db_with({BEHAVIORAL_SHADOW_KEY: stored(db)})
+    first = await _shadow_call(db, sig(100 + V2_WINDOW, 110))  # E qualifies, S is held part of the time
+    assert first["status"] == "genesis_created"
+    assert set(stored(db)["genesis"]["attractor"]["axes"]) == {"E"}
+    db = _db_with({BEHAVIORAL_SHADOW_KEY: stored(db)})
+    later = await _shadow_call(db, sig(130, 100 + V2_WINDOW))
+    assert later["genesis_axes_added"] == ["S"]
+    assert set(stored(db)["genesis"]["attractor"]["axes"]) == {"E", "S"}

@@ -1256,7 +1256,8 @@ instrument, not the agent. The first replacement candidate, window-variance
 Bhattacharyya on behavioral readings, fails a no-drift control (two adjacent
 windows of one agent: median 0.073, 8 of 10 below 0.6) because the smoothed
 series is autocorrelated. Scaling the operating-point move by the long-run
-spread (floored at `MIN_MEANINGFUL_EISV_STD`) passes it (median 0.985) and
+spread (floored at `MIN_MEANINGFUL_EISV_STD`) does much better (median 0.985,
+though 2 of the 5 identities it can score still fall below 0.6) and
 separates agents weakly: first window of agent A vs last window of agent B
 against the same agent's own, P(same > cross) = 0.86 on 5 same-agent and 45
 cross-agent pairs. *Repaired in part 2026-11-29:* schema-1 lineage with a

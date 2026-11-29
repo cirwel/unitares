@@ -501,9 +501,10 @@ def assess_lineage(
 
     Returns ``{"similarity", "comparable", "reason", "gates"}``.
     ``similarity`` is None when the pair is not comparable. ``gates`` says
-    whether the anomaly flag, the trust-tier lineage conditions and the
-    genesis-reseed guard may use it: always for schema 1, and for schema 2
-    only once ``V2_LINEAGE_GATES_ACTIVE`` is set.
+    whether the anomaly flag, the trust-tier lineage conditions, the
+    genesis-reseed guard and verification may use it: for schema 1 only when
+    neither side is server-made, and for schema 2 only once
+    ``V2_LINEAGE_GATES_ACTIVE`` is set.
     """
     comparable, reason = current.comparability(genesis)
     if not comparable:
@@ -1079,7 +1080,8 @@ async def update_behavioral_shadow(
     decide anything. It exists to accrue schema-2 data under one instrument
     era, so that whether the statistic tells agents apart can be measured
     before it is allowed to gate (docs/analysis/trajectory-identity-replay-
-    2026-11-29.md: a cross-agent control separates at about 0.74 on 10 agents).
+    2026-11-29.md: a cross-agent control separates weakly, P(same > cross)
+    0.86 on 5 same-agent pairs).
 
     The shadow genesis is created from the axes that have a full window of
     readings taken in the current era and a long-run spread (_genesis_axes),
@@ -1146,6 +1148,26 @@ async def update_behavioral_shadow(
                 result["status"] = "genesis_pending"
             result["similarity"] = None
         else:
+            # Axes that become eligible after the genesis was created (held
+            # axes reach a full window later) join it from now on, rather than
+            # leaving the genesis frozen to the first axes that qualified.
+            genesis_axes = dict((genesis_data.get("attractor") or {}).get("axes") or {})
+            late = {
+                axis: a for axis, a in _genesis_axes(signature, era_start).items()
+                if axis not in genesis_axes
+            }
+            if late:
+                genesis_axes.update(late)
+                added = dict(genesis_data.get("axes_added_at") or {})
+                added.update({axis: now for axis in late})
+                genesis_data = dict(
+                    genesis_data,
+                    attractor=dict(genesis_data.get("attractor") or {}, axes=genesis_axes),
+                    axes_added_at=added,
+                )
+                shadow["genesis"] = genesis_data
+                genesis = TrajectorySignature.from_dict(genesis_data)
+                result["genesis_axes_added"] = sorted(late)
             lineage = assess_lineage(signature, genesis)
             sim = lineage["similarity"]
             result["similarity"] = None if sim is None else round(sim, 4)

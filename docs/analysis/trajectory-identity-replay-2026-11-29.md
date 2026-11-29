@@ -106,21 +106,25 @@ spread taken from readings before the compared window:
 
 | Control | Result |
 |---|---|
-| no drift: adjacent windows of one agent | median 0.985; 2 of 10 below 0.6 |
-| lag: same agent, windows 1, 2, 4, 8, 16 apart | medians 0.988, 0.971, 0.966, 0.960, 0.958 |
+| no drift: adjacent windows of one agent | median 0.985, but 2 of the 5 identities with enough earlier readings for a spread fall below 0.6 |
+| lag: same agent, windows 1, 2, 4, 8, 16 apart | medians 0.988, 0.973, 0.966, 0.962, 0.958 |
 | positive: first window of agent A vs last window of agent B, against the same agent's own | same agent median 0.608 (n = 5), cross agent median 0.024 (n = 45, p90 0.604); P(same > cross) = 0.86 |
 
-It separates agents, weakly, on 5 to 10 identities. That is enough to keep
-measuring it and far too little to let it decide anything.
+It is better than the window-variance statistic on every control, separates
+agents weakly, and still fails the no-drift control for 2 of 5 identities. That
+is enough to keep measuring it and far too little to let it decide anything.
 `tests/test_trajectory_identity_v2.py` pins the no-drift contrast on a
 synthetic smoothed AR(1) series.
 
 ## What the change does
 
-- **Schema-1 lineage with a server-made signature on either side gates
-  nothing:** no anomaly flag, no drift event, no trust-tier lineage condition,
-  no genesis-reseed guard, and no verification tier (a verification left with
-  no tier reports `checked: false`). The reading is still reported
+- **Schema-1 lineage with a server-made signature on either side no longer
+  gates:** no anomaly flag, no drift event, no genesis-reseed guard, no
+  verification tier (a verification left with no tier reports `checked:
+  false`), and no lineage reading in the trust tier. The tier rules treat that
+  as unknown lineage: tier 2 rests on observation count and confidence, tier 3
+  cannot be newly reached (it requires lineage evidence) and a tier 3 already
+  held is kept. The reading is still reported
   (`lineage_status: server_schema_1_ungated`; `lineage_reading` on the
   trust-tier dict; `reading`, never `similarity`, on a skipped verification
   tier). A drift alert raised earlier by such a lineage is cleared once. A pair
@@ -155,7 +159,11 @@ synthetic smoothed AR(1) series.
 
 Trajectory-only trust tiers, in this snapshot: 5 of 1,078 keep a tier 3 they already
 hold that the schema-1 lineage would have demoted to 2 (unknown lineage does
-not demote an earned tier 3); none move otherwise. Server-made identities raise
+not demote an earned tier 3); none move otherwise in the snapshot. Going
+forward, an identity with a server-made side is not newly promoted to
+trajectory-only tier 3, which needs lineage evidence that no longer exists for
+it; under the old rule that promotion rested on the reading this change finds
+measures the instrument. Server-made identities raise
 no drift events (2 anomalies in the snapshot). Risk scores do not change: the
 trajectory risk adjustment has been advisory since #3294. Pause and verdict
 rates do not change: no verdict reads trajectory identity.

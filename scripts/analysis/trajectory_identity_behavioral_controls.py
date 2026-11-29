@@ -78,10 +78,11 @@ def win(s, a, b):
 
 
 def long_run(s, upto):
-    """Spread from readings before the compared current window (no peeking)."""
+    """Spread from readings before index ``upto`` (no peeking at the compared
+    window or anything after it). A negative ``upto`` counts from the end."""
     out = {}
     for k in AXES:
-        v = s[k][:upto] if upto else s[k]
+        v = s[k][:upto]
         if len(v) >= 2 * W and sd(v) > 0:
             out[k] = sd(v)
     return out
@@ -103,7 +104,9 @@ for i in ids:
     sh.append(shipped(adj_b, adj_a, long_run(s, -W)))
 print("1. no-drift control, adjacent windows of one agent:")
 print(f"   window variance: p50 {q(wv, .5):.3f}, below 0.6: {sum(x < .6 for x in wv if x is not None)} of {len(wv)}")
-print(f"   shipped statistic: p50 {q(sh, .5):.3f}, below 0.6: {sum(x < .6 for x in sh if x is not None)} of {len(sh)}")
+scored = [x for x in sh if x is not None]
+print(f"   shipped statistic: p50 {q(scored, .5):.3f}, below 0.6: {sum(x < .6 for x in scored)} of {len(scored)} scored"
+      f" ({len(sh) - len(scored)} without enough earlier readings for a spread)")
 
 same, cross = [], []
 for b in ids:
@@ -129,8 +132,9 @@ for lag in (1, 2, 4, 8, 16):
     for b in ids:
         sb = seqs[b]
         n = min(len(sb["E"]), len(sb["S"]))
-        spread = long_run(sb, None)
         for start in range(0, n - (lag + 1) * W, 4 * W):
+            # spread from readings before the later (compared) window only
+            spread = long_run(sb, start + lag * W)
             vals.append(shipped(win(sb, start + lag * W, start + (lag + 1) * W), win(sb, start, start + W), spread))
     vals = [v for v in vals if v is not None]
     if vals:
