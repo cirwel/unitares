@@ -3633,9 +3633,10 @@ class review_lock:
         self.held = self._fd is not None
         if self.held and self._fd is not None and re.match(r"^pr-\d+-", self.key):
             try:
-                if os.fstat(self._fd).st_size == 0:
-                    os.write(self._fd, b"{}")
-                    self._wrote_meta = True
+                os.lseek(self._fd, 0, os.SEEK_SET)
+                os.ftruncate(self._fd, 0)
+                os.write(self._fd, b"{}")
+                self._wrote_meta = True
             except OSError:
                 pass
         return self

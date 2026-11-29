@@ -1489,6 +1489,18 @@ def test_unclassified_inflight_budget_resumable_delivery_and_unwritable_cache(re
         assert rc_capped == rg.UNREVIEWED
         assert "cycle budget exhausted" in capsys.readouterr().out
 
+    # Simulated SIGKILL leaving stale unclassified metadata on pr-80-local.lock:
+    # acquiring pr-80-local directly (like review_local.py) resets the lock to "{}"
+    # so the new holder never counts its predecessor's dead run!
+    qwen_lock.path.write_text(json.dumps({
+        "run_id": "dead-qwen-sigkill",
+        "head": head, "key": key, "family": None,
+        "reviewer": "qwen-local", "scope": "full", "started_at": 305.0,
+    }))
+    with rg.review_lock("pr-80-local") as next_qwen_lock:
+        assert next_qwen_lock.held
+        assert rg.inflight_budget_rounds(prior_two, 80, None).count == 2
+
     # 2) --respect-provider-cooldown (ship.sh --resume) keeps existing review on ordinary PRs and open FINDINGS,
     #    while still running a missing required family on sensitive diffs after CLEAN!
     clean_codex = _app_comment(_full_rec(key, "CLEAN", 0, False, "codex", head=head, base=base, review_id="r-c1"))
