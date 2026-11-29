@@ -77,12 +77,14 @@ from src.mcp_handlers.middleware.envelope_helpers import (
     _stopped_recovery_route,
     _MEMORY_SUMMARY_PREVIEW_CHARS,
     _MEMORY_BY_LABEL_CHARS,
+    _MEMORY_WRITER_LINE_CHARS,
     _MEMORY_TAG_LIMIT,
     _SYNC_ROUTINE_BUDGET_BYTES,
     _SEARCH_LEAN_BUDGET_BYTES,
     _SEARCH_FULL_MODE_HINT,
     _SEARCH_MORE_BUDGET_BYTES,
     _SEARCH_MORE_SUMMARY_CHARS,
+    _SEARCH_MORE_BY_CHARS,
     _START_SESSION_BUDGET_BYTES,  # noqa: F401
     _START_SESSION_SIBLING_BUDGET_BYTES,  # noqa: F401
     _START_SESSION_NOTICE_ALLOWANCE_BYTES,  # noqa: F401
@@ -395,10 +397,21 @@ def _append_more_results(
         row.update(
             _lift(item, "type", "status", "retrieval_tier", "imported_memory", "resolution_notes")
         )
+        # Who wrote it, as a label only: one line per row has no room for the
+        # writer line or the identity, which the record's details read gives.
+        by = item.get("by")
+        if isinstance(by, str) and by and by != _UNKNOWN_WRITER:
+            if len(by) > _SEARCH_MORE_BY_CHARS:
+                row["by"] = by[: _SEARCH_MORE_BY_CHARS - 1] + "…"
+            else:
+                row["by"] = by
         summary = item.get("summary") or item.get("title")
         if isinstance(summary, str):
             row["summary"], _ = _summary_preview(summary, _SEARCH_MORE_SUMMARY_CHARS)
-        size = len(json.dumps(row, ensure_ascii=False).encode("utf-8")) + 1
+        # Each row costs its JSON plus the ", " that joins it to the next (the
+        # list's brackets take the last one's place), so the rows as sent
+        # stay within the budget.
+        size = len(json.dumps(row, ensure_ascii=False).encode("utf-8")) + 2
         if used + size > _SEARCH_MORE_BUDGET_BYTES:
             break
         used += size
@@ -490,6 +503,12 @@ def _memory_suggestions(payload: Dict[str, Any]) -> Optional[List[Dict[str, Any]
                     suggestion["by_truncated"] = True
                 else:
                     suggestion["by"] = by
+            # The writer line (harness · model · purpose) is bounded where it
+            # is composed (knowledge/writer_line.py); anything longer under
+            # that key is not a writer line.
+            writer = item.get("writer")
+            if isinstance(writer, str) and writer and len(writer) <= _MEMORY_WRITER_LINE_CHARS:
+                suggestion["writer"] = writer
             if agent_id and str(agent_id) != _UNKNOWN_WRITER:
                 suggestion["agent_id"] = str(agent_id)
 
