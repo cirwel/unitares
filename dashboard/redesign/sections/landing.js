@@ -5,7 +5,8 @@
  * agents checking in and the verdicts they get — and shows the resident strip
  * only when the deployment configures residents. Fleet Coherence left the
  * headline row: it is a mean whose between-agent spread is ~0.008, so it could
- * not move enough to say anything; the strip keeps each resident's value.
+ * not move enough to say anything; the strip shows each resident's verdict and
+ * risk instead.
  * Composes kit primitives, reads the data layer (live-or-snapshot),
  * badges its own freshness. No fetch here; no styles here.
  */
@@ -276,11 +277,13 @@
     v.title = last.action && last.action !== verdictLabel(last.action) ? "recorded as " + last.action : "";
 
     if (detail) {
-      const statusLine = {
-        proceed: "Within normal operating bounds.",
-        guide: "Guidance active — approaching a threshold.",
-        pause: "Threshold crossed — review or recovery recommended.",
-      }[verdictBucket(last.action)];
+      const statusLine = !last.action
+        ? "No verdict recorded on this check-in."
+        : {
+          proceed: "Within normal operating bounds.",
+          guide: "Guidance active — approaching a threshold.",
+          pause: "Threshold crossed — review or recovery recommended.",
+        }[verdictBucket(last.action)];
       const countTxt = last.checkins
         ? `${last.checkins} check-in${last.checkins === 1 ? "" : "s"} in history`
         : "Check-in recorded";

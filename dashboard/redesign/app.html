@@ -123,7 +123,7 @@
     <a href="#dialectic" data-section="dialectic">Reviews</a>
     <a href="#activity" data-section="activity">Activity</a>
     <a href="#timeline" data-section="timeline">Timeline</a>
-    <a href="#eisv" data-section="eisv">EISV</a>
+    <a href="#eisv" data-section="eisv">State</a>
     <a href="#risk" data-section="risk">Risk</a>
     <a href="#connectors" data-section="connectors">Connectors</a>
     <a href="#security" data-section="security">Security</a>
@@ -201,7 +201,7 @@
 
     <!-- Sections built in later increments -->
     <section class="section" data-pane="eisv" hidden>
-      <h2 class="section-title">EISV</h2>
+      <h2 class="section-title">State telemetry <span style="font-weight:400;color:var(--muted);font-size:var(--text-sm)">· EISV</span></h2>
       <div id="eisv-mount"><div class="loading-skeleton"><div class="skeleton" style="width:35%"></div><div class="skeleton" style="width:88%"></div><div class="skeleton" style="width:72%"></div><div class="skeleton" style="width:80%"></div></div></div>
     </section>
     <section class="section" data-pane="risk" hidden>
@@ -331,7 +331,7 @@ function updateLivePill() {
   // "static", not "manual": flipping to "manual" as you leave a monitor view
   // read like the stream kept dropping, when it just describes the section.
   if (!auto) { liveText.textContent = "static"; livePill.title = "This section refreshes on demand (↻) — monitor views update live"; return; }
-  if (wsStatus === "open") { liveText.textContent = "streaming"; livePill.title = "Live event stream (/ws/eisv)"; }
+  if (wsStatus === "open") { liveText.textContent = "streaming"; livePill.title = "Live event stream"; }
   else { liveText.textContent = "live"; livePill.title = "Auto-refreshing every 10s (stream reconnecting)"; }
 }
 function refreshActive() {
