@@ -119,7 +119,9 @@ def test_structured_age_is_the_same_last_write_fact():
     exists. Days since the last write, not since creation, which is what
     knowledge(action='audit') calls `last_activity_days` too (its `age_days`
     counts from creation)."""
-    days, warning = _compute_staleness(_discovery(days_old=120, updated_days_ago=70))
+    doc = _discovery(days_old=120, updated_days_ago=70)
+    days, warning, written_on = _compute_staleness(doc)
+    assert written_on == datetime.fromisoformat(doc.updated_at).date().isoformat()
     assert days == 70
     assert warning == _compute_staleness_warning(
         _discovery(days_old=120, updated_days_ago=70)

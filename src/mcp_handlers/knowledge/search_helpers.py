@@ -98,6 +98,7 @@ _LEAN_DISCOVERY_FIELDS = (
     "superseded_by",
     "staleness_warning",
     "last_activity_days",
+    "last_written_on",
     "authority",
     "imported_memory",
     "closure_class",
@@ -287,8 +288,8 @@ def _is_durable_entry(discovery) -> bool:
     return KnowledgeGraphLifecycle().get_lifecycle_policy(view) == "permanent"
 
 
-def _compute_staleness(discovery) -> Optional[tuple[int, str]]:
-    """``(days since the last write, warning)`` for an open entry past the
+def _compute_staleness(discovery) -> Optional[tuple[int, str, str]]:
+    """``(days since the last write, warning, UTC write date)`` for an open entry past the
     staleness threshold, else ``None``.
 
     A non-open entry (``status`` in ``CLOSURE_CLASS_ADMITTING_STATUSES`` —
@@ -360,16 +361,17 @@ def _compute_staleness(discovery) -> Optional[tuple[int, str]]:
     if age_days <= _STALE_AFTER_DAYS:
         return None
 
+    write_date = last_write.astimezone(timezone.utc).date().isoformat()
     if _is_durable_entry(discovery):
         return age_days, (
             f"Last written {age_days} days ago; durable entries can carry "
             "volatile details (ports, paths, refs) — verify before acting on them."
-        )
+        ), write_date
     if was_updated:
         sentence = f"This entry was last updated {age_days} days ago and is still open."
     else:
         sentence = f"This entry is {age_days} days old and still open."
-    return age_days, sentence + " It may be outdated — verify before acting on it."
+    return age_days, sentence + " It may be outdated — verify before acting on it.", write_date
 
 
 def _compute_staleness_warning(discovery) -> Optional[str]:
@@ -1607,7 +1609,7 @@ def _serialize_search_discoveries(
                 # without the sentence. The name is the one
                 # knowledge(action='audit') already gives days since the last
                 # write; its `age_days` counts from creation instead.
-                item["last_activity_days"], item["staleness_warning"] = staleness
+                item["last_activity_days"], item["staleness_warning"], item["last_written_on"] = staleness
         if state.request.include_provenance:
             item["provenance"] = redact_provenance(document.provenance)
             if document.provenance_chain:
