@@ -1259,8 +1259,8 @@ series is autocorrelated. Scaling the operating-point move by the long-run
 spread (floored at `MIN_MEANINGFUL_EISV_STD`) passes it (median 0.985) and
 separates agents weakly: first window of agent A vs last window of agent B
 against the same agent's own, P(same > cross) = 0.86 on 5 same-agent and 45
-cross-agent pairs. *Repaired in part 2026-11-29:* schema-1 lineage between
-server-made signatures gates nothing; schema 2 runs as a measurement-only
+cross-agent pairs. *Repaired in part 2026-11-29:* schema-1 lineage with a
+server-made signature on either side gates nothing; schema 2 runs as a measurement-only
 shadow (`metadata.trajectory_behavioral_v2`) and never writes the anchor
 genesis. Scripts: `scripts/analysis/trajectory_identity_replay.py`,
 `scripts/analysis/trajectory_identity_behavioral_controls.py`. That is a

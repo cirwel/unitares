@@ -167,6 +167,7 @@ def _behavioral_shadow_signature(ctx: UpdateContext) -> Optional[dict]:
             update_count=lifetime_updates,
             instrument={"era": stamp.get("era"), "id": stamp.get("id")},
             task_type_counts=getattr(monitor, "_task_type_counts", None),
+            reading_counts=dict(getattr(behavioral, "readings", None) or {}),
         )
     except Exception as e:
         logger.debug(f"[TRAJECTORY] Behavioral shadow signature failed: {e}")

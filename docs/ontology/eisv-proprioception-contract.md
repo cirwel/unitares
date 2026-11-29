@@ -674,8 +674,9 @@ audit `TrajectorySignature.similarity()` and `lineage_similarity`:
   compared across instrument eras, collapsing mature identities toward ~0.633;
   row 55 corrects the double-eps attribution).
 - **Row 55 (`IMPLEMENTATION MISMATCH`, repaired in part 2026-11-29):**
-  schema-1 lineage between server-made signatures no longer gates anything
-  (anomaly, drift events, tier conditions, reseed). Signature schema 2
+  schema-1 lineage with a server-made signature on either side no longer
+  gates anything (anomaly, drift events, tier conditions, reseed,
+  verification). Signature schema 2
   (behavioral readings, drift scaled by the long-run spread, era-stamped) runs
   as a measurement-only shadow under its own key and never touches the anchor
   genesis. It passes a no-drift control and separates agents weakly

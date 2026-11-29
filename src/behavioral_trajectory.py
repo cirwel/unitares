@@ -86,6 +86,7 @@ def compute_behavioral_signature_v2(
     update_count: int,
     instrument: Optional[Dict] = None,
     task_type_counts: Optional[Dict[str, int]] = None,
+    reading_counts: Optional[Dict[str, int]] = None,
 ) -> Optional[dict]:
     """Behavioral trajectory signature, schema 2.
 
@@ -116,6 +117,12 @@ def compute_behavioral_signature_v2(
     counts are kept as data; they are not a preference vector, since nearly
     every agent reports only the default type.
 
+    ``reading_counts`` is the estimator's per-axis reading counter
+    (``BehavioralEISV.readings``), recorded as ``readings_total`` so a reader
+    can tell which readings in the window came after a given point. The counter
+    and the axis's history and baseline restart together when the axis takes
+    its first reading after a reset.
+
     Returns None when no axis has enough readings.
     """
     axes: Dict[str, Dict[str, float]] = {}
@@ -134,6 +141,11 @@ def compute_behavioral_signature_v2(
             "mean": sum(readings) / len(readings),
             "n": len(readings),
         }
+        if reading_counts and axis in reading_counts:
+            try:
+                entry["readings_total"] = int(reading_counts[axis])
+            except (TypeError, ValueError):
+                pass
         stats = long_run.get(axis) or {}
         count = int(stats.get("count") or 0)
         std = stats.get("std")

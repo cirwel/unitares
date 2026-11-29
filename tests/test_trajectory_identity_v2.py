@@ -38,13 +38,14 @@ def _long_run(sd=0.05, count=500):
     return {axis: {"count": count, "mean": 0.5, "std": sd} for axis in "EISV"}
 
 
-def _v2(means, *, sd=0.05, instrument=ERA_A, updates=300):
+def _v2(means, *, sd=0.05, instrument=ERA_A, updates=300, readings=1000):
     histories = {axis: [means[axis]] * V2_WINDOW for axis in means}
     return compute_behavioral_signature_v2(
         histories=histories,
         long_run=_long_run(sd),
         update_count=updates,
         instrument=instrument,
+        reading_counts={axis: readings for axis in means},
     )
 
 
@@ -474,24 +475,34 @@ async def test_shadow_writes_only_its_own_key_and_waits_for_a_full_window():
 async def test_shadow_creates_measures_and_archives_on_an_era_change():
     from src.trajectory_identity import BEHAVIORAL_SHADOW_KEY
 
+    def stored(db):
+        return db.update_identity_metadata.call_args[0][1][BEHAVIORAL_SHADOW_KEY]
+
     db = _db_with({})
-    first = await _shadow_call(db, _v2({"E": 0.5}))
-    assert first["status"] == "genesis_created"
-    shadow = db.update_identity_metadata.call_args[0][1][BEHAVIORAL_SHADOW_KEY]
+    first = await _shadow_call(db, _v2({"E": 0.5}, readings=1000))
+    assert first["status"] == "genesis_pending"  # era first seen: no readings counted in it yet
+    db = _db_with({BEHAVIORAL_SHADOW_KEY: stored(db)})
+    second = await _shadow_call(db, _v2({"E": 0.5}, readings=1000 + V2_WINDOW))
+    assert second["status"] == "genesis_created"
+    shadow = stored(db)
 
     db = _db_with({BEHAVIORAL_SHADOW_KEY: shadow})
-    later = await _shadow_call(db, _v2({"E": 0.6}))  # a 2-sd move at sd 0.05
+    later = await _shadow_call(db, _v2({"E": 0.6}, readings=1100))  # a 2-sd move at sd 0.05
     assert later["status"] == "measured"
     assert later["similarity"] == pytest.approx(math.exp(-0.5), abs=1e-4)
     shadow = db.update_identity_metadata.call_args[0][1][BEHAVIORAL_SHADOW_KEY]
 
     db = _db_with({BEHAVIORAL_SHADOW_KEY: shadow})
-    after = await _shadow_call(db, _v2({"E": 0.6}, instrument=ERA_B))
+    after = await _shadow_call(db, _v2({"E": 0.6}, instrument=ERA_B, readings=1101))
     assert after["genesis_archived"] == "instrument_era_differs"
-    assert after["status"] == "genesis_created"
-    stored = db.update_identity_metadata.call_args[0][1][BEHAVIORAL_SHADOW_KEY]
-    assert stored["archive"][-1]["genesis"]["instrument"] == ERA_A
-    assert stored["genesis"]["instrument"] == ERA_B
+    assert after["status"] == "genesis_pending"  # the new era needs its own full window
+    archived = stored(db)
+    assert archived["archive"][-1]["genesis"]["instrument"] == ERA_A
+
+    db = _db_with({BEHAVIORAL_SHADOW_KEY: archived})
+    renewed = await _shadow_call(db, _v2({"E": 0.6}, instrument=ERA_B, readings=1101 + V2_WINDOW))
+    assert renewed["status"] == "genesis_created"
+    assert stored(db)["genesis"]["instrument"] == ERA_B
 
 
 @pytest.mark.asyncio
@@ -526,3 +537,64 @@ async def test_enrichment_feeds_the_shadow_from_behavioral_readings():
     assert axes["E"]["mean"] == pytest.approx(behavioral.E, abs=0.05)
     assert axes["E"]["long_run_sd"] == pytest.approx(behavioral._baseline_E.std)
     assert axes["E"]["long_run_n"] == behavioral._baseline_E.count
+
+
+# --- second-family findings (codex), 2026-11-29 ---------------------------------
+
+
+def test_a_caller_cannot_claim_the_server_marker():
+    supplied = {"attractor": {"center": [0.5] * 4}, "relational": {"agent_type": "non_embodied", "valence_tendency": 0.1}}
+    cleaned = caller_signature_dict(supplied)
+    assert "agent_type" not in cleaned["relational"]
+    assert cleaned["relational"]["valence_tendency"] == 0.1
+    assert supplied["relational"]["agent_type"] == "non_embodied"  # not mutated
+
+
+def test_a_pair_with_one_server_made_side_does_not_gate():
+    caller = TrajectorySignature.from_dict(caller_signature_dict(
+        {"attractor": {"center": [0.9, 0.1, 0.9, 0.1]}, "relational": {"agent_type": "non_embodied"}}))
+    server_genesis = TrajectorySignature.from_dict(_server_v1([0.5] * 4))
+    lineage = assess_lineage(caller, server_genesis)
+    assert lineage["gates"] is False
+    assert lineage["reason"] == "server_schema_1_ungated"
+
+
+@pytest.mark.asyncio
+async def test_verify_skips_ungated_tiers_and_reports_no_similarity():
+    from src.trajectory_identity import verify_trajectory_identity
+
+    db = _db_with({"trajectory_genesis": _server_v1([0.5] * 4),
+                   "trajectory_current": _server_v1([0.9, 0.1, 0.9, 0.1])})
+    caller = TrajectorySignature(attractor={"center": [0.9, 0.1, 0.9, 0.1]})
+    with patch("src.db.get_db", return_value=db):
+        result = await verify_trajectory_identity("agent-1", caller)
+    assert result["checked"] is False and result["verified"] is None
+    for tier in result["tiers"].values():
+        assert tier["skipped"] is True
+        assert "similarity" not in tier  # the middleware feeds `similarity` into identity assurance
+
+
+@pytest.mark.asyncio
+async def test_new_era_genesis_waits_for_readings_taken_in_that_era():
+    from src.trajectory_identity import BEHAVIORAL_SHADOW_KEY
+
+    # 19 old readings and one new one in the window: the era is first seen now.
+    db = _db_with({})
+    result = await _shadow_call(db, _v2({"E": 0.5}, instrument=ERA_B, readings=500))
+    assert result["status"] == "genesis_pending"
+    shadow = db.update_identity_metadata.call_args[0][1][BEHAVIORAL_SHADOW_KEY]
+    db = _db_with({BEHAVIORAL_SHADOW_KEY: shadow})
+    result = await _shadow_call(db, _v2({"E": 0.5}, instrument=ERA_B, readings=500 + V2_WINDOW - 1))
+    assert result["status"] == "genesis_pending"
+
+
+@pytest.mark.asyncio
+async def test_an_axis_whose_counter_restarted_counts_all_its_readings():
+    from src.trajectory_identity import BEHAVIORAL_SHADOW_KEY
+
+    db = _db_with({})
+    await _shadow_call(db, _v2({"E": 0.5}, readings=900))
+    shadow = db.update_identity_metadata.call_args[0][1][BEHAVIORAL_SHADOW_KEY]
+    db = _db_with({BEHAVIORAL_SHADOW_KEY: shadow})
+    result = await _shadow_call(db, _v2({"E": 0.5}, readings=V2_WINDOW))  # counter reset, 20 new readings
+    assert result["status"] == "genesis_created"

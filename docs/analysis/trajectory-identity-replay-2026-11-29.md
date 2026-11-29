@@ -117,12 +117,16 @@ synthetic smoothed AR(1) series.
 
 ## What the change does
 
-- **Schema-1 lineage between two server-made signatures gates nothing.** No
-  anomaly flag, no drift event, no trust-tier lineage condition, no
-  genesis-reseed guard; the reading is still reported (`lineage_status:
-  server_schema_1_ungated`, and `lineage_reading` on the trust-tier dict). A
-  drift alert raised earlier by such a lineage is cleared once. Caller-signed
-  (embodied) signatures keep gating as before.
+- **Schema-1 lineage with a server-made signature on either side gates
+  nothing:** no anomaly flag, no drift event, no trust-tier lineage condition,
+  no genesis-reseed guard, and no verification tier (a verification left with
+  no tier reports `checked: false`). The reading is still reported
+  (`lineage_status: server_schema_1_ungated`; `lineage_reading` on the
+  trust-tier dict; `reading`, never `similarity`, on a skipped verification
+  tier). A drift alert raised earlier by such a lineage is cleared once. A pair
+  of caller-signed (embodied) signatures keeps gating as before; callers cannot
+  claim the server's marker (`relational.agent_type = non_embodied`), which is
+  stripped from caller signatures.
 - **The anchor genesis is untouched.** No code path in this change writes
   `trajectory_genesis`. It stays immutable at tier 2 and above and is recreated
   only by the operator (`scripts/ops/rebaseline-genesis.sh`), so the open
@@ -130,8 +134,12 @@ synthetic smoothed AR(1) series.
 - **Schema 2 runs as a shadow** under `metadata.trajectory_behavioral_v2`:
   per axis, the mean of the last 20 behavioral readings and, once the agent has
   40 readings on it, the long-run spread; stamped with the instrument era. Its
-  own genesis is created once an axis has a full window and a spread, and is
-  archived and recreated when the era changes. Nothing reads the key to decide
+  own genesis is built from the axes with a full window and a spread *and* at
+  least a full window of readings counted since the shadow first saw the era
+  (behavioral histories can survive a restart in the JSON snapshot, so a
+  window stamped with a new era could otherwise hold old-era readings); it is
+  archived and recreated when the era changes. The long-run spread itself is
+  not reset at an era change, which can only widen it. Nothing reads the key to decide
   anything, and it writes no audit events. The check-in response reports it as
   `trajectory_identity.behavioral_lineage` with `gates: false`.
 - **Caller-supplied signatures are held to schema 1** at onboarding, check-in

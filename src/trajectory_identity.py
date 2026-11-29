@@ -521,10 +521,13 @@ def assess_lineage(
             "reason": None if similarity is not None else "insufficient_long_run_history",
             "gates": bool(V2_LINEAGE_GATES_ACTIVE and similarity is not None),
         }
-    if _server_made_schema_one(current) and _server_made_schema_one(genesis):
+    if _server_made_schema_one(current) or _server_made_schema_one(genesis):
         # The server's legacy producer reads the ODE state, whose narrow window
         # compared across instrument changes measures the re-tuning, not the
-        # agent (ledger row 55). Its reading is reported and gates nothing.
+        # agent (ledger row 55). A pair with a server-made side on either end
+        # (two server signatures, or one compared with a caller's) is reported
+        # and gates nothing. The marker cannot be claimed by a caller:
+        # caller_signature_dict strips it.
         return {
             "similarity": current.similarity(genesis),
             "comparable": True,
@@ -541,8 +544,9 @@ def assess_lineage(
 
 def _server_made_schema_one(sig: "TrajectorySignature") -> bool:
     """A schema-1 signature from the server's legacy behavioral producer, which
-    marks ``relational.agent_type`` as ``non_embodied``. Caller-signed
-    signatures (embodied runtimes) keep gating as before."""
+    marks ``relational.agent_type`` as ``non_embodied``. Callers cannot set the
+    marker (caller_signature_dict removes it), so a pair of caller-signed
+    signatures (embodied runtimes) keeps gating as before."""
     return sig.schema_version < 2 and (sig.relational or {}).get("agent_type") == "non_embodied"
 
 
@@ -743,14 +747,21 @@ async def seed_genesis_from_parent(
 def caller_signature_dict(data: Dict[str, Any]) -> Dict[str, Any]:
     """A caller-supplied signature, held to schema 1.
 
-    The schema and instrument stamp decide which signatures are compared at
-    all. Only the server's producer may set them; a caller that sent them
-    could make its own signature incomparable with the stored ones and so skip
-    lineage and verification.
+    The schema, the instrument stamp and the server-producer marker
+    (``relational.agent_type == "non_embodied"``) decide which signatures are
+    compared and whether lineage gates. Only the server's producer may set
+    them; a caller that sent them could skip lineage and verification.
     """
     cleaned = dict(data)
     for key in ("schema_version", "instrument", "unknown"):
         cleaned.pop(key, None)
+    # The server-producer marker decides whether lineage gates
+    # (_server_made_schema_one); a caller may not claim it.
+    relational = cleaned.get("relational")
+    if isinstance(relational, dict) and relational.get("agent_type") == "non_embodied":
+        relational = dict(relational)
+        relational.pop("agent_type")
+        cleaned["relational"] = relational
     return cleaned
 
 
@@ -1020,16 +1031,32 @@ BEHAVIORAL_SHADOW_KEY = "trajectory_behavioral_v2"
 _SHADOW_ARCHIVE_KEEP = 10
 
 
-def _ready_for_genesis(signature: "TrajectorySignature") -> bool:
-    """A schema-2 genesis needs one axis with a full window and a long-run
-    spread; a mean of a handful of readings (say, just after a restart, when
-    histories start empty) would anchor every later comparison to a transient."""
-    axes = (signature.attractor or {}).get("axes") or {}
-    return any(
-        (a.get("n") or 0) >= V2_WINDOW and a.get("long_run_sd")
-        for a in axes.values()
-        if isinstance(a, dict)
-    )
+def _genesis_axes(signature: "TrajectorySignature", era_start: Dict[str, Any]) -> Dict[str, Any]:
+    """The axes of ``signature`` fit to anchor a shadow genesis in its era.
+
+    An axis needs a full window, a long-run spread, and at least a full
+    window of readings taken since the shadow first saw this era
+    (``era_start``). Behavioral histories can survive a restart in the JSON
+    snapshot, so without the last condition a window stamped with a new era
+    could still hold readings from the old one and the genesis would anchor
+    the instrument change. A reading counter below its recorded start means
+    the axis restarted (history and baseline restart with it), so every reading
+    it holds is new. An axis with no counter is not eligible.
+    """
+    starts = (era_start or {}).get("readings") or {}
+    eligible = {}
+    for axis, a in ((signature.attractor or {}).get("axes") or {}).items():
+        if not isinstance(a, dict):
+            continue
+        if (a.get("n") or 0) < V2_WINDOW or not a.get("long_run_sd"):
+            continue
+        total, start = a.get("readings_total"), starts.get(axis)
+        if not isinstance(total, int) or not isinstance(start, int):
+            continue
+        since = total if total < start else total - start
+        if since >= V2_WINDOW:
+            eligible[axis] = a
+    return eligible
 
 
 async def update_behavioral_shadow(
@@ -1047,9 +1074,9 @@ async def update_behavioral_shadow(
     before it is allowed to gate (docs/analysis/trajectory-identity-replay-
     2026-11-29.md: a cross-agent control separates at about 0.74 on 10 agents).
 
-    The shadow genesis is created once an axis has a full window and a
-    long-run spread, and is archived and recreated when the instrument era
-    changes. Call this after update_current_signature, which writes back the
+    The shadow genesis is created from the axes that have a full window of
+    readings taken in the current era and a long-run spread (_genesis_axes),
+    and is archived and recreated when the instrument era changes. Call this after update_current_signature, which writes back the
     whole metadata dict it read and would otherwise overwrite this key.
     """
     try:
@@ -1066,6 +1093,22 @@ async def update_behavioral_shadow(
         shadow["current"] = signature.to_dict()
         shadow["updated_at"] = now
         result: Dict[str, Any] = {"schema_version": signature.schema_version, "gates": False}
+
+        # Where this era begins in each axis's reading count, recorded the
+        # first time the shadow sees the era (_genesis_axes).
+        era = (signature.instrument or {}).get("era")
+        era_start = shadow.get("era_start")
+        if not isinstance(era_start, dict) or era_start.get("era") != era:
+            era_start = {
+                "era": era,
+                "at": now,
+                "readings": {
+                    axis: a.get("readings_total")
+                    for axis, a in ((signature.attractor or {}).get("axes") or {}).items()
+                    if isinstance(a, dict) and isinstance(a.get("readings_total"), int)
+                },
+            }
+            shadow["era_start"] = era_start
 
         genesis_data = shadow.get("genesis")
         genesis = TrajectorySignature.from_dict(genesis_data) if genesis_data else None
@@ -1087,8 +1130,11 @@ async def update_behavioral_shadow(
                 genesis = None
 
         if genesis is None:
-            if _ready_for_genesis(signature):
-                shadow["genesis"] = signature.to_dict()
+            eligible = _genesis_axes(signature, era_start)
+            if eligible:
+                genesis_dict = signature.to_dict()
+                genesis_dict["attractor"] = dict(genesis_dict["attractor"] or {}, axes=eligible)
+                shadow["genesis"] = genesis_dict
                 shadow["genesis_at"] = now
                 result["status"] = "genesis_created"
             else:
@@ -1343,61 +1389,49 @@ async def verify_trajectory_identity(
             "tiers": {},
         }
 
-        # Tier 1: Coherence (compare to recent)
+        # Both tiers follow the lineage policy (assess_lineage): a pair that is
+        # not comparable, or whose reading may not gate, is skipped. An
+        # ungated reading is reported as `reading`, never as `similarity`,
+        # which callers feed into identity assurance.
         signature = TrajectorySignature.from_dict(caller_signature_dict(signature.to_dict()))
-        current_data = metadata.get("trajectory_current")
-        current = TrajectorySignature.from_dict(current_data) if current_data else None
-        if current is not None and not signature.comparability(current)[0]:
-            result["tiers"]["coherence"] = {
-                "skipped": True,
-                "reason": signature.comparability(current)[1],
-            }
-        elif current is not None:
-            coherence_sim = signature.similarity(current)
-            tier1_passed = coherence_sim >= coherence_threshold
-            result["tiers"]["coherence"] = {
-                "similarity": round(coherence_sim, 4),
-                "threshold": coherence_threshold,
-                "passed": tier1_passed,
-            }
-            if not tier1_passed:
-                result["verified"] = False
-        else:
-            result["tiers"]["coherence"] = {"skipped": True, "reason": "No current signature"}
 
+        def run_tier(stored_data, threshold, missing_reason):
+            if not stored_data:
+                return {"skipped": True, "reason": missing_reason}
+            lineage = assess_lineage(signature, TrajectorySignature.from_dict(stored_data))
+            if not lineage["comparable"] or not lineage["gates"]:
+                tier = {"skipped": True, "reason": lineage["reason"] or "ungated"}
+                if lineage["similarity"] is not None:
+                    tier["reading"] = round(lineage["similarity"], 4)
+                return tier
+            sim = lineage["similarity"]
+            return {"similarity": round(sim, 4), "threshold": threshold, "passed": sim >= threshold}
+
+        # Tier 1: Coherence (compare to recent)
+        result["tiers"]["coherence"] = run_tier(
+            metadata.get("trajectory_current"), coherence_threshold, "No current signature"
+        )
         # Tier 2: Lineage (compare to genesis)
-        genesis_data = metadata.get("trajectory_genesis")
-        genesis = TrajectorySignature.from_dict(genesis_data) if genesis_data else None
-        if genesis is not None and not signature.comparability(genesis)[0]:
-            result["tiers"]["lineage"] = {
-                "skipped": True,
-                "reason": signature.comparability(genesis)[1],
-            }
-        elif genesis is not None:
-            lineage_sim = signature.similarity(genesis)
-            tier2_passed = lineage_sim >= lineage_threshold
-            result["tiers"]["lineage"] = {
-                "similarity": round(lineage_sim, 4),
-                "threshold": lineage_threshold,
-                "passed": tier2_passed,
-            }
-            if not tier2_passed:
-                result["verified"] = False
-        else:
-            result["tiers"]["lineage"] = {"skipped": True, "reason": "No genesis signature"}
+        result["tiers"]["lineage"] = run_tier(
+            metadata.get("trajectory_genesis"), lineage_threshold, "No genesis signature"
+        )
+        if any(t.get("passed") is False for t in result["tiers"].values()):
+            result["verified"] = False
 
-        # A stored signature of another schema or era cannot be compared with
-        # this one. When that left no tier to run, nothing was verified:
-        # report `checked: False` and `verified: None` rather than a pass.
+        # When every stored signature was incomparable or its reading may not
+        # gate, no tier ran and nothing was verified: report `checked: False`
+        # and `verified: None` rather than a pass.
         tiers_run = [v for v in result["tiers"].values() if isinstance(v, dict) and "passed" in v]
         incomparable = [
             v for v in result["tiers"].values()
-            if isinstance(v, dict) and v.get("reason") in ("schema_version_differs", "instrument_era_differs")
+            if isinstance(v, dict) and v.get("skipped") and v.get("reason") not in (
+                "No current signature", "No genesis signature",
+            )
         ]
         if not tiers_run and incomparable:
             result["verified"] = None
             result["checked"] = False
-            result["warning"] = "Trajectory signature not comparable with the stored signatures"
+            result["warning"] = "No stored signature could be compared with this one under the lineage policy"
             return result
         result["checked"] = bool(tiers_run)
 
