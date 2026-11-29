@@ -574,6 +574,25 @@ def _attach_store_response_hints(response: dict[str, Any], state: _KnowledgeStor
         )
 
 
+_BROAD_CONSOLIDATION_META_TAGS = frozenset({
+    "dogfood",
+    "dogfooding",
+    "detection",
+    "triage",
+    "auto-filed",
+    "for-future-agents",
+    "unitares",
+    "cirwel-unitares",
+    "bug",
+    "bug-found",
+    "note",
+    "insight",
+    "observation",
+    "improvement",
+    "question",
+})
+
+
 def _attach_store_related_discoveries(response: dict[str, Any], state: _KnowledgeStoreState) -> None:
     if not state.similar_discoveries:
         return
@@ -581,18 +600,48 @@ def _attach_store_related_discoveries(response: dict[str, Any], state: _Knowledg
     open_similar = [item for item in state.similar if item.status == "open"]
     if len(open_similar) < 3:
         return
-    unique_agents = {item.agent_id for item in open_similar}
+
+    from src.knowledge_graph import normalize_tags
+    from src.kg_synthesis_schedule import hint_topics, record_consolidation_hint
+    from src.mcp_handlers.knowledge.synthesis import is_semantic_topic_tag
+
+    own_specific = [
+        tag
+        for tag in normalize_tags(list(state.discovery.tags or []))
+        if is_semantic_topic_tag(tag) and tag not in _BROAD_CONSOLIDATION_META_TAGS
+    ]
+    matching_by_tag = {
+        tag: [
+            item
+            for item in open_similar
+            if tag in set(normalize_tags(list(item.tags or [])))
+        ]
+        for tag in own_specific
+    }
+    dense_topics = sorted(
+        (
+            (tag, members)
+            for tag, members in matching_by_tag.items()
+            if len(members) >= 3
+        ),
+        key=lambda kv: (-len(kv[1]), kv[0]),
+    )
+    if not dense_topics:
+        return
+
+    top_tag, top_members = dense_topics[0]
+    unique_agents = {item.agent_id for item in top_members if item.agent_id}
+    agent_count = max(1, len(unique_agents))
     response["consolidation_hint"] = (
-        f"This issue has been found {len(open_similar)} times by "
-        f"{len(unique_agents)} agent(s), all still open. Consider superseding "
-        "older entries or resolving them."
+        f"{len(top_members)} other open discoveries from {agent_count} agent(s) "
+        f"share topic tag '{top_tag}' (excluding this new entry). Inspect "
+        "related_discoveries; only supersede or resolve an entry if it "
+        "describes the exact same underlying issue."
     )
     # The scheduled synthesis pass rolls these topics up next
     # (src/kg_synthesis_schedule.py); before it, the hint went nowhere.
-    from src.kg_synthesis_schedule import hint_topics, record_consolidation_hint
-
     record_consolidation_hint(
-        hint_topics(state.discovery.tags, (item.tags for item in open_similar)),
+        hint_topics(state.discovery.tags, (item.tags for item in top_members)),
         discovery_id=state.discovery.id,
     )
 

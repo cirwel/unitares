@@ -330,7 +330,24 @@ class KnowledgeGraphAGESearchMixin:
 
         db = await self._get_db()
         if not await db.graph_available():
-            # Fallback to single-node chain
+            if hasattr(db, "kg_get_response_chain"):
+                sql_chain = await db.kg_get_response_chain(
+                    discovery_id,
+                    max_depth=max_depth,
+                    limit=query_limit,
+                    offset=offset,
+                )
+                if (
+                    isinstance(sql_chain, tuple)
+                    and len(sql_chain) == 2
+                    and isinstance(sql_chain[0], bool)
+                    and isinstance(sql_chain[1], list)
+                ):
+                    root_exists, sql_rows = sql_chain
+                    if root_exists:
+                        return [self._dict_to_discovery(r) for r in sql_rows]
+                    return []
+            # Fallback to single-node chain for mocked backends without SQL chain
             if offset:
                 return []
             root = await self.get_discovery(discovery_id)
@@ -376,6 +393,35 @@ class KnowledgeGraphAGESearchMixin:
                             "retry later"
                         )
                     await conn.execute("SET LOCAL statement_timeout = '2000ms'")
+                    # Canonical SQL recursive traversal runs in ~2ms via
+                    # response_to_id, avoiding Apache AGE 1.7 variable-length
+                    # path timeouts (>2000ms on multi-thousand-vertex graphs).
+                    # Fall through to AGE Cypher only when SQL lacks the root
+                    # (AGE-only orphan vertex) or db is a mocked AGE test double.
+                    if hasattr(db, "kg_get_response_chain"):
+                        sql_chain = await db.kg_get_response_chain(
+                            discovery_id,
+                            max_depth=max_depth,
+                            limit=query_limit,
+                            offset=offset,
+                            conn=conn,
+                        )
+                        if (
+                            isinstance(sql_chain, tuple)
+                            and len(sql_chain) == 2
+                            and isinstance(sql_chain[0], bool)
+                            and isinstance(sql_chain[1], list)
+                        ):
+                            root_exists, sql_rows = sql_chain
+                            if root_exists:
+                                return [self._dict_to_discovery(r) for r in sql_rows]
+                            age_root = await db.graph_query(
+                                "MATCH (root:Discovery {id: ${discovery_id}}) RETURN root.id",
+                                {"discovery_id": discovery_id},
+                                conn=conn,
+                            )
+                            if not age_root:
+                                return []
                     rows = await db.graph_query(cypher, params, conn=conn)
         finally:
             _response_chain_query_slots.release()
@@ -703,6 +749,7 @@ class KnowledgeGraphAGESearchMixin:
             status=d.get("status", "open"),
             related_to=d.get("related_to", []),
             response_to=response_to,
+            responses_from=d.get("responses_from", []),
             references_files=d.get("references_files", []),
             resolved_at=d.get("resolved_at"),
             updated_at=d.get("updated_at"),
@@ -825,17 +872,33 @@ class KnowledgeGraphAGESearchMixin:
                 }
                 return sql_stats
 
+        cold_filter = (
+            ""
+            if including_cold
+            else " WHERE coalesce(d.status, '') <> 'cold'"
+        )
+
         # Collect agent_ids (single column - AGE handles this fine)
-        cypher = "MATCH (d:Discovery) RETURN collect(d.agent_id)"
+        cypher = f"MATCH (d:Discovery){cold_filter} RETURN collect(d.agent_id)"
         result = await db.graph_query(cypher, {})
         agents = result[0] if result and isinstance(result[0], list) else []
-        by_agent = dict(Counter(a for a in agents if a))
+        by_agent = dict(
+            sorted(
+                Counter(a for a in agents if a).items(),
+                key=lambda kv: (-kv[1], str(kv[0])),
+            )
+        )
         
         # Collect types
-        cypher = "MATCH (d:Discovery) RETURN collect(d.type)"
+        cypher = f"MATCH (d:Discovery){cold_filter} RETURN collect(d.type)"
         result = await db.graph_query(cypher, {})
         types = result[0] if result and isinstance(result[0], list) else []
-        by_type = dict(Counter(t for t in types if t))
+        by_type = dict(
+            sorted(
+                Counter(t for t in types if t).items(),
+                key=lambda kv: (-kv[1], str(kv[0])),
+            )
+        )
         
         # Collect statuses
         cypher = "MATCH (d:Discovery) RETURN collect(d.status)"

@@ -201,6 +201,30 @@ class KnowledgeGraphPostgres:
             return self._dict_to_discovery(row)
         return None
 
+    async def get_response_chain(
+        self,
+        discovery_id: str,
+        max_depth: int = 10,
+        limit: int = 100,
+        offset: int = 0,
+        lookahead: bool = False,
+    ) -> List[DiscoveryNode]:
+        """Traverse replies pointing to ``discovery_id`` via canonical SQL."""
+        max_depth = max(1, min(int(max_depth), 32))
+        limit = max(1, min(int(limit), 200))
+        offset = max(0, min(int(offset), 10_000))
+        query_limit = limit + int(bool(lookahead))
+        db = await self._get_db()
+        root_exists, rows = await db.kg_get_response_chain(
+            discovery_id,
+            max_depth=max_depth,
+            limit=query_limit,
+            offset=offset,
+        )
+        if not root_exists:
+            return []
+        return [self._dict_to_discovery(r) for r in rows]
+
     async def update_discovery_status(
         self,
         discovery_id: str,
@@ -259,8 +283,16 @@ class KnowledgeGraphPostgres:
             RETURNING id
         """
 
+        from src.knowledge_notices import proven_recipient, set_notice_actor
+
+        actor = proven_recipient()
         async with db.acquire() as conn:
-            result = await conn.fetchval(query, *params)
+            if actor:
+                async with conn.transaction():
+                    await set_notice_actor(conn, actor)
+                    result = await conn.fetchval(query, *params)
+            else:
+                result = await conn.fetchval(query, *params)
         return result is not None
 
     async def get_stats(
@@ -303,6 +335,7 @@ class KnowledgeGraphPostgres:
                 SELECT agent_id, COUNT(*) as count
                 FROM knowledge.discoveries{where_sql}
                 GROUP BY agent_id
+                ORDER BY count DESC, agent_id ASC
                 """,
                 *params,
             )
@@ -312,6 +345,7 @@ class KnowledgeGraphPostgres:
                 SELECT type, COUNT(*) as count
                 FROM knowledge.discoveries{where_sql}
                 GROUP BY type
+                ORDER BY count DESC, type ASC
                 """,
                 *params,
             )
@@ -321,6 +355,7 @@ class KnowledgeGraphPostgres:
                 SELECT status, COUNT(*) as count
                 FROM knowledge.discoveries{where_sql}
                 GROUP BY status
+                ORDER BY count DESC, status ASC
                 """,
                 *params,
             )
@@ -466,6 +501,7 @@ class KnowledgeGraphPostgres:
             status=d.get('status', 'open'),
             related_to=d.get('related_to', []),
             response_to=response_to,
+            responses_from=d.get('responses_from', []),
             references_files=d.get('references_files', []),
             resolved_at=d.get('resolved_at'),
             updated_at=d.get('updated_at'),
