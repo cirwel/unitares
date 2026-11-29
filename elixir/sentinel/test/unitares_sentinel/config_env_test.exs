@@ -164,6 +164,7 @@ defmodule UnitaresSentinel.ConfigEnvTest do
     System.delete_env(@pool_size_var)
     base = read_base_config()
     assert base[:unitares_sentinel][:pool_size] == 4
+    assert base[:unitares_sentinel][:poller_tick_timeout_ms] == 45_000
     assert base[:logger][:level] == :info
 
     System.put_env(@pool_size_var, "6")

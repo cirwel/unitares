@@ -24,7 +24,8 @@ defmodule UnitaresSentinel.ForcedReleasePoller do
   `resident:/sentinel_cycle`, matching Python `SentinelAgent.run_cycle/1`.
   Advisory outcomes never gate polling, findings emission, or cursor advance.
 
-  The runtime tick body runs inside a `Task` with a 30s budget by default.
+  The runtime tick body runs inside a `Task` with a 45s budget by default
+  (25s DB poll + up to 15s of bounded finding deliveries + 5s headroom).
   This is the BEAM-side replacement for Python's anyio/asyncio escape hatch:
   no anyio loop exists here, but the cycle still gets a hard runtime bound.
 
@@ -75,12 +76,13 @@ defmodule UnitaresSentinel.ForcedReleasePoller do
 
   # Undelivered alarms carried to the next tick (see run_runtime_tick/1).
   @max_pending_alarms 200
-  # At the 3s findings timeout, 5 stalled POSTs cost 15s of the 30s tick.
+  # At the 3s findings timeout, 5 stalled POSTs cost 15s of the 45s tick.
   @max_deliveries_per_tick 5
   @max_consecutive_failures_before_alarm 3
   @default_http_timeout_ms 8_000
-  # Aligned inside poller_tick_timeout_ms (30s) so the 3-query poll snapshot
-  # stops timing out prematurely at Postgrex's 15s default under host load.
+  # Aligned with poller_tick_timeout_ms (45s): 25s DB budget + 15s max
+  # finding deliveries (5 * 3s) + 5s headroom, avoiding both Postgrex's 15s
+  # default timeout and premature tick kills under slow DB + findings load.
   @db_query_timeout_ms 25_000
 
   alias UnitaresSentinel.{
@@ -635,7 +637,7 @@ defmodule UnitaresSentinel.ForcedReleasePoller do
         Keyword.get(
           opts,
           :tick_timeout_ms,
-          Application.get_env(:unitares_sentinel, :poller_tick_timeout_ms, 30_000)
+          Application.get_env(:unitares_sentinel, :poller_tick_timeout_ms, 45_000)
         ),
       # v0.1.3 §C2 tick-skip guard. Under self-scheduling (next :tick is
       # only enqueued AFTER the current tick returns), this flag will never
