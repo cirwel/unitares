@@ -121,10 +121,11 @@ _CIRS_DISPATCHERS = {
     # Routed here but NOT in CirsProtocolParams.protocol, so validate_params
     # refuses them before dispatch on every transport: unreachable through this
     # tool, and listed in docs/operations/dormant-capability-registry.md as
-    # "verify before cut". They are still emitted internally — cirs/hooks.py
-    # calls storage._emit_resonance_alert / _emit_stability_restored directly,
-    # never these handlers. Do not name them in a recovery hint (#2165) and do
-    # not source the telemetry vocabulary from them; see _VALIDATED_PROTOCOLS.
+    # KEEP-DORMANT. Check-in resonance transitions write to their buffer only
+    # when UNITARES_CIRS_RESONANCE_BUFFER=1 (default 0) — cirs/hooks.py calls
+    # storage._emit_resonance_alert / _emit_stability_restored directly, never
+    # these handlers. Do not name them in a recovery hint (#2165) and do not
+    # source the telemetry vocabulary from them; see _VALIDATED_PROTOCOLS.
     "resonance_alert": handle_resonance_alert,
     "stability_restored": handle_stability_restored,
 }

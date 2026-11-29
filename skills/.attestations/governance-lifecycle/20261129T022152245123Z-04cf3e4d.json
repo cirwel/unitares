@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-lifecycle",
-  "verified_at": "2026-11-29T02:10:43Z",
+  "verified_at": "2026-11-29T02:21:52Z",
   "verified_date": "2026-11-29",
-  "verifier": "gemini-4-carbon (verified monitor_decision CIRS hard_block cause attribution, governance_monitor warmup resonance exemption, and verdicts-and-margin oscillation note)",
+  "verifier": "gemini-4-carbon (verified monitor_decision CIRS hard_block cause attribution, governance_monitor cirs_block-scoped warmup resonance exemption, and verdicts-and-margin oscillation note)",
   "source_digests": {
     "unitares/commands/closeout.md": "a295890758851260",
     "unitares/skills/governance-lifecycle/references/checkpoints-and-envelopes.md": "a588eb5c328faed2",
@@ -16,7 +16,7 @@
     "unitares/src/db/mixins/identity.py": "7cbdbbcdde69f729",
     "unitares/src/dialectic_reviewed_work.py": "0c670806a8acabce",
     "unitares/src/eisv/adapter.py": "8fb7c3a47b9271fa",
-    "unitares/src/governance_monitor.py": "b437d1732b1a99f9",
+    "unitares/src/governance_monitor.py": "c237ec04ad8bc464",
     "unitares/src/interface_contract.py": "e6bcf8522123b631",
     "unitares/src/mcp_handlers/admin/handlers.py": "7f25c489f503ad22",
     "unitares/src/mcp_handlers/core.py": "4b908f81231708a4",

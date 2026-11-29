@@ -100,6 +100,40 @@ class TestNeverSuppresses:
         assert out["action"] == "pause"
         assert "warmup_structural_suppressed" not in out
 
+    @pytest.mark.parametrize(
+        ("sub_fn", "expected_sub"),
+        [
+            (lambda s: setattr(s, "void_active", True), "void_pause"),
+            (lambda s: setattr(s, "coherence", 0.35), "coherence_pause"),
+            (lambda s: setattr(s, "I", 0.40), "basin_pause"),
+        ],
+    )
+    def test_resonant_non_cirs_structural_pauses_remain_suppressible(self, sub_fn, expected_sub):
+        """A restored resonant governor state must NOT defeat warmup grace on
+        cold-ODE void_pause, coherence_pause, or basin_pause when response_tier
+        is not hard_block."""
+        from types import SimpleNamespace
+        from src.cirs import OscillationState
+        from src.monitor_decision import make_decision
+
+        m = _mon(); _baseline_safe(m); m._process_local_updates = 1
+        state = SimpleNamespace(
+            E=0.7, I=0.8, S=0.1, V=0.0, coherence=0.50, void_active=False,
+            coherence_history=[], risk_history=[],
+        )
+        sub_fn(state)
+        osc = OscillationState(oi=0.5, flips=4, resonant=True, trigger="flips")
+        decision = make_decision(
+            state, 0.25, unitares_verdict="safe",
+            response_tier="safe", oscillation_state=osc, cirs_result=None,
+        )
+        assert decision["sub_action"] == expected_sub
+        assert "cirs_resonance" in decision["hard_stop_provenance"]["independent_hard_stops"]
+        with patch("src.governance_monitor.audit_logger.log_warmup_structural_suppressed"):
+            out = m._maybe_warmup_structural_suppress(decision)
+        assert out["action"] == "proceed"
+        assert out["warmup_structural_suppressed"] is True
+
     def test_risk_pause_not_in_suppressible_set(self):
         m = _mon(); _baseline_safe(m); m._process_local_updates = 1
         out = m._maybe_warmup_structural_suppress(_struct_pause("risk_pause", "risk"))
