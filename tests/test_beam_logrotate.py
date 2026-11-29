@@ -9,6 +9,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -242,6 +243,79 @@ def test_lock_error_exits_nonzero_and_stale_locks_are_reclaimed(tmp_path):
     assert log.stat().st_size == 0
     assert (stale_dir / "unitares-sentinel-beam.log.1.gz").is_file()
     assert not stale_lock.exists()
+
+    # Dead PID lock is reclaimed immediately without waiting for LOCK_STALE_SECONDS.
+    dead_proc = subprocess.Popen(["/bin/sh", "-c", "exit 0"])
+    dead_proc.wait()
+    dead_dir = tmp_path / "dead-pid"
+    dead_dir.mkdir()
+    dead_log = dead_dir / "unitares-sentinel-beam.log"
+    dead_log.write_text("d" * 120, encoding="utf-8")
+    dead_lock = dead_dir / ".rotate-beam-logs.lock"
+    dead_lock.mkdir()
+    (dead_lock / "pid").write_text(f"{dead_proc.pid}\n", encoding="utf-8")
+
+    dead_res = _run(dead_dir, max_bytes=50, keep=2)
+    assert dead_res.returncode == 0, dead_res.stderr + dead_res.stdout
+    assert dead_log.stat().st_size == 0
+    assert (dead_dir / "unitares-sentinel-beam.log.1.gz").is_file()
+    assert not dead_lock.exists()
+
+    # Aged lock whose PID belongs to an unrelated live process (not
+    # rotate-beam-logs) is treated as PID reuse and reclaimed.
+    reused_proc = subprocess.Popen(["sleep", "60"])
+    try:
+        reused_dir = tmp_path / "reused-pid"
+        reused_dir.mkdir()
+        reused_log = reused_dir / "unitares-sentinel-beam.log"
+        reused_log.write_text("r" * 120, encoding="utf-8")
+        reused_lock = reused_dir / ".rotate-beam-logs.lock"
+        reused_lock.mkdir()
+        (reused_lock / "pid").write_text(f"{reused_proc.pid}\n", encoding="utf-8")
+        os.utime(reused_lock, (old_ts, old_ts))
+
+        reused_res = _run(reused_dir, max_bytes=50, keep=2)
+        assert reused_res.returncode == 0, reused_res.stderr + reused_res.stdout
+        assert reused_log.stat().st_size == 0
+        assert (reused_dir / "unitares-sentinel-beam.log.1.gz").is_file()
+        assert not reused_lock.exists()
+    finally:
+        reused_proc.terminate()
+        reused_proc.wait()
+
+    # Aged lock whose PID is still a live rotate-beam-logs process must NOT be
+    # reclaimed (e.g. after machine sleep or slow disk I/O).
+    slow_holder = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)", "rotate-beam-logs.sh"]
+    )
+    try:
+        slow_dir = tmp_path / "slow-holder"
+        slow_dir.mkdir()
+        slow_log = slow_dir / "unitares-sentinel-beam.log"
+        slow_payload = "s" * 120
+        slow_log.write_text(slow_payload, encoding="utf-8")
+        slow_lock = slow_dir / ".rotate-beam-logs.lock"
+        slow_lock.mkdir()
+        (slow_lock / "pid").write_text(f"{slow_holder.pid}\n", encoding="utf-8")
+        os.utime(slow_lock, (old_ts, old_ts))
+
+        slow_res = _run(slow_dir, max_bytes=50, keep=2)
+        assert slow_res.returncode == 0
+        assert "already running" in slow_res.stderr
+        assert slow_lock.is_dir()
+        assert slow_log.read_text(encoding="utf-8") == slow_payload
+        assert not (slow_dir / "unitares-sentinel-beam.log.1.gz").exists()
+    finally:
+        slow_holder.terminate()
+        slow_holder.wait()
+
+    # LOCK_STALE_SECONDS below the 60s floor is rejected (cannot disable locking).
+    for bad_val in ("0", "59", "abc"):
+        env = os.environ.copy()
+        env.update(LOG_DIR=str(tmp_path), MAX_BYTES="50", KEEP="2", LOCK_STALE_SECONDS=bad_val)
+        bad_res = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False)
+        assert bad_res.returncode == 2
+        assert "invalid LOCK_STALE_SECONDS" in bad_res.stderr
 
 
 def test_partial_recovery_failure_stops_before_newer_pending_and_live_log(tmp_path):

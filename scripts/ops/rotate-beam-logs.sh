@@ -45,8 +45,12 @@ case "$KEEP" in
   ''|*[!0-9]*) echo "invalid KEEP: $KEEP (expected non-negative integer)" >&2; exit 2 ;;
 esac
 case "$LOCK_STALE_SECONDS" in
-  ''|*[!0-9]*) echo "invalid LOCK_STALE_SECONDS: $LOCK_STALE_SECONDS (expected non-negative integer)" >&2; exit 2 ;;
+  ''|*[!0-9]*) echo "invalid LOCK_STALE_SECONDS: $LOCK_STALE_SECONDS (expected integer >= 60)" >&2; exit 2 ;;
 esac
+if [ "$LOCK_STALE_SECONDS" -lt 60 ]; then
+  echo "invalid LOCK_STALE_SECONDS: $LOCK_STALE_SECONDS (expected integer >= 60)" >&2
+  exit 2
+fi
 
 LOG_NAMES=(
   "unitares-sentinel-beam.log"
@@ -84,7 +88,10 @@ release_lock() {
     rm -rf "$RECLAIM_DIR"
   fi
   if [ -n "$LOCK_DIR" ]; then
-    rm -rf "$LOCK_DIR"
+    # Only remove the lock directory if our own PID still owns it.
+    if [ -f "$LOCK_DIR/pid" ] && [ "$(cat "$LOCK_DIR/pid" 2>/dev/null || true)" = "$$" ]; then
+      rm -rf "$LOCK_DIR"
+    fi
   fi
 }
 
@@ -112,7 +119,21 @@ lock_is_stale() {
   if ! kill -0 "$holder_pid" 2>/dev/null; then
     return 0
   fi
-  [ "$age" -ge "$LOCK_STALE_SECONDS" ]
+  if [ "$age" -lt "$LOCK_STALE_SECONDS" ]; then
+    return 1
+  fi
+  # Past LOCK_STALE_SECONDS with a live PID: only treat as stale when the PID
+  # was reused by an unrelated process, never while rotate-beam-logs.sh itself
+  # is still running (e.g. after machine sleep or slow I/O).
+  local cmd=""
+  if cmd="$(ps -p "$holder_pid" -o args= 2>/dev/null)"; then
+    case "$cmd" in
+      *rotate-beam-logs*) return 1 ;;
+      '') ! kill -0 "$holder_pid" 2>/dev/null; return $? ;;
+      *) return 0 ;;
+    esac
+  fi
+  ! kill -0 "$holder_pid" 2>/dev/null
 }
 
 # Return codes:
@@ -125,7 +146,9 @@ acquire_lock() {
     LOCK_DIR="$target"
     trap release_lock EXIT
     if ! printf '%s\n' "$$" > "$LOCK_DIR/pid"; then
-      echo "ERROR: failed to write pid into $LOCK_DIR" >&2
+      rm -rf "$LOCK_DIR"
+      LOCK_DIR=""
+      echo "ERROR: failed to write pid into $target" >&2
       return 2
     fi
     return 0
@@ -185,7 +208,9 @@ acquire_lock() {
   if mkdir "$target" 2>/dev/null; then
     LOCK_DIR="$target"
     if ! printf '%s\n' "$$" > "$LOCK_DIR/pid"; then
-      echo "ERROR: failed to write pid into $LOCK_DIR" >&2
+      rm -rf "$LOCK_DIR"
+      LOCK_DIR=""
+      echo "ERROR: failed to write pid into $target" >&2
       return 2
     fi
     rm -rf "$RECLAIM_DIR"
