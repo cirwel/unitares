@@ -124,6 +124,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         self._embedding_refresh_running: set[str] = set()
         self._embedding_refresh_again: set[str] = set()
         self._pgvector_available_cached: Optional[bool] = None
+        self._pgvector_unavailable_until: float = 0.0
 
     @staticmethod
     def _parse_optional_datetime(value: Any) -> Optional[datetime]:

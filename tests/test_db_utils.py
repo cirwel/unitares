@@ -37,10 +37,32 @@ _DEFAULT_TEST_DB = (
 )
 TEST_DB_URL = (
     os.getenv("UNITARES_TEST_DB_URL")
-    or os.getenv("TEST_DB_URL")
     or f"postgresql://postgres:postgres@localhost:5432/{_DEFAULT_TEST_DB}"
 )
 _SCHEMA_READY = False
+
+
+def _extract_db_name(db_name_or_url: str) -> str:
+    raw = (db_name_or_url or "").strip()
+    if "://" in raw:
+        parsed = urlsplit(raw)
+        return parsed.path.lstrip("/")
+    return raw.split("?", 1)[0].strip("/")
+
+
+def _assert_safe_test_db_name(db_name_or_url: str) -> str:
+    """Refuse live-DB bootstrap or TRUNCATE unless database is governance_test*."""
+    db_name = _extract_db_name(db_name_or_url)
+    if not db_name or db_name == "governance" or not db_name.startswith("governance_test"):
+        raise RuntimeError(
+            f"Refusing live-DB test operation against unsafe database {db_name!r} "
+            f"(from {db_name_or_url!r}); database name must start with "
+            "'governance_test' and must never be 'governance'."
+        )
+    return db_name
+
+
+_assert_safe_test_db_name(TEST_DB_URL)
 
 _LOCK_GUARD = threading.RLock()
 # Map lock_path -> (owner_pid, fd, depth)
@@ -48,8 +70,7 @@ _LOCK_HOLDERS: dict[str, tuple[int, int, int]] = {}
 
 
 def _lock_path_for_db_url(db_url: str) -> Path:
-    parsed = urlsplit(db_url or "")
-    raw_name = parsed.path.lstrip("/") or "governance_test"
+    raw_name = _extract_db_name(db_url) or "governance_test"
     safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", raw_name) or "governance_test"
     return Path("/tmp") / f"unitares-test-db-{safe_name}.lock"
 
@@ -250,11 +271,14 @@ async def ensure_test_database_schema() -> None:
     if asyncpg is None:
         raise ImportError("asyncpg is required for test DB bootstrap. pip install asyncpg")
 
+    _assert_safe_test_db_name(TEST_DB_URL)
     with test_db_lock():
         if _SCHEMA_READY:
             return
         conn = await asyncpg.connect(TEST_DB_URL, timeout=5)
         try:
+            connected_db = await conn.fetchval("SELECT current_database()")
+            _assert_safe_test_db_name(str(connected_db or ""))
             has_core_schema = await conn.fetchval(
                 "SELECT EXISTS(SELECT 1 FROM information_schema.schemata WHERE schema_name = 'core')"
             )
@@ -389,7 +413,12 @@ async def truncate_test_tables(conn, *, attempts: int = 3) -> None:
     statement was the other side. Printing it means the next one is
     actionable even if it never reproduces locally.
     """
+    _assert_safe_test_db_name(TEST_DB_URL)
     with test_db_lock():
+        fetchval = getattr(conn, "fetchval", None)
+        if callable(fetchval):
+            connected_db = await fetchval("SELECT current_database()")
+            _assert_safe_test_db_name(str(connected_db or ""))
         for attempt in range(1, attempts + 1):
             try:
                 await conn.execute(TRUNCATE_SQL)

@@ -157,6 +157,57 @@ def test_request_touches_live_postgres_skips_pure_unit_tests():
     assert _request_touches_live_postgres(live_request) is True
 
 
+@pytest.mark.asyncio
+async def test_safe_test_db_allowlist_rejects_production_or_governance(monkeypatch):
+    from tests import test_db_utils
+
+    for bad in (
+        "governance",
+        "production",
+        "postgresql://postgres:postgres@localhost:5432/governance",
+        "postgresql://postgres:postgres@localhost:5432/production",
+        "",
+    ):
+        with pytest.raises(RuntimeError, match="Refusing live-DB test operation"):
+            test_db_utils._assert_safe_test_db_name(bad)
+
+    assert test_db_utils._assert_safe_test_db_name("governance_test") == "governance_test"
+    assert (
+        test_db_utils._assert_safe_test_db_name(
+            "postgresql://postgres:postgres@localhost:5432/governance_test_gw1"
+        )
+        == "governance_test_gw1"
+    )
+
+    # Module import itself fails closed when POSTGRES_TEST_DB=governance or
+    # UNITARES_TEST_DB_URL points at a non-test database.
+    for env_override in (
+        {"POSTGRES_TEST_DB": "governance"},
+        {"UNITARES_TEST_DB_URL": "postgresql://postgres:postgres@localhost:5432/production"},
+    ):
+        env = dict(os.environ)
+        env.pop("UNITARES_TEST_DB_URL", None)
+        env.pop("POSTGRES_TEST_DB", None)
+        env.update(env_override)
+        proc = subprocess.run(
+            [sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import tests.test_db_utils", str(PROJECT_ROOT)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+        assert proc.returncode != 0
+        assert "Refusing live-DB test operation" in proc.stderr
+
+    # truncate_test_tables also verifies current_database() on the live conn
+    unsafe_conn = AsyncMock()
+    unsafe_conn.fetchval = AsyncMock(return_value="governance")
+    unsafe_conn.execute = AsyncMock()
+    with pytest.raises(RuntimeError, match="Refusing live-DB test operation"):
+        await test_db_utils.truncate_test_tables(unsafe_conn)
+    unsafe_conn.execute.assert_not_awaited()
+
+
 # ============================================================================
 # 2. PostgresBackend._ensure_pool busy-pool guard & timeout hierarchy
 # ============================================================================
@@ -225,6 +276,63 @@ async def test_ensure_pool_keeps_pool_on_probe_timeout_when_saturated():
     assert result is saturated_pool
     assert backend._pool is saturated_pool
     saturated_pool.close.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ensure_pool_bounds_busy_skips_and_recreates_on_third_consecutive_wedge():
+    from src.db.executor_pool import ExecutorPool
+    from src.db.postgres_backend import MAX_BUSY_POOL_CHECK_SKIPS, PostgresBackend
+
+    assert MAX_BUSY_POOL_CHECK_SKIPS == 2
+
+    backend = PostgresBackend()
+    wedged_pool = MagicMock()
+    wedged_pool._closed = False
+    wedged_pool.get_size = MagicMock(return_value=25)
+    wedged_pool.get_idle_size = MagicMock(return_value=0)
+    wedged_pool.get_max_size = MagicMock(return_value=25)
+    wedged_pool.close = AsyncMock()
+
+    class _TimedOutAcquire:
+        async def __aenter__(self):
+            raise asyncio.TimeoutError()
+
+        async def __aexit__(self, *exc):
+            return False
+
+    wedged_pool.acquire = MagicMock(return_value=_TimedOutAcquire())
+    backend._pool = wedged_pool
+
+    # 1st and 2nd consecutive 60s busy intervals skip destruction
+    backend._last_pool_check = 0.0
+    assert await backend._ensure_pool() is wedged_pool
+    assert backend._consecutive_busy_pool_checks == 1
+    wedged_pool.acquire.assert_not_called()
+
+    backend._last_pool_check = 0.0
+    assert await backend._ensure_pool() is wedged_pool
+    assert backend._consecutive_busy_pool_checks == 2
+    wedged_pool.acquire.assert_not_called()
+
+    # 3rd consecutive busy interval (~180s continuous 0-idle wedge) forces the
+    # active probe and destroys/recreates the wedged pool on TimeoutError!
+    backend._last_pool_check = 0.0
+    fresh_raw = MagicMock()
+    fresh_raw._closed = False
+    fresh_raw.close = AsyncMock()
+    replacement = None
+    try:
+        with patch("asyncpg.create_pool", new_callable=AsyncMock, return_value=fresh_raw) as create_pool:
+            replacement = await backend._ensure_pool()
+            create_pool.assert_awaited_once()
+        assert wedged_pool.acquire.call_count == 1
+        wedged_pool.close.assert_awaited_once()
+        assert isinstance(replacement, ExecutorPool)
+        assert replacement is not wedged_pool
+        assert backend._consecutive_busy_pool_checks == 0
+    finally:
+        if replacement is not None:
+            await replacement.close()
 
 
 # ============================================================================
@@ -565,11 +673,13 @@ async def test_state_list_summaries_and_list_agents_full_metrics_parity():
 
     summary_records = await _StubStateDB().get_latest_agent_list_summaries(["page-agent"])
     assert len(summary_records) == 1
+    assert "jsonb_each" in fetched_calls[0][0]
     assert "jsonb_object_agg" in fetched_calls[0][0]
     assert _persisted_state_metrics(summary_records[0]) == _persisted_state_metrics(full_record)
 
-    # Verify _list_agents_full requests summaries only for page + unresolved-health
-    # observed rows, skipping off-page ghosts and off-page resolved-health rows.
+    # Verify exact pre-pagination by_health parity (including off-page rows and
+    # summary_only=True) when meta.health_status is stale "healthy" while
+    # persisted state_json.health_status is "critical".
     def _meta(label, updates, last_delta_min, health):
         ts = (now - timedelta(minutes=last_delta_min)).isoformat()
         return SimpleNamespace(
@@ -591,6 +701,28 @@ async def test_state_list_summaries_and_list_agents_full_metrics_parity():
             paused_at=None,
         )
 
+    offpage_critical_record = AgentStateRecord(
+        state_id=2,
+        identity_id=11,
+        agent_id="offpage-stale",
+        recorded_at=now,
+        energy=0.40,
+        integrity=0.45,
+        entropy=0.68,
+        void=0.18,
+        regime="critical",
+        coherence=0.35,
+        epistemic_class="agent_report",
+        state_json={
+            "E": 0.40,
+            "risk_score": 0.78,
+            "risk_score_source": "resolved",
+            "health_status": "critical",
+            "void_active": True,
+            "verdict": "pause",
+        },
+    )
+
     fake_server = MagicMock()
     fake_server.monitors = {}
     fake_server.health_checker.get_health_status.return_value = (
@@ -599,13 +731,15 @@ async def test_state_list_summaries_and_list_agents_full_metrics_parity():
     )
     fake_server.agent_metadata = {
         "page-agent": _meta("PageAgent", 20, 1, "unknown"),
-        "offpage-cached": _meta("OffpageCached", 10, 5, "critical"),
-        "offpage-unknown": _meta("OffpageUnknown", 8, 10, "unknown"),
+        # Stale meta.health_status="healthy", durable state is "critical"
+        "offpage-stale": _meta("OffpageStale", 10, 5, "healthy"),
         "offpage-ghost": _meta("Ghost", 0, 2, "unknown"),
     }
 
     mock_db = AsyncMock()
-    mock_db.get_latest_agent_list_summaries = AsyncMock(return_value=[summary_records[0]])
+    mock_db.get_latest_agent_list_summaries = AsyncMock(
+        return_value=[summary_records[0], offpage_critical_record]
+    )
     mock_conn = AsyncMock()
     mock_conn.fetch = AsyncMock(return_value=[])
     mock_db.acquire = MagicMock(
@@ -628,15 +762,24 @@ async def test_state_list_summaries_and_list_agents_full_metrics_parity():
                 "offset": 0,
             }
         )
+        summary_only_resp = await handle_list_agents(
+            {
+                "lite": False,
+                "summary_only": True,
+                "include_metrics": True,
+                "include_test_agents": True,
+            }
+        )
 
     payload = json.loads(resp[0].text)
-    requested_ids = mock_db.get_latest_agent_list_summaries.await_args.args[0]
+    summary_only_payload = json.loads(summary_only_resp[0].text)
+    requested_ids = mock_db.get_latest_agent_list_summaries.await_args_list[0].args[0]
     assert "page-agent" in requested_ids
-    assert "offpage-unknown" in requested_ids
-    assert "offpage-cached" not in requested_ids
-    assert "offpage-ghost" not in requested_ids
+    assert "offpage-stale" in requested_ids
     assert payload["summary"]["by_health"]["healthy"] == 1
     assert payload["summary"]["by_health"]["critical"] == 1
+    assert payload["summary"]["by_health"]["unknown"] == 1
+    assert summary_only_payload["by_health"] == payload["summary"]["by_health"]
     assert payload["agents"][0]["metrics"]["E"] == pytest.approx(0.72)
 
 
@@ -697,12 +840,13 @@ async def test_graph_mixin_caches_conn_prep_and_handles_non_weakref_conn():
 
 
 @pytest.mark.asyncio
-async def test_pgvector_available_caches_resolved_boolean():
+async def test_pgvector_available_caches_true_and_recovers_from_false_after_ttl():
     from src.storage.knowledge_graph_age import KnowledgeGraphAGE
 
     kg = KnowledgeGraphAGE()
     mock_conn = AsyncMock()
-    mock_conn.fetchval = AsyncMock(side_effect=[True, True])
+    # 1st check: vector extension absent -> False; after TTL expires: ext=True, table=True -> True
+    mock_conn.fetchval = AsyncMock(side_effect=[False, True, True])
     mock_db = MagicMock()
     mock_db._pool = object()
     mock_db.acquire = MagicMock(
@@ -714,9 +858,16 @@ async def test_pgvector_available_caches_resolved_boolean():
     kg._db = mock_db
     kg._indexes_created = True
 
+    assert await kg._pgvector_available() is False
+    # Within negative TTL window, returns False without hitting DB again
+    assert await kg._pgvector_available() is False
+    assert mock_conn.fetchval.await_count == 1
+
+    # Expire negative TTL window -> self-recovers to True and caches True permanently
+    kg._pgvector_unavailable_until = 0.0
     assert await kg._pgvector_available() is True
     assert await kg._pgvector_available() is True
-    assert mock_conn.fetchval.await_count == 2
+    assert mock_conn.fetchval.await_count == 3
 
 
 @pytest.mark.asyncio

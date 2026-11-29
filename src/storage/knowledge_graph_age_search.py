@@ -1045,11 +1045,21 @@ class KnowledgeGraphAGESearchMixin:
         ]
 
 
+    _PGVECTOR_NEGATIVE_CACHE_TTL_SECONDS = 30.0
+
     async def _pgvector_available(self) -> bool:
-        """Check if pgvector extension and the active embeddings table exist."""
-        cached = getattr(self, "_pgvector_available_cached", None)
-        if cached is not None:
-            return cached
+        """Check if pgvector extension and the active embeddings table exist.
+
+        Caches ``True`` permanently; caches ``False`` only for a short monotonic
+        TTL so enabling ``vector`` or applying ``embeddings_schema.sql`` after
+        server boot self-recovers without a process restart.
+        """
+        import time
+
+        if getattr(self, "_pgvector_available_cached", None) is True:
+            return True
+        if time.monotonic() < getattr(self, "_pgvector_unavailable_until", 0.0):
+            return False
 
         db = await self._get_db()
         if not hasattr(db, '_pool') or db._pool is None:
@@ -1067,6 +1077,9 @@ class KnowledgeGraphAGESearchMixin:
                 )
                 if not ext_exists:
                     self._pgvector_available_cached = False
+                    self._pgvector_unavailable_until = (
+                        time.monotonic() + self._PGVECTOR_NEGATIVE_CACHE_TTL_SECONDS
+                    )
                     return False
 
                 table_exists = bool(
@@ -1080,7 +1093,14 @@ class KnowledgeGraphAGESearchMixin:
                         schema, table,
                     )
                 )
-                self._pgvector_available_cached = table_exists
+                if table_exists:
+                    self._pgvector_available_cached = True
+                    self._pgvector_unavailable_until = 0.0
+                else:
+                    self._pgvector_available_cached = False
+                    self._pgvector_unavailable_until = (
+                        time.monotonic() + self._PGVECTOR_NEGATIVE_CACHE_TTL_SECONDS
+                    )
                 return table_exists
         except Exception as e:
             logger.debug(f"pgvector check failed: {e}")

@@ -1105,17 +1105,11 @@ async def _list_agents_full(
     # resolved pair was never persisted from ONE durable batch read; never
     # hydrate/create monitors per agent (the old N+1 path exceeded the timeout).
     # A loaded-but-broken monitor keeps its error rather than being masked.
+    # Every unloaded agent in agents_list is included (both on-page and off-page,
+    # including summary_only=True) so pre-pagination summary.by_health always
+    # reflects authoritative persisted health_status even when meta.health_status
+    # is stale.
     if include_metrics:
-        if summary_only:
-            page_slice: list[dict[str, Any]] = []
-        elif limit is not None:
-            page_slice = agents_list[offset:offset + limit]
-        elif offset > 0:
-            page_slice = agents_list[offset:]
-        else:
-            page_slice = agents_list
-        page_uuids = {a["_agent_uuid"] for a in page_slice}
-
         def _has_unresolved_monitor_metrics(a: dict[str, Any]) -> bool:
             return (
                 a.get("metrics") is not None
@@ -1130,17 +1124,7 @@ async def _list_agents_full(
             aid = a["_agent_uuid"]
             if _has_unresolved_monitor_metrics(a):
                 return True
-            if a.get("metrics") is None and aid not in mcp_server.monitors:
-                if aid in page_uuids:
-                    return True
-                # Off-page rows discard `metrics` at pagination and only
-                # contribute to `health_counts`; skip never-observed ghosts and
-                # rows whose cached health_status is already resolved.
-                return (
-                    (a.get("total_updates") or 0) > 0
-                    and a.get("health_status") not in {"healthy", "moderate", "critical"}
-                )
-            return False
+            return a.get("metrics") is None and aid not in mcp_server.monitors
 
         target_persisted_ids = [
             a["_agent_uuid"] for a in agents_list if _needs_persisted_state(a)

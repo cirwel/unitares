@@ -374,9 +374,11 @@ class StateMixin:
     ) -> list[AgentStateRecord]:
         """Get latest measured state summaries without transferring full state_json blobs.
 
-        Projects only the scalar keys read by ``_persisted_state_metrics`` so
-        ``agent(action="list")`` does not serialize or decode multi-megabyte
-        ``state_json`` history arrays across the fleet.
+        Unpacks ``s.state_json`` at most once per row in PostgreSQL via
+        ``jsonb_each`` and projects only the 10 scalar keys read by
+        ``_persisted_state_metrics`` / ``_row_to_agent_state``, avoiding repeated
+        per-key TOAST reads as well as multi-megabyte ``state_json`` history-array
+        wire transfer and full-blob ``json.loads`` decoding in Python.
         """
         if agent_ids is not None:
             ids = list(dict.fromkeys(str(aid) for aid in agent_ids if aid))
@@ -388,15 +390,22 @@ class StateMixin:
         from config.governance_config import GovernanceConfig
 
         summary_json_sql = """
-            (
-                SELECT COALESCE(jsonb_object_agg(k, s.state_json -> k), '{}'::jsonb)
-                FROM unnest(ARRAY[
-                    'E', 'risk_score', 'risk_score_source', 'health_status',
-                    'void_active', 'coherence_source', 'coherence_role',
-                    'phi', 'verdict', 'lambda1'
-                ]::text[]) AS k
-                WHERE (s.state_json -> k) IS NOT NULL
-            ) AS state_json
+            CASE
+                WHEN jsonb_typeof(s.state_json) = 'object' THEN
+                    COALESCE(
+                        (
+                            SELECT jsonb_object_agg(e.key, e.value)
+                            FROM jsonb_each(s.state_json) AS e(key, value)
+                            WHERE e.key = ANY(ARRAY[
+                                'E', 'risk_score', 'risk_score_source', 'health_status',
+                                'void_active', 'coherence_source', 'coherence_role',
+                                'phi', 'verdict', 'lambda1'
+                            ]::text[])
+                        ),
+                        '{}'::jsonb
+                    )
+                ELSE '{}'::jsonb
+            END AS state_json
         """
 
         async with self.acquire() as conn:
