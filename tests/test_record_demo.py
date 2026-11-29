@@ -415,3 +415,40 @@ def test_cli_json_output_via_monkeypatch(monkeypatch, capsys):
     assert payload["checks"]["lineage_points_to_agent_a"] is True
     assert seen_uas["search_shared_memory"] is not None
     assert seen_uas["search_shared_memory"].startswith("unitares-record-demo-reader/")
+
+
+@pytest.mark.parametrize(
+    ("receipt_caveat", "expected_confidence"),
+    [
+        ("Verdict is provisional: behavioral confidence is below threshold.", "provisional"),
+        ("Verdict covers measured edges only; unassessed: stability.", "assessed"),
+        (None, "assessed"),
+    ],
+)
+def test_run_record_demo_accepts_sync_state_receipt_v1(receipt_caveat, expected_confidence):
+    server = _FakeRecordServer(age_enabled=True)
+
+    def receipt_server(tool, args):
+        if tool == "sync_state":
+            writer = server._require_session_uuid(args)
+            assert writer == server._AGENT_UUIDS[1]
+            reply = {
+                "success": True,
+                "tool": "sync_state",
+                "schema": "sync_state.receipt.v1",
+                "action": "proceed",
+                "risk_score": 0.22,
+                "prediction_id": "pred-demo-1234",
+                "checkpoint": {"checkpoint_id": "cp-1", "seq": 1, "status": "accepted"},
+            }
+            if receipt_caveat is not None:
+                reply["verdict_caveat"] = receipt_caveat
+            return reply
+        return server(tool, args)
+
+    summary = record_demo.run_record_demo(receipt_server, run_id="receipt1")
+    assert summary["agent_b"]["action"] == "proceed"
+    assert summary["agent_b"]["verdict_confidence"] == expected_confidence
+    assert summary["checks"]["outcome_bound_to_prediction"] is True
+    report = record_demo.format_report(summary)
+    assert f"action=proceed ({expected_confidence})" in report
