@@ -82,6 +82,7 @@ from src.mcp_handlers.middleware.envelope_helpers import (
     _SYNC_RECEIPT_BUDGET_BYTES,
     _receipt_requested,
     _project_sync_receipt,
+    _clean_receipt_text,
     _SEARCH_LEAN_BUDGET_BYTES,
     _SEARCH_FULL_MODE_HINT,
     _SEARCH_MORE_BUDGET_BYTES,
@@ -822,10 +823,11 @@ def _raw_governance_policy(
         # (runtime_queries never requests the monitor's state dict), so
         # escalating on it (#1715) only doubled the default read with a copy
         # of itself.
-        # The minimal envelope's E/I/S/V are bare values too, so what
-        # 'standard' adds is basin, mode and guidance. Before the first
-        # check-in no tier has basin or mode, so the hint names only 'full',
-        # which still returns the omitted canonical payload.
+        # The minimal envelope is operational-only; 'standard' adds bare
+        # E/I/S/V and coherence (plus interpreted state labels and guidance
+        # once check-ins exist). Before the first check-in no tier has
+        # interpreted state labels yet, so the hint names 'full' for the
+        # canonical cold-start payload.
         verdict = (payload or {}).get("verdict")
         verdict_value = verdict.get("value") if isinstance(verdict, dict) else verdict
         if verdict_value == "unbound":
@@ -840,7 +842,7 @@ def _raw_governance_policy(
         )
         return resolve_metrics_verbosity(arguments) != "minimal", (
             "Re-call check_working_state(verbosity='full') for the complete "
-            "canonical payload; state-estimator readings appear after the first check-in."
+            "canonical payload; interpreted state labels appear after the first check-in."
             if uninitialized
             else "Re-call check_working_state(verbosity='standard') for "
             "state-estimator readings and guidance, or verbosity='full' for "
@@ -1731,7 +1733,9 @@ def build_experience_envelope(
 
     hint = _recovery_hint(source_payload, coherence, risk)
     if hint:
-        envelope["recovery_hint"] = hint
+        envelope["recovery_hint"] = (
+            _clean_receipt_text(hint) if operational_metrics_read else hint
+        )
 
     if (
         friendly_name in _COMPACT_WRITE_ALIASES or friendly_name == "request_review"

@@ -329,8 +329,7 @@ def _clean_receipt_text(text: str) -> str:
     cleaned = text
     cleaned = cleaned.replace(" under the cold-start prior", "")
     cleaned = cleaned.replace(" under the ODE cold-start prior", "")
-    for basis in ("ode_fallback", "behavioral", "insufficient_reading", "unspecified"):
-        cleaned = cleaned.replace(f" Evidence basis: {basis}.", "")
+    cleaned = re.sub(r" Evidence basis: [A-Za-z0-9_-]+\.", "", cleaned)
     cleaned = cleaned.replace(
         "unless a void is active", "unless an active stability block applies"
     )

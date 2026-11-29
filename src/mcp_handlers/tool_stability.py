@@ -24,13 +24,11 @@ from src.governance_glossary import EISV_INLINE_SUMMARY
 from src.tool_meta import TOOL_STABILITY as _TOOL_STABILITY  # noqa: F401
 from src.tool_meta import ToolStability
 
-# Every advertised description is paid for on every tools/list. The full EISV
-# field contract (#1434) is carried once on the advertised surface, by
-# check_working_state, whose envelope returns E/I/S/V; the other workflow
-# aliases point at it. The pointer is a call, not a cross-reference: a client
-# that defers tool loading and selects only sync_state never loads
-# check_working_state's description, but can call describe_tool. The
-# canonical tools keep the full contract.
+# Progressive workflow alias descriptions omit EISV/basin glossary terms so the
+# default tools/list surface needs no private vocabulary; opt-in full
+# introspection (describe_tool(..., lite=false)) appends EISV_INLINE_SUMMARY,
+# and canonical tools keep the full contract. EISV_POINTER is retained for
+# callers and expand_description_pointers compatibility.
 EISV_POINTER = "EISV field definitions: describe_tool(tool_name='check_working_state')."
 
 

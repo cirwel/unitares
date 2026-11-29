@@ -31,7 +31,8 @@ from tests.helpers.metrics_producer import real_metrics_payload
 # cannot slip past `\b` while ordinary English words like `avoid` stay allowed.
 PRIVATE_VOCAB_RE = re.compile(
     r"(?<![A-Za-z0-9])"
-    r"(?:eisv|basins?|ode_fallback|legacy_tanh_v|ode_control_feedback|void_active|void|cirs)"
+    r"(?:eisv|basins?|ode_fallback|phi_cold_start|non_discriminative_cold_start"
+    r"|legacy_tanh_v|ode_control_feedback|void_active|void|cirs)"
     r"(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
@@ -122,6 +123,21 @@ async def test_default_check_working_state_envelope_has_zero_private_vocabulary(
     assert not hits, "\n".join(hits)
     encoded = json.dumps(env)
     assert "coherence" not in encoded.lower()
+
+
+@pytest.mark.asyncio
+async def test_paused_high_risk_check_working_state_envelope_has_zero_private_vocabulary():
+    """Paused minimal check_working_state at 0.65<=risk<=0.80 translates recovery_hint."""
+    payload, validated = await real_metrics_payload(
+        {}, check_ins=5, status="paused", recent_decisions=["pause"]
+    )
+    payload["risk_score"] = 0.72
+    env = build_experience_envelope(
+        "check_working_state", "get_governance_metrics", payload, validated
+    )
+    assert env.get("recovery_hint")
+    hits = _find_private_vocab(env, "check_working_state(paused, risk=0.72)")
+    assert not hits, "\n".join(hits)
 
 
 @pytest.mark.parametrize("bound", [True, False])
@@ -227,7 +243,11 @@ def test_sync_state_receipt_envelopes_have_zero_private_vocabulary():
         ("basin_pause", "basin_pause", "Low policy basin (I=0.32, legacy_control_feedback=0.41, risk=0.62)"),
     ]
 
-    cases = [("provisional", base), ("guided", guided)]
+    phi_cold = deepcopy(base)
+    phi_cold["metrics"]["verdict_assurance"] = {"confidence": "provisional"}
+    phi_cold["risk_attribution"]["primary_driver"] = "phi_cold_start"
+
+    cases = [("provisional", base), ("phi_cold_start", phi_cold), ("guided", guided)]
     for label, sub_action, reason in pause_cases:
         paused = deepcopy(base)
         paused["decision"]["action"] = "pause"

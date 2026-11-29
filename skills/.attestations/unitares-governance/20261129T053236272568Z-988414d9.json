@@ -1,7 +1,7 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "unitares-governance",
-  "verified_at": "2026-11-29T05:15:06Z",
+  "verified_at": "2026-11-29T05:32:36Z",
   "verified_date": "2026-11-29",
   "verifier": "gemini-4-carbon-high, UNITARES agent 82aa3dae: verified umbrella unitares-governance skill after updating governance-lifecycle and governance-fundamentals for interface contract 2.8.0; all routing, continuity, and response-shape claims match current sources",
   "source_digests": {
@@ -20,10 +20,10 @@
     "unitares/src/mcp_handlers/identity/session.py": "69fb163b4119da47",
     "unitares/src/mcp_handlers/introspection/tool_introspection.py": "7977319dd6ae7689",
     "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
-    "unitares/src/mcp_handlers/middleware/envelope_step.py": "d62ddadbbf3fc5a1",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py": "729d5136a31bb781",
     "unitares/src/mcp_handlers/middleware/identity_step.py": "3ec16c3c9dff6797",
     "unitares/src/mcp_handlers/schemas/identity.py": "c2e33cf58c810689",
-    "unitares/src/mcp_handlers/tool_stability.py": "ca1c318fad42dc43",
+    "unitares/src/mcp_handlers/tool_stability.py": "0a7cdc627acf6f4c",
     "unitares/src/monitor_metrics.py": "ea5e54b19fa1d903",
     "unitares/src/schema_brief.py": "401bbce563c30439",
     "unitares/src/tool_modes.py": "53978bc1f2a6ec7a"
