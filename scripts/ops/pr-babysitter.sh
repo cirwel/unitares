@@ -827,34 +827,50 @@ load_review_policy  # likewise for auth_path
 # 120) this step starts no further draft and leaves the rest for the next
 # tick. It always works at least one, so the reads before it can never starve
 # the step outright. Drafts with no declaration on record come first, because
-# their pin window is running; the others rotate by the minute, so a long list
-# is still worked through over a few ticks.
+# their pin window is running. Within each group the draft worked longest ago
+# goes first (DECLARED_TURNS_FILE records when each was last worked), so every
+# draft gets a turn whatever it was told, and a long list is worked through
+# over a few ticks.
 READY_STATE_FILE="$STATE_FILE.declared"
 DECLARED_DEADLINE_SEC="${PR_QUEUE_DECLARED_DEADLINE_SEC:-120}"
 case "$DECLARED_DEADLINE_SEC" in
   ''|*[!0-9]*) log "PR_QUEUE_DECLARED_DEADLINE_SEC must be a whole number of seconds; nothing done"; exit 1 ;;
 esac
+DECLARED_TURNS_FILE="$STATE_FILE.declared-turns"
 declared_seen=$(awk '{ print $1 }' "$READY_STATE_FILE" 2>/dev/null | grep -E '^[0-9]+$' | sort -un | paste -sd, -) \
   || declared_seen=""
+# "<pr> <epoch seconds>" per line, the last line per PR winning; an unreadable
+# or missing file only means every draft looks unworked, which is fair.
+declared_turns=$(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ { t[$1] = $2 }
+  END { printf "{"; sep = ""; for (k in t) { printf "%s\"%s\":%s", sep, k, t[k]; sep = "," }; printf "}" }' \
+  "$DECLARED_TURNS_FILE" 2>/dev/null) || declared_turns="{}"
+jq -e 'type == "object"' >/dev/null 2>&1 <<<"$declared_turns" || declared_turns="{}"
+if [ "$DRY_RUN" != "1" ] && [ "$declared_turns" != "{}" ]; then
+  # One line per PR: the file stays as long as the list of PRs ever declared.
+  jq -r 'to_entries[] | "\(.key) \(.value)"' <<<"$declared_turns" >"$DECLARED_TURNS_FILE.tmp" 2>/dev/null \
+    && mv "$DECLARED_TURNS_FILE.tmp" "$DECLARED_TURNS_FILE" 2>/dev/null || true
+fi
 declared=$(q -c --arg b "$BASE" --arg r "$READY_LABEL" \
-  --argjson seen "[$declared_seen]" --argjson turn "$(( $(date +%s) / 60 ))" '
+  --argjson seen "[$declared_seen]" --argjson turns "$declared_turns" '
   map(select(.baseRefName == $b and labelled($r)))
-  | map(select(.number as $n | $seen | index($n) | not)) as $fresh
-  | map(select(.number as $n | $seen | index($n))) as $known
-  | ($known | length) as $k
-  | ($fresh + (if $k > 0 then $known[($turn % $k):] + $known[:($turn % $k)] else [] end))
+  | sort_by([(.number as $n | $seen | index($n) | if . == null then 0 else 1 end),
+             ($turns[.number | tostring] // 0)])
   | .[]' <<<"$prs") \
   || { log "could not read the declared drafts; nothing done"; exit 1; }
 declared_deferred=0
 declared_worked=0
 while read -r pr; do
   [ -n "$pr" ] || continue
+  n=$(jq -r .number <<<"$pr")
   if [ "$declared_worked" -gt 0 ] && [ "$SECONDS" -ge "$DECLARED_DEADLINE_SEC" ]; then
     declared_deferred=$((declared_deferred + 1))
     continue
   fi
   declared_worked=$((declared_worked + 1))
-  n=$(jq -r .number <<<"$pr")
+  if [ "$DRY_RUN" != "1" ]; then
+    mkdir -p "$(dirname "$DECLARED_TURNS_FILE")" 2>/dev/null \
+      && echo "$n $(date +%s)" >>"$DECLARED_TURNS_FILE" 2>/dev/null || true
+  fi
   head=$(jq -r .headRefOid <<<"$pr")
   if q -e --arg l "$LABEL" 'labelled($l)' <<<"$pr" >/dev/null; then
     # Both labels: a promotion stopped after the approval went on. If that

@@ -2139,6 +2139,36 @@ def test_a_declaration_with_no_record_is_worked_before_known_ones(tmp_path: Path
     assert calls[:3] == _promote(1)
 
 
+def test_a_declaration_that_cannot_be_pinned_does_not_keep_the_only_turn(tmp_path: Path) -> None:
+    # Codex P1 on #3441: an expired, never-pinned declaration is refused without
+    # a pin, so it must not stay first and starve the drafts behind it.
+    timelines = {1: _declaration(declared_min_ago=60, pushed_min_ago=90), 3: _declaration()}
+    _, out = _run(tmp_path, [_declared(1), _declared(3)], timelines=timelines,
+                  PR_QUEUE_DECLARED_DEADLINE_SEC="0")
+    assert "#1 declaration" in out and "never pinned" in out and "#3 " not in out
+    calls, _ = _run(tmp_path, [_declared(1), _declared(3)], timelines=timelines,
+                    PR_QUEUE_DECLARED_DEADLINE_SEC="0")
+    assert calls == _promote(3)
+
+
+def test_known_declarations_take_turns_whatever_the_tick_interval(tmp_path: Path) -> None:
+    # Codex P1 on #3441: a wall-clock rotation repeats when the tick interval
+    # divides it; the turn order is the recorded one, so each draft gets a turn.
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "approvals.declared").write_text("".join(f"{n} oldsha {_iso(600)} oldfp\n" for n in (2, 4, 6)))
+    prs = [_declared(n) for n in (2, 4, 6)]
+    # Pending checks: each draft is examined and left waiting, nothing promoted.
+    for pr in prs:
+        pr["statusCheckRollup"] = [_check("test", status="IN_PROGRESS", conclusion=None)]
+    timelines = {n: _declaration() for n in (2, 4, 6)}
+    worked = []
+    for _ in range(3):
+        _, out = _run(tmp_path, prs, timelines=timelines, PR_QUEUE_DECLARED_DEADLINE_SEC="0")
+        worked += [n for n in (2, 4, 6) if f"#{n} " in out]
+    assert sorted(worked) == [2, 4, 6]
+
+
 @pytest.mark.parametrize("value", ["soon", "-5", "1.5"])
 def test_a_malformed_declared_deadline_does_nothing(tmp_path: Path, value: str) -> None:
     calls, out = _run(tmp_path, [_declared(1), _pr(2)], timelines={1: _declaration()},

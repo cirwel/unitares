@@ -1180,8 +1180,9 @@ else, the script looks at every PR against `master` that carries
   seconds (default 120) it starts no further declared draft and leaves the
   rest for the next tick, though it always works at least one. Drafts with no
   declaration on record go first, because their 15-minute pin window is
-  running; the rest take turns. A declared draft can therefore take a few
-  ticks to be promoted when many are waiting.
+  running; within each group the draft worked longest ago goes first, so every
+  draft gets a turn. A declared draft can therefore take a few ticks to be
+  promoted when many are waiting.
 
 Lasting refusals post one notice on the PR; waiting on CI or review posts
 nothing. Findings still need their author: the route removes the wait for a
