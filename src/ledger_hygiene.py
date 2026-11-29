@@ -191,7 +191,7 @@ class BoundRejectionThrottle:
         if bucket is None:
             while len(self._buckets) >= self._max_keys:
                 evicted_key, evicted_st = self._buckets.popitem(last=False)
-                if evicted_st.suppressed_since_last > 0 and len(flushes) < self._max_flushes:
+                if evicted_st.suppressed_since_last > 0:
                     flushes.append(
                         ThrottleFlushRecord(
                             agent_id=evicted_key[0],

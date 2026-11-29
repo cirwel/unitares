@@ -724,15 +724,16 @@ bound_totals AS (
             WHERE COALESCE(payload->>'resolution_source', '') <> 'throttle_flush'
         )::bigint AS emitted_events,
         COALESCE(SUM(
-            CASE WHEN jsonb_typeof(payload->'suppressed_since_last') = 'number'
+            CASE WHEN jsonb_typeof(payload->'suppressed_since_last') <> 'number'
+                 THEN 0
+                 WHEN COALESCE(payload->>'resolution_source', '') <> 'throttle_flush'
+                 THEN LEAST(GREATEST(trunc((payload->>'suppressed_since_last')::numeric), 0), 1000000000000)::bigint
+                 WHEN pg_input_is_valid(payload->>'suppressed_last_at', 'timestamptz')
+                  AND (CASE WHEN pg_input_is_valid(payload->>'suppressed_last_at', 'timestamptz')
+                            THEN (payload->>'suppressed_last_at')::timestamptz
+                            ELSE NULL END) >= now() - make_interval(days => $1)
                  THEN LEAST(GREATEST(trunc((payload->>'suppressed_since_last')::numeric), 0), 1000000000000)::bigint
                  ELSE 0 END
-        ) FILTER (
-            WHERE COALESCE(payload->>'resolution_source', '') <> 'throttle_flush'
-               OR (
-                   pg_input_is_valid(payload->>'suppressed_last_at', 'timestamptz')
-                   AND (payload->>'suppressed_last_at')::timestamptz >= now() - make_interval(days => $1)
-               )
         ), 0)::bigint AS suppressed_events,
         COUNT(*) FILTER (
             WHERE COALESCE(payload->>'resolution_source', '') <> 'throttle_flush'
@@ -803,13 +804,21 @@ SELECT jsonb_build_object(
 """
 
 
+LEDGER_HYGIENE_QUERY_TIMEOUT_SECONDS = 5.0
+
+
 async def fetch_ledger_hygiene_summary(
     conn: Any,
     *,
     window_days: int,
+    timeout: float = LEDGER_HYGIENE_QUERY_TIMEOUT_SECONDS,
 ) -> Dict[str, Any]:
     """Aggregate discrete `ledger_hygiene.*` audit events over `window_days`."""
-    row = await conn.fetchrow(LEDGER_HYGIENE_SUMMARY_SQL, int(window_days))
+    row = await conn.fetchrow(
+        LEDGER_HYGIENE_SUMMARY_SQL,
+        int(window_days),
+        timeout=float(timeout),
+    )
     if row is None:
         raise ValueError("ledger hygiene summary query returned no row")
     summary = row["summary"] if isinstance(row, dict) or hasattr(row, "__getitem__") else None

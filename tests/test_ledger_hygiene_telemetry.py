@@ -450,10 +450,15 @@ class TestThrottleAndFailOpen:
             now_mono=404.0,
             now_iso="2026-11-28T18:05:04+00:00",
         )
-        assert len(throttle._buckets) == 2
-        assert len(evict_flushes) == 1
-        assert evict_flushes[0].agent_id == "agent-a"
-        assert evict_flushes[0].suppressed_since_last == 1
+        # LRU eviction when full (max_keys=2) unconditionally flushes suppressed counts:
+        tight2 = BoundRejectionThrottle(max_keys=2, window_seconds=10.0, burst_limit=1, max_flushes=1)
+        tight2.admit(("k-oldest-open", "process_agent_update"), now_mono=15.0, now_iso="2026-11-28T18:10:05+00:00")
+        tight2.admit(("k-oldest-open", "process_agent_update"), now_mono=16.0, now_iso="2026-11-28T18:10:06+00:00")
+        tight2.admit(("k-newer-open", "process_agent_update"), now_mono=17.0, now_iso="2026-11-28T18:10:07+00:00")
+        _, _, flushes2 = tight2.admit(("k-brand-new", "process_agent_update"), now_mono=18.0, now_iso="2026-11-28T18:10:08+00:00")
+        assert len(tight2._buckets) == 2
+        assert [f.agent_id for f in flushes2] == ["k-oldest-open"]
+        assert flushes2[0].suppressed_since_last == 1
 
     @pytest.mark.asyncio
     async def test_synchronous_throttle_prevents_task_flood_and_audit_db_errors_fail_open(self):
@@ -623,7 +628,7 @@ class TestTelemetryHealthAggregation:
         assert "ledger_hygiene" in report["semantics"]
         conn.fetchval.assert_awaited_once_with(EISV_TELEMETRY_STATE_HEALTH_SQL, 7)
         conn.fetch.assert_awaited_once_with(EISV_TELEMETRY_CALIBRATION_SQL, 7, 5.0)
-        conn.fetchrow.assert_awaited_once_with(LEDGER_HYGIENE_SUMMARY_SQL, 7)
+        conn.fetchrow.assert_awaited_once_with(LEDGER_HYGIENE_SUMMARY_SQL, 7, timeout=5.0)
 
         conn.fetchrow.side_effect = RuntimeError("audit query timeout")
         degraded = await query_eisv_telemetry_health(conn, window_days=7)
@@ -739,6 +744,22 @@ class TestTelemetryHealthAggregation:
                         "identity_state": "unresolved",
                         "suppressed_since_last": 999,
                         "suppressed_last_at": (now - timedelta(days=3)).isoformat(),
+                    }),
+                )
+                # Invalid `suppressed_last_at` timestamp on a flush row must not fail the query:
+                await conn.execute(
+                    insert_sql,
+                    now,
+                    uuid.uuid4(),
+                    "unauthenticated",
+                    None,
+                    BOUND_REJECTED_EVENT,
+                    json.dumps({
+                        "resolution_source": "throttle_flush",
+                        "tool_name": "process_agent_update",
+                        "identity_state": "unresolved",
+                        "suppressed_since_last": 777,
+                        "suppressed_last_at": "not-a-valid-timestamptz",
                     }),
                 )
 
