@@ -319,6 +319,28 @@ def test_warnings_reach_the_receipt():
     assert env["warnings"] == ["confidence dampened: weak identity binding"]
 
 
+def _recall_receipt(source: dict) -> dict:
+    arguments = {"response_mode": "receipt", "include_memory_suggestions": True}
+    formatted = format_response(deepcopy(source), dict(arguments))
+    return build_experience_envelope(
+        "sync_state", "process_agent_update", formatted, dict(arguments)
+    )
+
+
+def test_opted_in_empty_recall_reaches_the_receipt():
+    """[] is the answer to an opted-in recall (0 hits), not an omission."""
+    assert "memory_suggestions" not in _receipt(_source())
+    assert _recall_receipt(_source())["memory_suggestions"] == []
+
+
+def test_degraded_recall_reaches_the_receipt():
+    source = _source()
+    source["knowledge_surfacing_degraded"] = True
+    env = _recall_receipt(source)
+    assert env["knowledge_surfacing_degraded"] is True
+    assert "search_shared_memory" in env["knowledge_surfacing_note"]
+
+
 def test_unconfirmed_state_write_reports_its_persistence():
     source = _source()
     source["warnings"] = [STATE_PERSISTENCE_UNCONFIRMED_WARNING]

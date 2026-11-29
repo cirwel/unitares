@@ -1407,6 +1407,16 @@ A server's operator decides whether a harness may ask it for an identity, and `o
 - **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `skills` move; no other tool's digest moves.
 - **Client action:** none required for existing callers. Remote MCP clients following a `references/<file>.md` pointer in a split skill can call `skills(name="<skill>", reference="<file>.md")`.
 
+## 2.6.1 (2026-11-28)
+
+`update_finding` declares alias-specific field descriptions and briefs, and bounded non-replay `sync_state(include_memory_suggestions=true)` envelopes surface explicit empty recall (`memory_suggestions: []`) and degraded-recall diagnostics (`knowledge_surfacing_degraded`, `knowledge_surfacing_note`).
+
+- **Refined descriptions:** `update_finding` declares alias-specific `description` and `brief` texts across its editable fields rather than inheriting multi-action router prose. No tool, action, parameter name, type, default, or requiredness changes, and `search_shared_memory` remains a read-only search alias (`discovery_id`, `offset`, and `length` remain excluded from its schema).
+- **Affected outputs:** on non-replay bounded (`lean`/`compact`/`mirror`/`standard`, i.e. non-`full`) `sync_state` envelopes with `include_memory_suggestions=true`, `memory_suggestions` is emitted (`[]` when check-in text is shorter than `10` characters with no topical tags or when `0` discoveries clear the relevance floor); checkpoint-only idempotent replays and `response_mode='full'` omit the empty list. When check-in recall times out or degrades and reactive `0.5x`-damped full-text fallback yields no matches, the envelope lifts `knowledge_surfacing_degraded: true` and `knowledge_surfacing_note` and does not collapse into `response_shape: "routine"`.
+- **Compatibility:** patch-level description and bounded-envelope refinement; existing callers are unaffected, and the default progressive advertisement remains 13 tools within the `42,200`-byte ceiling.
+- **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `update_finding` move; no other tool's digest moves.
+- **Client action:** none required unless a client pins `surface_sha256` or `update_finding`'s `input_schema_sha256`.
+
 ## 2.7.0 (2026-11-28)
 
 sync_state accepts an opt-in response_mode='receipt' that returns a receipt-sized check-in reply; every existing mode is unchanged.
@@ -1423,8 +1433,11 @@ sync_state accepts an opt-in response_mode='receipt' that returns a receipt-size
   suggested; `verdict_caveat` when an edge went unassessed, the verdict is
   provisional, or the action is not a plain proceed; `state_persistence` only
   when the state write is not confirmed; and this check-in's `warnings`,
-  `outcomes_in_e`, `reading_coverage` and opted-in `memory_suggestions` when
-  present. A routine check-in's cadence `next_action` is omitted, and its
+  `outcomes_in_e` and `reading_coverage` when present. With
+  `include_memory_suggestions=true` it carries `memory_suggestions` (`[]` for
+  an explicit 0-hit recall, as in the bounded modes since 2.6.1) and, when
+  recall degrades, `knowledge_surfacing_degraded` and
+  `knowledge_surfacing_note`. A routine check-in's cadence `next_action` is omitted, and its
   absence means "keep the standard check-in cadence"; whether it is emitted
   follows the guidance type, not its text. A receipt-only (checkpoint replay or
   failure) reply keeps its acknowledgement `next_action`. On the canonical

@@ -4,7 +4,7 @@ description: >
   Use when an agent is interacting with UNITARES for the first time, needs to
   onboard, check in, or recover from an applied lifecycle hold. Covers the full
   agent lifecycle from session start through check-ins to recovery.
-last_verified: "2026-10-29"
+last_verified: "2026-11-28"
 freshness_days: 14
 source_files:
   - unitares/commands/closeout.md
@@ -62,12 +62,12 @@ source_files:
 
 # Agent Lifecycle
 
-**Last Updated:** 2026-10-26
+**Last Updated:** 2026-11-28
 
 ## Don't Panic: six rules
 
 Mostly Harmless Guide to the normal agent path, verified against interface
-contract `2.2.0` on 2026-10-26.
+contract `2.7.0` on 2026-11-29.
 
 1. **Keep process identity honest.** Call `start_session(force_new=true)` once
    per process; reuse its `client_session_id` only within that process. Restarts

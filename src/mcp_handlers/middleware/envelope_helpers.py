@@ -391,9 +391,17 @@ def _project_sync_receipt(
         receipt["verdict_caveat"] = caveat
     # This check-in's own notices, which no later read returns. Each is
     # present only when it has something to say.
-    for key in ("warnings", "outcomes_in_e", "reading_coverage", "memory_suggestions"):
+    for key in ("warnings", "outcomes_in_e", "reading_coverage"):
         if envelope.get(key):
             receipt[key] = envelope[key]
+    # The caller opted into recall: an empty list is its answer (0 hits), and
+    # a degraded lookup tells it to search directly. Neither is filler.
+    if envelope.get("memory_suggestions") is not None:
+        receipt["memory_suggestions"] = envelope["memory_suggestions"]
+    if envelope.get("knowledge_surfacing_degraded") is True:
+        receipt["knowledge_surfacing_degraded"] = True
+        if envelope.get("knowledge_surfacing_note"):
+            receipt["knowledge_surfacing_note"] = envelope["knowledge_surfacing_note"]
     persistence = _receipt_state_persistence(envelope.get("state_persistence"))
     if persistence is not None:
         receipt["state_persistence"] = persistence
@@ -790,6 +798,8 @@ def _is_routine_proceed(envelope: Dict[str, Any]) -> bool:
         return False
     if envelope.get("recovery_hint") or envelope.get("warnings"):
         # A warning is the formatter's own reason to expand auto to mirror.
+        return False
+    if envelope.get("knowledge_surfacing_degraded"):
         return False
     if envelope.get("review_suggested") or "request_review" in str(
         envelope.get("next_action") or ""

@@ -72,7 +72,7 @@ note for why the raw rendering is not.
 | `start_session` | `onboard` | 20 | — | `sha256:3e8ebeeba42dad2a4dece5a4a12f0a2b65d71c0f3a7917779a97e1bea7792501` |
 | `store_finding` | `knowledge` | 14 | — | `sha256:b3a9aa69163a8de894934425a679a921617579bb7c41c5fadc95d598959a5a6a` |
 | `sync_state` | `process_agent_update` | 24 | — | `sha256:ef019ae064866aa4550e61beaf871a395f342ad9fe3547756f31a02d5835230e` |
-| `update_finding` | `knowledge` | 15 | — | `sha256:68fa4be1d517ab595b205d7ac5c15bc6599b3f8c4fd12286942df901c9dc63cd` |
+| `update_finding` | `knowledge` | 15 | — | `sha256:feeda47699c135f79a6a4f2d10ca0f56a2e868224a2bc7518bac94746c1b3d1e` |
 
 ## Deterministic findings
 
