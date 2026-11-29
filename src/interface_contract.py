@@ -331,8 +331,9 @@ INTERFACE_CONTRACT_SCHEMA = "unitares.interface-contract.v1"
 # 2.4.2 (2026-11-20): Imported-memory close-contest ranking_multiplier relaxes from 0.55 to 0.85 while channel_message stays 0.55.
 # 2.5.0 (2026-11-21): onboard accepts adapter-only harness_request and spawned_under; a server may decline a harness's identity request; GET /health reports the policy
 # 2.6.0 (2026-11-25): skills lists companion references/*.md files and accepts an optional reference parameter to fetch one safely without changing flat-skill behavior.
-# 2.6.1 (2026-11-28): self_recovery describes frozen risk and request_review; review accepts conditions or proposed_conditions; reflection prompt no longer presumes fault
-INTERFACE_CONTRACT_VERSION = "2.6.1"
+# 2.6.1 (2026-11-28): update_finding carries alias-specific field descriptions and briefs (no new tools or parameters; only update_finding's input_schema_sha256 and surface_sha256 move); non-replay bounded (lean/compact/mirror/standard) sync_state envelopes with include_memory_suggestions=true emit memory_suggestions (including [] when check-in text is <10 chars with no topical tags or 0 discoveries clear the floor; omitted on checkpoint-only idempotent replays and response_mode='full') and lift knowledge_surfacing_degraded / knowledge_surfacing_note when recall degrades.
+# 2.6.2 (2026-11-29): self_recovery describes frozen risk and request_review; review accepts conditions or proposed_conditions; reflection prompt no longer presumes fault
+INTERFACE_CONTRACT_VERSION = "2.6.2"
 LIFECYCLE_ENVELOPE_SCHEMA = "unitares.lifecycle-envelope.v1"
 SUPPORTED_MCP_SPECIFIER = ">=1.26.0,<3.0.0"
 FEDERATION_LIFECYCLE_CAPABILITIES = (

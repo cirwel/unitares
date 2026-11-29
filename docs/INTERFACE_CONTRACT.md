@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `2.6.1`
+**Current contract:** `unitares.interface-contract.v1`, version `2.6.2`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1405,6 +1405,16 @@ A server's operator decides whether a harness may ask it for an identity, and `o
 - **Client action:** none required for existing callers. Remote MCP clients following a `references/<file>.md` pointer in a split skill can call `skills(name="<skill>", reference="<file>.md")`.
 
 ## 2.6.1 (2026-11-28)
+
+`update_finding` declares alias-specific field descriptions and briefs, and bounded non-replay `sync_state(include_memory_suggestions=true)` envelopes surface explicit empty recall (`memory_suggestions: []`) and degraded-recall diagnostics (`knowledge_surfacing_degraded`, `knowledge_surfacing_note`).
+
+- **Refined descriptions:** `update_finding` declares alias-specific `description` and `brief` texts across its editable fields rather than inheriting multi-action router prose. No tool, action, parameter name, type, default, or requiredness changes, and `search_shared_memory` remains a read-only search alias (`discovery_id`, `offset`, and `length` remain excluded from its schema).
+- **Affected outputs:** on non-replay bounded (`lean`/`compact`/`mirror`/`standard`, i.e. non-`full`) `sync_state` envelopes with `include_memory_suggestions=true`, `memory_suggestions` is emitted (`[]` when check-in text is shorter than `10` characters with no topical tags or when `0` discoveries clear the relevance floor); checkpoint-only idempotent replays and `response_mode='full'` omit the empty list. When check-in recall times out or degrades and reactive `0.5x`-damped full-text fallback yields no matches, the envelope lifts `knowledge_surfacing_degraded: true` and `knowledge_surfacing_note` and does not collapse into `response_shape: "routine"`.
+- **Compatibility:** patch-level description and bounded-envelope refinement; existing callers are unaffected, and the default progressive advertisement remains 13 tools within the `42,200`-byte ceiling.
+- **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `update_finding` move; no other tool's digest moves.
+- **Client action:** none required unless a client pins `surface_sha256` or `update_finding`'s `input_schema_sha256`.
+
+## 2.6.2 (2026-11-29)
 
 self_recovery describes frozen risk and request_review; review accepts conditions or proposed_conditions; reflection prompt no longer presumes fault.
 

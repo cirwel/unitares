@@ -1,6 +1,6 @@
 {
   "schema": "unitares.interface-contract.v1",
-  "version": "2.6.1",
+  "version": "2.6.2",
   "scope": "tool_surface_and_lifecycle_envelopes",
   "mode": "full",
   "advertisement": {
@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "e00e38c416faa9c62953332055bcd1187373d156b529fbbecc77bfb64b06b555",
+  "surface_sha256": "984f9b6d4c095db907eb819c0fa1dabde8563d24ffd52f997219c5e246801344",
   "capabilities": [
     {
       "name": "start_session",
@@ -81,7 +81,7 @@
       "name": "update_finding",
       "implementation": "knowledge",
       "kind": "workflow_alias",
-      "input_schema_sha256": "976943f53957e8c48f90da2786056185424581e7550aa0c78974b049f429f1ae",
+      "input_schema_sha256": "eab1fd6d353593b556f6f7e0c18fe256bac8704d33e6d57bb6a28c61c0de19d7",
       "transport_names": {
         "mcp_streamable_http": "update_finding",
         "rest_v1_tools": "update_finding",

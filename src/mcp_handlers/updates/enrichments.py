@@ -316,7 +316,17 @@ def enrich_warnings(ctx: UpdateContext) -> None:
                 from src.loop_rules import to_utc
                 cooldown_until = to_utc(ctx.meta.loop_cooldown_until)
                 now = datetime.now(timezone.utc)
-                if now < cooldown_until:
+                try:
+                    from src.agent_loop_detection import policy_actuation_posture
+                    observe = policy_actuation_posture() == "observe"
+                except ValueError:
+                    observe = False
+                if observe:
+                    # Admission does not refuse on a cooldown under observe
+                    # (one set under enforce outlives a posture switch), so
+                    # never report it as active.
+                    ctx.meta.loop_cooldown_until = None
+                elif now < cooldown_until:
                     remaining_seconds = (cooldown_until - now).total_seconds()
                     ctx.loop_info = {
                         "active": True,
@@ -585,6 +595,11 @@ def _topical_agent_tags(tags: list | None) -> list:
     ]
 
 
+# Tight 250ms cap on the topical-tag query fallback inside check-in recall
+# (third leg after 1.0s semantic + 0.5s FTS fallback = 1.75s worst-case).
+_KG_TAG_FALLBACK_TIMEOUT = 0.25
+
+
 @enrichment(order=130, lite_safe=True)
 async def enrich_knowledge_surfacing(ctx: UpdateContext) -> None:
     """Surface up to 3 prior discoveries when the caller explicitly opts in.
@@ -617,12 +632,11 @@ async def enrich_knowledge_surfacing(ctx: UpdateContext) -> None:
             )
             if agent_tags:
                 from src.knowledge_graph import get_knowledge_graph
-                from . import enrichment_helpers
 
                 graph = await get_knowledge_graph()
                 tag_matches = await asyncio.wait_for(
                     graph.query(tags=agent_tags, status="open", limit=10),
-                    timeout=enrichment_helpers._KG_SEARCH_TIMEOUT,
+                    timeout=_KG_TAG_FALLBACK_TIMEOUT,
                 )
                 agent_tags_set = set(agent_tags)
                 scored = [

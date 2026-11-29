@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -240,6 +241,55 @@ async def test_loop_pattern_under_observe_is_advice_not_a_refusal(update_edges):
     assert incident["advisory"] is True
     assert incident["cooldown_seconds"] == 0
     edge.meta.add_lifecycle_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_enforce_cooldown_left_over_under_observe_is_cleared(update_edges):
+    """A cooldown set under enforce outlives a switch to observe. Admission
+    lets the check-in through, so it clears the cooldown instead of leaving a
+    response that tells the agent to wait."""
+    edge = update_edges
+    edge.meta.loop_cooldown_until = (
+        datetime.now(timezone.utc) + timedelta(seconds=30)
+    ).isoformat()
+    edge.loop_check.side_effect = None
+    edge.loop_check.return_value = (True, "Loop cooldown active. Wait 30.0s before retrying.")
+    admission = await edge.ald.validate_update_admission_async(
+        "checkpoint-agent", "test-key",
+    )
+
+    assert admission.posture == "observe"
+    assert edge.meta.loop_cooldown_until is None
+    assert not edge.meta.loop_incidents
+
+
+def test_enrich_warnings_never_reports_a_cooldown_active_under_observe(monkeypatch):
+    from types import SimpleNamespace
+    from src.mcp_handlers.updates import enrichments
+
+    def ctx_with_cooldown():
+        meta = SimpleNamespace(
+            loop_cooldown_until=(
+                datetime.now(timezone.utc) + timedelta(seconds=30)
+            ).isoformat(),
+            loop_incidents=[],
+        )
+        server = SimpleNamespace(check_agent_id_default=lambda _a: None)
+        return SimpleNamespace(
+            mcp_server=server, warnings=[], meta=meta, agent_id="a",
+            response_data={},
+        )
+
+    monkeypatch.setenv("UNITARES_POLICY_ACTUATION", "observe")
+    ctx = ctx_with_cooldown()
+    enrichments.enrich_warnings(ctx)
+    assert ctx.loop_info is None
+    assert ctx.meta.loop_cooldown_until is None
+
+    monkeypatch.setenv("UNITARES_POLICY_ACTUATION", "enforce")
+    ctx = ctx_with_cooldown()
+    enrichments.enrich_warnings(ctx)
+    assert ctx.loop_info["active"] is True
 
 
 @pytest.mark.asyncio

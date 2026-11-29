@@ -488,7 +488,11 @@ async def validate_update_admission_async(
         # incident (telemetry, and what enrich_warnings returns to the agent)
         # and let the check-in through. No cooldown is set.
         meta = agent_metadata[agent_id]
-        if "Loop cooldown active" not in loop_reason:
+        if "Loop cooldown active" in loop_reason:
+            # A cooldown left over from enforce has no force under observe;
+            # clear it so the response does not tell the agent to wait.
+            meta.loop_cooldown_until = None
+        else:
             if not hasattr(meta, 'loop_incidents') or meta.loop_incidents is None:
                 meta.loop_incidents = []
             meta.loop_incidents.append({
