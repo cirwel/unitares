@@ -371,24 +371,40 @@ status_row() {
 ROW_DIR="$(mktemp -d "${TMPDIR:-/tmp}/deploy-status.XXXXXX")" || exit 2
 row_pids=(); n_rows=0
 trap 'rm -rf "$ROW_DIR"' EXIT
-# A signal ends bash without the EXIT trap's cleanup unless we exit ourselves;
-# stop the in-flight rows too, so a Ctrl-C or a caller's timeout leaves no
-# orphaned git/curl/adapter work behind.
+# A signal ends bash without the EXIT trap's cleanup unless we exit ourselves.
+# Stop the in-flight rows AND the git/curl/adapter call each is running, so a
+# Ctrl-C or a caller's timeout leaves no orphaned work behind. Each row is
+# frozen first, so it cannot start its next command between its children
+# being signalled and itself. Not a process-group kill: the caller (cirwel
+# status) shares this group. row_pids holds only rows not yet reaped, so a
+# finished row's pid, which the OS may reuse, is never signalled.
 stop_rows() {
-  [ "${#row_pids[@]}" -gt 0 ] && kill "${row_pids[@]}" 2>/dev/null
+  local p
+  if [ "${#row_pids[@]}" -gt 0 ]; then
+    for p in "${row_pids[@]}"; do
+      kill -STOP "$p" 2>/dev/null || continue
+      pkill -TERM -P "$p" 2>/dev/null
+      kill -TERM "$p" 2>/dev/null
+      kill -CONT "$p" 2>/dev/null
+    done
+  fi
   exit "$1"
 }
 trap 'stop_rows 130' INT
 trap 'stop_rows 143' TERM
 for c in ${COMPONENTS+"${COMPONENTS[@]}"}; do
   ( status_row "$c" ) > "$ROW_DIR/$n_rows" &
-  row_pids+=("$!"); n_rows=$((n_rows + 1))
+  row_pids[$n_rows]=$!; n_rows=$((n_rows + 1))
 done
 row_rc=0
-for p in ${row_pids+"${row_pids[@]}"}; do
-  wait "$p"; rc=$?
+k=0
+while [ "$k" -lt "$n_rows" ]; do
+  wait "${row_pids[$k]}"; rc=$?
+  unset "row_pids[$k]"
   [ "$rc" = 0 ] || [ "$row_rc" != 0 ] || row_rc=$rc
+  k=$((k + 1))
 done
+trap - INT TERM
 [ "$row_rc" = 0 ] || exit "$row_rc"
 rows=()
 i=0
