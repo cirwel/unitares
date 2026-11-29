@@ -736,6 +736,65 @@ async def _choose_fresh_persist_session_key(session_key: str, agent_uuid: str) -
     return session_key if sk_bound_to_new else own_session_key
 
 
+async def _rekey_oauth_mint_binding(
+    mint_key: str,
+    identity: Dict[str, Any],
+    *,
+    spawn_reason: Optional[str] = None,
+) -> str:
+    """Transfer a temporary ``oauth-mint:*`` session entry onto the minted
+    agent's own ``client_session_id`` BEFORE deleting the temporary slot so
+    ``ensure_agent_persisted`` hydrates ``public_agent_id`` and ``label``
+    without touching the shared ``oauth:<client_id>`` key."""
+    from .persistence import _REDIS_WRITE_TIMEOUT, _get_redis
+    from .shared import _session_identities, make_client_session_id
+
+    agent_uuid = identity["agent_uuid"]
+    own_session_key = make_client_session_id(agent_uuid)
+    mint_entry = _session_identities.get(mint_key)
+    entry_dict = mint_entry if isinstance(mint_entry, dict) else {}
+
+    display_agent_id = (
+        entry_dict.get("display_agent_id")
+        or entry_dict.get("public_agent_id")
+        or identity.get("agent_id")
+    )
+    label = (
+        entry_dict.get("agent_label")
+        or entry_dict.get("label")
+        or identity.get("label")
+    )
+    resolved_spawn_reason = spawn_reason or entry_dict.get("spawn_reason")
+
+    await _cache_session(
+        own_session_key,
+        agent_uuid,
+        display_agent_id=display_agent_id,
+        trajectory_required=bool(entry_dict.get("trajectory_required", False)),
+        label=label,
+        spawn_reason=resolved_spawn_reason,
+    )
+
+    if mint_key != own_session_key and (
+        mint_key.startswith("oauth-mint:")
+        or (
+            mint_key.startswith("oauth:")
+            and (entry_dict.get("bound_agent_id") or entry_dict.get("agent_uuid")) == agent_uuid
+        )
+    ):
+        _session_identities.pop(mint_key, None)
+        if mint_key.startswith("oauth-mint:"):
+            try:
+                rc = _get_redis()
+                if rc is not None:
+                    await asyncio.wait_for(
+                        rc.delete(mint_key), timeout=_REDIS_WRITE_TIMEOUT
+                    )
+            except Exception:
+                pass
+    return own_session_key
+
+
 async def handle_identity_v2(
     arguments: Dict[str, Any],
     session_key: str,
@@ -2675,6 +2734,7 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     existing_identity = None
     created_fresh_identity = False  # Track if we got a fresh identity to persist
     _was_archived = False  # Track if agent was auto-unarchived
+    _rekeyed_oauth_session_key: Optional[str] = None
     if not force_new:
         # Token-based resume is the only name-free resume path (PATH 2.8).
         # Name-based reconnection was removed 2026-04-17 — a label alone is
@@ -2688,6 +2748,21 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                 base_session_key, persist=False, resume=resume,
                 token_agent_uuid=_token_agent_uuid,
             )
+        elif not resume and not _token_agent_uuid and str(base_session_key or "").startswith("oauth:"):
+            _initial_mint_key = f"oauth-mint:{uuid.uuid4().hex}"
+            existing_identity = await resolve_session_identity(
+                _initial_mint_key,
+                persist=False,
+                resume=False,
+                model_type=model_type,
+                client_hint=client_hint,
+                parent_agent_id=_parent_agent_id,
+                spawn_reason=_spawn_reason,
+            )
+            if existing_identity and existing_identity.get("agent_uuid"):
+                _rekeyed_oauth_session_key = await _rekey_oauth_mint_binding(
+                    _initial_mint_key, existing_identity, spawn_reason=_spawn_reason
+                )
         else:
             existing_identity = await resolve_session_identity(
                 base_session_key, persist=False, resume=resume,
@@ -2790,9 +2865,10 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                     parent_agent_id=_parent_agent_id,
                     spawn_reason=_spawn_reason,
                 )
-                if _mint_key.startswith("oauth-mint:"):
-                    from .shared import _session_identities
-                    _session_identities.pop(_mint_key, None)
+                if _mint_key.startswith("oauth-mint:") and existing_identity.get("agent_uuid"):
+                    _rekeyed_oauth_session_key = await _rekey_oauth_mint_binding(
+                        _mint_key, existing_identity, spawn_reason=_spawn_reason
+                    )
             else:
                 return error_response(
                     existing_identity.get("message", "Could not resume identity"),
@@ -2867,6 +2943,14 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             # CRITICAL FIX (v2.5.7): Capture the fresh identity to persist it directly
             # instead of calling resolve_session_identity again (which could create a different UUID
             # if Redis caching failed silently)
+            if (
+                str(base_session_key or "").startswith("oauth:")
+                and existing_identity.get("agent_uuid")
+                and not _rekeyed_oauth_session_key
+            ):
+                _rekeyed_oauth_session_key = await _rekey_oauth_mint_binding(
+                    base_session_key, existing_identity, spawn_reason=_spawn_reason
+                )
             if harness_request:
                 # The resolver came back with a new identity by a route the
                 # checks above do not see (a database error on the lookup
@@ -2877,7 +2961,8 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                 _declined = _harness_onboarding_refusal()
                 if _declined is not None:
                     await _forget_unpersisted_identity(
-                        existing_identity.get("agent_uuid"), base_session_key
+                        existing_identity.get("agent_uuid"),
+                        _rekeyed_oauth_session_key or base_session_key,
                     )
                     return _declined
             created_fresh_identity = True
@@ -2888,11 +2973,7 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             # Use base session key unless base_session_key is a shared OAuth
             # application principal (oauth:<client_id>), which must never be
             # pinned to one chat's UUID or shared thread.
-            if str(base_session_key or "").startswith("oauth:") and agent_uuid:
-                from .shared import make_client_session_id
-                session_key = make_client_session_id(agent_uuid)
-            else:
-                session_key = base_session_key
+            session_key = _rekeyed_oauth_session_key or base_session_key
     else:
         # force_new requested — use base session key
         session_key = base_session_key
@@ -2954,13 +3035,19 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             )
 
             # Cache with the adjusted session_key (may include model suffix)
-            await _cache_session(session_key, agent_uuid, display_agent_id=agent_id)
+            await _cache_session(
+                session_key,
+                agent_uuid,
+                display_agent_id=agent_id,
+                label=existing_identity.get("label"),
+                spawn_reason=_spawn_reason,
+            )
 
             identity = existing_identity
             identity["persisted"] = True
             identity["source"] = "created"
             is_new = True
-            agent_label = None
+            agent_label = existing_identity.get("label")
         except Exception as e:
             logger.error(f"[ONBOARD] Failed to persist fresh identity: {e}")
             return error_response(f"Failed to persist identity: {e}")
@@ -2972,8 +3059,9 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         # the create path mirrors ensure_agent_persisted's write.
         try:
             if (force_new or not resume) and str(session_key or "").startswith("oauth:"):
+                _force_mint_key = f"oauth-mint:{uuid.uuid4().hex}"
                 identity = await resolve_session_identity(
-                    f"oauth-mint:{uuid.uuid4().hex}",
+                    _force_mint_key,
                     persist=False,
                     model_type=model_type,
                     client_hint=client_hint,
@@ -2983,11 +3071,9 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                 )
                 agent_uuid = identity["agent_uuid"]
                 agent_id = identity.get("agent_id", agent_uuid)
-                from .shared import _session_identities, make_client_session_id
-                for _k, _v in list(_session_identities.items()):
-                    if _k.startswith("oauth-mint:") and isinstance(_v, dict) and _v.get("agent_uuid") == agent_uuid:
-                        _session_identities.pop(_k, None)
-                session_key = make_client_session_id(agent_uuid)
+                session_key = await _rekey_oauth_mint_binding(
+                    _force_mint_key, identity, spawn_reason=_spawn_reason
+                )
                 _thread_id, _thread_position, _spawn_reason = await _assign_onboard_thread(
                     arguments=arguments,
                     session_key=session_key,
@@ -3006,7 +3092,13 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                     onboard_origin=onboard_origin,
                     onboard_origin_basis=onboard_origin_basis,
                 )
-                await _cache_session(session_key, agent_uuid, display_agent_id=agent_id)
+                await _cache_session(
+                    session_key,
+                    agent_uuid,
+                    display_agent_id=agent_id,
+                    label=identity.get("label"),
+                    spawn_reason=_spawn_reason,
+                )
                 identity["persisted"] = bool(newly_persisted)
                 identity["source"] = "created"
                 is_new = True

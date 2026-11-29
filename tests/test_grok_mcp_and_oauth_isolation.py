@@ -140,7 +140,19 @@ def test_merge_use_tool_outer_identity_skips_browsable_and_target_tools_and_reje
     assert "agent_id" not in merged_search
     assert merged_search["client_session_id"] == "csid:abc"
 
-    # Destructive / operator target tool: outer agent_id MUST NOT become deletion target!
+    # Browsable search with BOTH outer caller agent_id and inner author-filter agent_id:
+    # must NOT reject with IDENTITY_CONFLICT, and inner filter must survive unchanged!
+    merged_filtered, err = tool_introspection.merge_use_tool_outer_identity(
+        "search_shared_memory",
+        {"query": "grok", "agent_id": OTHER_UUID},
+        {"agent_id": AGENT_UUID, "client_session_id": "csid:abc"},
+    )
+    assert err is None
+    assert merged_filtered["agent_id"] == OTHER_UUID
+    assert merged_filtered["client_session_id"] == "csid:abc"
+
+    # Destructive / operator target tool: outer agent_id MUST NOT become deletion target,
+    # and passing BOTH outer caller agent_id=A and inner target agent_id=B must NOT trip IDENTITY_CONFLICT!
     merged_del, err = tool_introspection.merge_use_tool_outer_identity(
         "agent",
         {"action": "delete", "confirm": True},
@@ -148,6 +160,14 @@ def test_merge_use_tool_outer_identity_skips_browsable_and_target_tools_and_reje
     )
     assert err is None
     assert "agent_id" not in merged_del
+
+    merged_arch_other, err = tool_introspection.merge_use_tool_outer_identity(
+        "agent",
+        {"action": "archive", "agent_id": OTHER_UUID},
+        {"agent_id": AGENT_UUID},
+    )
+    assert err is None
+    assert merged_arch_other["agent_id"] == OTHER_UUID
 
     # Transport-injected outer client_session_id MUST NOT be copied into nested as explicit!
     merged_inj, err = tool_introspection.merge_use_tool_outer_identity(
@@ -293,24 +313,41 @@ async def test_two_fresh_oauth_onboards_get_distinct_threads_and_never_bind_shar
         "UNITARES_CONTINUITY_TOKEN_SECRET", "grok-test-continuity-secret-32b!!"
     )
 
+    from src.mcp_handlers.identity import persistence as id_persistence
+
+    identities_by_uuid: dict[str, SimpleNamespace] = {}
+    agents_by_uuid: dict[str, dict] = {}
+    sessions_by_key: list[tuple[str, dict]] = []
+
+    async def fake_upsert_identity(*, agent_id, metadata=None, **kw):
+        row = SimpleNamespace(
+            identity_id=len(identities_by_uuid) + 1,
+            agent_id=agent_id,
+            status="active",
+            metadata=dict(metadata or {}),
+        )
+        identities_by_uuid[agent_id] = row
+        return row.identity_id
+
+    async def fake_upsert_agent(*, agent_id, **kw):
+        agents_by_uuid[agent_id] = {"agent_id": agent_id, **kw}
+        return True
+
+    async def fake_create_session(*, session_id, client_info=None, **kw):
+        sessions_by_key.append((session_id, dict(client_info or {})))
+        return True
+
     db = MagicMock()
     db.create_or_get_thread = AsyncMock(side_effect=lambda tid, *a, **k: {"thread_id": tid, "created": True, "next_node_seq": 1})
     db.claim_thread_position = AsyncMock(return_value=1)
     db.get_thread_nodes = AsyncMock(return_value=[])
     db.get_agent_thread_info = AsyncMock(return_value=None)
-    db.get_identity = AsyncMock(return_value=None)
+    db.get_identity = AsyncMock(side_effect=lambda uid: identities_by_uuid.get(uid))
+    db.get_agent = AsyncMock(side_effect=lambda uid: agents_by_uuid.get(uid))
     db.get_session = AsyncMock(return_value=None)
-
-    persisted_sessions: list[tuple[str, str, str | None]] = []
-    cached_keys: list[str] = []
-
-    async def fake_ensure_persisted(agent_uuid, session_key, **kw):
-        persisted_sessions.append((agent_uuid, session_key, kw.get("thread_id")))
-        return True
-
-    async def fake_cache_session(session_key, agent_uuid, **kw):
-        cached_keys.append(session_key)
-        return True
+    db.upsert_identity = AsyncMock(side_effect=fake_upsert_identity)
+    db.upsert_agent = AsyncMock(side_effect=fake_upsert_agent)
+    db.create_session = AsyncMock(side_effect=fake_create_session)
 
     srv = SimpleNamespace(agent_metadata={}, load_metadata_async=AsyncMock())
     monkeypatch.setattr(id_shared, "_session_identities", {})
@@ -319,9 +356,9 @@ async def test_two_fresh_oauth_onboards_get_distinct_threads_and_never_bind_shar
     csid_tok = set_csid_transport_injected(False)
     try:
         with patch.object(handlers, "get_db", return_value=db), \
+             patch.object(id_persistence, "get_db", return_value=db), \
              patch("src.mcp_handlers.shared.get_mcp_server", return_value=srv), \
-             patch.object(handlers, "ensure_agent_persisted", fake_ensure_persisted), \
-             patch.object(handlers, "_cache_session", fake_cache_session), \
+             patch.object(id_persistence, "mcp_server", srv), \
              patch.object(handlers, "_perform_session_bind", AsyncMock(return_value=True)), \
              patch.object(handlers, "_finalize_onboard_lineage", AsyncMock(return_value=(None, "no_lineage_declared"))), \
              patch.object(handlers, "_stamp_default_tags_on_onboard", AsyncMock(return_value=["ephemeral"])), \
@@ -339,9 +376,20 @@ async def test_two_fresh_oauth_onboards_get_distinct_threads_and_never_bind_shar
     assert p1["client_session_id"] != p2["client_session_id"]
     assert p1["continuity_token"] and p2["continuity_token"]
 
-    assert len(persisted_sessions) == 2
-    (_, sk1, tid1), (_, sk2, tid2) = persisted_sessions
-    assert not sk1.startswith("oauth:") and not sk2.startswith("oauth:")
+    assert len(sessions_by_key) == 2
+    (sk1, info1), (sk2, info2) = sessions_by_key
+    assert not sk1.startswith(("oauth:", "oauth-mint:"))
+    assert not sk2.startswith(("oauth:", "oauth-mint:"))
+    tid1 = agents_by_uuid[p1["uuid"]]["thread_id"]
+    tid2 = agents_by_uuid[p2["uuid"]]["thread_id"]
     assert tid1 and tid2 and tid1 != tid2, "two OAuth chats must not share one thread_id"
-    assert all(not k.startswith("oauth:") for k in cached_keys)
-    assert all(not k.startswith("oauth:") for k in id_shared._session_identities)
+    assert all(not k.startswith(("oauth:", "oauth-mint:")) for k in id_shared._session_identities)
+
+    # Durable core.identities metadata AND client_info preserve generated public_agent_id and label!
+    for payload, info in ((p1, info1), (p2, info2)):
+        uid = payload["uuid"]
+        meta = identities_by_uuid[uid].metadata
+        assert meta.get("public_agent_id") == payload["agent_id"]
+        assert meta.get("public_agent_id") != uid
+        assert meta.get("label"), meta
+        assert info.get("public_agent_id") == payload["agent_id"]

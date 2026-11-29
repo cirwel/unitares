@@ -892,6 +892,8 @@ def merge_use_tool_outer_identity(
     for key in ("client_session_id", "continuity_token", "agent_id"):
         if key == "client_session_id" and csid_transport_injected:
             continue
+        if key == "agent_id" and _target_treats_agent_id_as_filter_or_target(target_name, merged):
+            continue
         outer_val = outer_arguments.get(key)
         if not _nonempty_identity_value(outer_val):
             continue
@@ -909,8 +911,6 @@ def merge_use_tool_outer_identity(
             continue
         if key in merged:
             # Explicit empty nested value (e.g. client_session_id="") deliberately overrides outer.
-            continue
-        if key == "agent_id" and _target_treats_agent_id_as_filter_or_target(target_name, merged):
             continue
         if not _target_accepts_outer_field(canonical, key):
             continue
