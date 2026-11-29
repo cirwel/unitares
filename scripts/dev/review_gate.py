@@ -3599,6 +3599,8 @@ def cmd_review(args) -> int:
     force_full = bool(args.fresh or getattr(args, "full", False))
     deadline = time.monotonic() + args.budget
     joined_same_family = False
+    joined_run_id: str | None = None
+    pre_join_sigs: set[tuple[object, object]] = set()
     joined_announced = False
     while True:
         coord_timeout = min(30.0, max(0.0, deadline - time.monotonic()))
@@ -3630,13 +3632,24 @@ def cmd_review(args) -> int:
                     existing = None
                 # Missing second family on a sensitive diff: an explicit classified
                 # non-author reviewer whose family has not passed runs directly
-                # without requiring --fresh.
+                # without requiring --fresh. Also if the requested family currently
+                # has an active in-flight run on (head, key), join it rather than
+                # returning a sibling family's earlier CLEAN while our family runs.
                 if (existing and not joined_same_family and existing.status()[0] == "success"
                         and args.reviewer and reviewer):
                     req_fam = provider_family(reviewer)
+                    lock_target = req_fam or reviewer
+                    if any(
+                        m.get("family") == lock_target
+                        and (not m.get("key") or m.get("key") == key)
+                        and (not m.get("head") or m.get("head") == head)
+                        for m in active_family_locks(pr)
+                    ):
+                        existing = None
                     req_sens = (sensitive_paths(changed, base_policy_paths(args.base))
-                                if changed is not None else ["(changed paths unreadable)"])
-                    if req_fam and req_sens:
+                                if existing is not None and changed is not None
+                                else (["(changed paths unreadable)"] if existing is not None else []))
+                    if existing is not None and req_fam and req_sens:
                         req_auth = pr_authors_or_unknown(repo, pr)
                         if req_auth and req_fam not in req_auth:
                             try:
@@ -3650,7 +3663,7 @@ def cmd_review(args) -> int:
                                     and not waiver_reason_for(comments, key, changed, req_sens,
                                                               cur_fams, args.base, head, req_auth)):
                                 existing = None
-                if existing and (joined_same_family or existing.verdict != "FAILED"):
+                if existing and not (joined_same_family and reviewer is not None) and (joined_same_family or existing.verdict != "FAILED"):
                     state, desc = existing.status()
                     print(f"[review] already recorded for this diff: {desc}\n{existing.url}")
                     print(existing.text)
@@ -3662,7 +3675,7 @@ def cmd_review(args) -> int:
                         # No passed_by: this record was read back from the PR,
                         # so passing_families already weighs it (with its checks).
                 # A pinned local reviewer must not overlap a known native run.
-                if native_activity_running(comments) or read_native(repo, pr, key, head, comments).running:
+                if not joined_same_family and (native_activity_running(comments) or read_native(repo, pr, key, head, comments).running):
                     print("[review] UNREVIEWED: native review pending; join it before starting another reviewer")
                     return UNREVIEWED
                 if reviewer is None:
@@ -3678,12 +3691,67 @@ def cmd_review(args) -> int:
                         return UNREVIEWED
                 else:
                     family = provider_family(reviewer)
-                    candidate_exec = _open_review_lock(f"pr-{pr}-{family or reviewer}")
+                    lock_name = family or reviewer
+                    candidate_exec = _open_review_lock(f"pr-{pr}-{lock_name}")
                     candidate_exec.__enter__()
                     if not candidate_exec.held:
                         candidate_exec.__exit__(None, None, None)
+                        if not joined_same_family:
+                            pre_join_sigs = {(c.get("id"), c.get("body")) for c in comments}
                         joined_same_family = True
+                        if not joined_run_id:
+                            for m in active_family_locks(pr):
+                                if m.get("family") == lock_name and m.get("run_id"):
+                                    joined_run_id = str(m["run_id"])
+                                    break
                     else:
+                        if joined_same_family:
+                            try:
+                                comments = pr_comments(repo, pr)
+                                snap_recs = read_native(repo, pr, key, head, comments).records
+                            except SystemExit as exc:
+                                candidate_exec.__exit__(None, None, None)
+                                print(f"[review] UNREVIEWED: review evidence is incomplete: {exc}; retry review.sh")
+                                return UNREVIEWED
+                            if joined_run_id:
+                                fam_comments = [
+                                    c for c in comments
+                                    if trusted_review_comment(c)
+                                    and (r := comment_record(c))
+                                    and r.review_id == joined_run_id
+                                ]
+                                fam_native = []
+                            else:
+                                fam_comments = [
+                                    c for c in comments
+                                    if trusted_review_comment(c)
+                                    and (r := comment_record(c))
+                                    and ((record_family(r) == family) if family else (r.reviewer == reviewer))
+                                    and (not force_full or (c.get("id"), c.get("body")) not in pre_join_sigs)
+                                ]
+                                fam_native = [
+                                    r for r in snap_recs
+                                    if ((record_family(r) == family) if family else (r.reviewer == reviewer))
+                                ]
+                            joined_rec = latest_matching(fam_comments, key, fam_native)
+                            if joined_rec is not None:
+                                candidate_exec.__exit__(None, None, None)
+                                state, desc = joined_rec.status()
+                                print(f"[review] already recorded for this diff: {desc}\n{joined_rec.url}")
+                                print(joined_rec.text)
+                                if joined_rec.verdict == "FAILED":
+                                    return UNREVIEWED
+                                return second_family_pass(
+                                    args, repo, pr, key, head,
+                                    finish_record(repo, pr, key, head, joined_rec, comments))
+                            # Earlier same-family holder exited without posting (crash/SIGKILL
+                            # or brief probe collision): keep candidate_exec held and run normally!
+                            joined_same_family = False
+                            joined_run_id = None
+                            if native_activity_running(comments) or read_native(repo, pr, key, head, comments).running:
+                                candidate_exec.__exit__(None, None, None)
+                                print("[review] UNREVIEWED: native review pending; join it before starting another reviewer")
+                                return UNREVIEWED
                         try:
                             args.failed_providers = {p for p in KNOWN_PROVIDERS
                                                      if failed_runs(comments, key, p) >= SWEEP_MAX_FAILED}

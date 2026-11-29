@@ -112,8 +112,17 @@ def test_docs_only_query_classification(paths, expected):
 
 def test_doc_health_ghost_tools_allows_first_party_symbols_only_on_dev_ops_docs(tmp_path, monkeypatch):
     monkeypatch.setattr(dh, "REPO_ROOT", tmp_path)
+    _git(tmp_path, "init", "-q", "-b", "master")
+    _git(tmp_path, "config", "user.email", "t@example.invalid")
+    _git(tmp_path, "config", "user.name", "t")
     (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "worker.py").write_text("async def run_internal_step():\n    pass\n")
+    (tmp_path / "src" / "worker.py").write_text(
+        "# see function bogus_helper() for details\n"
+        "# const fake_var = 1\n"
+        "async def run_internal_step():\n    pass\n"
+    )
+    (tmp_path / "dashboard").mkdir()
+    (tmp_path / "dashboard" / "app.js").write_text("export function render_widget() {\n  return 1;\n}\n")
     (tmp_path / "elixir").mkdir()
     (tmp_path / "elixir" / "sup.ex").write_text("defmodule Sup do\n  defp restart_child_loop(), do: :ok\nend\n")
     (tmp_path / "agents" / "sdk").mkdir(parents=True)
@@ -121,7 +130,10 @@ def test_doc_health_ghost_tools_allows_first_party_symbols_only_on_dev_ops_docs(
 
     arch = tmp_path / "docs" / "dev" / "ARCH.md"
     arch.parent.mkdir(parents=True)
-    arch.write_text("Calls `run_internal_step()`, `len()`, and `totally_nonexistent_tool()`.\n")
+    arch.write_text(
+        "Calls `run_internal_step()`, `render_widget()`, `len()`, "
+        "`bogus_helper()`, `fake_var()`, and `totally_nonexistent_tool()`.\n"
+    )
 
     runbook = tmp_path / "docs" / "operations" / "RUNBOOK.md"
     runbook.parent.mkdir(parents=True)
@@ -134,8 +146,13 @@ def test_doc_health_ghost_tools_allows_first_party_symbols_only_on_dev_ops_docs(
     readme = tmp_path / "README.md"
     readme.write_text("Storefront doc calling internal `run_internal_step()`.\n")
 
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-q", "-m", "seed tracked symbols")
+
     warnings = dh.check_ghost_tools([arch, runbook, guide, readme], {"onboard"})
-    assert len(warnings) == 3
+    assert len(warnings) == 5
+    assert any("ARCH.md:1: possible ghost tool `bogus_helper`" in w for w in warnings)
+    assert any("ARCH.md:1: possible ghost tool `fake_var`" in w for w in warnings)
     assert any("ARCH.md:1: possible ghost tool `totally_nonexistent_tool`" in w for w in warnings)
     assert any("GUIDE.md:1: possible ghost tool `sdk_only_helper`" in w for w in warnings)
     assert any("README.md:1: possible ghost tool `run_internal_step`" in w for w in warnings)
@@ -594,3 +611,18 @@ def test_install_git_hooks_and_pre_push_fast_exits_and_dirty_tree_guard(temp_git
     )
     assert sh_tag_bad.returncode == 1
     assert "not an ancestor of origin/master" in sh_tag_bad.stderr
+
+    # 6) Older-worktree fallback: when scripts/git-hooks/pre-push-local.sh is absent on the checked-out
+    #    branch, the installed pre-push wrapper prints a notice and runs fallback pytest -m smoke!
+    (repo / "scripts" / "git-hooks" / "pre-push-local.sh").unlink()
+    fallback_run = subprocess.run(
+        ["bash", str(pp_local)],
+        cwd=repo,
+        env=env,
+        input=code_stdin,
+        text=True,
+        capture_output=True,
+    )
+    assert fallback_run.returncode == 0, fallback_run.stderr + fallback_run.stdout
+    assert "pre-push-local.sh absent on this branch; running fallback pytest -m smoke" in fallback_run.stderr
+    assert "1 passed" in fallback_run.stdout

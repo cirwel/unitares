@@ -690,23 +690,41 @@ def _is_first_party_code_symbol(name: str) -> bool:
         return False
 
     escaped = re.escape(name)
+    py_grep = (
+        rf"^[[:space:]]*(async[[:space:]]+)?def[[:space:]]+{escaped}[[:space:]]*\("
+        rf"|^[[:space:]]*class[[:space:]]+{escaped}([^[:alnum:]_]|$)"
+    )
+    ex_grep = rf"^[[:space:]]*(defp?|defmacro)[[:space:]]+{escaped}([^[:alnum:]_]|$)"
+    js_grep = (
+        rf"^[[:space:]]*(export[[:space:]]+)?(async[[:space:]]+)?function[[:space:]]+{escaped}[[:space:]]*\("
+        rf"|^[[:space:]]*(export[[:space:]]+)?(const|let|var)[[:space:]]+{escaped}[[:space:]]*="
+    )
     if (REPO_ROOT / ".git").exists():
-        grep_re = (
-            rf"(^[[:space:]]*(async[[:space:]]+)?(def|class|defp|defmacro)[[:space:]]+{escaped}\b"
-            rf"|function[[:space:]]+{escaped}\b"
-            rf"|(const|let|var)[[:space:]]+{escaped}[[:space:]]*=)"
+        lang_queries = (
+            (py_grep, (".py",)),
+            (ex_grep, (".ex", ".exs")),
+            (js_grep, (".js", ".mjs", ".ts", ".html")),
         )
-        proc = subprocess.run(
-            ["git", "-C", str(REPO_ROOT), "grep", "-I", "-q", "-E", grep_re, "--", *existing_dirs],
-            capture_output=True,
-        )
-        if proc.returncode == 0:
-            return True
+        for grep_re, exts in lang_queries:
+            specs = [
+                spec
+                for d in existing_dirs
+                for ext in exts
+                for spec in (f":(glob){d}/*{ext}", f":(glob){d}/**/*{ext}")
+            ]
+            proc = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "grep", "-I", "-q", "-E", grep_re, "--", *specs],
+                capture_output=True,
+            )
+            if proc.returncode == 0:
+                return True
 
-    py_pat = re.compile(rf"(?m)^[ \t]*(?:(?:async[ \t]+)?def|class)[ \t]+{escaped}\b")
-    ex_pat = re.compile(rf"(?m)^[ \t]*(?:def|defp|defmacro)[ \t]+{escaped}\b")
+    py_pat = re.compile(
+        rf"(?m)^[ \t]*(?:(?:async[ \t]+)?def[ \t]+{escaped}[ \t]*\(|class[ \t]+{escaped}(?:[^0-9A-Za-z_]|$))"
+    )
+    ex_pat = re.compile(rf"(?m)^[ \t]*(?:defp?|defmacro)[ \t]+{escaped}(?:[^0-9A-Za-z_]|$)")
     js_pat = re.compile(
-        rf"(?m)(?:\bfunction[ \t]+{escaped}\b|\b(?:const|let|var)[ \t]+{escaped}[ \t]*=[ \t]*(?:async[ \t]*)?\()"
+        rf"(?m)^[ \t]*(?:export[ \t]+)?(?:(?:async[ \t]+)?function[ \t]+{escaped}[ \t]*\(|(?:const|let|var)[ \t]+{escaped}[ \t]*=)"
     )
     for sub in existing_dirs:
         base_dir = REPO_ROOT / sub
