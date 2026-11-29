@@ -6,8 +6,9 @@ import asyncio
 import dataclasses
 import hashlib
 import os
+import urllib.parse
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Sequence
+from typing import Any, Awaitable, Callable, Optional, Sequence
 
 from starlette.datastructures import Headers
 from starlette.middleware.cors import CORSMiddleware
@@ -42,6 +43,10 @@ from src.services.http_request_parser import (
     MAX_HTTP_SMALL_JSON_BODY,
     HttpToolRequestError,
     read_bounded_asgi_body,
+)
+from src.tool_mode_listing import (
+    reset_request_advertisement_mode,
+    set_request_advertisement_mode,
 )
 
 logger = get_logger(__name__)
@@ -90,6 +95,7 @@ class TransportContextTokens:
     mcp_session: Any = None
     client_hint: Any = None
     signals: Any = None
+    advertisement_mode: Any = None
 
 
 @dataclass
@@ -351,14 +357,77 @@ async def authorize_mcp_request(
     )
 
 
+_MCP_PATH_MODES: dict[str, Optional[str]] = {
+    "": None,
+    "/": None,
+    "/mcp": None,
+    "/mcp/": None,
+    "/full": "full",
+    "/full/": "full",
+    "/mcp/full": "full",
+    "/mcp/full/": "full",
+    "/progressive": "progressive",
+    "/progressive/": "progressive",
+    "/mcp/progressive": "progressive",
+    "/mcp/progressive/": "progressive",
+}
+_VALID_REQUEST_MODES = frozenset({"progressive", "full"})
+
+
+def resolve_mcp_request_mode(
+    scope: dict[str, Any],
+) -> tuple[Optional[str], Optional[tuple[int, dict[str, Any]]]]:
+    """Resolve per-request MCP advertisement mode from path and query string."""
+    raw_path = scope.get("path", "") or ""
+    if raw_path not in _MCP_PATH_MODES:
+        return None, (404, {"error": "Not found"})
+    path_mode = _MCP_PATH_MODES[raw_path]
+
+    raw_qs = scope.get("query_string", b"")
+    if isinstance(raw_qs, bytes):
+        qs = raw_qs.decode("latin-1")
+    else:
+        qs = str(raw_qs or "")
+
+    query_mode: Optional[str] = None
+    if qs:
+        parsed = urllib.parse.parse_qs(qs, keep_blank_values=True)
+        if "mode" in parsed:
+            values = [v.strip().lower() for v in parsed["mode"]]
+            if (
+                not values
+                or any(v not in _VALID_REQUEST_MODES for v in values)
+                or len(set(values)) > 1
+            ):
+                return None, (
+                    400,
+                    {
+                        "error": (
+                            "Invalid mode parameter; expected 'progressive' or 'full'"
+                        )
+                    },
+                )
+            query_mode = values[0]
+
+    if path_mode is not None and query_mode is not None and path_mode != query_mode:
+        return None, (
+            400,
+            {"error": "Conflicting advertisement mode in path and query"},
+        )
+
+    return path_mode or query_mode, None
+
+
 def capture_transport_context(
     scope: dict[str, Any],
     *,
     oauth_client_id: str | None,
+    advertisement_mode: str | None = None,
 ) -> TransportContextTokens:
     """Capture request headers into transport contextvars without resolving identity."""
     tokens = TransportContextTokens()
     try:
+        tokens.advertisement_mode = set_request_advertisement_mode(advertisement_mode)
         headers = Headers(scope=scope)
         mcp_session_id = headers.get("mcp-session-id")
         client = scope.get("client")
@@ -413,6 +482,7 @@ def capture_transport_context(
 def reset_transport_context(tokens: TransportContextTokens) -> None:
     """Best-effort reset of every contextvar set at request entry."""
     resets = (
+        (tokens.advertisement_mode, reset_request_advertisement_mode),
         (tokens.session_context, reset_session_context),
         (tokens.mcp_session, reset_mcp_session_id),
         (tokens.client_hint, reset_transport_client_hint),
@@ -444,6 +514,12 @@ def make_streamable_mcp_asgi(
             await decision.response(scope, receive, send)
             return
 
+        req_mode, mode_error = resolve_mcp_request_mode(scope)
+        if mode_error is not None:
+            status_code, payload = mode_error
+            await JSONResponse(payload, status_code=status_code)(scope, receive, send)
+            return
+
         if scope.get("method") == "POST":
             # The SDK buffers the whole POST body before its own checks; count
             # it against the REST tool cap first.
@@ -460,9 +536,11 @@ def make_streamable_mcp_asgi(
             tokens = capture_transport_context(
                 scope,
                 oauth_client_id=decision.oauth_client_id,
+                advertisement_mode=req_mode,
             )
         except Exception as exc:
             logger.debug("[/mcp] Could not capture context: %s", exc)
+            tokens.advertisement_mode = set_request_advertisement_mode(req_mode)
 
         try:
             await session_manager.handle_request(scope, receive, send)

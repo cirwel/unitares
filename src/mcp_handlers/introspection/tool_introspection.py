@@ -295,7 +295,9 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         get_interface_contract_summary,
         get_public_tool_definitions,
     )
-    from src.tool_modes import TOOL_MODE, TOOL_TIERS
+    from src.tool_mode_listing import effective_tool_mode
+    from src.tool_modes import TOOL_TIERS
+    active_tool_mode = effective_tool_mode()
     interface_contract = get_interface_contract_summary()
 
     # list_tools is the complete capability index even when the initial MCP
@@ -305,7 +307,7 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         public_definitions = list(
             get_public_tool_definitions("full", include_unmounted=True)
         )
-        directly_advertised = list(get_public_tool_definitions(TOOL_MODE))
+        directly_advertised = list(get_public_tool_definitions(active_tool_mode))
     except Exception:
         public_definitions = []
         directly_advertised = []
@@ -512,7 +514,7 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             # The tip names lite explicitly, so it holds on both.
             "tip": "describe_tool(tool_name=..., lite=true) for parameters (action=... on a router); lite=false for the full schema; use_tool(tool_name=..., arguments={...}) when the capability is absent from the initial tools/list",
             "advertisement": {
-                "mode": TOOL_MODE,
+                "mode": active_tool_mode,
                 "direct_count": len(advertised_names or lite_tools),
                 "full_mode_env": "UNITARES_TOOL_ADVERTISEMENT=full",
             },
@@ -628,7 +630,7 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         "server_version": mcp_server.SERVER_VERSION,
         "interface_contract": interface_contract,
         "tools": tools_list,
-        "not_advertised": _not_advertised_summary(tools_list, TOOL_MODE),
+        "not_advertised": _not_advertised_summary(tools_list, active_tool_mode),
         "tiers": {
             "essential": list(TOOL_TIERS["essential"]),
             "common": list(TOOL_TIERS["common"]),
