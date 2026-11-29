@@ -8,15 +8,17 @@
 #
 # Truncating in place preserves the inode so launchd's held fd stays valid and
 # writes continue into the same path. An atomic mkdir lock serializes runs per
-# LOG_DIR. Each rotation copies into a .copying.* temp file (ignored by
-# recovery so a mid-copy crash never archives a partial file), promotes the
-# complete copy to .pending.<utc-ts>.<suffix>, truncates the live log in place,
-# compresses via `gzip -c` (never unlinking the staging copy until .1.gz is
-# installed), then shifts existing .gz generations and installs .1.gz. If
-# compression fails (e.g. full disk), the .pending.* copy is preserved and
-# automatically archived oldest-first by mtime on the next run once space
-# returns. Any lines emitted in the brief copy-to-truncate window are lost,
-# which is an acceptable tradeoff against restarting live OTP supervision trees.
+# LOG_DIR (with a serialized reclaim gate for stale locks). Each rotation copies
+# into a .copying.* temp file (ignored by recovery so a mid-copy crash never
+# archives a partial file), promotes the complete copy to
+# .pending.<utc-ts>.<suffix>, truncates the live log in place, compresses via
+# `gzip -c` (never unlinking the staging copy until .1.gz is installed), then
+# shifts existing .gz generations and installs .1.gz. If compression fails
+# (e.g. full disk), the .pending.* copy is preserved and automatically archived
+# oldest-first by mtime on the next run once space returns; any recovery failure
+# stops further rotation of that log on that run to preserve chronological slot
+# order. Any lines emitted in the brief copy-to-truncate window are lost, which
+# is an acceptable tradeoff against restarting live OTP supervision trees.
 #
 # Userspace by design — no root, no /etc/newsyslog.d. Driven daily by
 # scripts/ops/com.unitares.beam-logrotate.plist.template or invoked by hand:
@@ -32,12 +34,18 @@ LOG_DIR="${LOG_DIR:-$HOME/Library/Logs}"
 MAX_BYTES="${MAX_BYTES:-33554432}"
 # Number of compressed .gz generations to retain per log file.
 KEEP="${KEEP:-5}"
+# Age threshold (seconds) after which a lock is treated as stale even if its
+# PID was reused by an unrelated process (default 1 hour).
+LOCK_STALE_SECONDS="${LOCK_STALE_SECONDS:-3600}"
 
 case "$MAX_BYTES" in
   ''|*[!0-9]*) echo "invalid MAX_BYTES: $MAX_BYTES (expected non-negative integer)" >&2; exit 2 ;;
 esac
 case "$KEEP" in
   ''|*[!0-9]*) echo "invalid KEEP: $KEEP (expected non-negative integer)" >&2; exit 2 ;;
+esac
+case "$LOCK_STALE_SECONDS" in
+  ''|*[!0-9]*) echo "invalid LOCK_STALE_SECONDS: $LOCK_STALE_SECONDS (expected non-negative integer)" >&2; exit 2 ;;
 esac
 
 LOG_NAMES=(
@@ -70,46 +78,123 @@ mtime_of() {
 }
 
 LOCK_DIR=""
+RECLAIM_DIR=""
 release_lock() {
+  if [ -n "$RECLAIM_DIR" ]; then
+    rm -rf "$RECLAIM_DIR"
+  fi
   if [ -n "$LOCK_DIR" ]; then
     rm -rf "$LOCK_DIR"
   fi
 }
 
+lock_age_seconds() {
+  local now mtime
+  now="$(date +%s)"
+  mtime="$(mtime_of "$1" 2>/dev/null || echo "$now")"
+  echo $(( now - mtime ))
+}
+
+lock_is_stale() {
+  local target="$1"
+  local age holder_pid=""
+  age="$(lock_age_seconds "$target")"
+  if [ -f "$target/pid" ]; then
+    holder_pid="$(cat "$target/pid" 2>/dev/null || true)"
+  fi
+  case "$holder_pid" in
+    ''|*[!0-9]*)
+      # Missing/unparseable pid: stale once >= 60s old (avoids racing a brand-new holder).
+      [ "$age" -ge 60 ]
+      return $?
+      ;;
+  esac
+  if ! kill -0 "$holder_pid" 2>/dev/null; then
+    return 0
+  fi
+  [ "$age" -ge "$LOCK_STALE_SECONDS" ]
+}
+
+# Return codes:
+#   0 = lock acquired
+#   1 = active holder already running (caller exits 0)
+#   2 = error acquiring/verifying lock (caller exits 1)
 acquire_lock() {
   local target="$LOG_DIR/.rotate-beam-logs.lock"
   if mkdir "$target" 2>/dev/null; then
     LOCK_DIR="$target"
-    printf '%s\n' "$$" > "$LOCK_DIR/pid"
     trap release_lock EXIT
+    if ! printf '%s\n' "$$" > "$LOCK_DIR/pid"; then
+      echo "ERROR: failed to write pid into $LOCK_DIR" >&2
+      return 2
+    fi
     return 0
   fi
 
-  # Reclaim only if the recorded holder PID is demonstrably dead.
-  local holder_pid=""
-  [ -f "$target/pid" ] && holder_pid="$(cat "$target/pid" 2>/dev/null || true)"
-  case "$holder_pid" in
-    ''|*[!0-9]*)
-      echo "another rotate-beam-logs.sh holds $target; skipping" >&2
-      return 1
-      ;;
-  esac
+  if [ ! -d "$target" ]; then
+    echo "ERROR: cannot create lock directory $target (check permissions or disk space)" >&2
+    return 2
+  fi
 
-  if kill -0 "$holder_pid" 2>/dev/null; then
-    echo "another rotate-beam-logs.sh (pid $holder_pid) is already running; skipping" >&2
+  if ! lock_is_stale "$target"; then
+    local holder_pid=""
+    if [ -f "$target/pid" ]; then
+      holder_pid="$(cat "$target/pid" 2>/dev/null || true)"
+    fi
+    case "$holder_pid" in
+      ''|*[!0-9]*)
+        echo "ERROR: lock $target has no readable pid yet; cannot verify active holder" >&2
+        return 2
+        ;;
+    esac
+    if kill -0 "$holder_pid" 2>/dev/null; then
+      echo "another rotate-beam-logs.sh (pid $holder_pid) is already running; skipping" >&2
+      return 1
+    fi
+    echo "ERROR: lock $target state changed unexpectedly" >&2
+    return 2
+  fi
+
+  # Serialize stale-lock reclamation so two concurrent runs cannot delete each
+  # other's newly created lock directory.
+  local reclaim="${target}.reclaim"
+  if ! mkdir "$reclaim" 2>/dev/null; then
+    if [ ! -d "$reclaim" ]; then
+      echo "ERROR: cannot create reclaim lock $reclaim" >&2
+      return 2
+    fi
+    if [ "$(lock_age_seconds "$reclaim")" -ge 60 ]; then
+      echo "ERROR: stale reclaim lock $reclaim exists; manual check required" >&2
+      return 2
+    fi
+    echo "another rotate-beam-logs.sh is reclaiming $target; skipping" >&2
+    return 1
+  fi
+  RECLAIM_DIR="$reclaim"
+  trap release_lock EXIT
+
+  # Re-check staleness inside the reclaim lock before removing $target.
+  if [ -d "$target" ] && ! lock_is_stale "$target"; then
+    rm -rf "$RECLAIM_DIR"
+    RECLAIM_DIR=""
+    echo "another rotate-beam-logs.sh took $target; skipping" >&2
     return 1
   fi
 
   rm -rf "$target"
   if mkdir "$target" 2>/dev/null; then
     LOCK_DIR="$target"
-    printf '%s\n' "$$" > "$LOCK_DIR/pid"
-    trap release_lock EXIT
+    if ! printf '%s\n' "$$" > "$LOCK_DIR/pid"; then
+      echo "ERROR: failed to write pid into $LOCK_DIR" >&2
+      return 2
+    fi
+    rm -rf "$RECLAIM_DIR"
+    RECLAIM_DIR=""
     return 0
   fi
 
-  echo "another rotate-beam-logs.sh acquired $target concurrently; skipping" >&2
-  return 1
+  echo "ERROR: failed to recreate lock directory $target after stale reclaim" >&2
+  return 2
 }
 
 archive_staging() {
@@ -134,7 +219,9 @@ archive_staging() {
   # Age existing generations oldest-first so .1.gz is free.
   local i
   for (( i = KEEP - 1; i >= 1; i-- )); do
-    [ -f "$log.$i.gz" ] && mv -f "$log.$i.gz" "$log.$((i + 1)).gz"
+    if [ -f "$log.$i.gz" ]; then
+      mv -f "$log.$i.gz" "$log.$((i + 1)).gz"
+    fi
   done
   rm -f "$log.$((KEEP + 1)).gz"
 
@@ -164,13 +251,15 @@ cleanup_orphaned_copies() {
 
   local f
   for f in "${copies[@]}"; do
-    [ -f "$f" ] && [ ! -L "$f" ] && rm -f "$f"
+    if [ -f "$f" ] && [ ! -L "$f" ]; then
+      rm -f "$f"
+    fi
   done
+  return 0
 }
 
 recover_pending() {
   local log="$1"
-  local rc=0
   local prev_nullglob=0
   shopt -q nullglob && prev_nullglob=1
   shopt -s nullglob
@@ -182,8 +271,9 @@ recover_pending() {
   fi
 
   # Recover oldest-first by mtime (tie-breaking on filename, which includes the
-  # UTC timestamp) so newer snapshots always end up in lower .N.gz slots and
-  # KEEP prunes the oldest generations, never newer ones.
+  # UTC timestamp) so newer snapshots always land in lower .N.gz slots and KEEP
+  # prunes the oldest generations, never newer ones. Stop at the first failure
+  # so a newer snapshot is never archived ahead of a failed older one.
   local ordered=""
   local f
   for f in "${pending[@]}"; do
@@ -206,10 +296,12 @@ recover_pending() {
     fi
     local st_size
     st_size="$(size_of "$staging")"
-    archive_staging "$log" "$staging" "recovered (${st_size} bytes)" || rc=1
+    if ! archive_staging "$log" "$staging" "recovered (${st_size} bytes)"; then
+      return 1
+    fi
   done < <(printf '%s' "$ordered" | sort -t$'\t' -k1,1n -k2,2 | cut -f2-)
 
-  return "$rc"
+  return 0
 }
 
 rotate() {
@@ -257,8 +349,12 @@ if [ ! -d "$LOG_DIR" ]; then
 fi
 
 if [ "$dry_run" -eq 0 ]; then
-  if ! acquire_lock; then
+  lock_rc=0
+  acquire_lock || lock_rc=$?
+  if [ "$lock_rc" -eq 1 ]; then
     exit 0
+  elif [ "$lock_rc" -ne 0 ]; then
+    exit 1
   fi
 fi
 
@@ -266,7 +362,10 @@ status=0
 for name in "${LOG_NAMES[@]}"; do
   log="$LOG_DIR/$name"
   cleanup_orphaned_copies "$log"
-  recover_pending "$log" || status=1
+  if ! recover_pending "$log"; then
+    status=1
+    continue
+  fi
 
   if [ -L "$log" ] || [ ! -f "$log" ]; then
     echo "skip $log (missing or symlink)"

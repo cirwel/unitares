@@ -6,6 +6,7 @@ import gzip
 import os
 import plistlib
 import re
+import shutil
 import stat
 import subprocess
 from pathlib import Path
@@ -202,6 +203,105 @@ def test_lock_prevents_concurrent_runs_without_disturbing_active_holder(tmp_path
     assert lock_dir.is_dir()
     assert log.read_text(encoding="utf-8") == payload
     assert not (tmp_path / "unitares-sentinel-beam.log.1.gz").exists()
+
+
+def test_lock_error_exits_nonzero_and_stale_locks_are_reclaimed(tmp_path):
+    # A non-directory blocking the lock path causes mkdir to fail for a
+    # non-existence reason (works even under root in CI): must exit non-zero.
+    blocked_dir = tmp_path / "blocked"
+    blocked_dir.mkdir()
+    (blocked_dir / ".rotate-beam-logs.lock").write_text("not-a-dir\n", encoding="utf-8")
+    blocked = _run(blocked_dir, max_bytes=50, keep=2)
+    assert blocked.returncode == 1
+    assert "cannot create lock directory" in blocked.stderr
+
+    # Unwritable LOG_DIR also exits non-zero when running non-root.
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        ro_dir = tmp_path / "readonly"
+        ro_dir.mkdir()
+        ro_dir.chmod(0o555)
+        try:
+            unwritable = _run(ro_dir, max_bytes=50, keep=2)
+            assert unwritable.returncode == 1
+            assert "cannot create lock directory" in unwritable.stderr
+        finally:
+            ro_dir.chmod(0o755)
+
+    # Stale lock with missing pid file aged > 60s is reclaimed and log rotates.
+    stale_dir = tmp_path / "stale"
+    stale_dir.mkdir()
+    log = stale_dir / "unitares-sentinel-beam.log"
+    log.write_text("x" * 120, encoding="utf-8")
+    stale_lock = stale_dir / ".rotate-beam-logs.lock"
+    stale_lock.mkdir()
+    old_ts = 1_700_000_000
+    os.utime(stale_lock, (old_ts, old_ts))
+
+    reclaimed = _run(stale_dir, max_bytes=50, keep=2)
+    assert reclaimed.returncode == 0, reclaimed.stderr + reclaimed.stdout
+    assert log.stat().st_size == 0
+    assert (stale_dir / "unitares-sentinel-beam.log.1.gz").is_file()
+    assert not stale_lock.exists()
+
+
+def test_partial_recovery_failure_stops_before_newer_pending_and_live_log(tmp_path):
+    log = tmp_path / "unitares-sentinel-beam.log"
+    live_payload = "live-" + ("y" * 100) + "\n"
+    log.write_text(live_payload, encoding="utf-8")
+
+    older = tmp_path / "unitares-sentinel-beam.log.pending.zzzzzz"
+    newer = tmp_path / "unitares-sentinel-beam.log.pending.aaaaaa"
+    older.write_text("older-body\n", encoding="utf-8")
+    newer.write_text("newer-body\n", encoding="utf-8")
+    os.utime(older, (1_700_000_100, 1_700_000_100))
+    os.utime(newer, (1_700_000_200, 1_700_000_200))
+
+    real_gzip = shutil.which("gzip")
+    assert real_gzip, "gzip executable required for test"
+
+    # Fail only on the older file; succeed on anything else. If recovery kept
+    # going, newer or live_payload would be archived ahead of older.
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    selective_gzip = fake_bin / "gzip"
+    selective_gzip.write_text(
+        "#!/bin/sh\n"
+        f'case "$2" in *zzzzzz) exit 1 ;; *) exec "{real_gzip}" "$@" ;; esac\n',
+        encoding="utf-8",
+    )
+    selective_gzip.chmod(0o755)
+
+    env = os.environ.copy()
+    env.update(
+        PATH=f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}",
+        LOG_DIR=str(tmp_path),
+        MAX_BYTES="50",
+        KEEP="2",
+    )
+    res = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False)
+    assert res.returncode == 1
+    assert older.is_file()
+    assert newer.is_file()
+    assert log.read_text(encoding="utf-8") == live_payload
+    assert not (tmp_path / "unitares-sentinel-beam.log.1.gz").exists()
+
+
+def test_non_regular_copying_entry_does_not_abort_rotation(tmp_path):
+    first = tmp_path / "unitares-sentinel-beam.log"
+    second = tmp_path / "unitares-lease-plane.log"
+    first.write_text("a" * 100, encoding="utf-8")
+    second.write_text("b" * 100, encoding="utf-8")
+
+    # A symlink named *.copying.* must be skipped cleanly without aborting the run.
+    target = tmp_path / "elsewhere.txt"
+    target.write_text("keep-me\n", encoding="utf-8")
+    (tmp_path / "unitares-sentinel-beam.log.copying.link").symlink_to(target)
+
+    res = _run(tmp_path, max_bytes=50, keep=2)
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert target.read_text(encoding="utf-8") == "keep-me\n"
+    assert (tmp_path / "unitares-sentinel-beam.log.1.gz").is_file()
+    assert (tmp_path / "unitares-lease-plane.log.1.gz").is_file()
 
 
 def test_plist_template_is_valid_and_operator_neutral():
