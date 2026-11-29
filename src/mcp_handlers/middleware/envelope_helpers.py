@@ -316,6 +316,13 @@ _RECEIPT_EDGE_LABELS = {
     "void": "imbalance",
 }
 
+_RECEIPT_SUB_ACTION_LABELS = {
+    "cirs_block": "stability_pause",
+    "void_pause": "imbalance_pause",
+    "coherence_pause": "stability_pause",
+    "basin_pause": "state_pause",
+}
+
 
 def _clean_receipt_text(text: str) -> str:
     """Translate internal estimator/controller terms on receipt-sized replies."""
@@ -334,8 +341,17 @@ def _clean_receipt_text(text: str) -> str:
         cleaned = "Near decision threshold — narrow scope or inspect response_mode='full'."
     elif "Low policy basin" in cleaned:
         cleaned = "Degraded state estimate — inspect response_mode='full'."
-    elif "CIRS legacy control-feedback floor crossed" in cleaned or "legacy control-feedback floor crossed" in cleaned:
+    elif "CIRS resonance detected" in cleaned:
+        cleaned = "Decision oscillation detected — inspect response_mode='full'."
+    elif (
+        "CIRS legacy control-feedback floor crossed" in cleaned
+        or "legacy control-feedback floor crossed" in cleaned
+    ):
         cleaned = "Stability threshold crossed — inspect response_mode='full'."
+    elif "CIRS risk ceiling breached" in cleaned:
+        cleaned = "Risk ceiling breached — inspect response_mode='full'."
+    elif "CIRS hard_block" in cleaned:
+        cleaned = "Stability hard block triggered — inspect response_mode='full'."
     elif "with degraded legacy control feedback" in cleaned:
         cleaned = cleaned.split(" with degraded legacy control feedback")[0].rstrip() + "."
     return cleaned
@@ -397,7 +413,9 @@ def _project_sync_receipt(
     if action is not None:
         receipt["action"] = action
     if guided:
-        receipt["sub_action"] = sub_action
+        receipt["sub_action"] = _RECEIPT_SUB_ACTION_LABELS.get(
+            str(sub_action), sub_action
+        )
     risk = summary.get("risk_score", state.get("risk_score"))
     if risk is not None:
         receipt["risk_score"] = risk

@@ -217,13 +217,26 @@ def test_sync_state_receipt_envelopes_have_zero_private_vocabulary():
     guided["decision"]["sub_action"] = "guide"
     guided["decision"]["reason"] = "Boundary basin — narrow scope."
 
-    paused = deepcopy(base)
-    paused["decision"]["action"] = "pause"
-    paused["decision"]["sub_action"] = "reject"
-    paused["decision"]["reason"] = "CIRS legacy control-feedback floor crossed"
-    paused["metrics"]["risk_score"] = 0.78
+    pause_cases = [
+        ("cirs_floor", "cirs_block", "CIRS legacy control-feedback floor crossed (value=0.35 < 0.40)"),
+        ("cirs_resonance", "cirs_block", "CIRS resonance detected (OI=0.72, flips=4) — decision oscillating"),
+        ("cirs_ceiling", "cirs_block", "CIRS risk ceiling breached (risk=0.88 > 0.80)"),
+        ("cirs_unclassified", "cirs_block", "CIRS hard_block (cause unclassified; OI=0.10, flips=0, risk=0.50, coherence=0.45)"),
+        ("void_pause", "void_pause", "Energy-integrity imbalance detected — time to recalibrate"),
+        ("coherence_pause", "coherence_pause", "Configured legacy control-feedback floor crossed (0.35 < 0.40)"),
+        ("basin_pause", "basin_pause", "Low policy basin (I=0.32, legacy_control_feedback=0.41, risk=0.62)"),
+    ]
 
-    for label, source in (("provisional", base), ("guided", guided), ("paused", paused)):
+    cases = [("provisional", base), ("guided", guided)]
+    for label, sub_action, reason in pause_cases:
+        paused = deepcopy(base)
+        paused["decision"]["action"] = "pause"
+        paused["decision"]["sub_action"] = sub_action
+        paused["decision"]["reason"] = reason
+        paused["metrics"]["risk_score"] = 0.78
+        cases.append((label, paused))
+
+    for label, source in cases:
         formatted = format_response(deepcopy(source), {"response_mode": "receipt"})
         env = build_experience_envelope(
             "sync_state",
