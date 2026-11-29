@@ -523,7 +523,11 @@ class TestHelperFunctions:
 # ============================================================================
 
 class TestMaybeEmitVoidAlert:
-    """Tests for maybe_emit_void_alert auto-emit hook."""
+    """Tests for maybe_emit_void_alert auto-emit hook (when enabled)."""
+
+    @pytest.fixture(autouse=True)
+    def _enable_auto_emit(self, monkeypatch):
+        monkeypatch.setenv("UNITARES_CIRS_AUTO_EMIT", "1")
 
     def test_emit_on_void_transition(self):
         from src.mcp_handlers.cirs.protocol import maybe_emit_void_alert
@@ -590,7 +594,11 @@ class TestMaybeEmitVoidAlert:
 
 
 class TestAutoEmitStateAnnounce:
-    """Tests for auto_emit_state_announce."""
+    """Tests for auto_emit_state_announce (when enabled)."""
+
+    @pytest.fixture(autouse=True)
+    def _enable_auto_emit(self, monkeypatch):
+        monkeypatch.setenv("UNITARES_CIRS_AUTO_EMIT", "1")
 
     def test_emit_on_5th_update(self):
         from src.mcp_handlers.cirs.protocol import auto_emit_state_announce

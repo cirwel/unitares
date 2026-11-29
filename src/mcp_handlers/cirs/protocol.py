@@ -87,6 +87,7 @@ from .state import (
 
 # --- cirs_hooks ---
 from .hooks import (
+    cirs_auto_emit_enabled,
     maybe_emit_void_alert,
     auto_emit_state_announce,
     maybe_emit_resonance_signal,

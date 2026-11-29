@@ -5,6 +5,7 @@ Houses maybe_emit_void_alert, auto_emit_state_announce,
 maybe_emit_resonance_signal.
 """
 
+import os
 from typing import Dict, Any, Optional
 from datetime import datetime, timezone
 
@@ -20,6 +21,24 @@ from .storage import (
 
 logger = get_logger(__name__)
 from src.mcp_handlers.shared import lazy_mcp_server as mcp_server
+
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def cirs_auto_emit_enabled() -> bool:
+    """Return whether check-in updates auto-emit ephemeral CIRS protocol buffer messages.
+
+    Defaults off (``UNITARES_CIRS_AUTO_EMIT=0``): the CIRS protocol buffers are
+    in-memory, process-local structures, so unsolicited check-in writes churn
+    unread buffers (including ``_resonance_alert_buffer``, which has no public
+    tool reader) and emit ``cirs_state_announce`` broadcast notices when no peer
+    consumer is listening. Manual ``cirs_protocol`` calls remain available
+    regardless of this setting.
+    """
+    raw = os.getenv("UNITARES_CIRS_AUTO_EMIT", "0")
+    return raw.strip().lower() in _TRUTHY_ENV_VALUES
+
+
 def maybe_emit_void_alert(
     agent_id: str,
     V: float,
@@ -31,9 +50,11 @@ def maybe_emit_void_alert(
     """
     Check if a void alert should be auto-emitted after state update.
 
-    Called from process_agent_update to enable automatic CIRS coordination.
+    Called from process_agent_update when ``UNITARES_CIRS_AUTO_EMIT`` is enabled.
     Only emits on void state TRANSITIONS (entering void, not staying in void).
     """
+    if not cirs_auto_emit_enabled():
+        return None
     if void_active and not previous_void_active:
         if abs(V) > 0.15 or risk_score > 0.6:
             severity = VoidSeverity.CRITICAL
@@ -65,8 +86,11 @@ def auto_emit_state_announce(
     """
     Auto-emit STATE_ANNOUNCE after state update.
 
-    Called from process_agent_update. Emits every 5 updates to avoid flooding.
+    Called from process_agent_update when ``UNITARES_CIRS_AUTO_EMIT`` is enabled.
+    Emits every 5 updates to avoid flooding.
     """
+    if not cirs_auto_emit_enabled():
+        return None
     update_count = metrics.get("updates", 0)
     if update_count % 5 != 0 and update_count > 1:
         return None
@@ -124,9 +148,12 @@ def maybe_emit_resonance_signal(
     """
     Auto-emit RESONANCE_ALERT or STABILITY_RESTORED on state transitions.
 
-    Called from process_agent_update after the AdaptiveGovernor runs.
-    Only emits on transitions to avoid flooding the buffer.
+    Called from process_agent_update after the AdaptiveGovernor runs when
+    ``UNITARES_CIRS_AUTO_EMIT`` is enabled. Only emits on transitions to avoid
+    flooding the buffer.
     """
+    if not cirs_auto_emit_enabled():
+        return None
     resonant = cirs_result.get("resonant", False)
 
     if resonant == was_resonant:

@@ -147,23 +147,23 @@ This protocol has no `emit` action.
 
 ## Auto-Emit Hooks
 
-`process_agent_update()` is wired to emit the CIRS signals below automatically, so you don't need to call them manually. **Current status:** all three hooks are skipped at the moment. The call sites in `src/mcp_handlers/updates/phases.py` import `.cirs.protocol`, a module that does not exist under `updates/`. The `ImportError` is caught and logged only at debug level, so no auto-emit happens until that import is fixed. The table describes what each helper does once it is reached:
+`process_agent_update()` calls three CIRS broadcast helpers in `src/mcp_handlers/cirs/hooks.py` (`from ..cirs.protocol import ...`, repaired in `#2875`; an overlapping docs sweep in `#2877` previously recorded the pre-`#2875` `.cirs.protocol` import error). **Default posture (`UNITARES_CIRS_AUTO_EMIT=0`, off by default):** automatic check-in broadcasts are disabled so routine check-ins do not churn unread process-local in-memory buffers (including `_resonance_alert_buffer`, which has no public `cirs_protocol` query route) or attach `cirs_state_announce` peer-broadcast notices when no consumer is listening. Set `UNITARES_CIRS_AUTO_EMIT=1` to opt a deployment into automatic in-memory check-in broadcasts:
 
-| Hook | When it fires |
+| Hook | When it fires (with `UNITARES_CIRS_AUTO_EMIT=1`) |
 |------|---------------|
 | Void-alert helper | After a check-in where the agent enters void (`void_active` goes from false to true); staying in void does not re-emit |
 | State-announce helper | Every fifth check-in — `auto_emit_state_announce` emits only when the update count is 1 or a multiple of 5 |
-| Resonance-signal helper | When the agent's own resonance flag changes — resonance-alert on entering, stability-restored on leaving |
+| Resonance-signal helper | When the agent's own resonance flag changes — resonance-alert on entering, stability-restored on leaving (in-process buffer only; not selectable via `cirs_protocol`) |
 
-Additional standalone signals:
-- `resonance_alert` — emitted when multi-agent resonance detected
-- `stability_restored` — emitted when agent exits unstable state
+Additional internal-only signals (not selectable via `cirs_protocol`):
+- `resonance_alert` — recorded in `_resonance_alert_buffer` when entering resonance under `UNITARES_CIRS_AUTO_EMIT=1`
+- `stability_restored` — recorded in `_resonance_alert_buffer` when exiting resonance under `UNITARES_CIRS_AUTO_EMIT=1`
 
 ---
 
 ## When to Use CIRS Manually
 
-Most agents never need to call CIRS directly — the auto-emit hooks will handle broadcasting once the import above is fixed; until then, nothing is broadcast automatically. Manual use is for:
+Manual `cirs_protocol` calls remain available regardless of `UNITARES_CIRS_AUTO_EMIT` (buffers are in-memory, process-local, and lost on restart; use `store_finding` for durable cross-agent coordination). Manual use is for:
 
 1. **Setting boundary contracts** — Define how you want to interact with specific agents
 2. **Querying state** — Check what other agents are broadcasting
