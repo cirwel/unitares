@@ -111,6 +111,101 @@ def test_sync_client_reads_verdict_off_compact_envelope(shape: str):
     _assert_canonical(result, shape)
 
 
+def _receipt_envelope(shape: str) -> dict:
+    """What an opt-in response_mode='receipt' caller receives (#3435)."""
+    source = {
+        "success": True,
+        "status": "healthy",
+        "health_status": "healthy",
+        **deepcopy(_CANONICAL[shape]),
+    }
+    formatted = format_response(
+        source, {"response_mode": "receipt"}, task_type="feature"
+    )
+    env = build_experience_envelope(
+        "sync_state",
+        "process_agent_update",
+        formatted,
+        {"response_mode": "receipt"},
+    )
+    # Guard the premise: the receipt carries no summary for the old lift.
+    assert env["schema"] == "sync_state.receipt.v1"
+    assert "state_summary" not in env and "action_summary" not in env
+    assert env["action"] == _CANONICAL[shape]["decision"]["action"]
+    return env
+
+
+def _assert_receipt(result, shape: str) -> None:
+    canonical = _CANONICAL[shape]
+    assert result.verdict == canonical["decision"]["action"]
+    assert result.risk == canonical["metrics"]["risk_score"]
+
+
+@pytest.mark.parametrize("shape", sorted(_CANONICAL))
+@pytest.mark.asyncio
+async def test_async_client_reads_verdict_off_receipt(shape: str):
+    client = GovernanceClient(timeout=5.0, retry_delay=0.01)
+    client.call_tool = AsyncMock(return_value=_receipt_envelope(shape))
+
+    result = await client.checkin("test work")
+
+    _assert_receipt(result, shape)
+
+
+@pytest.mark.parametrize("shape", sorted(_CANONICAL))
+def test_sync_client_reads_verdict_off_receipt(shape: str):
+    client = SyncGovernanceClient(transport="rest")
+    client.call_tool = lambda tool_name, arguments, **kwargs: _receipt_envelope(shape)
+
+    result = client.checkin("test work")
+
+    _assert_receipt(result, shape)
+
+
+def test_receipt_pause_carries_its_recovery_step_as_guidance():
+    """A pause receipt must not parse as proceed, and its next_action (the
+    recovery route) is the guidance, as on the compact envelope."""
+    env = _receipt_envelope("pause")
+    assert env.get("next_action")
+    client = SyncGovernanceClient(transport="rest")
+    client.call_tool = lambda tool_name, arguments, **kwargs: env
+
+    result = client.checkin("test work")
+
+    assert result.verdict == "pause"
+    assert result.guidance == env["next_action"]
+
+
+def test_receipt_guide_carries_the_servers_reason():
+    env = _receipt_envelope("guide")
+    assert env["sub_action"] == "guide"
+    client = SyncGovernanceClient(transport="rest")
+    client.call_tool = lambda tool_name, arguments, **kwargs: env
+
+    result = client.checkin("test work")
+
+    assert result.verdict == "proceed"
+    assert result.guidance == env["reason"]
+
+
+def test_receipt_plain_proceed_has_no_guidance():
+    env = _receipt_envelope("approve")
+    client = SyncGovernanceClient(transport="rest")
+    client.call_tool = lambda tool_name, arguments, **kwargs: env
+
+    assert client.checkin("test work").guidance is None
+
+
+def test_top_level_action_is_read_only_under_the_receipt_schema():
+    """Another shape's top-level 'action' key is not reinterpreted."""
+    from unitares_sdk._checkin_fields import resolve_checkin_fields
+
+    assert resolve_checkin_fields({"action": "pause", "risk_score": 0.9}) == {
+        "verdict": "proceed", "guidance": None, "coherence": None,
+        "risk": None, "metrics": {},
+    }
+
+
 def test_compact_envelope_guidance_falls_back_to_next_action():
     """The compact envelope lifts no ``guidance``; on a pause ``next_action``
     is the concrete instruction it carries instead (it names the recovery

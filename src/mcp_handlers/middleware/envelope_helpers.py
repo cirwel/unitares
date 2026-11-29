@@ -368,6 +368,7 @@ def _project_sync_receipt(
     checkpoint: Optional[Dict[str, Any]],
     *,
     stop_guidance: bool,
+    review_nudged: bool = False,
 ) -> Dict[str, Any]:
     """Project a built sync_state envelope to the opt-in receipt (#3435).
 
@@ -402,13 +403,17 @@ def _project_sync_receipt(
         receipt["risk_score"] = risk
     if actionable and summary.get("reason"):
         receipt["reason"] = _clean_receipt_text(str(summary["reason"]))
-    nudged = isinstance(source_payload.get("review_suggested"), dict)
-    if (stop_guidance or nudged) and envelope.get("next_action"):
+    # review_nudged is the envelope's own decision to append the review
+    # nudge to next_action, so the receipt keeps exactly the step it built.
+    if (stop_guidance or review_nudged) and envelope.get("next_action"):
         next_act = envelope["next_action"]
         receipt["next_action"] = (
             _clean_receipt_text(next_act) if isinstance(next_act, str) else next_act
         )
-    elif actionable and envelope.get("recovery_hint"):
+    # _recovery_hint speaks only when risk or state needs attention, so a
+    # non-empty hint is never routine, even on an approved proceed. A pause's
+    # next_action already names the recovery route, so only there is it left out.
+    if not stop_guidance and envelope.get("recovery_hint"):
         hint = envelope["recovery_hint"]
         receipt["recovery_hint"] = (
             _clean_receipt_text(hint) if isinstance(hint, str) else hint
@@ -451,9 +456,10 @@ def _checkpoint_only_envelope(friendly_name, source, receipt, arguments):
         compact_checkpoint = _receipt_checkpoint(receipt)
         if compact_checkpoint is not None:
             envelope["checkpoint"] = compact_checkpoint
-        error = _one_line(source.get("error"), limit=500)
-        if error is not None:
-            envelope["error"] = error
+        for key in ("message", "error"):
+            value = _one_line(source.get(key), limit=500)
+            if value is not None:
+                envelope[key] = value
         code = source.get("error_code")
         if isinstance(code, str) and re.fullmatch(r"[A-Z0-9_]{1,64}", code):
             envelope["error_code"] = code
@@ -2202,6 +2208,11 @@ def _attach_response_size(
                 "Use response_mode='compact' for routine check-ins or 'mirror' "
                 "for actionable diagnostics."
             )
+        elif friendly_name == "sync_state" and current == "receipt":
+            # The receipt is already the smallest check-in shape; only an
+            # opt-in recall makes it large.
+            if envelope.get("memory_suggestions"):
+                reduce_with = "Leave include_memory_suggestions off for routine check-ins."
         elif friendly_name == "sync_state":
             reduce_with = (
                 "Use response_mode='minimal' only when the bare action/EISV "

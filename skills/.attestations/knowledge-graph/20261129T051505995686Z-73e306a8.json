@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "knowledge-graph",
-  "verified_at": "2026-11-29T04:48:51Z",
+  "verified_at": "2026-11-29T05:15:05Z",
   "verified_date": "2026-11-29",
-  "verifier": "gemini-4-carbon-high, UNITARES agent 82aa3dae: verified knowledge-graph against alias_schema.py ( support + non-knowledge alias briefs), tool_stability.py, and envelope_step.py; no knowledge/search_shared_memory/store_finding/update_finding behavior or schema changed",
+  "verifier": "gemini-4-carbon-high, UNITARES agent 82aa3dae: verified knowledge-graph against alias_schema.py ( support + non-knowledge alias briefs), tool_stability.py, and merged envelope_step.py; no knowledge/search_shared_memory/store_finding/update_finding behavior or schema changed",
   "source_digests": {
     "unitares/db/postgres/migrations/074_knowledge_change_notices.sql": "af3d714755d077d4",
     "unitares/db/postgres/migrations/085_knowledge_notice_actor_and_chain_index.sql": "5ca440873e255e47",
