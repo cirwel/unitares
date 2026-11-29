@@ -12,13 +12,19 @@
 # into a .copying.* temp file (ignored by recovery so a mid-copy crash never
 # archives a partial file), promotes the complete copy to
 # .pending.<utc-ts>.<suffix>, truncates the live log in place, compresses via
-# `gzip -c` (never unlinking the staging copy until .1.gz is installed), then
-# shifts existing .gz generations and installs .1.gz. If compression fails
-# (e.g. full disk), the .pending.* copy is preserved and automatically archived
-# oldest-first by mtime on the next run once space returns; any recovery failure
-# stops further rotation of that log on that run to preserve chronological slot
-# order. Any lines emitted in the brief copy-to-truncate window are lost, which
-# is an acceptable tradeoff against restarting live OTP supervision trees.
+# `gzip -c` into .pending.<utc-ts>.<suffix>.gz.tmp, promotes that archive to
+# .pending.<utc-ts>.<suffix>.gz and removes the uncompressed copy before
+# shifting generations (resumably from the lowest free slot) and atomically
+# renaming .pending.<utc-ts>.<suffix>.gz into .1.gz in a single mv. Because the
+# uncompressed copy is removed before shifting and the final install is a single
+# atomic rename, a crash or failure at any step neither loses data nor causes
+# recovery to double-shift or duplicate an installed snapshot. If compression,
+# shifting, or install fails, the preserved .pending.* or .pending.*.gz snapshot
+# is automatically recovered oldest-first by mtime on the next run; any recovery
+# failure stops further rotation of that log on that run to preserve
+# chronological slot order. Any lines emitted in the brief copy-to-truncate
+# window are lost, which is an acceptable tradeoff against restarting live OTP
+# supervision trees.
 #
 # Userspace by design — no root, no /etc/newsyslog.d. Driven daily by
 # scripts/ops/com.unitares.beam-logrotate.plist.template or invoked by hand:
@@ -261,7 +267,10 @@ archive_staging() {
   local log="$1" staging="$2" label="$3"
 
   if [ "$KEEP" -eq 0 ]; then
-    rm -f "$staging"
+    if ! rm -f "$staging" "${staging}.gz"; then
+      echo "ERROR: failed to remove staging snapshot $staging" >&2
+      return 1
+    fi
     if ! prune_excess_generations "$log"; then
       return 1
     fi
@@ -269,22 +278,47 @@ archive_staging() {
     return 0
   fi
 
-  # Compress with `gzip -c` into a sibling .gz so $staging is never unlinked
-  # by gzip itself, even if gzip exits non-zero on a warning. Remove $staging
-  # only after .1.gz is installed.
-  local gz_tmp="${staging}.gz"
-  if ! gzip -c "$staging" > "$gz_tmp"; then
-    rm -f "$gz_tmp"
-    echo "ERROR: gzip failed for $staging; preserved uncompressed copy and kept existing generations" >&2
-    return 1
-  fi
+  # Produce a single finalized compressed snapshot (.pending.<ts>.<suffix>.gz)
+  # and remove the uncompressed copy BEFORE shifting or installing .1.gz. That
+  # way the final `mv -f "$gz_ready" "$log.1.gz"` atomically installs .1.gz and
+  # consumes the pending snapshot in one rename, eliminating any window where
+  # .1.gz is installed while a pending duplicate still remains on disk.
+  local gz_ready=""
+  case "$staging" in
+    *.gz)
+      gz_ready="$staging"
+      ;;
+    *)
+      gz_ready="${staging}.gz"
+      if [ -f "$gz_ready" ] && [ ! -L "$gz_ready" ]; then
+        # Recovering a crash between finalizing $gz_ready and removing $staging.
+        touch -r "$staging" "$gz_ready" 2>/dev/null || true
+      else
+        local gz_tmp="${gz_ready}.tmp"
+        if ! gzip -c "$staging" > "$gz_tmp"; then
+          rm -f "$gz_tmp"
+          echo "ERROR: gzip failed for $staging; preserved uncompressed copy and kept existing generations" >&2
+          return 1
+        fi
+        touch -r "$staging" "$gz_tmp" 2>/dev/null || true
+        if ! mv -f "$gz_tmp" "$gz_ready"; then
+          rm -f "$gz_tmp"
+          echo "ERROR: failed to finalize $gz_ready; preserved uncompressed copy $staging" >&2
+          return 1
+        fi
+      fi
+      if ! rm -f "$staging"; then
+        echo "ERROR: failed to remove uncompressed staging copy $staging after finalizing $gz_ready" >&2
+        return 1
+      fi
+      ;;
+  esac
 
   # Verify no active archive slot is a directory before shifting any files.
   local i dst
   for (( i = 1; i <= KEEP; i++ )); do
     if [ -d "$log.$i.gz" ]; then
-      rm -f "$gz_tmp"
-      echo "ERROR: archive slot $log.$i.gz is a directory; preserved uncompressed copy $staging" >&2
+      echo "ERROR: archive slot $log.$i.gz is a directory; preserved archive $gz_ready" >&2
       return 1
     fi
   done
@@ -309,23 +343,19 @@ archive_staging() {
   for (( i = top; i >= 1; i-- )); do
     dst="$log.$((i + 1)).gz"
     if ! mv -f "$log.$i.gz" "$dst"; then
-      rm -f "$gz_tmp"
-      echo "ERROR: failed to shift $log.$i.gz -> $dst; preserved uncompressed copy $staging" >&2
+      echo "ERROR: failed to shift $log.$i.gz -> $dst; preserved archive $gz_ready" >&2
       return 1
     fi
   done
 
-  if mv -f "$gz_tmp" "$log.1.gz"; then
-    rm -f "$staging"
-    if ! prune_excess_generations "$log"; then
-      return 1
-    fi
-    echo "${label} $log -> $log.1.gz"
-  else
-    rm -f "$gz_tmp"
-    echo "ERROR: failed to install $gz_tmp -> $log.1.gz; preserved uncompressed copy $staging" >&2
+  if ! mv -f "$gz_ready" "$log.1.gz"; then
+    echo "ERROR: failed to install $gz_ready -> $log.1.gz; preserved archive $gz_ready" >&2
     return 1
   fi
+  if ! prune_excess_generations "$log"; then
+    return 1
+  fi
+  echo "${label} $log -> $log.1.gz"
 }
 
 cleanup_orphaned_copies() {
@@ -335,7 +365,7 @@ cleanup_orphaned_copies() {
   local prev_nullglob=0
   shopt -q nullglob && prev_nullglob=1
   shopt -s nullglob
-  local copies=("${log}".copying.*)
+  local copies=("${log}".copying.* "${log}".pending.*.gz.tmp)
   [ "$prev_nullglob" -eq 0 ] && shopt -u nullglob
 
   if [ "${#copies[@]}" -eq 0 ]; then
@@ -371,7 +401,15 @@ recover_pending() {
   local f
   for f in "${pending[@]}"; do
     case "$f" in
-      *.gz) continue ;;
+      *.gz.tmp) continue ;;
+      *.gz)
+        # If the uncompressed counterpart still exists (crash between finalizing
+        # .gz and removing the uncompressed file), process only the uncompressed
+        # entry so the snapshot is installed once in its original mtime order.
+        if [ -f "${f%.gz}" ] && [ ! -L "${f%.gz}" ]; then
+          continue
+        fi
+        ;;
     esac
     [ -f "$f" ] && [ ! -L "$f" ] || continue
     ordered="${ordered}$(mtime_of "$f")	${f}

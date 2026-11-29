@@ -158,13 +158,20 @@ def test_shift_failure_aborts_before_overwriting_gen1_and_preserves_staging(tmp_
     assert res.returncode == 1
     assert "failed to shift" in res.stderr
 
-    # Existing .1.gz and .2.gz must remain untouched; staging copy must be preserved.
+    # Existing .1.gz and .2.gz must remain untouched; finalized compressed
+    # staging archive must be preserved and recovered on the next healthy run.
     assert gzip.decompress(gen1.read_bytes()) == b"retained-gen-1"
     assert gzip.decompress(gen2.read_bytes()) == b"retained-gen-2"
-    pending = [p for p in tmp_path.glob("unitares-sentinel-beam.log.pending.*") if not p.name.endswith(".gz")]
-    assert len(pending) == 1
-    assert pending[0].read_text(encoding="utf-8") == new_payload
-    assert list(tmp_path.glob("unitares-sentinel-beam.log.pending.*.gz")) == []
+    pending_gz = list(tmp_path.glob("unitares-sentinel-beam.log.pending.*.gz"))
+    assert len(pending_gz) == 1
+    assert gzip.decompress(pending_gz[0].read_bytes()).decode("utf-8") == new_payload
+    assert [p for p in tmp_path.glob("unitares-sentinel-beam.log.pending.*") if not p.name.endswith(".gz")] == []
+
+    recovered_shift = _run(tmp_path, max_bytes=50, keep=2)
+    assert recovered_shift.returncode == 0, recovered_shift.stderr + recovered_shift.stdout
+    assert list(tmp_path.glob("unitares-sentinel-beam.log.pending.*")) == []
+    assert gzip.decompress(gen1.read_bytes()).decode("utf-8") == new_payload
+    assert gzip.decompress(gen2.read_bytes()) == b"retained-gen-1"
 
     # Directory blocking an archive slot must also fail before overwriting .1.gz.
     dir_case = tmp_path / "dir-slot"
@@ -179,7 +186,7 @@ def test_shift_failure_aborts_before_overwriting_gen1_and_preserves_staging(tmp_
     assert dir_res.returncode == 1
     assert "is a directory" in dir_res.stderr
     assert gzip.decompress(dir_gen1.read_bytes()) == b"keep-gen-1"
-    assert len(list(dir_case.glob("unitares-sentinel-beam.log.pending.*"))) == 1
+    assert len(list(dir_case.glob("unitares-sentinel-beam.log.pending.*.gz"))) == 1
 
 
 def test_recovery_after_install_failure_and_mid_shift_crash_does_not_lose_archives(tmp_path):
@@ -197,8 +204,8 @@ def test_recovery_after_install_failure_and_mid_shift_crash_does_not_lose_archiv
     real_mv = shutil.which("mv")
     assert real_mv, "mv executable required for test"
 
-    # Let shifts (.2 -> .3, .1 -> .2) succeed, then fail ONLY the final install
-    # of .pending.*.gz -> .1.gz.
+    # Let finalize (.gz.tmp -> .gz) and shifts (.2 -> .3, .1 -> .2) succeed,
+    # then fail ONLY the final atomic install of .pending.*.gz -> .1.gz.
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
     failing_install_mv = fake_bin / "mv"
@@ -222,28 +229,53 @@ def test_recovery_after_install_failure_and_mid_shift_crash_does_not_lose_archiv
     assert not gen1.exists()
     assert gzip.decompress(gen2.read_bytes()) == b"archive-A"
     assert gzip.decompress(gen3.read_bytes()) == b"archive-B"
+    # Uncompressed copy is already gone; only the single finalized .pending.*.gz remains.
+    assert [p for p in tmp_path.glob("unitares-sentinel-beam.log.pending.*") if not p.name.endswith(".gz")] == []
+    assert len(list(tmp_path.glob("unitares-sentinel-beam.log.pending.*.gz"))) == 1
 
-    # Recovery must see slot 1 is already free and install without double-shifting
-    # A -> 3 (which would overwrite and lose B).
+    # Recovery must see slot 1 is already free and atomically rename the single
+    # .pending.*.gz into .1.gz without double-shifting A -> 3 (preserving B).
     recovered = _run(tmp_path, max_bytes=50, keep=3)
     assert recovered.returncode == 0, recovered.stderr + recovered.stdout
+    assert list(tmp_path.glob("unitares-sentinel-beam.log.pending.*")) == []
     assert gzip.decompress(gen1.read_bytes()).decode("utf-8") == new_payload
     assert gzip.decompress(gen2.read_bytes()) == b"archive-A"
     assert gzip.decompress(gen3.read_bytes()) == b"archive-B"
 
+    # Crash between finalizing .pending.T.gz and unlinking .pending.T: both
+    # exist on disk alongside an orphaned .gz.tmp. Recovery must clean up the
+    # duplicate and install the snapshot ONCE (never shifting twice).
+    dup_dir = tmp_path / "post-compress-crash"
+    dup_dir.mkdir()
+    (dup_dir / "unitares-sentinel-beam.log").write_text("small\n", encoding="utf-8")
+    (dup_dir / "unitares-sentinel-beam.log.1.gz").write_bytes(gzip.compress(b"dup-A"))
+    (dup_dir / "unitares-sentinel-beam.log.2.gz").write_bytes(gzip.compress(b"dup-B"))
+    stem = dup_dir / "unitares-sentinel-beam.log.pending.20261128T000000Z.xyz999"
+    stem.write_text("dup-new\n", encoding="utf-8")
+    (dup_dir / f"{stem.name}.gz").write_bytes(gzip.compress(b"dup-new\n"))
+    (dup_dir / f"{stem.name}.gz.tmp").write_bytes(b"partial-garbage")
+
+    dup_res = _run(dup_dir, max_bytes=1024, keep=3)
+    assert dup_res.returncode == 0, dup_res.stderr + dup_res.stdout
+    assert list(dup_dir.glob("unitares-sentinel-beam.log.pending.*")) == []
+    assert gzip.decompress((dup_dir / "unitares-sentinel-beam.log.1.gz").read_bytes()) == b"dup-new\n"
+    assert gzip.decompress((dup_dir / "unitares-sentinel-beam.log.2.gz").read_bytes()) == b"dup-A"
+    assert gzip.decompress((dup_dir / "unitares-sentinel-beam.log.3.gz").read_bytes()) == b"dup-B"
+
     # Mid-shift crash case: slot 2 is free while 1=A and 3=B exist alongside a
-    # pending file. Recovery must shift only 1 -> 2 and preserve 3=B.
+    # finalized pending archive. Recovery must shift only 1 -> 2 and preserve 3=B.
     mid_dir = tmp_path / "mid-shift"
     mid_dir.mkdir()
     (mid_dir / "unitares-sentinel-beam.log").write_text("small\n", encoding="utf-8")
     (mid_dir / "unitares-sentinel-beam.log.1.gz").write_bytes(gzip.compress(b"mid-A"))
     (mid_dir / "unitares-sentinel-beam.log.3.gz").write_bytes(gzip.compress(b"mid-B"))
-    (mid_dir / "unitares-sentinel-beam.log.pending.20261128T000000Z.abc123").write_text(
-        "mid-new\n", encoding="utf-8"
+    (mid_dir / "unitares-sentinel-beam.log.pending.20261128T000000Z.abc123.gz").write_bytes(
+        gzip.compress(b"mid-new\n")
     )
 
     mid_res = _run(mid_dir, max_bytes=1024, keep=3)
     assert mid_res.returncode == 0, mid_res.stderr + mid_res.stdout
+    assert list(mid_dir.glob("unitares-sentinel-beam.log.pending.*")) == []
     assert gzip.decompress((mid_dir / "unitares-sentinel-beam.log.1.gz").read_bytes()) == b"mid-new\n"
     assert gzip.decompress((mid_dir / "unitares-sentinel-beam.log.2.gz").read_bytes()) == b"mid-A"
     assert gzip.decompress((mid_dir / "unitares-sentinel-beam.log.3.gz").read_bytes()) == b"mid-B"
