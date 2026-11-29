@@ -78,7 +78,7 @@ _NON_CONTRACT_SUBJECT = re.compile(
 _CONTRACT_HEADER = re.compile(r"^\*\*Current contract:\*\*.*version `(\d+\.\d+\.\d+)`")
 _CONTRACT_ENTRY = re.compile(r"^## (\d+\.\d+\.\d+) \(\d{4}-\d{2}-\d{2}\)\s*$")
 _SKILL_CONTRACT_CLAIM = re.compile(
-    r"verified against(?:\s|\n)+interface(?:\s|\n)+contract(?:\s|\n)+`(\d+\.\d+\.\d+)`",
+    r"verified against\s+interface\s+contract\s+`(\d+\.\d+\.\d+)`",
     re.IGNORECASE,
 )
 
