@@ -2285,6 +2285,13 @@ async def test_compact_failure_names_why_a_host_gave_no_answer(
     _no_answer_failure("malformed", details={"provider_unavailable": {"reason": "quota"}}),
     _no_answer_failure("complete"),
     _no_answer_failure("malformed", code="DELEGATED_INFERENCE_TIMEOUT"),
+    # A CLI crash or a provider error is infrastructure, not the brief.
+    _no_answer_failure("malformed", details={"exit_status": 1}),
+    _no_answer_failure("malformed", details={"exit_status": None}),
+    _no_answer_failure("malformed", details={
+        "inference_provenance": {"provider_is_error": True}}),
+    _no_answer_failure("needs_input", details={
+        "inference_provenance": {"provider_errors": ["stream disconnected"]}}),
 ])
 async def test_no_hint_unless_the_host_finished_without_an_answer(monkeypatch, outcome):
     monkeypatch.setattr(co, "run_delegated_inference", AsyncMock(return_value=outcome))

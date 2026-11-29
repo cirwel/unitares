@@ -590,6 +590,18 @@ def _failure_hint(failure: InferenceFailure) -> str | None:
         or details.get("provider_unavailable")
     ):
         return None
+    # Only a clean exit with no provider-reported error says the model itself
+    # gave no usable answer. A CLI crash (nonzero exit) or a provider error
+    # also surfaces as "malformed", and "usually the brief" would mislead
+    # there: those keep the infrastructure recovery text.
+    provenance = details.get("inference_provenance")
+    provenance = provenance if isinstance(provenance, dict) else {}
+    if (
+        details.get("exit_status") != 0
+        or provenance.get("provider_is_error")
+        or provenance.get("provider_errors")
+    ):
+        return None
     status = details.get("adapter_status")
     if status == "needs_input":
         return "host_needs_input"
