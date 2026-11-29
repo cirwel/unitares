@@ -2606,9 +2606,10 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     raw_client_session_id_arg = arguments.get("client_session_id")
 
     # Derive base session key (unified — pin lookup integrated in derive_session_key)
-    from ..context import get_session_signals
+    from ..context import get_session_resolution_source, get_session_signals
     signals = get_session_signals()
     base_session_key = await derive_session_key(signals, arguments)
+    _derived_source = get_session_resolution_source()
     raw_client_session_id = arguments.get("client_session_id")
     anchor_candidates = [raw_client_session_id_arg, raw_client_session_id]
     orchestrated_thread_anchor = (
@@ -2912,9 +2913,13 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         # CRITICAL FIX (v2.5.7): Persist the fresh identity we already created
         # instead of calling resolve_session_identity again (which could create a different UUID)
         try:
+            _is_oauth_shared_slot = str(base_session_key or "").startswith("oauth:") or (
+                _derived_source == "pinned_onboard_session"
+                and bool(signals and signals.oauth_client_id)
+            )
             _fresh_thread_seed = (
                 f"oauth-thread:{uuid.uuid4().hex}"
-                if str(base_session_key or "").startswith("oauth:")
+                if _is_oauth_shared_slot
                 else session_key
             )
             _thread_id, _thread_position, _spawn_reason = await _assign_onboard_thread(
@@ -2974,9 +2979,13 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         # lineage. parent_agent_id / spawn_reason are now threaded through so
         # the create path mirrors ensure_agent_persisted's write.
         try:
+            _is_oauth_shared_slot = str(session_key or "").startswith("oauth:") or (
+                _derived_source == "pinned_onboard_session"
+                and bool(signals and signals.oauth_client_id)
+            )
             _thread_seed_key = (
                 f"oauth-thread:{uuid.uuid4().hex}"
-                if (force_new or not resume) and str(session_key or "").startswith("oauth:")
+                if (force_new or not resume) and _is_oauth_shared_slot
                 else session_key
             )
             _thread_id, _thread_position, _spawn_reason = await _assign_onboard_thread(
@@ -3231,6 +3240,11 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             len(base_session_key) if base_session_key else 0,
         )
         base_fp = _extract_base_fingerprint(base_session_key)
+        if base_fp is None and _derived_source == "pinned_onboard_session" and signals is not None:
+            if signals.oauth_client_id:
+                base_fp = _extract_base_fingerprint(signals.oauth_client_id)
+            elif not signals.x_client_id and signals.ip_ua_fingerprint:
+                base_fp = _extract_base_fingerprint(signals.ip_ua_fingerprint)
         from .session import DISPATCHED_CHILD_PIN_NX_SPAWN_REASONS
         await set_onboard_pin(
             base_fp,

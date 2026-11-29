@@ -446,6 +446,7 @@ async def test_nonstrict_stateless_oauth_followup_writes_do_not_fragment_identit
     from src.mcp_handlers.identity import persistence as id_persistence
     from src.mcp_handlers.identity import resolution as id_resolution
     from src.mcp_handlers.identity import shared as id_shared
+    from src.mcp_handlers.identity import stable_session as id_stable_session
     from src.mcp_handlers.middleware import DispatchContext, identity_step
 
     monkeypatch.setattr(continuity_secret, "_held", None)
@@ -578,3 +579,161 @@ async def test_nonstrict_stateless_oauth_followup_writes_do_not_fragment_identit
     )
     assert pinned_strict["source"] == "pinned_onboard_session"
     assert pinned_strict["strict_gate"] == "refused_strict"
+
+
+@pytest.mark.asyncio
+async def test_live_redis_same_model_oauth_chats_rotate_pin_and_never_share_threads(
+    monkeypatch,
+):
+    """Regression test for Claude Round-2 [P1]: with live Redis, repeated
+    same-model start_session(force_new=true) calls on one OAuth connector must
+    rotate the onboard pin to each newer chat AND assign distinct thread_ids
+    (even when derive_session_key hits the prior chat's pin)."""
+    import src.continuity_secret as continuity_secret
+    from src.mcp_handlers.identity import handlers
+    from src.mcp_handlers.identity import persistence as id_persistence
+    from src.mcp_handlers.identity import resolution as id_resolution
+    from src.mcp_handlers.identity import shared as id_shared
+    from src.mcp_handlers.identity import stable_session as id_stable_session
+    from src.mcp_handlers.middleware import DispatchContext, identity_step
+
+    monkeypatch.setattr(continuity_secret, "_held", None)
+    monkeypatch.setenv(
+        "UNITARES_CONTINUITY_TOKEN_SECRET", "grok-test-continuity-secret-32b!!"
+    )
+    monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "false")
+    monkeypatch.setattr(id_shared, "_session_identities", {})
+    monkeypatch.setattr(identity_step, "_transport_identity_cache", {})
+
+    class FakeRawRedis:
+        def __init__(self):
+            self.store: dict[str, str] = {}
+
+        async def get(self, key: str):
+            return self.store.get(key)
+
+        async def set(self, key: str, value: str, ex: int | None = None, nx: bool = False):
+            if nx and key in self.store:
+                return False
+            self.store[key] = value
+            return True
+
+        async def setex(self, key: str, ttl: int, value: str):
+            self.store[key] = value
+            return True
+
+        async def expire(self, key: str, ttl: int):
+            return key in self.store
+
+    fake_redis = FakeRawRedis()
+    identities_by_uuid: dict[str, SimpleNamespace] = {}
+    agents_by_uuid: dict[str, dict] = {}
+    sessions_by_key: dict[str, SimpleNamespace] = {}
+
+    async def fake_upsert_identity(*, agent_id, metadata=None, **kw):
+        row = SimpleNamespace(
+            identity_id=len(identities_by_uuid) + 1,
+            agent_id=agent_id,
+            status="active",
+            metadata=dict(metadata or {}),
+        )
+        identities_by_uuid[agent_id] = row
+        return row.identity_id
+
+    async def fake_upsert_agent(*, agent_id, **kw):
+        agents_by_uuid[agent_id] = {"agent_id": agent_id, "status": "active", **kw}
+        return True
+
+    async def fake_create_session(*, session_id, client_info=None, **kw):
+        info = dict(client_info or {})
+        if session_id in sessions_by_key:
+            return False
+        sessions_by_key[session_id] = SimpleNamespace(
+            session_id=session_id,
+            agent_id=info.get("agent_uuid") or info.get("agent_id"),
+            client_info=info,
+        )
+        return True
+
+    async def fake_perform_bind(agent_uuid, session_key, display_agent_id=None, **kw):
+        await fake_create_session(
+            session_id=session_key,
+            client_info={"agent_uuid": agent_uuid, "public_agent_id": display_agent_id},
+        )
+        return {"bound": True}
+
+    db = MagicMock()
+    db.create_or_get_thread = AsyncMock(side_effect=lambda tid, *a, **k: {"thread_id": tid, "created": True, "next_node_seq": 1})
+    db.claim_thread_position = AsyncMock(return_value=1)
+    db.get_thread_nodes = AsyncMock(return_value=[])
+    db.get_agent_thread_info = AsyncMock(return_value=None)
+    db.get_identity = AsyncMock(side_effect=lambda uid: identities_by_uuid.get(uid))
+    db.get_agent = AsyncMock(side_effect=lambda uid: agents_by_uuid.get(uid))
+    db.get_session = AsyncMock(side_effect=lambda sk: sessions_by_key.get(sk))
+    db.upsert_identity = AsyncMock(side_effect=fake_upsert_identity)
+    db.upsert_agent = AsyncMock(side_effect=fake_upsert_agent)
+    db.create_session = AsyncMock(side_effect=fake_create_session)
+    db.update_session_activity = AsyncMock(return_value=True)
+    db.is_substrate_earned = AsyncMock(return_value=False)
+
+    srv = SimpleNamespace(agent_metadata={}, load_metadata_async=AsyncMock())
+    sig_tok = set_session_signals(
+        _oauth_signals(
+            oauth_client_id="oauth:grok-live-pin-test",
+            user_agent="mcp-gateway/1.0",
+        )
+    )
+    csid_tok = set_csid_transport_injected(False)
+    try:
+        with patch("src.cache.redis_client.get_redis", AsyncMock(return_value=fake_redis)), \
+             patch.object(handlers, "get_db", return_value=db), \
+             patch.object(id_persistence, "get_db", return_value=db), \
+             patch.object(id_resolution, "get_db", return_value=db), \
+             patch("src.db.get_db", return_value=db), \
+             patch.object(
+                 id_stable_session,
+                 "_candidates",
+                 AsyncMock(
+                     side_effect=lambda prefix: [
+                         {"agent_id": uid, "status": "active", "disabled_at": None}
+                         for uid in identities_by_uuid
+                         if uid.startswith(prefix)
+                     ]
+                 ),
+             ), \
+             patch.object(
+                 id_stable_session,
+                 "_status",
+                 AsyncMock(side_effect=lambda uid: "active" if uid in identities_by_uuid else None),
+             ), \
+             patch("src.mcp_handlers.shared.get_mcp_server", return_value=srv), \
+             patch.object(id_persistence, "mcp_server", srv), \
+             patch("src.substrate.verification.fetch_substrate_claim", AsyncMock(return_value=None)), \
+             patch.object(identity_step, "_load_binding_from_redis", AsyncMock(return_value=None)), \
+             patch.object(identity_step, "_anchor_resolved_identity"), \
+             patch.object(handlers, "_perform_session_bind", fake_perform_bind), \
+             patch.object(handlers, "_finalize_onboard_lineage", AsyncMock(return_value=(None, "no_lineage_declared"))), \
+             patch.object(handlers, "_stamp_default_tags_on_onboard", AsyncMock(return_value=["ephemeral"])), \
+             patch.object(handlers, "_get_recorded_onboard_provenance", AsyncMock(return_value=(None, None))):
+            seen_threads: list[str] = []
+            for idx in range(3):
+                r = await handlers.handle_onboard_v2(
+                    {"force_new": True, "model_type": "grok-4"}
+                )
+                p = json.loads(r[0].text)
+                uid = p["uuid"]
+                seen_threads.append(agents_by_uuid[uid]["thread_id"])
+
+                # Clear sticky cache so follow-up stateless call must resolve via live Redis pin!
+                identity_step._transport_identity_cache.clear()
+                _, _, ctx = await identity_step.resolve_identity(
+                    "process_agent_update",
+                    {"response_text": f"chat {idx}"},
+                    DispatchContext(),
+                )
+                assert ctx.bound_agent_id == uid, f"chat {idx} pin failed to rotate to {uid}"
+
+            assert len(set(seen_threads)) == 3, f"threads collided across same-model chats: {seen_threads}"
+    finally:
+        reset_csid_transport_injected(csid_tok)
+        reset_session_signals(sig_tok)

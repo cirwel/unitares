@@ -515,6 +515,8 @@ def _normalize_pin_model_type(
             raw = "claude"
         elif "gemini" in ua or "google" in ua:
             raw = "gemini"
+        elif re.search(r"(?<![a-z0-9])(grok|xai)(?![a-z0-9])", ua):
+            raw = "grok"
         elif "llama" in ua:
             raw = "llama"
 
@@ -528,6 +530,8 @@ def _normalize_pin_model_type(
         return "gemini"
     if "gpt" in normalized or "chatgpt" in normalized or "codex" in normalized or "openai" in normalized:
         return "gpt"
+    if re.search(r"(?<![a-z0-9])(grok|xai)(?![a-z0-9])", normalized):
+        return "grok"
     if "llama" in normalized:
         return "llama"
     if "composer" in normalized or "cursor" in normalized:
@@ -866,7 +870,7 @@ async def _derive_session_key_impl(
     2. arguments["client_session_id"]  — explicit from caller
     3. MCP protocol session ID         — stable, no pin needed
     4. Explicit HTTP session header     — stable, no pin needed
-    5. OAuth client identity            — stable, no pin needed
+    5. OAuth client identity + pin      — shared per client; checks recent onboard pin first
     6. Explicit client ID header        — stable-ish
     7. IP:UA fingerprint + pin lookup   — unstable, needs pin
     8. Contextvars fallback             — backward compat (remove once all callers pass signals)
@@ -1342,7 +1346,10 @@ async def set_identity_anchor(
         client_hint=client_hint,
         model_type=model_type,
         user_agent=user_agent,
-        include_unscoped_fallback=not bool(client_hint or model_type),
+        include_unscoped_fallback=(
+            base_fingerprint.startswith("oauth:")
+            or not bool(client_hint or model_type)
+        ),
     )
     if not candidates:
         return False
@@ -1514,7 +1521,10 @@ async def set_onboard_pin(
             client_hint=client_hint,
             model_type=model_type,
             user_agent=user_agent,
-            include_unscoped_fallback=not bool(client_hint or model_type),
+            include_unscoped_fallback=(
+                base_fingerprint.startswith("oauth:")
+                or not bool(client_hint or model_type)
+            ),
         )
         if candidates:
             try:
@@ -1552,7 +1562,10 @@ async def _set_onboard_pin_inner(
         client_hint=client_hint,
         model_type=model_type,
         user_agent=user_agent,
-        include_unscoped_fallback=not bool(client_hint or model_type),
+        include_unscoped_fallback=(
+            base_fingerprint.startswith("oauth:")
+            or not bool(client_hint or model_type)
+        ),
     )
     if not candidates:
         return False

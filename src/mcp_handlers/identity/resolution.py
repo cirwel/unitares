@@ -2028,13 +2028,19 @@ async def resolve_session_identity(
                         _pg_mint_conflict = True
                 except Exception:
                     pass
+            from ..context import get_session_resolution_source, get_session_signals
+            _res_signals = get_session_signals()
+            _is_oauth_mint_fallback = str(session_key or "").startswith("oauth:") or (
+                get_session_resolution_source() == "pinned_onboard_session"
+                and bool(_res_signals and _res_signals.oauth_client_id)
+            )
             _bind_mint_key = not (_foreign_stable_mint or _pg_mint_conflict or _mem_mint_conflict)
             _persist_mint_key = (
                 session_key
                 if _bind_mint_key
                 else (
                     make_client_session_id(agent_uuid)
-                    if str(session_key or "").startswith("oauth:")
+                    if _is_oauth_mint_fallback
                     else None
                 )
             )
