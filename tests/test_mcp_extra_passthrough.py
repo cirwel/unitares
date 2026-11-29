@@ -64,3 +64,56 @@ def test_resident_workflow_aliases_advertised_on_mcp_wire():
         assert mcp_server.mcp._tool_manager.get_tool(alias) is not None, (
             f"{alias!r} missing from the MCP wire — residents call it over /mcp/"
         )
+
+
+def _dump_through_wire(tool_name: str, arguments: dict) -> dict:
+    """What the registered tool hands its wrapper: the argument model's
+    validation followed by ``model_dump_one_level``, where FastMCP drops
+    unknown keys unless passthrough is enabled."""
+    from src import mcp_server
+
+    tool = mcp_server.mcp._tool_manager.get_tool(tool_name)
+    assert tool is not None, tool_name
+    model = tool.fn_metadata.arg_model.model_validate(arguments)
+    return model.model_dump_one_level()
+
+
+def test_kg_creation_tools_keep_write_provenance_through_the_wire():
+    """Review on #3454: the runtime model and subagent marker a harness puts on
+    a knowledge-graph write must survive the MCP argument boundary, or creation
+    records nothing. Only those keys pass; other unknown keys are still dropped,
+    and none of them is advertised."""
+    from src import mcp_server
+
+    stamp = {
+        "runtime_provenance": {"model": {
+            "identifier": "claude-haiku-5-5", "source": "harness_reported",
+            "exact": True, "reporting_channel": "host_hook_payload"}},
+        "execution_scope": "subagent",
+        "subagent_type": "scout",
+        "not_a_field": "dropped",
+    }
+    cases = {
+        "store_finding": {"summary": "s"},
+        "leave_note": {"summary": "s"},
+        "knowledge": {"action": "store", "summary": "s"},
+    }
+    for tool_name, base in cases.items():
+        dumped = _dump_through_wire(tool_name, {**base, **stamp})
+        assert dumped["runtime_provenance"] == stamp["runtime_provenance"], tool_name
+        assert dumped["execution_scope"] == "subagent", tool_name
+        assert dumped["subagent_type"] == "scout", tool_name
+        assert "not_a_field" not in dumped, tool_name
+        properties = mcp_server.mcp._tool_manager.get_tool(tool_name).parameters.get(
+            "properties", {})
+        for key in ("runtime_provenance", "execution_scope", "subagent_type"):
+            assert key not in properties, (tool_name, key)
+
+
+def test_search_and_update_aliases_do_not_gain_write_provenance_passthrough():
+    for tool_name, base in {
+        "search_shared_memory": {"query": "q"},
+        "update_finding": {"discovery_id": "d"},
+    }.items():
+        dumped = _dump_through_wire(tool_name, {**base, "runtime_provenance": {"model": {}}})
+        assert "runtime_provenance" not in dumped, tool_name
