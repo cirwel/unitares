@@ -174,10 +174,30 @@ async def test_safe_test_db_allowlist_rejects_production_or_governance(monkeypat
     assert test_db_utils._assert_safe_test_db_name("governance_test") == "governance_test"
     assert (
         test_db_utils._assert_safe_test_db_name(
-            "postgresql://postgres:postgres@localhost:5432/governance_test_gw1"
+            "postgresql://postgres:postgres@localhost:5432/governance_test_custom"
         )
-        == "governance_test_gw1"
+        == "governance_test_custom"
     )
+
+    # PYTEST_XDIST_WORKER must NOT synthesize a non-existent governance_test_gw0 DB
+    xdist_env = dict(os.environ)
+    xdist_env.pop("UNITARES_TEST_DB_URL", None)
+    xdist_env.pop("POSTGRES_TEST_DB", None)
+    xdist_env["PYTEST_XDIST_WORKER"] = "gw0"
+    xdist_proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); import tests.test_db_utils as u; print(u.TEST_DB_URL)",
+            str(PROJECT_ROOT),
+        ],
+        env=xdist_env,
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+    )
+    assert xdist_proc.returncode == 0, xdist_proc.stderr
+    assert xdist_proc.stdout.strip().endswith("/governance_test")
 
     # Module import itself fails closed when POSTGRES_TEST_DB=governance or
     # UNITARES_TEST_DB_URL points at a non-test database.
@@ -333,6 +353,44 @@ async def test_ensure_pool_bounds_busy_skips_and_recreates_on_third_consecutive_
     finally:
         if replacement is not None:
             await replacement.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_ensure_pool_callers_at_60s_boundary_increment_busy_counter_once():
+    from src.db.postgres_backend import PostgresBackend
+
+    backend = PostgresBackend()
+    busy_pool = MagicMock()
+    busy_pool._closed = False
+    busy_pool.get_size = MagicMock(return_value=25)
+    # 1 idle when Caller #1 enters the probe, then 0 idle while in-flight / on timeout
+    idle_seq = iter([1, 0, 0, 0, 0, 0])
+    busy_pool.get_idle_size = MagicMock(side_effect=lambda: next(idle_seq, 0))
+    busy_pool.get_max_size = MagicMock(return_value=25)
+    busy_pool.close = AsyncMock()
+
+    class _SlowTimedOutAcquire:
+        async def __aenter__(self):
+            await asyncio.sleep(0.05)
+            raise asyncio.TimeoutError()
+
+        async def __aexit__(self, *exc):
+            return False
+
+    busy_pool.acquire = MagicMock(side_effect=lambda **kw: _SlowTimedOutAcquire())
+    backend._pool = busy_pool
+    backend._last_pool_check = 0.0
+
+    with patch("asyncpg.create_pool", new_callable=AsyncMock) as create_pool:
+        results = await asyncio.gather(*(backend._ensure_pool() for _ in range(5)))
+        create_pool.assert_not_called()
+
+    assert all(r is busy_pool for r in results)
+    assert backend._pool is busy_pool
+    assert busy_pool.acquire.call_count == 1
+    assert backend._consecutive_busy_pool_checks == 1
+    assert backend._pool_check_in_progress is False
+    busy_pool.close.assert_not_awaited()
 
 
 # ============================================================================
@@ -922,3 +980,135 @@ async def test_ensure_metadata_loaded_does_not_block_running_event_loop(monkeypa
     assert elapsed < 0.5, f"ensure_metadata_loaded blocked event loop for {elapsed:.2f}s"
     await asyncio.wait_for(load_ran.wait(), timeout=1.0)
     assert amm._metadata_loaded is True
+
+
+@pytest.mark.asyncio
+async def test_run_stuck_agent_sweep_passes_copied_snapshots_to_real_detector():
+    import functools
+    from src.mcp_handlers.lifecycle import stuck as stuck_mod
+
+    now_iso = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
+    live_meta = SimpleNamespace(
+        status="active",
+        label="SnapshotWorker",
+        display_name="SnapshotWorker",
+        public_agent_id="SnapshotWorker",
+        structured_id=None,
+        agent_uuid="agent-snap-1",
+        agent_id="agent-snap-1",
+        parent_agent_id=None,
+        spawn_reason=None,
+        tags=[],
+        total_updates=10,
+        last_update=now_iso,
+        created_at=now_iso,
+    )
+    fake_monitor = MagicMock()
+    fake_monitor.state = SimpleNamespace(void_active=False, S=0.2)
+    fake_monitor.get_metrics.return_value = {
+        "risk_score": 0.80,
+        "risk_score_source": "resolved",
+        "verdict": "pause",
+    }
+
+    fake_server = MagicMock()
+    fake_server.load_metadata_async = AsyncMock()
+    fake_server.agent_metadata = {"agent-snap-1": live_meta}
+    fake_server.monitors = {"agent-snap-1": fake_monitor}
+
+    real_detect = stuck_mod._detect_stuck_agents
+    captured: dict = {}
+
+    @functools.wraps(real_detect)
+    def _observing_detect(*args, **kwargs):
+        captured["metadata_items"] = kwargs.get("metadata_items")
+        captured["monitors_map"] = kwargs.get("monitors_map")
+        # Mutate the live server dicts from inside the executor thread to prove
+        # the detector iterates detached snapshots without raising RuntimeError.
+        fake_server.agent_metadata["concurrent-new-agent"] = live_meta
+        fake_server.monitors["concurrent-new-agent"] = fake_monitor
+        return real_detect(*args, **kwargs)
+
+    with patch.object(stuck_mod, "mcp_server", fake_server), patch.object(
+        stuck_mod, "_load_agent_report_cadences", AsyncMock(return_value={})
+    ), patch.object(
+        stuck_mod, "_detect_stuck_agents", _observing_detect
+    ), patch("src.audit_log.audit_logger._write_entry"):
+        resp = await stuck_mod.run_stuck_agent_sweep(
+            {"include_pattern_detection": False},
+            auto_recover=False,
+        )
+
+    payload = json.loads(resp[0].text)
+    assert payload["success"] is True
+    assert isinstance(captured["metadata_items"], list)
+    assert len(captured["metadata_items"]) == 1
+    assert isinstance(captured["monitors_map"], dict)
+    assert captured["monitors_map"] is not fake_server.monitors
+    assert any(s["agent_id"] == "agent-snap-1" for s in payload["stuck_agents"])
+
+
+@pytest.mark.asyncio
+async def test_live_postgres_get_latest_agent_list_summaries_sql_parity(
+    live_postgres_backend,
+):
+    import uuid
+    from src.mcp_handlers.lifecycle.query import _persisted_state_metrics
+
+    agent_id = f"summary-live-{uuid.uuid4()}"
+    await live_postgres_backend.upsert_agent(agent_id, api_key="test-key")
+    identity_id = await live_postgres_backend.upsert_identity(
+        agent_id, api_key_hash="test-hash"
+    )
+
+    large_state_json = {
+        "E": 0.68,
+        "risk_score": 0.19,
+        "risk_score_source": "resolved",
+        "health_status": "moderate",
+        "void_active": False,
+        "coherence_source": "legacy_tanh_v",
+        "coherence_role": "ode_control_feedback",
+        "phi": 0.29,
+        "verdict": "caution",
+        "lambda1": 0.14,
+        "E_history": [0.68] * 4000,
+        "I_history": [0.79] * 4000,
+        "updates_log": [{"idx": i, "note": "x" * 64} for i in range(200)],
+    }
+    await live_postgres_backend.record_agent_state(
+        identity_id=identity_id,
+        entropy=0.26,
+        integrity=0.79,
+        void=-0.02,
+        regime="warning",
+        coherence=0.52,
+        state_json=large_state_json,
+        risk_score=0.19,
+        epistemic_class="agent_report",
+    )
+
+    full_states = await live_postgres_backend.get_all_latest_agent_states()
+    scoped_summaries = await live_postgres_backend.get_latest_agent_list_summaries(
+        [agent_id]
+    )
+    unscoped_summaries = await live_postgres_backend.get_latest_agent_list_summaries(
+        None
+    )
+
+    full_by_id = {s.agent_id: s for s in full_states}
+    scoped_by_id = {s.agent_id: s for s in scoped_summaries}
+    unscoped_by_id = {s.agent_id: s for s in unscoped_summaries}
+
+    assert agent_id in full_by_id
+    assert agent_id in scoped_by_id
+    assert agent_id in unscoped_by_id
+
+    assert "E_history" in full_by_id[agent_id].state_json
+    assert "E_history" not in scoped_by_id[agent_id].state_json
+    assert "updates_log" not in scoped_by_id[agent_id].state_json
+    assert "E_history" not in unscoped_by_id[agent_id].state_json
+
+    expected = _persisted_state_metrics(full_by_id[agent_id])
+    assert _persisted_state_metrics(scoped_by_id[agent_id]) == expected
+    assert _persisted_state_metrics(unscoped_by_id[agent_id]) == expected

@@ -6,6 +6,7 @@ Extracted from lifecycle.py for maintainability.
 
 import asyncio
 import functools
+import inspect
 from typing import Dict, Any, Mapping, Sequence
 from datetime import datetime, timezone
 
@@ -688,7 +689,13 @@ def _detect_stuck_agents(
     return stuck_agents
 
 
-_DEFAULT_DETECT_STUCK_AGENTS = _detect_stuck_agents
+def _detector_accepts_snapshots(fn: Any) -> bool:
+    """Return True when ``fn`` declares ``metadata_items`` and ``monitors_map``."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "metadata_items" in params and "monitors_map" in params
 
 def _parse_last_update(meta) -> float | None:
     """Return age in minutes since last update, or None on failure."""
@@ -1098,7 +1105,7 @@ async def run_stuck_agent_sweep(arguments: Dict[str, Any], *, auto_recover: bool
         )
         loop = asyncio.get_running_loop()
         include_patterns = arguments.get("include_pattern_detection", True)
-        if _detect_stuck_agents is _DEFAULT_DETECT_STUCK_AGENTS:
+        if _detector_accepts_snapshots(_detect_stuck_agents):
             stuck_agents = await loop.run_in_executor(
                 None,
                 functools.partial(

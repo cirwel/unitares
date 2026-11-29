@@ -1089,9 +1089,8 @@ async def _list_agents_full(
     # via the -updates key); this brings the full path in line.
     #
     # Sorting depends only on total_updates and last_update (never on persisted
-    # metrics), so sorting BEFORE the persisted-state read lets us restrict full
-    # metrics hydration to the paginated page plus any off-page observed rows
-    # whose health_status is not already cached.
+    # metrics), so agents_list can be ordered ahead of the persisted-state
+    # summary lookup and pre-pagination rollup counts below.
     agents_list.sort(
         key=lambda x: (
             1 if (x.get("total_updates") or 0) >= 1 else 0,

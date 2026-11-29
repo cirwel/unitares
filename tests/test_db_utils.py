@@ -27,14 +27,7 @@ except ImportError:
     asyncpg = None  # type: ignore
 
 _PROJECT_ROOT = Path(__file__).parent.parent
-_DEFAULT_TEST_DB = (
-    os.getenv("POSTGRES_TEST_DB")
-    or (
-        f"governance_test_{os.environ['PYTEST_XDIST_WORKER']}"
-        if os.getenv("PYTEST_XDIST_WORKER")
-        else "governance_test"
-    )
-)
+_DEFAULT_TEST_DB = os.getenv("POSTGRES_TEST_DB") or "governance_test"
 TEST_DB_URL = (
     os.getenv("UNITARES_TEST_DB_URL")
     or f"postgresql://postgres:postgres@localhost:5432/{_DEFAULT_TEST_DB}"
