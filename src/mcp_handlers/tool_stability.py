@@ -177,8 +177,8 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
     "sync_state": ToolAlias(
         old_name="sync_state", new_name="process_agent_update", reason="intuitive_alias",
         migration_note=(
-            "Record a check-in: persist EISV, preserve the raw recommendation, "
-            "and return the effective action. Inferred pauses are observational "
+            "Record a milestone check-in: save a checkpoint, preserve the raw "
+            "policy recommendation, and return the effective action. Inferred pauses are observational "
             "unless the operator enables actuation. A prediction_id — only when you pass "
             "confidence — to grade that check-in later with record_result. The "
             "first call auto-binds an identity, except under strict identity, "
@@ -191,8 +191,7 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
             "this name returns a digest envelope, and a routine check-in omits "
             "the raw payload (response_mode='full' adds it under raw_governance). "
             "With response_mode='receipt', a missing next_action means keep "
-            "your cadence. "
-            f"{EISV_POINTER}"
+            "your cadence."
         ),
         param_normalizer=_CHECKIN_COMPLEXITY_NORMALIZER,
         experience=True),
@@ -208,12 +207,11 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
             "names the agent to read through use_tool or REST unless you are "
             "bound as a different agent (identity_mismatch); that read is "
             "marked identity_assurance.caller_proven=false on an inferred "
-            "session. verbosity='standard' adds mode and basin with their "
-            "meanings under raw_governance; verbosity='full' (alias "
+            "session. verbosity='standard' adds state-estimator readings and "
+            "guidance under raw_governance; verbosity='full' (alias "
             "lite=false) returns the full canonical diagnostics. sync_state "
             "also logs work and returns the effective action. "
-            "get_governance_metrics returns this read's raw payload. "
-            f"{EISV_INLINE_SUMMARY}"
+            "get_governance_metrics returns this read's raw payload."
         ),
         experience=True),
     "search_shared_memory": ToolAlias(
@@ -278,8 +276,8 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
     "record_result": ToolAlias(
         old_name="record_result", new_name="outcome_event", reason="intuitive_alias",
         migration_note=(
-            "Record a measurable outcome and pair it with this agent's EISV "
-            "snapshot so verdicts can be graded against what really happened. "
+            "Record a measurable outcome so earlier predictions and check-ins "
+            "can be graded against what really happened. "
             "Pass the prediction_id from a sync_state reply to bind the outcome "
             "to that check-in's confidence; it is consumed on first use and "
             "TTL-bound (an hour by default). Needs a bound or explicit agent_id, "
@@ -289,8 +287,7 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
             "for durable knowledge. outcome_event is the canonical twin; this "
             "name adds a digest envelope and keeps the raw payload under "
             "raw_governance only with response_mode='full' or "
-            "include_semantics=true, or when the write returned no outcome_id. "
-            f"{EISV_POINTER}"
+            "include_semantics=true, or when the write returned no outcome_id."
         ),
         experience=True),
     "request_review": ToolAlias(

@@ -332,7 +332,8 @@ INTERFACE_CONTRACT_SCHEMA = "unitares.interface-contract.v1"
 # 2.5.0 (2026-11-21): onboard accepts adapter-only harness_request and spawned_under; a server may decline a harness's identity request; GET /health reports the policy
 # 2.6.0 (2026-11-25): skills lists companion references/*.md files and accepts an optional reference parameter to fetch one safely without changing flat-skill behavior.
 # 2.7.0 (2026-11-28): sync_state accepts an opt-in response_mode='receipt' that returns a receipt-sized check-in reply; every existing mode is unchanged.
-INTERFACE_CONTRACT_VERSION = "2.7.0"
+# 2.8.0 (2026-11-29): Default progressive MCP descriptions, parameter briefs, check_working_state minimal, record_result default, and sync_state receipt replies use plain operational vocabulary; estimator diagnostics remain on standard/full tiers and describe_tool(lite=false).
+INTERFACE_CONTRACT_VERSION = "2.8.0"
 LIFECYCLE_ENVELOPE_SCHEMA = "unitares.lifecycle-envelope.v1"
 SUPPORTED_MCP_SPECIFIER = ">=1.26.0,<3.0.0"
 FEDERATION_LIFECYCLE_CAPABILITIES = (

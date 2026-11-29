@@ -222,8 +222,9 @@ def test_routine_proceed_receipt_is_small_and_has_exactly_the_receipt_keys():
     }
     assert env["prediction_id"] == _PREDICTION
     # The coherence edge is unassessed for every agent today, so a routine
-    # proceed still says the verdict covers measured edges only.
-    assert "coherence" in env["verdict_caveat"]
+    # proceed still says the verdict covers measured edges only in plain words.
+    assert "unassessed: stability" in env["verdict_caveat"]
+    assert "coherence" not in env["verdict_caveat"]
     # Routine cadence guidance is omitted; absence means keep the cadence.
     assert "next_action" not in env
     assert "reason" not in env
@@ -294,7 +295,9 @@ def test_provisional_proceed_keeps_the_provisional_disclosure():
     env = _receipt(_cases()["provisional"])
     assert env["action"] == "proceed"
     assert "provisional" in env["verdict_caveat"].lower()
-    assert "coherence" in env["verdict_caveat"]
+    assert "unassessed: stability" in env["verdict_caveat"]
+    assert "coherence" not in env["verdict_caveat"]
+    assert "ode_fallback" not in env["verdict_caveat"]
 
 
 def test_warnings_reach_the_receipt():

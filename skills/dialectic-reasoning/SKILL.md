@@ -5,7 +5,7 @@ description: >
   requesting structured review, submitting a thesis, reviewing another agent's
   thesis, or synthesizing conditions for resolution. Covers structured
   argumentation and convergence.
-last_verified: "2026-11-05"
+last_verified: "2026-11-29"
 freshness_days: 28
 source_files:
   - unitares/docs/EISV_COMPUTATION.md
@@ -200,9 +200,11 @@ or `attestation` (`unsigned_by_design`) appears, read
   metric number alone does not establish recovery).
 - **Do not treat the instrument as a judge.** A pause recommendation is data,
   not permission or a moral verdict; acknowledge valid antithesis concerns.
-- **Inspect attributed evidence**: use `check_working_state(client_session_id=...)`
-  (`get_governance_metrics()` canonically) for current values and inspect
-  `risk_score_source` / `verdict_source`; `policy_evaluation` and `enforcement`
+- **Inspect attributed evidence**: use
+  `check_working_state(client_session_id=..., verbosity="standard")`
+  (`get_governance_metrics()` canonically) for current EISV values and inspect
+  `risk_score_source` / `verdict_source` (pass `verbosity="full"` when full
+  attribution diagnostics are needed); `policy_evaluation` and `enforcement`
   come from assessment-bearing `sync_state()` check-ins. EISV is proprioceptive
   state estimation (legacy `C(V)` does not validate outcome claims); see the
   [computation contract](https://github.com/cirwel/unitares/blob/master/docs/EISV_COMPUTATION.md#role-runtime-and-evidence).

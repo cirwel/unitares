@@ -1060,6 +1060,11 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
                 or expand_description_pointers(alias_info.migration_note)
                 or description
             )
+            if requested_tool_name in {"sync_state", "check_working_state", "record_result"}:
+                from src.governance_glossary import EISV_INLINE_SUMMARY
+
+                if EISV_INLINE_SUMMARY not in (description or ""):
+                    description = f"{(description or '').rstrip()}\n\n{EISV_INLINE_SUMMARY}"
 
         # A router advertises the union of every action's parameters, because
         # the wire schema must be flat. That union is not what any single call

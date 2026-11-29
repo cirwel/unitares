@@ -840,10 +840,10 @@ def _raw_governance_policy(
         )
         return resolve_metrics_verbosity(arguments) != "minimal", (
             "Re-call check_working_state(verbosity='full') for the complete "
-            "canonical payload; basin and mode appear after the first check-in."
+            "canonical payload; state-estimator readings appear after the first check-in."
             if uninitialized
-            else "Re-call check_working_state(verbosity='standard') for basin and "
-            "mode with their meanings and guidance, or verbosity='full' for "
+            else "Re-call check_working_state(verbosity='standard') for "
+            "state-estimator readings and guidance, or verbosity='full' for "
             "the complete canonical diagnostics."
         )
 
@@ -1009,11 +1009,20 @@ def build_experience_envelope(
         # full serialization diagnostics and tier ladder remain in compact.
         retrieval_options = _lift(retrieval_options, *_RETRIEVAL_KEPT_FOR_ATTRIBUTION)
 
+    operational_metrics_read = (
+        friendly_name == "check_working_state" and not include_raw
+    )
     if canonical_name in {"process_agent_update", "get_governance_metrics"}:
         summary = _action_summary(source_payload, risk)
         if summary:
+            if operational_metrics_read:
+                summary.pop("evidence_basis", None)
+                if isinstance(summary.get("reason"), str):
+                    summary["reason"] = summary["reason"].replace(
+                        " under the ODE cold-start prior", " (early estimate)"
+                    )
             envelope["action_summary"] = summary
-        legacy = _legacy_diagnostics(source_payload)
+        legacy = None if operational_metrics_read else _legacy_diagnostics(source_payload)
 
     bounded_sync = friendly_name == "sync_state" and not include_raw
     sync_mode = source_payload.get("_mode") if bounded_sync else None
@@ -1276,10 +1285,11 @@ def build_experience_envelope(
     elif canonical_name == "get_governance_metrics":
         if isinstance(payload.get("observation_summary"), dict):
             envelope["observation_summary"] = payload["observation_summary"]
-        # Preserve the essential EISV read at the friendly surface so compact
-        # mode can omit the repeated canonical payload without making the state
-        # tool useless.
-        state_summary = _metrics_state_summary(payload)
+        # Default minimal check_working_state stays operational-only; standard
+        # and full carry E/I/S/V, coherence, and raw_governance.
+        state_summary = _metrics_state_summary(
+            payload, operational_only=operational_metrics_read
+        )
         write_gate = payload.get("write_gate")
         if isinstance(write_gate, dict) and "writes_held" in write_gate:
             # The first read answers "am I paused, will my writes be held"
@@ -1536,7 +1546,7 @@ def build_experience_envelope(
             "corroboration_hint",
         )
         snapshot = payload.get("eisv_snapshot")
-        if isinstance(snapshot, dict):
+        if include_raw and isinstance(snapshot, dict):
             compact = _compact_eisv(snapshot)
             if compact:
                 state_summary["working_state"] = compact
@@ -1651,7 +1661,9 @@ def build_experience_envelope(
         # surface (dogfood 2026-08-20 register-mismatch report).
         envelope["state_summary"] = _friendly_action_hint(state_summary)
 
-    risk_text = _risk_summary(coherence, risk)
+    risk_text = _risk_summary(
+        None if operational_metrics_read else coherence, risk
+    )
     if risk_text:
         envelope["risk_summary"] = risk_text
 
@@ -1663,6 +1675,7 @@ def build_experience_envelope(
         source_payload,
         include_raw=include_raw,
         state_summary=envelope.get("state_summary"),
+        operational_only=operational_metrics_read,
     )
     if caveat:
         envelope["verdict_caveat"] = caveat
