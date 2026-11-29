@@ -293,7 +293,7 @@ COMMON_PATTERNS: Dict[str, Dict[str, str]] = {
         "diagnostic_mirror": "sync_state(response_text=\"Reviewing drift\", complexity=0.5, response_mode=\"mirror\", client_session_id=\"<your client_session_id>\")",
     },
     "check_working_state": {
-        "basic": "check_working_state(client_session_id=\"<your client_session_id>\")  # pass client_session_id; a bare call returns unbound",
+        "basic": "check_working_state(client_session_id=\"<your client_session_id>\")  # pass client_session_id; unbound if your adapter does not inject it",
         "standard": "check_working_state(verbosity=\"standard\", client_session_id=\"<your client_session_id>\")",
         "full": "check_working_state(verbosity=\"full\", client_session_id=\"<your client_session_id>\")",
     },
