@@ -7,6 +7,7 @@ action-summary, memory-suggestion, and search-budget helpers modular.
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -288,7 +289,12 @@ def _receipt_requested(arguments: Optional[Dict[str, Any]], payload: Optional[Di
         # the server override may have outranked the alias default).
         return resolved == "receipt"
     arguments = arguments or {}
-    requested = caller_response_mode(arguments) or arguments.get(ALIAS_RESPONSE_MODE_KEY)
+    # Same order as the formatter, less the agent preference (not loaded here).
+    requested = (
+        caller_response_mode(arguments)
+        or os.getenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE")
+        or arguments.get(ALIAS_RESPONSE_MODE_KEY)
+    )
     return canonical_response_mode(requested or "auto") == "receipt"
 
 

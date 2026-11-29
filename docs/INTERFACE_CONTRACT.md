@@ -1475,8 +1475,8 @@ mode is removed, and the document shape is unchanged, so its schema remains
   passes no `response_mode` (or passes only `lite`), the agent has no
   `verbosity` preference, and `UNITARES_PROCESS_UPDATE_RESPONSE_MODE` is unset.
   Each of those still wins in that order. Checkpoint-only replies (replay or an
-  unconfirmed acceptance) follow the same default; they do not read the agent
-  preference. `process_agent_update` keeps `auto`.
+  unconfirmed acceptance) follow the same order except the agent preference,
+  which they do not load. `process_agent_update` keeps `auto`.
 - **Contract field:** the `sync_state` entry in
   `federation.lifecycle.success_envelope.opt_in_omissions` adds
   `applies_when_unset: true`.

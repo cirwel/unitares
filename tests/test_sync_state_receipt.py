@@ -684,10 +684,12 @@ def test_agent_preference_and_server_override_outrank_the_alias_default(monkeypa
     assert format_response(deepcopy(_source()), dict(arguments))["_mode"] == "compact"
 
 
-def test_checkpoint_only_reply_follows_the_alias_default():
+def test_checkpoint_only_reply_follows_the_alias_default(monkeypatch):
     from src.mcp_handlers.middleware.envelope_helpers import _receipt_requested
 
+    monkeypatch.delenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE", raising=False)
     assert _receipt_requested({ALIAS_RESPONSE_MODE_KEY: "receipt"}, {})
+    assert _receipt_requested({"response_mode": "auto", ALIAS_RESPONSE_MODE_KEY: "receipt"}, {})
     assert not _receipt_requested({ALIAS_RESPONSE_MODE_KEY: "receipt", "response_mode": "compact"}, {})
     assert not _receipt_requested({}, {})
 
@@ -734,3 +736,13 @@ def test_a_preferred_mode_survives_the_envelope(monkeypatch, chosen, source_of_c
         "sync_state", "process_agent_update", formatted, dict(arguments)
     )
     assert env.get("schema") != RECEIPT_SCHEMA, (chosen, sorted(env))
+
+
+def test_checkpoint_only_reply_keeps_the_server_override(monkeypatch):
+    """A retry must not change shape: the server override outranks the alias
+    default on a reply the formatter never saw, as it does in the formatter."""
+    from src.mcp_handlers.middleware.envelope_helpers import _receipt_requested
+
+    monkeypatch.setenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE", "compact")
+    assert not _receipt_requested({"response_mode": "auto", ALIAS_RESPONSE_MODE_KEY: "receipt"}, {})
+    assert _receipt_requested({"response_mode": "receipt"}, {})
