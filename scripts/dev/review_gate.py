@@ -1495,8 +1495,11 @@ def inflight_budget_rounds(rounds: CodexRounds, pr: int,
     for offset, meta in enumerate(active, 1):
         if meta.get("scope") != "full":
             continue
-        fam = meta.get("family")
-        if not fam or fam == exclude_family:
+        raw_fam = meta.get("family")
+        fam = raw_fam if raw_fam in {"anthropic", "openai", "google"} else (
+            reviewer_family(str(raw_fam)) if raw_fam else None
+        )
+        if exclude_family is not None and fam == exclude_family:
             continue
         m_head = str(meta.get("head") or "")
         m_key = str(meta.get("key") or "")
@@ -3601,6 +3604,7 @@ def cmd_review(args) -> int:
     joined_same_family = False
     joined_run_id: str | None = None
     pre_join_sigs: set[tuple[object, object]] = set()
+    pre_join_native: set[tuple[object, ...]] = set()
     joined_announced = False
     while True:
         coord_timeout = min(30.0, max(0.0, deadline - time.monotonic()))
@@ -3698,6 +3702,10 @@ def cmd_review(args) -> int:
                         candidate_exec.__exit__(None, None, None)
                         if not joined_same_family:
                             pre_join_sigs = {(c.get("id"), c.get("body")) for c in comments}
+                            pre_join_native = {
+                                (r.reviewer, r.head, r.key, r.verdict, r.findings)
+                                for r in read_native(repo, pr, key, head, comments).records
+                            }
                         joined_same_family = True
                         if not joined_run_id:
                             for m in active_family_locks(pr):
@@ -3713,26 +3721,35 @@ def cmd_review(args) -> int:
                                 candidate_exec.__exit__(None, None, None)
                                 print(f"[review] UNREVIEWED: review evidence is incomplete: {exc}; retry review.sh")
                                 return UNREVIEWED
-                            if joined_run_id:
-                                fam_comments = [
-                                    c for c in comments
-                                    if trusted_review_comment(c)
-                                    and (r := comment_record(c))
-                                    and r.review_id == joined_run_id
-                                ]
-                                fam_native = []
-                            else:
-                                fam_comments = [
-                                    c for c in comments
-                                    if trusted_review_comment(c)
-                                    and (r := comment_record(c))
-                                    and ((record_family(r) == family) if family else (r.reviewer == reviewer))
-                                    and (not force_full or (c.get("id"), c.get("body")) not in pre_join_sigs)
-                                ]
-                                fam_native = [
-                                    r for r in snap_recs
-                                    if ((record_family(r) == family) if family else (r.reviewer == reviewer))
-                                ]
+
+                            def _matches_joined_comment(c: dict, r: Record) -> bool:
+                                if r.key != key:
+                                    return True  # keep prior-commit anchor records for fix_coverage_valid
+                                if joined_run_id and r.review_id == joined_run_id:
+                                    return True
+                                same_fam = (record_family(r) == family) if family else (r.reviewer == reviewer)
+                                if not same_fam:
+                                    return False
+                                is_new = (c.get("id"), c.get("body")) not in pre_join_sigs
+                                return is_new if (joined_run_id or force_full) else True
+
+                            fam_comments = [
+                                c for c in comments
+                                if trusted_review_comment(c)
+                                and (r := comment_record(c))
+                                and _matches_joined_comment(c, r)
+                            ]
+                            fam_native = [
+                                r for r in snap_recs
+                                if r.key != key or (
+                                    ((record_family(r) == family) if family else (r.reviewer == reviewer))
+                                    and (
+                                        (r.reviewer, r.head, r.key, r.verdict, r.findings) not in pre_join_native
+                                        if (joined_run_id or force_full)
+                                        else True
+                                    )
+                                )
+                            ]
                             joined_rec = latest_matching(fam_comments, key, fam_native)
                             if joined_rec is not None:
                                 candidate_exec.__exit__(None, None, None)
@@ -4264,7 +4281,8 @@ def capped_review(args, repo: str, pr: int, key: str, head: str, rounds: CodexRo
     lines.append("VERDICT: CLEAN" if not open_ else f"VERDICT: FINDINGS({len(open_)})")
     rec = Record(key, "FINDINGS" if open_ else "CLEAN", len(open_), False, f"fix-verify:{verifier}")
     stamp_record(rec, reviewed_base_oid, "fix", "\n".join(lines),
-                 argparse.Namespace(reviewed_from=last, fixes_only=True),
+                 argparse.Namespace(review_id=getattr(args, "_review_run_id", None),
+                                    reviewed_from=last, fixes_only=True),
                  head=head, base_oid=reviewed_base_oid)
     with _open_review_lock(f"pr-{pr}", blocking=True, timeout=POST_LOCK_TIMEOUT_S) as cap_lock:
         if not cap_lock.held:
