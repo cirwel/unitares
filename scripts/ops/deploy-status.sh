@@ -98,17 +98,34 @@ is_ghost() {
   [ -z "$(git -C "$d" diff --stat "$base..HEAD" 2>/dev/null)" ]
 }
 
-proc_pid() { [ -z "$1" ] && return; launchctl list 2>/dev/null | awk -v l="$1" '$3==l && $1!="-"{print $1}'; }
+# One `launchctl list` per run, read before the rows fan out: every row then
+# sees the same snapshot, and ~20 identical launchctl calls become one.
+LAUNCHCTL_LIST="$(launchctl list 2>/dev/null)"
+proc_pid() { [ -z "$1" ] && return; printf '%s\n' "$LAUNCHCTL_LIST" | awk -v l="$1" '$3==l && $1!="-"{print $1}'; }
 proc_start_epoch() {
   local pid="$1" ls
   ls=$(ps -o lstart= -p "$pid" 2>/dev/null | xargs) || return
   [ -z "$ls" ] && return
   date -j -f "%a %b %d %T %Y" "$ls" +%s 2>/dev/null
 }
+# One /health request per row. build_sha and health used to curl the same
+# endpoint separately, so a service that stalled for ~2s (seen on the
+# governance MCP, 2026-11-29) cost every status run up to 4s and could
+# disagree with itself between the two reads. Each row runs in its own
+# subshell (see status_row), so this cache never crosses rows.
+HEALTH_PORT=""; HEALTH_OUT=""; HEALTH_RC=1
+probe_health() { # port -> fills HEALTH_OUT / HEALTH_RC once per port
+  [ "$HEALTH_PORT" = "$1" ] && return
+  HEALTH_PORT="$1"
+  HEALTH_OUT="$(curl -s -m 2 -w '\n%{http_code}' "http://127.0.0.1:$1/health" 2>/dev/null)"
+  HEALTH_RC=$?
+}
 health() { # port -> short ok/string or ""
   [ -z "$1" ] && return
   local out code body
-  out="$(curl -s -m 2 -w '\n%{http_code}' "http://127.0.0.1:$1/health" 2>/dev/null)" || return
+  probe_health "$1"
+  [ "$HEALTH_RC" = 0 ] || return
+  out="$HEALTH_OUT"
   code="${out##*$'\n'}"
   body="${out%$'\n'*}"
   # A bearer-gated /health (agent-orchestrator :8789, lease-plane :8788)
@@ -128,16 +145,37 @@ health() { # port -> short ok/string or ""
 # (only some do) — callers must fall back.
 build_sha() { # port -> sha or ""
   [ -z "$1" ] && return
-  curl -s -m 2 "http://127.0.0.1:$1/health" 2>/dev/null \
+  probe_health "$1"
+  printf '%s' "${HEALTH_OUT%$'\n'*}" \
     | sed -n 's/.*"build_sha"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]\{7,40\}\)".*/\1/p' \
     | head -1
 }
 
-rows=()
-for c in ${COMPONENTS+"${COMPONENTS[@]}"}; do
+# Read-only git from here on. Rows run concurrently against shared checkouts,
+# so never let a read refresh an index another process may be writing.
+export GIT_OPTIONAL_LOCKS=0
+
+# --fetch: once per underlying repository, serially, BEFORE the rows fan out.
+# Several services share one checkout (and worktrees share one git dir), so
+# fetching per row repeated the same fetch and, run concurrently, would race
+# on ref locks.
+if [ "$FETCH" = 1 ]; then
+  fetched=" "
+  for c in ${COMPONENTS+"${COMPONENTS[@]}"}; do
+    IFS='|' read -r _ _ repo _ <<< "$c"
+    common="$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || printf '%s' "$repo")"
+    case "$fetched" in *" $common "*) continue ;; esac
+    fetched="$fetched$common "
+    git -C "$repo" fetch -q origin 2>/dev/null
+  done
+fi
+
+# status_row COMPONENT -> prints one row. Runs in its own subshell, so every
+# assignment below is private to the row; nothing it sets is read outside.
+status_row() {
+  local c="$1"
   IFS='|' read -r name label repo subdir pickup port deploy_script status_adapter <<< "$c"
   dir="$repo"; [ -n "$subdir" ] && dir="$repo/$subdir"
-  [ "$FETCH" = 1 ] && git -C "$repo" fetch -q origin 2>/dev/null
 
   br=$(git_branch "$repo"); sha=$(git_short "$repo")
   # One definition of "this service's code", used by BOTH the behind count and
@@ -307,7 +345,32 @@ for c in ${COMPONENTS+"${COMPONENTS[@]}"}; do
   # sharing will advance a tree that another service just refused to advance.
   # Kept BEFORE $hz so health remains the greedy tail of every `read` below —
   # a health body containing "|" must not shift a real field.
-  rows+=("$name|$verdict$devflag|$br|$sha|behind=$behind|pid=${pid:--}|$pickup|$repo|$deploy_script|$hz")
+  printf '%s\n' "$name|$verdict$devflag|$br|$sha|behind=$behind|pid=${pid:--}|$pickup|$repo|$deploy_script|$hz"
+}
+
+# Rows are independent, so they run concurrently: each costs a dozen git and
+# process calls, and run one after another on a busy host they made this the
+# slowest part of `cirwel status` (~20s for 18 rows, 2026-11-29). Output order
+# is the inventory's order regardless of which row finishes first. Any row
+# that fails (an unavailable external status exits 2) fails the whole run.
+ROW_DIR="$(mktemp -d "${TMPDIR:-/tmp}/deploy-status.XXXXXX")" || exit 2
+trap 'rm -rf "$ROW_DIR"' EXIT
+row_pids=(); n_rows=0
+for c in ${COMPONENTS+"${COMPONENTS[@]}"}; do
+  ( status_row "$c" ) > "$ROW_DIR/$n_rows" &
+  row_pids+=("$!"); n_rows=$((n_rows + 1))
+done
+row_rc=0
+for p in ${row_pids+"${row_pids[@]}"}; do
+  wait "$p"; rc=$?
+  [ "$rc" = 0 ] || [ "$row_rc" != 0 ] || row_rc=$rc
+done
+[ "$row_rc" = 0 ] || exit "$row_rc"
+rows=()
+i=0
+while [ "$i" -lt "$n_rows" ]; do
+  IFS= read -r line < "$ROW_DIR/$i" && rows+=("$line")
+  i=$((i + 1))
 done
 
 if [ "$JSON" = 1 ]; then
