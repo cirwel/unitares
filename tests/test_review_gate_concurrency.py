@@ -953,7 +953,14 @@ def test_same_family_join_matches_native_and_capped_records_without_rerunning(re
     monkeypatch.setattr(rg, "_resolve", lambda a: (18, "o/r", key, "gemini/feature"))
     monkeypatch.setattr(rg, "changed_paths", lambda *a: [])
     orig_sleep = time.sleep
-    monkeypatch.setattr(rg.time, "sleep", lambda s: orig_sleep(min(s, 0.04)))
+    join_waiting = threading.Event()
+
+    def tracked_sleep(s):
+        if s >= 1:
+            join_waiting.set()
+        orig_sleep(min(s, 0.04))
+
+    monkeypatch.setattr(rg.time, "sleep", tracked_sleep)
     monkeypatch.setattr(rg, "run_reviewer", lambda *a: pytest.fail("joiner must not start duplicate reviewer"))
 
     # Part A: Active openai lock completes via codex-native (whose Record carries no review_id == joined_run_id):
@@ -971,13 +978,14 @@ def test_same_family_join_matches_native_and_capped_records_without_rerunning(re
             assert lk.held
             lk.write_meta({"run_id": "nat-holder-1", "head": head, "key": key, "family": "openai", "scope": "full"})
             nat_ready.set()
-            nat_release.wait(timeout=3.0)
+            nat_release.wait(timeout=5.0)
             native_recs.append(rg.Record(key, "CLEAN", 0, False, "codex-native", head=head, scope="full"))
 
     th = threading.Thread(target=native_holder)
     th.start()
     assert nat_ready.wait(timeout=2.0)
 
+    join_waiting.clear()
     nat_out: list[int] = []
     t_join = threading.Thread(
         target=lambda: nat_out.append(
@@ -985,7 +993,7 @@ def test_same_family_join_matches_native_and_capped_records_without_rerunning(re
         )
     )
     t_join.start()
-    orig_sleep(0.12)
+    assert join_waiting.wait(timeout=5.0)
     nat_release.set()
     th.join(timeout=3.0)
     t_join.join(timeout=3.0)
@@ -1007,7 +1015,7 @@ def test_same_family_join_matches_native_and_capped_records_without_rerunning(re
             assert lk.held
             lk.write_meta({"run_id": "cap-holder-1", "head": head, "key": key, "family": "openai", "scope": "fix"})
             cap_ready.set()
-            cap_release.wait(timeout=3.0)
+            cap_release.wait(timeout=5.0)
             rec = rg.Record(key, "CLEAN", 0, False, "fix-verify:ollama:gemma4:latest")
             rg.stamp_record(
                 rec, base, "fix", "Targeted follow-up.\nVERDICT: CLEAN",
@@ -1020,6 +1028,7 @@ def test_same_family_join_matches_native_and_capped_records_without_rerunning(re
     th_cap.start()
     assert cap_ready.wait(timeout=2.0)
 
+    join_waiting.clear()
     cap_out: list[int] = []
     t_join_cap = threading.Thread(
         target=lambda: cap_out.append(
@@ -1027,9 +1036,52 @@ def test_same_family_join_matches_native_and_capped_records_without_rerunning(re
         )
     )
     t_join_cap.start()
-    orig_sleep(0.12)
+    assert join_waiting.wait(timeout=5.0)
     cap_release.set()
     th_cap.join(timeout=3.0)
     t_join_cap.join(timeout=3.0)
     assert cap_out == [0]
+
+    # Part C: Native FINDINGS becoming visible right after initial current_record() while
+    # family lock is still held is never captured into pre_join_native or discarded on join.
+    comments.clear()
+    native_recs.clear()
+    race_ready = threading.Event()
+    race_release = threading.Event()
+
+    orig_current_record = rg.current_record
+
+    def flip_after_current_record(repo_arg, pr_arg, key_arg, head_arg, comments_arg, native_records=None):
+        res = orig_current_record(repo_arg, pr_arg, key_arg, head_arg, comments_arg, native_records)
+        if not native_recs:
+            native_recs.append(rg.Record(key, "FINDINGS", 1, False, "codex-native", head=head, scope="full"))
+        return res
+
+    monkeypatch.setattr(rg, "current_record", flip_after_current_record)
+
+    def native_findings_holder():
+        with rg.review_lock("pr-18-openai") as lk:
+            assert lk.held
+            lk.write_meta({"run_id": "nat-findings-holder", "head": head, "key": key, "family": "openai", "scope": "full"})
+            race_ready.set()
+            race_release.wait(timeout=5.0)
+
+    th_race = threading.Thread(target=native_findings_holder)
+    th_race.start()
+    assert race_ready.wait(timeout=2.0)
+
+    join_waiting.clear()
+    race_out: list[int] = []
+    t_join_race = threading.Thread(
+        target=lambda: race_out.append(
+            rg.cmd_review(SimpleNamespace(base="master", budget=10, fresh=True, full=False, reviewer="codex"))
+        )
+    )
+    t_join_race.start()
+    assert join_waiting.wait(timeout=5.0)
+    race_release.set()
+    th_race.join(timeout=3.0)
+    t_join_race.join(timeout=3.0)
+    assert race_out == [1]
+
 
