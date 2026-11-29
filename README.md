@@ -18,14 +18,14 @@ what replaced it.
 
 </div>
 
-Agent work outlives the process that started it. Each agent client keeps its own
-conversation history and local scratchpad, so findings stay inside the session
-that wrote them and concurrent edits share no lock or claim state. Git,
-scratchpads, and handoff notes carry code and in-flight task state; UNITARES
-keeps the shared record of claims, reviews, and outcomes across runs, plus
-advisory per-file edit leases for concurrent Claude Code and Codex sessions via
-the companion plugin. When a finding is corrected or a change is challenged, the
-next session reads the updated record instead of acting on a superseded claim.
+Agent work outlives the process that started it. Each agent runtime keeps its
+own conversation history and client-private memory, with no shared claim history
+or edit-lock state across tools. Git, scratchpads, and handoff notes carry code
+and in-flight task state; UNITARES keeps the shared record of claims, reviews,
+and outcomes across runs, plus advisory per-file edit leases for concurrent
+Claude Code and Codex sessions via the companion plugin. When a finding is
+corrected or a change is challenged, the next session reads the updated record
+instead of acting on a superseded claim.
 
 Any agent or model that speaks MCP or HTTP can write its findings, reviews, and outcomes to one operator-owned record, with ready integrations for Claude Code, Codex, and Hermes Agent.
 
