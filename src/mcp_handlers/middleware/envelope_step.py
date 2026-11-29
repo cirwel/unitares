@@ -896,8 +896,9 @@ def _enforce_search_projection_budget(
     # Attribution never costs a result or its fields. Set it aside, run the
     # budget steps exactly as for an attribution-free payload (which decides
     # which digests and fields survive), then give each survivor back as much
-    # attribution as still fits, in rank order: label and identity, else the
-    # identity alone, else neither. An identity is only ever whole. One
+    # attribution as still fits, in rank order: all of it, else label and
+    # writer line, else the label, else the identity alone, else none
+    # (_DIGEST_ATTRIBUTION_FALLBACKS). An identity is only ever whole. One
     # envelope-level marker says something was withheld.
     suggestions = envelope.get("memory_suggestions")
     set_aside: List[Dict[str, Any]] = []

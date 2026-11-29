@@ -461,9 +461,9 @@ def _merge_request_context_defaults(context: dict[str, Any]) -> None:
 
         # Same precedence as build_runtime_provenance: a transport-declared
         # harness wins over a request-body claim, which wins over the UA hint.
-        # Writes that skip the runtime envelope (knowledge store/note) would
-        # otherwise file a header-declared harness under its UA or a
-        # provider-shaped body value.
+        # A write that builds no runtime envelope would otherwise file a
+        # header-declared harness under its UA or a provider-shaped body
+        # value. (Knowledge store and note build one since #3454.)
         # The header passes the envelope's sanitizer first: a rejected value
         # (oversized, URL, credential-shaped) must neither persist nor displace
         # a body claim.

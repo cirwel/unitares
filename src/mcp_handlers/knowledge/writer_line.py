@@ -81,7 +81,11 @@ def writer_facts_from_identity(metadata: Any) -> dict[str, str]:
     if model:
         facts["model"] = model
     purpose = metadata.get("purpose")
-    if isinstance(purpose, str) and _PURPOSE_RE.match(purpose.strip()):
+    if (
+        isinstance(purpose, str)
+        and _PURPOSE_RE.match(purpose.strip())
+        and purpose.strip() not in _PLACEHOLDER_VALUES
+    ):
         facts["purpose"] = purpose.strip()
     host_session = metadata.get("host_session")
     if isinstance(host_session, Mapping):
