@@ -5,11 +5,12 @@
   <img src="docs/assets/unitares-lockup.svg" width="420" alt="UNITARES">
 </picture>
 
-### Accountability infrastructure for long-running AI agents.
+### Shared memory, edit leases, and cross-agent review for AI agents.
 
-A self-hosted record your agents write to. Across sessions and runtimes, people
-and agents can look up who claimed what, on what evidence, who disputed it, and
-what replaced it.
+**Accountability infrastructure for long-running AI agents.** A self-hosted
+coordination layer and shared record so cooperating agents across sessions and
+runtimes avoid stepping on each other's files, stop acting on superseded
+findings, and keep review objections and test outcomes attached across restarts.
 
 [![Tests](https://github.com/cirwel/unitares/actions/workflows/tests.yml/badge.svg)](https://github.com/cirwel/unitares/actions/workflows/tests.yml)
 [![Python](https://img.shields.io/badge/python-3.14+-5C544A?style=flat-square&labelColor=1A1612)](https://www.python.org/downloads/)
@@ -22,24 +23,25 @@ Agent work outlives the process that started it. Each agent runtime keeps its
 own conversation history and client-private memory, with no shared claim history
 or edit-lock state across tools. Git, scratchpads, and handoff notes carry code
 and in-flight task state; UNITARES keeps the shared record of claims, reviews,
-and outcomes across runs, plus advisory per-file edit leases for concurrent
-Claude Code and Codex sessions via the companion plugin. When a finding is
-corrected or a change is challenged, the next session reads the updated record
-instead of acting on a superseded claim.
+and outcomes across runs, and coordinates concurrent edits through the lease
+plane and advisory per-file edit leases for Claude Code and Codex via the
+companion plugin. When a finding is corrected or a change is challenged, the
+next session reads the updated record instead of acting on a superseded claim.
 
-Any agent or model that speaks MCP or HTTP can write its findings, reviews, and outcomes to one operator-owned record, with ready integrations for Claude Code, Codex, and Hermes Agent.
+Any agent or model that speaks MCP or HTTP can write its findings, reviews, and
+outcomes to one operator-owned record, with ready integrations for Claude Code,
+Codex, and Hermes Agent.
 
 **[Walk through a recorded incident →](https://cirwel.github.io/unitares/demo.html)** · [Read the evidence](docs/EVIDENCE_AND_LIMITS.md) · [Install](#install)
 
-## What the record answers
+## What it solves
 
-| Question | Mechanism |
+| Problem | Mechanism |
 |---|---|
-| **Who said it?** | **Identity and lineage**: every write is bound to the process that made it, and a successor can declare which process it continues. |
-| **What supports it?** | **Claims and evidence**: findings keep their sources and corrections outside any single context window. When a finding is superseded, the older entry links to its replacement. |
-| **Who challenged it?** | **Governed review**: objections, conditions, and their resolution stay attached to the work; unresolved reviewer conditions remain open across sessions. |
-| **What happened?** | **Outcome grounding**: test, build, and task results are recorded against the check-ins that predicted them. |
-| **What can a successor recover?** | **Reconstruction**: a new process can search or export prior findings, open review conditions, and outcomes before it acts. |
+| **Concurrent agents clobbering files** | **Coordination and edit leases**: the lease plane tracks claimed surfaces, and the companion plugin adds advisory per-file edit leases for Claude Code and Codex so cooperating sessions coordinate before editing the same file. |
+| **Stale findings across tools** | **Claims and evidence**: findings keep their sources and corrections outside any single context window. When a finding is superseded, the older entry links forward to its replacement. |
+| **Unchallenged fixes and lost objections** | **Governed review** and **Outcome grounding**: reviewer objections, open conditions, and recorded test, build, or task results stay attached to the work across restarts. |
+| **Ambiguous handoffs after restarts** | **Identity and lineage** and **Reconstruction**: every write is bound to the process that made it, successors declare explicit lineage, and a new process can search or export prior findings, open review conditions, and outcomes before acting. |
 
 ## See the record before installing
 
@@ -102,12 +104,15 @@ them, and a superseded claim links forward to its replacement.
 
 Two instruments work on that record:
 
-- **EISV** runs on each check-in. It summarizes behavioral observations over
-  time and returns state feedback and a policy recommendation
+- **EISV** runs on each milestone check-in (`sync_state`)—called when an agent
+  holds a milestone judgment, while search, findings, reviews, and edit leases
+  work directly. It summarizes behavioral observations over time and returns
+  state feedback and a policy recommendation
   ([computation contract](docs/EISV_COMPUTATION.md#role-runtime-and-evidence)).
-  The project calls this **Digital proprioception**: it gives an agent runtime [proprioception](docs/ontology/eisv-proprioception-contract.md), a reading of its own state.
-  The recommendation is kept in the record and is advisory by default, with
-  optional hard-hold enforcement.
+  The project calls this **Digital proprioception**: it gives an agent
+  runtime [proprioception](docs/ontology/eisv-proprioception-contract.md), a
+  reading of its own state. The recommendation is kept in the record and is
+  advisory by default (`observe`), with opt-in hold enforcement.
 - **Dialectic review** records thesis, challenge, and resolution on the work.
   When a model endpoint or orchestrator is configured, **`consult`** queries an
   independent model.

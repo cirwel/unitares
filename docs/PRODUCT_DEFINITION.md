@@ -18,6 +18,22 @@ accepts several). It does not mean one user. Accountability between
 organizations that do not share that root is the cross-operator track in
 [Evidence and limits](EVIDENCE_AND_LIMITS.md#local-control-and-cross-operator-trust).
 
+## Three active multi-agent workflows
+
+In day-to-day multi-agent work, operators and agents reach for three
+capabilities first, before instrumenting milestone check-ins:
+
+1. **Coordinate concurrent edits.** The lease plane tracks claimed surfaces,
+   and companion host hooks (including advisory per-file edit leases for Claude
+   Code and Codex in `unitares-governance-plugin`) let cooperating sessions
+   coordinate before editing the same file.
+2. **Keep findings and supersessions across runtimes.** Agents search shared
+   memory before acting and record corrections with `supersedes` links so later
+   sessions see which claim is current instead of repeating disproven work.
+3. **Preserve independent review and grounded outcomes.** Structured review
+   keeps objections and unresolved conditions attached across restarts, and
+   `record_result` stores observed test, build, or task outcomes alongside them.
+
 The shared record answers five questions:
 
 | Question | Deployed mechanism |
@@ -80,7 +96,10 @@ a new process:
    starts fresh, declares lineage only for a real handoff from an exited
    predecessor, and retrieves the findings, review, and available outcomes.
 
-Check-ins return an EISV behavioral state estimate and preserve the policy
+Search, findings, structured review, outcome recording, and coordination leases
+work directly without requiring periodic check-ins; `sync_state` is called only
+at meaningful milestones when an agent holds a judgment the substrate cannot
+infer. Check-ins return an EISV behavioral state estimate and preserve the policy
 engine's raw recommendation under `policy_evaluation`. The default
 `UNITARES_POLICY_ACTUATION=observe` posture projects a recommended pause into
 non-coercive guidance: it creates no lifecycle hold and blocks no write.
