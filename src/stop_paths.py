@@ -112,10 +112,10 @@ STOP_PATHS: tuple[StopPath, ...] = (
             "src.mcp_handlers.lifecycle.self_recovery:handle_operator_resume_agent",
         ),
     ),
-    # Effect veto: a pending change on branch claude/effect-veto-observe would
-    # make the `high-risk` verdict term apply only under enforce and return it
-    # as advice (`verdict_advisory`) under observe. This row describes the code
-    # on master until that lands; update it in the same PR.
+    # Effect veto: PR #3438 makes the `high-risk` verdict term apply only
+    # under enforce and returns it as advice (`verdict_advisory`) under
+    # observe. This row describes the code on master until #3438 lands;
+    # whichever of #3438 and this table lands second updates the row.
     StopPath(
         name="Effect veto",
         trigger=(
