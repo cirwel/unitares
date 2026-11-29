@@ -29,7 +29,8 @@ Nothing in UNITARES replicates state across independent servers.
 onboarding and check-ins require host integration beyond connecting an MCP
 client. Policy actuation additionally requires an operator to opt into the
 `enforce` posture; under the default `observe` posture a pause recommendation
-is recorded and no check-in is held.
+is recorded and no check-in creates a hold. A pause created under `enforce`
+stays in force after a switch to `observe` until it expires or is lifted.
 
 ### EISV scope: check-in count, not duration
 

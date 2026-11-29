@@ -242,7 +242,9 @@ recorded and the effective action becomes `proceed` / `guide`, so no check-in
 creates a pause or holds writes. Under the opt-in `enforce` posture a pause
 holds the agent's check-ins and knowledge-graph writes until it expires
 (72 hours by default), `self_recovery` clears it, a dialectic review resolves it, or an
-operator resumes the agent.
+operator resumes the agent. Such a pause persists across a switch back to
+`observe`: the paused-status gate does not read the posture, so it stays in
+force until one of those lifts it.
 
 Before v4.0.0, `enforce` was the default, and governed pauses were delivered.
 As of 2026-10-21 the audit log held 370+ `lifecycle_paused` events since April
