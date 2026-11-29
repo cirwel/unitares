@@ -1,0 +1,37 @@
+{
+  "schema": "unitares.skill_attestation.v1",
+  "skill": "unitares-governance",
+  "verified_at": "2026-11-29T08:18:54Z",
+  "verified_date": "2026-11-29",
+  "verifier": "claude-opus-5-5 (77b970b7): re-read dialectic-reasoning (this branch's pointer to docs/STOP_PATHS.md) and unitares-governance against agent_loop_detection.py and envelope_step.py after merging claude/stop-claims-posture-aware 93e50af; loop cooldowns refuse only under enforce, as both skills say",
+  "source_digests": {
+    "unitares/docs/EISV_COMPUTATION.md": "95d7d8a248ee2c31",
+    "unitares/skills/dialectic-reasoning/SKILL.md": "9948412dd8a425f8",
+    "unitares/skills/governance-fundamentals/SKILL.md": "f3614d31a123adfc",
+    "unitares/skills/governance-lifecycle/SKILL.md": "0a6909441d0a7bef",
+    "unitares/skills/knowledge-graph/SKILL.md": "959a9155a518473b",
+    "unitares/skills/unitares-dashboard/SKILL.md": "ed8c417af389aaf4",
+    "unitares/src/agent_loop_detection.py": "c913e5c9071dad0a",
+    "unitares/src/coherence_provenance.py": "f41f8d84e58fa321",
+    "unitares/src/eisv/adapter.py": "8fb7c3a47b9271fa",
+    "unitares/src/identity/lineage_semantics.py": "a6613f2493f6b97c",
+    "unitares/src/mcp_handlers/core.py": "4b908f81231708a4",
+    "unitares/src/mcp_handlers/identity/handlers.py": "0a5b4ee7972a1abd",
+    "unitares/src/mcp_handlers/identity/session.py": "69fb163b4119da47",
+    "unitares/src/mcp_handlers/introspection/tool_introspection.py": "42ebb6f636ac43e8",
+    "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py": "e8b97cbba63fb5a1",
+    "unitares/src/mcp_handlers/middleware/identity_step.py": "3ec16c3c9dff6797",
+    "unitares/src/mcp_handlers/schemas/identity.py": "c2e33cf58c810689",
+    "unitares/src/mcp_handlers/tool_stability.py": "fb036bb4d81ca9de",
+    "unitares/src/monitor_metrics.py": "ea5e54b19fa1d903",
+    "unitares/src/schema_brief.py": "401bbce563c30439",
+    "unitares/src/tool_modes.py": "53978bc1f2a6ec7a"
+  },
+  "skill_digest": "3f7591289ff724d0",
+  "superseded_digests": {
+    "unitares/skills/dialectic-reasoning/SKILL.md": [
+      "e514b9d8e1492c69"
+    ]
+  }
+}

@@ -97,7 +97,10 @@ STOP_PATHS: tuple[StopPath, ...] = (
             "call commits a durable resume. `self_recovery` quick (risk at "
             "most 0.40) or review (risk under 0.65, plus a reflection), with "
             "no active void. A resolved dialectic review. `operator_resume_agent` "
-            "with the operator token."
+            "with the operator token, refused while a void is active or risk is "
+            "above 0.80 even with `force=True` (above 0.60, or with no risk "
+            "reading, it needs `force=True`). Risk is frozen while paused, so "
+            "above 0.80 only expiry or a dialectic review lifts it."
         ),
         symbols=(
             "src.mcp_handlers.updates.phases:resolve_identity_and_guards",
@@ -110,6 +113,7 @@ STOP_PATHS: tuple[StopPath, ...] = (
             "src.mcp_handlers.lifecycle.operations:handle_self_recovery_review",
             "src.mcp_handlers.dialectic.resolution:execute_resolution",
             "src.mcp_handlers.lifecycle.self_recovery:handle_operator_resume_agent",
+            "src.mcp_handlers.lifecycle.self_recovery:OPERATOR_RESUME_HARD_RISK_LIMIT",
         ),
     ),
     # Effect veto: PR #3438 makes the `high-risk` verdict term apply only
@@ -228,7 +232,10 @@ STOP_PATHS: tuple[StopPath, ...] = (
         ),
         stops=(
             "The call. Reads and pre-onboarding reads skip the general "
-            "limiter; knowledge-graph updates are not budgeted."
+            "limiter, except `knowledge(action='details', "
+            "include_response_chain=true)`, which is charged: per bound "
+            "identity, or for unbound callers one shared bucket that any of "
+            "them can exhaust. Knowledge-graph updates are not budgeted."
         ),
         under_observe="Enforced.",
         under_enforce="Enforced.",
@@ -237,6 +244,7 @@ STOP_PATHS: tuple[StopPath, ...] = (
             "src.rate_limiter:get_rate_limiter",
             "src.rate_limiter:RateLimiter",
             "src.mcp_handlers.middleware.rate_limit_step:check_rate_limit",
+            "src.mcp_handlers.middleware.rate_limit_step:_response_chain_rate_bucket",
             "src.storage.kg_write_budget:DEFAULT_STORES_PER_HOUR",
             "src.storage.kg_write_budget:check_store_budget",
         ),
