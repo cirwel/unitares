@@ -35,7 +35,8 @@ once this holds:
    before `review` passes. A sensitive diff with no file on the list is not
    delegated. Neither is one whose `review` passed on an operator waiver of
    the second family: the check is green there on one family, the queue
-   reads that from the check's title, and the PR is a hand merge.
+   reads that from the check's title, and it waits until a second family's
+   review passes on the head.
 
 Until 2026-11-29 two more conditions applied, and either can be switched back
 on in the queue's environment:
@@ -73,7 +74,7 @@ patch GitHub does not return. A failure to read the base manifest or a PR's
 compare is retried once in-tick and held quietly (disarming an armed PR without
 arming another) until the `PR_QUEUE_UNREADABLE_TICKS`-th consecutive failing
 tick (default 3), when a persistently unreadable manifest fails the queue tick
-and a persistently unreadable PR compare posts one hand-merge notice and is
+and a persistently unreadable PR compare posts one notice (an agent lands it) and is
 skipped so PRs behind it continue to land. A PR from a fork is never armed
 either.
 
@@ -124,8 +125,8 @@ step stands between that review and the merge.
 Add an entry when a new constant or pattern table materially gates
 pause/verdict behavior; remove one only with a stated reason in the PR body
 (that PR will flag itself, which is the point). Add the new path to `scripts/dev/review_policy.json`
-`second_family_paths` in the same PR: without it a diff on that path stays a
-hand merge, and `tests/test_pr_babysitter_queue.py` fails. Keep the manifest,
+`second_family_paths` in the same PR: without it the queue never arms a diff
+on that path, and `tests/test_pr_babysitter_queue.py` fails. Keep the manifest,
 this table, and the threat-model subsection telling the same story;
 `tests/test_doc_contract_mirrors.py` fails when this table's paths and
 symbols differ from the manifest's.

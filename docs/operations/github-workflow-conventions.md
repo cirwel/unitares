@@ -1086,7 +1086,7 @@ Draft PRs cannot be queued, so mark ready first.
   (disarming an armed PR without letting another jump it) until the
   `PR_QUEUE_UNREADABLE_TICKS`-th consecutive failing tick (default 3), when a
   persistently unreadable manifest fails the tick and a persistently unreadable
-  PR compare posts one hand-merge notice and skips so later PRs keep landing.
+  PR compare posts one notice (an agent lands it) and skips so later PRs keep landing.
   `PR_QUEUE_SENSITIVE_DELEGATED=0` restores the earlier never-arm rule. The
   label veto works because agents follow it, not because anything enforces
   it: agents can act under the operator's GitHub login.

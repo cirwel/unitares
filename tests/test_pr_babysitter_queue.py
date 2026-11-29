@@ -2580,7 +2580,7 @@ def test_a_placeholder_followed_by_more_words_is_still_a_placeholder(tmp_path: P
 def test_a_sensitive_pr_is_armed_after_the_veto_window(tmp_path: Path) -> None:
     pr, timeline = _delegable(tmp_path)
     calls, _ = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
-                    PR_QUEUE_REQUIRED_CHECKS="")
+                    PR_QUEUE_REQUIRED_CHECKS="", **WINDOW, **EFFECT_RULE)
     assert calls == [_arm(1, "aaa")]
 
 
@@ -2594,6 +2594,15 @@ def test_by_default_a_sensitive_pr_is_armed_without_a_veto_window(tmp_path: Path
                       PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_NOTIFY="1", **env)
     assert calls == [_arm(1, "aaa")]
     assert "veto window" not in out
+
+
+def test_a_window_notice_without_an_effect_line_names_no_effect(tmp_path: Path) -> None:
+    pr, timeline = _delegable(tmp_path, labelled_min_ago=60, body="No effect line here.")
+    calls, _ = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
+                    PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_NOTIFY="1", **WINDOW)
+    notices = _notices(calls)
+    assert len(notices) == 1 and "veto window open" in notices[0]
+    assert "Stated effect" not in notices[0]
 
 
 def test_by_default_a_sensitive_pr_needs_no_effect_line(tmp_path: Path) -> None:
@@ -2614,7 +2623,7 @@ def test_a_malformed_effect_rule_fails_the_tick_without_acting(tmp_path: Path, v
     assert calls == [] and "PR_QUEUE_REQUIRE_EFFECT must be 0 or 1" in out
 
 
-@pytest.mark.parametrize("window", ["1d", "-5", "1.5", "1000000", "999999999999999999999999"])
+@pytest.mark.parametrize("window", ["1d", "-5", "1.5", "1000000", "999999999999999999999999", "060", "01440"])
 def test_a_malformed_veto_window_fails_the_tick_without_acting(tmp_path: Path, window: str) -> None:
     pr, timeline = _delegable(tmp_path)
     calls, out = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
@@ -2893,7 +2902,7 @@ def test_a_review_that_passed_on_a_waiver_is_not_two_families(tmp_path: Path, ti
     calls, out = _run(tmp_path, [pr, _pr(2, head="bbb")], timelines={1: timeline, 2: _timeline(8)},
                       compares={"aaa": SENSITIVE, "bbb": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="")
     assert calls == [_arm(2, "bbb")]
-    assert why in out and AGENT_LANDS in out
+    assert why in out and "waiting for two reviewing families" in out
 
 
 WAIVED = "second family waived by the operator (2 changed line(s) on config/governance_config.py; have: openai): tiny"
@@ -2953,7 +2962,7 @@ def test_review_runs_are_read_for_this_pr_not_for_its_head(tmp_path: Path, runs,
     if why:
         assert why in out
     if why and "MISSING" in why:
-        assert "the operator merges it by hand" not in out
+        assert "waiting for two reviewing families" not in out
 
 
 def test_unreadable_review_runs_leave_the_rollup_as_reported(tmp_path: Path) -> None:

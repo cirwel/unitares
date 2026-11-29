@@ -290,9 +290,10 @@ case "$DECLARED_DEADLINE_SEC" in
   ''|*[!0-9]*) log "PR_QUEUE_DECLARED_DEADLINE_SEC must be a whole number of seconds; nothing done"; exit 1 ;;
 esac
 # At most six digits (about 694 days), so the shell's integer comparison
-# below can never overflow into an error that reads as "no window".
+# below can never overflow into an error that reads as "no window", and no
+# leading zero, which jq --argjson rejects when it computes the window's end.
 case "$VETO_WINDOW_MIN" in
-  *[!0-9]*|???????*) log "PR_QUEUE_VETO_WINDOW_MIN must be a whole number of minutes (at most 999999); nothing done"; exit 1 ;;
+  *[!0-9]*|???????*|0?*) log "PR_QUEUE_VETO_WINDOW_MIN must be a whole number of minutes (at most 999999, no leading zero); nothing done"; exit 1 ;;
 esac
 case "$REQUIRE_EFFECT" in
   0|1) ;;
@@ -1594,13 +1595,13 @@ while read -r labelled_at n head; do
           notify "$n" sensitive-no-effect "$head" "not armed: this diff touches a governance-sensitive surface (\`$why\`), and the PR body has no \`Expected effect:\` line. The queue lands such a PR only when the body states the expected effect on pause and verdict rates on one line starting \`Expected effect:\` (docs/dev/GOVERNANCE_SENSITIVITY.md). The queue has moved on to the next PR." ;;
         window)
           # Keyed by the label time, so a renewed label gets a fresh notice.
-          notify "$n" "sensitive-veto-window-$labelled_at" "$head" "veto window open: this diff touches a governance-sensitive surface (\`$why\`). ${blocker#*$'\t'} ($VETO_WINDOW_MIN minutes after the \`$LABEL\` label at $labelled_at). Removing \`$LABEL\` before then vetoes it; re-adding the label starts the window again. After that the queue arms it once its \`review\` check has passed on this head. Stated effect: $(expected_effect "$pr" | cut -c1-300)" ;;
+          notify "$n" "sensitive-veto-window-$labelled_at" "$head" "veto window open: this diff touches a governance-sensitive surface (\`$why\`). ${blocker#*$'\t'} ($VETO_WINDOW_MIN minutes after the \`$LABEL\` label at $labelled_at). Removing \`$LABEL\` before then vetoes it; re-adding the label starts the window again. After that the queue arms it once its \`review\` check has passed on this head.$(effect=$(expected_effect "$pr" | cut -c1-300) && [ -n "$effect" ] && printf ' Stated effect: %s' "$effect")" ;;
       esac
       continue
     fi
     if waived=$(review_waived "$n" "$head"); then
-      log "#$n touches a governance-sensitive surface ($why): $waived; $(hand_lander); skipped"
-      notify "$n" sensitive-waived "$head" "not armed: this diff touches a governance-sensitive surface (\`$why\`), and $waived. The queue lands such a PR only on two reviewing families, so it needs a second family's review, and then $(hand_lander) (docs/dev/GOVERNANCE_SENSITIVITY.md). The queue has moved on to the next PR."
+      log "#$n touches a governance-sensitive surface ($why): $waived; waiting for two reviewing families; skipped"
+      notify "$n" sensitive-waived "$head" "not armed: this diff touches a governance-sensitive surface (\`$why\`), and $waived. The queue lands such a PR only once its \`review\` check shows two reviewing families on this head; it checks again on every tick and arms it then (docs/dev/GOVERNANCE_SENSITIVITY.md). The queue has moved on to the next PR."
       continue
     fi
     delegated=" review"
