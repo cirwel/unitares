@@ -145,7 +145,11 @@ synthetic smoothed AR(1) series.
   (behavioral histories can survive a restart in the JSON snapshot, so a
   window stamped with a new era could otherwise hold old-era readings); it is
   archived and recreated when the era changes. The long-run spread itself is
-  not reset at an era change, which can only widen it. Nothing reads the key to decide
+  not reset at an instrument change: it pools readings from before and after,
+  so it can be wider or narrower than the new instrument's own spread (narrower
+  when the change raises the variance without moving the mean), which would
+  bias the shadow reading toward or away from drift until new readings
+  dominate the pool. Nothing reads the key to decide
   anything, and it writes no audit events. The check-in response reports it as
   `trajectory_identity.behavioral_lineage` with `gates: false`.
 - **Caller-supplied signatures are held to schema 1** at onboarding, check-in

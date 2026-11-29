@@ -538,6 +538,8 @@ async def test_enrichment_feeds_the_shadow_from_behavioral_readings():
     assert axes["E"]["mean"] == pytest.approx(behavioral.E, abs=0.05)
     assert axes["E"]["long_run_sd"] == pytest.approx(behavioral._baseline_E.std)
     assert axes["E"]["long_run_n"] == behavioral._baseline_E.count
+    # The reading counter reaches the signature (the era boundary depends on it).
+    assert axes["E"]["readings_total"] == behavioral.readings["E"] == 60
 
 
 # --- second-family findings (codex), 2026-11-29 ---------------------------------
