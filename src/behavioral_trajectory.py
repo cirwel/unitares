@@ -13,6 +13,15 @@ LEGACY_COHERENCE_IDENTITY_ABLATION_SCHEMA = (
     "legacy_coherence_identity_ablation.v1"
 )
 
+# Signature schema 2 (behavioral). See ``compute_behavioral_signature_v2``.
+SIGNATURE_SCHEMA_VERSION = 2
+# Readings per axis in the operating-point window.
+V2_WINDOW = 20
+# An axis enters the window only with at least this many readings.
+V2_MIN_WINDOW_READINGS = 5
+# Its long-run spread counts only once the agent has this many readings on it.
+V2_MIN_LONG_RUN_READINGS = 2 * V2_WINDOW
+
 
 def compute_behavioral_trajectory(
     E_history: list,
@@ -66,6 +75,110 @@ def compute_behavioral_trajectory(
         "observation_count": update_count,
         "stability_score": stability,
         "identity_confidence": confidence,
+        "computed_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def compute_behavioral_signature_v2(
+    *,
+    histories: Dict[str, List[float]],
+    long_run: Dict[str, Dict[str, float]],
+    update_count: int,
+    instrument: Optional[Dict] = None,
+    task_type_counts: Optional[Dict[str, int]] = None,
+) -> Optional[dict]:
+    """Behavioral trajectory signature, schema 2.
+
+    ``histories`` are the behavioral estimator's per-axis reading histories
+    (``BehavioralEISV.E_history`` and so on). A held axis adds no entry there,
+    so each list holds real readings only, and the four lists are NOT
+    index-aligned. The signature therefore records each axis on its own: the
+    mean of its last ``V2_WINDOW`` readings (the operating point) and the
+    agent's long-run spread on that axis from ``long_run`` (the estimator's
+    Welford baseline: ``{"E": {"count": n, "mean": m, "std": s}, ...}``).
+
+    Schema 1 differs in four ways, each measured in
+    ``docs/analysis/trajectory-identity-replay-2026-11-29.md``:
+
+    - it read the ODE state, whose 20-sample window is narrow (median
+      per-axis sd about 0.002-0.006 on mature signatures), so a centre moved
+      by re-tuning of the instrument read as tens of sigma;
+    - it zipped unaligned axes into a 4x4 covariance;
+    - it scaled drift by the window's own variance, which fails a no-drift
+      control on an autocorrelated, smoothed series;
+    - four of its six components were copies (beliefs and homeostatic are
+      the attractor centre again), free credit (recovery tau is a default
+      from the inert legacy coherence), or the governor's own decisions
+      (relational valence).
+
+    Schema 2 keeps only the operating point and the long-run spread. The
+    other components are listed in ``unknown`` rather than filled. Task-type
+    counts are kept as data; they are not a preference vector, since nearly
+    every agent reports only the default type.
+
+    Returns None when no axis has enough readings.
+    """
+    axes: Dict[str, Dict[str, float]] = {}
+    for axis in ("E", "I", "S", "V"):
+        readings = []
+        for value in list(histories.get(axis) or [])[-V2_WINDOW:]:
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value):
+                readings.append(value)
+        if len(readings) < V2_MIN_WINDOW_READINGS:
+            continue
+        entry: Dict[str, float] = {
+            "mean": sum(readings) / len(readings),
+            "n": len(readings),
+        }
+        stats = long_run.get(axis) or {}
+        count = int(stats.get("count") or 0)
+        std = stats.get("std")
+        if (
+            count >= V2_MIN_LONG_RUN_READINGS
+            and isinstance(std, (int, float))
+            and math.isfinite(std)
+            and std > 0
+        ):
+            entry["long_run_sd"] = float(std)
+            entry["long_run_n"] = count
+        axes[axis] = entry
+
+    if not axes:
+        return None
+
+    preferences: Dict[str, dict] = {}
+    if task_type_counts:
+        total = sum(task_type_counts.values())
+        if total > 0:
+            preferences["task_type_distribution"] = {
+                k: v / total for k, v in task_type_counts.items()
+            }
+
+    return {
+        "schema_version": SIGNATURE_SCHEMA_VERSION,
+        "instrument": dict(instrument) if instrument else None,
+        "preferences": preferences,
+        "beliefs": {},
+        "attractor": {
+            "kind": "behavioral_operating_point",
+            "window": V2_WINDOW,
+            "axes": axes,
+        },
+        "recovery": {},
+        "relational": {"agent_type": "non_embodied"},
+        "homeostatic": None,
+        "unknown": ["preferences.vector", "beliefs", "recovery", "relational", "homeostatic"],
+        "observation_count": update_count,
+        # Schema 1 multiplied confidence by a stability score taken from the
+        # legacy coherence, which sits near 1.0 for every agent (the shadow in
+        # compute_legacy_coherence_identity_shadow measured a change under
+        # 0.02 everywhere). Schema 2 reports maturity alone.
+        "stability_score": None,
+        "identity_confidence": min(1.0, max(0, update_count) / 200.0),
         "computed_at": datetime.now(timezone.utc).isoformat(),
     }
 

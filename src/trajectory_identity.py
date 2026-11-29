@@ -17,9 +17,11 @@ Agents can operate without providing trajectory signatures; this is additive.
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import math
 
+from src.behavioral_state import MIN_MEANINGFUL_EISV_STD
+from src.behavioral_trajectory import V2_WINDOW
 from src.logging_utils import get_logger
 
 logger = get_logger(__name__)
@@ -40,6 +42,13 @@ _TRUST_TIER_NAMES = {
 # the threshold (observed live: ~0.628 steady with dips to ~0.27) does not
 # emit a drift/resolved pair on every crossing.
 _DRIFT_EMIT_DELTA = 0.05
+
+# Schema 2 lineage is reported but gates nothing (no anomaly flag, no trust
+# tier condition, no genesis reseed) until thresholds are derived from schema-2
+# data. The schema-1 cuts (0.6 anomaly, 0.7 / 0.8 tiers) were set against a
+# score that measured instrument changes, not agents, and do not carry over.
+# docs/analysis/trajectory-identity-replay-2026-11-29.md.
+V2_LINEAGE_GATES_ACTIVE = False
 
 # Paper Definition 2.2: Viability Envelope (EISV bounds)
 VIABILITY_BOUNDS = {
@@ -90,6 +99,44 @@ def bhattacharyya_similarity(
     det_term = 0.5 * math.log(det_avg / math.sqrt(det1 * det2))
     d_b = mahal + det_term
     return max(0.0, min(1.0, math.exp(-d_b)))
+
+
+def operating_point_similarity(
+    current_axes: Dict[str, Any],
+    genesis_axes: Dict[str, Any],
+) -> Optional[float]:
+    """Schema-2 lineage: how far the operating point moved, in the agent's own
+    long-run spread.
+
+    Per axis present in both windows, with a long-run spread on the current
+    side (falling back to genesis), the Bhattacharyya distance between two
+    Gaussians that share that spread is ``(m_cur - m_gen)^2 / (8 sd^2)``, with
+    sd floored at the estimator's ``MIN_MEANINGFUL_EISV_STD``.
+    The result is ``exp(-sum)``. Window variance is deliberately not used: on
+    a smoothed, autocorrelated series it is far smaller than the series'
+    real wander, so two adjacent windows of one agent score near zero (the
+    no-drift control in the replay analysis). Returns None when no axis
+    qualifies.
+    """
+    total = 0.0
+    used = 0
+    for axis in ("E", "I", "S", "V"):
+        cur = current_axes.get(axis) or {}
+        gen = genesis_axes.get(axis) or {}
+        if "mean" not in cur or "mean" not in gen:
+            continue
+        sd = cur.get("long_run_sd") or gen.get("long_run_sd")
+        if not isinstance(sd, (int, float)) or not math.isfinite(sd) or sd <= 0:
+            continue
+        # The behavioral estimator's own floor on a meaningful spread: a steady
+        # agent's baseline sd collapses toward ~0.01, which would turn ordinary
+        # resolution noise into many-sigma moves (src/behavioral_state.py).
+        sd = max(float(sd), MIN_MEANINGFUL_EISV_STD)
+        total += (float(cur["mean"]) - float(gen["mean"])) ** 2 / (8.0 * sd * sd)
+        used += 1
+    if used == 0:
+        return None
+    return max(0.0, min(1.0, math.exp(-total)))
 
 
 def _det(m: List[List[float]]) -> float:
@@ -277,28 +324,44 @@ class TrajectorySignature:
     # Metadata
     computed_at: Optional[str] = None
     observation_count: int = 0
-    stability_score: float = 0.0
+    stability_score: Optional[float] = 0.0
     identity_confidence: float = 0.0
+
+    # Schema 1: the six-component signature (caller-supplied, or the legacy
+    # behavioral producer). Schema 2: the behavioral operating point
+    # (compute_behavioral_signature_v2), stamped with its EISV instrument.
+    schema_version: int = 1
+    instrument: Optional[Dict[str, Any]] = None
+    unknown: List[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "TrajectorySignature":
         """Create from dictionary (e.g., from MCP tool argument)."""
+        try:
+            schema_version = int(data.get("schema_version") or 1)
+        except (TypeError, ValueError):
+            schema_version = 1
+        instrument = data.get("instrument")
+        unknown = data.get("unknown")
         return cls(
-            preferences=data.get("preferences", {}),
-            beliefs=data.get("beliefs", {}),
+            preferences=data.get("preferences") or {},
+            beliefs=data.get("beliefs") or {},
             attractor=data.get("attractor"),
-            recovery=data.get("recovery", {}),
-            relational=data.get("relational", {}),
+            recovery=data.get("recovery") or {},
+            relational=data.get("relational") or {},
             homeostatic=data.get("homeostatic"),
             computed_at=data.get("computed_at"),
             observation_count=data.get("observation_count", 0),
             stability_score=data.get("stability_score", 0.0),
             identity_confidence=data.get("identity_confidence", 0.0),
+            schema_version=schema_version,
+            instrument=instrument if isinstance(instrument, dict) else None,
+            unknown=list(unknown) if isinstance(unknown, list) else [],
         )
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize for storage."""
-        return {
+        data = {
             "preferences": self.preferences,
             "beliefs": self.beliefs,
             "attractor": self.attractor,
@@ -310,14 +373,51 @@ class TrajectorySignature:
             "stability_score": self.stability_score,
             "identity_confidence": self.identity_confidence,
         }
+        if self.schema_version >= 2:
+            data["schema_version"] = self.schema_version
+            data["instrument"] = self.instrument
+            data["unknown"] = list(self.unknown)
+        return data
+
+    def comparability(self, other: "TrajectorySignature") -> Tuple[bool, Optional[str]]:
+        """Whether a lineage score between two signatures means anything.
+
+        Signatures of different schemas measure different things. Two schema-2
+        signatures taken under different EISV instrument eras compare one
+        version of the maths with another: the operating point moves when the
+        estimator is re-tuned, whatever the agent does. An era the stamp does
+        not name on either side is treated as the same unknown era.
+        """
+        if self.schema_version != other.schema_version:
+            return False, "schema_version_differs"
+        if self.schema_version >= 2:
+            era_self = (self.instrument or {}).get("era")
+            era_other = (other.instrument or {}).get("era")
+            if era_self != era_other:
+                return False, "instrument_era_differs"
+        return True, None
 
     def similarity(self, other: "TrajectorySignature") -> float:
         """
-        Compute similarity using the paper's six-component model.
+        Schema 2: ``operating_point_similarity`` (0.5 when no axis qualifies,
+        the same no-data value schema 1 uses). Callers that act on lineage use
+        ``assess_lineage``, which also checks comparability.
 
-        Weights: Pi=0.15, Beta=0.15, Alpha=0.25, Rho=0.20, Delta=0.10, Eta=0.15
-        Components are skipped when data is unavailable; weights renormalize.
+        Schema 1: the paper's component model over Pi=0.15, Beta=0.15,
+        Alpha=0.25, Rho=0.20, Delta=0.10. Components are skipped when data is
+        unavailable; weights renormalize. Eta (homeostatic) is not weighted: its
+        set point and basin are the attractor centre and covariance and its
+        recovery time is rho, so weighting it counted those twice. This matches
+        the reference implementation (anima-mcp #178) and the paper's v0.16
+        Appendix A.
         """
+        if self.schema_version >= 2 and other.schema_version >= 2:
+            sim = operating_point_similarity(
+                (self.attractor or {}).get("axes") or {},
+                (other.attractor or {}).get("axes") or {},
+            )
+            return 0.5 if sim is None else sim
+
         scores = []
         weights = []
 
@@ -367,11 +467,6 @@ class TrajectorySignature:
             scores.append(max(0.0, 1 - abs(rv1 - rv2) / 2))
             weights.append(0.10)
 
-        # Eta: Homeostatic similarity
-        if self.homeostatic and other.homeostatic:
-            scores.append(homeostatic_similarity(self.homeostatic, other.homeostatic))
-            weights.append(0.15)
-
         if not scores:
             return 0.5
 
@@ -395,6 +490,67 @@ class TrajectorySignature:
         if norm1 == 0 or norm2 == 0:
             return None
         return dot / (norm1 * norm2)
+
+
+def assess_lineage(
+    current: "TrajectorySignature",
+    genesis: "TrajectorySignature",
+) -> Dict[str, Any]:
+    """The lineage reading between a current signature and its genesis, and
+    whether it may gate anything.
+
+    Returns ``{"similarity", "comparable", "reason", "gates"}``.
+    ``similarity`` is None when the pair is not comparable. ``gates`` says
+    whether the anomaly flag, the trust-tier lineage conditions and the
+    genesis-reseed guard may use it: always for schema 1, and for schema 2
+    only once ``V2_LINEAGE_GATES_ACTIVE`` is set.
+    """
+    comparable, reason = current.comparability(genesis)
+    if not comparable:
+        return {"similarity": None, "comparable": False, "reason": reason, "gates": False}
+    if current.schema_version >= 2:
+        similarity = operating_point_similarity(
+            (current.attractor or {}).get("axes") or {},
+            (genesis.attractor or {}).get("axes") or {},
+        )
+        return {
+            "similarity": similarity,
+            "comparable": True,
+            # No axis has enough readings on both sides for a long-run spread
+            # yet; report no reading rather than schema 1's 0.5 placeholder.
+            "reason": None if similarity is not None else "insufficient_long_run_history",
+            "gates": bool(V2_LINEAGE_GATES_ACTIVE and similarity is not None),
+        }
+    if _server_made_schema_one(current) and _server_made_schema_one(genesis):
+        # The server's legacy producer reads the ODE state, whose narrow window
+        # compared across instrument changes measures the re-tuning, not the
+        # agent (ledger row 55). Its reading is reported and gates nothing.
+        return {
+            "similarity": current.similarity(genesis),
+            "comparable": True,
+            "reason": "server_schema_1_ungated",
+            "gates": False,
+        }
+    return {
+        "similarity": current.similarity(genesis),
+        "comparable": True,
+        "reason": None,
+        "gates": True,
+    }
+
+
+def _server_made_schema_one(sig: "TrajectorySignature") -> bool:
+    """A schema-1 signature from the server's legacy behavioral producer, which
+    marks ``relational.agent_type`` as ``non_embodied``. Caller-signed
+    signatures (embodied runtimes) keep gating as before."""
+    return sig.schema_version < 2 and (sig.relational or {}).get("agent_type") == "non_embodied"
+
+
+def _has_comparable_data(sig: "TrajectorySignature") -> bool:
+    """A genesis whose similarity is a real reading, not the 0.5 no-data value."""
+    if sig.schema_version >= 2:
+        return bool((sig.attractor or {}).get("axes"))
+    return sig.attractor is not None or bool(sig.beliefs.get("values"))
 
 
 async def store_genesis_signature(
@@ -440,13 +596,18 @@ async def store_genesis_signature(
             # traps agents in "emerging" forever. Compare current to genesis to check.
             # Only check when signatures have comparable data (attractor/beliefs);
             # similarity() returns 0.5 for empty data, which isn't a real signal.
+            # A lineage that may not gate (schema 2 before its thresholds exist)
+            # never opens this guard.
             lineage_low = False
             try:
                 g = TrajectorySignature.from_dict(existing_genesis)
-                has_comparable_data = (g.attractor is not None or g.beliefs.get("values"))
-                if has_comparable_data:
-                    lineage_sim = signature.similarity(g)
-                    lineage_low = lineage_sim < 0.7
+                if _has_comparable_data(g):
+                    lineage = assess_lineage(signature, g)
+                    lineage_low = bool(
+                        lineage["gates"]
+                        and lineage["similarity"] is not None
+                        and lineage["similarity"] < 0.7
+                    )
             except Exception:
                 pass
 
@@ -579,6 +740,20 @@ async def seed_genesis_from_parent(
         }
 
 
+def caller_signature_dict(data: Dict[str, Any]) -> Dict[str, Any]:
+    """A caller-supplied signature, held to schema 1.
+
+    The schema and instrument stamp decide which signatures are compared at
+    all. Only the server's producer may set them; a caller that sent them
+    could make its own signature incomparable with the stored ones and so skip
+    lineage and verification.
+    """
+    cleaned = dict(data)
+    for key in ("schema_version", "instrument", "unknown"):
+        cleaned.pop(key, None)
+    return cleaned
+
+
 async def update_current_signature(
     agent_id: str,
     signature: TrajectorySignature,
@@ -615,11 +790,17 @@ async def update_current_signature(
         genesis_data = metadata.get("trajectory_genesis")
         if genesis_data:
             genesis = TrajectorySignature.from_dict(genesis_data)
-            lineage_sim = signature.similarity(genesis)
+            lineage = assess_lineage(signature, genesis)
+            lineage_sim = lineage["similarity"]
 
-            result["lineage_similarity"] = round(lineage_sim, 4)
+            result["lineage_similarity"] = None if lineage_sim is None else round(lineage_sim, 4)
             result["lineage_threshold"] = 0.6
-            result["is_anomaly"] = lineage_sim < 0.6
+            result["lineage_gates"] = lineage["gates"]
+            if lineage["reason"]:
+                result["lineage_status"] = lineage["reason"]
+            result["is_anomaly"] = bool(
+                lineage["gates"] and lineage_sim is not None and lineage_sim < 0.6
+            )
 
             if result["is_anomaly"]:
                 result["warning"] = f"Trajectory drift detected: similarity to genesis is {lineage_sim:.2f} (threshold: 0.6)"
@@ -694,7 +875,12 @@ async def update_current_signature(
                         }
                     except Exception as e:
                         logger.debug(f"Drift alert emission failed: {e}")
-            elif prev_emit_sim is not None and lineage_sim >= 0.6 + _DRIFT_EMIT_DELTA:
+            elif prev_emit_sim is not None and (
+                not lineage["gates"]
+                or (lineage_sim is not None and lineage_sim >= 0.6 + _DRIFT_EMIT_DELTA)
+            ):
+                # Also clears, once, a drift alert raised by a lineage that no
+                # longer gates (schema-1 lineage between server-made signatures).
                 # Previously-alerted drift has cleared (reseed, operator
                 # re-baseline, or genuine reconvergence) — say so once.
                 # Hysteresis: require clearing threshold + delta so a metric
@@ -779,8 +965,8 @@ async def update_current_signature(
             # so the value guard is dead exactly where genesis is most valuable
             # (mature, drifted) and alive where it is nearly worthless (young).
             # Do not "fix" it by moving the 0.7 cut — that calibrates against
-            # the eps saturation rather than the guard's semantics, which are
-            # an open operator decision, not a patch.
+            # the window narrowness (ledger row 55) rather than the guard's
+            # semantics, which are an open operator decision, not a patch.
             stored_tier = metadata.get("trust_tier")
             if isinstance(stored_tier, dict) and stored_tier.get("tier") is not None:
                 # Fail SAFE, not down. An exception here means the *resolver*
@@ -830,6 +1016,102 @@ async def update_current_signature(
         return {"error": str(e)}
 
 
+BEHAVIORAL_SHADOW_KEY = "trajectory_behavioral_v2"
+_SHADOW_ARCHIVE_KEEP = 10
+
+
+def _ready_for_genesis(signature: "TrajectorySignature") -> bool:
+    """A schema-2 genesis needs one axis with a full window and a long-run
+    spread; a mean of a handful of readings (say, just after a restart, when
+    histories start empty) would anchor every later comparison to a transient."""
+    axes = (signature.attractor or {}).get("axes") or {}
+    return any(
+        (a.get("n") or 0) >= V2_WINDOW and a.get("long_run_sd")
+        for a in axes.values()
+        if isinstance(a, dict)
+    )
+
+
+async def update_behavioral_shadow(
+    agent_id: str,
+    signature: "TrajectorySignature",
+) -> Dict[str, Any]:
+    """Record the schema-2 behavioral lineage reading. Measurement only.
+
+    Kept under its own metadata key (``BEHAVIORAL_SHADOW_KEY``), apart from
+    the identity's ``trajectory_genesis``, which it never reads or writes:
+    the anchor genesis stays immutable at tier 2+ and is recreated only by the
+    operator (scripts/ops/rebaseline-genesis.sh). Nothing reads this key to
+    decide anything. It exists to accrue schema-2 data under one instrument
+    era, so that whether the statistic tells agents apart can be measured
+    before it is allowed to gate (docs/analysis/trajectory-identity-replay-
+    2026-11-29.md: a cross-agent control separates at about 0.74 on 10 agents).
+
+    The shadow genesis is created once an axis has a full window and a
+    long-run spread, and is archived and recreated when the instrument era
+    changes. Call this after update_current_signature, which writes back the
+    whole metadata dict it read and would otherwise overwrite this key.
+    """
+    try:
+        from src.db import get_db
+
+        db = get_db()
+        identity = await db.get_identity(agent_id)
+        if not identity:
+            return {"error": "Agent not found"}
+
+        stored = (identity.metadata or {}).get(BEHAVIORAL_SHADOW_KEY)
+        shadow = dict(stored) if isinstance(stored, dict) else {}
+        now = datetime.now(timezone.utc).isoformat()
+        shadow["current"] = signature.to_dict()
+        shadow["updated_at"] = now
+        result: Dict[str, Any] = {"schema_version": signature.schema_version, "gates": False}
+
+        genesis_data = shadow.get("genesis")
+        genesis = TrajectorySignature.from_dict(genesis_data) if genesis_data else None
+        if genesis is not None:
+            comparable, reason = signature.comparability(genesis)
+            if not comparable:
+                archive = shadow.get("archive")
+                archive = list(archive) if isinstance(archive, list) else []
+                archive.append({
+                    "genesis": genesis_data,
+                    "genesis_at": shadow.get("genesis_at"),
+                    "archived_at": now,
+                    "reason": reason,
+                })
+                shadow["archive"] = archive[-_SHADOW_ARCHIVE_KEEP:]
+                shadow["genesis"] = None
+                shadow["genesis_at"] = None
+                result["genesis_archived"] = reason
+                genesis = None
+
+        if genesis is None:
+            if _ready_for_genesis(signature):
+                shadow["genesis"] = signature.to_dict()
+                shadow["genesis_at"] = now
+                result["status"] = "genesis_created"
+            else:
+                result["status"] = "genesis_pending"
+            result["similarity"] = None
+        else:
+            lineage = assess_lineage(signature, genesis)
+            sim = lineage["similarity"]
+            result["similarity"] = None if sim is None else round(sim, 4)
+            result["status"] = lineage["reason"] or "measured"
+
+        shadow["reading"] = {
+            "similarity": result["similarity"],
+            "status": result["status"],
+            "at": now,
+        }
+        await db.update_identity_metadata(agent_id, {BEHAVIORAL_SHADOW_KEY: shadow})
+        return result
+    except Exception as e:
+        logger.debug(f"[Trajectory] Behavioral shadow update failed for {agent_id[:8]}...: {e}")
+        return {"error": str(e)}
+
+
 def compute_trust_tier(metadata: Dict[str, Any]) -> Dict[str, Any]:
     """
     Compute trust tier from trajectory metadata stored in identity.metadata.
@@ -866,13 +1148,25 @@ def compute_trust_tier(metadata: Dict[str, Any]) -> Dict[str, Any]:
     observation_count = sig_data.get("observation_count", 0)
     identity_confidence = sig_data.get("identity_confidence", 0.0)
 
-    # Compute lineage similarity if both genesis and current exist
+    # Lineage similarity enters the tier conditions only when it may gate
+    # (assess_lineage). An ungated reading is reported as `lineage_reading`.
     lineage_similarity = None
+    lineage_reading = None
+    # Why lineage has no gating value, when the reason is known: the pair is
+    # not comparable, has no reading yet, or is schema 2 before its thresholds.
+    # Stays None when the computation failed, which is not evidence either way.
+    lineage_unknown_reason = None
     if genesis and current:
         try:
             g = TrajectorySignature.from_dict(genesis)
             c = TrajectorySignature.from_dict(current)
-            lineage_similarity = round(c.similarity(g), 4)
+            lineage = assess_lineage(c, g)
+            if lineage["similarity"] is not None and lineage["gates"]:
+                lineage_similarity = round(lineage["similarity"], 4)
+            else:
+                if lineage["similarity"] is not None:
+                    lineage_reading = round(lineage["similarity"], 4)
+                lineage_unknown_reason = lineage["reason"] or "ungated"
         except Exception:
             pass
 
@@ -905,6 +1199,11 @@ def compute_trust_tier(metadata: Dict[str, Any]) -> Dict[str, Any]:
     conf_2 = 0.50 if current_tier < 2 else 0.45
     lin_2 = 0.70 if current_tier < 2 else 0.65
 
+    def with_reading(result: Dict[str, Any]) -> Dict[str, Any]:
+        if lineage_reading is not None:
+            result["lineage_reading"] = lineage_reading
+        return result
+
     # Tier 3: verified (200+ obs, confidence >= 0.7, lineage > 0.8)
     if (observation_count >= 200
             and identity_confidence >= conf_3
@@ -920,11 +1219,30 @@ def compute_trust_tier(metadata: Dict[str, Any]) -> Dict[str, Any]:
                       f"confidence={identity_confidence:.2f}, lineage={lineage_similarity:.2f})",
         }
 
+    # An unknown lineage (a pair that is not comparable, or a reading that may
+    # not gate: schema 2, or schema 1 between server-made signatures)
+    # is not evidence of drift: it cannot promote to tier 3, and it does not
+    # demote a tier 3 the agent already holds.
+    if (current_tier >= 3
+            and lineage_similarity is None
+            and lineage_unknown_reason is not None
+            and observation_count >= 200
+            and identity_confidence >= conf_3):
+        return with_reading({
+            "tier": 3,
+            "name": "verified",
+            "observation_count": observation_count,
+            "identity_confidence": round(identity_confidence, 4),
+            "lineage_similarity": None,
+            "reason": "Retaining verified identity; lineage has no gating reading "
+                      "(not comparable, or a reading that does not gate)",
+        })
+
     # Tier 2: established (50+ obs, confidence >= 0.5, lineage > 0.7)
     if (observation_count >= 50
             and identity_confidence >= conf_2
             and (lineage_similarity is None or lineage_similarity > lin_2)):
-        return {
+        return with_reading({
             "tier": 2,
             "name": "established",
             "observation_count": observation_count,
@@ -932,10 +1250,10 @@ def compute_trust_tier(metadata: Dict[str, Any]) -> Dict[str, Any]:
             "lineage_similarity": lineage_similarity,
             "reason": f"Stable identity ({observation_count} obs, "
                       f"confidence={identity_confidence:.2f})",
-        }
+        })
 
     # Tier 1: emerging (has genesis but doesn't meet tier 2)
-    return stabilize_demoted_tier({
+    return with_reading(stabilize_demoted_tier({
         "tier": 1,
         "name": "emerging",
         "observation_count": observation_count,
@@ -943,7 +1261,7 @@ def compute_trust_tier(metadata: Dict[str, Any]) -> Dict[str, Any]:
         "lineage_similarity": lineage_similarity,
         "reason": f"Building identity ({observation_count} obs, "
                   f"confidence={identity_confidence:.2f})",
-    })
+    }))
 
 
 async def get_trajectory_status(agent_id: str) -> Dict[str, Any]:
@@ -980,8 +1298,13 @@ async def get_trajectory_status(agent_id: str) -> Dict[str, Any]:
 
             if genesis:
                 g = TrajectorySignature.from_dict(genesis)
-                result["lineage_similarity"] = round(c.similarity(g), 4)
-                result["is_drifting"] = result["lineage_similarity"] < 0.7
+                lineage = assess_lineage(c, g)
+                sim = lineage["similarity"]
+                result["lineage_similarity"] = None if sim is None else round(sim, 4)
+                result["lineage_gates"] = lineage["gates"]
+                if lineage["reason"]:
+                    result["lineage_status"] = lineage["reason"]
+                result["is_drifting"] = bool(lineage["gates"] and sim is not None and sim < 0.7)
 
         return result
 
@@ -1021,9 +1344,15 @@ async def verify_trajectory_identity(
         }
 
         # Tier 1: Coherence (compare to recent)
+        signature = TrajectorySignature.from_dict(caller_signature_dict(signature.to_dict()))
         current_data = metadata.get("trajectory_current")
-        if current_data:
-            current = TrajectorySignature.from_dict(current_data)
+        current = TrajectorySignature.from_dict(current_data) if current_data else None
+        if current is not None and not signature.comparability(current)[0]:
+            result["tiers"]["coherence"] = {
+                "skipped": True,
+                "reason": signature.comparability(current)[1],
+            }
+        elif current is not None:
             coherence_sim = signature.similarity(current)
             tier1_passed = coherence_sim >= coherence_threshold
             result["tiers"]["coherence"] = {
@@ -1038,8 +1367,13 @@ async def verify_trajectory_identity(
 
         # Tier 2: Lineage (compare to genesis)
         genesis_data = metadata.get("trajectory_genesis")
-        if genesis_data:
-            genesis = TrajectorySignature.from_dict(genesis_data)
+        genesis = TrajectorySignature.from_dict(genesis_data) if genesis_data else None
+        if genesis is not None and not signature.comparability(genesis)[0]:
+            result["tiers"]["lineage"] = {
+                "skipped": True,
+                "reason": signature.comparability(genesis)[1],
+            }
+        elif genesis is not None:
             lineage_sim = signature.similarity(genesis)
             tier2_passed = lineage_sim >= lineage_threshold
             result["tiers"]["lineage"] = {
@@ -1051,6 +1385,21 @@ async def verify_trajectory_identity(
                 result["verified"] = False
         else:
             result["tiers"]["lineage"] = {"skipped": True, "reason": "No genesis signature"}
+
+        # A stored signature of another schema or era cannot be compared with
+        # this one. When that left no tier to run, nothing was verified:
+        # report `checked: False` and `verified: None` rather than a pass.
+        tiers_run = [v for v in result["tiers"].values() if isinstance(v, dict) and "passed" in v]
+        incomparable = [
+            v for v in result["tiers"].values()
+            if isinstance(v, dict) and v.get("reason") in ("schema_version_differs", "instrument_era_differs")
+        ]
+        if not tiers_run and incomparable:
+            result["verified"] = None
+            result["checked"] = False
+            result["warning"] = "Trajectory signature not comparable with the stored signatures"
+            return result
+        result["checked"] = bool(tiers_run)
 
         # Overall verdict
         if not result["verified"]:

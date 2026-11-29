@@ -131,6 +131,48 @@ def _memory_suggestions_requested(ctx: UpdateContext) -> bool:
     return value is True
 
 
+def _behavioral_shadow_signature(ctx: UpdateContext) -> Optional[dict]:
+    """The schema-2 behavioral signature for the measurement-only shadow.
+
+    Built from the behavioral estimator's reading histories (a held axis adds
+    no entry) and its Welford baselines, stamped with the instrument era. None
+    without an era: an unstamped signature could not be compared with a
+    stamped shadow genesis. Fail-open: any error means no reading this time.
+    """
+    try:
+        monitor = ctx.monitor
+        behavioral = getattr(monitor, "_behavioral_state", None) if monitor else None
+        if behavioral is None:
+            return None
+        from src.behavioral_trajectory import compute_behavioral_signature_v2
+        from src.eisv_instrument import stamp as instrument_stamp
+
+        stamp = instrument_stamp(monitor) or {}
+        if not stamp.get("era"):
+            return None
+        long_run = {}
+        for axis in ("E", "I", "S", "V"):
+            stats = getattr(behavioral, f"_baseline_{axis}", None)
+            if stats is not None and getattr(stats, "count", 0) >= 2:
+                long_run[axis] = {"count": stats.count, "mean": stats.mean, "std": stats.std}
+        lifetime_updates = getattr(monitor.state, "update_count", 0)
+        if ctx.meta and hasattr(ctx.meta, "total_updates"):
+            lifetime_updates = max(lifetime_updates, ctx.meta.total_updates)
+        return compute_behavioral_signature_v2(
+            histories={
+                axis: list(getattr(behavioral, f"{axis}_history", []) or [])
+                for axis in ("E", "I", "S", "V")
+            },
+            long_run=long_run,
+            update_count=lifetime_updates,
+            instrument={"era": stamp.get("era"), "id": stamp.get("id")},
+            task_type_counts=getattr(monitor, "_task_type_counts", None),
+        )
+    except Exception as e:
+        logger.debug(f"[TRAJECTORY] Behavioral shadow signature failed: {e}")
+        return None
+
+
 async def _enrich_trajectory_identity_impl(
     ctx: UpdateContext,
     *,
@@ -140,8 +182,19 @@ async def _enrich_trajectory_identity_impl(
 ) -> None:
     """Compare trajectory signature if provided, or compute behavioral trajectory."""
     trajectory_signature = ctx.arguments.get("trajectory_signature")
+    if isinstance(trajectory_signature, dict) and trajectory_signature:
+        # A caller-supplied signature is held to schema 1: only the server's
+        # producer may set the schema and instrument stamp that decide
+        # comparability.
+        from src.trajectory_identity import caller_signature_dict
 
-    # Compute behavioral trajectory for non-embodied agents (no anima sensors)
+        trajectory_signature = caller_signature_dict(trajectory_signature)
+
+    # Compute behavioral trajectory for non-embodied agents (no anima sensors).
+    # This is the schema-1 signature that feeds the identity's anchor genesis
+    # and trust tier; it reads the ODE state. Its lineage no longer gates
+    # (assess_lineage, ledger row 55). The schema-2 behavioral reading is
+    # computed separately below and recorded as a measurement-only shadow.
     if not trajectory_signature or not isinstance(trajectory_signature, dict):
         try:
             monitor = ctx.monitor
@@ -207,12 +260,30 @@ async def _enrich_trajectory_identity_impl(
         sig = TrajectorySignature.from_dict(trajectory_signature)
         trajectory_result = await update_current_signature(ctx.agent_uuid, sig)
 
+        # Schema-2 behavioral reading, measurement only. After the call above,
+        # which writes back the whole metadata dict it read.
+        shadow_result = None
+        shadow_signature = _behavioral_shadow_signature(ctx)
+        if shadow_signature is not None:
+            from src.trajectory_identity import update_behavioral_shadow
+
+            shadow_result = await update_behavioral_shadow(
+                ctx.agent_uuid, TrajectorySignature.from_dict(shadow_signature)
+            )
+
         if trajectory_result and not trajectory_result.get("error"):
             ctx.response_data["trajectory_identity"] = {
                 "updated": trajectory_result.get("stored", False),
                 "observation_count": trajectory_result.get("observation_count"),
                 "identity_confidence": trajectory_result.get("identity_confidence"),
             }
+            if shadow_result and not shadow_result.get("error"):
+                # Measurement only: reported, never used for any decision.
+                ctx.response_data["trajectory_identity"]["behavioral_lineage"] = {
+                    "similarity": shadow_result.get("similarity"),
+                    "status": shadow_result.get("status"),
+                    "gates": False,
+                }
             if annotate_fn is None:
                 from src.governance_glossary import annotate_trajectory_signature_terms as annotate_fn
             signature_glossary = annotate_fn(trajectory_signature)
@@ -280,8 +351,8 @@ async def _enrich_trajectory_identity_impl(
 
                     # Advisory only: the trajectory signal is reported beside
                     # risk_score and never rewrites it. lineage_similarity is
-                    # an age attractor, not a validated discriminator, so an
-                    # agent-visible risk number must not depend on it.
+                    # not a validated discriminator (ledger rows 9 and 55), so
+                    # an agent-visible risk number must not depend on it.
                     if risk_adj != 0.0 and "metrics" in ctx.response_data:
                         from src.cold_start_risk_confirmation import INSUFFICIENT_READING_DRIVER
 

@@ -670,8 +670,16 @@ audit `TrajectorySignature.similarity()` and `lineage_similarity`:
 - **Rows 6–9 (`IMPLEMENTATION MISMATCH` / `PATH BOUND`):** Six weighted
   components reduce to roughly two quantities (η and β alias α and ρ; Π's
   `preferences["vector"]` is never emitted by the producer; ρ is 0.20 of free
-  credit because coherence never dips below 0.46; α is double-eps regularized
-  on ODE histories, collapsing mature identities toward ~0.633).
+  credit because coherence never dips below 0.46; α runs on narrow ODE windows
+  compared across instrument eras, collapsing mature identities toward ~0.633;
+  row 55 corrects the double-eps attribution).
+- **Row 55 (`IMPLEMENTATION MISMATCH`, repaired in part 2026-11-29):**
+  schema-1 lineage between server-made signatures no longer gates anything
+  (anomaly, drift events, tier conditions, reseed). Signature schema 2
+  (behavioral readings, drift scaled by the long-run spread, era-stamped) runs
+  as a measurement-only shadow under its own key and never touches the anchor
+  genesis. It passes a no-drift control and separates agents weakly
+  (P(same > cross) 0.86 on 5 same-agent pairs); it is not validated.
 - **Rows 10–12 (`IMPLEMENTATION MISMATCH` / `DEPLOYMENT SNAPSHOT`):**
   `lineage_similarity` is live-affecting (`@enrichment(order=170)` shifts
   agent-visible `risk_score` by +0.15/+0.05/−0.05 and feeds identity-assurance
