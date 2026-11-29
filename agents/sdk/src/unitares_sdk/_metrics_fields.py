@@ -1,12 +1,13 @@
 """Resolve MetricsResult fields from either shape ``check_working_state`` returns.
 
 ``get_metrics`` calls ``check_working_state`` with ``verbosity="standard"`` by
-default so ``raw_governance`` carries the canonical ``E``, ``I``, ``S``, ``V``,
-``coherence``, and ``primary_eisv_source`` reading even when the server's
-default ``minimal`` envelope keeps only operational summary fields. Older
-``minimal`` envelopes that still carry ``E``/``I``/``S``/``V`` in
-``state_summary`` and explicit ``verbosity="minimal"`` calls without estimator
-fields both resolve cleanly without inventing missing readings.
+default (when neither ``verbosity`` nor ``lite`` is passed) so
+``raw_governance`` carries the canonical ``E``, ``I``, ``S``, ``V``,
+``coherence``, and ``primary_eisv_source`` reading regardless of whether a
+server's ``minimal`` envelope includes estimator fields in ``state_summary``.
+Envelopes that carry ``E``/``I``/``S``/``V`` in ``state_summary`` and
+operational-only ``minimal`` envelopes without estimator fields both resolve
+cleanly without inventing missing readings.
 
 Precedence for the reading follows :mod:`unitares_sdk._checkin_fields`:
 canonical first (a direct ``get_governance_metrics`` caller's top level, then

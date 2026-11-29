@@ -831,13 +831,14 @@ class GovernanceClient:
         (#2081), but a lite-mode server between #1292 and #2081 answers it with
         ``Unknown tool`` on :8767 ``/mcp/``; the alias works on both.
 
-        Defaults ``verbosity="standard"`` so ``raw_governance`` carries the
-        EISV/coherence reading even when ``check_working_state``'s default
-        ``minimal`` envelope stays operational-only; an explicit ``verbosity``
-        in ``kwargs`` is preserved.
+        Defaults ``verbosity="standard"`` when neither ``verbosity`` nor
+        ``lite`` is passed, so ``raw_governance`` carries the EISV/coherence
+        reading even if a server's ``minimal`` envelope omits estimator fields;
+        any explicit ``verbosity`` or ``lite`` in ``kwargs`` is preserved.
         """
-        args: dict[str, Any] = {"verbosity": "standard"}
-        args.update(kwargs)
+        args: dict[str, Any] = dict(kwargs)
+        if "verbosity" not in args and "lite" not in args:
+            args["verbosity"] = "standard"
         raw = await self.call_tool("check_working_state", args)
         return MetricsResult.model_validate({**raw, **resolve_metrics_fields(raw)})
 

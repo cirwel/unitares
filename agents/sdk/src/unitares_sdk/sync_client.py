@@ -370,10 +370,11 @@ class SyncGovernanceClient:
 
     def get_metrics(self, **kwargs: Any) -> MetricsResult:
         # check_working_state: advertised alias of get_governance_metrics.
-        # Defaults verbosity="standard" so raw_governance carries EISV/coherence
-        # even when minimal omits private estimator fields; explicit kwargs win.
-        args: dict[str, Any] = {"verbosity": "standard"}
-        args.update(kwargs)
+        # Defaults verbosity="standard" only when neither verbosity nor lite is
+        # given, so explicit verbosity or lite overrides win.
+        args: dict[str, Any] = dict(kwargs)
+        if "verbosity" not in args and "lite" not in args:
+            args["verbosity"] = "standard"
         raw = self.call_tool("check_working_state", args)
         return MetricsResult.model_validate({**raw, **resolve_metrics_fields(raw)})
 

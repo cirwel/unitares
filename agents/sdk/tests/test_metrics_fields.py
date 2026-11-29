@@ -195,7 +195,9 @@ def _via_async(raw: dict, **kwargs) -> MetricsResult:
     client.call_tool = AsyncMock(return_value=deepcopy(raw))
     result = asyncio.run(client.get_metrics(**kwargs))
     assert client.call_tool.call_args[0][0] == "check_working_state"
-    expected_args = {"verbosity": "standard", **kwargs}
+    expected_args = dict(kwargs)
+    if "verbosity" not in expected_args and "lite" not in expected_args:
+        expected_args["verbosity"] = "standard"
     assert client.call_tool.call_args[0][1] == expected_args
     return result
 
@@ -210,7 +212,10 @@ def _via_sync(raw: dict, **kwargs) -> MetricsResult:
 
     client.call_tool = _fake_call
     result = client.get_metrics(**kwargs)
-    assert seen == [("check_working_state", {"verbosity": "standard", **kwargs})]
+    expected_args = dict(kwargs)
+    if "verbosity" not in expected_args and "lite" not in expected_args:
+        expected_args["verbosity"] = "standard"
+    assert seen == [("check_working_state", expected_args)]
     return result
 
 
@@ -362,6 +367,12 @@ def test_explicit_verbosity_override_and_operational_minimal_without_eisv(read):
     assert result.risk == 0.0
     assert result.coherence is None
     assert result.metrics == {"verdict": "safe", "risk_score": 0.0}
+
+    # Explicit lite=False / lite=True must not be shadowed by verbosity='standard'.
+    full_via_lite = read(FULL, lite=False)
+    assert full_via_lite.metrics["E"] == FULL["raw_governance"]["E"]
+    min_via_lite = read(operational_minimal, lite=True)
+    assert min_via_lite.metrics == {"verdict": "safe", "risk_score": 0.0}
 
 
 @pytest.mark.parametrize("read", CLIENTS)
