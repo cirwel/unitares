@@ -48,7 +48,7 @@
     const p = partition(residents);
     const live = p.reporting;
     const coh = live.length ? live.reduce((a, r) => a + r.coherence, 0) / live.length : null;
-    const sub = `${live.length} of ${(residents || []).length} in cadence`
+    const sub = `${live.length} of ${(residents || []).length} in cadence with state reading`
       + (p["alive-no-eisv"].length ? ` · ${p["alive-no-eisv"].length} in cadence, no state reading yet` : "")
       + (p.down.length ? ` · ${p.down.length} not checking in` : "");
     return { part: p, coh, sub };
@@ -281,7 +281,7 @@
         ? "No verdict recorded on this check-in."
         : {
           proceed: "Within normal operating bounds.",
-          guide: "Guidance active — approaching a threshold.",
+          guide: "Guidance active — check-in flagged for attention.",
           pause: "Threshold crossed — review or recovery recommended.",
         }[verdictBucket(last.action)];
       const countTxt = last.checkins

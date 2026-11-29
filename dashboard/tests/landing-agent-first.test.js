@@ -223,8 +223,10 @@ describe("zero private vocabulary on default overview", () => {
       ],
     });
     // R3 exercises the alive-no-eisv path on both summary and attention band.
+    expect(doc.getElementById("resSummary").textContent).toContain("2 of 3 in cadence with state reading");
     expect(doc.getElementById("resSummary").textContent).toContain("1 in cadence, no state reading yet");
     expect(doc.getElementById("attn").textContent).toContain("reporting no state reading yet");
+    expect(doc.getElementById("pulseDetail").textContent).toContain("Guidance active — check-in flagged for attention.");
 
     const visibleText = doc.body.textContent;
     const tooltips = [...doc.querySelectorAll("[title]")].map((el) => el.getAttribute("title")).join(" ");
