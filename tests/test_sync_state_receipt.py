@@ -147,6 +147,11 @@ def _with_receipts(source: dict, *, state_id=41) -> dict:
 def _envelope(source: dict, mode: str) -> dict:
     arguments = {"response_mode": mode}
     formatted = format_response(deepcopy(source), dict(arguments))
+    # The service attaches the checkpoint after formatting
+    # (serialize_process_update_response); do the same here, so the golden
+    # digests cover how every mode projects it.
+    if "checkpoint" in source:
+        formatted["checkpoint"] = deepcopy(source["checkpoint"])
     return build_experience_envelope(
         "sync_state", "process_agent_update", formatted, dict(arguments)
     )
@@ -335,11 +340,63 @@ def test_receipt_routine_guidance_is_decided_by_type_not_text(monkeypatch):
     """A reworded cadence sentence must not change whether it is emitted."""
     from src.mcp_handlers.middleware import envelope_step
 
+    reworded = "Entirely different words."
     monkeypatch.setattr(
-        envelope_step, "_friendly_action_hint", lambda value: f"REWORDED: {value}"
+        envelope_step,
+        "_friendly_action_hint",
+        lambda value: reworded if isinstance(value, str) else value,
     )
+    # Premise: the patch replaced the cadence sentence outright.
+    assert _envelope(_source(), "compact")["next_action"] == reworded
     env = _receipt(_source())
     assert "next_action" not in env
+
+
+def test_review_nudge_and_recovery_hint_both_reach_the_receipt():
+    """A nudged proceed above the recovery ceiling keeps both: the nudge is in
+    next_action and the hint carries guidance next_action does not."""
+    source = _source(reason="Moderate risk (42.0%)")
+    source["metrics"]["risk_score"] = 0.42
+
+    def build(mode):
+        # The formatter attaches review_suggested; set it after, as the
+        # nudge test above does.
+        payload = format_response(deepcopy(source), {"response_mode": mode})
+        payload["review_suggested"] = {"trigger": "low_confidence"}
+        return build_experience_envelope(
+            "sync_state", "process_agent_update", payload, {"response_mode": mode}
+        )
+
+    full = build("compact")
+    assert full.get("recovery_hint") and "request_review" in full["next_action"]
+    env = build("receipt")
+    assert env["next_action"] == full["next_action"]
+    assert env["recovery_hint"] == full["recovery_hint"]
+
+
+def test_nudge_is_read_where_the_envelope_reads_it():
+    """review_suggested only inside raw_governance appends no nudge, so the
+    receipt emits no next_action for it."""
+    formatted = format_response(deepcopy(_source()), {"response_mode": "receipt"})
+    formatted.pop("review_suggested", None)
+    wrapped = {**formatted, "raw_governance": {"review_suggested": {"trigger": "low_confidence"}}}
+    env = build_experience_envelope(
+        "sync_state", "process_agent_update", wrapped, {"response_mode": "receipt"}
+    )
+    assert "next_action" not in env
+
+
+def test_receipt_size_hint_never_recommends_a_larger_mode():
+    from src.mcp_handlers.middleware.envelope_helpers import _attach_response_size
+
+    big = {"success": True, "tool": "sync_state", "schema": "sync_state.receipt.v1",
+           "warnings": ["x" * 5_000]}
+    _attach_response_size(big, "sync_state", {"response_mode": "receipt"}, {"_mode": "receipt"})
+    assert "reduce_with" not in big["_response_size"]
+    recalled = {**big, "memory_suggestions": [{"summary": "y"}]}
+    recalled.pop("_response_size")
+    _attach_response_size(recalled, "sync_state", {"response_mode": "receipt"}, {"_mode": "receipt"})
+    assert "include_memory_suggestions" in recalled["_response_size"]["reduce_with"]
 
 
 # --- canonical name and full mode -------------------------------------------
@@ -441,6 +498,21 @@ async def test_unconfirmed_checkpoint_receipt_names_its_attempt(_no_later_notice
     env = await _through_alias(raw)
     assert env["checkpoint"] == {"status": "unconfirmed", "attempt_id": _ATTEMPT}
     assert env["error_code"] == "CHECKPOINT_UNCONFIRMED"
+    # The lifecycle failure envelope needs error or message as its detail.
+    assert env.get("error") or env.get("message")
+
+
+def test_checkpoint_only_receipt_keeps_a_message_only_failure():
+    from src.mcp_handlers.middleware.envelope_helpers import _checkpoint_only_envelope
+
+    env = _checkpoint_only_envelope(
+        "sync_state",
+        {"success": False, "error_code": "CHECKPOINT_X", "message": "Could not confirm."},
+        {"status": "unconfirmed", "attempt_id": _ATTEMPT},
+        {"response_mode": "receipt"},
+    )
+    assert env["success"] is False
+    assert env["message"] == "Could not confirm."
 
 
 @pytest.mark.asyncio

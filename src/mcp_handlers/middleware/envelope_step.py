@@ -1036,6 +1036,8 @@ def build_experience_envelope(
     # pause gets, False for the routine cadence sentence. The receipt keys on
     # this, never on the sentence text.
     sync_stop_guidance = False
+    # Whether the review nudge was appended to next_action (#1685).
+    sync_review_nudged = False
     state_summary: Optional[Dict[str, Any]] = None
     is_knowledge_search = False
 
@@ -1261,6 +1263,7 @@ def build_experience_envelope(
         # (every response mode) when this check-in reported uncertain ground.
         nudge = payload.get("review_suggested")
         if isinstance(nudge, dict):
+            sync_review_nudged = True
             phrase = {
                 "low_confidence": "low confidence",
                 "high_complexity": "high complexity",
@@ -1794,7 +1797,11 @@ def build_experience_envelope(
             envelope["raw_governance_hint"] = _friendly_action_hint(raw_hint)
     if receipt_sync:
         receipt = _project_sync_receipt(
-            envelope, source_payload, checkpoint, stop_guidance=sync_stop_guidance
+            envelope,
+            source_payload,
+            checkpoint,
+            stop_guidance=sync_stop_guidance,
+            review_nudged=sync_review_nudged,
         )
         if len(json.dumps(receipt, ensure_ascii=False).encode("utf-8")) > _SYNC_RECEIPT_BUDGET_BYTES:
             _attach_response_size(receipt, friendly_name, arguments, source_payload)
