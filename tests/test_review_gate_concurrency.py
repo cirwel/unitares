@@ -897,6 +897,199 @@ def test_post_inference_lock_timeout_still_publishes_completed_review(repo, monk
     assert "posting completed review record anyway" in err
 
 
+def test_unclassified_inflight_local_run_spends_cycle_and_blocks_fourth_cycle(repo, monkeypatch):
+    head = _git(repo, "rev-parse", "HEAD")
+    base = _git(repo, "rev-parse", "master")
+    key = rg.diff_key(base, head)
+
+    comments = [
+        _app_comment(_full_rec(key, "CLEAN", 0, False, "claude", head=head, base=base, review_id="u-c1"),
+                     created_at="2026-11-28T00:01:00Z"),
+        _app_comment(_full_rec(key, "CLEAN", 0, False, "codex", head=head, base=base, review_id="u-o1"),
+                     created_at="2026-11-28T00:01:10Z"),
+        _app_comment(_full_rec(key, "CLEAN", 0, False, "claude", head=head, base=base, review_id="u-c2"),
+                     created_at="2026-11-28T00:02:00Z"),
+        _app_comment(_full_rec(key, "CLEAN", 0, False, "codex", head=head, base=base, review_id="u-o2"),
+                     created_at="2026-11-28T00:02:10Z"),
+    ]
+    monkeypatch.setattr(rg, "_resolve", lambda a: (17, "o/r", key, "gemini/feature"))
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: [])
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: list(comments))
+    monkeypatch.setattr(rg, "read_native", lambda _r, _p, _k, _h, c: rg.NativeReview([], rounds=rg.codex_rounds(c, [], [])))
+
+    # Hold an unclassified local review lock (e.g. ollama:qwen -> family=None on pr-17-local.lock):
+    with rg.review_lock("pr-17-local") as qwen_lock:
+        assert qwen_lock.held
+        qwen_lock.write_meta({
+            "run_id": "qwen-run-1",
+            "head": head,
+            "key": key,
+            "family": None,
+            "reviewer": "qwen2-local",
+            "scope": "full",
+            "started_at": 1_800_000_000.0,
+        })
+        rounds = rg.review_budget(rg.pr_rounds("o/r", 17, key, head, comments), 17, comments)
+        rounds = rg.inflight_budget_rounds(rounds, 17, "anthropic", comments)
+        assert rounds.count == 3 and rounds.spent == 3
+
+        # Another unclassified caller (exclude_family=None) also sees the active unclassified run!
+        rounds_unclass = rg.review_budget(rg.pr_rounds("o/r", 17, key, head, comments), 17, comments)
+        rounds_unclass = rg.inflight_budget_rounds(rounds_unclass, 17, None, comments)
+        assert rounds_unclass.count == 3 and rounds_unclass.spent == 3
+
+        # Concurrent claude (--fresh) attempting to open a 4th cycle without authorization is blocked!
+        rc = rg.cmd_review(
+            SimpleNamespace(base="master", budget=10, fresh=True, full=True, reviewer="claude")
+        )
+        assert rc == rg.UNREVIEWED
+
+
+def test_same_family_join_matches_native_and_capped_records_without_rerunning(repo, monkeypatch):
+    anchor_head = _git(repo, "rev-parse", "HEAD")
+    base = _git(repo, "rev-parse", "master")
+    anchor_key = rg.diff_key(base, anchor_head)
+
+    (repo / "a.txt").write_text("feature change fixed\n")
+    _git(repo, "commit", "-qam", "fix finding")
+    head = _git(repo, "rev-parse", "HEAD")
+    key = rg.diff_key(base, head)
+
+    monkeypatch.setattr(rg, "_resolve", lambda a: (18, "o/r", key, "gemini/feature"))
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: [])
+    orig_sleep = time.sleep
+    join_waiting = threading.Event()
+
+    def tracked_sleep(s):
+        if s >= 1:
+            join_waiting.set()
+        orig_sleep(min(s, 0.04))
+
+    monkeypatch.setattr(rg.time, "sleep", tracked_sleep)
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a: pytest.fail("joiner must not start duplicate reviewer"))
+
+    # Part A: Active openai lock completes via codex-native (whose Record carries no review_id == joined_run_id):
+    comments: list[dict] = []
+    native_recs: list[rg.Record] = []
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: list(comments))
+    monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview(list(native_recs)))
+    monkeypatch.setattr(rg, "post_record", lambda *a: None)
+
+    nat_ready = threading.Event()
+    nat_release = threading.Event()
+
+    def native_holder():
+        with rg.review_lock("pr-18-openai") as lk:
+            assert lk.held
+            lk.write_meta({"run_id": "nat-holder-1", "head": head, "key": key, "family": "openai", "scope": "full"})
+            nat_ready.set()
+            nat_release.wait(timeout=5.0)
+            native_recs.append(rg.Record(key, "CLEAN", 0, False, "codex-native", head=head, scope="full"))
+
+    th = threading.Thread(target=native_holder)
+    th.start()
+    assert nat_ready.wait(timeout=2.0)
+
+    join_waiting.clear()
+    nat_out: list[int] = []
+    t_join = threading.Thread(
+        target=lambda: nat_out.append(
+            rg.cmd_review(SimpleNamespace(base="master", budget=10, fresh=False, full=False, reviewer="codex"))
+        )
+    )
+    t_join.start()
+    assert join_waiting.wait(timeout=5.0)
+    nat_release.set()
+    th.join(timeout=3.0)
+    t_join.join(timeout=3.0)
+    assert nat_out == [0]
+
+    # Part B: Active lock completes via capped_review (fix-verify:<verifier>, stamped with args._review_run_id):
+    native_recs.clear()
+    comments.append(
+        _app_comment(
+            _full_rec(anchor_key, "FINDINGS", 1, False, "codex", head=anchor_head, base=base, review_id="prior-full"),
+            text="1. [P2] Minor note in a.txt:1\nVERDICT: FINDINGS(1)",
+        )
+    )
+    cap_ready = threading.Event()
+    cap_release = threading.Event()
+
+    def capped_holder():
+        with rg.review_lock("pr-18-openai") as lk:
+            assert lk.held
+            lk.write_meta({"run_id": "cap-holder-1", "head": head, "key": key, "family": "openai", "scope": "fix"})
+            cap_ready.set()
+            cap_release.wait(timeout=5.0)
+            rec = rg.Record(key, "CLEAN", 0, False, "fix-verify:ollama:gemma4:latest")
+            rg.stamp_record(
+                rec, base, "fix", "Targeted follow-up.\nVERDICT: CLEAN",
+                SimpleNamespace(review_id="cap-holder-1", reviewed_from=anchor_head, fixes_only=True),
+                head=head, base_oid=base,
+            )
+            comments.append(_app_comment(rec, text="Targeted follow-up.\nVERDICT: CLEAN"))
+
+    th_cap = threading.Thread(target=capped_holder)
+    th_cap.start()
+    assert cap_ready.wait(timeout=2.0)
+
+    join_waiting.clear()
+    cap_out: list[int] = []
+    t_join_cap = threading.Thread(
+        target=lambda: cap_out.append(
+            rg.cmd_review(SimpleNamespace(base="master", budget=10, fresh=False, full=False, reviewer="codex"))
+        )
+    )
+    t_join_cap.start()
+    assert join_waiting.wait(timeout=5.0)
+    cap_release.set()
+    th_cap.join(timeout=3.0)
+    t_join_cap.join(timeout=3.0)
+    assert cap_out == [0]
+
+    # Part C: Native FINDINGS becoming visible right after initial current_record() while
+    # family lock is still held is never captured into pre_join_native or discarded on join.
+    comments.clear()
+    native_recs.clear()
+    race_ready = threading.Event()
+    race_release = threading.Event()
+
+    orig_current_record = rg.current_record
+
+    def flip_after_current_record(repo_arg, pr_arg, key_arg, head_arg, comments_arg, native_records=None):
+        res = orig_current_record(repo_arg, pr_arg, key_arg, head_arg, comments_arg, native_records)
+        if not native_recs:
+            native_recs.append(rg.Record(key, "FINDINGS", 1, False, "codex-native", head=head, scope="full"))
+        return res
+
+    monkeypatch.setattr(rg, "current_record", flip_after_current_record)
+
+    def native_findings_holder():
+        with rg.review_lock("pr-18-openai") as lk:
+            assert lk.held
+            lk.write_meta({"run_id": "nat-findings-holder", "head": head, "key": key, "family": "openai", "scope": "full"})
+            race_ready.set()
+            race_release.wait(timeout=5.0)
+
+    th_race = threading.Thread(target=native_findings_holder)
+    th_race.start()
+    assert race_ready.wait(timeout=2.0)
+
+    join_waiting.clear()
+    race_out: list[int] = []
+    t_join_race = threading.Thread(
+        target=lambda: race_out.append(
+            rg.cmd_review(SimpleNamespace(base="master", budget=10, fresh=True, full=False, reviewer="codex"))
+        )
+    )
+    t_join_race.start()
+    assert join_waiting.wait(timeout=5.0)
+    race_release.set()
+    th_race.join(timeout=3.0)
+    t_join_race.join(timeout=3.0)
+    assert race_out == [1]
+
+
 def test_second_family_runs_over_open_findings_without_hiding_them_and_labels_skips(repo, monkeypatch, capsys):
     head = _git(repo, "rev-parse", "HEAD")
     base = _git(repo, "rev-parse", "master")
@@ -1011,6 +1204,17 @@ def test_second_family_runs_full_pass_after_non_sensitive_followup_without_fresh
     head = _git(repo, "rev-parse", "HEAD")
     key = rg.diff_key(base, head)
 
+    # First verify: if an earlier attempt on Commit 2 merely posted FAILED (before any CLEAN),
+    # retrying on a non-sensitive diff STILL uses scope="fix" follow-up (never forced into full!).
+    failed_only = comments + [
+        _app_comment(
+            _full_rec(key, "FAILED", 0, False, "codex", head=head, base=base, review_id="r-fail-first"),
+            text="Transient provider failure",
+            url="https://github.com/o/r/pull/61#issuecomment-99",
+            created_at="2026-11-28T00:00:01Z",
+        )
+    ]
+
     fix_rec = rg.Record(
         key, "CLEAN", 0, False, "codex",
         head=head, base=base, scope="fix", review_id="r2",
@@ -1029,7 +1233,6 @@ def test_second_family_runs_full_pass_after_non_sensitive_followup_without_fresh
     monkeypatch.setattr(rg, "changed_paths", lambda *a: ["a.txt", "README.md"])
     monkeypatch.setattr(rg, "base_policy_paths", lambda *a: [])
     monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"anthropic"})
-    monkeypatch.setattr(rg, "pr_comments", lambda *a: list(comments))
 
     seen_scopes: list[tuple[str, str]] = []
 
@@ -1051,6 +1254,16 @@ def test_second_family_runs_full_pass_after_non_sensitive_followup_without_fresh
         )
         return 1
 
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: list(failed_only))
+    monkeypatch.setattr(rg, "review_with_fallback", lambda args, pr, k, reviewer: (
+        seen_scopes.append((reviewer, "fix" if getattr(args, "followup", None) else "full")) or 0
+    ))
+    assert rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=False, full=False, reviewer="antigravity")) == 0
+    assert seen_scopes == [("antigravity", "fix")], "FAILED record on current diff must not force retry into a full cycle"
+    seen_scopes.clear()
+    capsys.readouterr()
+
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: list(comments))
     monkeypatch.setattr(rg, "review_with_fallback", fake_review_with_fallback)
     monkeypatch.setattr(rg, "capped_review", lambda *a: pytest.fail("must not divert second family into capped_review"))
 
@@ -1270,6 +1483,8 @@ def test_unclassified_inflight_budget_resumable_delivery_and_unwritable_cache(re
         })
         budgeted = rg.inflight_budget_rounds(prior_two, 80, "anthropic")
         assert budgeted.count == 3, "unclassified active run must reserve cycle 3"
+        budgeted_unclass = rg.inflight_budget_rounds(prior_two, 80, None)
+        assert budgeted_unclass.count == 3, "unclassified caller must also count peer unclassified active run"
         rc_capped = rg.cmd_review(SimpleNamespace(base="master", budget=10, fresh=True, full=True, reviewer="claude"))
         assert rc_capped == rg.UNREVIEWED
         assert "cycle budget exhausted" in capsys.readouterr().out
@@ -1483,7 +1698,5 @@ def test_fresh_rerun_joiners_return_unreviewed_on_failed_rerun_over_prior_clean(
     assert open_sibling_rc == [1]
     out_sec = capsys.readouterr().out
     assert "joined claude review completed; showing active codex record on this diff" in out_sec
-
-
 
 

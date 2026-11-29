@@ -1496,8 +1496,10 @@ def inflight_budget_rounds(rounds: CodexRounds, pr: int,
         if meta.get("scope") != "full":
             continue
         raw_fam = meta.get("family")
-        fam = raw_fam if raw_fam in _FAMILY_TOKENS else None
-        if fam == exclude_family:
+        fam = raw_fam if raw_fam in _FAMILY_TOKENS else (
+            reviewer_family(str(raw_fam)) if raw_fam else None
+        )
+        if exclude_family is not None and fam == exclude_family:
             continue
         m_head = str(meta.get("head") or "")
         m_key = str(meta.get("key") or "")
@@ -2466,8 +2468,9 @@ def native_activity_running(comments: list[dict]) -> bool:
 
 
 def current_record(repo: str, pr: int, key: str, head: str,
-                   comments: list[dict]) -> Record | None:
-    records = read_native(repo, pr, key, head, comments).records
+                   comments: list[dict],
+                   native_records: list[Record] | None = None) -> Record | None:
+    records = read_native(repo, pr, key, head, comments).records if native_records is None else native_records
     return latest_matching(comments, key, records)
 
 
@@ -3686,6 +3689,7 @@ def cmd_review(args) -> int:
     joined_run_id: str | None = None
     joined_run_ids: set[str] = set()
     pre_join_sigs: set[tuple[object, object]] = set()
+    pre_join_native: set[tuple[object, ...]] = set()
     joined_announced = False
     while True:
         coord_timeout = min(30.0, max(0.0, deadline - time.monotonic()))
@@ -3698,8 +3702,16 @@ def cmd_review(args) -> int:
                 # while we waited. Joining it must return its actual result.
                 comments = pr_comments(repo, pr)
                 native = native_enabled()
+                had_active_family_lock = bool(
+                    reviewer and any(
+                        ((m.get("family") or m.get("reviewer")) == (provider_family(reviewer) or reviewer)
+                         or m.get("reviewer") == reviewer)
+                        for m in active_family_locks(pr)
+                    )
+                )
                 try:
-                    existing = current_record(repo, pr, key, head, comments)
+                    initial_native = read_native(repo, pr, key, head, comments)
+                    existing = current_record(repo, pr, key, head, comments, initial_native.records)
                 except SystemExit as exc:
                     print(f"[review] UNREVIEWED: review evidence is incomplete: {exc}. "
                           "Retry review.sh when GitHub evidence is readable; existing findings remain open.")
@@ -3718,12 +3730,17 @@ def cmd_review(args) -> int:
                         and not (existing.verdict == "FINDINGS" and not existing.disposed)):
                     existing = None
                 # When an explicit --reviewer has an active in-flight lock on (head, key),
-                # join that run instead of returning a sibling family's or older record.
+                # join that run instead of returning a sibling family's or older record
+                # (while never hiding open findings on the same target).
                 if (existing and not joined_same_family and getattr(args, "reviewer", None) and reviewer
                         and not getattr(args, "respect_provider_cooldown", False)):
                     req_fam_inflight = provider_family(reviewer)
                     lock_target = req_fam_inflight or reviewer
-                    if any(
+                    open_same_target = (
+                        existing.verdict == "FINDINGS" and not existing.disposed
+                        and ((record_family(existing) == req_fam_inflight) if req_fam_inflight else (existing.reviewer == reviewer))
+                    )
+                    if not open_same_target and any(
                         ((m.get("family") or m.get("reviewer")) == lock_target or m.get("reviewer") == reviewer)
                         and (not m.get("key") or m.get("key") == key)
                         and (not m.get("head") or m.get("head") == head)
@@ -3746,11 +3763,7 @@ def cmd_review(args) -> int:
                         branch_fam = branch_author_family(branch)
                         if branch_fam:
                             req_auth = {branch_fam}
-                    try:
-                        snap_recs = read_native(repo, pr, key, head, comments).records
-                    except SystemExit as exc:
-                        print(f"[review] UNREVIEWED: review evidence is incomplete: {exc}; retry review.sh")
-                        return UNREVIEWED
+                    snap_recs = initial_native.records
                     comp_fams, blocked_fams, blocked_revs = key_review_coverage(
                         comments, key, snap_recs, sensitive=bool(req_sens)
                     )
@@ -3815,7 +3828,7 @@ def cmd_review(args) -> int:
                         # No passed_by: this record was read back from the PR,
                         # so passing_families already weighs it (with its checks).
                 # A pinned local reviewer must not overlap a known native run.
-                if not joined_same_family and (native_activity_running(comments) or read_native(repo, pr, key, head, comments).running):
+                if not joined_same_family and (native_activity_running(comments) or initial_native.running):
                     print("[review] UNREVIEWED: native review pending; join it before starting another reviewer")
                     return UNREVIEWED
                 if reviewer is None:
@@ -3885,6 +3898,10 @@ def cmd_review(args) -> int:
                         candidate_exec.__exit__(None, None, None)
                         if not joined_same_family:
                             pre_join_sigs = {(c.get("id"), c.get("body")) for c in comments}
+                            pre_join_native = {
+                                (r.reviewer, r.head, r.key, r.verdict, r.findings)
+                                for r in initial_native.records
+                            }
                         joined_same_family = True
                         if not joined_run_id and peer_meta.get("run_id"):
                             joined_run_id = str(peer_meta["run_id"])
@@ -3896,7 +3913,13 @@ def cmd_review(args) -> int:
                                     joined_run_id = str(m["run_id"])
                                     break
                     else:
-                        if joined_same_family:
+                        if joined_same_family or had_active_family_lock:
+                            if not joined_same_family:
+                                pre_join_sigs = {(c.get("id"), c.get("body")) for c in comments}
+                                pre_join_native = {
+                                    (r.reviewer, r.head, r.key, r.verdict, r.findings)
+                                    for r in initial_native.records
+                                }
                             try:
                                 comments = pr_comments(repo, pr)
                                 snap_recs = read_native(repo, pr, key, head, comments).records
@@ -3904,36 +3927,53 @@ def cmd_review(args) -> int:
                                 candidate_exec.__exit__(None, None, None)
                                 print(f"[review] UNREVIEWED: review evidence is incomplete: {exc}; retry review.sh")
                                 return UNREVIEWED
-                            if joined_run_id:
-                                fam_comments = [
-                                    c for c in comments
-                                    if trusted_review_comment(c)
-                                    and (r := comment_record(c))
-                                    and r.review_id == joined_run_id
-                                ]
-                                fam_native = []
-                            else:
-                                post_join_fam = [
-                                    c for c in comments
-                                    if trusted_review_comment(c)
-                                    and (r := comment_record(c))
-                                    and ((record_family(r) == family) if family else (r.reviewer == reviewer))
-                                    and (c.get("id"), c.get("body")) not in pre_join_sigs
-                                ]
-                                if post_join_fam or force_full:
-                                    fam_comments = post_join_fam
-                                    fam_native = []
-                                else:
-                                    fam_comments = [
-                                        c for c in comments
-                                        if trusted_review_comment(c)
-                                        and (r := comment_record(c))
-                                        and ((record_family(r) == family) if family else (r.reviewer == reviewer))
-                                    ]
-                                    fam_native = [
-                                        r for r in snap_recs
-                                        if ((record_family(r) == family) if family else (r.reviewer == reviewer))
-                                    ]
+                            has_post_join_comment = any(
+                                trusted_review_comment(c)
+                                and (r := comment_record(c))
+                                and r.key == key
+                                and (
+                                    (joined_run_id and r.review_id == joined_run_id)
+                                    or (
+                                        ((record_family(r) == family) if family else (r.reviewer == reviewer))
+                                        and (c.get("id"), c.get("body")) not in pre_join_sigs
+                                    )
+                                )
+                                for c in comments
+                            )
+
+                            def _matches_joined_comment(c: dict, r: Record) -> bool:
+                                if r.key != key:
+                                    return True  # keep prior-commit anchor records for fix_coverage_valid
+                                if joined_run_id and r.review_id == joined_run_id:
+                                    return True
+                                same_fam = (record_family(r) == family) if family else (r.reviewer == reviewer)
+                                if not same_fam:
+                                    return False
+                                if r.verdict == "FINDINGS" and not r.disposed:
+                                    return True
+                                is_new = (c.get("id"), c.get("body")) not in pre_join_sigs
+                                if joined_run_id or has_post_join_comment or force_full:
+                                    return is_new
+                                return True
+
+                            fam_comments = [
+                                c for c in comments
+                                if trusted_review_comment(c)
+                                and (r := comment_record(c))
+                                and _matches_joined_comment(c, r)
+                            ]
+                            fam_native = [
+                                r for r in snap_recs
+                                if r.key != key or (
+                                    ((record_family(r) == family) if family else (r.reviewer == reviewer))
+                                    and (
+                                        (r.verdict == "FINDINGS" and not r.disposed)
+                                        or ((r.reviewer, r.head, r.key, r.verdict, r.findings) not in pre_join_native)
+                                        if (joined_run_id or has_post_join_comment or force_full)
+                                        else True
+                                    )
+                                )
+                            ]
                             joined_rec = latest_matching(fam_comments, key, fam_native)
                             if joined_rec is not None:
                                 candidate_exec.__exit__(None, None, None)
@@ -3986,6 +4026,7 @@ def cmd_review(args) -> int:
                                 prior_existing and prior_existing.scope == "fix"
                                 and prior_existing.status()[0] == "success"
                             )
+                            prior_completed = bool(prior_existing and prior_existing.verdict != "FAILED")
                             if not force_full and not followup_declined and not getattr(args, "authorize_full_review", None) and not grant_id:
                                 snapshot = read_native(repo, pr, key, head, comments)
                                 source = followup_candidate(args.base, head, key, comments, snapshot.records)
@@ -4000,7 +4041,7 @@ def cmd_review(args) -> int:
                                         record_family(r)
                                         for r in followup_sources(source, comments, snapshot.records)
                                     } - {None}
-                                    if (running_unrun_family or prior_existing is not None) and req_family and req_family not in all_anchor_families:
+                                    if (running_unrun_family or prior_completed) and req_family and req_family not in all_anchor_families:
                                         print(f"[review] skipping follow-up: {req_family} has no full-review anchor "
                                               "on this diff; running full pass")
                                         source = None
@@ -4107,7 +4148,7 @@ def cmd_review(args) -> int:
                                 # automatically commissioning another full pass. A clean last
                                 # round followed by new work still needs a fresh full review.
                                 if (rounds.last_findings and not rounds.answered_since and not args.fresh and not force_full
-                                        and not joining_cycle and not (running_unrun_family or prior_existing is not None)
+                                        and not joining_cycle and not (running_unrun_family or prior_completed)
                                         and not grant_id and not getattr(args, "authorize_full_review", None)
                                         and not sensitive and not rounds.last_severe):
                                     scope_kind = "fix"

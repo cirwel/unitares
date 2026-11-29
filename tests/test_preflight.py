@@ -132,7 +132,7 @@ def test_doc_health_ghost_tools_allows_first_party_symbols_only_on_dev_ops_docs(
     arch.parent.mkdir(parents=True)
     arch.write_text(
         "Calls `run_internal_step()`, `render_widget()`, `len()`, "
-        "`bogus_helper()`, `fake_var()`, and `totally_nonexistent_tool()`.\n"
+        "`bogus_helper()`, `fake_var()`, `untracked_scratch_fn()`, and `totally_nonexistent_tool()`.\n"
     )
 
     runbook = tmp_path / "docs" / "operations" / "RUNBOOK.md"
@@ -149,10 +149,15 @@ def test_doc_health_ghost_tools_allows_first_party_symbols_only_on_dev_ops_docs(
     _git(tmp_path, "add", ".")
     _git(tmp_path, "commit", "-q", "-m", "seed tracked symbols")
 
+    # Untracked scratch file in a git checkout must NOT be scanned via os.walk when git grep returns 1!
+    (tmp_path / "src" / "untracked_scratch.py").write_text("def untracked_scratch_fn():\n    pass\n")
+    monkeypatch.setattr(dh.os, "walk", lambda *a, **kw: pytest.fail("must not fall through to os.walk in clean git grep"))
+
     warnings = dh.check_ghost_tools([arch, runbook, guide, readme], {"onboard"})
-    assert len(warnings) == 5
+    assert len(warnings) == 6
     assert any("ARCH.md:1: possible ghost tool `bogus_helper`" in w for w in warnings)
     assert any("ARCH.md:1: possible ghost tool `fake_var`" in w for w in warnings)
+    assert any("ARCH.md:1: possible ghost tool `untracked_scratch_fn`" in w for w in warnings)
     assert any("ARCH.md:1: possible ghost tool `totally_nonexistent_tool`" in w for w in warnings)
     assert any("GUIDE.md:1: possible ghost tool `sdk_only_helper`" in w for w in warnings)
     assert any("README.md:1: possible ghost tool `run_internal_step`" in w for w in warnings)
@@ -433,8 +438,8 @@ def test_install_git_hooks_and_pre_push_fast_exits_and_dirty_tree_guard(temp_git
     for bkp in (repo / ".git" / "hooks").glob("*.backup.*"):
         bkp.unlink()
 
-    # 2) With fleet-ops pre-push stub -> installs into .git/hooks/pre-push.local (idempotently when no foreign pre-push.local).
-    pp.write_text('#!/bin/bash\n# fleet-ops pre-push stub\nexec "$(dirname "$0")/pre-push.local" "$@"\n')
+    # 2) With any outer pre-push dispatcher chaining into pre-push.local -> installs into .git/hooks/pre-push.local.
+    pp.write_text('#!/bin/bash\nexec "$(dirname "$0")/pre-push.local" "$@"\n')
     pp.chmod(0o755)
     res2 = subprocess.run(["bash", "scripts/ops/install_git_hooks.sh"], cwd=repo, text=True, capture_output=True)
     assert res2.returncode == 0, res2.stderr + res2.stdout

@@ -705,6 +705,7 @@ def _is_first_party_code_symbol(name: str) -> bool:
             (ex_grep, (".ex", ".exs")),
             (js_grep, (".js", ".mjs", ".ts", ".html")),
         )
+        grep_ok = True
         for grep_re, exts in lang_queries:
             specs = [
                 spec
@@ -712,12 +713,21 @@ def _is_first_party_code_symbol(name: str) -> bool:
                 for ext in exts
                 for spec in (f":(glob){d}/*{ext}", f":(glob){d}/**/*{ext}")
             ]
-            proc = subprocess.run(
-                ["git", "-C", str(REPO_ROOT), "grep", "-I", "-q", "-E", grep_re, "--", *specs],
-                capture_output=True,
-            )
+            try:
+                proc = subprocess.run(
+                    ["git", "-C", str(REPO_ROOT), "grep", "-I", "-q", "-E", grep_re, "--", *specs],
+                    capture_output=True,
+                )
+            except OSError:
+                grep_ok = False
+                break
             if proc.returncode == 0:
                 return True
+            if proc.returncode != 1:
+                grep_ok = False
+                break
+        if grep_ok:
+            return False
 
     py_pat = re.compile(
         rf"(?m)^[ \t]*(?:(?:async[ \t]+)?def[ \t]+{escaped}[ \t]*\(|class[ \t]+{escaped}(?:[^0-9A-Za-z_]|$))"

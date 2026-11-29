@@ -70,9 +70,9 @@ cp scripts/git-hooks/pre-commit-combined "$HOOKS_DIR/pre-commit"
 chmod +x "$HOOKS_DIR/pre-commit"
 echo "✅ Pre-commit hook installed"
 
-# Install pre-push hook wrapper (chains cleanly with fleet-ops pre-push stub;
-# avoids self-name tokens so ~/scripts/git-hooks/install.sh can relocate it cleanly)
-if [ -f "$HOOKS_DIR/pre-push" ] && grep -q "fleet-ops pre-push stub" "$HOOKS_DIR/pre-push" 2>/dev/null; then
+# When an outer pre-push dispatcher chains into pre-push.local, install there
+# instead of overwriting the dispatcher (avoiding self-name tokens for relocatability).
+if [ -f "$HOOKS_DIR/pre-push" ] && grep -q 'pre-push\.local' "$HOOKS_DIR/pre-push" 2>/dev/null; then
     PRE_PUSH_TARGET="$HOOKS_DIR/pre-push.local"
 else
     PRE_PUSH_TARGET="$HOOKS_DIR/pre-push"
