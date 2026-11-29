@@ -439,3 +439,54 @@ def test_age_pattern_ignores_opt_in_store_and_lowercase_age(
     tmp_path, monkeypatch, doc_health, line
 ):
     assert _warnings(tmp_path, monkeypatch, doc_health, line) == []
+
+
+# Unconditional pause claims (docs/STOP_PATHS.md). Under the default observe
+# posture a recommended pause holds nothing, so these must name the posture.
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "A pause holds governed writes until dialectic, recovery or expiry.",
+        "A policy pause refuses check-ins and new shared-memory entries.",
+        "A reading this high can still pause a later check-in.",
+        "An unmet condition only guides, and the underlying state can pause you again.",
+        "Check the action: `pause` means stop.",
+        "| `critical` | 0.1 or more past `nearest_edge` | Halt current approach |",
+    ],
+)
+def test_flags_unconditional_pause_claims(tmp_path, monkeypatch, doc_health, claim):
+    warnings = _warnings(tmp_path, monkeypatch, doc_health, claim)
+    assert any("unconditional pause claim" in w for w in warnings), claim
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Only an **applied** pause holds governed writes until self-recovery.",
+        "Under enforce, a policy pause refuses check-ins and new entries.",
+        "Under the observe posture a reading cannot pause you.",
+        "An existing durable pause holds governed writes in both postures.",
+        "With UNITARES_POLICY_ACTUATION=enforce a reading can pause a later check-in.",
+        "Lifts a pause or other hold on your own agent.",
+    ],
+)
+def test_allows_posture_qualified_pause_claims(tmp_path, monkeypatch, doc_health, line):
+    assert _warnings(tmp_path, monkeypatch, doc_health, line) == []
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "existing durable pauses, and bounded loop cooldowns are outside this policy",
+        "existing durable pauses, and short loop cooldowns remain independent of this",
+    ],
+)
+def test_flags_loop_cooldown_as_posture_independent(
+    tmp_path, monkeypatch, doc_health, claim
+):
+    warnings = _warnings(tmp_path, monkeypatch, doc_health, claim)
+    assert any("#3436" in w for w in warnings), claim
+
+
+def test_tool_descriptions_are_a_contested_surface(doc_health):
+    assert "src/tool_descriptions.json" in doc_health._CONTESTED_EXTRA_SURFACES

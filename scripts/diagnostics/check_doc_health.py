@@ -966,6 +966,13 @@ def check_demotion_candidates(md_files: list[Path]) -> list[str]:
 # (docs/proposals/) may legitimately quote superseded claims as provenance;
 # CANONICAL_SOURCES.md quotes them by design.
 
+# A line carrying one of these words states the posture or names a pause that
+# is already in force, so the unconditional-pause rule below skips it.
+_PAUSE_QUALIFIER = (
+    r"(?:\benforc\w*|\bobserve[ds]?\b|\bpostures?\b|\bapplied\b|\bdurable\b"
+    r"|UNITARES_POLICY_ACTUATION)"
+)
+
 _CONTESTED_CLAIMS: list[tuple[re.Pattern, str]] = [
     (
         re.compile(
@@ -1167,6 +1174,43 @@ _CONTESTED_CLAIMS: list[tuple[re.Pattern, str]] = [
         "rows 24, 27, 28). The earned claim is that the breaker demonstrably "
         "ACTUATES; say that, and disclose the pause-suppression rate with it",
     ),
+    # Unconditional pause claims. Since v4.0.0 (#3131) the default posture is
+    # observe: a reading's recommended pause is recorded as guidance and holds
+    # nothing, and only enforce (or a pause already in force) holds writes.
+    # The 2026-11-28 audit found every pause-claim conflict in hand-written
+    # prose; docs/STOP_PATHS.md, generated from src/stop_paths.py, is the
+    # table these rules point at. A line that names the posture, enforce,
+    # observe, or an applied or durable pause is qualified and is not flagged;
+    # the check is one line at a time, so keep the qualifier on the claim's
+    # line.
+    (
+        re.compile(
+            rf"^(?!.*{_PAUSE_QUALIFIER})"
+            r".*(?:\bpause[sd]?\s+(?:holds|blocks|refuses|freezes|stops)\s+"
+            r"(?:all\s+|your\s+|its\s+|ordinary\s+)?(?:governed\s+)?"
+            r"(?:writes|check-ins|updates|shared-memory)"
+            r"|\bcan\s+(?:still\s+)?pause\s+(?:you\b|(?:a|the|your)\s+"
+            r"(?:later\s+|next\s+)?check-in)"
+            r"|`?\bpause`?\s+means\s+(?:stop|halt)"
+            r"|\bhalt current approach\b)",
+            re.IGNORECASE,
+        ),
+        "unconditional pause claim: under the default observe posture a "
+        "recommended pause is recorded as guidance and holds nothing; only "
+        "enforce, or a pause already in force, holds writes. Name the posture "
+        "on the same line, or point at STOP_PATHS.md",
+    ),
+    # #3436 made the loop cooldown advisory under observe; it refuses
+    # check-ins only under enforce.
+    (
+        re.compile(
+            r"loop cooldowns?\s+(?:are outside this policy|remain independent of)",
+            re.IGNORECASE,
+        ),
+        "corrected (#3436): a loop cooldown refuses check-ins only under "
+        "enforce; under observe a detected loop is recorded as advice. See "
+        "STOP_PATHS.md",
+    ),
 ]
 
 # Reader-facing scope for the contested-claims check.
@@ -1187,6 +1231,9 @@ _CONTESTED_EXTRA_SURFACES: tuple[str, ...] = (
     "CITATION.cff",
     "pyproject.toml",
     "src/tool_modes.py",
+    # Agent-facing tool descriptions, served verbatim by list_tools and
+    # describe_tool; a stale pause claim here reaches every agent.
+    "src/tool_descriptions.json",
     "src/cache/redis_client.py",
     "scripts/dev/brand/render_social_preview.py",
 )

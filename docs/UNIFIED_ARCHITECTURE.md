@@ -198,9 +198,9 @@ synthesis) is answered by one of:
   process under a synthetic reviewer id, so it is not an independent reviewer
 - **Peer agent** — another agent takes the antithesis role
 
-**Recovering from an applied pause.** Under the explicit `enforce` posture, a
-policy pause refuses check-ins and new shared-memory
-entries (not queued); dialectic moves still work. A paused agent's risk is
+**Recovering from an applied pause.** An applied policy pause (explicit
+`enforce` posture) refuses check-ins and new shared-memory entries (not
+queued); dialectic moves still work. A paused agent's risk is
 frozen at the reading that paused it, because it cannot write the check-in that
 would lower it, so most pauses end through a dialectic review, an operator
 (`operator_resume_agent`), or re-evaluation at auto-expiry

@@ -1,0 +1,1 @@
+- docs/STOP_PATHS.md lists every mechanism that can pause, hold, refuse or delay an agent, with its behavior under observe and enforce; it is generated from src/stop_paths.py and checked in CI, and the contested-claims lint now flags unconditional pause claims in prose.

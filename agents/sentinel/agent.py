@@ -8,7 +8,7 @@ detects fleet-wide anomalies, correlates incidents, and generates situation repo
 Unlike Vigil (cron, every 30 min, janitorial), Sentinel is:
 - Continuous (WebSocket-connected, event-driven)
 - Analytical (cross-agent correlation, fleet statistics)
-- Interventional (can pause agents, escalate to human)
+- Interventional (leaves KG notes and notifies a human; it pauses no agent)
 
 Usage:
     python3 agents/sentinel/agent.py                # Run continuously
