@@ -364,6 +364,151 @@ def test_same_family_deduplicates_while_brief_coord_lock_never_sets_joined(repo,
     assert invocations == ["codex"], "brief coordination lock wait must not set joined_same_family and abort on claude's FAILED"
 
 
+def test_same_family_join_waits_past_sibling_clean_and_recovers_on_unposted_exit(repo, monkeypatch):
+    head = _git(repo, "rev-parse", "HEAD")
+    base = _git(repo, "rev-parse", "master")
+    key = rg.diff_key(base, head)
+
+    monkeypatch.setattr(rg, "_resolve", lambda a: (13, "o/r", key, "gemini/feature"))
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: [])
+
+    comments: list[dict] = []
+    comments_lock = threading.Lock()
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: list(comments))
+
+    def fake_post_record(pr, rec, heading, text):
+        app_id, actor_id = next(iter(rg.TRUSTED_REVIEW_APPS.items()))
+        body = rg.render_body(rec, heading, text)
+        rec.text = body
+        with comments_lock:
+            comments.append({
+                "id": len(comments) + 1,
+                "author_association": "NONE",
+                "performed_via_github_app": {"id": app_id},
+                "user": {"id": actor_id, "login": "unitares-agents[bot]", "type": "Bot"},
+                "body": body,
+                "html_url": f"https://github.com/o/r/pull/13#issuecomment-{len(comments) + 1}",
+                "created_at": "2026-11-28T00:00:01Z",
+            })
+
+    monkeypatch.setattr(rg, "post_record", fake_post_record)
+
+    orig_sleep = time.sleep
+    dup_polling = threading.Event()
+
+    def tracked_sleep(s):
+        if threading.current_thread().name == "codex-dup-thread" and s >= 1:
+            dup_polling.set()
+        orig_sleep(min(s, 0.04))
+
+    monkeypatch.setattr(rg.time, "sleep", tracked_sleep)
+
+    claude_started = threading.Event()
+    codex_started = threading.Event()
+    release_claude = threading.Event()
+    release_codex = threading.Event()
+    invocations: list[str] = []
+
+    def fake_run_reviewer(reviewer, *a):
+        invocations.append(reviewer)
+        if reviewer == "claude":
+            claude_started.set()
+            release_claude.wait(timeout=5.0)
+            return "Claude inspected diff.\nVERDICT: CLEAN", "exit 0"
+        codex_started.set()
+        release_codex.wait(timeout=5.0)
+        return "1. [P1] Bug in src/a.txt:1\nVERDICT: FINDINGS(1)", "exit 0"
+
+    monkeypatch.setattr(rg, "run_reviewer", fake_run_reviewer)
+
+    results: dict[str, int] = {}
+    dup_done = threading.Event()
+
+    def run_named(label: str, provider: str):
+        results[label] = rg.cmd_review(
+            SimpleNamespace(base="master", budget=15, fresh=False, full=False, reviewer=provider)
+        )
+        if label == "codex_dup":
+            dup_done.set()
+
+    t_claude = threading.Thread(target=run_named, args=("claude", "claude"))
+    t_codex = threading.Thread(target=run_named, args=("codex_1", "codex"))
+    t_claude.start()
+    t_codex.start()
+    try:
+        assert claude_started.wait(timeout=3.0)
+        assert codex_started.wait(timeout=3.0)
+
+        # Start duplicate --reviewer codex while pr-13-openai.lock is held, and wait until it enters join polling.
+        t_dup = threading.Thread(target=run_named, args=("codex_dup", "codex"), name="codex-dup-thread")
+        t_dup.start()
+        assert dup_polling.wait(timeout=3.0)
+
+        # Finish claude (CLEAN) while codex is STILL running!
+        release_claude.set()
+        t_claude.join(timeout=3.0)
+        assert results["claude"] == 0
+        orig_sleep(0.15)
+        # Duplicate codex MUST NOT exit early on claude's CLEAN while pr-13-openai.lock is held!
+        assert not dup_done.is_set(), "duplicate --reviewer codex exited early on sibling family's CLEAN!"
+
+        # Also start a late duplicate --reviewer codex AFTER claude already posted CLEAN while codex is still running!
+        t_late_dup = threading.Thread(target=run_named, args=("codex_late_dup", "codex"))
+        t_late_dup.start()
+        orig_sleep(0.15)
+        assert "codex_late_dup" not in results
+
+        # Now let codex finish and post FINDINGS(1).
+        release_codex.set()
+        t_codex.join(timeout=3.0)
+        t_dup.join(timeout=3.0)
+        t_late_dup.join(timeout=3.0)
+    finally:
+        release_claude.set()
+        release_codex.set()
+
+    assert results["codex_1"] == 1
+    assert results["codex_dup"] == 1
+    assert results["codex_late_dup"] == 1
+    assert sorted(invocations) == ["claude", "codex"]
+
+    # Part B: If an earlier same-family lock holder exits without posting (crash/SIGKILL
+    # or brief probe collision), the waiting joiner acquires exec_lock and runs normally!
+    comments.clear()
+    invocations.clear()
+    monkeypatch.setattr(rg, "run_reviewer", lambda r, *a: (invocations.append(r) or ("Recovered run.\nVERDICT: CLEAN", "exit 0")))
+
+    crash_ready = threading.Event()
+    release_crash = threading.Event()
+
+    def simulated_crashed_holder():
+        with rg.review_lock("pr-13-openai") as lk:
+            assert lk.held
+            lk.write_meta({"run_id": "dead-run", "head": head, "key": key, "family": "openai", "scope": "full"})
+            crash_ready.set()
+            release_crash.wait(timeout=3.0)
+            # Exits without posting any GitHub comment!
+
+    t_crash = threading.Thread(target=simulated_crashed_holder)
+    t_crash.start()
+    assert crash_ready.wait(timeout=2.0)
+
+    recover_rc: list[int] = []
+    t_recover = threading.Thread(
+        target=lambda: recover_rc.append(
+            rg.cmd_review(SimpleNamespace(base="master", budget=15, fresh=False, full=False, reviewer="codex"))
+        )
+    )
+    t_recover.start()
+    orig_sleep(0.12)
+    release_crash.set()
+    t_crash.join(timeout=3.0)
+    t_recover.join(timeout=3.0)
+
+    assert recover_rc == [0]
+    assert invocations == ["codex"], "joiner must take over and run codex when prior holder exited without posting"
+
+
 def test_third_family_blocked_atomically_at_round_cap_and_single_cycle_grant(repo, monkeypatch):
     head = _git(repo, "rev-parse", "HEAD")
     base = _git(repo, "rev-parse", "master")
@@ -1190,6 +1335,155 @@ def test_unclassified_inflight_budget_resumable_delivery_and_unwritable_cache(re
         assert "running in background" not in proc.stdout
     finally:
         cache_dir.chmod(0o700)
+
+
+def test_fresh_rerun_joiners_return_unreviewed_on_failed_rerun_over_prior_clean(repo, monkeypatch, capsys):
+    head = _git(repo, "rev-parse", "HEAD")
+    base = _git(repo, "rev-parse", "master")
+    key = rg.diff_key(base, head)
+
+    prior_clean = _app_comment(
+        _full_rec(key, "CLEAN", 0, False, "claude", head=head, base=base, review_id="r-old-clean"),
+        text="Earlier clean pass.\nVERDICT: CLEAN",
+        url="https://github.com/o/r/pull/90#issuecomment-1",
+        created_at="2026-11-28T00:00:01Z",
+    )
+    comments = [prior_clean]
+
+    monkeypatch.setattr(rg, "_resolve", lambda a: (90, "o/r", key, "gemini/feature"))
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: ["a.txt"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda *a: [])
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"google"})
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: list(comments))
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a: pytest.fail("joiner must not launch duplicate reviewer"))
+
+    orig_sleep = time.sleep
+    joiners_polling = threading.Barrier(4, timeout=3.0)
+    polled_threads: set[int] = set()
+
+    def fast_sleep(s):
+        if s >= 1.0:
+            ident = threading.get_ident()
+            if ident not in polled_threads:
+                polled_threads.add(ident)
+                joiners_polling.wait()
+        orig_sleep(min(s, 0.02))
+
+    monkeypatch.setattr(rg.time, "sleep", fast_sleep)
+
+    # Case 1: Active --fresh rerun (with run_id) over prior CLEAN posts FAILED.
+    # Both a --fresh joiner, a non-fresh --reviewer claude joiner, and a bare reviewer=None joiner
+    # MUST return UNREVIEWED (2) rather than falling back to prior_clean (0)!
+    outcomes: dict[str, int] = {}
+
+    def run_joiner(label: str, fresh: bool, reviewer: str | None):
+        outcomes[label] = rg.cmd_review(
+            SimpleNamespace(base="master", budget=10, fresh=fresh, full=False, reviewer=reviewer)
+        )
+
+    with rg.review_lock("pr-90-anthropic") as active_fresh:
+        assert active_fresh.held
+        active_fresh.write_meta({
+            "run_id": "r-fresh-fail",
+            "head": head, "key": key, "family": "anthropic",
+            "reviewer": "claude", "scope": "full",
+        })
+        threads = [
+            threading.Thread(target=run_joiner, args=("fresh_joiner", True, "claude")),
+            threading.Thread(target=run_joiner, args=("plain_joiner", False, "claude")),
+            threading.Thread(target=run_joiner, args=("bare_fresh_joiner", True, None)),
+        ]
+        for t in threads:
+            t.start()
+        joiners_polling.wait()
+        with rg.review_lock("pr-90", blocking=True, timeout=2.0):
+            comments.append(
+                _app_comment(
+                    _full_rec(key, "FAILED", 0, False, "claude", head=head, base=base, review_id="r-fresh-fail"),
+                    text="Provider quota exhausted during fresh rerun",
+                    url="https://github.com/o/r/pull/90#issuecomment-2",
+                    created_at="2026-11-28T00:00:02Z",
+                )
+            )
+
+    for t in threads:
+        t.join(timeout=3.0)
+    assert outcomes == {
+        "fresh_joiner": rg.UNREVIEWED,
+        "plain_joiner": rg.UNREVIEWED,
+        "bare_fresh_joiner": rg.UNREVIEWED,
+    }
+
+    # Case 2: Even without run_id in lock metadata, pre_join_sigs prevents prior_clean from masking FAILED.
+    comments[:] = [prior_clean]
+    polled_threads.clear()
+    joiners_polling = threading.Barrier(2, timeout=3.0)
+    no_id_rc: list[int] = []
+
+    with rg.review_lock("pr-90-anthropic") as active_noid:
+        assert active_noid.held
+        active_noid.write_meta({"head": head, "key": key, "family": "anthropic", "reviewer": "claude", "scope": "full"})
+        t_noid = threading.Thread(
+            target=lambda: no_id_rc.append(
+                rg.cmd_review(SimpleNamespace(base="master", budget=10, fresh=True, full=False, reviewer="claude"))
+            )
+        )
+        t_noid.start()
+        joiners_polling.wait()
+        with rg.review_lock("pr-90", blocking=True, timeout=2.0):
+            comments.append(
+                _app_comment(
+                    _full_rec(key, "FAILED", 0, False, "claude", head=head, base=base, review_id="r-noid-fail"),
+                    text="Timed out",
+                    url="https://github.com/o/r/pull/90#issuecomment-3",
+                    created_at="2026-11-28T00:00:03Z",
+                )
+            )
+    t_noid.join(timeout=3.0)
+    assert no_id_rc == [rg.UNREVIEWED]
+    capsys.readouterr()
+
+    # Case 3: Joining a clean second-family run while another family's FINDINGS remain open still exits 1.
+    comments[:] = [
+        _app_comment(
+            _full_rec(key, "FINDINGS", 1, False, "codex", head=head, base=base, review_id="r-codex-open"),
+            text="[P1] a.txt:1 still open.\nVERDICT: FINDINGS(1)",
+            url="https://github.com/o/r/pull/90#issuecomment-4",
+            created_at="2026-11-28T00:00:04Z",
+        )
+    ]
+    polled_threads.clear()
+    joiners_polling = threading.Barrier(2, timeout=3.0)
+    open_sibling_rc: list[int] = []
+
+    with rg.review_lock("pr-90-anthropic") as active_second:
+        assert active_second.held
+        active_second.write_meta({
+            "run_id": "r-claude-clean",
+            "head": head, "key": key, "family": "anthropic",
+            "reviewer": "claude", "scope": "full",
+        })
+        t_sec = threading.Thread(
+            target=lambda: open_sibling_rc.append(
+                rg.cmd_review(SimpleNamespace(base="master", budget=10, fresh=False, full=False, reviewer="claude"))
+            )
+        )
+        t_sec.start()
+        joiners_polling.wait()
+        with rg.review_lock("pr-90", blocking=True, timeout=2.0):
+            comments.append(
+                _app_comment(
+                    _full_rec(key, "CLEAN", 0, False, "claude", head=head, base=base, review_id="r-claude-clean"),
+                    text="Claude clean.\nVERDICT: CLEAN",
+                    url="https://github.com/o/r/pull/90#issuecomment-5",
+                    created_at="2026-11-28T00:00:05Z",
+                )
+            )
+    t_sec.join(timeout=3.0)
+    assert open_sibling_rc == [1]
+    out_sec = capsys.readouterr().out
+    assert "joined claude review completed; showing active codex record on this diff" in out_sec
+
 
 
 

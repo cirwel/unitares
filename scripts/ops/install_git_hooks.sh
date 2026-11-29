@@ -100,9 +100,26 @@ fi
 cat > "$PRE_PUSH_TARGET" <<'EOF'
 #!/bin/bash
 # Installed by scripts/ops/install_git_hooks.sh — delegates to tracked pre-push hook.
-TARGET_HOOK="$(git rev-parse --show-toplevel)/scripts/git-hooks/pre-push-local.sh"
-[ -x "$TARGET_HOOK" ] && exec "$TARGET_HOOK" "$@"
-exit 0
+TOPLEVEL="$(git rev-parse --show-toplevel)"
+TARGET_HOOK="$TOPLEVEL/scripts/git-hooks/pre-push-local.sh"
+if [ -x "$TARGET_HOOK" ]; then
+    exec "$TARGET_HOOK" "$@"
+fi
+echo "⚠️  Pre-push: scripts/git-hooks/pre-push-local.sh absent on this branch; running fallback pytest -m smoke..." >&2
+COMMON_ROOT="$(cd "$(git rev-parse --git-common-dir)/.." 2>/dev/null && pwd || true)"
+PY=""
+for cand in "${UNITARES_PYTHON:-}" "$TOPLEVEL/.venv/bin/python" "${COMMON_ROOT:+$COMMON_ROOT/.venv/bin/python}" $(type -ap python3.14 python3 2>/dev/null); do
+    [ -n "$cand" ] || continue
+    if "$cand" -c 'import sys, importlib.util as u; sys.exit(0 if sys.version_info >= (3, 14) and u.find_spec("pytest") else 1)' 2>/dev/null; then
+        PY="$cand"
+        break
+    fi
+done
+if [ -z "$PY" ]; then
+    echo "❌ Pre-push fallback: no Python >= 3.14 with pytest found; set UNITARES_PYTHON or use git push --no-verify." >&2
+    exit 1
+fi
+exec "$PY" -m pytest "$TOPLEVEL/tests/smoke_test.py" -m smoke --no-cov -q --tb=short
 EOF
 chmod +x "$PRE_PUSH_TARGET"
 echo "✅ Pre-push hook wrapper installed ($PRE_PUSH_TARGET)"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # review.sh — review this branch's PR diff and post the record the `review`
 # status check reads. The review-side counterpart of test-cache.sh: one
-# command, keyed on the diff, a no-op when this diff already has a record.
+# command, keyed on the diff, a no-op when that reviewer family already has a record.
 #
 #   ./scripts/dev/review.sh --reviewer claude    # choose based on this change's context
 #   ./scripts/dev/review.sh --reviewer antigravity --agy-model claude-opus-5-5-high
@@ -68,11 +68,16 @@ if [[ "$BACKGROUND" == true ]]; then
     if ! ( set -o noclobber; : >"$log" ) 2>/dev/null; then
         if [[ ! -e "$log" ]]; then
             : >"$log"
+            exit 1
         fi
         n=2
         while ! ( set -o noclobber; : >"${base}-${n}.log" ) 2>/dev/null; do
-            if [[ ! -e "${base}-${n}.log" ]] || (( n >= 1000 )); then
+            if [[ ! -e "${base}-${n}.log" ]]; then
                 : >"${base}-${n}.log"
+                exit 1
+            fi
+            if (( n >= 1000 )); then
+                echo "review_gate: could not allocate a unique log file under .review-cache (exceeded ${base}-1000.log)" >&2
                 exit 1
             fi
             n=$((n + 1))
