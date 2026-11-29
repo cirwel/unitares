@@ -370,9 +370,11 @@ class SyncGovernanceClient:
 
     def get_metrics(self, **kwargs: Any) -> MetricsResult:
         # check_working_state: advertised alias of get_governance_metrics.
-        # The alias works on servers before and after #2081 (see client.py),
-        # and answers with the envelope that resolve_metrics_fields reads.
-        raw = self.call_tool("check_working_state", kwargs)
+        # Defaults verbosity="standard" so raw_governance carries EISV/coherence
+        # even when minimal omits private estimator fields; explicit kwargs win.
+        args: dict[str, Any] = {"verbosity": "standard"}
+        args.update(kwargs)
+        raw = self.call_tool("check_working_state", args)
         return MetricsResult.model_validate({**raw, **resolve_metrics_fields(raw)})
 
     # --- Model inference ---

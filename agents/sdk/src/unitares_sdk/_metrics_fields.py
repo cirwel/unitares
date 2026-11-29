@@ -1,14 +1,12 @@
 """Resolve MetricsResult fields from either shape ``check_working_state`` returns.
 
-``get_metrics`` calls ``check_working_state``, an experience alias of
-``get_governance_metrics``, so the response is the envelope built by the
-server's ``envelope_step``: the reading sits in ``state_summary`` (``E``,
-``I``, ``S``, ``V``, ``coherence``, ``risk_score``), the verdict and policy
-action in ``action_summary``, and the canonical payload rides under
-``raw_governance`` only when the caller asks for ``verbosity="standard"`` or
-``"full"``. Neither shape has a top-level ``metrics`` key, which is the only
-key ``MetricsResult`` read, so ``MetricsResult.metrics`` came back ``{}`` on
-every call: the same drift #2366 fixed for check-ins.
+``get_metrics`` calls ``check_working_state`` with ``verbosity="standard"`` by
+default so ``raw_governance`` carries the canonical ``E``, ``I``, ``S``, ``V``,
+``coherence``, and ``primary_eisv_source`` reading even when the server's
+default ``minimal`` envelope keeps only operational summary fields. Older
+``minimal`` envelopes that still carry ``E``/``I``/``S``/``V`` in
+``state_summary`` and explicit ``verbosity="minimal"`` calls without estimator
+fields both resolve cleanly without inventing missing readings.
 
 Precedence for the reading follows :mod:`unitares_sdk._checkin_fields`:
 canonical first (a direct ``get_governance_metrics`` caller's top level, then

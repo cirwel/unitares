@@ -188,20 +188,30 @@ CANONICAL_MINIMAL = {
 }
 
 
-def _via_async(raw: dict) -> MetricsResult:
+def _via_async(raw: dict, **kwargs) -> MetricsResult:
     import asyncio
 
     client = GovernanceClient(timeout=5.0, retry_delay=0.01)
     client.call_tool = AsyncMock(return_value=deepcopy(raw))
-    result = asyncio.run(client.get_metrics())
+    result = asyncio.run(client.get_metrics(**kwargs))
     assert client.call_tool.call_args[0][0] == "check_working_state"
+    expected_args = {"verbosity": "standard", **kwargs}
+    assert client.call_tool.call_args[0][1] == expected_args
     return result
 
 
-def _via_sync(raw: dict) -> MetricsResult:
+def _via_sync(raw: dict, **kwargs) -> MetricsResult:
+    seen: list[tuple[str, dict]] = []
     client = SyncGovernanceClient(transport="rest")
-    client.call_tool = lambda tool_name, arguments, **kwargs: deepcopy(raw)
-    return client.get_metrics()
+
+    def _fake_call(tool_name, arguments, **call_kwargs):
+        seen.append((tool_name, dict(arguments)))
+        return deepcopy(raw)
+
+    client.call_tool = _fake_call
+    result = client.get_metrics(**kwargs)
+    assert seen == [("check_working_state", {"verbosity": "standard", **kwargs})]
+    return result
 
 
 CLIENTS = [pytest.param(_via_async, id="async"), pytest.param(_via_sync, id="sync")]
@@ -323,3 +333,45 @@ def test_a_response_with_its_own_metrics_dict_keeps_it():
     assert fields["metrics"] == {"coherence": 0.5, "risk_score": 0.2}
     assert fields["coherence"] == 0.5
     assert fields["risk"] == 0.2
+
+
+@pytest.mark.parametrize("read", CLIENTS)
+def test_explicit_verbosity_override_and_operational_minimal_without_eisv(read):
+    """Callers passing verbosity='minimal' override the 'standard' default, and
+    an operational-only minimal envelope leaves absent estimator keys unset
+    instead of fabricating 0.0 while still preserving a genuine 0.0 risk."""
+    operational_minimal = {
+        "success": True,
+        "tool": "check_working_state",
+        "state_summary": {
+            "value": "safe",
+            "meaning": "Low risk.",
+            "status": "🟢 healthy",
+            "risk_score": 0.0,
+        },
+        "action_summary": {
+            "action": "proceed",
+            "verdict": "safe",
+            "risk_score": 0.0,
+            "verdict_confidence": "non_provisional",
+        },
+    }
+    result = read(operational_minimal, verbosity="minimal")
+    assert result.action == "proceed"
+    assert result.verdict == "safe"
+    assert result.risk == 0.0
+    assert result.coherence is None
+    assert result.metrics == {"verdict": "safe", "risk_score": 0.0}
+
+
+@pytest.mark.parametrize("read", CLIENTS)
+def test_zero_valued_metrics_in_raw_governance_are_preserved(read):
+    """Zero-valued E/V/coherence/risk floats in raw_governance never drop as falsy."""
+    raw = deepcopy(FULL)
+    raw["raw_governance"].update({"E": 0.0, "V": 0.0, "coherence": 0.0, "risk_score": 0.0})
+    raw["state_summary"] = {"verdict": "safe", "status": "healthy"}
+    result = read(raw)
+    assert result.metrics["E"] == 0.0
+    assert result.metrics["V"] == 0.0
+    assert result.coherence == 0.0
+    assert result.risk == 0.0

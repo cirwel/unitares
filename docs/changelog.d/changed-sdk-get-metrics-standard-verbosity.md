@@ -1,0 +1,1 @@
+- **sdk:** `GovernanceClient.get_metrics()` and `SyncGovernanceClient.get_metrics()` now default `verbosity="standard"` on `check_working_state` (preserving any explicit `verbosity` override) so SDK metrics callers receive `raw_governance` `E/I/S/V` and `coherence` readings without requiring `check_working_state`'s default `minimal` envelope to expose private estimator fields.
