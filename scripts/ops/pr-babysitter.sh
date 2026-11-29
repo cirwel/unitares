@@ -697,8 +697,9 @@ load_manifest() {
 # <pr-json> -> "<class><TAB><why>"; fails when the PR is not sensitive.
 #   unreadable-manifest  the base manifest could not be read this tick
 #   unreadable-diff      the PR compare could not be read this tick
-#   hand                 the operator merges it by hand: delegation is off, or
-#                        a 300+-file compare / omitted patch prevents inspection
+#   hand                 the queue will not arm it: delegation is off (the
+#                        operator merges it), or a 300+-file compare / omitted
+#                        patch prevents inspection (an agent lands it, hand_lander)
 #   reserved             it touches a HAND_MERGE_ONLY_PATHS file
 #   unreviewed           the review policy does not put this diff under
 #                        two-family review, so a passing `review` would not show
@@ -807,7 +808,8 @@ latest_label_time() {
 # an operator waiver covers the second, and says so in the check's title
 # ("second family waived by the operator", review_gate.py apply_waiver). The
 # ruling asks for two families, and a waiver of the second review is not a
-# waiver of that, so a waived head is a hand merge. Unreadable: the same.
+# waiver of that, so the queue does not arm a waived head: it waits, and arms
+# once a second family's review passes on the head. Unreadable: the same.
 review_waived() {
   local runs title
   runs=$(review_check_runs "$2") || { echo "its review check could not be read"; return 0; }

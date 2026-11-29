@@ -75,8 +75,10 @@ compare is retried once in-tick and held quietly (disarming an armed PR without
 arming another) until the `PR_QUEUE_UNREADABLE_TICKS`-th consecutive failing
 tick (default 3), when a persistently unreadable manifest fails the queue tick
 and a persistently unreadable PR compare posts one notice (an agent lands it) and is
-skipped so PRs behind it continue to land. A PR from a fork is never armed
-either.
+skipped so PRs behind it continue to land.
+
+A PR from a fork is never armed, and is outside the 2026-11-29 ruling: the
+operator merges it by hand, as before.
 
 `PR_QUEUE_SENSITIVE_DELEGATED=0` in the queue's environment restores the
 earlier rule: no governance-sensitive PR is armed.
