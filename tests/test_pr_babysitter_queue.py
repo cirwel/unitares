@@ -2121,10 +2121,10 @@ def test_declared_drafts_past_the_deadline_wait_and_the_queue_still_arms(tmp_pat
     assert calls == [*PROMOTE, _arm(2)]
     assert "1 declared draft(s) left for the next tick" in out
     assert "3" not in {line.split()[0] for line in _state(tmp_path, ".declared").splitlines()}
-    # The next tick takes it, first, because it has no declaration on record.
-    calls, _ = _run(tmp_path, [_declared(1, draft=False, labels=(LABEL,)), _declared(3)],
-                    timelines={1: _timeline(1), 3: _declaration()}, PR_QUEUE_DECLARED_DEADLINE_SEC="0")
-    assert calls[:3] == _promote(3)
+    # The next tick takes it first: #1 had its turn last tick, #3 has had none.
+    calls, _ = _run(tmp_path, [_declared(1), _declared(3)],
+                    timelines={1: _declaration(), 3: _declaration()}, PR_QUEUE_DECLARED_DEADLINE_SEC="0")
+    assert calls == _promote(3)
 
 
 def test_a_draft_never_worked_goes_before_one_worked_recently(tmp_path: Path) -> None:
@@ -2249,6 +2249,28 @@ def test_turns_are_kept_only_for_drafts_declared_now(tmp_path: Path) -> None:
     _run(tmp_path, [_declared(1), _declared(150)], timelines={1: _declaration(), 150: _declaration()})
     kept = {line.split()[0] for line in _state(tmp_path, ".declared-turns").splitlines()}
     assert kept == {"1", "150"}
+
+
+def test_a_bad_turns_line_or_unreadable_file_never_erases_the_turns(tmp_path: Path) -> None:
+    # Antigravity finding on #3441: compaction ran after a failed read and
+    # emptied the file. A malformed line is skipped; an unreadable file is kept.
+    state = tmp_path / "state"
+    state.mkdir()
+    turns = state / "approvals.declared-turns"
+    turns.write_text("1 sha1 0123\n2 sha2 1000\n")
+    _run(tmp_path, [_declared(1), _declared(2)], timelines={1: _declaration(), 2: _declaration()},
+         PR_QUEUE_DECLARED_DEADLINE_SEC="0")
+    assert "2 sha2 1000" in turns.read_text()
+    if os.geteuid() != 0:
+        turns.write_text("2 sha2 1000\n")
+        turns.chmod(0)
+        try:
+            _run(tmp_path, [_declared(1), _declared(2)], timelines={1: _declaration(), 2: _declaration()},
+                 PR_QUEUE_DECLARED_DEADLINE_SEC="0")
+            turns.chmod(0o600)
+            assert turns.read_text().startswith("2 sha2 1000\n")
+        finally:
+            turns.chmod(0o600)
 
 
 @pytest.mark.parametrize("value", ["soon", "-5", "1.5"])
