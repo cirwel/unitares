@@ -5,12 +5,12 @@
   <img src="docs/assets/unitares-lockup.svg" width="420" alt="UNITARES">
 </picture>
 
-### Shared memory, edit leases, and cross-agent review for AI agents.
+### Accountability infrastructure for long-running AI agents.
 
-**Accountability infrastructure for long-running AI agents.** A self-hosted
-coordination layer and shared record so cooperating agents across sessions and
-runtimes avoid stepping on each other's files, stop acting on superseded
-findings, and keep review objections and test outcomes attached across restarts.
+**Shared memory, advisory edit leases, and structured review across agent runtimes.**
+A self-hosted record and coordination layer so cooperating sessions across tools
+share findings, supersession chains, review objections, test outcomes, and
+file-edit leases.
 
 [![Tests](https://github.com/cirwel/unitares/actions/workflows/tests.yml/badge.svg)](https://github.com/cirwel/unitares/actions/workflows/tests.yml)
 [![Python](https://img.shields.io/badge/python-3.14+-5C544A?style=flat-square&labelColor=1A1612)](https://www.python.org/downloads/)
@@ -34,14 +34,14 @@ Codex, and Hermes Agent.
 
 **[Walk through a recorded incident →](https://cirwel.github.io/unitares/demo.html)** · [Read the evidence](docs/EVIDENCE_AND_LIMITS.md) · [Install](#install)
 
-## What it solves
+## What it provides
 
-| Problem | Mechanism |
+| Workflow | Mechanism |
 |---|---|
-| **Concurrent agents clobbering files** | **Coordination and edit leases**: the lease plane tracks claimed surfaces, and the companion plugin adds advisory per-file edit leases for Claude Code and Codex so cooperating sessions coordinate before editing the same file. |
-| **Stale findings across tools** | **Claims and evidence**: findings keep their sources and corrections outside any single context window. When a finding is superseded, the older entry links forward to its replacement. |
-| **Unchallenged fixes and lost objections** | **Governed review** and **Outcome grounding**: reviewer objections, open conditions, and recorded test, build, or task results stay attached to the work across restarts. |
-| **Ambiguous handoffs after restarts** | **Identity and lineage** and **Reconstruction**: every write is bound to the process that made it, successors declare explicit lineage, and a new process can search or export prior findings, open review conditions, and outcomes before acting. |
+| **Coordinate concurrent edits** | **Coordination and edit leases**: the lease plane tracks claimed surfaces, and the companion plugin adds advisory per-file edit leases for Claude Code and Codex—temporary file claims that cooperating sessions check before editing. |
+| **Share findings across tools** | **Claims and evidence**: findings keep their sources and corrections outside any single context window. When a finding is superseded, the older entry links forward to its replacement. |
+| **Keep review objections and outcomes** | **Governed review** and **Outcome grounding**: reviewer objections, open conditions, and recorded test, build, or task results stay attached to the work across restarts. |
+| **Hand off work across restarts** | **Identity and lineage** and **Reconstruction**: every write is bound to the process that made it, a successor can declare explicit lineage, and a new process can search or export prior findings, open review conditions, and outcomes before acting. |
 
 ## See the record before installing
 
@@ -104,10 +104,10 @@ them, and a superseded claim links forward to its replacement.
 
 Two instruments work on that record:
 
-- **EISV** runs on each milestone check-in (`sync_state`)—called when an agent
-  holds a milestone judgment, while search, findings, reviews, and edit leases
-  work directly. It summarizes behavioral observations over time and returns
-  state feedback and a policy recommendation
+- **EISV** runs on each check-in (whether from agent-authored `sync_state`
+  milestone calls or host lifecycle hooks), while search, findings, reviews,
+  and edit leases operate directly. It summarizes behavioral observations over
+  time and returns state feedback and a policy recommendation
   ([computation contract](docs/EISV_COMPUTATION.md#role-runtime-and-evidence)).
   The project calls this **Digital proprioception**: it gives an agent
   runtime [proprioception](docs/ontology/eisv-proprioception-contract.md), a
