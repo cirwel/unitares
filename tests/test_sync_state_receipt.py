@@ -290,6 +290,18 @@ def test_guided_proceed_keeps_its_guidance():
     assert env["verdict_caveat"]
 
 
+def test_approved_proceed_above_the_recovery_ceiling_keeps_its_hint():
+    """An approve at risk 0.42 still carries the envelope's recovery hint:
+    the hint speaks only when risk needs attention, so it is not routine."""
+    source = _source(reason="Moderate risk (42.0%)")
+    source["metrics"]["risk_score"] = 0.42
+    full = _envelope(_with_receipts(deepcopy(source)), "compact")
+    assert full.get("recovery_hint")
+    env = _receipt(_with_receipts(source))
+    assert env["action"] == "proceed" and "sub_action" not in env
+    assert env["recovery_hint"] == full["recovery_hint"]
+
+
 def test_provisional_proceed_keeps_the_provisional_disclosure():
     env = _receipt(_cases()["provisional"])
     assert env["action"] == "proceed"

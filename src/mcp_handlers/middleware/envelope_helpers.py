@@ -372,7 +372,9 @@ def _project_sync_receipt(
     nudged = isinstance(source_payload.get("review_suggested"), dict)
     if (stop_guidance or nudged) and envelope.get("next_action"):
         receipt["next_action"] = envelope["next_action"]
-    elif actionable and envelope.get("recovery_hint"):
+    elif envelope.get("recovery_hint"):
+        # _recovery_hint speaks only when risk or state needs attention, so a
+        # non-empty hint is never routine, even on an approved proceed.
         receipt["recovery_hint"] = envelope["recovery_hint"]
     compact_checkpoint = _receipt_checkpoint(checkpoint)
     if compact_checkpoint is not None:
