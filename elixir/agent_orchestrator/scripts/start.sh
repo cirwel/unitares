@@ -34,6 +34,7 @@ fi
 # Homebrew Elixir lives at /opt/homebrew/bin on Apple Silicon. PATH inherited
 # from launchd's user environment is sparse, so set it explicitly.
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+export MIX_ENV="${MIX_ENV:-prod}"
 
 cd "$ORCHESTRATOR_DIR"
 
