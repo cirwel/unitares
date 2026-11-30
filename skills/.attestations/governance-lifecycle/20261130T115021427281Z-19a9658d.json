@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-lifecycle",
-  "verified_at": "2026-11-30T11:44:42Z",
+  "verified_at": "2026-11-30T11:50:21Z",
   "verified_date": "2026-11-30",
-  "verifier": "gemini-4-carbon-high (UNITARES e25692ea): re-read governance-lifecycle SKILL.md, references/identity-and-recovery.md, and references/tools-and-envelopes.md against merged handlers.py and tool_introspection.py; all claims hold",
+  "verifier": "gemini-4-carbon-high (UNITARES e25692ea): re-read governance-lifecycle SKILL.md, references/identity-and-recovery.md, and references/tools-and-envelopes.md against caller+target atomic OAuth pin rebind in handlers.py; all claims hold",
   "source_digests": {
     "unitares/commands/closeout.md": "a295890758851260",
     "unitares/skills/governance-lifecycle/references/checkpoints-and-envelopes.md": "a588eb5c328faed2",
@@ -21,7 +21,7 @@
     "unitares/src/mcp_handlers/admin/handlers.py": "7f25c489f503ad22",
     "unitares/src/mcp_handlers/core.py": "4b908f81231708a4",
     "unitares/src/mcp_handlers/dialectic/handlers.py": "ea9e105273100b0f",
-    "unitares/src/mcp_handlers/identity/handlers.py": "43c84572473aaac0",
+    "unitares/src/mcp_handlers/identity/handlers.py": "a18d7bd637da38b1",
     "unitares/src/mcp_handlers/introspection/tool_introspection.py": "31858588e90e0ad6",
     "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
     "unitares/src/mcp_handlers/lifecycle/self_recovery.py": "1ee178b6f547c2be",

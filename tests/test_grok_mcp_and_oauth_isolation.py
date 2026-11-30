@@ -894,6 +894,42 @@ async def test_bind_session_moves_the_model_scoped_oauth_pin_to_its_target(monke
         ) == chat_a["uuid"]
         assert await _next_call_agent(env, {"response_text": "still a"}) == chat_a["uuid"]
 
+        # Current-caller transport hint regression (Codex [P1] on ce9c89b2f):
+        # if chat C onboards with client_hint="grok", model_type="grok-4" and
+        # chat A (originally client_hint="unknown") rebinds from a request whose
+        # transport carries client_hint="grok", BOTH A's historical scope AND
+        # the current caller's oauth:<client>|grok|grok scope move atomically!
+        chat_c = await _onboard(
+            env, {"force_new": True, "client_hint": "grok", "model_type": "grok-4"}
+        )
+        assert await _next_call_agent(
+            env, {"client_hint": "grok", "model_type": "grok-4"}
+        ) == chat_c["uuid"]
+
+        grok_hint_tok = set_session_signals(
+            _oauth_signals(
+                oauth_client_id="oauth:grok-scoped-bind-test",
+                user_agent="grok-cli/0.4.2",
+                client_hint="grok_cli",
+            )
+        )
+        try:
+            rebound_from_grok_transport = json.loads((await env.handlers.handle_bind_session(
+                {"client_session_id": chat_a["client_session_id"], "client_hint": "grok", "resume": True}
+            ))[0].text)
+            assert rebound_from_grok_transport["bound"] is True, rebound_from_grok_transport
+            assert await _next_call_agent(
+                env, {"client_hint": "grok", "model_type": "grok-4"}
+            ) == chat_a["uuid"]
+            assert await _next_call_agent(
+                env, {"client_hint": "grok_cli", "model_type": "grok-4"}
+            ) == chat_a["uuid"]
+            assert await _next_call_agent(
+                env, {"client_hint": "unknown", "model_type": "grok-4"}
+            ) == chat_a["uuid"]
+        finally:
+            reset_session_signals(grok_hint_tok)
+
 
 @pytest.mark.asyncio
 async def test_rest_injected_pin_does_not_carry_a_fresh_onboard_onto_the_pinned_thread(

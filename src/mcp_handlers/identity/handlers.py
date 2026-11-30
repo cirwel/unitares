@@ -2063,24 +2063,43 @@ async def handle_bind_session(arguments: Dict[str, Any]) -> Sequence[TextContent
         # first, so refreshing only the unscoped pin would leave that call on
         # whichever chat onboarded last. A resumed identity result does not
         # carry model_type, so it is read from the identity record.
+        from .session import _build_pin_fingerprint_candidates
         from .shared import make_client_session_id
         _recorded_model, _recorded_hint, _scope_ok = await _recorded_identity_pin_scope(target_uuid)
         if not _scope_ok and not ("model_type" in target_identity and "client_hint" in target_identity):
             rebind_refused = "pin_scope_unavailable"
         else:
+            _arg_hint = arguments.get("client_hint")
+            _sig_hint = getattr(signals, "client_hint", None)
+            _caller_hint = _arg_hint or _sig_hint
+            _caller_model = arguments.get("model_type")
+            _caller_ua = getattr(signals, "user_agent", None)
             _target_model_type = target_identity.get("model_type") or _recorded_model
             _target_client_hint = (
                 target_identity.get("client_hint")
                 or _recorded_hint
-                or getattr(signals, "client_hint", None)
+                or _caller_hint
             )
+            _extra_pin_candidates: list[str] = []
+            for _ehint in (_arg_hint, _sig_hint):
+                for _emodel in (_caller_model or _target_model_type, _caller_model):
+                    _extra_pin_candidates.extend(
+                        _build_pin_fingerprint_candidates(
+                            mcp_session_key,
+                            client_hint=_ehint,
+                            model_type=_emodel,
+                            user_agent=_caller_ua,
+                            include_unscoped_fallback=True,
+                        )
+                    )
             _pinned_ok = await set_onboard_pin(
                 mcp_session_key,
                 target_uuid,
                 make_client_session_id(target_uuid),
                 client_hint=_target_client_hint,
                 model_type=_target_model_type,
-                user_agent=getattr(signals, "user_agent", None),
+                user_agent=_caller_ua,
+                extra_candidates=_extra_pin_candidates,
             )
             if not _pinned_ok:
                 rebind_refused = "pin_store_unavailable"

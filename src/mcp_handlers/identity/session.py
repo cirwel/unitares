@@ -1458,6 +1458,7 @@ async def set_onboard_pin(
     model_type: Optional[str] = None,
     user_agent: Optional[str] = None,
     if_absent: bool = False,
+    extra_candidates: Optional[list[str]] = None,
 ) -> bool:
     """Set a pin mapping a transport fingerprint to an onboarded agent.
 
@@ -1489,6 +1490,7 @@ async def set_onboard_pin(
                 model_type=model_type,
                 user_agent=user_agent,
                 if_absent=if_absent,
+                extra_candidates=extra_candidates,
             ),
             timeout=_PIN_REDIS_TIMEOUT,
         )
@@ -1526,6 +1528,17 @@ async def set_onboard_pin(
                 or not bool(client_hint or model_type)
             ),
         )
+        if extra_candidates:
+            prefix = f"{base_fingerprint}|"
+            seen = set(candidates)
+            for item in extra_candidates:
+                if (
+                    isinstance(item, str)
+                    and (item == base_fingerprint or item.startswith(prefix))
+                    and item not in seen
+                ):
+                    seen.add(item)
+                    candidates.append(item)
         if candidates:
             try:
                 await asyncio.wait_for(
@@ -1550,6 +1563,7 @@ async def _set_onboard_pin_inner(
     model_type: Optional[str] = None,
     user_agent: Optional[str] = None,
     if_absent: bool = False,
+    extra_candidates: Optional[list[str]] = None,
 ) -> bool:
     from src.cache.redis_client import get_redis
     import json as _json
@@ -1567,6 +1581,17 @@ async def _set_onboard_pin_inner(
             or not bool(client_hint or model_type)
         ),
     )
+    if extra_candidates:
+        prefix = f"{base_fingerprint}|"
+        seen = set(candidates)
+        for item in extra_candidates:
+            if (
+                isinstance(item, str)
+                and (item == base_fingerprint or item.startswith(prefix))
+                and item not in seen
+            ):
+                seen.add(item)
+                candidates.append(item)
     if not candidates:
         return False
 
