@@ -441,7 +441,7 @@ defmodule UnitaresSentinel.LeaseAdvisory do
         outcome =
           if Map.get(decoded, "idempotent", false), do: :acquired_idempotent, else: :acquired_new
 
-        Logger.info("lease_advisory: #{outcome} surface=#{surface_id} lease_id=#{lease_id}")
+        Logger.debug("lease_advisory: #{outcome} surface=#{surface_id} lease_id=#{lease_id}")
         scope(outcome, lease_id)
 
       {:ok, %{"ok" => false, "error" => "held_by_other"} = decoded} ->
@@ -494,7 +494,7 @@ defmodule UnitaresSentinel.LeaseAdvisory do
   defp log_release(status, response_body, lease_id) do
     case decode_object(response_body) do
       {:ok, %{"ok" => true}} ->
-        Logger.info("lease_advisory: released lease_id=#{lease_id} ok=true")
+        Logger.debug("lease_advisory: released lease_id=#{lease_id} ok=true")
 
       {:ok, payload} ->
         Logger.debug(

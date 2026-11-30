@@ -10,6 +10,7 @@
 #   ./scripts/dev/test-cache.sh --quick      # same gate without coverage instrumentation
 #   ./scripts/dev/test-cache.sh --staged     # hash staged commit candidate
 #   ./scripts/dev/test-cache.sh --fresh      # ignore cache, force run
+#   ./scripts/dev/test-cache.sh --has-pass   # exit 0 if valid pass cache exists (coverage or quick), else 1
 #   ./scripts/dev/test-cache.sh -- -k "test_foo"  # extra pytest args after --
 
 set -euo pipefail
@@ -29,14 +30,16 @@ cd "$PROJECT_ROOT"
 FRESH=false
 STAGED=false
 QUICK=false
+HAS_PASS=false
 PYTEST_EXTRA=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --fresh) FRESH=true; shift ;;
-        --staged) STAGED=true; shift ;;
-        --quick) QUICK=true; shift ;;
-        --)      shift; PYTEST_EXTRA=("$@"); break ;;
-        *)       PYTEST_EXTRA+=("$1"); shift ;;
+        --fresh)    FRESH=true; shift ;;
+        --staged)   STAGED=true; shift ;;
+        --quick)    QUICK=true; shift ;;
+        --has-pass) HAS_PASS=true; shift ;;
+        --)         shift; PYTEST_EXTRA=("$@"); break ;;
+        *)          PYTEST_EXTRA+=("$1"); shift ;;
     esac
 done
 
@@ -214,23 +217,76 @@ _print_staged_dirty_inputs() {
     git ls-files --others --exclude-standard -- "${UNTRACKED_HASH_PATHS[@]}"
 }
 
+ORIG_COVERAGE_CORE="${COVERAGE_CORE:-}"
+ORIG_COVERAGE_CORE_SET=false
+if [[ -n "${COVERAGE_CORE+x}" ]]; then
+    ORIG_COVERAGE_CORE_SET=true
+fi
+
+PYTHON="${UNITARES_PYTHON:-python3}"
+
+_valid_cache_file() {
+    [[ -f "$1" ]] || return 1
+    local first_line=""
+    IFS= read -r first_line < "$1" || true
+    [[ "$first_line" == "$CACHE_FORMAT" ]]
+}
+
+_print_cache_file() {
+    { IFS= read -r _format_line || true; cat; } < "$1"
+}
+
+HASH_MODE="worktree"
+PYTEST_ARGS_HASH=$(_hash_pytest_args ${PYTEST_EXTRA[@]+"${PYTEST_EXTRA[@]}"})
+
+if [[ "$HAS_PASS" == true ]]; then
+    if [[ "$STAGED" == true ]]; then
+        HASH_MODE="staged"
+        if [[ -n "$(_print_staged_dirty_inputs)" ]]; then
+            exit 1
+        fi
+        TREE_HASH=$(_hash_staged_inputs)
+    else
+        TREE_HASH=$(_hash_worktree_inputs)
+    fi
+    for candidate_profile in coverage quick; do
+        if [[ "$candidate_profile" == "coverage" ]]; then
+            export COVERAGE_CORE="${ORIG_COVERAGE_CORE:-sysmon}"
+        else
+            if [[ "$ORIG_COVERAGE_CORE_SET" == true ]]; then
+                export COVERAGE_CORE="$ORIG_COVERAGE_CORE"
+            else
+                unset COVERAGE_CORE
+            fi
+        fi
+        CANDIDATE_RT=$(_hash_runtime)
+        CANDIDATE_KEY=$(printf '%s\0%s\0%s\0%s\0%s\0%s\0' \
+            "$CACHE_VERSION" "$HASH_MODE" "$candidate_profile" "$TREE_HASH" "$PYTEST_ARGS_HASH" "$CANDIDATE_RT" \
+            | shasum -a 256 | cut -d' ' -f1)
+        CANDIDATE_FILE="$CACHE_DIR/$CANDIDATE_KEY"
+        if _valid_cache_file "$CANDIDATE_FILE"; then
+            AGE_SECS=$(( $(date +%s) - $(_cache_mtime "$CANDIDATE_FILE") ))
+            AGE_MIN=$(( AGE_SECS / 60 ))
+            echo "[test-cache] HIT — $HASH_MODE inputs $TREE_HASH profile $candidate_profile runtime $CANDIDATE_RT (cached ${AGE_MIN}m ago)"
+            exit 0
+        fi
+    done
+    exit 1
+fi
+
 # Resolve the coverage default before hashing or accepting a cached result.
 # Unset/empty and explicit sysmon select the same run; selecting ctrace must
 # run that core rather than replaying a cached sysmon success (#2101 review).
 if [[ "$QUICK" == false ]]; then
-    export COVERAGE_CORE="${COVERAGE_CORE:-sysmon}"
+    export COVERAGE_CORE="${ORIG_COVERAGE_CORE:-sysmon}"
 fi
 
-PYTHON="${UNITARES_PYTHON:-python3}"
 RUNTIME_HASH=$(_hash_runtime)
 
-HASH_MODE="worktree"
 TEST_PROFILE="coverage"
 if [[ "$QUICK" == true ]]; then
     TEST_PROFILE="quick"
 fi
-
-PYTEST_ARGS_HASH=$(_hash_pytest_args ${PYTEST_EXTRA[@]+"${PYTEST_EXTRA[@]}"})
 
 _refresh_cache_identity() {
     local dirty_inputs=""
@@ -260,17 +316,6 @@ _refresh_cache_identity() {
 # after acquiring the lock because callers are allowed to keep editing while
 # another worktree's pytest run holds the global lock.
 _refresh_cache_identity
-
-_valid_cache_file() {
-    [[ -f "$1" ]] || return 1
-    local first_line=""
-    IFS= read -r first_line < "$1" || true
-    [[ "$first_line" == "$CACHE_FORMAT" ]]
-}
-
-_print_cache_file() {
-    { IFS= read -r _format_line || true; cat; } < "$1"
-}
 
 # --- cache hit (fast path, no lock) ---
 if [[ "$FRESH" == false ]] && _valid_cache_file "$CACHE_FILE"; then

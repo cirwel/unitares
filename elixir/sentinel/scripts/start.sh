@@ -40,6 +40,7 @@ unset sentinel_launchd_http_token sentinel_launchd_mcp_token
 # Homebrew Elixir lives at /opt/homebrew/bin on Apple Silicon. PATH inherited
 # from launchd's user environment is sparse, so set it explicitly.
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+export MIX_ENV="${MIX_ENV:-prod}"
 
 # Bind BEAM Sentinel to Python Sentinel's state/identity surfaces. These are
 # defaults only; launchd may pass explicit values for non-standard installs.
