@@ -713,3 +713,40 @@ def test_preflight_catches_merged_skill_freshness_staleness(temp_git_repo, capsy
     _git(repo, "commit", "-q", "-m", "re-stamp merged SKILL.md")
     assert pf.main(["--repo", str(repo)]) == 0
     capsys.readouterr()
+
+    # Master-only new citation: branch modifies src/extra.py while master adds a
+    # skill citing unitares/src/extra.py (never cited on HEAD).
+    _git(repo, "checkout", "-q", "master")
+    (repo / "src" / "extra.py").write_text("VALUE = 1\n")
+    _git(repo, "add", "src/extra.py")
+    _git(repo, "commit", "-q", "-m", "seed src/extra.py on master")
+    _git(repo, "update-ref", "refs/remotes/origin/master", _git(repo, "rev-parse", "HEAD"))
+
+    _git(repo, "checkout", "-q", "-b", "feat/extra-file")
+    (repo / "src" / "extra.py").write_text("VALUE = 2\n")
+    _git(repo, "commit", "-qam", "modify src/extra.py on feature branch")
+
+    _git(repo, "checkout", "-q", "master")
+    extra_skill = repo / "skills" / "extra"
+    extra_skill.mkdir(parents=True)
+    (extra_skill / "SKILL.md").write_text(
+        "---\n"
+        "name: extra\n"
+        f'last_verified: "{today}"\n'
+        "freshness_days: 14\n"
+        "source_files:\n"
+        "  - unitares/src/extra.py\n"
+        "---\n\n# Extra\n"
+    )
+    _git(repo, "add", "skills/extra/SKILL.md")
+    subprocess.run(
+        [sys.executable, str(checker), str(repo), str(repo.parent), "--stamp", "extra"],
+        env=stamp_env, check=True, capture_output=True, text=True,
+    )
+    _git(repo, "add", "skills")
+    _git(repo, "commit", "-q", "-m", "master adds extra skill citing src/extra.py")
+    _git(repo, "update-ref", "refs/remotes/origin/master", _git(repo, "rev-parse", "HEAD"))
+
+    _git(repo, "checkout", "-q", "feat/extra-file")
+    assert pf.main(["--repo", str(repo)]) == 1
+    assert "[skill-freshness]" in capsys.readouterr().err
