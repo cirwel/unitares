@@ -232,8 +232,9 @@ STOP_PATHS: tuple[StopPath, ...] = (
         ),
         stops=(
             "The call. Reads and pre-onboarding reads skip the general "
-            "limiter, except `knowledge(action='details', "
-            "include_response_chain=true)`, which is charged: per bound "
+            "limiter, except `knowledge(action='get', "
+            "include_response_chain=true)` and `knowledge(action='details', "
+            "include_response_chain=true)`, which are charged: per bound "
             "identity, or for unbound callers one shared bucket that any of "
             "them can exhaust. Knowledge-graph updates are not budgeted."
         ),
@@ -244,6 +245,7 @@ STOP_PATHS: tuple[StopPath, ...] = (
             "src.rate_limiter:get_rate_limiter",
             "src.rate_limiter:RateLimiter",
             "src.mcp_handlers.middleware.rate_limit_step:check_rate_limit",
+            "src.mcp_handlers.middleware.rate_limit_step:_is_response_chain_read",
             "src.mcp_handlers.middleware.rate_limit_step:_response_chain_rate_bucket",
             "src.storage.kg_write_budget:DEFAULT_STORES_PER_HOUR",
             "src.storage.kg_write_budget:check_store_budget",
