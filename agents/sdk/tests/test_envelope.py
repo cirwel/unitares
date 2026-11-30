@@ -66,3 +66,9 @@ def test_strict_safe_int_and_input_validation():
         trail_step_digest(b"short", {"seq": 1})
     with pytest.raises(ValueError, match="domain"):
         trail_genesis_digest("bad\ndomain", {"seq": 1})
+    with pytest.raises(CanonicalizationError, match="surrogate"):
+        canonical_json_bytes({"s": "\ud800"})
+    with pytest.raises(CanonicalizationError, match="surrogate"):
+        canonical_json_sha256({"\udfff": 1})
+    with pytest.raises(CanonicalizationError, match="surrogate"):
+        compute_trail_commitment("countersign.trail.v1", {"h": "\ud800"}, [])

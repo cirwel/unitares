@@ -2,7 +2,9 @@
 
 Provides one stdlib-only canonical JSON serializer (reusing
 ``unitares_sdk.lease_plane.canonical``) and linear SHA-256 hash-chain helpers
-compatible with ``countersign.trail.v1`` commitments.
+following the ``countersign.trail.v1`` ``domain || 0x0A`` framing convention
+(pinned against Watcher trail regression vectors in
+``tests/vectors/canonical_chain_envelope.json``).
 
 Experimental: public signatures may evolve while cross-repo envelopes converge.
 """
@@ -31,22 +33,38 @@ __all__ = [
 MAX_SAFE_INT = (1 << 53) - 1
 
 
-def _validate_safe_ints(value: Any, *, context: str) -> None:
+def _validate_envelope_values(
+    value: Any, *, context: str, strict_safe_int: bool
+) -> None:
     if isinstance(value, bool):
         return
+    if isinstance(value, str):
+        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+            raise CanonicalizationError(
+                f"string in {context} contains an invalid lone UTF-16 surrogate"
+            )
+        return
     if isinstance(value, int):
-        if abs(value) > MAX_SAFE_INT:
+        if strict_safe_int and abs(value) > MAX_SAFE_INT:
             raise CanonicalizationError(
                 f"integer {value} in {context} exceeds IEEE-754 safe integer bound ±{MAX_SAFE_INT}"
             )
         return
     if isinstance(value, Mapping):
         for k, v in value.items():
-            _validate_safe_ints(v, context=f"{context}.{k}")
+            if isinstance(k, str):
+                _validate_envelope_values(
+                    k, context=f"{context}.<key>", strict_safe_int=strict_safe_int
+                )
+            _validate_envelope_values(
+                v, context=f"{context}.{k}", strict_safe_int=strict_safe_int
+            )
         return
     if isinstance(value, (list, tuple)):
         for i, item in enumerate(value):
-            _validate_safe_ints(item, context=f"{context}[{i}]")
+            _validate_envelope_values(
+                item, context=f"{context}[{i}]", strict_safe_int=strict_safe_int
+            )
 
 
 def canonical_json_bytes(
@@ -54,11 +72,13 @@ def canonical_json_bytes(
 ) -> bytes:
     """Serialize ``payload`` to canonical UTF-8 JSON bytes.
 
-    When ``strict_safe_int=True``, rejects integers outside ``±(2^53 - 1)`` so
-    hashes remain identical across Python and JavaScript verifiers.
+    Uses ``unitares_sdk.lease_plane.canonical`` (Unicode code-point key order,
+    matching the Elixir canonicalizer). When ``strict_safe_int=True``, rejects
+    integers outside ``±(2^53 - 1)`` for IEEE-754 JavaScript number safety;
+    keys above ``U+FFFF`` still sort by Unicode code point rather than UTF-16
+    code units.
     """
-    if strict_safe_int:
-        _validate_safe_ints(payload, context="payload")
+    _validate_envelope_values(payload, context="payload", strict_safe_int=strict_safe_int)
     return canonical_payload_bytes(payload)
 
 
@@ -66,8 +86,7 @@ def canonical_json_sha256(
     payload: Mapping[str, Any], *, strict_safe_int: bool = False
 ) -> str:
     """Return lowercase-hex SHA-256 of canonical JSON bytes."""
-    if strict_safe_int:
-        _validate_safe_ints(payload, context="payload")
+    _validate_envelope_values(payload, context="payload", strict_safe_int=strict_safe_int)
     return canonical_payload_sha256(payload)
 
 

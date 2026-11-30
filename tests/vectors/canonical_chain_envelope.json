@@ -1,5 +1,5 @@
 {
-  "description": "Canonical JSON and hash-chain commitment vectors matching countersign.trail.v1 (Watcher trail records 1..3).",
+  "description": "Canonical JSON and hash-chain regression vectors for countersign.trail.v1 framing (Watcher trail records 1..3).",
   "domain": "countersign.trail.v1",
   "header": {
     "agent_uuid": "907e3195-c649-49db-b753-1edc1a105f33",
