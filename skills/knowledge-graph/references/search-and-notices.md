@@ -111,8 +111,9 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
   differ by a day near midnight). Durable/permanent entries and `insight` rows
   receive a neutral verification reminder rather than "still open."
   `system_version` is store-time provenance, not a staleness signal. Lean
-  digests carry `last_activity_days` and explain it once in
-  `state_summary.staleness_note`.
+  digests pair `last_activity_days` with `last_written_on`, the UTC calendar date
+  of the same write. Tag and status edits count as writes. Check the evidence
+  for the date someone last verified a claim.
 - **Cleanup scope**: `knowledge(action="cleanup")` has no domain or tag scope
   and does not score staleness (`audit` does). With `dry_run=false`, it
   canonicalizes tags on open rows, archives `ephemeral`-tagged rows after 7
@@ -127,7 +128,7 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
   (`knowledge(action="details", discovery_id=..., offset=0, length=2000)`).
   Imported digests carry `imported_memory` with `trust="unreviewed"` and
   `age_days` (`age_basis="created_at"`, not source age or review proof; routine
-  sync does not rejuvenate it).
+  sync does not rejuvenate it). `record_created_on` gives the UTC creation date of the KG row.
 - **Appended `resolution_notes` offsets**: search, agent-scoped `get`, and
   `details` report `resolution_notes` (`source="details_text"`, `count`,
   `first_offset`, `latest_offset` in character offsets computed before previews
@@ -135,7 +136,10 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
   blocks. Open the latest block with `offset=<latest_offset>` or history from
   `first_offset`. Locations are parsed from authored text, not authenticated
   receipts: "latest" is text order, not authority, and replacing `details` moves
-  offsets.
+  offsets. When space permits, a search digest shows `latest_note_preview` for
+  a native finding. Open the note to read the surrounding evidence. For recent
+  findings, `discovery_retrieval_options.recent_by_tag` explains how to repeat
+  the search with a visible topic tag and newest-first ordering.
 - **Response chains**: `knowledge(action="details", include_response_chain=true)`
   returns the typed response chain on AGE and PostgreSQL, bounded by `max_chain_depth`
   (default 10, max 32), `response_chain_limit` (default 100, max 200), and

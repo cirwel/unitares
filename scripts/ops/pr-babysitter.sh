@@ -1183,6 +1183,26 @@ arm_subject_issue() {  # <pr> <pr-json> -> legacy_signed or changed; fails when 
 }
 # Re-runs GitHub refused to start: "<pr> <head-sha>" per refused tick.
 RERUNS_FILE="$STATE_FILE.reruns"
+RETRIED_HEADS_FILE="$STATE_FILE.retried"
+record_retried_head() {  # <pr> <head>
+  local tmp
+  [ "$DRY_RUN" = "1" ] && return 0
+  mkdir -p "$(dirname "$RETRIED_HEADS_FILE")" || return 1
+  tmp="$RETRIED_HEADS_FILE.tmp.$$"
+  { [ ! -f "$RETRIED_HEADS_FILE" ] || awk -v n="$1" '$1 != n' "$RETRIED_HEADS_FILE"; echo "$1 $2"; } >"$tmp" \
+    && mv "$tmp" "$RETRIED_HEADS_FILE"
+}
+retried_head() {  # <pr> -> head-sha recorded when merge-retried was applied, or empty
+  [ -f "$RETRIED_HEADS_FILE" ] || return 0
+  awk -v n="$1" '$1 == n { h = $2 } END { if (h != "") print h }' "$RETRIED_HEADS_FILE"
+}
+clear_retried_head() {  # <pr>
+  local tmp
+  [ "$DRY_RUN" = "1" ] && return 0
+  [ -f "$RETRIED_HEADS_FILE" ] || return 0
+  tmp="$RETRIED_HEADS_FILE.tmp.$$"
+  awk -v n="$1" '$1 != n' "$RETRIED_HEADS_FILE" >"$tmp" && mv "$tmp" "$RETRIED_HEADS_FILE"
+}
 record_refused_rerun() {  # <pr> <head>
   [ "$DRY_RUN" = "1" ] && return 0
   mkdir -p "$(dirname "$RERUNS_FILE")" && echo "$1 $2" >>"$RERUNS_FILE"
@@ -1624,12 +1644,33 @@ while read -r labelled_at n head; do
   fi
 
   failed=$(q 'failed | length' <<<"$pr")
-  if [ "$failed" -gt 0 ] && [ "$(jq -r .mergeStateStatus <<<"$pr")" != "BEHIND" ]; then
-    # A BEHIND PR is armed anyway: GitHub re-runs everything on the fresh base.
+  has_retried=0
+  if jq -e --arg l "$RETRIED_LABEL" 'any(.labels[]?; .name == $l)' <<<"$pr" >/dev/null; then
+    has_retried=1
+  fi
+  if [ "$has_retried" -eq 1 ]; then
+    prev_retried=$(retried_head "$n")
+    if [ -n "$prev_retried" ] && [ "$prev_retried" != "$head" ]; then
+      log "#$n: clearing stale $RETRIED_LABEL from prior head ${prev_retried:0:8}"
+      if act gh pr edit "$n" -R "$REPO" --remove-label "$RETRIED_LABEL"; then
+        clear_retried_head "$n"
+        has_retried=0
+      else
+        log "#$n: could not remove stale $RETRIED_LABEL; skipped"
+        continue
+      fi
+    elif [ -z "$prev_retried" ] && [ "$failed" -gt 0 ]; then
+      record_retried_head "$n" "$head" || log "#$n could not record retried head ($RETRIED_HEADS_FILE)"
+    fi
+  fi
+  if [ "$failed" -gt 0 ] && { [ "$(jq -r .mergeStateStatus <<<"$pr")" != "BEHIND" ] || [ "$has_retried" -eq 1 ]; }; then
+    # An unretried BEHIND PR is updated onto the fresh base first; once its
+    # retry is spent on this head (or an unrecorded pre-existing label) and
+    # checks still fail, base moves no longer re-update it.
     if [ "$(q 'pending | length' <<<"$pr")" -gt 0 ]; then
       continue  # its run is still going; failed jobs can be re-run once it ends
     fi
-    if jq -e --arg l "$RETRIED_LABEL" 'any(.labels[]?; .name == $l)' <<<"$pr" >/dev/null; then
+    if [ "$has_retried" -eq 1 ]; then
       if [ "$(refused_reruns "$n" "$head")" -ge "$RERUN_TRIES" ]; then
         log "#$n: GitHub would not re-run its failed checks on ${head:0:8}; skipped until $RETRIED_LABEL is removed"
         continue
@@ -1649,6 +1690,7 @@ while read -r labelled_at n head; do
     # Mark first: if the marker cannot be applied, re-running would repeat forever.
     act gh pr edit "$n" -R "$REPO" --add-label "$RETRIED_LABEL" \
       || { log "#$n could not apply $RETRIED_LABEL; not re-running"; continue; }
+    record_retried_head "$n" "$head" || log "#$n could not record retried head ($RETRIED_HEADS_FILE)"
     started=0
     for run in $runs; do
       if out=$(act gh run rerun "$run" --failed -R "$REPO" 2>&1); then
@@ -1670,6 +1712,7 @@ while read -r labelled_at n head; do
         log "#$n: no re-run started in $tries tries on ${head:0:8}; leaving $RETRIED_LABEL on"
         notify "$n" rerun-refused "$head" "skipped: GitHub would not re-run $(q -r 'failed | map(.name // .context) | unique | join(", ")' <<<"$pr") ($tries tries on this head). Re-run or fix it by hand, then remove the \`$RETRIED_LABEL\` label."
       elif act gh pr edit "$n" -R "$REPO" --remove-label "$RETRIED_LABEL"; then
+        clear_retried_head "$n" || true
         log "#$n: no re-run started; retry not spent ($tries of $RERUN_TRIES)"
       else
         log "#$n: no re-run started, and $RETRIED_LABEL could not be removed; remove it by hand to retry"
@@ -1678,6 +1721,11 @@ while read -r labelled_at n head; do
       log "#$n: $failed failing check(s); re-ran $started run(s) once"
     fi
     continue
+  elif [ "$failed" -eq 0 ] && [ "$has_retried" -eq 1 ] && [ "$(q 'pending | length' <<<"$pr")" -eq 0 ]; then
+    log "#$n: checks passed; clearing stale $RETRIED_LABEL"
+    act gh pr edit "$n" -R "$REPO" --remove-label "$RETRIED_LABEL" \
+      && { clear_retried_head "$n" || true; } \
+      || log "#$n: could not remove $RETRIED_LABEL; retried next tick"
   fi
 
   # A delegated sensitive PR needs `review` to have passed, stated here and
