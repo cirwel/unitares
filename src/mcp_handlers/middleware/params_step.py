@@ -79,6 +79,16 @@ _EXPLICIT_TARGET_CALLS = call_set(
 )
 EXPLICIT_TARGET_CALLS = _EXPLICIT_TARGET_CALLS
 
+# Tools that settle the caller's identity themselves, so the session-bound id
+# is never written into their agent_id. bind_session resolves its own target.
+# use_tool forwards only the identity keys the caller put on the outer call
+# (tool_introspection.merge_use_tool_outer_identity): writing bound_id there
+# would turn a session binding into an explicit outer agent_id argument.
+_SELF_RESOLVING_IDENTITY_CALLS = call_set(
+    "inject_identity.self_resolving",
+    tools={"bind_session", "use_tool"},
+)
+
 
 def treats_agent_id_as_filter_or_target(
     canonical_name: str, arguments: Dict[str, Any]
@@ -337,14 +347,9 @@ async def inject_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
                     f"browsable={is_browsable}, "
                     f"bound_id={bound_id[:8] if bound_id else None}..."
                 )
-                # bind_session handles its own identity resolution, and use_tool
-                # forwards only caller-supplied outer identity keys to its target —
-                # injecting bound_id onto use_tool would disguise a session binding
-                # as an explicit outer agent_id argument.
-                identity_internal_tools = {"bind_session", "use_tool"}
                 if (
                     not is_browsable
-                    and name not in identity_internal_tools
+                    and not _SELF_RESOLVING_IDENTITY_CALLS.matches(name, arguments)
                     and not _EXPLICIT_TARGET_CALLS.matches(name, arguments)
                 ):
                     arguments["agent_id"] = bound_id

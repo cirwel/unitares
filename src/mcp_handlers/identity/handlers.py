@@ -646,6 +646,47 @@ def _label_write_allowed(agent_uuid: Optional[str]) -> bool:
     return allowed
 
 
+async def _recorded_identity_model_type(agent_uuid: str) -> Optional[str]:
+    """The model_type an identity was onboarded with, from its durable record.
+
+    Best-effort: None when the record or the field is missing or the read
+    fails, and the caller then pins without a model scope, as before.
+    """
+    try:
+        record = await get_db().get_identity(agent_uuid)
+    except Exception as e:
+        logger.debug(f"[BIND_SESSION] model_type lookup skipped: {e}")
+        return None
+    metadata = getattr(record, "metadata", None)
+    if not isinstance(metadata, dict):
+        return None
+    value = metadata.get("model_type")
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _onboard_key_source(derived_source: Optional[str], arguments: Dict[str, Any]) -> Optional[str]:
+    """The source of the onboard's base key, seen through a REST injection.
+
+    The REST route copies the current onboard pin into ``client_session_id``
+    when the caller sent no session of its own, and flags the value as
+    transport-injected with the source it came from. Deriving again here then
+    reports ``explicit_client_session_id``, which would let a fresh onboard
+    reuse the pinned agent's key as its thread seed and skip moving the pin.
+    The pin's own source is what this onboard actually stands on.
+    """
+    try:
+        from ..context import get_csid_injected_source, get_csid_transport_injected
+        if (
+            arguments.get("client_session_id")
+            and get_csid_transport_injected()
+            and get_csid_injected_source() == "pinned_onboard_session"
+        ):
+            return "pinned_onboard_session"
+    except Exception:
+        pass
+    return derived_source
+
+
 async def _choose_fresh_persist_session_key(session_key: str, agent_uuid: str) -> str:
     """Select the session key to persist for a newly created identity (#2707).
 
@@ -1906,15 +1947,12 @@ async def handle_bind_session(arguments: Dict[str, Any]) -> Sequence[TextContent
     mcp_session_key, mcp_key_source = await derive_session_key_with_source(
         signals, stamp=False
     )
-    if (
-        mcp_key_source == "pinned_onboard_session"
-        and signals is not None
-        and signals.oauth_client_id
-    ):
+    _bind_oauth_client_id = getattr(signals, "oauth_client_id", None)
+    if mcp_key_source == "pinned_onboard_session" and _bind_oauth_client_id:
         # Step 5 checks any live OAuth onboard pin before returning
         # signals.oauth_client_id; for bind_session the transport slot being
         # rebound is the OAuth connector itself, not another chat's pinned CSID.
-        mcp_session_key = signals.oauth_client_id
+        mcp_session_key = _bind_oauth_client_id
         mcp_key_source = "oauth_client_id"
 
     # Resolve the agent from the provided client_session_id
@@ -2010,14 +2048,23 @@ async def handle_bind_session(arguments: Dict[str, Any]) -> Sequence[TextContent
         # onboard pin rather than overwriting the initial oauth:<client> session
         # slot (which stays conflict-guarded as the Redis-less non-strict fallback
         # for the first minter; strict mode refuses un-keyed oauth:<client> writes).
+        #
+        # The pin is written under the same scope the target's onboard wrote:
+        # a later call that names its model_type looks up the model-scoped pin
+        # first, so refreshing only the unscoped pin would leave that call on
+        # whichever chat onboarded last. A resumed identity result does not
+        # carry model_type, so it is read from the identity record.
         from .shared import make_client_session_id
+        _target_model_type = target_identity.get("model_type")
+        if not _target_model_type:
+            _target_model_type = await _recorded_identity_model_type(target_uuid)
         _pinned_ok = await set_onboard_pin(
             mcp_session_key,
             target_uuid,
             make_client_session_id(target_uuid),
-            client_hint=signals.client_hint if signals else None,
-            model_type=target_identity.get("model_type"),
-            user_agent=signals.user_agent if signals else None,
+            client_hint=getattr(signals, "client_hint", None),
+            model_type=_target_model_type,
+            user_agent=getattr(signals, "user_agent", None),
         )
         if not _pinned_ok:
             rebind_refused = "pin_store_unavailable"
@@ -2642,7 +2689,9 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     from ..context import get_session_resolution_source, get_session_signals
     signals = get_session_signals()
     base_session_key = await derive_session_key(signals, arguments)
-    _derived_source = get_session_resolution_source()
+    _derived_source = _onboard_key_source(
+        get_session_resolution_source(), arguments
+    )
     raw_client_session_id = arguments.get("client_session_id")
     anchor_candidates = [raw_client_session_id_arg, raw_client_session_id]
     orchestrated_thread_anchor = (

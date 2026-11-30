@@ -871,15 +871,21 @@ def merge_use_tool_outer_identity(
     outer_arguments: Dict[str, Any],
     *,
     csid_transport_injected: bool = False,
+    forward_client_session_id: bool = True,
 ) -> tuple[Dict[str, Any], Optional[Sequence[TextContent]]]:
     """Forward caller-supplied top-level identity fields from ``use_tool`` to ``nested``.
 
+    - An explicit nested ``client_session_id``, including an explicit empty
+      one, wins over the outer value; that is the established ``use_tool``
+      session contract (tests/test_use_tool.py).
     - Rejects ambiguous calls where outer and inner both provide non-empty,
-      differing values for the same caller-supplied identity key (never echoing
-      raw ``continuity_token`` secrets).
+      differing ``continuity_token`` or ``agent_id`` values (never echoing raw
+      ``continuity_token`` secrets).
     - Skips copying outer ``client_session_id`` when ``csid_transport_injected``
       is True so REST's transport-injected session continues through context
-      without being laundered into explicit caller proof.
+      without being laundered into explicit caller proof, and when
+      ``forward_client_session_id`` is False because the active transport's
+      re-entry decides session provenance itself.
     - Never copies outer ``agent_id`` onto browse/filter or operator-target
       calls where an omitted ``agent_id`` means "all authors" or where
       ``agent_id`` names another agent to act upon.
@@ -890,7 +896,11 @@ def merge_use_tool_outer_identity(
     canonical, _ = resolve_tool_alias(target_name)
 
     for key in ("client_session_id", "continuity_token", "agent_id"):
-        if key == "client_session_id" and csid_transport_injected:
+        if key == "client_session_id" and (
+            csid_transport_injected
+            or not forward_client_session_id
+            or key in merged
+        ):
             continue
         if key == "agent_id" and _target_treats_agent_id_as_filter_or_target(target_name, merged):
             continue
@@ -964,19 +974,22 @@ async def handle_use_tool(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     )
     from src.services.tool_usage_recorder import entered_via
 
+    # The active transport owns re-entry. This preserves MCP session proof and
+    # Wave 3a routing, REST target-specific prebinding, and stdio activity plus
+    # telemetry behavior instead of approximating them in this handler. A real
+    # transport decides session provenance itself, so the outer
+    # client_session_id is forwarded here only on the local fallback below.
+    invoker = get_nested_tool_invoker()
     nested, conflict_error = merge_use_tool_outer_identity(
         target,
         nested,
         arguments,
         csid_transport_injected=get_csid_transport_injected(),
+        forward_client_session_id=invoker is None,
     )
     if conflict_error is not None:
         return conflict_error
 
-    # The active transport owns re-entry. This preserves MCP session proof and
-    # Wave 3a routing, REST target-specific prebinding, and stdio activity plus
-    # telemetry behavior instead of approximating them in this handler.
-    invoker = get_nested_tool_invoker()
     if invoker is not None:
         # The target's row is the only one this call writes; mark it so a
         # gateway call is distinguishable from a direct one.

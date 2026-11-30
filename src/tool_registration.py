@@ -603,7 +603,6 @@ async def _invoke_mcp_nested_tool(
     a nested target.
     """
     from src.mcp_handlers.context import (
-        get_csid_transport_injected,
         reset_csid_transport_injected,
         set_csid_transport_injected,
     )
@@ -611,16 +610,21 @@ async def _invoke_mcp_nested_tool(
         merge_use_tool_outer_identity,
     )
 
-    inherited_injected = get_csid_transport_injected()
+    # ``use_tool`` itself is not session-injected, so every outer identity key
+    # reached these arguments only because the caller sent it. It is caller
+    # input and behaves exactly as if it had appeared on a directly named
+    # target, which is why the flag starts down, as the typed wrapper sets it
+    # on every direct call. An explicit nested client_session_id, including an
+    # explicit empty one, wins.
     nested, conflict_error = merge_use_tool_outer_identity(
         tool_name,
         dict(arguments or {}),
         dict(outer_arguments or {}),
-        csid_transport_injected=inherited_injected,
+        csid_transport_injected=False,
     )
     if conflict_error is not None:
         return json.loads(conflict_error[0].text)
-    csid_token = set_csid_transport_injected(inherited_injected)
+    csid_token = set_csid_transport_injected(False)
     try:
         return await get_tool_wrapper(tool_name)(**nested)
     finally:

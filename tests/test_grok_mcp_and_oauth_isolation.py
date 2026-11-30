@@ -19,6 +19,7 @@ Covers:
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import sys
@@ -581,14 +582,11 @@ async def test_nonstrict_stateless_oauth_followup_writes_do_not_fragment_identit
     assert pinned_strict["strict_gate"] == "refused_strict"
 
 
-@pytest.mark.asyncio
-async def test_live_redis_same_model_oauth_chats_rotate_pin_and_never_share_threads(
-    monkeypatch,
-):
-    """Regression test for Claude Round-2 [P1]: with live Redis, repeated
-    same-model start_session(force_new=true) calls on one OAuth connector must
-    rotate the onboard pin to each newer chat AND assign distinct thread_ids
-    (even when derive_session_key hits the prior chat's pin)."""
+@contextlib.asynccontextmanager
+async def _live_oauth_pin_env(monkeypatch, oauth_client_id: str):
+    """One OAuth connector behind a generic gateway UA, with an in-memory
+    Redis and identity store, so onboard pins, bind_session and follow-up
+    resolution run through the real setters, derivation and lookups."""
     import src.continuity_secret as continuity_secret
     from src.mcp_handlers.identity import handlers
     from src.mcp_handlers.identity import persistence as id_persistence
@@ -716,48 +714,142 @@ async def test_live_redis_same_model_oauth_chats_rotate_pin_and_never_share_thre
              patch.object(handlers, "_finalize_onboard_lineage", AsyncMock(return_value=(None, "no_lineage_declared"))), \
              patch.object(handlers, "_stamp_default_tags_on_onboard", AsyncMock(return_value=["ephemeral"])), \
              patch.object(handlers, "_get_recorded_onboard_provenance", AsyncMock(return_value=(None, None))):
-            seen_threads: list[str] = []
-            onboarded_chats: list[tuple[str, str]] = []
-            for idx in range(3):
-                r = await handlers.handle_onboard_v2(
-                    {"force_new": True, "model_type": "grok-4"}
-                )
-                p = json.loads(r[0].text)
-                uid = p["uuid"]
-                onboarded_chats.append((uid, p["client_session_id"]))
-                seen_threads.append(agents_by_uuid[uid]["thread_id"])
-
-                # Clear sticky cache so follow-up stateless call must resolve via live Redis pin!
-                identity_step._transport_identity_cache.clear()
-                _, _, ctx = await identity_step.resolve_identity(
-                    "process_agent_update",
-                    {"response_text": f"chat {idx}"},
-                    DispatchContext(),
-                )
-                assert ctx.bound_agent_id == uid, f"chat {idx} pin failed to rotate to {uid}"
-
-            assert len(set(seen_threads)) == 3, f"threads collided across same-model chats: {seen_threads}"
-
-            # Chat 1 calling bind_session(client_session_id=csid_1) while Chat 2 holds the live
-            # OAuth pin must succeed via TTL-bounded pin refresh WITHOUT overwriting the durable
-            # oauth:<client> session row!
-            uid_0, _ = onboarded_chats[0]
-            uid_1, csid_1 = onboarded_chats[1]
-            bind_res = await handlers.handle_bind_session(
-                {"client_session_id": csid_1, "resume": True}
+            yield SimpleNamespace(
+                handlers=handlers,
+                identity_step=identity_step,
+                DispatchContext=DispatchContext,
+                redis=fake_redis,
+                agents_by_uuid=agents_by_uuid,
+                identities_by_uuid=identities_by_uuid,
+                sessions_by_key=sessions_by_key,
             )
-            bind_payload = json.loads(bind_res[0].text)
-            assert bind_payload["bound"] is True, bind_payload
-            assert bind_payload.get("rebind_refused") is None
-            assert sessions_by_key["oauth:grok-live-pin-test"].agent_id == uid_0
-
-            identity_step._transport_identity_cache.clear()
-            _, _, rebound_ctx = await identity_step.resolve_identity(
-                "process_agent_update",
-                {"response_text": "chat 1 after bind_session"},
-                DispatchContext(),
-            )
-            assert rebound_ctx.bound_agent_id == uid_1
     finally:
         reset_csid_transport_injected(csid_tok)
         reset_session_signals(sig_tok)
+
+
+async def _onboard(env, arguments: dict) -> dict:
+    result = await env.handlers.handle_onboard_v2(dict(arguments))
+    return json.loads(result[0].text)
+
+
+async def _next_call_agent(env, arguments: dict) -> str:
+    """Who an argument-light follow-up resolves to, with the sticky cache
+    cleared so the call has to go through the live pin."""
+    env.identity_step._transport_identity_cache.clear()
+    _, _, ctx = await env.identity_step.resolve_identity(
+        "process_agent_update", dict(arguments), env.DispatchContext()
+    )
+    return ctx.bound_agent_id
+
+
+@pytest.mark.asyncio
+async def test_live_redis_same_model_oauth_chats_rotate_pin_and_never_share_threads(
+    monkeypatch,
+):
+    """Regression test for Claude Round-2 [P1]: with live Redis, repeated
+    same-model start_session(force_new=true) calls on one OAuth connector must
+    rotate the onboard pin to each newer chat AND assign distinct thread_ids
+    (even when derive_session_key hits the prior chat's pin)."""
+    async with _live_oauth_pin_env(monkeypatch, "oauth:grok-live-pin-test") as env:
+        seen_threads: list[str] = []
+        onboarded_chats: list[tuple[str, str]] = []
+        for idx in range(3):
+            r = await env.handlers.handle_onboard_v2(
+                {"force_new": True, "model_type": "grok-4"}
+            )
+            p = json.loads(r[0].text)
+            uid = p["uuid"]
+            onboarded_chats.append((uid, p["client_session_id"]))
+            seen_threads.append(env.agents_by_uuid[uid]["thread_id"])
+
+            # Clear sticky cache so follow-up stateless call must resolve via live Redis pin!
+            env.identity_step._transport_identity_cache.clear()
+            _, _, ctx = await env.identity_step.resolve_identity(
+                "process_agent_update",
+                {"response_text": f"chat {idx}"},
+                env.DispatchContext(),
+            )
+            assert ctx.bound_agent_id == uid, f"chat {idx} pin failed to rotate to {uid}"
+
+        assert len(set(seen_threads)) == 3, f"threads collided across same-model chats: {seen_threads}"
+
+        # Chat 1 calling bind_session(client_session_id=csid_1) while Chat 2 holds the live
+        # OAuth pin must succeed via TTL-bounded pin refresh WITHOUT overwriting the durable
+        # oauth:<client> session row!
+        uid_0, _ = onboarded_chats[0]
+        uid_1, csid_1 = onboarded_chats[1]
+        bind_res = await env.handlers.handle_bind_session(
+            {"client_session_id": csid_1, "resume": True}
+        )
+        bind_payload = json.loads(bind_res[0].text)
+        assert bind_payload["bound"] is True, bind_payload
+        assert bind_payload.get("rebind_refused") is None
+        assert env.sessions_by_key["oauth:grok-live-pin-test"].agent_id == uid_0
+
+        env.identity_step._transport_identity_cache.clear()
+        _, _, rebound_ctx = await env.identity_step.resolve_identity(
+            "process_agent_update",
+            {"response_text": "chat 1 after bind_session"},
+            env.DispatchContext(),
+        )
+        assert rebound_ctx.bound_agent_id == uid_1
+
+
+@pytest.mark.asyncio
+async def test_bind_session_moves_the_model_scoped_oauth_pin_to_its_target(monkeypatch):
+    """Codex [P1] on 05459500a: chats A and B onboard with model_type="grok-4"
+    through one OAuth connector, so each onboard pins the model-scoped key as
+    well as the unscoped one. Binding back to A must move the pin a call that
+    names its model looks up first; refreshing only the unscoped pin left that
+    call, and its non-strict writes, on B while bind_session reported bound."""
+    async with _live_oauth_pin_env(monkeypatch, "oauth:grok-scoped-bind-test") as env:
+        chat_a = await _onboard(env, {"force_new": True, "model_type": "grok-4"})
+        chat_b = await _onboard(env, {"force_new": True, "model_type": "grok-4"})
+        assert await _next_call_agent(env, {"model_type": "grok-4"}) == chat_b["uuid"]
+
+        bound = json.loads((await env.handlers.handle_bind_session(
+            {"client_session_id": chat_a["client_session_id"], "resume": True}
+        ))[0].text)
+        assert bound["bound"] is True, bound
+
+        assert await _next_call_agent(
+            env, {"response_text": "after bind", "model_type": "grok-4"}
+        ) == chat_a["uuid"]
+        assert await _next_call_agent(env, {"response_text": "after bind"}) == chat_a["uuid"]
+
+
+@pytest.mark.asyncio
+async def test_rest_injected_pin_does_not_carry_a_fresh_onboard_onto_the_pinned_thread(
+    monkeypatch,
+):
+    """Codex [P1] on 05459500a: for a stateless REST caller the route copies
+    the live onboard pin into client_session_id, flagged transport-injected
+    with the pin's source. A fresh onboard must still get its own thread and
+    take the pin, so argument-less follow-ups reach the new agent rather than
+    the one onboarded before it."""
+    from src.mcp_handlers.context import (
+        reset_csid_injected_source,
+        set_csid_injected_source,
+    )
+
+    async with _live_oauth_pin_env(monkeypatch, "oauth:grok-rest-pin-test") as env:
+        first = await _onboard(env, {"force_new": True})
+        first_thread = env.agents_by_uuid[first["uuid"]]["thread_id"]
+
+        # What http_routes/tools._inject_http_client_session leaves behind
+        # when the request carried no session of its own and the pin answered.
+        injected = set_csid_transport_injected(True)
+        source = set_csid_injected_source("pinned_onboard_session")
+        try:
+            second = await _onboard(
+                env,
+                {"force_new": True, "client_session_id": first["client_session_id"]},
+            )
+        finally:
+            reset_csid_injected_source(source)
+            reset_csid_transport_injected(injected)
+
+        assert second["uuid"] != first["uuid"]
+        assert env.agents_by_uuid[second["uuid"]]["thread_id"] != first_thread
+        assert await _next_call_agent(env, {"response_text": "follow-up"}) == second["uuid"]
