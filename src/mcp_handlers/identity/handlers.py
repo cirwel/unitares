@@ -2340,11 +2340,13 @@ def _build_tool_mode_info(verbose: bool):
     tool_mode_info = None
     if verbose:
         try:
-            from src.tool_modes import TOOL_MODE, advertised_tool_names_full, get_tools_for_mode
+            from src.tool_mode_listing import effective_tool_mode
+            from src.tool_modes import advertised_tool_names_full, get_tools_for_mode
+            active_mode = effective_tool_mode()
             all_tools = advertised_tool_names_full()
-            mode_tools = get_tools_for_mode(TOOL_MODE)
+            mode_tools = get_tools_for_mode(active_mode)
             tool_mode_info = {
-                "current_mode": TOOL_MODE,
+                "current_mode": active_mode,
                 "visible_tools": len(mode_tools),
                 "total_tools": len(all_tools),
                 "available_modes": ["progressive", "full"],
