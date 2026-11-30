@@ -648,25 +648,27 @@ def _label_write_allowed(agent_uuid: Optional[str]) -> bool:
 
 async def _recorded_identity_pin_scope(
     agent_uuid: str,
-) -> tuple[Optional[str], Optional[str]]:
-    """The ``(model_type, client_hint)`` an identity was onboarded with, from its durable record.
+) -> tuple[Optional[str], Optional[str], bool]:
+    """The ``(model_type, client_hint, ok)`` an identity was onboarded with.
 
-    Best-effort: returns ``(None, None)`` when the record or fields are missing
-    or the read fails, and the caller falls back to transport signals.
+    ``ok`` is True only when the durable identity record's metadata dict was
+    read cleanly; on a database failure or missing metadata record ``ok`` is
+    False so OAuth ``bind_session`` fails closed rather than refreshing only an
+    unscoped pin and leaving a sibling chat's scoped pin active.
     """
     try:
         record = await get_db().get_identity(agent_uuid)
     except Exception as e:
-        logger.debug(f"[BIND_SESSION] pin scope lookup skipped: {e}")
-        return None, None
+        logger.warning(f"[BIND_SESSION] pin scope lookup failed: {e}")
+        return None, None, False
     metadata = getattr(record, "metadata", None)
     if not isinstance(metadata, dict):
-        return None, None
+        return None, None, False
     raw_model = metadata.get("model_type")
     raw_hint = metadata.get("client_hint")
     model_val = raw_model if isinstance(raw_model, str) and raw_model.strip() else None
     hint_val = raw_hint if isinstance(raw_hint, str) and raw_hint.strip() else None
-    return model_val, hint_val
+    return model_val, hint_val, True
 
 
 def _onboard_key_source(derived_source: Optional[str], arguments: Dict[str, Any]) -> Optional[str]:
@@ -2062,23 +2064,26 @@ async def handle_bind_session(arguments: Dict[str, Any]) -> Sequence[TextContent
         # whichever chat onboarded last. A resumed identity result does not
         # carry model_type, so it is read from the identity record.
         from .shared import make_client_session_id
-        _recorded_model, _recorded_hint = await _recorded_identity_pin_scope(target_uuid)
-        _target_model_type = target_identity.get("model_type") or _recorded_model
-        _target_client_hint = (
-            target_identity.get("client_hint")
-            or _recorded_hint
-            or getattr(signals, "client_hint", None)
-        )
-        _pinned_ok = await set_onboard_pin(
-            mcp_session_key,
-            target_uuid,
-            make_client_session_id(target_uuid),
-            client_hint=_target_client_hint,
-            model_type=_target_model_type,
-            user_agent=getattr(signals, "user_agent", None),
-        )
-        if not _pinned_ok:
-            rebind_refused = "pin_store_unavailable"
+        _recorded_model, _recorded_hint, _scope_ok = await _recorded_identity_pin_scope(target_uuid)
+        if not _scope_ok and not ("model_type" in target_identity and "client_hint" in target_identity):
+            rebind_refused = "pin_scope_unavailable"
+        else:
+            _target_model_type = target_identity.get("model_type") or _recorded_model
+            _target_client_hint = (
+                target_identity.get("client_hint")
+                or _recorded_hint
+                or getattr(signals, "client_hint", None)
+            )
+            _pinned_ok = await set_onboard_pin(
+                mcp_session_key,
+                target_uuid,
+                make_client_session_id(target_uuid),
+                client_hint=_target_client_hint,
+                model_type=_target_model_type,
+                user_agent=getattr(signals, "user_agent", None),
+            )
+            if not _pinned_ok:
+                rebind_refused = "pin_store_unavailable"
     elif mcp_session_key:
         # The helper applies the same predicate itself (#2147), and the two
         # differ. The guard above is stricter on the agent's own stable id
@@ -2139,6 +2144,10 @@ async def handle_bind_session(arguments: Dict[str, Any]) -> Sequence[TextContent
             f"and shared OAuth connectors only rebind via TTL-bounded pins. Your identity is unchanged."
             if rebind_refused == "pin_store_unavailable"
             else f"Resolved agent '{target_label or target_agent_id}', but declined to "
+            f"bind this OAuth connector: the target agent's recorded pin scope could not be read, "
+            f"so scoped pins cannot be updated safely. Your identity is unchanged."
+            if rebind_refused == "pin_scope_unavailable"
+            else f"Resolved agent '{target_label or target_agent_id}', but declined to "
             f"bind this transport: the destination key resolved via "
             f"'{rebind_refused}', which is keyed on the User-Agent alone and can "
             f"belong to another caller. Your identity is unchanged."
@@ -2154,8 +2163,8 @@ async def handle_bind_session(arguments: Dict[str, Any]) -> Sequence[TextContent
                 "start_session, or a continuity_token bound to the agent."
                 if rebind_refused == "ownership_unproven"
                 else "Pass client_session_id directly on subsequent tool calls while "
-                "the Redis pin store is unavailable."
-                if rebind_refused == "pin_store_unavailable"
+                "the Redis pin store or identity pin-scope record is unavailable."
+                if rebind_refused in ("pin_store_unavailable", "pin_scope_unavailable")
                 else "Retry from a client that carries its own session identifier "
                 "(Mcp-Session-Id or X-Session-ID), or rebind out of band."
             ),

@@ -824,6 +824,22 @@ async def test_bind_session_moves_the_model_scoped_oauth_pin_to_its_target(monke
         ) == chat_a["uuid"]
         assert await _next_call_agent(env, {"response_text": "after bind"}) == chat_a["uuid"]
 
+        # Fail closed if the durable identity metadata lookup fails during bind_session:
+        # never report bound=True with only an unscoped pin updated!
+        with patch.object(
+            env.handlers,
+            "get_db",
+            return_value=SimpleNamespace(
+                get_identity=AsyncMock(side_effect=RuntimeError("db transient failure"))
+            ),
+        ):
+            refused = json.loads((await env.handlers.handle_bind_session(
+                {"client_session_id": chat_b["client_session_id"], "resume": True}
+            ))[0].text)
+        assert refused["bound"] is False, refused
+        assert refused["rebind_refused"] == "pin_scope_unavailable"
+        assert await _next_call_agent(env, {"response_text": "unchanged"}) == chat_a["uuid"]
+
 
 @pytest.mark.asyncio
 async def test_rest_injected_pin_does_not_carry_a_fresh_onboard_onto_the_pinned_thread(
