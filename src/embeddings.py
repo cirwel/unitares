@@ -132,8 +132,19 @@ class EmbeddingsService:
             def _load_model():
                 from sentence_transformers import SentenceTransformer
 
-                logger.info(f"Loading embedding model: {self.model_name} (key={self.model_key}, dim={self.dim})")
-                model = SentenceTransformer(self.model_name)
+                configured_device = os.getenv("UNITARES_EMBEDDING_DEVICE", "").strip()
+                if configured_device:
+                    logger.info(
+                        f"Loading embedding model: {self.model_name} "
+                        f"(key={self.model_key}, dim={self.dim}, device={configured_device})"
+                    )
+                    model = SentenceTransformer(self.model_name, device=configured_device)
+                else:
+                    logger.info(
+                        f"Loading embedding model: {self.model_name} "
+                        f"(key={self.model_key}, dim={self.dim})"
+                    )
+                    model = SentenceTransformer(self.model_name)
                 logger.info(f"Embedding model loaded: {self.model_name}")
                 return model
 
@@ -146,7 +157,11 @@ class EmbeddingsService:
         loop = asyncio.get_running_loop()
 
         def _encode():
-            embedding = model.encode(text, normalize_embeddings=True)
+            embedding = model.encode(
+                text,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            )
             return embedding.tolist()
 
         return await loop.run_in_executor(None, _encode)
@@ -164,7 +179,7 @@ class EmbeddingsService:
                 texts,
                 batch_size=batch_size,
                 normalize_embeddings=True,
-                show_progress_bar=len(texts) > 100
+                show_progress_bar=False,
             )
             return [emb.tolist() for emb in embeddings]
 

@@ -448,6 +448,14 @@ async def validate_params(name: str, arguments: Dict[str, Any], ctx) -> Any:
             arguments = validated_dict
         except ValidationError as e:
             dispatch_arguments.update(trusted_context)
+            from src.ledger_hygiene import schedule_bound_rejected_audit
+
+            schedule_bound_rejected_audit(
+                tool_name=name,
+                ctx=ctx,
+                error=e,
+                schema_model=schema_model,
+            )
             return [_format_pydantic_error(e, name)]
         except Exception as e:
             # Non-validation errors (import failure, etc.): log and continue with coerced dict
