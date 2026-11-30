@@ -37,6 +37,7 @@ from src.recall_telemetry import (
 )
 from ..support.llm_delegation import LOCAL_LLM_WAIT_BUFFER_S, synthesize_results
 from .mutation_helpers import _resolve_agent_display
+from .writer_line import compose_writer_line, load_writer_facts
 from .validation_helpers import _CLOSING_STATUSES, _optional_flag  # noqa: F401
 from src.logging_utils import get_logger
 
@@ -112,6 +113,7 @@ _LEAN_DISCOVERY_FIELDS = (
     # told a reader what a finding says but not who wrote it (#2386); the
     # envelope's digest budget decides how much of this survives.
     "by",
+    "writer",
     "_agent_id",
 )
 
@@ -1548,10 +1550,42 @@ def _exclude_search_labels(state: _KnowledgeSearchState) -> None:
     ]
 
 
+async def _bounded_writer_facts(
+    agent_ids: list, deadline: Optional[float],
+) -> Dict[str, Dict[str, str]]:
+    """``load_writer_facts`` within what is left of the search budget.
+
+    The writer line is display only, so it gets the same treatment as the
+    replacement-id lookup: an empty mapping when no time is left or the read
+    overruns, and the rows keep ``by`` and the write-time harness.
+    """
+    if deadline is None:
+        return await load_writer_facts(agent_ids)
+    budget = deadline - SUPERSESSION_LOOKUP_RESERVE_S - time.monotonic()
+    if budget <= 0:
+        logger.info("[KG_SEARCH] writer facts lookup skipped: search budget spent")
+        return {}
+    task = asyncio.create_task(load_writer_facts(agent_ids))
+    try:
+        done, _ = await asyncio.wait({task}, timeout=budget)
+    except asyncio.CancelledError:
+        _abandon_archived_cold_pass(task)
+        raise
+    if not done:
+        _abandon_archived_cold_pass(task)
+        logger.warning(
+            "[KG_SEARCH] writer facts lookup did not finish within %.1fs; "
+            "returning rows without identity-declared writer facts", budget,
+        )
+        return {}
+    return task.result()
+
+
 def _serialize_search_discoveries(
     state: _KnowledgeSearchState,
     *,
     include_details: bool,
+    writer_facts: Optional[Dict[str, Dict[str, str]]] = None,
 ) -> list[dict[str, Any]]:
     discoveries = []
     for document in state.results:
@@ -1564,7 +1598,13 @@ def _serialize_search_discoveries(
         # Summary-only searches are lists of leads. Expanded results promise
         # full inline content, so keep their original summary as well.
         summary = document.summary if include_details else _one_line(document.summary, limit=200)
-        item = {"by": display_name, "summary": summary}
+        item = {"by": display_name}
+        # `by` is usually an auto-minted harness#uuid8 label; the writer line
+        # says what that writer declared itself to be (writer_line.py).
+        writer = compose_writer_line(provenance, (writer_facts or {}).get(document.agent_id))
+        if writer:
+            item["writer"] = writer
+        item["summary"] = summary
         item["authority"] = assess_authority(document).to_dict()
         session_at_write = (provenance or {}).get("writer_session_id_at_write")
         if session_at_write:
