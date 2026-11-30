@@ -1,9 +1,13 @@
 # unitares-sdk
 
-Build your own Unitares resident agent. A resident is a long-running (or
-scheduled) process that checks in to governance, carries an EISV state
-vector, and participates in the shared knowledge graph. Vigil, Sentinel,
-and Chronicler are reference implementations.
+Python client and agent harness for [UNITARES](https://github.com/cirwel/unitares):
+identity binding, check-in receipts, shared memory, self-recovery, and
+lease-plane attestations for long-running AI agents. Use `GovernanceClient`
+(or `SyncGovernanceClient`) from any Python runtime, or subclass
+`GovernanceAgent` to run a **resident** — an operator-registered daemon or
+scheduled process whose identity survives restarts.
+[Sentinel](https://github.com/cirwel/unitares/blob/master/agents/sentinel/agent.py)
+is the shipped reference implementation.
 
 ## Install
 
@@ -138,8 +142,8 @@ Override these to extend behavior:
 | Hook | When | Signature | Return |
 |---|---|---|---|
 | `run_cycle(client)` | Each iteration. The only required override. | `(client) -> CycleResult \| None` | `CycleResult` or `None` |
-| `on_after_checkin(client, checkin_result, cycle_result)` | After each check-in, even on pause/reject. Use for EISV logging, coherence tracking, state writes that need the server response. | All three args typed via `unitares_sdk.models`. | `None` |
-| `on_verdict_pause(client, checkin_result, cycle_result)` | When the server returns a `pause` verdict. Use for self-recovery. | Same arg signature as `on_after_checkin` for consistency. | `True` to retry the check-in once; `False` to let `VerdictError` propagate. |
+| `on_after_checkin(client, checkin_result, cycle_result)` | After each check-in, even on pause/reject. Use for receipt or metric logging, state writes, and custom telemetry that needs the server response. | All three args typed via `unitares_sdk.models`. | `None` |
+| `on_verdict_pause(client, checkin_result, cycle_result)` | When the server returns a `pause` policy action (`verdict`). Use for self-recovery. | Same arg signature as `on_after_checkin` for consistency. | `True` to retry the check-in once; `False` to let `VerdictError` propagate. |
 
 Hook exceptions are logged and swallowed — a broken hook cannot take
 down a cycle. `asyncio.CancelledError` always propagates.
