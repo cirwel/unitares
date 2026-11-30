@@ -119,7 +119,10 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
   blocks. Open the latest block with `offset=<latest_offset>` or history from
   `first_offset`. Locations are parsed from authored text, not authenticated
   receipts: "latest" is text order, not authority, and replacing `details` moves
-  offsets.
+  offsets. When space permits, a search digest shows `latest_note_preview` for
+  a native finding. Open the note to read the surrounding evidence. For recent
+  findings, `discovery_retrieval_options.recent_by_tag` explains how to repeat
+  the search with a visible topic tag and newest-first ordering.
 - **Response chains**: `knowledge(action="details", include_response_chain=true)`
   returns the typed response chain on AGE and PostgreSQL, bounded by `max_chain_depth`
   (default 10, max 32), `response_chain_limit` (default 100, max 200), and
