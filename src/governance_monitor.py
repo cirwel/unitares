@@ -2226,7 +2226,22 @@ class UNITARESMonitor:
         if decision.get('sub_action') not in self._WARMUP_SUPPRESSIBLE_SUBACTIONS:
             return decision
         # CIRS resonance is accumulated real signal, never a cold-start artifact.
-        if decision.get('nearest_edge') == 'oscillation':
+        # Scope the provenance check strictly to cirs_block so a restored
+        # resonant state does not block warmup suppression of cold-ODE
+        # void_pause, coherence_pause, or basin_pause.
+        provenance = decision.get('hard_stop_provenance')
+        independent_stops = (
+            provenance.get('independent_hard_stops', ())
+            if isinstance(provenance, dict)
+            else ()
+        )
+        if (
+            decision.get('nearest_edge') == 'oscillation'
+            or (
+                decision.get('sub_action') == 'cirs_block'
+                and 'cirs_resonance' in independent_stops
+            )
+        ):
             return decision
         # Only trust the behavioral signal when its baseline is established AND
         # it independently judges the agent safe. Fresh/unbaselined behavioral
