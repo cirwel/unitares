@@ -151,9 +151,22 @@ def get_route(tool_name: str) -> Optional[str]:
     MCP tool call; if anything in this function becomes expensive the
     Wave-3a routing-table change has regressed the entire MCP surface,
     not just the Wave 3a handlers.
+
+    For ``list_tools``, an explicit per-request advertisement mode override
+    (e.g. ``/mcp/full/`` or ``?mode=full``) that differs from the process
+    ``TOOL_MODE`` falls back to the in-process Python handler because the
+    BEAM probe endpoint reflects only the process-level mode.
     """
     with _LOCK:
-        return _ROUTES.get(tool_name)
+        route = _ROUTES.get(tool_name)
+    if route is not None and tool_name == "list_tools":
+        from src import tool_modes
+        from src.tool_mode_listing import get_request_advertisement_mode
+
+        req_mode = get_request_advertisement_mode()
+        if req_mode is not None and req_mode != (tool_modes.TOOL_MODE or "full").lower():
+            return None
+    return route
 
 
 def set_route(tool_name: str, beam_url: str) -> None:
@@ -232,8 +245,7 @@ def is_routed(tool_name: str) -> bool:
     Equivalent to ``get_route(tool_name) is not None`` but explicit about
     the boolean intent at the call site.
     """
-    with _LOCK:
-        return tool_name in _ROUTES
+    return get_route(tool_name) is not None
 
 
 __all__ = [
