@@ -362,9 +362,10 @@ def require_agent_id(arguments: Dict[str, Any]) -> Tuple[str, Optional[TextConte
                 "No agent_id provided and no session-bound identity. "
                 "Call onboard(force_new=true) per v2 ontology — a fresh session "
                 "onboards fresh with no parent. Declare parent_agent_id only for a "
-                "real causal event: a dispatched subagent (spawn_reason='subagent') "
-                "or a handoff from an exited prior session (spawn_reason='explicit'); "
-                "declaring a live agent as parent is rejected. Resume by proof "
+                "real causal event: a dispatched child (spawn_reason='subagent' or "
+                "'dispatch') or a handoff from an exited prior session "
+                "(spawn_reason='explicit'); declaring a live agent as parent is "
+                "otherwise rejected. Resume by proof "
                 "requires identity(agent_uuid=X, continuity_token=Y) with both signals."
             )
         elif _partc_mode == "log":
@@ -586,7 +587,7 @@ def require_registered_agent(arguments: Dict[str, Any]) -> Tuple[str, Optional[T
                     "related_tools": ["onboard", "process_agent_update", "identity", "list_tools"],
                     "workflow": [
                         "1. Call start_session(force_new=true) — a fresh session onboards fresh with no parent",
-                        "   — per v2 ontology, fresh process-instances mint fresh identity; declare parent_agent_id only for a real spawn (spawn_reason='subagent') or a handoff from an exited session (spawn_reason='explicit'); declaring a live agent as parent is rejected",
+                        "   — per v2 ontology, fresh process-instances mint fresh identity; declare parent_agent_id only for a real spawn (spawn_reason='subagent' or 'dispatch') or a handoff from an exited session (spawn_reason='explicit'); declaring a live agent as parent is otherwise rejected",
                         "2. Save client_session_id from response",
                         f"3. Call {SET_DISPLAY_NAME_CALL} with that id to set a cosmetic label",
                         "4. Include client_session_id in all future calls within this process-instance",
