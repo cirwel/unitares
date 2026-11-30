@@ -1,7 +1,7 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-lifecycle",
-  "verified_at": "2026-11-30T05:22:41Z",
+  "verified_at": "2026-11-30T05:28:46Z",
   "verified_date": "2026-11-30",
   "verifier": "gemini-4-carbon-high (UNITARES e25692ea): re-read governance-lifecycle SKILL.md, references/identity-and-recovery.md, and references/tools-and-envelopes.md against updated handlers.py and tool_introspection.py; all claims hold",
   "source_digests": {
@@ -21,7 +21,7 @@
     "unitares/src/mcp_handlers/admin/handlers.py": "7f25c489f503ad22",
     "unitares/src/mcp_handlers/core.py": "4b908f81231708a4",
     "unitares/src/mcp_handlers/dialectic/handlers.py": "ea9e105273100b0f",
-    "unitares/src/mcp_handlers/identity/handlers.py": "593644a183c12324",
+    "unitares/src/mcp_handlers/identity/handlers.py": "12e91f09d7ed5987",
     "unitares/src/mcp_handlers/introspection/tool_introspection.py": "8840210c4e69f156",
     "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
     "unitares/src/mcp_handlers/lifecycle/self_recovery.py": "1ee178b6f547c2be",

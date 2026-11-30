@@ -816,6 +816,12 @@ async def test_bind_session_moves_the_model_scoped_oauth_pin_to_its_target(monke
         assert await _next_call_agent(
             env, {"response_text": "after bind", "model_type": "grok-4"}
         ) == chat_a["uuid"]
+        assert await _next_call_agent(
+            env, {"response_text": "after bind", "client_hint": "unknown"}
+        ) == chat_a["uuid"]
+        assert await _next_call_agent(
+            env, {"response_text": "after bind", "client_hint": "unknown", "model_type": "grok-4"}
+        ) == chat_a["uuid"]
         assert await _next_call_agent(env, {"response_text": "after bind"}) == chat_a["uuid"]
 
 

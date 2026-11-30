@@ -665,11 +665,7 @@ async def _recorded_identity_pin_scope(
     raw_model = metadata.get("model_type")
     raw_hint = metadata.get("client_hint")
     model_val = raw_model if isinstance(raw_model, str) and raw_model.strip() else None
-    hint_val = (
-        raw_hint
-        if isinstance(raw_hint, str) and raw_hint.strip() and raw_hint.strip() != "unknown"
-        else None
-    )
+    hint_val = raw_hint if isinstance(raw_hint, str) and raw_hint.strip() else None
     return model_val, hint_val
 
 
