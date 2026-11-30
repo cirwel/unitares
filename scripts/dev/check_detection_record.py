@@ -71,7 +71,8 @@ _VALID = {
         rf"^(?:operator|unknown|agent:{_UUID}|check:{_TOKEN}|external:(?!\s)[^\r\n`<>]{{1,100}})$", re.IGNORECASE),
     "detection-trigger": re.compile(r"^(?:unprompted|prompted|automated|unknown)$", re.IGNORECASE),
     "detected-at": re.compile(
-        r"^(?:unknown|\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?)$",
+        r"^(?:unknown|(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?"
+        r"(?:Z|[+-](\d{2}):?(\d{2}))?)?)$",
         re.IGNORECASE),
     "detection-record": re.compile(rf"^(?:none|unknown|{_TOKEN})$", re.IGNORECASE),
     "prompted-by": re.compile(rf"^(?:operator|unknown|agent:{_UUID})$", re.IGNORECASE),
@@ -144,6 +145,19 @@ def is_discovery_id(value: str) -> bool:
     return off_h is None or (int(off_h) <= 23 and int(off_m) <= 59)
 
 
+def _real_instant(value: str) -> bool:
+    """For a `Detected-at:` value that has the right shape: `unknown`, or a date and time on the calendar."""
+    match = _VALID["detected-at"].match(value)
+    if not match or match.group(1) is None:
+        return True
+    year, month, day, hour, minute, second, off_h, off_m = match.groups()
+    try:
+        datetime.datetime(int(year), int(month), int(day), int(hour or 0), int(minute or 0), int(second or 0))
+    except ValueError:
+        return False
+    return off_h is None or (int(off_h) <= 23 and int(off_m) <= 59)
+
+
 def finding_problems(body: str) -> list[str]:
     """What is wrong with the PR's finding lines; empty when they pass or there are none."""
     out: list[str] = []
@@ -176,7 +190,7 @@ def detection_problems(body: str) -> list[str]:
         key = name.lower()
         if key not in fields:
             out.append(f"missing `{name}:` ({_HINT[key]})")
-        elif not _VALID[key].match(fields[key]):
+        elif not _VALID[key].match(fields[key]) or (key == "detected-at" and not _real_instant(fields[key])):
             out.append(f"`{name}: {fields[key]}` is not {_HINT[key]}")
     if fields.get("detection-trigger", "").lower() == "prompted" and "prompted-by" not in fields:
         out.append(f"missing `Prompted-by:` ({_HINT['prompted-by']}), required when `Detection-trigger: prompted`")

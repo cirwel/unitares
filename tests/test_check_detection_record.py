@@ -53,6 +53,7 @@ def test_unknown_is_accepted_in_every_field():
     "Detected-by: external:a user report",
     "Detection-trigger: automated",
     "Detected-at: 2026-11-04T07:43:04Z",
+    "Detected-at: 2028-02-29 07:43+0100",
     "Detection-record: 2026-11-17T07:43:04.620488+00:00",
 ])
 def test_accepted_values(line):
@@ -66,6 +67,8 @@ def test_accepted_values(line):
     "Detected-by: agent:not-a-uuid",
     "Detection-trigger: someone asked",
     "Detected-at: last week",
+    "Detected-at: 2026-02-30",
+    "Detected-at: 2026-11-04T24:00Z",
     "Detection-record: two words",
     "Defect-in: `abc123`",
     "Detected-by: external:Reporter <reporter@example.org>",
