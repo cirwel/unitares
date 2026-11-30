@@ -1648,7 +1648,7 @@ while read -r labelled_at n head; do
   if jq -e --arg l "$RETRIED_LABEL" 'any(.labels[]?; .name == $l)' <<<"$pr" >/dev/null; then
     has_retried=1
   fi
-  if [ "$failed" -gt 0 ] && [ "$has_retried" -eq 1 ]; then
+  if [ "$has_retried" -eq 1 ]; then
     prev_retried=$(retried_head "$n")
     if [ -n "$prev_retried" ] && [ "$prev_retried" != "$head" ]; then
       log "#$n: clearing stale $RETRIED_LABEL from prior head ${prev_retried:0:8}"
@@ -1659,6 +1659,8 @@ while read -r labelled_at n head; do
         log "#$n: could not remove stale $RETRIED_LABEL; skipped"
         continue
       fi
+    elif [ -z "$prev_retried" ] && [ "$failed" -gt 0 ]; then
+      record_retried_head "$n" "$head" || log "#$n could not record retried head ($RETRIED_HEADS_FILE)"
     fi
   fi
   if [ "$failed" -gt 0 ] && { [ "$(jq -r .mergeStateStatus <<<"$pr")" != "BEHIND" ] || [ "$has_retried" -eq 1 ]; }; then
