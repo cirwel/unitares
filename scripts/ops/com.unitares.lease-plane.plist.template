@@ -56,6 +56,8 @@
         <string>__HOME__</string>
         <key>LANG</key>
         <string>en_US.UTF-8</string>
+        <key>MIX_ENV</key>
+        <string>prod</string>
     </dict>
 </dict>
 </plist>
