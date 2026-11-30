@@ -80,6 +80,7 @@ class DiffResolution:
     paths: list[str]
     md_added_or_renamed: bool = False
     md_deleted: bool = False
+    base_ref: str | None = None
     pushed_tips: list[PushedTip] = field(default_factory=list)
 
     @property
@@ -296,11 +297,14 @@ def resolve_changed_paths(
             paths=sorted(all_paths),
             md_added_or_renamed=md_add_ren,
             md_deleted=md_del,
+            base_ref=base_ref,
             pushed_tips=pushed_tips,
         )
 
     mb = _merge_base(root, base_ref, "HEAD")
-    return _diff_range(root, mb, "HEAD")
+    res = _diff_range(root, mb, "HEAD")
+    res.base_ref = base_ref
+    return res
 
 
 def is_doc_or_metadata_path(rel: str) -> bool:
@@ -688,6 +692,102 @@ def run_catalog_checks(root: Path, paths: Sequence[str]) -> list[str]:
     return errors
 
 
+def _add_cited_local_sources(cf, cited_local: set[str], sources: Sequence[str]) -> None:
+    for src in sources:
+        raw_path, _ = cf.split_anchor(src)
+        if raw_path.startswith(cf.THIS_REPO_PREFIX):
+            norm = _normalize_rel_path(raw_path[len(cf.THIS_REPO_PREFIX):])
+            if norm:
+                cited_local.add(norm)
+
+
+def _collect_cited_local_sources(cf, root: Path, merge_ref: str | None) -> set[str]:
+    """Collect repo-local skill citations from both HEAD and ``merge_ref``."""
+    cited_local: set[str] = set()
+    skills_dir = root / "skills"
+    if skills_dir.is_dir():
+        for skill_dir in sorted(skills_dir.iterdir()):
+            skill_file = skill_dir / "SKILL.md"
+            if not skill_file.is_file():
+                continue
+            meta = cf.parse_frontmatter(skill_file.read_text(encoding="utf-8", errors="replace"))
+            if not meta:
+                continue
+            _add_cited_local_sources(cf, cited_local, cf.load_source_files(skill_dir, meta["source_files"]))
+
+    if merge_ref:
+        tree_proc = _git(root, "ls-tree", "-r", "--name-only", merge_ref, "--", "skills", check=False)
+        if tree_proc.returncode == 0:
+            skill_files = {
+                line.strip()
+                for line in tree_proc.stdout.decode("utf-8", errors="replace").splitlines()
+                if line.strip()
+            }
+            skill_names = sorted({
+                PurePosixPath(p).parts[1]
+                for p in skill_files
+                if len(PurePosixPath(p).parts) == 3 and PurePosixPath(p).parts[2] == "SKILL.md"
+            })
+            for name in skill_names:
+                md_proc = _git(root, "show", f"{merge_ref}:skills/{name}/SKILL.md", check=False)
+                if md_proc.returncode != 0:
+                    continue
+                meta = cf.parse_frontmatter(md_proc.stdout.decode("utf-8", errors="replace"))
+                if not meta:
+                    continue
+                sources = meta["source_files"]
+                sidecar_path = f"skills/{name}/.freshness.yaml"
+                if sidecar_path in skill_files:
+                    sc_proc = _git(root, "show", f"{merge_ref}:{sidecar_path}", check=False)
+                    if sc_proc.returncode == 0:
+                        sc_data = cf.yaml.safe_load(sc_proc.stdout.decode("utf-8", errors="replace"))
+                        if isinstance(sc_data, dict) and sc_data.get("source_files"):
+                            sources = [str(f) for f in sc_data["source_files"]]
+                _add_cited_local_sources(cf, cited_local, sources)
+
+    return cited_local
+
+
+def run_skill_freshness_check(root: Path, diff: DiffResolution) -> list[str]:
+    """Validate skill freshness (and merged freshness against base) when cited sources or skills change."""
+    skills_dir = root / "skills"
+    checker = root / "scripts" / "client" / "_check_freshness.py"
+    if not checker.is_file():
+        return []
+
+    merge_ref = diff.base_ref
+    if merge_ref:
+        try:
+            default_base = _resolve_base_ref(root, None)
+            if merge_ref == _merge_base(root, default_base, "HEAD"):
+                merge_ref = default_base
+        except ValueError:
+            pass
+    if not skills_dir.is_dir() and not merge_ref:
+        return []
+
+    cf = _load_module("_preflight_check_freshness", checker)
+    cited_local = _collect_cited_local_sources(cf, root, merge_ref)
+    if not any(p.startswith("skills/") or p in cited_local for p in diff.paths):
+        return []
+
+    projects_root = os.environ.get("UNITARES_PROJECTS_ROOT") or str(root.parent)
+    cmd = [sys.executable, str(checker), str(root), projects_root]
+    if merge_ref:
+        cmd.extend(["--merged-with", merge_ref])
+
+    return _run_cmd(
+        cmd,
+        cwd=root,
+        label="skill-freshness",
+        fix_hint=(
+            'Merge origin/master if needed, re-check cited skill claims, and run '
+            'SKILL_ATTESTATION_VERIFIER="<agent> (re-checked <claims>)" '
+            "scripts/client/check-skill-freshness.sh --stamp <skill>"
+        ),
+    )
+
+
 def run_preflight(root: Path, diff: DiffResolution) -> int:
     if not diff.paths:
         print("⚡ Preflight: no changed paths to check")
@@ -704,6 +804,7 @@ def run_preflight(root: Path, diff: DiffResolution) -> int:
         errors.extend(check_tool_surface_in_process(root))
 
     errors.extend(run_catalog_checks(root, diff.paths))
+    errors.extend(run_skill_freshness_check(root, diff))
 
     if errors:
         print("❌ Preflight failed:", file=sys.stderr)
