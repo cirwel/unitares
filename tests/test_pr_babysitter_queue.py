@@ -1324,6 +1324,30 @@ def test_failed_on_a_behind_head_is_updated_for_a_fresh_run(tmp_path: Path) -> N
     assert calls == ["pr update-branch 9 -R o/r"]
 
 
+def test_retried_failed_on_a_behind_head_stays_skipped_so_later_prs_proceed(tmp_path: Path) -> None:
+    # Regression (#3421/#3423/#3438/#3442/#3449/#3463): once a PR already spent
+    # merge-retried and still fails, subsequent master merges move it back to
+    # BEHIND; keep skipping it instead of churning update-branch on every merge.
+    calls, out = _run(
+        tmp_path,
+        [
+            _pr(9, state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("smoke", "FAILURE")]),
+            _pr(10, state="CLEAN", head="bbb"),
+        ],
+        timelines={9: _timeline(12), 10: _timeline(8)},
+    )
+    assert calls == [_arm(10, "bbb")]
+    assert "#9: 1 check(s) still failing after one retry; skipped until merge-retried is removed" in out
+
+
+def test_retried_behind_head_whose_checks_passed_still_updates(tmp_path: Path) -> None:
+    calls, _ = _run(
+        tmp_path,
+        [_pr(9, state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("smoke", "SUCCESS")])],
+    )
+    assert calls == ["pr update-branch 9 -R o/r"]
+
+
 def test_a_failed_update_is_retried_next_tick(tmp_path: Path) -> None:
     calls, out = _run(tmp_path, [_pr(1, state="BEHIND"), _pr(2, state="BLOCKED")],
                       timelines={1: _timeline(12), 2: _timeline(8)}, fail=("update-branch",))

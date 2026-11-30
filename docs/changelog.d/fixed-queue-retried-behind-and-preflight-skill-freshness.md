@@ -1,0 +1,2 @@
+- **Merge queue (`pr-babysitter.sh`):** Skip `merge-retried` PRs whose checks are still failing even when `mergeStateStatus` becomes `BEHIND` after another PR merges, ending the per-merge update/CI churn loop while keeping passing `merge-retried` PRs eligible for `update-branch`.
+- **Preflight (`scripts/dev/preflight.py`):** Run `scripts/client/_check_freshness.py --merged-with <base>` automatically when a branch edits `skills/` or any cited `unitares/` source file, catching simulated-merge skill staleness before push.

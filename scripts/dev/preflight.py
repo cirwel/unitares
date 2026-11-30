@@ -80,6 +80,7 @@ class DiffResolution:
     paths: list[str]
     md_added_or_renamed: bool = False
     md_deleted: bool = False
+    base_ref: str | None = None
     pushed_tips: list[PushedTip] = field(default_factory=list)
 
     @property
@@ -296,11 +297,14 @@ def resolve_changed_paths(
             paths=sorted(all_paths),
             md_added_or_renamed=md_add_ren,
             md_deleted=md_del,
+            base_ref=base_ref,
             pushed_tips=pushed_tips,
         )
 
     mb = _merge_base(root, base_ref, "HEAD")
-    return _diff_range(root, mb, "HEAD")
+    res = _diff_range(root, mb, "HEAD")
+    res.base_ref = base_ref
+    return res
 
 
 def is_doc_or_metadata_path(rel: str) -> bool:
@@ -688,6 +692,54 @@ def run_catalog_checks(root: Path, paths: Sequence[str]) -> list[str]:
     return errors
 
 
+def run_skill_freshness_check(root: Path, diff: DiffResolution) -> list[str]:
+    """Validate skill freshness (and merged freshness against base) when cited sources or skills change."""
+    skills_dir = root / "skills"
+    checker = root / "scripts" / "client" / "_check_freshness.py"
+    if not skills_dir.is_dir() or not checker.is_file():
+        return []
+
+    cf = _load_module("_preflight_check_freshness", checker)
+    cited_local: set[str] = set()
+    for skill_dir in sorted(skills_dir.iterdir()):
+        skill_file = skill_dir / "SKILL.md"
+        if not skill_file.is_file():
+            continue
+        meta = cf.parse_frontmatter(skill_file.read_text(encoding="utf-8", errors="replace"))
+        if not meta:
+            continue
+        for src in cf.load_source_files(skill_dir, meta["source_files"]):
+            raw_path, _ = cf.split_anchor(src)
+            if raw_path.startswith(cf.THIS_REPO_PREFIX):
+                cited_local.add(raw_path[len(cf.THIS_REPO_PREFIX):])
+
+    if not any(p.startswith("skills/") or p in cited_local for p in diff.paths):
+        return []
+
+    merge_ref = diff.base_ref
+    if merge_ref:
+        try:
+            default_base = _resolve_base_ref(root, None)
+            if merge_ref == _merge_base(root, default_base, "HEAD"):
+                merge_ref = default_base
+        except ValueError:
+            pass
+    cmd = [sys.executable, str(checker), str(root), str(root.parent)]
+    if merge_ref:
+        cmd.extend(["--merged-with", merge_ref])
+
+    return _run_cmd(
+        cmd,
+        cwd=root,
+        label="skill-freshness",
+        fix_hint=(
+            'Merge origin/master if needed, re-check cited skill claims, and run '
+            'SKILL_ATTESTATION_VERIFIER="<agent> (re-checked <claims>)" '
+            "scripts/client/check-skill-freshness.sh --stamp <skill>"
+        ),
+    )
+
+
 def run_preflight(root: Path, diff: DiffResolution) -> int:
     if not diff.paths:
         print("⚡ Preflight: no changed paths to check")
@@ -704,6 +756,7 @@ def run_preflight(root: Path, diff: DiffResolution) -> int:
         errors.extend(check_tool_surface_in_process(root))
 
     errors.extend(run_catalog_checks(root, diff.paths))
+    errors.extend(run_skill_freshness_check(root, diff))
 
     if errors:
         print("❌ Preflight failed:", file=sys.stderr)

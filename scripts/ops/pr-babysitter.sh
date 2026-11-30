@@ -1624,8 +1624,9 @@ while read -r labelled_at n head; do
   fi
 
   failed=$(q 'failed | length' <<<"$pr")
-  if [ "$failed" -gt 0 ] && [ "$(jq -r .mergeStateStatus <<<"$pr")" != "BEHIND" ]; then
-    # A BEHIND PR is armed anyway: GitHub re-runs everything on the fresh base.
+  if [ "$failed" -gt 0 ] && { [ "$(jq -r .mergeStateStatus <<<"$pr")" != "BEHIND" ] || q -e --arg l "$RETRIED_LABEL" 'labelled($l)' <<<"$pr" >/dev/null; }; then
+    # An unretried BEHIND PR is updated onto the fresh base first; once its
+    # retry is spent and checks still fail, base moves no longer re-update it.
     if [ "$(q 'pending | length' <<<"$pr")" -gt 0 ]; then
       continue  # its run is still going; failed jobs can be re-run once it ends
     fi

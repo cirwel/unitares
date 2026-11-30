@@ -633,3 +633,83 @@ def test_install_git_hooks_and_pre_push_fast_exits_and_dirty_tree_guard(temp_git
     assert fallback_run.returncode == 0, fallback_run.stderr + fallback_run.stdout
     assert "pre-push-local.sh absent on this branch; running fallback pytest -m smoke" in fallback_run.stderr
     assert "1 passed" in fallback_run.stdout
+
+
+def test_preflight_catches_merged_skill_freshness_staleness(temp_git_repo, capsys):
+    repo, _ = temp_git_repo
+    (repo / "scripts" / "client").mkdir(parents=True)
+    shutil.copy2(ROOT / "scripts" / "client" / "_check_freshness.py", repo / "scripts" / "client" / "_check_freshness.py")
+    shutil.copy2(ROOT / "src" / "skill_attestations.py", repo / "src" / "skill_attestations.py")
+    (repo / "src" / "__init__.py").write_text("")
+    skill_dir = repo / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: demo\n"
+        f'last_verified: "{today}"\n'
+        "freshness_days: 14\n"
+        "source_files:\n"
+        "  - unitares/src/app.py\n"
+        "---\n\n# Demo v1\n"
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "seed checker and skill")
+
+    stamp_env = {**os.environ, "SKILL_ATTESTATION_VERIFIER": "test-verifier"}
+    checker = repo / "scripts" / "client" / "_check_freshness.py"
+    subprocess.run(
+        [sys.executable, str(checker), str(repo), str(repo.parent), "--stamp", "demo"],
+        env=stamp_env, check=True, capture_output=True, text=True,
+    )
+    _git(repo, "add", "skills/.attestations")
+    _git(repo, "commit", "-q", "-m", "stamp demo v1")
+    master_base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/remotes/origin/master", master_base)
+
+    # Feature branch modifies src/app.py and stamps demo v1: locally FRESH on HEAD.
+    _git(repo, "checkout", "-q", "-b", "feat/app-change")
+    (repo / "src" / "app.py").write_text("def real_helper():\n    return 2\n")
+    subprocess.run(
+        [sys.executable, str(checker), str(repo), str(repo.parent), "--stamp", "demo"],
+        env=stamp_env, check=True, capture_output=True, text=True,
+    )
+    _git(repo, "add", "src/app.py", "skills/.attestations")
+    _git(repo, "commit", "-q", "-m", "feat change + stamp")
+
+    # Meanwhile master updates skills/demo/SKILL.md and stamps it: simulated merge is STALE!
+    _git(repo, "checkout", "-q", "master")
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: demo\n"
+        f'last_verified: "{today}"\n'
+        "freshness_days: 14\n"
+        "source_files:\n"
+        "  - unitares/src/app.py\n"
+        "---\n\n# Demo v2\n"
+    )
+    subprocess.run(
+        [sys.executable, str(checker), str(repo), str(repo.parent), "--stamp", "demo"],
+        env=stamp_env, check=True, capture_output=True, text=True,
+    )
+    _git(repo, "add", "skills")
+    _git(repo, "commit", "-q", "-m", "master updates SKILL.md")
+    master_new = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/remotes/origin/master", master_new)
+
+    _git(repo, "checkout", "-q", "feat/app-change")
+    assert pf.main(["--repo", str(repo)]) == 1
+    assert "[skill-freshness]" in capsys.readouterr().err
+    assert pf.main(["--repo", str(repo), "--base", master_base]) == 1
+    assert "[skill-freshness]" in capsys.readouterr().err
+
+    # Merging master and re-stamping clears preflight cleanly.
+    _git(repo, "merge", "--no-edit", "origin/master")
+    subprocess.run(
+        [sys.executable, str(checker), str(repo), str(repo.parent), "--stamp", "demo"],
+        env=stamp_env, check=True, capture_output=True, text=True,
+    )
+    _git(repo, "add", "skills/.attestations")
+    _git(repo, "commit", "-q", "-m", "re-stamp merged SKILL.md")
+    assert pf.main(["--repo", str(repo)]) == 0
+    capsys.readouterr()
