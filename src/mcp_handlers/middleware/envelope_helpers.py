@@ -521,6 +521,7 @@ def _one_line(value: Any, *, limit: int = 240) -> Optional[str]:
 def _action_summary(
     payload: Dict[str, Any],
     risk: Optional[float],
+    *, checkpoint: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Build the small, stable block an agent can read before anything else."""
     decision = payload.get("decision")
@@ -579,6 +580,14 @@ def _action_summary(
         summary["headline"] = (
             f"Provisional: {inferred_action}; behavioral evidence is still forming."
         )
+    if (
+        verdict_confidence == "provisional" and evidence_basis in {"ode_fallback", "phi_cold_start"}
+        and inferred_action == "proceed" and sub_action == "approve"
+        and re.fullmatch(r"Low risk \([0-9]+\.[0-9]%\) - healthy operating range", reason or "")
+    ):
+        reason = "The assessment uses a cold-start estimate."
+        if checkpoint and checkpoint.get("status") == "accepted":
+            summary["headline"] = "Check-in recorded. Work can proceed with a provisional assessment."
     if inferred_action:
         summary["action"] = inferred_action
     if sub_action:
@@ -626,6 +635,8 @@ def _is_routine_proceed(envelope: Dict[str, Any]) -> bool:
         return False
     if envelope.get("recovery_hint") or envelope.get("warnings"):
         # A warning is the formatter's own reason to expand auto to mirror.
+        return False
+    if envelope.get("knowledge_surfacing_degraded"):
         return False
     if envelope.get("review_suggested") or "request_review" in str(
         envelope.get("next_action") or ""

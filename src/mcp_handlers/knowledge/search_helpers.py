@@ -103,6 +103,7 @@ _LEAN_DISCOVERY_FIELDS = (
     "imported_memory",
     "closure_class",
     "resolution_notes",
+    "latest_note_preview",
     # Set only on rows the archived/cold second pass appended, so a lean
     # reader can tell an aged-out row from a current one.
     "retrieval_tier",
@@ -1614,7 +1615,7 @@ def _serialize_search_discoveries(
             item["provenance"] = redact_provenance(document.provenance)
             if document.provenance_chain:
                 item["provenance_chain"] = document.provenance_chain
-        annotate_resolution_notes(item, document)
+        annotate_resolution_notes(item, document, preview=not is_imported_context(document))
         annotate_imported_read(item, document)
         if document.id in state.archived_cold_ids:
             item["retrieval_tier"] = ARCHIVED_COLD_TIER
