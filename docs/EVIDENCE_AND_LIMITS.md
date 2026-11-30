@@ -119,15 +119,15 @@ structural snapshots**; current capabilities and setup are described in
 
 | Surface | Recorded size |
 |---|---|
-| Complete tool registry | **43 registered tools**, plus 8 workflow aliases; 8 routers over 52 actions and a 70-entry legacy alias table |
+| Complete tool registry | **43 registered tools**, plus 8 workflow aliases; 8 routers over 52 actions and 1 retained legacy alias (`get_server_info`; 61 legacy aliases retired in `#2576` on 2026-09-28) |
 | Test suite | **18,193 test functions** across 965 files |
 | Database migrations | **76** |
 | Python modules | **567** across `src/`, `governance_core/`, and reference residents |
 | Documents | **328** |
 | Companion repositories | **7**, including the SDK, host adapter, Raspberry Pi testbed, and resident userland; see [Sibling repos](README.md#sibling-repos) |
 
-The tool/router/alias counts were recorded 2026-09-20 at `76a68c02` from
-`src/tool_meta.py` and router `ACTION_FIELDS` declarations. The test, migration,
+The tool/router counts were recorded 2026-09-20 at `76a68c02` from
+`src/tool_meta.py` and router `ACTION_FIELDS` declarations; the alias inventory reflects the 2026-09-28 `#2576` retirement in `src/mcp_handlers/tool_stability.py`. The test, migration,
 module, and document counts were recorded 2026-10-18 from the committed tree at
 `dd793928ad5ebc136a35815fbfd510c666f2e982`; the
 [repository inventory](evaluations/production-snapshots/2026-10-18-repository.json)
