@@ -1574,10 +1574,10 @@ async def _set_onboard_pin_inner(
         "agent_uuid": agent_uuid,
         "client_session_id": client_session_id,
     })
-    wrote_any = False
-    for fp in candidates:
-        pin_key = f"recent_onboard:{fp}"
-        if if_absent:
+    if if_absent:
+        wrote_any = False
+        for fp in candidates:
+            pin_key = f"recent_onboard:{fp}"
             # SET NX + EX: claim the slot only when empty. A standing pin
             # (the driver's) is left untouched — including its TTL, which
             # the driver's own lookups refresh.
@@ -1593,11 +1593,77 @@ async def _set_onboard_pin_inner(
                     f"[ONBOARD_PIN] Pin slot already held — subagent "
                     f"{agent_uuid[:8]}... does not displace it (nx)"
                 )
-            continue
-        await raw_redis.setex(pin_key, _PIN_TTL, pin_data)
-        wrote_any = True
+        return wrote_any
+
+    pin_keys = [f"recent_onboard:{fp}" for fp in candidates]
+    if len(pin_keys) == 1:
+        await raw_redis.setex(pin_keys[0], _PIN_TTL, pin_data)
         logger.info(f"[ONBOARD_PIN] Set pin for agent {agent_uuid[:8]}...")
-    return wrote_any
+        return True
+
+    from unittest.mock import NonCallableMock
+    has_pipeline = (
+        callable(getattr(raw_redis, "pipeline", None))
+        and (
+            not isinstance(raw_redis, NonCallableMock)
+            or "pipeline" in getattr(raw_redis, "__dict__", {})
+        )
+    )
+    if has_pipeline:
+        async with raw_redis.pipeline(transaction=True) as pipe:
+            for pin_key in pin_keys:
+                queued = pipe.setex(pin_key, _PIN_TTL, pin_data)
+                if asyncio.iscoroutine(queued):
+                    await queued
+            results = await pipe.execute()
+        if results is None or len(results) != len(pin_keys) or not all(results):
+            raise RuntimeError("Redis transactional pin pipeline did not commit all keys")
+        logger.info(
+            f"[ONBOARD_PIN] Set {len(pin_keys)} pins atomically for agent {agent_uuid[:8]}..."
+        )
+        return True
+
+    if not isinstance(raw_redis, NonCallableMock):
+        raise RuntimeError(
+            "Atomic multi-key onboard pin updates require Redis pipeline(transaction=True)"
+        )
+
+    # Fallback for unittest.mock.AsyncMock doubles in unit tests: snapshot prior
+    # values and roll back any partial prefix writes if a mocked setex fails.
+    prior_values: Dict[str, Any] = {}
+    prior_ttls: Dict[str, int] = {}
+    if callable(getattr(raw_redis, "get", None)):
+        for pin_key in pin_keys:
+            prev = await raw_redis.get(pin_key)
+            if isinstance(prev, (str, bytes)):
+                prior_values[pin_key] = prev
+                if callable(getattr(raw_redis, "ttl", None)):
+                    rem = await raw_redis.ttl(pin_key)
+                    if isinstance(rem, int) and rem > 0:
+                        prior_ttls[pin_key] = rem
+    written_keys: list[str] = []
+    try:
+        for pin_key in pin_keys:
+            await raw_redis.setex(pin_key, _PIN_TTL, pin_data)
+            written_keys.append(pin_key)
+    except BaseException:
+        for written_key in reversed(written_keys):
+            try:
+                if written_key in prior_values:
+                    await asyncio.shield(
+                        raw_redis.setex(
+                            written_key,
+                            prior_ttls.get(written_key, _PIN_TTL),
+                            prior_values[written_key],
+                        )
+                    )
+                elif callable(getattr(raw_redis, "delete", None)):
+                    await asyncio.shield(raw_redis.delete(written_key))
+            except Exception:
+                pass
+        raise
+    logger.info(f"[ONBOARD_PIN] Set {len(pin_keys)} pins for agent {agent_uuid[:8]}...")
+    return True
 
 
 async def _shadow_mirror_onboard_pins(

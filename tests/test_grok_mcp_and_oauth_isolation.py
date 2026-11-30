@@ -603,9 +603,40 @@ async def _live_oauth_pin_env(monkeypatch, oauth_client_id: str):
     monkeypatch.setattr(id_shared, "_session_identities", {})
     monkeypatch.setattr(identity_step, "_transport_identity_cache", {})
 
+    class FakePipeline:
+        def __init__(self, parent: "FakeRawRedis", *, transaction: bool = True):
+            self._parent = parent
+            self._transaction = transaction
+            self._ops: list[tuple[str, int, str]] = []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            self._ops.clear()
+            return False
+
+        def setex(self, key: str, ttl: int, value: str):
+            self._ops.append((key, ttl, value))
+            return self
+
+        async def execute(self):
+            if self._parent.fail_on_pipeline_op is not None:
+                staged: dict[str, str] = {}
+                for idx, (key, _ttl, value) in enumerate(self._ops, start=1):
+                    if idx == self._parent.fail_on_pipeline_op:
+                        raise ConnectionError("simulated Redis disconnect mid-batch")
+                    staged[key] = value
+                self._parent.store.update(staged)
+                return [True] * len(self._ops)
+            for key, _ttl, value in self._ops:
+                self._parent.store[key] = value
+            return [True] * len(self._ops)
+
     class FakeRawRedis:
         def __init__(self):
             self.store: dict[str, str] = {}
+            self.fail_on_pipeline_op: int | None = None
 
         async def get(self, key: str):
             return self.store.get(key)
@@ -622,6 +653,9 @@ async def _live_oauth_pin_env(monkeypatch, oauth_client_id: str):
 
         async def expire(self, key: str, ttl: int):
             return key in self.store
+
+        def pipeline(self, transaction: bool = True):
+            return FakePipeline(self, transaction=transaction)
 
     fake_redis = FakeRawRedis()
     identities_by_uuid: dict[str, SimpleNamespace] = {}
@@ -839,6 +873,26 @@ async def test_bind_session_moves_the_model_scoped_oauth_pin_to_its_target(monke
         assert refused["bound"] is False, refused
         assert refused["rebind_refused"] == "pin_scope_unavailable"
         assert await _next_call_agent(env, {"response_text": "unchanged"}) == chat_a["uuid"]
+
+        # Partial-failure regression (Codex [P1] on 7b81f7262): if Redis disconnects
+        # mid-update while rebinding from A to B, NO subset of scoped/unscoped pins
+        # may move to B while others stay on A!
+        env.redis.fail_on_pipeline_op = 2
+        try:
+            failed_bind = json.loads((await env.handlers.handle_bind_session(
+                {"client_session_id": chat_b["client_session_id"], "resume": True}
+            ))[0].text)
+        finally:
+            env.redis.fail_on_pipeline_op = None
+        assert failed_bind["bound"] is False, failed_bind
+        assert failed_bind["rebind_refused"] == "pin_store_unavailable"
+        assert await _next_call_agent(
+            env, {"response_text": "still a", "client_hint": "unknown", "model_type": "grok-4"}
+        ) == chat_a["uuid"]
+        assert await _next_call_agent(
+            env, {"response_text": "still a", "model_type": "grok-4"}
+        ) == chat_a["uuid"]
+        assert await _next_call_agent(env, {"response_text": "still a"}) == chat_a["uuid"]
 
 
 @pytest.mark.asyncio
