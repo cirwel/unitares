@@ -5,7 +5,7 @@ import json
 import pytest
 import pytest_asyncio
 
-from scripts.eval.kg_context_budget import capture, compare, visible_rows
+from scripts.eval.kg_context_budget import capture, compare, measure_response, visible_rows, wire
 
 pytestmark = pytest.mark.asyncio
 
@@ -43,3 +43,18 @@ async def test_comparison_rejects_vacuous_replacement_coverage(captured):
             row.pop("superseded_by", None)
     with pytest.raises(AssertionError, match="must exercise visible replacement pointers"):
         compare(captured, captured)
+
+
+async def test_measure_counts_actual_text_and_budgeted_digest_separately():
+    digest = {"tool": "search_shared_memory", "success": True, "state_summary": {"count": 4},
+              "memory_suggestions": [{"summary": "月"}]}
+    response = {**digest, "state_summary": {"count": 4, "more_results_shown": 1},
+                "more_results": [{"summary": "extra"}], "caller_model_observation": {"model": "m"},
+                "knowledge_changes": {"notices": ["x"]}, "_response_size": {"approx_bytes": 4100}}
+    text = json.dumps(response, ensure_ascii=False, indent=2).encode()
+    assert measure_response(text) == {
+        "digest_json_bytes": wire(digest), "complete_json_bytes": wire(response),
+        "received_text_bytes": len(text),
+    }
+    with pytest.raises(ValueError):
+        measure_response(b'{"tool":"search_shared_memory","success":false}')

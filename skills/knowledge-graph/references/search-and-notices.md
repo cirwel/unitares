@@ -105,8 +105,9 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
   differ by a day near midnight). Durable/permanent entries and `insight` rows
   receive a neutral verification reminder rather than "still open."
   `system_version` is store-time provenance, not a staleness signal. Lean
-  digests carry `last_activity_days` and explain it once in
-  `state_summary.staleness_note`.
+  digests pair `last_activity_days` with `last_written_on`, the UTC calendar date
+  of the same write. Tag and status edits count as writes. Check the evidence
+  for the date someone last verified a claim.
 - **Cleanup scope**: `knowledge(action="cleanup")` has no domain or tag scope
   and does not score staleness (`audit` does). With `dry_run=false`, it
   canonicalizes tags on open rows, archives `ephemeral`-tagged rows after 7
@@ -121,7 +122,7 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
   (`knowledge(action="details", discovery_id=..., offset=0, length=2000)`).
   Imported digests carry `imported_memory` with `trust="unreviewed"` and
   `age_days` (`age_basis="created_at"`, not source age or review proof; routine
-  sync does not rejuvenate it).
+  sync does not rejuvenate it). `record_created_on` gives the UTC creation date of the KG row.
 - **Appended `resolution_notes` offsets**: search, agent-scoped `get`, and
   `details` report `resolution_notes` (`source="details_text"`, `count`,
   `first_offset`, `latest_offset` in character offsets computed before previews
