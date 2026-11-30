@@ -51,3 +51,18 @@ def test_bridge_stderr_log_is_rotated():
     paths = {fields[0] for fields in _entries()}
     assert "__HOME__/Library/Logs/unitares-discord-bridge.log" in paths
     assert "__HOME__/Library/Logs/unitares-discord-bridge.stderr.log" in paths
+
+
+def test_beam_launchd_stdout_logs_are_excluded_from_newsyslog():
+    # newsyslog has no copytruncate, so renaming launchd-held BEAM stdout logs
+    # orphans their open fds. They are handled by scripts/ops/rotate-beam-logs.sh.
+    paths = {fields[0] for fields in _entries()}
+    for beam_log in (
+        "unitares-sentinel-beam.log",
+        "unitares-lease-plane.log",
+        "unitares-wave3a-handlers.log",
+        "unitares-dialectic-live.log",
+        "unitares-agent-orchestrator.log",
+        "unitares-portal.log",
+    ):
+        assert f"__HOME__/Library/Logs/{beam_log}" not in paths
