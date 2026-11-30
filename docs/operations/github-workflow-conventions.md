@@ -1175,6 +1175,16 @@ else, the script looks at every PR against `master` that carries
   or passed `review` on a waiver.
   The veto-window route for a governance-sensitive PR starts from a PR its owner
   marked ready and labelled, never from a declaration.
+- It works within a time budget, so approved PRs are always pinned and armed
+  in the same tick. Once the tick has run `PR_QUEUE_DECLARED_DEADLINE_SEC`
+  seconds (default 120) it starts no further declared draft and leaves the
+  rest for the next tick, though it always works at least one. The draft it
+  worked longest ago goes first. A newly declared draft, one on a new head, or
+  one GitHub reports updated more than a minute after its last turn ended (a
+  renewed label updates the PR; the queue's own writes fall inside the turn)
+  counts as not yet worked, so it leads while its 15-minute pin window
+  runs. Every draft worked goes to the back, so none can hold the turn. A declared draft can therefore
+  take a few ticks to be promoted when many are waiting.
 
 Lasting refusals post one notice on the PR; waiting on CI or review posts
 nothing. Findings still need their author: the route removes the wait for a

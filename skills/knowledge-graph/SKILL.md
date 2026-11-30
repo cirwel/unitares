@@ -3,7 +3,7 @@ name: knowledge-graph
 description: >
   Use when an agent needs to search the shared knowledge graph, contribute a discovery,
   or update existing entries. Covers search, tagging, discovery types, and status lifecycle.
-last_verified: "2026-10-16"
+last_verified: "2026-11-28"
 freshness_days: 21
 source_files:
   - unitares/src/knowledge_notices.py
@@ -157,9 +157,12 @@ non-owners may close them only via `resolved`, `closed`, or `wont_fix`.
   after 7 days — never tag a durable finding about tests with `test`.
   `permanent`, `foundational`, `architecture`, `decision` (and types
   `architectural_decision`, `learning`, `pattern`) prevent auto-archival
-  (permanence wins on tie). `store(..., supersedes=<older>)` refuses only when
-  the older row carries a permanent **tag** (`knowledge(action="supersede")`
-  does not check tags).
+  (permanence wins on tie). `knowledge(action="cleanup")` scans up to `5,000`
+  rows per status bucket across newest-first pages (`MAX_QUERY_PAGES = 5` at
+  `1,000` rows/page) and also sweeps stale open public
+  `trajectory_continuity_score` nodes after 30 days (`r1_scores_archived`).
+  `store(..., supersedes=<older>)` refuses only when the older row carries a
+  permanent **tag** (`knowledge(action="supersede")` does not check tags).
 
 ## Closing the Loop
 

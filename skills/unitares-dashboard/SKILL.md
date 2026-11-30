@@ -8,7 +8,7 @@ description: >
   RELOAD / retheme), and the core-vs-extension boundary (deployment-specific
   tabs live outside the repo, served from UNITARES_DASHBOARD_EXT_DIR). A
   repo-specific reference — not general dashboard advice.
-last_verified: "2026-09-26"
+last_verified: "2026-11-29"
 freshness_days: 30
 source_files:
   - unitares/dashboard/redesign/app.html
@@ -72,8 +72,8 @@ worked reference. It is still a core module for
 
 ## Core or extension? Decide first
 
-The shipped tabs are Overview, Agents, Discoveries, Dialectic, Activity,
-Timeline, EISV, Risk, Connectors and Security. A new tab belongs in core only if **any install** can read
+The shipped tabs are Overview, Agents, Discoveries, Reviews (`data-section="dialectic"`), Activity,
+Timeline, State (`data-section="eisv"`), Risk, Connectors and Security. A new tab belongs in core only if **any install** can read
 it: it renders on an empty roster, names no resident, and describes product
 state rather than one deployment's instruments. Otherwise it is an
 **extension**: it lives outside this repo, in the directory named by
@@ -82,10 +82,12 @@ state rather than one deployment's instruments. Otherwise it is an
 
 The Residents, Automations, Adjudication, Telemetry, Metrics and Enforcement
 tabs moved out on 2026-09-26 on exactly this test. Their server endpoints stay;
-only the views left. The same test shaped the Overview (2026-09-27): it leads
+only the views left. The same test shaped the Overview (2026-09-27, tightened
+2026-11-29 so the landing view needs no private `EISV`/`Dialectic` vocabulary): it leads
 with agents, not residents — cards Agents (checked in within the hour),
-Check-ins (by verdict), Dialectic (failure rate first), Discoveries, System
-Health; a "Latest check-in" panel and feed over every agent from
+Check-ins (by verdict), Reviews (failure rate first), Discoveries, System
+Health; a "Latest check-in" panel (risk, plain operating status, check-in count
+and link to `#eisv`) and feed over every agent from
 `/v1/eisv/agents`; and the resident strip only when the deployment configures
 residents. Fleet Coherence left the row: its between-agent spread is ~0.008, so
 it could not move. Risk's trend reads `/v1/governance/trend` (computed from
