@@ -928,6 +928,8 @@ def _format_mirror(response_data: dict, saved_trust_tier: Any, meta: Any = None)
         relevance = disc.get("relevance", disc.get("score", 0))
         if relevance:
             entry["relevance"] = relevance
+        if disc.get("match_source"):
+            entry["match_source"] = disc["match_source"]
         relevant_prior.append(entry)
 
     # 6. Surface the single most relevant reflection when state warrants it — a
