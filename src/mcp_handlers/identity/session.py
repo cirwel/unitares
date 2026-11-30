@@ -574,6 +574,97 @@ def _build_pin_fingerprint_candidates(
     return ordered
 
 
+_KNOWN_PIN_MODEL_FAMILIES = frozenset({
+    "claude",
+    "gemini",
+    "gpt",
+    "grok",
+    "llama",
+    "composer",
+})
+
+
+def infer_known_pin_model_family(identifier: Optional[str]) -> Optional[str]:
+    """Return a canonical pin model family inferred from an agent_id/model string,
+    or None when the string does not match a known family."""
+    normalized = _normalize_pin_model_type(identifier)
+    if normalized in _KNOWN_PIN_MODEL_FAMILIES:
+        return normalized
+    return None
+
+
+def _merge_pin_candidates(
+    base_fingerprint: str,
+    candidates: list[str],
+    extra_candidates: Optional[list[str]] = None,
+) -> list[str]:
+    """Merge extra pin candidates belonging to ``base_fingerprint`` without duplicates."""
+    if not extra_candidates:
+        return candidates
+    prefix = f"{base_fingerprint}|"
+    seen = set(candidates)
+    merged = list(candidates)
+    for item in extra_candidates:
+        if (
+            isinstance(item, str)
+            and (item == base_fingerprint or item.startswith(prefix))
+            and item not in seen
+        ):
+            seen.add(item)
+            merged.append(item)
+    return merged
+
+
+def effective_session_resolution_source(
+    signals: "Optional[SessionSignals]" = None,
+) -> Optional[str]:
+    """Return the underlying derivation source, unwrapping transport-injected CSIDs."""
+    from ..context import (
+        get_csid_injected_source,
+        get_csid_transport_injected,
+        get_session_resolution_source,
+        get_session_signals,
+    )
+    if signals is None:
+        signals = get_session_signals()
+    source = get_session_resolution_source()
+    injected_source = get_csid_injected_source()
+    if injected_source is not None and source in (
+        "explicit_client_session_id",
+        "explicit_client_session_id_scoped",
+    ):
+        return injected_source
+    if (
+        get_csid_transport_injected()
+        and source in ("explicit_client_session_id", "explicit_client_session_id_scoped")
+        and signals is not None
+        and signals.oauth_client_id
+        and not signals.mcp_session_id
+        and not signals.x_session_id
+    ):
+        return "oauth_client_id"
+    return source
+
+
+def is_oauth_shared_slot(
+    session_key: Optional[str],
+    signals: "Optional[SessionSignals]" = None,
+) -> bool:
+    """True when the request arrived on a shared OAuth application principal
+    without a caller-asserted per-session ID or session header."""
+    from ..context import get_session_signals
+    if signals is None:
+        signals = get_session_signals()
+    if str(session_key or "").startswith("oauth:"):
+        return True
+    eff_source = effective_session_resolution_source(signals)
+    return bool(
+        eff_source in ("oauth_client_id", "pinned_onboard_session")
+        and signals is not None
+        and signals.oauth_client_id
+    )
+
+
 # Sources that resolve to a key belonging to SOMEONE ELSE rather than to this
 # caller's own transport. `pinned_onboard_session` is a store lookup keyed on a
 # fingerprint that `_extract_base_fingerprint` reduces to the User-Agent alone
@@ -1332,6 +1423,7 @@ async def set_identity_anchor(
     client_hint: Optional[str] = None,
     model_type: Optional[str] = None,
     user_agent: Optional[str] = None,
+    extra_candidates: Optional[list[str]] = None,
 ) -> bool:
     """Record `fingerprint -> agent_uuid` for pre-mint recovery. Best-effort.
 
@@ -1342,15 +1434,19 @@ async def set_identity_anchor(
     ttl = identity_anchor_ttl()
     if not base_fingerprint or not agent_uuid or ttl <= 0:
         return False
-    candidates = _build_pin_fingerprint_candidates(
+    candidates = _merge_pin_candidates(
         base_fingerprint,
-        client_hint=client_hint,
-        model_type=model_type,
-        user_agent=user_agent,
-        include_unscoped_fallback=(
-            base_fingerprint.startswith("oauth:")
-            or not bool(client_hint or model_type)
+        _build_pin_fingerprint_candidates(
+            base_fingerprint,
+            client_hint=client_hint,
+            model_type=model_type,
+            user_agent=user_agent,
+            include_unscoped_fallback=(
+                base_fingerprint.startswith("oauth:")
+                or not bool(client_hint or model_type)
+            ),
         ),
+        extra_candidates,
     )
     if not candidates:
         return False
@@ -1458,6 +1554,7 @@ async def set_onboard_pin(
     model_type: Optional[str] = None,
     user_agent: Optional[str] = None,
     if_absent: bool = False,
+    extra_candidates: Optional[list[str]] = None,
 ) -> bool:
     """Set a pin mapping a transport fingerprint to an onboarded agent.
 
@@ -1489,6 +1586,7 @@ async def set_onboard_pin(
                 model_type=model_type,
                 user_agent=user_agent,
                 if_absent=if_absent,
+                extra_candidates=extra_candidates,
             ),
             timeout=_PIN_REDIS_TIMEOUT,
         )
@@ -1516,15 +1614,19 @@ async def set_onboard_pin(
     except Exception:
         _mirror_on = False
     if _mirror_on:
-        candidates = _build_pin_fingerprint_candidates(
+        candidates = _merge_pin_candidates(
             base_fingerprint,
-            client_hint=client_hint,
-            model_type=model_type,
-            user_agent=user_agent,
-            include_unscoped_fallback=(
-                base_fingerprint.startswith("oauth:")
-                or not bool(client_hint or model_type)
+            _build_pin_fingerprint_candidates(
+                base_fingerprint,
+                client_hint=client_hint,
+                model_type=model_type,
+                user_agent=user_agent,
+                include_unscoped_fallback=(
+                    base_fingerprint.startswith("oauth:")
+                    or not bool(client_hint or model_type)
+                ),
             ),
+            extra_candidates,
         )
         if candidates:
             try:
@@ -1550,6 +1652,7 @@ async def _set_onboard_pin_inner(
     model_type: Optional[str] = None,
     user_agent: Optional[str] = None,
     if_absent: bool = False,
+    extra_candidates: Optional[list[str]] = None,
 ) -> bool:
     from src.cache.redis_client import get_redis
     import json as _json
@@ -1557,15 +1660,19 @@ async def _set_onboard_pin_inner(
     if not raw_redis:
         logger.warning("[ONBOARD_PIN] Redis not available for pin-setting")
         return False
-    candidates = _build_pin_fingerprint_candidates(
+    candidates = _merge_pin_candidates(
         base_fingerprint,
-        client_hint=client_hint,
-        model_type=model_type,
-        user_agent=user_agent,
-        include_unscoped_fallback=(
-            base_fingerprint.startswith("oauth:")
-            or not bool(client_hint or model_type)
+        _build_pin_fingerprint_candidates(
+            base_fingerprint,
+            client_hint=client_hint,
+            model_type=model_type,
+            user_agent=user_agent,
+            include_unscoped_fallback=(
+                base_fingerprint.startswith("oauth:")
+                or not bool(client_hint or model_type)
+            ),
         ),
+        extra_candidates,
     )
     if not candidates:
         return False
@@ -1597,7 +1704,58 @@ async def _set_onboard_pin_inner(
         await raw_redis.setex(pin_key, _PIN_TTL, pin_data)
         wrote_any = True
         logger.info(f"[ONBOARD_PIN] Set pin for agent {agent_uuid[:8]}...")
+    if wrote_any and agent_uuid and base_fingerprint.startswith("oauth:"):
+        try:
+            scope_ttl = max(_PIN_TTL, identity_anchor_ttl())
+            scope_payload = _json.dumps({
+                "client_hint": client_hint,
+                "model_type": model_type,
+                "candidates": candidates,
+            })
+            await raw_redis.setex(
+                f"recent_onboard_scopes:{base_fingerprint}:{agent_uuid}",
+                scope_ttl,
+                scope_payload,
+            )
+        except Exception:
+            pass
     return wrote_any
+
+
+async def lookup_onboard_pin_scopes(
+    base_fingerprint: str,
+    agent_uuid: str,
+) -> Optional[Dict[str, Any]]:
+    """Return recorded onboard pin scope metadata for ``(base_fingerprint, agent_uuid)``."""
+    if not base_fingerprint or not agent_uuid:
+        return None
+    try:
+        return await asyncio.wait_for(
+            _lookup_onboard_pin_scopes_inner(base_fingerprint, agent_uuid),
+            timeout=_PIN_REDIS_TIMEOUT,
+        )
+    except asyncio.TimeoutError:
+        logger.debug("[ONBOARD_PIN] Scope lookup timed out")
+        return None
+    except Exception as e:
+        logger.debug(f"[ONBOARD_PIN] Scope lookup failed: {e}")
+        return None
+
+
+async def _lookup_onboard_pin_scopes_inner(
+    base_fingerprint: str,
+    agent_uuid: str,
+) -> Optional[Dict[str, Any]]:
+    from src.cache.redis_client import get_redis
+    import json as _json
+    raw_redis = await get_redis()
+    if not raw_redis:
+        return None
+    raw = await raw_redis.get(f"recent_onboard_scopes:{base_fingerprint}:{agent_uuid}")
+    if not raw:
+        return None
+    parsed = _json.loads(raw if isinstance(raw, str) else raw.decode())
+    return parsed if isinstance(parsed, dict) else None
 
 
 async def _shadow_mirror_onboard_pins(

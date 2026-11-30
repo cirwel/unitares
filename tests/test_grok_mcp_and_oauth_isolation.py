@@ -758,6 +758,219 @@ async def test_live_redis_same_model_oauth_chats_rotate_pin_and_never_share_thre
                 DispatchContext(),
             )
             assert rebound_ctx.bound_agent_id == uid_1
+
+            # Scoped follow-up carrying model_type="grok-4" must ALSO resolve to uid_1
+            # rather than stale Chat 2 scoped pin (Codex [P1] #1)!
+            identity_step._transport_identity_cache.clear()
+            _, _, rebound_scoped_ctx = await identity_step.resolve_identity(
+                "process_agent_update",
+                {"response_text": "chat 1 scoped after bind_session", "model_type": "grok-4"},
+                DispatchContext(),
+            )
+            assert rebound_scoped_ctx.bound_agent_id == uid_1
+
+            # Even if Redis evicted recent_onboard_scopes, binding Chat 0 restores
+            # its scoped pin via core.identities metadata fallback!
+            uid_0, csid_0 = onboarded_chats[0]
+            for k in list(fake_redis.store):
+                if k.startswith("recent_onboard_scopes:"):
+                    del fake_redis.store[k]
+            bind_0 = await handlers.handle_bind_session(
+                {"client_session_id": csid_0, "resume": True}
+            )
+            assert json.loads(bind_0[0].text)["bound"] is True
+            identity_step._transport_identity_cache.clear()
+            _, _, rebound_0_scoped = await identity_step.resolve_identity(
+                "process_agent_update",
+                {"response_text": "chat 0 scoped after db fallback bind", "model_type": "grok-4"},
+                DispatchContext(),
+            )
+            assert rebound_0_scoped.bound_agent_id == uid_0
     finally:
+        reset_csid_transport_injected(csid_tok)
+        reset_session_signals(sig_tok)
+
+
+@pytest.mark.asyncio
+async def test_rest_injected_oauth_pins_preserve_fresh_thread_isolation_and_pin_rotation(
+    monkeypatch,
+):
+    """Regression test for Codex [P1] #2: when REST _inject_http_client_session
+    injects a pinned OAuth session ID into arguments, repeated force_new=true
+    onboards must still mint distinct threads AND rotate the OAuth onboard pin."""
+    import src.continuity_secret as continuity_secret
+    from src.http_routes import access as http_access
+    from src.http_routes.tools import _inject_http_client_session
+    from src.mcp_handlers.context import (
+        reset_csid_injected_source,
+        set_csid_injected_source,
+    )
+    from src.mcp_handlers.identity import handlers
+    from src.mcp_handlers.identity import persistence as id_persistence
+    from src.mcp_handlers.identity import resolution as id_resolution
+    from src.mcp_handlers.identity import shared as id_shared
+    from src.mcp_handlers.identity import stable_session as id_stable_session
+
+    monkeypatch.setattr(continuity_secret, "_held", None)
+    monkeypatch.setenv(
+        "UNITARES_CONTINUITY_TOKEN_SECRET", "grok-test-continuity-secret-32b!!"
+    )
+    monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "false")
+    monkeypatch.setattr(id_shared, "_session_identities", {})
+
+    class FakeRawRedis:
+        def __init__(self):
+            self.store: dict[str, str] = {}
+
+        async def get(self, key: str):
+            return self.store.get(key)
+
+        async def set(self, key: str, value: str, ex: int | None = None, nx: bool = False):
+            if nx and key in self.store:
+                return False
+            self.store[key] = value
+            return True
+
+        async def setex(self, key: str, ttl: int, value: str):
+            self.store[key] = value
+            return True
+
+        async def expire(self, key: str, ttl: int):
+            return key in self.store
+
+    fake_redis = FakeRawRedis()
+    identities_by_uuid: dict[str, SimpleNamespace] = {}
+    agents_by_uuid: dict[str, dict] = {}
+    sessions_by_key: dict[str, SimpleNamespace] = {}
+
+    async def fake_upsert_identity(*, agent_id, metadata=None, **kw):
+        row = SimpleNamespace(
+            identity_id=len(identities_by_uuid) + 1,
+            agent_id=agent_id,
+            status="active",
+            metadata=dict(metadata or {}),
+        )
+        identities_by_uuid[agent_id] = row
+        return row.identity_id
+
+    async def fake_upsert_agent(*, agent_id, **kw):
+        agents_by_uuid[agent_id] = {"agent_id": agent_id, "status": "active", **kw}
+        return True
+
+    async def fake_create_session(*, session_id, client_info=None, **kw):
+        info = dict(client_info or {})
+        if session_id in sessions_by_key:
+            return False
+        sessions_by_key[session_id] = SimpleNamespace(
+            session_id=session_id,
+            agent_id=info.get("agent_uuid") or info.get("agent_id"),
+            client_info=info,
+        )
+        return True
+
+    async def fake_perform_bind(agent_uuid, session_key, display_agent_id=None, **kw):
+        sessions_by_key[session_key] = SimpleNamespace(
+            session_id=session_key,
+            agent_id=agent_uuid,
+            client_info={"agent_uuid": agent_uuid, "public_agent_id": display_agent_id},
+        )
+        return {"bound": True}
+
+    db = MagicMock()
+    db.create_or_get_thread = AsyncMock(
+        side_effect=lambda tid, *a, **k: {"thread_id": tid, "created": True, "next_node_seq": 1}
+    )
+    db.claim_thread_position = AsyncMock(return_value=1)
+    db.get_thread_nodes = AsyncMock(return_value=[])
+    db.get_agent_thread_info = AsyncMock(return_value=None)
+    db.get_identity = AsyncMock(side_effect=lambda uid: identities_by_uuid.get(uid))
+    db.get_agent = AsyncMock(side_effect=lambda uid: agents_by_uuid.get(uid))
+    db.get_session = AsyncMock(side_effect=lambda sk: sessions_by_key.get(sk))
+    db.upsert_identity = AsyncMock(side_effect=fake_upsert_identity)
+    db.upsert_agent = AsyncMock(side_effect=fake_upsert_agent)
+    db.create_session = AsyncMock(side_effect=fake_create_session)
+    db.update_session_activity = AsyncMock(return_value=True)
+    db.is_substrate_earned = AsyncMock(return_value=False)
+
+    rest_signals = _oauth_signals(
+        oauth_client_id="oauth:rest-connector-pin",
+        user_agent="generic-rest-gateway/1.0",
+        transport="rest",
+    )
+    fake_request = SimpleNamespace(
+        headers={"user-agent": "generic-rest-gateway/1.0"},
+        client=SimpleNamespace(host="198.51.100.77"),
+        scope={},
+        state=SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        http_access, "_build_http_session_signals", lambda _req: rest_signals
+    )
+
+    srv = SimpleNamespace(agent_metadata={}, load_metadata_async=AsyncMock())
+    sig_tok = set_session_signals(rest_signals)
+    csid_tok = set_csid_transport_injected(False)
+    inj_tok = set_csid_injected_source(None)
+    try:
+        with patch("src.cache.redis_client.get_redis", AsyncMock(return_value=fake_redis)), \
+             patch.object(handlers, "get_db", return_value=db), \
+             patch.object(id_persistence, "get_db", return_value=db), \
+             patch.object(id_resolution, "get_db", return_value=db), \
+             patch("src.db.get_db", return_value=db), \
+             patch.object(
+                 id_stable_session,
+                 "_candidates",
+                 AsyncMock(
+                     side_effect=lambda prefix: [
+                         {"agent_id": uid, "status": "active", "disabled_at": None}
+                         for uid in identities_by_uuid
+                         if uid.startswith(prefix)
+                     ]
+                 ),
+             ), \
+             patch.object(
+                 id_stable_session,
+                 "_status",
+                 AsyncMock(side_effect=lambda uid: "active" if uid in identities_by_uuid else None),
+             ), \
+             patch("src.mcp_handlers.shared.get_mcp_server", return_value=srv), \
+             patch.object(id_persistence, "mcp_server", srv), \
+             patch("src.substrate.verification.fetch_substrate_claim", AsyncMock(return_value=None)), \
+             patch.object(handlers, "_perform_session_bind", fake_perform_bind), \
+             patch.object(handlers, "_finalize_onboard_lineage", AsyncMock(return_value=(None, "no_lineage_declared"))), \
+             patch.object(handlers, "_stamp_default_tags_on_onboard", AsyncMock(return_value=["ephemeral"])), \
+             patch.object(handlers, "_get_recorded_onboard_provenance", AsyncMock(return_value=(None, None))):
+            seen_threads: list[str] = []
+            seen_csids: list[str] = []
+
+            for call_args in (
+                {"force_new": True},
+                {"force_new": True},
+                {"force_new": True, "model_type": "grok-4"},
+            ):
+                args = dict(call_args)
+                await _inject_http_client_session(fake_request, args)
+                res = await handlers.handle_onboard_v2(args)
+                payload = json.loads(res[0].text)
+                uid = payload["uuid"]
+                csid = payload["client_session_id"]
+                seen_csids.append(csid)
+                seen_threads.append(agents_by_uuid[uid]["thread_id"])
+
+                # Argument-less REST follow-up call must resolve to the newly onboarded chat!
+                followup_args: dict = {"response_text": "rest follow-up"}
+                injected_followup = await _inject_http_client_session(
+                    fake_request, followup_args
+                )
+                assert injected_followup == csid, (
+                    f"REST pin did not rotate to {csid}; got {injected_followup}"
+                )
+
+            assert len(set(seen_threads)) == 3, (
+                f"REST-injected OAuth onboards shared threads: {seen_threads}"
+            )
+            assert len(set(seen_csids)) == 3
+    finally:
+        reset_csid_injected_source(inj_tok)
         reset_csid_transport_injected(csid_tok)
         reset_session_signals(sig_tok)

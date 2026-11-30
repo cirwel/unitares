@@ -2010,16 +2010,78 @@ async def handle_bind_session(arguments: Dict[str, Any]) -> Sequence[TextContent
         # onboard pin rather than overwriting the initial oauth:<client> session
         # slot (which stays conflict-guarded as the Redis-less non-strict fallback
         # for the first minter; strict mode refuses un-keyed oauth:<client> writes).
+        # Restore any scoped pin variants recorded when target_uuid onboarded
+        # (and/or stored on its identity metadata) so scoped follow-up calls
+        # carrying model_type / client_hint resolve to target_uuid rather than a
+        # later chat's stale scoped pin.
+        from .session import (
+            _build_pin_fingerprint_candidates,
+            infer_known_pin_model_family,
+            lookup_onboard_pin_scopes,
+            set_identity_anchor,
+        )
         from .shared import make_client_session_id
+
+        stored_scopes = await lookup_onboard_pin_scopes(mcp_session_key, target_uuid) or {}
+        db_meta: Dict[str, Any] = {}
+        if not stored_scopes.get("model_type") or not stored_scopes.get("client_hint"):
+            try:
+                db = get_db()
+                if db is not None:
+                    ident_row = await db.get_identity(target_uuid)
+                    raw_meta = getattr(ident_row, "metadata", None) if ident_row else None
+                    if isinstance(raw_meta, dict):
+                        db_meta = raw_meta
+            except Exception:
+                pass
+
+        effective_model_type = (
+            arguments.get("model_type")
+            or target_identity.get("model_type")
+            or stored_scopes.get("model_type")
+            or db_meta.get("model_type")
+            or infer_known_pin_model_family(target_agent_id)
+        )
+        effective_client_hint = (
+            arguments.get("client_hint")
+            or target_identity.get("client_hint")
+            or stored_scopes.get("client_hint")
+            or db_meta.get("client_hint")
+            or (signals.client_hint if signals else None)
+        )
+        extra_pin_candidates: list[str] = list(stored_scopes.get("candidates") or [])
+        if signals and signals.client_hint and signals.client_hint != effective_client_hint:
+            extra_pin_candidates.extend(
+                _build_pin_fingerprint_candidates(
+                    mcp_session_key,
+                    client_hint=signals.client_hint,
+                    model_type=effective_model_type,
+                    user_agent=signals.user_agent,
+                    include_unscoped_fallback=True,
+                )
+            )
+        target_stable_csid = make_client_session_id(target_uuid)
         _pinned_ok = await set_onboard_pin(
             mcp_session_key,
             target_uuid,
-            make_client_session_id(target_uuid),
-            client_hint=signals.client_hint if signals else None,
-            model_type=target_identity.get("model_type"),
+            target_stable_csid,
+            client_hint=effective_client_hint,
+            model_type=effective_model_type,
             user_agent=signals.user_agent if signals else None,
+            extra_candidates=extra_pin_candidates,
         )
-        if not _pinned_ok:
+        if _pinned_ok:
+            await set_identity_anchor(
+                mcp_session_key,
+                target_uuid,
+                target_stable_csid,
+                client_session_id=target_stable_csid,
+                client_hint=effective_client_hint,
+                model_type=effective_model_type,
+                user_agent=signals.user_agent if signals else None,
+                extra_candidates=extra_pin_candidates,
+            )
+        else:
             rebind_refused = "pin_store_unavailable"
     elif mcp_session_key:
         # The helper applies the same predicate itself (#2147), and the two
@@ -2640,9 +2702,11 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
 
     # Derive base session key (unified — pin lookup integrated in derive_session_key)
     from ..context import get_session_resolution_source, get_session_signals
+    from .session import is_oauth_shared_slot
     signals = get_session_signals()
     base_session_key = await derive_session_key(signals, arguments)
     _derived_source = get_session_resolution_source()
+    _oauth_shared_slot = is_oauth_shared_slot(base_session_key, signals)
     raw_client_session_id = arguments.get("client_session_id")
     anchor_candidates = [raw_client_session_id_arg, raw_client_session_id]
     orchestrated_thread_anchor = (
@@ -2946,13 +3010,9 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         # CRITICAL FIX (v2.5.7): Persist the fresh identity we already created
         # instead of calling resolve_session_identity again (which could create a different UUID)
         try:
-            _is_oauth_shared_slot = str(base_session_key or "").startswith("oauth:") or (
-                _derived_source == "pinned_onboard_session"
-                and bool(signals and signals.oauth_client_id)
-            )
             _fresh_thread_seed = (
                 f"oauth-thread:{uuid.uuid4().hex}"
-                if _is_oauth_shared_slot
+                if (_oauth_shared_slot or str(session_key or "").startswith("oauth:"))
                 else session_key
             )
             _thread_id, _thread_position, _spawn_reason = await _assign_onboard_thread(
@@ -3012,13 +3072,10 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         # lineage. parent_agent_id / spawn_reason are now threaded through so
         # the create path mirrors ensure_agent_persisted's write.
         try:
-            _is_oauth_shared_slot = str(session_key or "").startswith("oauth:") or (
-                _derived_source == "pinned_onboard_session"
-                and bool(signals and signals.oauth_client_id)
-            )
             _thread_seed_key = (
                 f"oauth-thread:{uuid.uuid4().hex}"
-                if (force_new or not resume) and _is_oauth_shared_slot
+                if (force_new or not resume)
+                and (_oauth_shared_slot or str(session_key or "").startswith("oauth:"))
                 else session_key
             )
             _thread_id, _thread_position, _spawn_reason = await _assign_onboard_thread(
@@ -3272,14 +3329,10 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             bool(base_session_key),
             len(base_session_key) if base_session_key else 0,
         )
-        base_fp = _extract_base_fingerprint(base_session_key)
-        if (
-            base_fp is None
-            and _derived_source == "pinned_onboard_session"
-            and signals is not None
-            and signals.oauth_client_id
-        ):
+        if _oauth_shared_slot and signals is not None and signals.oauth_client_id:
             base_fp = _extract_base_fingerprint(signals.oauth_client_id)
+        else:
+            base_fp = _extract_base_fingerprint(base_session_key)
         from .session import DISPATCHED_CHILD_PIN_NX_SPAWN_REASONS
         await set_onboard_pin(
             base_fp,

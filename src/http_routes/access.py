@@ -523,7 +523,9 @@ def _check_ws_read_auth(websocket, *, http_api_token: str | None) -> bool:
     return _read_only_token_valid(token)
 
 
-async def _extract_client_session_id(request) -> tuple[str, bool]:
+async def _extract_client_session_id(
+    request, arguments: dict | None = None
+) -> tuple[str, bool]:
     """
     Stable per-client session id for HTTP callers, plus whether the CALLER
     actually asserted it.
@@ -555,8 +557,17 @@ async def _extract_client_session_id(request) -> tuple[str, bool]:
     signals = _build_http_session_signals(request)
     x_session_id = signals.x_session_id
     ip_ua_fp = signals.ip_ua_fingerprint
+    scope_args = (
+        {
+            k: arguments[k]
+            for k in ("client_hint", "model_type")
+            if arguments.get(k) is not None
+        }
+        if isinstance(arguments, dict)
+        else None
+    )
 
-    result = await derive_session_key(signals)
+    result = await derive_session_key(signals, scope_args or None)
     is_caller_asserted = get_session_proof_origin() == "caller_asserted"
 
     # If derive_session_key returned the raw IP:UA fingerprint (no pin found),

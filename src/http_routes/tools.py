@@ -206,7 +206,17 @@ async def _inject_http_client_session(request, arguments: dict) -> str | None:
     if "client_session_id" in arguments:
         return arguments.get("client_session_id")
 
-    client_session_id, is_caller_asserted = await access._extract_client_session_id(request)
+    import inspect as _inspect
+
+    _extract_fn = access._extract_client_session_id
+    _params = list(_inspect.signature(_extract_fn).parameters.values())
+    _accepts_args = len(_params) >= 2 or any(
+        p.kind == _inspect.Parameter.VAR_POSITIONAL for p in _params
+    )
+    if _accepts_args:
+        client_session_id, is_caller_asserted = await _extract_fn(request, arguments)
+    else:
+        client_session_id, is_caller_asserted = await _extract_fn(request)
     arguments["client_session_id"] = client_session_id
     # Only a value the caller actually asserted (per `get_session_proof_origin`,
     # single-sourced in `_extract_client_session_id`) is NOT transport-injected.

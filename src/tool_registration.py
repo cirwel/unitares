@@ -603,15 +603,22 @@ async def _invoke_mcp_nested_tool(
     a nested target.
     """
     from src.mcp_handlers.context import (
+        get_csid_injected_source,
         get_csid_transport_injected,
+        reset_csid_injected_source,
         reset_csid_transport_injected,
+        set_csid_injected_source,
         set_csid_transport_injected,
     )
     from src.mcp_handlers.introspection.tool_introspection import (
         merge_use_tool_outer_identity,
     )
 
+    explicit_inner_csid = bool(
+        isinstance(arguments, dict) and arguments.get("client_session_id") is not None
+    )
     inherited_injected = get_csid_transport_injected()
+    inherited_injected_source = get_csid_injected_source()
     nested, conflict_error = merge_use_tool_outer_identity(
         tool_name,
         dict(arguments or {}),
@@ -620,10 +627,16 @@ async def _invoke_mcp_nested_tool(
     )
     if conflict_error is not None:
         return json.loads(conflict_error[0].text)
-    csid_token = set_csid_transport_injected(inherited_injected)
+    csid_token = set_csid_transport_injected(
+        False if explicit_inner_csid else inherited_injected
+    )
+    source_token = set_csid_injected_source(
+        None if explicit_inner_csid else inherited_injected_source
+    )
     try:
         return await get_tool_wrapper(tool_name)(**nested)
     finally:
+        reset_csid_injected_source(source_token)
         reset_csid_transport_injected(csid_token)
 
 # FastMCP validates tool arguments before dispatch_tool sees them. For these

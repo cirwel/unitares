@@ -814,6 +814,8 @@ async def ensure_agent_persisted(
         public_agent_id = None
         structured_id = None
         label = None
+        model_type = None
+        client_hint = None
         try:
             meta = mcp_server.agent_metadata.get(agent_uuid)
             if meta:
@@ -860,12 +862,12 @@ async def ensure_agent_persisted(
                                     spawn_reason = cached.get("spawn_reason")
                     except Exception as e:
                         logger.debug(f"Could not hydrate identity handles from session cache: {e}")
-        if not public_agent_id or not label or not spawn_reason:
+        if not public_agent_id or not label or not spawn_reason or not model_type or not client_hint:
             try:
                 from .shared import _session_identities
 
                 for _cand_key in _candidate_keys:
-                    if public_agent_id and label and spawn_reason:
+                    if public_agent_id and label and spawn_reason and model_type and client_hint:
                         break
                     cached = _session_identities.get(_cand_key)
                     if isinstance(cached, dict):
@@ -882,6 +884,10 @@ async def ensure_agent_persisted(
                                 label = cached.get("agent_label") or cached.get("label")
                             if not spawn_reason:
                                 spawn_reason = cached.get("spawn_reason")
+                            if not model_type:
+                                model_type = cached.get("model_type")
+                            if not client_hint:
+                                client_hint = cached.get("client_hint")
             except Exception as e:
                 logger.debug(f"Could not hydrate identity handles from in-memory session cache: {e}")
 
@@ -943,6 +949,10 @@ async def ensure_agent_persisted(
                 identity_metadata["structured_id"] = structured_id
             if label:
                 identity_metadata["label"] = label
+            if model_type:
+                identity_metadata["model_type"] = model_type
+            if client_hint:
+                identity_metadata["client_hint"] = client_hint
             await db.upsert_identity(
                 agent_id=agent_uuid,
                 api_key_hash="",
