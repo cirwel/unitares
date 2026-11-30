@@ -312,12 +312,80 @@ ALIAS_SCHEMA_PROPERTY_OVERRIDES = {
     # when discovery_type is passed); it validates against the same set store
     # does (VALID_DISCOVERY_TYPES).
     "update_finding": {
+        "agent_id": {
+            "description": (
+                "Leave unset; the bound session is the writer. Editing at or "
+                "into high/critical severity requires a session bound to a "
+                "registered agent."
+            ),
+            "brief": "Leave unset; the bound session is the writer.",
+        },
+        "discovery_id": {
+            "description": (
+                "ID of the existing discovery to update (required; returned by "
+                "store_finding or search_shared_memory)."
+            ),
+            "brief": "Discovery ID to update (required).",
+        },
+        "status": {
+            "description": (
+                "New status for this finding (open, resolved, closed, wont_fix, "
+                "disputed, archived, superseded); omitted keeps the stored status."
+            ),
+            "brief": "New status (open, resolved, closed, wont_fix, disputed, archived, superseded).",
+        },
+        "details": {
+            "description": (
+                "Replacement extended details for this finding (replaces stored "
+                "details; use resolution_notes to append). Alias: content."
+            ),
+            "brief": "Replacement details (replaces stored details). Alias: content.",
+        },
+        "content": {
+            "description": "Replacement extended details; alias of details.",
+            "brief": "Replacement details; alias of details.",
+        },
+        "resolution_notes": {
+            "description": (
+                "Timestamped note appended to details when closing or updating "
+                "this finding (repeated calls append again)."
+            ),
+            "brief": "Timestamped note appended to details.",
+        },
+        "summary": {
+            "description": (
+                "Replacement one-line summary for this finding; omitted keeps "
+                "the stored summary."
+            ),
+            "brief": "Replacement summary; omitted keeps the stored one.",
+        },
+        "severity": {
+            "description": (
+                "New severity (low, medium, high, critical); omitted keeps the "
+                "stored severity."
+            ),
+            "brief": "New severity: low, medium, high, critical.",
+        },
         "discovery_type": {
             "description": (
                 "New discovery type for this finding; omitted keeps the stored "
                 "type. Takes the same values as store_finding's discovery_type."
             ),
             "brief": "New type; omitted keeps the stored one. Same values as store_finding.",
+        },
+        "tags": {
+            "description": (
+                "Replacement tag list for this finding (normalized; ephemeral "
+                "archives after seven days); omitted keeps stored tags."
+            ),
+            "brief": "Replacement tags; omitted keeps stored tags.",
+        },
+        "superseded_by": {
+            "description": (
+                "ID of the newer discovery replacing this finding (use with "
+                "status='superseded')."
+            ),
+            "brief": "Replacement discovery ID (with status='superseded').",
         },
     },
     # The router's agent_id text describes the read actions ("Filter by

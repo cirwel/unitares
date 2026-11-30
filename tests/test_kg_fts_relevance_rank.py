@@ -236,7 +236,8 @@ class TestCheckinSearchRevives:
         surfaced = self._run(self._node(0.5455))
         assert len(surfaced) == 1
         assert surfaced[0]["discovery_id"] == "d1"
-        assert surfaced[0]["relevance"] == pytest.approx(0.5455)
+        assert surfaced[0]["relevance"] == pytest.approx(round(0.5455 * 0.5, 4))
+        assert surfaced[0]["match_source"] == "fts_fallback"
 
     def test_genuinely_weak_rank_is_still_floored(self):
         """The floor stays a degenerate-score guard. 0.02 cannot come from
