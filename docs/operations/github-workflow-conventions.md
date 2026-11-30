@@ -1102,8 +1102,12 @@ Draft PRs cannot be queued, so mark ready first.
 - **Failed checks.** A queued PR whose checks failed on an up-to-date head
   gets its failed Actions jobs re-run once, marked by the `merge-retried`
   label (applied before the re-run, removed again if nothing started); after
-  that it is skipped until someone removes `merge-retried`. A failure on a
-  stale head is simply armed, since GitHub re-runs everything on update. A
+  that it is skipped until someone removes `merge-retried`. Once checks pass on
+  that head or the PR advances to a new head, the queue clears its stale
+  `merge-retried` marker automatically. A failure on a stale (`BEHIND`) head
+  without an active retry on that head is simply updated onto `master` and
+  re-run, whereas a PR carrying `merge-retried` whose checks are still failing
+  stays skipped across subsequent base moves until fixed and unlabelled. A
   check parked for approval (`ACTION_REQUIRED`) is never re-run.
 - **The slot, and who arms.** The queue owns arming. Any arm it did not
   make is disarmed on the next tick, with a notice on the PR, and its label

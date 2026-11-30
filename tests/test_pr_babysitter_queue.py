@@ -1345,7 +1345,24 @@ def test_retried_behind_head_whose_checks_passed_still_updates(tmp_path: Path) -
         tmp_path,
         [_pr(9, state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("smoke", "SUCCESS")])],
     )
-    assert calls == ["pr update-branch 9 -R o/r"]
+    assert calls == [f"pr edit 9 -R o/r --remove-label {RETRIED}", "pr update-branch 9 -R o/r"]
+
+
+def test_head_change_after_retried_head_clears_stale_marker_and_recovers(tmp_path: Path) -> None:
+    # Tick 1: head aaa fails and gets retried (records aaa in .retried).
+    calls1, _ = _run(
+        tmp_path,
+        [_pr(9, head="aaa", state="BLOCKED", checks=[_check("smoke", "FAILURE", run=77)])],
+    )
+    assert calls1 == [f"pr edit 9 -R o/r --add-label {RETRIED}", "run rerun 77 --failed -R o/r"]
+
+    # Tick 2: PR moved to head bbb while merge-retried stayed on it; bbb fails while BEHIND.
+    # Because merge-retried belonged to aaa, the queue clears the stale marker and updates bbb.
+    calls2, _ = _run(
+        tmp_path,
+        [_pr(9, head="bbb", state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("smoke", "FAILURE", run=88)])],
+    )
+    assert calls2 == [f"pr edit 9 -R o/r --remove-label {RETRIED}", "pr update-branch 9 -R o/r"]
 
 
 def test_a_failed_update_is_retried_next_tick(tmp_path: Path) -> None:

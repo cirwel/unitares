@@ -771,7 +771,8 @@ def run_skill_freshness_check(root: Path, diff: DiffResolution) -> list[str]:
     if not any(p.startswith("skills/") or p in cited_local for p in diff.paths):
         return []
 
-    cmd = [sys.executable, str(checker), str(root), str(root.parent)]
+    projects_root = os.environ.get("UNITARES_PROJECTS_ROOT") or str(root.parent)
+    cmd = [sys.executable, str(checker), str(root), projects_root]
     if merge_ref:
         cmd.extend(["--merged-with", merge_ref])
 

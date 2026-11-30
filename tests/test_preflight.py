@@ -750,3 +750,58 @@ def test_preflight_catches_merged_skill_freshness_staleness(temp_git_repo, capsy
     _git(repo, "checkout", "-q", "feat/extra-file")
     assert pf.main(["--repo", str(repo)]) == 1
     assert "[skill-freshness]" in capsys.readouterr().err
+
+
+def test_preflight_skill_freshness_respects_unitares_projects_root(temp_git_repo, tmp_path, monkeypatch, capsys):
+    repo, _ = temp_git_repo
+    (repo / "scripts" / "client").mkdir(parents=True)
+    shutil.copy2(ROOT / "scripts" / "client" / "_check_freshness.py", repo / "scripts" / "client" / "_check_freshness.py")
+    shutil.copy2(ROOT / "src" / "skill_attestations.py", repo / "src" / "skill_attestations.py")
+    (repo / "src" / "__init__.py").write_text("")
+
+    ext_root = tmp_path / "external_projects"
+    (ext_root / "peer_repo").mkdir(parents=True)
+    (ext_root / "peer_repo" / "spec.md").write_text("# Peer v1\n")
+
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    skill_dir = repo / "skills" / "cross"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: cross\n"
+        f'last_verified: "{today}"\n'
+        "freshness_days: 14\n"
+        "source_files:\n"
+        "  - peer_repo/spec.md\n"
+        "---\n\n# Cross\n"
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "seed cross-repo skill")
+    stamp_env = {**os.environ, "SKILL_ATTESTATION_VERIFIER": "test-verifier"}
+    checker = repo / "scripts" / "client" / "_check_freshness.py"
+    subprocess.run(
+        [sys.executable, str(checker), str(repo), str(ext_root), "--stamp", "cross"],
+        env=stamp_env, check=True, capture_output=True, text=True,
+    )
+    _git(repo, "add", "skills/.attestations")
+    _git(repo, "commit", "-q", "-m", "stamp cross-repo skill")
+    _git(repo, "update-ref", "refs/remotes/origin/master", _git(repo, "rev-parse", "HEAD"))
+
+    # Modify the skill and external peer file without re-stamping: with UNITARES_PROJECTS_ROOT
+    # pointing at external_projects, preflight detects the cross-repo staleness.
+    _git(repo, "checkout", "-q", "-b", "feat/cross")
+    (ext_root / "peer_repo" / "spec.md").write_text("# Peer v2\n")
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: cross\n"
+        f'last_verified: "{today}"\n'
+        "freshness_days: 14\n"
+        "source_files:\n"
+        "  - peer_repo/spec.md\n"
+        "---\n\n# Cross v2\n"
+    )
+    _git(repo, "commit", "-qam", "edit cross skill")
+
+    monkeypatch.setenv("UNITARES_PROJECTS_ROOT", str(ext_root))
+    assert pf.main(["--repo", str(repo)]) == 1
+    assert "[skill-freshness]" in capsys.readouterr().err
