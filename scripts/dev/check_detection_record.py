@@ -44,6 +44,7 @@ line is well formed; 1 otherwise.
 from __future__ import annotations
 
 import argparse
+import datetime
 import os
 import re
 import sys
@@ -59,7 +60,8 @@ _FIELD = re.compile(r"^(" + "|".join(re.escape(f) for f in FIELDS) + r"):[ \t]*(
 _FINDING = re.compile(r"^(Resolves|Addresses)-finding:[ \t]*(.*?)[ \t]*$", re.IGNORECASE)
 # A discovery id is the ISO time it was stored: 2026-11-28T14:29:38.517716+00:00.
 # Older rows carry no offset.
-_DISCOVERY_ID = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})?$")
+_DISCOVERY_ID = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?(?:Z|[+-](\d{2}):(\d{2}))?$")
 _UUID = r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
 _TOKEN = r"[A-Za-z0-9][A-Za-z0-9._/+:@#-]{0,99}"
 
@@ -125,12 +127,29 @@ def finding_lines(body: str) -> list[tuple[str, str]]:
     return [(m.group(1).lower(), m.group(2)) for m in map(_FINDING.match, _plain_lines(body)) if m]
 
 
+def is_discovery_id(value: str) -> bool:
+    """True when the value has a discovery id's shape and names a real instant.
+
+    The shape alone lets 2026-02-30 or hour 25 through, which no stored row can
+    carry, so the date, time and offset are checked against the calendar too.
+    """
+    match = _DISCOVERY_ID.match(value)
+    if not match:
+        return False
+    year, month, day, hour, minute, second, off_h, off_m = match.groups()
+    try:
+        datetime.datetime(int(year), int(month), int(day), int(hour), int(minute), int(second))
+    except ValueError:
+        return False
+    return off_h is None or (int(off_h) <= 23 and int(off_m) <= 59)
+
+
 def finding_problems(body: str) -> list[str]:
     """What is wrong with the PR's finding lines; empty when they pass or there are none."""
     out: list[str] = []
     kinds: dict[str, set[str]] = {}
     for kind, value in finding_lines(body):
-        if not _DISCOVERY_ID.match(value):
+        if not is_discovery_id(value):
             out.append(f"`{kind.capitalize()}-finding: {value}` is not a discovery id "
                        "(the ISO time it was stored, e.g. 2026-11-28T14:29:38.517716+00:00)")
             continue

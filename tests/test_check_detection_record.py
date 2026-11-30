@@ -133,10 +133,20 @@ def test_well_formed_finding_lines_pass_on_any_classification():
         assert cdr.problems(body) == [], classification
 
 
-@pytest.mark.parametrize("value", ["#3419", "none", "2026-11-28", "2026-11-28T14:29:38 extra", ""])
+@pytest.mark.parametrize("value", [
+    "#3419", "none", "2026-11-28", "2026-11-28T14:29:38 extra", "",
+    # The right shape, but no stored row can carry these times.
+    "2026-02-30T14:29:38.517716+00:00", "2026-02-29T00:00:00+00:00", "2026-13-01T00:00:00",
+    "2026-11-28T25:00:00+00:00", "2026-11-28T14:60:00", "2026-11-28T14:29:38+24:00",
+])
 def test_a_finding_line_must_hold_a_discovery_id(value):
     found = cdr.problems(f"Classification: capability\nResolves-finding: {value}\n")
     assert len(found) == 1 and "not a discovery id" in found[0]
+
+
+@pytest.mark.parametrize("value", ["2028-02-29T12:00:00.5+00:00", "2026-12-31T23:59:59Z", "2026-04-25T10:06:56"])
+def test_a_real_instant_passes_as_a_discovery_id(value):
+    assert cdr.problems(f"Resolves-finding: {value}\n") == []
 
 
 def test_one_finding_cannot_be_both_resolved_and_addressed():
