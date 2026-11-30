@@ -139,3 +139,47 @@ def test_the_sdk_policy_map_matches_the_server_aliases():
 
     for word, (action, _sub) in _ACTION_ALIASES.items():
         assert _POLICY_ACTION[word] == action, word
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("check_ins", [0, 3])
+async def test_get_metrics_requests_standard_verbosity_by_default_and_survives_trimmed_state_summary(
+    check_ins,
+):
+    """Both SDK clients send verbosity='standard' by default so raw_governance
+    supplies E/I/S/V/coherence even when state_summary is operational-only."""
+    async_seen: list[dict] = []
+    sync_seen: list[dict] = []
+
+    payload, std_env = await _envelope({"verbosity": "standard"}, check_ins=check_ins)
+    # Simulate an operational-only state_summary with EISV stripped.
+    for k in ("E", "I", "S", "V", "coherence", "primary_eisv_source"):
+        std_env.get("state_summary", {}).pop(k, None)
+
+    async def _async_dispatch(tool_name, arguments):
+        assert tool_name == "check_working_state"
+        async_seen.append(dict(arguments))
+        assert arguments == {"verbosity": "standard"}
+        return dict(std_env)
+
+    async_client = GovernanceClient(timeout=5.0, retry_delay=0.01)
+    async_client.call_tool = _async_dispatch
+    async_res = await async_client.get_metrics()
+
+    sync_client = SyncGovernanceClient(transport="rest")
+
+    def _sync_dispatch(tool_name, arguments, **kwargs):
+        assert tool_name == "check_working_state"
+        sync_seen.append(dict(arguments))
+        assert arguments == {"verbosity": "standard"}
+        return dict(std_env)
+
+    sync_client.call_tool = _sync_dispatch
+    sync_res = sync_client.get_metrics()
+
+    assert async_seen == [{"verbosity": "standard"}]
+    assert sync_seen == [{"verbosity": "standard"}]
+    for res in (async_res, sync_res):
+        for k in ("E", "I", "S", "V"):
+            assert res.metrics[k] == pytest.approx(_value(payload[k]), abs=1e-5)
+        assert res.metrics["primary_eisv_source"] == payload["primary_eisv_source"]
