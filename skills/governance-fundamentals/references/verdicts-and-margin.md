@@ -59,8 +59,9 @@ separate `recovery.margin.v2` view whose authoritative inputs are risk and
 `void_active`; legacy coherence is explicitly excluded diagnostic context. Its
 enum is `unknown` / `critical` / `tight` / `comfortable`, with
 `nearest_edge` ∈ `void_active` / `risk_score` / `no_risk_authority`.
-(On check-in `margin`, `nearest_edge: "oscillation"` occurs when a CIRS
-`cirs_block` pause is driven by resonance.)
+(On check-in `margin`, `nearest_edge: "oscillation"` occurs only on a legacy
+CIRS v0.1 resonance `hard_block` or an unclassified CIRS `hard_block`; under
+default CIRS v2, `cirs_block` fires only on coherence or risk bounds.)
 
 ## Mirror Mode Filtering
 
