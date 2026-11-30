@@ -931,6 +931,44 @@ def _enforce_search_projection_budget(
 
 
 
+def _add_search_reading_aids(envelope, source_payload, arguments):
+    """Use spare digest space only after result handles and attribution are settled."""
+    def add_if_fits(target, key, value):
+        target[key] = value
+        if len(json.dumps(envelope, ensure_ascii=False).encode("utf-8")) > _SEARCH_LEAN_BUDGET_BYTES:
+            del target[key]
+            return False
+        return True
+
+    suggestions = envelope.get("memory_suggestions") or []
+    hits = source_payload.get("discoveries") or []
+    previews = {
+        row.get("id") or row.get("discovery_id"): row["latest_note_preview"]
+        for row in hits[:_MEMORY_SUGGESTION_LIMIT]
+        if isinstance(row, dict) and row.get("latest_note_preview")
+    }
+    options = envelope.get("discovery_retrieval_options") or {}
+    if previews and options.get("open_one") and envelope.get("resolution_notes_hint"):
+        compact_hint = (
+            "Appended, unverified text. Use open_one with offset=latest_offset "
+            "or first_offset for history (character offsets)."
+        )
+        if len(compact_hint) < len(envelope["resolution_notes_hint"]):
+            envelope["resolution_notes_hint"] = compact_hint
+    if (source_payload.get("query") and not arguments.get("sort_by")
+            and options and any(row.get("tags") for row in suggestions)):
+        add_if_fits(options, "recent_by_tag", (
+            "Omit query. Keep filters, choose a result tag if tags is unset, "
+            "and set search_mode='fts', sort_by='created_at'."
+        ))
+    for suggestion in suggestions:
+        preview = previews.get(suggestion.get("discovery_id"))
+        if preview and suggestion.get("resolution_notes"):
+            if not add_if_fits(suggestion, "latest_note_preview", preview) and len(preview) > 64:
+                add_if_fits(suggestion, "latest_note_preview", preview[:63].rstrip() + "…")
+
+
+
 def _note_stale_digests(envelope: Dict[str, Any]) -> None:
     """Explain `last_activity_days` once per response, only while a shown
     digest has it.
@@ -1029,7 +1067,7 @@ def build_experience_envelope(
         retrieval_options = _lift(retrieval_options, *_RETRIEVAL_KEPT_FOR_ATTRIBUTION)
 
     if canonical_name in {"process_agent_update", "get_governance_metrics"}:
-        summary = _action_summary(source_payload, risk)
+        summary = _action_summary(source_payload, risk, checkpoint=checkpoint)
         if summary:
             envelope["action_summary"] = summary
         legacy = _legacy_diagnostics(source_payload)
@@ -1834,6 +1872,7 @@ def build_experience_envelope(
         _append_more_results(more_preview, source_payload, arguments)
         notes_in_more = any("resolution_notes" in row for row in more_preview.get("more_results", []))
         _enforce_search_projection_budget(envelope, notes_in_more=notes_in_more)
+        _add_search_reading_aids(envelope, source_payload, arguments or {})
 
     # Routine sync responses should spend their budget on the decision, not on
     # a size receipt about the decision. Keep the receipt when the projection
