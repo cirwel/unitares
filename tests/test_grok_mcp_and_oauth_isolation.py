@@ -965,3 +965,44 @@ async def test_rest_injected_pin_does_not_carry_a_fresh_onboard_onto_the_pinned_
         assert second["uuid"] != first["uuid"]
         assert env.agents_by_uuid[second["uuid"]]["thread_id"] != first_thread
         assert await _next_call_agent(env, {"response_text": "follow-up"}) == second["uuid"]
+
+
+@pytest.mark.asyncio
+async def test_rest_prebind_does_not_stamp_agent_id_onto_unnamed_use_tool(monkeypatch):
+    """Codex [P2] on 71aa0d5bc: over REST, _resolve_http_bound_agent resolves the
+    caller into context but must NOT leave agent_id=caller stamped onto an
+    outer use_tool call that omitted agent_id — otherwise nested
+    get_governance_metrics(agent_id=B) falsely triggers IDENTITY_CONFLICT."""
+    from src.http_routes import access as http_access
+    from src.mcp_handlers.introspection.tool_introspection import (
+        merge_use_tool_outer_identity,
+    )
+
+    caller_uuid = "11111111-2222-3333-4444-555555555555"
+    target_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+    async def fake_resolve_caller(arguments, signals, tool_name):
+        arguments.setdefault("agent_id", caller_uuid)
+        return caller_uuid
+
+    monkeypatch.setattr(http_access, "_resolve_http_bound_caller", fake_resolve_caller)
+    outer_args = {
+        "tool_name": "get_governance_metrics",
+        "continuity_token": "tok-for-caller",
+        "arguments": {"agent_id": target_uuid},
+    }
+    resolved = await http_access._resolve_http_bound_agent(
+        "use_tool", outer_args, _oauth_signals(transport="rest")
+    )
+    assert resolved == caller_uuid
+    assert "agent_id" not in outer_args
+
+    merged, conflict_err = merge_use_tool_outer_identity(
+        "get_governance_metrics",
+        dict(outer_args["arguments"]),
+        outer_args,
+        csid_transport_injected=False,
+        forward_client_session_id=False,
+    )
+    assert conflict_err is None
+    assert merged["agent_id"] == target_uuid

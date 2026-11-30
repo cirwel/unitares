@@ -88,6 +88,7 @@ _SELF_RESOLVING_IDENTITY_CALLS = call_set(
     "inject_identity.self_resolving",
     tools={"bind_session", "use_tool"},
 )
+SELF_RESOLVING_IDENTITY_CALLS = _SELF_RESOLVING_IDENTITY_CALLS
 
 
 def treats_agent_id_as_filter_or_target(
