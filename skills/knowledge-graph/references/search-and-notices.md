@@ -16,9 +16,9 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
   supplied-but-blank `query` strings are rejected; whitespace is trimmed.
 - **Digest tiers (`lean`, `compact`, `full`)**: `lean` and `compact` return 3
   digests regardless of `limit`, plus up to 17 summary rows under `more_results`
-  (`discovery_id`, `type`, `status`, short summary; counted in
-  `state_summary.more_results_shown`). Pass `limit <= 3` for the 3 digests
-  alone. When digests carry scores on multiple `relevance_basis` values,
+  (`discovery_id`, `type`, `status`, the writer's label as `by`, short
+  summary; counted in `state_summary.more_results_shown`). Pass `limit <= 3`
+  for the 3 digests alone. When digests carry scores on multiple `relevance_basis` values,
   `state_summary.relevance_note` notes they are not comparable — list order is
   the ranking. Omit `include_details` on `knowledge(action="search")` to let
   the server auto-expand up to 3 hits; `search_shared_memory` forces
@@ -26,6 +26,16 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
   was overridden). `lean` keeps result tier and `open_one` route; `compact`
   keeps diagnostics; `full` returns the canonical payload. Pass
   `include_provenance=true` when provenance fields are needed.
+- **Writer attribution**: each result names its writer three ways. `by` is
+  the display label at write time (often auto-minted, such as
+  `claude-cirwel#621308ab`). `writer` is a readable line, `harness · model ·
+  purpose` (for example `claude-code · claude-opus-5-5 · review`), built at
+  read time from the row's write-time harness and the identity's declared
+  model and purpose; every part is self-declared and unverified, and parts
+  that are unknown are left out. `agent_id` is the identity to pass as
+  `agent_id_filter`. When a lean digest cannot fit all three, the identity
+  gives way first, then `writer`, and `digest_attribution_omitted` says so; a
+  details read always has the full identity.
 - **Newest-first and recency**:
   - `sort_by="created_at"` orders FTS matches newest first (incompatible with
     `search_mode="semantic"`/`"hybrid"` or `semantic=true`). Multi-term FTS
