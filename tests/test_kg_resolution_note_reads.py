@@ -198,3 +198,64 @@ async def test_agent_get_and_imported_inline_cap_keep_full_text_offsets(monkeypa
     assert row["resolution_notes"]["latest_offset"] == details.index("Resolution notes")
     assert row["details_truncated"] is True
     assert row["imported_memory"]["trust"] == "unreviewed"
+
+
+@pytest.mark.asyncio
+async def test_open_latest_note_arguments_pass_through_the_knowledge_router(monkeypatch):
+    # The documented route: use_tool(tool_name="knowledge", arguments=open_latest_note).
+    from src.mcp_handlers.consolidated import handle_knowledge
+
+    doc = document("Body.\n\n" + note("Earlier") + "\n" + note("Correction"), id="routed")
+    payload = handlers._lean_search_payload(search_payload(monkeypatch, [doc]))
+    env = build_experience_envelope("search_shared_memory", "knowledge", payload, {})
+    args = env["memory_suggestions"][0]["open_latest_note"]
+    fetch = AsyncMock(return_value=doc)
+    monkeypatch.setattr(handlers, "get_knowledge_graph", AsyncMock(return_value=SimpleNamespace(get_discovery=fetch)))
+    monkeypatch.setattr(handlers, "_broadcast_knowledge_read", AsyncMock())
+    page = parse_result(await handle_knowledge(dict(args)))
+    assert page["discovery"]["id"] == doc.id
+    assert page["details"] == note("Correction")
+
+
+def test_the_hint_names_open_latest_note_only_beside_one(monkeypatch):
+    docs = [document("Body.\n\n" + note("Updated evidence."), id=f"d{i}") for i in range(3)]
+    env = build_experience_envelope(
+        "search_shared_memory", "knowledge", handlers._lean_search_payload(search_payload(monkeypatch, docs)), {})
+    assert all("open_latest_note" in row for row in env["memory_suggestions"])
+    assert "open_latest_note" in env["resolution_notes_hint"]
+
+
+def test_a_shortcut_is_attached_only_to_its_own_row_and_only_when_it_fits():
+    from src.mcp_handlers.middleware.envelope_step import _fit_note_reads
+
+    args = {"action": "details", "discovery_id": "a", "offset": 7}
+    cost = len(json.dumps({"open_latest_note": args}).encode())
+    rows = [{"discovery_id": "a"}, {"discovery_id": "b-cut"}]
+    _fit_note_reads(rows, [args, {**args, "discovery_id": "b"}], 10_000)
+    assert rows == [{"discovery_id": "a", "open_latest_note": args}, {"discovery_id": "b-cut"}]
+    tight = [{"discovery_id": "a"}]
+    _fit_note_reads(tight, [args], cost - 1)
+    assert tight == [{"discovery_id": "a"}]
+
+
+@pytest.mark.parametrize("limit", [3, 10])
+def test_a_digest_filled_to_the_byte_stays_in_budget_and_its_hint_matches(monkeypatch, limit):
+    # Longer ids leave less room, so the sweep crosses every point at which
+    # one more shortcut stops fitting, up to digests with none.
+    seen_partial = seen_none = False
+    largest = 0
+    for pad in range(130, 380):
+        docs = [document("Body.\n\n" + note("Updated evidence."), id=f"{i}" + "x" * pad) for i in range(10)]
+        payload = handlers._lean_search_payload(search_payload(monkeypatch, docs))
+        env = build_experience_envelope("search_shared_memory", "knowledge", payload, {"limit": limit})
+        extra = env.pop("more_results", None)
+        size = len(json.dumps(env, ensure_ascii=False).encode())
+        assert size <= 3000 and "_response_size" not in env, pad
+        shortcuts = sum("open_latest_note" in row for row in env["memory_suggestions"])
+        assert ("open_latest_note" in env["resolution_notes_hint"]) == (shortcuts > 0), pad
+        seen_partial |= 0 < shortcuts < len(env["memory_suggestions"])
+        seen_none |= shortcuts == 0
+        # With extra rows, the digest also carries their counter.
+        if (extra is not None) == (limit > 3):
+            largest = max(largest, size)
+    assert seen_partial and seen_none and largest >= 2990

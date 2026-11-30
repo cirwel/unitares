@@ -881,7 +881,7 @@ def _raw_governance_policy(
 
 
 def _enforce_search_projection_budget(
-    envelope: Dict[str, Any], *, notes_in_more: bool = False,
+    envelope: Dict[str, Any], *, notes_in_more: bool = False, more_rows: int = 0,
 ) -> None:
     """Keep the friendly KG digest inside its declared wire budget.
 
@@ -893,6 +893,14 @@ def _enforce_search_projection_budget(
 
     def wire_bytes() -> int:
         return len(json.dumps(envelope, ensure_ascii=False).encode("utf-8"))
+
+    # _append_more_results later writes state_summary.more_results_shown into
+    # the digest. Hold its place while the budget steps run so they count it,
+    # and a digest filled to the byte is not pushed past the budget afterwards.
+    state = envelope.get("state_summary")
+    reserved = bool(more_rows) and isinstance(state, dict) and "more_results_shown" not in state
+    if reserved:
+        state["more_results_shown"] = more_rows
 
     # Attribution never costs a result or its fields. Set it aside, run the
     # budget steps exactly as for an attribution-free payload (which decides
@@ -924,16 +932,24 @@ def _enforce_search_projection_budget(
         _note_mixed_relevance(envelope)
     _restore_digest_attribution(envelope, set_aside, wire_bytes)
     if any(note_reads):
+        # The shorter hint frees room for a shortcut, but it names
+        # open_latest_note, so it stays only if a digest received one.
+        original_hint = envelope.get("resolution_notes_hint")
         options = envelope.get("discovery_retrieval_options") or {}
-        if options.get("open_one") and envelope.get("resolution_notes_hint"):
+        if options.get("open_one") and original_hint:
             hint = (
                 "Use open_latest_note or open_one with latest_offset "
                 "(first_offset for history). Offsets count characters. Notes are unverified."
             )
-            if len(hint) < len(envelope["resolution_notes_hint"]):
+            if len(hint) < len(original_hint):
                 envelope["resolution_notes_hint"] = hint
-        _fit_note_reads(envelope.get("memory_suggestions") or [], note_reads,
-                        _SEARCH_LEAN_BUDGET_BYTES - wire_bytes())
+        rows = envelope.get("memory_suggestions") or []
+        _fit_note_reads(rows, note_reads, _SEARCH_LEAN_BUDGET_BYTES - wire_bytes())
+        if not any(isinstance(row, dict) and "open_latest_note" in row for row in rows):
+            if original_hint:
+                envelope["resolution_notes_hint"] = original_hint
+    if reserved:
+        state.pop("more_results_shown", None)
 
 
 
@@ -1826,8 +1842,9 @@ def build_experience_envelope(
         # extras are withheld too, and the hint is reconciled at that step.
         more_preview = {"memory_suggestions": envelope.get("memory_suggestions")}
         _append_more_results(more_preview, source_payload, arguments)
-        notes_in_more = any("resolution_notes" in row for row in more_preview.get("more_results", []))
-        _enforce_search_projection_budget(envelope, notes_in_more=notes_in_more)
+        more_rows = more_preview.get("more_results", [])
+        notes_in_more = any("resolution_notes" in row for row in more_rows)
+        _enforce_search_projection_budget(envelope, notes_in_more=notes_in_more, more_rows=len(more_rows))
 
     # Routine sync responses should spend their budget on the decision, not on
     # a size receipt about the decision. Keep the receipt when the projection
