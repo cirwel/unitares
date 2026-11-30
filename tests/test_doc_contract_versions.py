@@ -31,6 +31,7 @@ _DOC_HEALTH = REPO_ROOT / "scripts" / "diagnostics" / "check_doc_health.py"
 _PUBLISHED = "PUBLISHED_VERSION"
 _CONTRACT_SOURCE = "src/interface_contract.py"
 _CONTRACT_DOC = "docs/INTERFACE_CONTRACT.md"
+_LIFECYCLE_SKILL = "skills/governance-lifecycle/SKILL.md"
 _RELEASES_DIR = "docs/releases"
 
 # Point-in-time records: what they say was true when written. Matches the
@@ -76,6 +77,10 @@ _NON_CONTRACT_SUBJECT = re.compile(
 )
 _CONTRACT_HEADER = re.compile(r"^\*\*Current contract:\*\*.*version `(\d+\.\d+\.\d+)`")
 _CONTRACT_ENTRY = re.compile(r"^## (\d+\.\d+\.\d+) \(\d{4}-\d{2}-\d{2}\)\s*$")
+_SKILL_CONTRACT_CLAIM = re.compile(
+    r"verified against\s+interface\s+contract\s+`(\d+\.\d+\.\d+)`",
+    re.IGNORECASE,
+)
 
 
 def _vtuple(version: str) -> tuple[int, ...]:
@@ -246,6 +251,25 @@ def contract_version_failures(rel: str, text: str, current: str) -> list[str]:
     return failures
 
 
+def skill_contract_version_failures(rel: str, text: str, current: str) -> list[str]:
+    """Verify governance-lifecycle SKILL.md's 'verified against interface contract `X.Y.Z`' claim."""
+    body = _without_fences(text)
+    matches = list(_SKILL_CONTRACT_CLAIM.finditer(body))
+    if len(matches) != 1:
+        return [
+            f"{rel}: expected exactly one 'verified against interface contract `X.Y.Z`' "
+            f"statement, found {len(matches)}"
+        ]
+    match = matches[0]
+    claimed = match.group(1)
+    if claimed != current:
+        return [
+            f"{rel}:{_lineno(body, match.start())}: verified against interface contract "
+            f"`{claimed}`, but {_CONTRACT_SOURCE} INTERFACE_CONTRACT_VERSION is {current}"
+        ]
+    return []
+
+
 # --- the tree ----------------------------------------------------------------
 
 
@@ -291,7 +315,18 @@ def test_doc_release_and_contract_versions_current(living_docs):
     failures += contract_version_failures(
         _CONTRACT_DOC, (REPO_ROOT / _CONTRACT_DOC).read_text(), current
     )
+    failures += skill_contract_version_failures(
+        _LIFECYCLE_SKILL, (REPO_ROOT / _LIFECYCLE_SKILL).read_text(), current
+    )
     assert not failures, "Docs restate a release or contract version the code has moved past:\n" + "\n".join(failures)
+
+
+def test_governance_lifecycle_skill_contract_version_matches_source():
+    current = contract_version()
+    failures = skill_contract_version_failures(
+        _LIFECYCLE_SKILL, (REPO_ROOT / _LIFECYCLE_SKILL).read_text(), current
+    )
+    assert failures == []
 
 
 # --- regressions: the stale text the 2026-10-17 audit found -------------------
@@ -419,3 +454,11 @@ def test_neighbouring_bullet_does_not_exempt_a_stale_claim():
 def test_next_sentence_does_not_exempt_a_stale_claim():
     text = "The latest release is v2.22.1.\nPython 3.14 required.\n"
     assert latest_release_failures("d.md", text, "3.3.0")
+
+
+def test_flags_stale_governance_lifecycle_skill_contract_version():
+    stale = "Mostly Harmless Guide, verified against interface\ncontract `2.2.0` on 2026-10-26.\n"
+    failures = skill_contract_version_failures(_LIFECYCLE_SKILL, stale, "2.6.1")
+    assert len(failures) == 1
+    assert "`2.2.0`" in failures[0] and "2.6.1" in failures[0]
+    assert skill_contract_version_failures(_LIFECYCLE_SKILL, stale, "2.2.0") == []
