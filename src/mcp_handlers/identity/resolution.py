@@ -1941,6 +1941,7 @@ async def resolve_session_identity(
                 "public_agent_id": agent_id,
                 "agent_id": agent_id,  # Human-readable label (model+date)
                 "model_type": model_type,
+                "client_hint": client_hint,
                 "total_updates": 0,  # Initialize counter for persistence
             }
             if onboard_origin is not None:
@@ -2028,11 +2029,22 @@ async def resolve_session_identity(
                         _pg_mint_conflict = True
                 except Exception:
                     pass
-            from ..context import get_session_resolution_source, get_session_signals
+            from ..context import (
+                get_csid_injected_source,
+                get_csid_transport_injected,
+                get_session_resolution_source,
+                get_session_signals,
+            )
             _res_signals = get_session_signals()
+            _res_source = get_session_resolution_source()
+            if (
+                get_csid_transport_injected()
+                and get_csid_injected_source() in ("pinned_onboard_session", "oauth_client_id")
+            ):
+                _res_source = get_csid_injected_source()
             _is_oauth_mint_fallback = str(session_key or "").startswith("oauth:") or (
-                get_session_resolution_source() == "pinned_onboard_session"
-                and bool(_res_signals and _res_signals.oauth_client_id)
+                _res_source == "pinned_onboard_session"
+                and bool(getattr(_res_signals, "oauth_client_id", None))
             )
             _bind_mint_key = not (_foreign_stable_mint or _pg_mint_conflict or _mem_mint_conflict)
             _persist_mint_key = (
@@ -2128,6 +2140,16 @@ async def resolve_session_identity(
             spawn_reason=spawn_reason,
             mint_guard=True,
         )
+    for _lazy_key in (_lazy_cache_key, _own_lazy_key):
+        _mem_lazy = _session_identities.get(_lazy_key)
+        if (
+            isinstance(_mem_lazy, dict)
+            and (_mem_lazy.get("bound_agent_id") or _mem_lazy.get("agent_uuid")) == agent_uuid
+        ):
+            if model_type is not None:
+                _mem_lazy["model_type"] = model_type
+            if client_hint is not None:
+                _mem_lazy["client_hint"] = client_hint
     logger.debug(f"Created new agent (lazy): {agent_id} (uuid: {agent_uuid[:8]}...) label={label}")
 
     result = {
