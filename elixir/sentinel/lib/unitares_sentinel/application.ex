@@ -222,7 +222,12 @@ defmodule UnitaresSentinel.Application do
       Application.get_env(:unitares_sentinel, :database_url) ||
         raise "UNITARES_SENTINEL_DATABASE_URL or :unitares_sentinel database_url config required"
 
-    pool_size = Application.get_env(:unitares_sentinel, :pool_size, 2)
+    pool_size =
+      case Application.get_env(:unitares_sentinel, :pool_size, 4) do
+        n when is_integer(n) and n > 0 -> n
+        _ -> 4
+      end
+
     parsed = parse_database_url(url)
 
     [
@@ -232,6 +237,8 @@ defmodule UnitaresSentinel.Application do
       password: parsed.password,
       database: parsed.database,
       pool_size: pool_size,
+      queue_target: Application.get_env(:unitares_sentinel, :db_queue_target_ms, 250),
+      queue_interval: Application.get_env(:unitares_sentinel, :db_queue_interval_ms, 2_000),
       name: UnitaresSentinel.DB
     ]
   end
