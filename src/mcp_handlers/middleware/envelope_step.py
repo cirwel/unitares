@@ -1574,12 +1574,24 @@ def build_experience_envelope(
         # attribution. The `low_confidence` flag stays in both places.
         if retrieval_options and retrieval_options.get("current_tier"):
             state_summary["result_tier"] = retrieval_options["current_tier"]
-        state_summary["results_shown_in_digest"] = min(
-            len(candidates),
-            _MEMORY_SUGGESTION_LIMIT,
-        )
-        if len(candidates) > _MEMORY_SUGGESTION_LIMIT:
-            state_summary["result_set_truncated"] = True
+        if include_raw:
+            # Full mode omits memory_suggestions (#1872) because raw_governance
+            # already carries the returned discoveries list whole. Report that
+            # count and mark truncation only when the handler set _more_available
+            # (an unclamped page filling its limit or a clamped request hitting
+            # the 100 ceiling; #2332), lifting the hint so state_summary explains why.
+            state_summary["results_in_raw_governance"] = len(candidates)
+            more_available = source_payload.get("_more_available")
+            state_summary["result_set_truncated"] = bool(more_available)
+            if isinstance(more_available, str) and more_available:
+                state_summary["more_available"] = more_available
+        else:
+            state_summary["results_shown_in_digest"] = min(
+                len(candidates),
+                _MEMORY_SUGGESTION_LIMIT,
+            )
+            if len(candidates) > _MEMORY_SUGGESTION_LIMIT:
+                state_summary["result_set_truncated"] = True
 
     elif canonical_name == "outcome_event":
         state_summary = _lift(
