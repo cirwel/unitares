@@ -330,6 +330,13 @@ def reviewer_profile(*, repo_root: str, python: str, user: str, fixed: dict[str,
         # The reviewer onboards with the session's paused agent as its parent,
         # read from the session record, never from the caller.
         "lineage": "none",
+        # The reviewer onboards via gov-mcp, which already manages its attested
+        # lat.v1 agent:/<agent_uuid> presence lease via agent_presence_lease.py.
+        # Omitting "lease" caused agent_orchestrator to attempt an
+        # unauthenticated agent:/<execution_id> acquire with a random uuid4(),
+        # rejected 403 identity_proof_invalid under
+        # UNITARES_LEASE_IDENTITY_BINDING=enforce.
+        "lease": False,
         "max_runtime_ms": max_runtime_ms,
         "max_output_lines": 2000,
         "max_concurrent": 3,

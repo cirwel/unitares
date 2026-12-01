@@ -17,8 +17,10 @@ Exit codes:
     1 — warnings found (strict mode only) — demotion candidates excluded
 """
 
+import builtins
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -432,9 +434,49 @@ def _collect_md_basename_refs() -> dict[str, set[str]]:
 
     Scans docs and code alike so a doc cited only from `src/` (e.g.
     `lineage-causal-only-semantics.md` from a lifecycle handler) is not a
-    false orphan.
+    false orphan. Uses `git ls-files` when `REPO_ROOT` is a git checkout and
+    falls back to `os.walk` for standalone/tmp_path directories.
     """
     refs: dict[str, set[str]] = {}
+    if (REPO_ROOT / ".git").exists():
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(REPO_ROOT),
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ],
+            capture_output=True,
+        )
+        if proc.returncode == 0:
+            for raw in proc.stdout.split(b"\0"):
+                if not raw:
+                    continue
+                rel = raw.decode("utf-8", errors="surrogateescape")
+                rel_path = Path(rel)
+                if rel_path.suffix not in _REF_SCAN_EXTS:
+                    continue
+                parts = rel_path.parts
+                if any(
+                    _skip_scan_dir(REPO_ROOT / Path(*parts[:idx]))
+                    for idx in range(1, len(parts))
+                ):
+                    continue
+                fpath = REPO_ROOT / rel_path
+                try:
+                    text = fpath.read_text(errors="replace")
+                except OSError:
+                    continue
+                if ".md" not in text:
+                    continue
+                for m in _MD_BASENAME.finditer(text):
+                    refs.setdefault(os.path.basename(m.group(1)), set()).add(rel)
+            return refs
+
     for root, dirs, files in os.walk(REPO_ROOT):
         dirs[:] = [d for d in dirs if not _skip_scan_dir(Path(root) / d)]
         for fn in files:
@@ -444,6 +486,8 @@ def _collect_md_basename_refs() -> dict[str, set[str]]:
             try:
                 text = fpath.read_text(errors="replace")
             except OSError:
+                continue
+            if ".md" not in text:
                 continue
             rel = fpath.relative_to(REPO_ROOT).as_posix()
             for m in _MD_BASENAME.finditer(text):
@@ -621,6 +665,104 @@ _GHOST_SKIP_DIRS = {
 _GHOST_SKIP_FILES = {"docs/operations/dormant-capability-registry.md"}
 
 
+_GHOST_DEV_OPS_FILES = {"AGENTS.md", "CLAUDE.md"}
+_GHOST_DEV_OPS_PREFIXES = ("docs/dev/", "docs/operations/", "docs/guides/")
+_FIRST_PARTY_SYMBOL_DIRS = ("src", "governance_core", "scripts", "dashboard", "elixir")
+
+
+def _is_dev_ops_doc(rel: Path) -> bool:
+    rel_posix = rel.as_posix()
+    return rel_posix in _GHOST_DEV_OPS_FILES or rel_posix.startswith(_GHOST_DEV_OPS_PREFIXES)
+
+
+def _is_first_party_code_symbol(name: str) -> bool:
+    """True if `name` is a Python builtin or a real function/class in first-party
+    repo code (`src/`, `governance_core/`, `scripts/`, `dashboard/`, `elixir/`,
+    excluding `agents/sdk/`). Reads `REPO_ROOT` dynamically at call time.
+    """
+    if not name or not re.fullmatch(r"\w+", name):
+        return False
+    if hasattr(builtins, name):
+        return True
+
+    existing_dirs = [d for d in _FIRST_PARTY_SYMBOL_DIRS if (REPO_ROOT / d).is_dir()]
+    if not existing_dirs:
+        return False
+
+    escaped = re.escape(name)
+    py_grep = (
+        rf"^[[:space:]]*(async[[:space:]]+)?def[[:space:]]+{escaped}[[:space:]]*\("
+        rf"|^[[:space:]]*class[[:space:]]+{escaped}([^[:alnum:]_]|$)"
+    )
+    ex_grep = rf"^[[:space:]]*(defp?|defmacro)[[:space:]]+{escaped}([^[:alnum:]_]|$)"
+    js_grep = (
+        rf"^[[:space:]]*(export[[:space:]]+)?(async[[:space:]]+)?function[[:space:]]+{escaped}[[:space:]]*\("
+        rf"|^[[:space:]]*(export[[:space:]]+)?(const|let|var)[[:space:]]+{escaped}[[:space:]]*="
+    )
+    if (REPO_ROOT / ".git").exists():
+        lang_queries = (
+            (py_grep, (".py",)),
+            (ex_grep, (".ex", ".exs")),
+            (js_grep, (".js", ".mjs", ".ts", ".html")),
+        )
+        grep_ok = True
+        for grep_re, exts in lang_queries:
+            specs = [
+                spec
+                for d in existing_dirs
+                for ext in exts
+                for spec in (f":(glob){d}/*{ext}", f":(glob){d}/**/*{ext}")
+            ]
+            try:
+                proc = subprocess.run(
+                    ["git", "-C", str(REPO_ROOT), "grep", "-I", "-q", "-E", grep_re, "--", *specs],
+                    capture_output=True,
+                )
+            except OSError:
+                grep_ok = False
+                break
+            if proc.returncode == 0:
+                return True
+            if proc.returncode != 1:
+                grep_ok = False
+                break
+        if grep_ok:
+            return False
+
+    py_pat = re.compile(
+        rf"(?m)^[ \t]*(?:(?:async[ \t]+)?def[ \t]+{escaped}[ \t]*\(|class[ \t]+{escaped}(?:[^0-9A-Za-z_]|$))"
+    )
+    ex_pat = re.compile(rf"(?m)^[ \t]*(?:defp?|defmacro)[ \t]+{escaped}(?:[^0-9A-Za-z_]|$)")
+    js_pat = re.compile(
+        rf"(?m)^[ \t]*(?:export[ \t]+)?(?:(?:async[ \t]+)?function[ \t]+{escaped}[ \t]*\(|(?:const|let|var)[ \t]+{escaped}[ \t]*=)"
+    )
+    for sub in existing_dirs:
+        base_dir = REPO_ROOT / sub
+        for dirpath, dirs, files in os.walk(base_dir):
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+            rel_dir = Path(dirpath).relative_to(REPO_ROOT).as_posix()
+            if rel_dir.startswith("agents/sdk"):
+                dirs[:] = []
+                continue
+            for fn in files:
+                ext = Path(fn).suffix.lower()
+                if ext == ".py":
+                    pat = py_pat
+                elif ext in {".ex", ".exs"}:
+                    pat = ex_pat
+                elif ext in {".js", ".mjs", ".ts", ".html"}:
+                    pat = js_pat
+                else:
+                    continue
+                try:
+                    text = (Path(dirpath) / fn).read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if pat.search(text):
+                    return True
+    return False
+
+
 def check_ghost_tools(md_files: list[Path], tool_names: set[str]) -> list[str]:
     if not tool_names:
         return []  # Can't validate without a registry
@@ -630,6 +772,7 @@ def check_ghost_tools(md_files: list[Path], tool_names: set[str]) -> list[str]:
     # Only check function-call patterns, not arbitrary backtick-quoted words
     pat = re.compile(r"`(\w+)\(\)`")
     seen = set()
+    symbol_cache: dict[str, bool] = {}
 
     for fpath in md_files:
         # Skip plans/specs — they reference hypothetical code
@@ -638,6 +781,7 @@ def check_ghost_tools(md_files: list[Path], tool_names: set[str]) -> list[str]:
             continue
         if any(d in rel.parts for d in _GHOST_SKIP_DIRS):
             continue
+        dev_ops = _is_dev_ops_doc(rel)
         for i, line in enumerate(fpath.read_text(errors="replace").splitlines(), 1):
             for match in pat.finditer(line):
                 name = match.group(1)
@@ -648,6 +792,11 @@ def check_ghost_tools(md_files: list[Path], tool_names: set[str]) -> list[str]:
                 if name.startswith(("pi_", "mcp_", "_")):
                     # pi_ = proxy tools, _private = internal functions
                     continue
+                if dev_ops:
+                    if name not in symbol_cache:
+                        symbol_cache[name] = _is_first_party_code_symbol(name)
+                    if symbol_cache[name]:
+                        continue
                 seen.add(name)
                 warnings.append(f"  {rel}:{i}: possible ghost tool `{name}`")
     return warnings
@@ -998,6 +1147,18 @@ _CONTESTED_CLAIMS: list[tuple[re.Pattern, str]] = [
         "'Accountability infrastructure for long-running AI agents.' — and "
         "every surface copies it verbatim; see the registry and the site's "
         "EDITORIAL.md",
+    ),
+    (
+        re.compile(
+            r"Governed pauses are delivered"
+            r"|UNITARES governs any agent that checks in"
+            r"|self-hosted accountability infrastructure for operators running",
+            re.IGNORECASE,
+        ),
+        "corrected: since v4.0.0 (#3131) the default policy-actuation posture is "
+        "observe, so a pause is recorded, not delivered, unless an operator opts "
+        "into enforce; the old operator-first definition left the README in "
+        "#3380; see INTERFACE_CONTRACT.md, the glossary and the registry",
     ),
     (
         re.compile(r"that argument has a measured failure rate", re.IGNORECASE),

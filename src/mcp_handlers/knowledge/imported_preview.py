@@ -17,6 +17,7 @@ def annotate_imported_read(item: dict[str, Any], document: Any) -> None:
         created = raw if isinstance(raw, datetime) else datetime.fromisoformat(str(raw))
         if created.tzinfo is None:
             created = created.replace(tzinfo=timezone.utc)
+        marker["record_created_on"] = created.astimezone(timezone.utc).date().isoformat()
         marker["age_days"] = max(0, (datetime.now(timezone.utc) - created).days)
     except (TypeError, ValueError):
         marker["age_days"] = None

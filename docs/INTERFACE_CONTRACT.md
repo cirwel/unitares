@@ -80,7 +80,9 @@ creates no pause token or write gate. `UNITARES_POLICY_ACTUATION=enforce`
 preserves the compatibility circuit breaker. This setting is deployment-owned,
 not a request parameter. Authentication, authorization, archive state,
 existing durable pauses, and bounded loop cooldowns are outside this policy
-resolver and remain enforced in both postures.
+resolver and remain enforced in both postures. The MCP `instructions` string
+states which posture the server started with ("Here it is off." or "Here it
+is on."), and states neither when the value is invalid.
 
 These are additive diagnostic fields within the existing normalized envelope;
 the capability catalog and input schemas do not change, so the interface
@@ -1413,6 +1415,15 @@ A server's operator decides whether a harness may ask it for an identity, and `o
 - **Compatibility:** patch-level description and bounded-envelope refinement; existing callers are unaffected, and the default progressive advertisement remains 13 tools within the `42,200`-byte ceiling.
 - **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `update_finding` move; no other tool's digest moves.
 - **Client action:** none required unless a client pins `surface_sha256` or `update_finding`'s `input_schema_sha256`.
+
+## 2.6.2 (2026-11-29)
+
+self_recovery describes frozen risk and request_review; review accepts conditions or proposed_conditions; reflection prompt no longer presumes fault.
+
+- **Affected descriptions and outputs:** the `self_recovery` tool description says a paused agent's risk is frozen and points to `request_review`. The `reflection` parameter asks what happened and what was learned, not what went wrong; `review` also reads `proposed_conditions` as an alias of `conditions`. A refused `review` for a paused agent returns guidance and `next_steps` naming `request_review`, the expiry and an operator resume instead of "wait for metrics to improve". Agent-facing wording elsewhere (high-risk `next_action`, the cold-start hint, the meaning of `pause`, loop refusals) now depends on the policy-actuation posture; those are outputs, not schema.
+- **Compatibility:** additive. `review` now also reads `conditions`, which the schema always advertised and the handler silently dropped; `proposed_conditions` still works.
+- **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `self_recovery` move; no other tool's digest moves.
+- **Client action:** none required.
 
 ## 2.7.0 (2026-11-29)
 

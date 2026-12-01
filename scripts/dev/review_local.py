@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
@@ -292,41 +293,58 @@ def main(argv=None) -> int:
             raise ValueError('PR must be open')
         head, base = info['headRefOid'], info['baseRefOid']
         gate = gate_module()
+        family = gate.model_family(architecture)
+        family_lock_key = f'pr-{args.pr}-{family or "local"}'
+        command('git', 'fetch', '--quiet', 'origin', head, base, cwd=repo)
+        review_id = uuid.uuid4().hex
         old = Path.cwd()
         try:
             os.chdir(repo)
-            pr_lock = locks.enter_context(gate.review_lock(f'pr-{args.pr}'))
-            if not pr_lock.held:
-                raise ValueError('Another review of this PR is running; join it before starting a local review')
-            command('git', 'fetch', '--quiet', 'origin', head, base, cwd=repo)
-            key = gate.diff_key(base, head)
-            slug = gate.repo_slug()
-            comments = gate.pr_comments(slug, args.pr)
-            rounds = gate.pr_rounds(slug, args.pr, key, head, comments)
-            rounds = gate.review_budget(rounds, args.pr, comments)
-            family = gate.model_family(architecture)
-            grant_url = ''
-            if args.review_cycle_grant:
-                if not gate.cycle_grant(comments, args.review_cycle_grant, head, key, rounds, family, time.time()):
-                    raise ValueError('Cycle grant is missing, expired, consumed, untrusted, or for different work')
-                grant_url = f'https://github.com/{slug}/pull/{args.pr}#issuecomment-{args.review_cycle_grant}'
-            joining = rounds.can_join(head, key, family)
-            if hasattr(rounds, 'exhausted'):
-                # The gate's own rule: cycles that found a serious problem do
-                # not spend the cap (operator 2026-10-15), with a backstop.
-                over = rounds.exhausted(joining, key, head)
-            else:  # an older gate checkout without the context-based budget
-                over = gate.ROUND_CAP_ENABLED and (
-                    rounds.count > gate.ROUND_CAP or (rounds.count == gate.ROUND_CAP and not joining))
-            if not grant_url and gate.ROUND_CAP_ENABLED and (rounds.unknown_history or over):
-                raise ValueError('Full-review budget exhausted or history unknown; use gate escalation')
-            if gate.read_native(slug, args.pr, key, head, comments).running:
-                raise ValueError('Native review still running; join it before starting a local review')
-            if args.record and 'scope' not in {f.name for f in dataclasses.fields(gate.Record)}:
-                raise ValueError('Recording requires provenance-aware gate (PR #2596); review without --record')
+            try:
+                pr_ctx = gate.review_lock(f'pr-{args.pr}', blocking=True, timeout=30.0)
+            except TypeError:
+                pr_ctx = gate.review_lock(f'pr-{args.pr}')
+            with pr_ctx as pr_lock:
+                if not pr_lock.held:
+                    raise ValueError('Another review of this PR is running; join it before starting a local review')
+                exec_lock = locks.enter_context(gate.review_lock(family_lock_key))
+                if not exec_lock.held:
+                    raise ValueError('Another review of this PR is running; join it before starting a local review')
+                key = gate.diff_key(base, head)
+                slug = gate.repo_slug()
+                comments = gate.pr_comments(slug, args.pr)
+                rounds = gate.pr_rounds(slug, args.pr, key, head, comments)
+                rounds = gate.review_budget(rounds, args.pr, comments)
+                if hasattr(gate, 'inflight_budget_rounds'):
+                    rounds = gate.inflight_budget_rounds(rounds, args.pr, family)
+                grant_url = ''
+                if args.review_cycle_grant:
+                    if not gate.cycle_grant(comments, args.review_cycle_grant, head, key, rounds, family, time.time()):
+                        raise ValueError('Cycle grant is missing, expired, consumed, untrusted, or for different work')
+                    grant_url = f'https://github.com/{slug}/pull/{args.pr}#issuecomment-{args.review_cycle_grant}'
+                joining = rounds.can_join(head, key, family)
+                if hasattr(rounds, 'exhausted'):
+                    # The gate's own rule: cycles that found a serious problem do
+                    # not spend the cap (operator 2026-10-15), with a backstop.
+                    over = rounds.exhausted(joining, key, head)
+                else:  # an older gate checkout without the context-based budget
+                    over = gate.ROUND_CAP_ENABLED and (
+                        rounds.count > gate.ROUND_CAP or (rounds.count == gate.ROUND_CAP and not joining))
+                if not grant_url and gate.ROUND_CAP_ENABLED and (rounds.unknown_history or over):
+                    raise ValueError('Full-review budget exhausted or history unknown; use gate escalation')
+                if gate.read_native(slug, args.pr, key, head, comments).running:
+                    raise ValueError('Native review still running; join it before starting a local review')
+                if args.record and 'scope' not in {f.name for f in dataclasses.fields(gate.Record)}:
+                    raise ValueError('Recording requires provenance-aware gate (PR #2596); review without --record')
+                if hasattr(exec_lock, 'write_meta'):
+                    exec_lock.write_meta({
+                        'run_id': review_id,
+                        'head': head, 'key': key, 'family': family,
+                        'reviewer': f'{architecture}-local', 'scope': 'full',
+                        'started_at': time.time(), 'pid': os.getpid(),
+                    })
         finally:
             os.chdir(old)
-        command('git', 'fetch', '--quiet', 'origin', head, base, cwd=repo)
         diff = command('git', 'diff', '--no-ext-diff', '--no-renames', '--binary',
                        f'{base}...{head}', cwd=repo)
         if binary_diff(diff):
@@ -334,18 +352,24 @@ def main(argv=None) -> int:
         paths = command('git', 'diff', '--name-only', '-z', '--diff-filter=ACMR',
                         f'{base}...{head}', cwd=repo).rstrip('\x00').split('\x00')
         source_context = seed_source(repo, head, paths)
-        run = cache / f'pr-{args.pr}-{head[:12]}-{time.time_ns()}'
-        run.mkdir()
-        (run / 'diff.patch').write_text(diff)
+        run_name = f'pr-{args.pr}-{head[:12]}-{time.time_ns()}'
+        run = cache / run_name
+        staging = cache / f'.in-progress-{run_name}'
+        staging.mkdir()
+        try:
+            (staging / 'diff.patch').write_text(diff)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
         print(f'Local full review: {model}, PR #{args.pr}, artifacts {run}', flush=True)
         manifest = {'pr': args.pr, 'head': head, 'base': base, 'model': model,
                     'started_at': time.time(), 'cycle_grant': grant_url,
-                    'context': args.context, 'budget': args.budget, 'architecture': architecture, 'review_id': uuid.uuid4().hex,
+                    'context': args.context, 'budget': args.budget, 'architecture': architecture, 'review_id': review_id,
                     'diff_sha256': hashlib.sha256(diff.encode()).hexdigest(), 'seeded_source_paths': list(source_context), 'status': 'UNREVIEWED'}
         try:
-            text, transcript, metrics = review(repo, head, diff, model, url, args.context, args.budget, transcript_path=run / 'transcript.json', source_context=source_context)
-            (run / 'transcript.json').write_text(json.dumps(transcript, indent=2))
-            (run / 'review.txt').write_text(text)
+            text, transcript, metrics = review(repo, head, diff, model, url, args.context, args.budget, transcript_path=staging / 'transcript.json', source_context=source_context)
+            (staging / 'transcript.json').write_text(json.dumps(transcript, indent=2))
+            (staging / 'review.txt').write_text(text)
             parsed = gate.parse_verdict(text)
             if (parsed is None or not gate.has_reasoning(text) or
                     not re.fullmatch(r'VERDICT: (CLEAN|FINDINGS\(\d+\))', text.strip().splitlines()[-1])):
@@ -358,24 +382,43 @@ def main(argv=None) -> int:
                 old = Path.cwd()
                 try:
                     os.chdir(repo)
-                    key = gate.diff_key(base, head)
-                    reviewer = ('gemma-local' if architecture.startswith('gemma') else
-                                'qwen-local' if architecture.startswith('qwen') else 'ollama-local')
-                    record = gate.Record(key, parsed[0], parsed[1], False, reviewer, model=model,
-                                         head=head, base=base, scope='full', review_id=manifest['review_id'])
-                    evidence = f'Model `{model}` · immutable head `{head}` · base `{base}`\n\n' + text
-                    if grant_url:
-                        evidence = f'Additional review cycle authorized by the operator: {grant_url}\n\n' + evidence
-                    gate.post_record(args.pr, record, f'{parsed[0]} (independent local full review)', evidence)
-                    manifest['recorded'] = True
+                    post_timeout = getattr(gate, 'POST_LOCK_TIMEOUT_S', 120.0)
+                    try:
+                        post_ctx = gate.review_lock(f'pr-{args.pr}', blocking=True, timeout=post_timeout)
+                    except TypeError:
+                        post_ctx = gate.review_lock(f'pr-{args.pr}')
+                    with post_ctx as post_lock:
+                        if not post_lock.held:
+                            print(
+                                f'[review-local] WARNING: timed out waiting {post_timeout:.0f}s for pr-{args.pr} lock; '
+                                'posting completed local review anyway',
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        assert_current(info, pr_info(repo, args.pr))
+                        key = gate.diff_key(base, head)
+                        reviewer = ('gemma-local' if architecture.startswith('gemma') else
+                                    'qwen-local' if architecture.startswith('qwen') else 'ollama-local')
+                        record = gate.Record(key, parsed[0], parsed[1], False, reviewer, model=model,
+                                             head=head, base=base, scope='full', review_id=manifest['review_id'])
+                        evidence = f'Model `{model}` · immutable head `{head}` · base `{base}`\n\n' + text
+                        if grant_url:
+                            evidence = f'Additional review cycle authorized by the operator: {grant_url}\n\n' + evidence
+                        gate.post_record(args.pr, record, f'{parsed[0]} (independent local full review)', evidence)
+                        manifest['recorded'] = True
                 finally:
                     os.chdir(old)
             return 0 if parsed[0] == 'CLEAN' else 1
-        except Exception as exc:
-            manifest['error'] = str(exc)
+        except BaseException as exc:
+            manifest['error'] = str(exc) or type(exc).__name__
             raise
         finally:
-            (run / 'manifest.json').write_text(json.dumps(manifest, indent=2))
+            try:
+                (staging / 'manifest.json').write_text(json.dumps(manifest, indent=2))
+                os.replace(staging, run)
+            except BaseException:
+                shutil.rmtree(staging, ignore_errors=True)
+                raise
 
 
 def cli(argv=None) -> int:

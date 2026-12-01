@@ -92,7 +92,8 @@ async def identities():
     conn = await asyncpg.connect(TEST_DB_URL)
     values = []
     try:
-        assert await conn.fetchval("SELECT current_database()") == "governance_test"
+        database = await conn.fetchval("SELECT current_database()")
+        assert database != "governance" and database.startswith("governance_test")
         for _ in range(2):
             agent = f"test-checkpoint-{uuid.uuid4()}"
             await conn.execute("INSERT INTO core.agents(id, api_key) VALUES ($1, 'test-key')", agent)

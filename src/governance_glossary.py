@@ -16,8 +16,8 @@ Pattern:
     >>> explain_verdict("pause")
     {
       "value": "pause",
-      "meaning": "A hard stop: check-ins and new shared-memory entries are refused, not queued.",
-      "next_action": "Stop and read the reason and guidance. ..."
+      "meaning": "A hold: while it is in force, check-ins and new shared-memory entries are refused, not queued. Under the default observe posture no check-in creates one; a hold made under enforce lasts until it expires (72 h by default), a review lifts it, or an operator resumes the agent.",
+      "next_action": "Read the reason and guidance. ..."
     }
 
 The wrapper preserves the original value at "value" so existing consumers
@@ -126,12 +126,12 @@ VERDICTS: Dict[str, Dict[str, str]] = {
         "next_action": "Read the guidance text and adjust approach.",
     },
     "pause": {
-        "meaning": "A hard stop: check-ins and new shared-memory entries are refused, not queued.",
+        "meaning": "A hold: while it is in force, check-ins and new shared-memory entries are refused, not queued. Under the default observe posture no check-in creates one; a hold made under enforce lasts until it expires (72 h by default), a review lifts it, or an operator resumes the agent.",
         "next_action": (
-            "Stop and read the reason and guidance. "
-            "self_recovery(action='check') reports self-recovery eligibility; "
-            "a dialectic review opened for the pause is found with "
-            "dialectic(action='get', agent_id=...)."
+            "Read the reason and guidance. "
+            "self_recovery(action='check') lists your options and what blocks "
+            "each one; request_review opens a dialectic review of the hold, and "
+            "one already opened is found with dialectic(action='get', agent_id=...)."
         ),
     },
     "reject": {
@@ -457,6 +457,44 @@ _NOT_PAUSED_HIGH_RISK_NEXT_ACTION = (
     "milestone when you also hold a judgment the substrate cannot infer."
 )
 
+# The same three cases under the default observe posture, where a recommended
+# pause is recorded and rewritten to guidance (agent_loop_detection.
+# apply_policy_actuation_posture), so no later check-in can pause on this
+# reading. Saying it can would be false, and it teaches agents to under-report.
+_OBSERVE_NO_PAUSE = (
+    "Under the observe posture a reading cannot pause you: a recommended pause "
+    "is recorded as guidance. Keep scope tight and sync_state only at a "
+    "meaningful milestone when you also hold a judgment the substrate cannot "
+    "infer."
+)
+_NON_STOP_HIGH_RISK_NEXT_ACTION_OBSERVE = (
+    "The decision was {action}, so this check-in does not block. "
+    + _OBSERVE_NO_PAUSE
+)
+_RESUMED_HIGH_RISK_NEXT_ACTION_OBSERVE = (
+    "The agent was resumed and nothing blocks it now. " + _OBSERVE_NO_PAUSE
+)
+_NOT_PAUSED_HIGH_RISK_NEXT_ACTION_OBSERVE = (
+    "The agent is not paused and nothing blocks it now. " + _OBSERVE_NO_PAUSE
+)
+
+
+def policy_can_pause() -> bool:
+    """True unless the deployment runs the default observe posture.
+
+    Agent-facing text may warn that a reading "can still pause" only when the
+    posture lets a check-in apply a pause. An unreadable posture keeps the
+    warning: a check-in under an invalid posture fails rather than proceeds,
+    so the softer claim would not be established.
+    """
+    try:
+        from src.agent_loop_detection import policy_actuation_posture
+
+        return policy_actuation_posture() != "observe"
+    except Exception:
+        return True
+
+
 # Says what was decided, not that a hold is in force: the decision and its
 # actuation (the circuit breaker) are separate steps, and self_recovery's check
 # is the authority on whether a hold exists.
@@ -513,14 +551,22 @@ def explain_verdict(
         action = str(decision_action).lower()
         wrapped["decision_action"] = action
         value = wrapped.get("value")
+        can_pause = value == "high-risk" and policy_can_pause()
         if action == "resumed" and value == "high-risk":
-            wrapped["next_action"] = _RESUMED_HIGH_RISK_NEXT_ACTION
-        elif action == "not_paused" and value == "high-risk":
-            wrapped["next_action"] = _NOT_PAUSED_HIGH_RISK_NEXT_ACTION
-        elif action not in _STOP_ACTIONS and value == "high-risk":
-            wrapped["next_action"] = _NON_STOP_HIGH_RISK_NEXT_ACTION.format(
-                action=action
+            wrapped["next_action"] = (
+                _RESUMED_HIGH_RISK_NEXT_ACTION if can_pause
+                else _RESUMED_HIGH_RISK_NEXT_ACTION_OBSERVE
             )
+        elif action == "not_paused" and value == "high-risk":
+            wrapped["next_action"] = (
+                _NOT_PAUSED_HIGH_RISK_NEXT_ACTION if can_pause
+                else _NOT_PAUSED_HIGH_RISK_NEXT_ACTION_OBSERVE
+            )
+        elif action not in _STOP_ACTIONS and value == "high-risk":
+            wrapped["next_action"] = (
+                _NON_STOP_HIGH_RISK_NEXT_ACTION if can_pause
+                else _NON_STOP_HIGH_RISK_NEXT_ACTION_OBSERVE
+            ).format(action=action)
         elif action in _STOP_ACTIONS and value in _CARRY_ON_VERDICTS:
             wrapped["next_action"] = _STOP_UNDER_STEADY_VERDICT_NEXT_ACTION.format(
                 action=action
