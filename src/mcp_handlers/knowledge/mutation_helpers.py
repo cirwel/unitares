@@ -1088,6 +1088,10 @@ async def _capture_store_provenance(arguments: Dict[str, Any], agent_id: str) ->
             default_governance_mode="explicit",
             episode_fork_kind=episode_fork_kind,
             identity_lineage_fork=identity_lineage_fork,
+            # The model that made this write, as its harness reported it on
+            # the call (the governance plugin stamps it per tool call). Only
+            # creation records it: an edit must not rewrite who wrote a row.
+            include_runtime_provenance=True,
         )
         provenance = attach_s22_context(provenance, s22_context)
     except Exception as exc:
@@ -1403,11 +1407,53 @@ def _validate_batch_discoveries(arguments: Dict[str, Any]) -> list[Any]:
     return discoveries
 
 
+# Write attribution in a batch row comes from the call alone.
+_BATCH_CALL_OWNED_KEYS = frozenset(
+    {"writer_label_at_write", "writer_session_id_at_write", "source"}
+)
+_BATCH_CALL_OWNED_S22_KEYS = frozenset({
+    "runtime_provenance", "model", "model_source", "model_provider",
+    "harness_type", "harness_id", "harness_version",
+    "execution_scope", "subagent_type",
+})
+
+
+def _merge_batch_provenance(
+    item: Dict[str, Any], call: Optional[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """An item's provenance with the call's capture laid over it.
+
+    Who wrote the row is the call's to say: an item's own write-attribution
+    keys are dropped, so an item cannot fill in a model, harness, scope or
+    writer label the call left empty. Its other S22 fields (comparison_key,
+    task_label, memory_context ...) are kept.
+    """
+    merged = {
+        key: value for key, value in item.items()
+        if key not in _BATCH_CALL_OWNED_KEYS
+    }
+    item_context = item.get("s22_context")
+    if isinstance(item_context, dict):
+        merged["s22_context"] = {
+            key: value for key, value in item_context.items()
+            if key not in _BATCH_CALL_OWNED_S22_KEYS
+        }
+    if not call:
+        return merged
+    item_s22 = merged.get("s22_context")
+    call_context = call.get("s22_context")
+    merged.update(call)
+    if isinstance(item_s22, dict) and isinstance(call_context, dict):
+        merged["s22_context"] = {**item_s22, **call_context}
+    return merged
+
+
 def _prepare_batch_discovery(
     disc_data: Any,
     idx: int,
     agent_id: str,
     result: _BatchStoreResult,
+    call_provenance: Optional[Dict[str, Any]] = None,
 ) -> _PreparedBatchDiscovery:
     """Validate and materialize one batch discovery."""
     if not isinstance(disc_data, dict):
@@ -1449,6 +1495,9 @@ def _prepare_batch_discovery(
 
     from src.knowledge_graph import tag_provenance_source as _tag_src
 
+    item_provenance = disc_data.get("provenance")
+    if not isinstance(item_provenance, dict):
+        item_provenance = {}
     discovery = DiscoveryNode(
         id=discovery_id,
         agent_id=agent_id,
@@ -1461,7 +1510,8 @@ def _prepare_batch_discovery(
         references_files=disc_data.get("related_files", []),
         confidence=confidence,
         provenance=_tag_src(
-            disc_data.get("provenance"), "explicit_store"
+            _merge_batch_provenance(item_provenance, call_provenance),
+            "explicit_store",
         ),
     )
     return _PreparedBatchDiscovery(
@@ -1518,11 +1568,12 @@ async def _process_batch_discovery(
     agent_id: str,
     arguments: Dict[str, Any],
     result: _BatchStoreResult,
+    call_provenance: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Process one item while isolating its errors from the rest of the batch."""
     try:
         prepared = _prepare_batch_discovery(
-            disc_data, idx, agent_id, result
+            disc_data, idx, agent_id, result, call_provenance
         )
         stored_item = await _persist_batch_discovery(
             prepared,
@@ -1594,6 +1645,10 @@ async def _handle_store_knowledge_graph_batch(
     try:
         graph = await get_knowledge_graph()
         result = _BatchStoreResult()
+        # One capture for the call, shared by every row it creates: the batch
+        # path used to record none, so its rows had no write-time label and no
+        # runtime model (review on #3454).
+        call_provenance, _chain = await _capture_store_provenance(arguments, agent_id)
         for idx, disc_data in enumerate(discoveries):
             await _process_batch_discovery(
                 disc_data,
@@ -1602,6 +1657,7 @@ async def _handle_store_knowledge_graph_batch(
                 agent_id,
                 arguments,
                 result,
+                call_provenance,
             )
         return _build_batch_store_response(arguments, discoveries, result)
     except Exception as error:
@@ -1647,6 +1703,7 @@ def _capture_note_provenance(
             default_governance_mode="explicit",
             episode_fork_kind=episode_fork_kind,
             identity_lineage_fork=identity_lineage_fork,
+            include_runtime_provenance=True,
         )
         return attach_s22_context(provenance, s22_context)
     except Exception as exc:

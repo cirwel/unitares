@@ -59,6 +59,7 @@ additions merge cleanly. -->
 | `UNITARES_CALIBRATION_STATE` | `None (no reader fallback)` | — | src/calibration.py |
 | `UNITARES_CALL_MODEL_TIMEOUT` | `None (no reader fallback)` | Wall-clock budget for one call_model round-trip | src/mcp_handlers/support/model_inference.py |
 | `UNITARES_CHECKIN_EXCERPT_CHARS` | `''` | Characters kept per check-in (UNITARES_CHECKIN_EXCERPT_CHARS) | src/report_excerpt.py |
+| `UNITARES_CIRS_RESONANCE_BUFFER` | `'0'` | Return whether check-in updates write resonance transitions into the in-memory buffer | src/mcp_handlers/cirs/hooks.py |
 | `UNITARES_CLASS_CALIBRATION` | `''` | Merge a deployment-local per-class calibration overlay into the class-keyed dicts, if ``UNITARES_CLASS_CALIBRATION`` names a JSON file | config/governance_config.py |
 | `UNITARES_CLAUDE_CLI` | varies: `None (no reader fallback)` (src/mcp_handlers/dialectic/orchestrator_dispatch.py); `''` (src/mcp_handlers/support/host_adapter.py) | Return the operator-pinned CLI path for a known adapter, if any | src/mcp_handlers/dialectic/orchestrator_dispatch.py, src/mcp_handlers/support/host_adapter.py |
 | `UNITARES_CODEX_APP_SERVER_INSTRUMENTATION` | `'1'` | Whether Codex consults use model-aware app-server before exec fallback. | src/mcp_handlers/support/host_adapter.py |
@@ -108,7 +109,8 @@ additions merge cleanly. -->
 | `UNITARES_DOCTOR_ANCHOR` | `str(Path.home() / '.unitares' / 'anchors' / 'doctor.json')` | — | agents/common/findings.py |
 | `UNITARES_DROP_CONTINUITY_E_BLEND` | `'1'` | Return True when ``continuity_E_input`` is dropped from behavioral E | src/behavioral_sensor.py |
 | `UNITARES_DROP_UNIQUE_TOOLS_I_BLEND` | `'1'` | Return True when ``unique_tools_ratio`` is dropped from behavioral I | src/behavioral_sensor.py |
-| `UNITARES_EMBEDDING_MODEL` | varies: `'minilm'` (src/embeddings.py:49); `''` (src/embeddings.py:251) | Return the normalized `UNITARES_EMBEDDING_MODEL` value | src/embeddings.py |
+| `UNITARES_EMBEDDING_DEVICE` | `''` | read by _load_model() | src/embeddings.py |
+| `UNITARES_EMBEDDING_MODEL` | varies: `'minilm'` (src/embeddings.py:49); `''` (src/embeddings.py:266) | Return the normalized `UNITARES_EMBEDDING_MODEL` value | src/embeddings.py |
 | `UNITARES_ENABLE_AUTO_AGENT_ARCHIVAL` | `''` | Return whether automated agent archival may mutate lifecycle state | src/agent_lifecycle.py |
 | `UNITARES_ENABLE_GRAPH_EXPANSION` | varies: `None (no reader fallback)` (src/retrieval.py:79); `False` (src/retrieval.py:89) | True when related-finding expansion should run | src/retrieval.py |
 | `UNITARES_ENABLE_HYBRID` | `False` | True when hybrid RRF retrieval should run | src/retrieval.py |
@@ -207,7 +209,7 @@ additions merge cleanly. -->
 | `UNITARES_PER_AGENT_I_CALIBRATION` | `'1'` | Return True when per-agent tactical calibration in behavioral I is enabled | src/behavioral_sensor.py |
 | `UNITARES_PHASE5_EVIDENCE_WRITE` | `''` | Record recent tool results when Phase-5 evidence writes are enabled. | src/mcp_handlers/updates/phases.py |
 | `UNITARES_PHI_TELEMETRY_ONLY` | `'1'` | Whether Φ is demoted to telemetry (UNITARES_PHI_TELEMETRY_ONLY) | config/governance_config.py |
-| `UNITARES_POLICY_ACTUATION` | `'observe'` | Return the operator-owned policy actuation posture | src/agent_loop_detection.py |
+| `UNITARES_POLICY_ACTUATION` | `'observe'` | Return the operator-owned policy actuation posture | src/agent_loop_detection.py, src/tool_modes.py |
 | `UNITARES_PREFIX_BIND_FINGERPRINT` | varies: `'off'` (config/governance_config.py:1744); `PREFIX_BIND_FINGERPRINT_MODE` (config/governance_config.py:1753) | Runtime accessor — respects env changes set after module load | config/governance_config.py |
 | `UNITARES_PROCESS_DIR` | `None (no reader fallback)` | — | src/process_cleanup.py |
 | `UNITARES_PROCESS_UPDATE_RESPONSE_MODE` | `'auto'` | Apply response mode filtering to fully-built response_data | src/mcp_handlers/response_formatter.py, src/mcp_handlers/updates/pipeline.py |

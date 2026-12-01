@@ -467,7 +467,7 @@
         if (!items) return null;
         const list = items.map((d) => ({
           id: d.id || d.created_at || d.timestamp, type: d.type || d.discovery_type || "note",
-          status: d.status || "open", by: d.by || d.agent_id || d._agent_id, tags: d.tags || [],
+          status: d.status || "open", by: d.by || d.agent_id || d._agent_id, writer: d.writer || "", tags: d.tags || [],
           summary: d.summary || "Untitled", details: d.details || d.content || d.discovery || "",
           stale: !!d.staleness_warning,
           // provenance the card now exposes

@@ -24,6 +24,10 @@ from governance_core.adaptive_governor import AdaptiveGovernor, GovernorConfig
 class TestMaybeEmitResonanceSignal:
     """maybe_emit_resonance_signal emits on transitions, no-ops otherwise."""
 
+    @pytest.fixture(autouse=True)
+    def _enable_resonance_buffer(self, monkeypatch):
+        monkeypatch.setenv("UNITARES_CIRS_RESONANCE_BUFFER", "1")
+
     def setup_method(self):
         """Clear the resonance buffer before each test."""
         _resonance_alert_buffer.clear()
@@ -115,6 +119,10 @@ class TestMaybeEmitResonanceSignal:
 
 class TestResonanceFullLoop:
     """Integration: governor detects → alert emits."""
+
+    @pytest.fixture(autouse=True)
+    def _enable_resonance_buffer(self, monkeypatch):
+        monkeypatch.setenv("UNITARES_CIRS_RESONANCE_BUFFER", "1")
 
     def setup_method(self):
         _resonance_alert_buffer.clear()
@@ -364,3 +372,102 @@ def _stable_histories():
         "S_history": [0.2] * 6,
         "complexity_history": [0.3] * 6,
     }
+
+
+class TestCirsResonanceBufferFlag:
+    """UNITARES_CIRS_RESONANCE_BUFFER gates only the structurally unread _resonance_alert_buffer."""
+
+    def setup_method(self):
+        from src.mcp_handlers.cirs.protocol import (
+            _void_alert_buffer,
+            _state_announce_buffer,
+        )
+        _void_alert_buffer.clear()
+        _state_announce_buffer.clear()
+        _resonance_alert_buffer.clear()
+
+    @pytest.mark.parametrize("raw_val", [None, "0", "false", "off", "no", ""])
+    def test_default_off_and_falsy_values_skip_resonance_buffer_only(self, monkeypatch, raw_val):
+        from src.mcp_handlers.cirs.protocol import (
+            cirs_resonance_buffer_enabled,
+            maybe_emit_void_alert,
+            _void_alert_buffer,
+        )
+        if raw_val is None:
+            monkeypatch.delenv("UNITARES_CIRS_RESONANCE_BUFFER", raising=False)
+        else:
+            monkeypatch.setenv("UNITARES_CIRS_RESONANCE_BUFFER", raw_val)
+
+        assert cirs_resonance_buffer_enabled() is False
+        assert maybe_emit_resonance_signal(
+            agent_id="agent-off",
+            cirs_result={"resonant": True, "trigger": "flips", "oi": 0.5, "flips": 4},
+            was_resonant=False,
+        ) is None
+        assert len(_resonance_alert_buffer) == 0
+
+        # Void alerts still auto-emit by default so cirs_protocol(protocol='void_alert', action='query') works.
+        alert = maybe_emit_void_alert(
+            agent_id="agent-off",
+            V=0.25,
+            void_active=True,
+            coherence=0.45,
+            risk_score=0.7,
+            previous_void_active=False,
+        )
+        assert alert is not None
+        assert len(_void_alert_buffer) == 1
+
+    @pytest.mark.asyncio
+    async def test_post_update_keeps_void_and_state_auto_emits_while_skipping_resonance_buffer(
+        self, monkeypatch
+    ):
+        import json
+        from unittest.mock import patch
+        from src.mcp_handlers.updates.phases import _post_update_cirs_and_drift
+        from src.mcp_handlers.updates.enrichments import enrich_cirs_response_fields
+        from src.mcp_handlers.cirs.protocol import (
+            handle_cirs_protocol,
+            _void_alert_buffer,
+            _state_announce_buffer,
+        )
+
+        monkeypatch.delenv("UNITARES_CIRS_RESONANCE_BUFFER", raising=False)
+
+        ctx = MagicMock()
+        ctx.agent_id = "agent-checkin-default"
+        ctx.metrics_dict = {
+            "E": 0.7, "I": 0.8, "S": 0.2, "V": 0.25,
+            "void_active": True, "updates": 5,
+        }
+        ctx.coherence = 0.49
+        ctx.risk_score = 0.30
+        ctx.previous_void_active = False
+        ctx.result = {"cirs": {"resonant": True, "oi": 0.5, "flips": 4, "trigger": "flips"}}
+        ctx.monitor = MagicMock()
+        ctx.monitor.adaptive_governor = None
+        ctx.outcome_event_id = None
+        ctx.response_data = {}
+
+        mock_srv = MagicMock()
+        mock_srv.agent_metadata = {}
+        with (
+            patch("src.mcp_handlers.cirs.hooks.mcp_server", mock_srv),
+            patch("src.db.get_db", return_value=None),
+        ):
+            await _post_update_cirs_and_drift(ctx)
+        enrich_cirs_response_fields(ctx)
+
+        assert ctx.cirs_alert is not None
+        assert ctx.cirs_state_announce is not None
+        assert "cirs_void_alert" in ctx.response_data
+        assert "cirs_state_announce" in ctx.response_data
+        assert len(_void_alert_buffer) == 1
+        assert len(_state_announce_buffer) == 1
+        assert len(_resonance_alert_buffer) == 0
+
+        res = await handle_cirs_protocol({"protocol": "void_alert", "action": "query", "limit": 5})
+        payload = json.loads(res[0].text)
+        assert payload.get("success") is True
+        assert len(payload.get("alerts", [])) == 1
+
