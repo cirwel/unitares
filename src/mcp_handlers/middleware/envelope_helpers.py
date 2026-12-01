@@ -1299,8 +1299,18 @@ def _explicit_search_limit(arguments: Optional[Dict[str, Any]]) -> Optional[int]
 def _knowledge_write_summary(
     payload: Dict[str, Any],
     arguments: Optional[Dict[str, Any]],
+    *,
+    friendly_name: Optional[str] = None,
 ) -> tuple[Optional[str], Dict[str, Any]]:
-    """Lift the stable identity and result fields from a KG write response."""
+    """Lift the non-duplicated state fields from a KG write response.
+
+    ``discovery_id`` is lifted to the envelope's top level by the caller, and
+    ``next_action`` already states the stored/updated outcome, so neither
+    ``discovery_id`` nor ``message`` is repeated inside ``state_summary``.
+    When the caller supplied ``summary`` and the handler did not truncate it
+    (``_truncated`` absent), ``state_summary`` omits the echoed ``summary``
+    too; truncated writes and updates that did not send ``summary`` keep it.
+    """
     discovery = payload.get("discovery")
     discovery = discovery if isinstance(discovery, dict) else {}
     arguments = arguments or {}
@@ -1322,6 +1332,12 @@ def _knowledge_write_summary(
         # confirms it in the ack. Absent when the record has none.
         "response_to",
     )
+    if (
+        friendly_name in {"store_finding", "update_finding"}
+        and arguments.get("summary") is not None
+        and not payload.get("_truncated")
+    ):
+        summary.pop("summary", None)
     if not summary.get("related_to"):
         # The record's links: on store_finding, the similar findings this
         # write auto-linked; on update_finding, the stored record's existing
@@ -1329,11 +1345,6 @@ def _knowledge_write_summary(
         # are any, noise when there are none. A store_finding ack that lifts
         # related_discoveries drops this copy (same ids; see the caller).
         summary.pop("related_to", None)
-    if discovery_id is not None:
-        summary["discovery_id"] = discovery_id
-    message = payload.get("message")
-    if message is not None:
-        summary["message"] = message
     return str(discovery_id) if discovery_id is not None else None, summary
 
 
@@ -1806,6 +1817,40 @@ def _start_session_budget(envelope: Dict[str, Any]) -> int:
         (_START_SESSION_SIBLING_BUDGET_BYTES if sibling else _START_SESSION_BUDGET_BYTES)
         + notices * _START_SESSION_NOTICE_ALLOWANCE_BYTES
     )
+
+
+_STORE_FINDING_BUDGET_BYTES = 850
+_STORE_FINDING_RELATED_BUDGET_BYTES = 1_650
+_UPDATE_FINDING_BUDGET_BYTES = 1_050
+_RECORD_RESULT_BUDGET_BYTES = 1_200
+_REQUEST_REVIEW_ROUTINE_BUDGET_BYTES = 1_050
+_METRICS_MINIMAL_BUDGET_BYTES = 2_100
+
+
+def _bounded_envelope_budget(
+    friendly_name: str, envelope: Dict[str, Any]
+) -> Optional[int]:
+    """Byte ceiling for bounded non-sync/search/start envelopes.
+
+    Below this ceiling ``_response_size`` is omitted so routine small acks
+    and minimal state reads do not spend ~114 B reporting that they are small.
+    Over-budget or ``include_raw`` responses still attach ``_response_size``.
+    """
+    if friendly_name == "store_finding":
+        return (
+            _STORE_FINDING_RELATED_BUDGET_BYTES
+            if "related_discoveries" in envelope
+            else _STORE_FINDING_BUDGET_BYTES
+        )
+    if friendly_name == "update_finding":
+        return _UPDATE_FINDING_BUDGET_BYTES
+    if friendly_name == "record_result":
+        return _RECORD_RESULT_BUDGET_BYTES
+    if friendly_name == "request_review":
+        return _REQUEST_REVIEW_ROUTINE_BUDGET_BYTES
+    if friendly_name == "check_working_state":
+        return _METRICS_MINIMAL_BUDGET_BYTES
+    return None
 
 
 def _effective_discovery_retrieval_options(

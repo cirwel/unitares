@@ -149,6 +149,13 @@ from src.mcp_handlers.middleware.envelope_helpers import (
     _RETRIEVAL_KEPT_FOR_ATTRIBUTION,
     _truncate_search_projection,
     _restore_digest_attribution,
+    _STORE_FINDING_BUDGET_BYTES,  # noqa: F401
+    _STORE_FINDING_RELATED_BUDGET_BYTES,  # noqa: F401
+    _UPDATE_FINDING_BUDGET_BYTES,  # noqa: F401
+    _RECORD_RESULT_BUDGET_BYTES,  # noqa: F401
+    _REQUEST_REVIEW_ROUTINE_BUDGET_BYTES,  # noqa: F401
+    _METRICS_MINIMAL_BUDGET_BYTES,  # noqa: F401
+    _bounded_envelope_budget,
 )
 
 # Recovery threshold quoted to agents — the same risk ceiling used by the
@@ -1388,9 +1395,10 @@ def build_experience_envelope(
         discovery_id, state_summary = _knowledge_write_summary(
             source_payload,
             arguments,
+            friendly_name=friendly_name,
         )
         message = source_payload.get("message")
-        if message is not None:
+        if message is not None and include_raw:
             envelope["message"] = message
         if discovery_id is not None:
             envelope["discovery_id"] = discovery_id
@@ -1804,14 +1812,20 @@ def build_experience_envelope(
             signature = source_payload.get("agent_signature")
             if isinstance(signature, dict) and signature.get("uuid"):
                 envelope["agent_uuid"] = signature["uuid"]
-                written_as = _lift(signature, "agent_id", "display_name")
                 assurance = signature.get("identity_assurance")
-                if isinstance(assurance, dict):
-                    written_as.update(_lift(
-                        assurance, "tier", "caller_proven", "proof_origin"
-                    ))
-                if written_as:
-                    envelope["written_as"] = written_as
+                routine_strong = (
+                    isinstance(assurance, dict)
+                    and assurance.get("tier") == "strong"
+                    and assurance.get("caller_proven") is True
+                )
+                if not routine_strong:
+                    written_as = _lift(signature, "agent_id", "display_name")
+                    if isinstance(assurance, dict):
+                        written_as.update(_lift(
+                            assurance, "tier", "caller_proven", "proof_origin"
+                        ))
+                    if written_as:
+                        envelope["written_as"] = written_as
 
     if include_raw:
         raw_payload = payload
@@ -1896,6 +1910,12 @@ def build_experience_envelope(
     elif bounded_start:
         measured_bytes = len(json.dumps(envelope, ensure_ascii=False).encode("utf-8"))
         if measured_bytes > _start_session_budget(envelope):
+            _attach_response_size(envelope, friendly_name, arguments, source_payload)
+    elif not include_raw and (
+        other_budget := _bounded_envelope_budget(friendly_name, envelope)
+    ) is not None:
+        measured_bytes = len(json.dumps(envelope, ensure_ascii=False).encode("utf-8"))
+        if measured_bytes > other_budget:
             _attach_response_size(envelope, friendly_name, arguments, source_payload)
     else:
         _attach_response_size(envelope, friendly_name, arguments, source_payload)
