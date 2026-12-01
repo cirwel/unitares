@@ -62,12 +62,12 @@ source_files:
 
 # Agent Lifecycle
 
-**Last Updated:** 2026-11-28
+**Last Updated:** 2026-11-29
 
 ## Don't Panic: six rules
 
 Mostly Harmless Guide to the normal agent path, verified against interface
-contract `2.6.1` on 2026-11-28.
+contract `2.6.2` on 2026-11-29.
 
 1. **Keep process identity honest.** Call `start_session(force_new=true)` once
    per process; reuse its `client_session_id` only within that process. Restarts
