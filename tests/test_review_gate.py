@@ -2835,9 +2835,17 @@ def test_check_description_shows_the_round():
     assert rg.round_note(rg.CodexRounds(3)).endswith("(cap reached)")
 
 
-def test_round_cap_ships_enabled():
-    # Operator decision 2026-09-30 supersedes uncapped full-review loops.
-    assert shipped_round_cap_enabled is True
+def test_round_cap_ships_advisory():
+    # Operator 2026-11-29: "i shouldnt have to authorize, can you unrestrict?"
+    # supersedes the 2026-09-30 operator-authorized cap; the count is advisory.
+    assert shipped_round_cap_enabled is False
+
+
+def test_advisory_count_still_warns_at_the_convergence_threshold(monkeypatch):
+    monkeypatch.setattr(rg, "ROUND_CAP_ENABLED", False)
+    note = rg.round_note(rg.CodexRounds(rg.CONVERGENCE_WARNING_CYCLES))
+    assert note == (f" · review cycle {rg.CONVERGENCE_WARNING_CYCLES}"
+                    " (convergence warning: reassess scope)")
 
 
 def test_switched_off_cap_never_caps_a_p2_fix_loop(monkeypatch):
@@ -6892,3 +6900,44 @@ def test_cmd_sweep_keeps_dispatching_when_only_one_independent_family_passed(mon
     assert rg.cmd_sweep(SimpleNamespace(reviewer=["claude", "codex", "antigravity"], quiet_minutes=0,
                                         dry_run=False, worktree=str(tmp_path / "wt"))) == 0
     assert calls == []
+
+
+
+def _advisory_full_review(repo, monkeypatch, *, unknown_history=False):
+    """_capped's three-cycle history, with the shipped advisory count."""
+    posted = _capped(repo, monkeypatch)
+    monkeypatch.setattr(rg, "ROUND_CAP_ENABLED", False)
+    if unknown_history:
+        rounds = rg.read_native().rounds
+        rounds.unknown_history = True
+    ran = []
+    monkeypatch.setattr(rg, "review_with_fallback", lambda *args: ran.append(args) or 0)
+    monkeypatch.setattr(rg, "current_record", lambda *args: None)
+    monkeypatch.setattr(rg, "second_family_pass", lambda *args, **kwargs: args[-1])
+    return posted, ran
+
+
+def test_advisory_count_runs_a_full_review_past_three_cycles(repo, monkeypatch, capsys):
+    """Operator 2026-11-29: with the count advisory, a fourth full cycle runs
+    without --authorize-full-review or a grant."""
+    _posted, ran = _advisory_full_review(repo, monkeypatch)
+    assert rg.cmd_review(SimpleNamespace(reviewer=None, budget=30, fresh=True)) == 0
+    assert ran
+    assert "budget exhausted" not in capsys.readouterr().out
+
+
+def test_advisory_count_does_not_hold_a_review_on_unknown_history(repo, monkeypatch, capsys):
+    """Review on #3458: an uncountable legacy history is reported; the review runs."""
+    _posted, ran = _advisory_full_review(repo, monkeypatch, unknown_history=True)
+    assert rg.cmd_review(SimpleNamespace(reviewer=None, budget=30, fresh=True)) == 0
+    out = capsys.readouterr().out
+    assert ran and "lacks provenance; its cycles are not counted" in out
+    assert "UNREVIEWED" not in out
+
+
+def test_advisory_count_ignores_a_review_cycle_grant(repo, monkeypatch, capsys):
+    _posted, ran = _advisory_full_review(repo, monkeypatch)
+    monkeypatch.setattr(rg, "cycle_grant", lambda *args: pytest.fail("validated a grant"))
+    args = SimpleNamespace(reviewer=None, budget=30, fresh=True, review_cycle_grant="123")
+    assert rg.cmd_review(args) == 0
+    assert ran and "--review-cycle-grant is ignored" in capsys.readouterr().out
