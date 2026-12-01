@@ -135,7 +135,7 @@ acknowledgements keep the ids a caller needs next (`discovery_id`,
 add `written_as` (the writer's `agent_id`, `display_name` and assurance tier)
 when the binding is not a strong caller-proven one, so a caller can see which
 identity a write was recorded under; `record_result` carries `agent_uuid` (and
-`written_as` when non-strong) only when its binding was not server-inferred (for example, the
+`written_as` unless `tier` is `strong` and `caller_proven` is `true`) only when its binding was not server-inferred (for example, the
 call passed `client_session_id`), because `outcome_event` signs nothing for a
 server-inferred binding.
 

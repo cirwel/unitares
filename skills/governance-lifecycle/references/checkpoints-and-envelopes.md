@@ -44,7 +44,7 @@ finding writes):
   carry `agent_uuid` and `written_as` (`agent_id`, `display_name`, assurance
   tier; omitted when `tier` is `strong` and `caller_proven` is `true`, leaving
   `agent_uuid` alone) — check it when bound without explicit `client_session_id`.
-  `record_result` names its writer (`agent_uuid`, plus `written_as` when non-strong) only when binding was not server-inferred.
+  `record_result` names its writer (`agent_uuid`, plus `written_as` unless `tier` is `strong` and `caller_proven` is `true`) only when binding was not server-inferred.
   No read returns the omitted ack payload, so these acks do not set
   `raw_governance_available`:
   - For a prediction-bound `record_result`, repeating the identical call under

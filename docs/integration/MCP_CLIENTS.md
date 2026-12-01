@@ -467,8 +467,9 @@ except the identical prediction-bound `record_result` described above. The findi
 response's signature and add `written_as` (the writer's `agent_id`,
 `display_name` and assurance tier) whenever the binding is not a routine strong
 caller-proven one (`tier == "strong"` and `caller_proven == true` keep only
-`agent_uuid`), so a non-strong caller can see which identity a write
-was recorded under. `record_result` carries `agent_uuid` (and `written_as` when non-strong) only when its binding was not
+`agent_uuid`), so a caller without a strong, caller-proven binding can see which identity a write
+was recorded under. `record_result` carries `agent_uuid` (and `written_as`
+unless `tier == "strong"` and `caller_proven == true`) only when its binding was not
 server-inferred (for example, the call passed `client_session_id`):
 `outcome_event` signs nothing for a server-inferred binding, so such an ack
 names no writer.
