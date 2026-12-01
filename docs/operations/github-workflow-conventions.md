@@ -300,9 +300,9 @@ holds automatic review, even when a request is present.
 The opted-in shared host reviews a quiet PR and posts the existing diff-bound
 review record on that PR. One provider attempt runs per scheduled tick. For
 an explicitly requested sensitive diff, a later tick selects an eligible
-missing model family from the host's configured choices; the normal cycle budget, provider pauses and retry
+missing model family from the host's configured choices; provider pauses and retry
 limits still apply. Findings require author action before another family is
-started. A request never authorizes extra cycles or an operator waiver.
+started. A request never grants an operator waiver.
 
 Read the PR's `review` check: **UNREVIEWED** means no completed coverage,
 **action_required** means findings or required coverage need attention, and
@@ -358,11 +358,12 @@ cannot add a publisher. This admission also applies to dispositions, review
 history and failure counts. It preserves the diff, provenance, findings and
 model-family checks; a shared bot identity does not prove reviewer independence.
 Bot comments cannot grant an operator waiver, even with a write association.
-The `--review-cycle-grant COMMENT_ID` path lets the App consume a bounded
-user-authored approval; it never lets the App issue one. The `waive` CLI path
+The `--review-cycle-grant COMMENT_ID` path is ignored while the cycle count is
+advisory (with `ROUND_CAP_ENABLED` on, it lets the App consume a user-authored
+approval and never lets the App issue one). The `waive` CLI path
 verifies a user account via GitHub and refuses App credentials or an unreadable
-actor; `--authorize-full-review REASON` records an explicit reason for an
-additional full review cycle under either user or App credentials. All agents
+actor; `--authorize-full-review REASON`, like every review run, posts under
+App credentials only. All agents
 use the shared App; the operator's user account is reserved for operator waivers.
 
 The purpose is another useful perspective on substantive work, not a required
@@ -405,7 +406,7 @@ starting an automatic model review before its evidence has been recorded.
   that historical status until the next push. GitHub branch protections are
   separate and are not changed by this workflow.
 - Findings: fix and push (the new diff is reviewed; targeted minor-fix verification follows one full review; the
-  [round cap](#round-cap) bounds full cycles), or post rebuttals with
+  [round cap](#round-cap) count is advisory), or post rebuttals with
   `./scripts/dev/review.sh dispose <file>` — never drop one silently.
 - A separate human or model code review of the actual diff can be recorded
   with `./scripts/dev/review.sh record <file> --reviewer-name <who> --independent`,
@@ -544,31 +545,29 @@ second ritual.
 
 #### Round cap
 
-A PR gets three **full review cycles** in its redundancy budget. A cycle that
-found a serious problem (a P0/P1 finding, or an unlabelled one) does not count
-toward the three, because the fix of a serious finding earns a full review of
-the fix however many cycles came before (a re-review of the same unchanged diff
-does not). Only posted review records can show a serious finding; an unposted
-local run always counts. Clean cycles and cycles with only lesser findings
-count. A convergence warning at ten total cycles asks the agent to reassess
-scope and recurring findings; total count alone does not block verification of
-useful fixes. Narrow the work or change the independent perspective when a
-review is not converging; do not repeat unchanged review work.
+The full-cycle count is **advisory** (operator, 2026-11-29). The `review`
+check's summary shows the cycle number, and a convergence warning at ten total cycles asks the
+agent to reassess scope and recurring findings; no count blocks a review.
+Keep reviewing while rounds find real issues that get fixed, and stop when
+they stop. Narrow the work or change the independent perspective when a
+review is not converging; do not repeat unchanged review work. (Until
+2026-11-29 a PR had three cycles, cycles with a P0/P1 finding excluded, and a
+further full cycle needed an operator authorization; `ROUND_CAP_ENABLED` in
+`scripts/dev/review_gate.py` restores that.)
 
-The three-cycle redundancy budget, provider cooldown/retry limits, actual
-findings and mandatory model-family coverage remain authoritative. A cycle starts with its first completed
+Provider cooldown/retry limits, actual findings and mandatory model-family
+coverage remain authoritative; the cycle count is advisory. A cycle starts with its first completed
 full review and can include one other, distinct model family on the same
 revision. Repeating a family, requesting a third family, or changing the
-revision/diff starts another cycle. The second family can finish cycle three
-without an extra approval. Unknown families cannot share a cycle. Native
+revision/diff starts another cycle. Unknown families cannot share a cycle. Native
 reviews group by their explicit reviewed commit; where both records carry
 diff keys those must match too. This spending ledger never establishes review
 coverage by itself.
 
 Receipts deduplicate by actual review identity; dispositions, FAILED attempts
 and targeted follow-ups do not spend cycles. Existing provenance is used
-without inventing a head or family. Unknown legacy history still requires
-escalation. Retargeting or rewriting work does not reset the PR's ledger.
+without inventing a head or family. Unknown legacy history is reported and
+not counted. Retargeting or rewriting work does not reset the PR's ledger.
 
 **Proportional follow-up coverage.** Keep completed full reviews
 as evidence. After a clean review or minor findings, `review.sh` normally asks
@@ -607,7 +606,7 @@ A changed diff without an independent follow-up remains unreviewed, and open
 findings on the current diff remain blockers even if another reviewer is clean.
 Subsequent edits use the cumulative delta from a full review rather than a
 chain of unchecked receipts. Follow-ups do not consume full-review cycles,
-including when the full-cycle budget is exhausted.
+whatever the cycle count.
 
 A separate human or model may also record this coverage with
 `record <file> --independent --reviewer-name <who> --scope fix
@@ -617,29 +616,21 @@ confirmed a bounded correction or clarification without scope expansion.
 The optional `git config review.verifier ollama:<model>` route remains
 available for minor-finding verification; no verifier is required by default.
 
-After cycle three, a new full cycle requires an explicit reason (`review.sh --authorize-full-review "reason"`). P0/P1 and security findings remain blockers; exhausting the budget never turns an unreviewed diff into a passing review. When the first model family completed via a `scope=fix` follow-up and the second family has not yet run a full cycle on the PR, that missing second family can run directly on the current diff without extra flags. Agents running under `unitares-github` App credentials can pass `--authorize-full-review "reason"` directly without needing a separate operator account or comment.
+The full-cycle count is advisory (operator, 2026-11-29: "i shouldnt have to
+authorize, can you unrestrict?"). No full review waits for an operator
+authorization or a cycle grant: the `review` check's summary shows the cycle
+number, and ten cycles in all add a convergence warning that prompts scope reassessment.
+Keep reviewing while rounds find real issues that get fixed, and stop when
+they stop; a round of only rebutted or repeated points is disposed, not
+reviewed again. P0/P1 and security findings remain blockers, and a count
+never turns an unreviewed diff into a passing review. `--authorize-full-review
+REASON` still asks for a full pass where a targeted follow-up would
+otherwise run, and records the reason on the receipt; `--review-cycle-grant`
+is ignored.
 
-For compatibility, the capped CLI also supports a scoped PR comment (`--review-cycle-grant <comment-id>`):
-
-```text
-<!-- unitares-review-cycle v1 head=<40-hex-commit> key=<64-hex-diff-key> after=<current-cycle-count> expires=<unix-seconds> -->
-I authorize one additional full review cycle on this revision to finish validation.
-```
-
-The operator posts it on that PR using a trusted **user** account. The App then
-runs `review.sh --fresh --reviewer <provider> --review-cycle-grant <comment-id>`
-for each required family. GitHub supplies the author metadata; quoted markers,
-bot comments, a comment from another PR, mismatched work, unknown history, and
-expired grants are refused before a reviewer starts. The grant expires within
-24 hours of comment creation. Its fixed `after` position allows one additional
-cycle only; repeating a family, changing the revision, or completing that
-cycle exhausts it. The second family must use the same unexpired grant once
-the base budget is exceeded. Each review receipt links its authorization.
-Deleting the grant prevents future use. Approval in chat is not synthesized
-into a user-authored GitHub comment, and no human credential fallback is used.
-
-`--fresh` and `--reviewer` alone never bypass the budget. Council/dialectic
-remains optional escalation. Deterministic tests, lint and CI remain required.
+`--fresh` asks for a full pass instead of a targeted follow-up, and
+`--reviewer` picks the provider; neither bypasses coverage or open findings.
+Council/dialectic remains optional escalation. Deterministic tests, lint and CI remain required.
 
 Markdown-only changes under `docs/proposals/**` receive advisory review when
 the **trusted base** policy enables it. Runtime, policy and auth changes cannot
@@ -1331,7 +1322,6 @@ this entirely).
 | You have readiness-only authority | Mark an unlabeled draft ready, leave it unlabeled, and wait for a separate verified queue-entry grant before revalidation and labeling |
 | You pushed again after labelling (or its stacked parent merged) | once validation passes again: `gh pr edit <n> --remove-label approved-to-merge`, then `gh pr edit <n> --add-label approved-to-merge` (a label already present records no new approval) |
 | Tempted to stack a third PR on a stack | Fold it into the one below instead |
-| Third cycle without a P0/P1 done | Escalate redundant full-review requests; fixes of serious findings retain their exemption ([round cap](#round-cap)) |
 | Tenth total cycle or later | Reassess scope and recurring findings; total count warns without blocking useful fix verification |
 | Docs/tests-only, knowingly skipping the PR | `./scripts/dev/ship.sh --direct "msg"` (the opt-out) |
 
