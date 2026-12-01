@@ -103,7 +103,7 @@
         <span class="tag" style="color:${STATUS_COLOR[d.status] || "var(--muted)"}">${esc(d.status)}</span>
         ${stale}
         <span class="spring"></span>
-        <span class="fresh">${esc(d.by || "—")} · ${dateLabel(d.id)} <span style="color:var(--faint)">(${relTime(d.id)})</span></span>
+        <span class="fresh">${esc(d.by || "—")}${d.writer ? ` <span style="color:var(--faint)">(${esc(d.writer)})</span>` : ""} · ${dateLabel(d.id)} <span style="color:var(--faint)">(${relTime(d.id)})</span></span>
       </div>
       <div style="color:var(--ink);font-size:var(--text-base);line-height:var(--leading-body);margin-bottom:${details || tags ? "var(--space-3)" : "0"}">${highlight(d.summary, q)}</div>
       ${tags ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:${details ? "var(--space-3)" : "0"}">${tags}</div>` : ""}

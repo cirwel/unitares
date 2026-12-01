@@ -508,20 +508,17 @@ def make_decision(
     # Attribute the display reason from the same complete trigger record that
     # downstream authority guards consume.  The record still retains every
     # simultaneous trigger even though the reason can name only one.
+    # Evaluate absolute bounds (coherence_floor, risk_ceiling) before legacy
+    # resonance: in adaptive_v2, resonance is observability-only and never
+    # causes hard_block, and in legacy_v0_1 classify_response also checks
+    # coherence < tau_low and risk > beta_high before oscillation_state.resonant.
     if response_tier == 'hard_block':
         cirs_provenance = hard_stop_provenance["cirs"]
         cirs_conditions = cirs_provenance["conditions"]
         cirs_thresholds = cirs_provenance["thresholds"]
+        cirs_mode = cirs_provenance.get("mode")
         resonant = bool(oscillation_state and oscillation_state.resonant)
-        if resonant:
-            oi = oscillation_state.oi
-            flips = oscillation_state.flips
-            reason = (
-                f'CIRS resonance detected (OI={oi:.2f}, flips={flips}) — decision oscillating'
-            )
-            guidance = 'Governance is flip-flopping. Reduce complexity or wait for state to settle.'
-            nearest_edge = 'oscillation'
-        elif cirs_conditions["coherence_floor"]:
+        if cirs_conditions["coherence_floor"]:
             floor = cirs_thresholds["coherence_floor"]
             reason = (
                 'CIRS legacy control-feedback floor crossed '
@@ -541,9 +538,17 @@ def make_decision(
             )
             guidance = 'Risk score exceeded the hard-block ceiling. Pause to investigate the input driving the spike.'
             nearest_edge = 'risk'
+        elif resonant and cirs_mode == "legacy_v0_1":
+            oi = oscillation_state.oi
+            flips = oscillation_state.flips
+            reason = (
+                f'CIRS resonance detected (OI={oi:.2f}, flips={flips}) — decision oscillating'
+            )
+            guidance = 'Governance is flip-flopping. Reduce complexity or wait for state to settle.'
+            nearest_edge = 'oscillation'
         else:
-            # hard_block reached us but none of the documented conditions hold —
-            # surface that fact rather than mislabeling as resonance.
+            # hard_block reached us but none of the mode's documented blocking
+            # conditions hold — surface that fact rather than mislabeling as resonance.
             oi = oscillation_state.oi if oscillation_state else 0.0
             flips = oscillation_state.flips if oscillation_state else 0
             reason = (
