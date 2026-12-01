@@ -136,6 +136,23 @@ async def test_real_alias_step_preserves_checkpoint_and_independent_state_receip
         assert envelope["raw_governance"]["checkpoint"] == source["checkpoint"]
 
 
+def test_provisional_checkin_leads_with_accepted_receipt():
+    payload = parse_result(_service_result("accepted"))
+    payload.update(
+        decision={"action": "proceed", "sub_action": "approve",
+                  "reason": "Low risk (26.3%) - healthy operating range"},
+        primary_eisv_source="ode_fallback",
+    )
+    env = build_experience_envelope("sync_state", "process_agent_update", payload)
+    summary = env["action_summary"]
+    assert summary["headline"].startswith("Check-in recorded.")
+    assert summary["reason"] == "The assessment uses a cold-start estimate."
+    assert summary["risk_score"] == env["state_summary"]["risk_score"]
+    del payload["checkpoint"]
+    env = build_experience_envelope("sync_state", "process_agent_update", payload)
+    assert "recorded" not in env["action_summary"]["headline"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["auto", "compact", "full", "verbose"])
 @pytest.mark.parametrize("kind", ["replay", "failed", "unconfirmed"])

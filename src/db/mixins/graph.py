@@ -6,6 +6,7 @@ import json
 import re
 import secrets
 from typing import Any, Dict, List, Optional
+from weakref import WeakKeyDictionary
 
 from src.logging_utils import get_logger
 
@@ -20,6 +21,66 @@ class GraphMixin:
     # existence round-trip. Reset by the stale-graph repair path so existence
     # is re-validated after a drop/recreate.
     _graph_exists_confirmed: bool = False
+    _is_superuser_cached: Optional[bool] = None
+
+    @staticmethod
+    def _conn_rollback_seq(conn: Any) -> Optional[int]:
+        """Return integer rollback sequence for instrumented connections, else None.
+
+        Only instrumented wrappers (such as ``ExecutorPool._Connection``) expose
+        an integer ``_txn_rollback_seq`` that increments on savepoint/transaction
+        rollback. Uninstrumented raw ``asyncpg.Connection`` instances return
+        ``None`` so AGE ``SET search_path`` is never cached across raw savepoints
+        whose rollback could otherwise abort an outer transaction.
+        """
+        d = getattr(conn, "__dict__", None)
+        if isinstance(d, dict):
+            seq = d.get("_txn_rollback_seq")
+        else:
+            seq = getattr(conn, "_txn_rollback_seq", None)
+        if isinstance(seq, int) and not isinstance(seq, bool):
+            return seq
+        return None
+
+    def _is_age_conn_prepared(self, conn: Any) -> bool:
+        cur_seq = self._conn_rollback_seq(conn)
+        if cur_seq is None:
+            return False
+        prepared = getattr(self, "_age_prepared_conns", None)
+        if prepared is None:
+            return False
+        try:
+            seq = prepared.get(conn)
+        except TypeError:
+            return False
+        if seq is None:
+            return False
+        return seq == cur_seq
+
+    def _mark_age_conn_prepared(self, conn: Any) -> None:
+        cur_seq = self._conn_rollback_seq(conn)
+        if cur_seq is None:
+            return
+        prepared = getattr(self, "_age_prepared_conns", None)
+        if prepared is None:
+            prepared = WeakKeyDictionary()
+            self._age_prepared_conns = prepared
+        try:
+            prepared[conn] = cur_seq
+        except TypeError:
+            pass
+
+    def _discard_age_prepared_conn(self, conn: Any = None) -> None:
+        prepared = getattr(self, "_age_prepared_conns", None)
+        if prepared is None:
+            return
+        if conn is None:
+            prepared.clear()
+            return
+        try:
+            prepared.pop(conn, None)
+        except TypeError:
+            pass
 
     async def graph_available(self) -> bool:
         """Check if AGE graph queries are available."""
@@ -70,8 +131,10 @@ class GraphMixin:
         # session_preload_libraries itself is a privileged setting to read.
         # Non-superusers rely on administrator preload; the ensuing graph
         # operation/probe establishes readiness, rather than assuming it here.
-        unprivileged = await conn.fetchval("SELECT current_setting('is_superuser') = 'off'")
-        if unprivileged is not True:
+        if self._is_superuser_cached is None:
+            unprivileged = await conn.fetchval("SELECT current_setting('is_superuser') = 'off'")
+            self._is_superuser_cached = unprivileged is not True
+        if self._is_superuser_cached:
             await conn.execute("LOAD 'age'")
         await conn.execute("SET search_path = ag_catalog, core, audit, public")
 
@@ -305,6 +368,7 @@ class GraphMixin:
         logger.warning(
             f"Repairing stale AGE graph '{self._age_graph}' after error: {error}"
         )
+        self._is_superuser_cached = None
         async with self.acquire() as fresh_conn:
             await self._prepare_age_connection(fresh_conn)
             if await self._age_graph_schema_exists(fresh_conn):
@@ -316,6 +380,7 @@ class GraphMixin:
             await fresh_conn.execute("SELECT * FROM ag_catalog.create_graph($1)", self._age_graph)
         # OID changed; force the next query to re-validate existence.
         self._graph_exists_confirmed = False
+        self._discard_age_prepared_conn()
         return True
 
     async def graph_query(
@@ -362,6 +427,12 @@ class GraphMixin:
         async with self.acquire() as pooled_conn:
             return await self._run_cypher_on_conn(pooled_conn, cypher, params, external_conn=False)
 
+    @staticmethod
+    def _is_unprepared_age_error(error: Exception) -> bool:
+        """Detect missing AGE search_path/LOAD state (e.g. after subtransaction rollback)."""
+        message = str(error).lower()
+        return ("cypher" in message or "agtype" in message) and "does not exist" in message
+
     async def _run_cypher_on_conn(
         self,
         conn,
@@ -369,14 +440,19 @@ class GraphMixin:
         params: Optional[Dict[str, Any]],
         *,
         _allow_repair: bool = True,
+        _allow_reprepare: bool = True,
         external_conn: bool = False,
     ) -> List[Dict[str, Any]]:
         """Execute a Cypher query on a specific connection."""
+        was_prepared = self._is_age_conn_prepared(conn)
         try:
-            # Always LOAD + SET before every query. asyncpg's pool runs
-            # RESET ALL on connection release, which clears search_path.
-            # The 2 extra round-trips per query are worth correctness.
-            await self._prepare_age_connection(conn)
+            # Skip redundant LOAD + SET round-trips when this exact connection
+            # has already been prepared during the current checkout/transaction.
+            # Pooled connections are discarded from _age_prepared_conns on release
+            # and on transaction/savepoint rollback.
+            if not was_prepared:
+                await self._prepare_age_connection(conn)
+                self._mark_age_conn_prepared(conn)
             await self._ensure_age_graph_exists(conn, external_conn=external_conn)
 
             safe_cypher = self._interpolate_params(cypher, params)
@@ -386,6 +462,19 @@ class GraphMixin:
             return [self._decode_agtype_value(row["result"]) for row in rows]
 
         except Exception as e:
+            self._discard_age_prepared_conn(conn)
+            if was_prepared and _allow_reprepare and self._is_unprepared_age_error(e):
+                try:
+                    return await self._run_cypher_on_conn(
+                        conn,
+                        cypher,
+                        params,
+                        _allow_repair=_allow_repair,
+                        _allow_reprepare=False,
+                        external_conn=external_conn,
+                    )
+                except Exception:
+                    raise e
             if self._is_column_arity_error(e):
                 # Do NOT log the query text — a caller-built cypher can carry
                 # inline sensitive literals (clear-text-logging). The message is
@@ -410,6 +499,9 @@ class GraphMixin:
                         external_conn=external_conn,
                     )
             logger.error(f"Cypher query failed: {e}")
+            raise
+        except BaseException:
+            self._discard_age_prepared_conn(conn)
             raise
 
     # Maximum character length for a single string parameter. Keep this above

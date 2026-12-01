@@ -163,6 +163,7 @@ from .search_helpers import (
     SUPERSESSION_LOOKUP_RESERVE_S,  # noqa: F401
     _archived_cold_widening,  # noqa: F401
     _bounded_supersession_lookup,  # noqa: F401
+    _bounded_writer_facts,
     _annotate_supersession,
     _apply_archived_cold_tier,
     _candidate_matches_semantic_fallback,  # noqa: F401
@@ -951,9 +952,13 @@ async def _execute_knowledge_search(state: _KnowledgeSearchState) -> dict[str, A
     auto_details, include_details = _resolve_detail_inclusion(
         state.request.include_details, len(state.results)
     )
+    writer_facts = await _bounded_writer_facts(
+        [document.agent_id for document in state.results], state.deadline,
+    )
     discoveries = _serialize_search_discoveries(
         state,
         include_details=include_details,
+        writer_facts=writer_facts,
     )
     await _annotate_supersession(discoveries, state.graph, deadline=state.deadline)
 

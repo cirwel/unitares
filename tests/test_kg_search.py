@@ -1332,6 +1332,7 @@ class TestFriendlySearchDigest:
 
         digests = {d["discovery_id"]: d for d in env["memory_suggestions"]}
         assert digests[rows[0].id]["last_activity_days"] == 108
+        assert digests[rows[1].id]["last_written_on"] == rows[1].timestamp[:10]
         assert digests[rows[1].id]["last_activity_days"] == 90
         assert "last_activity_days" not in digests[rows[2].id]
         assert all("staleness_warning" not in d for d in digests.values())

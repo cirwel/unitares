@@ -269,6 +269,11 @@ opaque_blocked() {  # <pr-json>
 minutes_since() { jq -rn --arg d "$1" '((now - ($d | fromdateiso8601)) / 60) | floor'; }
 
 command -v jq >/dev/null || { log "jq not found; nothing done"; exit 1; }
+# Step 0's time budget (see there). Checked before anything is read or written.
+DECLARED_DEADLINE_SEC="${PR_QUEUE_DECLARED_DEADLINE_SEC:-120}"
+case "$DECLARED_DEADLINE_SEC" in
+  ''|*[!0-9]*) log "PR_QUEUE_DECLARED_DEADLINE_SEC must be a whole number of seconds; nothing done"; exit 1 ;;
+esac
 
 READ_RETRY_DELAY="${PR_QUEUE_READ_RETRY_DELAY:-1}"
 gh_read_once_retry() {
@@ -306,7 +311,7 @@ tick_base_sha=$(gh_read_once_retry gh api "repos/$REPO/commits/$BASE" --jq .sha)
 
 # gh pr list defaults to 30 results; the queue must see every open PR.
 prs=$(gh pr list -R "$REPO" --state open --limit 500 \
-  --json number,title,isDraft,mergeable,mergeStateStatus,autoMergeRequest,baseRefName,labels,statusCheckRollup,body,headRefOid,isCrossRepository,author) \
+  --json number,title,isDraft,mergeable,mergeStateStatus,autoMergeRequest,baseRefName,labels,statusCheckRollup,body,headRefOid,isCrossRepository,author,updatedAt) \
   || { log "gh pr list failed; nothing done"; exit 1; }
 
 # gh pr list caps statusCheckRollup at 100 entries per PR (no GraphQL pagination
@@ -816,14 +821,89 @@ load_review_policy  # likewise for auth_path
 # nothing. A promotion is three calls (ready, approval on, declaration off) and
 # may stop between any two; the declaration label staying on is what marks it
 # unfinished, and the approvals step never pins an approval while it is there.
+#
+# Time budget. Every declared draft costs several GitHub reads (about 10 s per
+# draft through a per-command credential wrapper), and a host may kill the tick
+# (the fleet coordinator allows 240 s). Steps 1-4 come after this one, so with
+# a dozen declared drafts the tick used to die here, every tick, before any
+# approval was pinned or anything armed: approvals then aged past
+# PR_QUEUE_PIN_WINDOW_MIN unpinned and nothing merged (2026-11-28, 9 hours).
+# So once the tick has run PR_QUEUE_DECLARED_DEADLINE_SEC seconds (default
+# 120) this step starts no further draft and leaves the rest for the next
+# tick. It always works at least one, so the reads before it can never starve
+# the step outright. The draft worked longest ago goes first
+# (DECLARED_TURNS_FILE records when each was last worked, and at which head).
+# A new declaration has never been worked, so it leads while its pin window
+# runs. So does a draft on a new head, or one GitHub reports updated since its
+# turn: a renewal (the label removed and re-added) updates the PR, and the PR
+# list carries that time at no extra call. A turn is recorded when the draft
+# is started and again when the step moves on from it, so this step's own
+# writes to the PR (a notice, a review request, a withdrawn label) fall inside
+# its turn; DECLARED_TURN_SLACK_SEC (60) absorbs clock skew between this host
+# and GitHub. Another actor's comment also counts as an update, which moves
+# that draft forward once. Each draft worked goes to the back whatever it was
+# told, so none can hold the turn and a long list is worked through over a few
+# ticks.
 READY_STATE_FILE="$STATE_FILE.declared"
-declared=$(q -c --arg b "$BASE" --arg r "$READY_LABEL" \
-  'map(select(.baseRefName == $b and labelled($r))) | .[]' <<<"$prs") \
+DECLARED_TURNS_FILE="$STATE_FILE.declared-turns"
+DECLARED_TURN_SLACK_SEC=60
+record_turn() {  # <pr> <head>
+  [ "$DRY_RUN" = "1" ] && return 0
+  mkdir -p "$(dirname "$DECLARED_TURNS_FILE")" 2>/dev/null \
+    && echo "$1 $2 $(date +%s)" >>"$DECLARED_TURNS_FILE" 2>/dev/null || true
+}
+# "<pr> <head> <epoch seconds>" per line, the last line per PR winning; an
+# unreadable or missing file only means every draft looks unworked, which is fair.
+# Only PRs declared right now are kept, so the file and the jq argument built
+# from it stay as small as the list of declared drafts. The file is rewritten
+# only when every read above succeeded, so a failed read never erases it.
+turns_ok=1
+declared_open=$(q -r --arg b "$BASE" --arg r "$READY_LABEL" \
+  '.[] | select(.baseRefName == $b and labelled($r)) | .number' <<<"$prs" | paste -sd' ' -) \
+  || { declared_open=""; turns_ok=0; }
+declared_turns="{}"
+if [ -e "$DECLARED_TURNS_FILE" ]; then
+  if [ -r "$DECLARED_TURNS_FILE" ]; then
+    declared_turns=$(awk -v keep=" $declared_open " '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9A-Za-z]+$/ && $3 ~ /^(0|[1-9][0-9]*)$/ \
+        && index(keep, " " $1 " ") { h[$1] = $2; t[$1] = $3 }
+      END { printf "{"; sep = ""
+            for (k in t) { printf "%s\"%s\":{\"head\":\"%s\",\"at\":%s}", sep, k, h[k], t[k]; sep = "," }
+            printf "}" }' \
+      "$DECLARED_TURNS_FILE" 2>/dev/null) || { declared_turns="{}"; turns_ok=0; }
+  else
+    turns_ok=0
+  fi
+fi
+jq -e 'type == "object"' >/dev/null 2>&1 <<<"$declared_turns" || { declared_turns="{}"; turns_ok=0; }
+if [ "$DRY_RUN" != "1" ] && [ "$turns_ok" = "1" ] && [ -s "$DECLARED_TURNS_FILE" ]; then
+  # One line per PR declared now; an empty object empties the file.
+  jq -r 'to_entries[] | "\(.key) \(.value.head) \(.value.at)"' <<<"$declared_turns" >"$DECLARED_TURNS_FILE.tmp" 2>/dev/null \
+    && mv "$DECLARED_TURNS_FILE.tmp" "$DECLARED_TURNS_FILE" 2>/dev/null || true
+fi
+declared=$(q -c --arg b "$BASE" --arg r "$READY_LABEL" --argjson turns "$declared_turns" \
+  --argjson slack "$DECLARED_TURN_SLACK_SEC" '
+  map(select(.baseRefName == $b and labelled($r)))
+  | sort_by($turns[.number | tostring] as $t
+            | ((.updatedAt // "") | try fromdateiso8601 catch 0) as $updated
+            | if $t != null and $t.head == .headRefOid and $updated <= $t.at + $slack then $t.at else 0 end)
+  | .[]' <<<"$prs") \
   || { log "could not read the declared drafts; nothing done"; exit 1; }
+declared_deferred=0
+declared_worked=0
+turn_open=""  # "<pr> <head>" of the draft being worked, closed when the step moves on
 while read -r pr; do
   [ -n "$pr" ] || continue
+  [ -z "$turn_open" ] || { record_turn $turn_open; turn_open=""; }
   n=$(jq -r .number <<<"$pr")
+  if [ "$declared_worked" -gt 0 ] && [ "$SECONDS" -ge "$DECLARED_DEADLINE_SEC" ]; then
+    declared_deferred=$((declared_deferred + 1))
+    continue
+  fi
+  declared_worked=$((declared_worked + 1))
   head=$(jq -r .headRefOid <<<"$pr")
+  # Recorded at the start too, so a tick killed mid-turn still moves it back.
+  record_turn "$n" "$head"
+  turn_open="$n $head"
   if q -e --arg l "$LABEL" 'labelled($l)' <<<"$pr" >/dev/null; then
     # Both labels: a promotion stopped after the approval went on. If that
     # approval was pinned to the head this step validated, only the last call
@@ -1063,6 +1143,9 @@ while read -r pr; do
       || log "#$n $LABEL could not be withdrawn; the next tick withdraws it"
   fi
 done <<<"$declared"
+[ -z "$turn_open" ] || record_turn $turn_open
+[ "$declared_deferred" -eq 0 ] \
+  || log "$declared_deferred declared draft(s) left for the next tick: ${SECONDS}s in, past PR_QUEUE_DECLARED_DEADLINE_SEC=$DECLARED_DEADLINE_SEC, so the approved PRs keep their time"
 
 # --- 1. tidy the slot -----------------------------------------------------------
 # Arms this script made: "<pr> <armed-at> <subject-key>" per line. An armed PR
@@ -1100,6 +1183,26 @@ arm_subject_issue() {  # <pr> <pr-json> -> legacy_signed or changed; fails when 
 }
 # Re-runs GitHub refused to start: "<pr> <head-sha>" per refused tick.
 RERUNS_FILE="$STATE_FILE.reruns"
+RETRIED_HEADS_FILE="$STATE_FILE.retried"
+record_retried_head() {  # <pr> <head>
+  local tmp
+  [ "$DRY_RUN" = "1" ] && return 0
+  mkdir -p "$(dirname "$RETRIED_HEADS_FILE")" || return 1
+  tmp="$RETRIED_HEADS_FILE.tmp.$$"
+  { [ ! -f "$RETRIED_HEADS_FILE" ] || awk -v n="$1" '$1 != n' "$RETRIED_HEADS_FILE"; echo "$1 $2"; } >"$tmp" \
+    && mv "$tmp" "$RETRIED_HEADS_FILE"
+}
+retried_head() {  # <pr> -> head-sha recorded when merge-retried was applied, or empty
+  [ -f "$RETRIED_HEADS_FILE" ] || return 0
+  awk -v n="$1" '$1 == n { h = $2 } END { if (h != "") print h }' "$RETRIED_HEADS_FILE"
+}
+clear_retried_head() {  # <pr>
+  local tmp
+  [ "$DRY_RUN" = "1" ] && return 0
+  [ -f "$RETRIED_HEADS_FILE" ] || return 0
+  tmp="$RETRIED_HEADS_FILE.tmp.$$"
+  awk -v n="$1" '$1 != n' "$RETRIED_HEADS_FILE" >"$tmp" && mv "$tmp" "$RETRIED_HEADS_FILE"
+}
 record_refused_rerun() {  # <pr> <head>
   [ "$DRY_RUN" = "1" ] && return 0
   mkdir -p "$(dirname "$RERUNS_FILE")" && echo "$1 $2" >>"$RERUNS_FILE"
@@ -1541,12 +1644,33 @@ while read -r labelled_at n head; do
   fi
 
   failed=$(q 'failed | length' <<<"$pr")
-  if [ "$failed" -gt 0 ] && [ "$(jq -r .mergeStateStatus <<<"$pr")" != "BEHIND" ]; then
-    # A BEHIND PR is armed anyway: GitHub re-runs everything on the fresh base.
+  has_retried=0
+  if jq -e --arg l "$RETRIED_LABEL" 'any(.labels[]?; .name == $l)' <<<"$pr" >/dev/null; then
+    has_retried=1
+  fi
+  if [ "$has_retried" -eq 1 ]; then
+    prev_retried=$(retried_head "$n")
+    if [ -n "$prev_retried" ] && [ "$prev_retried" != "$head" ]; then
+      log "#$n: clearing stale $RETRIED_LABEL from prior head ${prev_retried:0:8}"
+      if act gh pr edit "$n" -R "$REPO" --remove-label "$RETRIED_LABEL"; then
+        clear_retried_head "$n"
+        has_retried=0
+      else
+        log "#$n: could not remove stale $RETRIED_LABEL; skipped"
+        continue
+      fi
+    elif [ -z "$prev_retried" ] && [ "$failed" -gt 0 ]; then
+      record_retried_head "$n" "$head" || log "#$n could not record retried head ($RETRIED_HEADS_FILE)"
+    fi
+  fi
+  if [ "$failed" -gt 0 ] && { [ "$(jq -r .mergeStateStatus <<<"$pr")" != "BEHIND" ] || [ "$has_retried" -eq 1 ]; }; then
+    # An unretried BEHIND PR is updated onto the fresh base first; once its
+    # retry is spent on this head (or an unrecorded pre-existing label) and
+    # checks still fail, base moves no longer re-update it.
     if [ "$(q 'pending | length' <<<"$pr")" -gt 0 ]; then
       continue  # its run is still going; failed jobs can be re-run once it ends
     fi
-    if jq -e --arg l "$RETRIED_LABEL" 'any(.labels[]?; .name == $l)' <<<"$pr" >/dev/null; then
+    if [ "$has_retried" -eq 1 ]; then
       if [ "$(refused_reruns "$n" "$head")" -ge "$RERUN_TRIES" ]; then
         log "#$n: GitHub would not re-run its failed checks on ${head:0:8}; skipped until $RETRIED_LABEL is removed"
         continue
@@ -1566,6 +1690,7 @@ while read -r labelled_at n head; do
     # Mark first: if the marker cannot be applied, re-running would repeat forever.
     act gh pr edit "$n" -R "$REPO" --add-label "$RETRIED_LABEL" \
       || { log "#$n could not apply $RETRIED_LABEL; not re-running"; continue; }
+    record_retried_head "$n" "$head" || log "#$n could not record retried head ($RETRIED_HEADS_FILE)"
     started=0
     for run in $runs; do
       if out=$(act gh run rerun "$run" --failed -R "$REPO" 2>&1); then
@@ -1587,6 +1712,7 @@ while read -r labelled_at n head; do
         log "#$n: no re-run started in $tries tries on ${head:0:8}; leaving $RETRIED_LABEL on"
         notify "$n" rerun-refused "$head" "skipped: GitHub would not re-run $(q -r 'failed | map(.name // .context) | unique | join(", ")' <<<"$pr") ($tries tries on this head). Re-run or fix it by hand, then remove the \`$RETRIED_LABEL\` label."
       elif act gh pr edit "$n" -R "$REPO" --remove-label "$RETRIED_LABEL"; then
+        clear_retried_head "$n" || true
         log "#$n: no re-run started; retry not spent ($tries of $RERUN_TRIES)"
       else
         log "#$n: no re-run started, and $RETRIED_LABEL could not be removed; remove it by hand to retry"
@@ -1595,6 +1721,11 @@ while read -r labelled_at n head; do
       log "#$n: $failed failing check(s); re-ran $started run(s) once"
     fi
     continue
+  elif [ "$failed" -eq 0 ] && [ "$has_retried" -eq 1 ] && [ "$(q 'pending | length' <<<"$pr")" -eq 0 ]; then
+    log "#$n: checks passed; clearing stale $RETRIED_LABEL"
+    act gh pr edit "$n" -R "$REPO" --remove-label "$RETRIED_LABEL" \
+      && { clear_retried_head "$n" || true; } \
+      || log "#$n: could not remove $RETRIED_LABEL; retried next tick"
   fi
 
   # A delegated sensitive PR needs `review` to have passed, stated here and

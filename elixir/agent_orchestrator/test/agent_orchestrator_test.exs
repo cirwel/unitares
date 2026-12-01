@@ -568,7 +568,7 @@ defmodule AgentOrchestratorTest do
       assert result.lineage == :provisioned
     end
 
-    test "spawn_reason defaults to subagent" do
+    test "spawn_reason defaults to dispatch" do
       {:ok, id, _} =
         AgentOrchestrator.run(%{
           cmd: "sh",
@@ -576,7 +576,7 @@ defmodule AgentOrchestratorTest do
           lineage: %{parent_agent_uuid: @parent_uuid}
         })
 
-      assert {:ok, %{output: ["subagent"]}} = AgentOrchestrator.await(id)
+      assert {:ok, %{output: ["dispatch"]}} = AgentOrchestrator.await(id)
     end
 
     test "an explicit env entry wins over the provisioned value" do
@@ -589,7 +589,7 @@ defmodule AgentOrchestratorTest do
         })
 
       # Parent var overridden by the explicit entry; spawn_reason still provisioned.
-      assert {:ok, %{output: ["caller-override|subagent"]}} = AgentOrchestrator.await(id)
+      assert {:ok, %{output: ["caller-override|dispatch"]}} = AgentOrchestrator.await(id)
     end
 
     test "without :lineage nothing is provisioned and the result says :none" do
@@ -658,7 +658,7 @@ defmodule AgentOrchestratorTest do
           lineage: %{parent_agent_uuid: @parent_uuid}
         })
 
-      assert {:ok, %{output: ["subagent"], exit_status: 0}} = AgentOrchestrator.await(id)
+      assert {:ok, %{output: ["dispatch"], exit_status: 0}} = AgentOrchestrator.await(id)
     end
   end
 

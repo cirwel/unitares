@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -1323,6 +1324,75 @@ def test_failed_on_a_behind_head_is_updated_for_a_fresh_run(tmp_path: Path) -> N
     assert calls == ["pr update-branch 9 -R o/r"]
 
 
+def test_retried_failed_on_a_behind_head_stays_skipped_so_later_prs_proceed(tmp_path: Path) -> None:
+    # Regression (#3421/#3423/#3438/#3442/#3449/#3463): once a PR already spent
+    # merge-retried and still fails, subsequent master merges move it back to
+    # BEHIND; keep skipping it instead of churning update-branch on every merge.
+    calls, out = _run(
+        tmp_path,
+        [
+            _pr(9, state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("smoke", "FAILURE")]),
+            _pr(10, state="CLEAN", head="bbb"),
+        ],
+        timelines={9: _timeline(12), 10: _timeline(8)},
+    )
+    assert calls == [_arm(10, "bbb")]
+    assert "#9: 1 check(s) still failing after one retry; skipped until merge-retried is removed" in out
+
+
+def test_retried_behind_head_whose_checks_passed_still_updates(tmp_path: Path) -> None:
+    calls, _ = _run(
+        tmp_path,
+        [_pr(9, state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("smoke", "SUCCESS")])],
+    )
+    assert calls == [f"pr edit 9 -R o/r --remove-label {RETRIED}", "pr update-branch 9 -R o/r"]
+
+
+def test_head_change_after_retried_head_clears_stale_marker_and_recovers(tmp_path: Path) -> None:
+    tl = _timeline(10, 20)
+    compares = {"aaa": CHANGE_A, "bbb": CHANGE_A_REBASED}
+    # Tick 1: head aaa fails and gets retried (records aaa in .retried).
+    calls1, _ = _run(
+        tmp_path,
+        [_pr(9, head="aaa", state="BLOCKED", checks=[_check("smoke", "FAILURE", run=77)])],
+        timelines={9: tl},
+        compares=compares,
+    )
+    assert calls1 == [f"pr edit 9 -R o/r --add-label {RETRIED}", "run rerun 77 --failed -R o/r"]
+
+    # Tick 2: PR moved cleanly to head bbb while merge-retried stayed on it; bbb fails while BEHIND.
+    # Because merge-retried belonged to aaa, the queue clears the stale marker and updates bbb.
+    calls2, _ = _run(
+        tmp_path,
+        [_pr(9, head="bbb", state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("smoke", "FAILURE", run=88)])],
+        timelines={9: tl},
+        compares=compares,
+    )
+    assert calls2 == [f"pr edit 9 -R o/r --remove-label {RETRIED}", "pr update-branch 9 -R o/r"]
+
+
+def test_preexisting_retried_label_records_head_and_clears_on_advance(tmp_path: Path) -> None:
+    tl = _timeline(10, 20)
+    compares = {"aaa": CHANGE_A, "bbb": CHANGE_A_REBASED}
+    # Tick 1: pre-existing merge-retried on aaa is skipped and records aaa.
+    calls1, _ = _run(
+        tmp_path,
+        [_pr(9, head="aaa", state="BLOCKED", labels=(LABEL, RETRIED), checks=[_check("smoke", "FAILURE", run=77)])],
+        timelines={9: tl},
+        compares=compares,
+    )
+    assert calls1 == []
+
+    # Tick 2: advancing cleanly to head bbb clears the recorded stale marker and updates bbb.
+    calls2, _ = _run(
+        tmp_path,
+        [_pr(9, head="bbb", state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("smoke", "FAILURE", run=88)])],
+        timelines={9: tl},
+        compares=compares,
+    )
+    assert calls2 == [f"pr edit 9 -R o/r --remove-label {RETRIED}", "pr update-branch 9 -R o/r"]
+
+
 def test_a_failed_update_is_retried_next_tick(tmp_path: Path) -> None:
     calls, out = _run(tmp_path, [_pr(1, state="BEHIND"), _pr(2, state="BLOCKED")],
                       timelines={1: _timeline(12), 2: _timeline(8)}, fail=("update-branch",))
@@ -2101,6 +2171,186 @@ def test_an_unfinished_promotion_is_finished_or_withdrawn_never_repinned(tmp_pat
     calls, out = _run(tmp_path, [held], timelines=declared)
     assert calls == [WITHDRAW]
     assert "during its promotion" in out
+
+
+def _promote(n: int) -> list[str]:
+    return [f"pr ready {n} -R o/r", f"pr edit {n} -R o/r --add-label {LABEL}", f"pr edit {n} -R o/r --remove-label {READY}"]
+
+
+def test_declared_drafts_past_the_deadline_wait_and_the_queue_still_arms(tmp_path: Path) -> None:
+    # A tick killed inside the declared step pinned and armed nothing for
+    # 9 hours on 2026-11-28; past the deadline the step stops and steps 1-4 run.
+    # One draft is always worked, so the step is never starved outright.
+    calls, out = _run(
+        tmp_path,
+        [_declared(1), _declared(3), _pr(2)],
+        timelines={1: _declaration(), 3: _declaration(), 2: _timeline(10)},
+        PR_QUEUE_DECLARED_DEADLINE_SEC="0",
+    )
+    assert calls == [*PROMOTE, _arm(2)]
+    assert "1 declared draft(s) left for the next tick" in out
+    assert "3" not in {line.split()[0] for line in _state(tmp_path, ".declared").splitlines()}
+    # The next tick takes it first: #1 had its turn last tick, #3 has had none.
+    calls, _ = _run(tmp_path, [_declared(1), _declared(3)],
+                    timelines={1: _declaration(), 3: _declaration()}, PR_QUEUE_DECLARED_DEADLINE_SEC="0")
+    assert calls == _promote(3)
+
+
+def test_a_draft_never_worked_goes_before_one_worked_recently(tmp_path: Path) -> None:
+    # A new declaration's pin window is running; one worked last tick can wait.
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "approvals.declared-turns").write_text("2 sha2 1900000000\n")
+    calls, _ = _run(
+        tmp_path,
+        [_declared(2), _declared(1)],
+        timelines={1: _declaration(), 2: _declaration()},
+    )
+    assert calls[:3] == _promote(1)
+
+
+def test_a_declaration_that_cannot_be_pinned_does_not_keep_the_only_turn(tmp_path: Path) -> None:
+    # Codex P1 on #3441: an expired, never-pinned declaration is refused without
+    # a pin, so it must not stay first and starve the drafts behind it.
+    timelines = {1: _declaration(declared_min_ago=60, pushed_min_ago=90), 3: _declaration()}
+    _, out = _run(tmp_path, [_declared(1), _declared(3)], timelines=timelines,
+                  PR_QUEUE_DECLARED_DEADLINE_SEC="0")
+    assert "#1 declaration" in out and "never pinned" in out and "#3 " not in out
+    calls, _ = _run(tmp_path, [_declared(1), _declared(3)], timelines=timelines,
+                    PR_QUEUE_DECLARED_DEADLINE_SEC="0")
+    assert calls == _promote(3)
+
+
+def test_a_draft_renewed_on_a_new_head_goes_first_again(tmp_path: Path) -> None:
+    # Codex P2 on #3441: turns are per head, so a renewal after a push is not
+    # left behind drafts worked longer ago while its pin window runs.
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "approvals.declared-turns").write_text("1 sha1 1000\n2 oldsha2 1900000000\n")
+    calls, _ = _run(
+        tmp_path,
+        [_declared(1), _declared(2)],
+        timelines={1: _declaration(), 2: _declaration()},
+        PR_QUEUE_DECLARED_DEADLINE_SEC="0",
+    )
+    assert calls == _promote(2)
+
+
+def test_a_draft_renewed_on_the_same_head_goes_first_again(tmp_path: Path) -> None:
+    # Codex P2 on #3441 (fourth round): a same-head renewal updates the PR, and
+    # an update after the draft's last turn puts it back at the front.
+    state = tmp_path / "state"
+    state.mkdir()
+    worked_at = int(time.time()) - 600
+    (state / "approvals.declared-turns").write_text(f"1 sha1 1000\n2 sha2 {worked_at}\n")
+    renewed = _declared(2)
+    renewed["updatedAt"] = _iso(1)
+    calls, _ = _run(tmp_path, [_declared(1), renewed], timelines={1: _declaration(), 2: _declaration()},
+                    PR_QUEUE_DECLARED_DEADLINE_SEC="0")
+    assert calls == _promote(2)
+    # Not updated since its turn: it waits behind the draft worked longer ago.
+    stale = _declared(2)
+    stale["updatedAt"] = _iso(20)
+    (state / "approvals.declared-turns").write_text(f"1 sha1 1000\n2 sha2 {worked_at}\n")
+    calls, _ = _run(tmp_path, [_declared(1), stale], timelines={1: _declaration(), 2: _declaration()},
+                    PR_QUEUE_DECLARED_DEADLINE_SEC="0")
+    assert calls == _promote(1)
+
+
+def test_an_unpinnable_declaration_never_starves_a_pinned_draft(tmp_path: Path) -> None:
+    # Codex P1 on #3441 (second round): an expired declaration is never pinned,
+    # so a rule that favoured unpinned drafts kept it first for ever. Only the
+    # last turn decides: #1 was worked recently, #3 long ago.
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "approvals.declared-turns").write_text(f"1 sha1 {int(time.time()) - 100}\n3 sha3 1000\n")
+    timelines = {1: _declaration(declared_min_ago=60, pushed_min_ago=90), 3: _declaration()}
+    calls, _ = _run(tmp_path, [_declared(1), _declared(3)], timelines=timelines,
+                    PR_QUEUE_DECLARED_DEADLINE_SEC="0")
+    assert calls == _promote(3)
+
+
+def test_known_declarations_take_turns_whatever_the_tick_interval(tmp_path: Path) -> None:
+    # Codex P1 on #3441: a wall-clock rotation repeats when the tick interval
+    # divides it. The recorded turns decide, oldest first, whatever the list order.
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "approvals.declared-turns").write_text("2 sha2 1000\n4 sha4 2000\n6 sha6 3000\n")
+    prs = [_declared(n) for n in (6, 4, 2)]
+    # Pending checks: each draft is examined and left waiting, nothing promoted.
+    for pr in prs:
+        pr["statusCheckRollup"] = [_check("test", status="IN_PROGRESS", conclusion=None)]
+    timelines = {n: _declaration() for n in (2, 4, 6)}
+    worked = []
+    for _ in range(3):
+        _, out = _run(tmp_path, prs, timelines=timelines, PR_QUEUE_DECLARED_DEADLINE_SEC="0")
+        worked.append([n for n in (2, 4, 6) if f"#{n} " in out])
+    assert worked == [[2], [4], [6]]
+
+
+def test_the_steps_own_writes_and_clock_skew_do_not_reset_a_turn(tmp_path: Path) -> None:
+    # Antigravity finding on #3441: a notice or label this step writes lands
+    # after the turn's start; the turn is closed after the work, and an update
+    # within DECLARED_TURN_SLACK_SEC of it is still that turn.
+    state = tmp_path / "state"
+    state.mkdir()
+    worked_at = int(time.time()) - 600
+    (state / "approvals.declared-turns").write_text(f"1 sha1 1000\n2 sha2 {worked_at}\n")
+    own_write = _declared(2)
+    own_write["updatedAt"] = datetime.fromtimestamp(worked_at + 30, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    calls, _ = _run(tmp_path, [own_write, _declared(1)], timelines={1: _declaration(), 2: _declaration()},
+                    PR_QUEUE_DECLARED_DEADLINE_SEC="0")
+    assert calls == _promote(1)
+    # The turn is recorded at its start and again when the step moves on, after
+    # its writes (the third line is the earlier turn, kept by compaction).
+    lines = [line.split() for line in _state(tmp_path, ".declared-turns").splitlines()]
+    assert [line[:2] for line in lines].count(["1", "sha1"]) == 3
+    assert int(lines[-1][2]) >= int(lines[-2][2])
+
+
+def test_turns_are_kept_only_for_drafts_declared_now(tmp_path: Path) -> None:
+    # Antigravity finding on #3441: the turns file feeds a jq argument, so it
+    # must not grow with every PR ever declared.
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "approvals.declared-turns").write_text(
+        "".join(f"{n} sha{n} {1000 + n}\n" for n in range(100, 3100)))
+    _run(tmp_path, [_declared(1), _declared(150)], timelines={1: _declaration(), 150: _declaration()})
+    kept = {line.split()[0] for line in _state(tmp_path, ".declared-turns").splitlines()}
+    assert kept == {"1", "150"}
+
+
+def test_a_bad_turns_line_or_unreadable_file_never_erases_the_turns(tmp_path: Path) -> None:
+    # Antigravity finding on #3441: compaction ran after a failed read and
+    # emptied the file. A malformed line is skipped; an unreadable file is kept.
+    state = tmp_path / "state"
+    state.mkdir()
+    turns = state / "approvals.declared-turns"
+    turns.write_text("1 sha1 0123\n2 sha2 1000\n")
+    _run(tmp_path, [_declared(1), _declared(2)], timelines={1: _declaration(), 2: _declaration()},
+         PR_QUEUE_DECLARED_DEADLINE_SEC="0")
+    assert "2 sha2 1000" in turns.read_text()
+    if os.geteuid() != 0:
+        turns.write_text("2 sha2 1000\n")
+        turns.chmod(0)
+        try:
+            _run(tmp_path, [_declared(1), _declared(2)], timelines={1: _declaration(), 2: _declaration()},
+                 PR_QUEUE_DECLARED_DEADLINE_SEC="0")
+            turns.chmod(0o600)
+            assert turns.read_text().startswith("2 sha2 1000\n")
+        finally:
+            turns.chmod(0o600)
+
+
+@pytest.mark.parametrize("value", ["soon", "-5", "1.5"])
+def test_a_malformed_declared_deadline_does_nothing(tmp_path: Path, value: str) -> None:
+    calls, out = _run(tmp_path, [_declared(1), _pr(2)], timelines={1: _declaration()},
+                      PR_QUEUE_DECLARED_DEADLINE_SEC=value, expect_rc=1)
+    assert calls == []
+    assert "must be a whole number of seconds" in out
+    # Rejected before anything is read or written (Antigravity finding on #3441).
+    assert not (tmp_path / "state").exists() or not any((tmp_path / "state").iterdir())
+    assert not (tmp_path / "gh" / "listed_once").exists()
 
 
 def test_review_is_required_on_the_declared_route_even_where_it_is_advisory(tmp_path: Path) -> None:

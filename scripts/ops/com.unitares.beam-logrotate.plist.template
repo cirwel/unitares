@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    BEAM service log rotation launchd template.
+
+    Runs scripts/ops/rotate-beam-logs.sh daily at 04:30 local to copy-truncate
+    launchd-owned BEAM StandardOutPath/StandardErrorPath logs above 32 MiB
+    while preserving their inodes (macOS newsyslog renames and orphans launchd
+    fds). No secrets or wrapper needed.
+
+    Before installing, substitute placeholders:
+      __UNITARES_ROOT__  → absolute path to your unitares checkout
+      __HOME__           → your $HOME (expanded absolute path)
+
+    Example (with UNITARES_DEPLOY set to your deployment checkout):
+      sed -e "s|__UNITARES_ROOT__|$UNITARES_DEPLOY|g" \
+          -e "s|__HOME__|$HOME|g" \
+          scripts/ops/com.unitares.beam-logrotate.plist.template \
+          > ~/Library/LaunchAgents/com.unitares.beam-logrotate.plist
+      launchctl load ~/Library/LaunchAgents/com.unitares.beam-logrotate.plist
+
+    Smoke test:
+      launchctl kickstart -k gui/$(id -u)/com.unitares.beam-logrotate
+      tail -50 $HOME/Library/Logs/unitares-beam-logrotate.log
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.unitares.beam-logrotate</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>__UNITARES_ROOT__/scripts/ops/rotate-beam-logs.sh</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__UNITARES_ROOT__</string>
+
+    <!-- Daily at 04:30 local -->
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>4</integer>
+        <key>Minute</key>
+        <integer>30</integer>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>StandardOutPath</key>
+    <string>__HOME__/Library/Logs/unitares-beam-logrotate.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>__HOME__/Library/Logs/unitares-beam-logrotate.log</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <key>HOME</key>
+        <string>__HOME__</string>
+    </dict>
+</dict>
+</plist>
