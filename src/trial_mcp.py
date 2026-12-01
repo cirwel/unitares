@@ -148,11 +148,17 @@ def _validate_unit_interval(value: Any, name: str, *, allow_none: bool = False) 
 
 
 def _norm_search_text(text: str) -> str:
-    return unicodedata.normalize("NFKC", text).casefold()
-
-
-def _strip_marks(text: str) -> str:
-    return "".join(ch for ch in unicodedata.normalize("NFKD", text) if unicodedata.category(ch) != "Mn")
+    """Fold width, case, and Latin combining marks to match FTS5 unicode61."""
+    out: list[str] = []
+    skip_mn = False
+    for ch in unicodedata.normalize("NFKD", unicodedata.normalize("NFKC", text).casefold()):
+        if unicodedata.category(ch) == "Mn":
+            if skip_mn:
+                continue
+        else:
+            skip_mn = ord(ch) < 0x0250
+        out.append(ch)
+    return unicodedata.normalize("NFC", "".join(out))
 
 
 def _compile_fts_terms(query: str) -> list[str]:
@@ -1053,13 +1059,8 @@ class TrialStore:
             else:
                 terms = _compile_fts_terms(query)
 
-                def _substring_scan(
-                    rows_to_scan: Sequence[sqlite3.Row],
-                    *,
-                    fold_marks: bool = False,
-                ) -> list[tuple[float, sqlite3.Row]]:
-                    scan_terms = [_strip_marks(t) if fold_marks else t for t in terms]
-                    op_order = [operator] if operator is not None else (["AND", "OR"] if len(scan_terms) > 1 else ["AND"])
+                def _substring_scan(rows_to_scan: Sequence[sqlite3.Row]) -> list[tuple[float, sqlite3.Row]]:
+                    op_order = [operator] if operator is not None else (["AND", "OR"] if len(terms) > 1 else ["AND"])
                     candidates: list[tuple[int, str, str, sqlite3.Row]] = []
                     for join_op in op_order:
                         candidates = []
@@ -1067,9 +1068,7 @@ class TrialStore:
                             if not _row_matches_filters(row):
                                 continue
                             hay = _norm_search_text(f"{row['summary']} {row['details']} {row['tags_text']}")
-                            if fold_marks:
-                                hay = _strip_marks(hay)
-                            counts = [hay.count(t) for t in scan_terms]
+                            counts = [hay.count(t) for t in terms]
                             hit = all(c > 0 for c in counts) if join_op == "AND" else any(c > 0 for c in counts)
                             if hit:
                                 candidates.append((sum(counts), str(row["created_at"]), str(row["id"]), row))
@@ -1079,10 +1078,14 @@ class TrialStore:
                     return [(float(c[0]), c[3]) for c in candidates[:limit]]
 
                 raw_tokens = _FTS_TOKEN_RE.findall(unicodedata.normalize("NFKC", query))
-                needs_casefold_scan = any(
-                    tok.lower() != tok.casefold() or "ss" in tok.casefold()
-                    for tok in raw_tokens
-                )
+                needs_casefold_scan = any(tok.lower() != tok.casefold() for tok in raw_tokens)
+                if not needs_casefold_scan and any("ss" in tok.casefold() for tok in raw_tokens):
+                    needs_casefold_scan = (
+                        self._conn.execute(
+                            "SELECT 1 FROM trial_discoveries WHERE instr(summary || details || tags_text, 'ß') > 0 OR instr(summary || details || tags_text, 'ẞ') > 0 LIMIT 1"
+                        ).fetchone()
+                        is not None
+                    )
                 if not terms:
                     scored_rows = []
                 elif self.fts5_enabled and not needs_casefold_scan:
@@ -1108,8 +1111,6 @@ class TrialStore:
                         "SELECT * FROM trial_discoveries ORDER BY created_at DESC, id DESC"
                     ).fetchall()
                     scored_rows = _substring_scan(all_rows)
-                    if not scored_rows:
-                        scored_rows = _substring_scan(all_rows, fold_marks=True)
 
             ids = [str(r["id"]) for _, r in scored_rows]
             sup_map = self._superseded_by_map_in_lock(ids)

@@ -828,17 +828,31 @@ def test_unicode_search_update_response_mode_and_bundle_closure_guard(tmp_path, 
                 res = store.search_shared_memory({"query": q})
                 assert res["success"] is True and res["count"] == 1, f"failed for {q!r} (fts={fts_mode})"
 
-        # Competing timeout / Strasse rows must give identical FTS5 vs non-FTS5 results.
+        # Competing accented, timeout, and Strasse rows must give identical FTS5 vs non-FTS5 results.
+        assert store.store_finding(sess, {"summary": "cafe closed"})["success"] is True
         assert store.store_finding(sess, {"summary": "network timeout"})["success"] is True
         assert store.store_finding(sess, {"summary": "Strasse closed"})["success"] is True
         for fts_mode in (True, False):
             store.fts5_enabled = fts_mode
+            for q in ("café", "cafe"):
+                accent_both = store.search_shared_memory({"query": q})
+                assert {r["summary"] for r in accent_both["results"]} == {"Café retry backoff", "cafe closed"}
             multi = store.search_shared_memory({"query": "straße timeout"})
             assert [r["summary"] for r in multi["results"]] == ["Straße timeout"]
             both = store.search_shared_memory({"query": "straße"})
             assert {r["summary"] for r in both["results"]} == {"Straße timeout", "Strasse closed"}
             both_ss = store.search_shared_memory({"query": "strasse"})
             assert {r["summary"] for r in both_ss["results"]} == {"Straße timeout", "Strasse closed"}
+
+        # Common English 'ss' words still use FTS5 whole-token matching when DB has no sharp s.
+        clean_store = TrialStore(tmp_path / "english_ss.sqlite3")
+        try:
+            assert clean_store.store_finding(sess, {"summary": "password check"})["success"] is True
+            assert clean_store.store_finding(sess, {"summary": "pass gate"})["success"] is True
+            res_pass = clean_store.search_shared_memory({"query": "pass"})
+            assert [r["summary"] for r in res_pass["results"]] == ["pass gate"]
+        finally:
+            clean_store.close()
 
         with pytest.raises(SystemExit) as exc_info:
             cli_main(["--help"])
