@@ -244,6 +244,16 @@ def test_three_agent_walkthrough_update_supersede_and_search_edge_cases(tmp_path
         reopen = store.update_finding(a2, {"discovery_id": f2["discovery_id"], "status": "open"})
         assert reopen["success"] is True and "closure_class" not in reopen
 
+        # Reopening a superseded finding must not permit a second superseder.
+        reopen_sup = store.update_finding(a2, {"discovery_id": f1["discovery_id"], "status": "open"})
+        assert reopen_sup["success"] is True
+        second_sup = store.store_finding(
+            a3,
+            {"summary": "Attempted second superseder", "supersedes": f1["discovery_id"]},
+        )
+        assert second_sup["success"] is False
+        assert second_sup["superseded_by"] == [f2["discovery_id"]]
+
         # Non-FTS5 fallback matches the same query behavior cleanly.
         store.fts5_enabled = False
         q_fallback = store.search_shared_memory({"query": "clock skew"})
@@ -362,7 +372,7 @@ def test_ode_inputs_dt_clamp_core_reset_and_prediction_pairing():
         assert c1["seq"] == 2
         assert "eisv" in c1 and c1["estimator"] == "ode_trial_advisory"
 
-        # Simulate a 5-hour restart gap on checkpoint 2 -> dt gets clamped to 300s (no NaN / instability).
+        # Simulate a 5-hour restart gap on checkpoint 2 -> dt gets clamped to 1.0 (DT_MAX).
         old_iso = (datetime.now(timezone.utc) - timedelta(hours=5)).isoformat()
         with store._lock:
             store._begin_immediate()
@@ -373,6 +383,21 @@ def test_ode_inputs_dt_clamp_core_reset_and_prediction_pairing():
             store._conn.execute("COMMIT")
         c2 = store.sync_state(s1, {"complexity": 0.5, "response_mode": "full"})
         assert c2["success"] is True and c2["seq"] == 3
+
+        import governance_core as gc
+
+        expected_state = gc.step_state(
+            gc.State(**c1["eisv"]),
+            gc.DEFAULT_THETA,
+            [0.0, 0.0, 0.05],
+            dt=1.0,
+            params=gc.DEFAULT_PARAMS,
+            complexity=0.5,
+        )
+        assert c2["eisv"]["E"] == pytest.approx(expected_state.E, abs=1e-6)
+        assert c2["eisv"]["I"] == pytest.approx(expected_state.I, abs=1e-6)
+        assert c2["eisv"]["S"] == pytest.approx(expected_state.S, abs=1e-6)
+        assert c2["eisv"]["V"] == pytest.approx(expected_state.V, abs=1e-6)
 
         # Foreign agent cannot consume s1's prediction_id.
         foreign = store.record_result(s2, {"outcome_type": "test_passed", "prediction_id": c0["prediction_id"]})
@@ -476,8 +501,8 @@ def test_portable_bundle_roundtrip_idempotency_conflict_and_dangling_links(tmp_p
         s2b.import_bundle(conflict_bundle)
     s2b.close()
 
-    # Dangling superseded_by IDs are preserved across import -> export.
-    dangling_bundle = tmp_path / "dangling"
+    # Dangling superseded_by IDs are preserved and promoted without duplication when target arrives later.
+    bundle_a = tmp_path / "bundle_a"
     create_bundle(
         [
             {
@@ -489,24 +514,75 @@ def test_portable_bundle_roundtrip_idempotency_conflict_and_dangling_links(tmp_p
                 "superseded_by": ["ext-missing-successor"],
             }
         ],
-        dangling_bundle,
+        bundle_a,
+    )
+    bundle_b = tmp_path / "bundle_b"
+    create_bundle(
+        [
+            {
+                "id": "ext-1",
+                "agent_id": "ext-agent",
+                "type": "note",
+                "summary": "External old claim",
+                "status": "superseded",
+                "superseded_by": ["ext-missing-successor"],
+            },
+            {
+                "id": "ext-missing-successor",
+                "agent_id": "ext-agent",
+                "type": "note",
+                "summary": "Successor arrived later",
+            },
+        ],
+        bundle_b,
     )
     db3 = tmp_path / "dangling.sqlite3"
     s3 = TrialStore(db3)
-    s3.import_bundle(dangling_bundle)
+    s3.import_bundle(bundle_a)
     assert s3.search_shared_memory({"discovery_id": "ext-1"})["discovery"]["superseded_by"] == ["ext-missing-successor"]
     re_export = tmp_path / "re_export"
     s3.export_bundle(re_export)
     _, re_records = validate_bundle(re_export)
     assert re_records[0]["superseded_by"] == ["ext-missing-successor"]
+
+    # Importing bundle_b promotes the edge cleanly without ["Y", "Y"] duplication and stays idempotent on repeat.
+    res_b1 = s3.import_bundle(bundle_b)
+    assert res_b1 == {"imported": 1, "skipped_identical": 1, "bundle_records": 2}
+    assert s3.search_shared_memory({"discovery_id": "ext-1"})["discovery"]["superseded_by"] == ["ext-missing-successor"]
+    res_b2 = s3.import_bundle(bundle_b)
+    assert res_b2 == {"imported": 0, "skipped_identical": 2, "bundle_records": 2}
     s3.close()
 
 
 @pytest.mark.asyncio
 async def test_build_trial_server_error_handling():
+    import anyio
+    from mcp.shared.message import SessionMessage
+
     store = TrialStore(":memory:")
     try:
         srv, _ = build_trial_server(store)
-        assert srv is not None
+        c2s_send, c2s_recv = anyio.create_memory_object_stream[SessionMessage | Exception](16)
+        s2c_send, s2c_recv = anyio.create_memory_object_stream[SessionMessage](16)
+
+        async def _run_server():
+            await srv.run(c2s_recv, s2c_send, srv.create_initialization_options())
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_run_server)
+            async with ClientSession(s2c_recv, c2s_send) as client:
+                await client.initialize()
+                bad_tool = json.loads((await client.call_tool("nonexistent_trial_tool", {})).content[0].text)
+                assert bad_tool["success"] is False
+                assert "Unknown trial tool" in bad_tool["error"]
+
+                resources = (await client.list_resources()).resources
+                assert any(str(r.uri) == "unitares://trial" for r in resources)
+                doc = await client.read_resource("unitares://trial")
+                assert "UNITARES Trial Mode" in doc.contents[0].text
+                with pytest.raises(Exception):
+                    await client.read_resource("unitares://unknown")
+            await c2s_send.aclose()
+            await s2c_recv.aclose()
     finally:
         store.close()

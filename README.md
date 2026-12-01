@@ -65,7 +65,7 @@ For the same flow with captured server responses, see the [two-process walkthrou
 
 ## Install
 
-**Single-process trial** (Python 3.14+, no Docker, PostgreSQL, or Redis — [trial server](src/trial_mcp.py)): run `pip install . && unitares-trial` (or `python src/mcp_server_std.py --trial`). State lives in `~/.local/share/unitares/trial.sqlite3` (`--db PATH` overrides); run `unitares-trial export-bundle <dir>` to carry findings into Docker Compose.
+**Single-process trial** (Python 3.14+, no Docker, PostgreSQL, or Redis — [trial server](src/trial_mcp.py)): run `pip install . && unitares-trial` (or `python src/mcp_server_std.py --trial`). State lives in `~/.local/share/unitares/trial.sqlite3` (`--db PATH` overrides); `unitares-trial export-bundle <dir>` exports findings as a portable `unitares.shared-memory.bundle`.
 
 **Docker Compose** (any platform, with Git, `curl`, and Docker Compose) starts the latest published release: the server, PostgreSQL with AGE and pgvector, Redis, and the coordination plane.
 

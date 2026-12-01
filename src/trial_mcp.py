@@ -698,6 +698,20 @@ class TrialStore:
                     if target_row is None:
                         self._conn.execute("ROLLBACK")
                         return {"success": False, "error": f"Supersedes target '{supersedes}' not found."}
+                    existing_sup = [
+                        str(r["replacement_id"])
+                        for r in self._conn.execute(
+                            "SELECT replacement_id FROM trial_supersedes WHERE target_id = ?",
+                            (supersedes,),
+                        ).fetchall()
+                    ]
+                    if existing_sup or str(target_row["status"]) == "superseded":
+                        self._conn.execute("ROLLBACK")
+                        return {
+                            "success": False,
+                            "error": f"Target '{supersedes}' is already superseded.",
+                            "superseded_by": existing_sup,
+                        }
                     if self._supersession_creates_cycle(supersedes, discovery_id):
                         self._conn.execute("ROLLBACK")
                         return {"success": False, "error": f"Supersession cycle rejected for '{supersedes}'."}
@@ -899,7 +913,7 @@ class TrialStore:
                     return {"success": False, "error": f"Discovery '{discovery_id}' not found."}
                 sup_map = self._superseded_by_map_in_lock([discovery_id])
 
-            sup_list = sup_map.get(discovery_id, []) + json.loads(row["unresolved_supersedes_json"])
+            sup_list = list(dict.fromkeys(sup_map.get(discovery_id, []) + json.loads(row["unresolved_supersedes_json"])))
             rec: dict[str, Any] = {
                 "discovery_id": str(row["id"]),
                 "agent_uuid": str(row["agent_uuid"]),
@@ -1034,7 +1048,7 @@ class TrialStore:
                 "severity": str(row["severity"]),
                 "tags": json.loads(row["tags_json"]),
             }
-            sup_list = sup_map.get(did, []) + json.loads(row["unresolved_supersedes_json"])
+            sup_list = list(dict.fromkeys(sup_map.get(did, []) + json.loads(row["unresolved_supersedes_json"])))
             if sup_list:
                 item["superseded_by"] = sup_list
             if row["closure_class"]:
@@ -1340,7 +1354,7 @@ class TrialStore:
         }
         if row["closure_class"]:
             rec["closure_class"] = str(row["closure_class"])
-        all_sup = superseded_by + json.loads(row["unresolved_supersedes_json"])
+        all_sup = list(dict.fromkeys(superseded_by + json.loads(row["unresolved_supersedes_json"])))
         if all_sup:
             rec["superseded_by"] = all_sup
         return rec
@@ -1370,6 +1384,7 @@ class TrialStore:
                 }
                 existing_sup = self._superseded_by_map_in_lock(list(existing_rows.keys()))
                 bundle_ids = {str(rec["id"]).strip() for rec in records}
+                known_ids = set(existing_rows) | bundle_ids
 
                 for rec in records:
                     did = str(rec["id"]).strip()
@@ -1395,7 +1410,13 @@ class TrialStore:
                     updated_at = str(rec.get("updated_at") or created_at)
                     resolved_at = rec.get("resolved_at")
                     raw_sup = rec.get("superseded_by") or []
-                    sup_list = [str(s) for s in ([raw_sup] if isinstance(raw_sup, str) else raw_sup) if str(s).strip()]
+                    sup_list = list(
+                        dict.fromkeys(
+                            str(s).strip()
+                            for s in ([raw_sup] if isinstance(raw_sup, str) else raw_sup)
+                            if str(s).strip()
+                        )
+                    )
 
                     if did in existing_rows:
                         existing_norm = self._row_to_bundle_record(
@@ -1424,7 +1445,7 @@ class TrialStore:
                         skipped_identical += 1
                         continue
 
-                    unresolved = [s for s in sup_list if s not in existing_rows and s not in bundle_ids]
+                    unresolved = [s for s in sup_list if s not in known_ids]
                     self._conn.execute(
                         """
                         INSERT INTO trial_discoveries
@@ -1454,9 +1475,15 @@ class TrialStore:
                 for rec in records:
                     did = str(rec["id"]).strip()
                     raw_sup = rec.get("superseded_by") or []
-                    sup_list = [str(s) for s in ([raw_sup] if isinstance(raw_sup, str) else raw_sup) if str(s).strip()]
+                    sup_list = list(
+                        dict.fromkeys(
+                            str(s).strip()
+                            for s in ([raw_sup] if isinstance(raw_sup, str) else raw_sup)
+                            if str(s).strip()
+                        )
+                    )
                     for rep in sup_list:
-                        if rep in existing_rows or rep in bundle_ids:
+                        if rep in known_ids:
                             self._conn.execute(
                                 """
                                 INSERT OR IGNORE INTO trial_supersedes (target_id, replacement_id, created_at)
@@ -1464,6 +1491,32 @@ class TrialStore:
                                 """,
                                 (did, rep, now_iso),
                             )
+
+                # Promote any previously unresolved supersession targets that exist now
+                # so unresolved_supersedes_json never duplicates trial_supersedes.
+                for target_id, row in existing_rows.items():
+                    old_unresolved = json.loads(row["unresolved_supersedes_json"])
+                    if not old_unresolved:
+                        continue
+                    still_unresolved: list[str] = []
+                    changed = False
+                    for rep in old_unresolved:
+                        if rep in known_ids:
+                            self._conn.execute(
+                                """
+                                INSERT OR IGNORE INTO trial_supersedes (target_id, replacement_id, created_at)
+                                VALUES (?, ?, ?)
+                                """,
+                                (target_id, rep, now_iso),
+                            )
+                            changed = True
+                        else:
+                            still_unresolved.append(rep)
+                    if changed:
+                        self._conn.execute(
+                            "UPDATE trial_discoveries SET unresolved_supersedes_json = ? WHERE id = ?",
+                            (json.dumps(still_unresolved, ensure_ascii=False), target_id),
+                        )
 
                 self._conn.execute("COMMIT")
             except Exception:

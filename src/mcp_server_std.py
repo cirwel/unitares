@@ -34,6 +34,16 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
+# Load .env before checking UNITARES_TRIAL_MODE / UNITARES_TRIAL_DB so trial
+# flags configured in a local .env take effect prior to full-stack imports.
+try:
+    from dotenv import load_dotenv
+    _env_path = _PROJECT_ROOT / ".env"
+    if _env_path.exists():
+        load_dotenv(_env_path)
+except ImportError:
+    pass
+
 # Pre-import dispatch: --trial / UNITARES_TRIAL_MODE runs on the single-process
 # SQLite trial path without loading PostgreSQL/Redis/full-stack modules.
 if __name__ == "__main__":
@@ -49,15 +59,6 @@ if __name__ == "__main__":
 
         _forwarded = [arg for arg in sys.argv[1:] if arg != "--trial"]
         raise SystemExit(_trial_cli_main(_forwarded))
-
-# Load .env file if present
-try:
-    from dotenv import load_dotenv
-    _env_path = _PROJECT_ROOT / ".env"
-    if _env_path.exists():
-        load_dotenv(_env_path)
-except ImportError:
-    pass
 
 from src.logging_utils import get_logger
 from src.services.identity_continuity import (
