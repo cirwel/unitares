@@ -80,7 +80,9 @@ creates no pause token or write gate. `UNITARES_POLICY_ACTUATION=enforce`
 preserves the compatibility circuit breaker. This setting is deployment-owned,
 not a request parameter. Authentication, authorization, archive state,
 existing durable pauses, and bounded loop cooldowns are outside this policy
-resolver and remain enforced in both postures.
+resolver and remain enforced in both postures. The MCP `instructions` string
+states which posture the server started with ("Here it is off." or "Here it
+is on."), and states neither when the value is invalid.
 
 These are additive diagnostic fields within the existing normalized envelope;
 the capability catalog and input schemas do not change, so the interface
