@@ -2731,7 +2731,7 @@ def remember_unavailable(reviewer: str, text: str, note: str) -> None:
         reason is None
         and reviewer == "antigravity"
         and note != "exit 0"
-        and _agy_invalid_model(text, text) is not None
+        and _agy_invalid_model("", _agy_error_text(text)) is not None
         and (model_family(active_model) != "google" or active_model.lower() == "default")
     ):
         # Only non-Google agy pins cool down as invalid_model (a Google pin
@@ -2904,6 +2904,19 @@ _AGY_INVALID_MODEL_RE = re.compile(
     r'|model\s+([^\s"]+)\s+is not recognized as a known model',
     re.I,
 )
+
+
+def _agy_error_text(text: str) -> str:
+    """Error payload from a failed agy run: JSON ``error`` field when ``text``
+    is an agy JSON envelope (ignoring ``response`` prose), else raw ``text``."""
+    if text.strip():
+        try:
+            data = json.loads(text.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            data = None
+        if isinstance(data, dict):
+            return "" if data.get("status") == "SUCCESS" else str(data.get("error") or "")
+    return text
 
 
 def _agy_invalid_model(stdout: str, stderr: str) -> str | None:

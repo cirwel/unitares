@@ -7038,6 +7038,15 @@ def test_agy_non_google_invalid_model_never_falls_back_and_cools_down_only_that_
     assert rg.provider_cooldown("claude") is None
     rg.remember_unavailable("antigravity", 'Quoted `invalid model selection (--model "gemini-4-neon-high")`.', "exit 0")
     assert rg.provider_cooldown("antigravity") is None
+    # Partial review prose inside an ERROR JSON envelope must not trip invalid_model when error is unrelated.
+    with rg._agy_model("claude-sonnet-5-5-high"):
+        err_json = json.dumps({
+            "status": "ERROR",
+            "response": 'Partial review quoting invalid model selection (--model "claude-sonnet-5-5-high").',
+            "error": "unexpected EOF",
+        })
+        rg.remember_unavailable("antigravity", err_json, "exit 1")
+        assert rg.provider_cooldown("antigravity") is None
 
 
 def test_agy_success_quoting_invalid_model_error_does_not_fall_back(monkeypatch, tmp_path):
