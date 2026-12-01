@@ -37,25 +37,27 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 # scripts/ops/hot-reload.sh -> lease_plane root is two levels up
-LEASE_PLANE_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+LEASE_PLANE_DIR="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
 # Credentials are inherited or loaded from an explicitly selected source.
 SECRETS_FILE="${UNITARES_SECRETS_ENV:-}"
 if [[ -n "$SECRETS_FILE" && ( "$SECRETS_FILE" != /* || ! -r "$SECRETS_FILE" || ! -f "$SECRETS_FILE" ) ]]; then
     echo "error: UNITARES_SECRETS_ENV must name an absolute, readable regular file" >&2
     exit 1
 fi
-# Colon-separated: the SDK path dep (unitares_sdk) compiles into its own ebin
-# in this _build — a changed SDK classifier must be scannable or --changed
-# silently skips it and the node keeps the stale module.
-EBIN="$LEASE_PLANE_DIR/_build/dev/lib/lease_plane/ebin:$LEASE_PLANE_DIR/_build/dev/lib/unitares_sdk/ebin"
 
 if [[ -f "$SECRETS_FILE" ]]; then
     # shellcheck disable=SC1090
     set -a; source "$SECRETS_FILE"; set +a
 fi
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+# Match start.sh and deploy-lease-plane.sh, which build and boot under MIX_ENV=prod.
+export MIX_ENV="${MIX_ENV:-prod}"
+# Colon-separated: the SDK path dep (unitares_sdk) compiles into its own ebin
+# in this _build — a changed SDK classifier must be scannable or --changed
+# silently skips it and the node keeps the stale module.
+EBIN="$LEASE_PLANE_DIR/_build/$MIX_ENV/lib/lease_plane/ebin:$LEASE_PLANE_DIR/_build/$MIX_ENV/lib/unitares_sdk/ebin"
 
 if [[ -z "${LEASE_PLANE_NODE_COOKIE:-}" ]]; then
     echo "[hot-reload] LEASE_PLANE_NODE_COOKIE unset — the node is not named; cannot reload. Set it in $SECRETS_FILE and restart the plane once." >&2
@@ -91,14 +93,37 @@ case Node.ping(node) do
     System.halt(1)
 end
 
+ebins = System.get_env("HR_EBIN") |> String.split(":", trim: true)
+
+# Fail closed if the running node boots from a different _build/<env> or
+# checkout than the one we just compiled — otherwise :code.load_file would
+# silently reload stale beams from the live node code path and report "ok".
+case :rpc.call(node, :code, :get_path, []) do
+  paths when is_list(paths) ->
+    node_paths = Enum.map(paths, &List.to_string/1)
+    missing = Enum.reject(ebins, &(&1 in node_paths))
+
+    if missing != [] do
+      IO.puts(
+        :stderr,
+        "[hot-reload] REFUSING: target node #{inspect(node)} code path does not include " <>
+          "#{inspect(missing)} (MIX_ENV or checkout mismatch — set MIX_ENV to match the running node or restart it)"
+      )
+
+      System.halt(1)
+    end
+
+  other ->
+    IO.puts(:stderr, "[hot-reload] REFUSING: could not inspect code path on #{inspect(node)}: #{inspect(other)}")
+    System.halt(1)
+end
+
 mods =
   case System.get_env("HR_MODE") do
     "changed" ->
       # Ground truth: a module needs reloading iff the md5 the node is
       # RUNNING differs from the md5 of the beam ON DISK. Immune to who
       # compiled the tree, and when.
-      ebins = System.get_env("HR_EBIN") |> String.split(":", trim: true)
-
       ebins
       |> Enum.flat_map(&Path.wildcard(Path.join(&1, "*.beam")))
       |> Enum.flat_map(fn beam ->

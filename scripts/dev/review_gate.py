@@ -1178,6 +1178,7 @@ class CodexRounds:
     cycles: list[ReviewCycle] = field(default_factory=list)
     # Spending evidence only, also used to include unposted local reviews.
     runs: list[tuple[float, str, list[dict], str, str | None]] = field(default_factory=list)
+    completed_ids: set[str] = field(default_factory=set)
 
     def can_join(self, head: str, key: str, family: str | None) -> bool:
         return bool(self.cycles and self.cycles[-1].accepts(head, key, family))
@@ -1306,6 +1307,7 @@ def codex_rounds(comments: list[dict], reviews: list[dict], inline: list[dict],
     # Local/external complete runs carry explicit provenance. Receipts and
     # dispositions do not spend rounds; native receipts share the native head
     # identity so the same run is not counted again as a comment.
+    completed_ids: set[str] = set()
     for c in comments:
         if not trusted_review_comment(c):
             continue
@@ -1315,6 +1317,8 @@ def codex_rounds(comments: list[dict], reviews: list[dict], inline: list[dict],
             unknown_history = True
         if not rec or not rec.full() or rec.disposed or rec.verdict == "FAILED":
             continue
+        if rec.review_id:
+            completed_ids.add(rec.review_id)
         if rec.reviewer == "codex-native":
             seen(rec.head, c.get("created_at", ""), [], rec.original_key or rec.key)
             continue
@@ -1332,8 +1336,9 @@ def codex_rounds(comments: list[dict], reviews: list[dict], inline: list[dict],
             answered_at = max(answered_at, timestamp(c.get("created_at", "")))
             continue  # an answer to a round, never a run of its own
     if not runs:
-        return CodexRounds(unknown_history=unknown_history)
-    return count_review_cycles(list(runs.values()), unknown_history, answered_at)
+        return CodexRounds(unknown_history=unknown_history, completed_ids=completed_ids)
+    counted = count_review_cycles(list(runs.values()), unknown_history, answered_at)
+    return dc_replace(counted, completed_ids=completed_ids)
 
 
 # A finding's title leads with its label, after list or markup characters
@@ -1390,6 +1395,8 @@ def count_review_cycles(runs: list[tuple[float, str, list[dict], str, str | None
 def local_completed_rounds(cache: Path, pr: int, posted_ids: set[str]) -> int:
     count = 0
     for run in cache.glob(f'pr-{pr}-*'):
+        if run.name.startswith('.'):
+            continue
         try:
             receipt = json.loads((run / 'manifest.json').read_text())
             if receipt['pr'] != pr or receipt['status'] not in ('CLEAN', 'FINDINGS', 'UNREVIEWED'):
@@ -1410,6 +1417,8 @@ def local_budget_rounds(rounds, cache: Path, pr: int, posted_ids: set[str]):
         return rounds
     runs, seen = list(rounds.runs), set(posted_ids)
     for run in sorted(cache.glob(f'pr-{pr}-*')):
+        if run.name.startswith('.'):
+            continue
         receipt = json.loads((run / 'manifest.json').read_text())
         identity = receipt.get('review_id', run.name)
         if receipt['status'] not in ('CLEAN', 'FINDINGS') or identity in seen:
@@ -1437,7 +1446,8 @@ def local_budget_rounds(rounds, cache: Path, pr: int, posted_ids: set[str]):
     # answers (its head, findings and whether it was answered) stays the one
     # the posted records describe.
     recount = count_review_cycles(runs, rounds.unknown_history)
-    return dc_replace(rounds, count=recount.count, cycles=recount.cycles, runs=recount.runs)
+    return dc_replace(rounds, count=recount.count, cycles=recount.cycles, runs=recount.runs,
+                      completed_ids=set(rounds.completed_ids) | {i for i in seen if i})
 
 
 def review_budget(rounds: CodexRounds, pr: int, comments: list[dict]) -> CodexRounds:
@@ -1446,8 +1456,79 @@ def review_budget(rounds: CodexRounds, pr: int, comments: list[dict]) -> CodexRo
         return rounds
     cache = Path(git("rev-parse", "--git-common-dir").strip()).resolve() / "local-reviews"
     posted_ids = {rec.review_id for c in comments if trusted_review_comment(c)
-                  if (rec := parse_record(c.get("body", ""))) and rec.scope == "full"}
-    return local_budget_rounds(rounds, cache, pr, posted_ids)
+                  if (rec := parse_record(c.get("body", ""))) and rec.scope == "full" and rec.review_id}
+    merged = dc_replace(rounds, completed_ids=set(rounds.completed_ids) | posted_ids)
+    result = local_budget_rounds(merged, cache, pr, posted_ids)
+    if result is merged and not posted_ids.difference(rounds.completed_ids):
+        return rounds
+    return result
+
+
+def inflight_budget_rounds(rounds: CodexRounds, pr: int,
+                           exclude_family: str | None = None,
+                           comments: list[dict] | None = None) -> CodexRounds:
+    """Reserve cycle budget across concurrent in-flight full-review families."""
+    if not ROUND_CAP_ENABLED:
+        return rounds
+    active = active_family_locks(pr)
+    if not active:
+        return rounds
+    if rounds.runs:
+        runs = list(rounds.runs)
+    elif rounds.cycles:
+        runs = []
+        for idx, cyc in enumerate(rounds.cycles):
+            fams = sorted(f for f in cyc.families if f is not None) or [None]
+            for j, fam in enumerate(fams):
+                runs.append((float(idx * 10 + j + 1), cyc.head,
+                             list(cyc.findings) if j == 0 else [], cyc.key, fam))
+    else:
+        runs = []
+    if rounds.count > len(rounds.cycles) and not rounds.runs:
+        for extra_idx in range(rounds.count - len(rounds.cycles)):
+            runs.insert(extra_idx, (0.1 * (extra_idx + 1), f"{extra_idx:040x}", [],
+                                    f"prior-{extra_idx}", "openai"))
+    seen_ids = set(rounds.completed_ids)
+    if comments:
+        seen_ids |= {
+            rec.review_id for c in comments if trusted_review_comment(c)
+            if (rec := parse_record(c.get("body", ""))) and rec.scope == "full" and rec.review_id
+        }
+    legacy_known = {(r_head, r_key, r_fam) for _, r_head, _, r_key, r_fam in runs}
+    floor_ts = max((r[0] for r in runs), default=0.0)
+    added = False
+    for offset, meta in enumerate(active, 1):
+        if meta.get("scope") != "full":
+            continue
+        raw_fam = meta.get("family")
+        fam = raw_fam if raw_fam in {"anthropic", "openai", "google"} else (
+            reviewer_family(str(raw_fam)) if raw_fam else None
+        )
+        if exclude_family is not None and fam == exclude_family:
+            continue
+        m_head = str(meta.get("head") or "")
+        m_key = str(meta.get("key") or "")
+        if not m_head:
+            continue
+        run_id = str(meta.get("run_id") or "")
+        if run_id:
+            if run_id in seen_ids:
+                continue
+            seen_ids.add(run_id)
+        else:
+            if (m_head, m_key, fam) in legacy_known:
+                continue
+            legacy_known.add((m_head, m_key, fam))
+        raw_when = meta.get("started_at")
+        when = float(raw_when) if isinstance(raw_when, (int, float)) and raw_when > 0 else time.time()
+        when = max(when, floor_ts + offset * 1e-6)
+        runs.append((when, m_head, [], m_key, fam))
+        added = True
+    if not added:
+        return rounds
+    recount = count_review_cycles(runs, rounds.unknown_history)
+    return dc_replace(rounds, count=recount.count, cycles=recount.cycles,
+                      runs=recount.runs, completed_ids=seen_ids)
 
 
 CYCLE_GRANT_MARKER = "unitares-review-cycle v1"
@@ -2334,8 +2415,9 @@ def native_activity_running(comments: list[dict]) -> bool:
 
 
 def current_record(repo: str, pr: int, key: str, head: str,
-                   comments: list[dict]) -> Record | None:
-    records = read_native(repo, pr, key, head, comments).records
+                   comments: list[dict],
+                   native_records: list[Record] | None = None) -> Record | None:
+    records = read_native(repo, pr, key, head, comments).records if native_records is None else native_records
     return latest_matching(comments, key, records)
 
 
@@ -3361,21 +3443,71 @@ def finish_record(repo: str, pr: int, key: str, head: str, rec: Record,
     return completed_review_exit(repo, pr, key, head, result)
 
 
-class review_lock:
-    """One review per diff on this machine, across every worktree.
+def active_family_locks(pr: int) -> list[dict]:
+    """Metadata of every actively held per-family lock `pr-{pr}-*.lock`."""
+    try:
+        common = Path(git("rev-parse", "--git-common-dir").strip()).resolve()
+    except (SystemExit, subprocess.SubprocessError, OSError):
+        return []
+    lock_dir = common / "review-gate"
+    if not lock_dir.is_dir():
+        return []
+    prefix = f"pr-{pr}-"
+    active: list[dict] = []
+    for path in sorted(lock_dir.glob(f"{prefix}*.lock")):
+        family_hint = path.name[len(prefix):-len(".lock")]
+        if not family_hint:
+            continue
+        try:
+            if path.stat().st_size == 0:
+                continue
+            fd = os.open(path, os.O_RDWR)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Orphaned non-empty lock file from an abrupt SIGKILL: truncate to 0
+            # while holding the probe lock so future calls skip in O(1) stat().
+            try:
+                os.ftruncate(fd, 0)
+            except OSError:
+                pass
+        except BlockingIOError:
+            try:
+                raw = os.pread(fd, 65536, 0).decode("utf-8", errors="replace").strip()
+                meta = json.loads(raw) if raw else {}
+                if not isinstance(meta, dict):
+                    meta = {}
+            except (OSError, ValueError):
+                meta = {}
+            meta.setdefault("family", family_hint)
+            active.append(meta)
+        finally:
+            os.close(fd)
+    return active
 
-    Lives in the git common dir, so ship.sh's background review in an agent's
-    worktree and the scheduled sweep see the same lock. A kernel flock, not a
-    pid file: the OS releases it when the holder exits or dies, so there is no
-    stale state to judge and no window where two processes both "take over".
-    The file itself is never deleted.
+
+class review_lock:
+    """Two-tier PR/family flock in the git common dir across every worktree.
+
+    `pr-{n}.lock` is held briefly around pre-flight reads/reservation and
+    post-inference publication; `pr-{n}-{family}.lock` is held across model
+    inference so distinct model families review in parallel while same-family
+    invocations deduplicate. A kernel flock, not a pid file: the OS releases it
+    when the holder exits or dies, and the lock file itself is never deleted.
     """
 
-    def __init__(self, key: str):
+    active_family_locks = staticmethod(active_family_locks)
+
+    def __init__(self, key: str, *, blocking: bool = False, timeout: float = 30.0):
         common = Path(git("rev-parse", "--git-common-dir").strip()).resolve()
+        self.key = key
+        self.blocking = blocking
+        self.timeout = timeout
         self.path = common / "review-gate" / f"{key}.lock"
         self.held = False
         self._fd = None
+        self._wrote_meta = False
 
     def _try(self) -> int | None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -3384,8 +3516,26 @@ class review_lock:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return fd
         except BlockingIOError:
+            if not self.blocking:
+                time.sleep(0.005)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return fd
+                except BlockingIOError:
+                    pass
             os.close(fd)
             return None
+
+    def write_meta(self, meta: dict) -> None:
+        if not self.held or self._fd is None:
+            return
+        payload = json.dumps(meta, sort_keys=True).encode("utf-8")
+        os.lseek(self._fd, 0, os.SEEK_SET)
+        os.ftruncate(self._fd, 0)
+        view = memoryview(payload)
+        while view:
+            view = view[os.write(self._fd, view):]
+        self._wrote_meta = True
 
     def holder_alive(self) -> bool:
         if self.held:
@@ -3394,18 +3544,55 @@ class review_lock:
         if fd is None:
             return True
         os.close(fd)  # closing releases the probe's lock
+        m = re.fullmatch(r"pr-(\d+)", self.key)
+        if m:
+            return bool(active_family_locks(int(m.group(1))))
         return False
 
     def __enter__(self):
         self._fd = self._try()
+        if self._fd is None and self.blocking and self.timeout > 0:
+            deadline = time.monotonic() + self.timeout
+            while self._fd is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.1, remaining))
+                self._fd = self._try()
         self.held = self._fd is not None
+        if self.held and self._fd is not None and re.match(r"^pr-\d+-", self.key):
+            try:
+                if os.fstat(self._fd).st_size == 0:
+                    os.write(self._fd, b"{}")
+                    self._wrote_meta = True
+            except OSError:
+                pass
         return self
 
     def __exit__(self, *exc):
         if self._fd is not None:
+            if self.held and (self._wrote_meta or re.match(r"^pr-\d+-", self.key)):
+                try:
+                    os.ftruncate(self._fd, 0)
+                except OSError:
+                    pass
             os.close(self._fd)
             self._fd = None
             self.held = False
+            self._wrote_meta = False
+
+
+_REVIEW_LOCK_CLASS = review_lock
+POST_LOCK_TIMEOUT_S = 120.0
+
+
+def _open_review_lock(key: str, *, blocking: bool = False, timeout: float = 30.0):
+    if review_lock is _REVIEW_LOCK_CLASS:
+        return review_lock(key, blocking=blocking, timeout=timeout)
+    try:
+        return review_lock(key, blocking=blocking, timeout=timeout)
+    except TypeError:
+        return review_lock(key)
 
 
 @_with_agy_model
@@ -3423,33 +3610,81 @@ def cmd_review(args) -> int:
         print("[review] note: the cycle count is advisory; --review-cycle-grant is ignored")
         grant_id = None
         args.review_cycle_grant = None
+    force_full = bool(args.fresh or getattr(args, "full", False))
     deadline = time.monotonic() + args.budget
-    joined = False
+    joined_same_family = False
+    joined_run_id: str | None = None
+    pre_join_sigs: set[tuple[object, object]] = set()
+    pre_join_native: set[tuple[object, ...]] = set()
+    joined_announced = False
     while True:
-        with review_lock(f"pr-{pr}") as lock:
+        coord_timeout = min(30.0, max(0.0, deadline - time.monotonic()))
+        action = None
+        exec_lock = None
+        with _open_review_lock(f"pr-{pr}", blocking=True, timeout=coord_timeout) as lock:
             if lock.held:
                 require_open(pr)
                 # Re-read AFTER acquiring: a ship/sweep review may have posted
                 # while we waited. Joining it must return its actual result.
                 comments = pr_comments(repo, pr)
                 native = native_enabled()
+                had_active_family_lock = bool(
+                    reviewer and any(
+                        m.get("family") == (provider_family(reviewer) or reviewer)
+                        for m in active_family_locks(pr)
+                    )
+                )
                 try:
-                    existing = current_record(repo, pr, key, head, comments)
+                    initial_native = read_native(repo, pr, key, head, comments)
+                    existing = current_record(repo, pr, key, head, comments, initial_native.records)
                 except SystemExit as exc:
                     print(f"[review] UNREVIEWED: review evidence is incomplete: {exc}. "
                           "Retry review.sh when GitHub evidence is readable; existing findings remain open.")
                     return UNREVIEWED
                 changed = changed_paths(args.base, head)
-                if proposal_advisory(changed, args.base) and not args.reviewer and not args.fresh:
+                if proposal_advisory(changed, args.base) and not args.reviewer and not args.fresh and not force_full:
                     if existing:
                         print(existing.text)
                     print("[review] proposal-only diff: findings advisory; implementation requires correctness review")
                     return 0
-                # --fresh can re-review a clean result; it cannot hide findings.
-                if (args.fresh and not joined and existing
+                prior_existing = existing
+                # --fresh / --full can re-review a clean result; neither can hide findings.
+                if ((args.fresh or force_full) and not joined_same_family and existing
                         and not (existing.verdict == "FINDINGS" and not existing.disposed)):
                     existing = None
-                if existing and (joined or existing.verdict != "FAILED"):
+                # Missing second family on a sensitive diff: an explicit classified
+                # non-author reviewer whose family has not passed runs directly
+                # without requiring --fresh. Also if the requested family currently
+                # has an active in-flight run on (head, key), join it rather than
+                # returning a sibling family's earlier CLEAN while our family runs.
+                if (existing and not joined_same_family and existing.status()[0] == "success"
+                        and args.reviewer and reviewer):
+                    req_fam = provider_family(reviewer)
+                    lock_target = req_fam or reviewer
+                    existing_same_target = (
+                        (record_family(existing) == req_fam) if req_fam else (existing.reviewer == reviewer)
+                    )
+                    if (force_full or not existing_same_target) and any(
+                        m.get("family") == lock_target
+                        and (not m.get("key") or m.get("key") == key)
+                        and (not m.get("head") or m.get("head") == head)
+                        for m in active_family_locks(pr)
+                    ):
+                        existing = None
+                    req_sens = (sensitive_paths(changed, base_policy_paths(args.base))
+                                if existing is not None and changed is not None
+                                else (["(changed paths unreadable)"] if existing is not None else []))
+                    if existing is not None and req_fam and req_sens:
+                        req_auth = pr_authors_or_unknown(repo, pr)
+                        if req_auth and req_fam not in req_auth:
+                            snap_recs = initial_native.records
+                            cur_fams = passing_families(comments, key, snap_recs)
+                            cur_ind = independent_families(cur_fams, req_auth)
+                            if (len(cur_ind) < 2 and req_fam not in cur_fams
+                                    and not waiver_reason_for(comments, key, changed, req_sens,
+                                                              cur_fams, args.base, head, req_auth)):
+                                existing = None
+                if existing and not (joined_same_family and reviewer is not None) and (joined_same_family or existing.verdict != "FAILED"):
                     state, desc = existing.status()
                     print(f"[review] already recorded for this diff: {desc}\n{existing.url}")
                     print(existing.text)
@@ -3461,137 +3696,297 @@ def cmd_review(args) -> int:
                         # No passed_by: this record was read back from the PR,
                         # so passing_families already weighs it (with its checks).
                 # A pinned local reviewer must not overlap a known native run.
-                if native_activity_running(comments) or read_native(repo, pr, key, head, comments).running:
+                if not joined_same_family and (native_activity_running(comments) or initial_native.running):
                     print("[review] UNREVIEWED: native review pending; join it before starting another reviewer")
                     return UNREVIEWED
                 if reviewer is None:
-                    print("[review] UNREVIEWED: choose a reviewer explicitly with --reviewer "
-                          "or UNITARES_REVIEWER; no model was started. "
-                          "Consider the diff, prior review, availability and required model family.")
-                    print("[review] available choices: " + ", ".join(reviewer_candidates(branch)))
-                    return UNREVIEWED
-                args.failed_providers = {p for p in KNOWN_PROVIDERS
-                                         if failed_runs(comments, key, p) >= SWEEP_MAX_FAILED}
-                # A small follow-up extends prior work instead of resetting it.
-                # Try this before the cycle cap: it spends no full cycle.
-                # --fresh explicitly asks for a full pass.
-                followup_declined = (existing and existing.verdict == "FAILED"
-                                     and (existing.scope == "full-required"
-                                          or "full review required: follow-up scope not confirmed" in existing.text))
-                if followup_declined and not args.fresh and not getattr(args, "authorize_full_review", None) and not grant_id:
-                    print("[review] UNREVIEWED: review incomplete or follow-up scope declined; explicitly request --fresh for a full pass")
-                    return UNREVIEWED
-                if not args.fresh and not followup_declined and not getattr(args, "authorize_full_review", None) and not grant_id:
-                    snapshot = read_native(repo, pr, key, head, comments)
-                    source = followup_candidate(args.base, head, key, comments, snapshot.records)
-                    if source:
-                        # On a sensitive diff, a follow-up only preserves its
-                        # anchor families and never credits a new family. If
-                        # authors are known, the anchor carries fewer than two
-                        # independent families, the chosen reviewer is an
-                        # eligible missing family, AND the full-review budget
-                        # permits a full pass without failing at the cap, skip
-                        # follow-up so the full pass below can supply that family.
-                        req_family = provider_family(reviewer)
-                        req_sensitive = sensitive_paths(changed or ["(unreadable)"], base_policy_paths(args.base))
-                        req_authors = pr_authors_or_unknown(repo, pr) if req_sensitive else set()
-                        anchor_families = (
-                            {record_family(r) for r in followup_sources(source, comments, snapshot.records)} - {None}
-                            if req_sensitive and req_authors else set()
-                        )
-                        anchor_independent = independent_families(anchor_families, req_authors) if req_authors else set()
-                        if (req_sensitive and req_family and req_authors
-                                and req_family not in req_authors
-                                and len(anchor_independent) < 2
-                                and req_family not in anchor_independent
-                                and not waiver_reason_for(comments, key, changed, req_sensitive,
-                                                          anchor_families, args.base, head, req_authors)):
+                    active = active_family_locks(pr)
+                    if any((not m.get("key") or m.get("key") == key)
+                           and (not m.get("head") or m.get("head") == head) for m in active):
+                        joined_same_family = True
+                    else:
+                        print("[review] UNREVIEWED: choose a reviewer explicitly with --reviewer "
+                              "or UNITARES_REVIEWER; no model was started. "
+                              "Consider the diff, prior review, availability and required model family.")
+                        print("[review] available choices: " + ", ".join(reviewer_candidates(branch)))
+                        return UNREVIEWED
+                else:
+                    family = provider_family(reviewer)
+                    lock_name = family or reviewer
+                    candidate_exec = _open_review_lock(f"pr-{pr}-{lock_name}")
+                    candidate_exec.__enter__()
+                    if not candidate_exec.held:
+                        candidate_exec.__exit__(None, None, None)
+                        if not joined_same_family:
+                            pre_join_sigs = {(c.get("id"), c.get("body")) for c in comments}
+                            pre_join_native = {
+                                (r.reviewer, r.head, r.key, r.verdict, r.findings)
+                                for r in initial_native.records
+                            }
+                        joined_same_family = True
+                        if not joined_run_id:
+                            for m in active_family_locks(pr):
+                                if m.get("family") == lock_name and m.get("run_id"):
+                                    joined_run_id = str(m["run_id"])
+                                    break
+                    else:
+                        if joined_same_family or had_active_family_lock:
+                            if not joined_same_family:
+                                pre_join_sigs = {(c.get("id"), c.get("body")) for c in comments}
+                                pre_join_native = {
+                                    (r.reviewer, r.head, r.key, r.verdict, r.findings)
+                                    for r in initial_native.records
+                                }
                             try:
-                                pre_rounds = review_budget(pr_rounds(repo, pr, key, head, comments), pr, comments)
-                            except (ValueError, OSError, subprocess.SubprocessError):
-                                pre_rounds = None
-                            if (pre_rounds is not None
-                                    and not (ROUND_CAP_ENABLED and pre_rounds.unknown_history)
-                                    and not pre_rounds.exhausted(pre_rounds.can_join(head, key, req_family), key, head)):
-                                print(f"[review] skipping follow-up: {req_family} has no full-review anchor "
-                                      "on this sensitive diff; running full pass")
-                                source = None
-                    if source:
-                        args.followup = source
-                        args.followup_reviews = "\n\n".join(
-                            c.get("body", "") for c in comments
-                            if trusted_review_comment(c)
-                            and parse_record(c.get("body", "")))
-                        args.followup_reviews += "\n\n" + "\n\n".join(r.text for r in snapshot.records)
-                        result = review_with_fallback(args, pr, key, reviewer)
+                                comments = pr_comments(repo, pr)
+                                snap_recs = read_native(repo, pr, key, head, comments).records
+                            except SystemExit as exc:
+                                candidate_exec.__exit__(None, None, None)
+                                print(f"[review] UNREVIEWED: review evidence is incomplete: {exc}; retry review.sh")
+                                return UNREVIEWED
+
+                            def _matches_joined_comment(c: dict, r: Record) -> bool:
+                                if r.key != key:
+                                    return True  # keep prior-commit anchor records for fix_coverage_valid
+                                if joined_run_id and r.review_id == joined_run_id:
+                                    return True
+                                same_fam = (record_family(r) == family) if family else (r.reviewer == reviewer)
+                                if not same_fam:
+                                    return False
+                                if r.verdict == "FINDINGS" and not r.disposed:
+                                    return True
+                                is_new = (c.get("id"), c.get("body")) not in pre_join_sigs
+                                return is_new if force_full else True
+
+                            fam_comments = [
+                                c for c in comments
+                                if trusted_review_comment(c)
+                                and (r := comment_record(c))
+                                and _matches_joined_comment(c, r)
+                            ]
+                            fam_native = [
+                                r for r in snap_recs
+                                if r.key != key or (
+                                    ((record_family(r) == family) if family else (r.reviewer == reviewer))
+                                    and (
+                                        (r.verdict == "FINDINGS" and not r.disposed)
+                                        or ((r.reviewer, r.head, r.key, r.verdict, r.findings) not in pre_join_native)
+                                        if force_full
+                                        else True
+                                    )
+                                )
+                            ]
+                            joined_rec = latest_matching(fam_comments, key, fam_native)
+                            if joined_rec is not None:
+                                candidate_exec.__exit__(None, None, None)
+                                state, desc = joined_rec.status()
+                                print(f"[review] already recorded for this diff: {desc}\n{joined_rec.url}")
+                                print(joined_rec.text)
+                                if joined_rec.verdict == "FAILED":
+                                    return UNREVIEWED
+                                return second_family_pass(
+                                    args, repo, pr, key, head,
+                                    finish_record(repo, pr, key, head, joined_rec, comments))
+                            # Earlier same-family holder exited without posting (crash/SIGKILL
+                            # or brief probe collision): keep candidate_exec held and run normally!
+                            joined_same_family = False
+                            joined_run_id = None
+                            if native_activity_running(comments) or read_native(repo, pr, key, head, comments).running:
+                                candidate_exec.__exit__(None, None, None)
+                                print("[review] UNREVIEWED: native review pending; join it before starting another reviewer")
+                                return UNREVIEWED
+                        try:
+                            args.failed_providers = {p for p in KNOWN_PROVIDERS
+                                                     if failed_runs(comments, key, p) >= SWEEP_MAX_FAILED}
+                            # A small follow-up extends prior work instead of resetting it.
+                            # Try this before the cycle cap: it spends no full cycle.
+                            # --fresh / --full explicitly ask for a full pass.
+                            followup_declined = bool(
+                                prior_existing and prior_existing.verdict == "FAILED"
+                                and (prior_existing.scope == "full-required"
+                                     or "full review required: follow-up scope not confirmed" in prior_existing.text)
+                            )
+                            if followup_declined and not args.fresh and not force_full and not getattr(args, "authorize_full_review", None) and not grant_id:
+                                print("[review] UNREVIEWED: review incomplete or follow-up scope declined; explicitly request --fresh for a full pass")
+                                return UNREVIEWED
+                            had_passing_followup = bool(
+                                prior_existing and prior_existing.scope == "fix"
+                                and prior_existing.status()[0] == "success"
+                            )
+                            if not force_full and not followup_declined and not getattr(args, "authorize_full_review", None) and not grant_id:
+                                snapshot = read_native(repo, pr, key, head, comments)
+                                source = followup_candidate(args.base, head, key, comments, snapshot.records)
+                                if source:
+                                    # On a sensitive diff, a follow-up only preserves its
+                                    # anchor families and never credits a new family. If
+                                    # authors are known, the anchor carries fewer than two
+                                    # independent families, the chosen reviewer is an
+                                    # eligible missing family, AND the full-review budget
+                                    # permits a full pass without failing at the cap, skip
+                                    # follow-up so the full pass below can supply that family.
+                                    req_family = family
+                                    req_sensitive = sensitive_paths(changed or ["(unreadable)"], base_policy_paths(args.base))
+                                    req_authors = pr_authors_or_unknown(repo, pr) if req_sensitive else set()
+                                    anchor_families = (
+                                        {record_family(r) for r in followup_sources(source, comments, snapshot.records)} - {None}
+                                        if req_sensitive and req_authors else set()
+                                    )
+                                    anchor_independent = independent_families(anchor_families, req_authors) if req_authors else set()
+                                    if (req_sensitive and req_authors and len(anchor_independent) < 2
+                                            and not waiver_reason_for(comments, key, changed, req_sensitive,
+                                                                      anchor_families, args.base, head, req_authors)):
+                                        if had_passing_followup:
+                                            # A follow-up already preserved the single anchor family on
+                                            # this diff; only a full pass can supply the second family.
+                                            source = None
+                                        elif req_family and req_family not in req_authors and req_family not in anchor_independent:
+                                            try:
+                                                pre_rounds = review_budget(pr_rounds(repo, pr, key, head, comments), pr, comments)
+                                                pre_rounds = inflight_budget_rounds(pre_rounds, pr, req_family, comments)
+                                            except (ValueError, OSError, subprocess.SubprocessError):
+                                                pre_rounds = None
+                                            if (pre_rounds is not None
+                                                    and not (ROUND_CAP_ENABLED and pre_rounds.unknown_history)
+                                                    and not pre_rounds.exhausted(pre_rounds.can_join(head, key, req_family), key, head)):
+                                                print(f"[review] skipping follow-up: {req_family} has no full-review anchor "
+                                                      "on this sensitive diff; running full pass")
+                                                source = None
+                                if source:
+                                    args.followup = source
+                                    args.followup_reviews = "\n\n".join(
+                                        c.get("body", "") for c in comments
+                                        if trusted_review_comment(c)
+                                        and parse_record(c.get("body", "")))
+                                    args.followup_reviews += "\n\n" + "\n\n".join(r.text for r in snapshot.records)
+                                    run_id = uuid.uuid4().hex
+                                    args._review_run_id = run_id
+                                    if hasattr(candidate_exec, "write_meta"):
+                                        candidate_exec.write_meta({
+                                            "run_id": run_id,
+                                            "head": head, "key": key, "family": family,
+                                            "reviewer": reviewer, "scope": "fix",
+                                            "started_at": time.time(), "pid": os.getpid(),
+                                        })
+                                    exec_lock = candidate_exec
+                                    action = ("followup",)
+                            if action is None:
+                                # The second family completes an existing cycle or supplies
+                                # still-missing sensitive-path coverage, including at the cap.
+                                # Another cycle beyond the cap uses --authorize-full-review REASON.
+                                snapshot = read_native(repo, pr, key, head, comments)
+                                rounds = pr_rounds(repo, pr, key, head, comments)
+                                try:
+                                    rounds = review_budget(rounds, pr, comments)
+                                    rounds = inflight_budget_rounds(rounds, pr, family, comments)
+                                except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                                    print(f"[review] UNREVIEWED: {exc}")
+                                    return UNREVIEWED
+                                if rounds.count >= CONVERGENCE_WARNING_CYCLES:
+                                    print(f"[review] Convergence warning after {rounds.count} full cycles: "
+                                          "reassess scope and recurring findings before proceeding. "
+                                          + ("The three-cycle redundancy budget, provider limits and required "
+                                             "model-family coverage still apply." if ROUND_CAP_ENABLED else
+                                             "Provider limits and required model-family coverage still apply."))
+                                sensitive = sensitive_paths(changed or ["(unreadable)"], base_policy_paths(args.base))
+                                families = passing_families(comments, key, snapshot.records) if sensitive else set()
+                                authors = pr_authors_or_unknown(repo, pr) if sensitive else set()
+                                independent = independent_families(families, authors)
+                                inflight_current = {
+                                    m.get("family") for m in active_family_locks(pr)
+                                    if m.get("scope") == "full"
+                                    and m.get("family") and m.get("family") != family
+                                    and m.get("key") == key and m.get("head") == head
+                                } if sensitive else set()
+                                already_attempted = bool(
+                                    family and any(family in cycle.families for cycle in rounds.cycles)
+                                )
+                                missing_required_family = bool(
+                                    sensitive and family and authors and family not in authors
+                                    and families and len(independent_families(families | inflight_current, authors)) < 2
+                                    and family not in independent
+                                    and not already_attempted
+                                    and not waiver_reason_for(comments, key, changed, sensitive, families, args.base, head,
+                                                              authors)
+                                )
+                                joining_cycle = rounds.can_join(head, key, family) or missing_required_family
+                                if grant_id:
+                                    if not cycle_grant(comments, grant_id, head, key, rounds,
+                                                       family, time.time()):
+                                        print("[review] UNREVIEWED: cycle grant is missing, expired, consumed, untrusted, or for different work")
+                                        return UNREVIEWED
+                                    args.cycle_grant_url = f"https://github.com/{repo}/pull/{pr}#issuecomment-{grant_id}"
+                                if rounds.unknown_history:
+                                    if not ROUND_CAP_ENABLED:
+                                        # The count is advisory, so a history it cannot count
+                                        # does not hold the review back; it is only reported.
+                                        print("[review] note: legacy full-review history lacks provenance; "
+                                              "its cycles are not counted")
+                                    elif not getattr(args, "authorize_full_review", None):
+                                        print("[review] UNREVIEWED: legacy full-review history lacks provenance; no count reset. "
+                                              "Escalate or pass --authorize-full-review REASON.")
+                                        return UNREVIEWED
+                                if (rounds.exhausted(joining_cycle, key, head)
+                                        and not missing_required_family
+                                        and not grant_id and not getattr(args, "authorize_full_review", None)):
+                                    print(f"[review] full-review cycle budget exhausted ({rounds.spent} cycles without "
+                                          f"a P0/P1 finding; {rounds.count} in all); "
+                                          "pass --authorize-full-review REASON to run another full review cycle, "
+                                          "or escalate unresolved issues.")
+                                    print(cycle_grant_instructions(head, key, rounds))
+                                    return UNREVIEWED
+                                # After an ordinary findings round, verify fixes instead of
+                                # automatically commissioning another full pass. A clean last
+                                # round followed by new work still needs a fresh full review.
+                                if (rounds.last_findings and not rounds.answered_since and not args.fresh and not force_full
+                                        and not joining_cycle and not grant_id and not getattr(args, "authorize_full_review", None)
+                                        and not sensitive and not rounds.last_severe):
+                                    scope_kind = "fix"
+                                    action = ("capped", rounds)
+                                else:
+                                    scope_kind = "full"
+                                    use_native = bool(native and reviewer == "codex" and not args.reviewer and not args.fresh and not force_full)
+                                    action = ("full", use_native)
+                                run_id = uuid.uuid4().hex
+                                args._review_run_id = run_id
+                                if hasattr(candidate_exec, "write_meta"):
+                                    candidate_exec.write_meta({
+                                        "run_id": run_id,
+                                        "head": head, "key": key, "family": family,
+                                        "reviewer": reviewer, "scope": scope_kind,
+                                        "started_at": time.time(), "pid": os.getpid(),
+                                    })
+                                exec_lock = candidate_exec
+                        finally:
+                            if exec_lock is None:
+                                candidate_exec.__exit__(None, None, None)
+            elif reviewer is None:
+                joined_same_family = True
+        if action is not None:
+            try:
+                if action[0] == "followup":
+                    args._keep_pub_lock = True
+                    args._pub_timed_out = False
+                    result = review_with_fallback(args, pr, key, reviewer)
+                    pub_lock = getattr(args, "_pub_lock", None)
+                    if pub_lock is None and not getattr(args, "_pub_timed_out", False):
+                        pub_lock = _open_review_lock(f"pr-{pr}", blocking=True, timeout=POST_LOCK_TIMEOUT_S)
+                        pub_lock.__enter__()
+                        if not pub_lock.held:
+                            print(f"[review] WARNING: timed out waiting {POST_LOCK_TIMEOUT_S:.0f}s for pr-{pr} lock; "
+                                  "completing follow-up check anyway", file=sys.stderr, flush=True)
+                    try:
                         return second_family_pass(
                             args, repo, pr, key, head,
                             completed_review_exit(repo, pr, key, head, result))
-                # The second family completes an existing cycle or supplies
-                # still-missing sensitive-path coverage, including at the cap.
-                # Another cycle beyond the cap uses --authorize-full-review REASON.
-                snapshot = read_native(repo, pr, key, head, comments)
-                rounds = pr_rounds(repo, pr, key, head, comments)
-                try:
-                    rounds = review_budget(rounds, pr, comments)
-                except (ValueError, OSError, subprocess.SubprocessError) as exc:
-                    print(f"[review] UNREVIEWED: {exc}")
-                    return UNREVIEWED
-                if rounds.count >= CONVERGENCE_WARNING_CYCLES:
-                    print(f"[review] Convergence warning after {rounds.count} full cycles: "
-                          "reassess scope and recurring findings before proceeding. "
-                          + ("The three-cycle redundancy budget, provider limits and required "
-                             "model-family coverage still apply." if ROUND_CAP_ENABLED else
-                             "Provider limits and required model-family coverage still apply."))
-                family = provider_family(reviewer)
-                sensitive = sensitive_paths(changed or ["(unreadable)"], base_policy_paths(args.base))
-                families = passing_families(comments, key, snapshot.records) if sensitive else set()
-                authors = pr_authors_or_unknown(repo, pr) if sensitive else set()
-                independent = independent_families(families, authors)
-                already_attempted = bool(
-                    family and any(family in cycle.families for cycle in rounds.cycles)
-                )
-                missing_required_family = bool(
-                    sensitive and family and authors and family not in authors
-                    and families and len(independent) < 2 and family not in independent
-                    and not already_attempted
-                    and not waiver_reason_for(comments, key, changed, sensitive, families, args.base, head,
-                                              authors)
-                )
-                joining_cycle = rounds.can_join(head, key, family) or missing_required_family
-                if grant_id:
-                    if not cycle_grant(comments, grant_id, head, key, rounds,
-                                       family, time.time()):
-                        print("[review] UNREVIEWED: cycle grant is missing, expired, consumed, untrusted, or for different work")
-                        return UNREVIEWED
-                    args.cycle_grant_url = f"https://github.com/{repo}/pull/{pr}#issuecomment-{grant_id}"
-                if rounds.unknown_history:
-                    if not ROUND_CAP_ENABLED:
-                        # The count is advisory, so a history it cannot count
-                        # does not hold the review back; it is only reported.
-                        print("[review] note: legacy full-review history lacks provenance; "
-                              "its cycles are not counted")
-                    elif not getattr(args, "authorize_full_review", None):
-                        print("[review] UNREVIEWED: legacy full-review history lacks provenance; no count reset. "
-                              "Escalate or pass --authorize-full-review REASON.")
-                        return UNREVIEWED
-                if (rounds.exhausted(joining_cycle, key, head)
-                        and not missing_required_family
-                        and not grant_id and not getattr(args, "authorize_full_review", None)):
-                    print(f"[review] full-review cycle budget exhausted ({rounds.spent} cycles without "
-                          f"a P0/P1 finding; {rounds.count} in all); "
-                          "pass --authorize-full-review REASON to run another full review cycle, "
-                          "or escalate unresolved issues.")
-                    print(cycle_grant_instructions(head, key, rounds))
-                    return UNREVIEWED
-                # After an ordinary findings round, verify fixes instead of
-                # automatically commissioning another full pass. A clean last
-                # round followed by new work still needs a fresh full review.
-                if (rounds.last_findings and not rounds.answered_since and not args.fresh
-                        and not joining_cycle and not grant_id and not getattr(args, "authorize_full_review", None)):
-                    if not sensitive and not rounds.last_severe:
-                        return capped_review(args, repo, pr, key, head, rounds)
-                if native and reviewer == "codex" and not args.reviewer and not args.fresh:
+                    finally:
+                        args._pub_lock = None
+                        args._pub_timed_out = False
+                        if pub_lock is not None:
+                            pub_lock.__exit__(None, None, None)
+                if action[0] == "capped":
+                    return capped_review(args, repo, pr, key, head, action[1])
+                _, use_native = action
+                if use_native:
                     native_start = time.monotonic()
                     try:
                         rec = join_native(args, repo, pr, key, head)
@@ -3603,32 +3998,55 @@ def cmd_review(args) -> int:
                         rec = None
                     if rec:
                         print(f"[review] {rec.status()[1]}\n{rec.url}\n{rec.text}")
-                        # Only a native record is credited here (its family is
-                        # unambiguous); any other joined record was read from
-                        # the PR, so passing_families weighs it by its own model.
-                        return second_family_pass(
-                            args, repo, pr, key, head,
-                            finish_record(repo, pr, key, head, rec, pr_comments(repo, pr)),
-                            passed_by=rec.reviewer if rec.reviewer == "codex-native" else None)
+                        with _open_review_lock(f"pr-{pr}", blocking=True, timeout=POST_LOCK_TIMEOUT_S) as nat_lock:
+                            if not nat_lock.held:
+                                print(f"[review] WARNING: timed out waiting {POST_LOCK_TIMEOUT_S:.0f}s for pr-{pr} lock; "
+                                      "publishing native review receipt anyway", file=sys.stderr, flush=True)
+                            # Only a native record is credited here (its family is
+                            # unambiguous); any other joined record was read from
+                            # the PR, so passing_families weighs it by its own model.
+                            fresh_comments = pr_comments(repo, pr)
+                            return second_family_pass(
+                                args, repo, pr, key, head,
+                                finish_record(repo, pr, key, head, rec, fresh_comments),
+                                passed_by=rec.reviewer if rec.reviewer == "codex-native" else None)
                     args.budget = max(0, args.budget - int(time.monotonic() - native_start))
+                args._keep_pub_lock = True
+                args._pub_timed_out = False
                 result = review_with_fallback(args, pr, key, reviewer)
-                # A cloud review can finish while the local fallback runs.
-                # Return those findings too, instead of letting the local
-                # CLEAN hide them from the working author until a later CI run.
+                pub_lock = getattr(args, "_pub_lock", None)
+                if pub_lock is None and not getattr(args, "_pub_timed_out", False):
+                    pub_lock = _open_review_lock(f"pr-{pr}", blocking=True, timeout=POST_LOCK_TIMEOUT_S)
+                    pub_lock.__enter__()
+                    if not pub_lock.held:
+                        print(f"[review] WARNING: timed out waiting {POST_LOCK_TIMEOUT_S:.0f}s for pr-{pr} lock; "
+                              "completing review check anyway", file=sys.stderr, flush=True)
                 try:
-                    latest = current_record(repo, pr, key, head, pr_comments(repo, pr))
-                except SystemExit as exc:
-                    print(f"[review] UNREVIEWED: completion evidence is incomplete: {exc}; retry review.sh")
-                    return UNREVIEWED
-                if latest and latest.verdict == "FINDINGS" and not latest.disposed:
-                    print(f"[review] {latest.status()[1]}\n{latest.url}\n{latest.text}")
-                    return 1
-                return second_family_pass(
-                    args, repo, pr, key, head,
-                    completed_review_exit(repo, pr, key, head, result))
-        if not joined:
+                    # A cloud or parallel sibling review can finish while this reviewer runs.
+                    # Re-fetch PR comments inside the post-inference pr-{pr} critical section
+                    # so open findings stay visible and the second finisher sees the first's pass.
+                    try:
+                        fresh_comments = pr_comments(repo, pr)
+                        latest = current_record(repo, pr, key, head, fresh_comments)
+                    except SystemExit as exc:
+                        print(f"[review] UNREVIEWED: completion evidence is incomplete: {exc}; retry review.sh")
+                        return UNREVIEWED
+                    if latest and latest.verdict == "FINDINGS" and not latest.disposed:
+                        print(f"[review] {latest.status()[1]}\n{latest.url}\n{latest.text}")
+                        return 1
+                    return second_family_pass(
+                        args, repo, pr, key, head,
+                        completed_review_exit(repo, pr, key, head, result))
+                finally:
+                    args._pub_lock = None
+                    args._pub_timed_out = False
+                    if pub_lock is not None:
+                        pub_lock.__exit__(None, None, None)
+            finally:
+                exec_lock.__exit__(None, None, None)
+        if not joined_announced:
             print("[review] joining the review already running for this diff…", flush=True)
-            joined = True
+            joined_announced = True
         if time.monotonic() >= deadline:
             print("[review] still running; no completed review joined. "
                   "The PR remains unreviewed until completion; sensitive paths still require coverage.")
@@ -3902,15 +4320,20 @@ def capped_review(args, repo: str, pr: int, key: str, head: str, rounds: CodexRo
     lines.append("VERDICT: CLEAN" if not open_ else f"VERDICT: FINDINGS({len(open_)})")
     rec = Record(key, "FINDINGS" if open_ else "CLEAN", len(open_), False, f"fix-verify:{verifier}")
     stamp_record(rec, reviewed_base_oid, "fix", "\n".join(lines),
-                 argparse.Namespace(reviewed_from=last, fixes_only=True),
+                 argparse.Namespace(review_id=getattr(args, "_review_run_id", None),
+                                    reviewed_from=last, fixes_only=True),
                  head=head, base_oid=reviewed_base_oid)
-    if not open_ and not targeted_coverage_valid(repo, pr, rec, pr_comments(repo, pr)):
-        print("[review] UNREVIEWED: prior full review lacks matching head/base/scope evidence; record a full review or escalate")
-        return UNREVIEWED
-    post_record(pr, rec, f"{rec.verdict if not open_ else f'FINDINGS({len(open_)})'} "
-                "(targeted fix verification)", "\n".join(lines))
-    print("\n".join(lines))
-    return finish_record(repo, pr, key, head, rec, pr_comments(repo, pr))
+    with _open_review_lock(f"pr-{pr}", blocking=True, timeout=POST_LOCK_TIMEOUT_S) as cap_lock:
+        if not cap_lock.held:
+            print(f"[review] WARNING: timed out waiting {POST_LOCK_TIMEOUT_S:.0f}s for pr-{pr} coordination lock; "
+                  "publishing targeted fix verification anyway", file=sys.stderr, flush=True)
+        if not open_ and not targeted_coverage_valid(repo, pr, rec, pr_comments(repo, pr)):
+            print("[review] UNREVIEWED: prior full review lacks matching head/base/scope evidence; record a full review or escalate")
+            return UNREVIEWED
+        post_record(pr, rec, f"{rec.verdict if not open_ else f'FINDINGS({len(open_)})'} "
+                    "(targeted fix verification)", "\n".join(lines))
+        print("\n".join(lines))
+        return finish_record(repo, pr, key, head, rec, pr_comments(repo, pr))
 
 
 @_with_agy_model
@@ -3948,6 +4371,10 @@ def review_with_fallback(args, pr: int, key: str, preferred: str) -> int:
         attempt = argparse.Namespace(**vars(args))
         attempt.budget = max(1, remaining // (len(available) - i))
         result = _review_locked(attempt, pr, key, provider)
+        if getattr(attempt, "_pub_lock", None) is not None:
+            args._pub_lock = attempt._pub_lock
+        if getattr(attempt, "_pub_timed_out", False):
+            args._pub_timed_out = True
         if result != UNREVIEWED:
             # second_family_pass needs to know this without re-reading the
             # comment it just posted (GitHub reads can lag a fresh write).
@@ -3956,6 +4383,9 @@ def review_with_fallback(args, pr: int, key: str, preferred: str) -> int:
             else:
                 args.completed_followup = getattr(attempt, "completed_followup", None)
             return result
+        if getattr(args, "_pub_lock", None) is not None:
+            args._pub_lock.__exit__(None, None, None)
+            args._pub_lock = None
         print(f"[review] {provider} did not complete; no automatic provider cascade", flush=True)
     print("[review] UNREVIEWED: no reviewer completed. Record that in the PR body. "
           "Ordinary changes may proceed after validation; sensitive paths still need "
@@ -3970,7 +4400,7 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
     out_dir = Path(CACHE_DIR) / key / reviewer
     out_dir.mkdir(parents=True, exist_ok=True)
     diff_path = (out_dir / "diff.txt").resolve()
-    review_run_id = uuid.uuid4().hex  # every actual invocation is a distinct review run
+    review_run_id = getattr(args, "_review_run_id", None) or uuid.uuid4().hex  # every actual invocation is a distinct review run
     reviewed_head_oid = git("rev-parse", "HEAD").strip()
     reviewed_base_oid = git("rev-parse", args.base).strip()
     if diff_key(reviewed_base_oid, reviewed_head_oid) != key:
@@ -3999,6 +4429,11 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
         prompt = antigravity_prompt(args.base, git("rev-parse", "--short", "HEAD").strip())
         materials = antigravity_materials(diff_path.read_text(errors="replace"), args.base)
     if followup:
+        has_integration = bool(integration_context) and not integration_context.endswith("\n(none)\n")
+        original_section = (
+            "\n\nOriginal PR diff:\n" + diff_text(reviewed_base_oid, followup.from_head)
+            if has_integration else ""
+        )
         context = ("\n\nThis is an independent FOLLOW-UP review from previously fully reviewed commit "
                    f"{followup.from_head} to {reviewed_head_oid}. Review every subsequent PR edit, "
                    "relevant callers and interactions with the original PR and integrated base. "
@@ -4012,8 +4447,7 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
                    "before your final VERDICT. If behavior or trust boundaries materially expand, "
                    "prior reasoning no longer applies, or you cannot establish the scope, use "
                    "SCOPE: FULL_REQUIRED instead. Do not approve incomplete context.\n\n"
-                   "Prior full reviews:\n" + args.followup_reviews + "\n\nOriginal PR diff:\n"
-                   + diff_text(reviewed_base_oid, followup.from_head)
+                   "Prior full reviews:\n" + args.followup_reviews + original_section
                    + "\n\nCurrent PR diff:\n" + diff_text(reviewed_base_oid, reviewed_head_oid)
                    + "\n\n" + integration_context)
         if materials is not None:
@@ -4077,7 +4511,21 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
         text = f"Additional review cycle authorized by the operator: {grant_url}\n\n" + text
     heading += f" · {minutes:.1f} min"
     (out_dir / "review.txt").write_text(text)
-    post_record(pr, rec, heading, text)
+    pub_lock = _open_review_lock(f"pr-{pr}", blocking=True, timeout=POST_LOCK_TIMEOUT_S)
+    pub_lock.__enter__()
+    keep_pub = False
+    try:
+        if not pub_lock.held:
+            args._pub_timed_out = True
+            print(f"[review] WARNING: timed out waiting {POST_LOCK_TIMEOUT_S:.0f}s for pr-{pr} coordination lock; "
+                  "posting completed review record anyway", file=sys.stderr, flush=True)
+        post_record(pr, rec, heading, text)
+        if getattr(args, "_keep_pub_lock", False) and pub_lock.held:
+            args._pub_lock = pub_lock
+            keep_pub = True
+    finally:
+        if not keep_pub:
+            pub_lock.__exit__(None, None, None)
     if followup and rec.verdict == "CLEAN":
         args.completed_followup = rec
     print(f"[review] full result: {out_dir / 'review.txt'}")
@@ -4692,6 +5140,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--agy-model", default=None,
                    help="model for --reviewer antigravity (overrides REVIEW_AGY_MODEL)")
     r.add_argument("--fresh", action="store_true", help="ignore an existing record")
+    r.add_argument("--full", action="store_true",
+                   help="force a full review pass even when a follow-up delta review is eligible")
     r.add_argument("--respect-provider-cooldown", action="store_true",
                    help="select a provider without overriding cooldown or exhausted retries (resumable delivery)")
 

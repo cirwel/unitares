@@ -488,6 +488,15 @@ def build_eisv_telemetry_envelope(
     raw_obs = list(behavior.get("raw_obs") or ()) if behavior else []
     behavioral = None
     if behavior is not None:
+        raw_innovation = behavior.get("innovation")
+        innovation = (
+            {
+                axis: _number(raw_innovation.get(axis))
+                for axis in ("E", "I", "S", "V")
+            }
+            if isinstance(raw_innovation, Mapping)
+            else None
+        )
         behavioral = {
             "observation_source": behavior.get("obs_source"),
             "raw_observation": {
@@ -495,6 +504,7 @@ def build_eisv_telemetry_envelope(
                 "I": _number(raw_obs[1]) if len(raw_obs) > 1 else None,
                 "S": _number(raw_obs[2]) if len(raw_obs) > 2 else None,
             },
+            "innovation": innovation,
             "smoothed": _eisv_values(behavior),
             "confidence": _number(behavior.get("confidence")),
             "updates": behavior.get("updates") if isinstance(behavior.get("updates"), int) else None,

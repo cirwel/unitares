@@ -386,8 +386,11 @@ async def test_state_writer_rows_are_what_the_registered_read_selects(preservati
     db = preservation_db
     async with db.acquire() as conn:
         database = await conn.fetchval("SELECT current_database()")
-    assert database == "governance_test", f"refusing to run the read against {database!r}"
-    assert TEST_DB_URL.rsplit("/", 1)[-1] == "governance_test"
+    assert database != "governance" and database.startswith("governance_test"), (
+        f"refusing to run the read against {database!r}"
+    )
+    url_database = TEST_DB_URL.rsplit("/", 1)[-1].split("?", 1)[0]
+    assert url_database != "governance" and url_database.startswith("governance_test")
 
     monkeypatch.setattr(agent_storage, "get_db", lambda: db)
 
