@@ -127,6 +127,8 @@ defmodule UnitaresLeasePlane do
           {:ok, binary()} | {:error, term()}
   def handoff_offer(lease_id, to_holder_agent_uuid, ttl_s, opts \\ []) do
     HandoffServer.offer(lease_id, to_holder_agent_uuid, ttl_s, opts)
+  catch
+    :exit, {:timeout, _} -> {:error, :timeout}
   end
 
   @doc "Accept a pending handoff by id, optionally attaching a verified principal."
@@ -134,6 +136,8 @@ defmodule UnitaresLeasePlane do
           :ok | {:error, term()}
   def handoff_accept(handoff_id, principal \\ nil) do
     HandoffServer.accept(handoff_id, principal)
+  catch
+    :exit, {:timeout, _} -> {:error, :timeout}
   end
 
   defp call_holder_or_fallback(call_fun, fallback_fun) do
@@ -143,5 +147,6 @@ defmodule UnitaresLeasePlane do
     :exit, {:normal, _} -> fallback_fun.()
     :exit, {:shutdown, _} -> fallback_fun.()
     :exit, {{:shutdown, _}, _} -> fallback_fun.()
+    :exit, {:timeout, _} -> {:error, :timeout}
   end
 end

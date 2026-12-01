@@ -54,4 +54,21 @@ defmodule UnitaresSentinel.ApplicationTest do
              "client_session_id" => @client_session_id
            }
   end
+
+  test "postgrex_opts defaults pool_size to 4 with CoDel queue tuning" do
+    prev = Application.get_env(:unitares_sentinel, :pool_size)
+
+    on_exit(fn ->
+      if is_nil(prev),
+        do: Application.delete_env(:unitares_sentinel, :pool_size),
+        else: Application.put_env(:unitares_sentinel, :pool_size, prev)
+    end)
+
+    Application.delete_env(:unitares_sentinel, :pool_size)
+
+    opts = SentinelApplication.postgrex_opts()
+    assert Keyword.fetch!(opts, :pool_size) == 4
+    assert Keyword.fetch!(opts, :queue_target) == 250
+    assert Keyword.fetch!(opts, :queue_interval) == 2_000
+  end
 end
