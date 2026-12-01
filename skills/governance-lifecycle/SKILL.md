@@ -89,7 +89,12 @@ contract `2.6.2` on 2026-11-29.
 4. **Reuse durable knowledge safely.** Search before `store_finding`. If
    authorized, update or supersede an existing finding rather than duplicate
    it; otherwise leave it untouched. Operator-authored architectural decisions
-   stay operator-owned. Never store secrets, and label uncertainty.
+   stay operator-owned (quote the operator's words or option choice in `details`
+   when writing `operator-decision`; older `operator-decision` rows remain
+   operator-owned unless their record shows they rested solely on a terse
+   `"proceed"` / `"proceed best"` go-ahead to an agent recommendation, which is
+   `agent-advisory`, see `knowledge-graph`). Never store secrets, and label
+   uncertainty.
 5. **Make confidence mean something.** Supply `confidence` only for a genuine
    forecast; each value can mint a scored prediction. Keep its `prediction_id`
    and pair it with the observed outcome. Do not report
