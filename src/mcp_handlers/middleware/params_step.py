@@ -204,6 +204,70 @@ def unwrapped_views(
     return [unwrapped_view(arguments, level) for level in range(depth + 1)]
 
 
+# A call's runtime provenance (and the subagent marker) is taken from its own
+# top-level arguments only: that is where a harness adapter stamps it (the
+# governance plugin's pre-governance-call hook, after removing any copy the
+# caller put there). A copy inside a kwargs wrapper is dropped before the
+# wrapper is merged, so it can neither override the stamp nor stand in for one.
+# Best effort, not proof: arguments are written by the caller, and this
+# guards the dispatch merge only (a typed check-in wrapper that flattens
+# kwargs before dispatch, for one, is not covered).
+_TOP_LEVEL_ONLY_PROVENANCE_KEYS = (
+    "runtime_provenance", "model_provenance", "execution_scope", "subagent_type",
+)
+
+
+def _drop_wrapped_provenance(wrapped: Dict[str, Any], _depth: int = 0) -> None:
+    """Remove top-level-only provenance from a kwargs wrapper in place,
+    including from wrappers nested inside it (dict or JSON-object string)."""
+    for key in _TOP_LEVEL_ONLY_PROVENANCE_KEYS:
+        wrapped.pop(key, None)
+    context = wrapped.get("provenance_context")
+    if isinstance(context, dict):
+        wrapped["provenance_context"] = {
+            key: value for key, value in context.items()
+            if key not in _TOP_LEVEL_ONLY_PROVENANCE_KEYS
+        }
+    if _depth >= _RESERVED_KEY_KWARGS_DEPTH or "kwargs" not in wrapped:
+        return
+    inner = wrapped["kwargs"]
+    if isinstance(inner, dict):
+        inner = dict(inner)
+        _drop_wrapped_provenance(inner, _depth + 1)
+        wrapped["kwargs"] = inner
+    elif isinstance(inner, str):
+        try:
+            parsed = json.loads(inner)
+        except _JSON_KWARGS_ERRORS:
+            return
+        if isinstance(parsed, dict):
+            _drop_wrapped_provenance(parsed, _depth + 1)
+            wrapped["kwargs"] = json.dumps(parsed)
+
+
+def _merge_unwrapped(arguments: Dict[str, Any], wrapped: Dict[str, Any]) -> None:
+    """Merge a cleaned kwargs wrapper over ``arguments``, inner keys winning,
+    except that a top-level provenance_context keeps its own top-level-only
+    keys when the wrapper brings a provenance_context of its own."""
+    outer_context = arguments.get("provenance_context")
+    del arguments["kwargs"]
+    arguments.update(wrapped)
+    if not isinstance(outer_context, dict) or "provenance_context" not in wrapped:
+        return
+    kept = {
+        key: outer_context[key]
+        for key in _TOP_LEVEL_ONLY_PROVENANCE_KEYS
+        if key in outer_context
+    }
+    if not kept:
+        return
+    inner_context = wrapped["provenance_context"]
+    # A wrapped provenance_context that is not a mapping cannot hold the stamp,
+    # so it does not get to erase it either.
+    base = inner_context if isinstance(inner_context, dict) else {}
+    arguments["provenance_context"] = {**base, **kept}
+
+
 async def unwrap_kwargs(name: str, arguments: Dict[str, Any], ctx) -> Any:
     """Handle MCP clients that wrap arguments in kwargs."""
     if "kwargs" in arguments:
@@ -212,14 +276,15 @@ async def unwrap_kwargs(name: str, arguments: Dict[str, Any], ctx) -> Any:
             try:
                 kwargs_parsed = json.loads(kwargs_val)
                 if isinstance(kwargs_parsed, dict):
-                    del arguments["kwargs"]
-                    arguments.update(kwargs_parsed)
+                    _drop_wrapped_provenance(kwargs_parsed)
+                    _merge_unwrapped(arguments, kwargs_parsed)
                     logger.info(f"[DISPATCH_KWARGS] Unwrapped from string: {list(kwargs_parsed.keys())}")
             except _JSON_KWARGS_ERRORS as e:
                 logger.warning(f"Failed to parse kwargs string: {e}")
         elif isinstance(kwargs_val, dict):
-            del arguments["kwargs"]
-            arguments.update(kwargs_val)
+            kwargs_val = dict(kwargs_val)
+            _drop_wrapped_provenance(kwargs_val)
+            _merge_unwrapped(arguments, kwargs_val)
             logger.info(f"[DISPATCH_KWARGS] Unwrapped from dict: {list(kwargs_val.keys())}")
 
     return name, arguments, ctx

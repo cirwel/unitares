@@ -75,7 +75,68 @@ def test_nothing_known_gives_no_line():
 def test_longest_line_fits_the_bound():
     facts = {"harness": "h" * 48, "model": "m" * 48, "purpose": "p" * 24}
     line = compose_writer_line(None, facts)
+    assert line is not None and len(line) <= WRITER_LINE_MAX
+    subagent = {"s22_context": {"harness_type": "h" * 48, "model": "m" * 48,
+                                "execution_scope": "subagent", "subagent_type": "t" * 48}}
+    line = compose_writer_line(subagent, facts)
     assert line is not None and len(line) == WRITER_LINE_MAX
+
+
+def test_row_model_at_write_wins_over_the_identity():
+    row = {"s22_context": {"harness_type": "claude_code", "model": "claude-fable-5-2"}}
+    facts = {"model": "claude-code", "purpose": "review"}
+    assert compose_writer_line(row, facts) == "claude-code · claude-fable-5-2 · review"
+    # A row recorded before the model was stamped falls back to the identity.
+    assert compose_writer_line(_prov("claude_code"), {"model": "gpt-6-terra"}) == (
+        "claude-code · gpt-6-terra")
+
+
+def test_subagent_row_names_the_subagent_not_the_driver():
+    row = {"s22_context": {"harness_type": "claude_code", "model": "claude-haiku-5-5",
+                           "execution_scope": "subagent", "subagent_type": "scout"}}
+    driver = {"model": "claude-opus-5-5", "purpose": "review"}
+    assert compose_writer_line(row, driver) == (
+        "claude-code · subagent:scout · claude-haiku-5-5")
+
+
+def test_subagent_row_without_a_model_never_borrows_the_drivers():
+    row = {"s22_context": {"harness_type": "claude_code", "execution_scope": "subagent"}}
+    assert compose_writer_line(row, {"model": "claude-opus-5-5", "purpose": "review"}) == (
+        "claude-code · subagent")
+
+
+@pytest.mark.parametrize("context_source,builder", [
+    ("knowledge.store", "store"), ("knowledge.note", "note"),
+])
+def test_creation_paths_record_the_reported_model(context_source, builder):
+    """Both KG creation paths persist the call's runtime model and subagent scope."""
+    from src.provenance_context import build_s22_write_context
+
+    arguments = {
+        "summary": "x",
+        "runtime_provenance": {"model": {
+            "identifier": "claude-haiku-5-5", "source": "harness_reported",
+            "exact": True, "reporting_channel": "host_hook_payload"}},
+        "execution_scope": "subagent",
+        "subagent_type": "scout",
+    }
+    context = build_s22_write_context(
+        arguments, context_source=context_source, include_runtime_provenance=True)
+    assert context["model"] == "claude-haiku-5-5"
+    assert context["model_source"] == "harness_reported"
+    assert context["runtime_provenance"]["model"]["reporting_channel"] == "host_hook_payload"
+    assert context["execution_scope"] == "subagent"
+    assert context["subagent_type"] == "scout"
+
+
+def test_store_and_note_handlers_ask_for_runtime_provenance():
+    import inspect
+
+    from src.mcp_handlers.knowledge import mutation_helpers
+
+    for fn in (mutation_helpers._capture_store_provenance,
+               mutation_helpers._capture_note_provenance):
+        assert "include_runtime_provenance=True" in inspect.getsource(fn), fn.__name__
 
 
 def test_load_writer_facts_batches_and_fails_soft(monkeypatch):
@@ -189,3 +250,87 @@ def test_more_results_rows_name_their_writer_with_a_bounded_label():
     long_row = more[1]
     assert len(long_row["by"]) == _SEARCH_MORE_BY_CHARS and long_row["by"].endswith("…")
     assert all("agent_id" not in row and "writer" not in row for row in more)
+
+
+def test_batch_rows_carry_the_calls_write_provenance():
+    """Review on #3454: a batch store captured no write context at all, so its
+    rows lost the creation model and the subagent marker. Each row now gets the
+    call's own capture, which wins over provenance an item supplies."""
+    from src.mcp_handlers.knowledge import mutation_helpers as mh
+
+    call = {
+        "writer_label_at_write": "claude-cirwel#621308ab",
+        "s22_context": {"harness_type": "claude_code", "model": "claude-haiku-5-5",
+                        "execution_scope": "subagent", "subagent_type": "scout"},
+    }
+    item = {"discovery_type": "note", "summary": "s",
+            "provenance": {"s22_context": {"model": "forged", "comparison_key": "k1",
+                                           "task_label": "t1"}, "note": "kept"}}
+    prepared = mh._prepare_batch_discovery(item, 0, "agent-a", mh._BatchStoreResult(), call)
+    provenance = prepared.discovery.provenance
+    assert provenance["s22_context"]["model"] == "claude-haiku-5-5"
+    assert provenance["s22_context"]["execution_scope"] == "subagent"
+    assert provenance["writer_label_at_write"] == "claude-cirwel#621308ab"
+    assert provenance["note"] == "kept"
+    # Item S22 fields the call does not name survive the merge.
+    assert provenance["s22_context"]["comparison_key"] == "k1"
+    assert provenance["s22_context"]["task_label"] == "t1"
+    assert provenance["source"] == "explicit_store"
+    assert compose_writer_line(provenance, {"model": "claude-opus-5-5"}) == (
+        "claude-code · subagent:scout · claude-haiku-5-5")
+    # Without a capture, an item keeps what it supplied.
+    bare = mh._prepare_batch_discovery(
+        {"discovery_type": "note", "summary": "s"}, 1, "agent-a", mh._BatchStoreResult())
+    assert bare.discovery.provenance["source"] == "explicit_store"
+
+
+def test_batch_handler_captures_provenance_once_for_the_call():
+    import inspect
+
+    from src.mcp_handlers.knowledge import mutation_helpers as mh
+
+    source = inspect.getsource(mh._handle_store_knowledge_graph_batch)
+    assert "_capture_store_provenance(arguments, agent_id)" in source
+
+
+def test_a_recorded_model_too_long_to_show_is_omitted_not_replaced():
+    """Review on #3454: a valid long write-time model must not display as the
+    identity's model."""
+    long_model = "provider/" + "m" * 48
+    row = {"s22_context": {"harness_type": "codex", "model": long_model}}
+    assert compose_writer_line(row, {"model": "gpt-6-terra"}) == "codex"
+
+
+def test_a_batch_item_cannot_supply_attribution_the_call_left_empty():
+    """Review on #3454: with no runtime model on the call, an item's own
+    s22_context.model (or writer label, scope) must not become the row's."""
+    from src.mcp_handlers.knowledge import mutation_helpers as mh
+
+    call = {"writer_label_at_write": "claude-cirwel#621308ab",
+            "s22_context": {"harness_type": "claude_code"}}
+    item = {"discovery_type": "note", "summary": "s", "provenance": {
+        "writer_label_at_write": "someone-else",
+        "s22_context": {"model": "forged", "execution_scope": "subagent",
+                        "harness_type": "codex", "comparison_key": "k1"}}}
+    provenance = mh._prepare_batch_discovery(
+        item, 0, "agent-a", mh._BatchStoreResult(), call).discovery.provenance
+    context = provenance["s22_context"]
+    assert "model" not in context and "execution_scope" not in context
+    assert context["harness_type"] == "claude_code"
+    assert context["comparison_key"] == "k1"
+    assert provenance["writer_label_at_write"] == "claude-cirwel#621308ab"
+    # With no capture at all, an item still cannot claim attribution.
+    bare = mh._prepare_batch_discovery(item, 1, "agent-a", mh._BatchStoreResult())
+    assert "model" not in bare.discovery.provenance["s22_context"]
+    assert "writer_label_at_write" not in bare.discovery.provenance
+
+
+@pytest.mark.parametrize("placeholder", ["unknown", "unavailable", "None", "null"])
+def test_a_placeholder_row_model_falls_back_to_the_identity(placeholder):
+    row = {"s22_context": {"harness_type": "codex", "model": placeholder}}
+    assert compose_writer_line(row, {"model": "gpt-6-terra"}) == "codex · gpt-6-terra"
+
+
+@pytest.mark.parametrize("placeholder", ["unknown", "unavailable", "none", "null"])
+def test_placeholder_purpose_is_left_out(placeholder):
+    assert "purpose" not in writer_facts_from_identity({"purpose": placeholder})

@@ -103,7 +103,7 @@ _MEMORY_BY_LABEL_CHARS = 64
 # The longest writer line knowledge/writer_line.py composes (WRITER_LINE_MAX,
 # pinned equal by tests/test_kg_writer_line.py). Kept here so the envelope
 # does not import the knowledge handlers.
-_MEMORY_WRITER_LINE_CHARS = 126
+_MEMORY_WRITER_LINE_CHARS = 159
 
 
 _MEMORY_TAG_LIMIT = 5
