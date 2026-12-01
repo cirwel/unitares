@@ -1078,9 +1078,14 @@ class TrialStore:
                     candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
                     return [(float(c[0]), c[3]) for c in candidates[:limit]]
 
+                raw_tokens = _FTS_TOKEN_RE.findall(unicodedata.normalize("NFKC", query))
+                needs_casefold_scan = any(
+                    tok.lower() != tok.casefold() or "ss" in tok.casefold()
+                    for tok in raw_tokens
+                )
                 if not terms:
                     scored_rows = []
-                elif self.fts5_enabled:
+                elif self.fts5_enabled and not needs_casefold_scan:
                     op_order = [operator] if operator is not None else (["AND", "OR"] if len(terms) > 1 else ["AND"])
                     for join_op in op_order:
                         match_expr = f" {join_op} ".join(f'"{t}"' for t in terms)
@@ -1098,14 +1103,7 @@ class TrialStore:
                         if matched:
                             scored_rows = matched[:limit]
                             break
-                    if not scored_rows:
-                        all_rows = self._conn.execute(
-                            "SELECT * FROM trial_discoveries ORDER BY created_at DESC, id DESC"
-                        ).fetchall()
-                        scored_rows = _substring_scan(all_rows)
-                        if not scored_rows:
-                            scored_rows = _substring_scan(all_rows, fold_marks=True)
-                else:
+                if terms and not scored_rows:
                     all_rows = self._conn.execute(
                         "SELECT * FROM trial_discoveries ORDER BY created_at DESC, id DESC"
                     ).fetchall()
