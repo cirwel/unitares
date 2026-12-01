@@ -1419,8 +1419,17 @@ class TrialStore:
                     )
 
                     if did in existing_rows:
+                        has_created = bool(rec.get("created_at") or rec.get("timestamp"))
+                        has_updated = bool(rec.get("updated_at"))
+                        existing_row = existing_rows[did]
+                        cmp_created = created_at if has_created else str(existing_row["created_at"])
+                        cmp_updated = (
+                            updated_at
+                            if has_updated
+                            else (cmp_created if has_created else str(existing_row["updated_at"]))
+                        )
                         existing_norm = self._row_to_bundle_record(
-                            existing_rows[did], existing_sup.get(did, [])
+                            existing_row, existing_sup.get(did, [])
                         )
                         incoming_norm = {
                             "id": did,
@@ -1431,9 +1440,9 @@ class TrialStore:
                             "tags": tags,
                             "severity": severity,
                             "status": status,
-                            "timestamp": created_at,
-                            "created_at": created_at,
-                            "updated_at": updated_at,
+                            "timestamp": cmp_created,
+                            "created_at": cmp_created,
+                            "updated_at": cmp_updated,
                             "resolved_at": resolved_at,
                         }
                         if closure_class:
