@@ -1504,14 +1504,14 @@ def test_a_governance_sensitive_pr_is_never_armed(tmp_path: Path) -> None:
                       timelines={1: _timeline(12), 2: _timeline(8)}, PR_QUEUE_NOTIFY="1")
     assert _arm(1) not in calls and calls[-1] == _arm(2)
     notices = _notices(calls)
-    assert len(notices) == 1 and "operator merges it by hand" in notices[0]
+    assert len(notices) == 1 and AGENT_LANDS in notices[0]
 
 
 def test_a_script_armed_pr_that_becomes_governance_sensitive_is_disarmed(tmp_path: Path) -> None:
     pr = _pr(3, labels=(LABEL, "governance-sensitive"), armed_min_ago=20)
     calls, out = _run(tmp_path, [pr, _pr(4)], arms={3: 20})
     assert calls == ["pr merge 3 -R o/r --disable-auto", _arm(4)]
-    assert "only the operator merges" in out
+    assert AGENT_LANDS in out
 
 
 def test_operator_only_labels_are_configurable(tmp_path: Path) -> None:
@@ -2584,15 +2584,20 @@ def test_a_declared_draft_missing_a_review_family_gets_its_review_requested(tmp_
         assert calls == [], labels
 
 
-# --- delegated landing of governance-sensitive PRs (operator ruling, 2026-11-16) -------
-# The queue may land a sensitive PR after two-family review, an `Expected
-# effect:` line in the body, and 24 hours under the approval label.
+# --- delegated landing of governance-sensitive PRs (operator rulings, 2026-11-16/29) ---
+# The queue may land a sensitive PR after two-family review.
+# The 2026-11-16 `Expected effect:` line and 24-hour veto window were dropped
+# on 2026-11-29; PR_QUEUE_REQUIRE_EFFECT and PR_QUEUE_VETO_WINDOW_MIN restore
+# them, and the tests of those rules set them.
 
 
 EFFECT = "Expected effect: pause rate unchanged; guide verdicts rise slightly near the risk line."
 SENSITIVE = _files(("config/governance_config.py", "modified", "b1",
                     "@@ -1 +1 @@\n-RISK_APPROVE_THRESHOLD = 0.3\n+RISK_APPROVE_THRESHOLD = 0.4"))
 DAY = 24 * 60
+WINDOW = {"PR_QUEUE_VETO_WINDOW_MIN": str(DAY)}
+EFFECT_RULE = {"PR_QUEUE_REQUIRE_EFFECT": "1"}
+AGENT_LANDS = "an agent lands it directly once CI is green and two model families"
 RESERVED = (
     "scripts/dev/governance_sensitivity_manifest.tsv",
     "scripts/dev/check_governance_sensitivity.sh",
@@ -2624,7 +2629,7 @@ def _delegable(tmp_path: Path, n: int = 1, *, labelled_min_ago: float = DAY + 60
 def test_an_effect_that_merely_starts_like_a_placeholder_is_accepted(tmp_path: Path, body: str) -> None:
     pr, timeline = _delegable(tmp_path, body=body)
     calls, _ = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
-                    PR_QUEUE_REQUIRED_CHECKS="")
+                    PR_QUEUE_REQUIRED_CHECKS="", **EFFECT_RULE)
     assert calls == [_arm(1, "aaa")]
 
 
@@ -2637,21 +2642,69 @@ def test_an_effect_that_merely_starts_like_a_placeholder_is_accepted(tmp_path: P
 def test_a_placeholder_followed_by_more_words_is_still_a_placeholder(tmp_path: Path, body: str) -> None:
     pr, timeline = _delegable(tmp_path, body=body)
     calls, out = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
-                      PR_QUEUE_REQUIRED_CHECKS="")
+                      PR_QUEUE_REQUIRED_CHECKS="", **EFFECT_RULE)
     assert calls == [] and "its body has no Expected effect: line" in out
 
 
 def test_a_sensitive_pr_is_armed_after_the_veto_window(tmp_path: Path) -> None:
     pr, timeline = _delegable(tmp_path)
     calls, _ = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
+                    PR_QUEUE_REQUIRED_CHECKS="", **WINDOW, **EFFECT_RULE)
+    assert calls == [_arm(1, "aaa")]
+
+
+@pytest.mark.parametrize("window", [None, "0"])
+def test_by_default_a_sensitive_pr_is_armed_without_a_veto_window(tmp_path: Path, window: str | None) -> None:
+    # Operator ruling 2026-11-29: agents land these after green CI and
+    # two-family review. Labelled five minutes ago, it arms on this tick.
+    pr, timeline = _delegable(tmp_path, labelled_min_ago=5)
+    env = {} if window is None else {"PR_QUEUE_VETO_WINDOW_MIN": window}
+    calls, out = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
+                      PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_NOTIFY="1", **env)
+    assert calls == [_arm(1, "aaa")]
+    assert "veto window" not in out
+
+
+def test_a_window_notice_without_an_effect_line_names_no_effect(tmp_path: Path) -> None:
+    pr, timeline = _delegable(tmp_path, labelled_min_ago=60, body="No effect line here.")
+    calls, _ = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
+                    PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_NOTIFY="1", **WINDOW)
+    notices = _notices(calls)
+    assert len(notices) == 1 and "veto window open" in notices[0]
+    assert "Stated effect" not in notices[0]
+
+
+def test_by_default_a_sensitive_pr_needs_no_effect_line(tmp_path: Path) -> None:
+    pr, timeline = _delegable(tmp_path, labelled_min_ago=5, body="No effect line here.")
+    calls, _ = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
                     PR_QUEUE_REQUIRED_CHECKS="")
     assert calls == [_arm(1, "aaa")]
+    calls, out = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
+                      PR_QUEUE_REQUIRED_CHECKS="", **EFFECT_RULE)
+    assert calls == [] and "its body has no Expected effect: line" in out
+
+
+@pytest.mark.parametrize("value", ["2", "yes"])
+def test_a_malformed_effect_rule_fails_the_tick_without_acting(tmp_path: Path, value: str) -> None:
+    pr, timeline = _delegable(tmp_path)
+    calls, out = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
+                      PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_REQUIRE_EFFECT=value, expect_rc=1)
+    assert calls == [] and "PR_QUEUE_REQUIRE_EFFECT must be 0 or 1" in out
+
+
+@pytest.mark.parametrize("window", ["1d", "-5", "1.5", "1000000", "999999999999999999999999", "060", "01440"])
+def test_a_malformed_veto_window_fails_the_tick_without_acting(tmp_path: Path, window: str) -> None:
+    pr, timeline = _delegable(tmp_path)
+    calls, out = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
+                      PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_VETO_WINDOW_MIN=window, expect_rc=1)
+    assert calls == []
+    assert "PR_QUEUE_VETO_WINDOW_MIN must be a whole number of minutes" in out
 
 
 def test_a_sensitive_pr_is_not_armed_inside_the_veto_window(tmp_path: Path) -> None:
     pr, timeline = _delegable(tmp_path, labelled_min_ago=DAY - 30)
     calls, out = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
-                      PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_NOTIFY="1")
+                      PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_NOTIFY="1", **WINDOW)
     notices = _notices(calls)
     assert calls == notices and len(notices) == 1
     assert "veto window open" in notices[0] and f"Removing `{LABEL}`" in notices[0]
@@ -2666,7 +2719,7 @@ def test_a_renewed_label_restarts_the_veto_window(tmp_path: Path) -> None:
     pr, timeline = _delegable(tmp_path, labelled_min_ago=60)
     timeline.insert(0, {"event": "labeled", "label": {"name": LABEL}, "created_at": _iso(2 * DAY)})
     calls, out = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
-                      PR_QUEUE_REQUIRED_CHECKS="")
+                      PR_QUEUE_REQUIRED_CHECKS="", **WINDOW)
     assert calls == []
     assert "its veto window is open until" in out
 
@@ -2674,7 +2727,7 @@ def test_a_renewed_label_restarts_the_veto_window(tmp_path: Path) -> None:
 def test_a_waiting_sensitive_pr_does_not_hold_the_slot(tmp_path: Path) -> None:
     pr, timeline = _delegable(tmp_path, labelled_min_ago=60)
     calls, _ = _run(tmp_path, [pr, _pr(2, head="bbb")], timelines={1: timeline, 2: _timeline(8)},
-                    compares={"aaa": SENSITIVE, "bbb": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="")
+                    compares={"aaa": SENSITIVE, "bbb": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="", **WINDOW)
     assert calls == [_arm(2, "bbb")]
 
 
@@ -2692,7 +2745,8 @@ def test_a_waiting_sensitive_pr_does_not_hold_the_slot(tmp_path: Path) -> None:
 def test_a_sensitive_pr_without_a_stated_effect_is_not_armed(tmp_path: Path, body: str) -> None:
     pr, timeline = _delegable(tmp_path, body=body)
     calls, out = _run(tmp_path, [pr, _pr(2, head="bbb")], timelines={1: timeline, 2: _timeline(8)},
-                      compares={"aaa": SENSITIVE, "bbb": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_NOTIFY="1")
+                      compares={"aaa": SENSITIVE, "bbb": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_NOTIFY="1",
+                      **EFFECT_RULE)
     notices = _notices(calls)
     assert len(notices) == 1 and "no `Expected effect:` line" in notices[0]
     assert [c for c in calls if c not in notices] == [_arm(2, "bbb")]
@@ -2720,7 +2774,7 @@ def test_a_sensitive_diff_outside_two_family_review_stays_hand_merge(tmp_path: P
     calls, out = _run(tmp_path, [pr, _pr(2, head="bbb")], timelines={1: timeline, 2: _timeline(8)},
                       compares={"aaa": SENSITIVE, "bbb": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_NOTIFY="1")
     notices = _notices(calls)
-    assert len(notices) == 1 and "two-family review" in notices[0] and "by hand" in notices[0]
+    assert len(notices) == 1 and "two-family review" in notices[0] and AGENT_LANDS in notices[0]
     assert [c for c in calls if c not in notices] == [_arm(2, "bbb")]
     assert "outside two-family review" in out
 
@@ -2747,9 +2801,9 @@ def test_the_manifest_its_checker_and_its_workflow_stay_hand_merge(tmp_path: Pat
     calls, out = _run(tmp_path, [pr, _pr(2, head="bbb")], timelines={1: timeline, 2: _timeline(8)},
                       compares={"aaa": diff, "bbb": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_NOTIFY="1")
     notices = _notices(calls)
-    assert len(notices) == 1 and "hand-merge only" in notices[0] and path in notices[0]
+    assert len(notices) == 1 and "never arms" in notices[0] and AGENT_LANDS in notices[0] and path in notices[0]
     assert [c for c in calls if c not in notices] == [_arm(2, "bbb")]
-    assert f"#1 touches {path}, which stays hand-merge only" in out
+    assert f"#1 touches {path}, which the queue never arms" in out
 
 
 def test_a_rename_out_of_a_hand_merge_file_still_counts(tmp_path: Path) -> None:
@@ -2758,7 +2812,7 @@ def test_a_rename_out_of_a_hand_merge_file_still_counts(tmp_path: Path) -> None:
                         "status": "renamed", "sha": "b3", "patch": "@@ -1 +1 @@\n-a\n+b"}]}
     calls, out = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": moved}, PR_QUEUE_REQUIRED_CHECKS="")
     assert calls == []
-    assert "hand-merge only" in out
+    assert "which the queue never arms" in out
 
 
 @pytest.mark.parametrize("broken", ["manifest", "diff", "truncated", "no-patch", "timeline"])
@@ -2813,7 +2867,8 @@ def test_the_label_alone_makes_a_pr_wait_out_the_window(tmp_path: Path) -> None:
         d.mkdir()
         pr, timeline = _delegable(d, labelled_min_ago=age, labels=(LABEL, "governance-sensitive"), policy=False)
         _review_policy(d, "docs/*")
-        calls, _ = _run(d, [pr], timelines={1: timeline}, compares={"aaa": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="")
+        calls, _ = _run(d, [pr], timelines={1: timeline}, compares={"aaa": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="",
+                        **WINDOW)
         assert calls == expected, sub
 
 
@@ -2916,7 +2971,7 @@ def test_a_review_that_passed_on_a_waiver_is_not_two_families(tmp_path: Path, ti
     calls, out = _run(tmp_path, [pr, _pr(2, head="bbb")], timelines={1: timeline, 2: _timeline(8)},
                       compares={"aaa": SENSITIVE, "bbb": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="")
     assert calls == [_arm(2, "bbb")]
-    assert why in out and "the operator merges it by hand" in out
+    assert why in out and "waiting for two reviewing families" in out
 
 
 WAIVED = "second family waived by the operator (2 changed line(s) on config/governance_config.py; have: openai): tiny"
@@ -2976,7 +3031,7 @@ def test_review_runs_are_read_for_this_pr_not_for_its_head(tmp_path: Path, runs,
     if why:
         assert why in out
     if why and "MISSING" in why:
-        assert "the operator merges it by hand" not in out
+        assert "waiting for two reviewing families" not in out
 
 
 def test_unreadable_review_runs_leave_the_rollup_as_reported(tmp_path: Path) -> None:
@@ -3020,7 +3075,7 @@ def test_an_effect_line_removed_since_the_snapshot_stops_the_arm(tmp_path: Path)
     (tmp_path / "gh").mkdir()
     (tmp_path / "gh" / "prs_live.json").write_text(json.dumps([{**pr, "body": "No stated effect any more."}]))
     calls, out = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
-                      PR_QUEUE_REQUIRED_CHECKS="")
+                      PR_QUEUE_REQUIRED_CHECKS="", **EFFECT_RULE)
     assert calls == []
     assert "#1 lost its Expected effect: line since this tick began; not armed" in out
 
@@ -3045,8 +3100,10 @@ def test_a_delegated_arm_that_loses_a_condition_is_disarmed(tmp_path: Path, lost
         kw["review"] = "NEUTRAL"
     elif lost == "effect":
         kw["body"] = "The effect line was edited away."
+        run_kw.update(EFFECT_RULE)
     elif lost == "window":
         kw["labelled_min_ago"] = 60  # re-labelled since it was armed
+        run_kw.update(WINDOW)
     elif lost == "timeline":
         run_kw["timeline_fails"] = (3,)
     else:
