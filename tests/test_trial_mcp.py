@@ -244,9 +244,10 @@ def test_three_agent_walkthrough_update_supersede_and_search_edge_cases(tmp_path
         reopen = store.update_finding(a2, {"discovery_id": f2["discovery_id"], "status": "open"})
         assert reopen["success"] is True and "closure_class" not in reopen
 
-        # Reopening a superseded finding must not permit a second superseder.
+        # Superseded findings cannot be reopened or superseded a second time.
         reopen_sup = store.update_finding(a2, {"discovery_id": f1["discovery_id"], "status": "open"})
-        assert reopen_sup["success"] is True
+        assert reopen_sup["success"] is False
+        assert store.search_shared_memory({"discovery_id": f1["discovery_id"]})["discovery"]["status"] == "superseded"
         second_sup = store.store_finding(
             a3,
             {"summary": "Attempted second superseder", "supersedes": f1["discovery_id"]},
@@ -552,6 +553,37 @@ def test_portable_bundle_roundtrip_idempotency_conflict_and_dangling_links(tmp_p
     res_b2 = s3.import_bundle(bundle_b)
     assert res_b2 == {"imported": 0, "skipped_identical": 2, "bundle_records": 2}
     s3.close()
+
+    # Mixed resolved + unresolved superseded_by lists in non-sorted bundle order remain idempotent.
+    bundle_mixed = tmp_path / "bundle_mixed"
+    create_bundle(
+        [
+            {
+                "id": "ext-mix",
+                "agent_id": "ext-agent",
+                "type": "note",
+                "summary": "Mixed replacements",
+                "status": "superseded",
+                "superseded_by": ["ext-missing-b", "ext-present-a"],
+            },
+            {
+                "id": "ext-present-a",
+                "agent_id": "ext-agent",
+                "type": "note",
+                "summary": "Present replacement",
+            },
+        ],
+        bundle_mixed,
+    )
+    db4 = tmp_path / "mixed_order.sqlite3"
+    s4 = TrialStore(db4)
+    assert s4.import_bundle(bundle_mixed) == {"imported": 2, "skipped_identical": 0, "bundle_records": 2}
+    assert s4.import_bundle(bundle_mixed) == {"imported": 0, "skipped_identical": 2, "bundle_records": 2}
+    assert s4.search_shared_memory({"discovery_id": "ext-mix"})["discovery"]["superseded_by"] == [
+        "ext-present-a",
+        "ext-missing-b",
+    ]
+    s4.close()
 
 
 @pytest.mark.asyncio

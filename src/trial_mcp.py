@@ -728,18 +728,25 @@ class TrialStore:
                 )
 
                 if supersedes is not None:
+                    existing = [
+                        str(r["replacement_id"])
+                        for r in self._conn.execute(
+                            "SELECT replacement_id FROM trial_supersedes WHERE target_id = ? ORDER BY created_at ASC, replacement_id ASC",
+                            (supersedes,),
+                        ).fetchall()
+                    ]
+                    if existing:
+                        self._conn.execute("ROLLBACK")
+                        return {
+                            "success": False,
+                            "error": f"Target '{supersedes}' is already superseded.",
+                            "superseded_by": existing,
+                        }
                     cur = self._conn.execute(
                         "UPDATE trial_discoveries SET status = 'superseded', updated_at = ? WHERE id = ? AND status != 'superseded'",
                         (now_iso, supersedes),
                     )
                     if cur.rowcount == 0:
-                        existing = [
-                            str(r["replacement_id"])
-                            for r in self._conn.execute(
-                                "SELECT replacement_id FROM trial_supersedes WHERE target_id = ?",
-                                (supersedes,),
-                            ).fetchall()
-                        ]
                         self._conn.execute("ROLLBACK")
                         return {
                             "success": False,
@@ -830,7 +837,15 @@ class TrialStore:
                     self._conn.execute("ROLLBACK")
                     return {"success": False, "error": f"Discovery '{discovery_id}' not found."}
 
-                effective_status = new_status if new_status is not None else str(row["status"])
+                current_status = str(row["status"])
+                if current_status == "superseded" and new_status is not None and new_status != "superseded":
+                    self._conn.execute("ROLLBACK")
+                    return {
+                        "success": False,
+                        "error": f"Superseded discovery '{discovery_id}' cannot transition to '{new_status}'.",
+                    }
+
+                effective_status = new_status if new_status is not None else current_status
                 effective_cc = closure_class if closure_class is not None else row["closure_class"]
                 effective_resolved_at = row["resolved_at"]
 
@@ -889,7 +904,7 @@ class TrialStore:
             return {}
         placeholders = ",".join("?" for _ in ids)
         rows = self._conn.execute(
-            f"SELECT target_id, replacement_id FROM trial_supersedes WHERE target_id IN ({placeholders}) ORDER BY created_at ASC",
+            f"SELECT target_id, replacement_id FROM trial_supersedes WHERE target_id IN ({placeholders}) ORDER BY created_at ASC, replacement_id ASC",
             ids,
         ).fetchall()
         out: dict[str, list[str]] = {}
@@ -1354,7 +1369,7 @@ class TrialStore:
         }
         if row["closure_class"]:
             rec["closure_class"] = str(row["closure_class"])
-        all_sup = list(dict.fromkeys(superseded_by + json.loads(row["unresolved_supersedes_json"])))
+        all_sup = sorted(set(superseded_by) | set(json.loads(row["unresolved_supersedes_json"])))
         if all_sup:
             rec["superseded_by"] = all_sup
         return rec
@@ -1448,7 +1463,7 @@ class TrialStore:
                         if closure_class:
                             incoming_norm["closure_class"] = closure_class
                         if sup_list:
-                            incoming_norm["superseded_by"] = sup_list
+                            incoming_norm["superseded_by"] = sorted(sup_list)
                         if canonical_json(existing_norm) != canonical_json(incoming_norm):
                             raise ValueError(f"Conflicting content for existing discovery id '{did}'")
                         skipped_identical += 1
