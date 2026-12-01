@@ -7160,3 +7160,32 @@ def test_agy_low_budget_invalid_google_pin_does_not_cool_down(monkeypatch, tmp_p
     assert len(calls) == 1 and note == "exit 1"
     rg.remember_unavailable("antigravity", text, note)
     assert rg.provider_cooldown("antigravity") is None
+
+
+def test_agy_success_envelope_nonzero_exit_quoting_invalid_model_does_not_cool_down(tmp_path, monkeypatch):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", "claude-opus-5-5-high")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "diff_text", lambda *a: "diff --git a/x b/x\n+x\n")
+    monkeypatch.setattr(rg, "git", lambda *a: "abcd")
+    monkeypatch.setattr(rg, "antigravity_prompt", lambda *a, **kw: "PROMPT")
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [("diff.patch", b"d")])
+    monkeypatch.setattr(rg, "provider_state_path", lambda r: tmp_path / f"{r}.json")
+    monkeypatch.setattr(rg, "post_record", lambda *a: None)
+
+    class Proc:
+        pid = 1
+        def wait(self, timeout=None):
+            return 1
+
+    def popen(cmd, stdout=None, stderr=None, cwd=None, **kw):
+        stdout.write(json.dumps({
+            "conversation_id": "conv-q",
+            "status": "SUCCESS",
+            "response": 'Reviewed handling of invalid model selection --model "claude-opus-5-5-high".\nVERDICT: CLEAN\n',
+        }) + "\n")
+        return Proc()
+
+    monkeypatch.setattr(rg.subprocess, "Popen", popen)
+    rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", "antigravity")
+    assert rg.provider_cooldown("antigravity") is None

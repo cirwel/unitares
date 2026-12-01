@@ -2708,7 +2708,8 @@ def clear_provider_cooldown(reviewer: str) -> None:
     path.unlink(missing_ok=True)
 
 
-def remember_unavailable(reviewer: str, text: str, note: str) -> None:
+def remember_unavailable(reviewer: str, text: str, note: str, *,
+                         invalid_model: bool | None = None) -> None:
     """Back off account/startup/retired-model failures across diffs and worktrees.
 
     Only classified infrastructure errors impose an hour's cooldown. An
@@ -2727,16 +2728,13 @@ def remember_unavailable(reviewer: str, text: str, note: str) -> None:
     reason = next((name for name, matches in reasons.items()
                    if any(term in message for term in matches)), None)
     active_model = agy_model_name() if reviewer == "antigravity" else ""
-    if (
-        reason is None
-        and reviewer == "antigravity"
-        and note != "exit 0"
-        and _agy_invalid_model("", _agy_error_text(text)) is not None
-        and (model_family(active_model) != "google" or active_model.lower() == "default")
-    ):
-        # Only non-Google agy pins cool down as invalid_model (a Google pin
-        # retries without --model on a full-budget run instead of locking out).
-        reason = "invalid_model"
+    if reason is None and reviewer == "antigravity" and note != "exit 0":
+        detected = (_agy_invalid_model("", _agy_error_text(text)) is not None
+                    if invalid_model is None else bool(invalid_model))
+        if detected and (model_family(active_model) != "google" or active_model.lower() == "default"):
+            # Only non-Google agy pins cool down as invalid_model (a Google pin
+            # retries without --model on a full-budget run instead of locking out).
+            reason = "invalid_model"
     if reason is None:
         return
     path = provider_state_path(reviewer)
@@ -3112,10 +3110,12 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
     antigravity_materials); the other reviewers read the checkout."""
     last = (out_dir / "last-message.txt").resolve()
     agy_model_file = (out_dir / "agy-model.txt").resolve()
+    agy_invalid_file = (out_dir / "agy-invalid-model.txt").resolve()
     # A previous run's output must never stand in for this run's: a --fresh
     # claude run would otherwise post the old codex verdict.
     last.unlink(missing_ok=True)
     agy_model_file.unlink(missing_ok=True)
+    agy_invalid_file.unlink(missing_ok=True)
     codex_dir = None
     agy_chosen = ""
     if reviewer == "codex":
@@ -3334,6 +3334,8 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
         return active_log, failure
     text = last.read_text(errors="replace") if last.exists() else ""
     if isolated:
+        if _agy_invalid_model(text, active_log) is not None:
+            agy_invalid_file.write_text("1\n")
         text = _antigravity_text(text)
     # An empty answer must surface the log, where auth/quota errors land.
     text = text if text.strip() else active_log
@@ -4672,7 +4674,8 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
         if "follow-up scope not confirmed" not in note:
             if reviewer == "antigravity":
                 with _agy_model(eff_agy_raw):
-                    remember_unavailable(reviewer, text, note)
+                    remember_unavailable(reviewer, text, note,
+                                         invalid_model=(out_dir / "agy-invalid-model.txt").exists())
             else:
                 remember_unavailable(reviewer, text, note)
         partial = partial_finding_count(text)
