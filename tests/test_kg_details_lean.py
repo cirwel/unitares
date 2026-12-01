@@ -256,7 +256,9 @@ async def test_lean_details_preserves_chain_error_object(details_graph):
                 "discovery_id": "d-err-chain",
                 "include_response_chain": True,
                 "response_mode": "lean",
+                "_param_coercions": {"offset": {"from": "0", "to": 0}},
             }
         )
     )
     assert lean_data["response_chain"]["error"].startswith("Response chain traversal not supported")
+    assert lean_data["_param_coercions"]["applied"] == {"offset": {"from": "0", "to": 0}}

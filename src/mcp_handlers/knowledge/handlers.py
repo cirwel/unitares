@@ -253,7 +253,7 @@ def _lean_details_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         lean_out["success"] = payload["success"]
     lean_out["discovery"] = _lean_discovery_detail_record(disc, is_chain_item=False)
 
-    for key in ("details", "pagination", "resolution_notes_hint"):
+    for key in ("details", "pagination", "resolution_notes_hint", "_param_coercions"):
         if payload.get(key) is not None or (key == "details" and key in payload):
             lean_out[key] = payload[key]
 
