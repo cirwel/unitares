@@ -34,15 +34,39 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
+def _load_env_file_fallback(env_path: Path) -> None:
+    """Minimal .env parser so trial flags work even without optional python-dotenv."""
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] in {"'", '"'}:
+            end = val.find(val[0], 1)
+            if end != -1:
+                val = val[1:end]
+        elif " #" in val:
+            val = val.split(" #", 1)[0].rstrip()
+        if key:
+            os.environ.setdefault(key, val)
+
+
 # Load .env before checking UNITARES_TRIAL_MODE / UNITARES_TRIAL_DB so trial
 # flags configured in a local .env take effect prior to full-stack imports.
-try:
-    from dotenv import load_dotenv
-    _env_path = _PROJECT_ROOT / ".env"
-    if _env_path.exists():
+_env_path = _PROJECT_ROOT / ".env"
+if _env_path.is_file():
+    try:
+        from dotenv import load_dotenv
+
         load_dotenv(_env_path)
-except ImportError:
-    pass
+    except ImportError:
+        _load_env_file_fallback(_env_path)
 
 # Pre-import dispatch: --trial / UNITARES_TRIAL_MODE runs on the single-process
 # SQLite trial path without loading PostgreSQL/Redis/full-stack modules.

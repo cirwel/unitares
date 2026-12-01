@@ -1098,11 +1098,13 @@ class TrialStore:
                         if matched:
                             scored_rows = matched[:limit]
                             break
-                    if not scored_rows and any(ord(ch) >= 0x0E00 for t in terms for ch in t):
+                    if not scored_rows:
                         all_rows = self._conn.execute(
                             "SELECT * FROM trial_discoveries ORDER BY created_at DESC, id DESC"
                         ).fetchall()
                         scored_rows = _substring_scan(all_rows)
+                        if not scored_rows:
+                            scored_rows = _substring_scan(all_rows, fold_marks=True)
                 else:
                     all_rows = self._conn.execute(
                         "SELECT * FROM trial_discoveries ORDER BY created_at DESC, id DESC"
@@ -1888,8 +1890,9 @@ async def serve_stdio(db_path: str | Path | None = None) -> None:
 def cli_main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint (`unitares-trial` / `python -m src.trial_mcp`)."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    # Allow `unitares-trial --db path` without typing the `serve` subcommand.
-    if not raw_argv or raw_argv[0].startswith("-"):
+    # Allow `unitares-trial --db path` without typing the `serve` subcommand,
+    # while keeping `unitares-trial --help` / `-h` showing all subcommands.
+    if not raw_argv or (raw_argv[0].startswith("-") and raw_argv[0] not in {"-h", "--help"}):
         raw_argv = ["serve", *raw_argv]
 
     parser = argparse.ArgumentParser(

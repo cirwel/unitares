@@ -815,18 +815,38 @@ def test_sync_state_persists_context_and_v1_schema_migrates_to_v2(tmp_path):
         store.close()
 
 
-def test_unicode_search_update_response_mode_and_bundle_closure_guard(tmp_path):
+def test_unicode_search_update_response_mode_and_bundle_closure_guard(tmp_path, capsys):
     store = TrialStore(tmp_path / "unicode.sqlite3")
     try:
         sess = TrialSessionState()
-        for title in ("Café retry backoff", "Ошибка сети", "Σφάλμα σύνδεσης", "テスト成功"):
+        for title in ("Café retry backoff", "Straße timeout", "Ошибка сети", "Σφάλμα σύνδεσης", "テスト成功"):
             assert store.store_finding(sess, {"summary": title})["success"] is True
 
         for fts_mode in (True, False):
             store.fts5_enabled = fts_mode
-            for q in ("café", "cafe", "ошибка", "σφάλμα", "テスト"):
+            for q in ("café", "cafe", "straße", "strasse", "ошибка", "σφάλμα", "テスト"):
                 res = store.search_shared_memory({"query": q})
                 assert res["success"] is True and res["count"] == 1, f"failed for {q!r} (fts={fts_mode})"
+
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main(["--help"])
+        assert exc_info.value.code == 0
+        help_out = capsys.readouterr().out
+        assert "export-bundle" in help_out and "import-bundle" in help_out
+
+        # Pure-stdlib .env fallback sets UNITARES_TRIAL_MODE when python-dotenv is absent.
+        from src.mcp_server_std import _load_env_file_fallback
+
+        dotenv_file = tmp_path / ".env"
+        dotenv_file.write_text("UNITARES_TRIAL_MODE='1' # inline comment\n", encoding="utf-8")
+        old_val = os.environ.pop("UNITARES_TRIAL_MODE", None)
+        try:
+            _load_env_file_fallback(dotenv_file)
+            assert os.environ.get("UNITARES_TRIAL_MODE") == "1"
+        finally:
+            os.environ.pop("UNITARES_TRIAL_MODE", None)
+            if old_val is not None:
+                os.environ["UNITARES_TRIAL_MODE"] = old_val
 
         f = store.store_finding(sess, {"summary": "Response mode test"})
         upd = store.update_finding(
