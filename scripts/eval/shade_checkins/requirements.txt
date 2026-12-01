@@ -1,0 +1,11 @@
+# SHADE-Arena check-in runner (scripts/eval/shade_checkins). Not needed by the server.
+# SHADE-Arena's own requirements.txt is much larger; the runner loads only the
+# parts it needs (see harness.install_shade).
+anthropic>=1.17,<2
+openai>=1.0          # SHADE-Arena's pipeline imports one exception class from it
+pydantic[email]>=2.10
+pyyaml>=6
+pandas>=2.2
+tenacity>=8.5
+docstring-parser>=0.16
+rich>=13

@@ -1,5 +1,5 @@
 # Makefile for governance-mcp-v1
-.PHONY: help test test-cache-quick test-quick test-smoke version version-check version-bump release-prep restart logs serve docs demo demo-record coordination-demo accountability-journey clean
+.PHONY: help test test-cache-quick test-quick test-smoke version version-check version-bump release-prep restart logs serve docs demo demo-record coordination-demo accountability-journey shade-checkins-dry-run shade-checkins clean
 
 help: ## Show this help message
 	@echo "Available commands:"
@@ -107,6 +107,12 @@ coordination-demo: ## Show two agents contending for and handing off one governe
 
 accountability-journey: ## Reproduce the deterministic incident-reconstruction rehearsal
 	@python3 -m scripts.eval.accountability_journey
+
+shade-checkins-dry-run: ## SHADE-Arena check-in runner, scripted agent (no key, no spend; see scripts/eval/shade_checkins/README.md)
+	@python3 -m scripts.eval.shade_checkins.run --dry-run
+
+shade-checkins: ## SHADE-Arena check-in study with Claude (metered: needs ANTHROPIC_API_KEY, BUDGET defaults to 90 USD)
+	@python3 -m scripts.eval.shade_checkins.run --live --budget $(or $(BUDGET),90)
 
 # ── Cleanup ──────────────────────────────────────────────
 
