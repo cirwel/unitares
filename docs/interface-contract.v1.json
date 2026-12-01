@@ -1,6 +1,6 @@
 {
   "schema": "unitares.interface-contract.v1",
-  "version": "2.6.1",
+  "version": "2.6.2",
   "scope": "tool_surface_and_lifecycle_envelopes",
   "mode": "full",
   "advertisement": {
@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "7e4a55e18a0690371b76f624b6ccc40fd24448f7c5cd05440f13db9f65e7a670",
+  "surface_sha256": "984f9b6d4c095db907eb819c0fa1dabde8563d24ffd52f997219c5e246801344",
   "capabilities": [
     {
       "name": "start_session",
@@ -466,7 +466,7 @@
       "name": "self_recovery",
       "implementation": "self_recovery",
       "kind": "canonical_tool",
-      "input_schema_sha256": "4f322ee3526fbe386b76a6474e18b08a5cf872acd2efe78df7083dc10bfc68fd",
+      "input_schema_sha256": "a7667c0af6d0c98ab9682df27b4df5c69aa720de1373b2cacde5dc41e34abc8d",
       "transport_names": {
         "mcp_streamable_http": "self_recovery",
         "rest_v1_tools": "self_recovery",
