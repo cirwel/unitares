@@ -813,3 +813,56 @@ def test_sync_state_persists_context_and_v1_schema_migrates_to_v2(tmp_path):
         assert row["response_text"] == "Milestone judgment persisted"
     finally:
         store.close()
+
+
+def test_unicode_search_update_response_mode_and_bundle_closure_guard(tmp_path):
+    store = TrialStore(tmp_path / "unicode.sqlite3")
+    try:
+        sess = TrialSessionState()
+        for title in ("Café retry backoff", "Ошибка сети", "Σφάλμα σύνδεσης", "テスト成功"):
+            assert store.store_finding(sess, {"summary": title})["success"] is True
+
+        for fts_mode in (True, False):
+            store.fts5_enabled = fts_mode
+            for q in ("café", "cafe", "ошибка", "σφάλμα", "テスト"):
+                res = store.search_shared_memory({"query": q})
+                assert res["success"] is True and res["count"] == 1, f"failed for {q!r} (fts={fts_mode})"
+
+        f = store.store_finding(sess, {"summary": "Response mode test"})
+        upd = store.update_finding(
+            sess,
+            {
+                "discovery_id": f["discovery_id"],
+                "status": "resolved",
+                "closure_class": "fix_verified",
+                "resolution_notes": "Checked.",
+                "response_mode": "full",
+            },
+        )
+        assert upd["success"] is True
+        assert "updated_at" in upd
+        assert upd["resolved_at"]
+        assert upd["note_appended"] is True
+
+        # update_finding schema also accepts response_mode.
+        tool_props = {t.name: t for t in trial_tool_definitions()}["update_finding"].input_schema["properties"]
+        assert "response_mode" in tool_props
+
+        bad_bundle = tmp_path / "bad_closure_bundle"
+        create_bundle(
+            [
+                {
+                    "id": "open-with-cc",
+                    "agent_id": "ext",
+                    "type": "note",
+                    "summary": "Open item with invalid closure_class",
+                    "status": "open",
+                    "closure_class": "fix_verified",
+                }
+            ],
+            bad_bundle,
+        )
+        with pytest.raises(ValueError, match="closure_class"):
+            store.import_bundle(bad_bundle)
+    finally:
+        store.close()

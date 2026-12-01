@@ -23,6 +23,7 @@ import stat
 import sys
 import threading
 from typing import Any, Awaitable, Callable, Sequence
+import unicodedata
 import uuid
 
 from mcp.server.stdio import stdio_server
@@ -104,7 +105,7 @@ VALID_OUTCOME_TYPES = frozenset({
     "dialectic_resolved",
 })
 _BAD_OUTCOME_TYPES = frozenset({"test_failed", "task_failed", "tool_rejected"})
-_FTS_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_FTS_TOKEN_RE = re.compile(r"[^\W_]+")
 
 
 def default_db_path() -> Path:
@@ -146,10 +147,18 @@ def _validate_unit_interval(value: Any, name: str, *, allow_none: bool = False) 
     return num, None
 
 
+def _norm_search_text(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).casefold()
+
+
+def _strip_marks(text: str) -> str:
+    return "".join(ch for ch in unicodedata.normalize("NFKD", text) if unicodedata.category(ch) != "Mn")
+
+
 def _compile_fts_terms(query: str) -> list[str]:
     seen: set[str] = set()
     terms: list[str] = []
-    for tok in _FTS_TOKEN_RE.findall(query.lower()):
+    for tok in _FTS_TOKEN_RE.findall(_norm_search_text(query)):
         if tok not in seen:
             seen.add(tok)
             terms.append(tok)
@@ -844,6 +853,7 @@ class TrialStore:
         if new_status is None and note is None and closure_class is None:
             return {"success": False, "error": "Provide status, resolution_notes, or closure_class"}
 
+        full = _mode_is_full(arguments)
         explicit_csid = arguments.get("client_session_id")
         now_iso = _utc_now().isoformat()
 
@@ -922,6 +932,12 @@ class TrialStore:
             out["client_session_id"] = csid
         if effective_cc is not None:
             out["closure_class"] = effective_cc
+        if full:
+            out["updated_at"] = now_iso
+            if effective_resolved_at is not None:
+                out["resolved_at"] = effective_resolved_at
+            if note is not None:
+                out["note_appended"] = True
         return out
 
     def _superseded_by_map_in_lock(self, ids: list[str]) -> dict[str, list[str]]:
@@ -1036,6 +1052,32 @@ class TrialStore:
                             break
             else:
                 terms = _compile_fts_terms(query)
+
+                def _substring_scan(
+                    rows_to_scan: Sequence[sqlite3.Row],
+                    *,
+                    fold_marks: bool = False,
+                ) -> list[tuple[float, sqlite3.Row]]:
+                    scan_terms = [_strip_marks(t) if fold_marks else t for t in terms]
+                    op_order = [operator] if operator is not None else (["AND", "OR"] if len(scan_terms) > 1 else ["AND"])
+                    candidates: list[tuple[int, str, str, sqlite3.Row]] = []
+                    for join_op in op_order:
+                        candidates = []
+                        for row in rows_to_scan:
+                            if not _row_matches_filters(row):
+                                continue
+                            hay = _norm_search_text(f"{row['summary']} {row['details']} {row['tags_text']}")
+                            if fold_marks:
+                                hay = _strip_marks(hay)
+                            counts = [hay.count(t) for t in scan_terms]
+                            hit = all(c > 0 for c in counts) if join_op == "AND" else any(c > 0 for c in counts)
+                            if hit:
+                                candidates.append((sum(counts), str(row["created_at"]), str(row["id"]), row))
+                        if candidates:
+                            break
+                    candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+                    return [(float(c[0]), c[3]) for c in candidates[:limit]]
+
                 if not terms:
                     scored_rows = []
                 elif self.fts5_enabled:
@@ -1056,26 +1098,18 @@ class TrialStore:
                         if matched:
                             scored_rows = matched[:limit]
                             break
+                    if not scored_rows and any(ord(ch) >= 0x0E00 for t in terms for ch in t):
+                        all_rows = self._conn.execute(
+                            "SELECT * FROM trial_discoveries ORDER BY created_at DESC, id DESC"
+                        ).fetchall()
+                        scored_rows = _substring_scan(all_rows)
                 else:
-                    rows = self._conn.execute(
+                    all_rows = self._conn.execute(
                         "SELECT * FROM trial_discoveries ORDER BY created_at DESC, id DESC"
                     ).fetchall()
-                    candidates: list[tuple[int, str, str, sqlite3.Row]] = []
-                    op_order = [operator] if operator is not None else (["AND", "OR"] if len(terms) > 1 else ["AND"])
-                    for join_op in op_order:
-                        candidates = []
-                        for row in rows:
-                            if not _row_matches_filters(row):
-                                continue
-                            hay = f"{row['summary']} {row['details']} {row['tags_text']}".lower()
-                            counts = [hay.count(t) for t in terms]
-                            hit = all(c > 0 for c in counts) if join_op == "AND" else any(c > 0 for c in counts)
-                            if hit:
-                                candidates.append((sum(counts), str(row["created_at"]), str(row["id"]), row))
-                        if candidates:
-                            break
-                    candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-                    scored_rows = [(float(c[0]), c[3]) for c in candidates[:limit]]
+                    scored_rows = _substring_scan(all_rows)
+                    if not scored_rows:
+                        scored_rows = _substring_scan(all_rows, fold_marks=True)
 
             ids = [str(r["id"]) for _, r in scored_rows]
             sup_map = self._superseded_by_map_in_lock(ids)
@@ -1477,6 +1511,10 @@ class TrialStore:
                         closure_class = str(closure_class).strip().lower()
                         if closure_class not in CLOSURE_CLASSES:
                             raise ValueError(f"Unsupported closure_class in bundle: {closure_class!r}")
+                        if status not in CLOSURE_CLASS_ADMITTING_STATUSES:
+                            raise ValueError(
+                                f"Bundle record '{did}' cannot set closure_class '{closure_class}' while status is '{status}'"
+                            )
                     created_at = str(rec.get("created_at") or rec.get("timestamp") or now_iso)
                     updated_at = str(rec.get("updated_at") or created_at)
                     resolved_at = rec.get("resolved_at")
@@ -1709,6 +1747,7 @@ async def _tool_store_finding(
                 "enum": ["fix_verified", "duplicate", "obsolete", "not_reproducible", "unobserved"],
             },
             "client_session_id": {"type": "string"},
+            "response_mode": {"type": "string", "enum": ["bare", "full"], "default": "bare"},
         },
         "additionalProperties": False,
     },
