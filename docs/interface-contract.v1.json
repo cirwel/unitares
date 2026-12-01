@@ -1,6 +1,6 @@
 {
   "schema": "unitares.interface-contract.v1",
-  "version": "2.6.2",
+  "version": "2.7.0",
   "scope": "tool_surface_and_lifecycle_envelopes",
   "mode": "full",
   "advertisement": {
@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "984f9b6d4c095db907eb819c0fa1dabde8563d24ffd52f997219c5e246801344",
+  "surface_sha256": "3439daa744ed3047538cb7ca506bef2a03bf3ae4b2def1fb1c064643107fc0bd",
   "capabilities": [
     {
       "name": "start_session",
@@ -334,7 +334,7 @@
       "name": "consult",
       "implementation": "consult",
       "kind": "canonical_tool",
-      "input_schema_sha256": "891774d8d6c3a1e24e424536cb602767c65577c16f15a17fb1f787ac149f1b74",
+      "input_schema_sha256": "223e7dd609e05829767142265c4ed0423fb39cb3a83e5168c44a110705da22a8",
       "transport_names": {
         "mcp_streamable_http": "consult",
         "rest_v1_tools": "consult",
