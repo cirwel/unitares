@@ -1,13 +1,16 @@
 """Tests for zero-dependency single-process SQLite trial MCP mode (src/trial_mcp.py)."""
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 
 import pytest
 from mcp import ClientSession, StdioServerParameters
@@ -616,5 +619,197 @@ async def test_build_trial_server_error_handling():
                     await client.read_resource("unitares://unknown")
             await c2s_send.aclose()
             await s2c_recv.aclose()
+    finally:
+        store.close()
+
+
+def test_bundle_preserves_extra_metadata_and_detects_metadata_conflicts(tmp_path):
+    records = [
+        {
+            "id": "meta-1",
+            "agent_id": "agent-a",
+            "type": "pattern",
+            "summary": "Shared memory pattern",
+            "details": "Evidence body.",
+            "tags": ["kg"],
+            "status": "resolved",
+            "related_to": ["meta-2"],
+            "provenance_chain": [{"agent_id": "agent-a"}],
+            "timestamp": "2026-08-27T01:02:03+00:00",
+            "created_at": "2026-08-27T01:02:00+00:00",
+            "updated_at": "2026-08-27T01:02:00+00:00",
+        },
+        {
+            "id": "meta-2",
+            "agent_id": "agent-b",
+            "type": "insight",
+            "summary": "Follow-up extension",
+            "details": "Extension body.",
+            "tags": ["kg"],
+            "status": "open",
+            "response_to": {"discovery_id": "meta-1", "response_type": "extend"},
+            "provenance": {"source": "review"},
+        },
+    ]
+    src_bundle = tmp_path / "src_bundle"
+    create_bundle(records, src_bundle)
+
+    db = tmp_path / "meta.sqlite3"
+    store = TrialStore(db)
+    try:
+        assert store.import_bundle(src_bundle) == {"imported": 2, "skipped_identical": 0, "bundle_records": 2}
+        assert store.import_bundle(src_bundle) == {"imported": 0, "skipped_identical": 2, "bundle_records": 2}
+
+        opened_1 = store.search_shared_memory({"discovery_id": "meta-1"})["discovery"]
+        assert opened_1["related_to"] == ["meta-2"]
+        assert opened_1["provenance_chain"] == [{"agent_id": "agent-a"}]
+
+        opened_2 = store.search_shared_memory({"discovery_id": "meta-2"})["discovery"]
+        assert opened_2["response_to"] == {"discovery_id": "meta-1", "response_type": "extend"}
+        assert opened_2["provenance"] == {"source": "review"}
+
+        out_bundle = tmp_path / "out_bundle"
+        store.export_bundle(out_bundle)
+        _, exported = validate_bundle(out_bundle)
+        by_id = {rec["id"]: rec for rec in exported}
+        assert by_id["meta-1"]["related_to"] == ["meta-2"]
+        assert by_id["meta-1"]["provenance_chain"] == [{"agent_id": "agent-a"}]
+        assert by_id["meta-1"]["timestamp"] == "2026-08-27T01:02:03+00:00"
+        assert by_id["meta-2"]["response_to"] == {"discovery_id": "meta-1", "response_type": "extend"}
+        assert by_id["meta-2"]["provenance"] == {"source": "review"}
+
+        mutated_bundle = tmp_path / "mutated_bundle"
+        mutated = [dict(records[1], provenance={"source": "mutated"})]
+        create_bundle(mutated, mutated_bundle)
+        with pytest.raises(ValueError, match="Conflicting content"):
+            store.import_bundle(mutated_bundle)
+    finally:
+        store.close()
+
+
+def test_concurrent_first_writes_bind_single_implicit_identity(tmp_path):
+    store = TrialStore(tmp_path / "concurrent.sqlite3")
+    try:
+        session = TrialSessionState()
+        barrier = threading.Barrier(8)
+
+        def _worker(idx: int) -> dict:
+            barrier.wait(timeout=5)
+            if idx % 2 == 0:
+                return store.store_finding(session, {"summary": f"Concurrent finding {idx}"})
+            return store.sync_state(
+                session,
+                {"complexity": 0.4, "confidence": 0.8, "response_text": f"Check-in {idx}"},
+            )
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(_worker, range(8)))
+
+        assert all(r["success"] is True for r in results)
+        uuids = {r["agent_uuid"] for r in results}
+        assert len(uuids) == 1
+        assert sum(1 for r in results if r.get("implicit_session")) == 1
+        ident_count = store._conn.execute("SELECT COUNT(*) FROM trial_identities").fetchone()[0]
+        assert ident_count == 1
+
+        # Every prediction minted during concurrent first writes must be usable without explicit csid.
+        for r in results:
+            if "prediction_id" in r:
+                out = store.record_result(
+                    session,
+                    {"outcome_type": "test_passed", "prediction_id": r["prediction_id"]},
+                )
+                assert out["success"] is True
+    finally:
+        store.close()
+
+
+def test_sync_state_persists_context_and_v1_schema_migrates_to_v2(tmp_path):
+    db_path = tmp_path / "v1_upgrade.sqlite3"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE trial_identities (
+            agent_uuid TEXT PRIMARY KEY,
+            parent_agent_id TEXT,
+            spawn_reason TEXT,
+            client_hint TEXT,
+            implicit INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE trial_sessions (
+            client_session_id TEXT PRIMARY KEY,
+            agent_uuid TEXT NOT NULL REFERENCES trial_identities(agent_uuid),
+            implicit INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            last_active TEXT NOT NULL
+        );
+        CREATE TABLE trial_discoveries (
+            id TEXT PRIMARY KEY,
+            agent_uuid TEXT NOT NULL,
+            type TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            details TEXT NOT NULL DEFAULT '',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            tags_text TEXT NOT NULL DEFAULT '',
+            severity TEXT NOT NULL DEFAULT 'low',
+            status TEXT NOT NULL DEFAULT 'open',
+            closure_class TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            resolved_at TEXT,
+            unresolved_supersedes_json TEXT NOT NULL DEFAULT '[]'
+        );
+        CREATE TABLE trial_states (
+            checkpoint_id TEXT PRIMARY KEY,
+            agent_uuid TEXT NOT NULL REFERENCES trial_identities(agent_uuid),
+            seq INTEGER NOT NULL,
+            E REAL NOT NULL,
+            I REAL NOT NULL,
+            S REAL NOT NULL,
+            V REAL NOT NULL,
+            coherence REAL NOT NULL,
+            phi REAL NOT NULL,
+            risk_score REAL NOT NULL,
+            advisory_verdict TEXT NOT NULL,
+            complexity REAL NOT NULL,
+            core_version TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE (agent_uuid, seq)
+        );
+        PRAGMA user_version = 1;
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = TrialStore(db_path)
+    try:
+        assert SCHEMA_VERSION == 2
+        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        session = TrialSessionState()
+        bad_rt = store.sync_state(session, {"response_text": 123})
+        assert bad_rt["success"] is False
+        bad_tt = store.sync_state(session, {"task_type": ["bad"]})
+        assert bad_tt["success"] is False
+
+        res = store.sync_state(
+            session,
+            {
+                "response_text": "Milestone judgment persisted",
+                "task_type": "debugging",
+                "complexity": 0.6,
+                "response_mode": "full",
+            },
+        )
+        assert res["success"] is True
+        assert res["task_type"] == "debugging"
+
+        row = store._conn.execute(
+            "SELECT task_type, response_text FROM trial_states WHERE checkpoint_id = ?",
+            (res["checkpoint_id"],),
+        ).fetchone()
+        assert row["task_type"] == "debugging"
+        assert row["response_text"] == "Milestone judgment persisted"
     finally:
         store.close()

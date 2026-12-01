@@ -39,11 +39,27 @@ from src.portable_bundle import canonical_json, create_bundle, validate_bundle
 from src.versioning import load_version_from_file
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 PREDICTION_TTL_SECONDS = 3600.0
 MAX_SUMMARY_LEN = 1000
 MAX_DETAILS_LEN = 98304
 MAX_NOTE_LEN = 16000
+_CORE_BUNDLE_KEYS = frozenset({
+    "id",
+    "agent_id",
+    "type",
+    "summary",
+    "details",
+    "tags",
+    "severity",
+    "status",
+    "closure_class",
+    "timestamp",
+    "created_at",
+    "updated_at",
+    "resolved_at",
+    "superseded_by",
+})
 
 TRIAL_INSTRUCTIONS = (
     "UNITARES (trial mode): local single-machine SQLite record with 6 core tools. "
@@ -233,7 +249,8 @@ _CORE_SCHEMA_STATEMENTS = (
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         resolved_at TEXT,
-        unresolved_supersedes_json TEXT NOT NULL DEFAULT '[]'
+        unresolved_supersedes_json TEXT NOT NULL DEFAULT '[]',
+        extra_json TEXT NOT NULL DEFAULT '{}'
     )
     """,
     """
@@ -262,6 +279,8 @@ _CORE_SCHEMA_STATEMENTS = (
         risk_score REAL NOT NULL,
         advisory_verdict TEXT NOT NULL,
         complexity REAL NOT NULL,
+        task_type TEXT NOT NULL DEFAULT 'mixed',
+        response_text TEXT,
         core_version TEXT NOT NULL,
         created_at TEXT NOT NULL,
         UNIQUE (agent_uuid, seq)
@@ -403,6 +422,14 @@ class TrialStore:
             try:
                 for stmt in _CORE_SCHEMA_STATEMENTS:
                     conn.execute(stmt)
+                disc_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(trial_discoveries)").fetchall()}
+                if "extra_json" not in disc_cols:
+                    conn.execute("ALTER TABLE trial_discoveries ADD COLUMN extra_json TEXT NOT NULL DEFAULT '{}'")
+                state_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(trial_states)").fetchall()}
+                if "task_type" not in state_cols:
+                    conn.execute("ALTER TABLE trial_states ADD COLUMN task_type TEXT NOT NULL DEFAULT 'mixed'")
+                if "response_text" not in state_cols:
+                    conn.execute("ALTER TABLE trial_states ADD COLUMN response_text TEXT")
                 try:
                     for stmt in _FTS_SCHEMA_STATEMENTS:
                         conn.execute(stmt)
@@ -592,11 +619,11 @@ class TrialStore:
                     implicit=False,
                 )
                 self._conn.execute("COMMIT")
+                session_state.bind(agent_uuid, csid, implicit=False)
             except Exception:
                 self._rollback_quietly()
                 raise
 
-        session_state.bind(agent_uuid, csid, implicit=False)
         out = {
             "success": True,
             "agent_uuid": agent_uuid,
@@ -759,12 +786,11 @@ class TrialStore:
                     )
 
                 self._conn.execute("COMMIT")
+                if first_implicit:
+                    session_state.bind(agent_uuid, csid, implicit=True)
             except Exception:
                 self._rollback_quietly()
                 raise
-
-        if first_implicit:
-            session_state.bind(agent_uuid, csid, implicit=True)
 
         out: dict[str, Any] = {
             "success": True,
@@ -879,12 +905,11 @@ class TrialStore:
                     (effective_status, updated_details, effective_cc, now_iso, effective_resolved_at, discovery_id),
                 )
                 self._conn.execute("COMMIT")
+                if first_implicit:
+                    session_state.bind(agent_uuid, csid, implicit=True)
             except Exception:
                 self._rollback_quietly()
                 raise
-
-        if first_implicit:
-            session_state.bind(agent_uuid, csid, implicit=True)
 
         out: dict[str, Any] = {
             "success": True,
@@ -950,6 +975,9 @@ class TrialStore:
                 rec["closure_standard"] = "undeclared"
             if sup_list:
                 rec["superseded_by"] = sup_list
+            for k, v in json.loads(row["extra_json"] or "{}").items():
+                if k != "timestamp" and k not in rec:
+                    rec[k] = v
             return {"success": True, "discovery": rec}
 
         raw_limit = arguments.get("limit")
@@ -1090,6 +1118,27 @@ class TrialStore:
         if err:
             return {"success": False, "error": err}
 
+        raw_rt = arguments.get("response_text")
+        response_text: str | None = None
+        if raw_rt is not None:
+            if not isinstance(raw_rt, str):
+                return {"success": False, "error": "response_text must be a string"}
+            if len(raw_rt) > MAX_DETAILS_LEN:
+                return {"success": False, "error": f"response_text exceeds {MAX_DETAILS_LEN} characters"}
+            stripped_rt = raw_rt.strip()
+            response_text = stripped_rt if stripped_rt else None
+
+        raw_tt = arguments.get("task_type")
+        if raw_tt is None:
+            task_type = "mixed"
+        elif isinstance(raw_tt, str):
+            stripped_tt = raw_tt.strip()
+            if len(stripped_tt) > 120:
+                return {"success": False, "error": "task_type exceeds 120 characters"}
+            task_type = stripped_tt or "mixed"
+        else:
+            return {"success": False, "error": "task_type must be a string"}
+
         full = _mode_is_full(arguments)
         explicit_csid = arguments.get("client_session_id")
         now_dt = _utc_now()
@@ -1158,8 +1207,8 @@ class TrialStore:
                 self._conn.execute(
                     """
                     INSERT INTO trial_states
-                        (checkpoint_id, agent_uuid, seq, E, I, S, V, coherence, phi, risk_score, advisory_verdict, complexity, core_version, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        (checkpoint_id, agent_uuid, seq, E, I, S, V, coherence, phi, risk_score, advisory_verdict, complexity, task_type, response_text, core_version, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         checkpoint_id,
@@ -1174,6 +1223,8 @@ class TrialStore:
                         risk_score,
                         advisory_verdict,
                         complexity,
+                        task_type,
+                        response_text,
                         gc.__version__,
                         now_iso,
                     ),
@@ -1192,12 +1243,11 @@ class TrialStore:
                     )
 
                 self._conn.execute("COMMIT")
+                if first_implicit:
+                    session_state.bind(agent_uuid, csid, implicit=True)
             except Exception:
                 self._rollback_quietly()
                 raise
-
-        if first_implicit:
-            session_state.bind(agent_uuid, csid, implicit=True)
 
         out: dict[str, Any] = {
             "success": True,
@@ -1215,6 +1265,7 @@ class TrialStore:
         if prediction_id is not None:
             out["prediction_id"] = prediction_id
         if full:
+            out["task_type"] = task_type
             out["eisv"] = {
                 "E": round(float(next_state.E), 6),
                 "I": round(float(next_state.I), 6),
@@ -1328,12 +1379,11 @@ class TrialStore:
                     ),
                 )
                 self._conn.execute("COMMIT")
+                if first_implicit:
+                    session_state.bind(agent_uuid, csid, implicit=True)
             except Exception:
                 self._rollback_quietly()
                 raise
-
-        if first_implicit:
-            session_state.bind(agent_uuid, csid, implicit=True)
 
         out: dict[str, Any] = {
             "success": True,
@@ -1353,7 +1403,9 @@ class TrialStore:
         return out
 
     def _row_to_bundle_record(self, row: sqlite3.Row, superseded_by: list[str]) -> dict[str, Any]:
-        rec: dict[str, Any] = {
+        extra: dict[str, Any] = json.loads(row["extra_json"] or "{}")
+        rec: dict[str, Any] = dict(extra)
+        rec.update({
             "id": str(row["id"]),
             "agent_id": str(row["agent_uuid"]),
             "type": str(row["type"]),
@@ -1362,16 +1414,20 @@ class TrialStore:
             "tags": json.loads(row["tags_json"]),
             "severity": str(row["severity"]),
             "status": str(row["status"]),
-            "timestamp": str(row["created_at"]),
+            "timestamp": str(extra.get("timestamp", row["created_at"])),
             "created_at": str(row["created_at"]),
             "updated_at": str(row["updated_at"]),
             "resolved_at": row["resolved_at"],
-        }
+        })
         if row["closure_class"]:
             rec["closure_class"] = str(row["closure_class"])
+        else:
+            rec.pop("closure_class", None)
         all_sup = sorted(set(superseded_by) | set(json.loads(row["unresolved_supersedes_json"])))
         if all_sup:
             rec["superseded_by"] = all_sup
+        else:
+            rec.pop("superseded_by", None)
         return rec
 
     def export_bundle(self, output_dir: str | Path) -> dict[str, Any]:
@@ -1432,6 +1488,9 @@ class TrialStore:
                             if str(s).strip()
                         )
                     )
+                    extra = {k: v for k, v in rec.items() if k not in _CORE_BUNDLE_KEYS}
+                    if rec.get("timestamp") and str(rec["timestamp"]) != created_at:
+                        extra["timestamp"] = str(rec["timestamp"])
 
                     if did in existing_rows:
                         has_created = bool(rec.get("created_at") or rec.get("timestamp"))
@@ -1446,7 +1505,9 @@ class TrialStore:
                         existing_norm = self._row_to_bundle_record(
                             existing_row, existing_sup.get(did, [])
                         )
-                        incoming_norm = {
+                        cmp_timestamp = str(rec["timestamp"]) if rec.get("timestamp") else str(existing_norm["timestamp"])
+                        incoming_norm = dict(extra)
+                        incoming_norm.update({
                             "id": did,
                             "agent_id": agent_uuid,
                             "type": rtype,
@@ -1455,15 +1516,19 @@ class TrialStore:
                             "tags": tags,
                             "severity": severity,
                             "status": status,
-                            "timestamp": cmp_created,
+                            "timestamp": cmp_timestamp,
                             "created_at": cmp_created,
                             "updated_at": cmp_updated,
                             "resolved_at": resolved_at,
-                        }
+                        })
                         if closure_class:
                             incoming_norm["closure_class"] = closure_class
+                        else:
+                            incoming_norm.pop("closure_class", None)
                         if sup_list:
                             incoming_norm["superseded_by"] = sorted(sup_list)
+                        else:
+                            incoming_norm.pop("superseded_by", None)
                         if canonical_json(existing_norm) != canonical_json(incoming_norm):
                             raise ValueError(f"Conflicting content for existing discovery id '{did}'")
                         skipped_identical += 1
@@ -1474,8 +1539,8 @@ class TrialStore:
                         """
                         INSERT INTO trial_discoveries
                             (id, agent_uuid, type, summary, details, tags_json, tags_text, severity, status,
-                             closure_class, created_at, updated_at, resolved_at, unresolved_supersedes_json)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             closure_class, created_at, updated_at, resolved_at, unresolved_supersedes_json, extra_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             did,
@@ -1492,6 +1557,7 @@ class TrialStore:
                             updated_at,
                             resolved_at,
                             json.dumps(unresolved, ensure_ascii=False),
+                            canonical_json(extra),
                         ),
                     )
                     inserted += 1
