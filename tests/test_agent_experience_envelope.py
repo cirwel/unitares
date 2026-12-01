@@ -1990,7 +1990,7 @@ def test_search_envelope_counts_nested_raw_governance_payload():
 
 
 def test_store_finding_envelope_keeps_the_callers_summary_verbatim():
-    """Tool-name translation is for hints, not for the caller's own words."""
+    """Untrimmed store_finding omits echoed summary; truncated summaries stay verbatim."""
     summary = "Plugin auto-onboard labels a session; call onboard() to see it"
     payload = {
         "success": True,
@@ -2005,8 +2005,14 @@ def test_store_finding_envelope_keeps_the_callers_summary_verbatim():
 
     env = build_experience_envelope("store_finding", "knowledge", payload, {"summary": summary})
 
-    assert env["state_summary"]["summary"] == summary
+    assert "summary" not in env["state_summary"]
     assert "update_finding" in env["next_action"]
+
+    truncated_payload = {**payload, "_truncated": {"summary": True}}
+    env_truncated = build_experience_envelope(
+        "store_finding", "knowledge", truncated_payload, {"summary": summary}
+    )
+    assert env_truncated["state_summary"]["summary"] == summary
 
 
 def test_store_finding_envelope_reports_write_instead_of_empty_search():
@@ -2034,16 +2040,14 @@ def test_store_finding_envelope_reports_write_instead_of_empty_search():
         {"summary": "write envelope bug"},
     )
 
-    assert env["message"] == "Discovery stored for agent 'agent-1'"
+    assert "message" not in env
     assert env["discovery_id"] == "d-new"
     assert env["state_summary"] == {
         "type": "bug_found",
         "status": "open",
         "severity": "medium",
-        "summary": "write envelope bug",
-        "discovery_id": "d-new",
-        "message": "Discovery stored for agent 'agent-1'",
     }
+    assert "_response_size" not in env
     assert "update_finding" in env["next_action"]
     assert "No prior discoveries matched" not in env["next_action"]
     assert "raw_governance" not in env
@@ -2072,10 +2076,13 @@ def test_update_finding_envelope_reports_terminal_status_and_id():
         {"discovery_id": "d-existing", "status": "resolved"},
     )
 
-    assert env["message"] == "Discovery 'd-existing' status updated to 'resolved'"
+    assert "message" not in env
     assert env["discovery_id"] == "d-existing"
+    assert "discovery_id" not in env["state_summary"]
+    assert env["state_summary"]["summary"] == "write envelope bug"
     assert env["state_summary"]["status"] == "resolved"
     assert env["state_summary"]["resolved_at"] == "2026-08-23T01:00:00+00:00"
+    assert "_response_size" not in env
     assert "is now 'resolved'" in env["next_action"]
     # The router is not on the progressive surface; the hint names use_tool.
     assert "use_tool(tool_name='knowledge'" in env["next_action"]
@@ -2100,7 +2107,8 @@ def test_update_finding_envelope_falls_back_to_argument_discovery_id():
     )
 
     assert env["discovery_id"] == "d-existing"
-    assert env["state_summary"]["discovery_id"] == "d-existing"
+    assert "state_summary" not in env
+    assert "_response_size" not in env
     assert "was updated" in env["next_action"]
     assert "No prior discoveries matched" not in env["next_action"]
 
