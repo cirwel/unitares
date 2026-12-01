@@ -546,6 +546,10 @@ class TestAddDiscovery:
         with caplog.at_level(logging.DEBUG, logger=kg_age_module.__name__):
             await kg.add_discovery(make_discovery(discovery_id="disc-a"))
             await kg.add_discovery(make_discovery(discovery_id="disc-b"))
+            for _ in range(20):
+                if not kg._embedding_refresh_running:
+                    break
+                await asyncio.sleep(0)
 
         warnings = self._embedding_skip_records(caplog, logging.WARNING)
         assert len(warnings) == 1, [r.getMessage() for r in caplog.records]
@@ -614,6 +618,10 @@ class TestAddDiscovery:
 
         with caplog.at_level(logging.DEBUG, logger=kg_age_module.__name__):
             await kg.add_discovery(make_discovery(discovery_id="disc-s"))
+            for _ in range(20):
+                if not kg._embedding_refresh_running:
+                    break
+                await asyncio.sleep(0)
             await kg._refresh_embedding("disc-s-refresh")
 
         warnings = self._embedding_skip_records(caplog, logging.WARNING)
@@ -674,6 +682,10 @@ class TestAddDiscovery:
         with caplog.at_level(logging.DEBUG, logger=kg_age_module.__name__):
             await kg.add_discovery(make_discovery(discovery_id="disc-f1"))
             await kg.add_discovery(make_discovery(discovery_id="disc-f2"))
+            for _ in range(20):
+                if not kg._embedding_refresh_running:
+                    break
+                await asyncio.sleep(0)
 
         for did in ("disc-f1", "disc-f2"):
             recs = self._warnings_naming(caplog, did)
@@ -696,6 +708,10 @@ class TestAddDiscovery:
 
         with caplog.at_level(logging.DEBUG, logger=kg_age_module.__name__):
             await kg.add_discovery(make_discovery(discovery_id="disc-none"))
+            for _ in range(20):
+                if not kg._embedding_refresh_running:
+                    break
+                await asyncio.sleep(0)
 
         recs = self._warnings_naming(caplog, "disc-none")
         assert len(recs) == 1, [r.getMessage() for r in caplog.records]

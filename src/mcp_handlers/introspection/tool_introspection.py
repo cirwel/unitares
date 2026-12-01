@@ -148,10 +148,36 @@ def _format_lite_parameter(
         return f"{field_name} (required)"
 
     field_type = _resolve_json_schema_type(field_info)
+    # A Literal field is an enum: without its values a caller can only learn
+    # the set from a PARAMETER_ERROR round trip (2026-11-28 Grok dogfood:
+    # task_type read "string (default: mixed)", and "investigation" was refused).
+    enum_values = _resolve_json_schema_enum(field_info)
+    if enum_values:
+        field_type = "|".join(str(value) for value in enum_values)
     default = field_info.get("default")
     if default is not None:
         return f"{field_name}: {field_type} (default: {default})"
     return f"{field_name}: {field_type}"
+
+
+def _resolve_json_schema_enum(field_info: Dict[str, Any]) -> list[Any]:
+    """The allowed values of an enum field, or [] when it is not one.
+
+    Pydantic renders ``Literal[...]`` as a top-level ``enum`` and
+    ``Optional[Literal[...]]`` as an ``anyOf`` whose non-null variant holds
+    the ``enum`` (a single-value Literal is a ``const``).
+    """
+    variants = [field_info]
+    any_of = field_info.get("anyOf")
+    if isinstance(any_of, list):
+        variants.extend(v for v in any_of if isinstance(v, dict))
+    values: list[Any] = []
+    for variant in variants:
+        if isinstance(variant.get("enum"), list):
+            values.extend(variant["enum"])
+        elif "const" in variant and variant.get("type") != "null":
+            values.append(variant["const"])
+    return [value for value in values if value is not None]
 
 def _not_advertised_summary(tools_list, mode: str) -> dict:
     """Explain capabilities omitted from the initial advertisement."""
@@ -295,7 +321,9 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         get_interface_contract_summary,
         get_public_tool_definitions,
     )
-    from src.tool_modes import TOOL_MODE, TOOL_TIERS
+    from src.tool_mode_listing import effective_tool_mode
+    from src.tool_modes import TOOL_TIERS
+    active_tool_mode = effective_tool_mode()
     interface_contract = get_interface_contract_summary()
 
     # list_tools is the complete capability index even when the initial MCP
@@ -305,7 +333,7 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         public_definitions = list(
             get_public_tool_definitions("full", include_unmounted=True)
         )
-        directly_advertised = list(get_public_tool_definitions(TOOL_MODE))
+        directly_advertised = list(get_public_tool_definitions(active_tool_mode))
     except Exception:
         public_definitions = []
         directly_advertised = []
@@ -512,7 +540,7 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             # The tip names lite explicitly, so it holds on both.
             "tip": "describe_tool(tool_name=..., lite=true) for parameters (action=... on a router); lite=false for the full schema; use_tool(tool_name=..., arguments={...}) when the capability is absent from the initial tools/list",
             "advertisement": {
-                "mode": TOOL_MODE,
+                "mode": active_tool_mode,
                 "direct_count": len(advertised_names or lite_tools),
                 "full_mode_env": "UNITARES_TOOL_ADVERTISEMENT=full",
             },
@@ -628,7 +656,7 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         "server_version": mcp_server.SERVER_VERSION,
         "interface_contract": interface_contract,
         "tools": tools_list,
-        "not_advertised": _not_advertised_summary(tools_list, TOOL_MODE),
+        "not_advertised": _not_advertised_summary(tools_list, active_tool_mode),
         "tiers": {
             "essential": list(TOOL_TIERS["essential"]),
             "common": list(TOOL_TIERS["common"]),

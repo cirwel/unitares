@@ -180,9 +180,12 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
     assert Map.keys(profiles) |> Enum.sort() ==
              Enum.sort(["dialectic.reviewer", @build | Map.keys(@clients) ++ @council])
 
+    for {_name, profile} <- profiles do
+      assert profile.lease == false
+    end
+
     for {name, profile} <- profiles, not String.starts_with?(name, "dialectic.") do
       assert profile.lineage == if(name == @build, do: "caller", else: "none")
-      assert profile.lease == false
       assert profile.env.secrets == %{}
     end
   end
@@ -337,6 +340,8 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
           "profile" => "dialectic.reviewer",
           "vars" => %{"DIALECTIC_SESSION_ID" => "0123456789abcdef"}
         })
+
+      assert prepared.spec.lease == false
 
       assert {:error, :profile_unconfigured, _} =
                Profiles.admit(name, "dialectic.reviewer", prepared.revision, "ex-1")

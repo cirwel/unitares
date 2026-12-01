@@ -34,6 +34,12 @@ _STRING_FIELDS: dict[str, tuple[str, ...]] = {
     "task_type": ("task_type",),
     "parent_agent_id": ("parent_agent_id",),
     "spawn_reason": ("spawn_reason",),
+    # Where in the caller's process the write ran. A subagent's tool calls
+    # carry the driver's session and identity, so a row a subagent wrote
+    # names the driver; these say a subagent of this type ran it, and its
+    # runtime_provenance then names the subagent's model, not the driver's.
+    "execution_scope": ("execution_scope",),
+    "subagent_type": ("subagent_type",),
 }
 
 _ALIAS_TO_STRING_FIELD = {
@@ -455,9 +461,9 @@ def _merge_request_context_defaults(context: dict[str, Any]) -> None:
 
         # Same precedence as build_runtime_provenance: a transport-declared
         # harness wins over a request-body claim, which wins over the UA hint.
-        # Writes that skip the runtime envelope (knowledge store/note) would
-        # otherwise file a header-declared harness under its UA or a
-        # provider-shaped body value.
+        # A write that builds no runtime envelope would otherwise file a
+        # header-declared harness under its UA or a provider-shaped body
+        # value. (Knowledge store and note build one since #3454.)
         # The header passes the envelope's sanitizer first: a rejected value
         # (oversized, URL, credential-shaped) must neither persist nor displace
         # a body claim.
