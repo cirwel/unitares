@@ -4451,10 +4451,24 @@ def review_with_fallback(args, pr: int, key: str, preferred: str) -> int:
     return UNREVIEWED
 
 
+def review_out_dir(key: str, reviewer: str) -> Path:
+    """Where one reviewer's run on ``key`` keeps its files.
+
+    Antigravity lanes run different models (so different families) under one
+    reviewer name, and the family locks let them run on the same diff at once.
+    Each model gets its own directory: a shared last-message.txt would let one
+    lane read the other's answer and record it as its own family's review.
+    """
+    lane = reviewer
+    if reviewer == "antigravity":
+        lane = "antigravity-" + re.sub(r"[^A-Za-z0-9._-]", "_", agy_model_name())
+    return Path(CACHE_DIR) / key / lane
+
+
 @_with_agy_model
 def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
     require_open(pr)
-    out_dir = Path(CACHE_DIR) / key / reviewer
+    out_dir = review_out_dir(key, reviewer)
     out_dir.mkdir(parents=True, exist_ok=True)
     diff_path = (out_dir / "diff.txt").resolve()
     review_run_id = getattr(args, "_review_run_id", None) or uuid.uuid4().hex  # every actual invocation is a distinct review run

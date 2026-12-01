@@ -6941,3 +6941,19 @@ def test_advisory_count_ignores_a_review_cycle_grant(repo, monkeypatch, capsys):
     args = SimpleNamespace(reviewer=None, budget=30, fresh=True, review_cycle_grant="123")
     assert rg.cmd_review(args) == 0
     assert ran and "--review-cycle-grant is ignored" in capsys.readouterr().out
+
+
+def test_concurrent_agy_lanes_keep_separate_output_dirs():
+    # Family locks let two agy lanes review one diff at once. A shared
+    # last-message.txt would let one lane record the other's answer as its
+    # own family's review, so each model gets its own directory.
+    key = "k" * 64
+    dirs = set()
+    for model in (rg.AGY_FAMILY_MODELS["google"], rg.AGY_FAMILY_MODELS["openai"]):
+        with rg._agy_model(model):
+            dirs.add(rg.review_out_dir(key, "antigravity"))
+    assert len(dirs) == 2
+    for d in dirs:
+        assert d.parent == Path(rg.CACHE_DIR) / key
+        assert "/" not in d.name and d.name.startswith("antigravity-")
+    assert rg.review_out_dir(key, "codex") == Path(rg.CACHE_DIR) / key / "codex"
