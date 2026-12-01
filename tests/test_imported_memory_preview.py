@@ -47,7 +47,8 @@ def test_sync_metadata_update_does_not_claim_reverification():
     document.updated_at = datetime.now(timezone.utc).isoformat()
     item = {'id': document.id}
     annotate_imported_read(item, document)
-    assert item['imported_memory'] == {'trust': 'unreviewed', 'age_basis': 'created_at', 'age_days': 12}
+    assert item['imported_memory'] == {'trust': 'unreviewed', 'age_basis': 'created_at', 'age_days': 12,
+                                       'record_created_on': document.timestamp[:10]}
 
 
 def test_markers_survive_first_and_additional_digest_rows():
@@ -68,3 +69,11 @@ def test_invalid_date_stays_unknown():
     item = {}
     annotate_imported_read(item, document)
     assert item['imported_memory']['age_days'] is None
+
+
+def test_import_creation_uses_utc_calendar_date():
+    document = row("body")
+    document.timestamp = "2025-07-01T00:05:00+02:00"
+    item = {}
+    annotate_imported_read(item, document)
+    assert item["imported_memory"]["record_created_on"] == "2025-06-30"

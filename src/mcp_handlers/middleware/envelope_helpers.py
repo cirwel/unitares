@@ -100,6 +100,12 @@ _MEMORY_SUMMARY_PREVIEW_CHARS = 240
 _MEMORY_BY_LABEL_CHARS = 64
 
 
+# The longest writer line knowledge/writer_line.py composes (WRITER_LINE_MAX,
+# pinned equal by tests/test_kg_writer_line.py). Kept here so the envelope
+# does not import the knowledge handlers.
+_MEMORY_WRITER_LINE_CHARS = 159
+
+
 _MEMORY_TAG_LIMIT = 5
 
 
@@ -125,6 +131,11 @@ _SEARCH_MORE_BUDGET_BYTES = 2_000
 
 
 _SEARCH_MORE_SUMMARY_CHARS = 100
+
+
+# A more_results row's writer label. Auto-minted labels run ~25 characters
+# (harness#uuid8); a longer claimed label is cut and ends in an ellipsis.
+_SEARCH_MORE_BY_CHARS = 40
 
 
 _START_SESSION_BUDGET_BYTES = 1_350
@@ -1206,7 +1217,16 @@ def _reflection(source_payload: Dict[str, Any]) -> Optional[str]:
 _UNKNOWN_WRITER = "unknown"
 
 
-_DIGEST_ATTRIBUTION_KEYS = ("by", "by_truncated", "agent_id")
+_DIGEST_ATTRIBUTION_KEYS = ("by", "by_truncated", "writer", "agent_id")
+# What a digest keeps when its whole attribution does not fit, most complete
+# first. The readable parts outlast the identity: a reader can tell writers
+# apart by label and writer line, and the label usually carries the UUID
+# prefix; the full identity is one details read away.
+_DIGEST_ATTRIBUTION_FALLBACKS = (
+    ("by", "by_truncated", "writer"),
+    ("by", "by_truncated"),
+    ("agent_id",),
+)
 
 
 def _summary_preview(summary: str, limit: int) -> tuple[str, bool]:
@@ -2159,6 +2179,7 @@ def _truncate_search_projection(
                 "status",
                 "superseded_by",
                 "last_activity_days",
+                "last_written_on",
                 "imported_memory",
                 "closure_class",
                 "closure_standard",
@@ -2191,7 +2212,8 @@ def _restore_digest_attribution(
     envelope: Dict[str, Any], set_aside: List[Dict[str, Any]], wire_bytes
 ) -> None:
     """Give each surviving digest back as much attribution as fits, in rank
-    order: label and identity, else the identity alone, else neither.
+    order: all of it, else label and writer line, else the label, else the
+    identity alone, else none (_DIGEST_ATTRIBUTION_FALLBACKS).
 
     First without the withheld-marker: if everything fits, no marker is
     needed and its room is not taken from attribution. If something must be
@@ -2225,8 +2247,11 @@ def _restore_digest_attribution(
         for item, snap in zip(suggestions, set_aside):
             if not snap or not isinstance(item, dict):
                 continue
-            identity = {"agent_id": snap["agent_id"]} if "agent_id" in snap else {}
-            for attempt in (snap, identity):
+            attempts = [snap] + [
+                {key: snap[key] for key in keys if key in snap}
+                for keys in _DIGEST_ATTRIBUTION_FALLBACKS
+            ]
+            for attempt in attempts:
                 if not attempt:
                     continue
                 item.update(attempt)

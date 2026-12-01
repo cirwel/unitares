@@ -77,13 +77,13 @@ veto by removing the label.
   `2026-11-18T17:35:13.386619+00:00`), so a rule that parks a PR for the
   operator to read parks it for good; #3222 stayed a draft for 13 days while
   each reviewer repeated that it was reserved.
-- A PR that records an operator decision also carries it to the open issues it
-  touches. Before readiness, the owner lists in the PR body each open issue the
-  decision parks, supersedes or unblocks, and posts a short note on each one
-  that links the PR and states the new status and what would reopen it. A
-  decision recorded only in a document leaves those issues reading as live
-  work: the 2026-11-18 EISV maths freeze (#3297) parked #2818 and #2610, and
-  neither said so until a later session was asked to look. If the decision
+- A PR that records an operator decision or priority-shifting advisory also
+  carries it to the open issues it touches. Before readiness, the owner lists in
+  the PR body each open issue it parks, supersedes or unblocks, and posts a short
+  note on each one that links the PR and states the new status and what would
+  reopen it. A change recorded only in a document leaves those issues reading as
+  live work: the 2026-11-18 `SH1` stability advisory (#3297) parked #2818 and
+  #2610, and neither said so until a later session was asked to look. If it
   touches no open issue, the PR body says that.
 - End an agent-authored PR body with the provenance signature described in the
   shared global contract: `Model: <actual model identifier>` followed by
@@ -1102,9 +1102,14 @@ Draft PRs cannot be queued, so mark ready first.
 - **Failed checks.** A queued PR whose checks failed on an up-to-date head
   gets its failed Actions jobs re-run once, marked by the `merge-retried`
   label (applied before the re-run, removed again if nothing started); after
-  that it is skipped until someone removes `merge-retried`. A failure on a
-  stale head is simply armed, since GitHub re-runs everything on update. A
-  check parked for approval (`ACTION_REQUIRED`) is never re-run.
+  that it is skipped until someone removes `merge-retried`. Once checks pass on
+  that head, or when the PR advances past a head where the queue applied or
+  observed `merge-retried`, the queue clears the stale `merge-retried` marker
+  automatically. A failure on a stale (`BEHIND`) head without an active retry on
+  that head is simply updated onto `master` and re-run, whereas a PR carrying
+  `merge-retried` whose checks are still failing stays skipped across
+  subsequent base moves until fixed and unlabelled. A check parked for approval
+  (`ACTION_REQUIRED`) is never re-run.
 - **The slot, and who arms.** The queue owns arming. Any arm it did not
   make is disarmed on the next tick, with a notice on the PR, and its label
   stays, so the queue arms it in turn. The one exception is an arm on a PR
