@@ -4274,6 +4274,7 @@ def test_the_notice_says_when_no_provider_is_eligible(monkeypatch, capsys):
 
 def test_the_notice_offers_agy_running_the_missing_familys_model(monkeypatch, capsys):
     """Codex out (no openai provider left): agy running GPT-OSS still reads as openai."""
+    monkeypatch.setitem(rg.AGY_FAMILY_MODELS, "openai", "gpt-oss-120b-medium")
     _second_family_env(monkeypatch, changed=["src/oauth_provider.py"], families={"google"},
                        candidates=("claude", "antigravity"), authors=("anthropic",))
     monkeypatch.setattr(rg, "second_family_candidates", lambda *a, **k: [])
@@ -4285,6 +4286,7 @@ def test_the_notice_offers_agy_running_the_missing_familys_model(monkeypatch, ca
 
 
 def test_agy_family_lanes_skip_authors_passed_and_cooling_models(monkeypatch):
+    monkeypatch.setitem(rg.AGY_FAMILY_MODELS, "openai", "gpt-oss-120b-medium")
     monkeypatch.setattr(rg, "reviewer_candidates", lambda branch: ["antigravity"])
     monkeypatch.setattr(rg, "provider_cooldown", lambda p: None)
     assert rg.agy_family_lanes("b", {"google"}, {"anthropic"}, [], "k") == ["gpt-oss-120b-medium"]
@@ -4308,6 +4310,7 @@ def test_agy_family_models_each_count_as_their_family():
 
 def test_sweep_supplies_a_missing_family_through_agy_when_its_provider_is_out(monkeypatch, tmp_path):
     monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
+    monkeypatch.setitem(rg.AGY_FAMILY_MODELS, "openai", "gpt-oss-120b-medium")
     pr = _pr(3)
     pr["headRefName"] = "claude/x"
     pr["body"] = _signed("claude-opus-5-5")
@@ -4350,6 +4353,7 @@ def test_sweep_moves_past_a_pr_the_cycle_budget_holds(monkeypatch, tmp_path, cap
     posts nothing, so stopping there would pick the same PR on every run and
     never reach the next one. The child says so with BUDGET_HELD instead."""
     monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
+    monkeypatch.setitem(rg.AGY_FAMILY_MODELS, "openai", "gpt-oss-120b-medium")
     prs = []
     for n in (3, 4):
         pr = _pr(n)
@@ -6949,7 +6953,7 @@ def test_concurrent_agy_lanes_keep_separate_output_dirs():
     # own family's review, so each model gets its own directory.
     key = "k" * 64
     dirs = set()
-    for model in (rg.AGY_FAMILY_MODELS["google"], rg.AGY_FAMILY_MODELS["openai"]):
+    for model in (rg.AGY_FAMILY_MODELS["google"], rg.AGY_FAMILY_MODELS["anthropic"]):
         with rg._agy_model(model):
             dirs.add(rg.review_out_dir(key, "antigravity"))
     assert len(dirs) == 2
@@ -6957,3 +6961,119 @@ def test_concurrent_agy_lanes_keep_separate_output_dirs():
         assert d.parent == Path(rg.CACHE_DIR) / key
         assert "/" not in d.name and d.name.startswith("antigravity-")
     assert rg.review_out_dir(key, "codex") == Path(rg.CACHE_DIR) / key / "codex"
+
+
+def test_agy_google_invalid_model_falls_back_to_default_and_records_default(monkeypatch, tmp_path):
+    monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
+    invalid_json = json.dumps({
+        "conversation_id": "",
+        "status": "ERROR",
+        "response": "",
+        "error": 'invalid model selection (--model "gemini-4-neon-high" --effort ""): model gemini-4-neon-high is not recognized as a known model',
+    }) + "\n"
+    denied_json = json.dumps({
+        "conversation_id": "conv-fallback",
+        "status": "SUCCESS",
+        "response": "",
+        "denied_actions": ["run_command"],
+    }) + "\n"
+    complete_json = json.dumps({
+        "conversation_id": "conv-fallback",
+        "status": "SUCCESS",
+        "response": "Examined diff.patch and all callers cleanly.\nVERDICT: CLEAN\n",
+    }) + "\n"
+    calls = _fake_agy(monkeypatch, [
+        (invalid_json, 'error: invalid model selection (--model "gemini-4-neon-high" --effort "")\n'),
+        denied_json,
+        complete_json,
+    ])
+    text, note = rg.run_reviewer("antigravity", "PROMPT", tmp_path, 30)
+    assert note == "exit 0"
+    assert rg.parse_verdict(text) == ("CLEAN", 0)
+    assert len(calls) == 3
+    assert ["--model", "gemini-4-neon-high"] == calls[0]["cmd"][-2:]
+    assert "--model" not in calls[1]["cmd"]
+    assert "--model" not in calls[2]["cmd"] and "--conversation" in calls[2]["cmd"]
+    assert rg._effective_agy_model(tmp_path) == "default"
+    rec = rg.Record("k", "CLEAN", 0, False, "antigravity",
+                    model=rg.marker_model(rg._effective_agy_model(tmp_path)))
+    assert rg.record_family(rec) == "google"
+
+
+def test_agy_non_google_invalid_model_never_falls_back_and_cools_down_only_that_model(monkeypatch, tmp_path):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", "claude-opus-5-5-high")
+    monkeypatch.setattr(rg, "provider_state_path", lambda r: tmp_path / f"{r}.json")
+    invalid_json = json.dumps({
+        "conversation_id": "",
+        "status": "ERROR",
+        "response": "",
+        "error": 'invalid model selection (--model "claude-opus-5-5-high" --effort ""): model claude-opus-5-5-high is not recognized as a known model',
+    }) + "\n"
+    calls = _fake_agy(monkeypatch, [
+        (invalid_json, 'error: invalid model selection (--model "claude-opus-5-5-high")\n'),
+    ])
+    text, note = rg.run_reviewer("antigravity", "PROMPT", tmp_path, 30)
+    assert len(calls) == 1  # never silently falls back to Gemini default
+    assert "invalid model selection" in text
+    rg.remember_unavailable("antigravity", text, note)
+    assert rg.provider_cooldown("antigravity") == "invalid_model"
+    monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
+    assert rg.provider_cooldown("antigravity") is None
+
+
+def test_agy_success_quoting_invalid_model_error_does_not_fall_back(monkeypatch, tmp_path):
+    monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
+    review_json = json.dumps({
+        "conversation_id": "conv-ok",
+        "status": "SUCCESS",
+        "response": 'Checked handling of `invalid model selection (--model "gemini-4-argon-high")`.\nVERDICT: CLEAN\n',
+    }) + "\n"
+    calls = _fake_agy(monkeypatch, [review_json])
+    text, note = rg.run_reviewer("antigravity", "PROMPT", tmp_path, 30)
+    assert note == "exit 0"
+    assert len(calls) == 1
+    assert rg._effective_agy_model(tmp_path) == rg.AGY_DEFAULT_MODEL
+    assert rg.parse_verdict(text) == ("CLEAN", 0)
+
+
+def test_agy_fallback_log_scoping_does_not_leak_initial_invalid_model_into_cooldown(monkeypatch, tmp_path):
+    monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
+    monkeypatch.setattr(rg, "provider_state_path", lambda r: tmp_path / f"{r}.json")
+    invalid_err = 'error: invalid model selection (--model "gemini-4-neon-high" --effort "")\n'
+
+    # Case 1: post-fallback failure is generic ("unexpected EOF") -> no invalid_model cooldown.
+    _fake_agy(monkeypatch, [
+        ("", invalid_err),
+        ("", "unexpected EOF\n"),
+    ])
+    text, note = rg.run_reviewer("antigravity", "PROMPT", tmp_path, 30)
+    assert "unexpected EOF" in text and "invalid model selection" not in text
+    rg.remember_unavailable("antigravity", text, note)
+    assert rg.provider_cooldown("antigravity") is None
+
+    # Case 2: post-fallback failure is quota -> cooldown records quota, not invalid_model.
+    _fake_agy(monkeypatch, [
+        ("", invalid_err),
+        ("", 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","retryable":true}\n'),
+    ])
+    text2, note2 = rg.run_reviewer("antigravity", "PROMPT", tmp_path, 30)
+    assert "RESOURCE_EXHAUSTED" in text2
+    rg.remember_unavailable("antigravity", text2, note2)
+    assert rg.provider_cooldown("antigravity") == "quota"
+
+
+def test_agy_family_models_omits_retired_gpt_oss_pin():
+    assert "openai" not in rg.AGY_FAMILY_MODELS
+    assert "anthropic" in rg.AGY_FAMILY_MODELS
+    assert "google" in rg.AGY_FAMILY_MODELS
+
+
+def test_failed_runs_counts_default_fallback_failures_against_google_agy_only(monkeypatch):
+    monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
+    rec = rg.Record("k", "FAILED", 0, False, "antigravity", model="default")
+    comments = [{"user": {"login": "unitares-review[bot]", "type": "Bot"},
+                 "body": rg.render_body(rec, "FAILED (exit 2)", "boom")}]
+    monkeypatch.setattr(rg, "trusted_review_comment", lambda c: True)
+    assert rg.failed_runs(comments, "k", "antigravity") == 1
+    with rg._agy_model("claude-opus-5-5-high"):
+        assert rg.failed_runs(comments, "k", "antigravity") == 0

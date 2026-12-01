@@ -796,14 +796,17 @@ mode in `agy` 1.2.11). The default model is Gemini 4 Neon (High);
 `--agy-model <model>` or `REVIEW_AGY_MODEL` overrides it (`default` leaves the
 choice to `agy`), including Claude models served by `agy` (such as
 `claude-opus-5-5-high` or `claude-sonnet-5-5-high`, which record and count as
-Anthropic-family reviews). Antigravity quota cooldowns and per-diff retry
-counts are tracked per `agy` model rather than locking out all `agy` models
-when one hits its quota. Because of that, a family whose own provider is out
-can still be supplied through `agy`: once a sensitive diff has a passing
-review and still lacks a family that no other provider can run, the
-second-family notice offers, and the review sweep runs, `agy` with that
-family's model from `AGY_FAMILY_MODELS` in `review_gate.py`
-(`gpt-oss-120b-medium` for OpenAI while Codex is down). The first review still
+Anthropic-family reviews). Antigravity quota and `invalid_model` cooldowns and
+per-diff retry counts are tracked per `agy` model rather than locking out all
+`agy` models when one hits its quota or is retired. If `agy` rejects a pinned
+Google-family model (such as `gemini-4-neon-high`) as unrecognized, `review_gate.py`
+retries once without `--model` (`default`, recorded as `model=default` so family
+provenance stays Google) instead of failing hard; non-Google `agy` models never
+fall back to `default` and instead cool down per model (`invalid_model`). Because
+cooldowns are per model, a missing family whose own provider is out can still be
+supplied through `agy` when configured in `AGY_FAMILY_MODELS` (`claude-opus-5-5-high`
+for Anthropic, `AGY_DEFAULT_MODEL` for Google; `gpt-oss-120b-medium` was removed
+from `agy models` on 2026-11-30). The first review still
 comes from the configured providers. The author's families are never offered,
 a cooling or exhausted lane model is skipped, and a lane the sweep starts
 honours a cooldown that lands after it was chosen. A pass that the full-review
