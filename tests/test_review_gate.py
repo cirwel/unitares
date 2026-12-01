@@ -1257,6 +1257,15 @@ def test_agent_writes_fail_closed_when_the_lookup_fails(monkeypatch, stderr):
         _REAL_REQUIRE_AGENT_CREDENTIAL()
 
 
+def test_agent_credential_refusal_names_the_hosted_session_routes(monkeypatch):
+    _user_lookup(monkeypatch, 0, '{"type": "User", "login": "someone"}')
+    with pytest.raises(SystemExit) as exc:
+        _REAL_REQUIRE_AGENT_CREDENTIAL()
+    message = str(exc.value)
+    assert "record --emit" in message and "dispose --emit" in message
+    assert "review-requested" in message
+
+
 def test_record_post_checks_the_credential_but_a_waiver_does_not(monkeypatch):
     checked, launched = [], []
     monkeypatch.setattr(rg, "require_agent_credential", lambda: checked.append(True))
@@ -3211,7 +3220,7 @@ def test_instruction_bearing_names_are_defused(repo):
 
 def test_agy_model_defaults_to_available_gemini_and_is_overridable(monkeypatch):
     monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
-    assert rg.agy_model_args() == ["--model", "gemini-4-argon-high"]
+    assert rg.agy_model_args() == ["--model", "gemini-4-neon-high"]
     assert rg.provider_family("antigravity") == "google"
     monkeypatch.setenv("REVIEW_AGY_MODEL", "claude-opus-5-5-high")
     assert rg.agy_model_args() == ["--model", "claude-opus-5-5-high"]
@@ -6476,9 +6485,9 @@ def test_agy_quota_cooldown_is_scoped_per_model_while_auth_is_provider_wide(monk
 def test_agy_failed_runs_are_counted_per_model(monkeypatch):
     k = "k" * 64
     comments = [
-        _comment(full_record(k, "FAILED", 0, False, "antigravity", model="gemini-4-argon-high")),
-        _comment(full_record(k, "FAILED", 0, False, "antigravity", model="gemini-4-argon-high")),
-        _comment(full_record(k, "FAILED", 0, False, "antigravity", model="gemini-4-argon-high")),
+        _comment(full_record(k, "FAILED", 0, False, "antigravity", model="gemini-4-neon-high")),
+        _comment(full_record(k, "FAILED", 0, False, "antigravity", model="gemini-4-neon-high")),
+        _comment(full_record(k, "FAILED", 0, False, "antigravity", model="gemini-4-neon-high")),
     ]
     monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
     assert rg.failed_runs(comments, k, "antigravity") == 3
@@ -6533,8 +6542,13 @@ def test_second_family_pass_judges_printed_candidates_without_one_shot_agy_model
 def test_malformed_cooldown_state_never_raises(monkeypatch, tmp_path):
     path = tmp_path / "antigravity.json"
     monkeypatch.setattr(rg, "provider_state_path", lambda r: path)
-    for bad in ("null", "[]", "1", '{"retry_after": "bad"}', '{"models": {"gemini-4-argon-high": "bad"}}',
-                '{"models": {"gemini-4-argon-high": {"retry_after": null, "reason": "quota"}}}'):
+    # Keyed by the default model, with any override cleared, so the per-model
+    # entries are the ones provider_cooldown actually reads.
+    monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
+    model = rg.AGY_DEFAULT_MODEL
+    for bad in ("null", "[]", "1", '{"retry_after": "bad"}',
+                '{"models": {"%s": "bad"}}' % model,
+                '{"models": {"%s": {"retry_after": null, "reason": "quota"}}}' % model):
         path.write_text(bad)
         assert rg.provider_cooldown("antigravity") is None
         rg.clear_provider_cooldown("antigravity")

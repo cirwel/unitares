@@ -59,6 +59,7 @@ additions merge cleanly. -->
 | `UNITARES_CALIBRATION_STATE` | `None (no reader fallback)` | — | src/calibration.py |
 | `UNITARES_CALL_MODEL_TIMEOUT` | `None (no reader fallback)` | Wall-clock budget for one call_model round-trip | src/mcp_handlers/support/model_inference.py |
 | `UNITARES_CHECKIN_EXCERPT_CHARS` | `''` | Characters kept per check-in (UNITARES_CHECKIN_EXCERPT_CHARS) | src/report_excerpt.py |
+| `UNITARES_CIRS_RESONANCE_BUFFER` | `'0'` | Return whether check-in updates write resonance transitions into the in-memory buffer | src/mcp_handlers/cirs/hooks.py |
 | `UNITARES_CLASS_CALIBRATION` | `''` | Merge a deployment-local per-class calibration overlay into the class-keyed dicts, if ``UNITARES_CLASS_CALIBRATION`` names a JSON file | config/governance_config.py |
 | `UNITARES_CLAUDE_CLI` | varies: `None (no reader fallback)` (src/mcp_handlers/dialectic/orchestrator_dispatch.py); `''` (src/mcp_handlers/support/host_adapter.py) | Return the operator-pinned CLI path for a known adapter, if any | src/mcp_handlers/dialectic/orchestrator_dispatch.py, src/mcp_handlers/support/host_adapter.py |
 | `UNITARES_CODEX_APP_SERVER_INSTRUMENTATION` | `'1'` | Whether Codex consults use model-aware app-server before exec fallback. | src/mcp_handlers/support/host_adapter.py |
@@ -108,7 +109,8 @@ additions merge cleanly. -->
 | `UNITARES_DOCTOR_ANCHOR` | `str(Path.home() / '.unitares' / 'anchors' / 'doctor.json')` | — | agents/common/findings.py |
 | `UNITARES_DROP_CONTINUITY_E_BLEND` | `'1'` | Return True when ``continuity_E_input`` is dropped from behavioral E | src/behavioral_sensor.py |
 | `UNITARES_DROP_UNIQUE_TOOLS_I_BLEND` | `'1'` | Return True when ``unique_tools_ratio`` is dropped from behavioral I | src/behavioral_sensor.py |
-| `UNITARES_EMBEDDING_MODEL` | varies: `'minilm'` (src/embeddings.py:49); `''` (src/embeddings.py:249) | Return the normalized `UNITARES_EMBEDDING_MODEL` value | src/embeddings.py |
+| `UNITARES_EMBEDDING_DEVICE` | `''` | read by _load_model() | src/embeddings.py |
+| `UNITARES_EMBEDDING_MODEL` | varies: `'minilm'` (src/embeddings.py:49); `''` (src/embeddings.py:266) | Return the normalized `UNITARES_EMBEDDING_MODEL` value | src/embeddings.py |
 | `UNITARES_ENABLE_AUTO_AGENT_ARCHIVAL` | `''` | Return whether automated agent archival may mutate lifecycle state | src/agent_lifecycle.py |
 | `UNITARES_ENABLE_GRAPH_EXPANSION` | varies: `None (no reader fallback)` (src/retrieval.py:79); `False` (src/retrieval.py:89) | True when related-finding expansion should run | src/retrieval.py |
 | `UNITARES_ENABLE_HYBRID` | `False` | True when hybrid RRF retrieval should run | src/retrieval.py |
@@ -145,13 +147,15 @@ additions merge cleanly. -->
 | `UNITARES_IDENTITY_ANCHOR_RECOVERY` | `'1'` | Whether pre-mint anchor/pin recovery runs (UNITARES_IDENTITY_ANCHOR_RECOVERY) | src/mcp_handlers/identity/session.py |
 | `UNITARES_IDENTITY_ANCHOR_TTL` | `''` | Anchor TTL in seconds (UNITARES_IDENTITY_ANCHOR_TTL) | src/mcp_handlers/identity/session.py |
 | `UNITARES_IDENTITY_STRICT` | varies: `'strict'` (config/governance_config.py:1660); `IDENTITY_STRICT_MODE` (config/governance_config.py:1669) | Runtime accessor — respects env changes set after module load | config/governance_config.py |
+| `UNITARES_IMAGE_BUILD_SHA` | `''` | Best-effort short commit SHA of the running build (``git rev-parse``) | src/versioning.py |
 | `UNITARES_INCLUDE_API_KEY_IN_RESPONSES` | `None (no reader fallback)` | Include onboarding guidance, API key hints, welcome message. | src/mcp_handlers/updates/enrichments.py |
 | `UNITARES_INFERENCE_HOSTS_FILE` | `None (no reader fallback)` | Load the operator's inference hosts file, or the shipped defaults when none is named | src/inference_config.py |
 | `UNITARES_INTEGRATOR` | `'rk4'` | Returns the ODE integration method | governance_core/parameters.py |
 | `UNITARES_IPUA_PIN_CHECK` | varies: `'strict'` (config/governance_config.py:1782); `IPUA_PIN_CHECK_MODE` (config/governance_config.py:1793) | Runtime accessor — respects env changes set after module load | config/governance_config.py |
 | `UNITARES_I_DYNAMICS` | `'linear'` | Returns the I-channel dynamics mode | governance_core/parameters.py |
+| `UNITARES_KG_FTS_FALLBACK_TIMEOUT_S` | `'0.5'` | — | src/mcp_handlers/updates/enrichment_helpers.py |
 | `UNITARES_KG_PROACTIVE_EVERY` | `'0'` | Add a cadence gate to explicit check-in KG recall; never enable it alone | src/mcp_handlers/updates/enrichment_helpers.py |
-| `UNITARES_KG_SEARCH_TIMEOUT_S` | `'0.25'` | — | src/mcp_handlers/updates/enrichment_helpers.py |
+| `UNITARES_KG_SEARCH_TIMEOUT_S` | `'1.0'` | — | src/mcp_handlers/updates/enrichment_helpers.py |
 | `UNITARES_KG_SYNTHESIS_INTERVAL_HOURS` | `str(DEFAULT_INTERVAL_HOURS)` | Hours between scheduled synthesis cycles; a non-positive value falls back to the default. | src/kg_synthesis_schedule.py |
 | `UNITARES_KG_SYNTHESIS_SCHEDULE` | `DEFAULT_MODE` | Scheduled synthesis mode | src/kg_synthesis_schedule.py |
 | `UNITARES_KNOWLEDGE_BACKEND` | `'auto'` | Get global knowledge graph instance (singleton) | src/knowledge_graph.py |

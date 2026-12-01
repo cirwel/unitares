@@ -37,7 +37,10 @@ defmodule AgentOrchestrator.AgentRunner.LeaseGovernance do
   @owner_pid_var "UNITARES_ORCHESTRATED_OWNER_PID"
   @lineage_parent_var "UNITARES_PARENT_AGENT_ID"
   @lineage_reason_var "UNITARES_SPAWN_REASON"
-  @default_spawn_reason "subagent"
+  # Separate OS processes spawned by AgentRunner use "dispatch", not "subagent":
+  # governance-plugin hooks treat "subagent" as an in-process helper and skip
+  # persisting its minted binding to the child's slot cache.
+  @default_spawn_reason "dispatch"
 
   # Standing orchestrator credentials that may sit in the daemon's OS env.
   # Never leak them into spawned child processes by inheritance; only an

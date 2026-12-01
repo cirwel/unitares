@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import math
 from pathlib import Path
 from numbers import Real
 from typing import Any, Dict, Optional
@@ -111,6 +112,22 @@ def _build_eisv_semantics(metrics: Dict[str, Any], monitor: Any) -> Dict[str, An
                         for key, value in zip("EIS", beh.obs_history[-1])
                     }
                     if getattr(beh, "obs_history", None)
+                    else None
+                ),
+                "innovation": (
+                    {
+                        axis: (
+                            round(float(val), 4)
+                            if isinstance(val, Real)
+                            and not isinstance(val, bool)
+                            and math.isfinite(float(val))
+                            else None
+                        )
+                        for axis in ("E", "I", "S", "V")
+                        for val in (beh.last_innovation.get(axis),)
+                    }
+                    if getattr(beh, "obs_history", None)
+                    and isinstance(getattr(beh, "last_innovation", None), dict)
                     else None
                 ),
             }
@@ -1170,8 +1187,10 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
         if kg_status == NOT_CONFIGURED:
             checks["knowledge_graph"]["note"] = (
                 "No embedder installed, so knowledge search uses Postgres "
-                "full-text search. Install the semantic extra "
-                "(sentence-transformers) to add semantic search."
+                "full-text search, the Docker quickstart's default. To add "
+                "semantic search, start the stack with docker-compose.full.yml "
+                "(docs/manual/02-install.md section 2.4) or, on a native "
+                "install, install the semantic extra (sentence-transformers)."
             )
         elif not backend_known:
             checks["knowledge_graph"]["warning"] = (

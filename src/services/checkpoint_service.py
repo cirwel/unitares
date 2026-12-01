@@ -40,8 +40,11 @@ _SECRET_KEY = re.compile(r"(?:password|secret|token|api[_-]?key|session[_-]?(?:k
 
 
 def _scrub(value):
+    # `checkpoint_request` is only HMAC-digested for idempotency comparison (never
+    # persisted raw; `report_excerpt` calls `make_report_excerpt` separately), so keep
+    # ciphertext and opaque blobs distinct for conflict detection.
     if isinstance(value, str):
-        return scrub_credentials(value)
+        return scrub_credentials(value, scrub_opaque_blobs=False)
     if isinstance(value, dict):
         return {
             str(key): "[REDACTED]" if _SECRET_KEY.search(str(key)) else _scrub(item)
@@ -61,10 +64,14 @@ def capture_checkpoint_request(ctx) -> None:
         raise ValueError("idempotency_key must be a nonblank string of at most 200 characters")
     request = {name: ctx.arguments.get(name, default) for name, default in _REQUEST_DEFAULTS.items()}
     request.update({name: ctx.arguments.get(name) for name in _EXTRA_SEMANTICS})
+    # `backslashreplace` after `json.dumps(..., ensure_ascii=False)` encodes unpaired
+    # UTF-16 surrogates as JSON `\ud800`..`\udfff` (1 backslash) while literal `\ud800`
+    # was already escaped by `json.dumps` to `\\ud800` (2 backslashes), preserving an
+    # exact bijection across both keys and values without UnicodeEncodeError.
     ctx.checkpoint_request = json.dumps(
         {"schema": "checkin.request.v1", "submitted": _scrub(request)},
         sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
-    ).encode("utf-8")
+    ).encode("utf-8", errors="backslashreplace")
     ctx.checkpoint_key = key
     ctx.checkpoint_attempt_id = str(uuid4())
 

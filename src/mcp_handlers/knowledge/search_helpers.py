@@ -37,6 +37,7 @@ from src.recall_telemetry import (
 )
 from ..support.llm_delegation import LOCAL_LLM_WAIT_BUFFER_S, synthesize_results
 from .mutation_helpers import _resolve_agent_display
+from .writer_line import compose_writer_line, load_writer_facts
 from .validation_helpers import _CLOSING_STATUSES, _optional_flag  # noqa: F401
 from src.logging_utils import get_logger
 
@@ -98,10 +99,12 @@ _LEAN_DISCOVERY_FIELDS = (
     "superseded_by",
     "staleness_warning",
     "last_activity_days",
+    "last_written_on",
     "authority",
     "imported_memory",
     "closure_class",
     "resolution_notes",
+    "latest_note_preview",
     # Set only on rows the archived/cold second pass appended, so a lean
     # reader can tell an aged-out row from a current one.
     "retrieval_tier",
@@ -110,6 +113,7 @@ _LEAN_DISCOVERY_FIELDS = (
     # told a reader what a finding says but not who wrote it (#2386); the
     # envelope's digest budget decides how much of this survives.
     "by",
+    "writer",
     "_agent_id",
 )
 
@@ -287,8 +291,8 @@ def _is_durable_entry(discovery) -> bool:
     return KnowledgeGraphLifecycle().get_lifecycle_policy(view) == "permanent"
 
 
-def _compute_staleness(discovery) -> Optional[tuple[int, str]]:
-    """``(days since the last write, warning)`` for an open entry past the
+def _compute_staleness(discovery) -> Optional[tuple[int, str, str]]:
+    """``(days since the last write, warning, UTC write date)`` for an open entry past the
     staleness threshold, else ``None``.
 
     A non-open entry (``status`` in ``CLOSURE_CLASS_ADMITTING_STATUSES`` —
@@ -360,16 +364,17 @@ def _compute_staleness(discovery) -> Optional[tuple[int, str]]:
     if age_days <= _STALE_AFTER_DAYS:
         return None
 
+    write_date = last_write.astimezone(timezone.utc).date().isoformat()
     if _is_durable_entry(discovery):
         return age_days, (
             f"Last written {age_days} days ago; durable entries can carry "
             "volatile details (ports, paths, refs) — verify before acting on them."
-        )
+        ), write_date
     if was_updated:
         sentence = f"This entry was last updated {age_days} days ago and is still open."
     else:
         sentence = f"This entry is {age_days} days old and still open."
-    return age_days, sentence + " It may be outdated — verify before acting on it."
+    return age_days, sentence + " It may be outdated — verify before acting on it.", write_date
 
 
 def _compute_staleness_warning(discovery) -> Optional[str]:
@@ -466,6 +471,8 @@ class _KnowledgeSearchState:
     # Archived/cold rows appended by the second pass (_apply_archived_cold_tier).
     archived_cold_ids: set[str] = field(default_factory=set)
     archived_cold_primary_count: int = 0
+    archived_cold_lexical_primary_count: Optional[int] = None
+    archived_cold_semantic_displaced: int = 0
     archived_cold_statuses: list[str] = field(default_factory=list)
     archived_cold_error: Optional[str] = None
     # time.monotonic() at which the handler's timeout fires; None when the
@@ -571,20 +578,57 @@ def _validate_search_backend(state: _KnowledgeSearchState) -> tuple[bool, bool]:
     return has_semantic, has_fts
 
 
+def _search_filters(request: _KnowledgeSearchRequest) -> dict[str, Any]:
+    """SQL row predicates pushable into FTS and pgvector queries.
+
+    Pushing visibility and metadata predicates into SQL prevents archived/cold
+    rows (over half the corpus) from crowding active hits out of first-stage
+    candidate pools or blocking the AND->OR fallback when only hidden rows
+    match all query terms.
+    """
+    filters: dict[str, Any] = {}
+    if request.agent_id:
+        filters["agent_id"] = request.agent_id
+    if request.discovery_type:
+        filters["type"] = request.discovery_type
+    if request.severity:
+        filters["severity"] = request.severity
+    if request.status:
+        filters["status"] = request.status
+    else:
+        if not request.include_archived:
+            filters["exclude_archived"] = True
+        if not request.include_cold:
+            filters["exclude_cold"] = True
+    return filters
+
+
+def _filter_kwargs(request: _KnowledgeSearchRequest) -> dict[str, Any]:
+    filters = _search_filters(request)
+    return {"filters": filters} if filters else {}
+
+
+def _has_visible_candidate(
+    candidates: Sequence[Any],
+    state: _KnowledgeSearchState,
+) -> bool:
+    """Whether at least one candidate survives post-fetch visibility filters."""
+    request = state.request
+    return any(
+        _candidate_matches_search(document, state, None)
+        and not _label_excluded(document, request)
+        for document in candidates
+    )
+
+
 def _fts_kwargs(request: _KnowledgeSearchRequest) -> dict[str, Any]:
-    kwargs = {**_tag_kwargs(request), **_window_kwargs(request)}
+    kwargs = {
+        **_tag_kwargs(request),
+        **_window_kwargs(request),
+        **_filter_kwargs(request),
+    }
     if request.sort_by == "created_at":
         kwargs["order_by"] = "created_at"
-        # The post-LIMIT filter stays, but under time order it would leave a
-        # page of newer ineligible rows and nothing to return.
-        kwargs["filters"] = {
-            "agent_id": request.agent_id,
-            "type": request.discovery_type,
-            "severity": request.severity,
-            "status": request.status,
-            "exclude_archived": not request.include_archived,
-            "exclude_cold": not request.include_cold,
-        }
     return kwargs
 
 
@@ -611,20 +655,29 @@ async def _retrieve_fts_candidates(state: _KnowledgeSearchState) -> None:
     )
     state.fts_operator_used = primary_operator
 
+    # Under newest-first order, a full page of AND matches whose rows were all
+    # dropped by exclude_agent_labels can still have visible exact AND matches
+    # on older pages via _continue_newest_first_pages; keep AND there.
+    more_and_pages_possible = (
+        request.sort_by == "created_at"
+        and len(state.candidates) >= candidate_limit
+    )
     if (
-        not state.candidates
+        not more_and_pages_possible
+        and not _has_visible_candidate(state.candidates, state)
         and request.operator_forced is None
         and primary_operator == "AND"
         and request.query_term_count > 1
     ):
         if request.query_term_count <= 24:
-            state.candidates = await state.graph.full_text_search(
+            or_candidates = await state.graph.full_text_search(
                 str(request.query_text),
                 limit=candidate_limit,
                 operator="OR",
                 **fts_kwargs,
             )
-            if state.candidates:
+            if _has_visible_candidate(or_candidates, state):
+                state.candidates = or_candidates
                 state.fts_operator_used = "OR"
                 state.fts_fallback_used = True
         else:
@@ -1035,30 +1088,43 @@ async def _apply_semantic_fts_fallback(state: _KnowledgeSearchState) -> None:
         )
         primary_operator = request.operator_forced or "AND"
         fallback_limit = max(request.limit * 2, _authority_pool_size(request))
+        fallback_kwargs = {
+            **_tag_kwargs(request),
+            **_window_kwargs(request),
+            **_filter_kwargs(request),
+        }
         candidates = await state.graph.full_text_search(
             str(request.query_text),
             limit=fallback_limit,
             operator=primary_operator,
-            **_tag_kwargs(request),
-            **_window_kwargs(request),
+            **fallback_kwargs,
         )
         fallback_operator = primary_operator
         used_or_retry = False
+        has_visible_primary = any(
+            _candidate_matches_semantic_fallback(doc, request)
+            and not _label_excluded(doc, request)
+            for doc in candidates
+        )
         if (
-            not candidates
+            not has_visible_primary
             and request.operator_forced is None
             and primary_operator == "AND"
             and request.query_term_count > 1
         ):
             if request.query_term_count <= 24:
-                candidates = await state.graph.full_text_search(
+                or_candidates = await state.graph.full_text_search(
                     str(request.query_text),
                     limit=fallback_limit,
                     operator="OR",
-                    **_tag_kwargs(request),
-                    **_window_kwargs(request),
+                    **fallback_kwargs,
                 )
-                if candidates:
+                if any(
+                    _candidate_matches_semantic_fallback(doc, request)
+                    and not _label_excluded(doc, request)
+                    for doc in or_candidates
+                ):
+                    candidates = or_candidates
                     fallback_operator = "OR"
                     used_or_retry = True
             else:
@@ -1263,7 +1329,34 @@ async def _apply_archived_cold_tier(
     """
     request = state.request
     threshold = min(ARCHIVED_COLD_MIN_RESULTS, request.limit)
-    if len(state.results) >= threshold:
+    # When the first pass automatically widened AND -> OR (`fts_fallback_used`),
+    # `fts_anchor_ids` holds partial-term OR hits rather than all-term matches:
+    # zero active rows matched all query terms, so exact archived/cold matches
+    # remain eligible for recovery.
+    exact_fts_anchor_ids: Optional[set[str]]
+    if state.fts_anchor_ids is None:
+        exact_fts_anchor_ids = None
+    elif state.fts_fallback_used:
+        exact_fts_anchor_ids = set()
+    else:
+        exact_fts_anchor_ids = state.fts_anchor_ids
+
+    lexical_active_count = (
+        sum(1 for doc in state.results if doc.id in exact_fts_anchor_ids)
+        if exact_fts_anchor_ids is not None
+        else len(state.results)
+    )
+    short_page = len(state.results) < threshold
+    lexical_shortfall = (
+        not short_page
+        and exact_fts_anchor_ids is not None
+        and lexical_active_count < threshold
+    )
+    if not short_page and not lexical_shortfall:
+        return
+    # At limit=1 with an active result present, displacing it would place an
+    # archived row ahead of every active match, violating the tier invariant.
+    if lexical_shortfall and request.limit <= 1:
         return
     widening = _archived_cold_widening(request)
     if widening is None:
@@ -1284,8 +1377,22 @@ async def _apply_archived_cold_tier(
     if run_pass is None:
         from .handlers import _run_archived_cold_pass as run_pass
 
+    if lexical_shortfall:
+        # When dense semantic (or partial OR) neighbors already filled the
+        # active page despite <3 active lexical matches, run a strict FTS-only
+        # second pass (no automatic OR widening) so only genuine lexical
+        # matches in archived/cold can claim tail slots.
+        second_request = replace(
+            request,
+            search_mode_requested="fts",
+            operator_forced=request.operator_forced or "AND",
+            **widening,
+        )
+    else:
+        second_request = replace(request, **widening)
+
     second = _KnowledgeSearchState(
-        request=replace(request, **widening),
+        request=second_request,
         graph=state.graph,
     )
     task = asyncio.create_task(run_pass(second, request.limit))
@@ -1315,16 +1422,46 @@ async def _apply_archived_cold_tier(
         return
 
     seen = {document.id for document in state.results}
-    room = request.limit - len(state.results)
-    added = [
+    candidates = [
         document
         for document in second.results
         if document.id not in seen and not _candidate_status_visible(document, request)
-    ][:room]
+    ]
+    if lexical_shortfall and exact_fts_anchor_ids is not None:
+        needed = threshold - lexical_active_count
+        non_exact_count = sum(
+            1 for doc in state.results if doc.id not in exact_fts_anchor_ids
+        )
+        min_active_kept = max(lexical_active_count, 1) if state.results else 0
+        room = max(
+            0,
+            min(needed, non_exact_count, request.limit - min_active_kept),
+        )
+        added = candidates[:room]
+    else:
+        room = request.limit - len(state.results)
+        added = candidates[:room]
     if not added:
         return
 
-    state.archived_cold_primary_count = len(state.results)
+    surviving_active = list(state.results)
+    if lexical_shortfall and exact_fts_anchor_ids is not None:
+        drop_count = max(0, (len(surviving_active) + len(added)) - request.limit)
+        dropped_ids: set[str] = set()
+        if drop_count > 0:
+            for doc in reversed(surviving_active):
+                if len(dropped_ids) >= drop_count:
+                    break
+                if doc.id not in exact_fts_anchor_ids:
+                    dropped_ids.add(doc.id)
+        if dropped_ids:
+            surviving_active = [
+                doc for doc in surviving_active if doc.id not in dropped_ids
+            ]
+        state.archived_cold_lexical_primary_count = lexical_active_count
+        state.archived_cold_semantic_displaced = len(dropped_ids)
+
+    state.archived_cold_primary_count = len(surviving_active)
     state.archived_cold_statuses = [
         status
         for status, widened in (
@@ -1335,6 +1472,9 @@ async def _apply_archived_cold_tier(
     ]
     for document in added:
         state.archived_cold_ids.add(document.id)
+        rel = getattr(document, "relevance", None)
+        if isinstance(rel, (int, float)):
+            document.relevance = float(rel) * ARCHIVED_COLD_SCORE_PENALTY
         for source, target in (
             (second.semantic_scores, state.semantic_scores),
             (second.rerank_scores, state.rerank_scores),
@@ -1342,11 +1482,14 @@ async def _apply_archived_cold_tier(
         ):
             if document.id in source:
                 target[document.id] = source[document.id] * ARCHIVED_COLD_SCORE_PENALTY
-    if state.fts_anchor_ids is not None and second.fts_anchor_ids:
-        state.fts_anchor_ids.update(
-            document.id for document in added if document.id in second.fts_anchor_ids
-        )
-    state.results = list(state.results) + added
+    if state.fts_anchor_ids is not None:
+        if lexical_shortfall:
+            state.fts_anchor_ids.update(document.id for document in added)
+        elif second.fts_anchor_ids:
+            state.fts_anchor_ids.update(
+                document.id for document in added if document.id in second.fts_anchor_ids
+            )
+    state.results = surviving_active + added
     if not state.search_mode:
         state.search_mode = second.search_mode
 
@@ -1407,10 +1550,42 @@ def _exclude_search_labels(state: _KnowledgeSearchState) -> None:
     ]
 
 
+async def _bounded_writer_facts(
+    agent_ids: list, deadline: Optional[float],
+) -> Dict[str, Dict[str, str]]:
+    """``load_writer_facts`` within what is left of the search budget.
+
+    The writer line is display only, so it gets the same treatment as the
+    replacement-id lookup: an empty mapping when no time is left or the read
+    overruns, and the rows keep ``by`` and the write-time harness.
+    """
+    if deadline is None:
+        return await load_writer_facts(agent_ids)
+    budget = deadline - SUPERSESSION_LOOKUP_RESERVE_S - time.monotonic()
+    if budget <= 0:
+        logger.info("[KG_SEARCH] writer facts lookup skipped: search budget spent")
+        return {}
+    task = asyncio.create_task(load_writer_facts(agent_ids))
+    try:
+        done, _ = await asyncio.wait({task}, timeout=budget)
+    except asyncio.CancelledError:
+        _abandon_archived_cold_pass(task)
+        raise
+    if not done:
+        _abandon_archived_cold_pass(task)
+        logger.warning(
+            "[KG_SEARCH] writer facts lookup did not finish within %.1fs; "
+            "returning rows without identity-declared writer facts", budget,
+        )
+        return {}
+    return task.result()
+
+
 def _serialize_search_discoveries(
     state: _KnowledgeSearchState,
     *,
     include_details: bool,
+    writer_facts: Optional[Dict[str, Dict[str, str]]] = None,
 ) -> list[dict[str, Any]]:
     discoveries = []
     for document in state.results:
@@ -1423,7 +1598,13 @@ def _serialize_search_discoveries(
         # Summary-only searches are lists of leads. Expanded results promise
         # full inline content, so keep their original summary as well.
         summary = document.summary if include_details else _one_line(document.summary, limit=200)
-        item = {"by": display_name, "summary": summary}
+        item = {"by": display_name}
+        # `by` is usually an auto-minted harness#uuid8 label; the writer line
+        # says what that writer declared itself to be (writer_line.py).
+        writer = compose_writer_line(provenance, (writer_facts or {}).get(document.agent_id))
+        if writer:
+            item["writer"] = writer
+        item["summary"] = summary
         item["authority"] = assess_authority(document).to_dict()
         session_at_write = (provenance or {}).get("writer_session_id_at_write")
         if session_at_write:
@@ -1469,12 +1650,12 @@ def _serialize_search_discoveries(
                 # without the sentence. The name is the one
                 # knowledge(action='audit') already gives days since the last
                 # write; its `age_days` counts from creation instead.
-                item["last_activity_days"], item["staleness_warning"] = staleness
+                item["last_activity_days"], item["staleness_warning"], item["last_written_on"] = staleness
         if state.request.include_provenance:
             item["provenance"] = redact_provenance(document.provenance)
             if document.provenance_chain:
                 item["provenance_chain"] = document.provenance_chain
-        annotate_resolution_notes(item, document)
+        annotate_resolution_notes(item, document, preview=not is_imported_context(document))
         annotate_imported_read(item, document)
         if document.id in state.archived_cold_ids:
             item["retrieval_tier"] = ARCHIVED_COLD_TIER
@@ -1559,7 +1740,44 @@ def _attach_search_diagnostics(
         response["fallback_terms"] = str(state.request.query_text).split()[:3] if state.request.query_text else []
     if state.archived_cold_ids:
         statuses = " and ".join(state.archived_cold_statuses)
-        response[ARCHIVED_COLD_TIER] = {
+        has_mapped_scores = any(
+            did in state.semantic_scores
+            or did in state.rerank_scores
+            or did in state.rrf_scores
+            for did in state.archived_cold_ids
+        )
+        if state.archived_cold_lexical_primary_count is not None:
+            match_scope = (
+                "query terms lexically"
+                if state.request.operator_forced == "OR"
+                else "all query terms lexically"
+            )
+            displaced_clause = (
+                f", replacing {state.archived_cold_semantic_displaced} lower-ranked "
+                "non-exact active tail row(s)"
+                if state.archived_cold_semantic_displaced
+                else ""
+            )
+            reason_lead = (
+                f"Only {state.archived_cold_lexical_primary_count} active result(s) "
+                f"matched {match_scope}, so a second FTS pass searched "
+                f"{statuses} rows{displaced_clause}."
+            )
+        else:
+            reason_lead = (
+                f"Only {state.archived_cold_primary_count} active result(s) matched, "
+                f"so a second pass searched {statuses} rows."
+            )
+        score_clause = (
+            f"and their scores are multiplied by {ARCHIVED_COLD_SCORE_PENALTY}."
+            if has_mapped_scores
+            else (
+                f"and lexical rank scores are multiplied by {ARCHIVED_COLD_SCORE_PENALTY} "
+                "(FTS-only fallback rows omit similarity_scores/rrf_scores in full mode "
+                "and carry relevance_basis='lexical_rank_only' in lean digests)."
+            )
+        )
+        tier_meta: dict[str, Any] = {
             "used": True,
             "primary_count": state.archived_cold_primary_count,
             "added": len(state.archived_cold_ids),
@@ -1567,14 +1785,17 @@ def _attach_search_diagnostics(
             "threshold": ARCHIVED_COLD_MIN_RESULTS,
             "score_penalty": ARCHIVED_COLD_SCORE_PENALTY,
             "note": (
-                f"Only {state.archived_cold_primary_count} active result(s) matched, "
-                f"so a second pass searched {statuses} rows. Those rows come after "
-                f"every active result, carry retrieval_tier='{ARCHIVED_COLD_TIER}', "
-                f"and their scores are multiplied by {ARCHIVED_COLD_SCORE_PENALTY}. "
+                f"{reason_lead} Those rows come after "
+                f"every surviving active result, carry retrieval_tier='{ARCHIVED_COLD_TIER}', "
+                f"{score_clause} "
                 "Check status and superseded_by before relying on one. Pass "
                 "include_archived=false or include_cold=false to leave that status out."
             ),
         }
+        if state.archived_cold_lexical_primary_count is not None:
+            tier_meta["primary_lexical_count"] = state.archived_cold_lexical_primary_count
+            tier_meta["active_tail_displaced"] = state.archived_cold_semantic_displaced
+        response[ARCHIVED_COLD_TIER] = tier_meta
     elif state.archived_cold_error:
         response[f"{ARCHIVED_COLD_TIER}_error"] = state.archived_cold_error
 

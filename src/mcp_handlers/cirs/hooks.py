@@ -5,6 +5,7 @@ Houses maybe_emit_void_alert, auto_emit_state_announce,
 maybe_emit_resonance_signal.
 """
 
+import os
 from typing import Dict, Any, Optional
 from datetime import datetime, timezone
 
@@ -20,6 +21,25 @@ from .storage import (
 
 logger = get_logger(__name__)
 from src.mcp_handlers.shared import lazy_mcp_server as mcp_server
+
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def cirs_resonance_buffer_enabled() -> bool:
+    """Return whether check-in updates write resonance transitions into the in-memory buffer.
+
+    Defaults off (``UNITARES_CIRS_RESONANCE_BUFFER=0``): ``resonance_alert`` and
+    ``stability_restored`` are ``register=False`` and excluded from
+    ``CirsProtocolParams.protocol``, so ``_resonance_alert_buffer`` has no
+    reachable MCP or HTTP reader. ``void_alert`` and ``state_announce`` auto-emits
+    remain active by default because ``cirs_protocol`` exposes ``query`` actions
+    that read their buffers, and resonant check-ins still persist durable
+    ``cirs_resonance`` outcome events independently of this buffer.
+    """
+    raw = os.getenv("UNITARES_CIRS_RESONANCE_BUFFER", "0")
+    return raw.strip().lower() in _TRUTHY_ENV_VALUES
+
+
 def maybe_emit_void_alert(
     agent_id: str,
     V: float,
@@ -124,9 +144,12 @@ def maybe_emit_resonance_signal(
     """
     Auto-emit RESONANCE_ALERT or STABILITY_RESTORED on state transitions.
 
-    Called from process_agent_update after the AdaptiveGovernor runs.
-    Only emits on transitions to avoid flooding the buffer.
+    Called from process_agent_update after the AdaptiveGovernor runs when
+    ``UNITARES_CIRS_RESONANCE_BUFFER`` is enabled. Only emits on transitions to
+    avoid flooding the buffer.
     """
+    if not cirs_resonance_buffer_enabled():
+        return None
     resonant = cirs_result.get("resonant", False)
 
     if resonant == was_resonant:

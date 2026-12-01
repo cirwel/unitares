@@ -12,7 +12,7 @@ RESOLUTION_NOTES_HINT = (
 )
 
 
-def annotate_resolution_notes(item: dict[str, Any], document: Any) -> None:
+def annotate_resolution_notes(item: dict[str, Any], document: Any, *, preview: bool = False) -> None:
     """Expose offsets into the full details, before any preview or pagination.
 
     These are recognizable text headers, not authenticated update receipts.
@@ -33,11 +33,18 @@ def annotate_resolution_notes(item: dict[str, Any], document: Any) -> None:
         except ValueError:
             continue
         offsets.append(match.start())
+        body_start = match.end()
     if offsets:
         item["resolution_notes"] = {
             "source": "details_text", "count": len(offsets),
             "first_offset": offsets[0], "latest_offset": offsets[-1],
         }
+        if preview:
+            # Slice before normalizing so a large historical note costs a bounded copy.
+            end = body_start + 160
+            excerpt = " ".join(details[body_start:end].split())
+            if excerpt:
+                item["latest_note_preview"] = excerpt + ("…" if end < len(details) else "")
 
 
 def add_resolution_notes_hint(payload: dict[str, Any]) -> None:

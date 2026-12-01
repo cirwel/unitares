@@ -7,9 +7,10 @@
 
 ### Accountability infrastructure for long-running AI agents.
 
-A self-hosted record your agents write to. Across sessions and runtimes, people
-and agents can look up who claimed what, on what evidence, who disputed it, and
-what replaced it.
+**Shared memory, advisory edit leases, and structured review across agent runtimes.**
+A self-hosted record and coordination layer so cooperating sessions across tools
+share findings, supersession chains, review objections, test outcomes, and
+file-edit leases.
 
 [![Tests](https://github.com/cirwel/unitares/actions/workflows/tests.yml/badge.svg)](https://github.com/cirwel/unitares/actions/workflows/tests.yml)
 [![Python](https://img.shields.io/badge/python-3.14+-5C544A?style=flat-square&labelColor=1A1612)](https://www.python.org/downloads/)
@@ -18,25 +19,29 @@ what replaced it.
 
 </div>
 
-Agent work outlives the process that started it. Git, scratchpads, and handoff
-notes carry code and in-flight task state; UNITARES keeps the shared record of
-claims, reviews, and outcomes across runs. When a finding is corrected or a
-change is challenged, the next session reads the updated record instead of
-acting on a superseded claim.
+Agent work outlives the process that started it. Each agent runtime keeps its
+own conversation history and client-private memory, with no shared claim history
+or edit-lock state across tools. Git, scratchpads, and handoff notes carry code
+and in-flight task state; UNITARES keeps the shared record of claims, reviews,
+and outcomes across runs, and coordinates concurrent edits through the lease
+plane and advisory per-file edit leases for Claude Code and Codex via the
+companion plugin. When a finding is corrected or a change is challenged, the
+next session reads the updated record instead of acting on a superseded claim.
 
-Any agent or model that speaks MCP or HTTP can write its findings, reviews, and outcomes to one operator-owned record, with ready integrations for Claude Code, Codex, and Hermes Agent.
+Any agent or model that speaks MCP or HTTP can write its findings, reviews, and
+outcomes to one operator-owned record, with ready integrations for Claude Code,
+Codex, and Hermes Agent.
 
 **[Walk through a recorded incident →](https://cirwel.github.io/unitares/demo.html)** · [Read the evidence](docs/EVIDENCE_AND_LIMITS.md) · [Install](#install)
 
-## What the record answers
+## What it provides
 
-| Question | Mechanism |
+| Workflow | Mechanism |
 |---|---|
-| **Who said it?** | **Identity and lineage**: every write is bound to the process that made it, and a successor can declare which process it continues. |
-| **What supports it?** | **Claims and evidence**: findings keep their sources and corrections outside any single context window. When a finding is superseded, the older entry links to its replacement. |
-| **Who challenged it?** | **Governed review**: objections, conditions, and their resolution stay attached to the work; unresolved reviewer conditions remain open across sessions. |
-| **What happened?** | **Outcome grounding**: test, build, and task results are recorded against the check-ins that predicted them. |
-| **What can a successor recover?** | **Reconstruction**: a new process can search or export prior findings, open review conditions, and outcomes before it acts. |
+| **Coordinate concurrent edits** | **Coordination and edit leases**: the lease plane tracks claimed surfaces, and the companion plugin adds advisory per-file edit leases for Claude Code and Codex—temporary file claims that cooperating sessions check before editing. |
+| **Share findings across tools** | **Claims and evidence**: findings keep their sources and corrections outside any single context window. When a finding is superseded, the older entry links forward to its replacement. |
+| **Keep review objections and outcomes** | **Governed review** and **Outcome grounding**: reviewer objections, open conditions, and recorded test, build, or task results stay attached to the work across restarts. |
+| **Hand off work across restarts** | **Identity and lineage** and **Reconstruction**: every write is bound to the process that made it, a successor can declare explicit lineage, and a new process can search or export prior findings, open review conditions, and outcomes before acting. |
 
 ## See the record before installing
 
@@ -70,6 +75,7 @@ Then connect MCP clients at `http://localhost:8767/mcp/` and open the dashboard 
 
 - **Update:** `./scripts/unitares update` backs up PostgreSQL, applies migrations, and verifies deep health ([updating](docs/manual/02-install.md#updating)).
 - **Stack profiles:** add [`docker-compose.full.yml`](docs/manual/02-install.md#24-quickstart-defaults-and-a-full-setup) for local semantic search and hybrid ranking, or use the [core profile](docs/manual/02-install.md#a-smaller-stack-the-core-profile) to run only the server and PostgreSQL.
+- **Ports in use:** if 8767 or 8788 is already taken, clone first and put `GOVERNANCE_HOST_PORT` and `LEASE_PLANE_HOST_PORT` in `.env` before `docker compose up` ([Docker quickstart](docs/manual/02-install.md#21-docker-quickstart)); Compose, the demos and `./scripts/unitares` all read it.
 - **One stack per machine:** Docker and Homebrew keep separate data ([installation choices](docs/install/CHOOSING_INSTALLATION.md)). Compose container names are fixed, so run `docker compose down` (without `-v`) in an earlier checkout before starting another, or use the [managed launcher](docs/manual/02-install.md#managed-checkout-alternative) (`scripts/install/launch.sh`).
 
 **Homebrew preview** (Apple Silicon macOS): install the native service formulas from [`cirwel/unitares`](https://github.com/cirwel/homebrew-unitares) using its [install](https://github.com/cirwel/homebrew-unitares#install) and [first-time setup](https://github.com/cirwel/homebrew-unitares#first-time-setup) guides. `unitares update` runs coordinated backups, migrations, and health checks; kegs that predate it use the tap's [one-time manual transition](https://github.com/cirwel/homebrew-unitares#upgrades-and-recovery).
@@ -82,7 +88,7 @@ Then connect MCP clients at `http://localhost:8767/mcp/` and open the dashboard 
 
 ## Who it is for
 
-UNITARES is built for operators running long-lived AI agents across vendors on infrastructure they control, where work spans sessions, repositories, or runtimes. It works alongside Git, issue trackers, handoff notes, evals, and guardrails: each agent keeps its own loop and model, while UNITARES ties their identities, claims, reviews, and outcomes into one queryable record.
+UNITARES is designed with agents as its users: they write to the record, and it gives its conclusions back to them. Operators deploy it on infrastructure they control and hold its authority. It is built for long-lived AI agents across vendors, where work spans sessions, repositories, or runtimes. It works alongside Git, issue trackers, handoff notes, evals, and guardrails: each agent keeps its own loop and model, while UNITARES ties their identities, claims, reviews, and outcomes into one queryable record (see [scope and threat model](docs/SCOPE_AND_THREAT_MODEL.md)). The operator is whoever administers a deployment, one person or a team holding its operator credentials, so "single-operator" means one administrative root, not one user.
 
 ## How it fits together
 
@@ -98,12 +104,15 @@ them, and a superseded claim links forward to its replacement.
 
 Two instruments work on that record:
 
-- **EISV** runs on each check-in. It summarizes behavioral observations over
-  time and returns state feedback and a policy recommendation
+- **EISV** runs on each successful fresh check-in (whether from agent-authored
+  `sync_state` milestone calls or host lifecycle hooks), while search, findings,
+  reviews, and edit leases operate directly. It summarizes behavioral
+  observations over time and returns state feedback and a policy recommendation
   ([computation contract](docs/EISV_COMPUTATION.md#role-runtime-and-evidence)).
-  The project calls this **Digital proprioception**: it gives an agent runtime [proprioception](docs/ontology/eisv-proprioception-contract.md), a reading of its own state.
-  The recommendation is kept in the record and is advisory by default, with
-  optional hard-hold enforcement.
+  The project calls this **Digital proprioception**: it gives an agent
+  runtime [proprioception](docs/ontology/eisv-proprioception-contract.md), a
+  reading of its own state. The recommendation is kept in the record and is
+  advisory by default (`observe`), with opt-in hold enforcement.
 - **Dialectic review** records thesis, challenge, and resolution on the work.
   When a model endpoint or orchestrator is configured, **`consult`** queries an
   independent model.
