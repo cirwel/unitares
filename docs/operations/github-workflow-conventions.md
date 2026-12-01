@@ -77,13 +77,13 @@ veto by removing the label.
   `2026-11-18T17:35:13.386619+00:00`), so a rule that parks a PR for the
   operator to read parks it for good; #3222 stayed a draft for 13 days while
   each reviewer repeated that it was reserved.
-- A PR that records an operator decision also carries it to the open issues it
-  touches. Before readiness, the owner lists in the PR body each open issue the
-  decision parks, supersedes or unblocks, and posts a short note on each one
-  that links the PR and states the new status and what would reopen it. A
-  decision recorded only in a document leaves those issues reading as live
-  work: the 2026-11-18 EISV maths freeze (#3297) parked #2818 and #2610, and
-  neither said so until a later session was asked to look. If the decision
+- A PR that records an operator decision or priority-shifting advisory also
+  carries it to the open issues it touches. Before readiness, the owner lists in
+  the PR body each open issue it parks, supersedes or unblocks, and posts a short
+  note on each one that links the PR and states the new status and what would
+  reopen it. A change recorded only in a document leaves those issues reading as
+  live work: the 2026-11-18 `SH1` stability advisory (#3297) parked #2818 and
+  #2610, and neither said so until a later session was asked to look. If it
   touches no open issue, the PR body says that.
 - End an agent-authored PR body with the provenance signature described in the
   shared global contract: `Model: <actual model identifier>` followed by
@@ -1065,31 +1065,31 @@ Draft PRs cannot be queued, so mark ready first.
   is skipped until the label is removed and re-added. The pin catches honest
   follow-up pushes or branch mutations after approval, not hostile actors
   sharing the same credentials.
-- **Governance-sensitive PRs get a veto window (operator ruling,
-  2026-11-16).** A PR labelled `governance-sensitive`, or whose diff matches
-  the manifest in `docs/dev/GOVERNANCE_SENSITIVITY.md`, used to wait for the
-  operator to merge it by hand. The operator no longer merges, so the queue
-  arms it once all three hold: the diff touches a `review_policy.json`
-  `second_family_paths` file and `review` has passed on the current head (two
-  model families); the PR body has a line starting `Expected effect:` stating
-  the expected effect on pause and verdict rates; and 24 hours have passed
-  since the current `approved-to-merge` label went on. Removing the label
-  inside the 24 hours is the veto, and re-adding it starts them again. While
-  it waits the PR is skipped, so it never holds the slot, and the queue posts
-  one notice per head saying when the window ends or what is missing. A diff
-  touching the manifest, its checker
+- **Governance-sensitive PRs land after two-family review (operator rulings,
+  2026-11-16 and 2026-11-29).** A PR labelled `governance-sensitive`, or whose
+  diff matches the manifest in `docs/dev/GOVERNANCE_SENSITIVITY.md`, used to
+  wait for the operator to merge it by hand. The operator no longer merges
+  ("agents can land", 2026-11-29), so the queue arms it once the diff touches
+  a `review_policy.json` `second_family_paths` file and `review` has passed on
+  the current head (two model families). The 2026-11-16 `Expected effect:`
+  line and 24-hour veto window are off by default; `PR_QUEUE_REQUIRE_EFFECT=1`
+  and `PR_QUEUE_VETO_WINDOW_MIN=<minutes>` restore them. Removing the label is
+  a veto at any time before the merge. While a PR waits it is skipped, so it
+  never holds the slot, and the queue posts one notice per head saying what
+  is missing. A diff touching the manifest, its checker
   (`scripts/dev/check_governance_sensitivity.sh`) or its workflow
-  (`.github/workflows/governance-sensitivity.yml`) is never armed: the
-  operator merges it by hand. The same goes for a 300+-file diff, a matched
+  (`.github/workflows/governance-sensitivity.yml`) is never armed: an agent
+  lands it directly once CI is green and two model families outside its
+  authors have reviewed the current head. The same goes for a 300+-file diff, a matched
   file with no patch, or an unreadable review policy or label time; transient
   base-manifest or compare read blips retry once in-tick and hold quietly
   (disarming an armed PR without letting another jump it) until the
   `PR_QUEUE_UNREADABLE_TICKS`-th consecutive failing tick (default 3), when a
   persistently unreadable manifest fails the tick and a persistently unreadable
-  PR compare posts one hand-merge notice and skips so later PRs keep landing.
+  PR compare posts one notice (an agent lands it) and skips so later PRs keep landing.
   `PR_QUEUE_SENSITIVE_DELEGATED=0` restores the earlier never-arm rule. The
-  window works because agents follow it, not because anything enforces it:
-  agents can act under the operator's GitHub login.
+  label veto works because agents follow it, not because anything enforces
+  it: agents can act under the operator's GitHub login.
 - **Holds.** A queued PR labelled `automerge-hold` or `no-auto-merge` is not
   armed, and is disarmed if the queue had armed it. Its approval stands, so it
   returns in turn once the hold comes off: a hold pauses, removing
@@ -1327,7 +1327,7 @@ this entirely).
 | Operator wants one PR to land outside the queue | label it `operator-armed`, then `gh pr merge --auto <n>`; operator only (without that label the queue disarms any arm it did not make, #2561; the arm holds the queue's slot until it lands) |
 | Your session will end before CI and review finish, and the PR is a non-sensitive `fix` or `capability` you own (with both families passed if `capability` or unlisted auth) | `gh pr edit <n> --add-label ready-when-validated` on the draft; the queue marks it ready and queues it once that content validates (section 4) |
 | Your PR is READY and you hold queue-entry authority (CI green, `review` passing) | `gh pr ready <n>`, then `gh pr edit <n> --add-label approved-to-merge`; the queue lands it (section 4) |
-| Your READY, labelled PR is governance-sensitive | Put `Expected effect: <effect on pause and verdict rates>` in the body and get `review` passing with two model families; the queue arms it 24 hours after the label went on (section 4). A diff touching the sensitivity manifest, its checker or its workflow waits for the operator's hand merge |
+| Your READY, labelled PR is governance-sensitive | Get `review` passing with two model families on the current head; the queue arms it (section 4). A diff touching the sensitivity manifest, its checker or its workflow is landed directly by an agent once CI is green and two families outside its authors have reviewed the current head |
 | You have readiness-only authority | Mark an unlabeled draft ready, leave it unlabeled, and wait for a separate verified queue-entry grant before revalidation and labeling |
 | You pushed again after labelling (or its stacked parent merged) | once validation passes again: `gh pr edit <n> --remove-label approved-to-merge`, then `gh pr edit <n> --add-label approved-to-merge` (a label already present records no new approval) |
 | Tempted to stack a third PR on a stack | Fold it into the one below instead |

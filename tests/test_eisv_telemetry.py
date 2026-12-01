@@ -262,6 +262,7 @@ def test_full_envelope_keeps_measurement_policy_and_actuator_separate():
     assert envelope["measurement"]["behavioral"]["raw_observation"] == {
         "E": 0.71, "I": 0.82, "S": 0.16,
     }
+    assert envelope["measurement"]["behavioral"]["innovation"] is None
     assert envelope["measurement"]["ode"]["values"]["E"] == 0.51
     assert envelope["measurement"]["submitted_afferents"]["values"]["presence"] == 0.52
     assert envelope["measurement"]["submitted_afferents"]["policy_applied"] is False
@@ -628,3 +629,42 @@ def test_legacy_state_summary_has_the_same_keys_as_an_envelope_summary():
 
     assert set(legacy) == set(current)
     assert legacy["unobserved_share"] is None
+
+
+def test_behavioral_innovation_flows_into_telemetry_envelope():
+    from src.behavioral_state import BehavioralEISV
+
+    state = BehavioralEISV()
+    state.update(0.8, 0.7, 0.2)
+    seed_env = build_eisv_telemetry_envelope(
+        metrics={"E": state.E, "I": state.I, "S": state.S, "V": state.V, "primary_eisv_source": "behavioral"},
+        behavioral_snapshot=state.to_dict_for_persistence(),
+        submitted_sensor=None,
+        submitted_source=None,
+        derivation=_derivation(),
+        policy_evaluation={"action": "proceed", "sub_action": "approve"},
+        enforcement={"requested": False, "applied": False, "mode": "advisory"},
+    )
+    assert seed_env["measurement"]["behavioral"]["innovation"] == {
+        "E": None,
+        "I": None,
+        "S": None,
+        "V": None,
+    }
+
+    state.update(0.3, 0.4, 0.85)
+    shock_env = build_eisv_telemetry_envelope(
+        metrics={"E": state.E, "I": state.I, "S": state.S, "V": state.V, "primary_eisv_source": "behavioral"},
+        behavioral_snapshot=state.to_dict_for_persistence(),
+        submitted_sensor=None,
+        submitted_source=None,
+        derivation=_derivation(),
+        policy_evaluation={"action": "proceed", "sub_action": "approve"},
+        enforcement={"requested": False, "applied": False, "mode": "advisory"},
+    )
+    assert shock_env["measurement"]["behavioral"]["innovation"] == {
+        "E": -0.5,
+        "I": -0.3,
+        "S": 0.65,
+        "V": -0.2,
+    }
