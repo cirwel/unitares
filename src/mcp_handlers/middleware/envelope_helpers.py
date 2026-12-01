@@ -1832,9 +1832,13 @@ def _bounded_envelope_budget(
 ) -> Optional[int]:
     """Byte ceiling for bounded non-sync/search/start envelopes.
 
-    Below this ceiling ``_response_size`` is omitted so routine small acks
-    and minimal state reads do not spend ~114 B reporting that they are small.
-    Over-budget or ``include_raw`` responses still attach ``_response_size``.
+    Applies to the pre-observation envelope built by
+    ``build_experience_envelope`` (matching ``start_session``, ``sync_state``,
+    and ``search_shared_memory``, before post-envelope
+    ``attach_model_observation`` and ``attach_notices`` run). Below this
+    ceiling ``_response_size`` is omitted so routine small acks and minimal
+    state reads do not spend ~114 B reporting that they are small; over-budget
+    envelopes and ``include_raw`` responses still attach ``_response_size``.
     """
     if friendly_name == "store_finding":
         return (

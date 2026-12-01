@@ -465,8 +465,10 @@ previews, while the snapshot's ids are the stored record's `related_to`, so a
 `state_summary.related_to`. Repeating a write to see its payload writes again,
 except the identical prediction-bound `record_result` described above. The finding writes take `agent_uuid` from the
 response's signature and add `written_as` (the writer's `agent_id`,
-`display_name` and assurance tier), so a caller can see which identity a write
-was recorded under. `record_result` carries them only when its binding was not
+`display_name` and assurance tier) whenever the binding is not a routine strong
+caller-proven one (`tier == "strong"` and `caller_proven == true` keep only
+`agent_uuid`), so a non-strong caller can see which identity a write
+was recorded under. `record_result` carries `agent_uuid` (and `written_as` when non-strong) only when its binding was not
 server-inferred (for example, the call passed `client_session_id`):
 `outcome_event` signs nothing for a server-inferred binding, so such an ack
 names no writer.

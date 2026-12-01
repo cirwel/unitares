@@ -704,7 +704,7 @@ def _write_ack_raw_policy(
 # reviewer_agent_id, orchestrated_review, reviewer_dispatch, next_call or
 # next_step) or is the caller's own request echoed back (reason, session_type,
 # trigger_source, paused_agent_id, reviewed_work_authorship); the attribution in
-# agent_signature is lifted as agent_uuid/written_as. `note` restates
+# agent_signature is lifted as agent_uuid (plus written_as when non-strong). `note` restates
 # whose_move in prose. An allowlist, not a blocklist, so a key the handler adds
 # later keeps the whole payload until someone decides it is routine: the same
 # positive-evidence rule as a routine start_session (#2437).
