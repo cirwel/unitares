@@ -1577,16 +1577,14 @@ def build_experience_envelope(
         if include_raw:
             # Full mode omits memory_suggestions (#1872) because raw_governance
             # already carries the returned discoveries list whole. Report that
-            # count and mark truncation False unless candidates fell short of
-            # total or the server's max-limit clamp cut the page (#2332).
+            # count and mark truncation only when the handler set _more_available
+            # (an unclamped page filling its limit or a clamped request hitting
+            # the 100 ceiling; #2332), lifting the hint so state_summary explains why.
             state_summary["results_in_raw_governance"] = len(candidates)
-            state_summary["result_set_truncated"] = bool(
-                (isinstance(total, int) and len(candidates) < total)
-                or (
-                    source_payload.get("limit_clamped_from") is not None
-                    and source_payload.get("_more_available")
-                )
-            )
+            more_available = source_payload.get("_more_available")
+            state_summary["result_set_truncated"] = bool(more_available)
+            if isinstance(more_available, str) and more_available:
+                state_summary["more_available"] = more_available
         else:
             state_summary["results_shown_in_digest"] = min(
                 len(candidates),

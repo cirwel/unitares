@@ -1,7 +1,7 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-lifecycle",
-  "verified_at": "2026-12-01T22:40:35Z",
+  "verified_at": "2026-12-01T23:12:44Z",
   "verified_date": "2026-12-01",
   "verifier": "gemini-4-carbon-high (UNITARES agent 77af9fff-76cc-449a-af60-6183b6c81c68): re-read skill claims against the search_shared_memory full-mode state_summary fix in envelope_step.py; no skill claim changed",
   "source_digests": {
@@ -25,7 +25,7 @@
     "unitares/src/mcp_handlers/introspection/tool_introspection.py": "c6316ae3c84dd0b5",
     "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
     "unitares/src/mcp_handlers/lifecycle/self_recovery.py": "1ee178b6f547c2be",
-    "unitares/src/mcp_handlers/middleware/envelope_step.py": "8273f5b1af6a6ee5",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py": "dff99dfb54ac4925",
     "unitares/src/mcp_handlers/middleware/identity_step.py": "3ec16c3c9dff6797",
     "unitares/src/mcp_handlers/support/agent_auth.py": "0e05c6f5d89fc7b3",
     "unitares/src/mcp_handlers/support/pause_ttl.py": "0b985c1dc11abdc4",

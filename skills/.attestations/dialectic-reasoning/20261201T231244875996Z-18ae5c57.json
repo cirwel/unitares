@@ -1,7 +1,7 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "dialectic-reasoning",
-  "verified_at": "2026-12-01T22:40:35Z",
+  "verified_at": "2026-12-01T23:12:44Z",
   "verified_date": "2026-12-01",
   "verifier": "gemini-4-carbon-high (UNITARES agent 77af9fff-76cc-449a-af60-6183b6c81c68): re-read skill claims against the search_shared_memory full-mode state_summary fix in envelope_step.py; no skill claim changed",
   "source_digests": {
@@ -25,7 +25,7 @@
     "unitares/src/mcp_handlers/dialectic/session.py": "2670687b939fc7e4",
     "unitares/src/mcp_handlers/identity/operator.py": "b5d86906c9800f00",
     "unitares/src/mcp_handlers/lifecycle/query.py": "30db90a4ae7a4dfe",
-    "unitares/src/mcp_handlers/middleware/envelope_step.py": "8273f5b1af6a6ee5",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py": "dff99dfb54ac4925",
     "unitares/src/mcp_handlers/schemas/dialectic.py": "283c8ce971b1556c",
     "unitares/src/mcp_handlers/tool_stability.py": "fb036bb4d81ca9de"
   },
