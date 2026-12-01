@@ -1300,16 +1300,17 @@ def _knowledge_write_summary(
     payload: Dict[str, Any],
     arguments: Optional[Dict[str, Any]],
     *,
-    friendly_name: Optional[str] = None,
+    omit_echoed_summary: bool = False,
 ) -> tuple[Optional[str], Dict[str, Any]]:
     """Lift the non-duplicated state fields from a KG write response.
 
     ``discovery_id`` is lifted to the envelope's top level by the caller, and
     ``next_action`` already states the stored/updated outcome, so neither
     ``discovery_id`` nor ``message`` is repeated inside ``state_summary``.
-    When the caller supplied ``summary`` and the handler did not truncate it
-    (``_truncated`` absent), ``state_summary`` omits the echoed ``summary``
-    too; truncated writes and updates that did not send ``summary`` keep it.
+    When ``omit_echoed_summary`` is true, the caller supplied ``summary``, and
+    the handler did not truncate it (``_truncated`` absent), ``state_summary``
+    omits the echoed ``summary`` too; truncated writes and updates that did not
+    send ``summary`` keep it.
     """
     discovery = payload.get("discovery")
     discovery = discovery if isinstance(discovery, dict) else {}
@@ -1333,7 +1334,7 @@ def _knowledge_write_summary(
         "response_to",
     )
     if (
-        friendly_name in {"store_finding", "update_finding"}
+        omit_echoed_summary
         and arguments.get("summary") is not None
         and not payload.get("_truncated")
     ):
@@ -1824,7 +1825,7 @@ _STORE_FINDING_RELATED_BUDGET_BYTES = 1_650
 _UPDATE_FINDING_BUDGET_BYTES = 1_050
 _RECORD_RESULT_BUDGET_BYTES = 1_200
 _REQUEST_REVIEW_ROUTINE_BUDGET_BYTES = 1_050
-_METRICS_MINIMAL_BUDGET_BYTES = 2_100
+_METRICS_MINIMAL_BUDGET_BYTES = 2_800
 
 
 def _bounded_envelope_budget(

@@ -1395,7 +1395,7 @@ def build_experience_envelope(
         discovery_id, state_summary = _knowledge_write_summary(
             source_payload,
             arguments,
-            friendly_name=friendly_name,
+            omit_echoed_summary=not include_raw,
         )
         message = source_payload.get("message")
         if message is not None and include_raw:

@@ -70,7 +70,7 @@ STORE_FINDING_RELATED_BUDGET = 1_650
 UPDATE_FINDING_BUDGET = 1_050
 RECORD_RESULT_BUDGET = 1_200
 REQUEST_REVIEW_ROUTINE_BUDGET = 1_050
-METRICS_MINIMAL_BUDGET = 2_100
+METRICS_MINIMAL_BUDGET = 2_800
 
 _TOKEN = (
     "v1.eyJhaWQiOiI1NGQ2Mjg0Ni03MGJjLTQxZTAtYWZjZi0wODdkOTRiNWQ3NDciLCJjaCI6"
@@ -1002,6 +1002,8 @@ def _strong_signature() -> dict:
 
 
 def test_the_write_and_metrics_budget_constants_match_the_envelope():
+    from tests.test_metrics_read_envelope import DEFAULT_METRICS_READ_BUDGET
+
     assert envelope_step._STORE_FINDING_BUDGET_BYTES == STORE_FINDING_BUDGET
     assert (
         envelope_step._STORE_FINDING_RELATED_BUDGET_BYTES
@@ -1014,6 +1016,7 @@ def test_the_write_and_metrics_budget_constants_match_the_envelope():
         == REQUEST_REVIEW_ROUTINE_BUDGET
     )
     assert envelope_step._METRICS_MINIMAL_BUDGET_BYTES == METRICS_MINIMAL_BUDGET
+    assert METRICS_MINIMAL_BUDGET == DEFAULT_METRICS_READ_BUDGET
 
 
 def test_store_finding_bare_and_related_fit_budgets():
@@ -1130,10 +1133,18 @@ def test_record_result_fits_budget(bound):
 
 
 @pytest.mark.asyncio
-async def test_minimal_check_working_state_fits_budget():
+@pytest.mark.parametrize(
+    "producer_kwargs",
+    [
+        {"check_ins": 3},
+        {"check_ins": 3, "complexity": 0.9, "confidence": 0.2},
+    ],
+    ids=["steady", "caution"],
+)
+async def test_minimal_check_working_state_fits_budget(producer_kwargs):
     from tests.helpers import metrics_producer
 
-    payload, validated = await metrics_producer.real_metrics_payload({}, check_ins=3)
+    payload, validated = await metrics_producer.real_metrics_payload({}, **producer_kwargs)
     env = build_experience_envelope(
         "check_working_state", "get_governance_metrics", payload, validated
     )
