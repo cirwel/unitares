@@ -521,7 +521,11 @@ async def validate_params(name: str, arguments: Dict[str, Any], ctx) -> Any:
                 error=e,
                 schema_model=schema_model,
             )
-            return [_format_pydantic_error(e, name)]
+            # Name the tool the caller invoked: a sync_state caller told to
+            # fix process_agent_update cannot act on that (2026-11-28 dogfood).
+            return [_format_pydantic_error(
+                e, getattr(ctx, "original_name", None) or name
+            )]
         except Exception as e:
             # Non-validation errors (import failure, etc.): log and continue with coerced dict
             logger.debug(f"Pydantic validation skipped for {name}: {e}")
