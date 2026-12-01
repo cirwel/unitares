@@ -11,9 +11,17 @@ that writer, in a fixed order:
 - **harness**: the row's own write-time context
   (``provenance.s22_context.harness_type``), else the identity's declared host
   session (``metadata.host_session.harness``).
-- **model**: the identity's declared ``model_type``. Left out when it only
-  repeats the harness (many adapters declare their harness there) or is a
+- **model**: the model the row itself recorded at write time
+  (``provenance.s22_context.model``, from the call's runtime provenance, which
+  the governance plugin stamps per tool call), else the identity's declared
+  ``model_type``. Left out when it only repeats the harness (the Claude Code
+  and Antigravity adapters declare their harness as ``model_type``) or is a
   placeholder.
+- **subagent**: a row written from inside a subagent carries the driver's
+  identity but says so (``s22_context.execution_scope == "subagent"``); the
+  line then reads ``subagent:<type>`` after the harness, and its model is
+  the row's own or none, and the purpose is left out: both identity facts
+  are the driver's.
 - **purpose**: the identity's declared session purpose, when it is a single
   short word (``review``, ``debugging``); free-text descriptions are left out.
 
@@ -41,7 +49,13 @@ _TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,47}$")
 _PURPOSE_RE = re.compile(r"^[a-z][a-z_-]{0,23}$")
 _PLACEHOLDER_VALUES = frozenset({"unavailable", "unknown", "none", "null"})
 SEPARATOR = " · "
-WRITER_LINE_MAX = 48 + len(SEPARATOR) + 48 + len(SEPARATOR) + 24
+# The longer of the two shapes: harness · model · purpose, and
+# harness · subagent:<type> · model (a subagent row shows no purpose).
+_TOKEN_MAX, _PURPOSE_MAX, _SUBAGENT_PREFIX = 48, 24, "subagent:"
+WRITER_LINE_MAX = max(
+    _TOKEN_MAX * 2 + _PURPOSE_MAX + 2 * len(SEPARATOR),
+    _TOKEN_MAX * 3 + len(_SUBAGENT_PREFIX) + 2 * len(SEPARATOR),
+)
 
 
 def _token(value: Any) -> Optional[str]:
@@ -67,7 +81,11 @@ def writer_facts_from_identity(metadata: Any) -> dict[str, str]:
     if model:
         facts["model"] = model
     purpose = metadata.get("purpose")
-    if isinstance(purpose, str) and _PURPOSE_RE.match(purpose.strip()):
+    if (
+        isinstance(purpose, str)
+        and _PURPOSE_RE.match(purpose.strip())
+        and purpose.strip() not in _PLACEHOLDER_VALUES
+    ):
         facts["purpose"] = purpose.strip()
     host_session = metadata.get("host_session")
     if isinstance(host_session, Mapping):
@@ -77,25 +95,46 @@ def writer_facts_from_identity(metadata: Any) -> dict[str, str]:
     return facts
 
 
-def _harness_at_write(provenance: Any) -> Optional[str]:
+def _write_context(provenance: Any) -> Mapping[str, Any]:
     if not isinstance(provenance, Mapping):
-        return None
+        return {}
     context = provenance.get("s22_context")
-    if not isinstance(context, Mapping):
-        return None
-    return _token(context.get("harness_type"))
+    return context if isinstance(context, Mapping) else {}
+
+
+def _harness_at_write(provenance: Any) -> Optional[str]:
+    return _token(_write_context(provenance).get("harness_type"))
 
 
 def compose_writer_line(provenance: Any, facts: Optional[Mapping[str, str]]) -> Optional[str]:
     """``harness · model · purpose`` from what is known, or None when nothing is."""
     facts = facts or {}
+    context = _write_context(provenance)
     harness = _harness_at_write(provenance) or facts.get("harness")
     if harness:
         harness = harness.replace("_", "-")
-    model = facts.get("model")
+    scope = None
+    # A row that recorded a model never shows another one: when its own value
+    # cannot be displayed (too long for the line), the model is left out
+    # rather than replaced by the identity's.
+    recorded = context.get("model")
+    row_has_model = (
+        isinstance(recorded, str)
+        and bool(recorded.strip())
+        and recorded.strip().lower() not in _PLACEHOLDER_VALUES
+    )
+    model = _token(recorded)
+    if context.get("execution_scope") == "subagent":
+        subagent_type = _token(context.get("subagent_type"))
+        scope = f"{_SUBAGENT_PREFIX}{subagent_type}" if subagent_type else "subagent"
+        # The identity is the driver's; its declared model is not this row's.
+    elif not row_has_model:
+        model = facts.get("model")
     if model and harness and _same(model, harness):
         model = None
-    parts = [part for part in (harness, model, facts.get("purpose")) if part]
+    # The declared purpose, like the declared model, is the driver session's.
+    purpose = None if scope else facts.get("purpose")
+    parts = [part for part in (harness, scope, model, purpose) if part]
     return SEPARATOR.join(parts) if parts else None
 
 
