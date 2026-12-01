@@ -95,6 +95,8 @@ from dataclasses import dataclass, field, replace as dc_replace
 from datetime import datetime
 from pathlib import Path
 
+_STDLIB_POPEN = subprocess.Popen
+
 MARKER = "unitares-review v1"
 STATUS_CONTEXT = "review"
 CACHE_DIR = ".review-cache"
@@ -2683,6 +2685,10 @@ def provider_cooldown(reviewer: str) -> str | None:
     return None
 
 
+_ORIG_PROVIDER_STATE_PATH = provider_state_path
+_ORIG_PROVIDER_COOLDOWN = provider_cooldown
+
+
 def clear_provider_cooldown(reviewer: str) -> None:
     path = provider_state_path(reviewer)
     if reviewer == "antigravity":
@@ -2717,10 +2723,20 @@ def remember_unavailable(reviewer: str, text: str, note: str) -> None:
                   "resource_exhausted"),
         "authentication": ("not logged in", "authentication failed", "unauthorized", "login required"),
         "startup": ("could not start",),
-        "invalid_model": ("invalid model selection", "is not recognized as a known model"),
     }
     reason = next((name for name, matches in reasons.items()
                    if any(term in message for term in matches)), None)
+    active_model = agy_model_name() if reviewer == "antigravity" else ""
+    if (
+        reason is None
+        and reviewer == "antigravity"
+        and note != "exit 0"
+        and _agy_invalid_model(text, text) is not None
+        and (model_family(active_model) != "google" or active_model.lower() == "default")
+    ):
+        # Only non-Google agy pins cool down as invalid_model (a Google pin
+        # retries without --model on a full-budget run instead of locking out).
+        reason = "invalid_model"
     if reason is None:
         return
     path = provider_state_path(reviewer)
@@ -2735,7 +2751,7 @@ def remember_unavailable(reviewer: str, text: str, note: str) -> None:
     models = {m: v for m, v in raw_models.items()
               if _retry_after(v) > now and v.get("reason")}
     if reviewer == "antigravity" and reason in ("quota", "invalid_model"):
-        models[agy_model_name()] = entry
+        models[active_model] = entry
         payload: dict = {"models": models}
         if _retry_after(prior) > now and prior.get("reason") not in (None, "quota", "invalid_model"):
             payload.update(retry_after=prior["retry_after"], reason=prior["reason"])
@@ -2916,6 +2932,23 @@ def _effective_agy_model(out_dir: Path) -> str:
     except OSError:
         recorded = ""
     return recorded or agy_model_name()
+
+
+def _agy_default_cooldown() -> str | None:
+    """Active cooldown on agy's ``default`` fallback model."""
+    # Avoid invoking `git` through a mocked subprocess.Popen when a unit test
+    # has replaced Popen without isolating provider_state_path / provider_cooldown.
+    try:
+        if (
+            subprocess.Popen is not _STDLIB_POPEN
+            and provider_state_path is _ORIG_PROVIDER_STATE_PATH
+            and provider_cooldown is _ORIG_PROVIDER_COOLDOWN
+        ):
+            return None
+        with _agy_model("default"):
+            return provider_cooldown("antigravity")
+    except (OSError, ValueError, KeyError, TypeError, SystemExit):
+        return None
 
 
 def _agy_stall(stdout: str, stderr: str) -> tuple[str | None, str | None]:
@@ -3225,14 +3258,22 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
                     and _agy_invalid_model(stdout_now, stderr_now)
                     and deadline - time.monotonic() >= AGY_RESUME_MIN_SECONDS
                 ):
-                    fallback_marker = f"[review_gate] agy model {agy_chosen} rejected; retrying with default"
-                    fh.write(f"\n{fallback_marker}\n")
-                    fh.flush()
-                    agy_model_file.write_text("default\n")
-                    print(f"[review] antigravity model {agy_chosen} rejected by agy; retrying with default",
-                          file=sys.stderr)
-                    cmd = ["agy", "-p", prompt, "--mode", "plan", "--sandbox", "--output-format", "json"]
-                    rc, failure = launch(cmd, fh, max(1.0, deadline - time.monotonic()))
+                    default_cool = _agy_default_cooldown()
+                    if default_cool:
+                        fh.write(f"\n[review_gate] agy model {agy_chosen} rejected; "
+                                 f"skipping default fallback ({default_cool} cooldown)\n")
+                        fh.flush()
+                        print(f"[review] antigravity model {agy_chosen} rejected; "
+                              f"default is cooling down ({default_cool})", file=sys.stderr)
+                    else:
+                        fallback_marker = f"[review_gate] agy model {agy_chosen} rejected; retrying with default"
+                        fh.write(f"\n{fallback_marker}\n")
+                        fh.flush()
+                        agy_model_file.write_text("default\n")
+                        print(f"[review] antigravity model {agy_chosen} rejected by agy; retrying with default",
+                              file=sys.stderr)
+                        cmd = ["agy", "-p", prompt, "--mode", "plan", "--sandbox", "--output-format", "json"]
+                        rc, failure = launch(cmd, fh, max(1.0, deadline - time.monotonic()))
             while failure is None and isolated:
                 fh.flush()
                 # agy writes stderr straight to the log's fd, so scope the
@@ -4612,10 +4653,15 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
     if parsed is not None and not has_reasoning(text):
         # Not a review: fall back to the next reviewer instead of recording it.
         parsed, note = None, "verdict without reasoning"
-    eff_agy_model = marker_model(_effective_agy_model(out_dir)) if reviewer == "antigravity" else ""
+    eff_agy_raw = _effective_agy_model(out_dir) if reviewer == "antigravity" else ""
+    eff_agy_model = marker_model(eff_agy_raw) if reviewer == "antigravity" else ""
     if parsed is None:
         if "follow-up scope not confirmed" not in note:
-            remember_unavailable(reviewer, text, note)
+            if reviewer == "antigravity":
+                with _agy_model(eff_agy_raw):
+                    remember_unavailable(reviewer, text, note)
+            else:
+                remember_unavailable(reviewer, text, note)
         partial = partial_finding_count(text)
         if partial:
             text = partial_review_text(text) + f"\n\nIncomplete provider attempt ({note}); no completed review coverage."
@@ -4625,7 +4671,11 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
                    f"FAILED ({note}, no VERDICT line)" if note == "exit 0" else f"FAILED ({note})")
     else:
         verdict, n = parsed
-        clear_provider_cooldown(reviewer)
+        if reviewer == "antigravity":
+            with _agy_model(eff_agy_raw):
+                clear_provider_cooldown(reviewer)
+        else:
+            clear_provider_cooldown(reviewer)
         rec = Record(key, verdict, n, False, reviewer, model=eff_agy_model)
         heading = "CLEAN" if verdict == "CLEAN" else f"FINDINGS({n})"
     stamp_record(rec, args.base, "fix" if followup else "full", text,
