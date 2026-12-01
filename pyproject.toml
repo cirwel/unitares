@@ -105,6 +105,9 @@ Source = "https://github.com/cirwel/unitares"
 Issues = "https://github.com/cirwel/unitares/issues"
 Changelog = "https://github.com/cirwel/unitares/blob/master/docs/CHANGELOG.md"
 
+[project.scripts]
+unitares-trial = "src.trial_mcp:cli_main"
+
 # The repository intentionally has a Python package literally named `src`.
 # Implicit src-layout discovery flattens that package and omits governance_core,
 # producing a wheel that cannot satisfy the imports used by the checkout.

@@ -34,6 +34,22 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
+# Pre-import dispatch: --trial / UNITARES_TRIAL_MODE runs on the single-process
+# SQLite trial path without loading PostgreSQL/Redis/full-stack modules.
+if __name__ == "__main__":
+    _trial_flag = "--trial" in sys.argv[1:]
+    _trial_env = os.getenv("UNITARES_TRIAL_MODE", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if _trial_flag or _trial_env:
+        from src.trial_mcp import cli_main as _trial_cli_main
+
+        _forwarded = [arg for arg in sys.argv[1:] if arg != "--trial"]
+        raise SystemExit(_trial_cli_main(_forwarded))
+
 # Load .env file if present
 try:
     from dotenv import load_dotenv
