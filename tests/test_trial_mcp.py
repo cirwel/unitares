@@ -860,19 +860,27 @@ def test_unicode_search_update_response_mode_and_bundle_closure_guard(tmp_path, 
         help_out = capsys.readouterr().out
         assert "export-bundle" in help_out and "import-bundle" in help_out
 
-        # Pure-stdlib .env fallback sets UNITARES_TRIAL_MODE when python-dotenv is absent.
+        # Pure-stdlib .env fallback sets UNITARES_TRIAL_MODE when enabled, and honors PYTHON_DOTENV_DISABLED=1.
         from src.mcp_server_std import _load_env_file_fallback
 
         dotenv_file = tmp_path / ".env"
         dotenv_file.write_text("UNITARES_TRIAL_MODE='1' # inline comment\n", encoding="utf-8")
         old_val = os.environ.pop("UNITARES_TRIAL_MODE", None)
+        old_disabled = os.environ.pop("PYTHON_DOTENV_DISABLED", None)
         try:
             _load_env_file_fallback(dotenv_file)
             assert os.environ.get("UNITARES_TRIAL_MODE") == "1"
+            os.environ.pop("UNITARES_TRIAL_MODE", None)
+            os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+            _load_env_file_fallback(dotenv_file)
+            assert os.environ.get("UNITARES_TRIAL_MODE") is None
         finally:
             os.environ.pop("UNITARES_TRIAL_MODE", None)
             if old_val is not None:
                 os.environ["UNITARES_TRIAL_MODE"] = old_val
+            os.environ.pop("PYTHON_DOTENV_DISABLED", None)
+            if old_disabled is not None:
+                os.environ["PYTHON_DOTENV_DISABLED"] = old_disabled
 
         f = store.store_finding(sess, {"summary": "Response mode test"})
         upd = store.update_finding(
@@ -910,5 +918,88 @@ def test_unicode_search_update_response_mode_and_bundle_closure_guard(tmp_path, 
         )
         with pytest.raises(ValueError, match="closure_class"):
             store.import_bundle(bad_bundle)
+
+        # Supersession cycles (self or multi-node) are rejected atomically during bundle import.
+        self_cycle_bundle = tmp_path / "self_cycle_bundle"
+        create_bundle(
+            [
+                {
+                    "id": "self",
+                    "agent_id": "ext",
+                    "type": "note",
+                    "summary": "Self cycle",
+                    "status": "superseded",
+                    "superseded_by": ["self"],
+                }
+            ],
+            self_cycle_bundle,
+        )
+        with pytest.raises(ValueError, match="Supersession cycle"):
+            store.import_bundle(self_cycle_bundle)
+        assert store.search_shared_memory({"discovery_id": "self"})["success"] is False
+
+        two_cycle_bundle = tmp_path / "two_cycle_bundle"
+        create_bundle(
+            [
+                {
+                    "id": "cyc-a",
+                    "agent_id": "ext",
+                    "type": "note",
+                    "summary": "Cycle node A",
+                    "status": "superseded",
+                    "superseded_by": ["cyc-b"],
+                },
+                {
+                    "id": "cyc-b",
+                    "agent_id": "ext",
+                    "type": "note",
+                    "summary": "Cycle node B",
+                    "status": "superseded",
+                    "superseded_by": ["cyc-a"],
+                },
+            ],
+            two_cycle_bundle,
+        )
+        with pytest.raises(ValueError, match="Supersession cycle"):
+            store.import_bundle(two_cycle_bundle)
+        assert store.search_shared_memory({"discovery_id": "cyc-a"})["success"] is False
+
+        # Reopening a non-FTS database rebuilds FTS5 so pre-existing findings stay searchable.
+        no_fts_db = tmp_path / "no_fts_reopen.sqlite3"
+        raw_conn = sqlite3.connect(no_fts_db)
+        raw_conn.executescript(
+            """
+            CREATE TABLE trial_discoveries (
+                id TEXT PRIMARY KEY,
+                agent_uuid TEXT NOT NULL,
+                type TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                details TEXT NOT NULL DEFAULT '',
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                tags_text TEXT NOT NULL DEFAULT '',
+                severity TEXT NOT NULL DEFAULT 'low',
+                status TEXT NOT NULL DEFAULT 'open',
+                closure_class TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                resolved_at TEXT,
+                unresolved_supersedes_json TEXT NOT NULL DEFAULT '[]',
+                extra_json TEXT NOT NULL DEFAULT '{}'
+            );
+            INSERT INTO trial_discoveries (id, agent_uuid, type, summary, details, tags_json, tags_text, created_at, updated_at)
+            VALUES ('old-1', 'ext', 'note', 'Old timeout entry', '', '[]', '', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
+            PRAGMA user_version = 2;
+            """
+        )
+        raw_conn.commit()
+        raw_conn.close()
+        reopened = TrialStore(no_fts_db)
+        try:
+            assert reopened.store_finding(TrialSessionState(), {"summary": "New timeout entry"})["success"] is True
+            hits = reopened.search_shared_memory({"query": "timeout"})
+            assert {r["discovery_id"] for r in hits["results"]} >= {"old-1"}
+            assert hits["count"] == 2
+        finally:
+            reopened.close()
     finally:
         store.close()

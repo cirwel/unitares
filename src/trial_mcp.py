@@ -445,9 +445,17 @@ class TrialStore:
                     conn.execute("ALTER TABLE trial_states ADD COLUMN task_type TEXT NOT NULL DEFAULT 'mixed'")
                 if "response_text" not in state_cols:
                     conn.execute("ALTER TABLE trial_states ADD COLUMN response_text TEXT")
+                fts_existed = (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trial_discoveries_fts'"
+                    ).fetchone()
+                    is not None
+                )
                 try:
                     for stmt in _FTS_SCHEMA_STATEMENTS:
                         conn.execute(stmt)
+                    if not fts_existed:
+                        conn.execute("INSERT INTO trial_discoveries_fts(trial_discoveries_fts) VALUES ('rebuild')")
                     self.fts5_enabled = True
                 except sqlite3.OperationalError:
                     self.fts5_enabled = False
@@ -1613,6 +1621,8 @@ class TrialStore:
                     )
                     for rep in sup_list:
                         if rep in known_ids:
+                            if self._supersession_creates_cycle(did, rep):
+                                raise ValueError(f"Supersession cycle rejected in bundle for '{did}' -> '{rep}'.")
                             self._conn.execute(
                                 """
                                 INSERT OR IGNORE INTO trial_supersedes (target_id, replacement_id, created_at)
@@ -1631,6 +1641,10 @@ class TrialStore:
                     changed = False
                     for rep in old_unresolved:
                         if rep in known_ids:
+                            if self._supersession_creates_cycle(target_id, rep):
+                                raise ValueError(
+                                    f"Supersession cycle rejected while promoting '{target_id}' -> '{rep}'."
+                                )
                             self._conn.execute(
                                 """
                                 INSERT OR IGNORE INTO trial_supersedes (target_id, replacement_id, created_at)

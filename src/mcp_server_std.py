@@ -34,8 +34,14 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
+def _dotenv_disabled() -> bool:
+    return os.getenv("PYTHON_DOTENV_DISABLED", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _load_env_file_fallback(env_path: Path) -> None:
     """Minimal .env parser so trial flags work even without optional python-dotenv."""
+    if _dotenv_disabled():
+        return
     for raw_line in env_path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -60,7 +66,7 @@ def _load_env_file_fallback(env_path: Path) -> None:
 # Load .env before checking UNITARES_TRIAL_MODE / UNITARES_TRIAL_DB so trial
 # flags configured in a local .env take effect prior to full-stack imports.
 _env_path = _PROJECT_ROOT / ".env"
-if _env_path.is_file():
+if _env_path.is_file() and not _dotenv_disabled():
     try:
         from dotenv import load_dotenv
 
