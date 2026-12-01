@@ -137,7 +137,12 @@ CONVERGENCE_WARNING_CYCLES = 10
 ROUND_BACKSTOP = CONVERGENCE_WARNING_CYCLES
 # Operator 2026-09-30: bounded full reviews across all sources; reaching a
 # budget never turns missing coverage or unresolved findings into approval.
-ROUND_CAP_ENABLED = True
+# Operator 2026-11-29: "i shouldnt have to authorize, can you unrestrict?" The
+# cycle count is advisory: no full review waits for --authorize-full-review or
+# a cycle grant. The review check's summary still shows the count, and
+# CONVERGENCE_WARNING_CYCLES still prompts scope reassessment. Coverage, findings and waivers gate as
+# before; only the operator authorization step is gone.
+ROUND_CAP_ENABLED = False
 # Codex renders severity as an image badge; plain `[P1]` titles occur too.
 SEVERE_BADGE_RE = re.compile(r"!\[P[01] Badge\]|\[P[01]\]")
 SEVERITY_LABEL_RE = re.compile(r"!\[P[0-3] Badge\]|\[P[0-3]\]")
@@ -3600,6 +3605,11 @@ def cmd_review(args) -> int:
     args.branch = branch
     head = git("rev-parse", "HEAD").strip()
     grant_id = getattr(args, "review_cycle_grant", None)
+    if grant_id and not ROUND_CAP_ENABLED:
+        # The cycle count is advisory, so a grant has nothing to unlock.
+        print("[review] note: the cycle count is advisory; --review-cycle-grant is ignored")
+        grant_id = None
+        args.review_cycle_grant = None
     force_full = bool(args.fresh or getattr(args, "full", False))
     deadline = time.monotonic() + args.budget
     joined_same_family = False
@@ -3835,7 +3845,8 @@ def cmd_review(args) -> int:
                                                 pre_rounds = inflight_budget_rounds(pre_rounds, pr, req_family, comments)
                                             except (ValueError, OSError, subprocess.SubprocessError):
                                                 pre_rounds = None
-                                            if (pre_rounds is not None and not pre_rounds.unknown_history
+                                            if (pre_rounds is not None
+                                                    and not (ROUND_CAP_ENABLED and pre_rounds.unknown_history)
                                                     and not pre_rounds.exhausted(pre_rounds.can_join(head, key, req_family), key, head)):
                                                 print(f"[review] skipping follow-up: {req_family} has no full-review anchor "
                                                       "on this sensitive diff; running full pass")
@@ -3873,8 +3884,9 @@ def cmd_review(args) -> int:
                                 if rounds.count >= CONVERGENCE_WARNING_CYCLES:
                                     print(f"[review] Convergence warning after {rounds.count} full cycles: "
                                           "reassess scope and recurring findings before proceeding. "
-                                          "The three-cycle redundancy budget, provider limits and required "
-                                          "model-family coverage still apply.")
+                                          + ("The three-cycle redundancy budget, provider limits and required "
+                                             "model-family coverage still apply." if ROUND_CAP_ENABLED else
+                                             "Provider limits and required model-family coverage still apply."))
                                 sensitive = sensitive_paths(changed or ["(unreadable)"], base_policy_paths(args.base))
                                 families = passing_families(comments, key, snapshot.records) if sensitive else set()
                                 authors = pr_authors_or_unknown(repo, pr) if sensitive else set()
@@ -3903,10 +3915,16 @@ def cmd_review(args) -> int:
                                         print("[review] UNREVIEWED: cycle grant is missing, expired, consumed, untrusted, or for different work")
                                         return UNREVIEWED
                                     args.cycle_grant_url = f"https://github.com/{repo}/pull/{pr}#issuecomment-{grant_id}"
-                                if rounds.unknown_history and not getattr(args, "authorize_full_review", None):
-                                    print("[review] UNREVIEWED: legacy full-review history lacks provenance; no count reset. "
-                                          "Escalate or pass --authorize-full-review REASON.")
-                                    return UNREVIEWED
+                                if rounds.unknown_history:
+                                    if not ROUND_CAP_ENABLED:
+                                        # The count is advisory, so a history it cannot count
+                                        # does not hold the review back; it is only reported.
+                                        print("[review] note: legacy full-review history lacks provenance; "
+                                              "its cycles are not counted")
+                                    elif not getattr(args, "authorize_full_review", None):
+                                        print("[review] UNREVIEWED: legacy full-review history lacks provenance; no count reset. "
+                                              "Escalate or pass --authorize-full-review REASON.")
+                                        return UNREVIEWED
                                 if (rounds.exhausted(joining_cycle, key, head)
                                         and not missing_required_family
                                         and not grant_id and not getattr(args, "authorize_full_review", None)):
@@ -4239,16 +4257,19 @@ def capped_review(args, repo: str, pr: int, key: str, head: str, rounds: CodexRo
     unrelated new work and posts an honest targeted-scope receipt.
     """
     n = len(rounds.last_findings)
-    print(f"[review] targeted follow-up after full cycle {rounds.count} ({ROUND_CAP}-cycle budget), "
+    budget = f"{ROUND_CAP}-cycle budget" if ROUND_CAP_ENABLED else "advisory count"
+    print(f"[review] targeted follow-up after full cycle {rounds.count} ({budget}), "
           f"last round {n} finding(s), no P0/P1): not requesting another run.")
     verifier = git("config", "review.verifier", check=False).strip()
     last = git("rev-parse", "--verify", "--quiet", f"{rounds.last_head}^{{commit}}", check=False).strip()
     if not verifier or not last:
         why = ("no verifier configured (git config review.verifier ollama:gemma4:latest)"
                if not verifier else f"last reviewed commit {rounds.last_head} is not in this clone")
+        full = ("escalate for an explicitly authorized full review" if ROUND_CAP_ENABLED
+                else "request a full pass with --fresh")
         print(f"[review] UNREVIEWED: {why}. Record an independent targeted review with "
-              "--scope fix --reviewed-from SHA --fixes-only, or escalate for an explicitly "
-              "authorized full review; do not describe unverified fixes as clean.")
+              f"--scope fix --reviewed-from SHA --fixes-only, or {full}; "
+              "do not describe unverified fixes as clean.")
         return UNREVIEWED
     reviewed_base_oid = git("rev-parse", args.base).strip()
     rec = Record(key, "CLEAN", 0, False, f"fix-verify:{verifier}")
@@ -4256,7 +4277,9 @@ def capped_review(args, repo: str, pr: int, key: str, head: str, rounds: CodexRo
                  argparse.Namespace(reviewed_from=last, fixes_only=True), head=head, base_oid=reviewed_base_oid)
     comments = pr_comments(repo, pr)
     if not targeted_coverage_valid(repo, pr, rec, comments):
-        print("[review] UNREVIEWED: prior full source unavailable; no verifier calls spent. Request --fresh within the budget or escalate.")
+        print("[review] UNREVIEWED: prior full source unavailable; no verifier calls spent. "
+              + ("Request --fresh within the budget or escalate." if ROUND_CAP_ENABLED
+                 else "Request a full pass with --fresh."))
         return UNREVIEWED
     diff = git("diff", last, head)
     if len(diff) + len(json.dumps(rounds.last_findings)) > VERIFY_DIFF_LIMIT:
@@ -4451,7 +4474,8 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
         # A scope refusal cannot discard concrete findings the reviewer found.
         if parsed is None or parsed[0] == "CLEAN":
             parsed, note = None, "full review required: follow-up scope not confirmed"
-        print("[review] follow-up cannot establish coverage; run review.sh --fresh --reviewer PROVIDER for a full pass within the budget")
+        print("[review] follow-up cannot establish coverage; run review.sh --fresh --reviewer PROVIDER for a full pass"
+              + (" within the budget" if ROUND_CAP_ENABLED else ""))
     if parsed is not None and not has_reasoning(text):
         # Not a review: fall back to the next reviewer instead of recording it.
         parsed, note = None, "verdict without reasoning"
@@ -5014,7 +5038,9 @@ def round_note(rounds: CodexRounds | None) -> str:
     if not rounds or not rounds.count:
         return ""
     if not ROUND_CAP_ENABLED:
-        return f" · review cycle {rounds.count}"
+        warning = (" (convergence warning: reassess scope)"
+                   if rounds.count >= CONVERGENCE_WARNING_CYCLES else "")
+        return f" · review cycle {rounds.count}{warning}"
     note = f" · review cycle {rounds.count} of {ROUND_CAP}"
     if rounds.spent != rounds.count:
         note = f" · review cycle {rounds.count} ({rounds.spent} of {ROUND_CAP} without a P0/P1)"
@@ -5103,9 +5129,12 @@ def main(argv: list[str] | None = None) -> int:
                    help="agent-selected provider; otherwise UNITARES_REVIEWER (no built-in default)")
     r.add_argument("--budget", type=int, default=DEFAULT_BUDGET_S)
     authorization = r.add_mutually_exclusive_group()
-    authorization.add_argument("--authorize-full-review", metavar="REASON", help="authorize an additional full review past the cycle cap; explain why")
+    authorization.add_argument("--authorize-full-review", metavar="REASON",
+                               help="ask for a full pass where a targeted follow-up would run, recording why "
+                                    "(with ROUND_CAP_ENABLED on: authorize a full review past the cycle cap)")
     authorization.add_argument("--review-cycle-grant", type=int, metavar="COMMENT_ID",
-                               help="consume a user-authored, revision-bound grant for one extra review cycle")
+                               help="ignored while the cycle count is advisory (with ROUND_CAP_ENABLED on: "
+                                    "consume a user-authored, revision-bound grant for one extra review cycle)")
     r.add_argument("--codex-model", default="gpt-6.1-sol")
     r.add_argument("--codex-effort", choices=["low", "medium", "high", "xhigh"], default="medium")
     r.add_argument("--agy-model", default=None,

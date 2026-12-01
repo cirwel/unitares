@@ -607,8 +607,29 @@ def test_record_result_names_its_writer_only_from_a_signature_it_carries():
     )
     env = build_experience_envelope("record_result", "outcome_event", proven, {})
     assert env["agent_uuid"] == _UUID
-    assert env["written_as"]["tier"] == "strong"
-    assert env["written_as"]["caller_proven"] is True
+    assert "written_as" not in env
+    assert "_response_size" not in env
+
+    medium = _outcome_payload()
+    medium["agent_signature"] = _real_signature(
+        session_resolution_source="x_client_id",
+        proof_origin="caller_asserted",
+    )
+    env_medium = build_experience_envelope("record_result", "outcome_event", medium, {})
+    assert env_medium["agent_uuid"] == _UUID
+    assert env_medium["written_as"]["tier"] == "medium"
+    assert env_medium["written_as"]["caller_proven"] is True
+
+
+def test_bounded_write_acks_omit_response_size_under_budget():
+    for friendly, canonical, make, args in _WRITE_CASES:
+        env = build_experience_envelope(friendly, canonical, make(), args)
+        assert "_response_size" not in env, (friendly, env)
+
+    full_env = build_experience_envelope(
+        "record_result", "outcome_event", _outcome_payload(), {"response_mode": "full"}
+    )
+    assert "_response_size" in full_env
 
 
 @pytest.mark.parametrize("value,keeps_raw", [
