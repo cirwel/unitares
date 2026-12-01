@@ -65,13 +65,13 @@ For the same flow with captured server responses, see the [two-process walkthrou
 
 ## Install
 
-**Single-process trial (no Docker, PostgreSQL, or Redis)** — try the 6 core tools (`start_session`, `search_shared_memory`, `store_finding`, `update_finding`, `sync_state`, `record_result`) locally over MCP stdio on SQLite (requires Python 3.14+):
+**Single-process trial** (Python 3.14+, no Docker, PostgreSQL, or Redis — [trial server](src/trial_mcp.py)):
 
 ```bash
 pip install . && unitares-trial   # or: python src/mcp_server_std.py --trial
 ```
 
-Default storage lives in `$XDG_DATA_HOME/unitares/trial.sqlite3` (`~/.local/share/unitares/trial.sqlite3`; override with `--db PATH`). Export trial findings into a portable `unitares.shared-memory.bundle` anytime with `unitares-trial export-bundle <dir>` to migrate them into a full PostgreSQL/Docker stack.
+Stores state in `~/.local/share/unitares/trial.sqlite3` (`--db PATH` overrides); run `unitares-trial export-bundle <dir>` to carry findings into Docker Compose.
 
 **Docker Compose** (any platform, with Git, `curl`, and Docker Compose) starts the latest published release: the server, PostgreSQL with AGE and pgvector, Redis, and the coordination plane.
 
