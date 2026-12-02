@@ -285,7 +285,12 @@ record_observation() {  # <pr-json> <stage> <category> <reason-key> <detail> [la
               head=$(jq -r '.headRefOid // ""' <<<"$pr_json" 2>/dev/null) || head=""
               if [ "$auth_state" = "ok" ] && [ -n "$head" ]; then
                 if sfp=$(auth_path "$head" 2>/dev/null) && [ -n "$sfp" ]; then
-                  second_family_json=$(jq -Rn --arg s "$sfp" '$s')
+                  case "$sfp" in
+                    "its diff could not be checked"|"the review policy could not be read")
+                      second_family_json='"unreadable"' ;;
+                    *)
+                      second_family_json=$(jq -Rn --arg s "$sfp" '$s') ;;
+                  esac
                 fi
               elif [ "$auth_state" = "unreadable" ]; then
                 second_family_json='"unreadable"'
@@ -690,9 +695,17 @@ approval_times() {
         "A \(.created_at)"
       elif .event == "reviewed" and (.submitted_at // "") != "" then
         "A \(.submitted_at)"
-      elif (.event == "labeled" or .event == "unlabeled")
+      elif (.event == "head_ref_force_pushed" or .event == "ready_for_review"
+            or .event == "convert_to_draft" or .event == "reopened")
+           and (.created_at // "") != "" then
+        "A \(.created_at)"
+      elif .event == "labeled"
            and (.created_at // "") != ""
            and (.label.name // "") != $r
+           and (.label.name // "") != $q then
+        "A \(.created_at)"
+      elif .event == "unlabeled"
+           and (.created_at // "") != ""
            and (.label.name // "") != $q then
         "A \(.created_at)"
       else empty end

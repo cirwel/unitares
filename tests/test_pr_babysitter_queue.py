@@ -3328,3 +3328,64 @@ def test_observations_not_written_on_dry_run_or_unset(tmp_path: Path) -> None:
         PR_QUEUE_NOTIFY="0",
     )
     assert not obs_file.exists()
+    # Unset PR_QUEUE_OBSERVATIONS_FILE leaves standalone runs unchanged and writes no sidecar.
+    calls, _ = _run(
+        tmp_path,
+        [pr],
+        compares={"aaa": PLAIN},
+        PR_QUEUE_OBSERVATIONS_FILE="",
+        PR_QUEUE_NOTIFY="0",
+    )
+    assert calls == []
+    assert not (tmp_path / "approvals.observations.jsonl").exists()
+
+
+def test_observations_maps_unreadable_compare_and_counts_owner_activity_events(tmp_path: Path) -> None:
+    _review_policy(tmp_path, "src/identity/*")
+    obs_file = tmp_path / "obs.jsonl"
+    old_ts = _iso(15 * 60)
+    state_file = tmp_path / "approvals"
+    state_file.write_text(f"1 aaa {old_ts} fpaaa\n2 bbb {old_ts} fpbbb\n3 ccc {old_ts} fpccc\n")
+
+    # PR #1: adoptable, but compare fails when checking second_family_path -> sentinel "unreadable".
+    pr_unreadable = _pr(1, head="aaa", mergeable="CONFLICTING")
+    # PR #2: owner removed merge-retried 10m ago -> substantive activity, NOT adoptable.
+    pr_unlabelled = _pr(2, head="bbb", mergeable="CONFLICTING")
+    # PR #3: owner force-pushed 15m ago -> substantive activity, NOT adoptable.
+    pr_force = _pr(3, head="ccc", mergeable="CONFLICTING")
+
+    timelines = {
+        1: [
+            {"event": "committed", "committer": {"name": "a", "date": _iso(16 * 60)}, "message": "w"},
+            {"event": "labeled", "label": {"name": LABEL}, "created_at": old_ts},
+        ],
+        2: [
+            {"event": "committed", "committer": {"name": "a", "date": _iso(16 * 60)}, "message": "w"},
+            {"event": "labeled", "label": {"name": LABEL}, "created_at": old_ts},
+            {"event": "unlabeled", "label": {"name": RETRIED}, "created_at": _iso(10)},
+        ],
+        3: [
+            {"event": "committed", "committer": {"name": "a", "date": _iso(16 * 60)}, "message": "w"},
+            {"event": "labeled", "label": {"name": LABEL}, "created_at": old_ts},
+            {"event": "head_ref_force_pushed", "created_at": _iso(15)},
+        ],
+    }
+    _run(
+        tmp_path,
+        [pr_unreadable, pr_unlabelled, pr_force],
+        timelines=timelines,
+        compares={"aaa": None, "bbb": PLAIN, "ccc": PLAIN},
+        PR_QUEUE_STATE_FILE=str(state_file),
+        PR_QUEUE_OBSERVATIONS_FILE=str(obs_file),
+        PR_QUEUE_SENSITIVITY_MANIFEST="",
+        PR_QUEUE_SENSITIVE_DELEGATED="0",
+        PR_QUEUE_NOTIFY="0",
+    )
+    _tick, obs = _read_obs(obs_file)
+    by_pr = {o["pr_number"]: o for o in obs}
+    assert by_pr[1]["category"] == "adoptable"
+    assert by_pr[1]["second_family_path"] == "unreadable"
+    assert by_pr[2]["category"] == "needs_owner"
+    assert by_pr[2]["adoptable_candidate"] is False
+    assert by_pr[3]["category"] == "needs_owner"
+    assert by_pr[3]["adoptable_candidate"] is False
