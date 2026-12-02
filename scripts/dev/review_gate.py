@@ -3579,11 +3579,11 @@ def active_family_locks(pr: int) -> list[dict]:
 
 
 def _lock_matches_reviewer(meta: dict, reviewer: str, lock_target: str) -> bool:
-    """Match an active family lock by family, or by reviewer name only when unclassified."""
+    """Match an active family lock by family, or by reviewer name when both are unclassified."""
     lock_family = meta.get("family")
     if lock_family:
         return lock_family == lock_target
-    return meta.get("reviewer") == reviewer
+    return lock_target == reviewer and meta.get("reviewer") == reviewer
 
 
 class review_lock:

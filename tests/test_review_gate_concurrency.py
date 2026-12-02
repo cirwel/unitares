@@ -1719,6 +1719,9 @@ def test_cross_family_antigravity_lanes_do_not_cross_join(repo, monkeypatch, cap
     assert not rg._lock_matches_reviewer(
         {"family": "openai", "reviewer": "antigravity", "run_id": "r-1"}, "antigravity", "antigravity"
     )
+    assert not rg._lock_matches_reviewer(
+        {"family": None, "reviewer": "antigravity", "run_id": "r-unclass"}, "antigravity", "anthropic"
+    )
     assert rg._lock_matches_reviewer(
         {"family": "anthropic", "reviewer": "antigravity", "run_id": "r-1"}, "antigravity", "anthropic"
     )
