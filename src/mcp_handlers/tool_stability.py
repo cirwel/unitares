@@ -190,6 +190,8 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
             "canonical twin; "
             "this name returns a digest envelope, and a routine check-in omits "
             "the raw payload (response_mode='full' adds it under raw_governance). "
+            "With response_mode='receipt', a missing next_action means keep "
+            "your cadence. "
             f"{EISV_POINTER}"
         ),
         param_normalizer=_CHECKIN_COMPLEXITY_NORMALIZER,
