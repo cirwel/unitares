@@ -279,6 +279,8 @@ def test_tool_surface_check_reports_headroom_contract_recovery_and_zero_arg_edge
     import scripts.dev.tool_edge_index as edge_idx
 
     monkeypatch.setenv("UNITARES_TOOL_ADVERTISEMENT", "full")
+    monkeypatch.setattr(pf, "PROGRESSIVE_FLOOR_BYTES", 40_200)
+    monkeypatch.setattr(pf, "PROGRESSIVE_CEILING_BYTES", 42_200)
     monkeypatch.setattr(
         cost,
         "measure_profile",
@@ -400,6 +402,10 @@ def test_install_git_hooks_and_pre_push_fast_exits_and_dirty_tree_guard(temp_git
     (repo / "tests" / "smoke_test.py").write_text(
         "import pytest\n@pytest.mark.smoke\ndef test_ok():\n    assert True\n"
     )
+    # The smoke run in step 4(d) writes tests/__pycache__/. The real repository
+    # ignores bytecode, so the fixture does too; otherwise every later clean-tree
+    # case is refused for a file the hook itself caused to exist.
+    (repo / ".gitignore").write_text("__pycache__/\n*.py[cod]\n")
     (repo / "scripts" / "git-hooks" / "pre-commit-combined").write_text("#!/bin/bash\nexit 0\n")
     shutil.copy2(PRE_PUSH_SH, repo / "scripts" / "git-hooks" / "pre-push-local.sh")
     shutil.copy2(INSTALL_HOOKS_SH, repo / "scripts" / "ops" / "install_git_hooks.sh")

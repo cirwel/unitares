@@ -392,8 +392,8 @@ class SelfRecoveryParams(AgentIdentityMixin):
         ),
     }
     action: Literal["check", "quick", "review"] = Field("check", description="Recovery action: check (diagnose), quick (fast resume), review (with reflection)")
-    reflection: Optional[str] = Field(None, description="What went wrong and what you'll change (required for action=review)")
-    conditions: Optional[List[Any]] = Field(None, description="Recovery conditions (optional for action=review)")
+    reflection: Optional[str] = Field(None, description="What happened and what you learned (20+ chars; required for review)")
+    conditions: Optional[List[Any]] = Field(None, description="Conditions to follow after resuming (optional for review)")
     reason: Optional[str] = Field(None, description="Brief reason (optional for action=quick)")
 
 

@@ -100,6 +100,7 @@ store_finding(
   alone leaves the stale headline in search). Never rewrite a historical or
   superseded record; link its replacement instead.
 - To reply to another finding, pass `response_to={"discovery_id": ..., "response_type": ...}`.
+- To supersede an outdated finding in one call, pass `supersedes="<prior discovery_id>"` on `store_finding`.
 
 | Action (`knowledge(action=...)`) | Purpose |
 |---|---|
