@@ -3578,6 +3578,14 @@ def active_family_locks(pr: int) -> list[dict]:
     return active
 
 
+def _lock_matches_reviewer(meta: dict, reviewer: str, lock_target: str) -> bool:
+    """Match an active family lock by family, or by reviewer name only when unclassified."""
+    lock_family = meta.get("family")
+    if lock_family:
+        return lock_family == lock_target
+    return meta.get("reviewer") == reviewer
+
+
 class review_lock:
     """Two-tier PR/family flock in the git common dir across every worktree.
 
@@ -3747,8 +3755,7 @@ def cmd_review(args) -> int:
                 native = native_enabled()
                 had_active_family_lock = bool(
                     reviewer and any(
-                        ((m.get("family") or m.get("reviewer")) == (provider_family(reviewer) or reviewer)
-                         or m.get("reviewer") == reviewer)
+                        _lock_matches_reviewer(m, reviewer, provider_family(reviewer) or reviewer)
                         for m in active_family_locks(pr)
                     )
                 )
@@ -3784,7 +3791,7 @@ def cmd_review(args) -> int:
                         and ((record_family(existing) == req_fam_inflight) if req_fam_inflight else (existing.reviewer == reviewer))
                     )
                     if not open_same_target and any(
-                        ((m.get("family") or m.get("reviewer")) == lock_target or m.get("reviewer") == reviewer)
+                        _lock_matches_reviewer(m, reviewer, lock_target)
                         and (not m.get("key") or m.get("key") == key)
                         and (not m.get("head") or m.get("head") == head)
                         for m in active_family_locks(pr)
@@ -3950,9 +3957,7 @@ def cmd_review(args) -> int:
                             joined_run_id = str(peer_meta["run_id"])
                         if not joined_run_id:
                             for m in active_family_locks(pr):
-                                if (((m.get("family") or m.get("reviewer")) == lock_name
-                                     or m.get("reviewer") == reviewer)
-                                        and m.get("run_id")):
+                                if _lock_matches_reviewer(m, reviewer, lock_name) and m.get("run_id"):
                                     joined_run_id = str(m["run_id"])
                                     break
                     else:

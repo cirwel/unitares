@@ -1712,3 +1712,84 @@ def test_fresh_rerun_joiners_return_unreviewed_on_failed_rerun_over_prior_clean(
     assert "joined claude review completed; showing active codex record on this diff" in out_sec
 
 
+def test_cross_family_antigravity_lanes_do_not_cross_join(repo, monkeypatch, capsys):
+    assert not rg._lock_matches_reviewer(
+        {"family": "openai", "reviewer": "antigravity", "run_id": "r-1"}, "antigravity", "anthropic"
+    )
+    assert not rg._lock_matches_reviewer(
+        {"family": "openai", "reviewer": "antigravity", "run_id": "r-1"}, "antigravity", "antigravity"
+    )
+    assert rg._lock_matches_reviewer(
+        {"family": "anthropic", "reviewer": "antigravity", "run_id": "r-1"}, "antigravity", "anthropic"
+    )
+    assert rg._lock_matches_reviewer(
+        {"family": None, "reviewer": "custom-cli", "run_id": "r-2"}, "custom-cli", "custom-cli"
+    )
+
+    head = _git(repo, "rev-parse", "HEAD")
+    base = _git(repo, "rev-parse", "master")
+    key = rg.diff_key(base, head)
+
+    openai_clean = _app_comment(
+        _full_rec(key, "CLEAN", 0, False, "gpt-oss-120b-medium", head=head, base=base, review_id="r-agy-openai"),
+        text="OpenAI agy lane clean.\nVERDICT: CLEAN",
+        url="https://github.com/o/r/pull/91#issuecomment-1",
+        created_at="2026-12-01T00:00:01Z",
+    )
+    comments = [openai_clean]
+
+    monkeypatch.setattr(rg, "_resolve", lambda a: (91, "o/r", key, "gemini/feature"))
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: ["a.txt"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda *a: [])
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"google"})
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: list(comments))
+    monkeypatch.setattr(rg, "agy_model_name", lambda: "claude-opus-5-5-high")
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a: pytest.fail("joiner must not launch duplicate reviewer"))
+
+    orig_sleep = time.sleep
+    b2_polling = threading.Barrier(2, timeout=3.0)
+    seen: set[int] = set()
+
+    def fast_sleep(s):
+        if s >= 1.0:
+            ident = threading.get_ident()
+            if ident not in seen:
+                seen.add(ident)
+                b2_polling.wait()
+        orig_sleep(min(s, 0.02))
+
+    monkeypatch.setattr(rg.time, "sleep", fast_sleep)
+
+    b2_rc: list[int] = []
+    # OpenAI agy lane holds its lock with meta + run_id, while Anthropic agy B1 holds empty pr-91-anthropic.
+    with rg.review_lock("pr-91-openai") as openai_lock:
+        assert openai_lock.held
+        openai_lock.write_meta({
+            "run_id": "r-agy-openai",
+            "head": head, "key": key, "family": "openai",
+            "reviewer": "antigravity", "scope": "full",
+        })
+        with rg.review_lock("pr-91-anthropic") as anth_lock:
+            assert anth_lock.held
+            # Explicitly leave anth_lock metadata empty ({}) before write_meta.
+            t_b2 = threading.Thread(
+                target=lambda: b2_rc.append(
+                    rg.cmd_review(SimpleNamespace(base="master", budget=10, fresh=False, full=False, reviewer="antigravity"))
+                )
+            )
+            t_b2.start()
+            b2_polling.wait()
+            with rg.review_lock("pr-91", blocking=True, timeout=2.0):
+                comments.append(
+                    _app_comment(
+                        _full_rec(key, "FAILED", 0, False, "claude-opus-5-5-high", head=head, base=base, review_id="r-agy-anth-fail"),
+                        text="Anthropic agy lane failed",
+                        url="https://github.com/o/r/pull/91#issuecomment-2",
+                        created_at="2026-12-01T00:00:02Z",
+                    )
+                )
+    t_b2.join(timeout=3.0)
+    assert b2_rc == [rg.UNREVIEWED]
+    capsys.readouterr()
+
+
