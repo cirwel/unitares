@@ -30,8 +30,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Install Python deps first for better layer caching. constraints.txt pins
 # drift-bitten deps to the production resolution so published images cannot
 # silently pick up a newer release than the fleet runs.
-COPY requirements-docker.txt constraints.txt ./
-RUN pip install --no-cache-dir -r requirements-docker.txt -c constraints.txt
+COPY requirements/ requirements/
+COPY constraints.txt ./
+RUN pip install --no-cache-dir -r requirements/docker.txt -c constraints.txt
 
 # Semantic search is opt-in: docker-compose.full.yml builds with
 # INSTALL_EMBEDDINGS=1. torch comes from the CPU wheel index first, because the

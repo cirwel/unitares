@@ -6,9 +6,9 @@
 # - normal local development, tests, and diagnostics
 #
 # Install:
-#   pip install -r requirements-full.txt
+#   pip install -r requirements/full.txt
 
--r requirements-core.txt
+-r core.txt
 
 # HTTP server support (multi-client mode)
 uvicorn>=0.35.0,<1.0.0
