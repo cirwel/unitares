@@ -443,6 +443,128 @@ def test_simultaneous_or_unclassified_hard_stops_never_defer(
     assert guarded["sub_action"] == decision["sub_action"]
 
 
+def test_coincident_adaptive_risk_ceiling_and_resonance_attributes_risk_without_deferring():
+    """Regression for state_id=442206: in adaptive_v2, resonance cannot trigger
+    hard_block, so a coincident risk > 0.80 + 4-flip resonance check-in must
+    attribute display reason and nearest_edge to risk_ceiling while keeping
+    cirs_resonance in independent_hard_stops so cold-start deferral stays closed.
+    """
+    decision = _full_stack_cirs_risk_decision(risk_score=0.925, resonant=True)
+    provenance = decision["hard_stop_provenance"]
+
+    assert decision["action"] == "pause"
+    assert decision["sub_action"] == "cirs_block"
+    assert decision["nearest_edge"] == "risk"
+    assert "CIRS risk ceiling breached" in decision["reason"]
+    assert "cirs_risk_ceiling" in provenance["risk_hard_stops"]
+    assert "cirs_resonance" in provenance["independent_hard_stops"]
+    assert provenance["risk_only"] is False
+
+    # Neither first observation nor repeat cold-start check-in may defer it.
+    first_gate = _evaluate(decision=decision, cycle=1)
+    second_gate = _evaluate(decision=decision, previous=first_gate, cycle=2)
+    assert first_gate["policy_candidate"] is False
+    assert second_gate["policy_candidate"] is False
+
+    decision_with_gate = dict(decision, cold_start_confirmation=first_gate)
+    for epistemic_class in ("substrate_interpretation", "agent_report"):
+        guarded = apply_non_authored_cold_start_guard(
+            decision_with_gate,
+            epistemic_class=epistemic_class,
+            enabled=True,
+            include_authored=True,
+        )
+        assert guarded["action"] == "pause"
+        assert guarded["sub_action"] == "cirs_block"
+        assert guarded["nearest_edge"] == "risk"
+
+
+def test_simultaneous_coherence_floor_and_risk_ceiling_attributes_coherence_first():
+    decision = _full_stack_cirs_risk_decision(
+        coherence=0.20,
+        risk_score=0.92,
+        resonant=True,
+    )
+    assert decision["action"] == "pause"
+    assert decision["sub_action"] == "cirs_block"
+    assert decision["nearest_edge"] == "coherence"
+    assert "CIRS legacy control-feedback floor crossed" in decision["reason"]
+
+
+def test_legacy_v0_1_resonance_hard_block_still_attributes_oscillation_and_never_defers():
+    state = SimpleNamespace(
+        E=0.8,
+        I=0.8,
+        S=0.1,
+        V=0.0,
+        coherence=0.50,
+        void_active=False,
+        coherence_history=[],
+        risk_history=[],
+    )
+    oscillation = OscillationState(oi=3.2, flips=4, resonant=True, trigger="flips")
+    decision = make_decision(
+        state,
+        0.55,
+        unitares_verdict="caution",
+        response_tier="hard_block",
+        oscillation_state=oscillation,
+        cirs_result=None,
+    )
+    assert decision["action"] == "pause"
+    assert decision["sub_action"] == "cirs_block"
+    assert decision["nearest_edge"] == "oscillation"
+    assert "CIRS resonance detected" in decision["reason"]
+    assert decision["hard_stop_provenance"]["cirs"]["mode"] == "legacy_v0_1"
+    assert "cirs_resonance" in decision["hard_stop_provenance"]["independent_hard_stops"]
+    assert _evaluate(decision=decision)["policy_candidate"] is False
+
+
+def test_impossible_adaptive_v2_resonance_only_hard_block_is_unclassified():
+    state = SimpleNamespace(
+        E=0.8,
+        I=0.8,
+        S=0.1,
+        V=0.0,
+        coherence=0.50,
+        void_active=False,
+        coherence_history=[],
+        risk_history=[],
+    )
+    governor = AdaptiveGovernor()
+    cirs_result = governor.update(
+        coherence=0.50,
+        risk=0.45,
+        verdict="safe",
+        E_history=[0.8] * 6,
+        I_history=[0.8] * 6,
+        S_history=[0.1] * 6,
+        complexity_history=[0.3] * 6,
+        V_history=[0.0] * 6,
+    )
+    # Force an impossible adaptive_v2 hard_block with neither floor nor ceiling hit.
+    cirs_result["verdict"] = "hard_block"
+    cirs_result["response_tier"] = "hard_block"
+    cirs_result["resonant"] = True
+    cirs_result["flips"] = 4
+    cirs_result["hard_stop_provenance"]["observed"]["flips"] = 4
+    cirs_result["hard_stop_provenance"]["conditions"]["resonance"] = True
+    oscillation = OscillationState(oi=0.0, flips=4, resonant=True, trigger="flips")
+
+    decision = make_decision(
+        state,
+        0.45,
+        unitares_verdict="safe",
+        response_tier="hard_block",
+        oscillation_state=oscillation,
+        cirs_result=cirs_result,
+    )
+    assert decision["action"] == "pause"
+    assert decision["sub_action"] == "cirs_block"
+    assert decision["nearest_edge"] == "oscillation"
+    assert "cause unclassified" in decision["reason"]
+
+
 def test_missing_hard_stop_provenance_fails_closed():
     decision = _risk_pause()
     decision.pop("hard_stop_provenance")
