@@ -13,7 +13,7 @@ name: Docker Quickstart
 # but deliberately left unfiltered, because rebuilding on every Python PR is the
 # cost this filter exists to avoid.
 #
-# `constraints.txt` is listed because Dockerfile:34 installs with `-c constraints.txt`:
+# `constraints.txt` is listed because Dockerfile:35 installs with `-c constraints.txt`:
 # it co-determines the resolution with requirements/docker.txt on the same pip line,
 # so a pin moving there changes the image exactly as a requirements edit does. It was
 # missing until 2026-09-04; v2.21.0 escaped only because both in-range edits to it
