@@ -1423,27 +1423,40 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                     if hasattr(self, "_mark_age_node_stale"):
                         self._mark_age_node_stale(dst_id)
                     try:
+                        confirmed = False
                         if hasattr(db, "transaction") and inspect.iscoroutinefunction(locked_fetch):
                             async with db.transaction() as repair_conn:
                                 locked = await locked_fetch(repair_conn, dst_id)
                                 repair_fields = locked or row
-                                await self._mirror_age_discovery_fields(
+                                fields_ok = await self._mirror_age_discovery_fields(
                                     db, dst_id, repair_fields, conn=repair_conn
                                 )
+                                edge_ok = True
                                 if needs_edge:
                                     cypher, edge_params = create_supersedes_edge(src_id, dst_id)
-                                    await db.graph_query(cypher, edge_params, conn=repair_conn)
-                                    age_pairs.add((src_id, dst_id))
-                                if inspect.iscoroutinefunction(clear_pending_fn):
+                                    edge_res = await db.graph_query(cypher, edge_params, conn=repair_conn)
+                                    edge_ok = bool(edge_res)
+                                    if edge_ok:
+                                        age_pairs.add((src_id, dst_id))
+                                confirmed = bool(fields_ok and edge_ok)
+                                if confirmed and inspect.iscoroutinefunction(clear_pending_fn):
                                     await clear_pending_fn(repair_conn, dst_id)
                         else:
-                            await self._mirror_age_discovery_fields(db, dst_id, row)
+                            fields_ok = await self._mirror_age_discovery_fields(db, dst_id, row)
+                            edge_ok = True
                             if needs_edge:
                                 cypher, edge_params = create_supersedes_edge(src_id, dst_id)
-                                await db.graph_query(cypher, edge_params)
-                                age_pairs.add((src_id, dst_id))
-                        if hasattr(self, "_clear_age_node_stale"):
-                            self._clear_age_node_stale(dst_id)
+                                edge_res = await db.graph_query(cypher, edge_params)
+                                edge_ok = bool(edge_res)
+                                if edge_ok:
+                                    age_pairs.add((src_id, dst_id))
+                            confirmed = bool(fields_ok and edge_ok)
+                        if confirmed:
+                            if hasattr(self, "_clear_age_node_stale"):
+                                self._clear_age_node_stale(dst_id)
+                        else:
+                            self._load_sync_pending = True
+                            self._supersedes_synced = False
                     except Exception as repair_exc:
                         self._load_sync_pending = True
                         self._supersedes_synced = False

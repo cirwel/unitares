@@ -850,7 +850,7 @@ async def test_other_process_and_delayed_startup_recover_from_durable_pending_ag
         side_effect=[
             [],  # _sync_supersedes_from_age MATCH
             [{"d.id": "old-1"}],  # repair SET
-            [],  # repair MERGE SUPERSEDES
+            [{"r": "ok"}],  # repair MERGE SUPERSEDES
             [{"d": {"id": "old-1", "agent_id": "a1", "type": "note", "summary": "old summary", "details": "initial\n\nSaved notes", "status": "superseded", "tags": "[]"}}],
         ]
     )
@@ -858,6 +858,60 @@ async def test_other_process_and_delayed_startup_recover_from_durable_pending_ag
     assert recovered is not None
     assert kg_restarted._load_sync_pending is False
     assert kg_restarted._supersedes_synced is True
+
+
+@pytest.mark.asyncio
+async def test_other_writer_mirrors_all_pending_edges_and_rejects_empty_age_match():
+    db = _FakeSQLDB({
+        "old-1": {
+            "agent_id": "a1",
+            "type": "note",
+            "summary": "old",
+            "status": "open",
+            "details": "initial",
+            "created_at": None,
+            "updated_at": None,
+        },
+        "new-1": {"agent_id": "a2", "type": "note", "summary": "n1", "status": "open", "details": "d1"},
+        "new-2": {"agent_id": "a3", "type": "note", "summary": "n2", "status": "open", "details": "d2"},
+        "new-3": {"agent_id": "a4", "type": "note", "summary": "n3", "status": "open", "details": "d3"},
+    })
+    # Writer A commits new-1 -> old-1 while AGE fails -> pending flag set.
+    db.graph_available = AsyncMock(return_value=True)
+    db.graph_query = AsyncMock(side_effect=RuntimeError("AGE outage"))
+    kg_a = KnowledgeGraphAGE()
+    kg_a._get_db = AsyncMock(return_value=db)
+    await kg_a.supersede_discovery_atomic("new-1", "old-1", status_updates={"status": "superseded"})
+    assert ("new-1", "old-1") in db.conn.pending_mirrors
+
+    # Separate writer B (empty local _stale_age_nodes) supersedes with new-2 -> old-1;
+    # both incoming SQL edges (new-1 and new-2) must be mirrored before clearing pending flag.
+    kg_b = KnowledgeGraphAGE()
+    kg_b._get_db = AsyncMock(return_value=db)
+    mirrored_pairs = []
+
+    async def _confirm_edges(cypher, params, **kwargs):
+        if "MERGE" in cypher and "SUPERSEDES" in cypher:
+            mirrored_pairs.append((params["new_id"], params["old_id"]))
+            return [{"r": "ok"}]
+        return [{"d.id": "old-1"}]
+
+    db.graph_query = _confirm_edges
+    await kg_b.supersede_discovery_atomic("new-2", "old-1", status_updates={"status": "superseded"})
+    assert set(mirrored_pairs) == {("new-1", "old-1"), ("new-2", "old-1")}
+    assert db.conn.pending_mirrors == set()
+
+    # Empty AGE MATCH result on MERGE SUPERSEDES (e.g., new-3 lacks an AGE vertex)
+    # must keep pending_mirrors and _stale_age_nodes set instead of clearing them.
+    async def _empty_merge(cypher, params, **kwargs):
+        if "MERGE" in cypher and "SUPERSEDES" in cypher and params.get("new_id") == "new-3":
+            return []
+        return [{"d.id": "old-1"}] if "SET " in cypher else [{"r": "ok"}]
+
+    db.graph_query = _empty_merge
+    await kg_b.supersede_discovery_atomic("new-3", "old-1", status_updates={"status": "superseded"})
+    assert ("new-3", "old-1") in db.conn.pending_mirrors
+    assert "old-1" in kg_b._stale_age_nodes
 
 
 @pytest.mark.asyncio
