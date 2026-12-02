@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Set
 
 from src.db.mixins.knowledge_graph import (
     SupersedesEdgeRejectedError,
+    acquire_supersedes_advisory_lock,
     insert_supersedes_edge_or_raise,
 )
 from src.logging_utils import get_logger
@@ -131,6 +132,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         self._pgvector_available_cached: Optional[bool] = None
         self._pgvector_unavailable_until: float = 0.0
         self._supersedes_synced: bool = False
+        self._stale_age_nodes: set[str] = set()
 
     @staticmethod
     def _parse_optional_datetime(value: Any) -> Optional[datetime]:
@@ -960,6 +962,8 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
             from src.knowledge_notices import set_notice_actor
 
             await set_notice_actor(tx_conn)
+            if superseded_by:
+                await acquire_supersedes_advisory_lock(tx_conn)
             if sql is not None:
                 result = await tx_conn.fetchval(sql, *params)
                 if result is None:
@@ -976,7 +980,10 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
             return await _apply(conn)
         try:
             async with db.transaction() as own_conn:
-                return await _apply(own_conn)
+                applied = await _apply(own_conn)
+            if applied and hasattr(self, "_stale_age_nodes"):
+                self._stale_age_nodes.add(discovery_id)
+            return applied
         except SupersedesEdgeRejectedError as exc:
             logger.warning(
                 "Rejected supersession edge while updating %s: %s",
@@ -1046,6 +1053,8 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         for attempt in range(1, max_attempts + 1):
             try:
                 async with db.transaction() as conn:
+                    if updates.get("superseded_by"):
+                        await acquire_supersedes_advisory_lock(conn)
                     result = await db.graph_query(cypher, params, conn=conn)
                     if not result:
                         # A genuinely empty result set: the Cypher MATCH found
@@ -1085,6 +1094,8 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                         await self._delete_orphan_age_tags(db, conn)
                 if "summary" in updates or "details" in updates:
                     self._schedule_embedding_refresh(discovery_id)
+                if hasattr(self, "_stale_age_nodes"):
+                    self._stale_age_nodes.discard(discovery_id)
                 return True
             except Exception as e:
                 # AGE raises TM_Updated ("Entity failed to be updated: 3") on a
@@ -1348,14 +1359,24 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         try:
             rows = await db.graph_query(
                 "MATCH (newer:Discovery)-[:SUPERSEDES]->(old:Discovery) "
-                "RETURN {src_id: newer.id, dst_id: old.id}",
+                "RETURN {src_id: newer.id, dst_id: old.id, old_status: old.status, old_details: old.details}",
                 {},
             )
-            pairs = [
-                (str(r["src_id"]).strip('"'), str(r["dst_id"]).strip('"'))
-                for r in (rows or [])
-                if isinstance(r, dict) and r.get("src_id") and r.get("dst_id")
-            ]
+            age_pairs: set[tuple[str, str]] = set()
+            age_old_status: Dict[str, Optional[str]] = {}
+            age_old_details: Dict[str, Optional[str]] = {}
+            pairs: list[tuple[str, str]] = []
+            for r in rows or []:
+                if isinstance(r, dict) and r.get("src_id") and r.get("dst_id"):
+                    pair = (str(r["src_id"]).strip('"'), str(r["dst_id"]).strip('"'))
+                    age_pairs.add(pair)
+                    pairs.append(pair)
+                    raw_status = r.get("old_status")
+                    if raw_status is not None:
+                        age_old_status[pair[1]] = str(raw_status).strip('"')
+                    raw_details = r.get("old_details")
+                    if raw_details is not None:
+                        age_old_details[pair[1]] = str(raw_details)
             synced = await backfill_fn(pairs) if pairs else 0
             self._supersedes_synced = True
             if synced:
@@ -1363,10 +1384,55 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                     "Synced %d AGE SUPERSEDES edge(s) into knowledge.discovery_edges",
                     synced,
                 )
+
+            # Repair missing AGE SUPERSEDES edges or stale vertex fields from canonical SQL
+            # (e.g., if a previous supersede succeeded in SQL while AGE was down).
+            sql_targets = await self._try_sql_targets_for_sync(db)
+            for row in sql_targets:
+                src_id = row.get("src_id")
+                dst_id = row.get("dst_id")
+                if not src_id or not dst_id:
+                    continue
+                needs_edge = (src_id, dst_id) not in age_pairs
+                needs_status = (
+                    dst_id in age_old_status
+                    and age_old_status[dst_id] != row.get("status")
+                )
+                needs_details = (
+                    dst_id in age_old_details
+                    and row.get("details") is not None
+                    and age_old_details[dst_id] != row.get("details")
+                )
+                if needs_edge or needs_status or needs_details:
+                    try:
+                        await self._mirror_age_discovery_fields(db, dst_id, row)
+                        if needs_edge:
+                            cypher, edge_params = create_supersedes_edge(src_id, dst_id)
+                            await db.graph_query(cypher, edge_params)
+                            age_pairs.add((src_id, dst_id))
+                        if hasattr(self, "_stale_age_nodes"):
+                            self._stale_age_nodes.discard(dst_id)
+                    except Exception as repair_exc:
+                        logger.warning(
+                            "Failed to repair AGE supersede state for %s -> %s: %s",
+                            str(src_id)[:12],
+                            str(dst_id)[:12],
+                            repair_exc,
+                        )
             return int(synced or 0)
         except Exception as e:
             logger.warning(f"Failed to sync AGE SUPERSEDES edges into SQL: {e}")
             return 0
+
+    async def _try_sql_targets_for_sync(self, db) -> List[Dict[str, Any]]:
+        list_fn = getattr(db, "kg_list_supersedes_with_targets", None)
+        if list_fn is None or not inspect.iscoroutinefunction(list_fn):
+            return []
+        try:
+            res = await list_fn()
+            return res if isinstance(res, list) else []
+        except Exception:
+            return []
 
     async def _rehydrate_from_postgres(self) -> Dict[str, int]:
         """Restore AGE vertices and edges from durable PostgreSQL knowledge tables."""

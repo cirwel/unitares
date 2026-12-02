@@ -16,6 +16,7 @@ from src.knowledge_graph import (
 )
 from src.db.mixins.knowledge_graph import (
     SupersedesEdgeRejectedError,
+    acquire_supersedes_advisory_lock,
     insert_supersedes_edge_or_raise,
 )
 from src.logging_utils import get_logger
@@ -340,6 +341,8 @@ class KnowledgeGraphPostgres:
         try:
             async with db.acquire() as conn:
                 async with conn.transaction():
+                    if superseded_by:
+                        await acquire_supersedes_advisory_lock(conn)
                     if set_clauses:
                         query = f"""
                             UPDATE knowledge.discoveries

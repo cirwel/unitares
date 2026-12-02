@@ -25,6 +25,7 @@ class _FakeSQLConn:
         self.tx_entries = 0
         self.tx_exits = 0
         self.advisory_lock_calls = 0
+        self.sql_events: list[str] = []
         self._tx_depth = 0
         self._advisory_lock = asyncio.Lock()
         self._advisory_held = False
@@ -58,6 +59,19 @@ class _FakeSQLConn:
                 for did, row in self.discoveries.items()
                 if did in ids
             ]
+        if "FROM knowledge.discovery_edges e" in sql and "JOIN knowledge.discoveries d" in sql:
+            return [
+                {
+                    "src_id": src,
+                    "dst_id": dst,
+                    "status": self.discoveries[dst].get("status", "open"),
+                    "details": self.discoveries[dst].get("details", ""),
+                    "updated_at": self.discoveries[dst].get("updated_at"),
+                    "closure_class": self.discoveries[dst].get("closure_class"),
+                }
+                for src, dst, etype, *_ in self.edges
+                if etype == "supersedes" and dst in self.discoveries
+            ]
         if "FROM knowledge.discovery_edges" in sql and "dst_id = ANY" in sql:
             ids = set(args[0])
             return [
@@ -86,6 +100,7 @@ class _FakeSQLConn:
                         stack.append(dst)
             return None
         if "UPDATE knowledge.discoveries" in sql:
+            self.sql_events.append("update")
             did = args[0]
             if did not in self.discoveries:
                 return None
@@ -97,6 +112,7 @@ class _FakeSQLConn:
     async def execute(self, sql: str, *args):
         if "pg_advisory_xact_lock" in sql:
             self.advisory_lock_calls += 1
+            self.sql_events.append("lock")
             if not self._advisory_held:
                 await self._advisory_lock.acquire()
                 self._advisory_held = True
@@ -503,3 +519,94 @@ async def test_concurrent_supersede_requests_serialize_and_reject_cycle():
     assert "cycle" in loser["error"].lower()
     assert db.conn.discoveries[winner["old_id"]]["status"] == "superseded"
     assert db.conn.discoveries[winner["new_id"]]["status"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_update_and_supersede_acquire_advisory_lock_before_discovery_update():
+    db = _FakeSQLDB({
+        "old-1": {"agent_id": "a1", "status": "open"},
+        "new-1": {"agent_id": "a2", "status": "open"},
+        "new-2": {"agent_id": "a3", "status": "open"},
+    })
+    pg = KnowledgeGraphPostgres()
+    pg._get_db = AsyncMock(return_value=db)
+
+    assert await pg.update_discovery("old-1", {"status": "superseded", "superseded_by": "new-1"}) is True
+    assert db.conn.sql_events[0] == "lock"
+    assert db.conn.sql_events.index("lock") < db.conn.sql_events.index("update")
+
+    db.conn.sql_events.clear()
+    res = await db.kg_supersede_with_status(
+        "new-2", "old-1", status_updates={"status": "superseded"}
+    )
+    assert res["success"] is True
+    assert db.conn.sql_events[0] == "lock"
+    assert db.conn.sql_events.index("lock") < db.conn.sql_events.index("update")
+
+
+@pytest.mark.asyncio
+async def test_atomic_supersede_schedules_embedding_refresh_and_recovers_stale_age_node():
+    db = _FakeSQLDB({
+        "old-1": {"agent_id": "a1", "status": "open", "details": "initial"},
+        "new-1": {"agent_id": "a2", "status": "open", "details": "replacement"},
+    })
+    # Simulate AGE temporarily failing when supersede commits in SQL.
+    db.graph_available = AsyncMock(return_value=True)
+    db.graph_query = AsyncMock(side_effect=RuntimeError("AGE temporary error"))
+    db.kg_get_discovery = AsyncMock(return_value={
+        "id": "old-1",
+        "agent_id": "a1",
+        "type": "note",
+        "summary": "old summary",
+        "details": "initial\n\nResolution notes: replaced by new-1",
+        "status": "superseded",
+        "severity": "low",
+        "tags": [],
+        "created_at": None,
+        "updated_at": None,
+    })
+
+    kg = KnowledgeGraphAGE()
+    kg._get_db = AsyncMock(return_value=db)
+    kg._schedule_embedding_refresh = MagicMock()
+
+    res = await kg.supersede_discovery_atomic(
+        new_id="new-1",
+        old_id="old-1",
+        status_updates={"status": "superseded", "details": "initial\n\nResolution notes: replaced by new-1"},
+    )
+    assert res["success"] is True
+    assert "old-1" in kg._stale_age_nodes
+    kg._schedule_embedding_refresh.assert_called_once_with("old-1")
+
+    # AGE recovers, still holding stale d.status='open' on the AGE vertex.
+    db.graph_query = AsyncMock(
+        side_effect=[
+            [{"d": {"id": "old-1", "agent_id": "a1", "type": "note", "summary": "old summary", "details": "initial", "status": "open", "tags": "[]"}}],
+            [{"d.id": "old-1"}],
+        ]
+    )
+    node = await kg.get_discovery("old-1")
+    assert node is not None
+    assert node.status == "superseded"
+    assert "Resolution notes" in node.details
+    assert "old-1" not in kg._stale_age_nodes
+
+
+@pytest.mark.asyncio
+async def test_sync_supersedes_from_age_repairs_missing_edge_and_stale_status_on_startup():
+    db = _FakeSQLDB({
+        "old-1": {"agent_id": "a1", "status": "superseded", "details": "canonical details"},
+        "new-1": {"agent_id": "a2", "status": "open", "details": "new"},
+    })
+    db.conn.edges.append(("new-1", "old-1", "supersedes", "supersedes", 1.0, "a2"))
+    # AGE currently lacks the SUPERSEDES edge for new-1 -> old-1.
+    db.graph_query = AsyncMock(return_value=[])
+
+    kg = KnowledgeGraphAGE()
+    kg._get_db = AsyncMock(return_value=db)
+    await kg._sync_supersedes_from_age()
+
+    cypher_calls = [c.args[0] for c in db.graph_query.await_args_list]
+    assert any("SET d.status" in c for c in cypher_calls)
+    assert any("SUPERSEDES" in c and "MERGE" in c for c in cypher_calls)

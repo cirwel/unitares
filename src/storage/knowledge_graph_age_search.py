@@ -310,6 +310,19 @@ class KnowledgeGraphAGESearchMixin:
             row = await db.kg_get_discovery(discovery_id)
             return self._dict_to_discovery(row)
 
+        if discovery_id in getattr(self, "_stale_age_nodes", ()):
+            sql_row = await _try_sql_db_call(
+                db, "kg_get_discovery", discovery_id, expected_type=dict
+            )
+            if sql_row:
+                try:
+                    if await db.graph_available():
+                        await self._mirror_age_discovery_fields(db, discovery_id, sql_row)
+                        self._clear_age_node_stale(discovery_id)
+                except Exception:
+                    pass
+                return self._dict_to_discovery(sql_row)
+
         # Parse result (AGE returns agtype, need to convert)
         # graph_query returns parsed agtype directly
         result = results[0]
@@ -499,7 +512,7 @@ class KnowledgeGraphAGESearchMixin:
         # reads SQL too: the vertex's `timestamp` is a string property, and
         # comparing it in Cypher would be a lexical compare across whatever
         # offsets the writers used.
-        if tags or created_after or created_before:
+        if tags or created_after or created_before or getattr(self, "_stale_age_nodes", None):
             return await self._query_sql_fallback(
                 db,
                 agent_id=agent_id,
@@ -2104,6 +2117,40 @@ class KnowledgeGraphAGESearchMixin:
         except Exception as e:
             return {"success": False, "error": f"Failed to create SUPERSEDES edge: {e}"}
 
+    def _mark_age_node_stale(self, discovery_id: str) -> None:
+        stale = getattr(self, "_stale_age_nodes", None)
+        if stale is None:
+            stale = set()
+            self._stale_age_nodes = stale
+        stale.add(discovery_id)
+
+    def _clear_age_node_stale(self, discovery_id: str) -> None:
+        stale = getattr(self, "_stale_age_nodes", None)
+        if stale is not None:
+            stale.discard(discovery_id)
+
+    async def _mirror_age_discovery_fields(
+        self,
+        db: Any,
+        discovery_id: str,
+        fields: Dict[str, Any],
+    ) -> None:
+        """Mirror canonical discovery status/details fields to an existing AGE vertex."""
+        set_parts = []
+        params: Dict[str, Any] = {"discovery_id": discovery_id}
+        for key in ("status", "updated_at", "details", "closure_class"):
+            if key in fields:
+                val = fields[key]
+                if isinstance(val, datetime):
+                    val = val.isoformat()
+                params[f"val_{key}"] = val
+                set_parts.append(f"d.{key} = ${{val_{key}}}")
+        if set_parts:
+            await db.graph_query(
+                f"MATCH (d:Discovery {{id: ${{discovery_id}}}}) SET {', '.join(set_parts)} RETURN d.id",
+                params,
+            )
+
     async def supersede_discovery_atomic(
         self,
         new_id: str,
@@ -2132,21 +2179,18 @@ class KnowledgeGraphAGESearchMixin:
         if not sql_res.get("success"):
             return sql_res
 
+        if "details" in status_updates or "summary" in status_updates:
+            refresh_fn = getattr(self, "_schedule_embedding_refresh", None)
+            if callable(refresh_fn):
+                refresh_fn(old_id)
+
+        mirrored = False
         try:
             if await db.graph_available():
-                set_parts = []
-                params: Dict[str, Any] = {"discovery_id": old_id}
-                for key in ("status", "updated_at", "details", "closure_class"):
-                    if key in status_updates:
-                        params[f"val_{key}"] = status_updates[key]
-                        set_parts.append(f"d.{key} = ${{val_{key}}}")
-                if set_parts:
-                    await db.graph_query(
-                        f"MATCH (d:Discovery {{id: ${{discovery_id}}}}) SET {', '.join(set_parts)} RETURN d.id",
-                        params,
-                    )
+                await self._mirror_age_discovery_fields(db, old_id, status_updates)
                 cypher, edge_params = create_supersedes_edge(new_id, old_id)
                 await db.graph_query(cypher, edge_params)
+                mirrored = True
         except Exception as e:
             logger.warning(
                 "AGE mirror failed after atomic SQL supersede (%s -> %s): %s",
@@ -2154,6 +2198,11 @@ class KnowledgeGraphAGESearchMixin:
                 old_id[:12],
                 e,
             )
+
+        if mirrored:
+            self._clear_age_node_stale(old_id)
+        else:
+            self._mark_age_node_stale(old_id)
         return sql_res
 
 
