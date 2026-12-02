@@ -3369,7 +3369,7 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         )
         _oauth_cid = getattr(signals, "oauth_client_id", None)
         if _derived_source in ("oauth_client_id", "pinned_onboard_session") and _oauth_cid:
-            base_fp = _extract_base_fingerprint(_oauth_cid)
+            base_fp = _extract_base_fingerprint(_oauth_cid, allow_oauth=True)
         else:
             base_fp = _extract_base_fingerprint(base_session_key)
         from .session import DISPATCHED_CHILD_PIN_NX_SPAWN_REASONS

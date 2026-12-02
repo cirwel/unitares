@@ -1006,3 +1006,44 @@ async def test_rest_prebind_does_not_stamp_agent_id_onto_unnamed_use_tool(monkey
     )
     assert conflict_err is None
     assert merged["agent_id"] == target_uuid
+
+
+@pytest.mark.asyncio
+async def test_caller_supplied_oauth_client_session_id_cannot_write_oauth_onboard_pin(
+    monkeypatch,
+):
+    """Claude [P2] on ffba6edd1: an explicit client_session_id='oauth:<victim>'
+    on a non-OAuth request must not pass through _extract_base_fingerprint and
+    plant an onboard pin under the OAuth client's principal key."""
+    from src.mcp_handlers.identity import session as id_session
+
+    assert id_session._extract_base_fingerprint("oauth:victim") is None
+    assert id_session.extract_base_fingerprint("oauth:victim") is None
+    assert (
+        id_session._extract_base_fingerprint("oauth:victim", allow_oauth=True)
+        == "oauth:victim"
+    )
+    assert (
+        id_session.extract_base_fingerprint("oauth:victim", allow_oauth=True)
+        == "oauth:victim"
+    )
+
+    async with _live_oauth_pin_env(monkeypatch, "oauth:attacker-or-none") as env:
+        non_oauth_tok = set_session_signals(
+            SessionSignals(
+                transport="http",
+                ip_ua_fingerprint="203.0.113.5:deadbe",
+                user_agent="curl/8.0",
+            )
+        )
+        try:
+            await _onboard(
+                env,
+                {"force_new": True, "client_session_id": "oauth:victim-connector"},
+            )
+        finally:
+            reset_session_signals(non_oauth_tok)
+
+        assert not any(
+            k.startswith("recent_onboard:oauth:") for k in env.redis.store
+        ), env.redis.store

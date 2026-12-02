@@ -1123,7 +1123,7 @@ async def _derive_session_key_impl(
     return f"stdio:{os.getpid()}"
 
 
-def _extract_base_fingerprint(session_key: str) -> Optional[str]:
+def _extract_base_fingerprint(session_key: str, *, allow_oauth: bool = False) -> Optional[str]:
     """Extract stable base fingerprint from a session key.
 
     For HTTP transports, session keys follow the pattern IP:UA_hash or
@@ -1132,7 +1132,11 @@ def _extract_base_fingerprint(session_key: str) -> Optional[str]:
     requests from the same conversation/model.
 
     Returns None for keys that already provide stable identity (mcp:*,
-    stdio:*, agent-*) since those don't need onboard pinning.
+    stdio:*, agent-*) since those don't need onboard pinning. Also returns
+    None for ``oauth:*`` keys unless ``allow_oauth=True`` so caller-supplied
+    ``client_session_id="oauth:..."`` cannot read or overwrite a shared
+    OAuth application principal's onboard pin; only server-authenticated
+    ``signals.oauth_client_id`` passes ``allow_oauth=True``.
     """
     if not session_key:
         return None
@@ -1142,11 +1146,10 @@ def _extract_base_fingerprint(session_key: str) -> Optional[str]:
             "[ONBOARD_PIN] Skipping stable key (length=%s)", len(session_key)
         )
         return None
-    # Shared OAuth application principals (oauth:<client_id>) keep their full
-    # prefix as a pin base so recent-onboard pinning works without colliding
-    # with ua:<hash> fingerprints.
+    # Shared OAuth application principals (oauth:<client_id>) only pin when
+    # explicitly trusted from server-authenticated OAuth signals.
     if session_key.startswith("oauth:"):
-        return session_key
+        return session_key if allow_oauth else None
     # Pattern: IP:UA_hash or IP:UA_hash:random_suffix or IP:UA_hash:model_hint
     # Pin by UA_hash only (parts[1]) — IP rotates across Claude.ai proxy pool
     parts = session_key.split(":")
@@ -1167,9 +1170,9 @@ def _extract_base_fingerprint(session_key: str) -> Optional[str]:
     return session_key
 
 
-def extract_base_fingerprint(session_key: str) -> Optional[str]:
+def extract_base_fingerprint(session_key: str, *, allow_oauth: bool = False) -> Optional[str]:
     """Public accessor extracting a stable base fingerprint from a session key."""
-    return _extract_base_fingerprint(session_key)
+    return _extract_base_fingerprint(session_key, allow_oauth=allow_oauth)
 
 
 def ua_hash_from_header(user_agent: str) -> Optional[str]:
