@@ -1,7 +1,11 @@
 version: 2
 updates:
   - package-ecosystem: "pip"
-    directory: "/"
+    # pyproject.toml and constraints.txt sit at the root; the requirements
+    # files sit in requirements/.
+    directories:
+      - "/"
+      - "/requirements"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -25,7 +29,7 @@ updates:
         update-types:
           - "minor"
           - "patch"
-      # sentence-transformers left the `full` extra and requirements-full.txt;
+      # sentence-transformers left the `full` extra and requirements/full.txt;
       # it is opt-in via the `embeddings` extra, so a bump is not a runtime-dep
       # bump and should not be labelled as one.
       optional-embeddings:
@@ -49,12 +53,13 @@ updates:
       - "dependencies"
 
   - package-ecosystem: "docker"
-    # Root compose/Dockerfile, the AGE+pgvector image and the lease plane:
+    # Root compose/Dockerfile, the Glama image, the AGE+pgvector image and the lease plane:
     # every Dockerfile publish-container.yml releases. Their digest-pinned base
     # images get bump PRs instead of silently floating; the Docker Quickstart
     # workflow validates each bump end to end before merge.
     directories:
       - "/"
+      - "/docker/glama"
       - "/db/postgres"
       - "/elixir/lease_plane"
     schedule:
