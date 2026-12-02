@@ -10,140 +10,43 @@ restore remain separate, operator-controlled steps.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
-from typing import Any, Iterable, Sequence
+import sys
+from typing import Any, Sequence
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
-BUNDLE_SCHEMA = "unitares.shared-memory.bundle"
-BUNDLE_VERSION = 1
-RECORDS_FILENAME = "discoveries.jsonl"
-MANIFEST_FILENAME = "manifest.json"
-_REQUIRED_FIELDS = frozenset({"id", "agent_id", "type", "summary"})
+from src.portable_bundle import (  # noqa: E402
+    BUNDLE_SCHEMA,
+    BUNDLE_VERSION,
+    MANIFEST_FILENAME,
+    RECORDS_FILENAME,
+    BundleValidationError,
+    canonical_json as _canonical_json,
+    create_bundle,
+    validate_bundle,
+)
+
+__all__ = [
+    "BUNDLE_SCHEMA",
+    "BUNDLE_VERSION",
+    "MANIFEST_FILENAME",
+    "RECORDS_FILENAME",
+    "BundleValidationError",
+    "create_bundle",
+    "validate_bundle",
+    "restore_sqlite",
+    "search_sqlite",
+    "main",
+]
+
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
-
-
-class BundleValidationError(ValueError):
-    """Raised when a portability bundle cannot be trusted."""
-
-
-def _canonical_json(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-
-
-def _sha256(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def _validate_records(records: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
-    checked: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for index, record in enumerate(records):
-        if not isinstance(record, dict):
-            raise BundleValidationError(f"record {index} must be an object")
-        missing = sorted(_REQUIRED_FIELDS.difference(record))
-        if missing:
-            raise BundleValidationError(
-                f"record {index} is missing required fields: {', '.join(missing)}"
-            )
-        discovery_id = str(record["id"]).strip()
-        if not discovery_id:
-            raise BundleValidationError(f"record {index} has an empty id")
-        if discovery_id in seen:
-            raise BundleValidationError(f"duplicate discovery id: {discovery_id}")
-        seen.add(discovery_id)
-        checked.append(dict(record))
-    return sorted(checked, key=lambda item: str(item["id"]))
-
-
-def _write_private(path: Path, data: bytes) -> None:
-    temporary = path.with_name(f".{path.name}.tmp")
-    with temporary.open("wb") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.chmod(temporary, 0o600)
-    temporary.replace(path)
-
-
-def create_bundle(
-    records: Iterable[dict[str, Any]],
-    output_dir: str | Path,
-    *,
-    created_at: str | None = None,
-    source: str = "offline-json",
-) -> dict[str, Any]:
-    """Write canonical JSONL plus a content manifest and return the manifest."""
-    checked = _validate_records(records)
-    directory = Path(output_dir)
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(directory, 0o700)
-
-    body = "".join(f"{_canonical_json(record)}\n" for record in checked).encode("utf-8")
-    records_path = directory / RECORDS_FILENAME
-    _write_private(records_path, body)
-
-    manifest = {
-        "schema": BUNDLE_SCHEMA,
-        "schema_version": BUNDLE_VERSION,
-        "created_at": created_at or datetime.now(timezone.utc).isoformat(),
-        "source": source,
-        "files": {
-            RECORDS_FILENAME: {
-                "sha256": _sha256(body),
-                "bytes": len(body),
-                "records": len(checked),
-            }
-        },
-    }
-    manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    _write_private(directory / MANIFEST_FILENAME, manifest_bytes)
-    return manifest
-
-
-def validate_bundle(bundle_dir: str | Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Validate schema, hash, byte and record counts; return manifest + records."""
-    directory = Path(bundle_dir)
-    try:
-        manifest = json.loads((directory / MANIFEST_FILENAME).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise BundleValidationError(f"invalid manifest: {exc}") from exc
-
-    if manifest.get("schema") != BUNDLE_SCHEMA:
-        raise BundleValidationError("unknown bundle schema")
-    if manifest.get("schema_version") != BUNDLE_VERSION:
-        raise BundleValidationError(
-            f"unsupported schema version: {manifest.get('schema_version')!r}"
-        )
-    file_meta = manifest.get("files", {}).get(RECORDS_FILENAME)
-    if not isinstance(file_meta, dict):
-        raise BundleValidationError(f"manifest must describe {RECORDS_FILENAME}")
-
-    try:
-        body = (directory / RECORDS_FILENAME).read_bytes()
-    except OSError as exc:
-        raise BundleValidationError(f"cannot read {RECORDS_FILENAME}: {exc}") from exc
-    if len(body) != file_meta.get("bytes"):
-        raise BundleValidationError("record byte count mismatch")
-    if _sha256(body) != file_meta.get("sha256"):
-        raise BundleValidationError("record hash mismatch")
-
-    records: list[dict[str, Any]] = []
-    for line_number, line in enumerate(body.decode("utf-8").splitlines(), start=1):
-        try:
-            value = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise BundleValidationError(f"invalid JSON on record line {line_number}") from exc
-        records.append(value)
-    checked = _validate_records(records)
-    if len(checked) != file_meta.get("records"):
-        raise BundleValidationError("record count mismatch")
-    return manifest, checked
 
 
 def restore_sqlite(bundle_dir: str | Path, database_path: str | Path) -> dict[str, int]:
