@@ -15,12 +15,19 @@ module does not make that branch reachable.)
 Both clients resolve through :func:`resolve_checkin_fields` so the two
 parsers cannot drift apart again. Precedence is canonical first (a direct
 ``process_agent_update`` caller, or the ``raw_governance`` copy), then the
-envelope's ``state_summary`` lift.
+envelope's ``state_summary`` lift, then the opt-in receipt's top-level fields.
+
+The receipt (``response_mode="receipt"``, schema ``sync_state.receipt.v1``,
+#3435) carries ``action``, ``sub_action``, ``risk_score``, ``reason`` and
+``next_action`` at the top level. They are read only under that schema, so no
+other shape's top-level keys are reinterpreted.
 """
 
 from __future__ import annotations
 
 from typing import Any
+
+SYNC_RECEIPT_SCHEMA = "sync_state.receipt.v1"
 
 
 def _dict(value: Any) -> dict:
@@ -63,6 +70,12 @@ def resolve_checkin_fields(raw: dict) -> dict[str, Any]:
     gov_metrics = _dict(governance.get("metrics"))
     summary = _dict(raw.get("state_summary"))
     action_summary = _dict(raw.get("action_summary"))
+    # The opt-in receipt has no state_summary or action_summary: its verdict,
+    # reason and risk sit at the top level, so read them as those summaries.
+    if raw.get("schema") == SYNC_RECEIPT_SCHEMA:
+        receipt = {k: raw.get(k) for k in ("action", "sub_action", "risk_score", "reason")}
+        summary = {**receipt, **summary}
+        action_summary = {**receipt, **action_summary}
 
     verdict = _first(
         decision.get("action"),
