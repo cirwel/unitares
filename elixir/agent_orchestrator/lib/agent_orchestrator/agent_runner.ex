@@ -58,8 +58,9 @@ defmodule AgentOrchestrator.AgentRunner do
 
       lineage_cfg :: %{
         parent_agent_uuid: String.t(),     # spawner's governance UUID (required, UUID-shaped)
-        spawn_reason: String.t()           # default "subagent" (server vocabulary also has
-                                           # compaction | new_session | explicit)
+        spawn_reason: String.t()           # default "dispatch" (server vocabulary also has
+                                           # subagent | dialectic_reviewer | compaction |
+                                           # new_session | explicit)
       }
 
   ## Lineage provisioning (not injection)

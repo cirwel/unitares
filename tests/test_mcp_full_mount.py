@@ -188,7 +188,7 @@ async def test_mcp_default_mount_serves_progressive_surface_within_budget():
         .model_dump_json(by_alias=True, exclude_none=True)
         .encode("utf-8")
     )
-    assert wire_bytes <= 42_200
+    assert wire_bytes <= 42_500
 
     payload = json.loads(introspection.content[0].text)
     assert payload["advertisement"]["mode"] == "progressive"

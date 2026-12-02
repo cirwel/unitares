@@ -100,6 +100,7 @@ store_finding(
   alone leaves the stale headline in search). Never rewrite a historical or
   superseded record; link its replacement instead.
 - To reply to another finding, pass `response_to={"discovery_id": ..., "response_type": ...}`.
+- To supersede an outdated finding in one call, pass `supersedes="<prior discovery_id>"` on `store_finding`.
 
 | Action (`knowledge(action=...)`) | Purpose |
 |---|---|
@@ -143,6 +144,15 @@ non-owners may close them only via `resolved`, `closed`, or `wont_fix`.
 
 - Include domain (`identity`, `database`, `deployment`), type (`bug`, `insight`,
   `pattern`), and specific context (`pool-connection-leak` over generic `bug`).
+- **Decision provenance (`operator-decision` vs `agent-advisory`)**: tag
+  `operator-decision` ONLY when the operator stated a constraint/policy in their
+  own words or selected a named option — quote the exact words or choice in
+  `details` (any surrounding agent rationale stays advisory). When an agent or
+  council recommends a plan and the operator gives a terse go-ahead (`"proceed"`,
+  `"proceed best"`, `"sounds good"`), tag `agent-advisory` (never
+  `operator-decision` or headline `"Operator decision"`), record
+  `operator_go_ahead` in `details`, and state concrete revisit triggers rather
+  than `"indefinitely"`.
 - Caps: max 50 tags, max 128 characters per tag after normalization.
 - **Lifecycle tags**: `ephemeral`, `temp`, `scratch`, `test`, `demo` archive
   after 7 days — never tag a durable finding about tests with `test`.

@@ -284,7 +284,7 @@ if [[ "$APPLY_MIGRATIONS" == 1 ]]; then
 fi
 
 echo "[deploy] compiling lease_plane (surfaces compile errors before the restart)"
-( cd "$DEPLOY/elixir/lease_plane" && mix deps.get && mix compile )
+( cd "$DEPLOY/elixir/lease_plane" && export MIX_ENV=prod && mix deps.get && mix compile )
 
 # kickstart when the plist is unchanged since the last deploy restart; full
 # RELOAD (bootout + bootstrap) when it changed. kickstart reuses launchd's
