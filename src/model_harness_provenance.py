@@ -162,6 +162,8 @@ def _infer_model_family(user_agent: Optional[str]) -> Optional[str]:
         marker in ua for marker in ("antigravity", "gemini", "gemma", "google")
     ) or (tokens & {"argon", "agy"}):
         return "gemini-family"
+    if "grok-cli" in ua or "grok_cli" in ua or (tokens & {"grok", "xai"}):
+        return "grok-family"
     if "llama" in ua:
         return "llama-family"
     return None
@@ -184,6 +186,8 @@ def infer_harness_version(
         aliases = ("claude", "claude-code", "claude_code")
     elif "antigravity" in harness or harness == "agy":
         aliases = ("antigravity", "antigravity-cli", "antigravity_cli", "agy")
+    elif harness in ("grok", "grok-cli"):
+        aliases = ("grok-cli", "grok_cli", "grok")
     elif "cursor" in harness:
         aliases = ("cursor",)
     elif "chatgpt" in harness:

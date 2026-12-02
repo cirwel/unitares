@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `2.8.0`
+**Current contract:** `unitares.interface-contract.v1`, version `2.9.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -56,7 +56,10 @@ small stable seam a separate userland needs: successful lifecycle calls carry
 and raw-governance fields may be omitted when they have nothing to say. It does
 not freeze every diagnostic field returned by Core. A checkpoint-only
 acknowledgement keeps `next_action` as neutral evidence-handling guidance; it
-does not supply a new assessment or operational policy decision.
+does not supply a new assessment or operational policy decision. The one
+exception is opt-in and listed under `success_envelope.opt_in_omissions`:
+`sync_state(response_mode='receipt')` omits a routine check-in's cadence
+`next_action`, and its absence means "keep the standard check-in cadence".
 
 The contract deliberately does **not** imply that a
 client host installs lifecycle hooks, forwards edit or stop events, schedules
@@ -1446,3 +1449,47 @@ self_recovery describes frozen risk and request_review; review accepts condition
 - **Compatibility:** purely additive. Callers omitting `supersedes` see unchanged `store_finding` behavior.
 - **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `store_finding` move (one added optional property); no other tool's digest moves.
 - **Client action:** none required for existing callers. Callers that previously routed supersession through `use_tool(tool_name='knowledge', arguments={'action': 'store', 'supersedes': ...})` may call `store_finding(..., supersedes=...)` directly.
+
+## 2.9.0 (2026-12-02)
+
+`sync_state` accepts an opt-in `response_mode='receipt'` that returns a receipt-sized check-in reply; every existing mode is unchanged.
+
+- **New input value:** `response_mode` on `sync_state` and `process_agent_update`
+  accepts `receipt`. On `sync_state` it returns a reply labelled
+  `schema: "sync_state.receipt.v1"` carrying `success`, `tool`, `action`,
+  `risk_score` (each once) and `checkpoint` as `{checkpoint_id, seq, status}`,
+  with `idempotent_replay: true` only on a replay (an unconfirmed acceptance
+  reports `{status, attempt_id}`). It adds `caller_model` (`{id, verification}`,
+  plus `exact: false` only when false) in place of `caller_model_observation`;
+  `prediction_id` when one was minted; `sub_action`, `reason`, and `next_action`
+  or `recovery_hint` when the action is not a plain proceed or a review is
+  suggested; `verdict_caveat` when an edge went unassessed, the verdict is
+  provisional, or the action is not a plain proceed; `state_persistence` only
+  when the state write is not confirmed; and this check-in's `warnings`,
+  `outcomes_in_e` and `reading_coverage` when present. With
+  `include_memory_suggestions=true` it carries `memory_suggestions` (`[]` for
+  an explicit 0-hit recall, as in the bounded modes since 2.6.1) and, when
+  recall degrades, `knowledge_surfacing_degraded` and
+  `knowledge_surfacing_note`. A routine check-in's cadence `next_action` is omitted, and its
+  absence means "keep the standard check-in cadence"; whether it is emitted
+  follows the guidance type, not its text. A receipt-only (checkpoint replay or
+  failure) reply keeps its acknowledgement `next_action`. On the canonical
+  `process_agent_update`, `receipt` returns the compact payload labelled
+  `_mode: "receipt"`.
+- **Contract:** `federation.lifecycle.success_envelope` gains
+  `opt_in_omissions`, naming this one shape as the case that may omit the
+  otherwise required `next_action`. Every other shape keeps `success`, `tool`
+  and `next_action`.
+- **Compatibility:** opt-in. `auto`, `compact`, `minimal`, `mirror`,
+  `standard` and `full` replies are unchanged, and so are the check-in, its
+  assessment, policy, enforcement and every persisted record: the receipt is
+  reply shaping only. `response_mode='full'` still returns the canonical
+  payload, including what the receipt leaves out (the full checkpoint receipt,
+  `state_summary`, `action_summary`, the full model observation).
+- **Schema digests:** `surface_sha256` and the `input_schema_sha256` of
+  `sync_state` and `process_agent_update` move (one enum value and its
+  description); no other tool's digest moves.
+- **Client action:** none for existing callers. A caller that wants the small
+  reply passes `response_mode='receipt'` and treats a missing `next_action` as
+  "keep the standard cadence". Hash-pinning clients should refresh the two
+  schema pins.

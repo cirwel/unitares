@@ -71,7 +71,7 @@ note for why the raw rendering is not.
 | `search_shared_memory` | `knowledge` | 25 | — | `sha256:dc157ccf4a395b292fe2a22c53edc8b1e13d0aca350023c2b71d1f9309a09e68` |
 | `start_session` | `onboard` | 20 | — | `sha256:3e8ebeeba42dad2a4dece5a4a12f0a2b65d71c0f3a7917779a97e1bea7792501` |
 | `store_finding` | `knowledge` | 15 | — | `sha256:2fce6949062ccb4fbe3cfc3cd142aba442f200968957ed930a90d3b13d07b001` |
-| `sync_state` | `process_agent_update` | 24 | — | `sha256:4698f70c6cf5d61b7287dbb20ad5718efc35428c56aceccc74dbb3de0c439498` |
+| `sync_state` | `process_agent_update` | 24 | — | `sha256:ef019ae064866aa4550e61beaf871a395f342ad9fe3547756f31a02d5835230e` |
 | `update_finding` | `knowledge` | 15 | — | `sha256:feeda47699c135f79a6a4f2d10ca0f56a2e868224a2bc7518bac94746c1b3d1e` |
 
 ## Deterministic findings
