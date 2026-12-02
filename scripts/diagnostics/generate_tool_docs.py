@@ -76,7 +76,7 @@ from scripts.dev import tool_edge_index as edge_index  # noqa: E402
 
 OUT = REPO / "docs" / "dev" / "TOOL_REFERENCE.md"
 GENERATOR = "scripts/diagnostics/generate_tool_docs.py"
-INSTALL_REMEDY = "install requirements-full.txt to generate or check this reference"
+INSTALL_REMEDY = "install requirements/full.txt to generate or check this reference"
 UNPLACED_TITLE = "Names that reach no documented tool or action"
 
 

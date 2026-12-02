@@ -178,7 +178,7 @@ psql "$DB_POSTGRES_URL" -c "SELECT extname, extversion FROM pg_extension WHERE e
 python3.14 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
-pip install -r requirements-full.txt -c constraints.txt
+pip install -r requirements/full.txt -c constraints.txt
 ```
 
 `-c constraints.txt` pins the dependencies where CI/production drift has

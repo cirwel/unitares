@@ -38,7 +38,7 @@ def test_shared_contract_http_setup_has_runnable_dependency_contract() -> None:
     assert "uvicorn>=0.35.0,<1.0.0" in full
     assert any(requirement.startswith("starlette") for requirement in full)
     assert "webauthn>=2.8.0,<4.0.0" in full
-    for requirements_file in ("requirements-full.txt", "requirements-docker.txt"):
+    for requirements_file in ("requirements/full.txt", "requirements/docker.txt"):
         assert "uvicorn>=0.35.0,<1.0.0" in _read(requirements_file)
         assert "cryptography>=41.0.0,<51.0.0" in _read(requirements_file)
         assert "webauthn>=2.8.0,<4.0.0" in _read(requirements_file)
@@ -52,8 +52,8 @@ def _requirement_name(requirement: str) -> str:
 def _installed_names(relative: str) -> set[str]:
     """Package names a pip requirements file actually installs.
 
-    Commented lines are deliberately excluded: both requirements-docker.txt and
-    requirements-full.txt park an opt-in dependency as a commented re-enable
+    Commented lines are deliberately excluded: both requirements/docker.txt and
+    requirements/full.txt park an opt-in dependency as a commented re-enable
     line, and a commented line installs nothing.
     """
     names = set()
@@ -66,16 +66,16 @@ def _installed_names(relative: str) -> set[str]:
 
 
 def test_full_extra_and_requirements_full_agree_on_what_is_installed() -> None:
-    """pyproject's `full` extra and requirements-full.txt are hand-maintained
+    """pyproject's `full` extra and requirements/full.txt are hand-maintained
     separately, and nothing compared them as sets.
 
     That is how sentence-transformers came to sit in both while the container
     excluded it, and it is how a later edit to one file could silently miss the
-    other: CI installs requirements-full.txt, the documented dev setup installs
+    other: CI installs requirements/full.txt, the documented dev setup installs
     `.[full]`, so a divergence gives the two paths different dependency trees
     with no failing check anywhere.
 
-    Directional on purpose. requirements-full.txt is a superset — it also
+    Directional on purpose. requirements/full.txt is a superset — it also
     carries the `dev` extra plus fakeredis, which is in no extra at all — so
     this asserts only that nothing in `full` is missing from it.
     """
@@ -83,12 +83,12 @@ def test_full_extra_and_requirements_full_agree_on_what_is_installed() -> None:
         "optional-dependencies"
     ]
     full = {_requirement_name(requirement) for requirement in extras["full"]}
-    installed = _installed_names("requirements-full.txt")
+    installed = _installed_names("requirements/full.txt")
 
     missing = sorted(full - installed)
     assert not missing, (
         f"in pyproject's `full` extra but not installed by "
-        f"requirements-full.txt: {missing}"
+        f"requirements/full.txt: {missing}"
     )
 
 
@@ -105,7 +105,7 @@ def test_optional_extras_are_not_installed_by_default() -> None:
     ]
     optional = {_requirement_name(r) for r in extras["embeddings"]}
 
-    for requirements_file in ("requirements-full.txt", "requirements-docker.txt"):
+    for requirements_file in ("requirements/full.txt", "requirements/docker.txt"):
         leaked = sorted(optional & _installed_names(requirements_file))
         assert not leaked, (
             f"{requirements_file} installs {leaked}, which the `embeddings` "
@@ -124,7 +124,7 @@ def test_dev_install_provides_starlette_testclient_backend() -> None:
     dev = project["optional-dependencies"]["dev"]
 
     assert any(requirement.startswith("httpx2>=2.0.0") for requirement in dev)
-    assert "httpx2>=2.0.0,<3.0.0" in _read("requirements-full.txt")
+    assert "httpx2>=2.0.0,<3.0.0" in _read("requirements/full.txt")
 
 
 def test_tier_one_install_is_release_pinned_and_single_command() -> None:
@@ -335,7 +335,7 @@ def test_operator_surfaces_do_not_demote_redis_to_optional_cache() -> None:
         "docs/manual/06-operating.md",
         "docs/dev/DRIFT_LEDGER.md",
         "docs/operations/database_architecture.md",
-        "requirements-full.txt",
+        "requirements/full.txt",
         "src/services/runtime_queries.py",
     ]
     stale = ("Redis (optional)", "Redis optional cache", "session cache only")
