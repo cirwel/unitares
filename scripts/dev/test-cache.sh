@@ -58,7 +58,7 @@ UNTRACKED_HASH_PATHS=(
     "elixir"
     "skills"
     "pyproject.toml"
-    "requirements*.txt"
+    "requirements"
     "VERSION"
     "AGENTS.md"
     "CLAUDE.md"
@@ -95,7 +95,7 @@ untracked_patterns = [
     "elixir",
     "skills",
     "pyproject.toml",
-    "requirements*.txt",
+    "requirements",
     "VERSION",
     "AGENTS.md",
     "CLAUDE.md",

@@ -48,7 +48,7 @@ GHCR_PACKAGES = (
 )
 DOCKER_GATE_PATHS = (
     "Dockerfile",
-    "requirements*.txt",
+    "requirements",
     "constraints.txt",
     "docker-compose.yml",
     "db/postgres",

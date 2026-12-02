@@ -5,7 +5,7 @@
 # - environments where you are not running the full local HTTP server
 #
 # Install:
-#   pip install -r requirements-core.txt
+#   pip install -r requirements/core.txt
 
 # Core MCP SDK
 mcp>=1.26.0,<3.0.0

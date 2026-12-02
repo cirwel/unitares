@@ -112,7 +112,7 @@ REQUIREMENT_MOVE = re.compile(r"\bupdate (\S+) requirement from (\S+) to (\S+)")
 # Paths a bump may touch and still be inert. Manifests carry the version test
 # above; the rest carry none.
 RUNTIME_MANIFEST = re.compile(
-    r"(^|/)(constraints\.txt|requirements[^/]*\.txt|pyproject\.toml|package\.json|mix\.exs)$"
+    r"(^|/)(constraints\.txt|requirements[^/]*\.txt|requirements/[^/]+\.txt|pyproject\.toml|package\.json|mix\.exs)$"
 )
 INERT_PIN = re.compile(
     r"(^|/)(Dockerfile[^/]*|package-lock\.json|yarn\.lock|pnpm-lock\.yaml|uv\.lock|poetry\.lock|mix\.lock)$"
