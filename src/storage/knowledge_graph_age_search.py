@@ -2102,20 +2102,35 @@ class KnowledgeGraphAGESearchMixin:
         if sql_res is not None:
             if not sql_res.get("success"):
                 return sql_res
-            mirrored = False
+            mirror_failed = False
             try:
                 if await db.graph_available():
                     cypher, params = create_supersedes_edge(new_id, old_id)
                     edge_res = await db.graph_query(cypher, params)
-                    mirrored = bool(edge_res)
+                    if not edge_res:
+                        # An empty MERGE without an exception normally means an
+                        # endpoint lacks an AGE vertex (SQL-only orphan). Only mark
+                        # pending when both vertices exist in AGE yet MERGE failed.
+                        both_exist_cypher = """
+                            MATCH (new_d:Discovery {id: ${new_id}})
+                            MATCH (old_d:Discovery {id: ${old_id}})
+                            RETURN new_d.id
+                        """
+                        both_res = await db.graph_query(
+                            both_exist_cypher, {"new_id": new_id, "old_id": old_id}
+                        )
+                        mirror_failed = bool(both_res)
+                else:
+                    mirror_failed = True
             except Exception as e:
+                mirror_failed = True
                 logger.warning(
                     "AGE SUPERSEDES mirror failed after canonical SQL write (%s -> %s): %s",
                     new_id[:12],
                     old_id[:12],
                     e,
                 )
-            if not mirrored:
+            if mirror_failed:
                 self._mark_age_node_stale(old_id)
                 mark_fn = getattr(db, "kg_mark_age_mirror_pending_in_tx", None)
                 if inspect.iscoroutinefunction(mark_fn) and hasattr(db, "acquire"):

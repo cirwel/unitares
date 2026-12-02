@@ -6,15 +6,21 @@ DO $$
 DECLARE
     v_graph TEXT;
 BEGIN
-    FOR v_graph IN
-        SELECT DISTINCT t_sup.table_schema
-        FROM information_schema.tables t_sup
-        JOIN information_schema.tables t_disc
-          ON t_disc.table_schema = t_sup.table_schema
-         AND t_disc.table_name = 'Discovery'
-        WHERE t_sup.table_name = 'SUPERSEDES'
-        ORDER BY (t_sup.table_schema = 'governance_graph') DESC, t_sup.table_schema ASC
-    LOOP
+    SELECT t_sup.table_schema
+    INTO v_graph
+    FROM information_schema.tables t_sup
+    JOIN information_schema.tables t_disc
+      ON t_disc.table_schema = t_sup.table_schema
+     AND t_disc.table_name = 'Discovery'
+    WHERE t_sup.table_name = 'SUPERSEDES'
+      AND (
+          NULLIF(current_setting('app.age_graph', true), '') IS NULL
+          OR t_sup.table_schema = current_setting('app.age_graph', true)
+      )
+    ORDER BY (t_sup.table_schema = 'governance_graph') DESC, t_sup.table_schema ASC
+    LIMIT 1;
+
+    IF v_graph IS NOT NULL THEN
         EXECUTE format($q$
             INSERT INTO knowledge.discovery_edges (
                 src_id, dst_id, edge_type, response_type, weight, created_by
@@ -41,7 +47,7 @@ BEGIN
               AND pairs.newer_id <> pairs.older_id
             ON CONFLICT (src_id, dst_id, edge_type) DO NOTHING
         $q$, v_graph, v_graph, v_graph);
-    END LOOP;
+    END IF;
 END $$;
 
 INSERT INTO core.schema_migrations(version, name)

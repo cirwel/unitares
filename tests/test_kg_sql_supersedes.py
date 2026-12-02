@@ -90,13 +90,14 @@ class _FakeSQLConn:
                 for did, row in self.discoveries.items()
             ]
         if "FROM knowledge.discovery_edges" in sql and "WHERE edge_type IN ('related', 'supersedes')" in sql:
+            import json
             return [
                 {
                     "src_id": src,
                     "dst_id": dst,
                     "edge_type": etype,
                     "weight": weight,
-                    "metadata": {"age_mirror_pending": True} if (src, dst) in self.pending_mirrors else {},
+                    "metadata": json.dumps({"age_mirror_pending": True}) if (src, dst) in self.pending_mirrors else "{}",
                 }
                 for src, dst, etype, _resp, weight, _by in self.edges
                 if etype in ("related", "supersedes")
@@ -1164,14 +1165,29 @@ async def test_partial_age_update_keeps_stale_marker_and_recovery_mirrors_all_fi
 
 
 @pytest.mark.asyncio
-async def test_supersede_discovery_marks_pending_and_stale_when_age_mirror_returns_empty_or_raises():
-    # Case 1: AGE MERGE returns [] (no vertices matched yet).
+async def test_supersede_discovery_mirror_pending_distinguishes_orphans_from_age_failures():
+    # Case 1: SQL-only orphan (MERGE -> [], vertex existence check -> []) must NOT stick pending.
+    db_orphan = _FakeSQLDB({
+        "old-1": {"agent_id": "a1", "status": "open"},
+        "new-1": {"agent_id": "a2", "status": "open"},
+    })
+    db_orphan.graph_available = AsyncMock(return_value=True)
+    db_orphan.graph_query = AsyncMock(side_effect=[[], []])
+
+    kg_orphan = KnowledgeGraphAGE()
+    kg_orphan._get_db = AsyncMock(return_value=db_orphan)
+    res_orphan = await kg_orphan.supersede_discovery("new-1", "old-1")
+    assert res_orphan["success"] is True
+    assert db_orphan.conn.pending_mirrors == set()
+    assert "old-1" not in kg_orphan._stale_age_nodes
+
+    # Case 2: Both AGE vertices exist yet MERGE returns [] -> marks pending + stale.
     db_empty = _FakeSQLDB({
         "old-1": {"agent_id": "a1", "status": "open"},
         "new-1": {"agent_id": "a2", "status": "open"},
     })
     db_empty.graph_available = AsyncMock(return_value=True)
-    db_empty.graph_query = AsyncMock(return_value=[])
+    db_empty.graph_query = AsyncMock(side_effect=[[], [{"new_d.id": "new-1"}]])
 
     kg_empty = KnowledgeGraphAGE()
     kg_empty._get_db = AsyncMock(return_value=db_empty)
@@ -1180,7 +1196,7 @@ async def test_supersede_discovery_marks_pending_and_stale_when_age_mirror_retur
     assert ("new-1", "old-1") in db_empty.conn.pending_mirrors
     assert "old-1" in kg_empty._stale_age_nodes
 
-    # Case 2: AGE MERGE raises an exception.
+    # Case 3: AGE unavailable or MERGE raises -> marks pending + stale.
     db_err = _FakeSQLDB({
         "old-1": {"agent_id": "a1", "status": "open"},
         "new-1": {"agent_id": "a2", "status": "open"},
@@ -1194,6 +1210,19 @@ async def test_supersede_discovery_marks_pending_and_stale_when_age_mirror_retur
     assert res_err["success"] is True
     assert ("new-1", "old-1") in db_err.conn.pending_mirrors
     assert "old-1" in kg_err._stale_age_nodes
+
+    db_down = _FakeSQLDB({
+        "old-1": {"agent_id": "a1", "status": "open"},
+        "new-1": {"agent_id": "a2", "status": "open"},
+    })
+    db_down.graph_available = AsyncMock(return_value=False)
+
+    kg_down = KnowledgeGraphAGE()
+    kg_down._get_db = AsyncMock(return_value=db_down)
+    res_down = await kg_down.supersede_discovery("new-1", "old-1")
+    assert res_down["success"] is True
+    assert ("new-1", "old-1") in db_down.conn.pending_mirrors
+    assert "old-1" in kg_down._stale_age_nodes
 
 
 @pytest.mark.asyncio

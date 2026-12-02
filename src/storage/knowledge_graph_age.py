@@ -1557,6 +1557,11 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                 supersedes_edges.append((src_id, dst_id))
                 expected_counts[dst_id] = expected_counts.get(dst_id, 0) + 1
                 meta = r.get("metadata") if hasattr(r, "get") else None
+                if isinstance(meta, str):
+                    try:
+                        meta = json.loads(meta)
+                    except (TypeError, ValueError):
+                        meta = None
                 if isinstance(meta, dict) and meta.get("age_mirror_pending"):
                     pending_targets.add(dst_id)
 
