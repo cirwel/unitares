@@ -98,8 +98,9 @@ STOP_PATHS: tuple[StopPath, ...] = (
             "most 0.40) or review (risk under 0.65, plus a reflection), with "
             "no active void. A resolved dialectic review. `operator_resume_agent` "
             "with the operator token, refused while a void is active or risk is "
-            "above 0.80 even with `force=True` (above 0.60, or with no risk "
-            "reading, it needs `force=True`). Risk is frozen while paused, so "
+            "above 0.80 even with `force=True` (above 0.60, or when a measured "
+            "risk reading was lost, it needs `force=True`; an agent that has "
+            "never checked in needs no force). Risk is frozen while paused, so "
             "above 0.80 only expiry or a dialectic review lifts it."
         ),
         symbols=(
