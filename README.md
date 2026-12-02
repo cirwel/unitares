@@ -8,10 +8,10 @@
 ### Accountability infrastructure for long-running AI agents.
 
 **Shared memory, advisory edit leases, and structured review across agent runtimes.**
-Run Claude Code, Codex, and Hermes against one self-hosted coordination and
-memory layer—cooperating sessions check file leases before editing, link
-corrected findings forward, and keep review conditions and test outcomes
-attached to the work.
+A self-hosted coordination and memory layer for Claude Code, Codex, and Hermes—
+sessions link corrected findings forward, keep review conditions and test
+outcomes attached, and coordinate file edits (with advisory per-file leases in
+Claude Code and Codex).
 
 [![Tests](https://github.com/cirwel/unitares/actions/workflows/tests.yml/badge.svg)](https://github.com/cirwel/unitares/actions/workflows/tests.yml)
 [![Python](https://img.shields.io/badge/python-3.14+-5C544A?style=flat-square&labelColor=1A1612)](https://www.python.org/downloads/)
@@ -32,7 +32,7 @@ outcomes alongside them, and coordinates concurrent work through the lease plane
 (with advisory per-file edit leases for Claude Code and Codex via the companion
 plugin). Any client that speaks MCP or HTTP can search and supersede findings,
 request review, and record test or build results—with ready integrations for
-Claude Code, Codex, Antigravity, ChatGPT, and Hermes Agent.
+Claude Code, Codex, and Hermes Agent.
 
 **[Walk through a recorded incident →](https://cirwel.github.io/unitares/demo.html)** · [Read the evidence](docs/EVIDENCE_AND_LIMITS.md) · [Install](#install)
 
@@ -64,20 +64,20 @@ v=$(curl -fsSL https://raw.githubusercontent.com/cirwel/unitares/master/PUBLISHE
 Connect MCP clients at `http://localhost:8767/mcp/` and open the dashboard at `http://localhost:8767/dashboard` ([Docker quickstart](docs/manual/02-install.md#21-docker-quickstart)).
 
 - **macOS native preview (Apple Silicon):** install from [`cirwel/unitares`](https://github.com/cirwel/homebrew-unitares) using its [install](https://github.com/cirwel/homebrew-unitares#install), [first-time setup](https://github.com/cirwel/homebrew-unitares#first-time-setup), and [upgrades](https://github.com/cirwel/homebrew-unitares#upgrades-and-recovery) guides.
-- **Updates, profiles, and ports:** `./scripts/unitares update` backs up PostgreSQL, applies migrations, and verifies deep health ([updating](docs/manual/02-install.md#updating)). Add [`docker-compose.full.yml`](docs/manual/02-install.md#24-quickstart-defaults-and-a-full-setup) for local semantic search, use the [core profile](docs/manual/02-install.md#a-smaller-stack-the-core-profile) for server + PostgreSQL only, or set `GOVERNANCE_HOST_PORT` and `LEASE_PLANE_HOST_PORT` in `.env` if 8767/8788 are in use. Docker and Homebrew keep separate data ([installation choices](docs/install/CHOOSING_INSTALLATION.md)); run `docker compose down` (without `-v`) before starting another checkout, or use `scripts/install/launch.sh` ([managed launcher](docs/manual/02-install.md#managed-checkout-alternative)).
+- **Updates, profiles, and ports:** `./scripts/unitares update` backs up PostgreSQL, applies migrations, and verifies deep health ([updating](docs/manual/02-install.md#updating)). Add [`docker-compose.full.yml`](docs/manual/02-install.md#24-quickstart-defaults-and-a-full-setup) for local semantic search, use the [core profile](docs/manual/02-install.md#a-smaller-stack-the-core-profile) for server + PostgreSQL only, or—if 8767 or 8788 are in use—clone first and put `GOVERNANCE_HOST_PORT` and `LEASE_PLANE_HOST_PORT` in `.env` before `docker compose up`. Docker and Homebrew keep separate data ([installation choices](docs/install/CHOOSING_INSTALLATION.md)); run `docker compose down` (without `-v`) before starting another checkout, or use `scripts/install/launch.sh` ([managed launcher](docs/manual/02-install.md#managed-checkout-alternative)).
 
 ### Connect your agents
 
 See [Integrating agents](docs/manual/04-integrating-agents.md) and the agent-facing [lifecycle skill](skills/governance-lifecycle/SKILL.md):
 
-- **Claude Code, Codex, Antigravity, and ChatGPT:** [`unitares-governance-plugin`](https://github.com/cirwel/unitares-governance-plugin) wires MCP, skills, and lifecycle hooks (with per-file edit leases for Claude Code and Codex, Antigravity hook sync, and a portable skill package for [ChatGPT](https://github.com/cirwel/unitares-governance-plugin/blob/master/docs/chatgpt.md)).
+- **Claude Code, Codex, and ChatGPT:** [`unitares-governance-plugin`](https://github.com/cirwel/unitares-governance-plugin) wires MCP, skills, lifecycle hooks, and per-file edit leases for Claude Code and Codex, and builds a hook-free portable skill package for [ChatGPT](https://github.com/cirwel/unitares-governance-plugin/blob/master/docs/chatgpt.md).
 - **Hermes Agent and OpenAI-compatible clients:** [`unitares-host-adapter`](https://github.com/cirwel/unitares-host-adapter).
 - **Other MCP clients, hosted connectors, and Python agents:** [Streamable HTTP MCP](docs/integration/MCP_CLIENTS.md) (`npx mcp-remote` for stdio-only clients; Bearer or OAuth on a dedicated listener for hosted connectors such as Claude.ai and ChatGPT), the [Python SDK](agents/sdk/README.md) (`pip install unitares-sdk`), or [`unitares-resident`](https://github.com/cirwel/unitares-resident).
 - **Optional server-side models:** the core record runs without model APIs or keys. Run `./scripts/unitares model` to connect a local OpenAI-compatible server (Ollama, vLLM, LM Studio, or llama.cpp) for `consult` ([choose a model](docs/manual/02-install.md#choose-a-model-optional)), or enable the [agent orchestrator](docs/manual/02-install.md#24-quickstart-defaults-and-a-full-setup) for cross-family CLI review.
 
 ## Who it is for
 
-Built for developers and teams running long-lived AI agents across sessions, repositories, and vendors who want shared memory, structured review, and edit coordination on infrastructure they control. Agents are direct callers—they read and write the record over MCP or HTTP and receive its conclusions back—while keeping their own loops and models. It works alongside Git, issue trackers, handoff notes, evals, and guardrails, tying process identities, claims, reviews, and outcomes into one queryable record (see [scope and threat model](docs/SCOPE_AND_THREAT_MODEL.md)). The operator is whoever administers a deployment, one person or a team holding its operator credentials, so "single-operator" means one administrative root, not one user.
+Built for developers and teams running long-lived AI agents across sessions, repositories, and vendors on infrastructure they control. UNITARES is designed with agents as its users: they write to the record, and it gives its conclusions back to them. Operators deploy it on infrastructure they control and hold its authority. It works alongside Git, issue trackers, handoff notes, evals, and guardrails: each agent keeps its own loop and model, while UNITARES ties their identities, claims, reviews, and outcomes into one queryable record (see [scope and threat model](docs/SCOPE_AND_THREAT_MODEL.md)). The operator is whoever administers a deployment, one person or a team holding its operator credentials, so "single-operator" means one administrative root, not one user.
 
 ## How it fits together
 
