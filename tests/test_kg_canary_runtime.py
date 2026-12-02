@@ -158,7 +158,8 @@ def isolated_case(tmp_path, request):
         "    return {'schema': 'unitares.content-addressed-receipt.v0', 'content': content, 'receipt_content_sha256': v0.sha256_json(content)}\n")
     source_root = Path(runtime.__file__).resolve().parents[2]
     for name in ("scripts/eval/run_kg_agent_adoption_live_canary.py", "scripts/eval/run_kg_agent_adoption.py",
-                 "scripts/eval/kg_agent_adoption.py", "scripts/dev/portable_knowledge_bundle.py"):
+                 "scripts/eval/kg_agent_adoption.py", "scripts/dev/portable_knowledge_bundle.py",
+                 "src/portable_bundle.py"):
         path = repo / name
         path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source_root / name, path)
