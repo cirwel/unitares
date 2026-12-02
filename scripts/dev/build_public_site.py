@@ -80,7 +80,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <title>{title}</title>
 <script>
-  try{{var i=localStorage.getItem('cirwel-impression');if(i==='dark'||i==='light')document.documentElement.setAttribute('data-theme',i);}}catch(e){{}}
+  try{{var i=localStorage.getItem('cirwel-impression');if(i==='dark'||i==='light'){{document.documentElement.setAttribute('data-theme',i);var m=document.querySelectorAll('meta[name="theme-color"]');if(m.length>=2){{m[0].setAttribute('content',i==='dark'?'#15110D':'#F5F1E8');m[1].setAttribute('content',i==='light'?'#F5F1E8':'#15110D');}}}}}}catch(e){{}}
   document.documentElement.classList.add('js');
 </script>
 <style>
@@ -126,7 +126,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
   hr{{border:0;border-top:1px solid rgb(var(--line));margin:28px 0}}
   footer{{max-width:880px;margin:0 auto;padding:18px 22px 50px;color:rgb(var(--dim));font:400 12.5px/1.6 ui-monospace,"JetBrains Mono",Menlo,monospace;letter-spacing:.04em;border-top:1px solid rgb(var(--line))}}
   @media (max-width:560px){{.hero-actions a{{width:100%;justify-content:center}} h1{{font-size:30px}}}}
-  @media print{{:root,:root[data-theme="dark"]{{--bg:255 255 255;--line:170 170 170;--ink:26 22 18;--dim:92 84 74;--acc:122 31 31;color-scheme:light}} .impression{{display:none!important}}}}
+  @media print{{:root,:root:not([data-theme="light"]),:root[data-theme="dark"]{{--bg:255 255 255;--line:170 170 170;--ink:26 22 18;--dim:92 84 74;--acc:122 31 31;color-scheme:light}} .impression{{display:none!important}}}}
 </style>
 </head>
 <body>
@@ -175,6 +175,8 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     var v=attr[state];
     if(v)document.documentElement.setAttribute('data-theme',v);
     else document.documentElement.removeAttribute('data-theme');
+    var m=document.querySelectorAll('meta[name="theme-color"]');
+    if(m.length>=2){{m[0].setAttribute('content',v==='dark'?'#15110D':'#F5F1E8');m[1].setAttribute('content',v==='light'?'#F5F1E8':'#15110D');}}
     if(text)text.textContent=state.charAt(0).toUpperCase()+state.slice(1);
     btn.setAttribute('aria-label',says[state]);
     btn.setAttribute('title',says[state]);

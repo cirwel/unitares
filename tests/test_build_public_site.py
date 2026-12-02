@@ -324,6 +324,10 @@ def test_build_generates_viewer_from_glossary_markdown(tmp_path):
         assert "127 175 162" in html_doc, page_name
         assert 'id="impression"' in html_doc, page_name
         assert "cirwel-impression" in html_doc, page_name
+        # Print override must match :root:not([data-theme="light"]) specificity
+        # so dark-OS Auto mode still prints light, and theme-color metas track the toggle.
+        assert ':root:not([data-theme="light"]),:root[data-theme="dark"]' in html_doc, page_name
+        assert 'meta[name="theme-color"]' in html_doc, page_name
     assert "#0e1116" not in viewer
     assert "#58a6ff" not in viewer
 
