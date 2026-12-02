@@ -17,7 +17,7 @@
 # This script keeps exactly one PR armed at a time. Each tick:
 #   1. Tidy the slot. An armed PR carrying the approval label that has become
 #      CONFLICTING, whose checks failed on its current head, or that has a check
-#      parked for approval, is disarmed so it stops holding the slot; its label
+#      that requires action, is disarmed so it stops holding the slot; its label
 #      stays, so it returns to the queue.
 #   2. Pin the head each newly labelled PR is at (see below), every tick,
 #      whether or not the slot is free.
@@ -351,8 +351,9 @@ done
 
 # Shared jq vocabulary. A check has FAILED when a finished run concluded badly
 # (CheckRun) or a status context reports failure (StatusContext); it is PENDING
-# while queued or running; ACTION_REQUIRED is a run parked for approval, which
-# a re-run cannot clear. A head whose CI was re-run or retriggered carries
+# while queued or running; ACTION_REQUIRED needs someone to address the check.
+# Its details say whether that means a review finding, missing review coverage,
+# or approval for a workflow run. A head whose CI was re-run or retriggered carries
 # earlier entries alongside the current run in statusCheckRollup; `rollup`
 # keeps only the newest non-SKIPPED entry per check name (#3016).
 JQ_DEFS='
@@ -369,6 +370,7 @@ def pending: [rollup[]
   | select(((.status // "") | test("^(QUEUED|IN_PROGRESS|PENDING|WAITING|REQUESTED)$"))
            or ((.state // "") | test("^(PENDING|EXPECTED)$")))];
 def parked: [rollup[] | select((.conclusion // "") == "ACTION_REQUIRED")];
+def parked_check_names: parked | map(.name // .context // "unnamed check") | unique | join(", ");
 '
 # q [jq options...] EXPR — jq with the vocabulary above; the filter comes last.
 q() { local expr="${!#}"; jq "${@:1:$#-1}" "$JQ_DEFS $expr"; }
@@ -1120,7 +1122,7 @@ while read -r pr; do
     continue  # CI still running on this head
   fi
   if [ "$(q "$others | parked | length" <<<"$pr")" -gt 0 ]; then
-    log "#$n declared ready but a check is waiting for approval (ACTION_REQUIRED); skipped"
+    log "#$n declared ready but requires action on $(q -r "$others | parked_check_names" <<<"$pr") (ACTION_REQUIRED); skipped"
     continue
   fi
   # Nothing failing is not the same as something passing: a head whose CI has
@@ -1371,7 +1373,7 @@ while read -r pr; do
       *=MISSING*|*=PENDING*) hold_reason="a disarmed PR is waiting on a required check" ;;
     esac
   elif [ "$(q 'parked | length' <<<"$pr")" -gt 0 ]; then
-    reason="a check is waiting for approval (ACTION_REQUIRED)"
+    reason="requires action on $(q -r parked_check_names <<<"$pr") (ACTION_REQUIRED)"
   elif [ "$(jq -r .mergeStateStatus <<<"$pr")" != "BEHIND" ] \
        && [ "$(q 'failed | length' <<<"$pr")" -gt 0 ] \
        && [ "$(q 'pending | length' <<<"$pr")" -eq 0 ]; then
@@ -1658,8 +1660,9 @@ while read -r labelled_at n head; do
 
 
   if [ "$(q 'parked | length' <<<"$pr")" -gt 0 ]; then
-    log "#$n has a check waiting for approval (ACTION_REQUIRED); skipped"
-    notify "$n" parked "$head" "skipped: $(q -r 'parked | map(.name // .context) | unique | join(", ")' <<<"$pr") is waiting for approval (ACTION_REQUIRED). A re-run does not clear it; see the check's details."
+    parked_names=$(q -r parked_check_names <<<"$pr")
+    log "#$n requires action on $parked_names (ACTION_REQUIRED); skipped"
+    notify "$n" parked "$head" "skipped: $parked_names reported ACTION_REQUIRED. See the check details for the action needed on this head."
     # A missing second model family on a sensitive PR also reports review=ACTION_REQUIRED;
     # mirror step 0 by requesting shared-host review once unless explicitly held
     # or the per-PR review runs lookup itself failed this tick.

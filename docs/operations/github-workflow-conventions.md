@@ -67,11 +67,12 @@ veto by removing the label.
   `src/mcp_handlers/decorators.py`), and most capability surfaces sit outside it
   too, so a change there passes `review` on one family. For a `capability` or an
   auth or identity-enforcement change in such a file the owner gets the second
-  family's review before marking ready and names both families in the PR body;
-  nothing enforces this, so the body is the record. The same holds for
-  `ready-when-validated`: do not apply it to such a PR until both families have
-  passed, because the queue promotes a declared draft as soon as `review`
-  succeeds, and here `review` succeeds on one family. With no second family
+  family's review and names both families in the PR body. The owner marks the
+  PR ready and applies `approved-to-merge` after both reviews and CI pass.
+  Use this explicit route for all such unlisted diffs, including auth and
+  identity-enforcement PRs classified as `fix`. The queue promotes a
+  `ready-when-validated` capability draft only when its diff touches a
+  `second_family_paths` file. With no second family
   available, the PR waits for one or for the operator's word, as it would on a
   listed path. The operator reviews, merges and authors no PR (KG decision
   `2026-11-18T17:35:13.386619+00:00`), so a rule that parks a PR for the
@@ -241,9 +242,10 @@ veto by removing the label.
   once this content validates." The queue carries it out (section 4) and
   infers nothing. It applies under the same authority as `approved-to-merge`:
   the opening owner, a completed adopter, or a named successor holding both
-  readiness and queue-entry authority. It requires the PR body to state
-  `Classification: fix` or `Classification: capability` (with no conflicting
-  classification); for a `capability` draft the queue promotes it only when the
+  readiness and queue-entry authority. Use it for drafts outside the
+  [governance-sensitive surfaces](../dev/GOVERNANCE_SENSITIVITY.md). The PR body
+  must state exactly one classification, `Classification: fix` or
+  `Classification: capability`. The queue promotes a `capability` draft only when the
   diff touches a `second_family_paths` file and `review` passed without a waiver
   (so two model families are enforced), whereas on an unlisted `capability` or
   auth path `review` passes on one family and the owner marks ready after both
@@ -1112,24 +1114,25 @@ Draft PRs cannot be queued, so mark ready first.
   automatically. A failure on a stale (`BEHIND`) head without an active retry on
   that head is simply updated onto `master` and re-run, whereas a PR carrying
   `merge-retried` whose checks are still failing stays skipped across
-  subsequent base moves until fixed and unlabelled. A check parked for approval
-  (`ACTION_REQUIRED`) is never re-run.
+  subsequent base moves until fixed and unlabelled. The queue waits for action
+  on checks that report `ACTION_REQUIRED`. Open the named check for review
+  findings, missing reviewer coverage, or workflow approval instructions.
 - **The slot, and who arms.** The queue owns arming. Any arm it did not
   make is disarmed on the next tick, with a notice on the PR, and its label
   stays, so the queue arms it in turn. The one exception is an arm on a PR
   labelled `operator-armed`, which is left alone and holds the slot. A PR
   the queue armed is disarmed when it turns `CONFLICTING`, when its checks
-  fail on its current head, when a check is parked for approval, when its
+  fail on its current head, when a check reports `ACTION_REQUIRED`, when its
   content changes, or when its label is removed; its label stays except in
   the last case. An arm that remains opaquely `BLOCKED` with no visible
-  failing, pending, or approval-parked check is also disarmed after a bounded
+  failing, pending, or action-required check is also disarmed after a bounded
   grace (15 minutes for Dependabot, 90 minutes otherwise). The unchanged head
   is quarantined rather than re-armed in a loop, the slot moves on, and the
   run exits nonzero until GitHub's state becomes explainable or changes.
 - **Notices on the PR.** When the queue skips a labelled PR for a reason
   that will not clear by itself (a conflict, an approval gone stale, a
-  required check that concluded without passing, a check parked for
-  approval, failures that survived the one re-run), it posts one comment on
+  required check that concluded without passing, a check that reports
+  `ACTION_REQUIRED`, failures that survived the one re-run), it posts one comment on
   the PR saying why and what fixes it (deduped per reason and head). Transient
   waits post nothing. An opaque block additionally writes a deduplicated
   `unitares.pr_queue_attention.v1` JSONL event next to the queue approval
@@ -1329,7 +1332,8 @@ this entirely).
 | One long-lived draft needs an early base merge | Manually dispatch `draft-base-refresh.yml` with that PR number; never sweep all drafts |
 | Operator explicitly wants auto-merge | `./scripts/dev/ship.sh --auto-merge "msg"` (not the default) |
 | Operator wants one PR to land outside the queue | label it `operator-armed`, then `gh pr merge --auto <n>`; operator only (without that label the queue disarms any arm it did not make, #2561; the arm holds the queue's slot until it lands) |
-| Your session will end before CI and review finish, and the PR is a non-sensitive `fix` or `capability` you own (with both families passed if `capability` or unlisted auth) | `gh pr edit <n> --add-label ready-when-validated` on the draft; the queue marks it ready and queues it once that content validates (section 4) |
+| Your session will end before CI and review finish on a non-governance-sensitive draft you own that qualifies for [conditional readiness](#declared-readiness) | Apply `ready-when-validated`. The queue promotes the draft when the declared content passes validation. |
+| You own a capability, auth, or identity-enforcement PR outside `second_family_paths` | Record both non-author review families in the PR body. Once both reviews and CI pass, mark it ready and apply `approved-to-merge`. |
 | Your PR is READY and you hold queue-entry authority (CI green, `review` passing) | `gh pr ready <n>`, then `gh pr edit <n> --add-label approved-to-merge`; the queue lands it (section 4) |
 | Your READY, labelled PR is governance-sensitive | Get `review` passing with two model families on the current head; the queue arms it (section 4). A diff touching the sensitivity manifest, its checker or its workflow is landed directly by an agent once CI is green and two families outside its authors have reviewed the current head |
 | You have readiness-only authority | Mark an unlabeled draft ready, leave it unlabeled, and wait for a separate verified queue-entry grant before revalidation and labeling |
