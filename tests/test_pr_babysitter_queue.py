@@ -3353,6 +3353,13 @@ def test_observations_maps_unreadable_compare_and_counts_owner_activity_events(t
     pr_unlabelled = _pr(2, head="bbb", mergeable="CONFLICTING")
     # PR #3: owner force-pushed 15m ago -> substantive activity, NOT adoptable.
     pr_force = _pr(3, head="ccc", mergeable="CONFLICTING")
+    # PR #4: comment created 16h ago but edited 10m ago -> substantive activity, NOT adoptable.
+    pr_edited_comment = _pr(4, head="ddd", mergeable="CONFLICTING")
+    # PR #5: unpinned (>15m old) with no-auto-merge hold -> MUST stay needs_owner, never adoptable!
+    pr_held_unpinned = _pr(5, head="eee", labels=(LABEL, "no-auto-merge"), mergeable="MERGEABLE")
+    state_file.write_text(
+        f"1 aaa {old_ts} fpaaa\n2 bbb {old_ts} fpbbb\n3 ccc {old_ts} fpccc\n4 ddd {old_ts} fpddd\n"
+    )
 
     timelines = {
         1: [
@@ -3369,12 +3376,21 @@ def test_observations_maps_unreadable_compare_and_counts_owner_activity_events(t
             {"event": "labeled", "label": {"name": LABEL}, "created_at": old_ts},
             {"event": "head_ref_force_pushed", "created_at": _iso(15)},
         ],
+        4: [
+            {"event": "committed", "committer": {"name": "a", "date": _iso(16 * 60)}, "message": "w"},
+            {"event": "labeled", "label": {"name": LABEL}, "created_at": old_ts},
+            {"event": "commented", "created_at": _iso(16 * 60), "updated_at": _iso(10), "body": "updated status"},
+        ],
+        5: [
+            {"event": "committed", "committer": {"name": "a", "date": _iso(16 * 60)}, "message": "w"},
+            {"event": "labeled", "label": {"name": LABEL}, "created_at": old_ts},
+        ],
     }
     _run(
         tmp_path,
-        [pr_unreadable, pr_unlabelled, pr_force],
+        [pr_unreadable, pr_unlabelled, pr_force, pr_edited_comment, pr_held_unpinned],
         timelines=timelines,
-        compares={"aaa": None, "bbb": PLAIN, "ccc": PLAIN},
+        compares={"aaa": None, "bbb": PLAIN, "ccc": PLAIN, "ddd": PLAIN, "eee": PLAIN},
         PR_QUEUE_STATE_FILE=str(state_file),
         PR_QUEUE_OBSERVATIONS_FILE=str(obs_file),
         PR_QUEUE_SENSITIVITY_MANIFEST="",
@@ -3389,3 +3405,8 @@ def test_observations_maps_unreadable_compare_and_counts_owner_activity_events(t
     assert by_pr[2]["adoptable_candidate"] is False
     assert by_pr[3]["category"] == "needs_owner"
     assert by_pr[3]["adoptable_candidate"] is False
+    assert by_pr[4]["category"] == "needs_owner"
+    assert by_pr[4]["adoptable_candidate"] is False
+    assert by_pr[5]["category"] == "needs_owner"
+    assert by_pr[5]["adoptable_candidate"] is False
+    assert by_pr[5]["reason_key"] == "unpinned"

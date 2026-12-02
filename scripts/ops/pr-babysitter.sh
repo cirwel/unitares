@@ -272,7 +272,8 @@ record_observation() {  # <pr-json> <stage> <category> <reason-key> <detail> [la
   local pr_json="$1" stage="$2" category="$3" reason_key="$4" detail="$5" last_act="${6:-}"
   local adoptable="false" second_family_json="null" inactive_min="" head="" sfp=""
   [ "$last_act" = "-" ] && last_act=""
-  if [ "$stage" = "queued" ] && [ "$category" = "needs_owner" ] && [ -n "$last_act" ]; then
+  if [ "$stage" = "queued" ] && [ "$category" = "needs_owner" ] && [ -n "$last_act" ] \
+     && ! held "$pr_json" >/dev/null 2>&1 && ! operator_only "$pr_json" >/dev/null 2>&1; then
     case "$reason_key" in
       conflicting|failing|parked|required|stale-push|unpinned|changed)
         inactive_min=$(minutes_since "$last_act" 2>/dev/null) || inactive_min=""
@@ -689,10 +690,10 @@ approval_times() {
                 | not)
            and (.committer.date // "") != "" then
         "C \(.committer.date)", "A \(.committer.date)"
-      elif .event == "commented" and (.created_at // "") != ""
+      elif .event == "commented" and ((.updated_at // .created_at // "") != "")
            and ((.body // "") | contains("<!-- pr-queue-notice ") | not)
            and ((.body // "") | contains("<!-- vigil-") | not) then
-        "A \(.created_at)"
+        "A \(.updated_at // .created_at)"
       elif .event == "reviewed" and (.submitted_at // "") != "" then
         "A \(.submitted_at)"
       elif (.event == "head_ref_force_pushed" or .event == "ready_for_review"
