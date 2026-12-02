@@ -131,10 +131,11 @@ the stored record's `related_to`, so a `store_finding` ack that carries the
 snapshot does not repeat them as `state_summary.related_to`. The canonical
 `knowledge` tool returns their whole payload directly. These three write
 acknowledgements keep the ids a caller needs next (`discovery_id`,
-`state_summary.outcome_id`). The finding writes also carry `agent_uuid` and
-`written_as`, the writer's `agent_id`, `display_name` and assurance tier, so a
-caller can see which identity a write was recorded under; `record_result`
-carries them only when its binding was not server-inferred (for example, the
+`state_summary.outcome_id`). The finding writes also carry `agent_uuid`, and
+add `written_as` (the writer's `agent_id`, `display_name` and assurance tier)
+when the binding is not a strong caller-proven one, so a caller can see which
+identity a write was recorded under; `record_result` carries `agent_uuid` (and
+`written_as` unless `tier` is `strong` and `caller_proven` is `true`) only when its binding was not server-inferred (for example, the
 call passed `client_session_id`), because `outcome_event` signs nothing for a
 server-inferred binding.
 
@@ -174,6 +175,16 @@ recommendation and `enforcement.applied` for actual authority; the effective
 `decision.action` stays non-coercive so older clients do not halt on an
 observation. Compatibility
 aliases are exact: `lite=compact`, `verbose=full`, and `interpreted=standard`.
+
+`response_mode="receipt"` is an opt-in `sync_state` shape for callers that want
+a receipt-sized reply (`schema: "sync_state.receipt.v1"`, about 500 characters
+on a routine check-in): `action` and `risk_score` once, the checkpoint as
+`{checkpoint_id, seq, status}`, a compact `caller_model`, `prediction_id` when
+one was minted, and `verdict_caveat` when an edge went unassessed or the
+verdict is provisional. A pause, guide or other non-routine action adds its
+`reason` and next step. A routine check-in carries no `next_action`, which
+means keep the standard cadence. It changes only the reply; `full` still
+returns everything the receipt leaves out.
 
 A consolidated router (`knowledge`, `dialectic`, `observe`, `agent`, and the
 rest) advertises one flat schema covering every action it routes, because the

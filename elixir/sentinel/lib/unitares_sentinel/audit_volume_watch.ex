@@ -41,10 +41,15 @@ defmodule UnitaresSentinel.AuditVolumeWatch do
 
   @default_interval_ms 300_000
   @default_initial_delay_ms 60_000
-  @default_tick_timeout_ms 30_000
+  # 25s DB scan + 15s max finding deliveries (5 * 3s) + 5s headroom.
+  @default_tick_timeout_ms 45_000
+  # Aligned inside @default_tick_timeout_ms alongside the 15s delivery cap so
+  # the 24h audit.events scan stops dying at Postgrex's 15s default timeout
+  # without starving finding delivery or losing realert/pending state.
+  @db_query_timeout_ms 25_000
   @default_http_timeout_ms 8_000
   @max_pending 200
-  # At the 3s findings timeout, 5 stalled POSTs cost 15s of a tick.
+  # At the 3s findings timeout, 5 stalled POSTs cost 15s of the 45s tick.
   @max_deliveries_per_tick 5
 
   @volume_sql """
@@ -262,7 +267,7 @@ defmodule UnitaresSentinel.AuditVolumeWatch do
   @doc "Run the volume query on a Postgrex pool or connection."
   @spec query_rows(Postgrex.conn() | atom(), pos_integer()) :: {:ok, [map()]} | {:error, term()}
   def query_rows(conn, floor) do
-    case Postgrex.query(conn, @volume_sql, [floor]) do
+    case Postgrex.query(conn, @volume_sql, [floor], timeout: @db_query_timeout_ms) do
       {:ok, %{rows: rows}} ->
         {:ok,
          Enum.map(rows, fn [event_type, source, recent, prior] ->

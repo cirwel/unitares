@@ -8,20 +8,19 @@ Uses PostgreSQL + AGE for native graph queries.
 from __future__ import annotations
 
 import asyncio
-import functools
 import json
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set
 
 from src.logging_utils import get_logger
 from src.knowledge_graph import (
+    DiscoveryIdCollision,
     DiscoveryNode,
     ResponseTo,  # noqa: F401
     apply_closure_reopen_rule,
     closure_evidence_from_stored,
     closure_evidence_to_json,
 )
-from src.mcp_handlers.knowledge.limits import EMBED_DETAILS_WINDOW
 import src.db as db_module
 from src.storage.knowledge_graph_age_search import KnowledgeGraphAGESearchMixin
 from src.db.age_queries import (
@@ -62,7 +61,7 @@ def _log_embedding_skipped(discovery_id: str, op: str) -> None:
         "installed, so semantic search will not find this entry until it is "
         "re-embedded (FTS still works). Install the embeddings extra "
         '(pip install -e ".[full,embeddings]" -c constraints.txt; the Docker '
-        "image needs sentence-transformers uncommented in requirements-docker.txt), "
+        "image needs sentence-transformers uncommented in requirements/docker.txt), "
         "then backfill with python scripts/migration/reembed_corpus.py "
         "(fills only rows with no vector by default), run with the server's UNITARES_EMBEDDING_MODEL in the "
         "environment (or pass --model) so it fills the same table (a skipped "
@@ -124,6 +123,8 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         # (_schedule_embedding_refresh).
         self._embedding_refresh_running: set[str] = set()
         self._embedding_refresh_again: set[str] = set()
+        self._pgvector_available_cached: Optional[bool] = None
+        self._pgvector_unavailable_until: float = 0.0
 
     @staticmethod
     def _parse_optional_datetime(value: Any) -> Optional[datetime]:
@@ -169,8 +170,14 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         *,
         created_at: datetime,
         resolved_at: Optional[datetime],
+        must_be_new: bool = False,
     ) -> None:
-        """Persist discovery into durable PostgreSQL knowledge tables."""
+        """Persist discovery into durable PostgreSQL knowledge tables.
+
+        ``must_be_new=True`` inserts without the upsert clause and raises
+        ``DiscoveryIdCollision`` when the id is already in use, before the
+        tag, edge and graph writes. The caller's transaction rolls back whole.
+        """
         from config.governance_config import GovernanceConfig
 
         updated_at = self._parse_optional_datetime(discovery.updated_at)
@@ -180,8 +187,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
             response_to_id = discovery.response_to.discovery_id
             response_type = discovery.response_to.response_type
 
-        await conn.execute(
-            """
+        insert_sql = """
             INSERT INTO knowledge.discoveries (
                 id, agent_id, type, severity, status,
                 created_at, updated_at, resolved_at,
@@ -195,6 +201,8 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                 $14, $15, $16, $17, $18,
                 $19, $20
             )
+        """
+        upsert_sql = insert_sql + """
             ON CONFLICT (id) DO UPDATE SET
                 agent_id = EXCLUDED.agent_id,
                 type = EXCLUDED.type,
@@ -215,7 +223,12 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                 epoch = EXCLUDED.epoch,
                 closure_class = EXCLUDED.closure_class,
                 closure_evidence = EXCLUDED.closure_evidence
-            """,
+        """
+        insert_only_sql = insert_sql + """
+            ON CONFLICT (id) DO NOTHING
+            RETURNING id
+        """
+        args = (
             discovery.id,
             discovery.agent_id,
             discovery.type,
@@ -242,6 +255,17 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
             discovery.closure_class,
             closure_evidence_to_json(discovery.closure_evidence),
         )
+        from src.knowledge_notices import set_notice_actor
+
+        await set_notice_actor(conn)
+        if must_be_new:
+            # RETURNING yields no row when ON CONFLICT DO NOTHING skipped the
+            # insert, so the collision check is atomic with the write. Raising
+            # here is before the tag, edge and graph writes.
+            if await conn.fetchval(insert_only_sql, *args) is None:
+                raise DiscoveryIdCollision(discovery.id)
+        else:
+            await conn.execute(upsert_sql, *args)
 
         await self._sync_discovery_tags(conn, discovery.id, discovery.tags or [])
         await self._sync_discovery_edges(conn, discovery, created_at)
@@ -631,12 +655,16 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
     async def add_discovery(
         self,
         discovery: DiscoveryNode,
+        *,
+        must_be_new: bool = False,
     ) -> None:
         """
         Add a discovery to the graph.
 
         Args:
             discovery: DiscoveryNode to add
+            must_be_new: refuse an id that already exists and raise
+                DiscoveryIdCollision, instead of updating the entry in place
 
         NOTE: Temporal/similarity linking is now query-time, not write-time.
         Use get_related_discoveries(id, temporal_window=300) or find_similar(id) at query time.
@@ -706,6 +734,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                 discovery,
                 created_at=timestamp,
                 resolved_at=resolved_at,
+                must_be_new=must_be_new,
             )
             await db.graph_query(cypher, params, conn=conn)
 
@@ -749,31 +778,13 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                 )
                 await db.graph_query(tagged_cypher, tagged_params, conn=conn)
 
-        # Store embedding for semantic search (async, best-effort)
-        if await self._pgvector_available():
-            try:
-                from src.embeddings import get_embeddings_service, embeddings_available
-                if embeddings_available():
-                    embeddings = await get_embeddings_service()
-                    text = f"{discovery.summary}\n{discovery.details[:EMBED_DETAILS_WINDOW] if discovery.details else ''}"
-                    emb = await embeddings.embed(text)
-                    if emb is not None:
-                        task = asyncio.create_task(self._store_embedding(discovery.id, emb))
-                        task.add_done_callback(
-                            functools.partial(_log_store_task_failure, discovery.id)
-                        )
-                    else:
-                        logger.warning(
-                            f"Embedding returned None for {discovery.id}; stored "
-                            f"without a vector, so {_BACKFILL_MISSING_HINT}"
-                        )
-                else:
-                    _log_embedding_skipped(discovery.id, "store")
-            except Exception as e:
-                logger.warning(
-                    f"Failed to create embedding for {discovery.id}: {e}; "
-                    f"{_BACKFILL_MISSING_HINT}"
-                )
+        # Defer embedding generation + storage off the critical write path so
+        # cold-start model loads or encode latency never stall store_finding.
+        self._schedule_embedding_refresh(
+            discovery.id,
+            initial_discovery=discovery,
+            op="store",
+        )
 
         logger.debug(f"Added discovery {discovery.id} to AGE graph")
 
@@ -925,6 +936,9 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         sql = f"UPDATE knowledge.discoveries SET {', '.join(set_parts)} WHERE id = ${len(params)} RETURNING id"
 
         async def _apply(tx_conn) -> bool:
+            from src.knowledge_notices import set_notice_actor
+
+            await set_notice_actor(tx_conn)
             result = await tx_conn.fetchval(sql, *params)
             if result is not None and "tags" in updates:
                 await self._sync_discovery_tags(tx_conn, discovery_id, updates.get("tags") or [])
@@ -1019,6 +1033,9 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                             f"{result[0].get('error')}"
                         )
                         return False
+                    from src.knowledge_notices import set_notice_actor
+
+                    await set_notice_actor(conn)
                     await self._sync_updated_discovery_row(conn, discovery_id, updates)
                     if "tags" in updates:
                         await self._sync_age_tag_edges(

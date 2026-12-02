@@ -597,8 +597,8 @@ def test_committed_index_locates_code_by_file_and_symbol_only(audit_snapshot):
 # ---------------------------------------------------------------------------
 # Cannot look: a dependency that is not installed is exit 2, never a verdict.
 # The exposure half builds the wire catalog through the production registrar,
-# which imports the Prometheus metrics registry — a requirements-full.txt
-# dependency. With only requirements-core.txt installed the generator used to
+# which imports the Prometheus metrics registry — a requirements/full.txt
+# dependency. With only requirements/core.txt installed the generator used to
 # fold the ModuleNotFoundError into the findings (EXPOSURE_COLLECTION_FAILURE
 # plus one ORIENTATION_NAME_NOT_ON_WIRE per tool: 2 errors, 46 warnings) and
 # then compare, so --check called a current index stale and the doctor's
@@ -839,7 +839,7 @@ def test_every_mode_declines_with_exit_2_when_the_registrar_dependency_is_absent
     assert result.stdout.strip() == "", "a partial snapshot or verdict was emitted"
     last = [line for line in result.stderr.splitlines() if line.strip()][-1]
     assert last.startswith("cannot look:"), last
-    assert "prometheus_client" in last and "requirements-full.txt" in last
+    assert "prometheus_client" in last and "requirements/full.txt" in last
     assert unitares_doctor._generator_crashed(result.stderr) is False
 
 
@@ -918,7 +918,7 @@ def test_doctor_skips_when_the_generator_cannot_look_and_passes_when_it_can(
     monkeypatch.setenv(BLOCK_ENV, "prometheus_client")
     blocked = unitares_doctor.check_tool_edge_index_fresh(tmp_path)
     assert blocked.status == unitares_doctor.Status.SKIP, (blocked.message, blocked.detail)
-    assert "requirements-full.txt" in blocked.message
+    assert "requirements/full.txt" in blocked.message
     assert "stale" not in blocked.message
     assert tei.STALE_VERDICT not in (blocked.detail or "")
     # The SKIP message covers both exit-2 causes, so which one occurred has to

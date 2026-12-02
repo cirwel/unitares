@@ -12,12 +12,101 @@ from src.logging_utils import get_logger
 logger = get_logger(__name__)
 
 
+# PostgreSQL's built-in `english.stop` list (127 words from
+# share/tsearch_data/english.stop). Used to guard hyphenated-compound
+# normalization so stopword-heavy compounds like `in-memory`, `read-only`,
+# `follow-up`, or `check-in` are not rewritten into single-lexeme phrases
+# (`"in memory"` -> `'memori'`) that would over-match unrelated documents.
+_PG_ENGLISH_STOPWORDS = frozenset({
+    "i", "me", "my", "myself", "we", "our", "ours", "ourselves",
+    "you", "your", "yours", "yourself", "yourselves",
+    "he", "him", "his", "himself", "she", "her", "hers", "herself",
+    "it", "its", "itself", "they", "them", "their", "theirs", "themselves",
+    "what", "which", "who", "whom", "this", "that", "these", "those",
+    "am", "is", "are", "was", "were", "be", "been", "being",
+    "have", "has", "had", "having", "do", "does", "did", "doing",
+    "a", "an", "the", "and", "but", "if", "or", "because", "as", "until",
+    "while", "of", "at", "by", "for", "with", "about", "against", "between",
+    "into", "through", "during", "before", "after", "above", "below",
+    "to", "from", "up", "down", "in", "out", "on", "off", "over", "under",
+    "again", "further", "then", "once", "here", "there", "when", "where",
+    "why", "how", "all", "any", "both", "each", "few", "more", "most",
+    "other", "some", "such", "no", "nor", "not", "only", "own", "same",
+    "so", "than", "too", "very", "s", "t", "can", "will", "just", "don",
+    "should", "now",
+})
+
+# Matches standalone ASCII alphanumeric hyphenated compounds (e.g.
+# VERIFIER-SPEC, SPEC-v1, bge-m3, github-outcome-observer). Deliberately
+# excludes leading `-` (negations / CLI flags), `--`, underscores `_`
+# (Postgres splits hwords at `_` and shifts lexeme positions), and
+# path/URL/punctuation characters (`/`, `.`, `:`, `@`).
+_HYPHEN_COMPOUND_RE = re.compile(r"^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+$")
+_HAS_ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
+# PostgreSQL's default parser lexes standalone `^\d+[eE]\d+` as a scientific-
+# notation `float` and splits off any trailing letters (`7e3a` -> `'7e3'` + `'a'`),
+# whereas inside an indexed compound (`commit-7e3a`, UUID segment `-4e9a-`) it
+# stays one lexeme (`'7e3a'`). Likewise a leading `^\d+[eE]$` before a digit-
+# starting segment (`1e-3a-foo`) lexes as a negative-exponent float (`'1e-3'`).
+_SCI_NOTATION_PART_RE = re.compile(r"^\d+[eE]\d+")
+_SCI_EXP_HEAD_RE = re.compile(r"^\d+[eE]$")
+_QUERY_TOKEN_RE = re.compile(r'"[^"]*"|\S+')
+
+
+def _normalize_hyphenated_token(token: str) -> str:
+    r"""Rewrite an eligible hyphenated compound into a quoted phrase.
+
+    PostgreSQL's ``english`` FTS parser indexes ``VERIFIER-SPEC-v1`` with a
+    whole-compound ``asciihword`` lexeme (``'verifier-spec-v1':1``) followed by
+    its component lexemes (``'verifi':2 'spec':3 'v1':4``). Searching raw
+    ``VERIFIER-SPEC`` produces ``'verifier-spec' <-> 'verifi' <-> 'spec'``,
+    which fails to match the longer compound even though its parts are adjacent.
+
+    Rewriting ``VERIFIER-SPEC`` to ``"VERIFIER SPEC"`` emits ``'verifi' <-> 'spec'``,
+    matching the longer compound, the exact compound, and spaced prose while
+    preserving word order.
+
+    Guardrails (verified against PostgreSQL's ``english`` parser):
+    - Existing quoted phrases (``"..."``) stay untouched so inner word offsets
+      are never shifted around ``asciihword`` positions.
+    - Every ``-``-separated segment must contain an ASCII letter (so pure-digit
+      segments like ``pr-123``, ``tier-1``, ``v1-2``, ``2026-11-25``, or
+      ``agent-1234-abcd``, where Postgres emits signed-int lexemes ``'-123'``,
+      stay untouched).
+    - No segment may start with scientific notation (``^\d+[eE]\d+``, e.g. hex
+      segments like ``commit-7e3a`` or UUID segments like ``agent-4e9a-beef``),
+      and the leading pair may not form a negative exponent (``1e-3a-foo``),
+      because Postgres parses those as ``float`` tokens standalone while keeping
+      them intact inside compounds.
+    - At least two segments must be non-stopwords in ``english.stop`` (so
+      ``in-memory``, ``read-only``, ``follow-up``, and ``check-in`` stay
+      untouched instead of collapsing to a single-word match).
+    """
+    if token.startswith('"') or not _HYPHEN_COMPOUND_RE.match(token):
+        return token
+    parts = token.split("-")
+    if not all(_HAS_ASCII_LETTER_RE.search(part) for part in parts):
+        return token
+    if any(_SCI_NOTATION_PART_RE.match(part) for part in parts):
+        return token
+    if _SCI_EXP_HEAD_RE.match(parts[0]) and parts[1][0].isdigit():
+        return token
+    non_stopwords = sum(1 for part in parts if part.lower() not in _PG_ENGLISH_STOPWORDS)
+    if non_stopwords < 2:
+        return token
+    return '"' + " ".join(parts) + '"'
+
+
 def _apply_operator(query: str, operator: str = "AND") -> str:
     """Join multi-term queries with the given operator for websearch_to_tsquery.
 
-    Preserves quoted phrases, existing operators, and negations (-). Single-term
-    queries are returned unchanged. AND is the default — earlier OR-default
-    drowned paraphrased queries in common-token noise (issue #165 #1).
+    Preserves quoted phrases, existing operators, and negations (-). Rewrites
+    eligible unquoted hyphenated compounds (e.g. ``VERIFIER-SPEC`` ->
+    ``"VERIFIER SPEC"``) so PostgreSQL's ``asciihword`` exact-compound lexeme
+    does not block prefix/sub-compound matches like ``VERIFIER-SPEC-v1``.
+    Single-term queries are returned unchanged (after compound normalization).
+    AND is the default — earlier OR-default drowned paraphrased queries in
+    common-token noise (issue #165 #1).
 
     Callers wanting recall over precision pass operator="OR", typically as a
     fallback after AND returns zero hits.
@@ -25,14 +114,14 @@ def _apply_operator(query: str, operator: str = "AND") -> str:
     op = operator.upper()
     if op not in ("AND", "OR"):
         op = "AND"
-    # If query already contains explicit operators, leave as-is
-    if re.search(r'\b(OR|AND)\b', query):
-        return query
-    # Split into tokens, preserving quoted phrases
-    tokens = [m.group() for m in re.finditer(r'"[^"]*"|\S+', query)]
+    normalized = _QUERY_TOKEN_RE.sub(lambda m: _normalize_hyphenated_token(m.group()), query)
+    tokens = [m.group() for m in _QUERY_TOKEN_RE.finditer(normalized)]
+    # If query already contains explicit standalone operators, leave structure as-is
+    if any(t in ("OR", "AND") for t in tokens):
+        return normalized
     if len(tokens) <= 1:
-        return query
-    return f' {op} '.join(tokens)
+        return normalized
+    return f" {op} ".join(tokens)
 
 
 # Backwards-compat shim. Older imports expect _or_default_query; route them
@@ -79,10 +168,21 @@ class KnowledgeGraphMixin:
                 )
         return dict(prefs), [dict(row) for row in rows]
 
-    async def kg_add_discovery(self, discovery) -> None:
-        """Add a discovery to the knowledge graph."""
+    async def kg_add_discovery(self, discovery, *, must_be_new: bool = False) -> None:
+        """Add a discovery to the knowledge graph.
+
+        By default this is an upsert: a row with the same id is updated in
+        place, which deterministic-id writers (topic rollups) rely on. With
+        ``must_be_new=True`` the insert refuses an id that already exists and
+        raises ``DiscoveryIdCollision`` without writing, so a freshly minted
+        timestamp id can never replace another entry.
+        """
         from datetime import datetime as dt
-        from src.knowledge_graph import closure_evidence_to_json, normalize_tags
+        from src.knowledge_graph import (
+            DiscoveryIdCollision,
+            closure_evidence_to_json,
+            normalize_tags,
+        )
 
         if hasattr(discovery, 'tags') and discovery.tags:
             discovery.tags = normalize_tags(discovery.tags)
@@ -108,13 +208,15 @@ class KnowledgeGraphMixin:
                     created_at = dt.now()
 
             from config.governance_config import GovernanceConfig
-            await conn.execute("""
+            insert_sql = """
                 INSERT INTO knowledge.discoveries (
                     id, agent_id, type, summary, details, tags, severity, status,
                     references_files, related_to, response_to_id, response_type,
                     provenance, provenance_chain, created_at, epoch,
                     closure_class, closure_evidence
                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+            """
+            upsert_sql = insert_sql + """
                 ON CONFLICT (id) DO UPDATE SET
                     summary = EXCLUDED.summary,
                     details = EXCLUDED.details,
@@ -124,7 +226,12 @@ class KnowledgeGraphMixin:
                     closure_class = EXCLUDED.closure_class,
                     closure_evidence = EXCLUDED.closure_evidence,
                     updated_at = now()
-            """,
+            """
+            insert_only_sql = insert_sql + """
+                ON CONFLICT (id) DO NOTHING
+                RETURNING id
+            """
+            args = (
                 discovery.id,
                 discovery.agent_id,
                 discovery.type,
@@ -146,6 +253,26 @@ class KnowledgeGraphMixin:
                 getattr(discovery, 'closure_class', None),
                 closure_evidence_to_json(getattr(discovery, 'closure_evidence', None)),
             )
+            from src.knowledge_notices import proven_recipient, set_notice_actor
+
+            actor = proven_recipient()
+
+            async def _run_write() -> None:
+                if must_be_new:
+                    # RETURNING yields no row when ON CONFLICT DO NOTHING skipped
+                    # the insert, which makes the collision check atomic with
+                    # the write.
+                    if await conn.fetchval(insert_only_sql, *args) is None:
+                        raise DiscoveryIdCollision(discovery.id)
+                else:
+                    await conn.execute(upsert_sql, *args)
+
+            if actor:
+                async with conn.transaction():
+                    await set_notice_actor(conn, actor)
+                    await _run_write()
+            else:
+                await _run_write()
 
     async def kg_query(
         self,
@@ -528,6 +655,99 @@ class KnowledgeGraphMixin:
             "total_tag_assignments": sum(by_tag.values()),
         }
 
+    async def kg_get_response_chain(
+        self,
+        discovery_id: str,
+        *,
+        max_depth: int = 10,
+        limit: int = 100,
+        offset: int = 0,
+        conn: Any = None,
+    ) -> tuple[bool, List[Dict[str, Any]]]:
+        """Traverse replies pointing to ``discovery_id`` via ``response_to_id``.
+
+        Returns ``(root_exists, rows)`` ordered by ``(depth ASC, id ASC)`` with
+        cycle protection (``NOT (child.id = ANY(c.path))``) and shortest-depth
+        deduplication. Returning ``root_exists`` lets callers distinguish an
+        empty later page (``offset >= total``) from a missing SQL root without
+        falling back to an expensive AGE graph walk.
+        """
+        max_depth = max(1, min(int(max_depth), 32))
+        limit = max(1, min(int(limit), 201))
+        offset = max(0, min(int(offset), 10_000))
+
+        async def _query(active_conn) -> tuple[bool, List[Dict[str, Any]]]:
+            rows = await active_conn.fetch(
+                """
+                WITH RECURSIVE chain AS (
+                    SELECT d.id, 0 AS depth, ARRAY[d.id] AS path
+                    FROM knowledge.discoveries d
+                    WHERE d.id = $1
+                    UNION ALL
+                    SELECT child.id, c.depth + 1, c.path || child.id
+                    FROM knowledge.discoveries child
+                    JOIN chain c ON child.response_to_id = c.id
+                    WHERE c.depth < $2
+                      AND NOT (child.id = ANY(c.path))
+                ),
+                dedup AS (
+                    SELECT id, MIN(depth) AS depth
+                    FROM chain
+                    GROUP BY id
+                    ORDER BY MIN(depth) ASC, id ASC
+                    OFFSET $3
+                    LIMIT $4
+                )
+                SELECT d.*, dedup.depth AS _chain_depth
+                FROM dedup
+                JOIN knowledge.discoveries d ON d.id = dedup.id
+                ORDER BY dedup.depth ASC, d.id ASC
+                """,
+                discovery_id,
+                max_depth,
+                offset,
+                limit,
+            )
+            if rows:
+                results = []
+                for row in rows:
+                    item = self._row_to_discovery_dict(row)
+                    item.pop("_chain_depth", None)
+                    results.append(item)
+                ids = [r["id"] for r in results]
+                backlink_rows = await active_conn.fetch(
+                    """
+                    SELECT response_to_id, id FROM knowledge.discoveries
+                    WHERE response_to_id = ANY($1::text[])
+                    ORDER BY created_at
+                    """,
+                    ids,
+                )
+                backlinks_map: Dict[str, List[str]] = {}
+                for br in backlink_rows:
+                    backlinks_map.setdefault(br["response_to_id"], []).append(br["id"])
+                for r in results:
+                    if r["id"] in backlinks_map:
+                        r["responses_from"] = backlinks_map[r["id"]]
+                return True, results
+
+            if offset == 0:
+                return False, []
+            exists = bool(
+                await active_conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM knowledge.discoveries WHERE id = $1)",
+                    discovery_id,
+                )
+            )
+            return exists, []
+
+        if conn is not None:
+            return await _query(conn)
+        async with self.acquire() as acquired:
+            async with acquired.transaction():
+                await acquired.execute("SET LOCAL statement_timeout = '2000ms'")
+                return await _query(acquired)
+
     async def kg_stats(self, including_cold: bool = False) -> Dict[str, Any]:
         """Discovery-level aggregates straight from knowledge.discoveries.
 
@@ -544,15 +764,18 @@ class KnowledgeGraphMixin:
             ) or 0
             by_agent_rows = await conn.fetch(
                 f"SELECT agent_id, COUNT(*) AS count "
-                f"FROM knowledge.discoveries{cold_clause} GROUP BY agent_id"
+                f"FROM knowledge.discoveries{cold_clause} GROUP BY agent_id "
+                f"ORDER BY count DESC, agent_id ASC"
             )
             by_type_rows = await conn.fetch(
                 f"SELECT type, COUNT(*) AS count "
-                f"FROM knowledge.discoveries{cold_clause} GROUP BY type"
+                f"FROM knowledge.discoveries{cold_clause} GROUP BY type "
+                f"ORDER BY count DESC, type ASC"
             )
             by_status_rows = await conn.fetch(
                 f"SELECT status, COUNT(*) AS count "
-                f"FROM knowledge.discoveries{cold_clause} GROUP BY status"
+                f"FROM knowledge.discoveries{cold_clause} GROUP BY status "
+                f"ORDER BY count DESC, status ASC"
             )
         tag_stats = await self.kg_tag_stats(including_cold=including_cold)
         by_agent = {r["agent_id"]: r["count"] for r in by_agent_rows}
@@ -628,19 +851,29 @@ class KnowledgeGraphMixin:
             if status in CLOSURE_CLASS_CLEARING_STATUSES
             else ""
         )
+        from src.knowledge_notices import proven_recipient, set_notice_actor
+
+        actor = proven_recipient()
         async with self.acquire() as conn:
-            if resolved_at:
-                result = await conn.execute(f"""
-                    UPDATE knowledge.discoveries
-                    SET status = $1, resolved_at = $2, updated_at = now(){clear_pair}
-                    WHERE id = $3
-                """, status, resolved_at, discovery_id)
-            else:
-                result = await conn.execute(f"""
+            async def _run_status_update() -> str:
+                if resolved_at:
+                    return await conn.execute(f"""
+                        UPDATE knowledge.discoveries
+                        SET status = $1, resolved_at = $2, updated_at = now(){clear_pair}
+                        WHERE id = $3
+                    """, status, resolved_at, discovery_id)
+                return await conn.execute(f"""
                     UPDATE knowledge.discoveries
                     SET status = $1, updated_at = now(){clear_pair}
                     WHERE id = $2
                 """, status, discovery_id)
+
+            if actor:
+                async with conn.transaction():
+                    await set_notice_actor(conn, actor)
+                    result = await _run_status_update()
+            else:
+                result = await _run_status_update()
             return "UPDATE 1" in result
 
     def _row_to_discovery_dict(self, row) -> Dict[str, Any]:

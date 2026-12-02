@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Sequence
 
 
@@ -34,8 +34,23 @@ class LoopWindow:
     is_autonomous: bool
 
 
+def to_utc(value: str | datetime) -> datetime:
+    """Parse an ISO timestamp (or take a datetime) as an aware UTC datetime.
+
+    Check-in timestamps are written timezone-aware; older rows and cooldowns
+    were written with naive ``datetime.now()``, which is local time. A naive
+    value is read as local time so both forms compare. Until 2026-11-28 the
+    detector subtracted aware values from a naive clock; the TypeError was
+    swallowed, so the rapid-fire and proceed-loop rules never fired.
+    """
+    parsed = value if isinstance(value, datetime) else datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        parsed = parsed.astimezone()
+    return parsed.astimezone(timezone.utc)
+
+
 def _parsed(values: Sequence[str]) -> list[datetime]:
-    return [datetime.fromisoformat(value) for value in values]
+    return [to_utc(value) for value in values]
 
 
 def _rapid_pair_reason(window: LoopWindow) -> str | None:
@@ -154,8 +169,8 @@ def _decision_loop_reason(window: LoopWindow) -> str | None:
         try:
             window_span = min(len(decision_window), len(window.timestamps))
             if window_span > 0:
-                newest_pause_ts = datetime.fromisoformat(window.timestamps[-1])
-                newest_age = (window.now - newest_pause_ts).total_seconds()
+                newest_pause_ts = to_utc(window.timestamps[-1])
+                newest_age = (to_utc(window.now) - newest_pause_ts).total_seconds()
                 if newest_age <= PAUSE_LOOP_FRESHNESS_SECONDS:
                     return (
                         f"Decision loop detected: {pause_count} 'pause' decisions "
@@ -172,7 +187,7 @@ def _decision_loop_reason(window: LoopWindow) -> str | None:
         try:
             timestamps = _parsed(window.timestamps[-10:])
             time_span = (timestamps[-1] - timestamps[0]).total_seconds()
-            newest_age = (window.now - timestamps[-1]).total_seconds()
+            newest_age = (to_utc(window.now) - timestamps[-1]).total_seconds()
             if time_span <= 300 and newest_age <= PROCEED_LOOP_FRESHNESS_SECONDS:
                 return (
                     f"Decision loop detected: {proceed_count} 'proceed' decisions "
@@ -229,7 +244,7 @@ def _slow_proceed_reason(window: LoopWindow) -> str | None:
     try:
         timestamps = _parsed(window.timestamps[-10:])
         time_span = (timestamps[-1] - timestamps[0]).total_seconds()
-        newest_age = (window.now - timestamps[-1]).total_seconds()
+        newest_age = (to_utc(window.now) - timestamps[-1]).total_seconds()
         if time_span <= 300.0 and newest_age <= PROCEED_LOOP_FRESHNESS_SECONDS:
             proceed_count = sum(
                 1

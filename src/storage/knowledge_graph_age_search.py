@@ -330,7 +330,24 @@ class KnowledgeGraphAGESearchMixin:
 
         db = await self._get_db()
         if not await db.graph_available():
-            # Fallback to single-node chain
+            if hasattr(db, "kg_get_response_chain"):
+                sql_chain = await db.kg_get_response_chain(
+                    discovery_id,
+                    max_depth=max_depth,
+                    limit=query_limit,
+                    offset=offset,
+                )
+                if (
+                    isinstance(sql_chain, tuple)
+                    and len(sql_chain) == 2
+                    and isinstance(sql_chain[0], bool)
+                    and isinstance(sql_chain[1], list)
+                ):
+                    root_exists, sql_rows = sql_chain
+                    if root_exists:
+                        return [self._dict_to_discovery(r) for r in sql_rows]
+                    return []
+            # Fallback to single-node chain for mocked backends without SQL chain
             if offset:
                 return []
             root = await self.get_discovery(discovery_id)
@@ -376,6 +393,35 @@ class KnowledgeGraphAGESearchMixin:
                             "retry later"
                         )
                     await conn.execute("SET LOCAL statement_timeout = '2000ms'")
+                    # Canonical SQL recursive traversal runs in ~2ms via
+                    # response_to_id, avoiding Apache AGE 1.7 variable-length
+                    # path timeouts (>2000ms on multi-thousand-vertex graphs).
+                    # Fall through to AGE Cypher only when SQL lacks the root
+                    # (AGE-only orphan vertex) or db is a mocked AGE test double.
+                    if hasattr(db, "kg_get_response_chain"):
+                        sql_chain = await db.kg_get_response_chain(
+                            discovery_id,
+                            max_depth=max_depth,
+                            limit=query_limit,
+                            offset=offset,
+                            conn=conn,
+                        )
+                        if (
+                            isinstance(sql_chain, tuple)
+                            and len(sql_chain) == 2
+                            and isinstance(sql_chain[0], bool)
+                            and isinstance(sql_chain[1], list)
+                        ):
+                            root_exists, sql_rows = sql_chain
+                            if root_exists:
+                                return [self._dict_to_discovery(r) for r in sql_rows]
+                            age_root = await db.graph_query(
+                                "MATCH (root:Discovery {id: ${discovery_id}}) RETURN root.id",
+                                {"discovery_id": discovery_id},
+                                conn=conn,
+                            )
+                            if not age_root:
+                                return []
                     rows = await db.graph_query(cypher, params, conn=conn)
         finally:
             _response_chain_query_slots.release()
@@ -703,6 +749,7 @@ class KnowledgeGraphAGESearchMixin:
             status=d.get("status", "open"),
             related_to=d.get("related_to", []),
             response_to=response_to,
+            responses_from=d.get("responses_from", []),
             references_files=d.get("references_files", []),
             resolved_at=d.get("resolved_at"),
             updated_at=d.get("updated_at"),
@@ -825,17 +872,33 @@ class KnowledgeGraphAGESearchMixin:
                 }
                 return sql_stats
 
+        cold_filter = (
+            ""
+            if including_cold
+            else " WHERE coalesce(d.status, '') <> 'cold'"
+        )
+
         # Collect agent_ids (single column - AGE handles this fine)
-        cypher = "MATCH (d:Discovery) RETURN collect(d.agent_id)"
+        cypher = f"MATCH (d:Discovery){cold_filter} RETURN collect(d.agent_id)"
         result = await db.graph_query(cypher, {})
         agents = result[0] if result and isinstance(result[0], list) else []
-        by_agent = dict(Counter(a for a in agents if a))
+        by_agent = dict(
+            sorted(
+                Counter(a for a in agents if a).items(),
+                key=lambda kv: (-kv[1], str(kv[0])),
+            )
+        )
         
         # Collect types
-        cypher = "MATCH (d:Discovery) RETURN collect(d.type)"
+        cypher = f"MATCH (d:Discovery){cold_filter} RETURN collect(d.type)"
         result = await db.graph_query(cypher, {})
         types = result[0] if result and isinstance(result[0], list) else []
-        by_type = dict(Counter(t for t in types if t))
+        by_type = dict(
+            sorted(
+                Counter(t for t in types if t).items(),
+                key=lambda kv: (-kv[1], str(kv[0])),
+            )
+        )
         
         # Collect statuses
         cypher = "MATCH (d:Discovery) RETURN collect(d.status)"
@@ -982,8 +1045,22 @@ class KnowledgeGraphAGESearchMixin:
         ]
 
 
+    _PGVECTOR_NEGATIVE_CACHE_TTL_SECONDS = 30.0
+
     async def _pgvector_available(self) -> bool:
-        """Check if pgvector extension and the active embeddings table exist."""
+        """Check if pgvector extension and the active embeddings table exist.
+
+        Caches ``True`` permanently; caches ``False`` only for a short monotonic
+        TTL so enabling ``vector`` or applying ``embeddings_schema.sql`` after
+        server boot self-recovers without a process restart.
+        """
+        import time
+
+        if getattr(self, "_pgvector_available_cached", None) is True:
+            return True
+        if time.monotonic() < getattr(self, "_pgvector_unavailable_until", 0.0):
+            return False
+
         db = await self._get_db()
         if not hasattr(db, '_pool') or db._pool is None:
             return False
@@ -999,17 +1076,31 @@ class KnowledgeGraphAGESearchMixin:
                     "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')"
                 )
                 if not ext_exists:
+                    self._pgvector_available_cached = False
+                    self._pgvector_unavailable_until = (
+                        time.monotonic() + self._PGVECTOR_NEGATIVE_CACHE_TTL_SECONDS
+                    )
                     return False
 
-                table_exists = await conn.fetchval(
-                    """
-                    SELECT EXISTS (
-                        SELECT 1 FROM information_schema.tables
-                        WHERE table_schema = $1 AND table_name = $2
+                table_exists = bool(
+                    await conn.fetchval(
+                        """
+                        SELECT EXISTS (
+                            SELECT 1 FROM information_schema.tables
+                            WHERE table_schema = $1 AND table_name = $2
+                        )
+                        """,
+                        schema, table,
                     )
-                    """,
-                    schema, table,
                 )
+                if table_exists:
+                    self._pgvector_available_cached = True
+                    self._pgvector_unavailable_until = 0.0
+                else:
+                    self._pgvector_available_cached = False
+                    self._pgvector_unavailable_until = (
+                        time.monotonic() + self._PGVECTOR_NEGATIVE_CACHE_TTL_SECONDS
+                    )
                 return table_exists
         except Exception as e:
             logger.debug(f"pgvector check failed: {e}")
@@ -1157,18 +1248,24 @@ class KnowledgeGraphAGESearchMixin:
             )
 
 
-    def _schedule_embedding_refresh(self, discovery_id: str) -> None:
-        """Refresh the embedding in a background task once an update has committed.
+    def _schedule_embedding_refresh(
+        self,
+        discovery_id: str,
+        *,
+        initial_discovery: Optional[Any] = None,
+        op: str = "refresh",
+    ) -> None:
+        """Refresh the embedding in a background task once a store or update has committed.
 
-        The update does not wait for it. The first embedding a process computes
+        The write does not wait for it. The first embedding a process computes
         imports sentence-transformers and loads the model, which can outlast the
-        update tool's 10 s timeout. On 2026-09-27 a committed resolution_notes
+        tool's 10 s timeout. On 2026-09-27 a committed resolution_notes
         append on the live AGE backend was reported as a timeout while bge-m3
         loaded, and the load finished after the reply, so its model was thrown
-        away. The embedding is best-effort derived data: the update's result
+        away. The embedding is best-effort derived data: the write's result
         never depended on it. _refresh_embedding and _store_embedding catch
         their own failures and log them (at WARNING with the discovery id since
-        #2293), as they did when the update awaited the refresh.
+        #2293), as they did when the write awaited the embedding.
 
         One pass runs at a time per discovery. A pass reads the row before it
         encodes, so two overlapping passes could store the older text last and
@@ -1177,7 +1274,7 @@ class KnowledgeGraphAGESearchMixin:
         latest row.
 
         Called after the commit, so it never raises: a scheduling failure must
-        not turn a saved update into a reported failure.
+        not turn a saved write into a reported failure.
         """
         refresh = None
         try:
@@ -1186,7 +1283,11 @@ class KnowledgeGraphAGESearchMixin:
                 return
             from src.background_tasks import create_tracked_task
 
-            refresh = self._run_embedding_refresh(discovery_id)
+            refresh = self._run_embedding_refresh(
+                discovery_id,
+                initial_discovery=initial_discovery,
+                op=op,
+            )
             create_tracked_task(refresh, name="kg_embedding_refresh")
             self._embedding_refresh_running.add(discovery_id)
         except Exception as e:
@@ -1198,12 +1299,35 @@ class KnowledgeGraphAGESearchMixin:
             )
 
 
-    async def _run_embedding_refresh(self, discovery_id: str) -> None:
+    async def _run_embedding_refresh(
+        self,
+        discovery_id: str,
+        *,
+        initial_discovery: Optional[Any] = None,
+        op: str = "refresh",
+    ) -> None:
         """Refresh until no commit for this discovery arrived during a pass."""
+        first_pass = True
         try:
             while True:
+                had_pending_refresh = discovery_id in self._embedding_refresh_again
                 self._embedding_refresh_again.discard(discovery_id)
-                await self._refresh_embedding(discovery_id)
+                if had_pending_refresh:
+                    # Another edit committed before this pass started: discard
+                    # any pre-commit initial_discovery snapshot so the pass
+                    # reads the latest persisted row instead of stale text.
+                    initial_discovery = None
+                use_initial = initial_discovery if first_pass else None
+                use_op = op if first_pass and not had_pending_refresh else "refresh"
+                if use_initial is None and use_op == "refresh":
+                    await self._refresh_embedding(discovery_id)
+                else:
+                    await self._refresh_embedding(
+                        discovery_id,
+                        initial_discovery=use_initial,
+                        op=use_op,
+                    )
+                first_pass = False
                 if discovery_id not in self._embedding_refresh_again:
                     return
         finally:
@@ -1211,37 +1335,54 @@ class KnowledgeGraphAGESearchMixin:
             self._embedding_refresh_again.discard(discovery_id)
 
 
-    async def _refresh_embedding(self, discovery_id: str) -> None:
-        """Regenerate the stored embedding after summary/details edits."""
+    async def _refresh_embedding(
+        self,
+        discovery_id: str,
+        *,
+        initial_discovery: Optional[Any] = None,
+        op: str = "refresh",
+    ) -> None:
+        """Generate or regenerate the stored embedding after a store or summary/details edit."""
         if not await self._pgvector_available():
             return
+
+        from src.storage import knowledge_graph_age as kg_age
+
+        is_store = op == "store"
+        hint = _BACKFILL_MISSING_HINT if is_store else _BACKFILL_STALE_HINT
+        warn_logger = kg_age.logger if is_store else logger
 
         try:
             from src.embeddings import get_embeddings_service, embeddings_available
             if not embeddings_available():
-                from src.storage import knowledge_graph_age as kg_age
-
-                kg_age._log_embedding_skipped(discovery_id, "refresh")
+                kg_age._log_embedding_skipped(discovery_id, op)
                 return
-            discovery = await self.get_discovery(discovery_id)
+            discovery = initial_discovery if initial_discovery is not None else await self.get_discovery(discovery_id)
             if not discovery:
                 return
             embeddings = await get_embeddings_service()
             text = f"{discovery.summary}\n{discovery.details[:EMBED_DETAILS_WINDOW] if discovery.details else ''}"
             emb = await embeddings.embed(text)
             if emb is None:
-                logger.warning(
-                    f"Embedding refresh for {discovery_id} returned None; "
-                    f"{_BACKFILL_STALE_HINT}"
-                )
+                if is_store:
+                    warn_logger.warning(
+                        f"Embedding returned None for {discovery_id}; stored "
+                        f"without a vector, so {hint}"
+                    )
+                else:
+                    warn_logger.warning(
+                        f"Embedding refresh for {discovery_id} returned None; "
+                        f"{hint}"
+                    )
                 return
             await self._store_embedding(
-                discovery_id, emb, failure_hint=_BACKFILL_STALE_HINT
+                discovery_id, emb, failure_hint=hint
             )
         except Exception as e:
-            logger.warning(
-                f"Failed to refresh embedding for {discovery_id}: {e}; "
-                f"{_BACKFILL_STALE_HINT}"
+            action_label = "create" if is_store else "refresh"
+            warn_logger.warning(
+                f"Failed to {action_label} embedding for {discovery_id}: {e}; "
+                f"{hint}"
             )
 
 

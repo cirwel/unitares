@@ -551,6 +551,69 @@ def _safe_provenance(
     return safe
 
 
+# A host that ran to completion but gave no usable answer is not an outage.
+# Before these hints, every such failure on a pinned host (every council
+# member) carried "inspect the selected host ... retry when it is ready",
+# which steered callers to treat a brief the host could not act on (one that
+# pointed at local files it cannot see) as the host being down. The hint is a
+# closed, server-assigned code read from the adapter's structured status,
+# never from backend text; its guidance is fixed server-authored prose. The
+# backend message and CLI excerpt stay behind response_mode='full'.
+_HINT_RECOVERY = {
+    "host_needs_input": (
+        "The host ran and answered that information it needs is missing. A "
+        "host sees only the brief, not your files, repository or local paths: "
+        "paste the diff, text or excerpts into the brief and retry. "
+        "response_mode='full' shows the host's reply."
+    ),
+    "host_declined": (
+        "The host ran and declined to answer this brief. Rephrase it, or paste "
+        "in material it could not reach (a host sees only the brief). "
+        "response_mode='full' shows the host's reply."
+    ),
+    "host_no_answer": (
+        "The host ran but returned no usable answer. This is usually the brief, "
+        "not an outage: a host sees only the brief, so if it asked the host to "
+        "open files, run commands or fetch URLs, paste that material in and "
+        "retry. response_mode='full' shows the host's output."
+    ),
+}
+
+
+def _failure_hint(failure: InferenceFailure) -> str | None:
+    """A closed hint code for a host that finished without a usable answer."""
+    details = failure.details
+    if (
+        failure.code != "DELEGATED_INFERENCE_FAILED"
+        or failure.possibly_running
+        or details.get("dispatch_phase") != "terminal"
+        or details.get("provider_unavailable")
+    ):
+        return None
+    # Only a clean exit with no provider-reported error says the model itself
+    # gave no usable answer. A CLI crash (nonzero exit) or a provider error
+    # also surfaces as "malformed", and "usually the brief" would mislead
+    # there: those keep the infrastructure recovery text.
+    provenance = details.get("inference_provenance")
+    provenance = provenance if isinstance(provenance, dict) else {}
+    if (
+        details.get("exit_status") != 0
+        or provenance.get("provider_is_error")
+        or provenance.get("provider_errors")
+    ):
+        return None
+    status = details.get("adapter_status")
+    if status == "needs_input":
+        return "host_needs_input"
+    if status == "declined":
+        return "host_declined"
+    if status == "malformed":
+        # Not "complete": a complete status fails for other reasons too (a
+        # provider-reported error), and "usually the brief" would mislead there.
+        return "host_no_answer"
+    return None
+
+
 def _safe_failure(failure: InferenceFailure) -> dict[str, Any]:
     safe: dict[str, Any] = {
         "code": failure.code,
@@ -582,6 +645,9 @@ def _safe_failure(failure: InferenceFailure) -> dict[str, Any]:
         safe["route"] = route
     if failure.details.get("reason") == "extension_not_configured":
         safe["reason"] = "extension_not_configured"
+    hint = _failure_hint(failure)
+    if hint is not None:
+        safe["hint"] = hint
     return safe
 
 
@@ -1025,6 +1091,9 @@ _THOROUGH_NOT_CONFIGURED_RECOVERY = (
 def _recovery_for_upstream(
     failure: InferenceFailure, *, lane: str, selected_host_id: str | None = None,
 ) -> str:
+    hint = _failure_hint(failure)
+    if hint is not None:
+        return _HINT_RECOVERY[hint]
     if selected_host_id is not None and not failure.possibly_running:
         return (
             "Inspect the selected host with describe_inference_host, then retry "

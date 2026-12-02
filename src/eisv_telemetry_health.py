@@ -68,8 +68,11 @@ _CALIBRATION_BINS = (
 )
 
 
+from src.db.mixins.audit import fetch_ledger_hygiene_summary
 from src.db.mixins.state import EISV_TELEMETRY_STATE_HEALTH_SQL
 from src.db.mixins.tool_usage import EISV_TELEMETRY_CALIBRATION_SQL
+from src.ledger_hygiene import BOUND_REASON_CODES, LEDGER_HYGIENE_SCHEMA
+from src.report_excerpt import REDACTION_CATEGORIES
 
 
 def _get(row: Any, key: str, default: Any = None) -> Any:
@@ -286,6 +289,84 @@ def _era_crossing(window_days: int, outcome_rows: Sequence[Any] = ()) -> dict[st
         return {"schema": "eisv.era_crossing.v1", "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _nonneg_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def build_ledger_hygiene_summary(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize DB-aggregated `ledger_hygiene` audit counts into a stable schema."""
+    raw_cats = raw.get("by_category")
+    cats_map = raw_cats if isinstance(raw_cats, Mapping) else {}
+    by_category = {
+        cat: _nonneg_int(cats_map.get(cat, 0))
+        for cat in REDACTION_CATEGORIES
+    }
+
+    raw_reasons = raw.get("by_reason_code")
+    reasons_map = raw_reasons if isinstance(raw_reasons, Mapping) else {}
+    by_reason_code: dict[str, int] = {}
+    for key, val in reasons_map.items():
+        count = _nonneg_int(val)
+        if count <= 0:
+            continue
+        code = str(key) if str(key) in BOUND_REASON_CODES else "other_bounds"
+        by_reason_code[code] = by_reason_code.get(code, 0) + count
+
+    raw_tools = raw.get("by_tool")
+    tools_map = raw_tools if isinstance(raw_tools, Mapping) else {}
+    by_tool = {
+        str(k)[:64]: _nonneg_int(v)
+        for k, v in sorted(tools_map.items(), key=lambda item: str(item[0]))
+        if _nonneg_int(v) > 0
+    }
+
+    emitted_events = _nonneg_int(raw.get("bound_rejected_emitted_events"))
+    suppressed_events = _nonneg_int(raw.get("bound_rejected_suppressed_events"))
+
+    return {
+        "schema": LEDGER_HYGIENE_SCHEMA,
+        "status": "ok",
+        "excerpt_redacted": {
+            "events": _nonneg_int(raw.get("excerpt_redacted_events")),
+            "total_redactions": sum(by_category.values()),
+            "distinct_agents": _nonneg_int(raw.get("distinct_agents_redacted")),
+            "by_category": by_category,
+        },
+        "bound_rejected": {
+            "emitted_events": emitted_events,
+            "suppressed_events": suppressed_events,
+            "total_recorded_events": emitted_events + suppressed_events,
+            "unresolved_identity_events": _nonneg_int(
+                raw.get("bound_rejected_unresolved_identity_events")
+            ),
+            "by_reason_code": {k: by_reason_code[k] for k in sorted(by_reason_code)},
+            "by_tool": by_tool,
+        },
+        "note": (
+            "Discrete audit-plane hygiene counts; never feeds EISV or policy. "
+            "by_reason_code and by_tool reflect emitted events; suppressed_events "
+            "counts throttled burst drops flushed onto subsequent emissions."
+        ),
+    }
+
+
+async def _query_ledger_hygiene(conn: Any, *, window_days: int) -> dict[str, Any]:
+    """Fail-open wrapper so audit-table issues never fail `/v1/eisv/telemetry-health`."""
+    try:
+        raw = await fetch_ledger_hygiene_summary(conn, window_days=window_days)
+        return build_ledger_hygiene_summary(raw)
+    except Exception:
+        return {
+            "schema": LEDGER_HYGIENE_SCHEMA,
+            "status": "unavailable",
+        }
+
+
 async def query_eisv_telemetry_health(
     conn: Any,
     *,
@@ -300,6 +381,7 @@ async def query_eisv_telemetry_health(
         window_days,
         CALIBRATION_LEAD_MINUTES,
     )
+    ledger_hygiene = await _query_ledger_hygiene(conn, window_days=window_days)
     return {
         "success": True,
         "schema": EISV_TELEMETRY_HEALTH_SCHEMA,
@@ -313,11 +395,13 @@ async def query_eisv_telemetry_health(
             for vocabulary in RISK_VOCABULARIES
         ],
         "calibration": build_calibration_summary(outcome_rows),
+        "ledger_hygiene": ledger_hygiene,
         "eisv_instrument_eras": _era_crossing(window_days, outcome_rows),
         "semantics": {
             "measurement": "EISV is a proprioceptive estimate, not an outcome judgment.",
             "contract_checks": "Cross-field serialization invariants, not quality scores.",
             "maturity_gate": "Counterfactual shadow evaluation; no pause is suppressed.",
             "enforcement": "Intervention-conditioned delivery accounting, not a causal estimate.",
+            "ledger_hygiene": "Discrete admission-bound and excerpt-redaction audit counts; never feeds EISV or policy.",
         },
     }

@@ -5,7 +5,8 @@
  * agents checking in and the verdicts they get — and shows the resident strip
  * only when the deployment configures residents. Fleet Coherence left the
  * headline row: it is a mean whose between-agent spread is ~0.008, so it could
- * not move enough to say anything; the strip keeps each resident's value.
+ * not move enough to say anything; the strip shows each resident's verdict and
+ * risk instead.
  * Composes kit primitives, reads the data layer (live-or-snapshot),
  * badges its own freshness. No fetch here; no styles here.
  */
@@ -47,8 +48,8 @@
     const p = partition(residents);
     const live = p.reporting;
     const coh = live.length ? live.reduce((a, r) => a + r.coherence, 0) / live.length : null;
-    const sub = `${live.length} of ${(residents || []).length} in cadence with EISV`
-      + (p["alive-no-eisv"].length ? ` · ${p["alive-no-eisv"].length} in cadence, no EISV` : "")
+    const sub = `${live.length} of ${(residents || []).length} in cadence with state reading`
+      + (p["alive-no-eisv"].length ? ` · ${p["alive-no-eisv"].length} in cadence, no state reading yet` : "")
       + (p.down.length ? ` · ${p.down.length} not checking in` : "");
     return { part: p, coh, sub };
   }
@@ -85,7 +86,12 @@
     $("residents").innerHTML = residents.map((r) => {
       const t = resTiming(r);
       const cls = t.overdue ? "attention" : DATA.residentLiveness(r) === "down" ? "dark" : "";
-      const meta = r.coherence == null ? "no EISV" : "coh " + num(r.coherence);
+      const parts = [];
+      if (r.coherence != null) {
+        if (r.verdict) parts.push(verdictLabel(r.verdict));
+        if (typeof r.risk === "number") parts.push("risk " + num(r.risk));
+      }
+      const meta = r.coherence == null ? "no state reading" : (parts.length ? parts.join(" · ") : "reporting");
       return `<span class="res ${cls}"><span class="pip"></span>`
         + `<span class="name">${r.name}</span>`
         + `<span class="meta">${meta} · ${t.txt}</span></span>`;
@@ -119,7 +125,7 @@
       attn.innerHTML = `<span class="glyph">↻</span><span><b>${noEisv.length} of ${residents.length}</b> residents awaiting first check-in — they report on their own cadence.</span>`;
     } else if (noEisv.length) {
       attn.hidden = false; attn.className = "attn-band calm";
-      attn.innerHTML = `<span class="glyph">·</span><span>${names(noEisv)} reporting no EISV yet.</span>`;
+      attn.innerHTML = `<span class="glyph">·</span><span>${names(noEisv)} reporting no state reading yet.</span>`;
     } else { attn.hidden = true; }
   }
 
@@ -178,7 +184,7 @@
   }
 
   function dialecticCard(stats, un) {
-    if (un(stats.dialectic)) return { h: "Dialectic", num: "—", sub: "unavailable", href: "#dialectic" };
+    if (un(stats.dialectic)) return { h: "Reviews", num: "—", sub: "unavailable", href: "#dialectic" };
     const recent = typeof stats.dialecticRecent === "number" ? stats.dialecticRecent : 0;
     const failed = typeof stats.dialecticFailed === "number" ? stats.dialecticFailed : 0;
     // Failed reviews are the actionable part of this card, so they lead the
@@ -186,7 +192,7 @@
     // recent sessions had failed.
     const failLine = failed ? `${failed} of ${recent} recent failed (${Math.round((failed / recent) * 100)}%)` : null;
     const openLine = stats.dialectic ? "open sessions" : "none open";
-    return { h: "Dialectic", num: stats.dialectic, href: "#dialectic", cls: failed ? "warn" : "",
+    return { h: "Reviews", num: stats.dialectic, href: "#dialectic", cls: failed ? "warn" : "",
       sub: failLine ? `${failLine} · ${openLine}` : (recent ? `${openLine} · ${recent} recent` : (stats.dialectic ? "open sessions" : "no open sessions")) };
   }
 
@@ -239,10 +245,12 @@
   // Latest check-in of ANY agent (not only residents), from the check-in ring.
   function renderPulse() {
     const last = AMODEL && AMODEL[0];
+    const detail = $("pulseDetail");
+    const legacyEisv = $("eisv");
     if (!last) {
       // Clear the detail too: after a restart (ring empty) or an outage, the
-      // previous agent's risk, verdict and EISV must not stay on screen under
-      // "no check-ins yet".
+      // previous agent's risk, verdict and summary must not stay on screen
+      // under "no check-ins yet".
       $("pulseWho").textContent = AGENTS_SRC === "unavailable" ? "server not answering" : "no check-ins yet";
       $("pulseFresh").textContent = "";
       $("riskVal").textContent = "—";
@@ -250,7 +258,8 @@
       $("pulseVerdict").className = "verdict";
       $("pulseVerdict").title = "";
       $("pulseVerdict").querySelector("span:last-child").textContent = "—";
-      $("eisv").innerHTML = "";
+      if (detail) detail.innerHTML = "";
+      if (legacyEisv) legacyEisv.innerHTML = "";
       return;
     }
     $("pulseWho").textContent = last.name;
@@ -267,14 +276,21 @@
     v.querySelector("span:last-child").textContent = verdictLabel(last.action);
     v.title = last.action && last.action !== verdictLabel(last.action) ? "recorded as " + last.action : "";
 
-    const E = last.eisv;
-    $("eisv").innerHTML = !E ? "" : [["E", E.E, "e", false], ["I", E.I, "i", false], ["S", E.S, "s", false], ["V", E.V, "v", true]].map(([k, val, c, signed]) => {
-      const w = signed ? Math.abs(val) * 50 : val * 100;
-      const left = signed ? (val < 0 ? 50 - Math.abs(val) * 50 : 50) : 0;
-      return `<div class="eisv-row"><span class="k">${k}</span>`
-        + `<span class="bar ${signed ? "signed" : ""}"><i class="${c}" style="left:${left}%;width:${w}%"></i></span>`
-        + `<span class="val">${num(val)}</span></div>`;
-    }).join("");
+    if (detail) {
+      const statusLine = !last.action
+        ? "No verdict recorded on this check-in."
+        : {
+          proceed: "Within normal operating bounds.",
+          guide: "Guidance active — check-in flagged for attention.",
+          pause: "Threshold crossed — review or recovery recommended.",
+        }[verdictBucket(last.action)];
+      const countTxt = last.checkins
+        ? `${last.checkins} check-in${last.checkins === 1 ? "" : "s"} in history`
+        : "Check-in recorded";
+      detail.innerHTML = `<div style="color:var(--ink)">${statusLine}</div>`
+        + `<div>${esc(countTxt)} · <a href="#eisv" style="color:var(--accent);text-decoration:none">State telemetry →</a></div>`;
+    }
+    if (legacyEisv) legacyEisv.innerHTML = "";
   }
 
   // The agents behind the headline: most recent check-in per agent.

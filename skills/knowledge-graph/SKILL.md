@@ -3,14 +3,17 @@ name: knowledge-graph
 description: >
   Use when an agent needs to search the shared knowledge graph, contribute a discovery,
   or update existing entries. Covers search, tagging, discovery types, and status lifecycle.
-last_verified: "2026-10-16"
+last_verified: "2026-11-28"
 freshness_days: 21
 source_files:
   - unitares/src/knowledge_notices.py
   - unitares/db/postgres/migrations/074_knowledge_change_notices.sql
+  - unitares/db/postgres/migrations/085_knowledge_notice_actor_and_chain_index.sql
   - unitares/src/knowledge_authority.py
   - unitares/src/mcp_handlers/knowledge/handlers.py
   - unitares/src/mcp_handlers/knowledge/read_metadata.py
+  - unitares/src/mcp_handlers/knowledge/search_helpers.py
+  - unitares/src/mcp_handlers/knowledge/validation_helpers.py
   - unitares/src/mcp_handlers/knowledge/synthesis.py
   - unitares/src/mcp_handlers/schemas/knowledge.py
   - unitares/src/alias_schema.py
@@ -27,6 +30,7 @@ source_files:
   - unitares/src/knowledge_graph.py
   - unitares/src/knowledge_graph_lifecycle.py
   - unitares/src/storage/knowledge_graph_age.py
+  - unitares/src/storage/knowledge_graph_age_search.py
   - unitares/src/storage/knowledge_graph_postgres.py
   - unitares/src/db/mixins/knowledge_graph.py
   - unitares/skills/knowledge-graph/references/authority-and-synthesis.md
@@ -55,10 +59,12 @@ search_shared_memory(query="description of what you're looking for", tags=["rele
   `use_tool(tool_name="knowledge", arguments={"action": "details", "discovery_id": ...})`,
   or pass `response_mode="full"` for inline details.
 - **Archived/cold visibility**: `archived` and `cold` rows are hidden by
-  default unless fewer than 3 other rows match (triggering an optional halved-score
-  fallback pass) or you pass `include_archived=true` / `include_cold=true` or
-  `status=...` — do not conclude "not found" without checking when searching
-  historical topics.
+  default unless fewer than 3 active rows match (or fewer than 3 active rows
+  match all query terms lexically in hybrid search, replacing lower-ranked
+  non-exact active tail slots and reporting `active_tail_displaced` on
+  `archived_cold_fallback`) or you pass `include_archived=true` /
+  `include_cold=true` or `status=...` — do not conclude "not found" without
+  checking when searching historical topics.
 - **Authority precedence**: default search is authority-aware — imported memory
   (`source-<provider>-memory`, `authority.tier="imported_context"`,
   `trust="unreviewed"`) is down-ranked in close contests against `native_finding`
@@ -94,11 +100,12 @@ store_finding(
   alone leaves the stale headline in search). Never rewrite a historical or
   superseded record; link its replacement instead.
 - To reply to another finding, pass `response_to={"discovery_id": ..., "response_type": ...}`.
+- To supersede an outdated finding in one call, pass `supersedes="<prior discovery_id>"` on `store_finding`.
 
 | Action (`knowledge(action=...)`) | Purpose |
 |---|---|
 | `store` / `update` / `note` | Create (`store_finding`), modify (`update_finding`), or leave a quick note |
-| `search` / `get` / `details` | Search (`search_shared_memory`), fetch one agent's rows or ID, or paginate full `details` (`offset`, `length` default 2000; `include_response_chain=true` on AGE) |
+| `search` / `get` / `details` | Search (`search_shared_memory`), fetch one agent's rows or ID, or paginate full `details` (`offset`, `length` default 2000; `include_response_chain=true`) |
 | `list` / `stats` / `audit` | Raw counts, lifecycle buckets, or read-only staleness audit (`scope`: `open`\|`all`\|`by_agent`) |
 | `supersede` | Create a `SUPERSEDES` edge (`discovery_id` → `supersedes_id`, AGE backend only) and mark older `superseded` |
 | `promote` | Create a `governed_claim` from an imported memory + non-memory `evidence_ids` + `verification_basis` + `decision_standard` |
@@ -137,14 +144,26 @@ non-owners may close them only via `resolved`, `closed`, or `wont_fix`.
 
 - Include domain (`identity`, `database`, `deployment`), type (`bug`, `insight`,
   `pattern`), and specific context (`pool-connection-leak` over generic `bug`).
+- **Decision provenance (`operator-decision` vs `agent-advisory`)**: tag
+  `operator-decision` ONLY when the operator stated a constraint/policy in their
+  own words or selected a named option — quote the exact words or choice in
+  `details` (any surrounding agent rationale stays advisory). When an agent or
+  council recommends a plan and the operator gives a terse go-ahead (`"proceed"`,
+  `"proceed best"`, `"sounds good"`), tag `agent-advisory` (never
+  `operator-decision` or headline `"Operator decision"`), record
+  `operator_go_ahead` in `details`, and state concrete revisit triggers rather
+  than `"indefinitely"`.
 - Caps: max 50 tags, max 128 characters per tag after normalization.
 - **Lifecycle tags**: `ephemeral`, `temp`, `scratch`, `test`, `demo` archive
   after 7 days — never tag a durable finding about tests with `test`.
   `permanent`, `foundational`, `architecture`, `decision` (and types
   `architectural_decision`, `learning`, `pattern`) prevent auto-archival
-  (permanence wins on tie). `store(..., supersedes=<older>)` refuses only when
-  the older row carries a permanent **tag** (`knowledge(action="supersede")`
-  does not check tags).
+  (permanence wins on tie). `knowledge(action="cleanup")` scans up to `5,000`
+  rows per status bucket across newest-first pages (`MAX_QUERY_PAGES = 5` at
+  `1,000` rows/page) and also sweeps stale open public
+  `trajectory_continuity_score` nodes after 30 days (`r1_scores_archived`).
+  `store(..., supersedes=<older>)` refuses only when the older row carries a
+  permanent **tag** (`knowledge(action="supersede")` does not check tags).
 
 ## Closing the Loop
 

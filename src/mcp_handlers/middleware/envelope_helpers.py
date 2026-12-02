@@ -100,6 +100,12 @@ _MEMORY_SUMMARY_PREVIEW_CHARS = 240
 _MEMORY_BY_LABEL_CHARS = 64
 
 
+# The longest writer line knowledge/writer_line.py composes (WRITER_LINE_MAX,
+# pinned equal by tests/test_kg_writer_line.py). Kept here so the envelope
+# does not import the knowledge handlers.
+_MEMORY_WRITER_LINE_CHARS = 159
+
+
 _MEMORY_TAG_LIMIT = 5
 
 
@@ -125,6 +131,11 @@ _SEARCH_MORE_BUDGET_BYTES = 2_000
 
 
 _SEARCH_MORE_SUMMARY_CHARS = 100
+
+
+# A more_results row's writer label. Auto-minted labels run ~25 characters
+# (harness#uuid8); a longer claimed label is cut and ends in an ellipsis.
+_SEARCH_MORE_BY_CHARS = 40
 
 
 _START_SESSION_BUDGET_BYTES = 1_350
@@ -263,8 +274,180 @@ def _checkpoint_receipt_only(payload: Dict[str, Any], receipt) -> bool:
     )
 
 
+SYNC_RECEIPT_SCHEMA = "sync_state.receipt.v1"
+# A receipt that outgrows this carries its own size receipt, so a regression is
+# visible in-band. The routine target is ~500 characters (#3435); this ceiling
+# leaves room for a pause's reason, next step and caveat.
+_SYNC_RECEIPT_BUDGET_BYTES = 1_500
+_RECEIPT_ESTIMATE_CAVEAT = "Verdict is an estimate, not a validated judgment."
+
+
+def _receipt_requested(arguments: Optional[Dict[str, Any]], payload: Optional[Dict[str, Any]]) -> bool:
+    """Whether this sync_state reply is the opt-in receipt shape (#3435).
+
+    The formatter labels a receipt payload ``_mode="receipt"`` whichever way the
+    mode was chosen; a receipt-only checkpoint reply never reaches the
+    formatter, so the request argument decides there.
+    """
+    if (payload or {}).get("_mode") == "receipt":
+        return True
+    return canonical_response_mode((arguments or {}).get("response_mode") or "auto") == "receipt"
+
+
+def _receipt_checkpoint(receipt: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """{checkpoint_id, seq, status}; idempotent_replay only when it is true.
+
+    An unconfirmed acceptance has no checkpoint id or sequence to report, so
+    it carries the attempt id a keyed retry recovers it by.
+    """
+    if receipt is None:
+        return None
+    if receipt.get("status") == "unconfirmed":
+        return {"status": "unconfirmed", "attempt_id": receipt.get("attempt_id")}
+    compact = {
+        "checkpoint_id": receipt.get("checkpoint_id"),
+        "seq": receipt.get("seq"),
+        "status": receipt.get("status"),
+    }
+    if receipt.get("idempotent_replay") is True:
+        compact["idempotent_replay"] = True
+    return compact
+
+
+def _receipt_state_persistence(value: Any) -> Optional[Dict[str, Any]]:
+    """The assessment-write receipt, only when the write is not durable."""
+    persistence = project_state_persistence(value)
+    if persistence is None or persistence.get("status") == "recorded":
+        return None
+    return persistence
+
+
+def _receipt_verdict_caveat(
+    provisional_caveat: Optional[str], edges: Any, actionable: bool
+) -> Optional[str]:
+    """Keep a bare action and risk score from reading as more than an estimate."""
+    parts = []
+    if provisional_caveat:
+        parts.append(provisional_caveat)
+    elif actionable:
+        parts.append(_RECEIPT_ESTIMATE_CAVEAT)
+    if isinstance(edges, (list, tuple)) and edges:
+        parts.append(
+            ("It" if parts else "Verdict")
+            + " covers measured edges only; unassessed: "
+            + ", ".join(str(edge) for edge in edges) + "."
+        )
+    return " ".join(parts) or None
+
+
+def _project_sync_receipt(
+    envelope: Dict[str, Any],
+    source_payload: Dict[str, Any],
+    checkpoint: Optional[Dict[str, Any]],
+    *,
+    stop_guidance: bool,
+    review_nudged: bool = False,
+) -> Dict[str, Any]:
+    """Project a built sync_state envelope to the opt-in receipt (#3435).
+
+    Reply shaping only: every value here was computed by the envelope for the
+    other shapes, and the check-in, its assessment and the persisted record do
+    not depend on it. ``response_mode='full'`` returns the canonical payload.
+
+    Whether next_action is emitted follows its guidance type, never its text:
+    a stop (pause) step or a review nudge is emitted, and the routine cadence
+    sentence is not, since its absence means "keep the standard cadence".
+    """
+    summary = envelope.get("action_summary")
+    summary = summary if isinstance(summary, dict) else {}
+    state = envelope.get("state_summary")
+    state = state if isinstance(state, dict) else {}
+    action = summary.get("action") or state.get("action")
+    sub_action = summary.get("sub_action") or state.get("sub_action")
+    guided = sub_action not in (None, "approve")
+    actionable = action != "proceed" or guided
+
+    receipt: Dict[str, Any] = {
+        "success": envelope.get("success", True),
+        "tool": envelope.get("tool"),
+        "schema": SYNC_RECEIPT_SCHEMA,
+    }
+    if action is not None:
+        receipt["action"] = action
+    if guided:
+        receipt["sub_action"] = sub_action
+    risk = summary.get("risk_score", state.get("risk_score"))
+    if risk is not None:
+        receipt["risk_score"] = risk
+    if actionable and summary.get("reason"):
+        receipt["reason"] = summary["reason"]
+    # review_nudged is the envelope's own decision to append the review
+    # nudge to next_action, so the receipt keeps exactly the step it built.
+    if (stop_guidance or review_nudged) and envelope.get("next_action"):
+        receipt["next_action"] = envelope["next_action"]
+    # _recovery_hint speaks only when risk or state needs attention, so a
+    # non-empty hint is never routine, even on an approved proceed. A pause's
+    # next_action already names the recovery route, so only there is it left out.
+    if not stop_guidance and envelope.get("recovery_hint"):
+        receipt["recovery_hint"] = envelope["recovery_hint"]
+    compact_checkpoint = _receipt_checkpoint(checkpoint)
+    if compact_checkpoint is not None:
+        receipt["checkpoint"] = compact_checkpoint
+    if envelope.get("prediction_id"):
+        receipt["prediction_id"] = envelope["prediction_id"]
+    caveat = _receipt_verdict_caveat(
+        envelope.get("verdict_caveat"), state.get("unmeasurable_edges"), actionable
+    )
+    if caveat:
+        receipt["verdict_caveat"] = caveat
+    # This check-in's own notices, which no later read returns. Each is
+    # present only when it has something to say.
+    for key in ("warnings", "outcomes_in_e", "reading_coverage"):
+        if envelope.get(key):
+            receipt[key] = envelope[key]
+    # The caller opted into recall: an empty list is its answer (0 hits), and
+    # a degraded lookup tells it to search directly. Neither is filler.
+    if envelope.get("memory_suggestions") is not None:
+        receipt["memory_suggestions"] = envelope["memory_suggestions"]
+    if envelope.get("knowledge_surfacing_degraded") is True:
+        receipt["knowledge_surfacing_degraded"] = True
+        if envelope.get("knowledge_surfacing_note"):
+            receipt["knowledge_surfacing_note"] = envelope["knowledge_surfacing_note"]
+    persistence = _receipt_state_persistence(envelope.get("state_persistence"))
+    if persistence is not None:
+        receipt["state_persistence"] = persistence
+    return receipt
+
+
 def _checkpoint_only_envelope(friendly_name, source, receipt, arguments):
     """A small acknowledgement with no current-state inference, even in full mode."""
+    if _receipt_requested(arguments, None):
+        envelope = {
+            "success": source.get("success", True) is True,
+            "tool": friendly_name,
+            "schema": SYNC_RECEIPT_SCHEMA,
+            # A receipt-only reply's guidance, not the routine cadence: it is
+            # what keeps a replay from reading as a new assessment.
+            "next_action": (
+                "Keep this checkpoint acknowledgement as evidence; "
+                "no new assessment or policy decision is supplied."
+            ),
+        }
+        compact_checkpoint = _receipt_checkpoint(receipt)
+        if compact_checkpoint is not None:
+            envelope["checkpoint"] = compact_checkpoint
+        for key in ("message", "error"):
+            value = _one_line(source.get(key), limit=500)
+            if value is not None:
+                envelope[key] = value
+        code = source.get("error_code")
+        if isinstance(code, str) and re.fullmatch(r"[A-Z0-9_]{1,64}", code):
+            envelope["error_code"] = code
+        if receipt is None or receipt.get("idempotent_replay") is not True:
+            persistence = _receipt_state_persistence(source.get("state_persistence"))
+            if persistence is not None:
+                envelope["state_persistence"] = persistence
+        return envelope
     envelope = {
         "success": source.get("success", True) is True,
         "tool": friendly_name,
@@ -521,6 +704,7 @@ def _one_line(value: Any, *, limit: int = 240) -> Optional[str]:
 def _action_summary(
     payload: Dict[str, Any],
     risk: Optional[float],
+    *, checkpoint: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Build the small, stable block an agent can read before anything else."""
     decision = payload.get("decision")
@@ -579,6 +763,14 @@ def _action_summary(
         summary["headline"] = (
             f"Provisional: {inferred_action}; behavioral evidence is still forming."
         )
+    if (
+        verdict_confidence == "provisional" and evidence_basis in {"ode_fallback", "phi_cold_start"}
+        and inferred_action == "proceed" and sub_action == "approve"
+        and re.fullmatch(r"Low risk \([0-9]+\.[0-9]%\) - healthy operating range", reason or "")
+    ):
+        reason = "The assessment uses a cold-start estimate."
+        if checkpoint and checkpoint.get("status") == "accepted":
+            summary["headline"] = "Check-in recorded. Work can proceed with a provisional assessment."
     if inferred_action:
         summary["action"] = inferred_action
     if sub_action:
@@ -626,6 +818,8 @@ def _is_routine_proceed(envelope: Dict[str, Any]) -> bool:
         return False
     if envelope.get("recovery_hint") or envelope.get("warnings"):
         # A warning is the formatter's own reason to expand auto to mirror.
+        return False
+    if envelope.get("knowledge_surfacing_degraded"):
         return False
     if envelope.get("review_suggested") or "request_review" in str(
         envelope.get("next_action") or ""
@@ -1018,7 +1212,11 @@ def _recovery_hint(
         )
         # Only true while the cold-start guard leaves an agent's own report
         # out (COLD_START_GUARD_INCLUDE_AUTHORED off, or the guard disabled).
-        authored_can_pause = not (
+        # Under the default observe posture no check-in applies a pause at
+        # all, so the warning would be false whatever the guard says.
+        from src.governance_glossary import policy_can_pause
+
+        authored_can_pause = policy_can_pause() and not (
             GovernanceConfig.NON_AUTHORED_COLD_START_GUARD_ENABLED
             and GovernanceConfig.COLD_START_GUARD_INCLUDE_AUTHORED
         )
@@ -1195,7 +1393,16 @@ def _reflection(source_payload: Dict[str, Any]) -> Optional[str]:
 _UNKNOWN_WRITER = "unknown"
 
 
-_DIGEST_ATTRIBUTION_KEYS = ("by", "by_truncated", "agent_id")
+_DIGEST_ATTRIBUTION_KEYS = ("by", "by_truncated", "writer", "agent_id")
+# What a digest keeps when its whole attribution does not fit, most complete
+# first. The readable parts outlast the identity: a reader can tell writers
+# apart by label and writer line, and the label usually carries the UUID
+# prefix; the full identity is one details read away.
+_DIGEST_ATTRIBUTION_FALLBACKS = (
+    ("by", "by_truncated", "writer"),
+    ("by", "by_truncated"),
+    ("agent_id",),
+)
 
 
 def _summary_preview(summary: str, limit: int) -> tuple[str, bool]:
@@ -1268,8 +1475,19 @@ def _explicit_search_limit(arguments: Optional[Dict[str, Any]]) -> Optional[int]
 def _knowledge_write_summary(
     payload: Dict[str, Any],
     arguments: Optional[Dict[str, Any]],
+    *,
+    omit_echoed_summary: bool = False,
 ) -> tuple[Optional[str], Dict[str, Any]]:
-    """Lift the stable identity and result fields from a KG write response."""
+    """Lift the non-duplicated state fields from a KG write response.
+
+    ``discovery_id`` is lifted to the envelope's top level by the caller, and
+    ``next_action`` already states the stored/updated outcome, so neither
+    ``discovery_id`` nor ``message`` is repeated inside ``state_summary``.
+    When ``omit_echoed_summary`` is true, the caller supplied ``summary``, and
+    the handler did not truncate it (``_truncated`` absent), ``state_summary``
+    omits the echoed ``summary`` too; truncated writes and updates that did not
+    send ``summary`` keep it.
+    """
     discovery = payload.get("discovery")
     discovery = discovery if isinstance(discovery, dict) else {}
     arguments = arguments or {}
@@ -1291,6 +1509,12 @@ def _knowledge_write_summary(
         # confirms it in the ack. Absent when the record has none.
         "response_to",
     )
+    if (
+        omit_echoed_summary
+        and arguments.get("summary") is not None
+        and not payload.get("_truncated")
+    ):
+        summary.pop("summary", None)
     if not summary.get("related_to"):
         # The record's links: on store_finding, the similar findings this
         # write auto-linked; on update_finding, the stored record's existing
@@ -1298,11 +1522,6 @@ def _knowledge_write_summary(
         # are any, noise when there are none. A store_finding ack that lifts
         # related_discoveries drops this copy (same ids; see the caller).
         summary.pop("related_to", None)
-    if discovery_id is not None:
-        summary["discovery_id"] = discovery_id
-    message = payload.get("message")
-    if message is not None:
-        summary["message"] = message
     return str(discovery_id) if discovery_id is not None else None, summary
 
 
@@ -1777,6 +1996,44 @@ def _start_session_budget(envelope: Dict[str, Any]) -> int:
     )
 
 
+_STORE_FINDING_BUDGET_BYTES = 850
+_STORE_FINDING_RELATED_BUDGET_BYTES = 1_650
+_UPDATE_FINDING_BUDGET_BYTES = 1_050
+_RECORD_RESULT_BUDGET_BYTES = 1_200
+_REQUEST_REVIEW_ROUTINE_BUDGET_BYTES = 1_050
+_METRICS_MINIMAL_BUDGET_BYTES = 2_800
+
+
+def _bounded_envelope_budget(
+    friendly_name: str, envelope: Dict[str, Any]
+) -> Optional[int]:
+    """Byte ceiling for bounded non-sync/search/start envelopes.
+
+    Applies to the pre-observation envelope built by
+    ``build_experience_envelope`` (matching ``start_session``, ``sync_state``,
+    and ``search_shared_memory``, before post-envelope
+    ``attach_model_observation`` and ``attach_notices`` run). Below this
+    ceiling ``_response_size`` is omitted so routine small acks and minimal
+    state reads do not spend ~114 B reporting that they are small; over-budget
+    envelopes and ``include_raw`` responses still attach ``_response_size``.
+    """
+    if friendly_name == "store_finding":
+        return (
+            _STORE_FINDING_RELATED_BUDGET_BYTES
+            if "related_discoveries" in envelope
+            else _STORE_FINDING_BUDGET_BYTES
+        )
+    if friendly_name == "update_finding":
+        return _UPDATE_FINDING_BUDGET_BYTES
+    if friendly_name == "record_result":
+        return _RECORD_RESULT_BUDGET_BYTES
+    if friendly_name == "request_review":
+        return _REQUEST_REVIEW_ROUTINE_BUDGET_BYTES
+    if friendly_name == "check_working_state":
+        return _METRICS_MINIMAL_BUDGET_BYTES
+    return None
+
+
 def _effective_discovery_retrieval_options(
     friendly_name: str,
     source_payload: Dict[str, Any],
@@ -1995,6 +2252,11 @@ def _attach_response_size(
                 "Use response_mode='compact' for routine check-ins or 'mirror' "
                 "for actionable diagnostics."
             )
+        elif friendly_name == "sync_state" and current == "receipt":
+            # The receipt is already the smallest check-in shape; only an
+            # opt-in recall makes it large.
+            if envelope.get("memory_suggestions"):
+                reduce_with = "Leave include_memory_suggestions off for routine check-ins."
         elif friendly_name == "sync_state":
             reduce_with = (
                 "Use response_mode='minimal' only when the bare action/EISV "
@@ -2148,6 +2410,7 @@ def _truncate_search_projection(
                 "status",
                 "superseded_by",
                 "last_activity_days",
+                "last_written_on",
                 "imported_memory",
                 "closure_class",
                 "closure_standard",
@@ -2180,7 +2443,8 @@ def _restore_digest_attribution(
     envelope: Dict[str, Any], set_aside: List[Dict[str, Any]], wire_bytes
 ) -> None:
     """Give each surviving digest back as much attribution as fits, in rank
-    order: label and identity, else the identity alone, else neither.
+    order: all of it, else label and writer line, else the label, else the
+    identity alone, else none (_DIGEST_ATTRIBUTION_FALLBACKS).
 
     First without the withheld-marker: if everything fits, no marker is
     needed and its room is not taken from attribution. If something must be
@@ -2214,8 +2478,11 @@ def _restore_digest_attribution(
         for item, snap in zip(suggestions, set_aside):
             if not snap or not isinstance(item, dict):
                 continue
-            identity = {"agent_id": snap["agent_id"]} if "agent_id" in snap else {}
-            for attempt in (snap, identity):
+            attempts = [snap] + [
+                {key: snap[key] for key in keys if key in snap}
+                for keys in _DIGEST_ATTRIBUTION_FALLBACKS
+            ]
+            for attempt in attempts:
                 if not attempt:
                     continue
                 item.update(attempt)

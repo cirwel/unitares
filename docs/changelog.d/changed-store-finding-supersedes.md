@@ -1,0 +1,1 @@
+- Interface contract 2.8.0: Expose optional supersedes parameter directly on store_finding workflow alias

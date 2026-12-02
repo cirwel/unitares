@@ -32,7 +32,9 @@ _STEADY_VERDICTS = frozenset({"proceed", "continue", "safe"})
 _ACTION_VERDICTS = frozenset({"pause", "reject"})
 _ACTIONABLE_POLICY_VERDICTS = frozenset({"caution", "high-risk"})
 _KNOWN_POLICY_VERDICTS = _STEADY_VERDICTS | _ACTIONABLE_POLICY_VERDICTS
-_SUPPORTED_RESPONSE_MODES = frozenset({"compact", "full", "mirror", "minimal", "standard"})
+_SUPPORTED_RESPONSE_MODES = frozenset(
+    {"compact", "full", "mirror", "minimal", "receipt", "standard"}
+)
 _COMPACT_TEXT_LIMIT = 240
 _RESPONSE_MODE_ALIASES = {
     "lite": "compact",
@@ -466,6 +468,9 @@ def format_response(
     - "standard": bounded agent-readable interpretation
     - "mirror": actionable self-awareness signals
     - "full": no filtering (return as-is)
+    - "receipt": opt-in, sync_state only (#3435). The canonical payload is the
+      compact one labelled ``_mode="receipt"``; the friendly envelope projects
+      it to a receipt-sized reply (envelope_step._project_sync_receipt).
 
     Compatibility modes:
     - "lite": alias for compact
@@ -560,14 +565,21 @@ def format_response(
     elif response_mode == "compact":
         response_data = _format_compact(response_data, using_default_mode, saved_trust_tier)
 
+    # RECEIPT MODE (#3435): the compact payload, labelled so the sync_state
+    # envelope can project it down. The label is the only difference, so the
+    # canonical process_agent_update reply stays the compact one.
+    elif response_mode == "receipt":
+        response_data = _format_compact(response_data, False, saved_trust_tier)
+        response_data["_mode"] = "receipt"
+
     # Filtered check-in responses still expose bare E/I/S/V values. Keep one
     # compact in-band contract so schema-only clients can interpret every
     # dimension without paying for the full eisv_labels object.
     from src.governance_glossary import EISV_INLINE_SUMMARY
     response_data["eisv_contract"] = EISV_INLINE_SUMMARY
 
-    # Strip optional context for minimal/compact/mirror (reduce noise for established agents)
-    if response_mode in ("minimal", "compact", "mirror"):
+    # Strip optional context for filtered modes (reduce noise for established agents)
+    if response_mode in ("minimal", "compact", "mirror", "receipt"):
         _strip_context(response_data, is_new_agent, key_was_generated, api_key_auto_retrieved)
 
     # Re-attach the review nudge (#1685): the mode builders return fresh dicts,
@@ -928,6 +940,8 @@ def _format_mirror(response_data: dict, saved_trust_tier: Any, meta: Any = None)
         relevance = disc.get("relevance", disc.get("score", 0))
         if relevance:
             entry["relevance"] = relevance
+        if disc.get("match_source"):
+            entry["match_source"] = disc["match_source"]
         relevant_prior.append(entry)
 
     # 6. Surface the single most relevant reflection when state warrants it — a
