@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import uuid
 from unittest.mock import AsyncMock
 
@@ -103,13 +102,10 @@ def test_audit_volume_route_strict_auth_and_floor_validation(monkeypatch):
 @pytest.mark.asyncio
 async def test_fetch_audit_volume_summary_sql_parity_with_elixir():
     """Mirrors `UnitaresSentinel.AuditVolumeWatchTest` (`1_875` recent / `5_000` prior)."""
-    dsn = (
-        os.getenv("TEST_DB_URL")
-        or os.getenv("POSTGRES_TEST_URL")
-        or "postgresql://postgres:postgres@localhost:5432/governance_test"
-    )
+    from tests.test_db_utils import TEST_DB_URL
+
     try:
-        conn = await asyncpg.connect(dsn)
+        conn = await asyncpg.connect(TEST_DB_URL)
     except Exception as exc:
         pytest.skip(f"governance_test database unavailable: {exc}")
 

@@ -1,6 +1,6 @@
 {
   "schema": "unitares.interface-contract.v1",
-  "version": "2.8.0",
+  "version": "2.11.0",
   "scope": "tool_surface_and_lifecycle_envelopes",
   "mode": "full",
   "advertisement": {
@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "8e68f57343a4f6e2fdff8ee45bda579abe6c3693357071a0b24f6859234978a9",
+  "surface_sha256": "835272a153e38b657fe666c7da5706f9ec8136fd601958340c14fba8f8629176",
   "capabilities": [
     {
       "name": "start_session",
@@ -70,7 +70,7 @@
       "name": "store_finding",
       "implementation": "knowledge",
       "kind": "workflow_alias",
-      "input_schema_sha256": "4217df4470d0b7c35163c4f2c5b8ad410c4a5a6a6cb65360515bf3678b1c1e06",
+      "input_schema_sha256": "b9e93f076d28465c117bd062f4dc93533aad43ed02fca547c9927d9f0b302395",
       "transport_names": {
         "mcp_streamable_http": "store_finding",
         "rest_v1_tools": "store_finding",
@@ -81,7 +81,7 @@
       "name": "update_finding",
       "implementation": "knowledge",
       "kind": "workflow_alias",
-      "input_schema_sha256": "976943f53957e8c48f90da2786056185424581e7550aa0c78974b049f429f1ae",
+      "input_schema_sha256": "eab1fd6d353593b556f6f7e0c18fe256bac8704d33e6d57bb6a28c61c0de19d7",
       "transport_names": {
         "mcp_streamable_http": "update_finding",
         "rest_v1_tools": "update_finding",
@@ -103,7 +103,7 @@
       "name": "request_review",
       "implementation": "dialectic",
       "kind": "workflow_alias",
-      "input_schema_sha256": "df7154d376086bb0af83bfcaee7e0e48d5821f347d9efce60d9487bfd7ba8e84",
+      "input_schema_sha256": "faaea32587ea422390a4175b7b5b29b003ae90a415931810fc743cb824709dc8",
       "transport_names": {
         "mcp_streamable_http": "request_review",
         "rest_v1_tools": "request_review",
@@ -334,7 +334,7 @@
       "name": "consult",
       "implementation": "consult",
       "kind": "canonical_tool",
-      "input_schema_sha256": "891774d8d6c3a1e24e424536cb602767c65577c16f15a17fb1f787ac149f1b74",
+      "input_schema_sha256": "223e7dd609e05829767142265c4ed0423fb39cb3a83e5168c44a110705da22a8",
       "transport_names": {
         "mcp_streamable_http": "consult",
         "rest_v1_tools": "consult",
@@ -411,7 +411,7 @@
       "name": "agent",
       "implementation": "agent",
       "kind": "canonical_tool",
-      "input_schema_sha256": "d410a1b12b271a1e6accaba6d878a05387e9391d37cf2c9fd0635db0607055ca",
+      "input_schema_sha256": "ae57ef678699c74faa9f8f7d65efa8bb0a238b1c6ef532239e73dc7873100dfd",
       "transport_names": {
         "mcp_streamable_http": "agent",
         "rest_v1_tools": "agent",
@@ -466,7 +466,7 @@
       "name": "self_recovery",
       "implementation": "self_recovery",
       "kind": "canonical_tool",
-      "input_schema_sha256": "4f322ee3526fbe386b76a6474e18b08a5cf872acd2efe78df7083dc10bfc68fd",
+      "input_schema_sha256": "a7667c0af6d0c98ab9682df27b4df5c69aa720de1373b2cacde5dc41e34abc8d",
       "transport_names": {
         "mcp_streamable_http": "self_recovery",
         "rest_v1_tools": "self_recovery",
@@ -499,7 +499,7 @@
       "name": "dialectic",
       "implementation": "dialectic",
       "kind": "canonical_tool",
-      "input_schema_sha256": "7935dadbd95bbbbaf72ac52e62489701f5558cf215b3175c30d90c274e9fbeb1",
+      "input_schema_sha256": "62ad6c454e6efbe7eaed05b6049712fd2de21a8a4cd93fa09e8e7feb61fc6b9e",
       "transport_names": {
         "mcp_streamable_http": "dialectic",
         "rest_v1_tools": "dialectic",

@@ -67,12 +67,12 @@ note for why the raw rendering is not.
 |---|---|---:|---|---|
 | `check_working_state` | `get_governance_metrics` | 5 | — | `sha256:c4a96a4f21b2d1fa00dce07345031c3fc7387fc92a3afb92df87cda046d3091b` |
 | `record_result` | `outcome_event` | 14 | — | `sha256:7108ac4595033c02611b3eb1d61f0cec108d7ba58ce99eb681615cd6baadd59d` |
-| `request_review` | `dialectic` | 10 | — | `sha256:b88e3593adb25ece4f6f03cb867f19adcdddfcc02ebf8dfd6366f216096ee6cb` |
+| `request_review` | `dialectic` | 10 | — | `sha256:2185ccef6571c592baa0b22ed643a6bb43458a22ce5b7562f7ed3c289ce2e6ac` |
 | `search_shared_memory` | `knowledge` | 25 | — | `sha256:dc157ccf4a395b292fe2a22c53edc8b1e13d0aca350023c2b71d1f9309a09e68` |
 | `start_session` | `onboard` | 20 | — | `sha256:55f70a088a2b6f0e6589d0dd8b6a79d953563f1619d82b13037b6f0126603f59` |
-| `store_finding` | `knowledge` | 14 | — | `sha256:b3a9aa69163a8de894934425a679a921617579bb7c41c5fadc95d598959a5a6a` |
+| `store_finding` | `knowledge` | 15 | — | `sha256:2fce6949062ccb4fbe3cfc3cd142aba442f200968957ed930a90d3b13d07b001` |
 | `sync_state` | `process_agent_update` | 24 | — | `sha256:02a2066fb9835fc196edfe914edf5609e8e7d2627db8f8fc0923ca58338734e3` |
-| `update_finding` | `knowledge` | 15 | — | `sha256:68fa4be1d517ab595b205d7ac5c15bc6599b3f8c4fd12286942df901c9dc63cd` |
+| `update_finding` | `knowledge` | 15 | — | `sha256:feeda47699c135f79a6a4f2d10ca0f56a2e868224a2bc7518bac94746c1b3d1e` |
 
 ## Deterministic findings
 

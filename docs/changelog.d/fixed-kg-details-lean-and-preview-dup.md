@@ -1,0 +1,1 @@
+- **Fixed:** `knowledge(action='details')` no longer duplicates 500-byte `details_preview` or stale `has_more_details` fields on paginated reads, and now honors `response_mode='lean'` by stripping store-time `provenance`, boilerplate `message`/`server_time`, duplicate timestamps, empty arrays, and verbose `agent_signature` blocks while keeping the full body and chain context.

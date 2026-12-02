@@ -17,7 +17,7 @@
 # This script keeps exactly one PR armed at a time. Each tick:
 #   1. Tidy the slot. An armed PR carrying the approval label that has become
 #      CONFLICTING, whose checks failed on its current head, or that has a check
-#      parked for approval, is disarmed so it stops holding the slot; its label
+#      that requires action, is disarmed so it stops holding the slot; its label
 #      stays, so it returns to the queue.
 #   2. Pin the head each newly labelled PR is at (see below), every tick,
 #      whether or not the slot is free.
@@ -84,18 +84,21 @@
 # says: nobody is watching, so an unreviewed draft must not slide through. A
 # push after the declaration lapses it until the label is removed and re-added.
 #
-# Governance-sensitive diffs (operator ruling, 2026-11-16). A diff matching
-# scripts/dev/governance_sensitivity_manifest.tsv, or a PR labelled
-# governance-sensitive, used to be left for the operator to merge by hand. The
-# operator no longer merges, so the queue may land one once all of these hold:
+# Governance-sensitive diffs (operator rulings, 2026-11-16 and 2026-11-29). A
+# diff matching scripts/dev/governance_sensitivity_manifest.tsv, or a PR
+# labelled governance-sensitive, used to be left for the operator to merge by
+# hand. The operator no longer merges, so the queue may land one once these hold:
 #   - the diff touches a review_policy.json second_family_paths file and its
-#     `review` check has passed on the current head (two model families),
-#   - the PR body has an `Expected effect:` line stating the expected effect on
-#     pause and verdict rates,
-#   - 24 hours have passed since the current approval label went on. That is
-#     the operator's veto window: removing the label is the veto, and
-#     re-labelling starts the 24 hours again.
-# A PR waiting on its effect line or its window is skipped, not waited for,
+#     `review` check has passed on the current head (two model families).
+# The 2026-11-16 ruling also required an `Expected effect:` line on pause and
+# verdict rates in the body, and a 24-hour operator veto window after the
+# approval label went on. The 2026-11-29 ruling ("agents can land", after green
+# CI and two-family review) dropped both, since the operator takes no PR
+# actions. PR_QUEUE_REQUIRE_EFFECT=1 and PR_QUEUE_VETO_WINDOW_MIN=<minutes>
+# restore them; removing the label is still a veto at any time before merge.
+# A PR the queue will not arm is landed directly by an agent after the same
+# CI and two-family review (hand_lander, below), not left for the operator.
+# A PR waiting on an effect line or a window is skipped, not waited for,
 # so it never holds the slot. The manifest, its checker and its CI workflow stay hand-merge only
 # (HAND_MERGE_ONLY_PATHS), and a 300+-file compare, a matched file with no
 # patch, an unreadable review policy, or an unreadable label time is hand-merge
@@ -161,8 +164,20 @@ SENSITIVE_LABEL="governance-sensitive"
 # 1 (default): the queue may land a governance-sensitive PR under the
 # conditions in the header. 0: it never arms one, as before 2026-11-16.
 SENSITIVE_DELEGATED="${PR_QUEUE_SENSITIVE_DELEGATED:-1}"
-# The operator's veto window, counted from the current approval label.
-VETO_WINDOW_MIN=1440
+# An optional veto window, in minutes counted from the current approval label.
+# 0 (default, operator ruling 2026-11-29): none. 1440 was the 2026-11-16 window.
+VETO_WINDOW_MIN="${PR_QUEUE_VETO_WINDOW_MIN:-0}"
+# 1: a sensitive PR also needs an `Expected effect:` line in its body (the
+# 2026-11-16 rule). 0 (default, operator ruling 2026-11-29): it does not.
+REQUIRE_EFFECT="${PR_QUEUE_REQUIRE_EFFECT:-0}"
+# Who lands a sensitive PR the queue will not arm, for its notices.
+hand_lander() {
+  if [ "$SENSITIVE_DELEGATED" = "0" ]; then
+    echo "the operator merges it by hand"
+  else
+    echo "an agent lands it directly once CI is green and two model families outside its authors have reviewed the current head (operator ruling 2026-11-29)"
+  fi
+}
 # Never delegated: the sensitivity inventory, its detector and its CI wiring.
 # A diff touching one of these is hand-merge only, whatever else holds, and
 # whether or not the manifest on the base still lists it.
@@ -269,6 +284,21 @@ opaque_blocked() {  # <pr-json>
 minutes_since() { jq -rn --arg d "$1" '((now - ($d | fromdateiso8601)) / 60) | floor'; }
 
 command -v jq >/dev/null || { log "jq not found; nothing done"; exit 1; }
+# Step 0's time budget (see there). Checked before anything is read or written.
+DECLARED_DEADLINE_SEC="${PR_QUEUE_DECLARED_DEADLINE_SEC:-120}"
+case "$DECLARED_DEADLINE_SEC" in
+  ''|*[!0-9]*) log "PR_QUEUE_DECLARED_DEADLINE_SEC must be a whole number of seconds; nothing done"; exit 1 ;;
+esac
+# At most six digits (about 694 days), so the shell's integer comparison
+# below can never overflow into an error that reads as "no window", and no
+# leading zero, which jq --argjson rejects when it computes the window's end.
+case "$VETO_WINDOW_MIN" in
+  *[!0-9]*|???????*|0?*) log "PR_QUEUE_VETO_WINDOW_MIN must be a whole number of minutes (at most 999999, no leading zero); nothing done"; exit 1 ;;
+esac
+case "$REQUIRE_EFFECT" in
+  0|1) ;;
+  *) log "PR_QUEUE_REQUIRE_EFFECT must be 0 or 1; nothing done"; exit 1 ;;
+esac
 
 READ_RETRY_DELAY="${PR_QUEUE_READ_RETRY_DELAY:-1}"
 gh_read_once_retry() {
@@ -306,7 +336,7 @@ tick_base_sha=$(gh_read_once_retry gh api "repos/$REPO/commits/$BASE" --jq .sha)
 
 # gh pr list defaults to 30 results; the queue must see every open PR.
 prs=$(gh pr list -R "$REPO" --state open --limit 500 \
-  --json number,title,isDraft,mergeable,mergeStateStatus,autoMergeRequest,baseRefName,labels,statusCheckRollup,body,headRefOid,isCrossRepository,author) \
+  --json number,title,isDraft,mergeable,mergeStateStatus,autoMergeRequest,baseRefName,labels,statusCheckRollup,body,headRefOid,isCrossRepository,author,updatedAt) \
   || { log "gh pr list failed; nothing done"; exit 1; }
 
 # gh pr list caps statusCheckRollup at 100 entries per PR (no GraphQL pagination
@@ -321,8 +351,9 @@ done
 
 # Shared jq vocabulary. A check has FAILED when a finished run concluded badly
 # (CheckRun) or a status context reports failure (StatusContext); it is PENDING
-# while queued or running; ACTION_REQUIRED is a run parked for approval, which
-# a re-run cannot clear. A head whose CI was re-run or retriggered carries
+# while queued or running; ACTION_REQUIRED needs someone to address the check.
+# Its details say whether that means a review finding, missing review coverage,
+# or approval for a workflow run. A head whose CI was re-run or retriggered carries
 # earlier entries alongside the current run in statusCheckRollup; `rollup`
 # keeps only the newest non-SKIPPED entry per check name (#3016).
 JQ_DEFS='
@@ -339,6 +370,7 @@ def pending: [rollup[]
   | select(((.status // "") | test("^(QUEUED|IN_PROGRESS|PENDING|WAITING|REQUESTED)$"))
            or ((.state // "") | test("^(PENDING|EXPECTED)$")))];
 def parked: [rollup[] | select((.conclusion // "") == "ACTION_REQUIRED")];
+def parked_check_names: parked | map(.name // .context // "unnamed check") | unique | join(", ");
 '
 # q [jq options...] EXPR — jq with the vocabulary above; the filter comes last.
 q() { local expr="${!#}"; jq "${@:1:$#-1}" "$JQ_DEFS $expr"; }
@@ -667,8 +699,9 @@ load_manifest() {
 # <pr-json> -> "<class><TAB><why>"; fails when the PR is not sensitive.
 #   unreadable-manifest  the base manifest could not be read this tick
 #   unreadable-diff      the PR compare could not be read this tick
-#   hand                 the operator merges it by hand: delegation is off, or
-#                        a 300+-file compare / omitted patch prevents inspection
+#   hand                 the queue will not arm it: delegation is off (the
+#                        operator merges it), or a 300+-file compare / omitted
+#                        patch prevents inspection (an agent lands it, hand_lander)
 #   reserved             it touches a HAND_MERGE_ONLY_PATHS file
 #   unreviewed           the review policy does not put this diff under
 #                        two-family review, so a passing `review` would not show
@@ -745,12 +778,15 @@ expected_effect() {
 # label time that cannot be read as a past time counts as a window still open.
 delegation_blocker() {
   local held ends
-  expected_effect "$1" >/dev/null || { printf 'effect\tits body has no Expected effect: line\n'; return 0; }
+  if [ "$REQUIRE_EFFECT" = "1" ]; then
+    expected_effect "$1" >/dev/null || { printf 'effect\tits body has no Expected effect: line\n'; return 0; }
+  fi
   held=$(minutes_since "$2" 2>/dev/null) || held=""
   case "$held" in
     ''|*[!0-9]*) printf 'unread\tthe time of its %s label could not be read\n' "$LABEL"; return 0 ;;
   esac
-  if [ "$held" -lt "$VETO_WINDOW_MIN" ]; then
+  # A comparison that cannot be made counts as a window still open.
+  if ! [ "$held" -ge "$VETO_WINDOW_MIN" ] 2>/dev/null; then
     ends=$(jq -rn --arg d "$2" --argjson m "$VETO_WINDOW_MIN" '(($d | fromdateiso8601) + $m * 60) | todate')
     printf 'window\tits veto window is open until %s\n' "$ends"; return 0
   fi
@@ -774,7 +810,8 @@ latest_label_time() {
 # an operator waiver covers the second, and says so in the check's title
 # ("second family waived by the operator", review_gate.py apply_waiver). The
 # ruling asks for two families, and a waiver of the second review is not a
-# waiver of that, so a waived head is a hand merge. Unreadable: the same.
+# waiver of that, so the queue does not arm a waived head: it waits, and arms
+# once a second family's review passes on the head. Unreadable: the same.
 review_waived() {
   local runs title
   runs=$(review_check_runs "$2") || { echo "its review check could not be read"; return 0; }
@@ -816,14 +853,89 @@ load_review_policy  # likewise for auth_path
 # nothing. A promotion is three calls (ready, approval on, declaration off) and
 # may stop between any two; the declaration label staying on is what marks it
 # unfinished, and the approvals step never pins an approval while it is there.
+#
+# Time budget. Every declared draft costs several GitHub reads (about 10 s per
+# draft through a per-command credential wrapper), and a host may kill the tick
+# (the fleet coordinator allows 240 s). Steps 1-4 come after this one, so with
+# a dozen declared drafts the tick used to die here, every tick, before any
+# approval was pinned or anything armed: approvals then aged past
+# PR_QUEUE_PIN_WINDOW_MIN unpinned and nothing merged (2026-11-28, 9 hours).
+# So once the tick has run PR_QUEUE_DECLARED_DEADLINE_SEC seconds (default
+# 120) this step starts no further draft and leaves the rest for the next
+# tick. It always works at least one, so the reads before it can never starve
+# the step outright. The draft worked longest ago goes first
+# (DECLARED_TURNS_FILE records when each was last worked, and at which head).
+# A new declaration has never been worked, so it leads while its pin window
+# runs. So does a draft on a new head, or one GitHub reports updated since its
+# turn: a renewal (the label removed and re-added) updates the PR, and the PR
+# list carries that time at no extra call. A turn is recorded when the draft
+# is started and again when the step moves on from it, so this step's own
+# writes to the PR (a notice, a review request, a withdrawn label) fall inside
+# its turn; DECLARED_TURN_SLACK_SEC (60) absorbs clock skew between this host
+# and GitHub. Another actor's comment also counts as an update, which moves
+# that draft forward once. Each draft worked goes to the back whatever it was
+# told, so none can hold the turn and a long list is worked through over a few
+# ticks.
 READY_STATE_FILE="$STATE_FILE.declared"
-declared=$(q -c --arg b "$BASE" --arg r "$READY_LABEL" \
-  'map(select(.baseRefName == $b and labelled($r))) | .[]' <<<"$prs") \
+DECLARED_TURNS_FILE="$STATE_FILE.declared-turns"
+DECLARED_TURN_SLACK_SEC=60
+record_turn() {  # <pr> <head>
+  [ "$DRY_RUN" = "1" ] && return 0
+  mkdir -p "$(dirname "$DECLARED_TURNS_FILE")" 2>/dev/null \
+    && echo "$1 $2 $(date +%s)" >>"$DECLARED_TURNS_FILE" 2>/dev/null || true
+}
+# "<pr> <head> <epoch seconds>" per line, the last line per PR winning; an
+# unreadable or missing file only means every draft looks unworked, which is fair.
+# Only PRs declared right now are kept, so the file and the jq argument built
+# from it stay as small as the list of declared drafts. The file is rewritten
+# only when every read above succeeded, so a failed read never erases it.
+turns_ok=1
+declared_open=$(q -r --arg b "$BASE" --arg r "$READY_LABEL" \
+  '.[] | select(.baseRefName == $b and labelled($r)) | .number' <<<"$prs" | paste -sd' ' -) \
+  || { declared_open=""; turns_ok=0; }
+declared_turns="{}"
+if [ -e "$DECLARED_TURNS_FILE" ]; then
+  if [ -r "$DECLARED_TURNS_FILE" ]; then
+    declared_turns=$(awk -v keep=" $declared_open " '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9A-Za-z]+$/ && $3 ~ /^(0|[1-9][0-9]*)$/ \
+        && index(keep, " " $1 " ") { h[$1] = $2; t[$1] = $3 }
+      END { printf "{"; sep = ""
+            for (k in t) { printf "%s\"%s\":{\"head\":\"%s\",\"at\":%s}", sep, k, h[k], t[k]; sep = "," }
+            printf "}" }' \
+      "$DECLARED_TURNS_FILE" 2>/dev/null) || { declared_turns="{}"; turns_ok=0; }
+  else
+    turns_ok=0
+  fi
+fi
+jq -e 'type == "object"' >/dev/null 2>&1 <<<"$declared_turns" || { declared_turns="{}"; turns_ok=0; }
+if [ "$DRY_RUN" != "1" ] && [ "$turns_ok" = "1" ] && [ -s "$DECLARED_TURNS_FILE" ]; then
+  # One line per PR declared now; an empty object empties the file.
+  jq -r 'to_entries[] | "\(.key) \(.value.head) \(.value.at)"' <<<"$declared_turns" >"$DECLARED_TURNS_FILE.tmp" 2>/dev/null \
+    && mv "$DECLARED_TURNS_FILE.tmp" "$DECLARED_TURNS_FILE" 2>/dev/null || true
+fi
+declared=$(q -c --arg b "$BASE" --arg r "$READY_LABEL" --argjson turns "$declared_turns" \
+  --argjson slack "$DECLARED_TURN_SLACK_SEC" '
+  map(select(.baseRefName == $b and labelled($r)))
+  | sort_by($turns[.number | tostring] as $t
+            | ((.updatedAt // "") | try fromdateiso8601 catch 0) as $updated
+            | if $t != null and $t.head == .headRefOid and $updated <= $t.at + $slack then $t.at else 0 end)
+  | .[]' <<<"$prs") \
   || { log "could not read the declared drafts; nothing done"; exit 1; }
+declared_deferred=0
+declared_worked=0
+turn_open=""  # "<pr> <head>" of the draft being worked, closed when the step moves on
 while read -r pr; do
   [ -n "$pr" ] || continue
+  [ -z "$turn_open" ] || { record_turn $turn_open; turn_open=""; }
   n=$(jq -r .number <<<"$pr")
+  if [ "$declared_worked" -gt 0 ] && [ "$SECONDS" -ge "$DECLARED_DEADLINE_SEC" ]; then
+    declared_deferred=$((declared_deferred + 1))
+    continue
+  fi
+  declared_worked=$((declared_worked + 1))
   head=$(jq -r .headRefOid <<<"$pr")
+  # Recorded at the start too, so a tick killed mid-turn still moves it back.
+  record_turn "$n" "$head"
+  turn_open="$n $head"
   if q -e --arg l "$LABEL" 'labelled($l)' <<<"$pr" >/dev/null; then
     # Both labels: a promotion stopped after the approval went on. If that
     # approval was pinned to the head this step validated, only the last call
@@ -1010,7 +1122,7 @@ while read -r pr; do
     continue  # CI still running on this head
   fi
   if [ "$(q "$others | parked | length" <<<"$pr")" -gt 0 ]; then
-    log "#$n declared ready but a check is waiting for approval (ACTION_REQUIRED); skipped"
+    log "#$n declared ready but requires action on $(q -r "$others | parked_check_names" <<<"$pr") (ACTION_REQUIRED); skipped"
     continue
   fi
   # Nothing failing is not the same as something passing: a head whose CI has
@@ -1063,6 +1175,9 @@ while read -r pr; do
       || log "#$n $LABEL could not be withdrawn; the next tick withdraws it"
   fi
 done <<<"$declared"
+[ -z "$turn_open" ] || record_turn $turn_open
+[ "$declared_deferred" -eq 0 ] \
+  || log "$declared_deferred declared draft(s) left for the next tick: ${SECONDS}s in, past PR_QUEUE_DECLARED_DEADLINE_SEC=$DECLARED_DEADLINE_SEC, so the approved PRs keep their time"
 
 # --- 1. tidy the slot -----------------------------------------------------------
 # Arms this script made: "<pr> <armed-at> <subject-key>" per line. An armed PR
@@ -1100,6 +1215,26 @@ arm_subject_issue() {  # <pr> <pr-json> -> legacy_signed or changed; fails when 
 }
 # Re-runs GitHub refused to start: "<pr> <head-sha>" per refused tick.
 RERUNS_FILE="$STATE_FILE.reruns"
+RETRIED_HEADS_FILE="$STATE_FILE.retried"
+record_retried_head() {  # <pr> <head>
+  local tmp
+  [ "$DRY_RUN" = "1" ] && return 0
+  mkdir -p "$(dirname "$RETRIED_HEADS_FILE")" || return 1
+  tmp="$RETRIED_HEADS_FILE.tmp.$$"
+  { [ ! -f "$RETRIED_HEADS_FILE" ] || awk -v n="$1" '$1 != n' "$RETRIED_HEADS_FILE"; echo "$1 $2"; } >"$tmp" \
+    && mv "$tmp" "$RETRIED_HEADS_FILE"
+}
+retried_head() {  # <pr> -> head-sha recorded when merge-retried was applied, or empty
+  [ -f "$RETRIED_HEADS_FILE" ] || return 0
+  awk -v n="$1" '$1 == n { h = $2 } END { if (h != "") print h }' "$RETRIED_HEADS_FILE"
+}
+clear_retried_head() {  # <pr>
+  local tmp
+  [ "$DRY_RUN" = "1" ] && return 0
+  [ -f "$RETRIED_HEADS_FILE" ] || return 0
+  tmp="$RETRIED_HEADS_FILE.tmp.$$"
+  awk -v n="$1" '$1 != n' "$RETRIED_HEADS_FILE" >"$tmp" && mv "$tmp" "$RETRIED_HEADS_FILE"
+}
 record_refused_rerun() {  # <pr> <head>
   [ "$DRY_RUN" = "1" ] && return 0
   mkdir -p "$(dirname "$RERUNS_FILE")" && echo "$1 $2" >>"$RERUNS_FILE"
@@ -1150,9 +1285,9 @@ armed_sensitive_reason() {
   case "$class" in
     delegable) ;;
     unreadable-manifest|unreadable-diff) echo "sensitivity check could not run ($why)"; return 0 ;;
-    reserved) echo "it touches $why, which stays hand-merge only"; return 0 ;;
-    unreviewed) echo "it touches a governance-sensitive surface ($why) outside two-family review, which only the operator merges"; return 0 ;;
-    *) echo "it touches a governance-sensitive surface ($why), which only the operator merges"; return 0 ;;
+    reserved) echo "it touches $why, which the queue never arms, so $(hand_lander)"; return 0 ;;
+    unreviewed) echo "it touches a governance-sensitive surface ($why) outside two-family review, so $(hand_lander)"; return 0 ;;
+    *) echo "it touches a governance-sensitive surface ($why), so $(hand_lander)"; return 0 ;;
   esac
   at=$(latest_label_time "$1") && [ -n "$at" ] \
     || { echo "it touches a governance-sensitive surface ($why) and its $LABEL label time could not be read"; return 0; }
@@ -1238,7 +1373,7 @@ while read -r pr; do
       *=MISSING*|*=PENDING*) hold_reason="a disarmed PR is waiting on a required check" ;;
     esac
   elif [ "$(q 'parked | length' <<<"$pr")" -gt 0 ]; then
-    reason="a check is waiting for approval (ACTION_REQUIRED)"
+    reason="requires action on $(q -r parked_check_names <<<"$pr") (ACTION_REQUIRED)"
   elif [ "$(jq -r .mergeStateStatus <<<"$pr")" != "BEHIND" ] \
        && [ "$(q 'failed | length' <<<"$pr")" -gt 0 ] \
        && [ "$(q 'pending | length' <<<"$pr")" -eq 0 ]; then
@@ -1458,39 +1593,39 @@ while read -r labelled_at n head; do
         fi
         tries=$(unreadable_ticks "queue-$n" "$head")
         if [ "$tries" -ge "$UNREADABLE_TICKS" ]; then
-          log "#$n queued, but $why ($tries times on ${head:0:8}); the operator merges it by hand; no longer holding the queue, trying the next PR"
-          notify "$n" sensitive-unreadable "$head" "not armed: $why across $tries checks, so governance sensitivity could not be verified and the operator merges it by hand (docs/dev/GOVERNANCE_SENSITIVITY.md). The queue has moved on to the next PR, and retries this check on later ticks."
+          log "#$n queued, but $why ($tries times on ${head:0:8}); $(hand_lander); no longer holding the queue, trying the next PR"
+          notify "$n" sensitive-unreadable "$head" "not armed: $why across $tries checks, so governance sensitivity could not be verified and $(hand_lander) (docs/dev/GOVERNANCE_SENSITIVITY.md). The queue has moved on to the next PR, and retries this check on later ticks."
           continue
         fi
         log "#$n queued, but $why ($tries of $UNREADABLE_TICKS on ${head:0:8}); nothing armed this tick"
         exit 0 ;;
       reserved)
-        log "#$n touches $why, which stays hand-merge only; the operator merges it by hand; skipped"
-        notify "$n" sensitive-reserved "$head" "not armed: this diff touches \`$why\`. The sensitivity manifest, its checker and its CI workflow stay hand-merge only, so the operator merges it by hand (docs/dev/GOVERNANCE_SENSITIVITY.md). The queue has moved on to the next PR."
+        log "#$n touches $why, which the queue never arms; $(hand_lander); skipped"
+        notify "$n" sensitive-reserved "$head" "not armed: this diff touches \`$why\`. The queue never arms a change to the sensitivity manifest, its checker or its CI workflow, so $(hand_lander) (docs/dev/GOVERNANCE_SENSITIVITY.md). The queue has moved on to the next PR."
         continue ;;
       unreviewed)
-        log "#$n touches a governance-sensitive surface ($why) outside two-family review; the operator merges it by hand; skipped"
-        notify "$n" sensitive-unreviewed "$head" "not armed: this diff touches a governance-sensitive surface (\`$why\`), and scripts/dev/review_policy.json on the base does not put any file in it under two-family review, so the operator merges it by hand (docs/dev/GOVERNANCE_SENSITIVITY.md). The queue has moved on to the next PR."
+        log "#$n touches a governance-sensitive surface ($why) outside two-family review; $(hand_lander); skipped"
+        notify "$n" sensitive-unreviewed "$head" "not armed: this diff touches a governance-sensitive surface (\`$why\`), and scripts/dev/review_policy.json on the base does not put any file in it under two-family review, so $(hand_lander) (docs/dev/GOVERNANCE_SENSITIVITY.md). The queue has moved on to the next PR."
         continue ;;
       *)
-        log "#$n touches a governance-sensitive surface ($why); the operator merges it by hand; skipped"
-        notify "$n" sensitive "$head" "not armed: this diff touches a governance-sensitive surface (\`$why\`, per scripts/dev/governance_sensitivity_manifest.tsv), so the operator merges it by hand (docs/SCOPE_AND_THREAT_MODEL.md). The queue has moved on to the next PR."
+        log "#$n touches a governance-sensitive surface ($why); $(hand_lander); skipped"
+        notify "$n" sensitive "$head" "not armed: this diff touches a governance-sensitive surface (\`$why\`, per scripts/dev/governance_sensitivity_manifest.tsv), so $(hand_lander) (docs/SCOPE_AND_THREAT_MODEL.md). The queue has moved on to the next PR."
         continue ;;
     esac
     if blocker=$(delegation_blocker "$pr" "$labelled_at"); then
       log "#$n touches a governance-sensitive surface ($why): ${blocker#*$'\t'}; skipped"
       case "${blocker%%$'\t'*}" in
         effect)
-          notify "$n" sensitive-no-effect "$head" "not armed: this diff touches a governance-sensitive surface (\`$why\`), and the PR body has no \`Expected effect:\` line. The queue lands such a PR only when the body states the expected effect on pause and verdict rates on one line starting \`Expected effect:\` (docs/dev/GOVERNANCE_SENSITIVITY.md). The 24-hour veto window runs from the \`$LABEL\` label; the queue has moved on to the next PR." ;;
+          notify "$n" sensitive-no-effect "$head" "not armed: this diff touches a governance-sensitive surface (\`$why\`), and the PR body has no \`Expected effect:\` line. The queue lands such a PR only when the body states the expected effect on pause and verdict rates on one line starting \`Expected effect:\` (docs/dev/GOVERNANCE_SENSITIVITY.md). The queue has moved on to the next PR." ;;
         window)
           # Keyed by the label time, so a renewed label gets a fresh notice.
-          notify "$n" "sensitive-veto-window-$labelled_at" "$head" "veto window open: this diff touches a governance-sensitive surface (\`$why\`). ${blocker#*$'\t'} (24 hours after the \`$LABEL\` label at $labelled_at). Removing \`$LABEL\` before then vetoes it; re-adding the label starts the 24 hours again. After that the queue arms it once its \`review\` check has passed on this head. Stated effect: $(expected_effect "$pr" | cut -c1-300)" ;;
+          notify "$n" "sensitive-veto-window-$labelled_at" "$head" "veto window open: this diff touches a governance-sensitive surface (\`$why\`). ${blocker#*$'\t'} ($VETO_WINDOW_MIN minutes after the \`$LABEL\` label at $labelled_at). Removing \`$LABEL\` before then vetoes it; re-adding the label starts the window again. After that the queue arms it once its \`review\` check has passed on this head.$(effect=$(expected_effect "$pr" | cut -c1-300) && [ -n "$effect" ] && printf ' Stated effect: %s' "$effect")" ;;
       esac
       continue
     fi
     if waived=$(review_waived "$n" "$head"); then
-      log "#$n touches a governance-sensitive surface ($why): $waived; the operator merges it by hand; skipped"
-      notify "$n" sensitive-waived "$head" "not armed: this diff touches a governance-sensitive surface (\`$why\`), and $waived. The queue lands such a PR only on two reviewing families, so the operator merges this one by hand (docs/dev/GOVERNANCE_SENSITIVITY.md). The queue has moved on to the next PR."
+      log "#$n touches a governance-sensitive surface ($why): $waived; waiting for two reviewing families; skipped"
+      notify "$n" sensitive-waived "$head" "not armed: this diff touches a governance-sensitive surface (\`$why\`), and $waived. The queue lands such a PR only once its \`review\` check shows two reviewing families on this head; it checks again on every tick and arms it then (docs/dev/GOVERNANCE_SENSITIVITY.md). The queue has moved on to the next PR."
       continue
     fi
     delegated=" review"
@@ -1525,8 +1660,9 @@ while read -r labelled_at n head; do
 
 
   if [ "$(q 'parked | length' <<<"$pr")" -gt 0 ]; then
-    log "#$n has a check waiting for approval (ACTION_REQUIRED); skipped"
-    notify "$n" parked "$head" "skipped: $(q -r 'parked | map(.name // .context) | unique | join(", ")' <<<"$pr") is waiting for approval (ACTION_REQUIRED). A re-run does not clear it; see the check's details."
+    parked_names=$(q -r parked_check_names <<<"$pr")
+    log "#$n requires action on $parked_names (ACTION_REQUIRED); skipped"
+    notify "$n" parked "$head" "skipped: $parked_names reported ACTION_REQUIRED. See the check details for the action needed on this head."
     # A missing second model family on a sensitive PR also reports review=ACTION_REQUIRED;
     # mirror step 0 by requesting shared-host review once unless explicitly held
     # or the per-PR review runs lookup itself failed this tick.
@@ -1541,12 +1677,33 @@ while read -r labelled_at n head; do
   fi
 
   failed=$(q 'failed | length' <<<"$pr")
-  if [ "$failed" -gt 0 ] && [ "$(jq -r .mergeStateStatus <<<"$pr")" != "BEHIND" ]; then
-    # A BEHIND PR is armed anyway: GitHub re-runs everything on the fresh base.
+  has_retried=0
+  if jq -e --arg l "$RETRIED_LABEL" 'any(.labels[]?; .name == $l)' <<<"$pr" >/dev/null; then
+    has_retried=1
+  fi
+  if [ "$has_retried" -eq 1 ]; then
+    prev_retried=$(retried_head "$n")
+    if [ -n "$prev_retried" ] && [ "$prev_retried" != "$head" ]; then
+      log "#$n: clearing stale $RETRIED_LABEL from prior head ${prev_retried:0:8}"
+      if act gh pr edit "$n" -R "$REPO" --remove-label "$RETRIED_LABEL"; then
+        clear_retried_head "$n"
+        has_retried=0
+      else
+        log "#$n: could not remove stale $RETRIED_LABEL; skipped"
+        continue
+      fi
+    elif [ -z "$prev_retried" ] && [ "$failed" -gt 0 ]; then
+      record_retried_head "$n" "$head" || log "#$n could not record retried head ($RETRIED_HEADS_FILE)"
+    fi
+  fi
+  if [ "$failed" -gt 0 ] && { [ "$(jq -r .mergeStateStatus <<<"$pr")" != "BEHIND" ] || [ "$has_retried" -eq 1 ]; }; then
+    # An unretried BEHIND PR is updated onto the fresh base first; once its
+    # retry is spent on this head (or an unrecorded pre-existing label) and
+    # checks still fail, base moves no longer re-update it.
     if [ "$(q 'pending | length' <<<"$pr")" -gt 0 ]; then
       continue  # its run is still going; failed jobs can be re-run once it ends
     fi
-    if jq -e --arg l "$RETRIED_LABEL" 'any(.labels[]?; .name == $l)' <<<"$pr" >/dev/null; then
+    if [ "$has_retried" -eq 1 ]; then
       if [ "$(refused_reruns "$n" "$head")" -ge "$RERUN_TRIES" ]; then
         log "#$n: GitHub would not re-run its failed checks on ${head:0:8}; skipped until $RETRIED_LABEL is removed"
         continue
@@ -1566,6 +1723,7 @@ while read -r labelled_at n head; do
     # Mark first: if the marker cannot be applied, re-running would repeat forever.
     act gh pr edit "$n" -R "$REPO" --add-label "$RETRIED_LABEL" \
       || { log "#$n could not apply $RETRIED_LABEL; not re-running"; continue; }
+    record_retried_head "$n" "$head" || log "#$n could not record retried head ($RETRIED_HEADS_FILE)"
     started=0
     for run in $runs; do
       if out=$(act gh run rerun "$run" --failed -R "$REPO" 2>&1); then
@@ -1587,6 +1745,7 @@ while read -r labelled_at n head; do
         log "#$n: no re-run started in $tries tries on ${head:0:8}; leaving $RETRIED_LABEL on"
         notify "$n" rerun-refused "$head" "skipped: GitHub would not re-run $(q -r 'failed | map(.name // .context) | unique | join(", ")' <<<"$pr") ($tries tries on this head). Re-run or fix it by hand, then remove the \`$RETRIED_LABEL\` label."
       elif act gh pr edit "$n" -R "$REPO" --remove-label "$RETRIED_LABEL"; then
+        clear_retried_head "$n" || true
         log "#$n: no re-run started; retry not spent ($tries of $RERUN_TRIES)"
       else
         log "#$n: no re-run started, and $RETRIED_LABEL could not be removed; remove it by hand to retry"
@@ -1595,6 +1754,11 @@ while read -r labelled_at n head; do
       log "#$n: $failed failing check(s); re-ran $started run(s) once"
     fi
     continue
+  elif [ "$failed" -eq 0 ] && [ "$has_retried" -eq 1 ] && [ "$(q 'pending | length' <<<"$pr")" -eq 0 ]; then
+    log "#$n: checks passed; clearing stale $RETRIED_LABEL"
+    act gh pr edit "$n" -R "$REPO" --remove-label "$RETRIED_LABEL" \
+      && { clear_retried_head "$n" || true; } \
+      || log "#$n: could not remove $RETRIED_LABEL; retried next tick"
   fi
 
   # A delegated sensitive PR needs `review` to have passed, stated here and
@@ -1670,12 +1834,12 @@ while read -r labelled_at n head; do
   fi
   # Likewise its stated effect: the gate read the snapshot's body, and an
   # edit since then that removed the line would otherwise go unseen.
-  if [ -n "$delegated" ] && ! expected_effect "$(jq -c --argjson n "$n" '.[] | select(.number == $n)' <<<"$live")" >/dev/null; then
+  if [ -n "$delegated" ] && [ "$REQUIRE_EFFECT" = "1" ] && ! expected_effect "$(jq -c --argjson n "$n" '.[] | select(.number == $n)' <<<"$live")" >/dev/null; then
     log "#$n lost its Expected effect: line since this tick began; not armed"
     continue
   fi
   # And a veto that was undone: removing and re-adding the label inside the
-  # tick leaves it present, but restarts the 24 hours. The window was judged
+  # tick leaves it present, but restarts any window. The window was judged
   # on the label time read earlier, so that time must still be the latest.
   if [ -n "$delegated" ]; then
     now_at=$(latest_label_time "$n") || now_at=""

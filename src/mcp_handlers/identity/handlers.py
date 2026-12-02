@@ -2340,11 +2340,13 @@ def _build_tool_mode_info(verbose: bool):
     tool_mode_info = None
     if verbose:
         try:
-            from src.tool_modes import TOOL_MODE, advertised_tool_names_full, get_tools_for_mode
+            from src.tool_mode_listing import effective_tool_mode
+            from src.tool_modes import advertised_tool_names_full, get_tools_for_mode
+            active_mode = effective_tool_mode()
             all_tools = advertised_tool_names_full()
-            mode_tools = get_tools_for_mode(TOOL_MODE)
+            mode_tools = get_tools_for_mode(active_mode)
             tool_mode_info = {
-                "current_mode": TOOL_MODE,
+                "current_mode": active_mode,
                 "visible_tools": len(mode_tools),
                 "total_tools": len(all_tools),
                 "available_modes": ["progressive", "full"],
@@ -3134,8 +3136,13 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     trajectory_signature = arguments.get("trajectory_signature")
     if trajectory_signature and isinstance(trajectory_signature, dict):
         try:
-            from src.trajectory_identity import TrajectorySignature, store_genesis_signature
-            sig = TrajectorySignature.from_dict(trajectory_signature)
+            from src.trajectory_identity import (
+                TrajectorySignature,
+                caller_signature_dict,
+                store_genesis_signature,
+            )
+            # Held to schema 1: a caller may not plant a server-schema genesis.
+            sig = TrajectorySignature.from_dict(caller_signature_dict(trajectory_signature))
             stored = await store_genesis_signature(agent_uuid, sig)
             if stored:
                 trajectory_result = {

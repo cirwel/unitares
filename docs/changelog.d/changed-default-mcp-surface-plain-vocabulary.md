@@ -1,1 +1,1 @@
-- Interface contract 2.8.0: Default progressive MCP descriptions, parameter briefs, check_working_state minimal, record_result default, and sync_state receipt replies use plain operational vocabulary; estimator diagnostics remain on standard/full tiers and describe_tool(lite=false).
+- Interface contract 2.11.0: Default progressive MCP descriptions, parameter briefs, check_working_state minimal, record_result default, and sync_state receipt replies use plain operational vocabulary; estimator diagnostics remain on standard/full tiers and describe_tool(lite=false).

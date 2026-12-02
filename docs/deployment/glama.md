@@ -83,7 +83,7 @@ the replacement schema removes that ineffective flag without changing ODE code.
 ## Build and validate locally
 
 ```sh
-docker build -f Dockerfile.glama -t unitares-glama:local .
+docker build -f docker/glama/Dockerfile -t unitares-glama:local .
 python3 scripts/ci/check_glama_bundle.py --image unitares-glama:local
 docker build -f docker/glama/Dockerfile.proxy-test -t unitares-glama:proxy-test .
 python3 scripts/ci/check_glama_proxy.py

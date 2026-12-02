@@ -38,7 +38,13 @@ _TRUSTED_INTERNAL_EXTRA_KEYS = frozenset({
 })
 
 
-def _raise_bounds_error(cls_name: str, field_name: str, reason: str) -> None:
+def _raise_bounds_error(
+    cls_name: str,
+    field_name: str,
+    reason: str,
+    *,
+    reason_code: str = "other_bounds",
+) -> None:
     """Raise a located ValidationError without echoing untrusted payload bytes."""
     raise ValidationError.from_exception_data(
         cls_name,
@@ -47,7 +53,11 @@ def _raise_bounds_error(cls_name: str, field_name: str, reason: str) -> None:
                 type=PydanticCustomError(
                     "metadata_bounds_exceeded",
                     "{field_name} exceeds metadata bounds ({reason})",
-                    {"field_name": field_name, "reason": reason},
+                    {
+                        "field_name": field_name,
+                        "reason": reason,
+                        "reason_code": reason_code,
+                    },
                 ),
                 loc=(field_name,),
                 input=None,
@@ -67,22 +77,34 @@ def _validate_bounded_text(
     if value is None:
         return
     if forbid_nul and "\x00" in value:
-        _raise_bounds_error(cls_name, field_name, "contains NUL byte")
+        _raise_bounds_error(
+            cls_name,
+            field_name,
+            "contains NUL byte",
+            reason_code="nul_byte",
+        )
     if len(value) > max_bytes:
         _raise_bounds_error(
             cls_name,
             field_name,
             f"character length {len(value)} exceeds max {max_bytes}",
+            reason_code="text_max_bytes",
         )
     try:
         encoded_len = len(value.encode("utf-8"))
     except UnicodeEncodeError:
-        _raise_bounds_error(cls_name, field_name, "contains lone surrogate")
+        _raise_bounds_error(
+            cls_name,
+            field_name,
+            "contains lone surrogate",
+            reason_code="surrogate",
+        )
     if encoded_len > max_bytes:
         _raise_bounds_error(
             cls_name,
             field_name,
             f"UTF-8 byte length {encoded_len} exceeds max {max_bytes}",
+            reason_code="text_max_bytes",
         )
 
 
@@ -100,6 +122,7 @@ def _validate_finite_float_list(
             cls_name,
             field_name,
             f"length {len(values)} exceeds max {max_items}",
+            reason_code="list_max_items",
         )
     for item in values:
         if isinstance(item, bool) or not isinstance(item, Real) or not math.isfinite(float(item)):
@@ -107,6 +130,7 @@ def _validate_finite_float_list(
                 cls_name,
                 field_name,
                 "contains non-finite or non-numeric float",
+                reason_code="non_finite_float",
             )
 
 
@@ -131,19 +155,35 @@ def _validate_scalar_leaf(
                 cls_name,
                 field_name,
                 f"string length {len(v)} exceeds max {METADATA_BAG_MAX_BYTES}",
+                reason_code="max_bytes",
             )
         return v
     if isinstance(v, Integral):
         iv = int(v)
         if abs(iv).bit_length() > METADATA_INT_MAX_BITS:
-            _raise_bounds_error(cls_name, field_name, "integer magnitude exceeds safe bound")
+            _raise_bounds_error(
+                cls_name,
+                field_name,
+                "integer magnitude exceeds safe bound",
+                reason_code="int_max_bits",
+            )
         return iv
     if isinstance(v, Real):
         fv = float(v)
         if not allow_non_finite_floats and not math.isfinite(fv):
-            _raise_bounds_error(cls_name, field_name, "contains non-finite float")
+            _raise_bounds_error(
+                cls_name,
+                field_name,
+                "contains non-finite float",
+                reason_code="non_finite_float",
+            )
         return fv
-    _raise_bounds_error(cls_name, field_name, f"unsupported value type {type(v).__name__}")
+    _raise_bounds_error(
+        cls_name,
+        field_name,
+        f"unsupported value type {type(v).__name__}",
+        reason_code="unsupported_type",
+    )
 
 
 def _validate_metadata_bag(
@@ -157,7 +197,12 @@ def _validate_metadata_bag(
     if value is None:
         return
     if not _is_container(value):
-        _raise_bounds_error(cls_name, field_name, "must be a JSON object or array")
+        _raise_bounds_error(
+            cls_name,
+            field_name,
+            "must be a JSON object or array",
+            reason_code="invalid_container",
+        )
 
     nodes = 1
     char_budget = 0
@@ -169,6 +214,7 @@ def _validate_metadata_bag(
                 cls_name,
                 field_name,
                 f"nesting depth exceeds max {METADATA_BAG_MAX_DEPTH}",
+                reason_code="max_depth",
             )
         if isinstance(current, Mapping):
             key_count = len(current)
@@ -177,6 +223,7 @@ def _validate_metadata_bag(
                     cls_name,
                     field_name,
                     f"mapping key count {key_count} exceeds max {METADATA_BAG_MAX_KEYS}",
+                    reason_code="max_keys",
                 )
             nodes += key_count
             if nodes > METADATA_BAG_MAX_NODES:
@@ -184,6 +231,7 @@ def _validate_metadata_bag(
                     cls_name,
                     field_name,
                     f"total items exceed max {METADATA_BAG_MAX_NODES}",
+                    reason_code="max_nodes",
                 )
             for k, v in current.items():
                 if not isinstance(k, str) or len(k) > METADATA_KEY_MAX_CHARS:
@@ -191,6 +239,7 @@ def _validate_metadata_bag(
                         cls_name,
                         field_name,
                         f"mapping keys must be strings of at most {METADATA_KEY_MAX_CHARS} chars",
+                        reason_code="key_max_chars",
                     )
                 char_budget += len(k)
                 if char_budget > METADATA_BAG_MAX_BYTES:
@@ -198,6 +247,7 @@ def _validate_metadata_bag(
                         cls_name,
                         field_name,
                         f"serialized size exceeds max {METADATA_BAG_MAX_BYTES}",
+                        reason_code="max_bytes",
                     )
                 if _is_container(v):
                     stack.append((v, depth + 1))
@@ -215,6 +265,7 @@ def _validate_metadata_bag(
                                 cls_name,
                                 field_name,
                                 f"serialized size exceeds max {METADATA_BAG_MAX_BYTES}",
+                                reason_code="max_bytes",
                             )
         else:
             item_count = len(current)
@@ -224,6 +275,7 @@ def _validate_metadata_bag(
                     cls_name,
                     field_name,
                     f"total items exceed max {METADATA_BAG_MAX_NODES}",
+                    reason_code="max_nodes",
                 )
             for v in current:
                 if _is_container(v):
@@ -242,6 +294,7 @@ def _validate_metadata_bag(
                                 cls_name,
                                 field_name,
                                 f"serialized size exceeds max {METADATA_BAG_MAX_BYTES}",
+                                reason_code="max_bytes",
                             )
 
     try:
@@ -253,13 +306,19 @@ def _validate_metadata_bag(
             default=lambda o: int(o) if isinstance(o, Integral) else float(o) if isinstance(o, Real) else (_ for _ in ()).throw(TypeError()),
         ).encode("utf-8")
     except (TypeError, ValueError, UnicodeEncodeError):
-        _raise_bounds_error(cls_name, field_name, "contains non-JSON-encodable value or surrogate")
+        _raise_bounds_error(
+            cls_name,
+            field_name,
+            "contains non-JSON-encodable value or surrogate",
+            reason_code="surrogate",
+        )
 
     if len(encoded) > METADATA_BAG_MAX_BYTES:
         _raise_bounds_error(
             cls_name,
             field_name,
             f"serialized size {len(encoded)} bytes exceeds max {METADATA_BAG_MAX_BYTES}",
+            reason_code="max_bytes",
         )
 
 
@@ -943,6 +1002,7 @@ class ProcessAgentUpdateParams(AgentIdentityMixin):
                 cls.__name__,
                 "__root__",
                 f"extra top-level key count {len(extra_keys)} exceeds max {EXTRA_PASSTHROUGH_MAX_KEYS}",
+                reason_code="extra_max_keys",
             )
         extra_map: dict[str, Any] = {}
         for key in extra_keys:
@@ -951,6 +1011,7 @@ class ProcessAgentUpdateParams(AgentIdentityMixin):
                     cls.__name__,
                     "__root__",
                     f"extra key must be a string of at most {METADATA_KEY_MAX_CHARS} chars",
+                    reason_code="key_max_chars",
                 )
             val = data[key]
             if _is_container(val):
@@ -1089,6 +1150,7 @@ class OutcomeEventParams(AgentIdentityMixin):
                 self.__class__.__name__,
                 "outcome_score",
                 "contains non-finite float",
+                reason_code="non_finite_float",
             )
         _validate_metadata_bag(
             self.detail,
@@ -1467,7 +1529,11 @@ class ConsultParams(AgentIdentityMixin):
         ...,
         min_length=1,
         max_length=32_000,
-        description="Question or material to send for advisory model help.",
+        description=(
+            "Question and all material for advisory model help. The host sees "
+            "only this text, not your files or local paths: paste the relevant "
+            "file contents or diff."
+        ),
     )
     model: Optional[str] = Field(
         None,

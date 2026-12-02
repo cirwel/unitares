@@ -75,7 +75,7 @@ full = [
 # cuda-toolkit, cudnn, nccl, nvshmem and triton unconditionally — no GPU check,
 # no opt-out. Measured on 3.12: `.[full]` resolved to 5.9 GB with it and 162 MB
 # without, 92% of the difference being NVIDIA wheels. The container already
-# made this call (requirements-docker.txt, "saves ~1.3 GB"); this aligns the pip
+# made this call (requirements/docker.txt, "saves ~1.3 GB"); this aligns the pip
 # paths with it. src/embeddings.py and src/reranker.py both degrade when it is
 # absent, so installing it is a choice about semantic search, not about whether
 # the server runs.
@@ -104,6 +104,9 @@ Documentation = "https://github.com/cirwel/unitares/blob/master/docs/README.md"
 Source = "https://github.com/cirwel/unitares"
 Issues = "https://github.com/cirwel/unitares/issues"
 Changelog = "https://github.com/cirwel/unitares/blob/master/docs/CHANGELOG.md"
+
+[project.scripts]
+unitares-trial = "src.trial_mcp:cli_main"
 
 # The repository intentionally has a Python package literally named `src`.
 # Implicit src-layout discovery flattens that package and omits governance_core,
