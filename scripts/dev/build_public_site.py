@@ -79,19 +79,30 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
 <meta name="theme-color" content="#15110D" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <title>{title}</title>
+<script>
+  try{{var i=localStorage.getItem('cirwel-impression');if(i==='dark'||i==='light')document.documentElement.setAttribute('data-theme',i);}}catch(e){{}}
+  document.documentElement.classList.add('js');
+</script>
 <style>
   /* The CIRWEL house register, as cirwel.org sets it: cream and oxblood by
      day, bistre and verdigris by night, hairlines instead of cards. Tokens are
      copied from cirwel-site's tailwind.config.mjs; system serifs stand in for
      Bodoni Moda and EB Garamond because this page ships no webfonts. */
   :root{{--bg:245 241 232;--line:201 192 174;--ink:26 22 18;--dim:92 84 74;--acc:122 31 31;color-scheme:light}}
-  @media (prefers-color-scheme: dark){{:root{{--bg:21 17 13;--line:85 74 60;--ink:219 210 191;--dim:168 159 144;--acc:127 175 162;color-scheme:dark}}}}
+  @media (prefers-color-scheme: dark){{:root:not([data-theme="light"]){{--bg:21 17 13;--line:85 74 60;--ink:219 210 191;--dim:168 159 144;--acc:127 175 162;color-scheme:dark}}}}
+  :root[data-theme="dark"]{{--bg:21 17 13;--line:85 74 60;--ink:219 210 191;--dim:168 159 144;--acc:127 175 162;color-scheme:dark}}
   *{{box-sizing:border-box}}
   body{{margin:0;background:rgb(var(--bg));color:rgb(var(--ink));font:17px/1.6 Georgia,"Times New Roman",serif}}
   header{{position:sticky;top:0;z-index:5;background:rgb(var(--bg) / .94);backdrop-filter:blur(4px);border-bottom:1px solid rgb(var(--line));padding:14px 22px;display:flex;gap:22px;align-items:baseline;flex-wrap:wrap}}
   header .brand,header a.brand{{font-family:Didot,"Bodoni MT",Georgia,serif;font-weight:700;font-variant-caps:all-small-caps;letter-spacing:.08em;font-size:19px;color:rgb(var(--ink));text-decoration:none}}
-  header nav a{{color:rgb(var(--dim));text-decoration:none;margin-right:16px;font:500 12.5px/1 ui-monospace,"JetBrains Mono",Menlo,monospace;letter-spacing:.14em;text-transform:uppercase}}
+  header nav{{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:baseline}}
+  header nav a{{color:rgb(var(--dim));text-decoration:none;font:500 12.5px/1 ui-monospace,"JetBrains Mono",Menlo,monospace;letter-spacing:.14em;text-transform:uppercase}}
   header nav a.active,header nav a:hover{{color:rgb(var(--acc))}}
+  .impression{{display:none;margin-left:auto;align-items:center;gap:.42em;cursor:pointer;background:none;border:0;padding:0;color:rgb(var(--dim));font:500 12px/1 ui-monospace,"JetBrains Mono",Menlo,monospace;letter-spacing:.12em;text-transform:uppercase}}
+  .js .impression{{display:inline-flex}}
+  .impression:hover{{color:rgb(var(--acc))}}
+  .impression:focus-visible{{outline:2px solid rgb(var(--acc));outline-offset:3px}}
+  .impression [data-impression-state]{{min-width:4.2ch;text-align:left}}
   main{{max-width:880px;margin:0 auto;padding:36px 22px 90px}}
   h1,h2,h3{{font-family:Didot,"Bodoni MT",Georgia,serif;font-weight:600;line-height:1.15;letter-spacing:-.01em}}
   h1{{font-size:38px;margin:0 0 14px}} h2{{font-size:26px;margin-top:44px;border-bottom:1px solid rgb(var(--line));padding-bottom:8px;scroll-margin-top:80px}} h3{{font-size:20px;margin-top:28px}}
@@ -115,6 +126,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
   hr{{border:0;border-top:1px solid rgb(var(--line));margin:28px 0}}
   footer{{max-width:880px;margin:0 auto;padding:18px 22px 50px;color:rgb(var(--dim));font:400 12.5px/1.6 ui-monospace,"JetBrains Mono",Menlo,monospace;letter-spacing:.04em;border-top:1px solid rgb(var(--line))}}
   @media (max-width:560px){{.hero-actions a{{width:100%;justify-content:center}} h1{{font-size:30px}}}}
+  @media print{{:root,:root[data-theme="dark"]{{--bg:255 255 255;--line:170 170 170;--ink:26 22 18;--dim:92 84 74;--acc:122 31 31;color-scheme:light}} .impression{{display:none!important}}}}
 </style>
 </head>
 <body>
@@ -129,6 +141,18 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     <a href="https://cirwel.org">cirwel.org ↗</a>
     <a href="{repo}">Repo ↗</a>
   </nav>
+  <button id="impression" type="button" class="impression" aria-label="Theme: automatic">
+    <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+      <circle cx="8" cy="8" r="6.6" fill="none" stroke="currentColor" stroke-width="1"/>
+      <path d="M 8 1.4 A 6.6 6.6 0 0 1 8 14.6 Z" fill="currentColor"/>
+      <g stroke="currentColor" stroke-width="0.6" opacity="0.85">
+        <line x1="3.2" y1="5.4" x2="6.4" y2="5.4"/>
+        <line x1="2.2" y1="8" x2="6.4" y2="8"/>
+        <line x1="3.2" y1="10.6" x2="6.4" y2="10.6"/>
+      </g>
+    </svg>
+    <span data-impression-state>Auto</span>
+  </button>
 </header>
 <main>
 {body}
@@ -137,6 +161,29 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
   Generated from <code>{source_path}</code> — repository markdown is the source of truth.
   Edit there, not here. <a href="{blob}">View source</a>.
 </footer>
+<script>
+(function(){{
+  var btn=document.getElementById('impression');
+  if(!btn)return;
+  var text=btn.querySelector('[data-impression-state]');
+  var order=['auto','light','dark'];
+  var attr={{auto:null,light:'light',dark:'dark'}};
+  var says={{auto:'Theme follows your system. Switch to light.',light:'Theme: light. Switch to dark.',dark:'Theme: dark. Switch to automatic.'}};
+  var state='auto';
+  try{{var s=localStorage.getItem('cirwel-impression');if(s==='light'||s==='dark')state=s;}}catch(e){{}}
+  function apply(){{
+    var v=attr[state];
+    if(v)document.documentElement.setAttribute('data-theme',v);
+    else document.documentElement.removeAttribute('data-theme');
+    if(text)text.textContent=state.charAt(0).toUpperCase()+state.slice(1);
+    btn.setAttribute('aria-label',says[state]);
+    btn.setAttribute('title',says[state]);
+    try{{if(v)localStorage.setItem('cirwel-impression',v);else localStorage.removeItem('cirwel-impression');}}catch(e){{}}
+  }}
+  apply();
+  btn.addEventListener('click',function(){{state=order[(order.indexOf(state)+1)%order.length];apply();}});
+}})();
+</script>
 </body>
 </html>
 """

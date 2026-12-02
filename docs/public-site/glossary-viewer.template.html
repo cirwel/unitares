@@ -8,70 +8,121 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#0e1116">
+<meta name="theme-color" content="#F5F1E8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#15110D" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <title>UNITARES Glossary — Viewer</title>
+<script>
+  try{var i=localStorage.getItem('cirwel-impression');if(i==='dark'||i==='light')document.documentElement.setAttribute('data-theme',i);}catch(e){}
+  document.documentElement.classList.add('js');
+</script>
 <style>
+  /* The CIRWEL house register, matching PAGE_TEMPLATE in build_public_site.py:
+     cream and oxblood by day, bistre and verdigris by night, hairlines instead
+     of rounded cards. Semantic FEP status badges stay desaturated and ruled so
+     they carry state without importing a second palette. */
   :root{
-    --bg:#0e1116; --panel:#161b22; --panel2:#1c232c; --line:#2a313c;
-    --ink:#e6edf3; --dim:#8b949e; --acc:#58a6ff;
-    --earned:#3fb950; --lens:#d29922; --cand:#6e7681; --false:#f85149;
+    --bg:245 241 232; --line:201 192 174; --ink:26 22 18; --dim:92 84 74; --acc:122 31 31;
+    --earned:#2E5B3E; --lens:#7A5410; --cand:#5C544A; --false:#7A1F1F;
+    color-scheme:light;
+  }
+  @media (prefers-color-scheme: dark){
+    :root:not([data-theme="light"]){
+      --bg:21 17 13; --line:85 74 60; --ink:219 210 191; --dim:168 159 144; --acc:127 175 162;
+      --earned:#7FAFA2; --lens:#D4A95B; --cand:#A89F90; --false:#D47A6A;
+      color-scheme:dark;
+    }
+  }
+  :root[data-theme="dark"]{
+    --bg:21 17 13; --line:85 74 60; --ink:219 210 191; --dim:168 159 144; --acc:127 175 162;
+    --earned:#7FAFA2; --lens:#D4A95B; --cand:#A89F90; --false:#D47A6A;
+    color-scheme:dark;
   }
   *{box-sizing:border-box}
-  body{margin:0;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:var(--bg);color:var(--ink)}
-  header.site{position:sticky;top:0;z-index:10;background:#0e1116ee;backdrop-filter:blur(6px);border-bottom:1px solid var(--line);padding:14px 22px}
-  header.site .brand,header.site a.brand{font-weight:650;letter-spacing:.01em;margin-right:18px;color:var(--ink);text-decoration:none}
-  header.site nav{display:inline}
-  header.site nav a{color:var(--dim);text-decoration:none;margin-right:14px;font-size:14px}
-  header.site nav a.active,header.site nav a:hover{color:var(--ink)}
-  .controls{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px;align-items:center}
-  input[type=search]{flex:1;min-width:200px;background:var(--panel2);border:1px solid var(--line);color:var(--ink);padding:8px 12px;border-radius:8px;font-size:13px}
-  .chip{cursor:pointer;border:1px solid var(--line);background:var(--panel);color:var(--dim);padding:5px 11px;border-radius:999px;font-size:12px;user-select:none}
-  .chip.on{color:var(--ink);border-color:var(--acc);background:#1f2a3a}
-  main{max-width:1100px;margin:0 auto;padding:20px 22px 80px}
-  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:14px}
-  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
-  .card h3{margin:0 0 2px;font-size:15px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
-  .typebadge{font-size:10px;text-transform:uppercase;letter-spacing:.6px;color:var(--dim);border:1px solid var(--line);border-radius:5px;padding:1px 6px;margin-left:8px;vertical-align:middle}
-  .sense{border-top:1px dashed var(--line);padding-top:9px;margin-top:9px}
+  body{margin:0;background:rgb(var(--bg));color:rgb(var(--ink));font:16px/1.55 Georgia,"Times New Roman",serif}
+  a{color:inherit;text-decoration:underline;text-decoration-color:rgb(var(--acc) / .4);text-underline-offset:.2em}
+  a:hover{text-decoration-color:rgb(var(--acc))}
+  a:focus-visible,button:focus-visible,input:focus-visible{outline:2px solid rgb(var(--acc));outline-offset:3px}
+  header.site{position:sticky;top:0;z-index:10;background:rgb(var(--bg) / .94);backdrop-filter:blur(4px);border-bottom:1px solid rgb(var(--line));padding:14px 22px}
+  .site-bar{display:flex;gap:22px;align-items:baseline;flex-wrap:wrap}
+  header.site .brand,header.site a.brand{font-family:Didot,"Bodoni MT",Georgia,serif;font-weight:700;font-variant-caps:all-small-caps;letter-spacing:.08em;font-size:19px;color:rgb(var(--ink));text-decoration:none}
+  header.site nav{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:baseline}
+  header.site nav a{color:rgb(var(--dim));text-decoration:none;font:500 12.5px/1 ui-monospace,"JetBrains Mono",Menlo,monospace;letter-spacing:.14em;text-transform:uppercase}
+  header.site nav a.active,header.site nav a:hover{color:rgb(var(--acc))}
+  .impression{display:none;margin-left:auto;align-items:center;gap:.42em;cursor:pointer;background:none;border:0;padding:0;color:rgb(var(--dim));font:500 12px/1 ui-monospace,"JetBrains Mono",Menlo,monospace;letter-spacing:.12em;text-transform:uppercase}
+  .js .impression{display:inline-flex}
+  .impression:hover{color:rgb(var(--acc))}
+  .impression [data-impression-state]{min-width:4.2ch;text-align:left}
+  .controls{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;align-items:center}
+  input[type=search]{flex:1;min-width:200px;background:transparent;border:1px solid rgb(var(--line));color:rgb(var(--ink));padding:7px 10px;border-radius:0;font:400 14px/1.4 Georgia,"Times New Roman",serif}
+  input[type=search]::placeholder{color:rgb(var(--dim))}
+  input[type=search]:focus{border-color:rgb(var(--acc))}
+  .chip{appearance:none;cursor:pointer;border:1px solid rgb(var(--line));background:transparent;color:rgb(var(--dim));padding:6px 11px;border-radius:0;font:500 11.5px/1 ui-monospace,"JetBrains Mono",Menlo,monospace;letter-spacing:.1em;text-transform:uppercase;user-select:none}
+  .chip:hover{border-color:rgb(var(--acc));color:rgb(var(--acc))}
+  .chip.on{color:rgb(var(--bg));border-color:rgb(var(--acc));background:rgb(var(--acc))}
+  main{max-width:1100px;margin:0 auto;padding:24px 22px 80px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:16px}
+  .card{background:transparent;border:1px solid rgb(var(--line));border-top:2px solid rgb(var(--ink) / .55);border-radius:0;padding:14px 16px}
+  .card h3{margin:0 0 4px;font-size:18px;font-family:Didot,"Bodoni MT",Georgia,serif;font-weight:600;line-height:1.2}
+  .typebadge{font:500 10px/1 ui-monospace,"JetBrains Mono",Menlo,monospace;text-transform:uppercase;letter-spacing:.1em;color:rgb(var(--dim));border:1px solid rgb(var(--line));padding:2px 6px;margin-left:8px;vertical-align:middle}
+  .sense{border-top:1px dashed rgb(var(--line));padding-top:9px;margin-top:9px}
   .sense:first-of-type{border-top:0;margin-top:6px}
-  .sname{font-family:ui-monospace,monospace;font-size:12.5px;color:var(--acc)}
-  .q{color:var(--ink);margin:2px 0}
-  .src{color:var(--dim);font-size:11.5px}
-  .status{font-size:10.5px;padding:1px 7px;border-radius:5px;font-weight:600;white-space:nowrap}
-  .status.earned{color:#06240f;background:var(--earned)} .status.lens{color:#241a00;background:var(--lens)}
-  .status.cand{color:#0c0f14;background:var(--cand)} .status.false{color:#2b0707;background:var(--false)}
-  .sectitle{grid-column:1/-1;margin:22px 0 2px;font-size:12px;text-transform:uppercase;letter-spacing:1px;color:var(--dim)}
+  .sname{font-family:ui-monospace,"JetBrains Mono",Menlo,monospace;font-size:12.5px;color:rgb(var(--acc))}
+  .q{color:rgb(var(--ink));margin:3px 0;font-size:15px}
+  .src{color:rgb(var(--dim));font:400 12px/1.4 ui-monospace,"JetBrains Mono",Menlo,monospace}
+  .status{display:inline-block;font:500 10.5px/1.2 ui-monospace,"JetBrains Mono",Menlo,monospace;letter-spacing:.04em;padding:2px 6px;border:1px solid currentColor;background:transparent;white-space:nowrap}
+  .status.earned{color:var(--earned)} .status.lens{color:var(--lens)}
+  .status.cand{color:var(--cand)} .status.false{color:var(--false)}
+  .sectitle{grid-column:1/-1;margin:26px 0 4px;padding-bottom:6px;border-bottom:1px solid rgb(var(--line));font:600 22px/1.2 Didot,"Bodoni MT",Georgia,serif;color:rgb(var(--ink))}
   .tablewrap{grid-column:1/-1;overflow-x:auto}
-  table.rosetta{width:100%;border-collapse:collapse;font-size:12.5px;background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden}
-  table.rosetta th,table.rosetta td{text-align:left;padding:9px 11px;border-bottom:1px solid var(--line);vertical-align:top}
-  table.rosetta th{color:var(--dim);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.5px}
+  table.rosetta{width:100%;border-collapse:collapse;font-size:14.5px;background:transparent;border-top:2px solid rgb(var(--ink) / .55);border-bottom:1px solid rgb(var(--line))}
+  table.rosetta th,table.rosetta td{text-align:left;padding:9px 12px 9px 0;border-bottom:1px solid rgb(var(--line));vertical-align:top}
+  table.rosetta th{color:rgb(var(--dim));font:500 11.5px/1.4 ui-monospace,"JetBrains Mono",Menlo,monospace;text-transform:uppercase;letter-spacing:.12em}
   table.rosetta tr:last-child td{border-bottom:0}
-  .legend{display:flex;gap:14px;flex-wrap:wrap;margin-top:10px;font-size:11.5px;color:var(--dim)}
-  .legend span b{font-weight:600}
+  .legend{display:flex;gap:10px 12px;flex-wrap:wrap;align-items:center;margin-top:10px;font:400 11.5px/1.4 ui-monospace,"JetBrains Mono",Menlo,monospace;color:rgb(var(--dim))}
+  .legend span b{font-weight:600;color:rgb(var(--ink))}
   .hidden{display:none}
-  footer{max-width:1100px;margin:0 auto;padding:0 22px 40px;color:var(--dim);font-size:11.5px;border-top:1px solid var(--line)}
+  footer{max-width:1100px;margin:0 auto;padding:18px 22px 44px;color:rgb(var(--dim));font:400 12.5px/1.6 ui-monospace,"JetBrains Mono",Menlo,monospace;letter-spacing:.04em;border-top:1px solid rgb(var(--line))}
+  footer code{font-family:inherit;color:rgb(var(--ink))}
+  @media print{
+    :root,:root[data-theme="dark"]{--bg:255 255 255;--line:170 170 170;--ink:26 22 18;--dim:92 84 74;--acc:122 31 31;--earned:#2E5B3E;--lens:#7A5410;--cand:#5C544A;--false:#7A1F1F;color-scheme:light}
+    .controls,.impression{display:none!important}
+  }
 </style>
 </head>
 <body>
 <header class="site">
-  <a class="brand" href="https://cirwel.org">UNITARES</a>
-  <nav>
-    <a href="index.html">Artifacts</a>
-    <a href="demo.html">Demo</a>
-    <a href="glossary.html">Glossary</a>
-    <a href="glossary-viewer.html" class="active">Viewer</a>
-    <a href="drift-audit.html">Drift audit</a>
-    <a href="https://cirwel.org">cirwel.org ↗</a>
-    <a href="__REPO_URL__">Repo ↗</a>
-  </nav>
+  <div class="site-bar">
+    <a class="brand" href="https://cirwel.org">UNITARES</a>
+    <nav>
+      <a href="index.html">Artifacts</a>
+      <a href="demo.html">Demo</a>
+      <a href="glossary.html">Glossary</a>
+      <a href="glossary-viewer.html" class="active">Viewer</a>
+      <a href="drift-audit.html">Drift audit</a>
+      <a href="https://cirwel.org">cirwel.org ↗</a>
+      <a href="__REPO_URL__">Repo ↗</a>
+    </nav>
+    <button id="impression" type="button" class="impression" aria-label="Theme: automatic">
+      <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+        <circle cx="8" cy="8" r="6.6" fill="none" stroke="currentColor" stroke-width="1"/>
+        <path d="M 8 1.4 A 6.6 6.6 0 0 1 8 14.6 Z" fill="currentColor"/>
+        <g stroke="currentColor" stroke-width="0.6" opacity="0.85">
+          <line x1="3.2" y1="5.4" x2="6.4" y2="5.4"/>
+          <line x1="2.2" y1="8" x2="6.4" y2="8"/>
+          <line x1="3.2" y1="10.6" x2="6.4" y2="10.6"/>
+        </g>
+      </svg>
+      <span data-impression-state>Auto</span>
+    </button>
+  </div>
   <div class="controls">
     <input id="q" type="search" placeholder="Search term, question, or source…" autocomplete="off">
-    <span class="chip on" data-f="all">All</span>
-    <span class="chip" data-f="homonym">Homonyms</span>
-    <span class="chip" data-f="single">Single-sense</span>
-    <span class="chip" data-f="rosetta">Rosetta</span>
-    <span class="chip" data-f="gap">Open gaps</span>
+    <button type="button" class="chip on" data-f="all" aria-pressed="true">All</button>
+    <button type="button" class="chip" data-f="homonym" aria-pressed="false">Homonyms</button>
+    <button type="button" class="chip" data-f="single" aria-pressed="false">Single-sense</button>
+    <button type="button" class="chip" data-f="rosetta" aria-pressed="false">Rosetta</button>
+    <button type="button" class="chip" data-f="gap" aria-pressed="false">Open gaps</button>
   </div>
   <div class="legend">
     <span><b>fep status:</b></span>
@@ -84,9 +135,30 @@
 <footer>
   Generated from <code>docs/ontology/glossary.md</code> at build time — the
   markdown is the source of truth; this page holds no data of its own.
-  <a href="__REPO_URL__/blob/master/docs/ontology/glossary.md" style="color:var(--acc)">View source</a>.
+  <a href="__REPO_URL__/blob/master/docs/ontology/glossary.md">View source</a>.
 </footer>
 <script>
+(function(){
+  var btn=document.getElementById('impression');
+  if(!btn)return;
+  var text=btn.querySelector('[data-impression-state]');
+  var order=['auto','light','dark'];
+  var attr={auto:null,light:'light',dark:'dark'};
+  var says={auto:'Theme follows your system. Switch to light.',light:'Theme: light. Switch to dark.',dark:'Theme: dark. Switch to automatic.'};
+  var state='auto';
+  try{var s=localStorage.getItem('cirwel-impression');if(s==='light'||s==='dark')state=s;}catch(e){}
+  function apply(){
+    var v=attr[state];
+    if(v)document.documentElement.setAttribute('data-theme',v);
+    else document.documentElement.removeAttribute('data-theme');
+    if(text)text.textContent=state.charAt(0).toUpperCase()+state.slice(1);
+    btn.setAttribute('aria-label',says[state]);
+    btn.setAttribute('title',says[state]);
+    try{if(v)localStorage.setItem('cirwel-impression',v);else localStorage.removeItem('cirwel-impression');}catch(e){}
+  }
+  apply();
+  btn.addEventListener('click',function(){state=order[(order.indexOf(state)+1)%order.length];apply();});
+})();
 const DATA=__GLOSSARY_DATA_JSON__;
 const grid=document.getElementById("grid"), qbox=document.getElementById("q");
 let filter="all", query="";
@@ -137,8 +209,8 @@ function render(){
   if(query){document.querySelectorAll('[data-section="rosetta"]').forEach(e=>e.classList.add("hidden"));}
 }
 document.querySelectorAll(".chip").forEach(ch=>ch.onclick=()=>{
-  document.querySelectorAll(".chip").forEach(c=>c.classList.remove("on"));
-  ch.classList.add("on"); filter=ch.dataset.f; render();
+  document.querySelectorAll(".chip").forEach(c=>{c.classList.remove("on");c.setAttribute("aria-pressed","false");});
+  ch.classList.add("on"); ch.setAttribute("aria-pressed","true"); filter=ch.dataset.f; render();
 });
 qbox.oninput=()=>{query=qbox.value.trim().toLowerCase();render();};
 render();

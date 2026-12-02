@@ -313,6 +313,20 @@ def test_build_generates_viewer_from_glossary_markdown(tmp_path):
     glossary = (tmp_path / "glossary.html").read_text(encoding="utf-8")
     assert 'href="glossary-viewer.html"' in glossary
 
+    # Viewer and generated pages share the CIRWEL house register (light cream +
+    # oxblood, dark bistre + verdigris) and the shared cirwel-impression toggle,
+    # rather than the retired GitHub-dark blue palette.
+    for page_name in ("index.html", "demo.html", "glossary.html", "glossary-viewer.html"):
+        html_doc = (tmp_path / page_name).read_text(encoding="utf-8")
+        assert "245 241 232" in html_doc, page_name
+        assert "122 31 31" in html_doc, page_name
+        assert "21 17 13" in html_doc, page_name
+        assert "127 175 162" in html_doc, page_name
+        assert 'id="impression"' in html_doc, page_name
+        assert "cirwel-impression" in html_doc, page_name
+    assert "#0e1116" not in viewer
+    assert "#58a6ff" not in viewer
+
 
 def test_build_writes_normalized_cname(tmp_path):
     build(tmp_path, " docs.example.org ")
