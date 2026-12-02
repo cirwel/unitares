@@ -149,12 +149,14 @@ class _Transaction:
         raw_txn: Any,
         loop: asyncio.AbstractEventLoop,
         *,
+        owner_conn: Any | None = None,
         dispatch_lock: threading.RLock | threading.Lock | None = None,
         is_accepting: Any | None = None,
         inflight: set[tuple[concurrent.futures.Future[Any], Any]] | None = None,
     ):
         self._raw = raw_txn
         self._loop = loop
+        self._owner_conn = owner_conn
         self._dispatch_kwargs = {
             "dispatch_lock": dispatch_lock,
             "is_accepting": is_accepting,
@@ -167,11 +169,18 @@ class _Transaction:
         )
 
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> Any:
-        return await _await_on_loop(
-            lambda: self._raw.__aexit__(exc_type, exc_val, exc_tb),
-            self._loop,
-            **self._dispatch_kwargs,
-        )
+        if exc_type is not None and self._owner_conn is not None:
+            self._owner_conn._txn_rollback_seq += 1
+        try:
+            return await _await_on_loop(
+                lambda: self._raw.__aexit__(exc_type, exc_val, exc_tb),
+                self._loop,
+                **self._dispatch_kwargs,
+            )
+        except BaseException:
+            if self._owner_conn is not None:
+                self._owner_conn._txn_rollback_seq += 1
+            raise
 
     async def start(self) -> Any:
         return await _await_on_loop(
@@ -184,6 +193,8 @@ class _Transaction:
         )
 
     async def rollback(self) -> Any:
+        if self._owner_conn is not None:
+            self._owner_conn._txn_rollback_seq += 1
         return await _await_on_loop(
             lambda: self._raw.rollback(), self._loop, **self._dispatch_kwargs
         )
@@ -203,6 +214,7 @@ class _Connection:
     ):
         self._raw = raw_conn
         self._loop = loop
+        self._txn_rollback_seq: int = 0
         self._dispatch_kwargs = {
             "dispatch_lock": dispatch_lock,
             "is_accepting": is_accepting,
@@ -251,6 +263,7 @@ class _Connection:
         return _Transaction(
             self._raw.transaction(*args, **kwargs),
             self._loop,
+            owner_conn=self,
             **self._dispatch_kwargs,
         )
 
@@ -609,8 +622,15 @@ class ExecutorPool:
 
     @property
     def _closed(self) -> Any:
-        # Mirror asyncpg's internal `_closed` attribute. dialectic_db.py:55
-        # reads this to test pool liveness.
+        # DialecticDB._pool_is_alive reads this to decide whether its cached
+        # pool reference is still usable. The wrapper stops dispatching as
+        # soon as close() begins or the executor loop exits, while asyncpg
+        # sets its own `_closed` only when its close() finishes. A close that
+        # times out (the backend then orphans this pool and creates another)
+        # never reaches that point, so the raw flag alone would call a pool
+        # that refuses every operation alive.
+        if getattr(self, "_closed_flag", False) or getattr(self, "_closing", False):
+            return True
         return self._raw_pool._closed
 
     def get_size(self) -> Any:
@@ -659,6 +679,7 @@ class ExecutorPool:
         # does NOT propagate across run_coroutine_threadsafe), then
         # force-stop and abandon. Daemon thread dies with process.
         _to_reraise: BaseException | None = None
+        _clean_close = False
         try:
             await asyncio.wait_for(
                 _await_on_loop(
@@ -668,24 +689,31 @@ class ExecutorPool:
                 ),
                 timeout=CLOSE_TIMEOUT_SECONDS,
             )
+            _clean_close = True
         except asyncio.TimeoutError:
             logger.warning(
                 "ExecutorPool.close() timed out — executor loop "
-                "wedged; cancelling orphan task and abandoning thread."
+                "wedged or connections busy; terminating raw pool and cancelling orphan tasks."
             )
             self._cancel_orphan_tasks_on_executor_loop()
+            self._terminate_raw_pool_on_executor_loop()
         except BaseException as e:
             # BaseException (CancelledError, KeyboardInterrupt,
             # GeneratorExit, Exception subclasses) must NOT bypass
-            # teardown — the loop thread would keep running. Log,
-            # capture, and fall through to finally. Re-raise after
-            # teardown so callers still see cancellation/Ctrl-C.
+            # teardown — the loop thread would keep running and checked-out
+            # connections would retain session-scoped advisory locks. Log,
+            # terminate raw sockets, capture, and fall through to finally.
             logger.warning(
                 f"ExecutorPool.close() interrupted: "
                 f"{type(e).__name__}: {e}"
             )
+            self._cancel_orphan_tasks_on_executor_loop()
+            self._terminate_raw_pool_on_executor_loop()
             _to_reraise = e
         finally:
+            if not _clean_close:
+                # Defensive guard if exited try without setting _clean_close.
+                pass
             with self._dispatch_lock:
                 self._loop_accepting = False
             try:
@@ -732,3 +760,31 @@ class ExecutorPool:
             self._loop.call_soon_threadsafe(_cancel_all)
         except Exception:
             pass
+
+    def _terminate_raw_pool_on_executor_loop(self) -> None:
+        """Forcibly close all raw asyncpg pool connections before stopping the loop.
+
+        When ``_raw_pool.close()`` times out or is cancelled, checked-out
+        connections would otherwise remain open at the OS socket layer until GC,
+        leaving PostgreSQL backends alive and holding session-scoped
+        ``pg_advisory_lock`` locks indefinitely. Scheduling ``terminate()`` on
+        ``self._loop`` before ``self._loop.stop()`` aborts every transport in
+        FIFO order on the loop that owns them.
+        """
+        terminate = getattr(self._raw_pool, "terminate", None)
+        if not callable(terminate):
+            return
+
+        def _do_terminate():
+            try:
+                terminate()
+            except Exception:
+                pass
+
+        try:
+            if self._loop.is_running():
+                self._loop.call_soon_threadsafe(_do_terminate)
+            else:
+                _do_terminate()
+        except Exception:
+            _do_terminate()

@@ -1,0 +1,1 @@
+- Interface contract 2.7.0: a `consult` failure from a host that finished without a usable answer (`needs_input`, `declined`, or a malformed answer envelope) carries a closed `hint` and fixed recovery guidance instead of "retry when it is ready", and `consult` and `delegate_inference` now say a host sees only the brief, not the caller's files.

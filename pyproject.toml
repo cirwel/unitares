@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "governance-mcp"
-version = "4.0.0"
+version = "4.1.0"
 description = "UNITARES single-operator federation kernel: agent identity, claims and evidence, review, outcomes, and reconstruction over MCP"
 readme = "README.md"
 license = "Apache-2.0"
@@ -104,6 +104,9 @@ Documentation = "https://github.com/cirwel/unitares/blob/master/docs/README.md"
 Source = "https://github.com/cirwel/unitares"
 Issues = "https://github.com/cirwel/unitares/issues"
 Changelog = "https://github.com/cirwel/unitares/blob/master/docs/CHANGELOG.md"
+
+[project.scripts]
+unitares-trial = "src.trial_mcp:cli_main"
 
 # The repository intentionally has a Python package literally named `src`.
 # Implicit src-layout discovery flattens that package and omits governance_core,

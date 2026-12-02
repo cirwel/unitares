@@ -119,15 +119,15 @@ structural snapshots**; current capabilities and setup are described in
 
 | Surface | Recorded size |
 |---|---|
-| Complete tool registry | **43 registered tools**, plus 8 workflow aliases; 8 routers over 52 actions and a 70-entry legacy alias table |
+| Complete tool registry | **43 registered tools**, plus 8 workflow aliases; 8 routers over 52 actions and 1 retained legacy alias (`get_server_info`; 61 legacy aliases retired on 2026-09-28: 24 in `#2576` and 37 pre-consolidation names in follow-up cleanup) |
 | Test suite | **18,193 test functions** across 965 files |
 | Database migrations | **76** |
 | Python modules | **567** across `src/`, `governance_core/`, and reference residents |
 | Documents | **328** |
 | Companion repositories | **7**, including the SDK, host adapter, Raspberry Pi testbed, and resident userland; see [Sibling repos](README.md#sibling-repos) |
 
-The tool/router/alias counts were recorded 2026-09-20 at `76a68c02` from
-`src/tool_meta.py` and router `ACTION_FIELDS` declarations. The test, migration,
+The tool/router counts were recorded 2026-09-20 at `76a68c02` from
+`src/tool_meta.py` and router `ACTION_FIELDS` declarations; the alias inventory reflects the 2026-09-28 legacy alias retirements in `src/mcp_handlers/tool_stability.py` (24 in `#2576` plus 37 pre-consolidation names). The test, migration,
 module, and document counts were recorded 2026-10-18 from the committed tree at
 `dd793928ad5ebc136a35815fbfd510c666f2e982`; the
 [repository inventory](evaluations/production-snapshots/2026-10-18-repository.json)
@@ -236,15 +236,26 @@ present the task as a test.
 
 ### Pause delivery
 
-Governed pauses are delivered. The audit log holds 370+ `lifecycle_paused`
-events since April 2026, every one triggered by governance (energy-integrity
-imbalance, high-risk verdicts, CIRS oscillation and risk-ceiling checks, low
-basin) and none by an operator; 19 fell between 2026-08-09 and 2026-09-21, the
-most recent pause on record. They span 35 distinct agent ids, one of which
-accounts for 41% of the events (queried 2026-10-21; retention starts
-2026-04-01, so earlier pauses are not counted). A 2026-08-06 audit found that a cadence window had downgraded 195
-of 218 recorded pause decisions (89.4%) before delivery; the current rate has
-not been re-measured. See
+Since v4.0.0 (#3131, 2026-10-29) the default policy-actuation posture is
+`observe` (`UNITARES_POLICY_ACTUATION`): a pause or reject recommendation is
+recorded and the effective action becomes `proceed` / `guide`, so no check-in
+creates a pause or holds writes. Under the opt-in `enforce` posture a pause
+holds the agent's check-ins and knowledge-graph writes until it expires
+(72 hours by default), `self_recovery` clears it, a dialectic review resolves it, or an
+operator resumes the agent. Such a pause persists across a switch back to
+`observe`: the paused-status gate does not read the posture, so it stays in
+force until one of those lifts it.
+
+Before v4.0.0, `enforce` was the default, and governed pauses were delivered.
+As of 2026-10-21 the audit log held 370+ `lifecycle_paused` events since April
+2026, every one triggered by governance (energy-integrity imbalance, high-risk
+verdicts, CIRS oscillation and risk-ceiling checks, low basin) and none by an
+operator; 19 fell between 2026-08-09 and 2026-09-21, the most recent pause on
+record at that query. They spanned 35 distinct agent ids, one of which
+accounted for 41% of the events (retention starts 2026-04-01, so earlier
+pauses are not counted). A 2026-08-06 audit found that a cadence window had
+downgraded 195 of 218 recorded pause decisions (89.4%) before delivery; that
+rate was not re-measured before the default changed. See
 [ledger rows 24, 27, and 28](ontology/eisv-proprioception-contract.md).
 Whether pausing changes outcomes is an open research question; answering it
 takes a governed-versus-ungoverned comparison.
@@ -261,7 +272,7 @@ Server-side Ed25519 lease attestations exist. Party-level HMAC signature minting
 is retired; new dialectic resolutions are unsigned by design. A separate
 server-countersigned resolution receipt is wired but dormant and has issued no
 receipts as of the 2026-09-25 decision record. The
-[federation trust decisions](proposals/active/federation-trust-decisions-2026-09-25.md)
+[federation trust decisions](proposals/archive/federation-trust-decisions-2026-09-25.md)
 and [receipt proposal](proposals/active/dialectic-resolution-receipt-v0.md)
 preserve the signing history and conditions for further work. The
 multi-principal trust track starts when an outside party with its own

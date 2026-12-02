@@ -154,13 +154,16 @@ defmodule UnitaresLeasePlane.Application do
       )
     )
 
-    Application.put_env(
-      :lease_plane,
-      :trusted_identity_issuers,
+    trusted_issuers =
       UnitaresLeasePlane.IdentityBinding.parse_trusted_issuers(
         System.get_env("UNITARES_LEASE_TRUSTED_ISSUERS")
       )
-    )
+
+    Application.put_env(:lease_plane, :trusted_identity_issuers, trusted_issuers)
+
+    if warning = UnitaresLeasePlane.IdentityBinding.multi_issuer_route_warning(trusted_issuers) do
+      Logger.warning(warning)
+    end
 
     Application.put_env(
       :lease_plane,
@@ -350,12 +353,18 @@ defmodule UnitaresLeasePlane.Application do
     end
   end
 
-  defp postgrex_opts do
+  @doc false
+  def postgrex_opts do
     url =
       Application.get_env(:lease_plane, :database_url) ||
         raise "UNITARES_LEASE_PLANE_DATABASE_URL or :lease_plane database_url config required"
 
-    pool_size = Application.get_env(:lease_plane, :pool_size, 4)
+    pool_size =
+      parse_pool_size(
+        System.get_env("LEASE_PLANE_DB_POOL_SIZE"),
+        Application.get_env(:lease_plane, :pool_size, 8)
+      )
+
     parsed = parse_database_url(url)
 
     [
@@ -365,9 +374,34 @@ defmodule UnitaresLeasePlane.Application do
       password: parsed.password,
       database: parsed.database,
       pool_size: pool_size,
+      queue_target: Application.get_env(:lease_plane, :db_queue_target_ms, 250),
+      queue_interval: Application.get_env(:lease_plane, :db_queue_interval_ms, 2_000),
       name: UnitaresLeasePlane.DB
     ]
   end
+
+  defp parse_pool_size(nil, default), do: positive_pool_default(default)
+  defp parse_pool_size("", default), do: positive_pool_default(default)
+
+  defp parse_pool_size(raw, default) when is_binary(raw) do
+    case Integer.parse(String.trim(raw)) do
+      {n, ""} when n > 0 ->
+        n
+
+      _ ->
+        fallback = positive_pool_default(default)
+
+        Logger.warning(
+          "LEASE_PLANE_DB_POOL_SIZE must be a positive integer, got: #{inspect(raw)} — " <>
+            "falling back to #{fallback}"
+        )
+
+        fallback
+    end
+  end
+
+  defp positive_pool_default(n) when is_integer(n) and n > 0, do: n
+  defp positive_pool_default(_), do: 8
 
   @doc false
   def configure_governance_api_token do

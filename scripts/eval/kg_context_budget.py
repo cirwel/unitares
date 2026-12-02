@@ -21,6 +21,26 @@ def wire(value):
     return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
 
 
+def measure_response(text: bytes):
+    """Measure one returned search text block, without emitting record contents."""
+    payload = json.loads(text.decode("utf-8"))
+    if (not isinstance(payload, dict) or payload.get("tool") != "search_shared_memory"
+            or payload.get("success") is not True or "raw_governance" in payload
+            or not isinstance(payload.get("state_summary"), dict)):
+        raise ValueError("expected a successful lean or compact search_shared_memory text block")
+    digest = dict(payload)
+    for key in ("knowledge_changes", "caller_model_observation", "more_results", "_response_size"):
+        digest.pop(key, None)
+    # _append_more_results also annotates state_summary after the digest budget check.
+    digest["state_summary"] = dict(digest["state_summary"])
+    digest["state_summary"].pop("more_results_shown", None)
+    return {
+        "digest_json_bytes": wire(digest),
+        "complete_json_bytes": wire(payload),
+        "received_text_bytes": len(text),
+    }
+
+
 async def capture(snapshot_path, successors_path):
     raw = Path(snapshot_path).read_bytes()
     snapshot = json.loads(raw)
@@ -130,6 +150,7 @@ def compare(before, after):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("measure", help="Read one UTF-8 lean/compact search response text block from stdin; print byte counts")
     cap = sub.add_parser("capture", help="Write private envelopes; never publish this capture")
     cap.add_argument("snapshot", type=Path)
     cap.add_argument("--successors", type=Path, required=True, help="Frozen AGE successor sidecar")
@@ -139,6 +160,12 @@ if __name__ == "__main__":
     diff.add_argument("after", type=Path)
     diff.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.action == "measure":
+        try:
+            print(json.dumps(measure_response(sys.stdin.buffer.read())))
+        except ValueError as exc:
+            parser.error(str(exc))
+        sys.exit(0)
     result = (asyncio.run(capture(args.snapshot, args.successors)) if args.action == "capture" else
               compare(json.loads(args.before.read_text()), json.loads(args.after.read_text())))
     args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")

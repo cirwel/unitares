@@ -1,10 +1,10 @@
 # UNITARES Glossary — Terms Keyed by the Question They Answer
 
 **Created:** June 20, 2026
-**Last refined:** November 1, 2026
+**Last refined:** November 28, 2026
 **Status:** Living document. Expect churn; the field is inventing terms and so are we.
 **Companion to:** [Product definition](../PRODUCT_DEFINITION.md), [identity](identity.md), [harness and substrate plurality](harness-substrate-plurality.md), [coordination kernel](beam-coordination-kernel.md)
-**Audit trail:** [June 20](glossary-drift-audit-2026-06-20.md) (initial sweep); [September 18](glossary-drift-audit-2026-09-18.md) (ODE coupling, metric homonyms and storage); [November 1](glossary-drift-audit-2026-11-01.md) (policy actuation, identity, evidence boundaries and core vocabulary)
+**Audit trail:** [June 20](archive/glossary-drift-audit-2026-06-20.md) (initial sweep); [September 18](archive/glossary-drift-audit-2026-09-18.md) (ODE coupling, metric homonyms and storage); [November 1](glossary-drift-audit-2026-11-01.md) (policy actuation, identity, evidence boundaries and core vocabulary)
 
 UNITARES is a self-hosted, single-operator federation kernel for agent identity,
 claims and evidence, review, outcomes, and reconstruction. EISV is one
@@ -36,8 +36,8 @@ discipline across the whole vocabulary.
 **Claim status.** This file names terms. It does not raise the status of any
 claim. The claim boundary is the
 [EISV proprioception contract](eisv-proprioception-contract.md#canonical-operational-doctrine):
-digital proprioception senses, EISV estimates state, autonomic governance
-regulates. The contract has four epistemic levels: operational/deployed,
+digital proprioception senses, EISV estimates state, and policy recommends,
+regulating only where an operator has enabled the `enforce` posture. The contract has four epistemic levels: operational/deployed,
 measured/empirical, research interpretation, and hypothetical/analogy. The
 `fep` markers in the cross-register map below fit onto those levels:
 `✓ earned` is operational; `◐ research-lens` is operational as code but only
@@ -338,6 +338,26 @@ Two of these are about *trust* (what may be believed), one is a *physical coupli
 
 ---
 
+### governance: the name vs. control
+
+UNITARES records agent state and reflects it back. The agents that check in
+are the users it is built to serve and to give its conclusions back to;
+operators deploy it and hold its authority. The name "governance" in the
+package, server, database and setting names (`governance-mcp`, the
+`governance` database, `UNITARES_*` settings) is historical: by default
+UNITARES does not control agents. Under the default `observe` policy-actuation
+posture (since v4.0.0) a pause or reject recommendation is recorded and the
+check-in proceeds. Only an operator who opts into `enforce` lets a
+recommendation hold an agent's check-ins and knowledge-graph writes. In both
+postures, archive and disabled status, strict identity, authentication, rate
+limits, the finding-severity gate and the void-state recovery block remain
+enforced.
+
+| Sense | Question it answers | Canonical source |
+|---|---|---|
+| `governance (name)` | Which package, server, database or setting is this? A stable identifier, kept because deployments depend on it; it makes no claim about control. | `pyproject.toml`; `scripts/ops/com.unitares.governance-mcp.plist` |
+| `governance (actuation)` | Will a policy recommendation act on the agent? Only under the opt-in `enforce` posture; under default `observe` it is recorded and the effective action is `proceed` / `guide`. | `src/agent_loop_detection.py::policy_actuation_posture`; [`INTERFACE_CONTRACT.md`](../INTERFACE_CONTRACT.md#policy-recommendation-and-actuation) |
+
 ### pause — recommendation vs. effective action vs. persisted state
 
 | Sense | Question it answers | Canonical source |
@@ -498,6 +518,7 @@ against a baseline.
 |---|---|---|
 | `UNITARES` | What shared system attributes and preserves agent identity, claims and evidence, review, outcomes, and reconstruction? A self-hosted, single-operator federation kernel. | `docs/PRODUCT_DEFINITION.md` |
 | `federation` | Which independent runtimes share the record and authority domain? Many runtimes connect to one operator-controlled server; this does not mean replication between independent servers. | `docs/PRODUCT_DEFINITION.md` |
+| `single-operator` | Whose administrative root does a deployment answer to? One: the person or team that runs the server and holds its operator credentials, not one user. Roots that do not share trust are the cross-operator (multi-principal) case. | `docs/PRODUCT_DEFINITION.md` |
 | `finding` | What durable claim, evidence, correction or unresolved question should another agent retrieve? Search before storing; keep its sources and later revisions attached. | `docs/CAPABILITIES_AND_DEPLOYMENT.md`; `docs/PRODUCT_DEFINITION.md` |
 | `supersession` | Which newer finding replaces this older claim, and where can the reader follow that correction? It records replacement rather than silently erasing the original. | `docs/PRODUCT_DEFINITION.md`; `docs/CAPABILITIES_AND_DEPLOYMENT.md` |
 | `reconstruction` | What can a successor recover from findings, review conditions, history and outcomes, given each surface's retention and authorization? Retrieval is not proof that the successor integrated the record. | `docs/CAPABILITIES_AND_DEPLOYMENT.md`; `docs/PRODUCT_DEFINITION.md` |
@@ -719,7 +740,9 @@ order or authorize a change to the default observation posture.
 ## Maintenance
 
 When a sweep finds a new collision, add it to the high-risk table here and log
-the sweep as a dated audit alongside `glossary-drift-audit-2026-06-20.md`. Keep
+the sweep as a dated audit at `docs/ontology/glossary-drift-audit-YYYY-MM-DD.md`
+(alongside `glossary-drift-audit-2026-11-01.md` so the public-site build picks
+it up; superseded sweeps move to `archive/`). Keep
 this file keyed by *question answered*; if you find yourself writing a definition
 that leads with examples, you are seeding the next drift.
 

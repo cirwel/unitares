@@ -2225,6 +2225,99 @@ async def test_bounded_backend_failure_message_is_caller_only(
     assert "private backend detail" not in json.dumps(pg)
 
 
+def _no_answer_failure(adapter_status, **overrides):
+    """A host that ran to a terminal state without a usable answer."""
+    details = {
+        "adapter_status": adapter_status,
+        "dispatch_phase": "terminal",
+        "exit_status": 0,
+        "host_id": "codex:host-adapter",
+        "adapter_raw_excerpt": "RAW-EXCERPT-SENTINEL I cannot open /Users/x/repo",
+        **overrides.pop("details", {}),
+    }
+    return InferenceOutcome.failed(
+        "BACKEND-MESSAGE-SENTINEL Host CLI returned a malformed terminal answer envelope",
+        code=overrides.pop("code", "DELEGATED_INFERENCE_FAILED"),
+        category="system_error",
+        details=details,
+        recovery={},
+        execution_started=True,
+        possibly_running=overrides.pop("possibly_running", False),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("adapter_status", "hint"), [
+    ("needs_input", "host_needs_input"),
+    ("declined", "host_declined"),
+    ("malformed", "host_no_answer"),
+])
+async def test_compact_failure_names_why_a_host_gave_no_answer(
+    monkeypatch, audit_sinks, adapter_status, hint
+):
+    # A pinned host that ran but answered nothing usable used to be told to
+    # "retry when it is ready", which reads as an outage. The compact response
+    # now carries a closed hint and fixed guidance, never the backend's text.
+    monkeypatch.setattr(co, "run_delegated_inference",
+                        AsyncMock(return_value=_no_answer_failure(adapter_status)))
+    parsed = _payload(await co.handle_consult({
+        "brief": "q", "host_id": "codex:host-adapter", "privacy": "cloud_allowed",
+    }))
+
+    assert parsed["error_code"] == "DELEGATED_INFERENCE_FAILED"
+    assert parsed["failure"]["upstream"]["hint"] == hint
+    action = parsed["recovery"]["action"]
+    assert action.startswith(co._HINT_RECOVERY[hint])
+    assert "retry when it is ready" not in action
+    assert "brief" in action
+    text = json.dumps(parsed)
+    assert "BACKEND-MESSAGE-SENTINEL" not in text
+    assert "RAW-EXCERPT-SENTINEL" not in text
+    _, pg = await audit_sinks()
+    assert pg[0]["details"]["failure"]["upstream"]["hint"] == hint
+    assert "SENTINEL" not in json.dumps(pg)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [
+    _no_answer_failure("malformed", possibly_running=True),
+    _no_answer_failure("malformed", details={"dispatch_phase": "spawn"}),
+    _no_answer_failure("malformed", details={"provider_unavailable": {"reason": "quota"}}),
+    _no_answer_failure("complete"),
+    _no_answer_failure("malformed", code="DELEGATED_INFERENCE_TIMEOUT"),
+    # A CLI crash or a provider error is infrastructure, not the brief.
+    _no_answer_failure("malformed", details={"exit_status": 1}),
+    _no_answer_failure("malformed", details={"exit_status": None}),
+    _no_answer_failure("malformed", details={
+        "inference_provenance": {"provider_is_error": True}}),
+    _no_answer_failure("needs_input", details={
+        "inference_provenance": {"provider_errors": ["stream disconnected"]}}),
+])
+async def test_no_hint_unless_the_host_finished_without_an_answer(monkeypatch, outcome):
+    monkeypatch.setattr(co, "run_delegated_inference", AsyncMock(return_value=outcome))
+    parsed = _payload(await co.handle_consult({
+        "brief": "q", "host_id": "codex:host-adapter", "privacy": "cloud_allowed",
+    }))
+    assert "hint" not in parsed["failure"]["upstream"]
+    assert not any(parsed["recovery"]["action"].startswith(t)
+                   for t in co._HINT_RECOVERY.values())
+
+
+@pytest.mark.asyncio
+async def test_council_member_failure_carries_its_hint(monkeypatch, audit_sinks):
+    _thorough_as(monkeypatch, caller=SessionSignals(), available=_ALL_HOSTS, results={
+        "codex:host-adapter": _no_answer_failure("needs_input"),
+        "antigravity:host-adapter": _no_answer_failure("malformed"),
+    })
+    parsed = _payload(await co.handle_consult(_council_args()))
+
+    codex, agy = parsed["members"]
+    assert codex["failure"]["upstream"]["hint"] == "host_needs_input"
+    assert agy["failure"]["upstream"]["hint"] == "host_no_answer"
+    assert codex["recovery"]["action"].startswith(co._HINT_RECOVERY["host_needs_input"])
+    assert "SENTINEL" not in json.dumps(parsed)
+
+
 # --- inference-hosts-config-v0 step 2: the consult.thorough job ------------------
 
 from src import inference_config as _ic
@@ -2837,3 +2930,137 @@ async def test_ambiguous_thorough_hosts_allow_requested_local_degradation(monkey
     assert parsed["status"] == "degraded"
     assert parsed["degradation"]["reason_code"] == "CONSULT_HOST_SELECTION_REQUIRED"
     thorough.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_antigravity_thorough_attempt_gets_extended_timeout_budget(monkeypatch):
+    seen_timeouts: dict[str, int] = {}
+
+    async def fake_delegated(request):
+        seen_timeouts[request.host_id] = request.timeout_s
+        return _served_by(request.host_id)
+
+    monkeypatch.setattr(co, "run_delegated_inference", fake_delegated)
+    monkeypatch.setattr(co, "host_adapter_available", lambda _hid: True)
+
+    parsed = _payload(await co.handle_consult({
+        "brief": "q",
+        "effort": "thorough",
+        "privacy": "cloud_allowed",
+        "host_ids": ["codex:host-adapter", "antigravity:host-adapter"],
+    }))
+    assert parsed["success"] is True
+    assert seen_timeouts == {
+        "codex:host-adapter": 240,
+        "antigravity:host-adapter": 360,
+    }
+
+
+@pytest.mark.asyncio
+async def test_failover_budget_uses_next_host_timeout_without_polluting_skips(monkeypatch):
+    seen: list[tuple[str, int]] = []
+
+    async def fake_delegated(request):
+        seen.append((request.host_id, request.timeout_s))
+        if request.host_id == "codex:host-adapter":
+            return _quota_failure()
+        return _served_by("antigravity:host-adapter")
+
+    monkeypatch.setattr(co, "run_delegated_inference", fake_delegated)
+    monkeypatch.setattr(
+        co,
+        "get_session_signals",
+        lambda: SessionSignals(reported_harness_type="claude-code"),
+    )
+    monkeypatch.setattr(co, "host_adapter_available", lambda hid: hid in _ALL_HOSTS)
+
+    # 120s elapsed + 360s antigravity attempt > 450s budget -> refuse failover.
+    clock_tight = iter([0.0, 120.0])
+    monkeypatch.setattr(co, "_clock", lambda: next(clock_tight))
+    tight = _payload(await co.handle_consult({
+        "brief": "q", "effort": "thorough", "privacy": "cloud_allowed",
+    }))
+    assert tight["success"] is False
+    assert seen == [("codex:host-adapter", 240)]
+
+    # 30s elapsed + 360s antigravity attempt <= 450s budget -> failover with 360s.
+    seen.clear()
+    clock_ok = iter([0.0, 30.0])
+    monkeypatch.setattr(co, "_clock", lambda: next(clock_ok))
+    ok = _payload(await co.handle_consult({
+        "brief": "q", "effort": "thorough", "privacy": "cloud_allowed",
+    }))
+    assert ok["success"] is True
+    assert seen == [
+        ("codex:host-adapter", 240),
+        ("antigravity:host-adapter", 360),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_failover_skips_over_budget_host_to_reach_later_fitting_peer(monkeypatch):
+    seen: list[tuple[str, int]] = []
+
+    async def fake_delegated(request):
+        seen.append((request.host_id, request.timeout_s))
+        if request.host_id == "codex:host-adapter":
+            return _quota_failure()
+        return _served_by(request.host_id)
+
+    monkeypatch.setattr(co, "run_delegated_inference", fake_delegated)
+    monkeypatch.setattr(co, "_caller_family", lambda: None)
+    monkeypatch.setattr(co, "host_adapter_available", lambda hid: hid in _ALL_HOSTS)
+    monkeypatch.setattr(
+        co,
+        "_thorough_plan",
+        lambda _family, **_kw: co.ThoroughPlan(
+            peers=("codex:host-adapter", "antigravity:host-adapter", "claude:host-adapter"),
+            skipped=(),
+            job_configured=True,
+            order=(
+                ("codex:host-adapter", None),
+                ("antigravity:host-adapter", None),
+                ("claude:host-adapter", None),
+            ),
+        ),
+    )
+
+    # 120s elapsed -> 330s remaining: antigravity (360s) does not fit, but claude (240s) does.
+    clock = iter([0.0, 120.0])
+    monkeypatch.setattr(co, "_clock", lambda: next(clock))
+    parsed = _payload(await co.handle_consult({
+        "brief": "q",
+        "effort": "thorough",
+        "privacy": "cloud_allowed",
+        "response_mode": "full",
+    }))
+    assert parsed["success"] is True
+    assert seen == [
+        ("codex:host-adapter", 240),
+        ("claude:host-adapter", 240),
+    ]
+    assert [(item["host_id"], item["reason"]) for item in parsed["skipped"]] == [
+        ("antigravity:host-adapter", "insufficient_budget"),
+    ]
+    assert all(item["reason"] in _ic.SKIP_REASONS for item in parsed["skipped"])
+    assert parsed["diagnostics"]["host_id"] == "claude:host-adapter"
+    assert parsed["failover"] == [{
+        "from_host_id": "codex:host-adapter", "reason": "quota",
+        "to_host_id": "claude:host-adapter",
+    }]
+
+
+@pytest.mark.parametrize(("remaining_s", "expected_peer", "expected_skips"), [
+    (360.0, "antigravity:host-adapter", []),
+    (240.0, "claude:host-adapter", ["antigravity:host-adapter"]),
+    (239.999, None, []),
+])
+def test_failover_attempt_budget_boundaries(monkeypatch, remaining_s, expected_peer, expected_skips):
+    peers = ("codex:host-adapter", "antigravity:host-adapter", "claude:host-adapter")
+    request = co.ConsultRequest(brief="q", requester_uuid=None, thorough_peers=peers)
+    monkeypatch.setattr(co, "host_adapter_available", lambda host_id: host_id in _ALL_HOSTS)
+
+    peer, passed = co._find_next_peer(request, [peers[0]], remaining_s=remaining_s)
+
+    assert peer == expected_peer
+    assert [item["host_id"] for item in passed] == expected_skips

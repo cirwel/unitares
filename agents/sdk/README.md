@@ -1,9 +1,13 @@
 # unitares-sdk
 
-Build your own Unitares resident agent. A resident is a long-running (or
-scheduled) process that checks in to governance, carries an EISV state
-vector, and participates in the shared knowledge graph. Vigil, Sentinel,
-and Chronicler are reference implementations.
+Python client and agent harness for [UNITARES](https://github.com/cirwel/unitares):
+identity binding, check-in receipts, shared memory, self-recovery, and
+lease-plane attestations for long-running AI agents. Use `GovernanceClient`
+(or `SyncGovernanceClient`) from any Python runtime, or subclass
+`GovernanceAgent` to run a **resident** — an operator-registered daemon or
+scheduled process whose identity survives restarts.
+[Sentinel](https://github.com/cirwel/unitares/blob/master/agents/sentinel/agent.py)
+is the shipped reference implementation.
 
 ## Install
 
@@ -15,10 +19,10 @@ To install the SDK as it shipped with a specific server release, use the Git
 URL instead:
 
 ```bash
-pip install "unitares-sdk @ git+https://github.com/cirwel/unitares@v3.6.0#subdirectory=agents/sdk"
+pip install "unitares-sdk @ git+https://github.com/cirwel/unitares@v4.1.0#subdirectory=agents/sdk"
 ```
 
-Replace `@v3.6.0` with another server release tag only after checking the
+Replace `@v4.1.0` with another server release tag only after checking the
 [compatibility map](https://github.com/cirwel/unitares/blob/master/docs/COMPATIBILITY.md).
 Pin a commit SHA when reproducing a specific development build.
 
@@ -90,6 +94,10 @@ if __name__ == "__main__":
 UNITARES_RESIDENTS=MyResident            # comma-separated; empty by default
 ```
 
+On the Docker Compose install, put that line in the checkout's `.env` and
+recreate the server with `docker compose up -d governance-mcp`; a plain
+`restart` keeps the old environment.
+
 This is not optional bookkeeping. `persistent` and `autonomous` are
 *privileged* tags: the server grants them only at mint, and only when the
 name being minted is on that roster. An identity **cannot assign them to
@@ -134,8 +142,8 @@ Override these to extend behavior:
 | Hook | When | Signature | Return |
 |---|---|---|---|
 | `run_cycle(client)` | Each iteration. The only required override. | `(client) -> CycleResult \| None` | `CycleResult` or `None` |
-| `on_after_checkin(client, checkin_result, cycle_result)` | After each check-in, even on pause/reject. Use for EISV logging, coherence tracking, state writes that need the server response. | All three args typed via `unitares_sdk.models`. | `None` |
-| `on_verdict_pause(client, checkin_result, cycle_result)` | When the server returns a `pause` verdict. Use for self-recovery. | Same arg signature as `on_after_checkin` for consistency. | `True` to retry the check-in once; `False` to let `VerdictError` propagate. |
+| `on_after_checkin(client, checkin_result, cycle_result)` | After each check-in, even on pause/reject. Use for receipt or metric logging, state writes, and custom telemetry that needs the server response. | All three args typed via `unitares_sdk.models`. | `None` |
+| `on_verdict_pause(client, checkin_result, cycle_result)` | When the server returns a `pause` policy action (`verdict`). Use for self-recovery. | Same arg signature as `on_after_checkin` for consistency. | `True` to retry the check-in once; `False` to let `VerdictError` propagate. |
 
 Hook exceptions are logged and swallowed — a broken hook cannot take
 down a cycle. `asyncio.CancelledError` always propagates.
@@ -165,8 +173,7 @@ Do **not** override `_ensure_identity`, `_handle_cycle_result`, or
   forever with heartbeats when idle. Reference:
   `agents/sentinel/agent.py`.
 - **Scheduled:** `asyncio.run(agent.run_once())` under launchd /
-  systemd cron. References: `agents/chronicler/agent.py`,
-  `agents/vigil/agent.py`.
+  systemd cron.
 
 Both shapes respect `cycle_timeout_seconds` and auto-trim `log_file`.
 

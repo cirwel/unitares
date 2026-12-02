@@ -29,11 +29,14 @@ with `brew info cirwel/unitares/unitares`. Older `3.5.0` revisions carried
 reviewed native backports; current releases include that lifecycle support
 upstream.
 
-Continue with the tap's [first-time database and configuration steps](https://github.com/cirwel/homebrew-unitares#first-time-setup).
-Package installation does not create a role/database or apply bootstrap SQL.
-`unitares setup --apply` prepares missing private configuration, preserving any
-existing file. Only after the selected database is verified should you run
-`unitares start --check`, `unitares start`, and `unitares health`.
+Continue with the tap's [first-time setup](https://github.com/cirwel/homebrew-unitares#first-time-setup).
+Package installation does not create a role or database. On a fresh machine,
+`unitares setup --provision-db` prints the plan, and
+`unitares setup --provision-db --apply` creates a dedicated non-superuser
+`unitares` login and database, bootstraps them and writes the private
+configuration, with the writers left stopped. Then run `unitares start --check`,
+`unitares start`, and `unitares health`. Kegs before 4.1.0 have no
+`--provision-db`; the tap documents their manual route.
 
 The [Homebrew setup guide](../install/HOMEBREW_SETUP.md) explains readiness and
 recovery boundaries. Check and apply a native update with:
@@ -94,7 +97,7 @@ The clone pin below names the latest verified public release, which can lag
 the source version while a release is being prepared.
 
 ```bash
-git clone --branch v3.6.0 --depth 1 https://github.com/cirwel/unitares.git
+git clone --branch v4.1.0 --depth 1 https://github.com/cirwel/unitares.git
 cd unitares
 docker compose up -d --wait
 make coordination-demo
@@ -102,6 +105,11 @@ make coordination-demo
 
 Cloning an annotated release tag with `--depth 1` prints a harmless Git notice
 (`warning: refs/tags/vX.Y.Z … is not a commit!`).
+
+Besides Git, `curl` and Docker Compose, the checks after the install
+(`make coordination-demo`, `make demo`, `./scripts/unitares`) need `make` and
+Python 3 on the host. The first start pulls a few gigabytes of images, most of
+it the PostgreSQL image.
 
 ### Managed checkout alternative
 
@@ -157,10 +165,18 @@ live coordination boundary by onboarding two participants, rejecting A's
 request-bound attestation when it claims B's UUID, refusing replay of a captured
 attestation, acquiring one `maintenance:/` surface, refusing a second holder,
 handing ownership over through identity-checked mutations, and releasing it.
-The local proof uses one operator and a deployment-specific audience. This
-version intentionally permits one trusted issuer because lease rows do not yet
-persist issuer-qualified principals; it does not establish cross-operator trust
-or outcome benefit.
+The local proof uses one operator and a deployment-specific audience. Lease
+rows (`/v1/lease/*`) persist verified `(holder_issuer, holder_subject)`
+principals and `UNITARES_LEASE_TRUSTED_ISSUERS` supports up to 32 trusted
+issuers for lease acquire, lifecycle mutations, and handoff. When
+`UNITARES_LEASE_TRUSTED_ISSUERS` configures more than one issuer,
+`POST /v1/lease/handoff/offer` requires `to_holder_issuer` to identify the
+recipient's issuer (single-issuer installs keep it optional). Non-lease routes
+(`/v1/msg/*` and `/v1/dialectic/*`) still permit at most one trusted issuer for
+`lat.v1.` attestations (returning `503 identity_verification_unavailable` when
+more than one trusted issuer is configured) until their tables also persist
+issuer attribution. Multi-issuer lease verification does not establish
+cross-operator trust or outcome benefit.
 
 The same lease plane protects files. With the
 [governance plugin](https://github.com/cirwel/unitares-governance-plugin)
@@ -175,7 +191,10 @@ leases are enabled but would not work, the plugin says so at session start.
 
 Run `make demo` next to send six warmup check-ins and print the real governance
 API response shape. It verifies identity and telemetry wiring; it does not
-exercise self-relative scoring or establish predictive value.
+exercise self-relative scoring or establish predictive value. Run `make demo-record`
+to walk through the three-agent shared-record flow (initial finding, supersede with
+root cause, graded outcome, unbound search, and declared lineage) against the same
+live stack.
 
 The quickstart leaves several capabilities off, among them semantic search, a
 model for `consult`, and cross-family review.
@@ -195,11 +214,22 @@ ports can collide with something already running. If either default port is
 occupied:
 
 ```bash
-GOVERNANCE_HOST_PORT=18767 LEASE_PLANE_HOST_PORT=18788 \
-  docker compose up -d --wait
-UNITARES_DEMO_PORT=18767 make demo
-GOVERNANCE_HOST_PORT=18767 LEASE_PLANE_HOST_PORT=18788 make coordination-demo
+printf 'GOVERNANCE_HOST_PORT=18767\nLEASE_PLANE_HOST_PORT=18788\n' >> .env
+docker compose up -d --wait
+make demo
+make coordination-demo
 ```
+
+Compose, both demos and `./scripts/unitares` read the ports from `.env`, so
+every later command reaches the moved stack. The README's one-line install
+starts the stack straight after the clone; on a machine where a port is taken,
+clone first, write `.env`, then run `docker compose up -d --wait`.
+
+A variable exported in your shell overrides the same name in `.env`, for
+Compose and for these scripts alike. If your shell profile already exports
+`UNITARES_*` or `LEASE_PLANE_*` variables (from another install, or from the
+governance plugin's secrets), the new stack takes those values.
+`docker compose config` prints what Compose will actually use.
 
 The coordination demo talks to both the governance server and the lease plane,
 so give it both ports. If only one port is moved and nothing in the environment
@@ -518,10 +548,11 @@ Production hardening, bearer rotation, and remote exposure belong in
 
 For a shared deployment, replace the Compose-only development Ed25519 seed in
 `UNITARES_LEASE_ATTESTATION_SIGNING_KEY`, set a stable
-`UNITARES_LEASE_ATTESTATION_ISSUER`, and configure each trusted peer as an
-issuer-to-HTTPS `/v1/lease-holder/keys` entry in
-`UNITARES_LEASE_TRUSTED_ISSUERS`. Never copy a private seed or continuity token
-into the lease plane.
+`UNITARES_LEASE_ATTESTATION_ISSUER`, and configure each trusted peer (up to 32
+for `/v1/lease/*`; `/v1/msg/*` and `/v1/dialectic/*` remain single-issuer until
+their tables persist issuer) as an issuer-to-HTTPS `/v1/lease-holder/keys` entry
+in `UNITARES_LEASE_TRUSTED_ISSUERS`. Never copy a private seed or continuity
+token into the lease plane.
 
 To see what the quickstart leaves off and how to turn each part on, read
 [§2.4](#24-quickstart-defaults-and-a-full-setup).

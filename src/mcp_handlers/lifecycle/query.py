@@ -596,11 +596,19 @@ def _persisted_state_metrics(state: Any) -> tuple[str, dict[str, Any]]:
     }
 
 
-async def _load_persisted_metrics() -> dict[str, tuple[str, dict[str, Any]]]:
+async def _load_persisted_metrics(
+    agent_ids: Optional[Sequence[str]] = None,
+) -> dict[str, tuple[str, dict[str, Any]]]:
     """Batch-load latest measured state projections, keyed by registry UUID."""
+    import inspect
     from src.db import get_db
 
-    states = await get_db().get_all_latest_agent_states()
+    db = get_db()
+    get_summaries = getattr(db, "get_latest_agent_list_summaries", None)
+    if inspect.iscoroutinefunction(get_summaries):
+        states = await get_summaries(agent_ids)
+    else:
+        states = await db.get_all_latest_agent_states()
     projected: dict[str, tuple[str, dict[str, Any]]] = {}
     for state in states:
         try:
@@ -641,6 +649,74 @@ async def _load_presence_profiles(
     from src.db import get_db
     from src.mcp_handlers.identity.process_binding import LIVE_WINDOW_SECONDS
 
+    def _row_to_presence_profile(row: Any) -> dict[str, Any]:
+        signals: list[str] = []
+        if row["binding_last_seen"] is not None:
+            signals.append("process_binding")
+        if row["has_resident_lease"]:
+            signals.append("resident_lease")
+        if row["has_agent_lease"]:
+            signals.append("agent_presence_lease")
+        if row["lease_expires_at"] is not None and not (
+            row["has_resident_lease"] or row["has_agent_lease"]
+        ):
+            signals.append("surface_lease")
+        return {
+            "status": "live" if signals else "unknown",
+            "signals": signals,
+            "binding_last_seen": _isoformat_or_none(row["binding_last_seen"]),
+            "lease_expires_at": _isoformat_or_none(row["lease_expires_at"]),
+        }
+
+    def _live_leases_cte(holder_filter_sql: str = "") -> str:
+        return f"""
+                SELECT holder_agent_uuid::text AS agent_id,
+                       max(expires_at) AS expires_at,
+                       bool_or(surface_id LIKE 'agent:/%') AS has_agent_lease,
+                       bool_or(surface_id LIKE 'resident:/%') AS has_resident_lease
+                FROM lease_plane.surface_leases
+                WHERE released_at IS NULL
+                  AND expires_at > NOW(){holder_filter_sql}
+                GROUP BY holder_agent_uuid
+        """
+
+    if len(ids) > 200:
+        async with get_db().acquire() as conn:
+            rows = await conn.fetch(
+                f"""
+                WITH live_bindings AS (
+                    SELECT agent_id, max(last_seen) AS last_seen
+                    FROM core.agent_process_bindings
+                    WHERE stale_at IS NULL
+                      AND last_seen > NOW() - make_interval(secs => $1)
+                    GROUP BY agent_id
+                ), live_leases AS ({_live_leases_cte()})
+                SELECT COALESCE(b.agent_id, l.agent_id) AS agent_id,
+                       b.last_seen AS binding_last_seen,
+                       l.expires_at AS lease_expires_at,
+                       coalesce(l.has_agent_lease, false) AS has_agent_lease,
+                       coalesce(l.has_resident_lease, false) AS has_resident_lease
+                FROM live_bindings b
+                FULL OUTER JOIN live_leases l USING (agent_id)
+                """,
+                float(LIVE_WINDOW_SECONDS),
+            )
+
+        profiles: dict[str, dict[str, Any]] = {
+            aid: {
+                "status": "unknown",
+                "signals": [],
+                "binding_last_seen": None,
+                "lease_expires_at": None,
+            }
+            for aid in ids
+        }
+        for row in rows:
+            aid = row["agent_id"]
+            if aid in profiles:
+                profiles[aid] = _row_to_presence_profile(row)
+        return profiles
+
     async with get_db().acquire() as conn:
         rows = await conn.fetch(
             f"""
@@ -653,17 +729,7 @@ async def _load_presence_profiles(
                   AND stale_at IS NULL
                   AND last_seen > NOW() - INTERVAL '{LIVE_WINDOW_SECONDS} seconds'
                 GROUP BY agent_id
-            ), live_leases AS (
-                SELECT holder_agent_uuid::text AS agent_id,
-                       max(expires_at) AS expires_at,
-                       bool_or(surface_id LIKE 'agent:/%') AS has_agent_lease,
-                       bool_or(surface_id LIKE 'resident:/%') AS has_resident_lease
-                FROM lease_plane.surface_leases
-                WHERE holder_agent_uuid::text = ANY($1::text[])
-                  AND released_at IS NULL
-                  AND expires_at > NOW()
-                GROUP BY holder_agent_uuid
-            )
+            ), live_leases AS ({_live_leases_cte(" AND holder_agent_uuid::text = ANY($1::text[])")})
             SELECT r.agent_id,
                    b.last_seen AS binding_last_seen,
                    l.expires_at AS lease_expires_at,
@@ -676,25 +742,9 @@ async def _load_presence_profiles(
             ids,
         )
 
-    profiles: dict[str, dict[str, Any]] = {}
+    profiles = {}
     for row in rows:
-        signals: list[str] = []
-        if row["binding_last_seen"] is not None:
-            signals.append("process_binding")
-        if row["has_resident_lease"]:
-            signals.append("resident_lease")
-        if row["has_agent_lease"]:
-            signals.append("agent_presence_lease")
-        if row["lease_expires_at"] is not None and not (
-            row["has_resident_lease"] or row["has_agent_lease"]
-        ):
-            signals.append("surface_lease")
-        profiles[row["agent_id"]] = {
-            "status": "live" if signals else "unknown",
-            "signals": signals,
-            "binding_last_seen": _isoformat_or_none(row["binding_last_seen"]),
-            "lease_expires_at": _isoformat_or_none(row["lease_expires_at"]),
-        }
+        profiles[row["agent_id"]] = _row_to_presence_profile(row)
     return profiles
 
 
@@ -1025,87 +1075,6 @@ async def _list_agents_full(
                 {"status": "unknown", "signals": []},
             )
 
-    # The in-memory monitor map is process-local and intentionally sparse after
-    # a server restart. Fill absent-monitor gaps AND legacy snapshots whose
-    # resolved pair was never persisted from ONE durable batch read; never
-    # hydrate/create monitors per agent (the old N+1 path exceeded the timeout).
-    # A loaded-but-broken monitor keeps its error rather than being masked.
-    if include_metrics and any(
-        (
-            a.get("metrics") is None
-            and a["_agent_uuid"] not in mcp_server.monitors
-        )
-        or (
-            a.get("metrics") is not None
-            and (a.get("total_updates") or 0) > 0
-            and (
-                a["metrics"].get("risk_score_source") != "resolved"
-                or a["metrics"].get("verdict_resolution_source") != "resolved"
-            )
-        )
-        for a in agents_list
-    ):
-        try:
-            persisted_metrics = await _load_persisted_metrics()
-        except Exception as exc:
-            logger.debug("Batch persisted-metrics lookup failed: %s", exc)
-            persisted_metrics = {}
-        for agent_info in agents_list:
-            aid = agent_info["_agent_uuid"]
-            fallback = persisted_metrics.get(aid)
-            if (
-                fallback is not None
-                and (
-                    (
-                        agent_info.get("metrics") is None
-                        and aid not in mcp_server.monitors
-                    )
-                    or (
-                        agent_info.get("metrics") is not None
-                        and (agent_info.get("total_updates") or 0) > 0
-                        and (
-                            agent_info["metrics"].get("risk_score_source")
-                            != "resolved"
-                            or agent_info["metrics"].get(
-                                "verdict_resolution_source"
-                            ) != "resolved"
-                        )
-                    )
-                )
-            ):
-                health_status, metrics = fallback
-                agent_info["health_status"] = health_status
-                agent_info["metrics"] = metrics
-
-    # Batch-load trust tiers for agents missing cached values (avoids N+1 queries)
-    # (S6 Option B: substrate-earned routing)
-    agents_needing_tiers = [a for a in agents_list if a["trust_tier"] is None]
-    if agents_needing_tiers:
-        try:
-            from src.identity.trust_tier_routing import resolve_trust_tier
-            from src.db import get_db as _get_db
-            db = _get_db()
-            ids_to_fetch = [a["_agent_uuid"] for a in agents_needing_tiers]
-            identities = await db.get_identities_batch(ids_to_fetch)
-            for agent_info in agents_needing_tiers:
-                aid = agent_info["_agent_uuid"]
-                identity = identities.get(aid)
-                if identity and identity.metadata:
-                    meta_obj = mcp_server.agent_metadata.get(aid)
-                    tier_info = await resolve_trust_tier(
-                        aid,
-                        identity.metadata,
-                        prefetched_tags=getattr(meta_obj, "tags", None) if meta_obj else None,
-                        prefetched_label=getattr(meta_obj, "label", None) if meta_obj else None,
-                    )
-                    agent_info["trust_tier"] = tier_info.get("name", "unknown")
-                    # Cache for next time
-                    if meta_obj:
-                        meta_obj.trust_tier = agent_info["trust_tier"]
-                        meta_obj.trust_tier_num = tier_info.get("tier", 0)
-        except Exception as e:
-            logger.debug(f"Batch trust tier lookup failed: {e}")
-
     # Sort observed agents (>=1 state row) ahead of never-observed ghosts, then
     # by recency (most recent first) within each group. Never-observed agents
     # carry last_update == created (onboard time),
@@ -1118,6 +1087,10 @@ async def _list_agents_full(
     # client-side, but they must not starve real participants out of the
     # limit first. The lite path already orders participated-first (line ~427
     # via the -updates key); this brings the full path in line.
+    #
+    # Sorting depends only on total_updates and last_update (never on persisted
+    # metrics), so agents_list can be ordered ahead of the persisted-state
+    # summary lookup and pre-pagination rollup counts below.
     agents_list.sort(
         key=lambda x: (
             1 if (x.get("total_updates") or 0) >= 1 else 0,
@@ -1125,6 +1098,58 @@ async def _list_agents_full(
         ),
         reverse=True,
     )
+
+    # The in-memory monitor map is process-local and intentionally sparse after
+    # a server restart. Fill absent-monitor gaps AND legacy snapshots whose
+    # resolved pair was never persisted from ONE durable batch read; never
+    # hydrate/create monitors per agent (the old N+1 path exceeded the timeout).
+    # A loaded-but-broken monitor keeps its error rather than being masked.
+    # Every unloaded agent in agents_list is included (both on-page and off-page,
+    # including summary_only=True) so pre-pagination summary.by_health always
+    # reflects authoritative persisted health_status even when meta.health_status
+    # is stale.
+    if include_metrics:
+        def _has_unresolved_monitor_metrics(a: dict[str, Any]) -> bool:
+            return (
+                a.get("metrics") is not None
+                and (a.get("total_updates") or 0) > 0
+                and (
+                    a["metrics"].get("risk_score_source") != "resolved"
+                    or a["metrics"].get("verdict_resolution_source") != "resolved"
+                )
+            )
+
+        def _needs_persisted_state(a: dict[str, Any]) -> bool:
+            aid = a["_agent_uuid"]
+            if _has_unresolved_monitor_metrics(a):
+                return True
+            return a.get("metrics") is None and aid not in mcp_server.monitors
+
+        target_persisted_ids = [
+            a["_agent_uuid"] for a in agents_list if _needs_persisted_state(a)
+        ]
+        if target_persisted_ids:
+            try:
+                persisted_metrics = await _load_persisted_metrics(target_persisted_ids)
+            except Exception as exc:
+                logger.debug("Batch persisted-metrics lookup failed: %s", exc)
+                persisted_metrics = {}
+            for agent_info in agents_list:
+                aid = agent_info["_agent_uuid"]
+                fallback = persisted_metrics.get(aid)
+                if (
+                    fallback is not None
+                    and (
+                        (
+                            agent_info.get("metrics") is None
+                            and aid not in mcp_server.monitors
+                        )
+                        or _has_unresolved_monitor_metrics(agent_info)
+                    )
+                ):
+                    health_status, metrics = fallback
+                    agent_info["health_status"] = health_status
+                    agent_info["metrics"] = metrics
 
     # Calculate status counts BEFORE pagination (for accurate totals)
     total_count = len(agents_list)
@@ -1167,6 +1192,57 @@ async def _list_agents_full(
         agents_list = agents_list[offset:offset + limit]
     elif offset > 0:
         agents_list = agents_list[offset:]
+
+    # Batch-load trust tiers for returned agents missing cached values
+    # (S6 Option B: substrate-earned routing). Run AFTER pagination (and skip
+    # on summary_only) with a single batch provisional-lineage lookup so
+    # resolve_trust_tier never triggers per-agent is_lineage_provisional N+1
+    # queries across the whole fleet.
+    if not summary_only:
+        agents_needing_tiers = [a for a in agents_list if a["trust_tier"] is None]
+        if agents_needing_tiers:
+            try:
+                from src.identity.trust_tier_routing import resolve_trust_tier
+                from src.db import get_db as _get_db
+                db = _get_db()
+                ids_to_fetch = [a["_agent_uuid"] for a in agents_needing_tiers]
+                identities = await db.get_identities_batch(ids_to_fetch) or {}
+                eligible_ids = [
+                    a["_agent_uuid"]
+                    for a in agents_needing_tiers
+                    if (identity := identities.get(a["_agent_uuid"])) and identity.metadata
+                ]
+                provisional_set: set[str] | None = None
+                if eligible_ids:
+                    get_provisional = getattr(db, "get_provisional_lineage_set", None)
+                    if callable(get_provisional):
+                        fetched = await get_provisional(eligible_ids)
+                        if isinstance(fetched, (set, frozenset, list, tuple)):
+                            provisional_set = set(fetched)
+                for agent_info in agents_needing_tiers:
+                    aid = agent_info["_agent_uuid"]
+                    identity = identities.get(aid)
+                    if identity and identity.metadata:
+                        meta_obj = mcp_server.agent_metadata.get(aid)
+                        tier_info = await resolve_trust_tier(
+                            aid,
+                            identity.metadata,
+                            prefetched_tags=getattr(meta_obj, "tags", None) if meta_obj else None,
+                            prefetched_label=getattr(meta_obj, "label", None) if meta_obj else None,
+                            prefetched_provisional=(
+                                (aid in provisional_set)
+                                if provisional_set is not None
+                                else None
+                            ),
+                        )
+                        agent_info["trust_tier"] = tier_info.get("name", "unknown")
+                        # Cache for next time
+                        if meta_obj:
+                            meta_obj.trust_tier = agent_info["trust_tier"]
+                            meta_obj.trust_tier_num = tier_info.get("tier", 0)
+            except Exception as e:
+                logger.debug(f"Batch trust tier lookup failed: {e}")
+
     for agent_info in agents_list:
         agent_info.pop("_agent_uuid", None)
 

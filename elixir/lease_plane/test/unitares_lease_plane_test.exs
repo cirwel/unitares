@@ -1,9 +1,18 @@
 defmodule UnitaresLeasePlaneTest do
   use ExUnit.Case, async: false
 
+  import ExUnit.CaptureLog
   import LeaseTestHelpers
 
-  alias UnitaresLeasePlane.{AuditOutboxForwarder, LeaseHolder, LeaseSupervisor, Reaper, Repo}
+  alias UnitaresLeasePlane.Application, as: LeasePlaneApplication
+
+  alias UnitaresLeasePlane.{
+    AuditOutboxForwarder,
+    LeaseHolder,
+    LeaseSupervisor,
+    Reaper,
+    Repo
+  }
 
   setup do
     surface = unique_surface_id("api")
@@ -205,6 +214,39 @@ defmodule UnitaresLeasePlaneTest do
       assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 1_000
       assert {:ok, nil} = UnitaresLeasePlane.status(ctx.surface)
     end
+
+    test "returns {:error, :timeout} cleanly without falling back when holder call times out",
+         ctx do
+      prev = Elixir.Application.get_env(:lease_plane, :holder_call_timeout_ms)
+
+      restore_timeout = fn ->
+        if is_nil(prev),
+          do: Elixir.Application.delete_env(:lease_plane, :holder_call_timeout_ms),
+          else: Elixir.Application.put_env(:lease_plane, :holder_call_timeout_ms, prev)
+      end
+
+      on_exit(restore_timeout)
+
+      params = local_beam_params(ctx.surface)
+      assert {:ok, lease, :new} = UnitaresLeasePlane.acquire_local_beam(params)
+      assert {:ok, pid} = LeaseSupervisor.holder_for(lease.lease_id)
+
+      ref = Process.monitor(pid)
+      Elixir.Application.put_env(:lease_plane, :holder_call_timeout_ms, 50)
+      :ok = :sys.suspend(pid)
+
+      try do
+        assert {:error, :timeout} = UnitaresLeasePlane.release(lease.lease_id, "normal")
+        # Must not run fallback Repo.release while the holder is still alive with the call queued.
+        assert {:ok, %{lease_id: lease_id}} = UnitaresLeasePlane.status(ctx.surface)
+        assert lease_id == lease.lease_id
+      after
+        restore_timeout.()
+        :ok = :sys.resume(pid)
+      end
+
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 2_000
+    end
   end
 
   describe "renew/1" do
@@ -249,6 +291,36 @@ defmodule UnitaresLeasePlaneTest do
 
       assert :ok = Task.await(task, 2_000)
       assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 1_000
+    end
+
+    test "returns {:error, :timeout} cleanly when holder call times out", ctx do
+      prev = Elixir.Application.get_env(:lease_plane, :holder_call_timeout_ms)
+
+      restore_timeout = fn ->
+        if is_nil(prev),
+          do: Elixir.Application.delete_env(:lease_plane, :holder_call_timeout_ms),
+          else: Elixir.Application.put_env(:lease_plane, :holder_call_timeout_ms, prev)
+      end
+
+      on_exit(restore_timeout)
+
+      params = local_beam_params(ctx.surface, ttl_s: 60)
+      assert {:ok, lease, :new} = UnitaresLeasePlane.acquire_local_beam(params)
+      assert {:ok, pid} = LeaseSupervisor.holder_for(lease.lease_id)
+
+      Elixir.Application.put_env(:lease_plane, :holder_call_timeout_ms, 50)
+      :ok = :sys.suspend(pid)
+
+      try do
+        assert {:error, :timeout} = UnitaresLeasePlane.renew(lease.lease_id)
+      after
+        restore_timeout.()
+        :ok = :sys.resume(pid)
+      end
+
+      # Drain the queued renew before release so teardown stays deterministic.
+      assert _ = LeaseHolder.lease(pid)
+      assert :ok = UnitaresLeasePlane.release(lease.lease_id, "normal")
     end
 
     test "extends expires_at by original_ttl_s", ctx do
@@ -415,6 +487,93 @@ defmodule UnitaresLeasePlaneTest do
       assert {:ok, refreshed, :idempotent} = UnitaresLeasePlane.acquire_local_beam(params)
       assert refreshed.substrate_state == nil
       assert refreshed.substrate_state_observed_at == nil
+    end
+
+    test "update_substrate_on_idempotent release race preserves verified principal from acquire params" do
+      rand = :crypto.strong_rand_bytes(6) |> Base.encode16(case: :lower)
+      surface = "resident:/test_elixir_race_principal_#{rand}"
+      on_exit(fn -> cleanup_surface(surface) end)
+
+      holder = random_uuid()
+      observed_at = DateTime.utc_now() |> DateTime.truncate(:second)
+      substrate = %{"sensor" => %{"status" => "healthy"}}
+
+      # Seed an issuerless pre-084 row and release it to simulate a reaper race
+      # occurring between maybe_existing_active and the idempotent UPDATE.
+      assert {:ok, existing, :new} =
+               Repo.acquire(%{
+                 surface_id: surface,
+                 holder_agent_uuid: holder,
+                 holder_class: "process_instance",
+                 holder_kind: "remote_heartbeat",
+                 ttl_s: 60
+               })
+
+      assert existing.holder_issuer == nil
+      assert existing.holder_subject == nil
+      assert :ok = Repo.release(existing.lease_id, "reaped_remote_ttl")
+
+      attested_p = %{
+        surface_id: surface,
+        holder_agent_uuid: holder,
+        holder_issuer: "operator-a",
+        holder_subject: holder,
+        holder_class: "process_instance",
+        holder_kind: "remote_heartbeat",
+        ttl_s: 60,
+        substrate_state: substrate,
+        substrate_state_observed_at: observed_at
+      }
+
+      assert {:ok, {:ok, {:ok, replacement, :new}}} =
+               Postgrex.transaction(UnitaresLeasePlane.DB, fn conn ->
+                 Repo.update_substrate_on_idempotent(
+                   conn,
+                   attested_p,
+                   existing,
+                   substrate,
+                   observed_at
+                 )
+               end)
+
+      assert replacement.lease_id != existing.lease_id
+      assert replacement.holder_issuer == "operator-a"
+      assert replacement.holder_subject == holder
+      assert replacement.substrate_state == substrate
+
+      assert {:ok, persisted} = UnitaresLeasePlane.status(surface)
+      assert persisted.lease_id == replacement.lease_id
+      assert persisted.holder_issuer == "operator-a"
+      assert persisted.holder_subject == holder
+
+      # Converse: if an attested lease is released before an unauthenticated
+      # fallback retry updates substrate, the replacement row stays unattested.
+      assert :ok = Repo.release(replacement.lease_id, "reaped_remote_ttl")
+
+      unattested_p = %{
+        surface_id: surface,
+        holder_agent_uuid: holder,
+        holder_class: "process_instance",
+        holder_kind: "remote_heartbeat",
+        ttl_s: 60,
+        substrate_state: substrate,
+        substrate_state_observed_at: observed_at
+      }
+
+      assert {:ok, {:ok, {:ok, unattested_replacement, :new}}} =
+               Postgrex.transaction(UnitaresLeasePlane.DB, fn conn ->
+                 Repo.update_substrate_on_idempotent(
+                   conn,
+                   unattested_p,
+                   replacement,
+                   substrate,
+                   observed_at
+                 )
+               end)
+
+      assert unattested_replacement.lease_id != replacement.lease_id
+      assert unattested_replacement.holder_issuer == nil
+      assert unattested_replacement.holder_subject == nil
     end
   end
 
@@ -598,6 +757,46 @@ defmodule UnitaresLeasePlaneTest do
       assert fetched.lease_id == lease.lease_id
       assert fetched.holder_agent_uuid == lease.holder_agent_uuid
       assert fetched.earned_status == "provisional"
+    end
+  end
+
+  describe "Application.postgrex_opts/0" do
+    test "defaults prod pool_size to 8 with CoDel queue tuning and honours LEASE_PLANE_DB_POOL_SIZE" do
+      prod_config = Config.Reader.read!(Path.expand("config/config.exs", File.cwd!()), env: :prod)
+      assert prod_config[:lease_plane][:pool_size] == 8
+
+      prev_env = System.get_env("LEASE_PLANE_DB_POOL_SIZE")
+      prev_pool = Elixir.Application.get_env(:lease_plane, :pool_size)
+
+      on_exit(fn ->
+        if is_nil(prev_env),
+          do: System.delete_env("LEASE_PLANE_DB_POOL_SIZE"),
+          else: System.put_env("LEASE_PLANE_DB_POOL_SIZE", prev_env)
+
+        if is_nil(prev_pool),
+          do: Elixir.Application.delete_env(:lease_plane, :pool_size),
+          else: Elixir.Application.put_env(:lease_plane, :pool_size, prev_pool)
+      end)
+
+      System.delete_env("LEASE_PLANE_DB_POOL_SIZE")
+      Elixir.Application.delete_env(:lease_plane, :pool_size)
+
+      opts = LeasePlaneApplication.postgrex_opts()
+      assert Keyword.fetch!(opts, :pool_size) == 8
+      assert Keyword.fetch!(opts, :queue_target) == 250
+      assert Keyword.fetch!(opts, :queue_interval) == 2_000
+
+      System.put_env("LEASE_PLANE_DB_POOL_SIZE", "12")
+      assert Keyword.fetch!(LeasePlaneApplication.postgrex_opts(), :pool_size) == 12
+
+      System.put_env("LEASE_PLANE_DB_POOL_SIZE", "not-a-number")
+
+      log =
+        capture_log(fn ->
+          assert Keyword.fetch!(LeasePlaneApplication.postgrex_opts(), :pool_size) == 8
+        end)
+
+      assert log =~ "LEASE_PLANE_DB_POOL_SIZE"
     end
   end
 

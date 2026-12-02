@@ -16,6 +16,7 @@ from functools import wraps
 from typing import Dict, Any, Sequence, Optional
 from mcp.types import TextContent
 from datetime import datetime, timezone  # noqa: F401
+import json
 import time
 from ..utils import success_response, error_response, require_argument, require_agent_id, require_registered_agent  # noqa: F401
 from ..decorators import mcp_tool
@@ -125,6 +126,7 @@ from .search_helpers import (
     _LEAN_DISCOVERY_FIELDS,  # noqa: F401
     _one_line,  # noqa: F401
     _lean_search_payload,  # noqa: F401
+    _compact_identity_assurance,
     _compact_knowledge_read_result,
     _compute_staleness,  # noqa: F401
     _compute_staleness_warning,  # noqa: F401
@@ -141,6 +143,8 @@ from .search_helpers import (
     _within_window,  # noqa: F401
     _window_kwargs,  # noqa: F401
     _tag_kwargs,  # noqa: F401
+    _filter_kwargs,
+    _has_visible_candidate,
     _authority_ranking_enabled,  # noqa: F401
     _authority_pool_size,  # noqa: F401
     _recency_weighted,  # noqa: F401
@@ -161,6 +165,7 @@ from .search_helpers import (
     SUPERSESSION_LOOKUP_RESERVE_S,  # noqa: F401
     _archived_cold_widening,  # noqa: F401
     _bounded_supersession_lookup,  # noqa: F401
+    _bounded_writer_facts,
     _annotate_supersession,
     _apply_archived_cold_tier,
     _candidate_matches_semantic_fallback,  # noqa: F401
@@ -181,6 +186,128 @@ from .search_helpers import (
 # says so instead of letting the bare status read as verified.
 
 
+_DETAIL_CHAIN_PREVIEW_FIELDS = (
+    "has_details",
+    "details_preview",
+    "details_length",
+    "has_more_details",
+)
+
+_DETAIL_NON_EMPTY_FIELDS = (
+    "response_to",
+    "responses_from",
+    "related_to",
+    "references_files",
+)
+
+
+def _lean_discovery_detail_record(
+    disc: Dict[str, Any],
+    *,
+    is_chain_item: bool = False,
+) -> Dict[str, Any]:
+    """Project one discovery record for a lean details or response-chain read."""
+    lean_disc: Dict[str, Any] = {
+        key: disc[key]
+        for key in _LEAN_DISCOVERY_FIELDS
+        if disc.get(key) is not None
+    }
+    if disc.get("agent_id") is not None:
+        lean_disc["agent_id"] = disc["agent_id"]
+
+    created_at = disc.get("created_at") or disc.get("timestamp")
+    if created_at is not None:
+        lean_disc["created_at"] = created_at
+    updated_at = disc.get("updated_at")
+    if updated_at is not None and updated_at != created_at:
+        lean_disc["updated_at"] = updated_at
+
+    for key in ("resolved_at", "confidence", "closure_evidence", "superseded_warning"):
+        if disc.get(key) is not None:
+            lean_disc[key] = disc[key]
+    for key in _DETAIL_NON_EMPTY_FIELDS:
+        val = disc.get(key)
+        if val:
+            lean_disc[key] = val
+
+    if is_chain_item:
+        for key in _DETAIL_CHAIN_PREVIEW_FIELDS:
+            if disc.get(key) is not None:
+                lean_disc[key] = disc[key]
+    elif "details" in disc:
+        lean_disc["details"] = disc["details"]
+
+    if lean_disc.get("status") in _CLOSING_STATUSES and "closure_class" not in lean_disc:
+        lean_disc["closure_standard"] = "undeclared"
+    return lean_disc
+
+
+def _lean_details_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Strip provenance and boilerplate envelopes from a single-discovery details payload."""
+    disc = payload.get("discovery")
+    if not isinstance(disc, dict) or "discoveries" in payload:
+        return payload
+
+    lean_out: Dict[str, Any] = {}
+    if "success" in payload:
+        lean_out["success"] = payload["success"]
+    lean_out["discovery"] = _lean_discovery_detail_record(disc, is_chain_item=False)
+
+    for key in ("details", "pagination", "resolution_notes_hint", "_param_coercions"):
+        if payload.get(key) is not None or (key == "details" and key in payload):
+            lean_out[key] = payload[key]
+
+    if "response_chain" in payload:
+        rc = payload["response_chain"]
+        if isinstance(rc, dict) and isinstance(rc.get("discoveries"), list):
+            rc_out = dict(rc)
+            rc_out["discoveries"] = [
+                _lean_discovery_detail_record(row, is_chain_item=True)
+                if isinstance(row, dict)
+                else row
+                for row in rc["discoveries"]
+            ]
+            lean_out["response_chain"] = rc_out
+        else:
+            lean_out["response_chain"] = rc
+
+    signature = payload.get("agent_signature")
+    if isinstance(signature, dict) and signature.get("uuid"):
+        assurance = _compact_identity_assurance(signature.get("identity_assurance"))
+        lean_out["caller"] = {"uuid": signature["uuid"], **assurance}
+    elif isinstance(payload.get("caller"), dict):
+        lean_out["caller"] = payload["caller"]
+    return lean_out
+
+
+def _lean_details_result(result: Sequence[TextContent]) -> Sequence[TextContent]:
+    """Apply lean projection to JSON details responses, leaving other blocks intact."""
+    shaped_blocks = []
+    for item in result:
+        if not isinstance(item, TextContent):
+            shaped_blocks.append(item)
+            continue
+        try:
+            payload = json.loads(item.text)
+        except (TypeError, ValueError):
+            shaped_blocks.append(item)
+            continue
+        if not isinstance(payload, dict) or not isinstance(payload.get("discovery"), dict) or "discoveries" in payload:
+            shaped_blocks.append(item)
+            continue
+        shaped_blocks.append(
+            item.model_copy(
+                update={
+                    "text": json.dumps(
+                        _lean_details_payload(payload),
+                        ensure_ascii=False,
+                    )
+                }
+            )
+        )
+    return shaped_blocks
+
+
 def _knowledge_read_response_mode(handler):
     """Make compact/lean opt-in for a read handler only.
 
@@ -193,7 +320,10 @@ def _knowledge_read_response_mode(handler):
         mode = str(arguments.get("response_mode") or "full").strip().lower()
         if mode not in {"compact", "lean"}:
             return result
-        return _compact_knowledge_read_result(result, mode=mode)
+        shaped = _compact_knowledge_read_result(result, mode=mode)
+        if mode == "lean":
+            return _lean_details_result(shaped)
+        return shaped
 
     wrapped._lean_knowledge_read_response = True
     return wrapped
@@ -288,8 +418,8 @@ from .mutation_helpers import (
 
 
 def _get_store_lineage_fn():
-    from ..identity.shared import _get_lineage
-    return _get_lineage
+    from ..identity.shared import get_lineage
+    return get_lineage
 
 
 #: Upper bound on the query text stored in an audit row. Long enough for the
@@ -707,6 +837,8 @@ async def _retrieve_hybrid_candidates(
     fetch_limit = max(state.first_stage_limit, 50)
     fts_operator = request.operator_forced or "AND"
     tag_kwargs = _tag_kwargs(request)
+    window_kwargs = _window_kwargs(request)
+    filter_kwargs = _filter_kwargs(request)
     semantic_raw, fts_raw = await _asyncio.gather(
         state.graph.semantic_search(
             str(request.query_text),
@@ -719,14 +851,16 @@ async def _retrieve_hybrid_candidates(
             temporal_decay=False,
             status_weight=False,
             **tag_kwargs,
-            **_window_kwargs(request),
+            **window_kwargs,
+            **filter_kwargs,
         ),
         state.graph.full_text_search(
             str(request.query_text),
             limit=fetch_limit,
             operator=fts_operator,
             **tag_kwargs,
-            **_window_kwargs(request),
+            **window_kwargs,
+            **filter_kwargs,
         ),
     )
     state.fts_operator_used = fts_operator
@@ -744,7 +878,7 @@ async def _retrieve_hybrid_candidates(
     fts_results = list(fts_raw)
     fts_weight = 1.0
     if (
-        not fts_results
+        not _has_visible_candidate(fts_results, state)
         and request.operator_forced is None
         and fts_operator == "AND"
         and request.query_term_count > 1
@@ -756,10 +890,11 @@ async def _retrieve_hybrid_candidates(
                     limit=fetch_limit,
                     operator="OR",
                     **tag_kwargs,
-                    **_window_kwargs(request),
+                    **window_kwargs,
+                    **filter_kwargs,
                 )
             )
-            if or_results:
+            if _has_visible_candidate(or_results, state):
                 fts_results = or_results
                 state.fts_operator_used = "OR"
                 state.fts_fallback_used = True
@@ -817,6 +952,7 @@ async def _retrieve_semantic_candidates(state: _KnowledgeSearchState) -> None:
         status_weight=False,
         **_tag_kwargs(request),
         **_window_kwargs(request),
+        **_filter_kwargs(request),
     )
     if isinstance(semantic_results, tuple) and len(semantic_results) == 2 and isinstance(semantic_results[1], dict):
         state.search_degraded_warning = (
@@ -943,9 +1079,13 @@ async def _execute_knowledge_search(state: _KnowledgeSearchState) -> dict[str, A
     auto_details, include_details = _resolve_detail_inclusion(
         state.request.include_details, len(state.results)
     )
+    writer_facts = await _bounded_writer_facts(
+        [document.agent_id for document in state.results], state.deadline,
+    )
     discoveries = _serialize_search_discoveries(
         state,
         include_details=include_details,
+        writer_facts=writer_facts,
     )
     await _annotate_supersession(discoveries, state.graph, deadline=state.deadline)
 
@@ -1325,6 +1465,13 @@ async def handle_get_discovery_details(arguments: Dict[str, Any]) -> Sequence[Te
             has_more = (offset + length) < total_length
 
             summary_view = discovery.to_dict(include_details=False)
+            for _preview_key in (
+                "details_preview",
+                "has_details",
+                "details_length",
+                "has_more_details",
+            ):
+                summary_view.pop(_preview_key, None)
             # The page slices details only; the closure evidence is part of
             # the record this route returns, as on the unpaginated branch.
             if discovery.closure_class is not None and discovery.closure_evidence is not None:

@@ -313,9 +313,20 @@ def enrich_warnings(ctx: UpdateContext) -> None:
         ctx.loop_info = None
         if ctx.meta and hasattr(ctx.meta, 'loop_cooldown_until') and ctx.meta.loop_cooldown_until:
             try:
-                cooldown_until = datetime.fromisoformat(ctx.meta.loop_cooldown_until)
-                now = datetime.now()
-                if now < cooldown_until:
+                from src.loop_rules import to_utc
+                cooldown_until = to_utc(ctx.meta.loop_cooldown_until)
+                now = datetime.now(timezone.utc)
+                try:
+                    from src.agent_loop_detection import policy_actuation_posture
+                    observe = policy_actuation_posture() == "observe"
+                except ValueError:
+                    observe = False
+                if observe:
+                    # Admission does not refuse on a cooldown under observe
+                    # (one set under enforce outlives a posture switch), so
+                    # never report it as active.
+                    ctx.meta.loop_cooldown_until = None
+                elif now < cooldown_until:
                     remaining_seconds = (cooldown_until - now).total_seconds()
                     ctx.loop_info = {
                         "active": True,
@@ -325,6 +336,30 @@ def enrich_warnings(ctx: UpdateContext) -> None:
                 else:
                     ctx.meta.loop_cooldown_until = None
             except (ValueError, TypeError, AttributeError):
+                pass
+        if ctx.loop_info is None and ctx.meta is not None:
+            # Under observe a loop pattern is recorded as advice and the
+            # check-in proceeds; give the agent back what was noticed.
+            try:
+                from src.loop_rules import to_utc
+                incidents = getattr(ctx.meta, 'loop_incidents', None) or []
+                last = incidents[-1] if incidents else None
+                if isinstance(last, dict) and last.get('advisory'):
+                    age = (
+                        datetime.now(timezone.utc) - to_utc(last['detected_at'])
+                    ).total_seconds()
+                    if age <= 60.0:
+                        ctx.loop_info = {
+                            "active": False,
+                            "advisory": True,
+                            "reason": last.get('reason'),
+                            "message": (
+                                f"Loop pattern noticed: {last.get('reason')}. "
+                                "Under the observe posture this is advice; "
+                                "nothing was refused."
+                            ),
+                        }
+            except (ValueError, TypeError, AttributeError, KeyError):
                 pass
 
         # Default agent_id warning
@@ -560,6 +595,11 @@ def _topical_agent_tags(tags: list | None) -> list:
     ]
 
 
+# Tight 250ms cap on the topical-tag query fallback inside check-in recall
+# (third leg after 1.0s semantic + 0.5s FTS fallback = 1.75s worst-case).
+_KG_TAG_FALLBACK_TIMEOUT = 0.25
+
+
 @enrichment(order=130, lite_safe=True)
 async def enrich_knowledge_surfacing(ctx: UpdateContext) -> None:
     """Surface up to 3 prior discoveries when the caller explicitly opts in.
@@ -592,12 +632,11 @@ async def enrich_knowledge_surfacing(ctx: UpdateContext) -> None:
             )
             if agent_tags:
                 from src.knowledge_graph import get_knowledge_graph
-                from . import enrichment_helpers
 
                 graph = await get_knowledge_graph()
                 tag_matches = await asyncio.wait_for(
                     graph.query(tags=agent_tags, status="open", limit=10),
-                    timeout=enrichment_helpers._KG_SEARCH_TIMEOUT,
+                    timeout=_KG_TAG_FALLBACK_TIMEOUT,
                 )
                 agent_tags_set = set(agent_tags)
                 scored = [

@@ -1,22 +1,29 @@
 # Roadmap
 
-**Last reviewed:** 2026-10-26
+**Last reviewed:** 2026-11-28
 
 This roadmap states priorities, not delivery dates. Deployed behavior is defined
 by releases and canonical documentation, not by this file.
 
-## Now — the core record, with the EISV maths frozen
+## Now — the core record, with the `SH1` EISV stability baseline
 
-On 2026-11-18 the operator froze the EISV maths after the HU1/SD1/SH1 cutover
-(#3286) deploys: no further instrument change lands except a named correctness
-fix, until the stop rule's new premise (an independent label channel) exists.
-Work moves to the core boundary, opened as #3294 (the agent-visible risk stops
-carrying the trajectory adjustment), #3295 (pause refusals are audited) and
-#3296 (the export carries the record without the estimator). Freeze note:
-[`eisv-maths-roadmap-v0.md`](proposals/active/eisv-maths-roadmap-v0.md).
+On 2026-11-18, following the HU1/SD1/SH1 cutover (#3286), an agent advisory
+(ratified by `"proceed best"`, clarified as `agent-advisory` by the operator on
+2026-11-28, KG `2026-11-29T03:50:59.081581+00:00` and
+`2026-11-29T03:51:13.736476+00:00`) shifted default effort to the core boundary —
+#3294 (agent-visible risk stops carrying the trajectory adjustment), #3295 (pause
+refusals are audited) and #3296 (export carries the record without the estimator)
+— while keeping `SH1` persisted estimator values steady against unvalidated
+churn. Additive, non-perturbing telemetry (such as pre-EMA `innovation`
+residuals) requires no era split, and `kind: "value"` estimator changes reopen on
+a verified defect, post-settlement replay/outcome evidence, or operator direction
+(subject to the registered stop rule and `eisv-core-boundary-v0.md` §13 gates).
+Baseline note: [`eisv-maths-roadmap-v0.md`](proposals/active/eisv-maths-roadmap-v0.md).
 
-Before that, the operator prioritized EISV instrument repair and evaluation on
-2026-10-13, while retaining the optional-module direction adopted on 2026-10-10. EISV stays
+Before that, an earlier agent advisory (`"proceed, lets do it"`, 2026-10-13, KG
+`2026-10-13T06:51:25.457474+00:00`) prioritized EISV instrument repair and
+evaluation while retaining the optional-module direction adopted by the operator
+on 2026-10-10 (`"Adopt: optional module"`). EISV stays
 a supported, visible instrument with an active research track. Its runtime
 dependency boundary, research priority, and intervention authority are separate
 decisions. The operator lifted the feature freeze on 2026-10-15; the
@@ -25,7 +32,7 @@ Since 2026-10-15 they gate live-path changes through a data boundary rather
 than a freeze: a change lands once its PR records the instrument-change time
 ([stop-rule amendment](proposals/registered/eisv-outcome-grounding-stop-rule-v0.md#amendment-2026-10-15-data-boundary-at-the-first-instrument-change)).
 
-- **EISV instrument quality (superseded by the 2026-11-18 freeze).** The
+- **EISV instrument quality (superseded by the 2026-11-18 `SH1` stability advisory).** The
   [instrument quality plan](plans/eisv-instrument-quality-2026-10-13.md) set the
   earlier sequence:
   reproduce S's intervention responses, specify the follow-up validation before
@@ -100,18 +107,6 @@ than a freeze: a change lands once its PR records the instrument-change time
   ([#1606](https://github.com/cirwel/unitares/issues/1606)).
 - Maintain and test the compatibility map for the server, SDK, governance
   plugin, and host adapters.
-- Submit the NeMo Relay integration upstream as a NeMo Agent Toolkit plugin
-  package, once the cohort protocol carries the clarification that submission
-  owes it; run one harness side by side under the Relay path and the existing
-  hook chain against the same server; and answer the execute-plane design read,
-  [`proposals/active/execute-plane-design-read-v0.md`](proposals/active/execute-plane-design-read-v0.md),
-  written 2026-09-17 against conditions pre-registered before its analysis. It
-  decides nothing and asks one question back: whether row 3's three options are
-  still the right three, given that the evidence supports a composition none of
-  them expresses. All three follow from the 2026-09-17 decision in
-  [`proposals/active/relay-substrate-relayering-v0.md`](proposals/active/relay-substrate-relayering-v0.md)
-  and report at its 2026-11-03 renew-or-stop checkpoint. None carries an
-  efficacy claim.
 
 ## Recently shipped (see releases and the changelog for detail)
 
@@ -127,6 +122,16 @@ than a freeze: a change lands once its PR records the instrument-change time
 
 ## Later — only after independent evidence
 
+- **NeMo Relay upstream plugin submission, side-by-side harness run, and
+  execute-plane follow-up: parked** after the 2026-11-03 renew-or-stop
+  checkpoint in
+  [`proposals/archive/relay-substrate-relayering-v0.md`](proposals/archive/relay-substrate-relayering-v0.md)
+  passed untouched (the optional NeMo Relay exporter/gate shipped as an SDK
+  extra; the execute-plane comparative read in
+  [`proposals/archive/execute-plane-design-read-v0.md`](proposals/archive/execute-plane-design-read-v0.md)
+  is complete and carries no implementation authority or efficacy claim). Reopen
+  only with a concrete cohort or external-runtime need.
+
 - **Multi-principal trust, including multi-operator and mutually
   distrustful-governor experiments: not scheduled without external funding or
   an outside principal** (decided 2026-09-25; funding condition added
@@ -141,10 +146,11 @@ than a freeze: a change lands once its PR records the instrument-change time
   the multi-principal testbed is awarded, or an outside principal commits to
   take part in it. On unfunded single-operator time the evidence path would
   be outreach, not engineering; outreach is not scheduled either. See the
-  [decision record](proposals/active/federation-trust-decisions-2026-09-25.md)
+  [decision record](proposals/archive/federation-trust-decisions-2026-09-25.md)
   (and its 2026-10-19 addendum)
   and [`docs/SCOPE_AND_THREAT_MODEL.md`](SCOPE_AND_THREAT_MODEL.md).
-- Broader policy enforcement or efficacy claims.
+- Efficacy claims for policy actuation, and any change to the default
+  `observe` posture (default since v4.0.0, #3131; `enforce` stays opt-in).
 - Stabilization commitments for a 1.0 server/API surface.
 
 ## Standing non-goals
