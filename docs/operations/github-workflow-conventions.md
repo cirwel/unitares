@@ -67,11 +67,10 @@ veto by removing the label.
   `src/mcp_handlers/decorators.py`), and most capability surfaces sit outside it
   too, so a change there passes `review` on one family. For a `capability` or an
   auth or identity-enforcement change in such a file the owner gets the second
-  family's review before marking ready and names both families in the PR body;
-  nothing enforces this, so the body is the record. The same holds for
-  `ready-when-validated`: do not apply it to such a PR until both families have
-  passed, because the queue promotes a declared draft as soon as `review`
-  succeeds, and here `review` succeeds on one family. With no second family
+  family's review and names both families in the PR body. The owner marks the
+  PR ready and applies `approved-to-merge` after both reviews and CI pass. The
+  queue promotes `ready-when-validated` capability drafts only when their diff
+  touches a `second_family_paths` file. With no second family
   available, the PR waits for one or for the operator's word, as it would on a
   listed path. The operator reviews, merges and authors no PR (KG decision
   `2026-11-18T17:35:13.386619+00:00`), so a rule that parks a PR for the
