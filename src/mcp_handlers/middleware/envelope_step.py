@@ -80,6 +80,9 @@ from src.mcp_handlers.middleware.envelope_helpers import (
     _MEMORY_WRITER_LINE_CHARS,
     _MEMORY_TAG_LIMIT,
     _SYNC_ROUTINE_BUDGET_BYTES,
+    _SYNC_RECEIPT_BUDGET_BYTES,
+    _receipt_requested,
+    _project_sync_receipt,
     _SEARCH_LEAN_BUDGET_BYTES,
     _SEARCH_FULL_MODE_HINT,
     _SEARCH_MORE_BUDGET_BYTES,
@@ -1143,6 +1146,9 @@ def build_experience_envelope(
     bounded_sync = friendly_name == "sync_state" and not include_raw
     sync_mode = source_payload.get("_mode") if bounded_sync else None
     routine_sync = bounded_sync and sync_mode == "compact"
+    # Opt-in receipt (#3435): built as every other bounded shape is, then
+    # projected down at the end. Full mode never resolves to it.
+    receipt_sync = bounded_sync and _receipt_requested(arguments, source_payload)
     # The default metrics read teaches the tier ladder once, in its
     # raw_governance_hint, as a bounded sync_state does; response_options
     # reports the tier whenever a non-default one is served.
@@ -1154,6 +1160,12 @@ def build_experience_envelope(
     )
 
     next_action: Any = None
+    # The guidance type of a check-in's next_action: True for the stop step a
+    # pause gets, False for the routine cadence sentence. The receipt keys on
+    # this, never on the sentence text.
+    sync_stop_guidance = False
+    # Whether the review nudge was appended to next_action (#1685).
+    sync_review_nudged = False
     state_summary: Optional[Dict[str, Any]] = None
     is_knowledge_search = False
 
@@ -1344,6 +1356,7 @@ def build_experience_envelope(
         if state_summary.get("action") == "pause":
             # The generic continuation text below was emitted on pause verdicts
             # too, telling a paused agent to "keep working". Match recovery_hint.
+            sync_stop_guidance = True
             review_limit = _review_risk_limit()
             if risk is not None and risk >= review_limit:
                 # Reviewed recovery records the reflection, then refuses here.
@@ -1378,6 +1391,7 @@ def build_experience_envelope(
         # (every response mode) when this check-in reported uncertain ground.
         nudge = payload.get("review_suggested")
         if isinstance(nudge, dict):
+            sync_review_nudged = True
             phrase = {
                 "low_confidence": "low confidence",
                 "high_complexity": "high complexity",
@@ -1945,6 +1959,17 @@ def build_experience_envelope(
             # and a review's a dialectic(action='get') read; route it like
             # next_action so it names a reachable call.
             envelope["raw_governance_hint"] = _friendly_action_hint(raw_hint)
+    if receipt_sync:
+        receipt = _project_sync_receipt(
+            envelope,
+            source_payload,
+            checkpoint,
+            stop_guidance=sync_stop_guidance,
+            review_nudged=sync_review_nudged,
+        )
+        if len(json.dumps(receipt, ensure_ascii=False).encode("utf-8")) > _SYNC_RECEIPT_BUDGET_BYTES:
+            _attach_response_size(receipt, friendly_name, arguments, source_payload)
+        return receipt
     if routine_sync and _is_routine_proceed(envelope):
         _drop_routine_proceed_duplicates(envelope)
     if canonical_name == "process_agent_update":
