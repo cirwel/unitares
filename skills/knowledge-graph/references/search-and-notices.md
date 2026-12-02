@@ -126,6 +126,11 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
 
 ## Imported-Memory Previews and Appended Note Offsets
 
+- When a hit includes `open_latest_note`, pass that object unchanged as
+  `arguments` to `use_tool(tool_name="knowledge", arguments=...)` to read the
+  last note visible at search time. The offset points into the stored text at
+  the time of the search. A later edit can move it. Bounded digests can omit
+  the shortcut when space is tight.
 - **Imported-memory previews**: search and agent-scoped `get` cap inline
   imported `details` at 2 KiB UTF-8 even in `full` mode, returning original
   lengths and `details_retrieval` pagination arguments
