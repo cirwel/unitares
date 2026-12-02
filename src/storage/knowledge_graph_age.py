@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Set
 
 from src.db.mixins.knowledge_graph import (
     SupersedesEdgeRejectedError,
+    acquire_supersedes_advisory_lock,
     insert_supersedes_edge_or_raise,
 )
 from src.logging_utils import get_logger
@@ -131,6 +132,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         self._pgvector_available_cached: Optional[bool] = None
         self._pgvector_unavailable_until: float = 0.0
         self._supersedes_synced: bool = False
+        self._stale_age_nodes: set[str] = set()
 
     @staticmethod
     def _parse_optional_datetime(value: Any) -> Optional[datetime]:
@@ -960,6 +962,8 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
             from src.knowledge_notices import set_notice_actor
 
             await set_notice_actor(tx_conn)
+            if superseded_by:
+                await acquire_supersedes_advisory_lock(tx_conn)
             if sql is not None:
                 result = await tx_conn.fetchval(sql, *params)
                 if result is None:
@@ -976,7 +980,10 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
             return await _apply(conn)
         try:
             async with db.transaction() as own_conn:
-                return await _apply(own_conn)
+                applied = await _apply(own_conn)
+            if applied and hasattr(self, "_stale_age_nodes"):
+                self._stale_age_nodes.add(discovery_id)
+            return applied
         except SupersedesEdgeRejectedError as exc:
             logger.warning(
                 "Rejected supersession edge while updating %s: %s",

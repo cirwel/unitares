@@ -17,6 +17,15 @@ class SupersedesEdgeRejectedError(ValueError):
     """Raised when an in-transaction supersession edge must roll back the txn."""
 
 
+async def acquire_supersedes_advisory_lock(conn: Any) -> None:
+    """Serialize supersession writers before touching discovery rows or edges."""
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+        "knowledge.discovery_edges",
+        "supersedes",
+    )
+
+
 async def insert_supersedes_edge_or_raise(
     db: Any,
     conn: Any,
@@ -937,11 +946,7 @@ class KnowledgeGraphMixin:
 
         # Serialize supersession cycle checks + inserts across concurrent writers
         # so two competing A->B and B->A requests cannot both pass the CTE check.
-        await conn.execute(
-            "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
-            "knowledge.discovery_edges",
-            "supersedes",
-        )
+        await acquire_supersedes_advisory_lock(conn)
 
         rows = await conn.fetch(
             "SELECT id, agent_id FROM knowledge.discoveries WHERE id = ANY($1::text[])",
@@ -1090,6 +1095,25 @@ class KnowledgeGraphMixin:
                 if src not in bucket:
                     bucket.append(src)
         return out
+
+    async def kg_list_supersedes_with_targets(self) -> List[Dict[str, Any]]:
+        """List SQL supersession edges alongside canonical older-target fields."""
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT
+                    e.src_id,
+                    e.dst_id,
+                    d.status,
+                    d.details,
+                    d.updated_at,
+                    d.closure_class
+                FROM knowledge.discovery_edges e
+                JOIN knowledge.discoveries d ON d.id = e.dst_id
+                WHERE e.edge_type = 'supersedes'
+                """
+            )
+        return [dict(r) for r in rows]
 
     async def kg_backfill_supersedes_edges(
         self,
