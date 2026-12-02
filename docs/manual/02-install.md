@@ -433,7 +433,10 @@ pgrep -fl 'src/mcp_server\.py|mix run --no-halt'                          # must
 lsof -nP -iTCP:8767 -iTCP:8788 -sTCP:LISTEN                               # must print nothing
 git checkout --detach "$TAG"
 source .venv/bin/activate
-pip install -r requirements/full.txt -c constraints.txt
+# Releases before the requirements/ folder keep this file at the root.
+requirements=requirements/full.txt
+[ -f "$requirements" ] || requirements=requirements-full.txt
+pip install -r "$requirements" -c constraints.txt
 ```
 
 Back up the database, inspect pending migrations, and apply them (do not migrate
