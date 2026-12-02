@@ -67,23 +67,24 @@ veto by removing the label.
   `src/mcp_handlers/decorators.py`), and most capability surfaces sit outside it
   too, so a change there passes `review` on one family. For a `capability` or an
   auth or identity-enforcement change in such a file the owner gets the second
-  family's review before marking ready and names both families in the PR body;
-  nothing enforces this, so the body is the record. The same holds for
-  `ready-when-validated`: do not apply it to such a PR until both families have
-  passed, because the queue promotes a declared draft as soon as `review`
-  succeeds, and here `review` succeeds on one family. With no second family
+  family's review and names both families in the PR body. The owner marks the
+  PR ready and applies `approved-to-merge` after both reviews and CI pass.
+  Use this explicit route for all such unlisted diffs, including auth and
+  identity-enforcement PRs classified as `fix`. The queue promotes a
+  `ready-when-validated` capability draft only when its diff touches a
+  `second_family_paths` file. With no second family
   available, the PR waits for one or for the operator's word, as it would on a
   listed path. The operator reviews, merges and authors no PR (KG decision
   `2026-11-18T17:35:13.386619+00:00`), so a rule that parks a PR for the
   operator to read parks it for good; #3222 stayed a draft for 13 days while
   each reviewer repeated that it was reserved.
-- A PR that records an operator decision also carries it to the open issues it
-  touches. Before readiness, the owner lists in the PR body each open issue the
-  decision parks, supersedes or unblocks, and posts a short note on each one
-  that links the PR and states the new status and what would reopen it. A
-  decision recorded only in a document leaves those issues reading as live
-  work: the 2026-11-18 EISV maths freeze (#3297) parked #2818 and #2610, and
-  neither said so until a later session was asked to look. If the decision
+- A PR that records an operator decision or priority-shifting advisory also
+  carries it to the open issues it touches. Before readiness, the owner lists in
+  the PR body each open issue it parks, supersedes or unblocks, and posts a short
+  note on each one that links the PR and states the new status and what would
+  reopen it. A change recorded only in a document leaves those issues reading as
+  live work: the 2026-11-18 `SH1` stability advisory (#3297) parked #2818 and
+  #2610, and neither said so until a later session was asked to look. If it
   touches no open issue, the PR body says that.
 - End an agent-authored PR body with the provenance signature described in the
   shared global contract: `Model: <actual model identifier>` followed by
@@ -241,9 +242,10 @@ veto by removing the label.
   once this content validates." The queue carries it out (section 4) and
   infers nothing. It applies under the same authority as `approved-to-merge`:
   the opening owner, a completed adopter, or a named successor holding both
-  readiness and queue-entry authority. It requires the PR body to state
-  `Classification: fix` or `Classification: capability` (with no conflicting
-  classification); for a `capability` draft the queue promotes it only when the
+  readiness and queue-entry authority. Use it for drafts outside the
+  [governance-sensitive surfaces](../dev/GOVERNANCE_SENSITIVITY.md). The PR body
+  must state exactly one classification, `Classification: fix` or
+  `Classification: capability`. The queue promotes a `capability` draft only when the
   diff touches a `second_family_paths` file and `review` passed without a waiver
   (so two model families are enforced), whereas on an unlisted `capability` or
   auth path `review` passes on one family and the owner marks ready after both
@@ -300,9 +302,9 @@ holds automatic review, even when a request is present.
 The opted-in shared host reviews a quiet PR and posts the existing diff-bound
 review record on that PR. One provider attempt runs per scheduled tick. For
 an explicitly requested sensitive diff, a later tick selects an eligible
-missing model family from the host's configured choices; the normal cycle budget, provider pauses and retry
+missing model family from the host's configured choices; provider pauses and retry
 limits still apply. Findings require author action before another family is
-started. A request never authorizes extra cycles or an operator waiver.
+started. A request never grants an operator waiver.
 
 Read the PR's `review` check: **UNREVIEWED** means no completed coverage,
 **action_required** means findings or required coverage need attention, and
@@ -358,11 +360,12 @@ cannot add a publisher. This admission also applies to dispositions, review
 history and failure counts. It preserves the diff, provenance, findings and
 model-family checks; a shared bot identity does not prove reviewer independence.
 Bot comments cannot grant an operator waiver, even with a write association.
-The `--review-cycle-grant COMMENT_ID` path lets the App consume a bounded
-user-authored approval; it never lets the App issue one. The `waive` CLI path
+The `--review-cycle-grant COMMENT_ID` path is ignored while the cycle count is
+advisory (with `ROUND_CAP_ENABLED` on, it lets the App consume a user-authored
+approval and never lets the App issue one). The `waive` CLI path
 verifies a user account via GitHub and refuses App credentials or an unreadable
-actor; `--authorize-full-review REASON` records an explicit reason for an
-additional full review cycle under either user or App credentials. All agents
+actor; `--authorize-full-review REASON`, like every review run, posts under
+App credentials only. All agents
 use the shared App; the operator's user account is reserved for operator waivers.
 
 The purpose is another useful perspective on substantive work, not a required
@@ -405,7 +408,7 @@ starting an automatic model review before its evidence has been recorded.
   that historical status until the next push. GitHub branch protections are
   separate and are not changed by this workflow.
 - Findings: fix and push (the new diff is reviewed; targeted minor-fix verification follows one full review; the
-  [round cap](#round-cap) bounds full cycles), or post rebuttals with
+  [round cap](#round-cap) count is advisory), or post rebuttals with
   `./scripts/dev/review.sh dispose <file>` — never drop one silently.
 - A separate human or model code review of the actual diff can be recorded
   with `./scripts/dev/review.sh record <file> --reviewer-name <who> --independent`,
@@ -544,31 +547,29 @@ second ritual.
 
 #### Round cap
 
-A PR gets three **full review cycles** in its redundancy budget. A cycle that
-found a serious problem (a P0/P1 finding, or an unlabelled one) does not count
-toward the three, because the fix of a serious finding earns a full review of
-the fix however many cycles came before (a re-review of the same unchanged diff
-does not). Only posted review records can show a serious finding; an unposted
-local run always counts. Clean cycles and cycles with only lesser findings
-count. A convergence warning at ten total cycles asks the agent to reassess
-scope and recurring findings; total count alone does not block verification of
-useful fixes. Narrow the work or change the independent perspective when a
-review is not converging; do not repeat unchanged review work.
+The full-cycle count is **advisory** (operator, 2026-11-29). The `review`
+check's summary shows the cycle number, and a convergence warning at ten total cycles asks the
+agent to reassess scope and recurring findings; no count blocks a review.
+Keep reviewing while rounds find real issues that get fixed, and stop when
+they stop. Narrow the work or change the independent perspective when a
+review is not converging; do not repeat unchanged review work. (Until
+2026-11-29 a PR had three cycles, cycles with a P0/P1 finding excluded, and a
+further full cycle needed an operator authorization; `ROUND_CAP_ENABLED` in
+`scripts/dev/review_gate.py` restores that.)
 
-The three-cycle redundancy budget, provider cooldown/retry limits, actual
-findings and mandatory model-family coverage remain authoritative. A cycle starts with its first completed
+Provider cooldown/retry limits, actual findings and mandatory model-family
+coverage remain authoritative; the cycle count is advisory. A cycle starts with its first completed
 full review and can include one other, distinct model family on the same
 revision. Repeating a family, requesting a third family, or changing the
-revision/diff starts another cycle. The second family can finish cycle three
-without an extra approval. Unknown families cannot share a cycle. Native
+revision/diff starts another cycle. Unknown families cannot share a cycle. Native
 reviews group by their explicit reviewed commit; where both records carry
 diff keys those must match too. This spending ledger never establishes review
 coverage by itself.
 
 Receipts deduplicate by actual review identity; dispositions, FAILED attempts
 and targeted follow-ups do not spend cycles. Existing provenance is used
-without inventing a head or family. Unknown legacy history still requires
-escalation. Retargeting or rewriting work does not reset the PR's ledger.
+without inventing a head or family. Unknown legacy history is reported and
+not counted. Retargeting or rewriting work does not reset the PR's ledger.
 
 **Proportional follow-up coverage.** Keep completed full reviews
 as evidence. After a clean review or minor findings, `review.sh` normally asks
@@ -607,7 +608,7 @@ A changed diff without an independent follow-up remains unreviewed, and open
 findings on the current diff remain blockers even if another reviewer is clean.
 Subsequent edits use the cumulative delta from a full review rather than a
 chain of unchecked receipts. Follow-ups do not consume full-review cycles,
-including when the full-cycle budget is exhausted.
+whatever the cycle count.
 
 A separate human or model may also record this coverage with
 `record <file> --independent --reviewer-name <who> --scope fix
@@ -617,29 +618,21 @@ confirmed a bounded correction or clarification without scope expansion.
 The optional `git config review.verifier ollama:<model>` route remains
 available for minor-finding verification; no verifier is required by default.
 
-After cycle three, a new full cycle requires an explicit reason (`review.sh --authorize-full-review "reason"`). P0/P1 and security findings remain blockers; exhausting the budget never turns an unreviewed diff into a passing review. When the first model family completed via a `scope=fix` follow-up and the second family has not yet run a full cycle on the PR, that missing second family can run directly on the current diff without extra flags. Agents running under `unitares-github` App credentials can pass `--authorize-full-review "reason"` directly without needing a separate operator account or comment.
+The full-cycle count is advisory (operator, 2026-11-29: "i shouldnt have to
+authorize, can you unrestrict?"). No full review waits for an operator
+authorization or a cycle grant: the `review` check's summary shows the cycle
+number, and ten cycles in all add a convergence warning that prompts scope reassessment.
+Keep reviewing while rounds find real issues that get fixed, and stop when
+they stop; a round of only rebutted or repeated points is disposed, not
+reviewed again. P0/P1 and security findings remain blockers, and a count
+never turns an unreviewed diff into a passing review. `--authorize-full-review
+REASON` still asks for a full pass where a targeted follow-up would
+otherwise run, and records the reason on the receipt; `--review-cycle-grant`
+is ignored.
 
-For compatibility, the capped CLI also supports a scoped PR comment (`--review-cycle-grant <comment-id>`):
-
-```text
-<!-- unitares-review-cycle v1 head=<40-hex-commit> key=<64-hex-diff-key> after=<current-cycle-count> expires=<unix-seconds> -->
-I authorize one additional full review cycle on this revision to finish validation.
-```
-
-The operator posts it on that PR using a trusted **user** account. The App then
-runs `review.sh --fresh --reviewer <provider> --review-cycle-grant <comment-id>`
-for each required family. GitHub supplies the author metadata; quoted markers,
-bot comments, a comment from another PR, mismatched work, unknown history, and
-expired grants are refused before a reviewer starts. The grant expires within
-24 hours of comment creation. Its fixed `after` position allows one additional
-cycle only; repeating a family, changing the revision, or completing that
-cycle exhausts it. The second family must use the same unexpired grant once
-the base budget is exceeded. Each review receipt links its authorization.
-Deleting the grant prevents future use. Approval in chat is not synthesized
-into a user-authored GitHub comment, and no human credential fallback is used.
-
-`--fresh` and `--reviewer` alone never bypass the budget. Council/dialectic
-remains optional escalation. Deterministic tests, lint and CI remain required.
+`--fresh` asks for a full pass instead of a targeted follow-up, and
+`--reviewer` picks the provider; neither bypasses coverage or open findings.
+Council/dialectic remains optional escalation. Deterministic tests, lint and CI remain required.
 
 Markdown-only changes under `docs/proposals/**` receive advisory review when
 the **trusted base** policy enables it. Runtime, policy and auth changes cannot
@@ -805,9 +798,22 @@ mode in `agy` 1.2.11). The default model is Gemini 4 Neon (High);
 `--agy-model <model>` or `REVIEW_AGY_MODEL` overrides it (`default` leaves the
 choice to `agy`), including Claude models served by `agy` (such as
 `claude-opus-5-5-high` or `claude-sonnet-5-5-high`, which record and count as
-Anthropic-family reviews). Antigravity quota cooldowns and per-diff retry
-counts are tracked per `agy` model rather than locking out all `agy` models
-when one hits its quota. Shell
+Anthropic-family reviews). Antigravity quota and `invalid_model` cooldowns and
+per-diff retry counts are tracked per `agy` model rather than locking out all
+`agy` models when one hits its quota or is retired. If `agy` rejects a pinned
+Google-family model (such as `gemini-4-neon-high`) as unrecognized, `review_gate.py`
+retries once without `--model` (`default`, recorded as `model=default` so family
+provenance stays Google) instead of failing hard; non-Google `agy` models never
+fall back to `default` and instead cool down per model (`invalid_model`). Because
+cooldowns are per model, a missing family whose own provider is out can still be
+supplied through `agy` when configured in `AGY_FAMILY_MODELS` (`claude-opus-5-5-high`
+for Anthropic, `AGY_DEFAULT_MODEL` for Google; `gpt-oss-120b-medium` was removed
+from `agy models` on 2026-11-30). The first review still
+comes from the configured providers. The author's families are never offered,
+a cooling or exhausted lane model is skipped, and a lane the sweep starts
+honours a cooldown that lands after it was chosen. A pass that the full-review
+cycle budget refuses no longer holds the sweep: the sweep moves on to the
+next PR. Shell
 commands are denied. The dialectic reviewer can use Antigravity too
 (`UNITARES_DIALECTIC_REVIEWER_HOST=antigravity` in the orchestrator's
 environment) through its own backend, which inlines a short self-contained
@@ -1065,31 +1071,31 @@ Draft PRs cannot be queued, so mark ready first.
   is skipped until the label is removed and re-added. The pin catches honest
   follow-up pushes or branch mutations after approval, not hostile actors
   sharing the same credentials.
-- **Governance-sensitive PRs get a veto window (operator ruling,
-  2026-11-16).** A PR labelled `governance-sensitive`, or whose diff matches
-  the manifest in `docs/dev/GOVERNANCE_SENSITIVITY.md`, used to wait for the
-  operator to merge it by hand. The operator no longer merges, so the queue
-  arms it once all three hold: the diff touches a `review_policy.json`
-  `second_family_paths` file and `review` has passed on the current head (two
-  model families); the PR body has a line starting `Expected effect:` stating
-  the expected effect on pause and verdict rates; and 24 hours have passed
-  since the current `approved-to-merge` label went on. Removing the label
-  inside the 24 hours is the veto, and re-adding it starts them again. While
-  it waits the PR is skipped, so it never holds the slot, and the queue posts
-  one notice per head saying when the window ends or what is missing. A diff
-  touching the manifest, its checker
+- **Governance-sensitive PRs land after two-family review (operator rulings,
+  2026-11-16 and 2026-11-29).** A PR labelled `governance-sensitive`, or whose
+  diff matches the manifest in `docs/dev/GOVERNANCE_SENSITIVITY.md`, used to
+  wait for the operator to merge it by hand. The operator no longer merges
+  ("agents can land", 2026-11-29), so the queue arms it once the diff touches
+  a `review_policy.json` `second_family_paths` file and `review` has passed on
+  the current head (two model families). The 2026-11-16 `Expected effect:`
+  line and 24-hour veto window are off by default; `PR_QUEUE_REQUIRE_EFFECT=1`
+  and `PR_QUEUE_VETO_WINDOW_MIN=<minutes>` restore them. Removing the label is
+  a veto at any time before the merge. While a PR waits it is skipped, so it
+  never holds the slot, and the queue posts one notice per head saying what
+  is missing. A diff touching the manifest, its checker
   (`scripts/dev/check_governance_sensitivity.sh`) or its workflow
-  (`.github/workflows/governance-sensitivity.yml`) is never armed: the
-  operator merges it by hand. The same goes for a 300+-file diff, a matched
+  (`.github/workflows/governance-sensitivity.yml`) is never armed: an agent
+  lands it directly once CI is green and two model families outside its
+  authors have reviewed the current head. The same goes for a 300+-file diff, a matched
   file with no patch, or an unreadable review policy or label time; transient
   base-manifest or compare read blips retry once in-tick and hold quietly
   (disarming an armed PR without letting another jump it) until the
   `PR_QUEUE_UNREADABLE_TICKS`-th consecutive failing tick (default 3), when a
   persistently unreadable manifest fails the tick and a persistently unreadable
-  PR compare posts one hand-merge notice and skips so later PRs keep landing.
+  PR compare posts one notice (an agent lands it) and skips so later PRs keep landing.
   `PR_QUEUE_SENSITIVE_DELEGATED=0` restores the earlier never-arm rule. The
-  window works because agents follow it, not because anything enforces it:
-  agents can act under the operator's GitHub login.
+  label veto works because agents follow it, not because anything enforces
+  it: agents can act under the operator's GitHub login.
 - **Holds.** A queued PR labelled `automerge-hold` or `no-auto-merge` is not
   armed, and is disarmed if the queue had armed it. Its approval stands, so it
   returns in turn once the hold comes off: a hold pauses, removing
@@ -1102,25 +1108,31 @@ Draft PRs cannot be queued, so mark ready first.
 - **Failed checks.** A queued PR whose checks failed on an up-to-date head
   gets its failed Actions jobs re-run once, marked by the `merge-retried`
   label (applied before the re-run, removed again if nothing started); after
-  that it is skipped until someone removes `merge-retried`. A failure on a
-  stale head is simply armed, since GitHub re-runs everything on update. A
-  check parked for approval (`ACTION_REQUIRED`) is never re-run.
+  that it is skipped until someone removes `merge-retried`. Once checks pass on
+  that head, or when the PR advances past a head where the queue applied or
+  observed `merge-retried`, the queue clears the stale `merge-retried` marker
+  automatically. A failure on a stale (`BEHIND`) head without an active retry on
+  that head is simply updated onto `master` and re-run, whereas a PR carrying
+  `merge-retried` whose checks are still failing stays skipped across
+  subsequent base moves until fixed and unlabelled. The queue waits for action
+  on checks that report `ACTION_REQUIRED`. Open the named check for review
+  findings, missing reviewer coverage, or workflow approval instructions.
 - **The slot, and who arms.** The queue owns arming. Any arm it did not
   make is disarmed on the next tick, with a notice on the PR, and its label
   stays, so the queue arms it in turn. The one exception is an arm on a PR
   labelled `operator-armed`, which is left alone and holds the slot. A PR
   the queue armed is disarmed when it turns `CONFLICTING`, when its checks
-  fail on its current head, when a check is parked for approval, when its
+  fail on its current head, when a check reports `ACTION_REQUIRED`, when its
   content changes, or when its label is removed; its label stays except in
   the last case. An arm that remains opaquely `BLOCKED` with no visible
-  failing, pending, or approval-parked check is also disarmed after a bounded
+  failing, pending, or action-required check is also disarmed after a bounded
   grace (15 minutes for Dependabot, 90 minutes otherwise). The unchanged head
   is quarantined rather than re-armed in a loop, the slot moves on, and the
   run exits nonzero until GitHub's state becomes explainable or changes.
 - **Notices on the PR.** When the queue skips a labelled PR for a reason
   that will not clear by itself (a conflict, an approval gone stale, a
-  required check that concluded without passing, a check parked for
-  approval, failures that survived the one re-run), it posts one comment on
+  required check that concluded without passing, a check that reports
+  `ACTION_REQUIRED`, failures that survived the one re-run), it posts one comment on
   the PR saying why and what fixes it (deduped per reason and head). Transient
   waits post nothing. An opaque block additionally writes a deduplicated
   `unitares.pr_queue_attention.v1` JSONL event next to the queue approval
@@ -1175,6 +1187,16 @@ else, the script looks at every PR against `master` that carries
   or passed `review` on a waiver.
   The veto-window route for a governance-sensitive PR starts from a PR its owner
   marked ready and labelled, never from a declaration.
+- It works within a time budget, so approved PRs are always pinned and armed
+  in the same tick. Once the tick has run `PR_QUEUE_DECLARED_DEADLINE_SEC`
+  seconds (default 120) it starts no further declared draft and leaves the
+  rest for the next tick, though it always works at least one. The draft it
+  worked longest ago goes first. A newly declared draft, one on a new head, or
+  one GitHub reports updated more than a minute after its last turn ended (a
+  renewed label updates the PR; the queue's own writes fall inside the turn)
+  counts as not yet worked, so it leads while its 15-minute pin window
+  runs. Every draft worked goes to the back, so none can hold the turn. A declared draft can therefore
+  take a few ticks to be promoted when many are waiting.
 
 Lasting refusals post one notice on the PR; waiting on CI or review posts
 nothing. Findings still need their author: the route removes the wait for a
@@ -1310,13 +1332,13 @@ this entirely).
 | One long-lived draft needs an early base merge | Manually dispatch `draft-base-refresh.yml` with that PR number; never sweep all drafts |
 | Operator explicitly wants auto-merge | `./scripts/dev/ship.sh --auto-merge "msg"` (not the default) |
 | Operator wants one PR to land outside the queue | label it `operator-armed`, then `gh pr merge --auto <n>`; operator only (without that label the queue disarms any arm it did not make, #2561; the arm holds the queue's slot until it lands) |
-| Your session will end before CI and review finish, and the PR is a non-sensitive `fix` or `capability` you own (with both families passed if `capability` or unlisted auth) | `gh pr edit <n> --add-label ready-when-validated` on the draft; the queue marks it ready and queues it once that content validates (section 4) |
+| Your session will end before CI and review finish on a non-governance-sensitive draft you own that qualifies for [conditional readiness](#declared-readiness) | Apply `ready-when-validated`. The queue promotes the draft when the declared content passes validation. |
+| You own a capability, auth, or identity-enforcement PR outside `second_family_paths` | Record both non-author review families in the PR body. Once both reviews and CI pass, mark it ready and apply `approved-to-merge`. |
 | Your PR is READY and you hold queue-entry authority (CI green, `review` passing) | `gh pr ready <n>`, then `gh pr edit <n> --add-label approved-to-merge`; the queue lands it (section 4) |
-| Your READY, labelled PR is governance-sensitive | Put `Expected effect: <effect on pause and verdict rates>` in the body and get `review` passing with two model families; the queue arms it 24 hours after the label went on (section 4). A diff touching the sensitivity manifest, its checker or its workflow waits for the operator's hand merge |
+| Your READY, labelled PR is governance-sensitive | Get `review` passing with two model families on the current head; the queue arms it (section 4). A diff touching the sensitivity manifest, its checker or its workflow is landed directly by an agent once CI is green and two families outside its authors have reviewed the current head |
 | You have readiness-only authority | Mark an unlabeled draft ready, leave it unlabeled, and wait for a separate verified queue-entry grant before revalidation and labeling |
 | You pushed again after labelling (or its stacked parent merged) | once validation passes again: `gh pr edit <n> --remove-label approved-to-merge`, then `gh pr edit <n> --add-label approved-to-merge` (a label already present records no new approval) |
 | Tempted to stack a third PR on a stack | Fold it into the one below instead |
-| Third cycle without a P0/P1 done | Escalate redundant full-review requests; fixes of serious findings retain their exemption ([round cap](#round-cap)) |
 | Tenth total cycle or later | Reassess scope and recurring findings; total count warns without blocking useful fix verification |
 | Docs/tests-only, knowingly skipping the PR | `./scripts/dev/ship.sh --direct "msg"` (the opt-out) |
 

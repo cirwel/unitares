@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import math
 from pathlib import Path
 from numbers import Real
 from typing import Any, Dict, Optional
@@ -111,6 +112,22 @@ def _build_eisv_semantics(metrics: Dict[str, Any], monitor: Any) -> Dict[str, An
                         for key, value in zip("EIS", beh.obs_history[-1])
                     }
                     if getattr(beh, "obs_history", None)
+                    else None
+                ),
+                "innovation": (
+                    {
+                        axis: (
+                            round(float(val), 4)
+                            if isinstance(val, Real)
+                            and not isinstance(val, bool)
+                            and math.isfinite(float(val))
+                            else None
+                        )
+                        for axis in ("E", "I", "S", "V")
+                        for val in (beh.last_innovation.get(axis),)
+                    }
+                    if getattr(beh, "obs_history", None)
+                    and isinstance(getattr(beh, "last_innovation", None), dict)
                     else None
                 ),
             }

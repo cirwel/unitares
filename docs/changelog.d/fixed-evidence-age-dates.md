@@ -1,0 +1,1 @@
+- Search digests show the UTC date behind each imported record age and stale finding age. The context-budget evaluator can measure a returned search text block alongside its digest.

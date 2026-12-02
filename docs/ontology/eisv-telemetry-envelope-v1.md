@@ -29,6 +29,7 @@ not inferred.
     "behavioral": {
       "observation_source": "behavioral_sensor | physical | continuity_fallback | …",
       "raw_observation": {"E": 0, "I": 0, "S": 0},
+      "innovation": {"E": 0, "I": 0, "S": 0, "V": 0},
       "smoothed": {"E": 0, "I": 0, "S": 0, "V": 0},
       "confidence": 0,
       "updates": 0,
@@ -130,9 +131,14 @@ terms and ordered post-blend adjustments in the submitted behavioral sensor.
 Sources, defaults, and compatibility inputs such as `legacy_tanh_v` are named
 rather than collapsed into an unexplained score. E, I, and S are then clamped
 and smoothed by `BehavioralState`; its V is separately derived as an EMA of the
-raw E-I imbalance. The sensor's history-derived V is diagnostic (and may be an
+raw E-I imbalance. `measurement.behavioral.innovation` records each axis's
+pre-EMA surprise (`observation - prior_smoothed` across `E`, `I`, `S`, and `V`),
+exposing single-check-in shocks attenuated by `1 - alpha`; the whole field is
+`null` on legacy snapshots that predate it, and per-axis entries are `null` on
+seed readings (`ramp_count == 0`) and on held/unread axes. The sensor's
+history-derived V is diagnostic (and may be an
 ODE-coupling input when configured), not the raw input to behavioral V. Policy
-never reads the component record itself.
+never reads `innovation` or the component record itself.
 
 `derivation.unobserved_share` states how much of each published E, I and S
 value rests on a default instead of a supplied reading. For each dimension it

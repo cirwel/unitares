@@ -116,6 +116,10 @@ def test_write_aliases_carry_what_their_action_needs():
     assert {"summary", "details"} <= ALIAS_SCHEMA_KEEP["store_finding"], (
         "store_finding cannot carry the finding itself"
     )
+    assert "supersedes" in ALIAS_SCHEMA_KEEP["store_finding"], (
+        "store_finding must accept `supersedes` directly so superseding a stale "
+        "finding works in one call without falling back to knowledge(action='store')"
+    )
 
 
 def test_request_review_wire_schema_is_only_the_friendly_one_call_contract():

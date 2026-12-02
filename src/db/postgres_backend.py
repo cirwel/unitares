@@ -40,9 +40,18 @@ logger = get_logger(__name__)
 # Bounded timeout for the recovery-path failed_pool.close() call. close()
 # can hang indefinitely against a wedged executor loop (asyncpg released
 # connections but DISCARD ALL responses unread, observed 2026-04-27 →
-# "Pool.close() is taking over 60 seconds"). Module-level so tests can
-# patch.
-POOL_CLOSE_TIMEOUT_SECONDS = 10.0
+# "Pool.close() is taking over 60 seconds"). Must exceed
+# ExecutorPool.CLOSE_TIMEOUT_SECONDS (10.0s) so ExecutorPool.close() can hit
+# its own inner timeout and force-terminate raw sockets before this outer guard
+# cancels it. Module-level so tests can patch.
+POOL_CLOSE_TIMEOUT_SECONDS = 12.0
+
+# Maximum consecutive 60s health-check intervals that may skip an active probe
+# (or tolerate an acquire TimeoutError) solely because get_idle_size() == 0.
+# After two consecutive 60s busy health-check intervals, the 3rd busy interval
+# forces an active probe and destroys/recreates the pool if acquire still times
+# out, preserving self-healing when all connections are leaked or wedged.
+MAX_BUSY_POOL_CHECK_SKIPS = 2
 
 # asyncpg's per-statement command timeout for the pool. It also bounds how long
 # a statement still running when a tool times out can take to finish, which the
@@ -167,6 +176,23 @@ def _emit_runtime_coord_failure(
         )
 
 
+def _pool_is_busy_no_idle(pool: Any) -> bool:
+    """Return True when integer pool counters report active load with zero idle connections."""
+    try:
+        size = pool.get_size()
+        idle = pool.get_idle_size()
+    except Exception:
+        return False
+    return (
+        isinstance(size, int)
+        and not isinstance(size, bool)
+        and isinstance(idle, int)
+        and not isinstance(idle, bool)
+        and size > 0
+        and idle == 0
+    )
+
+
 class PostgresBackend(
     IdentityMixin,
     AgentMixin,
@@ -208,6 +234,8 @@ class PostgresBackend(
         self._age_graph = os.environ.get("DB_AGE_GRAPH", "governance_graph")
         self._init_lock = asyncio.Lock()
         self._last_pool_check = time.time()  # Avoid immediate health check on first request
+        self._consecutive_busy_pool_checks: int = 0
+        self._pool_check_in_progress: bool = False
 
     async def _ensure_pool(self) -> asyncpg.Pool:
         """
@@ -234,26 +262,65 @@ class PostgresBackend(
                     f"Pool wrapper reported closed, destroying pool (backend={id(self)})"
                 )
             else:
-                # Periodic health check (every 60s)
+                # Periodic health check (every 60s). Guard with _pool_check_in_progress
+                # so concurrent callers arriving at a 60s boundary do not launch
+                # duplicate 5s acquire probes or bump _consecutive_busy_pool_checks
+                # multiple times within a single interval.
                 now = time.time()
-                if now - self._last_pool_check > 60:
+                if (
+                    now - self._last_pool_check > 60
+                    and not getattr(self, "_pool_check_in_progress", False)
+                ):
+                    self._pool_check_in_progress = True
                     try:
-                        async with pool.acquire(timeout=5) as conn:
-                            await conn.fetchval("SELECT 1")
-                        self._last_pool_check = now
+                        busy_skips = getattr(self, "_consecutive_busy_pool_checks", 0)
+                        if _pool_is_busy_no_idle(pool) and busy_skips < MAX_BUSY_POOL_CHECK_SKIPS:
+                            # Every pooled connection is actively executing work —
+                            # defer the active probe for up to two consecutive 60s
+                            # busy health-check intervals before forcing a real
+                            # acquire probe to detect genuinely wedged/leaked pools.
+                            self._consecutive_busy_pool_checks = busy_skips + 1
+                            self._last_pool_check = now
+                        else:
+                            if not _pool_is_busy_no_idle(pool):
+                                self._consecutive_busy_pool_checks = 0
+                            try:
+                                async with pool.acquire(timeout=5) as conn:
+                                    await conn.fetchval("SELECT 1")
+                                self._consecutive_busy_pool_checks = 0
+                                self._last_pool_check = now
 
-                        # Check pool size and warn if getting full
-                        pool_size = pool.get_size()
-                        pool_max = pool.get_max_size()
-                        if pool_size >= pool_max * 0.9:  # 90% full
-                            logger.warning(
-                                f"Connection pool nearly full: {pool_size}/{pool_max}. "
-                                f"Consider increasing DB_POSTGRES_MAX_CONN or checking for connection leaks."
-                            )
-                    except Exception as e:
-                        destroy_message = (
-                            f"Pool health check failed, destroying pool (backend={id(self)}): {e}"
-                        )
+                                # Check pool size and warn if getting full
+                                pool_size = pool.get_size()
+                                pool_max = pool.get_max_size()
+                                if pool_size >= pool_max * 0.9:  # 90% full
+                                    logger.warning(
+                                        f"Connection pool nearly full: {pool_size}/{pool_max}. "
+                                        f"Consider increasing DB_POSTGRES_MAX_CONN or checking for connection leaks."
+                                    )
+                            except asyncio.TimeoutError as e:
+                                busy_skips = getattr(self, "_consecutive_busy_pool_checks", 0)
+                                if _pool_is_busy_no_idle(pool) and busy_skips < MAX_BUSY_POOL_CHECK_SKIPS:
+                                    self._consecutive_busy_pool_checks = busy_skips + 1
+                                    self._last_pool_check = now
+                                    logger.warning(
+                                        f"Pool health check acquire timed out under load "
+                                        f"(size={pool.get_size()}, idle=0, "
+                                        f"skip={self._consecutive_busy_pool_checks}/{MAX_BUSY_POOL_CHECK_SKIPS}); "
+                                        f"keeping active pool (backend={id(self)})"
+                                    )
+                                else:
+                                    self._consecutive_busy_pool_checks = 0
+                                    destroy_message = (
+                                        f"Pool health check failed, destroying pool (backend={id(self)}): {e}"
+                                    )
+                            except Exception as e:
+                                self._consecutive_busy_pool_checks = 0
+                                destroy_message = (
+                                    f"Pool health check failed, destroying pool (backend={id(self)}): {e}"
+                                )
+                    finally:
+                        self._pool_check_in_progress = False
 
             if destroy_message is not None:
                 # Health check failed (or wrapper already closed) — acquire lock,
@@ -287,7 +354,7 @@ class PostgresBackend(
                             )
                         except asyncio.TimeoutError:
                             logger.warning(
-                                f"Pool close timed out after 10s "
+                                f"Pool close timed out after {POOL_CLOSE_TIMEOUT_SECONDS}s "
                                 f"(backend={id(self)}); orphaning pool "
                                 f"and proceeding to recreate. The "
                                 f"executor loop is likely wedged; the "
@@ -312,6 +379,7 @@ class PostgresBackend(
 
             self._pool = await self._create_pool()
             self._last_pool_check = time.time()
+            self._consecutive_busy_pool_checks = 0
             logger.info("PostgreSQL connection pool created")
             return self._pool
 
@@ -409,6 +477,8 @@ class PostgresBackend(
                     raise
 
             async def __aexit__(ctx_self, exc_type, exc_val, exc_tb):
+                if ctx_self.conn is not None:
+                    ctx_self.backend._discard_age_prepared_conn(ctx_self.conn)
                 if ctx_self.conn and ctx_self.acquired_pool:
                     # Only release to the SAME pool we acquired from
                     # If pool was recreated, current_pool will differ from acquired_pool
@@ -484,11 +554,16 @@ class PostgresBackend(
             async def __aexit__(ctx_self, exc_type, exc_val, exc_tb):
                 try:
                     if exc_type is not None:
+                        ctx_self.backend._discard_age_prepared_conn(ctx_self.conn)
                         await ctx_self._txn.rollback()
                     else:
                         await ctx_self._txn.commit()
-                except Exception as e:
-                    logger.warning(f"Transaction cleanup error: {e}")
+                except BaseException as e:
+                    ctx_self.backend._discard_age_prepared_conn(ctx_self.conn)
+                    if isinstance(e, Exception):
+                        logger.warning(f"Transaction cleanup error: {e}")
+                    else:
+                        raise
                 finally:
                     # Release connection back to pool
                     await ctx_self._acquire_ctx.__aexit__(exc_type, exc_val, exc_tb)

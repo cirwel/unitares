@@ -113,7 +113,7 @@ wrapper) as the action.
 | `comfortable` | Outside the tight band for every **measured** edge — check `margin_scope` and `unmeasurable_edges` | Proceed normally |
 | `tight` | Within the band around `nearest_edge` | Avoid increasing complexity |
 | `warning` | Less than 0.1 past `nearest_edge` | Stop increasing complexity; reflect |
-| `critical` | 0.1 or more past `nearest_edge` | Halt current approach; recover or escalate |
+| `critical` | 0.1 or more past `nearest_edge` | Rethink the approach before going further. Under the default observe posture nothing is held; under enforce this reading can pause a check-in |
 
 `comfortable` with `margin_scope: measured_edges_only` means "clear of the edges
 we could judge", not "nothing is near" (legacy `coherence` is normally in

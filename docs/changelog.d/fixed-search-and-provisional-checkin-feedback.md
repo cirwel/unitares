@@ -1,0 +1,1 @@
+- Shared-memory search can show a short excerpt of the latest appended note and a route to recent findings by topic tag. A provisional cold-start approval with a confirmed checkpoint leads with the receipt and explains the evidence behind the assessment.
