@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import math
 from pathlib import Path
 from numbers import Real
 from typing import Any, Dict, Optional
@@ -111,6 +112,22 @@ def _build_eisv_semantics(metrics: Dict[str, Any], monitor: Any) -> Dict[str, An
                         for key, value in zip("EIS", beh.obs_history[-1])
                     }
                     if getattr(beh, "obs_history", None)
+                    else None
+                ),
+                "innovation": (
+                    {
+                        axis: (
+                            round(float(val), 4)
+                            if isinstance(val, Real)
+                            and not isinstance(val, bool)
+                            and math.isfinite(float(val))
+                            else None
+                        )
+                        for axis in ("E", "I", "S", "V")
+                        for val in (beh.last_innovation.get(axis),)
+                    }
+                    if getattr(beh, "obs_history", None)
+                    and isinstance(getattr(beh, "last_innovation", None), dict)
                     else None
                 ),
             }
@@ -1139,7 +1156,7 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
 
         semantic_search_reachable = embedder_ok and semantic_backend_ok
         # No embedder installed and none asked for is how the shipped container
-        # runs (requirements-docker.txt leaves sentence-transformers out):
+        # runs (requirements/docker.txt leaves sentence-transformers out):
         # search answers from Postgres FTS, which is a setup choice, not a
         # fault. Naming a model in UNITARES_EMBEDDING_MODEL asks for semantic
         # search, so a missing embedder then IS degraded, as is an embedder
@@ -1269,7 +1286,7 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
     # from status_breakdown above, so a degraded component pushed overall_status to
     # "moderate" while degraded_checks stayed empty and first_action still read
     # "No action needed." — a permanently non-green health check naming no cause.
-    # The shipped container excludes sentence-transformers (requirements-docker.txt),
+    # The shipped container excludes sentence-transformers (requirements/docker.txt),
     # so that combination was the default there, not an edge case.
     degraded_checks = sorted(
         name

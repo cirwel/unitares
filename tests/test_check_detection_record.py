@@ -53,6 +53,7 @@ def test_unknown_is_accepted_in_every_field():
     "Detected-by: external:a user report",
     "Detection-trigger: automated",
     "Detected-at: 2026-11-04T07:43:04Z",
+    "Detected-at: 2028-02-29 07:43+0100",
     "Detection-record: 2026-11-17T07:43:04.620488+00:00",
 ])
 def test_accepted_values(line):
@@ -66,6 +67,8 @@ def test_accepted_values(line):
     "Detected-by: agent:not-a-uuid",
     "Detection-trigger: someone asked",
     "Detected-at: last week",
+    "Detected-at: 2026-02-30",
+    "Detected-at: 2026-11-04T24:00Z",
     "Detection-record: two words",
     "Defect-in: `abc123`",
     "Detected-by: external:Reporter <reporter@example.org>",
@@ -111,3 +114,55 @@ def test_the_cli_exits_nonzero_with_annotations(tmp_path):
     ok = subprocess.run([sys.executable, str(SCRIPT), "--body-file", str(body)],
                         text=True, capture_output=True)
     assert ok.returncode == 0 and "ok" in ok.stdout
+
+
+# --- finding lines (any PR) --------------------------------------------------
+
+FINDING = "2026-11-28T14:29:38.517716+00:00"
+
+
+def test_finding_lines_are_read_in_order_outside_code_and_quotes():
+    body = (f"Resolves-finding: {FINDING}\n"
+            "Addresses-finding: 2026-04-25T10:06:56.263488\n"
+            "```\nResolves-finding: 2026-01-01T00:00:00+00:00\n```\n"
+            "> Addresses-finding: 2026-01-02T00:00:00+00:00\n")
+    assert cdr.finding_lines(body) == [
+        ("resolves", FINDING), ("addresses", "2026-04-25T10:06:56.263488")]
+
+
+def test_well_formed_finding_lines_pass_on_any_classification():
+    for classification in ("Classification: capability\n", "Classification: fix\n" + BLOCK, ""):
+        body = classification + f"Resolves-finding: {FINDING}\n" + SIG
+        assert cdr.problems(body) == [], classification
+
+
+@pytest.mark.parametrize("value", [
+    "#3419", "none", "2026-11-28", "2026-11-28T14:29:38 extra", "",
+    # The right shape, but no stored row can carry these times.
+    "2026-02-30T14:29:38.517716+00:00", "2026-02-29T00:00:00+00:00", "2026-13-01T00:00:00",
+    "2026-11-28T25:00:00+00:00", "2026-11-28T14:60:00", "2026-11-28T14:29:38+24:00",
+])
+def test_a_finding_line_must_hold_a_discovery_id(value):
+    found = cdr.problems(f"Classification: capability\nResolves-finding: {value}\n")
+    assert len(found) == 1 and "not a discovery id" in found[0]
+
+
+@pytest.mark.parametrize("value", ["2028-02-29T12:00:00.5+00:00", "2026-12-31T23:59:59Z", "2026-04-25T10:06:56"])
+def test_a_real_instant_passes_as_a_discovery_id(value):
+    assert cdr.problems(f"Resolves-finding: {value}\n") == []
+
+
+def test_one_finding_cannot_be_both_resolved_and_addressed():
+    body = f"Resolves-finding: {FINDING}\nAddresses-finding: {FINDING}\n"
+    (problem,) = cdr.problems(body)
+    assert "both" in problem
+
+
+def test_a_repeated_line_of_one_kind_is_not_a_conflict():
+    assert cdr.problems(f"Addresses-finding: {FINDING}\naddresses-finding: {FINDING}\n") == []
+
+
+def test_the_cli_reports_a_bad_finding_line_on_a_non_fix_pr():
+    bad = subprocess.run([sys.executable, str(SCRIPT)], input="Resolves-finding: #1\n",
+                         text=True, capture_output=True)
+    assert bad.returncode == 1 and "Finding lines" in bad.stdout

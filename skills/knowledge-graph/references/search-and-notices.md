@@ -16,9 +16,9 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
   supplied-but-blank `query` strings are rejected; whitespace is trimmed.
 - **Digest tiers (`lean`, `compact`, `full`)**: `lean` and `compact` return 3
   digests regardless of `limit`, plus up to 17 summary rows under `more_results`
-  (`discovery_id`, `type`, `status`, short summary; counted in
-  `state_summary.more_results_shown`). Pass `limit <= 3` for the 3 digests
-  alone. When digests carry scores on multiple `relevance_basis` values,
+  (`discovery_id`, `type`, `status`, the writer's label as `by`, short
+  summary; counted in `state_summary.more_results_shown`). Pass `limit <= 3`
+  for the 3 digests alone. When digests carry scores on multiple `relevance_basis` values,
   `state_summary.relevance_note` notes they are not comparable — list order is
   the ranking. Omit `include_details` on `knowledge(action="search")` to let
   the server auto-expand up to 3 hits; `search_shared_memory` forces
@@ -26,6 +26,22 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
   was overridden). `lean` keeps result tier and `open_one` route; `compact`
   keeps diagnostics; `full` returns the canonical payload. Pass
   `include_provenance=true` when provenance fields are needed.
+- **Writer attribution**: each result names its writer three ways. `by` is
+  the display label at write time (often auto-minted, such as
+  `claude-cirwel#621308ab`). `writer` is a readable line, `harness · model ·
+  purpose` (for example `claude-code · claude-opus-5-5 · review`), built at
+  read time. The model is the one the row recorded when it was created (the
+  harness reports it per call), else the identity's declared model; harness
+  and purpose come from the row and the identity. A row written inside a
+  subagent reads `harness · subagent:<type> · model`, with the subagent's own
+  model or none. Every part is reported, not verified, and parts that are
+  unknown are left out. The identity to pass as `agent_id_filter` is
+  `agent_id` in `search_shared_memory`'s digests (`memory_suggestions`) and
+  `_agent_id` on result rows (`discoveries`, in any tier, including every
+  `knowledge(action="search")` response). When a `search_shared_memory`
+  digest cannot fit all three, the identity gives way first, then `writer`,
+  and `digest_attribution_omitted` says so; a details read always has the
+  full identity.
 - **Newest-first and recency**:
   - `sort_by="created_at"` orders FTS matches newest first (incompatible with
     `search_mode="semantic"`/`"hybrid"` or `semantic=true`). Multi-term FTS
@@ -64,7 +80,11 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
 - **`list` and `audit` parameters**: `knowledge(action="list")` returns raw
   status aggregates (`epoch_scope`, `including_cold`), intentionally differing
   from `stats` lifecycle buckets. `knowledge(action="audit")` accepts
-  `scope` (`open` | `all` | `by_agent`) and `top_n` (default 10).
+  `scope` (`open` | `all` | `by_agent`) and `top_n` (default 10; `<= 0` returns
+  `[]`, and the shared serializer caps lists at 100 with a trailing count
+  marker). `top_stale` entries bound `summary` at 240 characters, setting
+  `summary_truncated: true` when cut — open `knowledge(action="details", discovery_id=...)`
+  for the full entry.
 - **Superseded links on search**: on the AGE backend, `supersede` creates a
   `SUPERSEDES` edge so search digests and `details` carry `superseded_by` (the
   first successor ID). On the default Postgres backend, `update(status="superseded", superseded_by=...)`
@@ -95,8 +115,9 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
   differ by a day near midnight). Durable/permanent entries and `insight` rows
   receive a neutral verification reminder rather than "still open."
   `system_version` is store-time provenance, not a staleness signal. Lean
-  digests carry `last_activity_days` and explain it once in
-  `state_summary.staleness_note`.
+  digests pair `last_activity_days` with `last_written_on`, the UTC calendar date
+  of the same write. Tag and status edits count as writes. Check the evidence
+  for the date someone last verified a claim.
 - **Cleanup scope**: `knowledge(action="cleanup")` has no domain or tag scope
   and does not score staleness (`audit` does). With `dry_run=false`, it
   canonicalizes tags on open rows, archives `ephemeral`-tagged rows after 7
@@ -105,13 +126,18 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
 
 ## Imported-Memory Previews and Appended Note Offsets
 
+- When a hit includes `open_latest_note`, pass that object unchanged as
+  `arguments` to `use_tool(tool_name="knowledge", arguments=...)` to read the
+  last note visible at search time. The offset points into the stored text at
+  the time of the search. A later edit can move it. Bounded digests can omit
+  the shortcut when space is tight.
 - **Imported-memory previews**: search and agent-scoped `get` cap inline
   imported `details` at 2 KiB UTF-8 even in `full` mode, returning original
   lengths and `details_retrieval` pagination arguments
   (`knowledge(action="details", discovery_id=..., offset=0, length=2000)`).
   Imported digests carry `imported_memory` with `trust="unreviewed"` and
   `age_days` (`age_basis="created_at"`, not source age or review proof; routine
-  sync does not rejuvenate it).
+  sync does not rejuvenate it). `record_created_on` gives the UTC creation date of the KG row.
 - **Appended `resolution_notes` offsets**: search, agent-scoped `get`, and
   `details` report `resolution_notes` (`source="details_text"`, `count`,
   `first_offset`, `latest_offset` in character offsets computed before previews
@@ -119,7 +145,10 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
   blocks. Open the latest block with `offset=<latest_offset>` or history from
   `first_offset`. Locations are parsed from authored text, not authenticated
   receipts: "latest" is text order, not authority, and replacing `details` moves
-  offsets.
+  offsets. When space permits, a search digest shows `latest_note_preview` for
+  a native finding. Open the note to read the surrounding evidence. For recent
+  findings, `discovery_retrieval_options.recent_by_tag` explains how to repeat
+  the search with a visible topic tag and newest-first ordering.
 - **Response chains**: `knowledge(action="details", include_response_chain=true)`
   returns the typed response chain on AGE and PostgreSQL, bounded by `max_chain_depth`
   (default 10, max 32), `response_chain_limit` (default 100, max 200), and

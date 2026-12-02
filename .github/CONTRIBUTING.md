@@ -37,16 +37,16 @@ New behavior needs a test. New tests should live in `tests/` alongside the exist
 
 ### Fresh / remote environments
 
-The project requires **Python 3.14+** (`pyproject.toml` `requires-python`), and `pytest` lives in `requirements-full.txt` — a bare `pip install -e .` won't pull it. Some cloud/CI/web containers (including Claude Code on the web) default `python3` to an older interpreter and don't pre-install the full deps, so set up an explicit 3.14 venv once per environment:
+The project requires **Python 3.14+** (`pyproject.toml` `requires-python`), and `pytest` lives in `requirements/full.txt` — a bare `pip install -e .` won't pull it. Some cloud/CI/web containers (including Claude Code on the web) default `python3` to an older interpreter and don't pre-install the full deps, so set up an explicit 3.14 venv once per environment:
 
 ```bash
 python3.14 -m venv .venv && . .venv/bin/activate   # use any 3.14+ interpreter
-pip install -r requirements-full.txt -c constraints.txt   # same resolution CI installs
+pip install -r requirements/full.txt -c constraints.txt   # same resolution CI installs
 pytest tests/test_<specific>.py                    # now resolvable
 ```
 
 `-c constraints.txt` is not optional decoration. The ranges in
-`requirements-full.txt` float, so without it pip resolves whatever is newest on
+`requirements/full.txt` float, so without it pip resolves whatever is newest on
 PyPI today rather than the versions CI and production actually run. The `mcp`
 pin is the one that bites: a release other than the one `constraints.txt`
 carries can make most of the suite fail to *collect*, not merely to pass.
@@ -62,7 +62,7 @@ explicitly to the version `constraints.txt` carries. Its `mcp==` line is the
 source of truth; do not copy a version number from this file:
 
 ```bash
-pip install "$(grep -E '^mcp==' constraints.txt)" -r requirements-full.txt -c constraints.txt
+pip install "$(grep -E '^mcp==' constraints.txt)" -r requirements/full.txt -c constraints.txt
 ```
 
 See the header of [`constraints.txt`](../constraints.txt) for why each pin is
