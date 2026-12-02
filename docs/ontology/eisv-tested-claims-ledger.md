@@ -308,6 +308,12 @@ persisted `sensor_eisv_source`:
   fell below 0.46. No dip can register, so tau takes its 3.0 default
   (`:306`), which is the mechanism behind row 8's 421 of 427.
 
+*Corrected 2026-11-29 (row 55).* Double eps is not why α collapses: removing
+it moves median lineage 0.961 → 0.957 and no trajectory-only tier. The cause is
+the input: α is built from a narrow ODE window (largest per-axis σ 0.001–0.048
+over the 18 mature pairs) compared across the instrument changes that moved
+ODE S and I, by up to 238 window σ. The table above describes that, not an eps effect.
+
 **10. `lineage_similarity` is telemetry-only** → **IMPLEMENTATION MISMATCH.** It is on the hot
 check-in path and it moves two live quantities. The entry point is
 `@enrichment(order=170)` in `src/mcp_handlers/updates/enrichments.py:750-789`,
@@ -1234,3 +1240,29 @@ picture in ledger row 26 (2026-08-06 snapshot) for one window; it is not a
 trend. A per-agent learned estimator cannot reach these identities; for them the
 only calibration lever is the class/population prior (inference from the row
 counts, not a measured result).
+
+**55. "Trajectory lineage measures behavioral continuity, and α collapses
+because of double eps regularisation."** — **IMPLEMENTATION MISMATCH**
+(corrects row 9). Replay of all 1,078 stored genesis/current pairs, 2026-11-29
+([`trajectory-identity-replay-2026-11-29.md`](../analysis/trajectory-identity-replay-2026-11-29.md)):
+removing the comparator eps changes median lineage by 0.004 and no tier. α is
+built from the ODE state (`monitor.state.E_history`), whose 20-sample window is
+narrow: over the 18 pairs whose current signature has at least 200
+observations, the largest per-axis window σ runs from 0.001 (the floor, 4
+pairs) to 0.048, while genesis signatures dated 2026-04 to 2026-10 straddle the
+A1/I1/SN1/HU1/SD1/SH1 changes; the six most drifted centres moved 0.16–0.29,
+11 to 238 window σ, and α is below 0.01 for 8 of the 18. So schema-1 lineage measured re-tuning of the
+instrument, not the agent. The first replacement candidate, window-variance
+Bhattacharyya on behavioral readings, fails a no-drift control (two adjacent
+windows of one agent: median 0.073, 8 of 10 below 0.6) because the smoothed
+series is autocorrelated. Scaling the operating-point move by the long-run
+spread (floored at `MIN_MEANINGFUL_EISV_STD`) does much better (median 0.985,
+though 2 of the 5 identities it can score still fall below 0.6) and
+separates agents weakly: first window of agent A vs last window of agent B
+against the same agent's own, P(same > cross) = 0.86 on 5 same-agent and 45
+cross-agent pairs. *Repaired in part 2026-11-29:* schema-1 lineage with a
+server-made signature on either side gates nothing; schema 2 runs as a measurement-only
+shadow (`metadata.trajectory_behavioral_v2`) and never writes the anchor
+genesis. Scripts: `scripts/analysis/trajectory_identity_replay.py`,
+`scripts/analysis/trajectory_identity_behavioral_controls.py`. That is a
+measurement, not validation; ⛔do not cite schema-2 lineage as discriminating.
