@@ -315,6 +315,48 @@ def test_a_full_result_carries_each_cold_start_gate_record_once():
     assert result["enforcement"]["basis"] == gate["enforcement_basis"]
 
 
+def test_the_returned_decision_omits_both_gate_records_and_leaves_the_input_intact():
+    """Both decision gate keys are stripped from the returned copy; the builders
+    still receive the monitor's own decision with the records attached."""
+    from src.monitor_result import (
+        _build_enforcement_stub,
+        _build_policy_evaluation,
+        _decision_for_result,
+    )
+
+    maturity = {"schema": "eisv.cold-start-confirmation.v1", "enforcement_basis": "advisory_policy"}
+    epistemic = {
+        "schema": "eisv.cold-start-epistemic-guard.v1",
+        "applied": True,
+        "enforcement_basis": "non_authored_phi_cold_start_deferred",
+    }
+    decision = {
+        "action": "proceed",
+        "sub_action": "guide",
+        "cold_start_epistemic_deferred": True,
+        "cold_start_confirmation": maturity,
+        "cold_start_epistemic_gate": epistemic,
+    }
+
+    returned = _decision_for_result(decision)
+    policy = _build_policy_evaluation(decision, {})
+    enforcement = _build_enforcement_stub(decision)
+
+    assert returned == {
+        "action": "proceed",
+        "sub_action": "guide",
+        "cold_start_epistemic_deferred": True,
+    }
+    assert decision["cold_start_confirmation"] is maturity
+    assert decision["cold_start_epistemic_gate"] is epistemic
+    wire = json.dumps(
+        {"decision": returned, "policy_evaluation": policy, "enforcement": enforcement}
+    )
+    assert wire.count('"eisv.cold-start-confirmation.v1"') == 1
+    assert wire.count('"eisv.cold-start-epistemic-guard.v1"') == 1
+    assert enforcement["basis"] == "non_authored_phi_cold_start_deferred"
+
+
 def test_risk_attribution_handles_missing_signals():
     """No drift/continuity/behavioral computed → None, never a crash, and
     still labeled by provenance."""
