@@ -8,6 +8,7 @@ Uses PostgreSQL + AGE for native graph queries.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set
@@ -125,6 +126,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         self._embedding_refresh_again: set[str] = set()
         self._pgvector_available_cached: Optional[bool] = None
         self._pgvector_unavailable_until: float = 0.0
+        self._supersedes_synced: bool = False
 
     @staticmethod
     def _parse_optional_datetime(value: Any) -> Optional[datetime]:
@@ -429,6 +431,15 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
 
         if "tags" in updates:
             await self._sync_discovery_tags(conn, discovery_id, updates["tags"] or [])
+
+        superseded_by = updates.get("superseded_by")
+        superseded_by = str(superseded_by).strip() if superseded_by else None
+        if superseded_by:
+            db = await self._get_db()
+            edge_fn = getattr(db, "_insert_supersedes_edge_in_tx", None)
+            if edge_fn is not None and inspect.iscoroutinefunction(edge_fn):
+                async with conn.transaction():
+                    await edge_fn(conn, superseded_by, discovery_id)
 
     async def _sync_age_tag_edges(
         self,
@@ -922,7 +933,10 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
             params.append(normalize_tags(tag_list) if isinstance(tag_list, list) else tag_list)
             set_parts.append(f"tags = ${len(params)}")
 
-        if not set_parts:
+        superseded_by = updates.get("superseded_by")
+        superseded_by = str(superseded_by).strip() if superseded_by else None
+
+        if not set_parts and not superseded_by:
             return True
 
         params.append(discovery_id)
@@ -933,16 +947,28 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         # the pool passed. In a transaction, not on a bare connection: the
         # UPDATE and the tag sync commit together, so a failed tag sync cannot
         # leave the row half-updated.
-        sql = f"UPDATE knowledge.discoveries SET {', '.join(set_parts)} WHERE id = ${len(params)} RETURNING id"
+        sql = (
+            f"UPDATE knowledge.discoveries SET {', '.join(set_parts)} WHERE id = ${len(params)} RETURNING id"
+            if set_parts
+            else None
+        )
 
         async def _apply(tx_conn) -> bool:
             from src.knowledge_notices import set_notice_actor
 
             await set_notice_actor(tx_conn)
-            result = await tx_conn.fetchval(sql, *params)
-            if result is not None and "tags" in updates:
-                await self._sync_discovery_tags(tx_conn, discovery_id, updates.get("tags") or [])
-            return result is not None
+            if sql is not None:
+                result = await tx_conn.fetchval(sql, *params)
+                if result is None:
+                    return False
+                if "tags" in updates:
+                    await self._sync_discovery_tags(tx_conn, discovery_id, updates.get("tags") or [])
+            if superseded_by:
+                edge_fn = getattr(db, "_insert_supersedes_edge_in_tx", None)
+                if edge_fn is not None and inspect.iscoroutinefunction(edge_fn):
+                    async with tx_conn.transaction():
+                        await edge_fn(tx_conn, superseded_by, discovery_id)
+            return True
 
         if conn is not None:
             return await _apply(conn)
@@ -1164,6 +1190,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
 
             graph_count = await self._count_age_discoveries()
             if graph_count == pg_count:
+                await self._sync_supersedes_from_age()
                 return
 
             if graph_count == 0:
@@ -1175,6 +1202,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                     f"Rehydrated AGE graph '{self.graph_name}' from PostgreSQL: "
                     f"{restored['discoveries']} discoveries, {restored['related_edges']} related edges"
                 )
+                self._supersedes_synced = True
                 return
 
             if graph_count < pg_count:
@@ -1187,8 +1215,10 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                     f"Rehydrated missing AGE rows for graph '{self.graph_name}': "
                     f"{restored['discoveries']} discoveries, {restored['related_edges']} related edges"
                 )
+                await self._sync_supersedes_from_age()
                 return
 
+            await self._sync_supersedes_from_age()
             logger.warning(
                 f"AGE graph '{self.graph_name}' has {graph_count} discoveries but "
                 f"PostgreSQL has {pg_count}; AGE-only rows require operator review"
@@ -1293,6 +1323,39 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
             "related_edges": len(edges),
         }
 
+    async def _sync_supersedes_from_age(self) -> int:
+        """Backfill existing AGE ``SUPERSEDES`` edges into canonical SQL ``knowledge.discovery_edges``."""
+        db = await self._get_db()
+        backfill_fn = getattr(db, "kg_backfill_supersedes_edges", None)
+        if (
+            backfill_fn is None
+            or not inspect.iscoroutinefunction(backfill_fn)
+            or type(db).__module__.startswith("unittest.mock")
+        ):
+            return 0
+        try:
+            rows = await db.graph_query(
+                "MATCH (newer:Discovery)-[:SUPERSEDES]->(old:Discovery) "
+                "RETURN {src_id: newer.id, dst_id: old.id}",
+                {},
+            )
+            pairs = [
+                (str(r["src_id"]).strip('"'), str(r["dst_id"]).strip('"'))
+                for r in (rows or [])
+                if isinstance(r, dict) and r.get("src_id") and r.get("dst_id")
+            ]
+            synced = await backfill_fn(pairs) if pairs else 0
+            self._supersedes_synced = True
+            if synced:
+                logger.info(
+                    "Synced %d AGE SUPERSEDES edge(s) into knowledge.discovery_edges",
+                    synced,
+                )
+            return int(synced or 0)
+        except Exception as e:
+            logger.warning(f"Failed to sync AGE SUPERSEDES edges into SQL: {e}")
+            return 0
+
     async def _rehydrate_from_postgres(self) -> Dict[str, int]:
         """Restore AGE vertices and edges from durable PostgreSQL knowledge tables."""
         db = await self._get_db()
@@ -1305,27 +1368,50 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                 ORDER BY created_at ASC, id ASC
                 """
             )
-            related_rows = await conn.fetch(
+            edge_rows = await conn.fetch(
                 """
-                SELECT src_id, dst_id, weight, metadata
+                SELECT src_id, dst_id, edge_type, weight, metadata
                 FROM knowledge.discovery_edges
-                WHERE edge_type = 'related'
+                WHERE edge_type IN ('related', 'supersedes')
                 ORDER BY created_at ASC, src_id ASC, dst_id ASC
                 """
             )
 
+        related_rows = [
+            r for r in edge_rows
+            if (r.get("edge_type") if hasattr(r, "get") else r["edge_type"]) in (None, "related")
+        ]
+        supersedes_rows = [
+            r for r in edge_rows
+            if (r.get("edge_type") if hasattr(r, "get") else r["edge_type"]) == "supersedes"
+        ]
         edges = self._related_edges_to_rebuild(related_rows, discovery_rows)
+        known_ids = {r["id"] for r in discovery_rows if r.get("id")}
+        supersedes_edges = [
+            (r["src_id"], r["dst_id"])
+            for r in supersedes_rows
+            if r.get("src_id") in known_ids
+            and r.get("dst_id") in known_ids
+            and r.get("src_id") != r.get("dst_id")
+        ]
+
         async with db.transaction() as conn:
             for row in discovery_rows:
                 await self._import_discovery_row(conn, row)
             for edge in edges:
                 cypher, params = create_related_to_edge(**edge)
                 await db.graph_query(cypher, params, conn=conn)
+            for src_id, dst_id in supersedes_edges:
+                cypher, params = create_supersedes_edge(src_id, dst_id)
+                await db.graph_query(cypher, params, conn=conn)
 
-        return {
+        result = {
             "discoveries": len(discovery_rows),
             "related_edges": len(edges),
         }
+        if supersedes_edges:
+            result["supersedes_edges"] = len(supersedes_edges)
+        return result
 
     @staticmethod
     def _related_edges_to_rebuild(

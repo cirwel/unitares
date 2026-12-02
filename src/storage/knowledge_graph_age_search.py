@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 from collections import Counter
@@ -32,6 +33,21 @@ _response_chain_query_slots = asyncio.BoundedSemaphore(
     _RESPONSE_CHAIN_MAX_CONCURRENT_QUERIES
 )
 _RESPONSE_CHAIN_ADVISORY_LOCK_KEY = "knowledge-response-chain-query"
+
+
+async def _try_sql_db_call(
+    db: Any,
+    method_name: str,
+    *args: Any,
+    expected_type: type = dict,
+    **kwargs: Any,
+) -> Any:
+    """Invoke a SQL mixin method if implemented on ``db`` (skipping bare mocks)."""
+    fn = getattr(db, method_name, None)
+    if fn is None or not inspect.iscoroutinefunction(fn):
+        return None
+    res = await fn(*args, **kwargs)
+    return res if isinstance(res, expected_type) else None
 
 _BACKFILL_MISSING_HINT = (
     "semantic search will not find it until it is re-embedded "
@@ -2037,20 +2053,35 @@ class KnowledgeGraphAGESearchMixin:
         new_id: str,
         old_id: str,
     ) -> Dict[str, Any]:
-        """
-        Mark a discovery as superseding another.
+        """Record that ``new_id`` supersedes ``old_id``.
 
-        Creates a SUPERSEDES edge from new_id to old_id. Superseded entries
-        receive a connectivity penalty in search ranking.
-
-        Args:
-            new_id: The newer discovery that replaces the old one
-            old_id: The older discovery being superseded
-
-        Returns:
-            Dict with success status
+        Writes canonically to ``knowledge.discovery_edges`` first when SQL
+        edge helpers are available, then mirrors to AGE ``SUPERSEDES`` best-effort.
         """
         db = await self._get_db()
+
+        sql_res = await _try_sql_db_call(
+            db,
+            "kg_add_supersedes_edge",
+            new_id=new_id,
+            old_id=old_id,
+            expected_type=dict,
+        )
+        if sql_res is not None:
+            if not sql_res.get("success"):
+                return sql_res
+            try:
+                if await db.graph_available():
+                    cypher, params = create_supersedes_edge(new_id, old_id)
+                    await db.graph_query(cypher, params)
+            except Exception as e:
+                logger.warning(
+                    "AGE SUPERSEDES mirror failed after canonical SQL write (%s -> %s): %s",
+                    new_id[:12],
+                    old_id[:12],
+                    e,
+                )
+            return sql_res
 
         if not await db.graph_available():
             return {"success": False, "error": "Graph database not available"}
@@ -2073,6 +2104,58 @@ class KnowledgeGraphAGESearchMixin:
         except Exception as e:
             return {"success": False, "error": f"Failed to create SUPERSEDES edge: {e}"}
 
+    async def supersede_discovery_atomic(
+        self,
+        new_id: str,
+        old_id: str,
+        status_updates: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Atomically record supersession edge + status flip in SQL, then mirror AGE best-effort."""
+        from src.knowledge_notices import proven_recipient
+
+        db = await self._get_db()
+        sql_res = await _try_sql_db_call(
+            db,
+            "kg_supersede_with_status",
+            new_id=new_id,
+            old_id=old_id,
+            status_updates=status_updates,
+            actor=proven_recipient(),
+            expected_type=dict,
+        )
+        if sql_res is None:
+            res = await self.supersede_discovery(new_id=new_id, old_id=old_id)
+            if res.get("success") and status_updates:
+                res["status_flipped"] = await self.update_discovery(old_id, status_updates)
+            return res
+
+        if not sql_res.get("success"):
+            return sql_res
+
+        try:
+            if await db.graph_available():
+                set_parts = []
+                params: Dict[str, Any] = {"discovery_id": old_id}
+                for key in ("status", "updated_at", "details", "closure_class"):
+                    if key in status_updates:
+                        params[f"val_{key}"] = status_updates[key]
+                        set_parts.append(f"d.{key} = ${{val_{key}}}")
+                if set_parts:
+                    await db.graph_query(
+                        f"MATCH (d:Discovery {{id: ${{discovery_id}}}}) SET {', '.join(set_parts)} RETURN d.id",
+                        params,
+                    )
+                cypher, edge_params = create_supersedes_edge(new_id, old_id)
+                await db.graph_query(cypher, edge_params)
+        except Exception as e:
+            logger.warning(
+                "AGE mirror failed after atomic SQL supersede (%s -> %s): %s",
+                new_id[:12],
+                old_id[:12],
+                e,
+            )
+        return sql_res
+
 
     async def get_superseded_by(
         self,
@@ -2080,18 +2163,31 @@ class KnowledgeGraphAGESearchMixin:
     ) -> Dict[str, List[str]]:
         """Map each id to the discoveries that SUPERSEDE it (its replacements).
 
-        Reads the AGE ``(newer)-[:SUPERSEDES]->(old)`` edge — the only place the
-        directed supersession link lives (the relational response columns are
-        unused). 1-hop only: AGE 1.7 cannot reliably filter variable-length
-        paths, and supersession chains are short. Used to flag stale rows in
-        search results so an agent does not cite a superseded note. Fail-soft:
-        returns ``{}`` on missing graph or any read error.
+        Reads canonical SQL ``knowledge.discovery_edges`` first; falls back to
+        or merges AGE ``SUPERSEDES`` edges until startup sync completes.
+        Fail-soft: returns ``{}`` on read errors.
         """
         if not discovery_ids:
             return {}
         db = await self._get_db()
+        out: Dict[str, List[str]] = {}
+        sql_available = False
+        try:
+            sql_map = await _try_sql_db_call(
+                db, "kg_get_superseded_by", discovery_ids, expected_type=dict
+            )
+            if sql_map is not None:
+                sql_available = True
+                for old, rep_list in sql_map.items():
+                    if old and rep_list:
+                        out[old] = list(dict.fromkeys(rep_list))
+                if getattr(self, "_supersedes_synced", False):
+                    return out
+        except Exception as e:
+            logger.debug(f"get_superseded_by SQL read failed (non-fatal): {e}")
+
         if not await db.graph_available():
-            return {}
+            return out if sql_available else {}
         cypher = """
             UNWIND ${ids} as disc_id
             MATCH (newer:Discovery)-[s:SUPERSEDES]->(d:Discovery {id: disc_id})
@@ -2101,15 +2197,16 @@ class KnowledgeGraphAGESearchMixin:
             results = await db.graph_query(cypher, {"ids": discovery_ids})
         except Exception as e:
             logger.debug(f"get_superseded_by graph read failed (non-fatal): {e}")
-            return {}
-        out: Dict[str, List[str]] = {}
+            return out
         for r in results or []:
             if not isinstance(r, dict) or "error" in r:
                 continue
             old = str(r.get("id", "")).strip('"')
             newer = str(r.get("newer", "")).strip('"')
             if old and newer:
-                out.setdefault(old, []).append(newer)
+                bucket = out.setdefault(old, [])
+                if newer not in bucket:
+                    bucket.append(newer)
         return out
 
 

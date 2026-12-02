@@ -900,6 +900,201 @@ class KnowledgeGraphMixin:
         d.pop('overlap', None)
         return d
 
+    async def _insert_supersedes_edge_in_tx(
+        self,
+        conn,
+        new_id: str,
+        old_id: str,
+        created_by: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Validate endpoints + acyclicity and insert ``new_id -> old_id`` supersedes edge."""
+        if not new_id or not old_id:
+            return {"success": False, "error": "Both new_id and old_id are required"}
+        if new_id == old_id:
+            return {"success": False, "error": "A discovery cannot supersede itself"}
+
+        rows = await conn.fetch(
+            "SELECT id, agent_id FROM knowledge.discoveries WHERE id = ANY($1::text[])",
+            [new_id, old_id],
+        )
+        found = {r["id"]: r["agent_id"] for r in rows}
+        for did, label in ((new_id, "new"), (old_id, "old")):
+            if did not in found:
+                return {"success": False, "error": f"{label.title()} discovery '{did}' not found"}
+
+        has_cycle = await conn.fetchval(
+            """
+            WITH RECURSIVE chain(id) AS (
+                SELECT dst_id FROM knowledge.discovery_edges
+                WHERE src_id = $1 AND edge_type = 'supersedes'
+                UNION
+                SELECT e.dst_id FROM knowledge.discovery_edges e
+                JOIN chain c ON e.src_id = c.id
+                WHERE e.edge_type = 'supersedes'
+            )
+            SELECT 1 FROM chain WHERE id = $2 LIMIT 1
+            """,
+            old_id,
+            new_id,
+        )
+        if has_cycle:
+            return {
+                "success": False,
+                "error": f"Supersession cycle rejected: '{old_id}' already supersedes '{new_id}'",
+            }
+
+        await conn.execute(
+            """
+            INSERT INTO knowledge.discovery_edges (
+                src_id, dst_id, edge_type, response_type, weight, created_by
+            ) VALUES ($1, $2, 'supersedes', 'supersedes', 1.0, $3)
+            ON CONFLICT (src_id, dst_id, edge_type) DO NOTHING
+            """,
+            new_id,
+            old_id,
+            created_by or found.get(new_id),
+        )
+        return {
+            "success": True,
+            "new_id": new_id,
+            "old_id": old_id,
+            "message": f"'{new_id[:30]}...' now supersedes '{old_id[:30]}...'",
+        }
+
+    async def kg_add_supersedes_edge(
+        self,
+        new_id: str,
+        old_id: str,
+        created_by: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Durably record ``new_id -> old_id`` supersession in ``knowledge.discovery_edges``."""
+        if not new_id or not old_id:
+            return {"success": False, "error": "Both new_id and old_id are required"}
+        if new_id == old_id:
+            return {"success": False, "error": "A discovery cannot supersede itself"}
+
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                return await self._insert_supersedes_edge_in_tx(
+                    conn, new_id, old_id, created_by=created_by
+                )
+
+    async def kg_supersede_with_status(
+        self,
+        new_id: str,
+        old_id: str,
+        *,
+        status_updates: Dict[str, Any],
+        actor: Optional[str] = None,
+        created_by: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Atomically record ``new_id -> old_id`` supersession edge and flip ``old_id`` status in one SQL txn."""
+        if not new_id or not old_id:
+            return {"success": False, "error": "Both new_id and old_id are required"}
+        if new_id == old_id:
+            return {"success": False, "error": "A discovery cannot supersede itself"}
+
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                edge_res = await self._insert_supersedes_edge_in_tx(
+                    conn, new_id, old_id, created_by=created_by
+                )
+                if not edge_res.get("success"):
+                    return edge_res
+
+                set_parts: List[str] = []
+                params: List[Any] = [old_id]
+                for key in ("status", "details", "closure_class"):
+                    if key in status_updates:
+                        params.append(status_updates[key])
+                        set_parts.append(f"{key} = ${len(params)}")
+                if "updated_at" in status_updates:
+                    val = status_updates["updated_at"]
+                    if isinstance(val, str):
+                        val = datetime.fromisoformat(val.replace("Z", "+00:00"))
+                    params.append(val)
+                    set_parts.append(f"updated_at = ${len(params)}")
+                else:
+                    set_parts.append("updated_at = now()")
+
+                status_flipped = False
+                if set_parts:
+                    if actor:
+                        from src.knowledge_notices import set_notice_actor
+
+                        await set_notice_actor(conn, actor)
+                    updated_id = await conn.fetchval(
+                        f"UPDATE knowledge.discoveries SET {', '.join(set_parts)} WHERE id = $1 RETURNING id",
+                        *params,
+                    )
+                    status_flipped = updated_id is not None
+
+        return {
+            **edge_res,
+            "status_flipped": status_flipped,
+        }
+
+    async def kg_get_superseded_by(
+        self,
+        discovery_ids: List[str],
+    ) -> Dict[str, List[str]]:
+        """Map each discovery id to replacement ids that supersede it."""
+        if not discovery_ids:
+            return {}
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT dst_id, src_id
+                FROM knowledge.discovery_edges
+                WHERE dst_id = ANY($1::text[]) AND edge_type = 'supersedes'
+                ORDER BY created_at ASC, src_id ASC
+                """,
+                discovery_ids,
+            )
+        out: Dict[str, List[str]] = {}
+        for row in rows:
+            dst = row["dst_id"]
+            src = row["src_id"]
+            if dst and src:
+                bucket = out.setdefault(dst, [])
+                if src not in bucket:
+                    bucket.append(src)
+        return out
+
+    async def kg_backfill_supersedes_edges(
+        self,
+        pairs: List[tuple[str, str]],
+    ) -> int:
+        """Idempotently backfill ``(new_id, old_id)`` supersession pairs into SQL."""
+        cleaned = [(src, dst) for src, dst in pairs if src and dst and src != dst]
+        if not cleaned:
+            return 0
+        all_ids = list({did for pair in cleaned for did in pair})
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                existing_rows = await conn.fetch(
+                    "SELECT id, agent_id FROM knowledge.discoveries WHERE id = ANY($1::text[])",
+                    all_ids,
+                )
+                found = {r["id"]: r["agent_id"] for r in existing_rows}
+                valid = [
+                    (src, dst, found[src])
+                    for src, dst in cleaned
+                    if src in found and dst in found
+                ]
+                if not valid:
+                    return 0
+                await conn.executemany(
+                    """
+                    INSERT INTO knowledge.discovery_edges (
+                        src_id, dst_id, edge_type, response_type, weight, created_by
+                    ) VALUES ($1, $2, 'supersedes', 'supersedes', 1.0, $3)
+                    ON CONFLICT (src_id, dst_id, edge_type) DO NOTHING
+                    """,
+                    valid,
+                )
+        return len(valid)
+
 
 async def count_knowledge_discoveries_by_agents(
     conn, resident_uuids: List[str], window

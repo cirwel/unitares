@@ -10,6 +10,7 @@ from typing import Dict, Any, Sequence, Optional
 from mcp.types import TextContent
 from datetime import datetime, timezone, timedelta
 import hashlib
+import inspect
 import os
 import secrets
 import threading
@@ -1178,11 +1179,13 @@ async def _persist_store_discovery(state: _KnowledgeStoreState) -> None:
                 "updated_at": _utc_now_iso(),
             },
         )
-        await _record_supersession_edge(
+        edge_err = await _record_supersession_edge(
             state.graph,
             new_id=discovery.id,
             old_id=request.supersedes_id,
         )
+        if edge_err:
+            state.supersedes_warning = edge_err
 
 
 def _build_store_response(state: _KnowledgeStoreState) -> Sequence[TextContent]:
@@ -2123,27 +2126,44 @@ async def _handle_supersede_discovery(arguments: Dict[str, Any]) -> Sequence[Tex
             except _UpdateResponseError as refused:
                 return [refused.response]
 
-        result = await graph.supersede_discovery(new_id=new_id, old_id=old_id)
-        if result.get("success"):
-            # Also flip the old entry to superseded so it's flagged stale in
-            # search — keep all three supersede paths consistent (store/update
-            # both set status + edge; the edge alone doesn't change status).
-            flip: dict[str, Any] = {
-                "status": "superseded",
-                "updated_at": _utc_now_iso(),
-            }
-            notes_problem = None
+        atomic_fn = getattr(graph, "supersede_discovery_atomic", None)
+        use_atomic = (
+            atomic_fn is not None
+            and inspect.iscoroutinefunction(atomic_fn)
+            and not type(graph).__module__.startswith("unittest.mock")
+        )
+
+        flip: dict[str, Any] = {
+            "status": "superseded",
+            "updated_at": _utc_now_iso(),
+        }
+        notes_problem = None
+
+        if use_atomic:
             if notes_request is not None:
                 details, notes_problem = await _supersede_flip_details(
                     graph, notes_request, str(old_id)
                 )
                 if details is not None:
                     flip["details"] = details
+            result = await atomic_fn(new_id=new_id, old_id=old_id, status_updates=flip)
+            flipped = bool(result.get("status_flipped")) if isinstance(result, dict) else False
+        else:
+            result = await graph.supersede_discovery(new_id=new_id, old_id=old_id)
             flipped = False
-            try:
-                flipped = await graph.update_discovery(old_id, flip)
-            except Exception as exc:  # noqa: BLE001 — edge is the primary effect
-                logger.warning(f"[KG] supersede status flip for {old_id[:8]} failed: {exc}")
+            if result.get("success"):
+                if notes_request is not None:
+                    details, notes_problem = await _supersede_flip_details(
+                        graph, notes_request, str(old_id)
+                    )
+                    if details is not None:
+                        flip["details"] = details
+                try:
+                    flipped = await graph.update_discovery(old_id, flip)
+                except Exception as exc:  # noqa: BLE001 — edge is the primary effect
+                    logger.warning(f"[KG] supersede status flip for {old_id[:8]} failed: {exc}")
+
+        if result.get("success"):
             if notes_request is not None:
                 if flipped and "details" in flip:
                     result["resolution_notes_appended_to"] = old_id

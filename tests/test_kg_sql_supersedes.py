@@ -1,0 +1,405 @@
+"""Tests for SQL-canonical SUPERSEDES persistence, backfill, and error surfacing."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from src.db.mixins.knowledge_graph import KnowledgeGraphMixin
+from src.knowledge_graph import DiscoveryNode
+from src.storage.knowledge_graph_age import KnowledgeGraphAGE
+from src.storage.knowledge_graph_postgres import KnowledgeGraphPostgres
+from tests.helpers import parse_result
+
+
+class _FakeSQLConn:
+    """In-memory SQL test double for KnowledgeGraphMixin supersession methods."""
+
+    def __init__(self, discoveries: dict[str, dict]):
+        self.discoveries = discoveries
+        self.edges: list[tuple[str, str, str, str, float, str | None]] = []
+        self.tx_entries = 0
+        self.tx_exits = 0
+
+    @asynccontextmanager
+    async def transaction(self):
+        self.tx_entries += 1
+        try:
+            yield self
+        finally:
+            self.tx_exits += 1
+
+    async def fetch(self, sql: str, *args):
+        if "FROM knowledge.discoveries" in sql and "ANY($1::text[])" in sql:
+            ids = set(args[0])
+            return [
+                {"id": did, "agent_id": row["agent_id"]}
+                for did, row in self.discoveries.items()
+                if did in ids
+            ]
+        if "FROM knowledge.discovery_edges" in sql and "dst_id = ANY" in sql:
+            ids = set(args[0])
+            return [
+                {"dst_id": dst, "src_id": src}
+                for src, dst, etype, *_ in self.edges
+                if etype == "supersedes" and dst in ids
+            ]
+        return []
+
+    async def fetchval(self, sql: str, *args):
+        if "WITH RECURSIVE chain" in sql:
+            start_id, target_id = args[0], args[1]
+            visited: set[str] = set()
+            stack = [start_id]
+            while stack:
+                cur = stack.pop()
+                if cur in visited:
+                    continue
+                visited.add(cur)
+                for src, dst, etype, *_ in self.edges:
+                    if etype == "supersedes" and src == cur:
+                        if dst == target_id:
+                            return 1
+                        stack.append(dst)
+            return None
+        if "UPDATE knowledge.discoveries" in sql:
+            did = args[0]
+            if did not in self.discoveries:
+                return None
+            if "status" in sql and len(args) > 1:
+                self.discoveries[did]["status"] = args[1]
+            return did
+        return None
+
+    async def execute(self, sql: str, *args):
+        if "INSERT INTO knowledge.discovery_edges" in sql:
+            src, dst, created_by = args[0], args[1], args[2]
+            if not any(e[0] == src and e[1] == dst and e[2] == "supersedes" for e in self.edges):
+                self.edges.append((src, dst, "supersedes", "supersedes", 1.0, created_by))
+            return "INSERT 0 1"
+        return "OK"
+
+    async def executemany(self, sql: str, rows):
+        if "INSERT INTO knowledge.discovery_edges" in sql:
+            for src, dst, created_by in rows:
+                if not any(e[0] == src and e[1] == dst and e[2] == "supersedes" for e in self.edges):
+                    self.edges.append((src, dst, "supersedes", "supersedes", 1.0, created_by))
+
+
+class _FakeSQLDB(KnowledgeGraphMixin):
+    def __init__(self, discoveries: dict[str, dict]):
+        self.conn = _FakeSQLConn(discoveries)
+        self.graph_available = AsyncMock(return_value=False)
+        self.graph_query = AsyncMock(return_value=[])
+
+    @asynccontextmanager
+    async def acquire(self):
+        yield self.conn
+
+
+@pytest.mark.asyncio
+async def test_kg_supersede_with_status_commits_edge_and_status_atomically_and_rejects_cycles():
+    db = _FakeSQLDB({
+        "d1": {"agent_id": "a1", "status": "open"},
+        "d2": {"agent_id": "a2", "status": "open"},
+    })
+
+    res = await db.kg_supersede_with_status(
+        "d2",
+        "d1",
+        status_updates={"status": "superseded", "updated_at": "2026-12-02T00:00:00+00:00"},
+    )
+    assert res["success"] is True
+    assert res["status_flipped"] is True
+    assert db.conn.tx_entries == 1
+    assert db.conn.tx_exits == 1
+    assert db.conn.discoveries["d1"]["status"] == "superseded"
+    assert [(e[0], e[1], e[2]) for e in db.conn.edges] == [("d2", "d1", "supersedes")]
+    assert await db.kg_get_superseded_by(["d1"]) == {"d1": ["d2"]}
+
+    # Reverse supersession must be rejected as a cycle without mutating d2 status.
+    cyc = await db.kg_supersede_with_status(
+        "d1",
+        "d2",
+        status_updates={"status": "superseded"},
+    )
+    assert cyc["success"] is False
+    assert "cycle" in cyc["error"].lower()
+    assert db.conn.discoveries["d2"]["status"] == "open"
+
+    # Self-supersession is rejected cleanly.
+    self_res = await db.kg_add_supersedes_edge("d1", "d1")
+    assert self_res["success"] is False
+
+
+@pytest.mark.asyncio
+async def test_postgres_backend_supersede_and_update_record_sql_edge():
+    db = _FakeSQLDB({
+        "old-1": {"agent_id": "a1", "status": "open"},
+        "new-1": {"agent_id": "a2", "status": "open"},
+        "new-2": {"agent_id": "a3", "status": "open"},
+    })
+    pg = KnowledgeGraphPostgres()
+    pg._get_db = AsyncMock(return_value=db)
+
+    res = await pg.supersede_discovery("new-1", "old-1")
+    assert res["success"] is True
+    assert await pg.get_superseded_by(["old-1"]) == {"old-1": ["new-1"]}
+
+    ok = await pg.update_discovery(
+        "old-1",
+        {"status": "superseded", "superseded_by": "new-2", "updated_at": "2026-12-02T00:00:00+00:00"},
+    )
+    assert ok is True
+    assert await pg.get_superseded_by(["old-1"]) == {"old-1": ["new-1", "new-2"]}
+
+
+@pytest.mark.asyncio
+async def test_age_backend_writes_sql_first_and_reads_sql_when_synced():
+    db = _FakeSQLDB({
+        "old-1": {"agent_id": "a1", "status": "open"},
+        "new-1": {"agent_id": "a2", "status": "open"},
+    })
+    db.graph_available = AsyncMock(return_value=True)
+    kg = KnowledgeGraphAGE()
+    kg._get_db = AsyncMock(return_value=db)
+
+    res = await kg.supersede_discovery("new-1", "old-1")
+    assert res["success"] is True
+    assert [(e[0], e[1]) for e in db.conn.edges] == [("new-1", "old-1")]
+    db.graph_query.assert_awaited_once()
+
+    # Once synced, get_superseded_by uses SQL directly without hitting Cypher.
+    db.graph_query.reset_mock()
+    kg._supersedes_synced = True
+    assert await kg.get_superseded_by(["old-1"]) == {"old-1": ["new-1"]}
+    db.graph_query.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_sync_supersedes_from_age_backfills_sql_and_rehydrate_rebuilds_supersedes():
+    db = _FakeSQLDB({
+        "old-1": {"agent_id": "a1", "status": "open"},
+        "new-1": {"agent_id": "a2", "status": "open"},
+    })
+    db.graph_query = AsyncMock(return_value=[{"src_id": "new-1", "dst_id": "old-1"}])
+    kg = KnowledgeGraphAGE()
+    kg._get_db = AsyncMock(return_value=db)
+
+    synced = await kg._sync_supersedes_from_age()
+    assert synced == 1
+    assert kg._supersedes_synced is True
+    # Preserves older endpoint status ('open') without rewriting it.
+    assert db.conn.discoveries["old-1"]["status"] == "open"
+    assert await db.kg_get_superseded_by(["old-1"]) == {"old-1": ["new-1"]}
+
+    # Verify _rehydrate_from_postgres rebuilds supersedes edges too.
+    disc_rows = [
+        {"id": "old-1", "related_to": []},
+        {"id": "new-1", "related_to": []},
+    ]
+    edge_rows = [
+        {"src_id": "new-1", "dst_id": "old-1", "edge_type": "supersedes", "weight": 1.0, "metadata": None}
+    ]
+    rehydrate_conn = MagicMock()
+    rehydrate_conn.fetch = AsyncMock(side_effect=[disc_rows, edge_rows])
+
+    @asynccontextmanager
+    async def acquire_ctx():
+        yield rehydrate_conn
+
+    rehydrate_db = MagicMock()
+    rehydrate_db.acquire = acquire_ctx
+    rehydrate_db.transaction = acquire_ctx
+    rehydrate_db.graph_query = AsyncMock(return_value=[])
+    kg2 = KnowledgeGraphAGE()
+    kg2._get_db = AsyncMock(return_value=rehydrate_db)
+    kg2._import_discovery_row = AsyncMock()
+
+    restored = await kg2._rehydrate_from_postgres()
+    assert restored == {"discoveries": 2, "related_edges": 0, "supersedes_edges": 1}
+    sup_calls = [c for c in rehydrate_db.graph_query.await_args_list if "SUPERSEDES" in c.args[0]]
+    assert len(sup_calls) == 1
+    assert sup_calls[0].args[1] == {"new_id": "new-1", "old_id": "old-1"}
+
+
+@pytest.mark.asyncio
+async def test_store_supersedes_surfaces_edge_warning_even_when_target_exists():
+    import uuid
+    from src.mcp_handlers.knowledge import handlers as kg_handlers
+    from src.mcp_handlers.knowledge import mutation_helpers
+
+    agent_uuid = str(uuid.uuid4())
+    meta = MagicMock()
+    meta.status = "active"
+    meta.health_status = "healthy"
+    meta.total_updates = 5
+    meta.label = "TestAgent"
+    meta.display_name = "TestAgent"
+    meta.structured_id = "test_agent"
+    meta.parent_agent_id = None
+    meta.spawn_reason = None
+    meta.created_at = "2026-01-01T00:00:00"
+    meta.paused_at = None
+    mock_server = MagicMock()
+    mock_server.agent_metadata = {agent_uuid: meta}
+    mock_server.monitors = {}
+
+    predecessor = DiscoveryNode(
+        id="old-disc-1",
+        agent_id="other-agent",
+        type="note",
+        summary="original",
+        status="open",
+        tags=["routine"],
+    )
+    mock_graph = AsyncMock()
+    mock_graph.get_discovery = AsyncMock(return_value=predecessor)
+    mock_graph.find_similar = AsyncMock(return_value=[])
+    mock_graph.add_discovery = AsyncMock(return_value=True)
+    mock_graph.update_discovery = AsyncMock(return_value=True)
+    mock_graph.supersede_discovery = AsyncMock(
+        return_value={"success": False, "error": "edge insert failed"}
+    )
+
+    with (
+        patch("src.mcp_handlers.context.get_context_agent_id", return_value=None),
+        patch("src.mcp_handlers.context.get_context_resolved_agent_id", return_value=agent_uuid),
+        patch("src.mcp_handlers.shared.get_mcp_server", return_value=mock_server),
+        patch.object(kg_handlers, "mcp_server", mock_server),
+        patch.object(mutation_helpers, "mcp_server", mock_server),
+        patch.object(kg_handlers, "get_knowledge_graph", AsyncMock(return_value=mock_graph)),
+        patch.object(mutation_helpers, "get_knowledge_graph", AsyncMock(return_value=mock_graph)),
+    ):
+        result = await kg_handlers.handle_store_knowledge_graph({
+            "agent_id": agent_uuid,
+            "summary": "replacement",
+            "supersedes": "old-disc-1",
+        })
+
+    data = parse_result(result)
+    assert data["success"] is True
+    assert data["superseded"] == "old-disc-1"
+    assert "_supersedes_warning" in data
+    assert "edge insert failed" in data["_supersedes_warning"]
+
+
+@pytest.mark.asyncio
+async def test_handle_supersede_discovery_uses_atomic_path_for_non_mock_graph():
+    import uuid
+    from src.mcp_handlers.knowledge import handlers as kg_handlers
+    from src.mcp_handlers.knowledge import mutation_helpers
+
+    agent_uuid = str(uuid.uuid4())
+    mock_server = MagicMock()
+    mock_server.agent_metadata = {agent_uuid: MagicMock(status="active", label="TestAgent")}
+    mock_server.monitors = {}
+
+    class _RealLikeGraph:
+        def __init__(self):
+            self.called = None
+
+        async def supersede_discovery(self, new_id: str, old_id: str):
+            raise AssertionError("non-atomic path should not be called")
+
+        async def supersede_discovery_atomic(self, new_id: str, old_id: str, status_updates: dict):
+            self.called = (new_id, old_id, status_updates)
+            return {"success": True, "new_id": new_id, "old_id": old_id, "status_flipped": True}
+
+    graph = _RealLikeGraph()
+    with (
+        patch("src.mcp_handlers.context.get_context_agent_id", return_value=agent_uuid),
+        patch("src.mcp_handlers.context.get_context_resolved_agent_id", return_value=agent_uuid),
+        patch("src.mcp_handlers.shared.get_mcp_server", return_value=mock_server),
+        patch.object(kg_handlers, "mcp_server", mock_server),
+        patch.object(mutation_helpers, "mcp_server", mock_server),
+        patch.object(kg_handlers, "get_knowledge_graph", AsyncMock(return_value=graph)),
+        patch.object(mutation_helpers, "get_knowledge_graph", AsyncMock(return_value=graph)),
+    ):
+        result = await kg_handlers.handle_supersede_discovery({
+            "agent_id": agent_uuid,
+            "discovery_id": "new-1",
+            "supersedes_id": "old-1",
+        })
+
+    data = parse_result(result)
+    assert data["success"] is True
+    assert graph.called is not None
+    assert graph.called[0] == "new-1"
+    assert graph.called[1] == "old-1"
+    assert graph.called[2]["status"] == "superseded"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_supersedes_script_preserves_status_and_reports_unresolved():
+    from scripts.diagnostics.reconcile_supersedes_edges import reconcile_supersedes
+
+    class _FakeReconcileConn:
+        def __init__(self):
+            self.sql_edges = set()
+            self.discoveries = {
+                "new-1": {"agent_id": "a1", "status": "open"},
+                "old-archived": {"agent_id": "a2", "status": "archived"},
+                "orphan-sup": {"agent_id": "a3", "status": "superseded"},
+            }
+            self.age_edges = [("new-1", "old-archived")]
+
+        @asynccontextmanager
+        async def transaction(self):
+            yield self
+
+        async def fetchval(self, sql: str, *args):
+            if "to_regclass" in sql:
+                return True
+            return None
+
+        async def fetch(self, sql: str, *args):
+            if 'governance_graph."SUPERSEDES"' in sql:
+                return [{"src_id": s, "dst_id": d} for s, d in self.age_edges]
+            if "FROM knowledge.discovery_edges" in sql:
+                return [{"src_id": s, "dst_id": d} for s, d in sorted(self.sql_edges)]
+            if "WHERE id = ANY" in sql and "status IS DISTINCT FROM 'superseded'" in sql:
+                ids = set(args[0])
+                return [
+                    {"id": did, "status": row["status"]}
+                    for did, row in self.discoveries.items()
+                    if did in ids and row["status"] != "superseded"
+                ]
+            if "WHERE id = ANY" in sql:
+                ids = set(args[0])
+                return [
+                    {"id": did, "agent_id": row["agent_id"]}
+                    for did, row in self.discoveries.items()
+                    if did in ids
+                ]
+            if "WHERE d.status = 'superseded'" in sql:
+                return [
+                    {"id": did, "created_at": None}
+                    for did, row in self.discoveries.items()
+                    if row["status"] == "superseded"
+                ]
+            return []
+
+        async def executemany(self, sql: str, rows):
+            for src_id, dst_id, _created_by in rows:
+                self.sql_edges.add((src_id, dst_id))
+
+        async def close(self):
+            pass
+
+    fake_conn = _FakeReconcileConn()
+    with patch("scripts.diagnostics.reconcile_supersedes_edges.asyncpg.connect", AsyncMock(return_value=fake_conn)):
+        dry = await reconcile_supersedes("postgresql://fake", apply=False)
+        assert dry["age_only_count"] == 1
+        assert dry["applied"] == 0
+        assert dry["non_superseded_targets"] == [{"discovery_id": "old-archived", "status": "archived"}]
+        assert dry["unresolved_superseded_ids"] == ["orphan-sup"]
+
+    with patch("scripts.diagnostics.reconcile_supersedes_edges.asyncpg.connect", AsyncMock(return_value=fake_conn)):
+        applied = await reconcile_supersedes("postgresql://fake", apply=True)
+        assert applied["applied"] == 1
+        assert applied["age_only_count"] == 0
+        # Preserves non-'superseded' older endpoint status.
+        assert fake_conn.discoveries["old-archived"]["status"] == "archived"
