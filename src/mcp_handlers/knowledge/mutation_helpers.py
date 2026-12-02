@@ -1373,12 +1373,12 @@ async def _execute_discovery_update(
 
     updated = await graph.update_discovery(request.discovery_id, updates)
     if not updated:
-        if request.superseded_by:
+        pop_err = getattr(graph, "pop_last_update_error", None)
+        last_err = pop_err() if callable(pop_err) else None
+        if isinstance(last_err, str) and last_err:
             raise _UpdateResponseError(
                 error_response(
-                    f"Failed to update discovery '{request.discovery_id}': "
-                    f"supersession target '{request.superseded_by}' was rejected "
-                    "(missing target, self-supersession, or cycle)"
+                    f"Failed to update discovery '{request.discovery_id}': {last_err}"
                 )
             )
         raise _UpdateResponseError(

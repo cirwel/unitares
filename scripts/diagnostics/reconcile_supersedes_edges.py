@@ -16,27 +16,39 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import asyncpg
 
 
 DEFAULT_DB_URL = "postgresql://localhost:5432/governance"
+DEFAULT_AGE_GRAPH = "governance_graph"
+_GRAPH_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _validated_graph_name(graph_name: Optional[str] = None) -> str:
+    raw = (graph_name or os.getenv("DB_AGE_GRAPH") or DEFAULT_AGE_GRAPH).strip()
+    if not _GRAPH_NAME_RE.fullmatch(raw):
+        raise ValueError(f"Invalid AGE graph identifier: {raw!r}")
+    return raw
 
 
 async def reconcile_supersedes(
     db_url: str,
     *,
     apply: bool = False,
+    graph_name: Optional[str] = None,
 ) -> Dict[str, Any]:
+    graph = _validated_graph_name(graph_name)
     conn = await asyncpg.connect(db_url)
     try:
         has_age = bool(
             await conn.fetchval(
-                """
-                SELECT to_regclass('governance_graph."SUPERSEDES"') IS NOT NULL
-                   AND to_regclass('governance_graph."Discovery"') IS NOT NULL
+                f"""
+                SELECT to_regclass('{graph}."SUPERSEDES"') IS NOT NULL
+                   AND to_regclass('{graph}."Discovery"') IS NOT NULL
                 """
             )
         )
@@ -44,13 +56,13 @@ async def reconcile_supersedes(
         age_pairs: Set[Tuple[str, str]] = set()
         if has_age:
             age_rows = await conn.fetch(
-                """
+                f"""
                 SELECT DISTINCT
                     newer.properties::text::jsonb ->> 'id' AS src_id,
                     older.properties::text::jsonb ->> 'id' AS dst_id
-                FROM governance_graph."SUPERSEDES" s
-                JOIN governance_graph."Discovery" newer ON newer.id::text = s.start_id::text
-                JOIN governance_graph."Discovery" older ON older.id::text = s.end_id::text
+                FROM {graph}."SUPERSEDES" s
+                JOIN {graph}."Discovery" newer ON newer.id::text = s.start_id::text
+                JOIN {graph}."Discovery" older ON older.id::text = s.end_id::text
                 """
             )
             age_pairs = {
@@ -185,13 +197,18 @@ def main(argv: List[str] | None = None) -> int:
         help="Backfill missing AGE SUPERSEDES pairs into knowledge.discovery_edges.",
     )
     parser.add_argument(
+        "--graph",
+        default=os.getenv("DB_AGE_GRAPH", DEFAULT_AGE_GRAPH),
+        help="AGE graph name (defaults to DB_AGE_GRAPH or governance_graph).",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Print structured JSON output.",
     )
     args = parser.parse_args(argv)
 
-    report = asyncio.run(reconcile_supersedes(args.db_url, apply=args.apply))
+    report = asyncio.run(reconcile_supersedes(args.db_url, apply=args.apply, graph_name=args.graph))
     if args.json:
         print(json.dumps(report, indent=2))
     else:

@@ -134,6 +134,12 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         self._supersedes_synced: bool = False
         self._load_sync_pending: bool = False
         self._stale_age_nodes: set[str] = set()
+        self._last_update_error: Optional[str] = None
+
+    def pop_last_update_error(self) -> Optional[str]:
+        err = getattr(self, "_last_update_error", None)
+        self._last_update_error = None
+        return err
 
     @staticmethod
     def _parse_optional_datetime(value: Any) -> Optional[datetime]:
@@ -915,6 +921,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         """
         from src.knowledge_graph import normalize_tags
         db = await self._get_db()
+        self._last_update_error = None
         updates = apply_closure_reopen_rule(updates)
 
         set_parts: List[str] = []
@@ -983,6 +990,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
 
         if conn is not None:
             return await _apply(conn)
+        self._last_update_error = None
         try:
             async with db.transaction() as own_conn:
                 applied = await _apply(own_conn)
@@ -990,6 +998,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                 self._stale_age_nodes.add(discovery_id)
             return applied
         except SupersedesEdgeRejectedError as exc:
+            self._last_update_error = str(exc)
             logger.warning(
                 "Rejected supersession edge while updating %s: %s",
                 discovery_id,
@@ -1009,6 +1018,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         plain PostgreSQL UPDATE does under READ COMMITTED.
         """
         db = await self._get_db()
+        self._last_update_error = None
         updates = apply_closure_reopen_rule(updates)
 
         if not await db.graph_available():
@@ -1117,6 +1127,8 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                     )
                     await asyncio.sleep(0.05 * attempt)
                     continue
+                if isinstance(e, SupersedesEdgeRejectedError):
+                    self._last_update_error = str(e)
                 logger.error(f"Failed to update discovery {discovery_id}: {e}")
                 return False
         return False
@@ -1236,6 +1248,11 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                     f"{restored['discoveries']} discoveries, {restored['related_edges']} related edges"
                 )
                 self._supersedes_synced = True
+                self._load_sync_pending = False
+                if hasattr(self, "_stale_age_nodes"):
+                    self._stale_age_nodes = set(
+                        restored.get("unconfirmed_pending_targets", ())
+                    )
                 return
 
             if graph_count < pg_count:
@@ -1413,13 +1430,15 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
             clear_pending_fn = getattr(db, "kg_clear_pending_age_mirror_in_tx", None)
             for dst_id, target_rows in by_target.items():
                 sample = target_rows[0]
-                needs_repair = any(
+                has_pending = any(
                     bool(
                         isinstance(r.get("metadata"), dict)
                         and r["metadata"].get("age_mirror_pending")
                     )
-                    or (r["src_id"], dst_id) not in age_pairs
-                    or (
+                    for r in target_rows
+                )
+                has_drift = any(
+                    (
                         dst_id in age_old_status
                         and age_old_status[dst_id] != r.get("status")
                     )
@@ -1430,10 +1449,14 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                     )
                     for r in target_rows
                 )
+                needs_repair = has_pending or has_drift or any(
+                    (r["src_id"], dst_id) not in age_pairs for r in target_rows
+                )
                 if not needs_repair:
                     continue
-                if hasattr(self, "_mark_age_node_stale"):
-                    self._mark_age_node_stale(dst_id)
+                if has_pending or has_drift:
+                    if hasattr(self, "_mark_age_node_stale"):
+                        self._mark_age_node_stale(dst_id)
                 fallback_sources = tuple(r["src_id"] for r in target_rows)
                 try:
                     confirmed = False
@@ -1463,12 +1486,11 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                             age_pairs.add((src_id, dst_id))
                         if hasattr(self, "_clear_age_node_stale"):
                             self._clear_age_node_stale(dst_id)
-                    else:
-                        self._load_sync_pending = True
-                        self._supersedes_synced = False
                 except Exception as repair_exc:
                     self._load_sync_pending = True
                     self._supersedes_synced = False
+                    if hasattr(self, "_mark_age_node_stale"):
+                        self._mark_age_node_stale(dst_id)
                     logger.warning(
                         "Failed to repair AGE supersede state for target %s: %s",
                         str(dst_id)[:12],
@@ -1525,14 +1547,21 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         ]
         edges = self._related_edges_to_rebuild(related_rows, discovery_rows)
         known_ids = {r["id"] for r in discovery_rows if r.get("id")}
-        supersedes_edges = [
-            (r["src_id"], r["dst_id"])
-            for r in supersedes_rows
-            if r.get("src_id") in known_ids
-            and r.get("dst_id") in known_ids
-            and r.get("src_id") != r.get("dst_id")
-        ]
+        expected_counts: Dict[str, int] = {}
+        pending_targets: Set[str] = set()
+        supersedes_edges = []
+        for r in supersedes_rows:
+            src_id = r.get("src_id")
+            dst_id = r.get("dst_id")
+            if src_id in known_ids and dst_id in known_ids and src_id != dst_id:
+                supersedes_edges.append((src_id, dst_id))
+                expected_counts[dst_id] = expected_counts.get(dst_id, 0) + 1
+                meta = r.get("metadata") if hasattr(r, "get") else None
+                if isinstance(meta, dict) and meta.get("age_mirror_pending"):
+                    pending_targets.add(dst_id)
 
+        clear_pending_fn = getattr(db, "kg_clear_pending_age_mirror_in_tx", None)
+        confirmed_counts: Dict[str, int] = {}
         async with db.transaction() as conn:
             for row in discovery_rows:
                 await self._import_discovery_row(conn, row)
@@ -1541,7 +1570,13 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                 await db.graph_query(cypher, params, conn=conn)
             for src_id, dst_id in supersedes_edges:
                 cypher, params = create_supersedes_edge(src_id, dst_id)
-                await db.graph_query(cypher, params, conn=conn)
+                edge_res = await db.graph_query(cypher, params, conn=conn)
+                if edge_res:
+                    confirmed_counts[dst_id] = confirmed_counts.get(dst_id, 0) + 1
+            if inspect.iscoroutinefunction(clear_pending_fn):
+                for dst_id, expected in expected_counts.items():
+                    if confirmed_counts.get(dst_id, 0) == expected:
+                        await clear_pending_fn(conn, dst_id)
 
         result = {
             "discoveries": len(discovery_rows),
@@ -1549,6 +1584,13 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         }
         if supersedes_edges:
             result["supersedes_edges"] = len(supersedes_edges)
+        unconfirmed_pending = sorted(
+            dst_id
+            for dst_id in pending_targets
+            if confirmed_counts.get(dst_id, 0) < expected_counts.get(dst_id, 0)
+        )
+        if unconfirmed_pending:
+            result["unconfirmed_pending_targets"] = unconfirmed_pending
         return result
 
     @staticmethod

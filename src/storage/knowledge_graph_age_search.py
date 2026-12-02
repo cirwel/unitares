@@ -2102,10 +2102,12 @@ class KnowledgeGraphAGESearchMixin:
         if sql_res is not None:
             if not sql_res.get("success"):
                 return sql_res
+            mirrored = False
             try:
                 if await db.graph_available():
                     cypher, params = create_supersedes_edge(new_id, old_id)
-                    await db.graph_query(cypher, params)
+                    edge_res = await db.graph_query(cypher, params)
+                    mirrored = bool(edge_res)
             except Exception as e:
                 logger.warning(
                     "AGE SUPERSEDES mirror failed after canonical SQL write (%s -> %s): %s",
@@ -2113,6 +2115,20 @@ class KnowledgeGraphAGESearchMixin:
                     old_id[:12],
                     e,
                 )
+            if not mirrored:
+                self._mark_age_node_stale(old_id)
+                mark_fn = getattr(db, "kg_mark_age_mirror_pending_in_tx", None)
+                if inspect.iscoroutinefunction(mark_fn) and hasattr(db, "acquire"):
+                    try:
+                        async with db.acquire() as conn:
+                            await mark_fn(conn, new_id, old_id)
+                    except Exception as mark_exc:
+                        logger.warning(
+                            "Failed to mark pending AGE mirror flag (%s -> %s): %s",
+                            new_id[:12],
+                            old_id[:12],
+                            mark_exc,
+                        )
             return sql_res
 
         if not await db.graph_available():

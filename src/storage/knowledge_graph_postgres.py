@@ -50,6 +50,12 @@ class KnowledgeGraphPostgres:
         self._db = None
         self._initialized = False
         self.rate_limit_stores_per_hour = DEFAULT_STORES_PER_HOUR  # Max stores per agent per hour
+        self._last_update_error: Optional[str] = None
+
+    def pop_last_update_error(self) -> Optional[str]:
+        err = self._last_update_error
+        self._last_update_error = None
+        return err
 
     async def _get_db(self):
         """Get or initialize the postgres backend."""
@@ -321,6 +327,7 @@ class KnowledgeGraphPostgres:
                 params.append(closure_evidence_to_json(value))
                 param_idx += 1
 
+        self._last_update_error = None
         if not set_clauses and not superseded_by:
             return True  # Nothing to update
 
@@ -360,6 +367,7 @@ class KnowledgeGraphPostgres:
                             db, conn, superseded_by, discovery_id
                         )
         except SupersedesEdgeRejectedError as exc:
+            self._last_update_error = str(exc)
             logger.warning(
                 "Rejected supersession edge while updating %s: %s",
                 discovery_id,

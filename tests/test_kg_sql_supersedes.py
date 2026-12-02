@@ -84,6 +84,23 @@ class _FakeSQLConn:
                 for src, dst, etype, *_ in self.edges
                 if etype == "supersedes" and dst in self.discoveries
             ]
+        if "FROM knowledge.discoveries" in sql and "ORDER BY created_at" in sql:
+            return [
+                {"id": did, **row}
+                for did, row in self.discoveries.items()
+            ]
+        if "FROM knowledge.discovery_edges" in sql and "WHERE edge_type IN ('related', 'supersedes')" in sql:
+            return [
+                {
+                    "src_id": src,
+                    "dst_id": dst,
+                    "edge_type": etype,
+                    "weight": weight,
+                    "metadata": {"age_mirror_pending": True} if (src, dst) in self.pending_mirrors else {},
+                }
+                for src, dst, etype, _resp, weight, _by in self.edges
+                if etype in ("related", "supersedes")
+            ]
         if "FROM knowledge.discovery_edges" in sql and "dst_id = ANY" in sql:
             ids = set(args[0])
             return [
@@ -264,6 +281,7 @@ async def test_age_backend_writes_sql_first_and_reads_sql_when_synced():
         "new-1": {"agent_id": "a2", "status": "open"},
     })
     db.graph_available = AsyncMock(return_value=True)
+    db.graph_query = AsyncMock(return_value=[{"r": "ok"}])
     kg = KnowledgeGraphAGE()
     kg._get_db = AsyncMock(return_value=db)
 
@@ -952,7 +970,8 @@ async def test_startup_repair_retains_pending_and_stale_when_one_of_two_edges_mi
 
     assert db.conn.pending_mirrors == {("new-1", "old-1"), ("new-2", "old-1")}
     assert "old-1" in kg._stale_age_nodes
-    assert kg._load_sync_pending is True
+    assert kg._load_sync_pending is False
+    assert kg._supersedes_synced is True
 
 
 @pytest.mark.asyncio
@@ -1142,3 +1161,220 @@ async def test_partial_age_update_keeps_stale_marker_and_recovery_mirrors_all_fi
     for key in ("val_status", "val_resolved_at", "val_updated_at", "val_severity", "val_type", "val_summary", "val_details", "val_tags", "val_closure_class", "val_closure_evidence"):
         assert key in set_params
     assert any("TAGGED" in c and p.get("tag_name") == "repair-tag" for c, p, _ in captured)
+
+
+@pytest.mark.asyncio
+async def test_supersede_discovery_marks_pending_and_stale_when_age_mirror_returns_empty_or_raises():
+    # Case 1: AGE MERGE returns [] (no vertices matched yet).
+    db_empty = _FakeSQLDB({
+        "old-1": {"agent_id": "a1", "status": "open"},
+        "new-1": {"agent_id": "a2", "status": "open"},
+    })
+    db_empty.graph_available = AsyncMock(return_value=True)
+    db_empty.graph_query = AsyncMock(return_value=[])
+
+    kg_empty = KnowledgeGraphAGE()
+    kg_empty._get_db = AsyncMock(return_value=db_empty)
+    res_empty = await kg_empty.supersede_discovery("new-1", "old-1")
+    assert res_empty["success"] is True
+    assert ("new-1", "old-1") in db_empty.conn.pending_mirrors
+    assert "old-1" in kg_empty._stale_age_nodes
+
+    # Case 2: AGE MERGE raises an exception.
+    db_err = _FakeSQLDB({
+        "old-1": {"agent_id": "a1", "status": "open"},
+        "new-1": {"agent_id": "a2", "status": "open"},
+    })
+    db_err.graph_available = AsyncMock(return_value=True)
+    db_err.graph_query = AsyncMock(side_effect=RuntimeError("AGE timeout"))
+
+    kg_err = KnowledgeGraphAGE()
+    kg_err._get_db = AsyncMock(return_value=db_err)
+    res_err = await kg_err.supersede_discovery("new-1", "old-1")
+    assert res_err["success"] is True
+    assert ("new-1", "old-1") in db_err.conn.pending_mirrors
+    assert "old-1" in kg_err._stale_age_nodes
+
+
+@pytest.mark.asyncio
+async def test_unpending_sql_only_missing_vertex_edge_does_not_loop_startup_sync_or_mark_stale():
+    db = _FakeSQLDB({
+        "old-1": {
+            "agent_id": "a1",
+            "type": "note",
+            "summary": "old",
+            "status": "superseded",
+            "details": "sql",
+        },
+        "new-1": {"agent_id": "a2", "type": "note", "summary": "new", "status": "open", "details": "new"},
+    })
+    # Unpending SQL-only edge whose endpoint vertex is absent in AGE (MERGE -> []).
+    db.conn.edges.append(("new-1", "old-1", "supersedes", "supersedes", 1.0, "a2"))
+    db.graph_available = AsyncMock(return_value=True)
+    db.graph_query = AsyncMock(return_value=[])
+
+    kg = KnowledgeGraphAGE()
+    kg._get_db = AsyncMock(return_value=db)
+    await kg._sync_supersedes_from_age()
+
+    assert "old-1" not in kg._stale_age_nodes
+    assert kg._load_sync_pending is False
+    assert kg._supersedes_synced is True
+
+    # Subsequent _ensure_supersedes_synced calls must not repeat the startup scan.
+    calls_after_first = db.graph_query.await_count
+    with patch.object(kg, "_sync_supersedes_from_age", AsyncMock()) as mock_sync:
+        await kg._ensure_supersedes_synced(db)
+        mock_sync.assert_not_awaited()
+    assert db.graph_query.await_count == calls_after_first
+
+
+@pytest.mark.asyncio
+async def test_load_empty_graph_rehydrate_clears_confirmed_pending_and_retains_unconfirmed():
+    # Case 1: Empty AGE graph rehydrates all incoming supersedes edges -> clears pending + stale.
+    db_ok = _FakeSQLDB({
+        "old-1": {"agent_id": "a1", "type": "note", "summary": "old", "status": "superseded", "details": "d"},
+        "new-1": {"agent_id": "a2", "type": "note", "summary": "new", "status": "open", "details": "n"},
+    })
+    db_ok.conn.edges.append(("new-1", "old-1", "supersedes", "supersedes", 1.0, "a2"))
+    db_ok.conn.pending_mirrors.add(("new-1", "old-1"))
+    db_ok.graph_available = AsyncMock(return_value=True)
+    db_ok.graph_query = AsyncMock(return_value=[{"r": "ok"}])
+
+    kg_ok = KnowledgeGraphAGE()
+    kg_ok._get_db = AsyncMock(return_value=db_ok)
+    kg_ok._stale_age_nodes.add("old-1")
+    kg_ok._count_postgres_discoveries = AsyncMock(return_value=2)
+    kg_ok._count_age_discoveries = AsyncMock(return_value=0)
+    kg_ok._import_discovery_row = AsyncMock()
+    kg_ok._sync_supersedes_from_age = AsyncMock()
+
+    await kg_ok.load()
+    assert db_ok.conn.pending_mirrors == set()
+    assert "old-1" not in kg_ok._stale_age_nodes
+    assert kg_ok._load_sync_pending is False
+
+    # Case 2: Multiple incoming supersedes edges to old-1, one fails to match in AGE -> retain both.
+    db_partial = _FakeSQLDB({
+        "old-1": {"agent_id": "a1", "type": "note", "summary": "old", "status": "superseded", "details": "d"},
+        "new-1": {"agent_id": "a2", "type": "note", "summary": "n1", "status": "open", "details": "d1"},
+        "new-2": {"agent_id": "a3", "type": "note", "summary": "n2", "status": "open", "details": "d2"},
+    })
+    db_partial.conn.edges.extend([
+        ("new-1", "old-1", "supersedes", "supersedes", 1.0, "a2"),
+        ("new-2", "old-1", "supersedes", "supersedes", 1.0, "a3"),
+    ])
+    db_partial.conn.pending_mirrors.update({("new-1", "old-1"), ("new-2", "old-1")})
+    db_partial.graph_available = AsyncMock(return_value=True)
+
+    async def _rehydrate_partial(cypher, params, **kwargs):
+        if "SUPERSEDES" in cypher and params.get("new_id") == "new-2":
+            return []
+        return [{"r": "ok"}]
+
+    db_partial.graph_query = _rehydrate_partial
+
+    kg_partial = KnowledgeGraphAGE()
+    kg_partial._get_db = AsyncMock(return_value=db_partial)
+    kg_partial._count_postgres_discoveries = AsyncMock(return_value=3)
+    kg_partial._count_age_discoveries = AsyncMock(return_value=0)
+    kg_partial._import_discovery_row = AsyncMock()
+    kg_partial._sync_supersedes_from_age = AsyncMock()
+
+    await kg_partial.load()
+    assert db_partial.conn.pending_mirrors == {("new-1", "old-1"), ("new-2", "old-1")}
+    assert "old-1" in kg_partial._stale_age_nodes
+
+
+@pytest.mark.asyncio
+async def test_update_discovery_error_reporting_distinguishes_rejected_supersession_from_not_found():
+    from src.mcp_handlers.knowledge import handlers as kg_handlers
+    from src.mcp_handlers.knowledge.mutation_helpers import _UpdateResponseError
+
+    old_node = DiscoveryNode(
+        id="old-1",
+        agent_id="owner-1",
+        type="note",
+        summary="old",
+        details="details",
+        status="open",
+        severity="low",
+    )
+
+    # (a) False without SupersedesEdgeRejectedError -> reports not found, does not misblame superseded_by.
+    fake_graph = MagicMock()
+    fake_graph.get_discovery = AsyncMock(return_value=old_node)
+    fake_graph.update_discovery = AsyncMock(return_value=False)
+    fake_graph.pop_last_update_error = MagicMock(return_value=None)
+
+    server = MagicMock()
+    server.agent_metadata = {}
+    server.monitors = {}
+    with (
+        patch("src.mcp_handlers.context.get_context_agent_id", return_value="owner-1"),
+        patch("src.mcp_handlers.context.get_context_resolved_agent_id", return_value="owner-1"),
+        patch("src.mcp_handlers.shared.get_mcp_server", return_value=server),
+        patch("src.mcp_handlers.knowledge.handlers.mcp_server", server),
+        patch("src.mcp_handlers.knowledge.mutation_helpers.mcp_server", server),
+        patch("src.mcp_handlers.knowledge.handlers.get_knowledge_graph", AsyncMock(return_value=fake_graph)),
+    ):
+        res_not_found = parse_result(
+            await kg_handlers.handle_update_discovery_status_graph(
+                {"discovery_id": "old-1", "status": "superseded", "superseded_by": "new-1"}
+            )
+        )
+    assert res_not_found["success"] is False
+    assert res_not_found["error"] == "Discovery 'old-1' not found"
+
+    # (b) Real KnowledgeGraphPostgres rejects self-supersession -> surfaces exact error message.
+    db = _FakeSQLDB({"old-1": {"agent_id": "owner-1", "status": "open"}})
+    pg = KnowledgeGraphPostgres()
+    pg._get_db = AsyncMock(return_value=db)
+
+    pg_wrapper = MagicMock()
+    pg_wrapper.get_discovery = AsyncMock(return_value=old_node)
+    pg_wrapper.update_discovery = pg.update_discovery
+    pg_wrapper.pop_last_update_error = pg.pop_last_update_error
+
+    with (
+        patch("src.mcp_handlers.context.get_context_agent_id", return_value="owner-1"),
+        patch("src.mcp_handlers.context.get_context_resolved_agent_id", return_value="owner-1"),
+        patch("src.mcp_handlers.shared.get_mcp_server", return_value=server),
+        patch("src.mcp_handlers.knowledge.handlers.mcp_server", server),
+        patch("src.mcp_handlers.knowledge.mutation_helpers.mcp_server", server),
+        patch("src.mcp_handlers.knowledge.handlers.get_knowledge_graph", AsyncMock(return_value=pg_wrapper)),
+    ):
+        res_rejected = parse_result(
+            await kg_handlers.handle_update_discovery_status_graph(
+                {"discovery_id": "old-1", "status": "superseded", "superseded_by": "old-1"}
+            )
+        )
+    assert res_rejected["success"] is False
+    assert "Failed to update discovery 'old-1':" in res_rejected["error"]
+    assert "cannot supersede itself" in res_rejected["error"]
+    assert pg.pop_last_update_error() is None
+
+
+def test_reconcile_supersedes_validated_graph_name(monkeypatch):
+    import importlib.util
+    from pathlib import Path
+
+    script_path = (
+        Path(__file__).resolve().parents[1]
+        / "scripts"
+        / "diagnostics"
+        / "reconcile_supersedes_edges.py"
+    )
+    spec = importlib.util.spec_from_file_location("reconcile_supersedes_edges", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    monkeypatch.delenv("DB_AGE_GRAPH", raising=False)
+    assert mod._validated_graph_name() == "governance_graph"
+
+    monkeypatch.setenv("DB_AGE_GRAPH", "custom_env_graph")
+    assert mod._validated_graph_name() == "custom_env_graph"
+    assert mod._validated_graph_name("custom_graph_2") == "custom_graph_2"
+
+    with pytest.raises(ValueError, match="Invalid AGE graph identifier"):
+        mod._validated_graph_name("bad-name; DROP SCHEMA")
