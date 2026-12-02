@@ -900,6 +900,31 @@ class KnowledgeGraphMixin:
         d.pop('overlap', None)
         return d
 
+    async def kg_get_backlinks_by_ids(
+        self,
+        discovery_ids: List[str],
+    ) -> Dict[str, List[str]]:
+        """Map each discovery id to reply ids whose ``response_to_id`` points to it."""
+        if not discovery_ids:
+            return {}
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT response_to_id, id
+                FROM knowledge.discoveries
+                WHERE response_to_id = ANY($1::text[])
+                ORDER BY created_at ASC, id ASC
+                """,
+                discovery_ids,
+            )
+        out: Dict[str, List[str]] = {}
+        for row in rows:
+            parent_id = row["response_to_id"]
+            reply_id = row["id"]
+            if parent_id and reply_id:
+                out.setdefault(parent_id, []).append(reply_id)
+        return out
+
 
 async def count_knowledge_discoveries_by_agents(
     conn, resident_uuids: List[str], window

@@ -217,8 +217,7 @@ The adversarial pass confirmed these are live, correcting plausible "looks dead"
 
 - **`core.calibration`** is busy (version 3958, updated today) — the *real* calibration
   store. Only `core.r1_calibration_state` (the R1 seeded/earned flag) is stale.
-- **The AGE graph IS read** — inbound-link scoring in `_blend_with_connectivity` runs on
-  every semantic/FTS search. Graph *traversal/synthesis* is dormant; graph *scoring* is wired.
+- **The AGE graph IS read on weighted/orphan-filtered search and enrichment** — inbound-link scoring in `_blend_with_connectivity` runs when `connectivity_weight > 0` or `exclude_orphans=True` (such as check-in enrichment); MCP `search_shared_memory` passes `connectivity_weight=0.0, exclude_orphans=False` and skips the zero-weighted Cypher fetch. Graph *traversal/synthesis* is dormant; weighted graph *scoring* is wired.
 - **The dialectic engine IS firing** — 49 sessions (latest 2026-06-16), auto-resolve sweeper
   every 10 min, reviewer selection/calibration/resolution all live. (#563 heterogeneous
   reviewer is Ollama-contingent, latent-not-unwired.)
