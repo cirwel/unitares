@@ -75,7 +75,6 @@ _STRONG_IDENTITY_SOURCES = {
     "explicit_client_session_id_scoped",
     "mcp_session_id",
     "x_session_id",
-    "oauth_client_id",
     # X-Unitares-Operator bearer token, validated against the env allowlist
     # on every call (#425 dashboard-identity decision) — per-call proof,
     # stronger than the stable-header sources above.
@@ -90,6 +89,7 @@ _STRONG_IDENTITY_SOURCES = {
 }
 
 _MEDIUM_IDENTITY_SOURCES = {
+    "oauth_client_id",
     "x_client_id",
     "pinned_onboard_session",
     "context_mcp_session_id",
