@@ -279,6 +279,8 @@ def test_tool_surface_check_reports_headroom_contract_recovery_and_zero_arg_edge
     import scripts.dev.tool_edge_index as edge_idx
 
     monkeypatch.setenv("UNITARES_TOOL_ADVERTISEMENT", "full")
+    monkeypatch.setattr(pf, "PROGRESSIVE_FLOOR_BYTES", 40_200)
+    monkeypatch.setattr(pf, "PROGRESSIVE_CEILING_BYTES", 42_200)
     monkeypatch.setattr(
         cost,
         "measure_profile",

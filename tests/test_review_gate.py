@@ -4348,10 +4348,14 @@ def test_sweep_supplies_a_missing_family_through_agy_when_its_provider_is_out(mo
                         "--respect-provider-cooldown"]
 
 
-def test_sweep_moves_past_a_pr_the_cycle_budget_holds(monkeypatch, tmp_path, capsys):
-    """GPT-6.2 on #3384 (P1): a pass cmd_review refuses at the cycle budget
-    posts nothing, so stopping there would pick the same PR on every run and
-    never reach the next one. The child says so with BUDGET_HELD instead."""
+@pytest.mark.parametrize(("first_exit", "hold_reason"), [
+    (rg.BUDGET_HELD, "held by the full-review cycle budget"),
+    (rg.FOLLOWUP_HELD, "targeted follow-up could not start"),
+    (rg.UNREVIEWED, None),
+])
+def test_sweep_moves_on_only_when_a_review_could_not_start(monkeypatch, tmp_path, capsys,
+                                                          first_exit, hold_reason):
+    """A proven pre-review refusal leaves the sweep's review slot available."""
     monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
     monkeypatch.setitem(rg.AGY_FAMILY_MODELS, "openai", "gpt-oss-120b-medium")
     prs = []
@@ -4380,15 +4384,17 @@ def test_sweep_moves_past_a_pr_the_cycle_budget_holds(monkeypatch, tmp_path, cap
     monkeypatch.setattr(rg, "native_enabled", lambda: False)
     monkeypatch.setattr(rg, "native_activity_running", lambda *a: False)
     monkeypatch.setattr(rg, "review_lock", lambda *a: SimpleNamespace(holder_alive=lambda: False))
-    results = iter([rg.BUDGET_HELD, 0])
+    results = iter([first_exit, 0])
     calls = []
     monkeypatch.setattr(rg.subprocess, "run",
                         lambda cmd, **kw: calls.append(cmd) or SimpleNamespace(returncode=next(results)))
-    assert rg.cmd_sweep(SimpleNamespace(reviewer=["claude", "codex", "antigravity"], quiet_minutes=0,
-                                        dry_run=False, worktree=str(tmp_path / "wt"))) == 0
-    assert [cmd[cmd.index("--pr") + 1] for cmd in calls] == ["3", "4"]
+    result = rg.cmd_sweep(SimpleNamespace(reviewer=["claude", "codex", "antigravity"], quiet_minutes=0,
+                                          dry_run=False, worktree=str(tmp_path / "wt")))
+    assert result == (0 if hold_reason else rg.UNREVIEWED)
+    assert [cmd[cmd.index("--pr") + 1] for cmd in calls] == (["3", "4"] if hold_reason else ["3"])
     assert all("--budget-hold-exit" in cmd for cmd in calls)
-    assert "PR #3: held by the full-review cycle budget; trying the next PR" in capsys.readouterr().out
+    if hold_reason:
+        assert f"PR #3: {hold_reason}; trying the next PR" in capsys.readouterr().out
 
 
 def test_a_policy_without_the_list_warns(monkeypatch, tmp_path, capsys):
@@ -5063,7 +5069,7 @@ def test_targeted_verifier_covers_entire_delta_and_rejects_new_work(repo, monkey
     monkeypatch.setattr(rg,'ask_verifier',lambda v,p: prompts.append(p) or next(replies))
     monkeypatch.setattr(rg,'post_record',lambda pr,r,h,t: posted.append(r))
     rounds=rg.CodexRounds(1,old,[{'body':'[P2] bug','path':'a.txt','line':1}])
-    args=SimpleNamespace(base='master')
+    args=SimpleNamespace(base='master', budget_hold_exit=True)
     assert rg.capped_review(args,'o/r',1,key,head,rounds) == 0
     assert posted[0].scope == 'fix' and posted[0].from_head == old
     assert 'ALL changed lines' in prompts[0] and '+a fixed' in prompts[0]
@@ -5072,6 +5078,45 @@ def test_targeted_verifier_covers_entire_delta_and_rejects_new_work(repo, monkey
     posted.clear(); monkeypatch.setattr(rg,'ask_verifier',lambda *a:'NEW_WORK')
     assert rg.capped_review(args,'o/r',1,key,head,rounds) == rg.UNREVIEWED
     assert not posted
+
+
+@pytest.mark.parametrize("blocker", ["no verifier", "missing source", "oversized delta"])
+def test_targeted_review_refusal_leaves_sweep_slot_available(repo, monkeypatch, blocker):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    head = _git(repo, "rev-parse", "HEAD")
+    key = rg.diff_key("master", head)
+    rounds = rg.CodexRounds(1, head, [{"body": "[P2] bug"}])
+    if blocker != "no verifier":
+        _git(repo, "config", "review.verifier", "ollama:m")
+    monkeypatch.setattr(rg, "pr_comments", lambda *args: [])
+    monkeypatch.setattr(rg, "targeted_coverage_valid", lambda *args: blocker != "missing source")
+    if blocker == "oversized delta":
+        monkeypatch.setattr(rg, "VERIFY_DIFF_LIMIT", 1)
+    monkeypatch.setattr(rg, "ask_verifier", lambda *args: pytest.fail("started a verifier"))
+    monkeypatch.setattr(rg, "post_record", lambda *args: pytest.fail("posted a review"))
+
+    assert rg.capped_review(SimpleNamespace(base="master"), "o/r", 1, key, head, rounds) == rg.UNREVIEWED
+    sweep_args = SimpleNamespace(base="master", budget_hold_exit=True)
+    assert rg.capped_review(sweep_args, "o/r", 1, key, head, rounds) == rg.FOLLOWUP_HELD
+
+
+def test_targeted_review_with_diverged_history_leaves_sweep_slot_available(repo, monkeypatch):
+    reviewed_head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "--detach", "master")
+    (repo / "a.txt").write_text("rewritten change\n")
+    _git(repo, "commit", "-qam", "rewritten feature")
+    head = _git(repo, "rev-parse", "HEAD")
+    key = rg.diff_key("master", head)
+    rounds = rg.CodexRounds(1, reviewed_head, [{"body": "[P2] bug"}])
+    _git(repo, "config", "review.verifier", "ollama:m")
+    monkeypatch.setattr(rg, "pr_comments", lambda *args: pytest.fail("looked up prior review evidence"))
+    monkeypatch.setattr(rg, "ask_verifier", lambda *args: pytest.fail("started a verifier"))
+
+    with pytest.raises(SystemExit, match="fix verification must extend the previously reviewed commit"):
+        rg.capped_review(SimpleNamespace(base="master"), "o/r", 1, key, head, rounds)
+    sweep_args = SimpleNamespace(base="master", budget_hold_exit=True)
+    assert rg.capped_review(sweep_args, "o/r", 1, key, head, rounds) == rg.FOLLOWUP_HELD
 
 
 def test_disposed_targeted_findings_without_full_source_cannot_pass():
