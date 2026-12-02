@@ -57,7 +57,7 @@ holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
      `scripts/ci/release_series_drift.py`, and
      `scripts/ops/version_manager.py --check`,
    - checks the release range for container build input changes with
-     `git log --oneline vLAST..origin/master -- Dockerfile 'requirements*.txt' constraints.txt docker-compose.yml db/postgres elixir/lease_plane elixir/unitares_sdk scripts/demo/quick_demo.py scripts/demo/coordination_demo.py scripts/ci/check_mcp_tool_surface.py scripts/ci/plugin_file_lease_proof.py scripts/ci/kg_graph_proof.py docker-compose.full.yml .github/workflows/docker-quickstart.yml`,
+     `git log --oneline vLAST..origin/master -- Dockerfile requirements/ constraints.txt docker-compose.yml db/postgres elixir/lease_plane elixir/unitares_sdk scripts/demo/quick_demo.py scripts/demo/coordination_demo.py scripts/ci/check_mcp_tool_surface.py scripts/ci/plugin_file_lease_proof.py scripts/ci/kg_graph_proof.py docker-compose.full.yml .github/workflows/docker-quickstart.yml`,
    - writes draft release notes (`release-notes-X.Y.Z.md`), PR body
      (`pr-body-X.Y.Z.md`), and any uncited PR candidates (`uncited-prs-X.Y.Z.txt`)
      under `$(git rev-parse --git-dir)/release-prep/` so untracked `.md` files

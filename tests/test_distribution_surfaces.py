@@ -72,6 +72,23 @@ def test_unregistered_manifest_is_reported(tmp_path: Path) -> None:
     ]
 
 
+def test_generic_name_manifest_is_matched_by_path(tmp_path: Path) -> None:
+    # The Glama image is a plain `Dockerfile`, so it is matched by repo path;
+    # other Dockerfiles stay out of the check.
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "docker" / "glama").mkdir(parents=True)
+    (tmp_path / "docker" / "glama" / "Dockerfile").write_text("FROM x\n", encoding="utf-8")
+    (tmp_path / "Dockerfile").write_text("FROM x\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
+
+    errors = ds.offline_errors({"schema": 1, "surface": []}, root=tmp_path)
+
+    assert errors == [
+        "unregistered distribution manifest: docker/glama/Dockerfile "
+        "(add it to a surface's paths in docs/operations/distribution-surfaces.toml)"
+    ]
+
+
 def test_missing_path_and_bad_probe_are_reported(tmp_path: Path) -> None:
     registry = {
         "schema": 1,

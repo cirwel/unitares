@@ -1,5 +1,5 @@
 #!/bin/bash
-# Shared by Dockerfile.glama and Glama's Debian trixie build-step runner.
+# Shared by docker/glama/Dockerfile and Glama's Debian trixie build-step runner.
 set -Eeuo pipefail
 export DEBIAN_FRONTEND=noninteractive
 # Prevent Debian package installation from starting a cluster during image build.
@@ -48,7 +48,7 @@ mix local.rebar --force
 # Use the production requirements, including asyncpg and redis, without the
 # optional embedding model download. Never run plain `uv sync` at startup.
 python -m venv /opt/unitares
-/opt/unitares/bin/pip install --no-cache-dir -r requirements-docker.txt -c constraints.txt
+/opt/unitares/bin/pip install --no-cache-dir -r requirements/docker.txt -c constraints.txt
 useradd --system --home /data/unitares --uid 10001 unitares
 # Glama clones tracked data/ examples; keep them out of live persistent state.
 if [ -e /app/data ] || [ -L /app/data ]; then
