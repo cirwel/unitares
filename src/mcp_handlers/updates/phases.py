@@ -1109,10 +1109,10 @@ async def execute_locked_update(ctx: UpdateContext) -> Optional[Sequence[TextCon
 
     # Ensure agent exists
     if ctx.is_new_agent:
-        # #425 Path C: when STRICT_IDENTITY_REQUIRED is on, refuse to
-        # auto-create the agent here — process_agent_update should not
-        # mint identity. Caller must onboard() first. Default off; gated
-        # by env flag for staged rollout.
+        # #425 Path C: when STRICT_IDENTITY_REQUIRED is on (the default;
+        # only an explicit falsy value turns it off), refuse to auto-create
+        # the agent here — process_agent_update should not mint identity.
+        # Caller must onboard() first.
         from src.mcp_handlers.identity_bootstrap import is_strict_identity_required
         if is_strict_identity_required():
             logger.info(
