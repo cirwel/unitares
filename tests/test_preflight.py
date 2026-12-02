@@ -279,6 +279,8 @@ def test_tool_surface_check_reports_headroom_contract_recovery_and_zero_arg_edge
     import scripts.dev.tool_edge_index as edge_idx
 
     monkeypatch.setenv("UNITARES_TOOL_ADVERTISEMENT", "full")
+    monkeypatch.setattr(pf, "PROGRESSIVE_FLOOR_BYTES", 40_200)
+    monkeypatch.setattr(pf, "PROGRESSIVE_CEILING_BYTES", 42_200)
     monkeypatch.setattr(
         cost,
         "measure_profile",
@@ -400,6 +402,10 @@ def test_install_git_hooks_and_pre_push_fast_exits_and_dirty_tree_guard(temp_git
     (repo / "tests" / "smoke_test.py").write_text(
         "import pytest\n@pytest.mark.smoke\ndef test_ok():\n    assert True\n"
     )
+    # The smoke run in step 4(d) writes tests/__pycache__/. The real repository
+    # ignores bytecode, so the fixture does too; otherwise every later clean-tree
+    # case is refused for a file the hook itself caused to exist.
+    (repo / ".gitignore").write_text("__pycache__/\n*.py[cod]\n")
     (repo / "scripts" / "git-hooks" / "pre-commit-combined").write_text("#!/bin/bash\nexit 0\n")
     shutil.copy2(PRE_PUSH_SH, repo / "scripts" / "git-hooks" / "pre-push-local.sh")
     shutil.copy2(INSTALL_HOOKS_SH, repo / "scripts" / "ops" / "install_git_hooks.sh")
@@ -633,3 +639,175 @@ def test_install_git_hooks_and_pre_push_fast_exits_and_dirty_tree_guard(temp_git
     assert fallback_run.returncode == 0, fallback_run.stderr + fallback_run.stdout
     assert "pre-push-local.sh absent on this branch; running fallback pytest -m smoke" in fallback_run.stderr
     assert "1 passed" in fallback_run.stdout
+
+
+def test_preflight_catches_merged_skill_freshness_staleness(temp_git_repo, capsys):
+    repo, _ = temp_git_repo
+    (repo / "scripts" / "client").mkdir(parents=True)
+    shutil.copy2(ROOT / "scripts" / "client" / "_check_freshness.py", repo / "scripts" / "client" / "_check_freshness.py")
+    shutil.copy2(ROOT / "src" / "skill_attestations.py", repo / "src" / "skill_attestations.py")
+    (repo / "src" / "__init__.py").write_text("")
+    skill_dir = repo / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: demo\n"
+        f'last_verified: "{today}"\n'
+        "freshness_days: 14\n"
+        "source_files:\n"
+        "  - unitares/src/app.py\n"
+        "---\n\n# Demo v1\n"
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "seed checker and skill")
+
+    stamp_env = {**os.environ, "SKILL_ATTESTATION_VERIFIER": "test-verifier"}
+    checker = repo / "scripts" / "client" / "_check_freshness.py"
+    subprocess.run(
+        [sys.executable, str(checker), str(repo), str(repo.parent), "--stamp", "demo"],
+        env=stamp_env, check=True, capture_output=True, text=True,
+    )
+    _git(repo, "add", "skills/.attestations")
+    _git(repo, "commit", "-q", "-m", "stamp demo v1")
+    master_base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/remotes/origin/master", master_base)
+
+    # Feature branch modifies src/app.py and stamps demo v1: locally FRESH on HEAD.
+    _git(repo, "checkout", "-q", "-b", "feat/app-change")
+    (repo / "src" / "app.py").write_text("def real_helper():\n    return 2\n")
+    subprocess.run(
+        [sys.executable, str(checker), str(repo), str(repo.parent), "--stamp", "demo"],
+        env=stamp_env, check=True, capture_output=True, text=True,
+    )
+    _git(repo, "add", "src/app.py", "skills/.attestations")
+    _git(repo, "commit", "-q", "-m", "feat change + stamp")
+
+    # Meanwhile master updates skills/demo/SKILL.md and stamps it: simulated merge is STALE!
+    _git(repo, "checkout", "-q", "master")
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: demo\n"
+        f'last_verified: "{today}"\n'
+        "freshness_days: 14\n"
+        "source_files:\n"
+        "  - unitares/src/app.py\n"
+        "---\n\n# Demo v2\n"
+    )
+    subprocess.run(
+        [sys.executable, str(checker), str(repo), str(repo.parent), "--stamp", "demo"],
+        env=stamp_env, check=True, capture_output=True, text=True,
+    )
+    _git(repo, "add", "skills")
+    _git(repo, "commit", "-q", "-m", "master updates SKILL.md")
+    master_new = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/remotes/origin/master", master_new)
+
+    _git(repo, "checkout", "-q", "feat/app-change")
+    assert pf.main(["--repo", str(repo)]) == 1
+    assert "[skill-freshness]" in capsys.readouterr().err
+    assert pf.main(["--repo", str(repo), "--base", master_base]) == 1
+    assert "[skill-freshness]" in capsys.readouterr().err
+
+    # Merging master and re-stamping clears preflight cleanly.
+    _git(repo, "merge", "--no-edit", "origin/master")
+    subprocess.run(
+        [sys.executable, str(checker), str(repo), str(repo.parent), "--stamp", "demo"],
+        env=stamp_env, check=True, capture_output=True, text=True,
+    )
+    _git(repo, "add", "skills/.attestations")
+    _git(repo, "commit", "-q", "-m", "re-stamp merged SKILL.md")
+    assert pf.main(["--repo", str(repo)]) == 0
+    capsys.readouterr()
+
+    # Master-only new citation: branch modifies src/extra.py while master adds a
+    # skill citing unitares/src/extra.py (never cited on HEAD).
+    _git(repo, "checkout", "-q", "master")
+    (repo / "src" / "extra.py").write_text("VALUE = 1\n")
+    _git(repo, "add", "src/extra.py")
+    _git(repo, "commit", "-q", "-m", "seed src/extra.py on master")
+    _git(repo, "update-ref", "refs/remotes/origin/master", _git(repo, "rev-parse", "HEAD"))
+
+    _git(repo, "checkout", "-q", "-b", "feat/extra-file")
+    (repo / "src" / "extra.py").write_text("VALUE = 2\n")
+    _git(repo, "commit", "-qam", "modify src/extra.py on feature branch")
+
+    _git(repo, "checkout", "-q", "master")
+    extra_skill = repo / "skills" / "extra"
+    extra_skill.mkdir(parents=True)
+    (extra_skill / "SKILL.md").write_text(
+        "---\n"
+        "name: extra\n"
+        f'last_verified: "{today}"\n'
+        "freshness_days: 14\n"
+        "source_files:\n"
+        "  - unitares/src/extra.py\n"
+        "---\n\n# Extra\n"
+    )
+    _git(repo, "add", "skills/extra/SKILL.md")
+    subprocess.run(
+        [sys.executable, str(checker), str(repo), str(repo.parent), "--stamp", "extra"],
+        env=stamp_env, check=True, capture_output=True, text=True,
+    )
+    _git(repo, "add", "skills")
+    _git(repo, "commit", "-q", "-m", "master adds extra skill citing src/extra.py")
+    _git(repo, "update-ref", "refs/remotes/origin/master", _git(repo, "rev-parse", "HEAD"))
+
+    _git(repo, "checkout", "-q", "feat/extra-file")
+    assert pf.main(["--repo", str(repo)]) == 1
+    assert "[skill-freshness]" in capsys.readouterr().err
+
+
+def test_preflight_skill_freshness_respects_unitares_projects_root(temp_git_repo, tmp_path, monkeypatch, capsys):
+    repo, _ = temp_git_repo
+    (repo / "scripts" / "client").mkdir(parents=True)
+    shutil.copy2(ROOT / "scripts" / "client" / "_check_freshness.py", repo / "scripts" / "client" / "_check_freshness.py")
+    shutil.copy2(ROOT / "src" / "skill_attestations.py", repo / "src" / "skill_attestations.py")
+    (repo / "src" / "__init__.py").write_text("")
+
+    ext_root = tmp_path / "external_projects"
+    (ext_root / "peer_repo").mkdir(parents=True)
+    (ext_root / "peer_repo" / "spec.md").write_text("# Peer v1\n")
+
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    skill_dir = repo / "skills" / "cross"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: cross\n"
+        f'last_verified: "{today}"\n'
+        "freshness_days: 14\n"
+        "source_files:\n"
+        "  - peer_repo/spec.md\n"
+        "---\n\n# Cross\n"
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "seed cross-repo skill")
+    stamp_env = {**os.environ, "SKILL_ATTESTATION_VERIFIER": "test-verifier"}
+    checker = repo / "scripts" / "client" / "_check_freshness.py"
+    subprocess.run(
+        [sys.executable, str(checker), str(repo), str(ext_root), "--stamp", "cross"],
+        env=stamp_env, check=True, capture_output=True, text=True,
+    )
+    _git(repo, "add", "skills/.attestations")
+    _git(repo, "commit", "-q", "-m", "stamp cross-repo skill")
+    _git(repo, "update-ref", "refs/remotes/origin/master", _git(repo, "rev-parse", "HEAD"))
+
+    # Modify the skill and external peer file without re-stamping: with UNITARES_PROJECTS_ROOT
+    # pointing at external_projects, preflight detects the cross-repo staleness.
+    _git(repo, "checkout", "-q", "-b", "feat/cross")
+    (ext_root / "peer_repo" / "spec.md").write_text("# Peer v2\n")
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: cross\n"
+        f'last_verified: "{today}"\n'
+        "freshness_days: 14\n"
+        "source_files:\n"
+        "  - peer_repo/spec.md\n"
+        "---\n\n# Cross v2\n"
+    )
+    _git(repo, "commit", "-qam", "edit cross skill")
+
+    monkeypatch.setenv("UNITARES_PROJECTS_ROOT", str(ext_root))
+    assert pf.main(["--repo", str(repo)]) == 1
+    assert "[skill-freshness]" in capsys.readouterr().err

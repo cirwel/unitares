@@ -1,7 +1,7 @@
 # UNITARES Glossary — Terms Keyed by the Question They Answer
 
 **Created:** June 20, 2026
-**Last refined:** November 1, 2026
+**Last refined:** November 28, 2026
 **Status:** Living document. Expect churn; the field is inventing terms and so are we.
 **Companion to:** [Product definition](../PRODUCT_DEFINITION.md), [identity](identity.md), [harness and substrate plurality](harness-substrate-plurality.md), [coordination kernel](beam-coordination-kernel.md)
 **Audit trail:** [June 20](archive/glossary-drift-audit-2026-06-20.md) (initial sweep); [September 18](archive/glossary-drift-audit-2026-09-18.md) (ODE coupling, metric homonyms and storage); [November 1](glossary-drift-audit-2026-11-01.md) (policy actuation, identity, evidence boundaries and core vocabulary)
@@ -36,8 +36,8 @@ discipline across the whole vocabulary.
 **Claim status.** This file names terms. It does not raise the status of any
 claim. The claim boundary is the
 [EISV proprioception contract](eisv-proprioception-contract.md#canonical-operational-doctrine):
-digital proprioception senses, EISV estimates state, autonomic governance
-regulates. The contract has four epistemic levels: operational/deployed,
+digital proprioception senses, EISV estimates state, and policy recommends,
+regulating only where an operator has enabled the `enforce` posture. The contract has four epistemic levels: operational/deployed,
 measured/empirical, research interpretation, and hypothetical/analogy. The
 `fep` markers in the cross-register map below fit onto those levels:
 `✓ earned` is operational; `◐ research-lens` is operational as code but only
@@ -337,6 +337,26 @@ The first sense is a *descriptive* stance (it reports standing already accrued),
 Two of these are about *trust* (what may be believed), one is a *physical coupling constant*, and one is a *scale-selection key*. They share a word and nothing else: a "trusted anchor" filter does not touch `k_anchor`, and regenerating a class anchor does not change which outcomes count as exogenous. Always qualify which sense a sentence means, especially around `anchor-scope` and calibration regen.
 
 ---
+
+### governance: the name vs. control
+
+UNITARES records agent state and reflects it back. The agents that check in
+are the users it is built to serve and to give its conclusions back to;
+operators deploy it and hold its authority. The name "governance" in the
+package, server, database and setting names (`governance-mcp`, the
+`governance` database, `UNITARES_*` settings) is historical: by default
+UNITARES does not control agents. Under the default `observe` policy-actuation
+posture (since v4.0.0) a pause or reject recommendation is recorded and the
+check-in proceeds. Only an operator who opts into `enforce` lets a
+recommendation hold an agent's check-ins and knowledge-graph writes. In both
+postures, archive and disabled status, strict identity, authentication, rate
+limits, the finding-severity gate and the void-state recovery block remain
+enforced.
+
+| Sense | Question it answers | Canonical source |
+|---|---|---|
+| `governance (name)` | Which package, server, database or setting is this? A stable identifier, kept because deployments depend on it; it makes no claim about control. | `pyproject.toml`; `scripts/ops/com.unitares.governance-mcp.plist` |
+| `governance (actuation)` | Will a policy recommendation act on the agent? Only under the opt-in `enforce` posture; under default `observe` it is recorded and the effective action is `proceed` / `guide`. | `src/agent_loop_detection.py::policy_actuation_posture`; [`INTERFACE_CONTRACT.md`](../INTERFACE_CONTRACT.md#policy-recommendation-and-actuation) |
 
 ### pause — recommendation vs. effective action vs. persisted state
 

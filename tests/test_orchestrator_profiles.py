@@ -315,7 +315,7 @@ def test_reviewer_profile_takes_only_a_session_id():
     assert "UNITARES_DIALECTIC_REVIEWER_HOSTS_ERROR" in fixed
     assert not any(name.startswith("DIALECTIC_THESIS") for name in fixed)
     assert profile["lineage"] == "none"
-    assert "lease" not in profile  # best-effort presence, as the raw spawn
+    assert profile["lease"] is False  # reviewer manages its own attested presence lease via gov-mcp
     assert profile["args"] == ["-s", "-m", "agents.dialectic_reviewer"]
 
 

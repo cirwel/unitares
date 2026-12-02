@@ -211,3 +211,31 @@ async def test_new_session_dead_parent_not_coincidental():
     mock_lease.assert_awaited_once()
     assert state == "rejected_cross_role"
     backend.clear_lineage_declaration.assert_awaited_once()  # by cross-role, not coincidental
+
+
+def test_agent_auth_refusal_hints_name_dispatch_alongside_subagent():
+    """Refusal and unregistered-agent recovery hints in agent_auth must name
+    'dispatch' (separate-process spawn) alongside 'subagent' (in-process)."""
+    import json
+    from types import SimpleNamespace
+    from src.mcp_handlers.support import agent_auth
+
+    with patch("src.mcp_handlers.context.get_context_agent_id", return_value=None), \
+         patch("config.governance_config.identity_strict_mode", return_value="strict"):
+        resolved, err = agent_auth.require_agent_id({})
+
+    assert resolved is None
+    assert "spawn_reason='subagent' or 'dispatch'" in err
+
+    fake_server = SimpleNamespace(agent_metadata={})
+    with patch("src.mcp_handlers.context.get_context_agent_id", return_value=None), \
+         patch("src.mcp_handlers.context.get_session_signals", return_value=None), \
+         patch("src.mcp_handlers.shared.get_mcp_server", return_value=fake_server):
+        reg_id, reg_err = agent_auth.require_registered_agent(
+            {"agent_id": "00000000-0000-4000-8000-000000000099"}
+        )
+
+    assert reg_id is None
+    payload = json.loads(reg_err.text)
+    workflow_text = "\n".join(payload["recovery"]["workflow"])
+    assert "spawn_reason='subagent' or 'dispatch'" in workflow_text
