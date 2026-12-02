@@ -44,7 +44,7 @@ def chrome() -> str:
 
 
 def render_theme(browser: str, theme: str, out_path: pathlib.Path) -> None:
-    from PIL import Image  # Pillow is a dev extra, not a runtime dependency
+    from PIL import Image  # Pillow is a maintainer-only tool dependency, not a runtime dependency
 
     raw = HERE / f"dashboard-preview-{theme}-2x.png"
     url = f"{APP.as_uri()}?theme={theme}"
