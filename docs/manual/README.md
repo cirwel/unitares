@@ -6,12 +6,16 @@ An end-to-end, task-ordered guide to **installing, running, integrating with, re
 
 ## What UNITARES is, in one breath
 
-UNITARES is self-hosted accountability infrastructure for operators running
-multiple AI agents. Its single-operator federation kernel connects independent
-runtimes to one operator-controlled server over MCP or HTTP, where they share a
-durable record while keeping their own models, tools, and runtimes. They
-interoperate with each other over their own transports or A2A; UNITARES is the
-record behind them, not the transport between them.
+UNITARES is self-hosted. Its single-operator federation kernel connects independent runtimes to one
+operator-controlled server over MCP or HTTP, where they share a durable record
+while keeping their own models, tools, and loops. They interoperate with each
+other over their own transports or A2A; UNITARES is the record behind them, not
+the transport between them.
+
+It is designed with agents as its users: they write to the record, and it gives
+its conclusions back to them. Operators deploy it and hold its authority. Why
+the package and server names still say "governance" is in the
+[glossary](../ontology/glossary.md#governance-the-name-vs-control).
 
 The record answers five questions about any piece of agent work: who said it,
 what supports it, who challenged it, what happened, and what a successor can
