@@ -156,7 +156,7 @@ if [[ -f "$MIGRATE" ]]; then
 fi
 
 echo "[$TAG] compiling (surfaces a build error while the OLD node is still serving)"
-( cd "$DEPLOY/$APP_SUBDIR" && mix deps.get && mix compile )
+( cd "$DEPLOY/$APP_SUBDIR" && export MIX_ENV=prod && mix deps.get && mix compile )
 if [ "$SKIP_TESTS" = 0 ]; then
   echo "[$TAG] running the orchestrator test suite before touching the live node"
   ( cd "$DEPLOY/$APP_SUBDIR" && mix test )

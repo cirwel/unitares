@@ -33,6 +33,16 @@ from typing import Optional
 DEFAULT_EXCERPT_CHARS = 500
 MAX_EXCERPT_CHARS = 2000
 REDACTED = "[REDACTED]"
+REDACTION_CATEGORIES = (
+    "armor_private_key",
+    "armor_ciphertext",
+    "age_secret_key",
+    "secret_token",
+    "auth_header",
+    "secret_assignment",
+    "wrapped_base64",
+    "opaque_blob",
+)
 
 # Text scanned beyond the kept length, counted after whitespace is collapsed
 # and again after redaction (which shortens the text, so the window widens
@@ -51,9 +61,11 @@ _PGP_CRC24_RE = re.compile(r"^=[A-Za-z0-9+/]{4}$")
 _ARMOR_BODY_TOKEN_RE = re.compile(r"^[A-Za-z0-9+/]{12,76}={0,2}$")
 _NON_WS_SPAN_RE = re.compile(r"\S+")
 
-_SECRET_PATTERNS = (
+_AGE_SECRET_KEY_PATTERN = re.compile(
     # age secret keys (Bech32, case-insensitive).
-    re.compile(r"(?i)\bage-secret-key-1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}\b"),
+    r"(?i)\bage-secret-key-1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}\b"
+)
+_SECRET_TOKEN_PATTERNS = (
     # Provider token shapes.
     re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,255}|github_pat_[A-Za-z0-9_]{20,255})"),
     re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_\-]{16,255}"),
@@ -68,9 +80,14 @@ _SECRET_PATTERNS = (
     # JWTs, and a JWT cut short by the scanned window's end (any `eyJ` base64url
     # run is redacted from its start, since its later segments may be unseen).
     re.compile(r"\beyJ[A-Za-z0-9_\-]{10,2000}(?:\.[A-Za-z0-9_\-]{0,2000}){0,2}"),
-    # Credentials inside a URL: scheme://user:pass@host (the password may hold '@').
-    re.compile(r"(?<=://)[^/\s:@]{1,128}:[^/\s]{1,256}(?=@[^/\s@]{1,256})"),
 )
+# Credentials inside a URL: scheme://user:pass@host (the password may hold '@').
+# Scrubs the whole `user:pass` span even if a token pattern already redacted one
+# half, while counting `secret_token` only when no prior redaction is inside it.
+_URL_CREDENTIAL_PATTERN = re.compile(
+    r"(?<=://)[^/\s:@]{1,128}:[^/\s]{1,256}(?=@[^/\s@]{1,256})"
+)
+_SECRET_PATTERNS = (*(_AGE_SECRET_KEY_PATTERN, *_SECRET_TOKEN_PATTERNS), _URL_CREDENTIAL_PATTERN)
 # `Bearer <token>` in any case and `Basic <base64>` only capitalised, each
 # needing a digit or token punctuation in the value, so "the Bearer
 # authentication middleware" and "basic authentication" survive.
@@ -272,7 +289,23 @@ def _tail_looks_like_unclosed_armor(label: str, text: str, header_end: int) -> b
     return False
 
 
-def _scrub_armor_blocks(text: str, *, include_ciphertext: bool = True) -> str:
+def _armor_category(label: str) -> str:
+    if label in ("AGE ENCRYPTED FILE", "PGP MESSAGE"):
+        return "armor_ciphertext"
+    return "armor_private_key"
+
+
+def _bump(counts: Optional[dict[str, int]], category: str, delta: int = 1) -> None:
+    if counts is not None and delta > 0:
+        counts[category] = counts.get(category, 0) + delta
+
+
+def _scrub_armor_blocks(
+    text: str,
+    *,
+    include_ciphertext: bool = True,
+    counts: Optional[dict[str, int]] = None,
+) -> str:
     """Linear-time redaction of PEM/PGP private keys and age/PGP ciphertext blocks."""
     if "-----" not in text:
         return text
@@ -306,6 +339,7 @@ def _scrub_armor_blocks(text: str, *, include_ciphertext: bool = True) -> str:
             if body_start is not None:
                 out.append(text[cursor:body_start])
                 out.append(REDACTED)
+                _bump(counts, _armor_category(label))
                 cursor = end
             idx += 1
             continue
@@ -325,11 +359,13 @@ def _scrub_armor_blocks(text: str, *, include_ciphertext: bool = True) -> str:
             match_end = headers[match_scan][1]
             out.append(text[cursor:start])
             out.append(REDACTED)
+            _bump(counts, _armor_category(label))
             cursor = match_end
             idx = match_scan + 1
         elif _tail_looks_like_unclosed_armor(label, text, end):
             out.append(text[cursor:start])
             out.append(REDACTED)
+            _bump(counts, _armor_category(label))
             cursor = len(text)
             break
         else:
@@ -392,12 +428,29 @@ def _replace_opaque_candidate(match: re.Match) -> str:
     return tok
 
 
-def _scrub_opaque_blobs(text: str) -> str:
+def _scrub_opaque_blobs(
+    text: str,
+    *,
+    counts: Optional[dict[str, int]] = None,
+) -> str:
     """C-regex candidate scan for wrapped base64 runs and standalone opaque blobs."""
     if len(text) < _OPAQUE_BLOB_MIN_LEN:
         return text
-    text = _WRAPPED_B64_RUN_RE.sub(_replace_wrapped_b64_run, text)
-    return _OPAQUE_CANDIDATE_RE.sub(_replace_opaque_candidate, text)
+
+    def _on_wrapped(match: re.Match) -> str:
+        replaced = _replace_wrapped_b64_run(match)
+        if replaced == REDACTED:
+            _bump(counts, "wrapped_base64")
+        return replaced
+
+    def _on_opaque(match: re.Match) -> str:
+        replaced = _replace_opaque_candidate(match)
+        if replaced == REDACTED:
+            _bump(counts, "opaque_blob")
+        return replaced
+
+    text = _WRAPPED_B64_RUN_RE.sub(_on_wrapped, text)
+    return _OPAQUE_CANDIDATE_RE.sub(_on_opaque, text)
 
 
 def _looks_secret(value: str, *, assignment: bool) -> bool:
@@ -412,13 +465,20 @@ def _looks_secret(value: str, *, assignment: bool) -> bool:
     return any(c.isdigit() for c in value) or len(value) >= 20
 
 
-def _redact_assignment(match: re.Match) -> str:
+def _redact_assignment(
+    match: re.Match,
+    counts: Optional[dict[str, int]] = None,
+) -> str:
     double = match.group(2) if match.group(2) is not None else match.group(3)
     single = match.group(4) if match.group(4) is not None else match.group(5)
     value = double or single or match.group(6) or ""
+    if value in (REDACTED, "[REDACTED"):
+        return match.group(0)
     quoted = match.group(6) is None
     if not _looks_secret(value, assignment=quoted or "=" in match.group(1)):
         return match.group(0)
+    if REDACTED not in value:
+        _bump(counts, "secret_assignment")
     if double is not None:
         return f'{match.group(1)}"{REDACTED}"'
     if single is not None:
@@ -426,17 +486,90 @@ def _redact_assignment(match: re.Match) -> str:
     return match.group(1) + REDACTED
 
 
-def scrub_credentials(text: str, *, scrub_opaque_blobs: bool = True) -> str:
-    text = _scrub_armor_blocks(text, include_ciphertext=scrub_opaque_blobs)
-    for pattern in _SECRET_PATTERNS:
-        text = pattern.sub(REDACTED, text)
+def scrub_credentials_with_counts(
+    text: str,
+    *,
+    scrub_opaque_blobs: bool = True,
+) -> tuple[str, dict[str, int]]:
+    """Scrub sensitive spans in fixed precedence order and return non-zero category counts."""
+    raw_counts: dict[str, int] = {}
+    text = _scrub_armor_blocks(
+        text,
+        include_ciphertext=scrub_opaque_blobs,
+        counts=raw_counts,
+    )
+    text, n_age = _AGE_SECRET_KEY_PATTERN.subn(REDACTED, text)
+    _bump(raw_counts, "age_secret_key", n_age)
+    for pattern in _SECRET_TOKEN_PATTERNS:
+        text, n_tok = pattern.subn(REDACTED, text)
+        _bump(raw_counts, "secret_token", n_tok)
+    if "://" in text and "@" in text:
+        def _redact_url_cred(m: re.Match) -> str:
+            if REDACTED not in m.group(0):
+                _bump(raw_counts, "secret_token")
+            return REDACTED
+
+        text = _URL_CREDENTIAL_PATTERN.sub(_redact_url_cred, text)
     if "bearer" in text.lower():
-        text = _BEARER.sub(lambda m: m.group(1) + REDACTED, text)
+        text, n_bearer = _BEARER.subn(lambda m: m.group(1) + REDACTED, text)
+        _bump(raw_counts, "auth_header", n_bearer)
     if "Basic" in text:
-        text = _BASIC.sub(lambda m: m.group(1) + REDACTED, text)
+        text, n_basic = _BASIC.subn(lambda m: m.group(1) + REDACTED, text)
+        _bump(raw_counts, "auth_header", n_basic)
     if "=" in text or ":" in text:
-        text = _SECRET_ASSIGNMENT.sub(_redact_assignment, text)
-    return _scrub_opaque_blobs(text) if scrub_opaque_blobs else text
+        text = _SECRET_ASSIGNMENT.sub(
+            lambda m: _redact_assignment(m, raw_counts),
+            text,
+        )
+    if scrub_opaque_blobs:
+        text = _scrub_opaque_blobs(text, counts=raw_counts)
+    ordered = {
+        cat: raw_counts[cat]
+        for cat in REDACTION_CATEGORIES
+        if raw_counts.get(cat, 0) > 0
+    }
+    return text, ordered
+
+
+def scrub_credentials(text: str, *, scrub_opaque_blobs: bool = True) -> str:
+    scrubbed, _ = scrub_credentials_with_counts(
+        text,
+        scrub_opaque_blobs=scrub_opaque_blobs,
+    )
+    return scrubbed
+
+
+def count_report_excerpt_redactions(
+    text: Optional[str],
+    limit: Optional[int] = None,
+) -> dict[str, int]:
+    """Count redacted spans across the scanned excerpt window. Never raises.
+
+    Uses the exact widening window of `make_report_excerpt` so secrets or opaque
+    blobs past the truncation point (within `_SCAN_MARGIN`) are still counted,
+    and returns `{}` when retention is disabled (`limit < 2`) or input is clean.
+    """
+    try:
+        if not text or not isinstance(text, str):
+            return {}
+        limit = excerpt_chars() if limit is None else limit
+        if limit < 2:
+            return {}
+        window_end = limit + _SCAN_MARGIN
+        raw_end = window_end * _RAW_FACTOR
+        flat = _WHITESPACE.sub(" ", _UNSTORABLE.sub("", text[:raw_end])).strip()
+        if not flat:
+            return {}
+        end = window_end
+        counts: dict[str, int] = {}
+        for step in range(_WIDEN_STEPS + 1):
+            collapsed, counts = scrub_credentials_with_counts(flat[:end])
+            if len(collapsed.strip()) >= window_end or end >= len(flat) or step == _WIDEN_STEPS:
+                break
+            end *= 2
+        return counts
+    except Exception:
+        return {}
 
 
 def make_report_excerpt(text: Optional[str], limit: Optional[int] = None) -> Optional[str]:

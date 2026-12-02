@@ -8,10 +8,11 @@ import { JSDOM } from "jsdom";
 // Fleet Coherence left the headline row on 2026-09-27. It was a fleet mean
 // whose between-agent spread is ~0.008, so it read 0.49–0.50 every time; the
 // one thing it genuinely knew, resident cadence, now sits on the resident
-// block's own summary line, and each resident's coherence stays in the strip.
+// block's own summary line, and each resident's chip shows verdict and risk.
 
 const landingSource = readFileSync(new URL("../redesign/sections/landing.js", import.meta.url), "utf8");
 const appSource = readFileSync(new URL("../redesign/app.html", import.meta.url), "utf8");
+const chromeMarkup = appSource.slice(appSource.indexOf('<header class="topbar">'), appSource.indexOf('<main id="main">'));
 const overviewPane = appSource.slice(appSource.indexOf('data-pane="overview"'), appSource.indexOf("<!-- Agents (increment 2) -->"));
 
 const R = (over) => Object.assign({
@@ -25,11 +26,14 @@ const A = (id, secondsAgo, over) => Object.assign({
 }, over);
 
 async function boot({ residents = [], agents = [], coverageAgo = 7200, checkins, stats = {} } = {}) {
-  const dom = new JSDOM(`<div id="serverStat"></div><div id="foot"></div>${overviewPane}`,
+  const dom = new JSDOM(`${chromeMarkup}<section class="section" ${overviewPane}<div id="foot"></div>`,
     { runScripts: "outside-only", url: "https://governance.test/" });
   const cover = Date.now() / 1000 - coverageAgo;
   dom.window.DATA = {
-    residentLiveness: (r) => (r.status === "healthy" && r.coherence != null ? "reporting" : "down"),
+    residentLiveness: (r) => {
+      if (!r || ["silent", "paused", "archived"].includes(r.status)) return "down";
+      return r.coherence != null ? "reporting" : "alive-no-eisv";
+    },
     health: async () => ({ source: "live", data: { version: "t", uptime: "1h", db: "ok" } }),
     residents: async () => ({ source: "live", data: residents }),
     stats: async () => ({ source: "live", data: Object.assign({
@@ -55,7 +59,7 @@ describe("overview headline row", () => {
   it("leads with agents and check-ins; no fleet coherence card", async () => {
     const { doc } = await boot();
     const titles = [...doc.querySelectorAll(".card h3")].map((h) => h.textContent);
-    expect(titles).toEqual(["Agents", "Check-ins", "Dialectic", "Discoveries", "System Health"]);
+    expect(titles).toEqual(["Agents", "Check-ins", "Reviews", "Discoveries", "System Health"]);
   });
 
   it("counts agents that checked in within the hour, of the 30-day total", async () => {
@@ -81,11 +85,11 @@ describe("overview headline row", () => {
     expect(paused.sub.className).toContain("warn");
   });
 
-  it("leads the dialectic card with the failure rate, in warning colour", async () => {
-    const c = (await boot()).card("Dialectic");
+  it("leads the reviews card with the failure rate, in warning colour", async () => {
+    const c = (await boot()).card("Reviews");
     expect(c.sub.textContent).toBe("23 of 50 recent failed (46%) · none open");
     expect(c.sub.className).toContain("warn");
-    const clean = (await boot({ stats: { dialecticFailed: 0 } })).card("Dialectic");
+    const clean = (await boot({ stats: { dialecticFailed: 0 } })).card("Reviews");
     expect(clean.sub.textContent).toBe("none open · 50 recent");
     expect(clean.sub.className).not.toContain("warn");
   });
@@ -161,9 +165,9 @@ describe("resident block", () => {
   });
 
   it("updates a resident's chip from a pushed check-in", async () => {
-    const { dom, doc } = await boot({ residents: [R({ name: "A", coherence: 0.4 })] });
-    dom.window.Landing.applyEvent({ type: "eisv_update", agent_id: "u", agent_name: "A", coherence: 0.47 });
-    expect(doc.getElementById("residents").textContent).toContain("coh 0.47");
+    const { dom, doc } = await boot({ residents: [R({ name: "A", coherence: 0.4, risk: 0.1, verdict: "proceed" })] });
+    dom.window.Landing.applyEvent({ type: "eisv_update", agent_id: "u", agent_name: "A", coherence: 0.47, risk: 0.25, decision: { action: "guide" } });
+    expect(doc.getElementById("residents").textContent).toContain("guide · risk 0.25");
   });
 });
 
@@ -187,11 +191,51 @@ describe("review follow-ups (#2502)", () => {
   it("clears the latest-check-in detail when the ring empties", async () => {
     const { dom, doc } = await boot({ agents: [A("a", 30, { risk: 0.5, action: "pause" })] });
     expect(doc.getElementById("riskVal").textContent).toBe("0.50");
+    expect(doc.getElementById("pulseDetail").textContent).toContain("Threshold crossed");
     dom.window.DATA.recentAgents = async () => ({ source: "live", data: { agents: [], coverageStart: Date.now() / 1000 } });
     await dom.window.Landing.refresh();
     expect(doc.getElementById("pulseWho").textContent).toBe("no check-ins yet");
     expect(doc.getElementById("riskVal").textContent).toBe("—");
     expect(doc.getElementById("pulseVerdict").className).toBe("verdict");
-    expect(doc.getElementById("eisv").innerHTML).toBe("");
+    expect(doc.getElementById("pulseDetail").innerHTML).toBe("");
+  });
+});
+
+describe("zero private vocabulary on default overview", () => {
+  it("does not claim normal operating bounds when a check-in has no verdict", async () => {
+    const { dom, doc } = await boot({ agents: [A("a", 10, { action: null, risk: 0.1 })] });
+    expect(doc.getElementById("pulseVerdict").textContent).toContain("—");
+    expect(doc.getElementById("pulseDetail").textContent).toContain("No verdict recorded on this check-in.");
+    expect(doc.getElementById("pulseDetail").textContent).not.toContain("Within normal operating bounds");
+
+    dom.window.Landing.applyEvent({ type: "eisv_update", agent_id: "new-agent", agent_name: "fresh-1", risk: 0.15 });
+    expect(doc.getElementById("pulseWho").textContent).toBe("fresh-1");
+    expect(doc.getElementById("pulseDetail").textContent).toContain("No verdict recorded on this check-in.");
+  });
+
+  it("renders top chrome, nav, agents, check-ins, reviews, and residents without EISV, basin, coherence, void, or dialectic vocabulary", async () => {
+    const { doc } = await boot({
+      agents: [A("a", 15, { action: "guide", risk: 0.42, checkins: 4 }), A("b", 120)],
+      residents: [
+        R({ name: "R1", coherence: 0.49, risk: 0.12, verdict: "proceed" }),
+        R({ name: "R2", coherence: 0.48, risk: 0.10, verdict: "proceed" }),
+        R({ name: "R3", status: "healthy", coherence: null, risk: null, verdict: null }),
+      ],
+    });
+    // R3 exercises the alive-no-eisv path on both summary and attention band.
+    expect(doc.getElementById("resSummary").textContent).toContain("2 of 3 in cadence with state reading");
+    expect(doc.getElementById("resSummary").textContent).toContain("1 in cadence, no state reading yet");
+    expect(doc.getElementById("attn").textContent).toContain("reporting no state reading yet");
+    expect(doc.getElementById("pulseDetail").textContent).toContain("Guidance active — check-in flagged for attention.");
+
+    const visibleText = doc.body.textContent;
+    const tooltips = [...doc.querySelectorAll("[title]")].map((el) => el.getAttribute("title")).join(" ");
+    const pillLiterals = [...appSource.matchAll(/livePill\.title\s*=\s*"([^"]+)"/g)].map((m) => m[1]).join(" ");
+    const combined = `${visibleText} ${tooltips} ${pillLiterals}`;
+    expect(combined).not.toMatch(/\b(eisv|basins?|dialectic|coh|coherence|void|ode_fallback|legacy_tanh_v)\b/i);
+    expect(pillLiterals).toContain("Live event stream");
+    expect(doc.querySelector('#pulseDetail a[href="#eisv"]')?.textContent).toContain("State telemetry");
+    expect(doc.querySelector('nav a[data-section="dialectic"]')?.textContent).toBe("Reviews");
+    expect(doc.querySelector('nav a[data-section="eisv"]')?.textContent).toBe("State");
   });
 });

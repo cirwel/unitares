@@ -59,8 +59,12 @@ def test_ledger_discloses_the_interim_execution_counts() -> None:
 def test_ledger_preserves_earned_and_unearned_claims_side_by_side() -> None:
     """Operational evidence stays visible without being promoted to efficacy."""
     assert "records sustained maintainer traffic" in NORMALIZED
-    assert "Governed pauses are delivered" in NORMALIZED
-    assert "current rate has not been re-measured" in NORMALIZED
+    # Pause delivery is a dated record under the pre-v4.0.0 `enforce` default,
+    # stated beside the current `observe` default, never as a present-tense claim.
+    assert "Before v4.0.0, `enforce` was the default, and governed pauses were delivered" in NORMALIZED
+    assert "the default policy-actuation posture is `observe`" in NORMALIZED
+    assert "Governed pauses are delivered" not in NORMALIZED
+    assert "was not re-measured" in NORMALIZED
     assert "did not establish predictive lift" in NORMALIZED
     assert "inconclusive, not a demonstrated negative" in NORMALIZED
     # The effect of pausing is stated as an open research question, not framed

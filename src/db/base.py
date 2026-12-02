@@ -9,7 +9,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 
 @dataclass
@@ -347,6 +347,17 @@ class DatabaseBackend(ABC):
     async def get_all_latest_agent_states(self) -> List[AgentStateRecord]:
         """Get the most recent state for every agent (bulk dashboard query)."""
         pass
+
+    async def get_latest_agent_list_summaries(
+        self,
+        agent_ids: Optional[Sequence[str]] = None,
+    ) -> List[AgentStateRecord]:
+        """Get lightweight latest-state summaries for agent list projections."""
+        states = await self.get_all_latest_agent_states()
+        if agent_ids is None:
+            return states
+        wanted = set(agent_ids)
+        return [s for s in states if s.agent_id in wanted]
 
     # =========================================================================
     # AUDIT OPERATIONS
