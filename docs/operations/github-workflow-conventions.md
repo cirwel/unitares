@@ -188,6 +188,12 @@ veto by removing the label.
   did not author, somebody else is on your branch: keep your work on a local
   `backup/*` branch, build on the remote head, and ask who it is. Never
   force-push over it (see *Git Rules*).
+
+  Keep every contributor's provenance signature in the PR body. The gate
+  also excludes families identified by model markers or recognized agent
+  addresses in commits unique to the PR, including Git co-author trailers.
+  The PR signature or classified branch prefix still identifies the opening
+  author's family.
 - <a id="adoption"></a>**A stuck queued PR may be adopted.** When a PR carrying
   `approved-to-merge` has been stuck for 12 hours (conflicting, a required check
   failing or unreviewed, or its approval stale) with no activity on the PR at
