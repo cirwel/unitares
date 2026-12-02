@@ -112,6 +112,9 @@ NEEDS_SECOND_FAMILY = 3
 #: refused the pass before any reviewer ran or any record was posted. The sweep
 #: moves on to the next PR; a direct run still exits UNREVIEWED.
 BUDGET_HELD = 4
+#: For the review sweep only: targeted review could not start. This must stay
+#: distinct from UNREVIEWED after a verifier has already been called.
+FOLLOWUP_HELD = 5
 TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 # GitHub-issued App ID -> bot actor ID. This is review-evidence admission
 # only, configured in the trusted gate checkout, never in a PR's marker.
@@ -4431,6 +4434,8 @@ def capped_review(args, repo: str, pr: int, key: str, head: str, rounds: CodexRo
     fix commits, all changed lines and regression implications. It rejects
     unrelated new work and posts an honest targeted-scope receipt.
     """
+    # The sweep requests a distinct exit for refusals that spend no review slot.
+    hold_exit = FOLLOWUP_HELD if getattr(args, "budget_hold_exit", False) else UNREVIEWED
     n = len(rounds.last_findings)
     budget = f"{ROUND_CAP}-cycle budget" if ROUND_CAP_ENABLED else "advisory count"
     print(f"[review] targeted follow-up after full cycle {rounds.count} ({budget}), "
@@ -4445,7 +4450,7 @@ def capped_review(args, repo: str, pr: int, key: str, head: str, rounds: CodexRo
         print(f"[review] UNREVIEWED: {why}. Record an independent targeted review with "
               f"--scope fix --reviewed-from SHA --fixes-only, or {full}; "
               "do not describe unverified fixes as clean.")
-        return UNREVIEWED
+        return hold_exit
     reviewed_base_oid = git("rev-parse", args.base).strip()
     rec = Record(key, "CLEAN", 0, False, f"fix-verify:{verifier}")
     stamp_record(rec, reviewed_base_oid, "fix", "pending targeted review",
@@ -4455,11 +4460,11 @@ def capped_review(args, repo: str, pr: int, key: str, head: str, rounds: CodexRo
         print("[review] UNREVIEWED: prior full source unavailable; no verifier calls spent. "
               + ("Request --fresh within the budget or escalate." if ROUND_CAP_ENABLED
                  else "Request a full pass with --fresh."))
-        return UNREVIEWED
+        return hold_exit
     diff = git("diff", last, head)
     if len(diff) + len(json.dumps(rounds.last_findings)) > VERIFY_DIFF_LIMIT:
         print("[review] UNREVIEWED: fix delta exceeds verifier context; no truncated verification")
-        return UNREVIEWED
+        return hold_exit
     results = []
     try:
         scope_reply = ask_verifier(verifier, "Independently examine ALL changed lines and their regression implications. "
@@ -5194,6 +5199,9 @@ def cmd_sweep(args) -> int:
             # nothing changes on the PR, so stopping here would pick it again
             # on every run and never reach the PRs after it.
             print(f"[sweep] PR #{n}: held by the full-review cycle budget; trying the next PR")
+            continue
+        if rc == FOLLOWUP_HELD:
+            print(f"[sweep] PR #{n}: targeted follow-up could not start; trying the next PR")
             continue
         if rc == NEEDS_SECOND_FAMILY:
             # Missing coverage is visible on the PR, not a runner crash.
