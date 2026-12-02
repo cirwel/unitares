@@ -2134,6 +2134,8 @@ class KnowledgeGraphAGESearchMixin:
         db: Any,
         discovery_id: str,
         fields: Dict[str, Any],
+        *,
+        conn: Any = None,
     ) -> None:
         """Mirror canonical discovery status/details fields to an existing AGE vertex."""
         set_parts = []
@@ -2146,10 +2148,9 @@ class KnowledgeGraphAGESearchMixin:
                 params[f"val_{key}"] = val
                 set_parts.append(f"d.{key} = ${{val_{key}}}")
         if set_parts:
-            await db.graph_query(
-                f"MATCH (d:Discovery {{id: ${{discovery_id}}}}) SET {', '.join(set_parts)} RETURN d.id",
-                params,
-            )
+            query = f"MATCH (d:Discovery {{id: ${{discovery_id}}}}) SET {', '.join(set_parts)} RETURN d.id"
+            kwargs = {"conn": conn} if conn is not None else {}
+            await db.graph_query(query, params, **kwargs)
 
     async def supersede_discovery_atomic(
         self,
@@ -2157,10 +2158,37 @@ class KnowledgeGraphAGESearchMixin:
         old_id: str,
         status_updates: Dict[str, Any],
     ) -> Dict[str, Any]:
-        """Atomically record supersession edge + status flip in SQL, then mirror AGE best-effort."""
+        """Atomically record supersession edge + status flip in SQL, then mirror AGE best-effort in-txn."""
         from src.knowledge_notices import proven_recipient
 
         db = await self._get_db()
+        mirrored = False
+        hook_ran = False
+
+        async def _mirror_in_tx(tx_conn: Any, canonical_row: Dict[str, Any]) -> None:
+            nonlocal mirrored, hook_ran
+            hook_ran = True
+            mirror_fields = canonical_row or status_updates
+            try:
+                if await db.graph_available():
+                    # Savepoint isolates best-effort AGE mirroring so an AGE outage
+                    # never rolls back the canonical SQL supersede, while keeping
+                    # discovery row locks held until both stores converge.
+                    async with tx_conn.transaction():
+                        await self._mirror_age_discovery_fields(
+                            db, old_id, mirror_fields, conn=tx_conn
+                        )
+                        cypher, edge_params = create_supersedes_edge(new_id, old_id)
+                        await db.graph_query(cypher, edge_params, conn=tx_conn)
+                    mirrored = True
+            except Exception as e:
+                logger.warning(
+                    "AGE mirror failed inside SQL supersede txn (%s -> %s): %s",
+                    new_id[:12],
+                    old_id[:12],
+                    e,
+                )
+
         sql_res = await _try_sql_db_call(
             db,
             "kg_supersede_with_status",
@@ -2168,6 +2196,7 @@ class KnowledgeGraphAGESearchMixin:
             old_id=old_id,
             status_updates=status_updates,
             actor=proven_recipient(),
+            after_sql_in_tx=_mirror_in_tx,
             expected_type=dict,
         )
         if sql_res is None:
@@ -2184,20 +2213,25 @@ class KnowledgeGraphAGESearchMixin:
             if callable(refresh_fn):
                 refresh_fn(old_id)
 
-        mirrored = False
-        try:
-            if await db.graph_available():
-                await self._mirror_age_discovery_fields(db, old_id, status_updates)
-                cypher, edge_params = create_supersedes_edge(new_id, old_id)
-                await db.graph_query(cypher, edge_params)
-                mirrored = True
-        except Exception as e:
-            logger.warning(
-                "AGE mirror failed after atomic SQL supersede (%s -> %s): %s",
-                new_id[:12],
-                old_id[:12],
-                e,
+        if not hook_ran and not mirrored:
+            canonical = await _try_sql_db_call(
+                db, "kg_get_discovery", old_id, expected_type=dict
             )
+            try:
+                if await db.graph_available():
+                    await self._mirror_age_discovery_fields(
+                        db, old_id, canonical or status_updates
+                    )
+                    cypher, edge_params = create_supersedes_edge(new_id, old_id)
+                    await db.graph_query(cypher, edge_params)
+                    mirrored = True
+            except Exception as e:
+                logger.warning(
+                    "AGE mirror failed after atomic SQL supersede (%s -> %s): %s",
+                    new_id[:12],
+                    old_id[:12],
+                    e,
+                )
 
         if mirrored:
             self._clear_age_node_stale(old_id)

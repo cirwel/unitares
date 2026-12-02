@@ -109,6 +109,21 @@ class _FakeSQLConn:
             return did
         return None
 
+    async def fetchrow(self, sql: str, *args):
+        if "UPDATE knowledge.discoveries" in sql:
+            self.sql_events.append("update")
+            did = args[0]
+            if did not in self.discoveries:
+                return None
+            row = self.discoveries[did]
+            import re as _re
+            for col, idx_str in _re.findall(r"\b(status|details|closure_class|updated_at)\s*=\s*\$(\d+)", sql):
+                idx = int(idx_str) - 1
+                if 0 <= idx < len(args):
+                    row[col] = args[idx]
+            return {"id": did, **row}
+        return None
+
     async def execute(self, sql: str, *args):
         if "pg_advisory_xact_lock" in sql:
             self.advisory_lock_calls += 1
@@ -610,3 +625,51 @@ async def test_sync_supersedes_from_age_repairs_missing_edge_and_stale_status_on
     cypher_calls = [c.args[0] for c in db.graph_query.await_args_list]
     assert any("SET d.status" in c for c in cypher_calls)
     assert any("SUPERSEDES" in c and "MERGE" in c for c in cypher_calls)
+
+
+@pytest.mark.asyncio
+async def test_atomic_supersede_retry_without_notes_repairs_full_canonical_details_in_txn():
+    db = _FakeSQLDB({
+        "old-1": {"agent_id": "a1", "status": "open", "details": "initial", "updated_at": None, "closure_class": None},
+        "new-1": {"agent_id": "a2", "status": "open", "details": "rep1"},
+        "new-2": {"agent_id": "a3", "status": "open", "details": "rep2"},
+    })
+    db.graph_available = AsyncMock(return_value=True)
+    db.graph_query = AsyncMock(side_effect=RuntimeError("AGE down"))
+
+    kg = KnowledgeGraphAGE()
+    kg._get_db = AsyncMock(return_value=db)
+    kg._schedule_embedding_refresh = MagicMock()
+
+    # 1st supersede with notes commits SQL details/status while AGE fails (rollback savepoint only).
+    res1 = await kg.supersede_discovery_atomic(
+        new_id="new-1",
+        old_id="old-1",
+        status_updates={"status": "superseded", "details": "initial\n\nNotes saved in SQL"},
+    )
+    assert res1["success"] is True
+    assert "old-1" in kg._stale_age_nodes
+    assert db.conn.discoveries["old-1"]["details"] == "initial\n\nNotes saved in SQL"
+
+    # 2nd supersede retries without details after AGE recovers:
+    # must mirror inside the SQL txn (using conn) AND repair full canonical SQL details.
+    mirror_calls = []
+
+    async def _capture_graph_query(cypher, params, **kwargs):
+        mirror_calls.append((cypher, params, kwargs.get("conn"), db.conn._tx_depth))
+        return [{"d.id": "old-1"}]
+
+    db.graph_query = _capture_graph_query
+    res2 = await kg.supersede_discovery_atomic(
+        new_id="new-2",
+        old_id="old-1",
+        status_updates={"status": "superseded"},
+    )
+    assert res2["success"] is True
+    assert "old-1" not in kg._stale_age_nodes
+    set_call = next(c for c in mirror_calls if "SET " in c[0])
+    assert set_call[1]["val_status"] == "superseded"
+    assert set_call[1]["val_details"] == "initial\n\nNotes saved in SQL"
+    # Ran while inside the SQL transaction savepoint before outer commit.
+    assert set_call[2] is db.conn
+    assert set_call[3] >= 2

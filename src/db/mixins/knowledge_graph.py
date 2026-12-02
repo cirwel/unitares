@@ -6,7 +6,7 @@ import inspect
 import json
 import re
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from src.logging_utils import get_logger
 
@@ -1022,6 +1022,7 @@ class KnowledgeGraphMixin:
         status_updates: Dict[str, Any],
         actor: Optional[str] = None,
         created_by: Optional[str] = None,
+        after_sql_in_tx: Optional[Callable[[Any, Dict[str, Any]], Awaitable[None]]] = None,
     ) -> Dict[str, Any]:
         """Atomically record ``new_id -> old_id`` supersession edge and flip ``old_id`` status in one SQL txn."""
         if not new_id or not old_id:
@@ -1053,16 +1054,23 @@ class KnowledgeGraphMixin:
                     set_parts.append("updated_at = now()")
 
                 status_flipped = False
+                canonical_row: Dict[str, Any] = {}
                 if set_parts:
                     if actor:
                         from src.knowledge_notices import set_notice_actor
 
                         await set_notice_actor(conn, actor)
-                    updated_id = await conn.fetchval(
-                        f"UPDATE knowledge.discoveries SET {', '.join(set_parts)} WHERE id = $1 RETURNING id",
+                    row = await conn.fetchrow(
+                        f"UPDATE knowledge.discoveries SET {', '.join(set_parts)} "
+                        "WHERE id = $1 RETURNING id, status, updated_at, details, closure_class",
                         *params,
                     )
-                    status_flipped = updated_id is not None
+                    if row is not None:
+                        status_flipped = True
+                        canonical_row = dict(row)
+
+                if after_sql_in_tx is not None and status_flipped:
+                    await after_sql_in_tx(conn, canonical_row)
 
         return {
             **edge_res,
