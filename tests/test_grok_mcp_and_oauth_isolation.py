@@ -712,7 +712,7 @@ async def _live_oauth_pin_env(monkeypatch, oauth_client_id: str):
     srv = SimpleNamespace(agent_metadata={}, load_metadata_async=AsyncMock())
     sig_tok = set_session_signals(
         _oauth_signals(
-            oauth_client_id="oauth:grok-live-pin-test",
+            oauth_client_id=oauth_client_id,
             user_agent="mcp-gateway/1.0",
         )
     )
