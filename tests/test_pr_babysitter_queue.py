@@ -587,7 +587,7 @@ def test_conflicting_is_skipped_to_the_next(tmp_path: Path) -> None:
 def test_a_run_waiting_for_approval_is_skipped_not_rerun(tmp_path: Path) -> None:
     calls, out = _run(tmp_path, [_pr(1, state="BLOCKED", checks=[_check("test", "ACTION_REQUIRED")])])
     assert calls == []
-    assert "ACTION_REQUIRED" in out
+    assert "#1 requires action on test (ACTION_REQUIRED); skipped" in out
 
 
 def test_pending_checks_do_not_block_arming(tmp_path: Path) -> None:
@@ -872,12 +872,19 @@ def test_a_hand_armed_conflicting_pr_is_disarmed(tmp_path: Path) -> None:
     assert calls == ["pr merge 3 -R o/r --disable-auto", _arm(4)]
 
 
-def test_an_approved_armed_pr_parked_for_approval_is_disarmed(tmp_path: Path) -> None:
-    calls, _ = _run(
-        tmp_path, [_pr(3, armed_min_ago=20, state="BLOCKED", checks=[_check("review", "ACTION_REQUIRED")]), _pr(4)],
-        arms={3: 20},
+@pytest.mark.parametrize(("parked_check", "reason"), [
+    ("review", "review=ACTION_REQUIRED is not passing"),
+    ("deploy-approval", "requires action on deploy-approval (ACTION_REQUIRED)"),
+])
+def test_an_armed_pr_with_an_action_required_check_is_disarmed(tmp_path: Path, parked_check: str, reason: str) -> None:
+    pr = _pr(3, armed_min_ago=20, state="BLOCKED",
+             checks=[_check("test"), _check(parked_check, "ACTION_REQUIRED")],
+             review=None if parked_check == "review" else "SUCCESS")
+    calls, out = _run(
+        tmp_path, [pr, _pr(4)], arms={3: 20},
     )
     assert calls == ["pr merge 3 -R o/r --disable-auto", _arm(4)]
+    assert reason in out
 
 
 def test_a_stalled_dependabot_holder_emits_attention_and_releases_the_slot(tmp_path: Path) -> None:
@@ -1248,7 +1255,7 @@ def test_review_action_required_still_holds_by_default(tmp_path: Path) -> None:
     calls, out = _run(tmp_path, [pr, _pr(2)], timelines={1: _timeline(12), 2: _timeline(8)},
                       PR_QUEUE_REQUIRED_CHECKS="")
     assert _arm(1) not in calls and calls[-1] == _arm(2)
-    assert "ACTION_REQUIRED" in out
+    assert "#1 requires action on review (ACTION_REQUIRED); skipped" in out
 
 
 @pytest.mark.parametrize("case", ["fork", "operator-only", "manifest-missing", "behind", "armed-behind"])

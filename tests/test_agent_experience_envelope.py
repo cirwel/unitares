@@ -1481,7 +1481,132 @@ def test_search_envelope_full_escape_hatch_preserves_raw_payload():
     # top-N copy under memory_suggestions would just serialize the same
     # results twice in the same response.
     assert "memory_suggestions" not in env
+    assert "results_shown_in_digest" not in env["state_summary"]
+    assert env["state_summary"]["results_in_raw_governance"] == 1
+    assert env["state_summary"]["result_set_truncated"] is False
     assert env["raw_governance"]["discoveries"][0]["summary"] == "prior art"
+
+
+def test_search_full_mode_marks_complete_result_set_not_truncated():
+    """Full-mode follow-up holding all 40 results must not carry digest truncation."""
+    padding = "details-" * 140
+    payload = {
+        "success": True,
+        "count": 40,
+        "discoveries": [
+            {
+                "id": f"2026-12-01T00:00:{i:02d}.000000+00:00",
+                "summary": f"Entry {i} {padding}",
+                "type": "observation",
+                "status": "open",
+                "tags": ["dogfood", "kg"],
+                "by": "writer",
+                "_agent_id": "11111111-2222-3333-4444-555555555555",
+            }
+            for i in range(40)
+        ],
+    }
+
+    lean_env = build_experience_envelope(
+        "search_shared_memory",
+        "knowledge",
+        payload,
+        {"limit": 50, "response_mode": "lean"},
+    )
+    assert lean_env["state_summary"]["results_shown_in_digest"] == 3
+    assert lean_env["state_summary"]["result_set_truncated"] is True
+
+    full_env = build_experience_envelope(
+        "search_shared_memory",
+        "knowledge",
+        payload,
+        {"limit": 50, "response_mode": "full"},
+    )
+    assert "memory_suggestions" not in full_env
+    assert "results_shown_in_digest" not in full_env["state_summary"]
+    assert "more_available" not in full_env["state_summary"]
+    assert full_env["state_summary"]["results_in_raw_governance"] == 40
+    assert full_env["state_summary"]["result_set_truncated"] is False
+    assert len(full_env["raw_governance"]["discoveries"]) == 40
+
+
+def test_search_full_mode_empty_result_set():
+    payload = {
+        "success": True,
+        "count": 0,
+        "discoveries": [],
+    }
+    env = build_experience_envelope(
+        "search_shared_memory",
+        "knowledge",
+        payload,
+        {"response_mode": "full"},
+    )
+    assert "results_shown_in_digest" not in env["state_summary"]
+    assert env["state_summary"]["results_in_raw_governance"] == 0
+    assert env["state_summary"]["result_set_truncated"] is False
+
+
+def test_search_full_mode_clamped_limit_vs_server_ceiling_truncation():
+    # Clamped request that still returned fewer rows than the server cap -> complete.
+    untruncated_payload = {
+        "success": True,
+        "count": 40,
+        "limit_clamped_from": 150,
+        "discoveries": [{"id": f"d{i}", "summary": f"item {i}"} for i in range(40)],
+    }
+    env_complete = build_experience_envelope(
+        "search_shared_memory",
+        "knowledge",
+        untruncated_payload,
+        {"limit": 150, "response_mode": "full"},
+    )
+    assert env_complete["state_summary"]["results_in_raw_governance"] == 40
+    assert env_complete["state_summary"]["limit_clamped_from"] == 150
+    assert "more_available" not in env_complete["state_summary"]
+    assert env_complete["state_summary"]["result_set_truncated"] is False
+
+    # Clamped request hitting the server's 100-result cap -> truncated.
+    clamped_payload = {
+        "success": True,
+        "count": 100,
+        "limit_clamped_from": 150,
+        "_more_available": (
+            "You asked for 150 results; the server maximum is 100, "
+            "so results were truncated there. Narrow the query to see the rest."
+        ),
+        "discoveries": [{"id": f"d{i}", "summary": f"item {i}"} for i in range(100)],
+    }
+    env_clamped = build_experience_envelope(
+        "search_shared_memory",
+        "knowledge",
+        clamped_payload,
+        {"limit": 150, "response_mode": "full"},
+    )
+    assert env_clamped["state_summary"]["results_in_raw_governance"] == 100
+    assert env_clamped["state_summary"]["limit_clamped_from"] == 150
+    assert env_clamped["state_summary"]["result_set_truncated"] is True
+    assert "server maximum is 100" in env_clamped["state_summary"]["more_available"]
+
+
+def test_search_full_mode_unclamped_limit_hit_marks_truncated():
+    """Default limit=20 filling its page sets _more_available without limit_clamped_from."""
+    payload = {
+        "success": True,
+        "count": 20,
+        "_more_available": "Results may be limited to 20. Use limit=N (max 100) to get more.",
+        "discoveries": [{"id": f"d{i}", "summary": f"item {i}"} for i in range(20)],
+    }
+    env = build_experience_envelope(
+        "search_shared_memory",
+        "knowledge",
+        payload,
+        {"response_mode": "full"},
+    )
+    assert "results_shown_in_digest" not in env["state_summary"]
+    assert env["state_summary"]["results_in_raw_governance"] == 20
+    assert env["state_summary"]["result_set_truncated"] is True
+    assert "Use limit=N (max 100)" in env["state_summary"]["more_available"]
 
 
 def test_search_envelope_compact_mode_keeps_memory_suggestions():

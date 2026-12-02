@@ -1040,7 +1040,11 @@ def _recovery_hint(
         )
         # Only true while the cold-start guard leaves an agent's own report
         # out (COLD_START_GUARD_INCLUDE_AUTHORED off, or the guard disabled).
-        authored_can_pause = not (
+        # Under the default observe posture no check-in applies a pause at
+        # all, so the warning would be false whatever the guard says.
+        from src.governance_glossary import policy_can_pause
+
+        authored_can_pause = policy_can_pause() and not (
             GovernanceConfig.NON_AUTHORED_COLD_START_GUARD_ENABLED
             and GovernanceConfig.COLD_START_GUARD_INCLUDE_AUTHORED
         )
