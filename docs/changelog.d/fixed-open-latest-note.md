@@ -1,0 +1,1 @@
+- Search hits with appended resolution notes supply ready-to-use arguments for reading the latest note. Bounded responses include the shortcut when space permits.
