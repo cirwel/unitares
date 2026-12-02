@@ -1028,7 +1028,7 @@ async def test_caller_supplied_oauth_client_session_id_cannot_write_oauth_onboar
         == "oauth:victim"
     )
 
-    async with _live_oauth_pin_env(monkeypatch, "oauth:attacker-or-none") as env:
+    async with _live_oauth_pin_env(monkeypatch, "oauth:grok-live-pin-test") as env:
         non_oauth_tok = set_session_signals(
             SessionSignals(
                 transport="http",
@@ -1037,13 +1037,15 @@ async def test_caller_supplied_oauth_client_session_id_cannot_write_oauth_onboar
             )
         )
         try:
-            await _onboard(
+            onboard_payload = await _onboard(
                 env,
                 {"force_new": True, "client_session_id": "oauth:victim-connector"},
             )
         finally:
             reset_session_signals(non_oauth_tok)
 
+        assert onboard_payload.get("success") is True, onboard_payload
+        assert onboard_payload.get("uuid") in env.agents_by_uuid, onboard_payload
         assert not any(
             k.startswith("recent_onboard:oauth:") for k in env.redis.store
         ), env.redis.store
