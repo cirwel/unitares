@@ -88,7 +88,11 @@ veto by removing the label.
   touches no open issue, the PR body says that.
 - End an agent-authored PR body with the provenance signature described in the
   shared global contract: `Model: <actual model identifier>` followed by
-  `UNITARES agent: <uuid>`. GitHub keeps PR labels after merge, but labels are
+  `UNITARES agent: <uuid>`. Outside `cirwel` repositories (external upstream
+  issues, PRs, comments, and reviews), insert `Provenance: UNITARES
+  (https://github.com/cirwel/unitares)` between `Model:` and `UNITARES agent:`,
+  matching the shared global contract and the README upstream-contributions
+  search query. GitHub keeps PR labels after merge, but labels are
   not part of the landed Git object. When the final `Model:` value is a compact
   identifier, the merge queue appends `[model:<identifier>]` before the final
   `(#N)` in the squash subject. This keeps the exact self-reported model visible
