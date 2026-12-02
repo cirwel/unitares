@@ -7,20 +7,25 @@
 [`eisv-outcome-grounding-stop-rule-v0.md`](../registered/eisv-outcome-grounding-stop-rule-v0.md)
 (#1425; read fixed for 2026-12-01, status unresolved). This roadmap predates it and
 does not otherwise cite it.
-**Freeze, 2026-11-18 (operator).** After an advisory consult (Codex,
-Antigravity and Claude hosts) and a council, the operator answered "proceed
-best" to this recommendation: deploy the merged HU1/SD1/SH1 cutover (#3286)
-once as the final named era, then freeze the EISV maths. From that deploy on,
-no change to the update path, sensor blend, policy thresholds or calibration
-(that is, nothing that needs a new entry in `config/eisv_instrument_eras.json`)
-lands except a correctness fix named as one. The freeze lifts when the stop
-rule's new premise exists: an independent label channel. Every fresh
-accepted check-in still runs the estimator, so EISV keeps producing per-era
-telemetry; making it an optional module remains the staged target of the
-2026-10-10 decision, which stands. Remaining effort goes to the core boundary:
-#3294 (risk surface), #3295 (pause refusal audit) and #3296 (record export).
-This replaces the instrument-quality-first ordering of the 2026-10-13
-decision.
+**SH1 stability baseline, 2026-11-18 (agent advisory; provenance clarified 2026-11-28).**
+After an advisory consult (Codex, Antigravity and Claude hosts) and a council,
+the operator answered "proceed best" to deploying the merged HU1/SD1/SH1 cutover
+(#3286) as a stable baseline and focusing effort on the core boundary: #3294
+(risk surface), #3295 (pause refusal audit) and #3296 (record export). On
+2026-11-28 the operator clarified that terse "proceed best" replies authorize
+execution of an agent advisory rather than enacting an immutable operator ban
+(KG `2026-11-29T03:50:59.081581+00:00`, `2026-11-29T03:51:13.736476+00:00`).
+Under `SH1`: (1) avoid unvalidated `kind: "value"` churn on persisted `E/I/S/V`,
+`verdict`, `risk_score`, and `action` while `SH1` accumulates comparable rows;
+(2) additive, non-perturbing telemetry (such as pre-EMA `innovation` residuals
+`obs - prior_smoothed`) requires no new `config/eisv_instrument_eras.json` entry
+and may land during `SH1`; and (3) `kind: "value"` changes reopen on a verified
+correctness defect, trace-replay or external-outcome evidence once `SH1` settles,
+or operator direction challenging estimator behavior (the registered
+outcome-grounding stop rule `#1425` and `eisv-core-boundary-v0.md` §13 staged
+gates remain in force). Every fresh accepted
+check-in still runs the estimator as per-era telemetry; making EISV an optional
+module remains the staged target of the 2026-10-10 operator decision, which stands.
 **Method:** starts from design **values**, translates them into maths, and
 sequences reversible moves. The values are the operator's; the translation and
 the layer-tagging are the engineering. Where a decision is a value, it is held

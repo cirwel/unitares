@@ -452,6 +452,16 @@ async def _soft_verify_trajectory(
         sig = TrajectorySignature.from_dict(trajectory_signature)
         verification = await verify_trajectory_identity(agent_uuid, sig)
 
+        if verification and verification.get("checked") is False:
+            # The supplied signature is of another schema or instrument era
+            # than the stored ones, so nothing could be compared: the same
+            # standing as supplying no signature.
+            logger.info(
+                f"[TRAJECTORY] Soft warning on {source} resume for {agent_uuid[:8]}... — "
+                f"signature not comparable with the stored signatures"
+            )
+            return {"verified": False, "checked": False, "warning": "trajectory_unverified"}
+
         if verification and not verification.get("verified", True):
             lineage_sim = verification.get("tiers", {}).get("lineage", {}).get("similarity", 1.0)
             logger.info(

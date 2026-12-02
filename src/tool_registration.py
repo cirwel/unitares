@@ -637,6 +637,21 @@ EXTRA_ARGUMENT_PASSTHROUGH_TOOLS = {
     "process_agent_update",
 }
 
+# Knowledge-graph creation keeps exactly these unadvertised extras: the
+# harness-stamped runtime provenance of the call and the subagent marker
+# (provenance_context.py records them in the row's write context). They stay
+# out of the listed schema so agents are not invited to fill them in; any
+# other unknown argument is still dropped. An alias gets it by its own name,
+# not through its target: search_shared_memory also targets `knowledge`.
+_KG_WRITE_PROVENANCE_KEYS = frozenset(
+    {"runtime_provenance", "execution_scope", "subagent_type"}
+)
+SELECTED_ARGUMENT_PASSTHROUGH_TOOLS: Dict[str, frozenset] = {
+    "knowledge": _KG_WRITE_PROVENANCE_KEYS,
+    "store_finding": _KG_WRITE_PROVENANCE_KEYS,
+    "leave_note": _KG_WRITE_PROVENANCE_KEYS,
+}
+
 # An action-injecting alias inherits its router's WHOLE schema, so the alias
 # advertises capabilities its own name disclaims. `search_shared_memory` injects
 # action="search" but shipped all 47 `knowledge` parameters, `content`,
@@ -804,6 +819,11 @@ def auto_register_all_tools(mcp, *, only_missing: bool = False):
                             "Enabled extra argument passthrough for %s",
                             tool_name,
                         )
+                elif tool_name in SELECTED_ARGUMENT_PASSTHROUGH_TOOLS:
+                    enable_extra_argument_passthrough(
+                        registered_tool,
+                        SELECTED_ARGUMENT_PASSTHROUGH_TOOLS[tool_name],
+                    )
             registered_count += 1
 
         except Exception as e:
@@ -889,6 +909,13 @@ def _register_common_aliases(mcp):
                 _advertise_catalog_schema(registered_tool, actual_schema)
                 if actual in EXTRA_ARGUMENT_PASSTHROUGH_TOOLS:
                     enable_extra_argument_passthrough(registered_tool)
+                elif alias_name in SELECTED_ARGUMENT_PASSTHROUGH_TOOLS:
+                    # By the alias's own name only: search_shared_memory and
+                    # update_finding also target `knowledge` and record nothing.
+                    enable_extra_argument_passthrough(
+                        registered_tool,
+                        SELECTED_ARGUMENT_PASSTHROUGH_TOOLS[alias_name],
+                    )
             count += 1
         except Exception as e:
             logger.debug(f"[ALIAS] Failed to register {alias_name}: {e}")

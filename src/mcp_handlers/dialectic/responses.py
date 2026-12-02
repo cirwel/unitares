@@ -241,7 +241,7 @@ def default_cooldown_steps() -> List[str]:
     return [
         "Take a brief pause before resuming",
         "Review the synthesis reasoning",
-        "When ready, call process_agent_update() with lower complexity",
+        "When ready, check in with process_agent_update() and report complexity as it is",
     ]
 
 

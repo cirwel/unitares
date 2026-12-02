@@ -90,6 +90,10 @@ ALIAS_SCHEMA_KEEP = {
         # before this, linking needed describe_tool plus
         # use_tool(tool_name='knowledge', action='store'), about 10.6 KB.
         "response_to",
+        # Supersede a stale finding in one direct store_finding(...) call
+        # instead of FastMCP silently discarding `supersedes` and forcing a
+        # two-step describe_tool + use_tool(knowledge, action='store') fallback.
+        "supersedes",
     }),
     "update_finding": frozenset({
         "discovery_id",
@@ -449,6 +453,9 @@ ALIAS_SCHEMA_PROPERTY_OVERRIDES = {
                 "question, disagree, support, answer, follow_up, correction, "
                 "elaboration, supersedes."
             ),
+        },
+        "supersedes": {
+            "description": "ID of an older finding this one replaces.",
         },
         "task_label": {"description": "Optional readable label for the bounded task."},
         "task_outcome": {"description": "Optional outcome label for the bounded task."},

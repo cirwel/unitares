@@ -1,6 +1,6 @@
 # Docker dependencies for UNITARES Governance MCP
 #
-# requirements-full.txt minus:
+# requirements/full.txt minus:
 # - pytest* / fakeredis / hypothesis (not needed in production)
 # - sentence-transformers (saves ~1.3 GB; runtime falls back to PG FTS unless
 #   you explicitly set UNITARES_EMBEDDING_MODEL=bge-m3, in which case rebuild

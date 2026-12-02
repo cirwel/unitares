@@ -316,7 +316,10 @@ def main(argv=None) -> int:
                 rounds = gate.pr_rounds(slug, args.pr, key, head, comments)
                 rounds = gate.review_budget(rounds, args.pr, comments)
                 if hasattr(gate, 'inflight_budget_rounds'):
-                    rounds = gate.inflight_budget_rounds(rounds, args.pr, family)
+                    try:
+                        rounds = gate.inflight_budget_rounds(rounds, args.pr, family, comments)
+                    except TypeError:
+                        rounds = gate.inflight_budget_rounds(rounds, args.pr, family)
                 grant_url = ''
                 if args.review_cycle_grant:
                     if not gate.cycle_grant(comments, args.review_cycle_grant, head, key, rounds, family, time.time()):

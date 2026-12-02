@@ -9,6 +9,17 @@ below remain unfulfilled, so the deployed identity path is unchanged. The shadow
 is computed on every check-in (`compute_legacy_coherence_identity_shadow` in
 `src/behavioral_trajectory.py`, wired via `src/mcp_handlers/updates/post_update_helpers.py`).
 
+**2026-11-29** ([replay](../../analysis/trajectory-identity-replay-2026-11-29.md)):
+the pair replay excludes coherence-only components rather than zero-filling
+them (2), and compares similarity and trust-tier distributions; risk
+adjustment has been advisory since #3294 (3). On that evidence schema-1
+lineage between server-made signatures stops gating. Its replacement,
+signature schema 2, leaves recovery and stability unknown and reports
+confidence as maturity alone (4), and carries a schema version and instrument
+era so that signatures of different eras are never compared (5); it runs as a
+measurement-only shadow, so no legacy baseline is replaced. The deployed
+schema-1 producer is otherwise unchanged and this shadow keeps measuring it.
+
 Earlier status (as first written): measurement-only proposal; superseded by the 2026-09-23 re-read.
 Schema: `legacy_coherence_identity_ablation.v1`
 

@@ -75,6 +75,7 @@ required path (AGENTS.md, execution-cost policy).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import fnmatch
 import hashlib
@@ -94,6 +95,8 @@ from dataclasses import dataclass, field, replace as dc_replace
 from datetime import datetime
 from pathlib import Path
 
+_STDLIB_POPEN = subprocess.Popen
+
 MARKER = "unitares-review v1"
 STATUS_CONTEXT = "review"
 CACHE_DIR = ".review-cache"
@@ -105,6 +108,13 @@ UNREVIEWED = 2  # infrastructure unavailable, distinct from actionable findings
 #: A review passed, but a security-sensitive diff still needs a second model
 #: family (review_policy.json). Not an outage: the next step is the author's.
 NEEDS_SECOND_FAMILY = 3
+#: For the review sweep only (--budget-hold-exit): the full-review cycle budget
+#: refused the pass before any reviewer ran or any record was posted. The sweep
+#: moves on to the next PR; a direct run still exits UNREVIEWED.
+BUDGET_HELD = 4
+#: For the review sweep only: targeted review could not start. This must stay
+#: distinct from UNREVIEWED after a verifier has already been called.
+FOLLOWUP_HELD = 5
 TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 # GitHub-issued App ID -> bot actor ID. This is review-evidence admission
 # only, configured in the trusted gate checkout, never in a PR's marker.
@@ -137,7 +147,12 @@ CONVERGENCE_WARNING_CYCLES = 10
 ROUND_BACKSTOP = CONVERGENCE_WARNING_CYCLES
 # Operator 2026-09-30: bounded full reviews across all sources; reaching a
 # budget never turns missing coverage or unresolved findings into approval.
-ROUND_CAP_ENABLED = True
+# Operator 2026-11-29: "i shouldnt have to authorize, can you unrestrict?" The
+# cycle count is advisory: no full review waits for --authorize-full-review or
+# a cycle grant. The review check's summary still shows the count, and
+# CONVERGENCE_WARNING_CYCLES still prompts scope reassessment. Coverage, findings and waivers gate as
+# before; only the operator authorization step is gone.
+ROUND_CAP_ENABLED = False
 # Codex renders severity as an image badge; plain `[P1]` titles occur too.
 SEVERE_BADGE_RE = re.compile(r"!\[P[01] Badge\]|\[P[01]\]")
 SEVERITY_LABEL_RE = re.compile(r"!\[P[0-3] Badge\]|\[P[0-3]\]")
@@ -1496,7 +1511,7 @@ def inflight_budget_rounds(rounds: CodexRounds, pr: int,
         if meta.get("scope") != "full":
             continue
         raw_fam = meta.get("family")
-        fam = raw_fam if raw_fam in {"anthropic", "openai", "google"} else (
+        fam = raw_fam if raw_fam in _FAMILY_TOKENS else (
             reviewer_family(str(raw_fam)) if raw_fam else None
         )
         if exclude_family is not None and fam == exclude_family:
@@ -1797,6 +1812,34 @@ def agy_model_name(model: str | None = None) -> str:
     return chosen.strip() or AGY_DEFAULT_MODEL
 
 
+#: An Antigravity model for each family, used when a family is still missing on
+#: a sensitive diff and its own provider cannot run (Codex out of quota, say).
+#: agy serves models from several labs, and a record counts by the model it
+#: ran (record_family), so each lane supplies that family's coverage, not
+#: Google's. `gpt-oss-120b-medium` was removed from `agy models` on 2026-11-30
+#: alongside `gemini-4-argon-high`, leaving no OpenAI model in agy's catalog.
+#: A retired non-Google lane model fails and cools down per model
+#: (`invalid_model` in `remember_unavailable`) instead of falling back to
+#: `default` (which is Gemini/Google); a retired Google pin retries once
+#: without `--model` (`default`).
+AGY_FAMILY_MODELS = {
+    "anthropic": "claude-opus-5-5-high",
+    "google": AGY_DEFAULT_MODEL,
+}
+
+
+@contextlib.contextmanager
+def _agy_model(model: str):
+    """Judge agy as if it ran ``model`` (its family, cooldown, failed runs)."""
+    global _AGY_MODEL_OVERRIDE
+    prev = _AGY_MODEL_OVERRIDE
+    _AGY_MODEL_OVERRIDE = model
+    try:
+        yield
+    finally:
+        _AGY_MODEL_OVERRIDE = prev
+
+
 def marker_model(model: str) -> str:
     """The model as it may be written into a record marker, or "" (counts as
     no family). Same shape rule as reviewer names: whitespace or ">" would
@@ -1806,7 +1849,7 @@ def marker_model(model: str) -> str:
 
 def agy_model_args(model: str | None = None) -> list[str]:
     chosen = agy_model_name(model)
-    return [] if chosen == "default" else ["--model", chosen]
+    return [] if chosen.lower() == "default" else ["--model", chosen]
 
 # agy gets an ALLOWLISTED environment, never the caller's: the prompt carries
 # untrusted text (a PR diff, a paused agent's thesis), and an injected "print
@@ -2076,6 +2119,69 @@ def passing_families(comments: list[dict], key: str, native: list[Record] = ()) 
             families.add(record_family(rec))
     families.discard(None)
     return families
+
+
+def key_review_coverage(
+    comments: list[dict],
+    key: str,
+    native: list[Record] = (),
+    *,
+    sensitive: bool = False,
+) -> tuple[set[str], set[str], set[str]]:
+    """Return (completed_families, blocked_families, blocked_reviewers) for `key`.
+
+    - `completed_families`: model families with a completed full review or valid
+      follow-up anchor on `key` (`passing_families` plus completed undisposed
+      `FINDINGS` reviews, excluding `scope == "full-required"`).
+    - `blocked_families` / `blocked_reviewers`: families and reviewer names that
+      have already reviewed `key` or hold open `FINDINGS` on `key`, so asking the
+      same family/reviewer again does not reroll findings or duplicate work. On
+      `sensitive` diffs, a clean `scope="fix"` follow-up blocks only its anchor
+      families so a reviewer without a full pass can still supply one when authorized.
+    """
+    completed = set(passing_families(comments, key, native))
+    blocked_fams = set(completed)
+    blocked_revs: set[str] = set()
+    for c in comments:
+        if not trusted_review_comment(c):
+            continue
+        body = c.get("body", "")
+        rec = comment_record(c)
+        if rec is None or rec.key != key:
+            continue
+        if rec.verdict == "FAILED" and (partial := partial_finding_count(body)):
+            rec.verdict, rec.findings, rec.scope = "FINDINGS", partial, "full-required"
+        if rec.disposed and not dispositions_complete(body, rec.findings):
+            rec.disposed = False
+        if rec.verdict == "FINDINGS" and not rec.disposed:
+            if fam := record_family(rec):
+                blocked_fams.add(fam)
+                if rec.full():
+                    completed.add(fam)
+            else:
+                blocked_revs.add(rec.reviewer)
+            if rec.scope == "fix" and followup_objects_valid(rec):
+                for source in followup_sources(rec, comments, native):
+                    if sfam := record_family(source):
+                        completed.add(sfam)
+                        blocked_fams.add(sfam)
+        elif rec.verdict == "CLEAN" and not rec.disposed:
+            is_followup = rec.scope == "fix" or rec.reviewer.startswith("fix-verify:")
+            if rec.full() or (is_followup and not sensitive):
+                if fam := record_family(rec):
+                    blocked_fams.add(fam)
+                else:
+                    blocked_revs.add(rec.reviewer)
+    for rec in native:
+        if rec.key == key and rec.scope == "full" and rec.head and rec.verdict in {"CLEAN", "FINDINGS"}:
+            if nfam := record_family(rec):
+                completed.add(nfam)
+                blocked_fams.add(nfam)
+            else:
+                blocked_revs.add(rec.reviewer)
+    completed.discard(None)
+    blocked_fams.discard(None)
+    return completed, blocked_fams, blocked_revs
 
 
 _UNKNOWN_AUTHORS_GUIDANCE = (
@@ -2645,6 +2751,10 @@ def provider_cooldown(reviewer: str) -> str | None:
     return None
 
 
+_ORIG_PROVIDER_STATE_PATH = provider_state_path
+_ORIG_PROVIDER_COOLDOWN = provider_cooldown
+
+
 def clear_provider_cooldown(reviewer: str) -> None:
     path = provider_state_path(reviewer)
     if reviewer == "antigravity":
@@ -2664,13 +2774,15 @@ def clear_provider_cooldown(reviewer: str) -> None:
     path.unlink(missing_ok=True)
 
 
-def remember_unavailable(reviewer: str, text: str, note: str) -> None:
-    """Back off account/startup failures across diffs and worktrees.
+def remember_unavailable(reviewer: str, text: str, note: str, *,
+                         invalid_model: bool | None = None) -> None:
+    """Back off account/startup/retired-model failures across diffs and worktrees.
 
     Only classified infrastructure errors impose an hour's cooldown. An
     incomplete/model-generated answer isn't proof the provider is unavailable.
-    Antigravity enforces quota per model, so an agy quota failure cools down
-    only the active model while auth/startup failures cool down the provider.
+    Antigravity enforces quota and model availability per model, so agy
+    ``quota`` and ``invalid_model`` failures cool down only the active model
+    while auth/startup failures cool down the provider.
     """
     message = (text + "\n" + note).lower()
     reasons = {
@@ -2681,6 +2793,14 @@ def remember_unavailable(reviewer: str, text: str, note: str) -> None:
     }
     reason = next((name for name, matches in reasons.items()
                    if any(term in message for term in matches)), None)
+    active_model = agy_model_name() if reviewer == "antigravity" else ""
+    if reason is None and reviewer == "antigravity" and note != "exit 0":
+        detected = (_agy_invalid_model("", _agy_error_text(text)) is not None
+                    if invalid_model is None else bool(invalid_model))
+        if detected and (model_family(active_model) != "google" or active_model.lower() == "default"):
+            # Only non-Google agy pins cool down as invalid_model (a Google pin
+            # retries without --model on a full-budget run instead of locking out).
+            reason = "invalid_model"
     if reason is None:
         return
     path = provider_state_path(reviewer)
@@ -2694,10 +2814,10 @@ def remember_unavailable(reviewer: str, text: str, note: str) -> None:
     raw_models = prior.get("models") if isinstance(prior, dict) and isinstance(prior.get("models"), dict) else {}
     models = {m: v for m, v in raw_models.items()
               if _retry_after(v) > now and v.get("reason")}
-    if reviewer == "antigravity" and reason == "quota":
-        models[agy_model_name()] = entry
+    if reviewer == "antigravity" and reason in ("quota", "invalid_model"):
+        models[active_model] = entry
         payload: dict = {"models": models}
-        if _retry_after(prior) > now and prior.get("reason") not in (None, "quota"):
+        if _retry_after(prior) > now and prior.get("reason") not in (None, "quota", "invalid_model"):
             payload.update(retry_after=prior["retry_after"], reason=prior["reason"])
     else:
         payload = {**entry, **({"models": models} if reviewer == "antigravity" and models else {})}
@@ -2843,6 +2963,69 @@ AGY_RESUME_MIN_SECONDS = 5.0
 #: agy's headless auto-denial, for any tool: matching only "command" missed a
 #: denied read_file, which then ended the review with no resume (PR #2476).
 _AGY_DENIED_MARK = "permission that headless mode cannot prompt for"
+_AGY_INVALID_MODEL_RE = re.compile(
+    r'invalid model selection[^\n]*--model\s+"?([^"\s]+)"?'
+    r'|model\s+([^\s"]+)\s+is not recognized as a known model',
+    re.I,
+)
+
+
+def _agy_error_text(text: str) -> str:
+    """Error payload from a failed agy run: JSON ``error`` field when ``text``
+    is an agy JSON envelope (ignoring ``response`` prose), else raw ``text``."""
+    if text.strip():
+        try:
+            data = json.loads(text.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            data = None
+        if isinstance(data, dict):
+            return "" if data.get("status") == "SUCCESS" else str(data.get("error") or "")
+    return text
+
+
+def _agy_invalid_model(stdout: str, stderr: str) -> str | None:
+    """Rejected model name when agy failed due to an unknown --model, else None.
+    Never matches a SUCCESS response whose review text quotes an error string."""
+    data: Any = None
+    if stdout.strip():
+        try:
+            data = json.loads(stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            data = None
+    if isinstance(data, dict):
+        if data.get("status") == "SUCCESS":
+            return None
+        err_text = f"{data.get('error') or ''}\n{stderr}"
+    else:
+        err_text = stderr
+    m = _AGY_INVALID_MODEL_RE.search(err_text)
+    return (m.group(1) or m.group(2) or "").strip() or None if m else None
+
+
+def _effective_agy_model(out_dir: Path) -> str:
+    """Model actually used by the latest agy run in ``out_dir`` ('default' after fallback)."""
+    try:
+        recorded = (out_dir / "agy-model.txt").read_text().strip()
+    except OSError:
+        recorded = ""
+    return recorded or agy_model_name()
+
+
+def _agy_default_cooldown() -> str | None:
+    """Active cooldown on agy's ``default`` fallback model."""
+    # Avoid invoking `git` through a mocked subprocess.Popen when a unit test
+    # has replaced Popen without isolating provider_state_path / provider_cooldown.
+    try:
+        if (
+            subprocess.Popen is not _STDLIB_POPEN
+            and provider_state_path is _ORIG_PROVIDER_STATE_PATH
+            and provider_cooldown is _ORIG_PROVIDER_COOLDOWN
+        ):
+            return None
+        with _agy_model("default"):
+            return provider_cooldown("antigravity")
+    except (OSError, ValueError, KeyError, TypeError, SystemExit):
+        return None
 
 
 def _agy_stall(stdout: str, stderr: str) -> tuple[str | None, str | None]:
@@ -2992,10 +3175,15 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
     ``materials`` are written into antigravity's workspace (see
     antigravity_materials); the other reviewers read the checkout."""
     last = (out_dir / "last-message.txt").resolve()
+    agy_model_file = (out_dir / "agy-model.txt").resolve()
+    agy_invalid_file = (out_dir / "agy-invalid-model.txt").resolve()
     # A previous run's output must never stand in for this run's: a --fresh
     # claude run would otherwise post the old codex verdict.
     last.unlink(missing_ok=True)
+    agy_model_file.unlink(missing_ok=True)
+    agy_invalid_file.unlink(missing_ok=True)
     codex_dir = None
+    agy_chosen = ""
     if reviewer == "codex":
         # codex starts in an empty directory, not the checkout: from the
         # checkout it loads the PR head's AGENTS.md as instructions and its
@@ -3061,8 +3249,9 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
         # Not --disable-slash-commands: agy 1.2.11 turns plan mode OFF with it
         # ("--mode plan has no effect while slash command expansion is
         # disabled"). The prompt is fixed text that never starts with "/".
+        agy_chosen = agy_model_name()
         cmd = ["agy", "-p", prompt, "--mode", "plan", "--sandbox",
-               "--output-format", "json", *agy_model_args()]
+               "--output-format", "json", *agy_model_args(agy_chosen)]
     elif reviewer == "claude":
         # --safe-mode: no CLAUDE.md (the PR head's would steer the
         # reviewer), plugins, hooks, skills or MCP servers. --restricted:
@@ -3133,10 +3322,37 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
 
     resumes: dict[str, int] = {}
     stall: str | None = None
+    fallback_marker: str | None = None
     try:
         with open(log, "w") as fh:
             # The first launch gets exactly the budget, as before resumes existed.
             rc, failure = launch(cmd, fh, budget_s)
+            if failure is None and isolated:
+                fh.flush()
+                stdout_now = last.read_text(errors="replace") if last.exists() else ""
+                stderr_now = log.read_text(errors="replace")
+                if (
+                    agy_chosen.lower() != "default"
+                    and model_family(agy_chosen) == "google"
+                    and _agy_invalid_model(stdout_now, stderr_now)
+                    and deadline - time.monotonic() >= AGY_RESUME_MIN_SECONDS
+                ):
+                    default_cool = _agy_default_cooldown()
+                    if default_cool:
+                        fh.write(f"\n[review_gate] agy model {agy_chosen} rejected; "
+                                 f"skipping default fallback ({default_cool} cooldown)\n")
+                        fh.flush()
+                        print(f"[review] antigravity model {agy_chosen} rejected; "
+                              f"default is cooling down ({default_cool})", file=sys.stderr)
+                    else:
+                        fallback_marker = f"[review_gate] agy model {agy_chosen} rejected; retrying with default"
+                        fh.write(f"\n{fallback_marker}\n")
+                        fh.flush()
+                        agy_model_file.write_text("default\n")
+                        print(f"[review] antigravity model {agy_chosen} rejected by agy; retrying with default",
+                              file=sys.stderr)
+                        cmd = ["agy", "-p", prompt, "--mode", "plan", "--sandbox", "--output-format", "json"]
+                        rc, failure = launch(cmd, fh, max(1.0, deadline - time.monotonic()))
             while failure is None and isolated:
                 fh.flush()
                 # agy writes stderr straight to the log's fd, so scope the
@@ -3165,6 +3381,9 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
             workspace.cleanup()
         if codex_dir:
             codex_dir.cleanup()
+    full_log = log.read_text(errors="replace") if log.exists() else ""
+    active_log = (full_log.rsplit(fallback_marker, 1)[-1].lstrip("\n")
+                  if fallback_marker and fallback_marker in full_log else full_log)
     resumed = sum(resumes.values())
     if failure is None and isolated and stall is not None:
         # Still stalled after its last resume, too little budget left, or no
@@ -3178,12 +3397,14 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
         if failure.startswith("could not start"):
             note, _, detail = failure.partition("|")
             return detail, note
-        return log.read_text(errors="replace"), failure
+        return active_log, failure
     text = last.read_text(errors="replace") if last.exists() else ""
     if isolated:
+        if _agy_invalid_model(text, active_log) is not None:
+            agy_invalid_file.write_text("1\n")
         text = _antigravity_text(text)
     # An empty answer must surface the log, where auth/quota errors land.
-    text = text if text.strip() else log.read_text(errors="replace")
+    text = text if text.strip() else active_log
     if resumed:
         # Reported beside the note, never in it: callers accept a review only
         # when the note is exactly "exit 0".
@@ -3460,10 +3681,11 @@ def active_family_locks(pr: int) -> list[dict]:
         except OSError:
             continue
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            # Orphaned non-empty lock file from an abrupt SIGKILL: truncate to 0
-            # while holding the probe lock so future calls skip in O(1) stat().
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            # Orphaned non-empty lock file from an abrupt SIGKILL: upgrade to
+            # LOCK_EX | LOCK_NB and truncate to 0 so future calls skip in O(1) stat().
             try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 os.ftruncate(fd, 0)
             except OSError:
                 pass
@@ -3480,6 +3702,14 @@ def active_family_locks(pr: int) -> list[dict]:
         finally:
             os.close(fd)
     return active
+
+
+def _lock_matches_reviewer(meta: dict, reviewer: str, lock_target: str) -> bool:
+    """Match an active family lock by family, or by reviewer name when both are unclassified."""
+    lock_family = meta.get("family")
+    if lock_family:
+        return lock_family == lock_target
+    return lock_target == reviewer and meta.get("reviewer") == reviewer
 
 
 class review_lock:
@@ -3501,6 +3731,7 @@ class review_lock:
         self.timeout = timeout
         self.path = common / "review-gate" / f"{key}.lock"
         self.held = False
+        self.peer_meta: dict = {}
         self._fd = None
         self._wrote_meta = False
 
@@ -3512,11 +3743,19 @@ class review_lock:
             return fd
         except BlockingIOError:
             if not self.blocking:
-                time.sleep(0.005)
+                for _ in range(5):
+                    time.sleep(0.005)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        return fd
+                    except BlockingIOError:
+                        pass
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    return fd
-                except BlockingIOError:
+                    raw = os.pread(fd, 65536, 0).decode("utf-8", errors="replace").strip()
+                    meta = json.loads(raw) if raw else {}
+                    if isinstance(meta, dict):
+                        self.peer_meta = meta
+                except (OSError, ValueError):
                     pass
             os.close(fd)
             return None
@@ -3535,10 +3774,18 @@ class review_lock:
     def holder_alive(self) -> bool:
         if self.held:
             return True
-        fd = self._try()
-        if fd is None:
-            return True
-        os.close(fd)  # closing releases the probe's lock
+        if self.path.exists():
+            try:
+                fd = os.open(self.path, os.O_RDONLY)
+            except OSError:
+                fd = None
+            if fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                finally:
+                    os.close(fd)
         m = re.fullmatch(r"pr-(\d+)", self.key)
         if m:
             return bool(active_family_locks(int(m.group(1))))
@@ -3557,9 +3804,10 @@ class review_lock:
         self.held = self._fd is not None
         if self.held and self._fd is not None and re.match(r"^pr-\d+-", self.key):
             try:
-                if os.fstat(self._fd).st_size == 0:
-                    os.write(self._fd, b"{}")
-                    self._wrote_meta = True
+                os.lseek(self._fd, 0, os.SEEK_SET)
+                os.ftruncate(self._fd, 0)
+                os.write(self._fd, b"{}")
+                self._wrote_meta = True
             except OSError:
                 pass
         return self
@@ -3597,13 +3845,26 @@ def cmd_review(args) -> int:
     require_agent_credential()  # before a reviewer spends minutes on a record it cannot post
     choices = selected_reviewers(args.reviewer)
     reviewer = choices[0] if choices else None
+    if getattr(args, "preflight", False):
+        if reviewer is None:
+            print("[review] UNREVIEWED: choose a reviewer explicitly with --reviewer "
+                  "or UNITARES_REVIEWER; no model was started.")
+            print("[review] available choices: " + ", ".join(reviewer_candidates(branch)))
+            return UNREVIEWED
+        return 0
     args.branch = branch
     head = git("rev-parse", "HEAD").strip()
     grant_id = getattr(args, "review_cycle_grant", None)
+    if grant_id and not ROUND_CAP_ENABLED:
+        # The cycle count is advisory, so a grant has nothing to unlock.
+        print("[review] note: the cycle count is advisory; --review-cycle-grant is ignored")
+        grant_id = None
+        args.review_cycle_grant = None
     force_full = bool(args.fresh or getattr(args, "full", False))
     deadline = time.monotonic() + args.budget
     joined_same_family = False
     joined_run_id: str | None = None
+    joined_run_ids: set[str] = set()
     pre_join_sigs: set[tuple[object, object]] = set()
     pre_join_native: set[tuple[object, ...]] = set()
     joined_announced = False
@@ -3620,7 +3881,7 @@ def cmd_review(args) -> int:
                 native = native_enabled()
                 had_active_family_lock = bool(
                     reviewer and any(
-                        m.get("family") == (provider_family(reviewer) or reviewer)
+                        _lock_matches_reviewer(m, reviewer, provider_family(reviewer) or reviewer)
                         for m in active_family_locks(pr)
                     )
                 )
@@ -3638,48 +3899,105 @@ def cmd_review(args) -> int:
                     print("[review] proposal-only diff: findings advisory; implementation requires correctness review")
                     return 0
                 prior_existing = existing
+                running_unrun_family = False
+                skip_note = ""
                 # --fresh / --full can re-review a clean result; neither can hide findings.
                 if ((args.fresh or force_full) and not joined_same_family and existing
                         and not (existing.verdict == "FINDINGS" and not existing.disposed)):
                     existing = None
-                # Missing second family on a sensitive diff: an explicit classified
-                # non-author reviewer whose family has not passed runs directly
-                # without requiring --fresh. Also if the requested family currently
-                # has an active in-flight run on (head, key), join it rather than
-                # returning a sibling family's earlier CLEAN while our family runs.
-                if (existing and not joined_same_family and existing.status()[0] == "success"
-                        and args.reviewer and reviewer):
-                    req_fam = provider_family(reviewer)
-                    lock_target = req_fam or reviewer
-                    existing_same_target = (
-                        (record_family(existing) == req_fam) if req_fam else (existing.reviewer == reviewer)
+                # When an explicit --reviewer has an active in-flight lock on (head, key),
+                # join that run instead of returning a sibling family's or older record
+                # (while never hiding open findings on the same target).
+                if (existing and not joined_same_family and getattr(args, "reviewer", None) and reviewer
+                        and not getattr(args, "respect_provider_cooldown", False)):
+                    req_fam_inflight = provider_family(reviewer)
+                    lock_target = req_fam_inflight or reviewer
+                    open_same_target = (
+                        existing.verdict == "FINDINGS" and not existing.disposed
+                        and ((record_family(existing) == req_fam_inflight) if req_fam_inflight else (existing.reviewer == reviewer))
                     )
-                    if (force_full or not existing_same_target) and any(
-                        m.get("family") == lock_target
+                    if not open_same_target and any(
+                        _lock_matches_reviewer(m, reviewer, lock_target)
                         and (not m.get("key") or m.get("key") == key)
                         and (not m.get("head") or m.get("head") == head)
                         for m in active_family_locks(pr)
                     ):
                         existing = None
+                # Unrun non-author reviewer family: when an explicit --reviewer names
+                # an eligible classified family that has not yet reviewed this diff
+                # (and fewer than two non-author families have), run it even when
+                # another family already posted CLEAN or FINDINGS so both families'
+                # findings surface in one round (latest_matching keeps earlier open
+                # findings active).
+                if (existing and not joined_same_family and existing.verdict != "FAILED"
+                        and getattr(args, "reviewer", None) and reviewer):
+                    req_fam = provider_family(reviewer)
                     req_sens = (sensitive_paths(changed, base_policy_paths(args.base))
-                                if existing is not None and changed is not None
-                                else (["(changed paths unreadable)"] if existing is not None else []))
-                    if existing is not None and req_fam and req_sens:
-                        req_auth = pr_authors_or_unknown(repo, pr)
-                        if req_auth and req_fam not in req_auth:
-                            snap_recs = initial_native.records
-                            cur_fams = passing_families(comments, key, snap_recs)
-                            cur_ind = independent_families(cur_fams, req_auth)
-                            if (len(cur_ind) < 2 and req_fam not in cur_fams
-                                    and not waiver_reason_for(comments, key, changed, req_sens,
-                                                              cur_fams, args.base, head, req_auth)):
-                                existing = None
-                if existing and not (joined_same_family and reviewer is not None) and (joined_same_family or existing.verdict != "FAILED"):
+                                if changed is not None else ["(changed paths unreadable)"])
+                    req_auth = pr_authors_or_unknown(repo, pr)
+                    if not req_sens and not req_auth:
+                        branch_fam = branch_author_family(branch)
+                        if branch_fam:
+                            req_auth = {branch_fam}
+                    snap_recs = initial_native.records
+                    comp_fams, blocked_fams, blocked_revs = key_review_coverage(
+                        comments, key, snap_recs, sensitive=bool(req_sens)
+                    )
+                    inflight_other = {
+                        m.get("family") for m in active_family_locks(pr)
+                        if m.get("family") in _FAMILY_TOKENS and m.get("family") != req_fam
+                        and (not m.get("key") or m.get("key") == key)
+                        and (not m.get("head") or m.get("head") == head)
+                    }
+                    ind_done_or_inflight = (comp_fams | inflight_other) - req_auth
+                    author_ok = (bool(req_auth) and req_fam not in req_auth) if req_sens else (req_fam not in req_auth)
+                    resumable_only = bool(getattr(args, "respect_provider_cooldown", False))
+                    resumable_allows = (not resumable_only) or (
+                        bool(req_sens) and existing.status()[0] == "success"
+                    )
+                    cur_fams = passing_families(comments, key, snap_recs) if req_sens else set()
+                    waived = bool(
+                        req_sens and req_auth and waiver_reason_for(
+                            comments, key, changed, req_sens,
+                            cur_fams, args.base, head, req_auth
+                        )
+                    )
+                    if (req_fam and author_ok and resumable_allows and req_fam not in blocked_fams
+                            and (reviewer == "antigravity" or reviewer not in blocked_revs)
+                            and len(ind_done_or_inflight) < 2 and not waived):
+                        existing = None
+                        running_unrun_family = True
+                    else:
+                        open_existing = existing.verdict == "FINDINGS" and not existing.disposed
+                        if resumable_only and not resumable_allows:
+                            why = ("resumable delivery returns open findings without starting another family"
+                                   if open_existing else
+                                   "resumable delivery keeps existing review on non-sensitive diffs")
+                        elif req_sens and not req_auth:
+                            why = "PR author families are unknown on sensitive path"
+                        elif req_fam and req_fam in req_auth:
+                            why = (f"{req_fam} is a PR author family and {existing.reviewer} has unresolved findings"
+                                   if open_existing else
+                                   f"{req_fam} is a PR author family; pass --fresh to force a run")
+                        elif open_existing and ((reviewer != "antigravity" and reviewer in blocked_revs) or (req_fam and req_fam in blocked_fams)):
+                            why = "unresolved findings must be fixed or disposed before re-running this reviewer family"
+                        elif waived:
+                            why = "second family is already waived on this diff; pass --fresh to force a run"
+                        elif len(ind_done_or_inflight) >= 2:
+                            why = ("two reviewer families already recorded for this diff"
+                                   if open_existing else
+                                   "two reviewer families already recorded; pass --fresh to re-run")
+                        else:
+                            why = ("unresolved findings remain open on this diff"
+                                   if open_existing else "pass --fresh to re-run")
+                        skip_note = (f"[review] NOT RUN: --reviewer {reviewer} skipped "
+                                     f"(showing existing {existing.reviewer} record; {why})")
+                if existing and not joined_same_family and existing.verdict != "FAILED":
+                    if skip_note:
+                        print(skip_note)
                     state, desc = existing.status()
                     print(f"[review] already recorded for this diff: {desc}\n{existing.url}")
                     print(existing.text)
-                    if existing.verdict == "FAILED":
-                        return UNREVIEWED
                     return second_family_pass(
                         args, repo, pr, key, head,
                         finish_record(repo, pr, key, head, existing, comments))
@@ -3690,10 +4008,56 @@ def cmd_review(args) -> int:
                     print("[review] UNREVIEWED: native review pending; join it before starting another reviewer")
                     return UNREVIEWED
                 if reviewer is None:
-                    active = active_family_locks(pr)
-                    if any((not m.get("key") or m.get("key") == key)
-                           and (not m.get("head") or m.get("head") == head) for m in active):
+                    active_any = [
+                        m for m in active_family_locks(pr)
+                        if (not m.get("key") or m.get("key") == key)
+                        and (not m.get("head") or m.get("head") == head)
+                    ]
+                    if active_any:
+                        if not joined_same_family:
+                            pre_join_sigs = {(c.get("id"), c.get("body")) for c in comments}
                         joined_same_family = True
+                        for m in active_any:
+                            if m.get("run_id"):
+                                joined_run_ids.add(str(m["run_id"]))
+                    elif joined_same_family:
+                        try:
+                            snap_recs = read_native(repo, pr, key, head, comments).records
+                        except SystemExit as exc:
+                            print(f"[review] UNREVIEWED: review evidence is incomplete: {exc}; retry review.sh")
+                            return UNREVIEWED
+                        if joined_run_ids:
+                            post_comments = [
+                                c for c in comments
+                                if trusted_review_comment(c)
+                                and (r := comment_record(c))
+                                and r.review_id in joined_run_ids
+                            ]
+                            post_native = []
+                        else:
+                            post_comments = [
+                                c for c in comments
+                                if trusted_review_comment(c)
+                                and comment_record(c)
+                                and (c.get("id"), c.get("body")) not in pre_join_sigs
+                            ]
+                            post_native = snap_recs if not post_comments else []
+                        joined_rec = latest_matching(post_comments, key, post_native)
+                        if joined_rec is None:
+                            print("[review] UNREVIEWED: joined review finished without recording a result for this diff")
+                            return UNREVIEWED
+                        state, desc = joined_rec.status()
+                        if joined_rec.verdict == "FAILED":
+                            print(f"[review] already recorded for this diff: {desc}\n{joined_rec.url}")
+                            print(joined_rec.text)
+                            return UNREVIEWED
+                        target_rec = existing if (existing and existing.verdict == "FINDINGS" and not existing.disposed) else joined_rec
+                        _, t_desc = target_rec.status()
+                        print(f"[review] already recorded for this diff: {t_desc}\n{target_rec.url}")
+                        print(target_rec.text)
+                        return second_family_pass(
+                            args, repo, pr, key, head,
+                            finish_record(repo, pr, key, head, target_rec, comments))
                     else:
                         print("[review] UNREVIEWED: choose a reviewer explicitly with --reviewer "
                               "or UNITARES_REVIEWER; no model was started. "
@@ -3706,6 +4070,7 @@ def cmd_review(args) -> int:
                     candidate_exec = _open_review_lock(f"pr-{pr}-{lock_name}")
                     candidate_exec.__enter__()
                     if not candidate_exec.held:
+                        peer_meta = getattr(candidate_exec, "peer_meta", None) or {}
                         candidate_exec.__exit__(None, None, None)
                         if not joined_same_family:
                             pre_join_sigs = {(c.get("id"), c.get("body")) for c in comments}
@@ -3714,9 +4079,11 @@ def cmd_review(args) -> int:
                                 for r in initial_native.records
                             }
                         joined_same_family = True
+                        if not joined_run_id and peer_meta.get("run_id"):
+                            joined_run_id = str(peer_meta["run_id"])
                         if not joined_run_id:
                             for m in active_family_locks(pr):
-                                if m.get("family") == lock_name and m.get("run_id"):
+                                if _lock_matches_reviewer(m, reviewer, lock_name) and m.get("run_id"):
                                     joined_run_id = str(m["run_id"])
                                     break
                     else:
@@ -3734,6 +4101,19 @@ def cmd_review(args) -> int:
                                 candidate_exec.__exit__(None, None, None)
                                 print(f"[review] UNREVIEWED: review evidence is incomplete: {exc}; retry review.sh")
                                 return UNREVIEWED
+                            has_post_join_comment = any(
+                                trusted_review_comment(c)
+                                and (r := comment_record(c))
+                                and r.key == key
+                                and (
+                                    (joined_run_id and r.review_id == joined_run_id)
+                                    or (
+                                        ((record_family(r) == family) if family else (r.reviewer == reviewer))
+                                        and (c.get("id"), c.get("body")) not in pre_join_sigs
+                                    )
+                                )
+                                for c in comments
+                            )
 
                             def _matches_joined_comment(c: dict, r: Record) -> bool:
                                 if r.key != key:
@@ -3746,7 +4126,9 @@ def cmd_review(args) -> int:
                                 if r.verdict == "FINDINGS" and not r.disposed:
                                     return True
                                 is_new = (c.get("id"), c.get("body")) not in pre_join_sigs
-                                return is_new if force_full else True
+                                if joined_run_id or has_post_join_comment or force_full:
+                                    return is_new
+                                return True
 
                             fam_comments = [
                                 c for c in comments
@@ -3761,7 +4143,7 @@ def cmd_review(args) -> int:
                                     and (
                                         (r.verdict == "FINDINGS" and not r.disposed)
                                         or ((r.reviewer, r.head, r.key, r.verdict, r.findings) not in pre_join_native)
-                                        if force_full
+                                        if (joined_run_id or has_post_join_comment or force_full)
                                         else True
                                     )
                                 )
@@ -3770,15 +4152,30 @@ def cmd_review(args) -> int:
                             if joined_rec is not None:
                                 candidate_exec.__exit__(None, None, None)
                                 state, desc = joined_rec.status()
+                                if joined_rec.verdict == "FAILED":
+                                    print(f"[review] joined {reviewer} review did not record a completed result "
+                                          f"for this diff: {desc}\n{joined_rec.url}")
+                                    print(joined_rec.text)
+                                    return UNREVIEWED
+                                overall = current_record(repo, pr, key, head, comments)
+                                if (overall and overall.verdict == "FINDINGS" and not overall.disposed
+                                        and joined_rec.status()[0] == "success"
+                                        and overall.reviewer != joined_rec.reviewer):
+                                    print(f"[review] joined {reviewer} review completed; "
+                                          f"showing active {overall.reviewer} record on this diff")
+                                    _, o_desc = overall.status()
+                                    print(f"[review] already recorded for this diff: {o_desc}\n{overall.url}")
+                                    print(overall.text)
+                                    return second_family_pass(
+                                        args, repo, pr, key, head,
+                                        finish_record(repo, pr, key, head, overall, comments))
                                 print(f"[review] already recorded for this diff: {desc}\n{joined_rec.url}")
                                 print(joined_rec.text)
-                                if joined_rec.verdict == "FAILED":
-                                    return UNREVIEWED
                                 return second_family_pass(
                                     args, repo, pr, key, head,
                                     finish_record(repo, pr, key, head, joined_rec, comments))
                             # Earlier same-family holder exited without posting (crash/SIGKILL
-                            # or brief probe collision): keep candidate_exec held and run normally!
+                            # or pre-launch bail): keep candidate_exec held and run normally!
                             joined_same_family = False
                             joined_run_id = None
                             if native_activity_running(comments) or read_native(repo, pr, key, head, comments).running:
@@ -3803,43 +4200,49 @@ def cmd_review(args) -> int:
                                 prior_existing and prior_existing.scope == "fix"
                                 and prior_existing.status()[0] == "success"
                             )
+                            prior_completed = bool(prior_existing and prior_existing.verdict != "FAILED")
                             if not force_full and not followup_declined and not getattr(args, "authorize_full_review", None) and not grant_id:
                                 snapshot = read_native(repo, pr, key, head, comments)
                                 source = followup_candidate(args.base, head, key, comments, snapshot.records)
                                 if source:
                                     # On a sensitive diff, a follow-up only preserves its
-                                    # anchor families and never credits a new family. If
-                                    # authors are known, the anchor carries fewer than two
-                                    # independent families, the chosen reviewer is an
-                                    # eligible missing family, AND the full-review budget
-                                    # permits a full pass without failing at the cap, skip
-                                    # follow-up so the full pass below can supply that family.
+                                    # anchor families and never credits a new family. The same
+                                    # holds when running_unrun_family admitted a second family
+                                    # over an existing record on this diff: a delta follow-up
+                                    # would only re-check the first family's anchor.
                                     req_family = family
-                                    req_sensitive = sensitive_paths(changed or ["(unreadable)"], base_policy_paths(args.base))
-                                    req_authors = pr_authors_or_unknown(repo, pr) if req_sensitive else set()
-                                    anchor_families = (
-                                        {record_family(r) for r in followup_sources(source, comments, snapshot.records)} - {None}
-                                        if req_sensitive and req_authors else set()
-                                    )
-                                    anchor_independent = independent_families(anchor_families, req_authors) if req_authors else set()
-                                    if (req_sensitive and req_authors and len(anchor_independent) < 2
-                                            and not waiver_reason_for(comments, key, changed, req_sensitive,
-                                                                      anchor_families, args.base, head, req_authors)):
-                                        if had_passing_followup:
-                                            # A follow-up already preserved the single anchor family on
-                                            # this diff; only a full pass can supply the second family.
-                                            source = None
-                                        elif req_family and req_family not in req_authors and req_family not in anchor_independent:
-                                            try:
-                                                pre_rounds = review_budget(pr_rounds(repo, pr, key, head, comments), pr, comments)
-                                                pre_rounds = inflight_budget_rounds(pre_rounds, pr, req_family, comments)
-                                            except (ValueError, OSError, subprocess.SubprocessError):
-                                                pre_rounds = None
-                                            if (pre_rounds is not None and not pre_rounds.unknown_history
-                                                    and not pre_rounds.exhausted(pre_rounds.can_join(head, key, req_family), key, head)):
-                                                print(f"[review] skipping follow-up: {req_family} has no full-review anchor "
-                                                      "on this sensitive diff; running full pass")
+                                    all_anchor_families = {
+                                        record_family(r)
+                                        for r in followup_sources(source, comments, snapshot.records)
+                                    } - {None}
+                                    if (running_unrun_family or prior_completed) and req_family and req_family not in all_anchor_families:
+                                        print(f"[review] skipping follow-up: {req_family} has no full-review anchor "
+                                              "on this diff; running full pass")
+                                        source = None
+                                    else:
+                                        req_sensitive = sensitive_paths(changed or ["(unreadable)"], base_policy_paths(args.base))
+                                        req_authors = pr_authors_or_unknown(repo, pr) if req_sensitive else set()
+                                        anchor_families = all_anchor_families if req_sensitive and req_authors else set()
+                                        anchor_independent = independent_families(anchor_families, req_authors) if req_authors else set()
+                                        if (req_sensitive and req_authors and len(anchor_independent) < 2
+                                                and not waiver_reason_for(comments, key, changed, req_sensitive,
+                                                                          anchor_families, args.base, head, req_authors)):
+                                            if had_passing_followup:
+                                                # A follow-up already preserved the single anchor family on
+                                                # this diff; only a full pass can supply the second family.
                                                 source = None
+                                            elif req_family and req_family not in req_authors and req_family not in anchor_independent:
+                                                try:
+                                                    pre_rounds = review_budget(pr_rounds(repo, pr, key, head, comments), pr, comments)
+                                                    pre_rounds = inflight_budget_rounds(pre_rounds, pr, req_family, comments)
+                                                except (ValueError, OSError, subprocess.SubprocessError):
+                                                    pre_rounds = None
+                                                if (pre_rounds is not None
+                                                        and not (ROUND_CAP_ENABLED and pre_rounds.unknown_history)
+                                                        and not pre_rounds.exhausted(pre_rounds.can_join(head, key, req_family), key, head)):
+                                                    print(f"[review] skipping follow-up: {req_family} has no full-review anchor "
+                                                          "on this sensitive diff; running full pass")
+                                                    source = None
                                 if source:
                                     args.followup = source
                                     args.followup_reviews = "\n\n".join(
@@ -3873,8 +4276,9 @@ def cmd_review(args) -> int:
                                 if rounds.count >= CONVERGENCE_WARNING_CYCLES:
                                     print(f"[review] Convergence warning after {rounds.count} full cycles: "
                                           "reassess scope and recurring findings before proceeding. "
-                                          "The three-cycle redundancy budget, provider limits and required "
-                                          "model-family coverage still apply.")
+                                          + ("The three-cycle redundancy budget, provider limits and required "
+                                             "model-family coverage still apply." if ROUND_CAP_ENABLED else
+                                             "Provider limits and required model-family coverage still apply."))
                                 sensitive = sensitive_paths(changed or ["(unreadable)"], base_policy_paths(args.base))
                                 families = passing_families(comments, key, snapshot.records) if sensitive else set()
                                 authors = pr_authors_or_unknown(repo, pr) if sensitive else set()
@@ -3882,7 +4286,7 @@ def cmd_review(args) -> int:
                                 inflight_current = {
                                     m.get("family") for m in active_family_locks(pr)
                                     if m.get("scope") == "full"
-                                    and m.get("family") and m.get("family") != family
+                                    and m.get("family") in _FAMILY_TOKENS and m.get("family") != family
                                     and m.get("key") == key and m.get("head") == head
                                 } if sensitive else set()
                                 already_attempted = bool(
@@ -3903,10 +4307,16 @@ def cmd_review(args) -> int:
                                         print("[review] UNREVIEWED: cycle grant is missing, expired, consumed, untrusted, or for different work")
                                         return UNREVIEWED
                                     args.cycle_grant_url = f"https://github.com/{repo}/pull/{pr}#issuecomment-{grant_id}"
-                                if rounds.unknown_history and not getattr(args, "authorize_full_review", None):
-                                    print("[review] UNREVIEWED: legacy full-review history lacks provenance; no count reset. "
-                                          "Escalate or pass --authorize-full-review REASON.")
-                                    return UNREVIEWED
+                                if rounds.unknown_history:
+                                    if not ROUND_CAP_ENABLED:
+                                        # The count is advisory, so a history it cannot count
+                                        # does not hold the review back; it is only reported.
+                                        print("[review] note: legacy full-review history lacks provenance; "
+                                              "its cycles are not counted")
+                                    elif not getattr(args, "authorize_full_review", None):
+                                        print("[review] UNREVIEWED: legacy full-review history lacks provenance; no count reset. "
+                                              "Escalate or pass --authorize-full-review REASON.")
+                                        return BUDGET_HELD if getattr(args, "budget_hold_exit", False) else UNREVIEWED
                                 if (rounds.exhausted(joining_cycle, key, head)
                                         and not missing_required_family
                                         and not grant_id and not getattr(args, "authorize_full_review", None)):
@@ -3915,12 +4325,13 @@ def cmd_review(args) -> int:
                                           "pass --authorize-full-review REASON to run another full review cycle, "
                                           "or escalate unresolved issues.")
                                     print(cycle_grant_instructions(head, key, rounds))
-                                    return UNREVIEWED
+                                    return BUDGET_HELD if getattr(args, "budget_hold_exit", False) else UNREVIEWED
                                 # After an ordinary findings round, verify fixes instead of
                                 # automatically commissioning another full pass. A clean last
                                 # round followed by new work still needs a fresh full review.
                                 if (rounds.last_findings and not rounds.answered_since and not args.fresh and not force_full
-                                        and not joining_cycle and not grant_id and not getattr(args, "authorize_full_review", None)
+                                        and not joining_cycle and not (running_unrun_family or prior_completed)
+                                        and not grant_id and not getattr(args, "authorize_full_review", None)
                                         and not sensitive and not rounds.last_severe):
                                     scope_kind = "fix"
                                     action = ("capped", rounds)
@@ -4014,6 +4425,14 @@ def cmd_review(args) -> int:
                         print(f"[review] UNREVIEWED: completion evidence is incomplete: {exc}; retry review.sh")
                         return UNREVIEWED
                     if latest and latest.verdict == "FINDINGS" and not latest.disposed:
+                        if result == UNREVIEWED:
+                            print(f"[review] {reviewer} did not complete (UNREVIEWED); "
+                                  f"open findings from {latest.reviewer} also remain on this diff:")
+                            print(f"[review] {latest.status()[1]}\n{latest.url}\n{latest.text}")
+                            return UNREVIEWED
+                        if result != 1 and latest.reviewer != reviewer:
+                            print(f"[review] {reviewer} review completed; "
+                                  f"open findings from {latest.reviewer} still need fixes or dispositions:")
                         print(f"[review] {latest.status()[1]}\n{latest.url}\n{latest.text}")
                         return 1
                     return second_family_pass(
@@ -4045,6 +4464,25 @@ def second_family_candidates(branch: str, families: set[str], comments: list[dic
     return [p for p in reviewer_candidates(branch)
             if provider_family(p) not in families and provider_family(p) is not None
             and p not in exhausted and not provider_cooldown(p)]
+
+
+def agy_family_lanes(branch: str, families: set[str], authors: set[str],
+                     comments: list[dict], key: str, covered: set[str] = frozenset()) -> list[str]:
+    """Antigravity models that could supply a family still missing here, for
+    the families no other candidate (``covered``) can supply: one per eligible
+    family, skipped while that model cools down or is exhausted on this diff."""
+    if not authors or "antigravity" not in reviewer_candidates(branch):
+        return []
+    lanes = []
+    for family in eligible_families(authors, families):
+        model = AGY_FAMILY_MODELS.get(family)
+        if family in covered or not model or model_family(model) != family:
+            continue
+        with _agy_model(model):
+            if (not provider_cooldown("antigravity")
+                    and failed_runs(comments, key, "antigravity") < SWEEP_MAX_FAILED):
+                lanes.append(model)
+    return lanes
 
 
 def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: int,
@@ -4120,6 +4558,10 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
         # unknown PR authorship fails closed until a signature or branch prefix
         # identifies the authors. Judged with the same (cleared) model override.
         candidates = [c for c in candidates if authors and provider_family(c) not in authors]
+        # A family whose own provider is out can still be read through agy
+        # running that family's model.
+        lanes = agy_family_lanes(getattr(args, "branch", "") or "", independent, authors,
+                                 comments, key, {provider_family(c) for c in candidates})
     finally:
         _AGY_MODEL_OVERRIDE = prev_agy
     excluded = sorted(set(families) & set(authors)) if authors else []
@@ -4129,8 +4571,10 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
         print(f"[review] NEEDS SECOND FAMILY: {sensitive[0]} is security-sensitive and PR author "
               f"families are unknown ({_UNKNOWN_AUTHORS_GUIDANCE}; have: {have}).")
         return NEEDS_SECOND_FAMILY
-    if candidates:
-        runs = "; ".join(f"./scripts/dev/review.sh --fresh --reviewer {c}" for c in candidates)
+    if candidates or lanes:
+        runs = "; ".join([f"./scripts/dev/review.sh --fresh --reviewer {c}" for c in candidates]
+                         + [f"./scripts/dev/review.sh --fresh --reviewer antigravity --agy-model {m}"
+                            for m in lanes])
         next_step = f"run one of: {runs}"
     elif not eligible_families(authors, independent):
         next_step = (f"no family outside the authors ({', '.join(sorted(authors))}) is left to "
@@ -4238,30 +4682,43 @@ def capped_review(args, repo: str, pr: int, key: str, head: str, rounds: CodexRo
     fix commits, all changed lines and regression implications. It rejects
     unrelated new work and posts an honest targeted-scope receipt.
     """
+    # The sweep requests a distinct exit for refusals that spend no review slot.
+    hold_exit = FOLLOWUP_HELD if getattr(args, "budget_hold_exit", False) else UNREVIEWED
     n = len(rounds.last_findings)
-    print(f"[review] targeted follow-up after full cycle {rounds.count} ({ROUND_CAP}-cycle budget), "
+    budget = f"{ROUND_CAP}-cycle budget" if ROUND_CAP_ENABLED else "advisory count"
+    print(f"[review] targeted follow-up after full cycle {rounds.count} ({budget}), "
           f"last round {n} finding(s), no P0/P1): not requesting another run.")
     verifier = git("config", "review.verifier", check=False).strip()
     last = git("rev-parse", "--verify", "--quiet", f"{rounds.last_head}^{{commit}}", check=False).strip()
     if not verifier or not last:
         why = ("no verifier configured (git config review.verifier ollama:gemma4:latest)"
                if not verifier else f"last reviewed commit {rounds.last_head} is not in this clone")
+        full = ("escalate for an explicitly authorized full review" if ROUND_CAP_ENABLED
+                else "request a full pass with --fresh")
         print(f"[review] UNREVIEWED: {why}. Record an independent targeted review with "
-              "--scope fix --reviewed-from SHA --fixes-only, or escalate for an explicitly "
-              "authorized full review; do not describe unverified fixes as clean.")
-        return UNREVIEWED
+              f"--scope fix --reviewed-from SHA --fixes-only, or {full}; "
+              "do not describe unverified fixes as clean.")
+        return hold_exit
     reviewed_base_oid = git("rev-parse", args.base).strip()
     rec = Record(key, "CLEAN", 0, False, f"fix-verify:{verifier}")
-    stamp_record(rec, reviewed_base_oid, "fix", "pending targeted review",
-                 argparse.Namespace(reviewed_from=last, fixes_only=True), head=head, base_oid=reviewed_base_oid)
+    try:
+        stamp_record(rec, reviewed_base_oid, "fix", "pending targeted review",
+                     argparse.Namespace(reviewed_from=last, fixes_only=True), head=head, base_oid=reviewed_base_oid)
+    except SystemExit as exc:
+        if hold_exit == UNREVIEWED:
+            raise
+        print(f"[review] UNREVIEWED: {exc}. No verifier calls spent. Request a full pass with --fresh.")
+        return hold_exit
     comments = pr_comments(repo, pr)
     if not targeted_coverage_valid(repo, pr, rec, comments):
-        print("[review] UNREVIEWED: prior full source unavailable; no verifier calls spent. Request --fresh within the budget or escalate.")
-        return UNREVIEWED
+        print("[review] UNREVIEWED: prior full source unavailable; no verifier calls spent. "
+              + ("Request --fresh within the budget or escalate." if ROUND_CAP_ENABLED
+                 else "Request a full pass with --fresh."))
+        return hold_exit
     diff = git("diff", last, head)
     if len(diff) + len(json.dumps(rounds.last_findings)) > VERIFY_DIFF_LIMIT:
         print("[review] UNREVIEWED: fix delta exceeds verifier context; no truncated verification")
-        return UNREVIEWED
+        return hold_exit
     results = []
     try:
         scope_reply = ask_verifier(verifier, "Independently examine ALL changed lines and their regression implications. "
@@ -4371,10 +4828,24 @@ def review_with_fallback(args, pr: int, key: str, preferred: str) -> int:
     return UNREVIEWED
 
 
+def review_out_dir(key: str, reviewer: str) -> Path:
+    """Where one reviewer's run on ``key`` keeps its files.
+
+    Antigravity lanes run different models (so different families) under one
+    reviewer name, and the family locks let them run on the same diff at once.
+    Each model gets its own directory: a shared last-message.txt would let one
+    lane read the other's answer and record it as its own family's review.
+    """
+    lane = reviewer
+    if reviewer == "antigravity":
+        lane = "antigravity-" + re.sub(r"[^A-Za-z0-9._-]", "_", agy_model_name())
+    return Path(CACHE_DIR) / key / lane
+
+
 @_with_agy_model
 def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
     require_open(pr)
-    out_dir = Path(CACHE_DIR) / key / reviewer
+    out_dir = review_out_dir(key, reviewer)
     out_dir.mkdir(parents=True, exist_ok=True)
     diff_path = (out_dir / "diff.txt").resolve()
     review_run_id = getattr(args, "_review_run_id", None) or uuid.uuid4().hex  # every actual invocation is a distinct review run
@@ -4451,25 +4922,36 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
         # A scope refusal cannot discard concrete findings the reviewer found.
         if parsed is None or parsed[0] == "CLEAN":
             parsed, note = None, "full review required: follow-up scope not confirmed"
-        print("[review] follow-up cannot establish coverage; run review.sh --fresh --reviewer PROVIDER for a full pass within the budget")
+        print("[review] follow-up cannot establish coverage; run review.sh --fresh --reviewer PROVIDER for a full pass"
+              + (" within the budget" if ROUND_CAP_ENABLED else ""))
     if parsed is not None and not has_reasoning(text):
         # Not a review: fall back to the next reviewer instead of recording it.
         parsed, note = None, "verdict without reasoning"
+    eff_agy_raw = _effective_agy_model(out_dir) if reviewer == "antigravity" else ""
+    eff_agy_model = marker_model(eff_agy_raw) if reviewer == "antigravity" else ""
     if parsed is None:
         if "follow-up scope not confirmed" not in note:
-            remember_unavailable(reviewer, text, note)
+            if reviewer == "antigravity":
+                with _agy_model(eff_agy_raw):
+                    remember_unavailable(reviewer, text, note,
+                                         invalid_model=(out_dir / "agy-invalid-model.txt").exists())
+            else:
+                remember_unavailable(reviewer, text, note)
         partial = partial_finding_count(text)
         if partial:
             text = partial_review_text(text) + f"\n\nIncomplete provider attempt ({note}); no completed review coverage."
         rec = Record(key, "FINDINGS" if partial else "FAILED", partial, False, reviewer,
-                     model=marker_model(agy_model_name()) if reviewer == "antigravity" else "")
+                     model=eff_agy_model)
         heading = (f"FINDINGS({partial}) (incomplete review: {note})" if partial else
                    f"FAILED ({note}, no VERDICT line)" if note == "exit 0" else f"FAILED ({note})")
     else:
         verdict, n = parsed
-        clear_provider_cooldown(reviewer)
-        rec = Record(key, verdict, n, False, reviewer,
-                     model=marker_model(agy_model_name()) if reviewer == "antigravity" else "")
+        if reviewer == "antigravity":
+            with _agy_model(eff_agy_raw):
+                clear_provider_cooldown(reviewer)
+        else:
+            clear_provider_cooldown(reviewer)
+        rec = Record(key, verdict, n, False, reviewer, model=eff_agy_model)
         heading = "CLEAN" if verdict == "CLEAN" else f"FINDINGS({n})"
     stamp_record(rec, args.base, "fix" if followup else "full", text,
                  argparse.Namespace(review_id=review_run_id,
@@ -4694,6 +5176,7 @@ SWEEP_HOLD_LABEL = "no-auto-review"
 
 def failed_runs(comments: list[dict], key: str, reviewer: str | None = None) -> int:
     agy_model = marker_model(agy_model_name()) if reviewer == "antigravity" else ""
+    agy_google = model_family(agy_model) == "google" if agy_model else False
     n = 0
     for c in comments:
         if not trusted_review_comment(c):
@@ -4701,7 +5184,8 @@ def failed_runs(comments: list[dict], key: str, reviewer: str | None = None) -> 
         rec = parse_record(c.get("body", ""))
         n += bool(rec and rec.key == key and rec.verdict == "FAILED"
                   and (reviewer is None or rec.reviewer == reviewer)
-                  and (not agy_model or not rec.model or rec.model == agy_model))
+                  and (not agy_model or not rec.model or rec.model == agy_model
+                       or (agy_google and rec.model.lower() == "default")))
     return n
 
 
@@ -4856,6 +5340,7 @@ def cmd_sweep(args) -> int:
     for p in sweep_candidates(prs, repo.split("/")[0], time.time(), args.quiet_minutes * 60):
         reviewer = None
         required_family = False
+        lane_model = None
         n, head, base = p["number"], p["headRefOid"], p["baseRefName"]
         authored_by = pr_author_families(p)
         git("fetch", "--quiet", "--no-tags", "origin",
@@ -4896,8 +5381,14 @@ def cmd_sweep(args) -> int:
                         p["headRefName"], independent, comments, key))
                     selected = next((p for p in choices if p in eligible
                                      and not _skips_author_family(p, authored_by)), None)
+                    lanes = ([] if waived or selected or "antigravity" not in choices else
+                             agy_family_lanes(p["headRefName"], independent, authored_by,
+                                              comments, key))
                     if selected:
                         reviewer = selected
+                        required_family = True
+                    elif lanes:
+                        reviewer, lane_model = "antigravity", lanes[0]
                         required_family = True
                     elif waived:
                         print(f"[sweep] PR #{n}: second family covered by operator waiver")
@@ -4931,7 +5422,8 @@ def cmd_sweep(args) -> int:
             outside = " outside the author's family" if authored_by else ""
             print(f"[sweep] PR #{n}: configured reviewers{outside} unavailable; no review started")
             continue
-        reason = f"needs required family via {reviewer}" if required_family else f"needs review via {reviewer}"
+        via = f"{reviewer} ({lane_model})" if lane_model else reviewer
+        reason = f"needs required family via {via}" if required_family else f"needs review via {via}"
         print(f"[sweep] PR #{n} ({p['headRefName']}) {reason} for {key[:12]}")
         candidates += 1
         if args.dry_run:
@@ -4941,16 +5433,30 @@ def cmd_sweep(args) -> int:
             _run(["git", "-C", str(wt), "checkout", "--quiet", "--detach", head])
         else:
             git("worktree", "add", "--quiet", "--detach", str(wt), head)
-        command = [sys.executable, str(Path(__file__).resolve()), "--pr", str(n), "review"]
+        command = [sys.executable, str(Path(__file__).resolve()), "--pr", str(n), "review",
+                   "--budget-hold-exit"]
         if required_family:
             command += ["--reviewer", reviewer, "--fresh"]
-        if getattr(args, "agy_model", None):
-            command += ["--agy-model", args.agy_model]
+        if lane_model or getattr(args, "agy_model", None):
+            command += ["--agy-model", lane_model or args.agy_model]
+        if lane_model:
+            # A lane the sweep chose is not an explicit retry: a cooldown or
+            # retry exhaustion that lands after selection still stops it.
+            command += ["--respect-provider-cooldown"]
         # The chosen provider is explicit even without a CLI flag. Preserve
         # the optional native route for a first Codex pass; --reviewer pins a
         # local attempt, which the missing-family pass deliberately requests.
         rc = subprocess.run(command, cwd=wt,
                             env={**os.environ, "UNITARES_REVIEWER": reviewer}).returncode
+        if rc == BUDGET_HELD:
+            # Refused before any reviewer ran and before any record was posted:
+            # nothing changes on the PR, so stopping here would pick it again
+            # on every run and never reach the PRs after it.
+            print(f"[sweep] PR #{n}: held by the full-review cycle budget; trying the next PR")
+            continue
+        if rc == FOLLOWUP_HELD:
+            print(f"[sweep] PR #{n}: targeted follow-up could not start; trying the next PR")
+            continue
         if rc == NEEDS_SECOND_FAMILY:
             # Missing coverage is visible on the PR, not a runner crash.
             next_step = "requested from shared host on a later tick" if requested else "needs the author's request"
@@ -5014,7 +5520,9 @@ def round_note(rounds: CodexRounds | None) -> str:
     if not rounds or not rounds.count:
         return ""
     if not ROUND_CAP_ENABLED:
-        return f" · review cycle {rounds.count}"
+        warning = (" (convergence warning: reassess scope)"
+                   if rounds.count >= CONVERGENCE_WARNING_CYCLES else "")
+        return f" · review cycle {rounds.count}{warning}"
     note = f" · review cycle {rounds.count} of {ROUND_CAP}"
     if rounds.spent != rounds.count:
         note = f" · review cycle {rounds.count} ({rounds.spent} of {ROUND_CAP} without a P0/P1)"
@@ -5103,9 +5611,12 @@ def main(argv: list[str] | None = None) -> int:
                    help="agent-selected provider; otherwise UNITARES_REVIEWER (no built-in default)")
     r.add_argument("--budget", type=int, default=DEFAULT_BUDGET_S)
     authorization = r.add_mutually_exclusive_group()
-    authorization.add_argument("--authorize-full-review", metavar="REASON", help="authorize an additional full review past the cycle cap; explain why")
+    authorization.add_argument("--authorize-full-review", metavar="REASON",
+                               help="ask for a full pass where a targeted follow-up would run, recording why "
+                                    "(with ROUND_CAP_ENABLED on: authorize a full review past the cycle cap)")
     authorization.add_argument("--review-cycle-grant", type=int, metavar="COMMENT_ID",
-                               help="consume a user-authored, revision-bound grant for one extra review cycle")
+                               help="ignored while the cycle count is advisory (with ROUND_CAP_ENABLED on: "
+                                    "consume a user-authored, revision-bound grant for one extra review cycle)")
     r.add_argument("--codex-model", default="gpt-6.1-sol")
     r.add_argument("--codex-effort", choices=["low", "medium", "high", "xhigh"], default="medium")
     r.add_argument("--agy-model", default=None,
@@ -5113,8 +5624,10 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--fresh", action="store_true", help="ignore an existing record")
     r.add_argument("--full", action="store_true",
                    help="force a full review pass even when a follow-up delta review is eligible")
+    r.add_argument("--preflight", action="store_true", help=argparse.SUPPRESS)
     r.add_argument("--respect-provider-cooldown", action="store_true",
                    help="select a provider without overriding cooldown or exhausted retries (resumable delivery)")
+    r.add_argument("--budget-hold-exit", action="store_true", help=argparse.SUPPRESS)
 
     rc = sub.add_parser("record", help="post an externally performed review")
     rc.add_argument("file")

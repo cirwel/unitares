@@ -681,7 +681,7 @@ def test_the_doctor_skips_when_the_generator_cannot_look(tmp_path):
     result = unitares_doctor.check_tool_reference_fresh(tmp_path)
     assert result.status == unitares_doctor.Status.SKIP, (result.message, result.detail)
     assert "stale" not in result.message
-    assert "mcp" in (result.detail or "") and "requirements-full.txt" in (result.detail or "")
+    assert "mcp" in (result.detail or "") and "requirements/full.txt" in (result.detail or "")
 
 
 def test_the_doctor_reports_a_refusal_as_unknown_with_its_own_remedy(tmp_path):
