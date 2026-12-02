@@ -132,6 +132,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         self._pgvector_available_cached: Optional[bool] = None
         self._pgvector_unavailable_until: float = 0.0
         self._supersedes_synced: bool = False
+        self._load_sync_pending: bool = False
         self._stale_age_nodes: set[str] = set()
 
     @staticmethod
@@ -972,7 +973,11 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                     await self._sync_discovery_tags(tx_conn, discovery_id, updates.get("tags") or [])
             if superseded_by:
                 await insert_supersedes_edge_or_raise(
-                    db, tx_conn, superseded_by, discovery_id
+                    db,
+                    tx_conn,
+                    superseded_by,
+                    discovery_id,
+                    mark_age_mirror_pending=(conn is None),
                 )
             return True
 
@@ -1208,6 +1213,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         db = await self._get_db()
         if not await db.graph_available():
             logger.warning("AGE graph not available during KnowledgeGraphAGE.load()")
+            self._load_sync_pending = True
             return
 
         try:
@@ -1251,6 +1257,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                 f"PostgreSQL has {pg_count}; AGE-only rows require operator review"
             )
         except Exception as e:
+            self._load_sync_pending = True
             logger.error(f"AGE graph rehydration check failed: {e}")
 
     async def _count_postgres_discoveries(self) -> int:
@@ -1383,6 +1390,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                         age_old_details[pair[1]] = str(raw_details)
             synced = await backfill_fn(pairs) if pairs else 0
             self._supersedes_synced = True
+            self._load_sync_pending = False
             if synced:
                 logger.info(
                     "Synced %d AGE SUPERSEDES edge(s) into knowledge.discovery_edges",
@@ -1393,11 +1401,14 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
             # (e.g., if a previous supersede succeeded in SQL while AGE was down).
             sql_targets = await self._try_sql_targets_for_sync(db)
             locked_fetch = getattr(db, "kg_get_discovery_for_update", None)
+            clear_pending_fn = getattr(db, "kg_clear_pending_age_mirror_in_tx", None)
             for row in sql_targets:
                 src_id = row.get("src_id")
                 dst_id = row.get("dst_id")
                 if not src_id or not dst_id:
                     continue
+                meta = row.get("metadata")
+                needs_pending = bool(isinstance(meta, dict) and meta.get("age_mirror_pending"))
                 needs_edge = (src_id, dst_id) not in age_pairs
                 needs_status = (
                     dst_id in age_old_status
@@ -1408,7 +1419,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                     and row.get("details") is not None
                     and age_old_details[dst_id] != row.get("details")
                 )
-                if needs_edge or needs_status or needs_details:
+                if needs_pending or needs_edge or needs_status or needs_details:
                     if hasattr(self, "_mark_age_node_stale"):
                         self._mark_age_node_stale(dst_id)
                     try:
@@ -1423,6 +1434,8 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                                     cypher, edge_params = create_supersedes_edge(src_id, dst_id)
                                     await db.graph_query(cypher, edge_params, conn=repair_conn)
                                     age_pairs.add((src_id, dst_id))
+                                if inspect.iscoroutinefunction(clear_pending_fn):
+                                    await clear_pending_fn(repair_conn, dst_id)
                         else:
                             await self._mirror_age_discovery_fields(db, dst_id, row)
                             if needs_edge:
@@ -1432,6 +1445,8 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                         if hasattr(self, "_clear_age_node_stale"):
                             self._clear_age_node_stale(dst_id)
                     except Exception as repair_exc:
+                        self._load_sync_pending = True
+                        self._supersedes_synced = False
                         logger.warning(
                             "Failed to repair AGE supersede state for %s -> %s: %s",
                             str(src_id)[:12],
@@ -1440,6 +1455,8 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                         )
             return int(synced or 0)
         except Exception as e:
+            self._supersedes_synced = False
+            self._load_sync_pending = True
             logger.warning(f"Failed to sync AGE SUPERSEDES edges into SQL: {e}")
             for row in await self._try_sql_targets_for_sync(db):
                 if row.get("dst_id") and hasattr(self, "_mark_age_node_stale"):

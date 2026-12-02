@@ -293,15 +293,29 @@ class KnowledgeGraphAGESearchMixin:
         return summary
 
 
+    async def _ensure_supersedes_synced(self, db: Any) -> None:
+        """Retry startup SUPERSEDES reconciliation if load() saw AGE unavailable."""
+        if not (getattr(self, "_load_sync_pending", False) and not getattr(self, "_supersedes_synced", True)):
+            return
+        sync_fn = getattr(self, "_sync_supersedes_from_age", None)
+        if not inspect.iscoroutinefunction(sync_fn):
+            return
+        try:
+            if await db.graph_available():
+                await sync_fn()
+        except Exception:
+            pass
+
     async def get_discovery(self, discovery_id: str) -> Optional[DiscoveryNode]:
         """Get a discovery by ID."""
         db = await self._get_db()
-        
+        await self._ensure_supersedes_synced(db)
+
         cypher = """
             MATCH (d:Discovery {id: ${discovery_id}})
             RETURN d
         """
-        
+
         results = await db.graph_query(cypher, {"discovery_id": discovery_id})
 
         if not results:
@@ -310,7 +324,14 @@ class KnowledgeGraphAGESearchMixin:
             row = await db.kg_get_discovery(discovery_id)
             return self._dict_to_discovery(row)
 
-        if discovery_id in getattr(self, "_stale_age_nodes", ()):
+        is_stale = discovery_id in getattr(self, "_stale_age_nodes", ())
+        if not is_stale:
+            is_stale = bool(
+                await _try_sql_db_call(
+                    db, "kg_is_age_mirror_pending", discovery_id, expected_type=bool
+                )
+            )
+        if is_stale:
             sql_row = await self._repair_stale_age_node_and_fetch(db, discovery_id)
             if sql_row:
                 return self._dict_to_discovery(sql_row)
@@ -497,6 +518,7 @@ class KnowledgeGraphAGESearchMixin:
                 postgres backend always raises)
         """
         db = await self._get_db()
+        await self._ensure_supersedes_synced(db)
 
         # Tags live canonically on knowledge.discoveries. TAGGED relationships
         # are a repairable graph projection and must not decide user-visible
@@ -504,7 +526,12 @@ class KnowledgeGraphAGESearchMixin:
         # reads SQL too: the vertex's `timestamp` is a string property, and
         # comparing it in Cypher would be a lexical compare across whatever
         # offsets the writers used.
-        if tags or created_after or created_before or getattr(self, "_stale_age_nodes", None):
+        has_pending = bool(getattr(self, "_stale_age_nodes", None))
+        if not has_pending:
+            has_pending = bool(
+                await _try_sql_db_call(db, "kg_has_any_pending_age_mirror", expected_type=bool)
+            )
+        if tags or created_after or created_before or has_pending:
             return await self._query_sql_fallback(
                 db,
                 agent_id=agent_id,
@@ -2180,6 +2207,7 @@ class KnowledgeGraphAGESearchMixin:
         repaired = False
         locked_fetch = getattr(db, "kg_get_discovery_for_update", None)
         sources_fetch = getattr(db, "kg_get_supersedes_sources_in_tx", None)
+        clear_pending = getattr(db, "kg_clear_pending_age_mirror_in_tx", None)
         try:
             use_age = await db.graph_available()
             if use_age and hasattr(db, "transaction") and inspect.iscoroutinefunction(locked_fetch):
@@ -2195,6 +2223,8 @@ class KnowledgeGraphAGESearchMixin:
                             for src_id in src_ids or []:
                                 cypher, edge_params = create_supersedes_edge(src_id, discovery_id)
                                 await db.graph_query(cypher, edge_params, conn=repair_conn)
+                        if inspect.iscoroutinefunction(clear_pending):
+                            await clear_pending(repair_conn, discovery_id)
                         repaired = True
         except Exception as e:
             logger.warning(
@@ -2231,7 +2261,7 @@ class KnowledgeGraphAGESearchMixin:
         was_stale = old_id in getattr(self, "_stale_age_nodes", ())
         sources_fetch = getattr(db, "kg_get_supersedes_sources_in_tx", None)
 
-        async def _mirror_in_tx(tx_conn: Any, canonical_row: Dict[str, Any]) -> None:
+        async def _mirror_in_tx(tx_conn: Any, canonical_row: Dict[str, Any]) -> bool:
             nonlocal mirrored
             mirror_fields = canonical_row or status_updates
             try:
@@ -2260,6 +2290,7 @@ class KnowledgeGraphAGESearchMixin:
                     old_id[:12],
                     e,
                 )
+            return mirrored
 
         sql_res = await _try_sql_db_call(
             db,

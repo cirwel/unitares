@@ -31,6 +31,8 @@ async def insert_supersedes_edge_or_raise(
     conn: Any,
     new_id: str,
     old_id: str,
+    *,
+    mark_age_mirror_pending: bool = False,
 ) -> None:
     """Persist ``new_id -> old_id`` inside ``conn``'s txn, raising to roll back if rejected."""
     edge_fn = getattr(db, "_insert_supersedes_edge_in_tx", None)
@@ -41,6 +43,10 @@ async def insert_supersedes_edge_or_raise(
         raise SupersedesEdgeRejectedError(
             edge_res.get("error") or "Supersession edge rejected"
         )
+    if mark_age_mirror_pending:
+        mark_fn = getattr(db, "kg_mark_age_mirror_pending_in_tx", None)
+        if inspect.iscoroutinefunction(mark_fn):
+            await mark_fn(conn, new_id, old_id)
 
 
 # PostgreSQL's built-in `english.stop` list (127 words from
@@ -1070,7 +1076,7 @@ class KnowledgeGraphMixin:
         status_updates: Dict[str, Any],
         actor: Optional[str] = None,
         created_by: Optional[str] = None,
-        after_sql_in_tx: Optional[Callable[[Any, Dict[str, Any]], Awaitable[None]]] = None,
+        after_sql_in_tx: Optional[Callable[[Any, Dict[str, Any]], Awaitable[Optional[bool]]]] = None,
     ) -> Dict[str, Any]:
         """Atomically record ``new_id -> old_id`` supersession edge and flip ``old_id`` status in one SQL txn."""
         if not new_id or not old_id:
@@ -1118,7 +1124,11 @@ class KnowledgeGraphMixin:
                         canonical_row = self._row_to_discovery_dict(row)
 
                 if after_sql_in_tx is not None and status_flipped:
-                    await after_sql_in_tx(conn, canonical_row)
+                    mirrored = await after_sql_in_tx(conn, canonical_row)
+                    if mirrored is False:
+                        await self.kg_mark_age_mirror_pending_in_tx(conn, new_id, old_id)
+                    elif mirrored is True:
+                        await self.kg_clear_pending_age_mirror_in_tx(conn, old_id)
 
         return {
             **edge_res,
@@ -1160,6 +1170,7 @@ class KnowledgeGraphMixin:
                 SELECT
                     e.src_id,
                     e.dst_id,
+                    e.metadata,
                     d.status,
                     d.details,
                     d.updated_at,
@@ -1169,7 +1180,81 @@ class KnowledgeGraphMixin:
                 WHERE e.edge_type = 'supersedes'
                 """
             )
-        return [dict(r) for r in rows]
+        out = []
+        for r in rows:
+            item = dict(r)
+            meta = item.get("metadata")
+            if isinstance(meta, str):
+                try:
+                    item["metadata"] = json.loads(meta)
+                except Exception:
+                    item["metadata"] = None
+            out.append(item)
+        return out
+
+    async def kg_mark_age_mirror_pending_in_tx(
+        self,
+        conn,
+        src_id: str,
+        dst_id: str,
+    ) -> None:
+        """Persist shared pending-AGE-repair flag on a SQL supersedes edge."""
+        await conn.execute(
+            """
+            UPDATE knowledge.discovery_edges
+            SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"age_mirror_pending": true}'::jsonb
+            WHERE src_id = $1 AND dst_id = $2 AND edge_type = 'supersedes'
+            """,
+            src_id,
+            dst_id,
+        )
+
+    async def kg_clear_pending_age_mirror_in_tx(
+        self,
+        conn,
+        dst_id: str,
+    ) -> None:
+        """Clear pending-AGE-repair flags on SQL supersedes edges targeting ``dst_id``."""
+        await conn.execute(
+            """
+            UPDATE knowledge.discovery_edges
+            SET metadata = NULLIF(metadata - 'age_mirror_pending', '{}'::jsonb)
+            WHERE dst_id = $1 AND edge_type = 'supersedes' AND metadata ? 'age_mirror_pending'
+            """,
+            dst_id,
+        )
+
+    async def kg_is_age_mirror_pending(self, dst_id: str) -> bool:
+        """Return whether ``dst_id`` has a SQL supersedes edge awaiting AGE repair."""
+        async with self.acquire() as conn:
+            return bool(
+                await conn.fetchval(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM knowledge.discovery_edges
+                        WHERE dst_id = $1
+                          AND edge_type = 'supersedes'
+                          AND COALESCE((metadata->>'age_mirror_pending')::boolean, false)
+                    )
+                    """,
+                    dst_id,
+                )
+            )
+
+    async def kg_has_any_pending_age_mirror(self) -> bool:
+        """Return whether any SQL supersedes edge awaits AGE repair."""
+        async with self.acquire() as conn:
+            return bool(
+                await conn.fetchval(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM knowledge.discovery_edges
+                        WHERE edge_type = 'supersedes'
+                          AND COALESCE((metadata->>'age_mirror_pending')::boolean, false)
+                    )
+                    """
+                )
+            )
 
     async def kg_backfill_supersedes_edges(
         self,

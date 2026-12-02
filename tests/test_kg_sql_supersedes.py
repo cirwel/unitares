@@ -22,6 +22,7 @@ class _FakeSQLConn:
     def __init__(self, discoveries: dict[str, dict]):
         self.discoveries = discoveries
         self.edges: list[tuple[str, str, str, str, float, str | None]] = []
+        self.pending_mirrors: set[tuple[str, str]] = set()
         self.tx_entries = 0
         self.tx_exits = 0
         self.advisory_lock_calls = 0
@@ -36,6 +37,7 @@ class _FakeSQLConn:
         self.tx_entries += 1
         snap_disc = copy.deepcopy(self.discoveries)
         snap_edges = list(self.edges)
+        snap_pending = set(self.pending_mirrors)
         self._tx_depth += 1
         try:
             yield self
@@ -43,6 +45,8 @@ class _FakeSQLConn:
             self.discoveries.clear()
             self.discoveries.update(snap_disc)
             self.edges[:] = snap_edges
+            self.pending_mirrors.clear()
+            self.pending_mirrors.update(snap_pending)
             raise
         finally:
             self._tx_depth -= 1
@@ -71,6 +75,7 @@ class _FakeSQLConn:
                 {
                     "src_id": src,
                     "dst_id": dst,
+                    "metadata": {"age_mirror_pending": True} if (src, dst) in self.pending_mirrors else None,
                     "status": self.discoveries[dst].get("status", "open"),
                     "details": self.discoveries[dst].get("details", ""),
                     "updated_at": self.discoveries[dst].get("updated_at"),
@@ -89,6 +94,11 @@ class _FakeSQLConn:
         return []
 
     async def fetchval(self, sql: str, *args):
+        if "FROM knowledge.discovery_edges" in sql and "age_mirror_pending" in sql:
+            if "WHERE dst_id = $1" in sql:
+                dst_id = args[0]
+                return any(dst == dst_id for _src, dst in self.pending_mirrors)
+            return bool(self.pending_mirrors)
         if "WITH RECURSIVE chain" in sql:
             if self._fetchval_yield:
                 await asyncio.sleep(0)
@@ -151,6 +161,15 @@ class _FakeSQLConn:
                 await self._advisory_lock.acquire()
                 self._advisory_held = True
             return "SELECT 1"
+        if "UPDATE knowledge.discovery_edges" in sql and "age_mirror_pending" in sql:
+            if "'{\"age_mirror_pending\": true}'" in sql:
+                self.pending_mirrors.add((args[0], args[1]))
+            else:
+                dst_id = args[0]
+                self.pending_mirrors = {
+                    (src, dst) for src, dst in self.pending_mirrors if dst != dst_id
+                }
+            return "UPDATE 1"
         if "INSERT INTO knowledge.discovery_edges" in sql:
             src, dst, created_by = args[0], args[1], args[2]
             if not any(e[0] == src and e[1] == dst and e[2] == "supersedes" for e in self.edges):
@@ -778,6 +797,67 @@ async def test_atomic_supersede_preserves_json_string_closure_evidence_and_start
     kg2._get_db = AsyncMock(return_value=db2)
     await kg2._sync_supersedes_from_age()
     assert "old-1" in kg2._stale_age_nodes
+
+
+@pytest.mark.asyncio
+async def test_other_process_and_delayed_startup_recover_from_durable_pending_age_mirror():
+    db = _FakeSQLDB({
+        "old-1": {
+            "agent_id": "a1",
+            "type": "note",
+            "summary": "old summary",
+            "status": "open",
+            "details": "initial",
+            "created_at": None,
+            "updated_at": None,
+        },
+        "new-1": {"agent_id": "a2", "type": "note", "summary": "new", "status": "open", "details": "new"},
+    })
+    # Writer commits SQL supersede while AGE mirror fails -> durable SQL pending flag set.
+    db.graph_available = AsyncMock(return_value=True)
+    db.graph_query = AsyncMock(side_effect=RuntimeError("AGE down"))
+    kg_writer = KnowledgeGraphAGE()
+    kg_writer._get_db = AsyncMock(return_value=db)
+    await kg_writer.supersede_discovery_atomic(
+        new_id="new-1",
+        old_id="old-1",
+        status_updates={"status": "superseded", "details": "initial\n\nSaved notes"},
+    )
+    assert ("new-1", "old-1") in db.conn.pending_mirrors
+
+    # Independent second reader instance (empty in-memory _stale_age_nodes) reads after AGE recovers.
+    kg_reader = KnowledgeGraphAGE()
+    kg_reader._get_db = AsyncMock(return_value=db)
+    assert kg_reader._stale_age_nodes == set()
+    db.graph_query = AsyncMock(
+        return_value=[{"d": {"id": "old-1", "agent_id": "a1", "type": "note", "summary": "old summary", "details": "initial", "status": "open", "tags": "[]"}}]
+    )
+    node = await kg_reader.get_discovery("old-1")
+    assert node is not None
+    assert node.status == "superseded"
+    assert "Saved notes" in node.details
+    assert db.conn.pending_mirrors == set()
+
+    # Restart scenario: load() ran while AGE was down, then AGE recovers before a later read.
+    kg_restarted = KnowledgeGraphAGE()
+    kg_restarted._get_db = AsyncMock(return_value=db)
+    db.graph_available = AsyncMock(return_value=False)
+    await kg_restarted.load()
+    assert kg_restarted._load_sync_pending is True
+
+    db.graph_available = AsyncMock(return_value=True)
+    db.graph_query = AsyncMock(
+        side_effect=[
+            [],  # _sync_supersedes_from_age MATCH
+            [{"d.id": "old-1"}],  # repair SET
+            [],  # repair MERGE SUPERSEDES
+            [{"d": {"id": "old-1", "agent_id": "a1", "type": "note", "summary": "old summary", "details": "initial\n\nSaved notes", "status": "superseded", "tags": "[]"}}],
+        ]
+    )
+    recovered = await kg_restarted.get_discovery("old-1")
+    assert recovered is not None
+    assert kg_restarted._load_sync_pending is False
+    assert kg_restarted._supersedes_synced is True
 
 
 @pytest.mark.asyncio
