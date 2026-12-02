@@ -5101,6 +5101,24 @@ def test_targeted_review_refusal_leaves_sweep_slot_available(repo, monkeypatch, 
     assert rg.capped_review(sweep_args, "o/r", 1, key, head, rounds) == rg.FOLLOWUP_HELD
 
 
+def test_targeted_review_with_diverged_history_leaves_sweep_slot_available(repo, monkeypatch):
+    reviewed_head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "--detach", "master")
+    (repo / "a.txt").write_text("rewritten change\n")
+    _git(repo, "commit", "-qam", "rewritten feature")
+    head = _git(repo, "rev-parse", "HEAD")
+    key = rg.diff_key("master", head)
+    rounds = rg.CodexRounds(1, reviewed_head, [{"body": "[P2] bug"}])
+    _git(repo, "config", "review.verifier", "ollama:m")
+    monkeypatch.setattr(rg, "pr_comments", lambda *args: pytest.fail("looked up prior review evidence"))
+    monkeypatch.setattr(rg, "ask_verifier", lambda *args: pytest.fail("started a verifier"))
+
+    with pytest.raises(SystemExit, match="fix verification must extend the previously reviewed commit"):
+        rg.capped_review(SimpleNamespace(base="master"), "o/r", 1, key, head, rounds)
+    sweep_args = SimpleNamespace(base="master", budget_hold_exit=True)
+    assert rg.capped_review(sweep_args, "o/r", 1, key, head, rounds) == rg.FOLLOWUP_HELD
+
+
 def test_disposed_targeted_findings_without_full_source_cannot_pass():
     fix=full_record('k','FINDINGS',1,True,'codex',scope='fix',from_head='c'*40,from_key='old')
     assert rg.latest_matching([_comment(fix,text='1. rebutted: checked')],'k').status()[0] != 'success'

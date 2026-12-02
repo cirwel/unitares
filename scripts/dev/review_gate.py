@@ -4453,8 +4453,14 @@ def capped_review(args, repo: str, pr: int, key: str, head: str, rounds: CodexRo
         return hold_exit
     reviewed_base_oid = git("rev-parse", args.base).strip()
     rec = Record(key, "CLEAN", 0, False, f"fix-verify:{verifier}")
-    stamp_record(rec, reviewed_base_oid, "fix", "pending targeted review",
-                 argparse.Namespace(reviewed_from=last, fixes_only=True), head=head, base_oid=reviewed_base_oid)
+    try:
+        stamp_record(rec, reviewed_base_oid, "fix", "pending targeted review",
+                     argparse.Namespace(reviewed_from=last, fixes_only=True), head=head, base_oid=reviewed_base_oid)
+    except SystemExit as exc:
+        if hold_exit == UNREVIEWED:
+            raise
+        print(f"[review] UNREVIEWED: {exc}. No verifier calls spent. Request a full pass with --fresh.")
+        return hold_exit
     comments = pr_comments(repo, pr)
     if not targeted_coverage_valid(repo, pr, rec, comments):
         print("[review] UNREVIEWED: prior full source unavailable; no verifier calls spent. "
