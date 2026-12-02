@@ -2154,11 +2154,12 @@ def key_review_coverage(
         if rec.disposed and not dispositions_complete(body, rec.findings):
             rec.disposed = False
         if rec.verdict == "FINDINGS" and not rec.disposed:
-            blocked_revs.add(rec.reviewer)
             if fam := record_family(rec):
                 blocked_fams.add(fam)
                 if rec.full():
                     completed.add(fam)
+            else:
+                blocked_revs.add(rec.reviewer)
             if rec.scope == "fix" and followup_objects_valid(rec):
                 for source in followup_sources(rec, comments, native):
                     if sfam := record_family(source):
@@ -2167,13 +2168,17 @@ def key_review_coverage(
         elif rec.verdict == "CLEAN" and not rec.disposed:
             is_followup = rec.scope == "fix" or rec.reviewer.startswith("fix-verify:")
             if rec.full() or (is_followup and not sensitive):
-                blocked_revs.add(rec.reviewer)
+                if fam := record_family(rec):
+                    blocked_fams.add(fam)
+                else:
+                    blocked_revs.add(rec.reviewer)
     for rec in native:
         if rec.key == key and rec.scope == "full" and rec.head and rec.verdict in {"CLEAN", "FINDINGS"}:
-            blocked_revs.add(rec.reviewer)
             if nfam := record_family(rec):
                 completed.add(nfam)
                 blocked_fams.add(nfam)
+            else:
+                blocked_revs.add(rec.reviewer)
     completed.discard(None)
     blocked_fams.discard(None)
     return completed, blocked_fams, blocked_revs
@@ -3958,7 +3963,7 @@ def cmd_review(args) -> int:
                         )
                     )
                     if (req_fam and author_ok and resumable_allows and req_fam not in blocked_fams
-                            and reviewer not in blocked_revs
+                            and (reviewer == "antigravity" or reviewer not in blocked_revs)
                             and len(ind_done_or_inflight) < 2 and not waived):
                         existing = None
                         running_unrun_family = True
@@ -3974,7 +3979,7 @@ def cmd_review(args) -> int:
                             why = (f"{req_fam} is a PR author family and {existing.reviewer} has unresolved findings"
                                    if open_existing else
                                    f"{req_fam} is a PR author family; pass --fresh to force a run")
-                        elif open_existing and (reviewer in blocked_revs or (req_fam and req_fam in blocked_fams)):
+                        elif open_existing and ((reviewer != "antigravity" and reviewer in blocked_revs) or (req_fam and req_fam in blocked_fams)):
                             why = "unresolved findings must be fixed or disposed before re-running this reviewer family"
                         elif waived:
                             why = "second family is already waived on this diff; pass --fresh to force a run"

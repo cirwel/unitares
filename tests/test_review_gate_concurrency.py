@@ -1796,3 +1796,84 @@ def test_cross_family_antigravity_lanes_do_not_cross_join(repo, monkeypatch, cap
     capsys.readouterr()
 
 
+def test_antigravity_open_findings_block_by_family_not_reviewer_name(repo, monkeypatch, capsys):
+    head = _git(repo, "rev-parse", "HEAD")
+    base = _git(repo, "rev-parse", "master")
+    key = rg.diff_key(base, head)
+
+    agy_google_finding = _full_rec(
+        key, "FINDINGS", 1, False, "antigravity",
+        model="gemini-4-carbon-high", head=head, base=base, review_id="r-agy-google",
+    )
+    comments = [
+        _app_comment(
+            agy_google_finding,
+            text="[P1] a.txt:1 google agy finding.\nVERDICT: FINDINGS(1)",
+            url="https://github.com/o/r/pull/92#issuecomment-1",
+            created_at="2026-12-01T00:00:01Z",
+        ),
+    ]
+
+    completed, blocked_fams, blocked_revs = rg.key_review_coverage(comments, key, sensitive=True)
+    assert completed == {"google"}
+    assert blocked_fams == {"google"}
+    assert blocked_revs == set()
+
+    monkeypatch.setattr(rg, "_resolve", lambda a: (92, "o/r", key, "codex/feature"))
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: ["a.txt"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda *a: ["a.txt"])
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"openai"})
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: list(comments))
+
+    active_model = ["gemini-4-carbon-high"]
+    monkeypatch.setattr(rg, "agy_model_name", lambda: active_model[0])
+
+    ran: list[str] = []
+
+    def fake_review_with_fallback(args, pr, k, reviewer):
+        ran.append(active_model[0])
+        rec = _full_rec(
+            key, "CLEAN", 0, False, reviewer,
+            model=active_model[0], head=head, base=base, review_id="r-agy-anth",
+        )
+        comments.append(
+            _app_comment(
+                rec,
+                text="All good from anthropic lane.\nVERDICT: CLEAN",
+                url="https://github.com/o/r/pull/92#issuecomment-2",
+                created_at="2026-12-01T00:00:02Z",
+            )
+        )
+        args.completed_by = reviewer
+        args.completed_model = active_model[0]
+        return 0
+
+    monkeypatch.setattr(rg, "review_with_fallback", fake_review_with_fallback)
+
+    # Same family (google) still blocks on its open findings even with --fresh.
+    rc_same = rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=True, full=False, reviewer="antigravity"))
+    out_same = capsys.readouterr().out
+    assert rc_same == 1
+    assert ran == []
+    assert "unresolved findings must be fixed or disposed before re-running this reviewer family" in out_same
+
+    # Distinct unrun family (anthropic) via antigravity is NOT blocked by reviewer name and runs.
+    active_model[0] = "claude-opus-5-5-high"
+    rc_other = rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=True, full=False, reviewer="antigravity"))
+    out_other = capsys.readouterr().out
+    assert rc_other == 1
+    assert ran == ["claude-opus-5-5-high"]
+    assert rg.passing_families(comments, key) == {"anthropic"}
+    assert rg.latest_matching(comments, key).review_id == "r-agy-google"
+    assert "1 finding(s) need fixes or dispositions" in out_other
+
+    # Repeating the now-recorded anthropic lane on this key skips instead of rerunning.
+    ran.clear()
+    rc_repeat = rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=False, full=False, reviewer="antigravity"))
+    out_repeat = capsys.readouterr().out
+    assert rc_repeat == 1
+    assert ran == []
+    assert "NOT RUN: --reviewer antigravity skipped" in out_repeat
+
+
+
