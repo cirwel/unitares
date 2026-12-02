@@ -1,24 +1,40 @@
 -- Backfill existing Apache AGE SUPERSEDES edges into canonical SQL
 -- knowledge.discovery_edges without mutating historical discovery statuses.
+-- Note: apply_migrations.py invokes `psql -X -f` without host environment
+-- variables, so deployments overriding DB_AGE_GRAPH alongside governance_graph
+-- or multiple AGE graphs should run:
+--   python3 scripts/diagnostics/reconcile_supersedes_edges.py --apply --graph "$DB_AGE_GRAPH"
 BEGIN;
 
 DO $$
 DECLARE
     v_graph TEXT;
+    v_graph_count INTEGER := 0;
 BEGIN
-    SELECT t_sup.table_schema
-    INTO v_graph
-    FROM information_schema.tables t_sup
-    JOIN information_schema.tables t_disc
-      ON t_disc.table_schema = t_sup.table_schema
-     AND t_disc.table_name = 'Discovery'
-    WHERE t_sup.table_name = 'SUPERSEDES'
-      AND (
-          NULLIF(current_setting('app.age_graph', true), '') IS NULL
-          OR t_sup.table_schema = current_setting('app.age_graph', true)
-      )
-    ORDER BY (t_sup.table_schema = 'governance_graph') DESC, t_sup.table_schema ASC
-    LIMIT 1;
+    IF to_regclass('governance_graph."SUPERSEDES"') IS NOT NULL
+       AND to_regclass('governance_graph."Discovery"') IS NOT NULL THEN
+        v_graph := 'governance_graph';
+    ELSE
+        SELECT COUNT(DISTINCT t_sup.table_schema)
+        INTO v_graph_count
+        FROM information_schema.tables t_sup
+        JOIN information_schema.tables t_disc
+          ON t_disc.table_schema = t_sup.table_schema
+         AND t_disc.table_name = 'Discovery'
+        WHERE t_sup.table_name = 'SUPERSEDES';
+
+        IF v_graph_count = 1 THEN
+            SELECT DISTINCT t_sup.table_schema
+            INTO v_graph
+            FROM information_schema.tables t_sup
+            JOIN information_schema.tables t_disc
+              ON t_disc.table_schema = t_sup.table_schema
+             AND t_disc.table_name = 'Discovery'
+            WHERE t_sup.table_name = 'SUPERSEDES';
+        ELSIF v_graph_count > 1 THEN
+            RAISE NOTICE 'Multiple AGE graphs found (%); skipping automatic migration 086 backfill. Run reconcile_supersedes_edges.py --apply --graph "$DB_AGE_GRAPH".', v_graph_count;
+        END IF;
+    END IF;
 
     IF v_graph IS NOT NULL THEN
         EXECUTE format($q$

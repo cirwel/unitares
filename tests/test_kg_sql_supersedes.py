@@ -960,8 +960,10 @@ async def test_startup_repair_retains_pending_and_stale_when_one_of_two_edges_mi
         if "SET d." in cypher:
             return [{"d.id": "old-1"}]
         if "MERGE" in cypher and "SUPERSEDES" in cypher:
-            # new-1 lacks an AGE vertex -> empty MATCH; new-2 succeeds.
+            # Both AGE vertices exist, but MERGE for new-1 returns [] -> unconfirmed.
             return [] if params.get("new_id") == "new-1" else [{"r": "ok"}]
+        if "RETURN new_d.id" in cypher:
+            return [{"new_d.id": params.get("new_id")}]
         return []
 
     db.graph_query = _partial_age_repair
@@ -1407,3 +1409,26 @@ def test_reconcile_supersedes_validated_graph_name(monkeypatch):
 
     with pytest.raises(ValueError, match="Invalid AGE graph identifier"):
         mod._validated_graph_name("bad-name; DROP SCHEMA")
+
+
+@pytest.mark.asyncio
+async def test_supersede_discovery_atomic_sql_only_orphan_does_not_stick_pending():
+    db = _FakeSQLDB({
+        "old-1": {"agent_id": "a1", "status": "open", "details": "sql orphan"},
+        "new-1": {"agent_id": "a2", "status": "open", "details": "replacement"},
+    })
+    db.graph_available = AsyncMock(return_value=True)
+    # Neither vertex exists in AGE -> SET, vertex check, MERGE, and endpoint check all return [].
+    db.graph_query = AsyncMock(return_value=[])
+
+    kg = KnowledgeGraphAGE()
+    kg._get_db = AsyncMock(return_value=db)
+    res = await kg.supersede_discovery_atomic(
+        new_id="new-1",
+        old_id="old-1",
+        status_updates={"status": "superseded"},
+    )
+    assert res["success"] is True
+    assert [(e[0], e[1]) for e in db.conn.edges] == [("new-1", "old-1")]
+    assert db.conn.pending_mirrors == set()
+    assert "old-1" not in kg._stale_age_nodes

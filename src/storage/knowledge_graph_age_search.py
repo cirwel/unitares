@@ -2111,15 +2111,9 @@ class KnowledgeGraphAGESearchMixin:
                         # An empty MERGE without an exception normally means an
                         # endpoint lacks an AGE vertex (SQL-only orphan). Only mark
                         # pending when both vertices exist in AGE yet MERGE failed.
-                        both_exist_cypher = """
-                            MATCH (new_d:Discovery {id: ${new_id}})
-                            MATCH (old_d:Discovery {id: ${old_id}})
-                            RETURN new_d.id
-                        """
-                        both_res = await db.graph_query(
-                            both_exist_cypher, {"new_id": new_id, "old_id": old_id}
+                        mirror_failed = await self._both_age_vertices_exist(
+                            db, new_id, old_id
                         )
-                        mirror_failed = bool(both_res)
                 else:
                     mirror_failed = True
             except Exception as e:
@@ -2179,6 +2173,24 @@ class KnowledgeGraphAGESearchMixin:
         if stale is not None:
             stale.discard(discovery_id)
 
+    async def _both_age_vertices_exist(
+        self,
+        db: Any,
+        new_id: str,
+        old_id: str,
+        *,
+        conn: Any = None,
+    ) -> bool:
+        """Return True when both endpoint Discovery vertices exist in AGE."""
+        cypher = """
+            MATCH (new_d:Discovery {id: ${new_id}})
+            MATCH (old_d:Discovery {id: ${old_id}})
+            RETURN new_d.id
+        """
+        kwargs = {"conn": conn} if conn is not None else {}
+        res = await db.graph_query(cypher, {"new_id": new_id, "old_id": old_id}, **kwargs)
+        return bool(res)
+
     async def _mirror_age_discovery_fields(
         self,
         db: Any,
@@ -2186,8 +2198,13 @@ class KnowledgeGraphAGESearchMixin:
         fields: Dict[str, Any],
         *,
         conn: Any = None,
-    ) -> None:
-        """Mirror all canonical discovery fields (and tag edges) to an AGE vertex."""
+    ) -> bool:
+        """Mirror all canonical discovery fields (and tag edges) to an AGE vertex.
+
+        Returns ``True`` when the vertex update confirmed or the discovery has
+        no AGE vertex (SQL-only orphan), and ``False`` only when the vertex
+        exists in AGE yet the ``SET`` query returned no rows.
+        """
         import json
         from src.knowledge_graph import closure_evidence_from_stored, closure_evidence_to_json
 
@@ -2220,7 +2237,15 @@ class KnowledgeGraphAGESearchMixin:
         if set_parts:
             query = f"MATCH (d:Discovery {{id: ${{discovery_id}}}}) SET {', '.join(set_parts)} RETURN d.id"
             res = await db.graph_query(query, params, **kwargs)
-            vertex_updated = bool(res)
+            if res:
+                vertex_updated = True
+            else:
+                exists_res = await db.graph_query(
+                    "MATCH (d:Discovery {id: ${discovery_id}}) RETURN d.id",
+                    {"discovery_id": discovery_id},
+                    **kwargs,
+                )
+                vertex_updated = not bool(exists_res)
 
         if tag_list is not None:
             sync_tags = getattr(self, "_sync_age_tag_edges", None)
@@ -2242,8 +2267,9 @@ class KnowledgeGraphAGESearchMixin:
     ) -> bool:
         """Mirror canonical vertex fields + all SQL supersedes edges targeting ``dst_id``.
 
-        Returns ``True`` only when the target vertex update AND every incoming
-        ``SUPERSEDES`` edge ``MERGE`` returned non-empty AGE confirmation rows.
+        Returns ``True`` when every existing AGE vertex/edge update confirmed
+        (treating absent AGE vertices as SQL-only orphans), and ``False`` when
+        an existing vertex or endpoint pair failed to confirm.
         """
         fields_ok = await self._mirror_age_discovery_fields(
             db, dst_id, fields, conn=tx_conn
@@ -2263,7 +2289,9 @@ class KnowledgeGraphAGESearchMixin:
         for src_id in edge_sources:
             cypher, edge_params = create_supersedes_edge(src_id, dst_id)
             edge_res = await db.graph_query(cypher, edge_params, **kwargs)
-            if not edge_res:
+            if not edge_res and await self._both_age_vertices_exist(
+                db, src_id, dst_id, conn=tx_conn
+            ):
                 edges_ok = False
         return bool(fields_ok and edges_ok)
 
