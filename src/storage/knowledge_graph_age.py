@@ -1055,6 +1055,12 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                 async with db.transaction() as conn:
                     if updates.get("superseded_by"):
                         await acquire_supersedes_advisory_lock(conn)
+                    # Always acquire the SQL discovery row lock before locking the AGE vertex
+                    # so ordinary updates and atomic supersessions share one strict lock order:
+                    # advisory_lock -> knowledge.discoveries row -> AGE Discovery vertex.
+                    lock_fn = getattr(db, "kg_lock_discovery_in_tx", None)
+                    if inspect.iscoroutinefunction(lock_fn):
+                        await lock_fn(conn, discovery_id)
                     result = await db.graph_query(cypher, params, conn=conn)
                     if not result:
                         # A genuinely empty result set: the Cypher MATCH found

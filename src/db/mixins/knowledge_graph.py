@@ -641,6 +641,17 @@ class KnowledgeGraphMixin:
         """Get and row-lock a discovery inside an existing transaction."""
         return await self._fetch_discovery_dict(conn, discovery_id, for_update=True)
 
+    async def kg_lock_discovery_in_tx(
+        self,
+        conn,
+        discovery_id: str,
+    ) -> Optional[str]:
+        """Acquire the SQL row lock for ``discovery_id`` inside ``conn``'s transaction."""
+        return await conn.fetchval(
+            "SELECT id FROM knowledge.discoveries WHERE id = $1 FOR UPDATE",
+            discovery_id,
+        )
+
     async def kg_get_supersedes_sources_in_tx(
         self,
         conn,

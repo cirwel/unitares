@@ -534,25 +534,200 @@ async def test_rejected_superseded_by_rolls_back_status_on_postgres_and_age():
 
 @pytest.mark.asyncio
 async def test_concurrent_supersede_requests_serialize_and_reject_cycle():
-    db = _FakeSQLDB({
-        "a": {"agent_id": "u1", "status": "open"},
-        "b": {"agent_id": "u2", "status": "open"},
-    })
-    db.conn._fetchval_yield = True
+    class _SharedStore:
+        def __init__(self):
+            self.discoveries = {
+                "a": {"agent_id": "u1", "type": "note", "summary": "a", "status": "open"},
+                "b": {"agent_id": "u2", "type": "note", "summary": "b", "status": "open"},
+            }
+            self.edges: list[tuple[str, str, str, str, float, str | None]] = []
+            self.advisory_lock = asyncio.Lock()
+            self.advisory_lock_calls = 0
 
+    class _PoolTxConn:
+        def __init__(self, store: _SharedStore, after_cycle_check):
+            self.store = store
+            self.after_cycle_check = after_cycle_check
+            self._tx_depth = 0
+            self._held = False
+            self._staged_edges: list[tuple[str, str, str, str, float, str | None]] = []
+            self._staged_status: dict[str, str] = {}
+
+        @asynccontextmanager
+        async def transaction(self):
+            self._tx_depth += 1
+            try:
+                yield self
+                if self._tx_depth == 1:
+                    for edge in self._staged_edges:
+                        if not any(
+                            e[0] == edge[0] and e[1] == edge[1] and e[2] == edge[2]
+                            for e in self.store.edges
+                        ):
+                            self.store.edges.append(edge)
+                    for did, st in self._staged_status.items():
+                        self.store.discoveries[did]["status"] = st
+                    self._staged_edges.clear()
+                    self._staged_status.clear()
+            except BaseException:
+                if self._tx_depth == 1:
+                    self._staged_edges.clear()
+                    self._staged_status.clear()
+                raise
+            finally:
+                self._tx_depth -= 1
+                if self._tx_depth == 0 and self._held:
+                    self._held = False
+                    self.store.advisory_lock.release()
+
+        async def fetch(self, sql: str, *args):
+            if "FROM knowledge.discoveries" in sql and "ANY($1::text[])" in sql:
+                ids = set(args[0])
+                return [
+                    {"id": did, "agent_id": row["agent_id"]}
+                    for did, row in self.store.discoveries.items()
+                    if did in ids
+                ]
+            return []
+
+        async def fetchval(self, sql: str, *args):
+            if "WITH RECURSIVE chain" in sql:
+                start_id, target_id = args[0], args[1]
+                # Read only committed edges (READ COMMITTED snapshot before insert).
+                committed = list(self.store.edges)
+                visited: set[str] = set()
+                stack = [start_id]
+                found = None
+                while stack:
+                    cur = stack.pop()
+                    if cur in visited:
+                        continue
+                    visited.add(cur)
+                    for src, dst, etype, *_ in committed:
+                        if etype == "supersedes" and src == cur:
+                            if dst == target_id:
+                                found = 1
+                                break
+                            stack.append(dst)
+                    if found:
+                        break
+                await self.after_cycle_check()
+                return found
+            return None
+
+        async def fetchrow(self, sql: str, *args):
+            if "UPDATE knowledge.discoveries" in sql:
+                did = args[0]
+                if did not in self.store.discoveries:
+                    return None
+                row = dict(self.store.discoveries[did])
+                if len(args) > 1:
+                    self._staged_status[did] = args[1]
+                    row["status"] = args[1]
+                return {"id": did, **row}
+            return None
+
+        async def execute(self, sql: str, *args):
+            if "pg_advisory_xact_lock" in sql:
+                self.store.advisory_lock_calls += 1
+                if not self._held:
+                    await self.store.advisory_lock.acquire()
+                    self._held = True
+                return "SELECT 1"
+            if "INSERT INTO knowledge.discovery_edges" in sql:
+                src, dst, created_by = args[0], args[1], args[2]
+                self._staged_edges.append(
+                    (src, dst, "supersedes", "supersedes", 1.0, created_by)
+                )
+                return "INSERT 0 1"
+            return "OK"
+
+    class _PoolDB(KnowledgeGraphMixin):
+        def __init__(self, after_cycle_check):
+            self.store = _SharedStore()
+            self._after_cycle_check = after_cycle_check
+
+        @asynccontextmanager
+        async def acquire(self):
+            yield _PoolTxConn(self.store, self._after_cycle_check)
+
+    # First, prove the interleaving produces a cycle when the advisory lock is bypassed.
+    barrier = asyncio.Barrier(2)
+
+    async def _wait_barrier():
+        try:
+            await asyncio.wait_for(barrier.wait(), timeout=0.05)
+        except (TimeoutError, asyncio.BrokenBarrierError):
+            pass
+
+    unlocked_db = _PoolDB(_wait_barrier)
+    with patch("src.db.mixins.knowledge_graph.acquire_supersedes_advisory_lock", AsyncMock()):
+        u_ab, u_ba = await asyncio.gather(
+            unlocked_db.kg_supersede_with_status("a", "b", status_updates={"status": "superseded"}),
+            unlocked_db.kg_supersede_with_status("b", "a", status_updates={"status": "superseded"}),
+        )
+    assert u_ab["success"] is True and u_ba["success"] is True
+    assert len(unlocked_db.store.edges) == 2  # cycle created without serialization
+
+    # Now run the exact same concurrent race with the advisory lock enabled.
+    barrier2 = asyncio.Barrier(2)
+
+    async def _wait_barrier_locked():
+        try:
+            await asyncio.wait_for(barrier2.wait(), timeout=0.05)
+        except (TimeoutError, asyncio.BrokenBarrierError):
+            pass
+
+    locked_db = _PoolDB(_wait_barrier_locked)
     res_ab, res_ba = await asyncio.gather(
-        db.kg_supersede_with_status("a", "b", status_updates={"status": "superseded"}),
-        db.kg_supersede_with_status("b", "a", status_updates={"status": "superseded"}),
+        locked_db.kg_supersede_with_status("a", "b", status_updates={"status": "superseded"}),
+        locked_db.kg_supersede_with_status("b", "a", status_updates={"status": "superseded"}),
     )
 
-    assert db.conn.advisory_lock_calls == 2
+    assert locked_db.store.advisory_lock_calls == 2
     assert sorted([res_ab["success"], res_ba["success"]]) == [False, True]
-    assert len(db.conn.edges) == 1
+    assert len(locked_db.store.edges) == 1
     winner = res_ab if res_ab["success"] else res_ba
     loser = res_ba if res_ab["success"] else res_ab
     assert "cycle" in loser["error"].lower()
-    assert db.conn.discoveries[winner["old_id"]]["status"] == "superseded"
-    assert db.conn.discoveries[winner["new_id"]]["status"] == "open"
+    assert locked_db.store.discoveries[winner["old_id"]]["status"] == "superseded"
+    assert locked_db.store.discoveries[winner["new_id"]]["status"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_age_update_discovery_acquires_sql_lock_before_cypher_vertex():
+    db = _FakeSQLDB({
+        "d1": {"agent_id": "a1", "type": "note", "summary": "s", "status": "open"},
+    })
+    db.graph_available = AsyncMock(return_value=True)
+    events = []
+
+    orig_fetchval = db.conn.fetchval
+
+    async def _track_fetchval(sql, *args):
+        if "SELECT id FROM knowledge.discoveries WHERE id = $1 FOR UPDATE" in sql:
+            events.append("sql_for_update")
+            return args[0]
+        return await orig_fetchval(sql, *args)
+
+    async def _track_graph_query(cypher, params, **kwargs):
+        if "SET " in cypher:
+            events.append("age_cypher")
+            return [{"d.id": "d1"}]
+        return []
+
+    db.conn.fetchval = _track_fetchval
+    db.graph_query = _track_graph_query
+
+    kg = KnowledgeGraphAGE()
+    kg._get_db = AsyncMock(return_value=db)
+    with (
+        patch.object(kg, "_sync_discovery_tags", AsyncMock()),
+        patch("src.knowledge_notices.set_notice_actor", AsyncMock()),
+    ):
+        assert await kg.update_discovery("d1", {"status": "closed"}) is True
+
+    assert events[:2] == ["sql_for_update", "age_cypher"]
 
 
 @pytest.mark.asyncio
