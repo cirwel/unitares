@@ -394,9 +394,9 @@ def _create_session_wrapper(
         # key is always present here; the filter below then drops the None.
         # An omitted id therefore reaches dispatch absent, and derive_session_key
         # resolves the call from transport signals (steps 3-7): a client-sent
-        # Mcp-Session-Id, an X-Session-ID header, the OAuth client id and an
-        # X-Client-Id header are caller_asserted; only the fingerprint pin is
-        # server_inferred.
+        # Mcp-Session-Id, an X-Session-ID header and an X-Client-Id header are
+        # caller_asserted; an OAuth client id, the IP/UA fingerprint and an
+        # onboard pin are server_inferred.
         # Only direct wrapper calls (tests) reach an injection. The nested
         # use_tool path (tool_registration._invoke_mcp_nested_tool) enters the
         # target through get_tool_wrapper, not this wrapper, and injects

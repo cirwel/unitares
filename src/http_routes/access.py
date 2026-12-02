@@ -1175,11 +1175,19 @@ async def _resolve_http_bound_agent(
     # not retarget a valid outer call either.
     from src.mcp_handlers.middleware.params_step import (
         EXPLICIT_TARGET_CALLS,
+        SELF_RESOLVING_IDENTITY_CALLS,
         unwrapped_view,
     )
 
     unnamed_destructive = any(
         EXPLICIT_TARGET_CALLS.matches(tool_name, call) and not call.get("agent_id")
+        for call in (
+            unwrapped_view(arguments, depth)
+            for depth in range(_DISPATCH_UNWRAP_DEPTH + 1)
+        )
+    )
+    unnamed_self_resolving = any(
+        SELF_RESOLVING_IDENTITY_CALLS.matches(tool_name, call) and not call.get("agent_id")
         for call in (
             unwrapped_view(arguments, depth)
             for depth in range(_DISPATCH_UNWRAP_DEPTH + 1)
@@ -1210,7 +1218,7 @@ async def _resolve_http_bound_agent(
             if view.get("action") or view.get("op")
         )
     )
-    if unnamed_destructive or unnamed_browsable:
+    if unnamed_destructive or unnamed_browsable or unnamed_self_resolving:
         try:
             return await _resolve_http_bound_caller(arguments, signals, tool_name)
         finally:
