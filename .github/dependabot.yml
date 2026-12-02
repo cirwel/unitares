@@ -1,6 +1,8 @@
 version: 2
 updates:
   - package-ecosystem: "pip"
+    # The root job also reads the requirements/ folder, so one directory covers
+    # pyproject.toml, constraints.txt and requirements/*.txt together.
     directory: "/"
     schedule:
       interval: "weekly"
@@ -25,7 +27,7 @@ updates:
         update-types:
           - "minor"
           - "patch"
-      # sentence-transformers left the `full` extra and requirements-full.txt;
+      # sentence-transformers left the `full` extra and requirements/full.txt;
       # it is opt-in via the `embeddings` extra, so a bump is not a runtime-dep
       # bump and should not be labelled as one.
       optional-embeddings:
@@ -52,11 +54,17 @@ updates:
     # Root compose/Dockerfile, the AGE+pgvector image and the lease plane:
     # every Dockerfile publish-container.yml releases. Their digest-pinned base
     # images get bump PRs instead of silently floating; the Docker Quickstart
-    # workflow validates each bump end to end before merge.
+    # workflow validates each bump end to end before merge. docker/glama holds
+    # the independent Glama image, which the Glama Bundle workflow validates;
+    # its proxy-test image builds FROM the local unitares-glama tag, which no
+    # registry serves, so that dependency is ignored.
     directories:
       - "/"
       - "/db/postgres"
       - "/elixir/lease_plane"
+      - "/docker/glama"
+    ignore:
+      - dependency-name: "unitares-glama"
     schedule:
       interval: "weekly"
       day: "monday"

@@ -9,7 +9,7 @@ The runtime declarations must agree, and the CI matrix must exercise them:
 * ``# production-python: X.Y`` in constraints.txt is the operator's declaration
   of the interpreter production runs. It moves only with a deploy, the same
   rule as the pins in that file.
-* the Dockerfile and Dockerfile.glama base images (``FROM python:X.Y-…``)
+* the Dockerfile and docker/glama/Dockerfile base images (``FROM python:X.Y-…``)
   declare the container interpreters; both must equal the marker, so a
   base-image bump cannot drift away from the declaration.
 * the hosted Glama build spec (``docker/glama/build-spec.json``) declares its
@@ -51,7 +51,7 @@ PYPROJECT_PATH = PROJECT_ROOT / "pyproject.toml"
 CONSTRAINTS_PATH = PROJECT_ROOT / "constraints.txt"
 TEST_WORKFLOW_PATH = PROJECT_ROOT / ".github" / "workflows" / "tests.yml"
 DOCKERFILE_PATH = PROJECT_ROOT / "Dockerfile"
-GLAMA_DOCKERFILE_PATH = PROJECT_ROOT / "Dockerfile.glama"
+GLAMA_DOCKERFILE_PATH = PROJECT_ROOT / "docker" / "glama" / "Dockerfile"
 GLAMA_BUILD_SPEC_PATH = PROJECT_ROOT / "docker" / "glama" / "build-spec.json"
 OPS_TEMPLATES_DIR = PROJECT_ROOT / "scripts" / "ops"
 
@@ -106,14 +106,24 @@ def _read_production_python() -> Version:
     return _parse_version_tuple(matches[0])
 
 
+def _image_label(path: Path) -> str:
+    """Name an image by its repo path: two images may share the name Dockerfile."""
+    if path == GLAMA_DOCKERFILE_PATH:
+        return "docker/glama/Dockerfile"
+    if path == DOCKERFILE_PATH:
+        return "Dockerfile"
+    return path.name
+
+
 def _read_python_base_image(path: Path) -> Version:
     """Read every Python FROM line in one image; all stages must agree."""
+    label = _image_label(path)
     found = {_parse_version_tuple(m) for m in DOCKER_FROM_RE.findall(path.read_text())}
     if not found:
-        raise ContractError(f"{path.name} has no 'FROM python:X.Y…' line")
+        raise ContractError(f"{label} has no 'FROM python:X.Y…' line")
     if len(found) > 1:
         raise ContractError(
-            f"{path.name} names more than one python base image: "
+            f"{label} names more than one python base image: "
             f"{sorted(_render(v) for v in found)}"
         )
     return found.pop()
@@ -199,8 +209,8 @@ def main() -> int:
         required_min = _read_requires_python()
         production = _read_production_python()
         dockerfiles = {
-            DOCKERFILE_PATH.name: _read_dockerfile_python(),
-            GLAMA_DOCKERFILE_PATH.name: _read_python_base_image(GLAMA_DOCKERFILE_PATH),
+            _image_label(DOCKERFILE_PATH): _read_dockerfile_python(),
+            _image_label(GLAMA_DOCKERFILE_PATH): _read_python_base_image(GLAMA_DOCKERFILE_PATH),
         }
         glama_build_python = _read_glama_build_spec_python()
         templates = _read_template_pythons()
