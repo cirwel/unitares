@@ -1525,6 +1525,28 @@ def test_a_commit_coauthor_cannot_establish_unknown_pr_authorship():
     assert rg.pr_author_families({"headRefName": "topic/fix"}, {"anthropic"}) == set()
 
 
+def test_local_author_lookup_fetches_missing_pr_objects(monkeypatch):
+    base, head = "b" * 40, "a" * 40
+    monkeypatch.setattr(rg, "gh_json", lambda *args: {
+        "body": _signed("gemini-4-carbon-high"), "base": {"sha": base}, "head": {"sha": head},
+    })
+    fetched = []
+
+    def git(*args):
+        if args[0] == "rev-list":
+            raise SystemExit("missing base commit")
+        if args[0] == "fetch":
+            fetched.append(args)
+        if args[0] == "-c":
+            assert args[-2] == f"{base}..{head}"
+            return "Fix fixture\0t@example.invalid\0Claude <noreply@anthropic.com>\0"
+        return ""
+
+    monkeypatch.setattr(rg, "git", git)
+    assert rg.pr_authors_or_unknown("o/r", 1) == {"google", "anthropic"}
+    assert fetched == [("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", base, head)]
+
+
 def test_sweep_routes_a_claude_pr_from_agy_away_from_claude(monkeypatch, tmp_path):
     calls = _author_sweep(monkeypatch, tmp_path, "agy/x", ["claude", "codex", "antigravity"],
                           body=_signed("claude-opus-5-5"))
@@ -1536,6 +1558,15 @@ def test_sweep_excludes_a_commit_coauthor_without_a_pr_signature(monkeypatch, tm
                           body=_signed("gemini-4-carbon-high"),
                           commit_log="Fix fixture\0t@example.invalid\0Claude <noreply@anthropic.com>\0")
     assert len(calls) == 1 and calls[0][1]["env"]["UNITARES_REVIEWER"] == "codex"
+
+
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_sweep_holds_only_sensitive_review_if_commit_provenance_is_unreadable(monkeypatch, tmp_path, sensitive):
+    monkeypatch.setattr(rg, "changed_paths", lambda *args: ["a.txt"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda *args: ["a.txt"] if sensitive else [])
+    calls = _author_sweep(monkeypatch, tmp_path, "gemini/fix", ["claude"],
+                          body=_signed("gemini-4-carbon-high"), commit_log="incomplete provenance")
+    assert len(calls) == (0 if sensitive else 1)
 
 
 def test_sweep_excludes_every_family_that_signed(monkeypatch, tmp_path):

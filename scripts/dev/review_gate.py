@@ -2354,8 +2354,7 @@ def waiver_refusal(changed: list[str] | None, sensitive: list[str], families: se
     if not families:
         return "no family has passed this diff yet; a waiver replaces the second review, never the first"
     if not authors:
-        return ("the PR's author families are unknown (no provenance signature or branch prefix); "
-                "a waiver needs a passing family provably outside them")
+        return f"the PR's author families are unknown ({_UNKNOWN_AUTHORS_GUIDANCE})"
     if not set(families) - set(authors):
         return (f"no family outside the authors ({', '.join(sorted(authors))}) has passed this diff; "
                 "a waiver keeps one independent review, never a self-review")
@@ -5323,12 +5322,18 @@ def commit_author_families(base: str, head: str) -> set[str]:
 
 
 def pr_authors_or_unknown(repo: str, pr: int) -> set[str]:
-    """The author families of PR ``pr``, or an empty set when the PR cannot be
-    read; empty refuses every waiver (fails closed)."""
+    """Read authorship at GitHub's current base and head, fetching missing objects."""
     try:
         info = gh_json("api", f"repos/{repo}/pulls/{pr}")
-        return pr_author_families(info, commit_author_families(info["base"]["sha"], info["head"]["sha"]))
+        base, head = info["base"]["sha"], info["head"]["sha"]
+        try:
+            git("rev-list", "--no-walk", f"{base}^{{commit}}", f"{head}^{{commit}}", "--")
+        except SystemExit:
+            git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", base, head)
+        return pr_author_families(info, commit_author_families(base, head))
     except (SystemExit, Exception):  # noqa: BLE001 - unreadable means unknown
+        print(f"[review] PR #{pr}: could not verify author families from current PR metadata or commits.",
+              file=sys.stderr)
         return set()
 
 
@@ -5384,8 +5389,12 @@ def cmd_sweep(args) -> int:
         try:
             authored_by = pr_author_families(p, commit_author_families(f"origin/{base}", head))
         except SystemExit:
-            print(f"[sweep] PR #{n}: commit provenance unavailable; skipping reviewer selection")
-            continue
+            paths = changed_paths(f"origin/{base}", head)
+            if paths is None or sensitive_paths(paths, base_policy_paths(f"origin/{base}")):
+                print(f"[sweep] PR #{n}: commit provenance unavailable; skipping sensitive review")
+                continue
+            print(f"[sweep] PR #{n}: commit provenance unavailable; using PR authorship for ordinary review")
+            authored_by = pr_author_families(p)
         key = diff_key(f"origin/{base}", head)
         # The same records CI decides with, so the sweep does not re-review a
         # PR whose review carried across a base merge.
