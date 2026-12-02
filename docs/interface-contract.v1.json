@@ -1,6 +1,6 @@
 {
   "schema": "unitares.interface-contract.v1",
-  "version": "2.7.0",
+  "version": "2.8.0",
   "scope": "tool_surface_and_lifecycle_envelopes",
   "mode": "full",
   "advertisement": {
@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "3439daa744ed3047538cb7ca506bef2a03bf3ae4b2def1fb1c064643107fc0bd",
+  "surface_sha256": "6f3c18fda46773afb3df5b5fb00b775233c5ac246310febe5616eae4b053f32b",
   "capabilities": [
     {
       "name": "start_session",
@@ -70,7 +70,7 @@
       "name": "store_finding",
       "implementation": "knowledge",
       "kind": "workflow_alias",
-      "input_schema_sha256": "4217df4470d0b7c35163c4f2c5b8ad410c4a5a6a6cb65360515bf3678b1c1e06",
+      "input_schema_sha256": "b9e93f076d28465c117bd062f4dc93533aad43ed02fca547c9927d9f0b302395",
       "transport_names": {
         "mcp_streamable_http": "store_finding",
         "rest_v1_tools": "store_finding",
