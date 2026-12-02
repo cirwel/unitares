@@ -139,7 +139,7 @@ def test_documented_quickstart_pathspec_matches_workflow_filter(living_docs):
 def test_pathspec_check_flags_the_missing_lease_proof_entry():
     # origin/master RELEASE_PROCESS.md:83 before the audit correction.
     stale = (
-        "   `git log --oneline vLAST..origin/master -- Dockerfile 'requirements*.txt' "
+        "   `git log --oneline vLAST..origin/master -- Dockerfile requirements/ "
         "constraints.txt docker-compose.yml db/postgres elixir/lease_plane "
         "elixir/unitares_sdk scripts/demo/quick_demo.py scripts/demo/coordination_demo.py "
         "scripts/ci/check_mcp_tool_surface.py .github/workflows/docker-quickstart.yml`.\n"

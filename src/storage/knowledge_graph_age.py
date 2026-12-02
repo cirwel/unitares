@@ -62,7 +62,7 @@ def _log_embedding_skipped(discovery_id: str, op: str) -> None:
         "installed, so semantic search will not find this entry until it is "
         "re-embedded (FTS still works). Install the embeddings extra "
         '(pip install -e ".[full,embeddings]" -c constraints.txt; the Docker '
-        "image needs sentence-transformers uncommented in requirements-docker.txt), "
+        "image needs sentence-transformers uncommented in requirements/docker.txt), "
         "then backfill with python scripts/migration/reembed_corpus.py "
         "(fills only rows with no vector by default), run with the server's UNITARES_EMBEDDING_MODEL in the "
         "environment (or pass --model) so it fills the same table (a skipped "
