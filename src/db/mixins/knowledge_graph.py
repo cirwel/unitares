@@ -599,27 +599,64 @@ class KnowledgeGraphMixin:
                 for r in rows
             ]
 
+    async def _fetch_discovery_dict(
+        self,
+        conn,
+        discovery_id: str,
+        *,
+        for_update: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Fetch one discovery row as a dict (optionally locked FOR UPDATE) with backlinks."""
+        lock_clause = " FOR UPDATE" if for_update else ""
+        row = await conn.fetchrow(
+            f"SELECT * FROM knowledge.discoveries WHERE id = $1{lock_clause}",
+            discovery_id,
+        )
+        if not row:
+            return None
+
+        d = self._row_to_discovery_dict(row)
+        backlinks = await conn.fetch(
+            """
+            SELECT id FROM knowledge.discoveries
+            WHERE response_to_id = $1
+            ORDER BY created_at
+            """,
+            discovery_id,
+        )
+        if backlinks:
+            d["responses_from"] = [r["id"] for r in backlinks]
+        return d
+
     async def kg_get_discovery(self, discovery_id: str) -> Optional[Dict[str, Any]]:
         """Get a single discovery by ID, including backlinks."""
         async with self.acquire() as conn:
-            row = await conn.fetchrow("""
-                SELECT * FROM knowledge.discoveries WHERE id = $1
-            """, discovery_id)
+            return await self._fetch_discovery_dict(conn, discovery_id, for_update=False)
 
-            if not row:
-                return None
+    async def kg_get_discovery_for_update(
+        self,
+        conn,
+        discovery_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Get and row-lock a discovery inside an existing transaction."""
+        return await self._fetch_discovery_dict(conn, discovery_id, for_update=True)
 
-            d = self._row_to_discovery_dict(row)
-
-            backlinks = await conn.fetch("""
-                SELECT id FROM knowledge.discoveries
-                WHERE response_to_id = $1
-                ORDER BY created_at
-            """, discovery_id)
-            if backlinks:
-                d["responses_from"] = [r["id"] for r in backlinks]
-
-            return d
+    async def kg_get_supersedes_sources_in_tx(
+        self,
+        conn,
+        dst_id: str,
+    ) -> List[str]:
+        """Return incoming replacement IDs for ``dst_id`` inside an existing transaction."""
+        rows = await conn.fetch(
+            """
+            SELECT src_id
+            FROM knowledge.discovery_edges
+            WHERE dst_id = $1 AND edge_type = 'supersedes'
+            ORDER BY created_at ASC, src_id ASC
+            """,
+            dst_id,
+        )
+        return [r["src_id"] for r in rows if r.get("src_id")]
 
     async def kg_get_discoveries_by_ids(
         self, discovery_ids: List[str]
@@ -911,7 +948,7 @@ class KnowledgeGraphMixin:
         """Convert a database row to discovery dict."""
         d = dict(row)
         for ts_field in ['created_at', 'updated_at', 'resolved_at']:
-            if d.get(ts_field):
+            if d.get(ts_field) and hasattr(d[ts_field], 'isoformat'):
                 d[ts_field] = d[ts_field].isoformat()
         if 'created_at' in d:
             d['timestamp'] = d['created_at']

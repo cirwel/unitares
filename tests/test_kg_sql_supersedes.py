@@ -59,6 +59,13 @@ class _FakeSQLConn:
                 for did, row in self.discoveries.items()
                 if did in ids
             ]
+        if "SELECT src_id" in sql and "FROM knowledge.discovery_edges" in sql and "dst_id = $1" in sql:
+            dst_id = args[0]
+            return [
+                {"src_id": src}
+                for src, dst, etype, *_ in self.edges
+                if etype == "supersedes" and dst == dst_id
+            ]
         if "FROM knowledge.discovery_edges e" in sql and "JOIN knowledge.discoveries d" in sql:
             return [
                 {
@@ -99,6 +106,12 @@ class _FakeSQLConn:
                             return 1
                         stack.append(dst)
             return None
+        if "FROM knowledge.discoveries WHERE id = $1" in sql:
+            self.sql_events.append("select_for_update" if "FOR UPDATE" in sql else "select")
+            did = args[0]
+            if did not in self.discoveries:
+                return None
+            return {"id": did, **self.discoveries[did]}
         if "UPDATE knowledge.discoveries" in sql:
             self.sql_events.append("update")
             did = args[0]
@@ -110,6 +123,12 @@ class _FakeSQLConn:
         return None
 
     async def fetchrow(self, sql: str, *args):
+        if "FROM knowledge.discoveries WHERE id = $1" in sql:
+            self.sql_events.append("select_for_update" if "FOR UPDATE" in sql else "select")
+            did = args[0]
+            if did not in self.discoveries:
+                return None
+            return {"id": did, **self.discoveries[did]}
         if "UPDATE knowledge.discoveries" in sql:
             self.sql_events.append("update")
             did = args[0]
@@ -562,24 +581,13 @@ async def test_update_and_supersede_acquire_advisory_lock_before_discovery_updat
 @pytest.mark.asyncio
 async def test_atomic_supersede_schedules_embedding_refresh_and_recovers_stale_age_node():
     db = _FakeSQLDB({
-        "old-1": {"agent_id": "a1", "status": "open", "details": "initial"},
-        "new-1": {"agent_id": "a2", "status": "open", "details": "replacement"},
+        "old-1": {"agent_id": "a1", "type": "note", "summary": "old summary", "status": "open", "details": "initial"},
+        "new-1": {"agent_id": "a2", "type": "note", "summary": "new", "status": "open", "details": "replacement"},
     })
     # Simulate AGE temporarily failing when supersede commits in SQL.
     db.graph_available = AsyncMock(return_value=True)
     db.graph_query = AsyncMock(side_effect=RuntimeError("AGE temporary error"))
-    db.kg_get_discovery = AsyncMock(return_value={
-        "id": "old-1",
-        "agent_id": "a1",
-        "type": "note",
-        "summary": "old summary",
-        "details": "initial\n\nResolution notes: replaced by new-1",
-        "status": "superseded",
-        "severity": "low",
-        "tags": [],
-        "created_at": None,
-        "updated_at": None,
-    })
+    db.conn._row_overrides = True
 
     kg = KnowledgeGraphAGE()
     kg._get_db = AsyncMock(return_value=db)
@@ -603,13 +611,14 @@ async def test_atomic_supersede_schedules_embedding_refresh_and_recovers_stale_a
     assert node.status == "superseded"
     assert "Resolution notes" in node.details
     assert "old-1" not in kg._stale_age_nodes
+    assert "select_for_update" in db.conn.sql_events
 
 
 @pytest.mark.asyncio
 async def test_sync_supersedes_from_age_repairs_missing_edge_and_stale_status_on_startup():
     db = _FakeSQLDB({
-        "old-1": {"agent_id": "a1", "status": "superseded", "details": "canonical details"},
-        "new-1": {"agent_id": "a2", "status": "open", "details": "new"},
+        "old-1": {"agent_id": "a1", "type": "note", "summary": "old summary", "status": "superseded", "details": "canonical details"},
+        "new-1": {"agent_id": "a2", "type": "note", "summary": "new", "status": "open", "details": "new"},
     })
     db.conn.edges.append(("new-1", "old-1", "supersedes", "supersedes", 1.0, "a2"))
     # AGE currently lacks the SUPERSEDES edge for new-1 -> old-1.
@@ -698,8 +707,8 @@ async def test_partial_age_update_keeps_stale_marker_and_recovery_mirrors_all_fi
         assert await kg.update_discovery("old-1", {"severity": "high"}) is True
     assert "old-1" in kg._stale_age_nodes
 
-    # Full recovery on get_discovery mirrors all canonical SQL fields + TAGGED edges before clearing.
-    db.kg_get_discovery = AsyncMock(return_value={
+    # Full recovery on get_discovery locks & reads SQL inside the repair txn before clearing.
+    db.conn.discoveries["old-1"] = {
         "id": "old-1",
         "agent_id": "a1",
         "type": "bug_found",
@@ -713,11 +722,11 @@ async def test_partial_age_update_keeps_stale_marker_and_recovery_mirrors_all_fi
         "resolved_at": "2026-12-02T00:00:00+00:00",
         "closure_class": "fixed",
         "closure_evidence": {"pr": 3490},
-    })
+    }
     captured = []
 
     async def _capture_repair(cypher, params, **kwargs):
-        captured.append((cypher, params))
+        captured.append((cypher, params, db.conn._tx_depth))
         return [{"d": {"id": "old-1", "agent_id": "a1", "type": "note", "summary": "stale", "details": "initial", "status": "open", "tags": "[]"}}]
 
     db.graph_query = _capture_repair
@@ -726,8 +735,10 @@ async def test_partial_age_update_keeps_stale_marker_and_recovery_mirrors_all_fi
     assert recovered.summary == "updated summary"
     assert recovered.tags == ["repair-tag"]
     assert "old-1" not in kg._stale_age_nodes
+    assert "select_for_update" in db.conn.sql_events
 
-    set_params = next(p for c, p in captured if "SET d." in c)
+    set_cipher, set_params, tx_depth = next((c, p, d) for c, p, d in captured if "SET d." in c)
+    assert tx_depth >= 1
     for key in ("val_status", "val_resolved_at", "val_updated_at", "val_severity", "val_type", "val_summary", "val_details", "val_tags", "val_closure_class", "val_closure_evidence"):
         assert key in set_params
-    assert any("TAGGED" in c and p.get("tag_name") == "repair-tag" for c, p in captured)
+    assert any("TAGGED" in c and p.get("tag_name") == "repair-tag" for c, p, _ in captured)

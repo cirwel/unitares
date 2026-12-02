@@ -1386,6 +1386,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
             # Repair missing AGE SUPERSEDES edges or stale vertex fields from canonical SQL
             # (e.g., if a previous supersede succeeded in SQL while AGE was down).
             sql_targets = await self._try_sql_targets_for_sync(db)
+            locked_fetch = getattr(db, "kg_get_discovery_for_update", None)
             for row in sql_targets:
                 src_id = row.get("src_id")
                 dst_id = row.get("dst_id")
@@ -1403,11 +1404,23 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                 )
                 if needs_edge or needs_status or needs_details:
                     try:
-                        await self._mirror_age_discovery_fields(db, dst_id, row)
-                        if needs_edge:
-                            cypher, edge_params = create_supersedes_edge(src_id, dst_id)
-                            await db.graph_query(cypher, edge_params)
-                            age_pairs.add((src_id, dst_id))
+                        if hasattr(db, "transaction") and inspect.iscoroutinefunction(locked_fetch):
+                            async with db.transaction() as repair_conn:
+                                locked = await locked_fetch(repair_conn, dst_id)
+                                repair_fields = locked or row
+                                await self._mirror_age_discovery_fields(
+                                    db, dst_id, repair_fields, conn=repair_conn
+                                )
+                                if needs_edge:
+                                    cypher, edge_params = create_supersedes_edge(src_id, dst_id)
+                                    await db.graph_query(cypher, edge_params, conn=repair_conn)
+                                    age_pairs.add((src_id, dst_id))
+                        else:
+                            await self._mirror_age_discovery_fields(db, dst_id, row)
+                            if needs_edge:
+                                cypher, edge_params = create_supersedes_edge(src_id, dst_id)
+                                await db.graph_query(cypher, edge_params)
+                                age_pairs.add((src_id, dst_id))
                         if hasattr(self, "_stale_age_nodes"):
                             self._stale_age_nodes.discard(dst_id)
                     except Exception as repair_exc:
