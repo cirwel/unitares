@@ -289,10 +289,10 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
     with a simpler: reflect -> validate -> resume flow.
 
     Required:
-        reflection: str - What went wrong and what you learned (minimum 20 characters)
+        reflection: str - What happened and what you learned (minimum 20 characters)
 
     Optional:
-        proposed_conditions: list[str] - Conditions for resuming (e.g., "reduce complexity", "take breaks")
+        conditions (alias proposed_conditions): list[str] - Conditions for resuming (e.g., "reduce complexity", "take breaks")
         root_cause: str - Agent's understanding of root cause
     """
 
@@ -322,7 +322,7 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
             "Minimum 20 characters - genuine reflection helps recovery.",
             error_code="REFLECTION_REQUIRED",
             recovery={
-                "action": "Provide a meaningful reflection on what went wrong",
+                "action": "Provide a meaningful reflection on what happened",
                 "example": "self_recovery(action='review', reflection='I got stuck in a loop trying to optimize the same function repeatedly. I should have stepped back and considered alternative approaches.')"
             }
         )]
@@ -379,7 +379,16 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
     coherence_diagnostic = policy["diagnostic_inputs"]["coherence"]
 
     # 6. Safety validation
-    proposed_conditions = arguments.get("proposed_conditions", [])
+    # The published schema names this parameter `conditions`; older callers
+    # send `proposed_conditions`. Read both so neither is silently dropped.
+    proposed_conditions = (
+        arguments.get("proposed_conditions")
+        or arguments.get("conditions")
+        or []
+    )
+    if isinstance(proposed_conditions, str):
+        proposed_conditions = [proposed_conditions]
+    proposed_conditions = [str(c) for c in proposed_conditions]
     root_cause = arguments.get("root_cause", "")
 
     # Check for dangerous conditions (same as dialectic hard limits)
@@ -548,16 +557,46 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
         # Not safe to resume - provide specific guidance
         failed = [k for k, v in safety_checks.items() if not v]
 
+        # A paused agent's check-ins are refused, so it cannot author the
+        # state row that would change its risk: the reading is frozen until
+        # the hold ends. Advice to wait for metrics, or to check in, cannot
+        # work there; name the exits that do.
+        is_paused = status == "paused"
+        expire_hours = max(
+            1, int(GovernanceConfig.PAUSE_AUTO_EXPIRE_SECONDS) // 3600
+        )
+        paused_exits = (
+            "request_review opens a dialectic review of the hold; the hold "
+            f"expires on its own after {expire_hours} h; an operator can "
+            "resume you."
+        )
+
         guidance = []
         if not safety_checks["risk_ok"]:
-            if risk_score is None:
+            if is_paused:
+                guidance.append(
+                    (
+                        "No resolved risk is available for this agent, so "
+                        "recovery cannot be authorized on it."
+                        if risk_score is None
+                        else f"Risk is {risk_score:.3f}, above the 0.65 "
+                        "recovery ceiling."
+                    )
+                    + " While you are paused the reading is frozen: your "
+                    "check-ins are refused, so it will not change by waiting. "
+                    + paused_exits
+                )
+            elif risk_score is None:
                 guidance.append(
                     "No resolved risk is available for this agent, so recovery "
                     "cannot be authorized on it. Submit one check-in "
                     "(sync_state) to produce a measured risk."
                 )
             else:
-                guidance.append(f"Risk is elevated ({risk_score:.3f}). What could you do differently to reduce risk?")
+                guidance.append(
+                    f"Risk is {risk_score:.3f}, above the 0.65 recovery "
+                    "ceiling. A later check-in records a new reading."
+                )
         if not safety_checks["no_void"]:
             guidance.append("Void is active - there's accumulated E-I imbalance. This needs time to settle.")
 
@@ -581,12 +620,18 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
             "margin": margin_info,
             "recovery_policy": policy,
             "guidance": guidance,
-            "next_steps": [
-                "Review the guidance above",
-                "Add to your reflection if you have new insights",
-                "Try again with self_recovery(action='review') when ready",
-                "Or wait for metrics to improve naturally"
-            ]
+            "next_steps": (
+                [
+                    "Review the guidance above",
+                    "Open a dialectic review with request_review",
+                    "Or wait for the hold to expire or an operator to resume you",
+                ]
+                if is_paused
+                else [
+                    "Review the guidance above",
+                    "Try again with self_recovery(action='review') after a new check-in",
+                ]
+            )
         })
 
 @mcp_tool("ping_agent", timeout=5.0, register=False)

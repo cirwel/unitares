@@ -71,6 +71,12 @@ EXCEPTIONS: dict[str, str] = {
         "tests/test_tool_mode_listing.py hold it to the mounted roster and gateway"
     ),
     # --- keyed on the invoked name by design ------------------------------
+    "src/tool_registration.py::SELECTED_ARGUMENT_PASSTHROUGH_TOOLS": (
+        "keyed on the registered FastMCP tool name by design: passthrough is set "
+        "per registered tool, and an alias gets it by its own name, not through "
+        "its target (search_shared_memory and update_finding also target knowledge "
+        "and must not inherit it)"
+    ),
     "src/mcp_handlers/middleware/envelope_step.py::_COMPACT_READ_ALIASES": (
         "the experience envelope is chosen by the friendly name the caller used; "
         "a canonical call gets no envelope on purpose"

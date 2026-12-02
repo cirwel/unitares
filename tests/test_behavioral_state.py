@@ -291,3 +291,121 @@ class TestRawObsPersistence:
         # raw obs is the clamped input, NOT the EMA-smoothed E/I/S
         assert d["raw_obs"] == [1.0, 0.0, 0.5]
         assert d["raw_obs"] != [round(state.E, 4), round(state.I, 4), round(state.S, 4)]
+
+
+class TestPreEmaInnovationTelemetry:
+    """Observational pre-EMA innovation (obs - prior_smoothed) exposes single-step
+    shocks attenuated by EMA without altering SH1 smoothed state."""
+
+    def test_innovation_absent_before_any_update_and_none_on_seed(self):
+        state = BehavioralEISV()
+        assert "innovation" not in state.to_dict_for_persistence()
+
+        state.update(0.8, 0.7, 0.2)
+        d = state.to_dict_for_persistence()
+        assert d["innovation"] == {"E": None, "I": None, "S": None, "V": None}
+
+    def test_innovation_captures_exact_unsmoothed_shock_across_all_axes(self):
+        from src.behavioral_state import BOOTSTRAP_UPDATES, DEFAULT_ALPHAS
+
+        state = BehavioralEISV()
+        for _ in range(BOOTSTRAP_UPDATES):
+            state.update(0.8, 0.7, 0.2)  # converge post-bootstrap to E=0.8, I=0.7, S=0.2, V=0.1
+        prior_e = state.E
+        state.update(0.3, 0.4, 0.85)  # raw_V = -0.1 -> V innovation = -0.1 - 0.1 = -0.2
+        d = state.to_dict_for_persistence()
+        assert d["innovation"] == {"E": -0.5, "I": -0.3, "S": 0.65, "V": -0.2}
+        # Post-bootstrap EMA alpha_E = 0.12 attenuates the -0.5 shock by 88% (-0.06 move)
+        assert state.E == pytest.approx(prior_e + DEFAULT_ALPHAS["E"] * (-0.5), abs=1e-6)
+
+    def test_runtime_queries_build_eisv_semantics_surfaces_and_sanitizes_innovation(self):
+        from types import SimpleNamespace
+        from src.services.runtime_queries import build_eisv_semantics
+
+        metrics = {"E": 0.75, "I": 0.7, "S": 0.2, "V": 0.05}
+        state = BehavioralEISV()
+        state.update(0.8, 0.7, 0.2)
+        mon = SimpleNamespace(_behavioral_state=state, _behavioral_obs_source="behavioral_sensor")
+        seed_view = build_eisv_semantics(metrics, mon)
+        assert seed_view["behavioral_eisv"]["innovation"] == {
+            "E": None, "I": None, "S": None, "V": None,
+        }
+
+        state.update(0.3, 0.4, 0.85)
+        shock_view = build_eisv_semantics(metrics, mon)
+        assert shock_view["behavioral_eisv"]["innovation"] == {
+            "E": -0.5, "I": -0.3, "S": 0.65, "V": -0.2,
+        }
+
+        # Legacy *_state.json restore (obs_history present, last_innovation None) -> None
+        legacy = BehavioralEISV.from_dict({
+            "E": 0.7, "I": 0.8, "S": 0.2, "V": -0.1, "updates": 5,
+            "obs_history": [[0.7, 0.8, 0.2]],
+        })
+        legacy_view = build_eisv_semantics(
+            metrics, SimpleNamespace(_behavioral_state=legacy, _behavioral_obs_source="behavioral_sensor")
+        )
+        assert legacy_view["behavioral_eisv"]["innovation"] is None
+
+        # Corrupt bool / NaN / inf values sanitize to None without dropping behavioral_eisv
+        state.last_innovation = {
+            "E": True, "I": float("nan"), "S": float("inf"), "V": -0.123456, "extra": 9.9,
+        }
+        sanitized = build_eisv_semantics(metrics, mon)["behavioral_eisv"]["innovation"]
+        assert sanitized == {"E": None, "I": None, "S": None, "V": -0.1235}
+
+    def test_held_axes_reset_innovation_to_none_not_stale_surprise(self):
+        state = BehavioralEISV(hold_unread=True)
+        state.update(0.8, 0.7, 0.2)
+        state.update(0.3, 0.4, 0.85)
+        prior_i = state.I
+        state.update(None, 0.9, None)
+        d = state.to_dict_for_persistence()
+        assert d["innovation"]["E"] is None
+        assert d["innovation"]["S"] is None
+        assert d["innovation"]["V"] is None
+        assert d["innovation"]["I"] == round(0.9 - prior_i, 4)
+
+    def test_from_dict_legacy_rows_default_innovation_to_none_not_zero(self):
+        # Legacy DB snapshot (no obs_history, no innovation)
+        legacy = {"E": 0.7, "I": 0.8, "S": 0.2, "V": -0.1, "updates": 5}
+        restored = BehavioralEISV.from_dict(legacy)
+        assert restored.last_innovation is None
+        assert "innovation" not in restored.to_dict_for_persistence()
+
+        # Legacy *_state.json file (has obs_history, no innovation): must NOT
+        # fabricate {"E": None, ...} before the next update().
+        legacy_file = {
+            "E": 0.7, "I": 0.8, "S": 0.2, "V": -0.1, "updates": 5,
+            "obs_history": [[0.71, 0.82, 0.19]],
+        }
+        restored_file = BehavioralEISV.from_dict(legacy_file)
+        assert restored_file.last_innovation is None
+        assert "innovation" not in restored_file.to_dict_with_history()
+        assert "innovation" not in restored_file.to_dict_for_persistence()
+
+        # Post-PR seed round-trip via to_dict_with_history preserves all-None dict
+        seeded = BehavioralEISV()
+        seeded.update(0.8, 0.7, 0.2)
+        seeded_rt = BehavioralEISV.from_dict(seeded.to_dict_with_history())
+        assert seeded_rt.last_innovation == {"E": None, "I": None, "S": None, "V": None}
+        assert seeded_rt.to_dict_with_history()["innovation"] == {
+            "E": None, "I": None, "S": None, "V": None,
+        }
+
+        # Post-PR DB snapshot round-trip preserves last_innovation in memory
+        # without emitting orphaned innovation when raw_obs is absent pre-update
+        state = BehavioralEISV()
+        state.update(0.8, 0.7, 0.2)
+        state.update(0.5, 0.6, 0.4)
+        round_tripped = BehavioralEISV.from_dict(state.to_dict_for_persistence())
+        assert round_tripped.last_innovation == {"E": -0.3, "I": -0.1, "S": 0.2, "V": -0.2}
+        pre_update_blob = round_tripped.to_dict_for_persistence()
+        assert "raw_obs" not in pre_update_blob
+        assert "innovation" not in pre_update_blob
+
+    def test_hand_built_hold_off_state_computes_innovation_from_update_count(self):
+        state = BehavioralEISV(E=0.7, I=0.8, S=0.2, V=-0.1, update_count=10, hold_unread=False)
+        state.update(0.5, 0.9, 0.3)
+        d = state.to_dict_for_persistence()
+        assert d["innovation"] == {"E": -0.2, "I": 0.1, "S": 0.1, "V": -0.3}

@@ -24,7 +24,8 @@ defmodule UnitaresSentinel.ForcedReleasePoller do
   `resident:/sentinel_cycle`, matching Python `SentinelAgent.run_cycle/1`.
   Advisory outcomes never gate polling, findings emission, or cursor advance.
 
-  The runtime tick body runs inside a `Task` with a 30s budget by default.
+  The runtime tick body runs inside a `Task` with a 45s budget by default
+  (25s DB poll + up to 15s of bounded finding deliveries + 5s headroom).
   This is the BEAM-side replacement for Python's anyio/asyncio escape hatch:
   no anyio loop exists here, but the cycle still gets a hard runtime bound.
 
@@ -75,10 +76,17 @@ defmodule UnitaresSentinel.ForcedReleasePoller do
 
   # Undelivered alarms carried to the next tick (see run_runtime_tick/1).
   @max_pending_alarms 200
-  # At the 3s findings timeout, 5 stalled POSTs cost 15s of the 30s tick.
+  # At the 3s findings timeout, 5 stalled POSTs cost 15s of the 45s tick.
   @max_deliveries_per_tick 5
   @max_consecutive_failures_before_alarm 3
   @default_http_timeout_ms 8_000
+  # Aligned with poller_tick_timeout_ms (45s): Postgrex.transaction/3 enforces
+  # timeout: as a single shared DBConnection checkout deadline covering all
+  # three queries combined (25s total), leaving 15s for max finding deliveries
+  # (5 * 3s) + 5s headroom while avoiding Postgrex's 15s default timeout.
+  # Inner Postgrex.query/4 calls pass the same timeout so socket recv does not
+  # default back to 15s inside the 25s transaction deadline.
+  @db_query_timeout_ms 25_000
 
   alias UnitaresSentinel.{
     BearerClient,
@@ -234,15 +242,19 @@ defmodule UnitaresSentinel.ForcedReleasePoller do
   # is called → outer transaction returns {:error, _} → §B6 all-or-nothing
   # cursor advance kicks in (no partial advance possible).
   defp query_all_rows_in_transaction(db, prior_cursor) do
-    Postgrex.transaction(db, fn conn ->
-      with {:ok, ad_hoc} <- query_forced_rows(conn, prior_cursor),
-           {:ok, dep} <- query_deprecation_batch_rows(conn, prior_cursor),
-           {:ok, conf} <- query_conflict_batch_rows(conn, prior_cursor) do
-        %{ad_hoc: ad_hoc, deprecation: dep, conflict: conf}
-      else
-        {:error, e} -> Postgrex.rollback(conn, e)
-      end
-    end)
+    Postgrex.transaction(
+      db,
+      fn conn ->
+        with {:ok, ad_hoc} <- query_forced_rows(conn, prior_cursor),
+             {:ok, dep} <- query_deprecation_batch_rows(conn, prior_cursor),
+             {:ok, conf} <- query_conflict_batch_rows(conn, prior_cursor) do
+          %{ad_hoc: ad_hoc, deprecation: dep, conflict: conf}
+        else
+          {:error, e} -> Postgrex.rollback(conn, e)
+        end
+      end,
+      timeout: @db_query_timeout_ms
+    )
   end
 
   defp query_forced_rows(conn, prior_cursor) do
@@ -258,7 +270,7 @@ defmodule UnitaresSentinel.ForcedReleasePoller do
     ORDER BY ts
     """
 
-    case Postgrex.query(conn, sql, [prior_cursor]) do
+    case Postgrex.query(conn, sql, [prior_cursor], timeout: @db_query_timeout_ms) do
       {:ok, %{rows: rows, columns: cols}} -> {:ok, Enum.map(rows, &row_to_map(cols, &1))}
       {:error, _} = err -> err
     end
@@ -285,7 +297,7 @@ defmodule UnitaresSentinel.ForcedReleasePoller do
     GROUP BY ds.deprecation_id, ds.surface_kind, ds.sweep_completed_at
     """
 
-    case Postgrex.query(conn, sql, [prior_cursor]) do
+    case Postgrex.query(conn, sql, [prior_cursor], timeout: @db_query_timeout_ms) do
       {:ok, %{rows: rows, columns: cols}} ->
         {:ok, Enum.map(rows, &row_to_map(cols, &1)) |> Enum.map(&coerce_event_count/1)}
 
@@ -310,7 +322,7 @@ defmodule UnitaresSentinel.ForcedReleasePoller do
     GROUP BY surface_id, surface_kind
     """
 
-    case Postgrex.query(conn, sql, [prior_cursor]) do
+    case Postgrex.query(conn, sql, [prior_cursor], timeout: @db_query_timeout_ms) do
       {:ok, %{rows: rows, columns: cols}} ->
         {:ok, Enum.map(rows, &row_to_map(cols, &1)) |> Enum.map(&coerce_event_count/1)}
 
@@ -628,7 +640,7 @@ defmodule UnitaresSentinel.ForcedReleasePoller do
         Keyword.get(
           opts,
           :tick_timeout_ms,
-          Application.get_env(:unitares_sentinel, :poller_tick_timeout_ms, 30_000)
+          Application.get_env(:unitares_sentinel, :poller_tick_timeout_ms, 45_000)
         ),
       # v0.1.3 §C2 tick-skip guard. Under self-scheduling (next :tick is
       # only enqueued AFTER the current tick returns), this flag will never

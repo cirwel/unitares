@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from ..base import AgentStateRecord
 from src.logging_utils import get_logger
@@ -366,6 +366,81 @@ class StateMixin:
                 """,
                 GovernanceConfig.CURRENT_EPOCH,
             )
+            return [self._row_to_agent_state(r) for r in rows]
+
+    async def get_latest_agent_list_summaries(
+        self,
+        agent_ids: Optional[Sequence[str]] = None,
+    ) -> list[AgentStateRecord]:
+        """Get latest measured state summaries without transferring full state_json blobs.
+
+        Unpacks ``s.state_json`` at most once per row in PostgreSQL via
+        ``jsonb_each`` and projects only the 10 scalar keys read by
+        ``_persisted_state_metrics`` / ``_row_to_agent_state``, avoiding repeated
+        per-key TOAST reads as well as multi-megabyte ``state_json`` history-array
+        wire transfer and full-blob ``json.loads`` decoding in Python.
+        """
+        if agent_ids is not None:
+            ids = list(dict.fromkeys(str(aid) for aid in agent_ids if aid))
+            if not ids:
+                return []
+        else:
+            ids = None
+
+        from config.governance_config import GovernanceConfig
+
+        summary_json_sql = """
+            CASE
+                WHEN jsonb_typeof(s.state_json) = 'object' THEN
+                    COALESCE(
+                        (
+                            SELECT jsonb_object_agg(e.key, e.value)
+                            FROM jsonb_each(s.state_json) AS e(key, value)
+                            WHERE e.key = ANY(ARRAY[
+                                'E', 'risk_score', 'risk_score_source', 'health_status',
+                                'void_active', 'coherence_source', 'coherence_role',
+                                'phi', 'verdict', 'lambda1'
+                            ]::text[])
+                        ),
+                        '{}'::jsonb
+                    )
+                ELSE '{}'::jsonb
+            END AS state_json
+        """
+
+        async with self.acquire() as conn:
+            if ids is not None and len(ids) <= 500:
+                rows = await conn.fetch(
+                    f"""
+                    SELECT s.state_id, i.identity_id, i.agent_id, s.recorded_at,
+                           s.entropy, s.integrity, s.volatility,
+                           s.regime, s.coherence, {summary_json_sql}, s.epistemic_class
+                    {LATEST_MEASURED_STATE_FROM}
+                    WHERE i.agent_id = ANY($2::text[])
+                      AND s.epoch = $1
+                    """,
+                    GovernanceConfig.CURRENT_EPOCH,
+                    ids,
+                )
+                return [self._row_to_agent_state(r) for r in rows]
+
+            rows = await conn.fetch(
+                f"""
+                SELECT s.state_id, i.identity_id, i.agent_id, s.recorded_at,
+                       s.entropy, s.integrity, s.volatility,
+                       s.regime, s.coherence, {summary_json_sql}, s.epistemic_class
+                {LATEST_MEASURED_STATE_FROM}
+                WHERE s.epoch = $1
+                """,
+                GovernanceConfig.CURRENT_EPOCH,
+            )
+            if ids is not None:
+                wanted = set(ids)
+                return [
+                    self._row_to_agent_state(r)
+                    for r in rows
+                    if r["agent_id"] in wanted
+                ]
             return [self._row_to_agent_state(r) for r in rows]
 
     async def reconstruct_eisv_series(

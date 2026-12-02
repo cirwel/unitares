@@ -84,13 +84,32 @@ def _agent_text(env: dict) -> str:
 
 # --- the glossary -------------------------------------------------------------
 
-def test_high_risk_verdict_on_a_proceed_decision_does_not_say_pause():
+def test_high_risk_verdict_on_a_proceed_decision_does_not_say_pause(monkeypatch):
+    # Under enforce, honest rather than soothing: a reading this high can
+    # still pause a later check-in.
+    monkeypatch.setenv("UNITARES_POLICY_ACTUATION", "enforce")
     wrapped = explain_verdict("high-risk", decision_action="proceed")
     assert not wrapped["next_action"].lower().startswith("pause")
     assert "does not block" in wrapped["next_action"]
-    # Honest, not soothing: a reading this high can still pause later.
     assert "can still pause a later check-in" in wrapped["next_action"]
     assert wrapped["decision_action"] == "proceed"
+
+
+def test_high_risk_verdict_under_observe_does_not_threaten_a_pause(monkeypatch):
+    """Observe rewrites a recommended pause to guidance, so no later check-in
+    can pause on this reading; saying it can would be false."""
+    monkeypatch.setenv("UNITARES_POLICY_ACTUATION", "observe")
+    for action in ("proceed", "guide", "resumed", "not_paused"):
+        wrapped = explain_verdict("high-risk", decision_action=action)
+        text = wrapped["next_action"]
+        assert "can still pause" not in text, action
+        assert "cannot pause you" in text, action
+
+
+def test_unreadable_posture_keeps_the_pause_warning(monkeypatch):
+    monkeypatch.setenv("UNITARES_POLICY_ACTUATION", "sideways")
+    wrapped = explain_verdict("high-risk", decision_action="proceed")
+    assert "can still pause a later check-in" in wrapped["next_action"]
 
 
 def test_a_stop_decision_under_a_steady_verdict_never_says_continue():
@@ -145,8 +164,9 @@ def test_guided_cold_start_hint_names_no_pause_when_the_guard_covers_authored(mo
 
 def test_guided_cold_start_hint_warns_when_authored_reports_are_not_covered(monkeypatch):
     """Rolled back (include_authored off), the agent's own next sync_state is
-    scored on the same prior and can pause - the sequence that paused an agent
-    on 2026-09-21 - so the hint says so rather than "keep working"."""
+    scored on the same prior and can pause under enforce - the sequence that
+    paused an agent on 2026-09-21 - so the hint says so rather than "keep working"."""
+    monkeypatch.setenv("UNITARES_POLICY_ACTUATION", "enforce")
     monkeypatch.setattr(ES.GovernanceConfig, "NON_AUTHORED_COLD_START_GUARD_ENABLED", True)
     monkeypatch.setattr(ES.GovernanceConfig, "COLD_START_GUARD_INCLUDE_AUTHORED", False)
     hint = _envelope(_guided_cold_start_check_in(), "auto")["recovery_hint"]
@@ -157,7 +177,8 @@ def test_cold_start_warning_follows_the_verdict_not_the_risk_band(monkeypatch):
     """Task-type adjustment (exploration/introspection subtract 0.08) can put
     risk_score below 0.7 while the verdict stays high-risk; the guard still
     deferred a pause, so the warning must still appear where authored
-    reports are not covered."""
+    reports are not covered (under enforce)."""
+    monkeypatch.setenv("UNITARES_POLICY_ACTUATION", "enforce")
     monkeypatch.setattr(ES.GovernanceConfig, "NON_AUTHORED_COLD_START_GUARD_ENABLED", True)
     monkeypatch.setattr(ES.GovernanceConfig, "COLD_START_GUARD_INCLUDE_AUTHORED", False)
     source = _guided_cold_start_check_in()
@@ -165,6 +186,15 @@ def test_cold_start_warning_follows_the_verdict_not_the_risk_band(monkeypatch):
     hint = _envelope(source, "auto")["recovery_hint"]
     assert hint.startswith("Cold start")
     assert "can pause on this reading" in hint
+
+
+def test_cold_start_hint_under_observe_never_warns_of_a_pause(monkeypatch):
+    monkeypatch.setenv("UNITARES_POLICY_ACTUATION", "observe")
+    monkeypatch.setattr(ES.GovernanceConfig, "NON_AUTHORED_COLD_START_GUARD_ENABLED", True)
+    monkeypatch.setattr(ES.GovernanceConfig, "COLD_START_GUARD_INCLUDE_AUTHORED", False)
+    hint = _envelope(_guided_cold_start_check_in(), "auto")["recovery_hint"]
+    assert hint.startswith("Cold start")
+    assert "can pause" not in hint
 
 
 def test_low_risk_cold_start_hint_does_not_threaten_a_pause():

@@ -651,8 +651,8 @@ class TestObserveHandler:
         assert data["status"] == "identity_required"
         options = {o["action"]: o for o in data["safe_options"]}
         assert "anomalies" not in options["stay_read_only"]["call"]
-        assert "observe(action='aggregate')" in options["stay_read_only"]["call"]
-        assert options["scan_anomalies"]["call"] == "observe(action='anomalies')"
+        assert "use_tool(tool_name='observe', arguments={'action': 'aggregate'})" in options["stay_read_only"]["call"]
+        assert options["scan_anomalies"]["call"] == "use_tool(tool_name='observe', arguments={'action': 'anomalies'})"
         assert "Not read-only" in options["scan_anomalies"]["when"]
 
     @pytest.mark.asyncio
