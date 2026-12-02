@@ -1399,73 +1399,81 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
 
             # Repair missing AGE SUPERSEDES edges or stale vertex fields from canonical SQL
             # (e.g., if a previous supersede succeeded in SQL while AGE was down).
+            # Group by dst_id so target-wide pending/stale flags clear only when EVERY
+            # incoming SQL supersedes edge for that target is confirmed in AGE.
             sql_targets = await self._try_sql_targets_for_sync(db)
-            locked_fetch = getattr(db, "kg_get_discovery_for_update", None)
-            clear_pending_fn = getattr(db, "kg_clear_pending_age_mirror_in_tx", None)
+            by_target: Dict[str, List[Dict[str, Any]]] = {}
             for row in sql_targets:
                 src_id = row.get("src_id")
                 dst_id = row.get("dst_id")
-                if not src_id or not dst_id:
+                if src_id and dst_id:
+                    by_target.setdefault(dst_id, []).append(row)
+
+            locked_fetch = getattr(db, "kg_get_discovery_for_update", None)
+            clear_pending_fn = getattr(db, "kg_clear_pending_age_mirror_in_tx", None)
+            for dst_id, target_rows in by_target.items():
+                sample = target_rows[0]
+                needs_repair = any(
+                    bool(
+                        isinstance(r.get("metadata"), dict)
+                        and r["metadata"].get("age_mirror_pending")
+                    )
+                    or (r["src_id"], dst_id) not in age_pairs
+                    or (
+                        dst_id in age_old_status
+                        and age_old_status[dst_id] != r.get("status")
+                    )
+                    or (
+                        dst_id in age_old_details
+                        and r.get("details") is not None
+                        and age_old_details[dst_id] != r.get("details")
+                    )
+                    for r in target_rows
+                )
+                if not needs_repair:
                     continue
-                meta = row.get("metadata")
-                needs_pending = bool(isinstance(meta, dict) and meta.get("age_mirror_pending"))
-                needs_edge = (src_id, dst_id) not in age_pairs
-                needs_status = (
-                    dst_id in age_old_status
-                    and age_old_status[dst_id] != row.get("status")
-                )
-                needs_details = (
-                    dst_id in age_old_details
-                    and row.get("details") is not None
-                    and age_old_details[dst_id] != row.get("details")
-                )
-                if needs_pending or needs_edge or needs_status or needs_details:
-                    if hasattr(self, "_mark_age_node_stale"):
-                        self._mark_age_node_stale(dst_id)
-                    try:
-                        confirmed = False
-                        if hasattr(db, "transaction") and inspect.iscoroutinefunction(locked_fetch):
-                            async with db.transaction() as repair_conn:
-                                locked = await locked_fetch(repair_conn, dst_id)
-                                repair_fields = locked or row
-                                fields_ok = await self._mirror_age_discovery_fields(
-                                    db, dst_id, repair_fields, conn=repair_conn
-                                )
-                                edge_ok = True
-                                if needs_edge:
-                                    cypher, edge_params = create_supersedes_edge(src_id, dst_id)
-                                    edge_res = await db.graph_query(cypher, edge_params, conn=repair_conn)
-                                    edge_ok = bool(edge_res)
-                                    if edge_ok:
-                                        age_pairs.add((src_id, dst_id))
-                                confirmed = bool(fields_ok and edge_ok)
-                                if confirmed and inspect.iscoroutinefunction(clear_pending_fn):
-                                    await clear_pending_fn(repair_conn, dst_id)
-                        else:
-                            fields_ok = await self._mirror_age_discovery_fields(db, dst_id, row)
-                            edge_ok = True
-                            if needs_edge:
-                                cypher, edge_params = create_supersedes_edge(src_id, dst_id)
-                                edge_res = await db.graph_query(cypher, edge_params)
-                                edge_ok = bool(edge_res)
-                                if edge_ok:
-                                    age_pairs.add((src_id, dst_id))
-                            confirmed = bool(fields_ok and edge_ok)
-                        if confirmed:
-                            if hasattr(self, "_clear_age_node_stale"):
-                                self._clear_age_node_stale(dst_id)
-                        else:
-                            self._load_sync_pending = True
-                            self._supersedes_synced = False
-                    except Exception as repair_exc:
+                if hasattr(self, "_mark_age_node_stale"):
+                    self._mark_age_node_stale(dst_id)
+                fallback_sources = tuple(r["src_id"] for r in target_rows)
+                try:
+                    confirmed = False
+                    if hasattr(db, "transaction") and inspect.iscoroutinefunction(locked_fetch):
+                        async with db.transaction() as repair_conn:
+                            locked = await locked_fetch(repair_conn, dst_id)
+                            repair_fields = locked or sample
+                            confirmed = await self._mirror_supersedes_state_in_tx(
+                                db,
+                                repair_conn,
+                                dst_id,
+                                repair_fields,
+                                fallback_sources=fallback_sources,
+                            )
+                            if confirmed and inspect.iscoroutinefunction(clear_pending_fn):
+                                await clear_pending_fn(repair_conn, dst_id)
+                    else:
+                        confirmed = await self._mirror_supersedes_state_in_tx(
+                            db,
+                            None,
+                            dst_id,
+                            sample,
+                            fallback_sources=fallback_sources,
+                        )
+                    if confirmed:
+                        for src_id in fallback_sources:
+                            age_pairs.add((src_id, dst_id))
+                        if hasattr(self, "_clear_age_node_stale"):
+                            self._clear_age_node_stale(dst_id)
+                    else:
                         self._load_sync_pending = True
                         self._supersedes_synced = False
-                        logger.warning(
-                            "Failed to repair AGE supersede state for %s -> %s: %s",
-                            str(src_id)[:12],
-                            str(dst_id)[:12],
-                            repair_exc,
-                        )
+                except Exception as repair_exc:
+                    self._load_sync_pending = True
+                    self._supersedes_synced = False
+                    logger.warning(
+                        "Failed to repair AGE supersede state for target %s: %s",
+                        str(dst_id)[:12],
+                        repair_exc,
+                    )
             return int(synced or 0)
         except Exception as e:
             self._supersedes_synced = False

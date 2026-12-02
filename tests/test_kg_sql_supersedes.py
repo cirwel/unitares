@@ -915,6 +915,47 @@ async def test_other_writer_mirrors_all_pending_edges_and_rejects_empty_age_matc
 
 
 @pytest.mark.asyncio
+async def test_startup_repair_retains_pending_and_stale_when_one_of_two_edges_missing_in_age():
+    db = _FakeSQLDB({
+        "old-1": {
+            "agent_id": "a1",
+            "type": "note",
+            "summary": "old",
+            "status": "superseded",
+            "details": "sql",
+            "created_at": None,
+            "updated_at": None,
+        },
+        "new-1": {"agent_id": "a2", "type": "note", "summary": "n1", "status": "open", "details": "d1"},
+        "new-2": {"agent_id": "a3", "type": "note", "summary": "n2", "status": "open", "details": "d2"},
+    })
+    db.conn.edges.extend([
+        ("new-1", "old-1", "supersedes", "supersedes", 1.0, "a2"),
+        ("new-2", "old-1", "supersedes", "supersedes", 1.0, "a3"),
+    ])
+    db.conn.pending_mirrors.update({("new-1", "old-1"), ("new-2", "old-1")})
+
+    async def _partial_age_repair(cypher, params, **kwargs):
+        if "RETURN {src_id:" in cypher:
+            return []
+        if "SET d." in cypher:
+            return [{"d.id": "old-1"}]
+        if "MERGE" in cypher and "SUPERSEDES" in cypher:
+            # new-1 lacks an AGE vertex -> empty MATCH; new-2 succeeds.
+            return [] if params.get("new_id") == "new-1" else [{"r": "ok"}]
+        return []
+
+    db.graph_query = _partial_age_repair
+    kg = KnowledgeGraphAGE()
+    kg._get_db = AsyncMock(return_value=db)
+    await kg._sync_supersedes_from_age()
+
+    assert db.conn.pending_mirrors == {("new-1", "old-1"), ("new-2", "old-1")}
+    assert "old-1" in kg._stale_age_nodes
+    assert kg._load_sync_pending is True
+
+
+@pytest.mark.asyncio
 async def test_update_and_supersede_acquire_advisory_lock_before_discovery_update():
     db = _FakeSQLDB({
         "old-1": {"agent_id": "a1", "status": "open"},
