@@ -3136,8 +3136,13 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     trajectory_signature = arguments.get("trajectory_signature")
     if trajectory_signature and isinstance(trajectory_signature, dict):
         try:
-            from src.trajectory_identity import TrajectorySignature, store_genesis_signature
-            sig = TrajectorySignature.from_dict(trajectory_signature)
+            from src.trajectory_identity import (
+                TrajectorySignature,
+                caller_signature_dict,
+                store_genesis_signature,
+            )
+            # Held to schema 1: a caller may not plant a server-schema genesis.
+            sig = TrajectorySignature.from_dict(caller_signature_dict(trajectory_signature))
             stored = await store_genesis_signature(agent_uuid, sig)
             if stored:
                 trajectory_result = {
