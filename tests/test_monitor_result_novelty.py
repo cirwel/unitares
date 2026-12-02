@@ -8,6 +8,7 @@ session-long gap repeated the same mirror line on every check-in.
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -216,7 +217,7 @@ def test_risk_attribution_decomposes_by_provenance():
     assert attr["sources"]["behavioral"]["verdict"] == "safe"
 
 
-def test_policy_and_enforcement_preserve_cold_start_maturity_gate():
+def test_policy_holds_the_cold_start_maturity_gate_and_enforcement_points_to_it():
     from src.monitor_result import _build_enforcement_stub, _build_policy_evaluation
 
     gate = {
@@ -249,7 +250,9 @@ def test_policy_and_enforcement_preserve_cold_start_maturity_gate():
     assert enforcement["scope"] == "runtime_circuit_breaker"
     assert enforcement["actuation_id"] is None
     assert enforcement["basis"] == "phi_cold_start_unconfirmed_shadow"
-    assert enforcement["maturity_gate"] == gate
+    # One copy: policy_evaluation holds the record, enforcement names its path.
+    assert "maturity_gate" not in enforcement
+    assert "policy_evaluation.maturity_gate" in enforcement["scope_note"]
     assert "confirmation-deferral" in enforcement["scope_note"]
 
     decision["gap_suppressed"] = True
@@ -285,7 +288,31 @@ def test_policy_and_enforcement_surface_non_authored_cold_start_guard():
     assert enforcement["applied"] is False
     assert enforcement["mode"] == "advisory"
     assert enforcement["basis"] == "non_authored_phi_cold_start_deferred"
-    assert enforcement["epistemic_gate"] == epistemic_gate
+    assert "epistemic_gate" not in enforcement
+
+
+def test_a_full_result_carries_each_cold_start_gate_record_once():
+    """Grok dogfood 2026-12-02: a full check-in repeated the ~1.5 KB maturity
+    gate under decision, policy_evaluation and enforcement. The monitor result
+    keeps it once, at the path telemetry, the state SQL and the docs read."""
+    from src.governance_monitor import UNITARESMonitor
+
+    monitor = UNITARESMonitor("gate-once", load_state=False)
+    result = monitor.process_update({
+        "response_text": "Investigated the dogfood finding.",
+        "complexity": 0.35,
+    })
+
+    gate = result["policy_evaluation"]["maturity_gate"]
+    assert gate["schema"] == "eisv.cold-start-confirmation.v1"
+    assert "cold_start_confirmation" not in result["decision"]
+    assert "cold_start_epistemic_gate" not in result["decision"]
+    assert "maturity_gate" not in result["enforcement"]
+    assert "epistemic_gate" not in result["enforcement"]
+    wire = json.dumps(result, default=str)
+    assert wire.count('"eisv.cold-start-confirmation.v1"') == 1
+    # The enforcement basis still reads through the gate.
+    assert result["enforcement"]["basis"] == gate["enforcement_basis"]
 
 
 def test_risk_attribution_handles_missing_signals():
