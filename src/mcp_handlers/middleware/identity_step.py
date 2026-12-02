@@ -1037,10 +1037,10 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
                     name,
                 )
             else:
-                # #425 contract: when STRICT_IDENTITY_REQUIRED is on, return
-                # a typed-refusal response instead of auto-minting an
-                # ephemeral identity. Default off for staged rollout —
-                # local → Lumen → dispatch → flip default. The refusal is
+                # #425 contract: when STRICT_IDENTITY_REQUIRED is on (the
+                # default; identity_bootstrap.is_strict_identity_required),
+                # return a typed-refusal response instead of auto-minting an
+                # ephemeral identity. The refusal is
                 # a structured success-shape, not an MCP error: error
                 # responses invite retry-with-mint catch paths and would
                 # reintroduce the leak.
