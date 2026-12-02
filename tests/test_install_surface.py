@@ -46,7 +46,7 @@ FORBIDDEN_IN_FILE = [
         "operator's domain must not appear in example strings",
     ),
     (
-        "requirements-core.txt",
+        "requirements/core.txt",
         r"gov\.cirwel\.org",
         "operator's domain must not appear in install comments",
     ),

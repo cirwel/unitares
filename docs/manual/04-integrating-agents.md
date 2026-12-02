@@ -131,10 +131,11 @@ the stored record's `related_to`, so a `store_finding` ack that carries the
 snapshot does not repeat them as `state_summary.related_to`. The canonical
 `knowledge` tool returns their whole payload directly. These three write
 acknowledgements keep the ids a caller needs next (`discovery_id`,
-`state_summary.outcome_id`). The finding writes also carry `agent_uuid` and
-`written_as`, the writer's `agent_id`, `display_name` and assurance tier, so a
-caller can see which identity a write was recorded under; `record_result`
-carries them only when its binding was not server-inferred (for example, the
+`state_summary.outcome_id`). The finding writes also carry `agent_uuid`, and
+add `written_as` (the writer's `agent_id`, `display_name` and assurance tier)
+when the binding is not a strong caller-proven one, so a caller can see which
+identity a write was recorded under; `record_result` carries `agent_uuid` (and
+`written_as` unless `tier` is `strong` and `caller_proven` is `true`) only when its binding was not server-inferred (for example, the
 call passed `client_session_id`), because `outcome_event` signs nothing for a
 server-inferred binding.
 

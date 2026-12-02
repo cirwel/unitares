@@ -123,13 +123,13 @@ EOF
     if [[ "$PROFILE" == "core" ]]; then
       python3 -c "import mcp, numpy" 2>/dev/null && echo "✅ core deps ok" && exit 0
       echo "❌ core deps missing"
-      echo "Install: pip install -r requirements-core.txt"
+      echo "Install: pip install -r requirements/core.txt"
       exit 1
     fi
     if [[ "$PROFILE" == "full" ]]; then
       python3 -c "import mcp, numpy, uvicorn, starlette" 2>/dev/null && echo "✅ full deps ok" && exit 0
       echo "❌ full deps missing"
-      echo "Install: pip install -r requirements-full.txt"
+      echo "Install: pip install -r requirements/full.txt"
       exit 1
     fi
     echo "Usage: ./scripts/mcp deps core|full"

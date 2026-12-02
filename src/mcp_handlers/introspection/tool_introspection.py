@@ -201,6 +201,19 @@ def _resolve_json_schema_type(
     return base_type
 
 
+def _format_lite_field_type(
+    field_info: Dict[str, Any], defs: Optional[Dict[str, Any]] = None
+) -> str:
+    """Format a field type for lite-mode parameter summaries, inlining bounded enums."""
+    enum_vals = _extract_enum_values(field_info, defs)
+    if enum_vals:
+        rendered = [str(v) for v in enum_vals]
+        joined = "|".join(rendered)
+        if len(enum_vals) <= _LITE_ENUM_MAX_ITEMS and len(joined) <= _LITE_ENUM_MAX_CHARS:
+            return joined
+    return _resolve_json_schema_type(field_info, defs=defs)
+
+
 def _format_lite_parameter(
     field_name: str,
     field_info: Dict[str, Any],
@@ -216,10 +229,10 @@ def _format_lite_parameter(
         return f"{field_name} (required at call time)"
     if required:
         if field_name != "action" and _extract_enum_values(field_info, defs):
-            return f"{field_name}: {_resolve_json_schema_type(field_info, defs=defs)} (required)"
+            return f"{field_name}: {_format_lite_field_type(field_info, defs=defs)} (required)"
         return f"{field_name} (required)"
 
-    field_type = _resolve_json_schema_type(field_info, defs=defs)
+    field_type = _format_lite_field_type(field_info, defs=defs)
     default = field_info.get("default")
     if default is not None:
         return f"{field_name}: {field_type} (default: {default})"

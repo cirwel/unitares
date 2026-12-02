@@ -100,6 +100,12 @@ _MEMORY_SUMMARY_PREVIEW_CHARS = 240
 _MEMORY_BY_LABEL_CHARS = 64
 
 
+# The longest writer line knowledge/writer_line.py composes (WRITER_LINE_MAX,
+# pinned equal by tests/test_kg_writer_line.py). Kept here so the envelope
+# does not import the knowledge handlers.
+_MEMORY_WRITER_LINE_CHARS = 159
+
+
 _MEMORY_TAG_LIMIT = 5
 
 
@@ -125,6 +131,11 @@ _SEARCH_MORE_BUDGET_BYTES = 2_000
 
 
 _SEARCH_MORE_SUMMARY_CHARS = 100
+
+
+# A more_results row's writer label. Auto-minted labels run ~25 characters
+# (harness#uuid8); a longer claimed label is cut and ends in an ellipsis.
+_SEARCH_MORE_BY_CHARS = 40
 
 
 _START_SESSION_BUDGET_BYTES = 1_350
@@ -1029,7 +1040,11 @@ def _recovery_hint(
         )
         # Only true while the cold-start guard leaves an agent's own report
         # out (COLD_START_GUARD_INCLUDE_AUTHORED off, or the guard disabled).
-        authored_can_pause = not (
+        # Under the default observe posture no check-in applies a pause at
+        # all, so the warning would be false whatever the guard says.
+        from src.governance_glossary import policy_can_pause
+
+        authored_can_pause = policy_can_pause() and not (
             GovernanceConfig.NON_AUTHORED_COLD_START_GUARD_ENABLED
             and GovernanceConfig.COLD_START_GUARD_INCLUDE_AUTHORED
         )
@@ -1206,7 +1221,16 @@ def _reflection(source_payload: Dict[str, Any]) -> Optional[str]:
 _UNKNOWN_WRITER = "unknown"
 
 
-_DIGEST_ATTRIBUTION_KEYS = ("by", "by_truncated", "agent_id")
+_DIGEST_ATTRIBUTION_KEYS = ("by", "by_truncated", "writer", "agent_id")
+# What a digest keeps when its whole attribution does not fit, most complete
+# first. The readable parts outlast the identity: a reader can tell writers
+# apart by label and writer line, and the label usually carries the UUID
+# prefix; the full identity is one details read away.
+_DIGEST_ATTRIBUTION_FALLBACKS = (
+    ("by", "by_truncated", "writer"),
+    ("by", "by_truncated"),
+    ("agent_id",),
+)
 
 
 def _summary_preview(summary: str, limit: int) -> tuple[str, bool]:
@@ -1279,8 +1303,19 @@ def _explicit_search_limit(arguments: Optional[Dict[str, Any]]) -> Optional[int]
 def _knowledge_write_summary(
     payload: Dict[str, Any],
     arguments: Optional[Dict[str, Any]],
+    *,
+    omit_echoed_summary: bool = False,
 ) -> tuple[Optional[str], Dict[str, Any]]:
-    """Lift the stable identity and result fields from a KG write response."""
+    """Lift the non-duplicated state fields from a KG write response.
+
+    ``discovery_id`` is lifted to the envelope's top level by the caller, and
+    ``next_action`` already states the stored/updated outcome, so neither
+    ``discovery_id`` nor ``message`` is repeated inside ``state_summary``.
+    When ``omit_echoed_summary`` is true, the caller supplied ``summary``, and
+    the handler did not truncate it (``_truncated`` absent), ``state_summary``
+    omits the echoed ``summary`` too; truncated writes and updates that did not
+    send ``summary`` keep it.
+    """
     discovery = payload.get("discovery")
     discovery = discovery if isinstance(discovery, dict) else {}
     arguments = arguments or {}
@@ -1302,6 +1337,12 @@ def _knowledge_write_summary(
         # confirms it in the ack. Absent when the record has none.
         "response_to",
     )
+    if (
+        omit_echoed_summary
+        and arguments.get("summary") is not None
+        and not payload.get("_truncated")
+    ):
+        summary.pop("summary", None)
     if not summary.get("related_to"):
         # The record's links: on store_finding, the similar findings this
         # write auto-linked; on update_finding, the stored record's existing
@@ -1309,11 +1350,6 @@ def _knowledge_write_summary(
         # are any, noise when there are none. A store_finding ack that lifts
         # related_discoveries drops this copy (same ids; see the caller).
         summary.pop("related_to", None)
-    if discovery_id is not None:
-        summary["discovery_id"] = discovery_id
-    message = payload.get("message")
-    if message is not None:
-        summary["message"] = message
     return str(discovery_id) if discovery_id is not None else None, summary
 
 
@@ -1788,6 +1824,44 @@ def _start_session_budget(envelope: Dict[str, Any]) -> int:
     )
 
 
+_STORE_FINDING_BUDGET_BYTES = 850
+_STORE_FINDING_RELATED_BUDGET_BYTES = 1_650
+_UPDATE_FINDING_BUDGET_BYTES = 1_050
+_RECORD_RESULT_BUDGET_BYTES = 1_200
+_REQUEST_REVIEW_ROUTINE_BUDGET_BYTES = 1_050
+_METRICS_MINIMAL_BUDGET_BYTES = 2_800
+
+
+def _bounded_envelope_budget(
+    friendly_name: str, envelope: Dict[str, Any]
+) -> Optional[int]:
+    """Byte ceiling for bounded non-sync/search/start envelopes.
+
+    Applies to the pre-observation envelope built by
+    ``build_experience_envelope`` (matching ``start_session``, ``sync_state``,
+    and ``search_shared_memory``, before post-envelope
+    ``attach_model_observation`` and ``attach_notices`` run). Below this
+    ceiling ``_response_size`` is omitted so routine small acks and minimal
+    state reads do not spend ~114 B reporting that they are small; over-budget
+    envelopes and ``include_raw`` responses still attach ``_response_size``.
+    """
+    if friendly_name == "store_finding":
+        return (
+            _STORE_FINDING_RELATED_BUDGET_BYTES
+            if "related_discoveries" in envelope
+            else _STORE_FINDING_BUDGET_BYTES
+        )
+    if friendly_name == "update_finding":
+        return _UPDATE_FINDING_BUDGET_BYTES
+    if friendly_name == "record_result":
+        return _RECORD_RESULT_BUDGET_BYTES
+    if friendly_name == "request_review":
+        return _REQUEST_REVIEW_ROUTINE_BUDGET_BYTES
+    if friendly_name == "check_working_state":
+        return _METRICS_MINIMAL_BUDGET_BYTES
+    return None
+
+
 def _effective_discovery_retrieval_options(
     friendly_name: str,
     source_payload: Dict[str, Any],
@@ -2159,6 +2233,7 @@ def _truncate_search_projection(
                 "status",
                 "superseded_by",
                 "last_activity_days",
+                "last_written_on",
                 "imported_memory",
                 "closure_class",
                 "closure_standard",
@@ -2191,7 +2266,8 @@ def _restore_digest_attribution(
     envelope: Dict[str, Any], set_aside: List[Dict[str, Any]], wire_bytes
 ) -> None:
     """Give each surviving digest back as much attribution as fits, in rank
-    order: label and identity, else the identity alone, else neither.
+    order: all of it, else label and writer line, else the label, else the
+    identity alone, else none (_DIGEST_ATTRIBUTION_FALLBACKS).
 
     First without the withheld-marker: if everything fits, no marker is
     needed and its room is not taken from attribution. If something must be
@@ -2225,8 +2301,11 @@ def _restore_digest_attribution(
         for item, snap in zip(suggestions, set_aside):
             if not snap or not isinstance(item, dict):
                 continue
-            identity = {"agent_id": snap["agent_id"]} if "agent_id" in snap else {}
-            for attempt in (snap, identity):
+            attempts = [snap] + [
+                {key: snap[key] for key in keys if key in snap}
+                for keys in _DIGEST_ATTRIBUTION_FALLBACKS
+            ]
+            for attempt in attempts:
                 if not attempt:
                     continue
                 item.update(attempt)

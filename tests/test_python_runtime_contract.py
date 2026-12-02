@@ -26,7 +26,7 @@ def runtime_contract(tmp_path, monkeypatch):
         "PYPROJECT_PATH": tmp_path / "pyproject.toml",
         "CONSTRAINTS_PATH": tmp_path / "constraints.txt",
         "DOCKERFILE_PATH": tmp_path / "Dockerfile",
-        "GLAMA_DOCKERFILE_PATH": tmp_path / "Dockerfile.glama",
+        "GLAMA_DOCKERFILE_PATH": tmp_path / "docker" / "glama" / "Dockerfile",
         "GLAMA_BUILD_SPEC_PATH": tmp_path / "build-spec.json",
         "TEST_WORKFLOW_PATH": tmp_path / "tests.yml",
         "OPS_TEMPLATES_DIR": tmp_path / "ops",
@@ -36,6 +36,7 @@ def runtime_contract(tmp_path, monkeypatch):
     checker.PYPROJECT_PATH.write_text('[project]\nrequires-python = ">=3.14"\n')
     checker.CONSTRAINTS_PATH.write_text("# production-python: 3.15\n")
     checker.GLAMA_BUILD_SPEC_PATH.write_text(json.dumps({"pythonVersion": "3.15"}))
+    checker.GLAMA_DOCKERFILE_PATH.parent.mkdir(parents=True)
     for image in (checker.DOCKERFILE_PATH, checker.GLAMA_DOCKERFILE_PATH):
         image.write_text("FROM python:3.15-slim@sha256:fixture\n")
     checker.OPS_TEMPLATES_DIR.mkdir()
@@ -94,7 +95,7 @@ def test_glama_only_interpreter_drift_is_rejected(runtime_contract, capsys):
     assert runtime_contract._read_dockerfile_python() == (3, 15)
 
     assert runtime_contract.main() == 1
-    assert "Dockerfile.glama base image is python:3.14" in capsys.readouterr().out
+    assert "docker/glama/Dockerfile base image is python:3.14" in capsys.readouterr().out
 
 
 def test_missing_glama_image_fails_closed(runtime_contract, capsys):
@@ -103,7 +104,7 @@ def test_missing_glama_image_fails_closed(runtime_contract, capsys):
     assert runtime_contract.main() == 1
     output = capsys.readouterr().out
     assert "Could not read the interpreter contract" in output
-    assert "Dockerfile.glama" in output
+    assert "docker/glama/Dockerfile" in output
 
 
 def test_glama_stages_cannot_name_different_interpreters(runtime_contract, capsys):
@@ -113,7 +114,7 @@ def test_glama_stages_cannot_name_different_interpreters(runtime_contract, capsy
 
     assert runtime_contract.main() == 1
     assert (
-        "Dockerfile.glama names more than one python base image"
+        "docker/glama/Dockerfile names more than one python base image"
         in capsys.readouterr().out
     )
 

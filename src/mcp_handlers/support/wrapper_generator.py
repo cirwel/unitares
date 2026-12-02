@@ -72,7 +72,9 @@ def create_typed_wrapper(
     
     return wrapper
 
-def enable_extra_argument_passthrough(tool: Any) -> bool:
+def enable_extra_argument_passthrough(
+    tool: Any, allowed: Optional[frozenset[str]] = None
+) -> bool:
     """Preserve unknown top-level MCP arguments through FastMCP validation.
 
     FastMCP builds an internal Pydantic argument model from a wrapper's
@@ -85,6 +87,9 @@ def enable_extra_argument_passthrough(tool: Any) -> bool:
     it only swaps the registered FastMCP tool's internal argument model for a
     subclass with ``extra='allow'`` whose ``model_dump_one_level`` includes the
     retained extras.
+
+    With ``allowed``, only extras named there survive; any other unknown key
+    is dropped exactly as FastMCP would drop it without passthrough.
     """
     fn_metadata = getattr(tool, "fn_metadata", None)
     arg_model = getattr(fn_metadata, "arg_model", None)
@@ -102,6 +107,8 @@ def enable_extra_argument_passthrough(tool: Any) -> bool:
         def model_dump_one_level(self) -> dict[str, Any]:
             values = super().model_dump_one_level()
             extras = getattr(self, "__pydantic_extra__", None) or {}
+            if allowed is not None:
+                extras = {k: v for k, v in extras.items() if k in allowed}
             values.update(extras)
             return values
 

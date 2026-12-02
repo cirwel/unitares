@@ -61,7 +61,7 @@ def test_bootstrap_check_exits_when_mcp_missing(setup_mod, monkeypatch, capsys):
         setup_mod.bootstrap_check()
     assert exc.value.code == 2
     err = capsys.readouterr().out
-    assert "pip install -r requirements-full.txt" in err
+    assert "pip install -r requirements/full.txt" in err
 
 
 def test_run_doctor_parses_pass_payload(setup_mod, monkeypatch):
