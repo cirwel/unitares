@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -22,13 +24,30 @@ class _FakeSQLConn:
         self.edges: list[tuple[str, str, str, str, float, str | None]] = []
         self.tx_entries = 0
         self.tx_exits = 0
+        self.advisory_lock_calls = 0
+        self._tx_depth = 0
+        self._advisory_lock = asyncio.Lock()
+        self._advisory_held = False
+        self._fetchval_yield = False
 
     @asynccontextmanager
     async def transaction(self):
         self.tx_entries += 1
+        snap_disc = copy.deepcopy(self.discoveries)
+        snap_edges = list(self.edges)
+        self._tx_depth += 1
         try:
             yield self
+        except BaseException:
+            self.discoveries.clear()
+            self.discoveries.update(snap_disc)
+            self.edges[:] = snap_edges
+            raise
         finally:
+            self._tx_depth -= 1
+            if self._tx_depth == 0 and self._advisory_held:
+                self._advisory_held = False
+                self._advisory_lock.release()
             self.tx_exits += 1
 
     async def fetch(self, sql: str, *args):
@@ -50,6 +69,8 @@ class _FakeSQLConn:
 
     async def fetchval(self, sql: str, *args):
         if "WITH RECURSIVE chain" in sql:
+            if self._fetchval_yield:
+                await asyncio.sleep(0)
             start_id, target_id = args[0], args[1]
             visited: set[str] = set()
             stack = [start_id]
@@ -74,6 +95,12 @@ class _FakeSQLConn:
         return None
 
     async def execute(self, sql: str, *args):
+        if "pg_advisory_xact_lock" in sql:
+            self.advisory_lock_calls += 1
+            if not self._advisory_held:
+                await self._advisory_lock.acquire()
+                self._advisory_held = True
+            return "SELECT 1"
         if "INSERT INTO knowledge.discovery_edges" in sql:
             src, dst, created_by = args[0], args[1], args[2]
             if not any(e[0] == src and e[1] == dst and e[2] == "supersedes" for e in self.edges):
@@ -97,6 +124,11 @@ class _FakeSQLDB(KnowledgeGraphMixin):
     @asynccontextmanager
     async def acquire(self):
         yield self.conn
+
+    @asynccontextmanager
+    async def transaction(self):
+        async with self.conn.transaction() as tx_conn:
+            yield tx_conn
 
 
 @pytest.mark.asyncio
@@ -403,3 +435,71 @@ async def test_reconcile_supersedes_script_preserves_status_and_reports_unresolv
         assert applied["age_only_count"] == 0
         # Preserves non-'superseded' older endpoint status.
         assert fake_conn.discoveries["old-archived"]["status"] == "archived"
+
+
+@pytest.mark.asyncio
+async def test_rejected_superseded_by_rolls_back_status_on_postgres_and_age():
+    db = _FakeSQLDB({
+        "d1": {"agent_id": "a1", "status": "open"},
+        "d2": {"agent_id": "a2", "status": "open"},
+    })
+    pg = KnowledgeGraphPostgres()
+    pg._get_db = AsyncMock(return_value=db)
+
+    # Missing target -> returns False and rolls back d1 status to 'open'.
+    ok_missing = await pg.update_discovery("d1", {"status": "superseded", "superseded_by": "missing"})
+    assert ok_missing is False
+    assert db.conn.discoveries["d1"]["status"] == "open"
+    assert db.conn.edges == []
+
+    # Self-supersession -> returns False and rolls back d1 status.
+    ok_self = await pg.update_discovery("d1", {"status": "superseded", "superseded_by": "d1"})
+    assert ok_self is False
+    assert db.conn.discoveries["d1"]["status"] == "open"
+
+    # AGE SQL-fallback & AGE Cypher-sync paths also roll back rejected edges.
+    kg = KnowledgeGraphAGE()
+    kg._get_db = AsyncMock(return_value=db)
+    ok_age_sql = await kg._sql_update_discovery("d1", {"status": "superseded", "superseded_by": "missing"})
+    assert ok_age_sql is False
+    assert db.conn.discoveries["d1"]["status"] == "open"
+
+    db.graph_available = AsyncMock(return_value=True)
+    db.graph_query = AsyncMock(return_value=[{"d.id": "d1"}])
+    with (
+        patch.object(kg, "_sync_discovery_tags", AsyncMock()),
+        patch("src.knowledge_notices.set_notice_actor", AsyncMock()),
+    ):
+        ok_age_main = await kg.update_discovery("d1", {"status": "superseded", "superseded_by": "missing"})
+    assert ok_age_main is False
+    assert db.conn.discoveries["d1"]["status"] == "open"
+    assert db.conn.edges == []
+
+    # Cycle rejection on update_discovery: d2 -> d1 succeeds, then d1 -> d2 rolls back.
+    assert await pg.update_discovery("d1", {"status": "superseded", "superseded_by": "d2"}) is True
+    assert db.conn.discoveries["d1"]["status"] == "superseded"
+    assert await pg.update_discovery("d2", {"status": "superseded", "superseded_by": "d1"}) is False
+    assert db.conn.discoveries["d2"]["status"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_supersede_requests_serialize_and_reject_cycle():
+    db = _FakeSQLDB({
+        "a": {"agent_id": "u1", "status": "open"},
+        "b": {"agent_id": "u2", "status": "open"},
+    })
+    db.conn._fetchval_yield = True
+
+    res_ab, res_ba = await asyncio.gather(
+        db.kg_supersede_with_status("a", "b", status_updates={"status": "superseded"}),
+        db.kg_supersede_with_status("b", "a", status_updates={"status": "superseded"}),
+    )
+
+    assert db.conn.advisory_lock_calls == 2
+    assert sorted([res_ab["success"], res_ba["success"]]) == [False, True]
+    assert len(db.conn.edges) == 1
+    winner = res_ab if res_ab["success"] else res_ba
+    loser = res_ba if res_ab["success"] else res_ab
+    assert "cycle" in loser["error"].lower()
+    assert db.conn.discoveries[winner["old_id"]]["status"] == "superseded"
+    assert db.conn.discoveries[winner["new_id"]]["status"] == "open"

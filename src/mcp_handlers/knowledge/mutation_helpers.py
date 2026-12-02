@@ -1171,7 +1171,7 @@ async def _persist_store_discovery(state: _KnowledgeStoreState) -> None:
     await _add_new_discovery(state.graph, discovery)
     await _broadcast_knowledge_write(discovery, request.agent_id)
     if request.supersedes_id and state.supersedes_target is not None:
-        await state.graph.update_discovery(
+        flipped = await state.graph.update_discovery(
             request.supersedes_id,
             {
                 "status": "superseded",
@@ -1186,6 +1186,10 @@ async def _persist_store_discovery(state: _KnowledgeStoreState) -> None:
         )
         if edge_err:
             state.supersedes_warning = edge_err
+        elif not flipped:
+            state.supersedes_warning = (
+                f"supersession status update failed for '{request.supersedes_id}'"
+            )
 
 
 def _build_store_response(state: _KnowledgeStoreState) -> Sequence[TextContent]:
@@ -1369,6 +1373,14 @@ async def _execute_discovery_update(
 
     updated = await graph.update_discovery(request.discovery_id, updates)
     if not updated:
+        if request.superseded_by:
+            raise _UpdateResponseError(
+                error_response(
+                    f"Failed to update discovery '{request.discovery_id}': "
+                    f"supersession target '{request.superseded_by}' was rejected "
+                    "(missing target, self-supersession, or cycle)"
+                )
+            )
         raise _UpdateResponseError(
             error_response(f"Discovery '{request.discovery_id}' not found")
         )

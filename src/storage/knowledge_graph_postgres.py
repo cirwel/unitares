@@ -14,6 +14,10 @@ from src.knowledge_graph import (
     closure_evidence_from_stored,
     closure_evidence_to_json,
 )
+from src.db.mixins.knowledge_graph import (
+    SupersedesEdgeRejectedError,
+    insert_supersedes_edge_or_raise,
+)
 from src.logging_utils import get_logger
 from src.storage.kg_write_budget import DEFAULT_STORES_PER_HOUR, check_store_budget
 
@@ -333,25 +337,32 @@ class KnowledgeGraphPostgres:
                 result = await conn.fetchval(query, *params)
             return result is not None
 
-        async with db.acquire() as conn:
-            async with conn.transaction():
-                if set_clauses:
-                    query = f"""
-                        UPDATE knowledge.discoveries
-                        SET {', '.join(set_clauses)}
-                        WHERE id = $1
-                        RETURNING id
-                    """
-                    if actor:
-                        await set_notice_actor(conn, actor)
-                    result = await conn.fetchval(query, *params)
-                    if result is None:
-                        return False
-                if superseded_by:
-                    edge_fn = getattr(db, "_insert_supersedes_edge_in_tx", None)
-                    if edge_fn is not None:
-                        async with conn.transaction():
-                            await edge_fn(conn, superseded_by, discovery_id)
+        try:
+            async with db.acquire() as conn:
+                async with conn.transaction():
+                    if set_clauses:
+                        query = f"""
+                            UPDATE knowledge.discoveries
+                            SET {', '.join(set_clauses)}
+                            WHERE id = $1
+                            RETURNING id
+                        """
+                        if actor:
+                            await set_notice_actor(conn, actor)
+                        result = await conn.fetchval(query, *params)
+                        if result is None:
+                            return False
+                    if superseded_by:
+                        await insert_supersedes_edge_or_raise(
+                            db, conn, superseded_by, discovery_id
+                        )
+        except SupersedesEdgeRejectedError as exc:
+            logger.warning(
+                "Rejected supersession edge while updating %s: %s",
+                discovery_id,
+                exc,
+            )
+            return False
         return True
 
     async def get_stats(

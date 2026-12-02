@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from datetime import datetime
@@ -10,6 +11,27 @@ from typing import Any, Dict, List, Optional
 from src.logging_utils import get_logger
 
 logger = get_logger(__name__)
+
+
+class SupersedesEdgeRejectedError(ValueError):
+    """Raised when an in-transaction supersession edge must roll back the txn."""
+
+
+async def insert_supersedes_edge_or_raise(
+    db: Any,
+    conn: Any,
+    new_id: str,
+    old_id: str,
+) -> None:
+    """Persist ``new_id -> old_id`` inside ``conn``'s txn, raising to roll back if rejected."""
+    edge_fn = getattr(db, "_insert_supersedes_edge_in_tx", None)
+    if edge_fn is None or not inspect.iscoroutinefunction(edge_fn):
+        return
+    edge_res = await edge_fn(conn, new_id, old_id)
+    if isinstance(edge_res, dict) and not edge_res.get("success", True):
+        raise SupersedesEdgeRejectedError(
+            edge_res.get("error") or "Supersession edge rejected"
+        )
 
 
 # PostgreSQL's built-in `english.stop` list (127 words from
@@ -912,6 +934,14 @@ class KnowledgeGraphMixin:
             return {"success": False, "error": "Both new_id and old_id are required"}
         if new_id == old_id:
             return {"success": False, "error": "A discovery cannot supersede itself"}
+
+        # Serialize supersession cycle checks + inserts across concurrent writers
+        # so two competing A->B and B->A requests cannot both pass the CTE check.
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+            "knowledge.discovery_edges",
+            "supersedes",
+        )
 
         rows = await conn.fetch(
             "SELECT id, agent_id FROM knowledge.discoveries WHERE id = ANY($1::text[])",

@@ -13,6 +13,10 @@ import json
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set
 
+from src.db.mixins.knowledge_graph import (
+    SupersedesEdgeRejectedError,
+    insert_supersedes_edge_or_raise,
+)
 from src.logging_utils import get_logger
 from src.knowledge_graph import (
     DiscoveryIdCollision,
@@ -436,10 +440,9 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         superseded_by = str(superseded_by).strip() if superseded_by else None
         if superseded_by:
             db = await self._get_db()
-            edge_fn = getattr(db, "_insert_supersedes_edge_in_tx", None)
-            if edge_fn is not None and inspect.iscoroutinefunction(edge_fn):
-                async with conn.transaction():
-                    await edge_fn(conn, superseded_by, discovery_id)
+            await insert_supersedes_edge_or_raise(
+                db, conn, superseded_by, discovery_id
+            )
 
     async def _sync_age_tag_edges(
         self,
@@ -964,16 +967,23 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                 if "tags" in updates:
                     await self._sync_discovery_tags(tx_conn, discovery_id, updates.get("tags") or [])
             if superseded_by:
-                edge_fn = getattr(db, "_insert_supersedes_edge_in_tx", None)
-                if edge_fn is not None and inspect.iscoroutinefunction(edge_fn):
-                    async with tx_conn.transaction():
-                        await edge_fn(tx_conn, superseded_by, discovery_id)
+                await insert_supersedes_edge_or_raise(
+                    db, tx_conn, superseded_by, discovery_id
+                )
             return True
 
         if conn is not None:
             return await _apply(conn)
-        async with db.transaction() as own_conn:
-            return await _apply(own_conn)
+        try:
+            async with db.transaction() as own_conn:
+                return await _apply(own_conn)
+        except SupersedesEdgeRejectedError as exc:
+            logger.warning(
+                "Rejected supersession edge while updating %s: %s",
+                discovery_id,
+                exc,
+            )
+            return False
 
     async def update_discovery(self, discovery_id: str, updates: Dict[str, Any]) -> bool:
         """Update discovery fields in AGE graph.
@@ -1022,6 +1032,8 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                 params["val_closure_evidence"] = closure_evidence_to_json(value)
 
         if not set_parts:
+            if updates.get("superseded_by"):
+                return await self._sql_update_discovery(discovery_id, updates)
             return True  # Nothing to update
 
         cypher = f"""
