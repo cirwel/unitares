@@ -242,9 +242,10 @@ veto by removing the label.
   once this content validates." The queue carries it out (section 4) and
   infers nothing. It applies under the same authority as `approved-to-merge`:
   the opening owner, a completed adopter, or a named successor holding both
-  readiness and queue-entry authority. It requires the PR body to state
-  `Classification: fix` or `Classification: capability` (with no conflicting
-  classification); for a `capability` draft the queue promotes it only when the
+  readiness and queue-entry authority. Use it for drafts outside the
+  [governance-sensitive surfaces](../dev/GOVERNANCE_SENSITIVITY.md). The PR body
+  must state exactly one classification, `Classification: fix` or
+  `Classification: capability`. The queue promotes a `capability` draft only when the
   diff touches a `second_family_paths` file and `review` passed without a waiver
   (so two model families are enforced), whereas on an unlisted `capability` or
   auth path `review` passes on one family and the owner marks ready after both
@@ -1331,7 +1332,7 @@ this entirely).
 | One long-lived draft needs an early base merge | Manually dispatch `draft-base-refresh.yml` with that PR number; never sweep all drafts |
 | Operator explicitly wants auto-merge | `./scripts/dev/ship.sh --auto-merge "msg"` (not the default) |
 | Operator wants one PR to land outside the queue | label it `operator-armed`, then `gh pr merge --auto <n>`; operator only (without that label the queue disarms any arm it did not make, #2561; the arm holds the queue's slot until it lands) |
-| Your session will end before CI and review finish on a draft you own that qualifies for [conditional readiness](#declared-readiness) | Apply `ready-when-validated`. The queue promotes the draft when the declared content passes validation. |
+| Your session will end before CI and review finish on a non-governance-sensitive draft you own that qualifies for [conditional readiness](#declared-readiness) | Apply `ready-when-validated`. The queue promotes the draft when the declared content passes validation. |
 | You own a capability, auth, or identity-enforcement PR outside `second_family_paths` | Record both non-author review families in the PR body. Once both reviews and CI pass, mark it ready and apply `approved-to-merge`. |
 | Your PR is READY and you hold queue-entry authority (CI green, `review` passing) | `gh pr ready <n>`, then `gh pr edit <n> --add-label approved-to-merge`; the queue lands it (section 4) |
 | Your READY, labelled PR is governance-sensitive | Get `review` passing with two model families on the current head; the queue arms it (section 4). A diff touching the sensitivity manifest, its checker or its workflow is landed directly by an agent once CI is green and two families outside its authors have reviewed the current head |
