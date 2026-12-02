@@ -1,0 +1,44 @@
+{
+  "schema": "unitares.skill_attestation.v1",
+  "skill": "knowledge-graph",
+  "verified_at": "2026-12-01T04:49:20Z",
+  "verified_date": "2026-12-01",
+  "verifier": "claude-opus-5-5 (UNITARES agent d260df3f), re-attesting #3436 after merging master 90c065b46: knowledge-graph re-checked; the PR's only tool_descriptions.json edit is self_recovery's description, which no knowledge-graph claim cites",
+  "source_digests": {
+    "unitares/db/postgres/migrations/074_knowledge_change_notices.sql": "af3d714755d077d4",
+    "unitares/db/postgres/migrations/085_knowledge_notice_actor_and_chain_index.sql": "5ca440873e255e47",
+    "unitares/skills/knowledge-graph/references/authority-and-synthesis.md": "0476d1f5cf606699",
+    "unitares/skills/knowledge-graph/references/search-and-notices.md": "8348df168a4c41da",
+    "unitares/src/alias_schema.py": "360ec96297c6a973",
+    "unitares/src/db/mixins/knowledge_graph.py": "1fca58a3936891f0",
+    "unitares/src/knowledge_authority.py": "e265e82153d9d911",
+    "unitares/src/knowledge_graph.py": "3e0304cb7681a941",
+    "unitares/src/knowledge_graph_lifecycle.py": "08397e3534bef9b2",
+    "unitares/src/knowledge_notices.py": "3bc429dde1269ec4",
+    "unitares/src/mcp_handlers/consolidated.py": "7fb614d8e4d8bf4f",
+    "unitares/src/mcp_handlers/knowledge/handlers.py": "ccb95936f33321b5",
+    "unitares/src/mcp_handlers/knowledge/read_metadata.py": "e2fbee168992c99e",
+    "unitares/src/mcp_handlers/knowledge/search_helpers.py": "058273e6a2913a33",
+    "unitares/src/mcp_handlers/knowledge/synthesis.py": "20e8291dd8791785",
+    "unitares/src/mcp_handlers/knowledge/validation_helpers.py": "23cc527f649647b6",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py#_MEMORY_SUGGESTION_LIMIT": "2dfb81538d8a6f3a",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py#_SEARCH_MORE_ROW_LIMIT": "e734715e4042bb2d",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py#_append_more_results": "8e65c7e47b0ced84",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py#_enforce_search_projection_budget": "26235d853cefff27",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py#_memory_suggestions": "ef551f91dc72d014",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py#_note_stale_digests": "2a203289f280c88d",
+    "unitares/src/mcp_handlers/schemas/knowledge.py": "a0d65c33a4ca023b",
+    "unitares/src/mcp_handlers/support/param_normalization.py": "d64fa93a0fbe92d5",
+    "unitares/src/mcp_handlers/tool_stability.py": "fb036bb4d81ca9de",
+    "unitares/src/storage/knowledge_graph_age.py": "2c7c4a522ef76ece",
+    "unitares/src/storage/knowledge_graph_age_search.py": "c412bd90dd19a37a",
+    "unitares/src/storage/knowledge_graph_postgres.py": "bd3066b85a2ec0f8",
+    "unitares/src/tool_descriptions.json": "6224ac34ad40fa26"
+  },
+  "skill_digest": "b1d8c3cbaf5c336e",
+  "superseded_digests": {
+    "unitares/src/tool_descriptions.json": [
+      "fe277640e5ae2f9e"
+    ]
+  }
+}

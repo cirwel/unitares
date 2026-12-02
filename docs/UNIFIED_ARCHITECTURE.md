@@ -87,7 +87,7 @@ in the [claim ledger](EVIDENCE_AND_LIMITS.md#current-claim-status).
 
 ## Userlands and long-lived agents
 
-UNITARES governs any agent that checks in. It does not come with a fleet, and it
+UNITARES keeps the record for any agent that checks in. It does not come with a fleet, and it
 needs no resident agents to run. What the architecture provides for agents that
 live longer than one session is a set of capabilities, not a roster:
 

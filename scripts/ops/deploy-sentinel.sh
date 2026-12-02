@@ -63,7 +63,7 @@ deploy_lib_ff_worktree "$TAG" "$REPO" "$DEPLOY"
 deploy_lib_nudge_lease_plane "$TAG" "deploy-sentinel.sh" "$DEPLOY"
 
 echo "[deploy] compiling sentinel (surfaces compile errors before the restart)"
-( cd "$DEPLOY/elixir/sentinel" && mix deps.get && mix compile )
+( cd "$DEPLOY/elixir/sentinel" && export MIX_ENV=prod && mix deps.get && mix compile )
 
 EXPECT_SHA="$(git -C "$DEPLOY" rev-parse --short=12 HEAD)"
 

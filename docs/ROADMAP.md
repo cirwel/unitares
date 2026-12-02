@@ -1,22 +1,29 @@
 # Roadmap
 
-**Last reviewed:** 2026-10-26
+**Last reviewed:** 2026-11-28
 
 This roadmap states priorities, not delivery dates. Deployed behavior is defined
 by releases and canonical documentation, not by this file.
 
-## Now — the core record, with the EISV maths frozen
+## Now — the core record, with the `SH1` EISV stability baseline
 
-On 2026-11-18 the operator froze the EISV maths after the HU1/SD1/SH1 cutover
-(#3286) deploys: no further instrument change lands except a named correctness
-fix, until the stop rule's new premise (an independent label channel) exists.
-Work moves to the core boundary, opened as #3294 (the agent-visible risk stops
-carrying the trajectory adjustment), #3295 (pause refusals are audited) and
-#3296 (the export carries the record without the estimator). Freeze note:
-[`eisv-maths-roadmap-v0.md`](proposals/active/eisv-maths-roadmap-v0.md).
+On 2026-11-18, following the HU1/SD1/SH1 cutover (#3286), an agent advisory
+(ratified by `"proceed best"`, clarified as `agent-advisory` by the operator on
+2026-11-28, KG `2026-11-29T03:50:59.081581+00:00` and
+`2026-11-29T03:51:13.736476+00:00`) shifted default effort to the core boundary —
+#3294 (agent-visible risk stops carrying the trajectory adjustment), #3295 (pause
+refusals are audited) and #3296 (export carries the record without the estimator)
+— while keeping `SH1` persisted estimator values steady against unvalidated
+churn. Additive, non-perturbing telemetry (such as pre-EMA `innovation`
+residuals) requires no era split, and `kind: "value"` estimator changes reopen on
+a verified defect, post-settlement replay/outcome evidence, or operator direction
+(subject to the registered stop rule and `eisv-core-boundary-v0.md` §13 gates).
+Baseline note: [`eisv-maths-roadmap-v0.md`](proposals/active/eisv-maths-roadmap-v0.md).
 
-Before that, the operator prioritized EISV instrument repair and evaluation on
-2026-10-13, while retaining the optional-module direction adopted on 2026-10-10. EISV stays
+Before that, an earlier agent advisory (`"proceed, lets do it"`, 2026-10-13, KG
+`2026-10-13T06:51:25.457474+00:00`) prioritized EISV instrument repair and
+evaluation while retaining the optional-module direction adopted by the operator
+on 2026-10-10 (`"Adopt: optional module"`). EISV stays
 a supported, visible instrument with an active research track. Its runtime
 dependency boundary, research priority, and intervention authority are separate
 decisions. The operator lifted the feature freeze on 2026-10-15; the
@@ -25,7 +32,7 @@ Since 2026-10-15 they gate live-path changes through a data boundary rather
 than a freeze: a change lands once its PR records the instrument-change time
 ([stop-rule amendment](proposals/registered/eisv-outcome-grounding-stop-rule-v0.md#amendment-2026-10-15-data-boundary-at-the-first-instrument-change)).
 
-- **EISV instrument quality (superseded by the 2026-11-18 freeze).** The
+- **EISV instrument quality (superseded by the 2026-11-18 `SH1` stability advisory).** The
   [instrument quality plan](plans/eisv-instrument-quality-2026-10-13.md) set the
   earlier sequence:
   reproduce S's intervention responses, specify the follow-up validation before
@@ -142,7 +149,8 @@ than a freeze: a change lands once its PR records the instrument-change time
   [decision record](proposals/archive/federation-trust-decisions-2026-09-25.md)
   (and its 2026-10-19 addendum)
   and [`docs/SCOPE_AND_THREAT_MODEL.md`](SCOPE_AND_THREAT_MODEL.md).
-- Broader policy enforcement or efficacy claims.
+- Efficacy claims for policy actuation, and any change to the default
+  `observe` posture (default since v4.0.0, #3131; `enforce` stays opt-in).
 - Stabilization commitments for a 1.0 server/API surface.
 
 ## Standing non-goals

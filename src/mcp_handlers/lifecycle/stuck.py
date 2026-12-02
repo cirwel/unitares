@@ -5,6 +5,8 @@ Extracted from lifecycle.py for maintainability.
 """
 
 import asyncio
+import functools
+import inspect
 from typing import Dict, Any, Mapping, Sequence
 from datetime import datetime, timezone
 
@@ -258,7 +260,10 @@ def _agent_age_minutes(meta, current_time) -> float | None:
 
 
 def _live_lineage_parent_ids(
-    current_time, window_minutes: float = LINEAGE_SUCCESSION_FRESH_WINDOW_MINUTES
+    current_time,
+    window_minutes: float = LINEAGE_SUCCESSION_FRESH_WINDOW_MINUTES,
+    *,
+    metadata_values: Sequence[Any] | None = None,
 ) -> set:
     """Identities that have an active lineage child checking in recently.
 
@@ -274,7 +279,12 @@ def _live_lineage_parent_ids(
     (plugin #14); this is the leftover ergonomic surface that fix left open.
     """
     live: set = set()
-    for meta in mcp_server.agent_metadata.values():
+    values = (
+        metadata_values
+        if metadata_values is not None
+        else list(mcp_server.agent_metadata.values())
+    )
+    for meta in values:
         parent = getattr(meta, "parent_agent_id", None)
         if not parent:
             continue
@@ -309,7 +319,7 @@ def _live_child_uuids(
     declared parents — the seed set for transitive succession-ancestor lookups.
     """
     children: set = set()
-    for meta in mcp_server.agent_metadata.values():
+    for meta in list(mcp_server.agent_metadata.values()):
         parent = getattr(meta, "parent_agent_id", None)
         if not parent:
             continue
@@ -394,6 +404,9 @@ def _detect_stuck_agents(
     include_pattern_detection: bool = True,
     min_updates: int = 3,
     cadence_profiles: Mapping[str, Mapping[str, Any]] | None = None,
+    *,
+    metadata_items: Sequence[tuple[str, Any]] | None = None,
+    monitors_map: Mapping[str, Any] | None = None,
 ) -> list:
     """
     Detect stuck agents using proprioceptive margin + patterns.
@@ -429,11 +442,28 @@ def _detect_stuck_agents(
     """
     stuck_agents = []
     current_time = datetime.now(timezone.utc)
+    items = (
+        list(metadata_items)
+        if metadata_items is not None
+        else list(mcp_server.agent_metadata.items())
+    )
+    monitors_snapshot = (
+        dict(monitors_map)
+        if monitors_map is not None
+        else (
+            dict(mcp_server.monitors.items())
+            if hasattr(mcp_server.monitors, "items")
+            else {}
+        )
+    )
     # Parents whose declared-lineage child is actively checking in. Computed once
     # per sweep so the per-agent supersession test below is O(1).
-    live_parent_ids = _live_lineage_parent_ids(current_time)
+    live_parent_ids = _live_lineage_parent_ids(
+        current_time,
+        metadata_values=[meta for _, meta in items],
+    )
 
-    for agent_id, meta in mcp_server.agent_metadata.items():
+    for agent_id, meta in items:
         # Skip if already archived/deleted
         if meta.status in ["archived", "deleted"]:
             continue
@@ -557,7 +587,7 @@ def _detect_stuck_agents(
 
         # Get current metrics to compute margin
         try:
-            monitor = mcp_server.monitors.get(agent_id)
+            monitor = monitors_snapshot.get(agent_id) or mcp_server.monitors.get(agent_id)
             if monitor is None:
                 # Require persisted state — inactivity alone isn't stuck
                 if mcp_server.load_monitor_state(agent_id) is None:
@@ -657,6 +687,15 @@ def _detect_stuck_agents(
             # An agent can be legitimately idle without being stuck
 
     return stuck_agents
+
+
+def _detector_accepts_snapshots(fn: Any) -> bool:
+    """Return True when ``fn`` declares ``metadata_items`` and ``monitors_map``."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "metadata_items" in params and "monitors_map" in params
 
 def _parse_last_update(meta) -> float | None:
     """Return age in minutes since last update, or None on failure."""
@@ -1053,19 +1092,44 @@ async def run_stuck_agent_sweep(arguments: Dict[str, Any], *, auto_recover: bool
             )
             cadence_profiles = {}
 
-        # Detect stuck agents (run in executor since _detect_stuck_agents is sync)
+        # Snapshot mutable server dictionaries on the event loop before
+        # dispatching _detect_stuck_agents to a worker thread so concurrent
+        # onboarding/check-in mutations cannot raise
+        # "RuntimeError: dictionary changed size during iteration".
+        metadata_items = list(mcp_server.agent_metadata.items())
+        monitors_map = (
+            dict(mcp_server.monitors.items())
+            if hasattr(mcp_server.monitors, "items")
+            else None
+        )
         loop = asyncio.get_running_loop()
         include_patterns = arguments.get("include_pattern_detection", True)
-        stuck_agents = await loop.run_in_executor(
-            None,
-            _detect_stuck_agents,
-            max_age_minutes,
-            critical_timeout,
-            tight_timeout,
-            include_patterns,
-            min_updates,
-            cadence_profiles,
-        )
+        if _detector_accepts_snapshots(_detect_stuck_agents):
+            stuck_agents = await loop.run_in_executor(
+                None,
+                functools.partial(
+                    _detect_stuck_agents,
+                    max_age_minutes,
+                    critical_timeout,
+                    tight_timeout,
+                    include_patterns,
+                    min_updates,
+                    cadence_profiles,
+                    metadata_items=metadata_items,
+                    monitors_map=monitors_map,
+                ),
+            )
+        else:
+            stuck_agents = await loop.run_in_executor(
+                None,
+                _detect_stuck_agents,
+                max_age_minutes,
+                critical_timeout,
+                tight_timeout,
+                include_patterns,
+                min_updates,
+                cadence_profiles,
+            )
 
         # Auto-recover if requested
         recovered = []

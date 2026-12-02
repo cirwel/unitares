@@ -536,3 +536,39 @@ class TestServerInstructionsBudget:
         assert "agent(action='resume')" not in text
         assert "thermodynamic" not in text.casefold()
         assert "—" not in text, "no em dashes in the instructions"
+
+
+class TestInstructionsStateActuationPosture:
+    """The instructions say whether a check-in can pause an agent on this server."""
+
+    @pytest.mark.parametrize(
+        "posture, note",
+        [("observe", "Here it is off."), ("enforce", "Here it is on."), ("  ENFORCE ", "Here it is on.")],
+    )
+    @pytest.mark.parametrize("mode", ["progressive", "full"])
+    def test_posture_follows_the_pause_sentence_inside_the_budget(
+        self, monkeypatch, mode, posture, note
+    ):
+        monkeypatch.setenv("UNITARES_POLICY_ACTUATION", posture)
+        text = build_server_instructions(mode)
+        assert note in text
+        assert text.index("only an operator-enabled actuator applies one.") < text.index(note)
+        assert len(text.encode("utf-8")) <= INSTRUCTIONS_MAX_BYTES
+        for phrase in _REQUIRED_IN_EVERY_MODE + _REQUIRED_BY_MODE[mode]:
+            assert _byte_end(text, phrase) <= REQUIRED_PHRASES_END_BY, (mode, phrase)
+
+    def test_default_posture_is_observe(self, monkeypatch):
+        monkeypatch.delenv("UNITARES_POLICY_ACTUATION", raising=False)
+        assert "Here it is off." in build_server_instructions("progressive")
+
+    @pytest.mark.parametrize("value", ["", "bogus"])
+    def test_invalid_posture_states_nothing(self, monkeypatch, value):
+        """Check-ins refuse an invalid posture, so the instructions do not guess."""
+        monkeypatch.setenv("UNITARES_POLICY_ACTUATION", value)
+        assert "Here it is" not in build_server_instructions("progressive")
+
+    def test_posture_set_matches_the_actuator(self):
+        from src.agent_loop_detection import _POLICY_ACTUATION_MODES
+        from src.tool_modes import _ACTUATION_POSTURE_NOTES
+
+        assert set(_ACTUATION_POSTURE_NOTES) == set(_POLICY_ACTUATION_MODES)

@@ -166,6 +166,14 @@ class BehavioralEISV:
     # Raw observation history (pre-EMA) for dimensionality analysis
     obs_history: List[List[float]] = field(default_factory=list)
 
+    # Latest pre-EMA innovation residual per axis (obs - prior_smoothed).
+    # Observational telemetry only under SH1: exposes the single-step surprise
+    # attenuated by (1 - alpha) without feeding verdict, risk_score, or action.
+    # None before any update or on legacy restores without persisted innovation;
+    # once update() runs, per-axis values are None on seed readings (ramp_count == 0)
+    # and on held/unread axes.
+    last_innovation: Optional[Dict[str, Optional[float]]] = None
+
     # Per-dimension running statistics for behavioral baseline (Welford's algorithm)
     _baseline_E: WelfordStats = field(default_factory=WelfordStats)
     _baseline_I: WelfordStats = field(default_factory=WelfordStats)
@@ -277,6 +285,10 @@ class BehavioralEISV:
         # on update_count exactly as before (this also covers a state built by
         # hand with only update_count set).
         ramp_count = count if self.tracks_readings else self.update_count
+        prior = getattr(self, dimension)
+        if self.last_innovation is None:
+            self.last_innovation = dict.fromkeys(DIMENSIONS, None)
+        self.last_innovation[dimension] = None if ramp_count == 0 else observation - prior
         if count == 0 and self.tracks_readings:
             value = observation
             setattr(self, f"_baseline_{dimension}", WelfordStats())
@@ -347,6 +359,10 @@ class BehavioralEISV:
 
         for dimension in DIMENSIONS:
             self.since_reading[dimension] = self.since_reading.get(dimension, 0) + 1
+
+        # Reset per-step innovation so unread / held axes report None rather
+        # than carrying stale surprise forward from an earlier check-in.
+        self.last_innovation = dict.fromkeys(DIMENSIONS, None)
 
         for dimension in ("E", "I", "S"):
             if observations[dimension] is not None:
@@ -581,6 +597,11 @@ class BehavioralEISV:
         # the first update() (no observation recorded yet).
         if self.obs_history:
             d["raw_obs"] = [None if v is None else round(v, 4) for v in self.obs_history[-1]]
+            if self.last_innovation is not None:
+                d["innovation"] = {
+                    dim: (None if val is None else round(val, 4))
+                    for dim, val in self.last_innovation.items()
+                }
         return d
 
     def to_dict_with_history(self) -> Dict:
@@ -594,6 +615,11 @@ class BehavioralEISV:
             [None if v is None else round(v, 4) for v in row]
             for row in self.obs_history[-MAX_HISTORY:]
         ]
+        if self.last_innovation is not None:
+            d["innovation"] = {
+                dim: (None if val is None else round(val, 4))
+                for dim, val in self.last_innovation.items()
+            }
         d["alphas"] = dict(self.alphas)
         d["v_formula_version"] = V_FORMULA_VERSION
         # Persist baseline statistics for cross-restart continuity
@@ -647,6 +673,19 @@ class BehavioralEISV:
             state.readings = dict.fromkeys(DIMENSIONS, state.update_count)
         if "alphas" in data:
             state.alphas = {k: float(v) for k, v in data["alphas"].items()}
+        persisted_innovation = data.get("innovation")
+        if isinstance(persisted_innovation, dict):
+            state.last_innovation = {
+                dim: (
+                    float(val)
+                    if isinstance(val, (int, float))
+                    and not isinstance(val, bool)
+                    and math.isfinite(float(val))
+                    else None
+                )
+                for dim in DIMENSIONS
+                for val in (persisted_innovation.get(dim),)
+            }
         # Restore baseline statistics (backward compat: missing = fresh WelfordStats)
         # Also accept legacy "dna_stats" key for data persisted before rename
         baseline_data = data.get("baseline_stats", data.get("dna_stats", {}))

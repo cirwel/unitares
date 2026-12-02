@@ -668,6 +668,48 @@ jobs:
         print("standalone import OK — config resolves from the installed wheel")
         PY
 
+    - name: Trial MCP server smoke from installed wheel (no extras, no repo)
+      run: |
+        cd /tmp
+        python - <<'PY'
+        import asyncio, json, subprocess, sys, tempfile
+        from pathlib import Path
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        async def run():
+            with tempfile.TemporaryDirectory() as td:
+                db = Path(td) / "trial.sqlite3"
+                bundle = Path(td) / "bundle"
+                params = StdioServerParameters(command="unitares-trial", args=["--db", str(db)])
+                async with stdio_client(params) as (r, w):
+                    async with ClientSession(r, w) as s:
+                        init = await s.initialize()
+                        assert "UNITARES (trial mode)" in (init.instructions or "")
+                        tools = (await s.list_tools()).tools
+                        assert len(tools) == 6
+                        wire_bytes = len(json.dumps([t.model_dump(by_alias=True, exclude_none=True) for t in tools], ensure_ascii=False).encode("utf-8"))
+                        assert wire_bytes < 5000, f"trial schema too large: {wire_bytes}"
+                        sess = json.loads((await s.call_tool("start_session", {"force_new": True})).content[0].text)
+                        assert sess["success"] is True
+                        stored = json.loads((await s.call_tool("store_finding", {"summary": "Trial smoke", "discovery_type": "bug_found"})).content[0].text)
+                        assert stored["success"] is True
+                        updated = json.loads((await s.call_tool("update_finding", {"discovery_id": stored["discovery_id"], "status": "resolved", "closure_class": "fix_verified"})).content[0].text)
+                        assert updated["success"] is True and updated["status"] == "resolved"
+                        found = json.loads((await s.call_tool("search_shared_memory", {"query": "Trial smoke"})).content[0].text)
+                        assert found["count"] == 1
+                        chk = json.loads((await s.call_tool("sync_state", {"complexity": 0.4, "confidence": 0.8})).content[0].text)
+                        assert chk["posture"] == "observe" and chk["prediction_id"]
+                        res = json.loads((await s.call_tool("record_result", {"outcome_type": "test_passed", "prediction_id": chk["prediction_id"]})).content[0].text)
+                        assert res["success"] is True and res["prediction_bound"] is True
+                subprocess.run(["unitares-trial", "export-bundle", str(bundle), "--db", str(db)], check=True)
+                db2 = Path(td) / "trial2.sqlite3"
+                subprocess.run(["unitares-trial", "import-bundle", str(bundle), "--db", str(db2)], check=True)
+
+        asyncio.run(run())
+        print("trial wheel smoke OK")
+        PY
+
   sdk-package:
     # Be our own consumer.
     #
