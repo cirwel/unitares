@@ -65,6 +65,8 @@ For the same flow with captured server responses, see the [two-process walkthrou
 
 ## Install
 
+**Single-process trial** (Python 3.14+, no Docker, PostgreSQL, or Redis — [trial server](src/trial_mcp.py)): run `pip install . && unitares-trial` (or `python src/mcp_server_std.py --trial`). State lives in `~/.local/share/unitares/trial.sqlite3` (`--db PATH` overrides); `unitares-trial export-bundle <dir>` exports findings as a portable `unitares.shared-memory.bundle`.
+
 **Docker Compose** (any platform, with Git, `curl`, and Docker Compose) starts the latest published release: the server, PostgreSQL with AGE and pgvector, Redis, and the coordination plane.
 
 ```bash
@@ -136,6 +138,7 @@ Empirical evaluations, operational measurements, and scope live in
 | Understand the product and architecture | [Product definition](docs/PRODUCT_DEFINITION.md) · [Architecture](docs/UNIFIED_ARCHITECTURE.md) |
 | Research behind it | [Evidence and limits](docs/EVIDENCE_AND_LIMITS.md) · [Paper](https://doi.org/10.5281/zenodo.19647159) · [Public dataset](https://huggingface.co/datasets/hikewa/unitares-eisv-trajectories) |
 | Contribute | [Contributing](.github/CONTRIBUTING.md) · [Development guide](AGENTS.md) |
+| Upstream issues and PRs from the `cirwel` account marked `Provenance: UNITARES` | [Issues](https://github.com/search?q=is%3Apublic+author%3Acirwel+-user%3Acirwel+%22Provenance%3A+UNITARES%22+in%3Abody&type=issues) · [Pull requests](https://github.com/search?q=is%3Apublic+author%3Acirwel+-user%3Acirwel+%22Provenance%3A+UNITARES%22+in%3Abody&type=pullrequests) |
 | Everything else | [Documentation index](docs/README.md) |
 
 ## Citation and license

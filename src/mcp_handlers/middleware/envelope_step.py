@@ -372,6 +372,21 @@ def _inferred_binding_assurance() -> Optional[Dict[str, Any]]:
 
 
 
+def _fit_note_reads(rows, note_reads, available_bytes):
+    """Attach ready-to-pass knowledge arguments using only spare projection space."""
+    for row, args in zip(rows, note_reads):
+        if not isinstance(row, dict):
+            continue
+        if not isinstance(args, dict) or args.get("discovery_id") != row.get("discovery_id"):
+            continue
+        # Adding a field to a populated object replaces the two braces of the
+        # standalone object with a comma and a space in our JSON encoding.
+        cost = len(json.dumps({"open_latest_note": args}, ensure_ascii=False).encode("utf-8"))
+        if cost <= available_bytes:
+            row["open_latest_note"] = args
+            available_bytes -= cost
+
+
 def _append_more_results(
     envelope: Dict[str, Any],
     source_payload: Dict[str, Any],
@@ -395,6 +410,7 @@ def _append_more_results(
     if not isinstance(candidates, list):
         return
     rows: List[Dict[str, Any]] = []
+    note_reads = []
     used = 0
     window = candidates[_MEMORY_SUGGESTION_LIMIT:limit][:_SEARCH_MORE_ROW_LIMIT]
     for item in window:
@@ -426,8 +442,11 @@ def _append_more_results(
             break
         used += size
         rows.append(row)
+        note_reads.append(item.get("open_latest_note"))
     if not rows:
         return
+    space = _SEARCH_MORE_BUDGET_BYTES - len(json.dumps(rows, ensure_ascii=False).encode("utf-8"))
+    _fit_note_reads(rows, note_reads, space)
     envelope["more_results"] = rows
     state = envelope.get("state_summary")
     if isinstance(state, dict):
@@ -478,6 +497,7 @@ def _memory_suggestions(payload: Dict[str, Any]) -> Optional[List[Dict[str, Any]
                 "imported_memory",
                 "closure_class",
                 "closure_standard",
+                "open_latest_note",
                 "resolution_notes",
             )
             # A superseded row names what replaced it, so "prefer the newer
@@ -893,8 +913,25 @@ def _raw_governance_policy(
 
 
 
+from contextlib import contextmanager
+
+
+@contextmanager
+def _reserved_more_results_shown(envelope: Dict[str, Any], more_rows: int):
+    """Hold space for state_summary.more_results_shown while search budget steps run."""
+    state = envelope.get("state_summary")
+    reserved = bool(more_rows) and isinstance(state, dict) and "more_results_shown" not in state
+    if reserved:
+        state["more_results_shown"] = more_rows
+    try:
+        yield
+    finally:
+        if reserved:
+            state.pop("more_results_shown", None)
+
+
 def _enforce_search_projection_budget(
-    envelope: Dict[str, Any], *, notes_in_more: bool = False,
+    envelope: Dict[str, Any], *, notes_in_more: bool = False, more_rows: int = 0,
 ) -> None:
     """Keep the friendly KG digest inside its declared wire budget.
 
@@ -907,34 +944,54 @@ def _enforce_search_projection_budget(
     def wire_bytes() -> int:
         return len(json.dumps(envelope, ensure_ascii=False).encode("utf-8"))
 
-    # Attribution never costs a result or its fields. Set it aside, run the
-    # budget steps exactly as for an attribution-free payload (which decides
-    # which digests and fields survive), then give each survivor back as much
-    # attribution as still fits, in rank order: all of it, else label and
-    # writer line, else the label, else the identity alone, else none
-    # (_DIGEST_ATTRIBUTION_FALLBACKS). An identity is only ever whole. One
-    # envelope-level marker says something was withheld.
-    suggestions = envelope.get("memory_suggestions")
-    set_aside: List[Dict[str, Any]] = []
-    if isinstance(suggestions, list):
-        for item in suggestions:
-            snap = {}
-            if isinstance(item, dict):
-                for key in _DIGEST_ATTRIBUTION_KEYS:
-                    if key in item:
-                        snap[key] = item.pop(key)
-            set_aside.append(snap)
+    with _reserved_more_results_shown(envelope, more_rows):
+        # Attribution never costs a result or its fields. Set it aside, run the
+        # budget steps exactly as for an attribution-free payload (which decides
+        # which digests and fields survive), then give each survivor back as much
+        # attribution as still fits, in rank order: all of it, else label and
+        # writer line, else the label, else the identity alone, else none
+        # (_DIGEST_ATTRIBUTION_FALLBACKS). An identity is only ever whole. One
+        # envelope-level marker says something was withheld.
+        suggestions = envelope.get("memory_suggestions")
+        note_reads = []
+        set_aside: List[Dict[str, Any]] = []
+        if isinstance(suggestions, list):
+            for item in suggestions:
+                snap = {}
+                if isinstance(item, dict):
+                    for key in _DIGEST_ATTRIBUTION_KEYS:
+                        if key in item:
+                            snap[key] = item.pop(key)
+                note_reads.append(item.pop("open_latest_note", None) if isinstance(item, dict) else None)
+                set_aside.append(snap)
 
-    # The staleness note is written before the budget steps so they measure
-    # it, and re-checked after them: it goes if no stale digest survived.
-    _note_stale_digests(envelope)
-    _note_mixed_relevance(envelope)
-    _prune_resolution_notes_hint(envelope, notes_in_more)
-    if wire_bytes() > _SEARCH_LEAN_BUDGET_BYTES:
-        _truncate_search_projection(envelope, wire_bytes, notes_in_more=notes_in_more)
+        # The staleness note is written before the budget steps so they measure
+        # it, and re-checked after them: it goes if no stale digest survived.
         _note_stale_digests(envelope)
         _note_mixed_relevance(envelope)
-    _restore_digest_attribution(envelope, set_aside, wire_bytes)
+        _prune_resolution_notes_hint(envelope, notes_in_more)
+        if wire_bytes() > _SEARCH_LEAN_BUDGET_BYTES:
+            _truncate_search_projection(envelope, wire_bytes, notes_in_more=notes_in_more)
+            _note_stale_digests(envelope)
+            _note_mixed_relevance(envelope)
+        _restore_digest_attribution(envelope, set_aside, wire_bytes)
+        if any(note_reads):
+            # The shorter hint frees room for a shortcut, but it names
+            # open_latest_note, so it stays only if a digest received one.
+            original_hint = envelope.get("resolution_notes_hint")
+            options = envelope.get("discovery_retrieval_options") or {}
+            if options.get("open_one") and original_hint:
+                hint = (
+                    "Use open_latest_note or open_one with latest_offset "
+                    "(first_offset for history). Offsets count characters. Notes are unverified."
+                )
+                if len(hint) < len(original_hint):
+                    envelope["resolution_notes_hint"] = hint
+            rows = envelope.get("memory_suggestions") or []
+            _fit_note_reads(rows, note_reads, _SEARCH_LEAN_BUDGET_BYTES - wire_bytes())
+            if not any(isinstance(row, dict) and "open_latest_note" in row for row in rows):
+                if original_hint:
+                    envelope["resolution_notes_hint"] = original_hint
 
 
 
@@ -943,7 +1000,7 @@ def _enforce_search_projection_budget(
 
 
 
-def _add_search_reading_aids(envelope, source_payload, arguments):
+def _add_search_reading_aids(envelope, source_payload, arguments, *, more_rows: int = 0):
     """Use spare digest space only after result handles and attribution are settled."""
     def add_if_fits(target, key, value):
         target[key] = value
@@ -952,32 +1009,34 @@ def _add_search_reading_aids(envelope, source_payload, arguments):
             return False
         return True
 
-    suggestions = envelope.get("memory_suggestions") or []
-    hits = source_payload.get("discoveries") or []
-    previews = {
-        row.get("id") or row.get("discovery_id"): row["latest_note_preview"]
-        for row in hits[:_MEMORY_SUGGESTION_LIMIT]
-        if isinstance(row, dict) and row.get("latest_note_preview")
-    }
-    options = envelope.get("discovery_retrieval_options") or {}
-    if previews and options.get("open_one") and envelope.get("resolution_notes_hint"):
-        compact_hint = (
-            "Appended, unverified text. Use open_one with offset=latest_offset "
-            "or first_offset for history (character offsets)."
-        )
-        if len(compact_hint) < len(envelope["resolution_notes_hint"]):
-            envelope["resolution_notes_hint"] = compact_hint
-    if (source_payload.get("query") and not arguments.get("sort_by")
-            and options and any(row.get("tags") for row in suggestions)):
-        add_if_fits(options, "recent_by_tag", (
-            "Omit query. Keep filters, choose a result tag if tags is unset, "
-            "and set search_mode='fts', sort_by='created_at'."
-        ))
-    for suggestion in suggestions:
-        preview = previews.get(suggestion.get("discovery_id"))
-        if preview and suggestion.get("resolution_notes"):
-            if not add_if_fits(suggestion, "latest_note_preview", preview) and len(preview) > 64:
-                add_if_fits(suggestion, "latest_note_preview", preview[:63].rstrip() + "…")
+    with _reserved_more_results_shown(envelope, more_rows):
+        suggestions = envelope.get("memory_suggestions") or []
+        hits = source_payload.get("discoveries") or []
+        previews = {
+            row.get("id") or row.get("discovery_id"): row["latest_note_preview"]
+            for row in hits[:_MEMORY_SUGGESTION_LIMIT]
+            if isinstance(row, dict) and row.get("latest_note_preview")
+        }
+        options = envelope.get("discovery_retrieval_options") or {}
+        hint = envelope.get("resolution_notes_hint")
+        if previews and options.get("open_one") and hint and "open_latest_note" not in hint:
+            compact_hint = (
+                "Appended, unverified text. Use open_one with offset=latest_offset "
+                "or first_offset for history (character offsets)."
+            )
+            if len(compact_hint) < len(hint):
+                envelope["resolution_notes_hint"] = compact_hint
+        if (source_payload.get("query") and not arguments.get("sort_by")
+                and options and any(row.get("tags") for row in suggestions)):
+            add_if_fits(options, "recent_by_tag", (
+                "Omit query. Keep filters, choose a result tag if tags is unset, "
+                "and set search_mode='fts', sort_by='created_at'."
+            ))
+        for suggestion in suggestions:
+            preview = previews.get(suggestion.get("discovery_id"))
+            if preview and suggestion.get("resolution_notes"):
+                if not add_if_fits(suggestion, "latest_note_preview", preview) and len(preview) > 64:
+                    add_if_fits(suggestion, "latest_note_preview", preview[:63].rstrip() + "…")
 
 
 
@@ -1923,9 +1982,10 @@ def build_experience_envelope(
         # extras are withheld too, and the hint is reconciled at that step.
         more_preview = {"memory_suggestions": envelope.get("memory_suggestions")}
         _append_more_results(more_preview, source_payload, arguments)
-        notes_in_more = any("resolution_notes" in row for row in more_preview.get("more_results", []))
-        _enforce_search_projection_budget(envelope, notes_in_more=notes_in_more)
-        _add_search_reading_aids(envelope, source_payload, arguments or {})
+        more_rows = more_preview.get("more_results", [])
+        notes_in_more = any("resolution_notes" in row for row in more_rows)
+        _enforce_search_projection_budget(envelope, notes_in_more=notes_in_more, more_rows=len(more_rows))
+        _add_search_reading_aids(envelope, source_payload, arguments or {}, more_rows=len(more_rows))
 
     # Routine sync responses should spend their budget on the decision, not on
     # a size receipt about the decision. Keep the receipt when the projection
