@@ -1,0 +1,1 @@
+- Interface contract 2.7.0: sync_state accepts an opt-in response_mode='receipt' that returns a receipt-sized check-in reply; every existing mode is unchanged.
