@@ -353,7 +353,11 @@ surface, so it is the place a motivated attacker would aim. It is **off by defau
 a fail-closed boot guard blocks commit-without-dispatch), and when an operator enables
 it every effect is gated by strong-tier identity re-certification, a per-effect
 governance veto (`POST /v1/effect-veto`) on every path, a bearer token, loopback
-binding, per-class payload ceilings, and content-hash reversibility. Residual
+binding, per-class payload ceilings, and content-hash reversibility. Under the
+default `observe` posture the veto refuses on identity tier, lifecycle status,
+effect binding and a pause action; a stored `high-risk` verdict is returned as
+advice (`verdict_advisory`) and refuses only under `enforce`, because before
+warm-up that verdict derives from the agent's own report. Residual
 risk: those gates have had the same ad-hoc-rather-than-sustained adversarial
 testing as the rest of the system, and a compromised strong-tier proposer credential
 would convert to host execution — so the credential boundary is load-bearing. The
