@@ -18,6 +18,24 @@ import json
 from pathlib import Path
 from contextlib import contextmanager, asynccontextmanager
 from typing import Optional
+from weakref import WeakValueDictionary
+
+
+# Per-(event_loop_id, agent_id) in-process lock table so concurrent coroutines
+# contending on the same agent serialize in memory before checking out a DB pool
+# connection to poll pg_try_advisory_lock. Entries drop automatically via GC once
+# the last holder/waiter releases its stack reference.
+_INPROC_ADVISORY_LOCKS: WeakValueDictionary[tuple[int, str], asyncio.Lock] = WeakValueDictionary()
+
+
+def _get_inproc_advisory_lock(agent_id: str) -> asyncio.Lock:
+    loop_id = id(asyncio.get_running_loop())
+    key = (loop_id, agent_id)
+    lock = _INPROC_ADVISORY_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _INPROC_ADVISORY_LOCKS[key] = lock
+    return lock
 
 
 # Fixed namespace for agent-state advisory locks. Using the TWO-argument
@@ -374,45 +392,68 @@ class StateLockManager:
         # total budget so the worst-case wait is unchanged, minus the spin tax.
         total_budget = float(timeout) * max(1, int(max_retries))
         poll_interval = 0.05
+        deadline = time.monotonic() + total_budget
 
         # Two-argument advisory form (namespace, hashtext(agent_id)) — disjoint
         # lock space from the single-arg form used elsewhere (lease_plane_deprecate).
         acquire_sql = f"SELECT pg_try_advisory_lock({_AGENT_LOCK_NAMESPACE}, hashtext($1))"
         release_sql = f"SELECT pg_advisory_unlock({_AGENT_LOCK_NAMESPACE}, hashtext($1))"
 
-        db = get_db()
-        async with db.acquire() as conn:
-            acquired = False
-            deadline = time.monotonic() + total_budget
-            while True:
-                acquired = bool(await conn.fetchval(acquire_sql, agent_id))
-                if acquired or time.monotonic() >= deadline:
-                    break
-                await asyncio.sleep(poll_interval)
+        # Coalesce same-process contenders per agent_id before checking out a
+        # pooled DB connection so N concurrent coroutines for one agent hold 1
+        # connection rather than N connections spinning on pg_try_advisory_lock.
+        inproc_lock = _get_inproc_advisory_lock(agent_id)
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            await asyncio.wait_for(inproc_lock.acquire(), timeout=remaining)
+        except asyncio.TimeoutError:
+            raise LockTimeoutError(
+                f"Lock timeout for agent '{agent_id}' after {total_budget:.1f}s (advisory backend). "
+                f"Another process may be updating this agent."
+            ) from None
 
-            if not acquired:
-                # A lock timeout means a live holder on any backend, so the
-                # caller never sweeps lock files in response (see
-                # update_workflow_service, which catches only LockTimeoutError).
-                raise LockTimeoutError(
-                    f"Lock timeout for agent '{agent_id}' after {total_budget:.1f}s (advisory backend). "
-                    f"Another process may be updating this agent."
-                )
-
-            try:
-                yield
-            finally:
-                # Shield the unlock from anyio cancellation: if the handler is
-                # cancelled (e.g. client disconnect) at exactly this await, an
-                # unshielded unlock could be interrupted before the SQL is sent,
-                # returning a still-locked connection to the pool for the next
-                # borrower to inherit. shield() lets the release complete. A truly
-                # dropped connection releases its session locks automatically.
+        try:
+            db = get_db()
+            async with db.acquire() as conn:
+                acquired = False
+                acquire_in_flight = False
+                body_completed = False
                 try:
-                    await asyncio.shield(conn.fetchval(release_sql, agent_id))
-                except Exception:
-                    # Never let an unlock failure mask the real in-context error.
-                    pass
+                    while True:
+                        acquire_in_flight = True
+                        acquired = bool(await conn.fetchval(acquire_sql, agent_id))
+                        acquire_in_flight = False
+                        if acquired or time.monotonic() >= deadline:
+                            break
+                        await asyncio.sleep(poll_interval)
+
+                    if not acquired:
+                        # A lock timeout means a live holder on any backend, so the
+                        # caller never sweeps lock files in response (see
+                        # update_workflow_service, which catches only LockTimeoutError).
+                        raise LockTimeoutError(
+                            f"Lock timeout for agent '{agent_id}' after {total_budget:.1f}s (advisory backend). "
+                            f"Another process may be updating this agent."
+                        )
+
+                    yield
+                    body_completed = True
+                finally:
+                    if acquired or acquire_in_flight:
+                        # Shield the unlock from anyio cancellation: if the handler is
+                        # cancelled (e.g. client disconnect) during fetchval or yield,
+                        # shield() lets the release SQL complete on the executor loop
+                        # before returning the connection to the pool.
+                        try:
+                            await asyncio.shield(conn.fetchval(release_sql, agent_id))
+                        except Exception:
+                            # Never let an unlock failure mask the real in-context error.
+                            pass
+                        except asyncio.CancelledError:
+                            if body_completed:
+                                raise
+        finally:
+            inproc_lock.release()
 
     @asynccontextmanager
     async def _acquire_agent_lock_async_fcntl(self, agent_id: str, timeout: float = 5.0, max_retries: int = 3):

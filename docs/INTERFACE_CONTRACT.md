@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `2.6.0`
+**Current contract:** `unitares.interface-contract.v1`, version `2.8.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -80,7 +80,9 @@ creates no pause token or write gate. `UNITARES_POLICY_ACTUATION=enforce`
 preserves the compatibility circuit breaker. This setting is deployment-owned,
 not a request parameter. Authentication, authorization, archive state,
 existing durable pauses, and bounded loop cooldowns are outside this policy
-resolver and remain enforced in both postures.
+resolver and remain enforced in both postures. The MCP `instructions` string
+states which posture the server started with ("Here it is off." or "Here it
+is on."), and states neither when the value is invalid.
 
 These are additive diagnostic fields within the existing normalized envelope;
 the capability catalog and input schemas do not change, so the interface
@@ -1403,3 +1405,44 @@ A server's operator decides whether a harness may ask it for an identity, and `o
 - **Compatibility:** purely additive. Callers omitting `reference` see identical behavior for flat skills and an extra `references` metadata list for split skills.
 - **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `skills` move; no other tool's digest moves.
 - **Client action:** none required for existing callers. Remote MCP clients following a `references/<file>.md` pointer in a split skill can call `skills(name="<skill>", reference="<file>.md")`.
+
+## 2.6.1 (2026-11-28)
+
+`update_finding` declares alias-specific field descriptions and briefs, and bounded non-replay `sync_state(include_memory_suggestions=true)` envelopes surface explicit empty recall (`memory_suggestions: []`) and degraded-recall diagnostics (`knowledge_surfacing_degraded`, `knowledge_surfacing_note`).
+
+- **Refined descriptions:** `update_finding` declares alias-specific `description` and `brief` texts across its editable fields rather than inheriting multi-action router prose. No tool, action, parameter name, type, default, or requiredness changes, and `search_shared_memory` remains a read-only search alias (`discovery_id`, `offset`, and `length` remain excluded from its schema).
+- **Affected outputs:** on non-replay bounded (`lean`/`compact`/`mirror`/`standard`, i.e. non-`full`) `sync_state` envelopes with `include_memory_suggestions=true`, `memory_suggestions` is emitted (`[]` when check-in text is shorter than `10` characters with no topical tags or when `0` discoveries clear the relevance floor); checkpoint-only idempotent replays and `response_mode='full'` omit the empty list. When check-in recall times out or degrades and reactive `0.5x`-damped full-text fallback yields no matches, the envelope lifts `knowledge_surfacing_degraded: true` and `knowledge_surfacing_note` and does not collapse into `response_shape: "routine"`.
+- **Compatibility:** patch-level description and bounded-envelope refinement; existing callers are unaffected, and the default progressive advertisement remains 13 tools within the `42,200`-byte ceiling.
+- **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `update_finding` move; no other tool's digest moves.
+- **Client action:** none required unless a client pins `surface_sha256` or `update_finding`'s `input_schema_sha256`.
+
+## 2.6.2 (2026-11-29)
+
+self_recovery describes frozen risk and request_review; review accepts conditions or proposed_conditions; reflection prompt no longer presumes fault.
+
+- **Affected descriptions and outputs:** the `self_recovery` tool description says a paused agent's risk is frozen and points to `request_review`. The `reflection` parameter asks what happened and what was learned, not what went wrong; `review` also reads `proposed_conditions` as an alias of `conditions`. A refused `review` for a paused agent returns guidance and `next_steps` naming `request_review`, the expiry and an operator resume instead of "wait for metrics to improve". Agent-facing wording elsewhere (high-risk `next_action`, the cold-start hint, the meaning of `pause`, loop refusals) now depends on the policy-actuation posture; those are outputs, not schema.
+- **Compatibility:** additive. `review` now also reads `conditions`, which the schema always advertised and the handler silently dropped; `proposed_conditions` still works.
+- **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `self_recovery` move; no other tool's digest moves.
+- **Client action:** none required.
+
+## 2.7.0 (2026-11-29)
+
+`consult` failures from a host that ran to a terminal state without a usable answer carry a closed `hint` code and fixed guidance, and the `consult` and `delegate_inference` descriptions say that a host sees only the brief.
+
+- **New output:** when a thorough host finished cleanly (`dispatch_phase` terminal, nothing still running, `exit_status` 0, no provider-reported error and no provider-unavailable classification) and the adapter reported `needs_input`, `declined` or a `malformed` answer envelope, `failure.upstream` (and the `primary`/`fallback` blocks, and each council member's `failure.upstream`) gains `hint`: one of `host_needs_input`, `host_declined`, `host_no_answer`. The hint is assigned from the adapter's structured status, never from backend text, and is stored in the consultation audit record as the constant it is.
+- **Changed recovery text:** for those failures `recovery.action` is fixed server-authored guidance (a host sees only the brief, so paste the material in; `response_mode='full'` shows the host's reply) instead of "inspect the selected host ... retry when it is ready", which read as an outage. Other failures keep their recovery text.
+- **Unchanged:** the backend message and the unvalidated CLI excerpt remain full-diagnostics-only and stay out of compact responses and the durable audit.
+- **Refined descriptions:** `consult` says the host cannot open the caller's files, repository or local paths, or run the caller's commands; its `brief` field says to paste the relevant file contents or diff. `delegate_inference` says the host sees only the prompt.
+- **Compatibility:** additive. Callers that ignore unknown fields are unaffected; callers matching the old recovery sentence for these failures see the new text.
+- **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `consult` move (the `brief` field description). The `delegate_inference` description is not part of its input schema, so its digest does not move.
+- **Client action:** none required unless a client pins `surface_sha256` or `consult`'s `input_schema_sha256`.
+
+## 2.8.0 (2026-12-01)
+
+`store_finding` accepts an optional `supersedes` parameter (`discovery_id` of an older finding this one replaces), matching `knowledge(action='store')` directly on the workflow alias without forcing a `describe_tool` + `use_tool(tool_name='knowledge', arguments={'action': 'store', ...})` fallback.
+
+- **New input:** `store_finding` keeps `supersedes` in `ALIAS_SCHEMA_KEEP["store_finding"]` with a concise alias-only description (`"ID of an older finding this one replaces."`, free of router vocabulary).
+- **Refusal and discovery wording:** Path-C strict-identity refusals on `process_agent_update`/`sync_state` prescribe `start_session(force_new=true)` instead of bare `start_session()`; `_observe_operator_refusal` leads with `retry_with_client_session_id` and names progressive `use_tool(tool_name='observe', ...)` calls; `tool_catalog.py` drops synthetic `confidence=0.9` from `sync_state` basic patterns and passes `client_session_id` on `check_working_state` and getting-started examples.
+- **Compatibility:** purely additive. Callers omitting `supersedes` see unchanged `store_finding` behavior.
+- **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `store_finding` move (one added optional property); no other tool's digest moves.
+- **Client action:** none required for existing callers. Callers that previously routed supersession through `use_tool(tool_name='knowledge', arguments={'action': 'store', 'supersedes': ...})` may call `store_finding(..., supersedes=...)` directly.

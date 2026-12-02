@@ -109,3 +109,12 @@ Agents should use the existing expansion paths deliberately: search, open only
 relevant records, retain scope/caveats and evidence IDs in the working summary,
 and acknowledge exact change-notice revisions after processing them. Acknowledging
 unread changes or muting notices to shrink context would discard useful evidence.
+
+
+To measure a live lean or compact search response, pass the exact UTF-8 contents
+of its MCP text block to `python3 scripts/eval/kg_context_budget.py measure` on
+stdin. It prints byte counts only. Compare `digest_json_bytes` and
+`complete_json_bytes` for the cost of extra result rows, caller attribution and
+change notices using the digest budget's JSON encoding. `received_text_bytes`
+counts the supplied text verbatim, including whitespace. The transport wrapper
+is outside this measurement.

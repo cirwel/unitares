@@ -50,6 +50,7 @@ def test_search_modes_keep_offsets_without_reinterpreting_a_resolved_claim(monke
         "first_offset": details.index("Resolution notes"),
         "latest_offset": details.index("Resolution notes"),
     }
+    assert row["latest_note_preview"] == "Validation passed; the hold is lifted."
     assert row["summary"] == doc.summary
     assert row["open_latest_note"] == {
         "action": "details", "discovery_id": doc.id, "offset": details.index("Resolution notes"),
@@ -69,6 +70,7 @@ async def test_unicode_offsets_reach_full_notes_and_preserve_earlier_corrections
     doc = document(details, status="open")
     row = search_payload(monkeypatch, [doc])["discoveries"][0]
     pointer = row["resolution_notes"]
+    assert row["latest_note_preview"] == "Linked the merged PR."
     assert pointer["count"] == 3
     assert pointer["latest_offset"] == details.index(last)
     assert pointer["latest_offset"] > 6000
@@ -259,3 +261,32 @@ def test_a_digest_filled_to_the_byte_stays_in_budget_and_its_hint_matches(monkey
         if (extra is not None) == (limit > 3):
             largest = max(largest, size)
     assert seen_partial and seen_none and largest >= 2990
+
+
+def test_recent_tag_hint_and_bounded_preview(monkeypatch):
+    payload = handlers._lean_search_payload(search_payload(monkeypatch, [
+        document(note("訂" * 200), tags=["dogfood"]),
+        document(note("Imported note"), id="imported", tags=["source-bridge-memory"]),
+    ]))
+    env = build_experience_envelope("search_shared_memory", "knowledge", payload, {})
+    assert "sort_by='created_at'" in env["discovery_retrieval_options"]["recent_by_tag"]
+    first, imported = env["memory_suggestions"]
+    assert first["latest_note_preview"] == "訂" * 160 + "…"
+    assert "latest_note_preview" not in imported
+    ordered = build_experience_envelope("search_shared_memory", "knowledge", payload, {"sort_by": "created_at"})
+    assert "recent_by_tag" not in ordered["discovery_retrieval_options"]
+
+
+def test_crowded_digest_keeps_recent_route_and_shortens_note(monkeypatch):
+    docs = [document(note("correction " * 30), tags=["dogfood"])]
+    docs.extend(document("Old body.", id=f"prior{i}") for i in range(2))
+    payload = handlers._lean_search_payload(search_payload(monkeypatch, docs))
+    env = build_experience_envelope("search_shared_memory", "knowledge", payload, {})
+    size = len(json.dumps(env, ensure_ascii=False).encode())
+    # Leave room for the short excerpt alongside all three original results.
+    payload["discoveries"][0]["closure_standard"] = "x" * (3000 - size + 32)
+    env = build_experience_envelope("search_shared_memory", "knowledge", payload, {})
+    assert len(env["memory_suggestions"]) == 3
+    assert "recent_by_tag" in env["discovery_retrieval_options"]
+    assert len(env["memory_suggestions"][0]["latest_note_preview"]) == 64
+    assert len(json.dumps(env, ensure_ascii=False).encode()) <= 3000

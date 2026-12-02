@@ -94,6 +94,31 @@ int_env = fn name, default ->
   end
 end
 
+pos_int_env = fn name, default ->
+  case System.get_env(name) do
+    nil ->
+      default
+
+    "" ->
+      default
+
+    raw ->
+      case Integer.parse(String.trim(raw)) do
+        {value, ""} when value > 0 ->
+          value
+
+        _ ->
+          IO.warn(
+            "#{name} must be a positive integer, got: #{inspect(raw)} — " <>
+              "falling back to #{inspect(default)}",
+            []
+          )
+
+          default
+      end
+  end
+end
+
 first_boot_lookback_seconds =
   int_env.("UNITARES_SENTINEL_FIRST_BOOT_LOOKBACK_SECONDS", 7 * 24 * 60 * 60)
 
@@ -118,14 +143,15 @@ config :unitares_sentinel,
     System.get_env("UNITARES_SENTINEL_DATABASE_URL") ||
       System.get_env("UNITARES_LEASE_PLANE_DATABASE_URL") ||
       "postgresql://postgres:postgres@localhost:5432/governance",
-  pool_size: 2,
+  pool_size: pos_int_env.("UNITARES_SENTINEL_DB_POOL_SIZE", 4),
   start_postgrex: bool_env.("UNITARES_SENTINEL_START_POSTGREX", true),
   start_finch: bool_env.("UNITARES_SENTINEL_START_FINCH", true),
   session_file_path: System.get_env("UNITARES_SENTINEL_SESSION_FILE"),
   legacy_session_file_path: System.get_env("UNITARES_SENTINEL_LEGACY_SESSION_FILE"),
   poller_interval_ms: 30_000,
   poller_initial_delay_ms: 1_000,
-  poller_tick_timeout_ms: 30_000,
+  # 25s DBConnection transaction deadline + 15s max finding deliveries (5 * 3s) + 5s headroom.
+  poller_tick_timeout_ms: 45_000,
   start_fleet_state: bool_env.("UNITARES_SENTINEL_START_FLEET_STATE", true),
   start_websocket: bool_env.("UNITARES_SENTINEL_START_WEBSOCKET", false),
   start_fleet_finding_emitter: bool_env.("UNITARES_SENTINEL_START_FLEET_FINDING_EMITTER", false),
@@ -189,6 +215,13 @@ config :unitares_sentinel,
          do: gov_rest_base <> "/v1/tools/call",
          else: "http://localhost:8767/v1/tools/call"),
   governance_checkin_timeout_ms: 45_000
+
+# Production suppresses routine :debug chatter (e.g. per-30s advisory lease
+# acquire/release); :dev and :test remain at :debug so ExUnit capture_log tests
+# keep full visibility.
+if config_env() == :prod do
+  config :logger, level: :info
+end
 
 if File.exists?("config/#{config_env()}.exs") do
   import_config "#{config_env()}.exs"

@@ -4,7 +4,7 @@ description: >
   Use when an agent is interacting with UNITARES for the first time, needs to
   onboard, check in, or recover from an applied lifecycle hold. Covers the full
   agent lifecycle from session start through check-ins to recovery.
-last_verified: "2026-10-29"
+last_verified: "2026-11-28"
 freshness_days: 14
 source_files:
   - unitares/commands/closeout.md
@@ -62,12 +62,12 @@ source_files:
 
 # Agent Lifecycle
 
-**Last Updated:** 2026-10-26
+**Last Updated:** 2026-12-01
 
 ## Don't Panic: six rules
 
 Mostly Harmless Guide to the normal agent path, verified against interface
-contract `2.2.0` on 2026-10-26.
+contract `2.8.0` on 2026-12-01.
 
 1. **Keep process identity honest.** Call `start_session(force_new=true)` once
    per process; reuse its `client_session_id` only within that process. Restarts
@@ -89,7 +89,12 @@ contract `2.2.0` on 2026-10-26.
 4. **Reuse durable knowledge safely.** Search before `store_finding`. If
    authorized, update or supersede an existing finding rather than duplicate
    it; otherwise leave it untouched. Operator-authored architectural decisions
-   stay operator-owned. Never store secrets, and label uncertainty.
+   stay operator-owned (quote the operator's words or option choice in `details`
+   when writing `operator-decision`; older `operator-decision` rows remain
+   operator-owned unless their record shows they rested solely on a terse
+   `"proceed"` / `"proceed best"` go-ahead to an agent recommendation, which is
+   `agent-advisory`, see `knowledge-graph`). Never store secrets, and label
+   uncertainty.
 5. **Make confidence mean something.** Supply `confidence` only for a genuine
    forecast; each value can mint a scored prediction. Keep its `prediction_id`
    and pair it with the observed outcome. Do not report

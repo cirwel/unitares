@@ -37,6 +37,7 @@ from src.recall_telemetry import (
 )
 from ..support.llm_delegation import LOCAL_LLM_WAIT_BUFFER_S, synthesize_results
 from .mutation_helpers import _resolve_agent_display
+from .writer_line import compose_writer_line, load_writer_facts
 from .validation_helpers import _CLOSING_STATUSES, _optional_flag  # noqa: F401
 from src.logging_utils import get_logger
 
@@ -98,10 +99,12 @@ _LEAN_DISCOVERY_FIELDS = (
     "superseded_by",
     "staleness_warning",
     "last_activity_days",
+    "last_written_on",
     "authority",
     "imported_memory",
     "closure_class",
     "resolution_notes",
+    "latest_note_preview",
     # Set only on rows the archived/cold second pass appended, so a lean
     # reader can tell an aged-out row from a current one.
     "retrieval_tier",
@@ -110,6 +113,7 @@ _LEAN_DISCOVERY_FIELDS = (
     # told a reader what a finding says but not who wrote it (#2386); the
     # envelope's digest budget decides how much of this survives.
     "by",
+    "writer",
     "_agent_id",
     "open_latest_note",
 )
@@ -288,8 +292,8 @@ def _is_durable_entry(discovery) -> bool:
     return KnowledgeGraphLifecycle().get_lifecycle_policy(view) == "permanent"
 
 
-def _compute_staleness(discovery) -> Optional[tuple[int, str]]:
-    """``(days since the last write, warning)`` for an open entry past the
+def _compute_staleness(discovery) -> Optional[tuple[int, str, str]]:
+    """``(days since the last write, warning, UTC write date)`` for an open entry past the
     staleness threshold, else ``None``.
 
     A non-open entry (``status`` in ``CLOSURE_CLASS_ADMITTING_STATUSES`` —
@@ -361,16 +365,17 @@ def _compute_staleness(discovery) -> Optional[tuple[int, str]]:
     if age_days <= _STALE_AFTER_DAYS:
         return None
 
+    write_date = last_write.astimezone(timezone.utc).date().isoformat()
     if _is_durable_entry(discovery):
         return age_days, (
             f"Last written {age_days} days ago; durable entries can carry "
             "volatile details (ports, paths, refs) — verify before acting on them."
-        )
+        ), write_date
     if was_updated:
         sentence = f"This entry was last updated {age_days} days ago and is still open."
     else:
         sentence = f"This entry is {age_days} days old and still open."
-    return age_days, sentence + " It may be outdated — verify before acting on it."
+    return age_days, sentence + " It may be outdated — verify before acting on it.", write_date
 
 
 def _compute_staleness_warning(discovery) -> Optional[str]:
@@ -1546,10 +1551,42 @@ def _exclude_search_labels(state: _KnowledgeSearchState) -> None:
     ]
 
 
+async def _bounded_writer_facts(
+    agent_ids: list, deadline: Optional[float],
+) -> Dict[str, Dict[str, str]]:
+    """``load_writer_facts`` within what is left of the search budget.
+
+    The writer line is display only, so it gets the same treatment as the
+    replacement-id lookup: an empty mapping when no time is left or the read
+    overruns, and the rows keep ``by`` and the write-time harness.
+    """
+    if deadline is None:
+        return await load_writer_facts(agent_ids)
+    budget = deadline - SUPERSESSION_LOOKUP_RESERVE_S - time.monotonic()
+    if budget <= 0:
+        logger.info("[KG_SEARCH] writer facts lookup skipped: search budget spent")
+        return {}
+    task = asyncio.create_task(load_writer_facts(agent_ids))
+    try:
+        done, _ = await asyncio.wait({task}, timeout=budget)
+    except asyncio.CancelledError:
+        _abandon_archived_cold_pass(task)
+        raise
+    if not done:
+        _abandon_archived_cold_pass(task)
+        logger.warning(
+            "[KG_SEARCH] writer facts lookup did not finish within %.1fs; "
+            "returning rows without identity-declared writer facts", budget,
+        )
+        return {}
+    return task.result()
+
+
 def _serialize_search_discoveries(
     state: _KnowledgeSearchState,
     *,
     include_details: bool,
+    writer_facts: Optional[Dict[str, Dict[str, str]]] = None,
 ) -> list[dict[str, Any]]:
     discoveries = []
     for document in state.results:
@@ -1562,7 +1599,13 @@ def _serialize_search_discoveries(
         # Summary-only searches are lists of leads. Expanded results promise
         # full inline content, so keep their original summary as well.
         summary = document.summary if include_details else _one_line(document.summary, limit=200)
-        item = {"by": display_name, "summary": summary}
+        item = {"by": display_name}
+        # `by` is usually an auto-minted harness#uuid8 label; the writer line
+        # says what that writer declared itself to be (writer_line.py).
+        writer = compose_writer_line(provenance, (writer_facts or {}).get(document.agent_id))
+        if writer:
+            item["writer"] = writer
+        item["summary"] = summary
         item["authority"] = assess_authority(document).to_dict()
         session_at_write = (provenance or {}).get("writer_session_id_at_write")
         if session_at_write:
@@ -1608,12 +1651,12 @@ def _serialize_search_discoveries(
                 # without the sentence. The name is the one
                 # knowledge(action='audit') already gives days since the last
                 # write; its `age_days` counts from creation instead.
-                item["last_activity_days"], item["staleness_warning"] = staleness
+                item["last_activity_days"], item["staleness_warning"], item["last_written_on"] = staleness
         if state.request.include_provenance:
             item["provenance"] = redact_provenance(document.provenance)
             if document.provenance_chain:
                 item["provenance_chain"] = document.provenance_chain
-        annotate_resolution_notes(item, document)
+        annotate_resolution_notes(item, document, preview=not is_imported_context(document))
         annotate_imported_read(item, document)
         if "resolution_notes" in item:
             item["open_latest_note"] = {
