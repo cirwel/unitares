@@ -317,7 +317,13 @@ class KnowledgeGraphAGESearchMixin:
             if sql_row:
                 try:
                     if await db.graph_available():
-                        await self._mirror_age_discovery_fields(db, discovery_id, sql_row)
+                        if hasattr(db, "transaction"):
+                            async with db.transaction() as repair_conn:
+                                await self._mirror_age_discovery_fields(
+                                    db, discovery_id, sql_row, conn=repair_conn
+                                )
+                        else:
+                            await self._mirror_age_discovery_fields(db, discovery_id, sql_row)
                         self._clear_age_node_stale(discovery_id)
                 except Exception:
                     pass
@@ -2137,20 +2143,43 @@ class KnowledgeGraphAGESearchMixin:
         *,
         conn: Any = None,
     ) -> None:
-        """Mirror canonical discovery status/details fields to an existing AGE vertex."""
+        """Mirror all canonical discovery fields (and tag edges) to an AGE vertex."""
+        import json
+        from src.knowledge_graph import closure_evidence_to_json
+
         set_parts = []
         params: Dict[str, Any] = {"discovery_id": discovery_id}
-        for key in ("status", "updated_at", "details", "closure_class"):
+        for key in ("status", "resolved_at", "updated_at", "severity", "type", "summary", "details", "closure_class"):
             if key in fields:
                 val = fields[key]
                 if isinstance(val, datetime):
                     val = val.isoformat()
                 params[f"val_{key}"] = val
                 set_parts.append(f"d.{key} = ${{val_{key}}}")
+
+        tag_list: Optional[List[str]] = None
+        if "tags" in fields:
+            raw_tags = fields["tags"]
+            tag_list = list(raw_tags) if isinstance(raw_tags, list) else ([raw_tags] if raw_tags else [])
+            params["val_tags"] = json.dumps(tag_list)
+            set_parts.append("d.tags = ${val_tags}")
+
+        if "closure_evidence" in fields:
+            params["val_closure_evidence"] = closure_evidence_to_json(fields["closure_evidence"])
+            set_parts.append("d.closure_evidence = ${val_closure_evidence}")
+
+        kwargs = {"conn": conn} if conn is not None else {}
         if set_parts:
             query = f"MATCH (d:Discovery {{id: ${{discovery_id}}}}) SET {', '.join(set_parts)} RETURN d.id"
-            kwargs = {"conn": conn} if conn is not None else {}
             await db.graph_query(query, params, **kwargs)
+
+        if tag_list is not None:
+            sync_tags = getattr(self, "_sync_age_tag_edges", None)
+            if inspect.iscoroutinefunction(sync_tags):
+                await sync_tags(db, conn, discovery_id, tag_list)
+                delete_orphans = getattr(self, "_delete_orphan_age_tags", None)
+                if inspect.iscoroutinefunction(delete_orphans):
+                    await delete_orphans(db, conn)
 
     async def supersede_discovery_atomic(
         self,

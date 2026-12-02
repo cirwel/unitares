@@ -1062,7 +1062,7 @@ class KnowledgeGraphMixin:
                         await set_notice_actor(conn, actor)
                     row = await conn.fetchrow(
                         f"UPDATE knowledge.discoveries SET {', '.join(set_parts)} "
-                        "WHERE id = $1 RETURNING id, status, updated_at, details, closure_class",
+                        "WHERE id = $1 RETURNING id, status, resolved_at, updated_at, severity, type, summary, details, tags, closure_class, closure_evidence",
                         *params,
                     )
                     if row is not None:

@@ -596,10 +596,7 @@ async def test_atomic_supersede_schedules_embedding_refresh_and_recovers_stale_a
 
     # AGE recovers, still holding stale d.status='open' on the AGE vertex.
     db.graph_query = AsyncMock(
-        side_effect=[
-            [{"d": {"id": "old-1", "agent_id": "a1", "type": "note", "summary": "old summary", "details": "initial", "status": "open", "tags": "[]"}}],
-            [{"d.id": "old-1"}],
-        ]
+        return_value=[{"d": {"id": "old-1", "agent_id": "a1", "type": "note", "summary": "old summary", "details": "initial", "status": "open", "tags": "[]"}}]
     )
     node = await kg.get_discovery("old-1")
     assert node is not None
@@ -673,3 +670,64 @@ async def test_atomic_supersede_retry_without_notes_repairs_full_canonical_detai
     # Ran while inside the SQL transaction savepoint before outer commit.
     assert set_call[2] is db.conn
     assert set_call[3] >= 2
+
+
+@pytest.mark.asyncio
+async def test_partial_age_update_keeps_stale_marker_and_recovery_mirrors_all_fields_and_tags():
+    db = _FakeSQLDB({
+        "old-1": {"agent_id": "a1", "status": "open", "details": "initial"},
+        "new-1": {"agent_id": "a2", "status": "open", "details": "rep"},
+    })
+    db.graph_available = AsyncMock(return_value=True)
+    db.graph_query = AsyncMock(side_effect=RuntimeError("AGE outage"))
+
+    kg = KnowledgeGraphAGE()
+    kg._get_db = AsyncMock(return_value=db)
+    kg._schedule_embedding_refresh = MagicMock()
+
+    await kg.supersede_discovery_atomic(
+        new_id="new-1",
+        old_id="old-1",
+        status_updates={"status": "superseded", "details": "notes"},
+    )
+    assert "old-1" in kg._stale_age_nodes
+
+    # AGE comes back; a partial update (severity only) must NOT clear _stale_age_nodes.
+    db.graph_query = AsyncMock(return_value=[{"d.id": "old-1"}])
+    with patch("src.knowledge_notices.set_notice_actor", AsyncMock()):
+        assert await kg.update_discovery("old-1", {"severity": "high"}) is True
+    assert "old-1" in kg._stale_age_nodes
+
+    # Full recovery on get_discovery mirrors all canonical SQL fields + TAGGED edges before clearing.
+    db.kg_get_discovery = AsyncMock(return_value={
+        "id": "old-1",
+        "agent_id": "a1",
+        "type": "bug_found",
+        "summary": "updated summary",
+        "details": "notes",
+        "status": "superseded",
+        "severity": "high",
+        "tags": ["repair-tag"],
+        "created_at": "2026-12-01T00:00:00+00:00",
+        "updated_at": "2026-12-02T00:00:00+00:00",
+        "resolved_at": "2026-12-02T00:00:00+00:00",
+        "closure_class": "fixed",
+        "closure_evidence": {"pr": 3490},
+    })
+    captured = []
+
+    async def _capture_repair(cypher, params, **kwargs):
+        captured.append((cypher, params))
+        return [{"d": {"id": "old-1", "agent_id": "a1", "type": "note", "summary": "stale", "details": "initial", "status": "open", "tags": "[]"}}]
+
+    db.graph_query = _capture_repair
+    recovered = await kg.get_discovery("old-1")
+    assert recovered is not None
+    assert recovered.summary == "updated summary"
+    assert recovered.tags == ["repair-tag"]
+    assert "old-1" not in kg._stale_age_nodes
+
+    set_params = next(p for c, p in captured if "SET d." in c)
+    for key in ("val_status", "val_resolved_at", "val_updated_at", "val_severity", "val_type", "val_summary", "val_details", "val_tags", "val_closure_class", "val_closure_evidence"):
+        assert key in set_params
+    assert any("TAGGED" in c and p.get("tag_name") == "repair-tag" for c, p in captured)

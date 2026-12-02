@@ -1094,8 +1094,6 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                         await self._delete_orphan_age_tags(db, conn)
                 if "summary" in updates or "details" in updates:
                     self._schedule_embedding_refresh(discovery_id)
-                if hasattr(self, "_stale_age_nodes"):
-                    self._stale_age_nodes.discard(discovery_id)
                 return True
             except Exception as e:
                 # AGE raises TM_Updated ("Entity failed to be updated: 3") on a
