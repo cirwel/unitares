@@ -1,0 +1,82 @@
+# Apache AGE Projection Retirement & Unified PostgreSQL Backend — Scoping Proposal
+
+**Status:** Draft — for operator decision (no implementation authorized)
+**Date:** 2026-12-02
+**Reopens:** 2026-10-20 Compose `age` default (`#2961`, `agent-advisory` ratified via `"proceed"`, KG `2026-10-20T07:55:57.326135+00:00`) and 2026-06-17 dual-store verdict (KG `2026-06-17T14:23:13.683631+00:00`)
+**Evidence anchor:** KG `2026-12-02T12:18:39.215570+00:00` (`store_finding` 3-family consult + live database audit)
+
+---
+
+## 1. Context & Why This Decision Is Reopened
+
+On 2026-10-20 (`#2961`), `docker-compose.yml` and `.env.example` switched `UNITARES_KNOWLEDGE_BACKEND` to `age` so new Docker installs ran the same path as the reference deployment instead of `KnowledgeGraphPostgres` (which lacked semantic search and `SUPERSEDES` edges). That decision was recorded as `agent-advisory` ratified by `"proceed"` and remains revisitable on new evidence.
+
+Two developments change the evidence:
+1. **Zero-dependency SQLite trial (`unitares-trial`, `#3474`)** demonstrated how clean the 6-tool knowledge + supersession model is over plain relational edge tables (`trial_supersedes`) + FTS.
+2. **A 2026-12-02 live database + code-surface audit** (verified against live `governance` PostgreSQL `master` and `src/`) established that:
+   - `knowledge.discovery_edges` had `related=6,322` and `responds_to=242`, while **all `148` production `SUPERSEDES` forward links lived exclusively in `governance_graph."SUPERSEDES"`** and could not be rebuilt by `_rehydrate_from_postgres` (with `164` `status='superseded'` rows leaving `20` unresolved rows and `4` historical targets in non-`superseded` states).
+   - Almost every hot search/lineage path in `KnowledgeGraphAGE` already runs plain PostgreSQL SQL (`ts_rank_cd` FTS, `_pgvector_search` HNSW, `kg_get_response_chain` recursive CTE, `fetch_succession_ancestors` recursive CTE) because AGE 1.7.0 cannot filter variable-length paths by edge property and Cypher node hydration proved ~200× slower on FTS (`7,985 ms` vs `33 ms` in the 2026-11-20 audit).
+   - Meanwhile, keeping Apache AGE imposes recurring operational and portability costs: no managed PostgreSQL (`RDS`, `Neon`, `Supabase`, `Cloud SQL`), source C builds on native macOS (`bison`/`flex`), `ag_catalog.ag_graph` namespace OID drift on `pg_dump` restores (hit 2026-11-08), and a two-backend split where unset `UNITARES_KNOWLEDGE_BACKEND=auto` still drops native installs onto `KnowledgeGraphPostgres`.
+
+PR 1A (`gemini/kg-sql-supersedes-canonical`) removes AGE's only irreplaceable data by backfilling `SUPERSEDES` into `knowledge.discovery_edges` and making SQL canonical. PR 1B (`gemini/kg-search-cypher-skip-and-backlinks`) stops zero-weighted connectivity Cypher fetches on MCP search and hydrates SQL `responses_from` backlinks on AGE reads. Once both land, Apache AGE holds zero exclusive durable truth.
+
+---
+
+## 2. Measured Inventory of Remaining Apache AGE Surfaces
+
+| Surface | Current Reader(s) | Current Writer(s) | Disposition / Replacement |
+|---|---|---|---|
+| `SUPERSEDES` edges | SQL-first after PR 1A (`kg_get_superseded_by`) | SQL-first + best-effort AGE mirror | Already SQL-canonical once PR 1A merges. |
+| `get_discovery(id)` | AGE Cypher `MATCH (d:Discovery)` with SQL fallback | `KnowledgeGraphAGE` | Replace with `db.kg_get_discovery(id)` directly. |
+| Unwindowed `query(...)` | AGE Cypher `MATCH (d:Discovery)` (including `run_kg_audit` list path) | `KnowledgeGraphAGE` | Replace with `db.kg_query(...)` (`SELECT` over `knowledge.discoveries`). |
+| `_pgvector_search` & embedding refresh | SQL HNSW over `core.discovery_embeddings*` inside `KnowledgeGraphAGESearchMixin` | `KnowledgeGraphAGE` | Move pure-SQL methods into unified `KnowledgeGraphPostgres`. |
+| `get_connectivity_scores_batch` | Check-in enrichment (`connectivity_weight=0.3`) & `exclude_orphans=True` | AGE `RELATED_TO` / `RESPONDS_TO` / `SUPERSEDES` | Single SQL `UNION ALL` count over `knowledge.discovery_edges` + `knowledge.discoveries`. |
+| `_discovery_not_found` prefix hint | `validation_helpers.py:379` | AGE `Discovery` | `SELECT id FROM knowledge.discoveries WHERE id LIKE $1 || '%'`. |
+| `/v1/knowledge/flow` | `src/knowledge_flow.py` -> dashboard Discoveries panel | AGE `AUTHORED` + `RELATED_TO` | SQL join over `knowledge.discoveries.related_to` + `core.agents.label`. |
+| `Concept` / `ABOUT` / `RELATES_TO` | Self-read only during pruning; **0 retrieval/handler readers** | Daily `ConceptExtractor` (`src/concept_extraction.py`, `#3406` `WIRE+verify`) | **Hold separate decision:** complete `#3406` verification first (`dormant-capability-registry.md:89`); if retained, store in SQL junction tables (`discovery_concepts`). |
+| `SPAWNED` lineage DAG | Advisory shadow check in `lineage_reachability.py` | `_create_spawned_edge_bg` | Already superseded by `fetch_succession_ancestors` recursive CTE over `core.identities`. |
+| Dormant analytics builders | None (`tests/test_age_query_single_column.py` only) | — | Archive or port individual queries if a dashboard consumer asks for them. |
+
+---
+
+## 3. Required Parity & Operational Gates Before Any Code Cutover
+
+Retiring Apache AGE from the stack must **not** begin until an operator approves this direction and all five gates below are verified on a candidate branch:
+
+1. **Unified `KnowledgeGraph` Backend Parity:**
+   - Port `_pgvector_search`, `_schedule_embedding_refresh`, `get_connectivity_scores_batch` (over `knowledge.discovery_edges`), `archive_discoveries_batch`, `confidence` storage parity, and `epoch_scope`/`by_provenance_source`/`embedding_coverage` stats into one unified `KnowledgeGraphPostgres` implementation so native and Docker installs never diverge.
+   - Verify parity with AGE absent (`UNITARES_KNOWLEDGE_BACKEND=postgres` on a plain Postgres + `pgvector` container) across:
+     - `get_discovery(id)` and status-filtered `query(...)` (including `run_kg_audit`),
+     - `get_superseded_by` and `supersede` / `store(supersedes=...)` / `update(superseded_by=...)`,
+     - `GET /v1/knowledge/flow`,
+     - Golden retrieval/ranking tests (`tests/test_kg_search_semantic_relevance.py`, `tests/test_kg_search.py`).
+2. **Explicit `ConceptExtractor` Disposition (`#3406`):**
+   - Complete the open `WIRE+verify` check in `docs/operations/dormant-capability-registry.md:89` (`stale_concepts_deleted` convergence and quality pass).
+   - Either approve porting `Concept` / `ABOUT` / `RELATES_TO` to relational SQL tables (if a reader/retrieval lift is demonstrated) or explicitly retire the daily job.
+3. **CI, Container, Docs, and Scheduled-Job Migration:**
+   - Update `scripts/ci/kg_graph_proof.py` (verify `knowledge.discovery_edges` + `knowledge.discoveries` instead of Cypher `AUTHORED`/`TAGGED`/`RELATED_TO`).
+   - Audit `com.unitares.kg-corpus-rerank-gate` (weekly `retrieval_eval.py --graph-expand`) to confirm whether `--graph-expand` reads SQL `related_to` (`_expand_hybrid_neighbors`) or AGE edges, and keep it green.
+   - Update `db/postgres/Dockerfile.age-vector` (or add stock `pgvector` target), `REQUIRED_EXTENSIONS` (`src/db/postgres_backend.py`) + `tests/test_required_stack_docs.py`, `tests/test_knowledge_graph_age*.py`, and MCP capability/setup docs (`AGENTS.md`, `CLAUDE.md`, `docs/UNIFIED_ARCHITECTURE.md`, `docs/install/PLAYBOOK.md`, `docs/operations/cloud-deploy-runbook.md`).
+4. **Stock PostgreSQL + `pgvector` Restore Drill:**
+   - Rehearse `pg_dump` -> `pg_restore` from production data into a clean stock PostgreSQL + `pgvector` instance (no `ag_catalog`), verifying all `2,926+` discoveries, `knowledge.discovery_edges` (`related`, `responds_to`, `supersedes`), `core.discovery_embeddings_bge_m3`, and recursive lineage CTEs pass.
+
+---
+
+## 4. Separate Open Question: `core.sessions` Expiry vs. Live Redis TTL
+
+During the 2026-12-02 audit, `psql` / `redis-cli` observed `466` `session:*` keys in Redis (`appendonly=yes`, `maxmemory-policy=noeviction`) versus `114` rows in `core.sessions`. This reflects **intended current behavior** pinned by `tests/test_session_cleanup_live_bindings.py`:
+- PATH 1 Redis lookups refresh only the Redis key TTL (`_refresh_session_ttl`), leaving `core.sessions.expires_at` unextended;
+- `_session_cleanup_pass` deletes expired `core.sessions` rows while intentionally keeping live Redis keys (`redis_live_kept`).
+
+**Trade-off for a future identity-surface decision (untouched here):**
+- **Status quo:** Active long-lived clients stay usable across normal ticks because Redis AOF persists their keys, but if Redis were flushed/unavailable after their initial `core.sessions` row expired, they would fail with `pg_session_missing` until re-onboarding.
+- **Bounded SQL refresh:** Probing Redis TTL *before* deleting expired `core.sessions` rows and extending `expires_at` (or gating deletion on Redis TTL expiry) preserves durable Postgres fallback for active sessions, at the cost of updating `tests/test_session_cleanup_live_bindings.py` and checking interaction with `docs/operations/redis-retirement-soak-runbook.md`.
+- **Verification needed first:** Add an integration test verifying whether an active client resumes after Redis becomes unavailable post-cleanup before changing cleanup semantics.
+
+---
+
+## 5. Operator Choices Requested
+
+1. **AGE direction:** Approve pursuing Gate 1–4 as an implementation plan to collapse `KnowledgeGraphAGE` into unified `KnowledgeGraphPostgres` (`PostgreSQL + pgvector`), or keep Apache AGE indefinitely as an explicit dependency?
+2. **`ConceptExtractor` (`#3406`):** Keep wiring/evaluating in SQL tables if retirement proceeds, or retire if quality evaluation shows no reader need?
+3. **Session-TTL durability:** Keep Redis-only sliding TTL after `SESSION_TTL_HOURS` (current contract), or schedule a separate identity-claimed PR for bounded `core.sessions.expires_at` refresh?
