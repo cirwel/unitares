@@ -138,11 +138,26 @@ def test_a_routine_review_ack_omits_the_canonical_payload(make):
     assert "raw_governance_available" not in env
     assert f"session_id='{_SESSION}'" in env["raw_governance_hint"]
     assert "action='get'" in env["raw_governance_hint"]
-    # The signature was the bulk of the old ack; who opened the review stays.
+    # The signature was the bulk of the old ack; routine strong bindings
+    # keep only agent_uuid and drop written_as.
     assert env["agent_uuid"] == _UUID
-    assert env["written_as"]["caller_proven"] is True
+    assert "written_as" not in env
     assert "identity_context" not in json.dumps(env)
+    assert "_response_size" not in env
     assert _wire(env) < _wire(payload)
+
+
+def test_a_weak_routine_review_ack_keeps_written_as():
+    payload = _one_call_open_slot()
+    payload["agent_signature"] = _signature(
+        session_resolution_source="ip_ua_fingerprint",
+        proof_origin="server_inferred",
+    )
+    env = build_experience_envelope("request_review", "dialectic", payload, {})
+    assert env["agent_uuid"] == _UUID
+    assert env["written_as"]["tier"] == "weak"
+    assert env["written_as"]["caller_proven"] is False
+    assert "_response_size" not in env
 
 
 def test_a_dispatched_reviewer_stays_visible_on_a_routine_ack():
@@ -160,14 +175,12 @@ def test_a_two_call_ack_names_the_thesis_call():
 
 
 def test_a_routine_review_ack_fits_its_measured_size():
-    """Measured on the fixture above (2026-10-19): the envelope that kept
-    raw_governance was 1,562 B with a caller-proven signature and 2,888 B
-    with a server-inferred one (the live #2443 reading was about 3.0 KB);
-    the routine envelope is 896 B either way, 93 B of it the size receipt.
-    A ceiling, not a target."""
+    """Routine strong-bound review ack omits written_as and _response_size
+    and stays well within _REQUEST_REVIEW_ROUTINE_BUDGET_BYTES (1,050 B)."""
     payload = _one_call_open_slot()
     env = build_experience_envelope("request_review", "dialectic", payload, {})
-    assert _wire(env) <= 1_100, (_wire(env), env)
+    assert "_response_size" not in env
+    assert _wire(env) <= 1_050, (_wire(env), env)
 
 
 _RESOLVED_SYNTHETIC = {

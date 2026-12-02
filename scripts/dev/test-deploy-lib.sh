@@ -226,6 +226,29 @@ $body
 ) && ok "deploy-status hot-reload row computes CURRENT/STALE/HOT-RELOAD(?)/DOWN" \
   || bad "deploy-status hot-reload staleness"
 
+# ── deploy-status.sh: one /health request per running row ──
+# build_sha and health used to curl the same endpoint separately, so a stalled
+# service cost two timeouts per run and the two fields could describe
+# different responses. Both readers are called through $(...), a subshell
+# whose cache writes vanish, so the row must fill the cache in its OWN shell
+# first. A first cut cached inside the readers and still curled twice
+# (review of #3437). EXTRACTED and EXECUTED with curl stubbed to count calls.
+(
+  set -uo pipefail
+  DS="$(dirname "$LIB")/deploy-status.sh"
+  CALLS="$SB/health-calls"; : > "$CALLS"
+  curl() { echo call >> "$CALLS"; printf '{"status":"ok","build_sha":"abc1234def"}\n200'; }
+  eval "HEALTH_PORT=''; HEALTH_OUT=''; HEALTH_RC=1"
+  eval "$(sed -n '/^probe_health() {/,/^}/p;/^health() {/,/^}/p;/^build_sha() {/,/^}/p' "$DS")"
+  probe_health 9999
+  [ "$(build_sha 9999)" = "abc1234def" ] || exit 30
+  [ "$(health 9999)" = '{"status":"ok","build_sha":"abc1234def"}' ] || exit 31
+  [ "$(wc -l < "$CALLS" | tr -d ' ')" = 1 ] || exit 32
+  # The row fills the cache before the pickup case, not inside a reader.
+  awk '/^status_row\(\) \{/,/^}/' "$DS" | awk '/probe_health "\$port"/{p=NR} /case "\$pickup" in/{c=NR} END{exit !(p && c && p < c)}' || exit 33
+) && ok "deploy-status probes each running row's /health once" \
+  || bad "deploy-status single /health probe per row"
+
 # ── lease plane must publish the boot sha deploy-status scrapes ──
 # deploy-status's build_sha() greps the UNAUTHENTICATED /health. If the lease
 # plane stops publishing it there, the row silently degrades to HOT-RELOAD(?)

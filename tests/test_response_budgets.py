@@ -65,6 +65,12 @@ START_SESSION_NOTICE_ALLOWANCE = 300
 # Raised from 900 in #2448: the margin now carries its scope (~75 B), which
 # is the cost of an honest "comfortable" on the normal live decision.
 ROUTINE_SYNC_BUDGET = 960
+STORE_FINDING_BUDGET = 850
+STORE_FINDING_RELATED_BUDGET = 1_650
+UPDATE_FINDING_BUDGET = 1_050
+RECORD_RESULT_BUDGET = 1_200
+REQUEST_REVIEW_ROUTINE_BUDGET = 1_050
+METRICS_MINIMAL_BUDGET = 2_800
 
 _TOKEN = (
     "v1.eyJhaWQiOiI1NGQ2Mjg0Ni03MGJjLTQxZTAtYWZjZi0wODdkOTRiNWQ3NDciLCJjaCI6"
@@ -984,3 +990,163 @@ def test_a_mint_without_an_assurance_block_keeps_the_whole_record():
     env = build_experience_envelope("start_session", "onboard", payload, {})
     assert env["raw_governance"] is payload
     assert env["response_shape"] == "full"
+
+
+# --- write acks & minimal metrics read budgets ----------------------------
+
+
+def _strong_signature() -> dict:
+    from tests.helpers import metrics_producer
+
+    return metrics_producer.agent_signature()
+
+
+def test_the_write_and_metrics_budget_constants_match_the_envelope():
+    from tests.test_metrics_read_envelope import DEFAULT_METRICS_READ_BUDGET
+
+    assert envelope_step._STORE_FINDING_BUDGET_BYTES == STORE_FINDING_BUDGET
+    assert (
+        envelope_step._STORE_FINDING_RELATED_BUDGET_BYTES
+        == STORE_FINDING_RELATED_BUDGET
+    )
+    assert envelope_step._UPDATE_FINDING_BUDGET_BYTES == UPDATE_FINDING_BUDGET
+    assert envelope_step._RECORD_RESULT_BUDGET_BYTES == RECORD_RESULT_BUDGET
+    assert (
+        envelope_step._REQUEST_REVIEW_ROUTINE_BUDGET_BYTES
+        == REQUEST_REVIEW_ROUTINE_BUDGET
+    )
+    assert envelope_step._METRICS_MINIMAL_BUDGET_BYTES == METRICS_MINIMAL_BUDGET
+    assert METRICS_MINIMAL_BUDGET == DEFAULT_METRICS_READ_BUDGET
+
+
+def test_store_finding_bare_and_related_fit_budgets():
+    base = {
+        "success": True,
+        "server_time": "2026-11-30T22:00:00+00:00",
+        "message": "Discovery stored successfully",
+        "discovery_id": "2026-11-30T22:00:00.123456+00:00",
+        "discovery": {
+            "id": "2026-11-30T22:00:00.123456+00:00",
+            "type": "note",
+            "severity": "medium",
+            "status": "open",
+            "summary": "Measured response byte sizes across the core workflow aliases.",
+        },
+        "agent_signature": _strong_signature(),
+    }
+    args = {"summary": base["discovery"]["summary"]}
+    env_bare = build_experience_envelope("store_finding", "knowledge", deepcopy(base), args)
+    assert "_response_size" not in env_bare
+    assert "written_as" not in env_bare
+    assert "message" not in env_bare
+    assert _wire(env_bare) <= STORE_FINDING_BUDGET, (_wire(env_bare), env_bare)
+
+    related_payload = deepcopy(base)
+    related_payload["discovery"]["related_to"] = [
+        f"2026-11-2{i}T00:00:00+00:00" for i in range(1, 6)
+    ]
+    related_payload["related_discoveries"] = [
+        {
+            "id": f"2026-11-2{i}T00:00:00+00:00",
+            "summary": f"Prior related note #{i} on response budgets and progressive tool surface.",
+            "status": "open",
+        }
+        for i in range(1, 6)
+    ]
+    related_payload["consolidation_hint"] = (
+        "5 similar open findings exist; consider updating or superseding."
+    )
+    env_rel = build_experience_envelope("store_finding", "knowledge", related_payload, args)
+    assert "_response_size" not in env_rel
+    assert _wire(env_rel) <= STORE_FINDING_RELATED_BUDGET, (_wire(env_rel), env_rel)
+
+
+def test_over_budget_write_ack_attaches_response_size(monkeypatch):
+    from src.mcp_handlers.middleware import envelope_helpers
+
+    payload = {
+        "success": True,
+        "discovery_id": "2026-11-30T22:00:00.123456+00:00",
+        "discovery": {"id": "2026-11-30T22:00:00.123456+00:00", "status": "open"},
+        "agent_signature": _strong_signature(),
+    }
+    monkeypatch.setattr(envelope_helpers, "_STORE_FINDING_BUDGET_BYTES", 1)
+    env = build_experience_envelope(
+        "store_finding", "knowledge", payload, {"summary": "probe"}
+    )
+    assert "_response_size" in env
+
+
+def test_update_finding_fits_budget():
+    payload = {
+        "success": True,
+        "server_time": "2026-11-30T22:00:00+00:00",
+        "message": "Discovery '2026-11-30T22:00:00.123456+00:00' status updated to 'resolved'",
+        "discovery": {
+            "id": "2026-11-30T22:00:00.123456+00:00",
+            "type": "bug_fix",
+            "severity": "medium",
+            "status": "resolved",
+            "summary": "Measured response byte sizes across the core workflow aliases.",
+            "updated_at": "2026-11-30T22:05:00+00:00",
+            "resolved_at": "2026-11-30T22:05:00+00:00",
+        },
+        "agent_signature": _strong_signature(),
+    }
+    env = build_experience_envelope(
+        "update_finding",
+        "knowledge",
+        payload,
+        {"discovery_id": "2026-11-30T22:00:00.123456+00:00", "status": "resolved"},
+    )
+    assert "_response_size" not in env
+    assert "written_as" not in env
+    assert _wire(env) <= UPDATE_FINDING_BUDGET, (_wire(env), env)
+
+
+@pytest.mark.parametrize("bound", [True, False], ids=["bound", "unbound"])
+def test_record_result_fits_budget(bound):
+    payload = {
+        "success": True,
+        "server_time": "2026-11-30T22:00:00+00:00",
+        "outcome_id": "9f8e7d6c-5b4a-4321-8765-1029384756ab",
+        "outcome_type": "test_passed",
+        "outcome_score": 1.0,
+        "is_bad": False,
+        "recorded_at": "2026-11-30T22:00:00+00:00",
+        "prediction_binding": "registered" if bound else "prev_confidence_fallback",
+        "prediction_source": "registered_prediction" if bound else "prev_confidence_fallback",
+        "calibration_excluded": not bound,
+        "corroboration_grade": "uncorroborated_agent_report",
+        "evidence_weight": 0.5,
+        "agent_signature": _strong_signature(),
+    }
+    if bound:
+        payload["idempotent_replay"] = False
+    args = {"outcome_type": "test_passed"}
+    if bound:
+        args["prediction_id"] = "64c5d92a-fe16-46a5-93f0-4e7c2848aa06"
+    env = build_experience_envelope("record_result", "outcome_event", payload, args)
+    assert "_response_size" not in env
+    assert "written_as" not in env
+    assert _wire(env) <= RECORD_RESULT_BUDGET, (_wire(env), env)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "producer_kwargs",
+    [
+        {"check_ins": 3},
+        {"check_ins": 3, "complexity": 0.9, "confidence": 0.2},
+    ],
+    ids=["steady", "caution"],
+)
+async def test_minimal_check_working_state_fits_budget(producer_kwargs):
+    from tests.helpers import metrics_producer
+
+    payload, validated = await metrics_producer.real_metrics_payload({}, **producer_kwargs)
+    env = build_experience_envelope(
+        "check_working_state", "get_governance_metrics", payload, validated
+    )
+    assert "_response_size" not in env
+    assert _wire(env) <= METRICS_MINIMAL_BUDGET, (_wire(env), env)

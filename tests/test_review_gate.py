@@ -2835,9 +2835,17 @@ def test_check_description_shows_the_round():
     assert rg.round_note(rg.CodexRounds(3)).endswith("(cap reached)")
 
 
-def test_round_cap_ships_enabled():
-    # Operator decision 2026-09-30 supersedes uncapped full-review loops.
-    assert shipped_round_cap_enabled is True
+def test_round_cap_ships_advisory():
+    # Operator 2026-11-29: "i shouldnt have to authorize, can you unrestrict?"
+    # supersedes the 2026-09-30 operator-authorized cap; the count is advisory.
+    assert shipped_round_cap_enabled is False
+
+
+def test_advisory_count_still_warns_at_the_convergence_threshold(monkeypatch):
+    monkeypatch.setattr(rg, "ROUND_CAP_ENABLED", False)
+    note = rg.round_note(rg.CodexRounds(rg.CONVERGENCE_WARNING_CYCLES))
+    assert note == (f" · review cycle {rg.CONVERGENCE_WARNING_CYCLES}"
+                    " (convergence warning: reassess scope)")
 
 
 def test_switched_off_cap_never_caps_a_p2_fix_loop(monkeypatch):
@@ -2883,6 +2891,14 @@ def test_past_the_cap_without_a_verifier_spends_nothing_and_says_unreviewed(repo
     assert rg.cmd_review(SimpleNamespace(reviewer=None, budget=30, fresh=False)) == rg.UNREVIEWED
     out = capsys.readouterr().out
     assert not posted and "budget exhausted" in out and "authorize-full-review" in out
+
+
+def test_past_the_cap_the_sweep_child_says_held_rather_than_unreviewed(repo, monkeypatch, capsys):
+    """The sweep passes --budget-hold-exit so it can move on to the next PR."""
+    posted = _capped(repo, monkeypatch)
+    assert rg.cmd_review(SimpleNamespace(reviewer=None, budget=30, fresh=False,
+                                         budget_hold_exit=True)) == rg.BUDGET_HELD
+    assert not posted and "budget exhausted" in capsys.readouterr().out
 
 
 def test_past_the_cap_verified_fixes_record_clean_and_name_their_limit(repo, monkeypatch):
@@ -4246,13 +4262,129 @@ def test_the_notice_follows_the_base_refs_policy(monkeypatch):
 
 
 def test_the_notice_says_when_no_provider_is_eligible(monkeypatch, capsys):
+    # agy not installed, so no family lane through it either.
     _second_family_env(monkeypatch, changed=["src/oauth_provider.py"], families={"anthropic"},
-                       authors=("google",))
+                       candidates=("claude",), authors=("google",))
     monkeypatch.setattr(rg, "second_family_candidates", lambda *a, **k: [])
     args = SimpleNamespace(base="origin/master", branch="x/y", budget=30)
     assert rg.second_family_pass(args, "o/r", 1, "k", "h", 0) == rg.NEEDS_SECOND_FAMILY
     out = capsys.readouterr().out
     assert "no other provider is eligible now" in out.lower() and "record --independent" in out
+
+
+def test_the_notice_offers_agy_running_the_missing_familys_model(monkeypatch, capsys):
+    """Codex out (no openai provider left): agy running GPT-OSS still reads as openai."""
+    _second_family_env(monkeypatch, changed=["src/oauth_provider.py"], families={"google"},
+                       candidates=("claude", "antigravity"), authors=("anthropic",))
+    monkeypatch.setattr(rg, "second_family_candidates", lambda *a, **k: [])
+    args = SimpleNamespace(base="origin/master", branch="claude/x", budget=30)
+    assert rg.second_family_pass(args, "o/r", 1, "k", "h", 0) == rg.NEEDS_SECOND_FAMILY
+    out = capsys.readouterr().out
+    assert "--reviewer antigravity --agy-model gpt-oss-120b-medium" in out
+    assert "claude-opus" not in out  # never a lane in the author's own family
+
+
+def test_agy_family_lanes_skip_authors_passed_and_cooling_models(monkeypatch):
+    monkeypatch.setattr(rg, "reviewer_candidates", lambda branch: ["antigravity"])
+    monkeypatch.setattr(rg, "provider_cooldown", lambda p: None)
+    assert rg.agy_family_lanes("b", {"google"}, {"anthropic"}, [], "k") == ["gpt-oss-120b-medium"]
+    assert rg.agy_family_lanes("b", set(), {"openai"}, [], "k") == [
+        rg.AGY_FAMILY_MODELS["anthropic"], rg.AGY_FAMILY_MODELS["google"]]
+    # A family another candidate already supplies needs no lane.
+    assert rg.agy_family_lanes("b", {"google"}, {"anthropic"}, [], "k", {"openai"}) == []
+    # Unknown authorship fails closed, as on the rest of the sensitive path.
+    assert rg.agy_family_lanes("b", {"google"}, set(), [], "k") == []
+    monkeypatch.setattr(rg, "provider_cooldown",
+                        lambda p: "capacity" if rg.agy_model_name() == "gpt-oss-120b-medium" else None)
+    assert rg.agy_family_lanes("b", {"google"}, {"anthropic"}, [], "k") == []
+    monkeypatch.setattr(rg, "reviewer_candidates", lambda branch: ["claude", "codex"])
+    assert rg.agy_family_lanes("b", {"google"}, {"anthropic"}, [], "k") == []
+
+
+def test_agy_family_models_each_count_as_their_family():
+    for family, model in rg.AGY_FAMILY_MODELS.items():
+        assert rg.model_family(model) == family
+
+
+def test_sweep_supplies_a_missing_family_through_agy_when_its_provider_is_out(monkeypatch, tmp_path):
+    monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
+    pr = _pr(3)
+    pr["headRefName"] = "claude/x"
+    pr["body"] = _signed("claude-opus-5-5")
+    pr["labels"] = [{"name": "review-requested"}]
+    monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
+    monkeypatch.setattr(rg, "open_prs", lambda *a: [pr])
+    monkeypatch.setattr(rg, "git", lambda *a, **k: "h")
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "base_merge_equivalents", lambda *a: [])
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
+    clean = SimpleNamespace(status=lambda: ("success", "clean (antigravity)"), verdict="CLEAN",
+                            reviewer="antigravity", scope="full", url="u")
+    monkeypatch.setattr(rg, "current_record", lambda *a: clean)
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: ["scripts/dev/review_gate.py"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda base: ["scripts/dev/review_gate.py"])
+    monkeypatch.setattr(rg, "passing_families", lambda *a: {"google"})
+    monkeypatch.setattr(rg, "waiver_reason_for", lambda *a: None)
+    monkeypatch.setattr(rg, "disabled_providers", lambda: {})
+    monkeypatch.setattr(rg, "optional_cli_installed", lambda p: True)
+    # Codex (the only native openai provider) is out; agy's GPT-OSS lane is not.
+    monkeypatch.setattr(rg, "provider_cooldown", lambda p: "quota" if p == "codex" else None)
+    monkeypatch.setattr(rg, "native_enabled", lambda: False)
+    monkeypatch.setattr(rg, "native_activity_running", lambda *a: False)
+    monkeypatch.setattr(rg, "review_lock", lambda *a: SimpleNamespace(holder_alive=lambda: False))
+    calls = []
+    monkeypatch.setattr(rg.subprocess, "run",
+                        lambda cmd, **kw: calls.append((cmd, kw)) or SimpleNamespace(returncode=0))
+    assert rg.cmd_sweep(SimpleNamespace(reviewer=["claude", "codex", "antigravity"], quiet_minutes=0,
+                                        dry_run=False, worktree=str(tmp_path / "wt"))) == 0
+    assert len(calls) == 1
+    cmd, kw = calls[0]
+    assert kw["env"]["UNITARES_REVIEWER"] == "antigravity"
+    # The sweep chose the lane, so a cooldown that lands after selection still stops it.
+    assert cmd[-6:] == ["--reviewer", "antigravity", "--fresh", "--agy-model", "gpt-oss-120b-medium",
+                        "--respect-provider-cooldown"]
+
+
+def test_sweep_moves_past_a_pr_the_cycle_budget_holds(monkeypatch, tmp_path, capsys):
+    """GPT-6.2 on #3384 (P1): a pass cmd_review refuses at the cycle budget
+    posts nothing, so stopping there would pick the same PR on every run and
+    never reach the next one. The child says so with BUDGET_HELD instead."""
+    monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
+    prs = []
+    for n in (3, 4):
+        pr = _pr(n)
+        pr["headRefName"] = f"claude/x{n}"
+        pr["body"] = _signed("claude-opus-5-5")
+        pr["labels"] = [{"name": "review-requested"}]
+        prs.append(pr)
+    monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
+    monkeypatch.setattr(rg, "open_prs", lambda *a: prs)
+    monkeypatch.setattr(rg, "git", lambda *a, **k: "h")
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "base_merge_equivalents", lambda *a: [])
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
+    clean = SimpleNamespace(status=lambda: ("success", "clean (antigravity)"), verdict="CLEAN",
+                            reviewer="antigravity", scope="full", url="u")
+    monkeypatch.setattr(rg, "current_record", lambda *a: clean)
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: ["scripts/dev/review_gate.py"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda base: ["scripts/dev/review_gate.py"])
+    monkeypatch.setattr(rg, "passing_families", lambda *a: {"google"})
+    monkeypatch.setattr(rg, "waiver_reason_for", lambda *a: None)
+    monkeypatch.setattr(rg, "disabled_providers", lambda: {})
+    monkeypatch.setattr(rg, "optional_cli_installed", lambda p: True)
+    monkeypatch.setattr(rg, "provider_cooldown", lambda p: "quota" if p == "codex" else None)
+    monkeypatch.setattr(rg, "native_enabled", lambda: False)
+    monkeypatch.setattr(rg, "native_activity_running", lambda *a: False)
+    monkeypatch.setattr(rg, "review_lock", lambda *a: SimpleNamespace(holder_alive=lambda: False))
+    results = iter([rg.BUDGET_HELD, 0])
+    calls = []
+    monkeypatch.setattr(rg.subprocess, "run",
+                        lambda cmd, **kw: calls.append(cmd) or SimpleNamespace(returncode=next(results)))
+    assert rg.cmd_sweep(SimpleNamespace(reviewer=["claude", "codex", "antigravity"], quiet_minutes=0,
+                                        dry_run=False, worktree=str(tmp_path / "wt"))) == 0
+    assert [cmd[cmd.index("--pr") + 1] for cmd in calls] == ["3", "4"]
+    assert all("--budget-hold-exit" in cmd for cmd in calls)
+    assert "PR #3: held by the full-review cycle budget; trying the next PR" in capsys.readouterr().out
 
 
 def test_a_policy_without_the_list_warns(monkeypatch, tmp_path, capsys):
@@ -6768,3 +6900,60 @@ def test_cmd_sweep_keeps_dispatching_when_only_one_independent_family_passed(mon
     assert rg.cmd_sweep(SimpleNamespace(reviewer=["claude", "codex", "antigravity"], quiet_minutes=0,
                                         dry_run=False, worktree=str(tmp_path / "wt"))) == 0
     assert calls == []
+
+
+
+def _advisory_full_review(repo, monkeypatch, *, unknown_history=False):
+    """_capped's three-cycle history, with the shipped advisory count."""
+    posted = _capped(repo, monkeypatch)
+    monkeypatch.setattr(rg, "ROUND_CAP_ENABLED", False)
+    if unknown_history:
+        rounds = rg.read_native().rounds
+        rounds.unknown_history = True
+    ran = []
+    monkeypatch.setattr(rg, "review_with_fallback", lambda *args: ran.append(args) or 0)
+    monkeypatch.setattr(rg, "current_record", lambda *args: None)
+    monkeypatch.setattr(rg, "second_family_pass", lambda *args, **kwargs: args[-1])
+    return posted, ran
+
+
+def test_advisory_count_runs_a_full_review_past_three_cycles(repo, monkeypatch, capsys):
+    """Operator 2026-11-29: with the count advisory, a fourth full cycle runs
+    without --authorize-full-review or a grant."""
+    _posted, ran = _advisory_full_review(repo, monkeypatch)
+    assert rg.cmd_review(SimpleNamespace(reviewer=None, budget=30, fresh=True)) == 0
+    assert ran
+    assert "budget exhausted" not in capsys.readouterr().out
+
+
+def test_advisory_count_does_not_hold_a_review_on_unknown_history(repo, monkeypatch, capsys):
+    """Review on #3458: an uncountable legacy history is reported; the review runs."""
+    _posted, ran = _advisory_full_review(repo, monkeypatch, unknown_history=True)
+    assert rg.cmd_review(SimpleNamespace(reviewer=None, budget=30, fresh=True)) == 0
+    out = capsys.readouterr().out
+    assert ran and "lacks provenance; its cycles are not counted" in out
+    assert "UNREVIEWED" not in out
+
+
+def test_advisory_count_ignores_a_review_cycle_grant(repo, monkeypatch, capsys):
+    _posted, ran = _advisory_full_review(repo, monkeypatch)
+    monkeypatch.setattr(rg, "cycle_grant", lambda *args: pytest.fail("validated a grant"))
+    args = SimpleNamespace(reviewer=None, budget=30, fresh=True, review_cycle_grant="123")
+    assert rg.cmd_review(args) == 0
+    assert ran and "--review-cycle-grant is ignored" in capsys.readouterr().out
+
+
+def test_concurrent_agy_lanes_keep_separate_output_dirs():
+    # Family locks let two agy lanes review one diff at once. A shared
+    # last-message.txt would let one lane record the other's answer as its
+    # own family's review, so each model gets its own directory.
+    key = "k" * 64
+    dirs = set()
+    for model in (rg.AGY_FAMILY_MODELS["google"], rg.AGY_FAMILY_MODELS["openai"]):
+        with rg._agy_model(model):
+            dirs.add(rg.review_out_dir(key, "antigravity"))
+    assert len(dirs) == 2
+    for d in dirs:
+        assert d.parent == Path(rg.CACHE_DIR) / key
+        assert "/" not in d.name and d.name.startswith("antigravity-")
+    assert rg.review_out_dir(key, "codex") == Path(rg.CACHE_DIR) / key / "codex"

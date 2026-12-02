@@ -1,7 +1,7 @@
 # EISV Proprioception Contract
 
 **Created:** June 26, 2026
-**Last Updated:** November 4, 2026
+**Last Updated:** November 28, 2026
 **Status:** Active
 
 > **Scope:** This is the contract for EISV, one state-estimation instrument
@@ -12,7 +12,7 @@
 
 ## Canonical operational doctrine
 
-> **Digital proprioception senses. EISV estimates state. Autonomic governance regulates.**
+> **Digital proprioception senses. EISV estimates state. Policy recommends, and regulates only where an operator has enabled it.**
 
 This is the canonical operational reading of EISV.
 
@@ -22,7 +22,7 @@ system. The term does not imply subjective experience, biological equivalence,
 or independent volition.
 
 **EISV is the state-estimation layer.** It turns those observations into a
-structured estimate of runtime state for autonomic regulation. The
+structured estimate of runtime state that policy and review can consume. The
 [operational definitions](../EISV_COMPUTATION.md#what-the-signals-record)
 identify what each implemented coordinate contains, including controller
 history and derived signals. Recording those signals, interpreting them as a
@@ -30,9 +30,14 @@ diagnosis, and choosing a policy response are separate questions. A narrow or
 derived signal remains inspectable information; comparative benefit is evaluated
 for a specified consumer and task in the [claim ledger](../EVIDENCE_AND_LIMITS.md#claim-ledger).
 
-**Autonomic governance is the regulation layer.** Policy, review, identity,
-authority, outcomes, and enforcement may consume EISV state estimates, but an
-EISV reading does not by itself authorize intervention. Measurement, state
+**Policy is the regulation layer, and regulation is opt-in.** Policy, review,
+identity, authority, outcomes, and enforcement may consume EISV state
+estimates, but an EISV reading does not by itself authorize intervention.
+Under the default `observe` posture (`UNITARES_POLICY_ACTUATION`, the default
+since v4.0.0) a pause or reject recommendation is recorded and the effective
+action becomes `proceed` / `guide`; only the opt-in `enforce` posture lets a
+recommendation become a lifecycle hold
+([interface contract](../INTERFACE_CONTRACT.md#policy-recommendation-and-actuation)). Measurement, state
 estimation, verdict formation, policy, and enforcement remain distinct
 surfaces.
 

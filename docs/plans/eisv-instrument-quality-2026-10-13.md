@@ -2,18 +2,23 @@
 
 **Decision date:** 2026-10-13
 
-**Status:** superseded on 2026-11-18. The operator froze the EISV maths after
-the HU1/SD1/SH1 cutover (#3286) deploys; see the freeze note in
+**Status:** superseded on 2026-11-18 (provenance clarified 2026-11-28). Both this
+2026-10-13 ordering (`"proceed, lets do it"`, KG `2026-10-13T06:51:25.457474+00:00`)
+and the 2026-11-18 post-`SH1` shift to the core boundary (`"proceed best"`, KG
+`2026-11-29T03:51:13.736476+00:00`) were `agent-advisory` sequences authorized for
+execution rather than operator-authored bans (KG `2026-11-29T03:50:59.081581+00:00`);
+see the `SH1` stability baseline note in
 [`eisv-maths-roadmap-v0.md`](../proposals/active/eisv-maths-roadmap-v0.md).
 The sequence below is kept as the record of what was prioritized and why.
 
 ## Direction
 
 Keep EISV a supported, visible instrument and prioritize its repair and
-evaluation. The operator approved this direction after reviewing the October 12
-S intervention experiment and the E/I input audit. This changes the ordering in
-the [roadmap](../ROADMAP.md); the October 10 decision to move EISV to an optional
-module remains in force.
+evaluation. An agent advisory recommended this sequence after the October 12 S
+intervention experiment and the E/I input audit, and the operator gave execution
+go-ahead (`"proceed, lets do it"`). This reordered priorities in
+the [roadmap](../ROADMAP.md); the October 10 operator decision (`"Adopt: optional module"`) to move EISV to an optional
+module remains operator-owned and in force.
 
 Optionality describes the target runtime dependency. Support includes maintained
 readings, source explanations, agent-facing guidance, and a reproducible
