@@ -1409,6 +1409,8 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                     and age_old_details[dst_id] != row.get("details")
                 )
                 if needs_edge or needs_status or needs_details:
+                    if hasattr(self, "_mark_age_node_stale"):
+                        self._mark_age_node_stale(dst_id)
                     try:
                         if hasattr(db, "transaction") and inspect.iscoroutinefunction(locked_fetch):
                             async with db.transaction() as repair_conn:
@@ -1427,8 +1429,8 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                                 cypher, edge_params = create_supersedes_edge(src_id, dst_id)
                                 await db.graph_query(cypher, edge_params)
                                 age_pairs.add((src_id, dst_id))
-                        if hasattr(self, "_stale_age_nodes"):
-                            self._stale_age_nodes.discard(dst_id)
+                        if hasattr(self, "_clear_age_node_stale"):
+                            self._clear_age_node_stale(dst_id)
                     except Exception as repair_exc:
                         logger.warning(
                             "Failed to repair AGE supersede state for %s -> %s: %s",
@@ -1439,6 +1441,9 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
             return int(synced or 0)
         except Exception as e:
             logger.warning(f"Failed to sync AGE SUPERSEDES edges into SQL: {e}")
+            for row in await self._try_sql_targets_for_sync(db):
+                if row.get("dst_id") and hasattr(self, "_mark_age_node_stale"):
+                    self._mark_age_node_stale(row["dst_id"])
             return 0
 
     async def _try_sql_targets_for_sync(self, db) -> List[Dict[str, Any]]:

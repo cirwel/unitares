@@ -1115,7 +1115,7 @@ class KnowledgeGraphMixin:
                     )
                     if row is not None:
                         status_flipped = True
-                        canonical_row = dict(row)
+                        canonical_row = self._row_to_discovery_dict(row)
 
                 if after_sql_in_tx is not None and status_flipped:
                     await after_sql_in_tx(conn, canonical_row)

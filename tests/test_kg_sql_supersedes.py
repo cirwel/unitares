@@ -731,6 +731,56 @@ async def test_age_update_discovery_acquires_sql_lock_before_cypher_vertex():
 
 
 @pytest.mark.asyncio
+async def test_atomic_supersede_preserves_json_string_closure_evidence_and_startup_repair_failure_marks_stale():
+    # 1) asyncpg JSONB string closure_evidence from RETURNING row must NOT double-encode.
+    from src.knowledge_graph import closure_evidence_from_stored
+
+    db = _FakeSQLDB({
+        "old-ev": {
+            "agent_id": "a1",
+            "type": "bug_found",
+            "summary": "old",
+            "status": "open",
+            "details": "d",
+            "closure_evidence": '{"pr": 3490}',
+        },
+        "new-ev": {"agent_id": "a2", "type": "note", "summary": "new", "status": "open", "details": "n"},
+    })
+    db.graph_available = AsyncMock(return_value=True)
+    captured = []
+
+    async def _capture(cypher, params, **kwargs):
+        captured.append((cypher, params))
+        return [{"d.id": "old-ev"}]
+
+    db.graph_query = _capture
+    kg = KnowledgeGraphAGE()
+    kg._get_db = AsyncMock(return_value=db)
+    res = await kg.supersede_discovery_atomic(
+        new_id="new-ev",
+        old_id="old-ev",
+        status_updates={"status": "superseded"},
+    )
+    assert res["success"] is True
+    set_params = next(p for c, p in captured if "SET d." in c)
+    assert closure_evidence_from_stored(set_params["val_closure_evidence"]) == {"pr": 3490}
+
+    # 2) Failed startup repair marks target stale so subsequent reads fall back to SQL and retry.
+    db2 = _FakeSQLDB({
+        "old-1": {"agent_id": "a1", "type": "note", "summary": "old", "status": "superseded", "details": "sql details"},
+        "new-1": {"agent_id": "a2", "type": "note", "summary": "new", "status": "open", "details": "new"},
+    })
+    db2.conn.edges.append(("new-1", "old-1", "supersedes", "supersedes", 1.0, "a2"))
+    # Startup query finds missing edge, then repair attempt fails transiently.
+    db2.graph_query = AsyncMock(side_effect=[[], RuntimeError("AGE transient fail")])
+
+    kg2 = KnowledgeGraphAGE()
+    kg2._get_db = AsyncMock(return_value=db2)
+    await kg2._sync_supersedes_from_age()
+    assert "old-1" in kg2._stale_age_nodes
+
+
+@pytest.mark.asyncio
 async def test_update_and_supersede_acquire_advisory_lock_before_discovery_update():
     db = _FakeSQLDB({
         "old-1": {"agent_id": "a1", "status": "open"},

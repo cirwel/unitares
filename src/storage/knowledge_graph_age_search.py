@@ -2131,7 +2131,7 @@ class KnowledgeGraphAGESearchMixin:
     ) -> None:
         """Mirror all canonical discovery fields (and tag edges) to an AGE vertex."""
         import json
-        from src.knowledge_graph import closure_evidence_to_json
+        from src.knowledge_graph import closure_evidence_from_stored, closure_evidence_to_json
 
         set_parts = []
         params: Dict[str, Any] = {"discovery_id": discovery_id}
@@ -2151,7 +2151,10 @@ class KnowledgeGraphAGESearchMixin:
             set_parts.append("d.tags = ${val_tags}")
 
         if "closure_evidence" in fields:
-            params["val_closure_evidence"] = closure_evidence_to_json(fields["closure_evidence"])
+            evidence = fields["closure_evidence"]
+            if isinstance(evidence, str):
+                evidence = closure_evidence_from_stored(evidence)
+            params["val_closure_evidence"] = closure_evidence_to_json(evidence)
             set_parts.append("d.closure_evidence = ${val_closure_evidence}")
 
         kwargs = {"conn": conn} if conn is not None else {}
