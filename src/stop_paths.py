@@ -100,8 +100,10 @@ STOP_PATHS: tuple[StopPath, ...] = (
             "with the operator token, refused while a void is active or risk is "
             "above 0.80 even with `force=True` (above 0.60, or when a measured "
             "risk reading was lost, it needs `force=True`; an agent that has "
-            "never checked in needs no force). Risk is frozen while paused, so "
-            "above 0.80 only expiry or a dialectic review lifts it."
+            "never checked in needs no force). `agent(action='resume')` with "
+            "the operator token, which reads neither risk nor void. Risk is "
+            "frozen while paused, so above 0.80 only expiry, a dialectic "
+            "review or that operator resume lifts it."
         ),
         symbols=(
             "src.mcp_handlers.updates.phases:resolve_identity_and_guards",
@@ -115,6 +117,7 @@ STOP_PATHS: tuple[StopPath, ...] = (
             "src.mcp_handlers.dialectic.resolution:execute_resolution",
             "src.mcp_handlers.lifecycle.self_recovery:handle_operator_resume_agent",
             "src.mcp_handlers.lifecycle.self_recovery:OPERATOR_RESUME_HARD_RISK_LIMIT",
+            "src.mcp_handlers.lifecycle.operations:handle_resume_agent",
         ),
     ),
     # Effect veto: PR #3438 makes the `high-risk` verdict term apply only
@@ -280,14 +283,16 @@ STOP_PATHS: tuple[StopPath, ...] = (
         under_observe="Enforced.",
         under_enforce="Enforced.",
         way_out=(
-            "The pause's other exits: expiry or a resolved dialectic review, "
-            "neither of which reads the void."
+            "The pause's other exits: expiry, a resolved dialectic review, or "
+            "`agent(action='resume')` with the operator token, none of which "
+            "reads the void."
         ),
         symbols=(
             "src.mcp_handlers.lifecycle.self_recovery:assess_recovery_safety",
             "src.mcp_handlers.lifecycle.self_recovery:handle_quick_resume",
             "src.mcp_handlers.lifecycle.operations:handle_self_recovery_review",
             "src.mcp_handlers.lifecycle.self_recovery:handle_operator_resume_agent",
+            "src.mcp_handlers.lifecycle.operations:handle_resume_agent",
         ),
     ),
     StopPath(
