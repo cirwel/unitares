@@ -116,9 +116,10 @@ def _deref_schema_variant(
     return variant
 
 
-def _extract_enum_values(
-    field_info: Dict[str, Any], defs: Optional[Dict[str, Any]]
+def _resolve_json_schema_enum(
+    field_info: Dict[str, Any], defs: Optional[Dict[str, Any]] = None
 ) -> Optional[list]:
+    """The allowed values of an enum field (dereferencing ``$defs``), or None."""
     resolved = _deref_schema_variant(field_info, defs)
     if isinstance(resolved.get("enum"), list) and resolved["enum"]:
         return resolved["enum"]
@@ -193,7 +194,7 @@ def _resolve_json_schema_type(
                 base_type = non_null[0]
             elif len(non_null) > 1:
                 base_type = "|".join(dict.fromkeys(non_null))
-    enum_vals = _extract_enum_values(field_info, defs)
+    enum_vals = _resolve_json_schema_enum(field_info, defs)
     if base_type is None:
         base_type = "string" if enum_vals and all(isinstance(v, str) for v in enum_vals) else "any"
     if enum_vals:
@@ -205,7 +206,7 @@ def _format_lite_field_type(
     field_info: Dict[str, Any], defs: Optional[Dict[str, Any]] = None
 ) -> str:
     """Format a field type for lite-mode parameter summaries, inlining bounded enums."""
-    enum_vals = _extract_enum_values(field_info, defs)
+    enum_vals = _resolve_json_schema_enum(field_info, defs)
     if enum_vals:
         rendered = [str(v) for v in enum_vals]
         joined = "|".join(rendered)
@@ -228,7 +229,7 @@ def _format_lite_parameter(
         # not catch its absence; the handler will.
         return f"{field_name} (required at call time)"
     if required:
-        if field_name != "action" and _extract_enum_values(field_info, defs):
+        if field_name != "action" and _resolve_json_schema_enum(field_info, defs):
             return f"{field_name}: {_format_lite_field_type(field_info, defs=defs)} (required)"
         return f"{field_name} (required)"
 
