@@ -64,7 +64,7 @@ Dialectics are structured review, not punishment.
   needs `session_id`: `describe_tool(tool_name="dialectic", action="<action>")`
   lists them. A parameter sent to an action that does not read it (`concerns`
   on a thesis, `proposed_conditions` on an antithesis) is not recorded; a
-  successful response names it under `unused_parameters` (contract 2.7.0+).
+  successful response names it under `unused_parameters` (contract 2.10.0+).
 
 ## Phase 1: Thesis
 
