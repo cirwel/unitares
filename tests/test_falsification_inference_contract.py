@@ -109,7 +109,7 @@ def test_tested_claim_headings_do_not_label_engineering_findings_refuted():
         ledger,
     )
 
-    assert len(entries) == 54  # rows 50-54: decision path and dynamics read (2026-10-15)
+    assert len(entries) == 55  # rows 50-54: decision path and dynamics read (2026-10-15); row 55: trajectory identity replay (2026-11-29)
     for number, entry in entries:
         first_paragraph = entry.split("\n\n", 1)[0]
         match = re.search(r"[→—]\s*\*\*(.*?)\*\*", first_paragraph, re.S)
