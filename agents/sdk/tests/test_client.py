@@ -1112,3 +1112,48 @@ async def test_delegate_omits_unspecified_host_in_mcp_payload():
     client = make_client_with_session(session)
     await client.delegate_inference("review this")
     assert "host_id" not in session.call_tool.call_args.args[1]
+
+
+@pytest.mark.asyncio
+async def test_checkin_receipt_mode_recovers_on_path28_token_rebind():
+    """PATH 2.8 rebinds the existing client_session_id server-side and returns a
+    receipt with no client_session_id; checkin(response_mode='receipt') succeeds
+    and preserves the rebound session id (#3435 step 2)."""
+    session = AsyncMock()
+    session.call_tool = AsyncMock(
+        side_effect=[
+            make_mcp_result(
+                {
+                    "success": True,
+                    "refused": True,
+                    "status": "identity_required",
+                    "rollout_flag": "STRICT_IDENTITY_REQUIRED",
+                }
+            ),
+            make_mcp_result(
+                {
+                    "success": True,
+                    "tool": "sync_state",
+                    "schema": "sync_state.receipt.v1",
+                    "action": "proceed",
+                    "risk_score": 0.12,
+                    "checkpoint": {"checkpoint_id": "cp-1", "seq": 1, "status": "accepted"},
+                }
+            ),
+        ]
+    )
+    client = make_client_with_session(session)
+    client.client_session_id = "agent-deb879b6-4ff"
+    client.continuity_token = "tok-live"
+
+    res = await client.checkin("milestone", response_mode="receipt")
+    assert res.verdict == "proceed"
+    assert res.risk == 0.12
+    assert client.client_session_id == "agent-deb879b6-4ff"
+    first_args = session.call_tool.call_args_list[0].args[1]
+    retry_args = session.call_tool.call_args_list[1].args[1]
+    assert first_args["response_mode"] == "receipt"
+    assert "continuity_token" not in first_args
+    assert retry_args["response_mode"] == "receipt"
+    assert retry_args["client_session_id"] == "agent-deb879b6-4ff"
+    assert retry_args["continuity_token"] == "tok-live"
