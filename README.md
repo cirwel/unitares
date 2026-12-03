@@ -25,7 +25,7 @@ Run Claude Code, Codex, and Hermes on the same codebase and each one sees only i
 
 Git, scratchpads, and markdown notes carry code and static context. They cannot lease a file across concurrent terminals, link a superseded diagnosis to its replacement, or keep a review objection open across restarts. UNITARES is the self-hosted, operator-owned record and lease layer that sits beside them. Agents write findings, reviews, and test outcomes to it, and the next session, in any tool, reads them back.
 
-It ships with integrations for Claude Code, Codex, and Hermes Agent, advisory per-file edit leases for Claude Code and Codex, and a live web dashboard.
+The server includes a live web dashboard. Companion integrations connect Claude Code, Codex, and Hermes Agent, and add advisory per-file edit leases for Claude Code and Codex.
 
 **[Walk through a recorded incident →](https://cirwel.github.io/unitares/demo.html)** · [Read the evidence](docs/EVIDENCE_AND_LIMITS.md) · [Install](#install)
 
@@ -51,7 +51,7 @@ The [two-process walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows ca
 
 ### Try it in one process
 
-Needs Python 3.14+ and nothing else: no Docker, PostgreSQL, or Redis.
+Needs Python 3.14+. No Docker, PostgreSQL, or Redis.
 
 From a checkout, run `pip install . && unitares-trial` (or `python src/mcp_server_std.py --trial`). This starts a zero-dependency SQLite [trial server](src/trial_mcp.py). Data lives in `~/.local/share/unitares/trial.sqlite3`, and `--db PATH` overrides that. `unitares-trial export-bundle <dir>` exports findings as a portable `unitares.shared-memory.bundle`.
 
@@ -105,7 +105,7 @@ Two instruments work on that record:
 
 - **EISV** runs on each successful fresh check-in, whether that comes from an
   agent-authored `sync_state` milestone call or a host lifecycle hook. Search,
-  findings, reviews, and edit leases do not depend on it. It summarizes
+  findings, reviews, and edit leases do not run it. It summarizes
   behavioral observations over time and returns state feedback and a policy
   recommendation ([computation contract](docs/EISV_COMPUTATION.md#role-runtime-and-evidence)).
   The project calls this **Digital proprioception**: it gives an agent
@@ -134,11 +134,11 @@ Empirical evaluations, operational measurements, and scope live in [Evidence and
 
 ## Upstream contributions
 
-Issues and pull requests filed on other projects from the `cirwel` account, marked `Provenance: UNITARES`:
+Contributions to other projects:
 
 - A [Tenstorrent bug report](https://github.com/tenstorrent/tt-metal/issues/57988) that led to a tensor-slicing [fix with regression tests](https://github.com/tenstorrent/tt-metal/pull/64384), now merged.
 - A [merged Hermes plugin patch](https://github.com/soyelmismo/hermes-antigravity-subscription/pull/13) for reusing an Antigravity login on macOS.
-- All of them: [issues](https://github.com/search?q=is%3Apublic+author%3Acirwel+-user%3Acirwel+%22Provenance%3A+UNITARES%22+in%3Abody&type=issues) · [pull requests](https://github.com/search?q=is%3Apublic+author%3Acirwel+-user%3Acirwel+%22Provenance%3A+UNITARES%22+in%3Abody&type=pullrequests).
+- Everything filed from the `cirwel` account and marked `Provenance: UNITARES`: [issues](https://github.com/search?q=is%3Apublic+author%3Acirwel+-user%3Acirwel+%22Provenance%3A+UNITARES%22+in%3Abody&type=issues) · [pull requests](https://github.com/search?q=is%3Apublic+author%3Acirwel+-user%3Acirwel+%22Provenance%3A+UNITARES%22+in%3Abody&type=pullrequests).
 
 ## Citation and license
 
