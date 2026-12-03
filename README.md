@@ -23,18 +23,26 @@ Claude Code and Codex).
 Run Claude Code, Codex, and Hermes on the same codebase and each tool only sees
 its own conversation and client-private memory: parallel sessions edit the same
 file at once, a later session chases a hypothesis another tool already ruled
-out, and review conditions stay inside chat transcripts the next runtime never
-reads.
+out, and review conditions stay trapped inside chat transcripts the next runtime
+never reads.
 
-Git, scratchpads, and handoff notes carry code and in-flight task state;
-UNITARES keeps the shared, operator-owned record of claims, reviews, and
-outcomes alongside them, and coordinates concurrent work through the lease plane
-(with advisory per-file edit leases for Claude Code and Codex via the companion
-plugin). Any client that speaks MCP or HTTP can search and supersede findings,
-request review, and record test or build results—with ready integrations for
-Claude Code, Codex, and Hermes Agent.
+Git, scratchpads, and markdown notes carry code and static context, but they
+cannot lease a file across concurrent terminals, link a superseded diagnosis
+forward across tools, or keep cross-model review objections open across
+restarts. UNITARES is the self-hosted, operator-owned record and lease layer
+alongside them—any client speaking MCP or HTTP shares findings, reviews, and
+test outcomes, with ready integrations for Claude Code, Codex, and Hermes Agent
+(including advisory per-file edit leases for Claude Code and Codex) and a live
+web dashboard.
 
 **[Walk through a recorded incident →](https://cirwel.github.io/unitares/demo.html)** · [Read the evidence](docs/EVIDENCE_AND_LIMITS.md) · [Install](#install)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dashboard-preview-dark.png">
+  <img src="docs/assets/dashboard-preview-light.png" alt="UNITARES operator dashboard showing active agents, check-ins, reviews, discoveries, and system health (synthetic example data)">
+</picture>
+
+*Operator dashboard (`http://localhost:8767/dashboard`), rendered from synthetic example data — [browse a recorded multi-agent incident without installing →](https://cirwel.github.io/unitares/demo.html).*
 
 ## What it provides
 
@@ -42,29 +50,28 @@ Claude Code, Codex, and Hermes Agent.
 |---|---|
 | **Parallel sessions edit the same file** | **Advisory edit leases** — the coordination lease plane tracks claimed surfaces, and the companion plugin adds temporary per-file edit leases that cooperating Claude Code and Codex sessions check before editing. |
 | **Another tool repeats a disproved diagnosis** | **Claims and evidence** — `store_finding` and `search_shared_memory` keep sourced findings outside any single context window; superseding an entry links the older claim forward to its replacement (e.g. "flaky retry test" → "clock-skew bug"). |
-| **Review conditions stay trapped in one chat** | **Governed review** and **Outcome grounding** — `request_review` and `record_result` keep reviewer objections, open conditions, and recorded test, build, or task outcomes queryable across sessions. |
-| **A handoff starts without prior context** | **Identity and lineage** and **Reconstruction** — writes bind to the process that made them, successors can declare explicit lineage, and new sessions can search or export prior findings, open conditions, and outcomes (searching requires no identity). |
+| **Cross-model review caveats vanish across restarts** | **Governed review** and **Outcome grounding** — `request_review` and `record_result` keep reviewer objections, open conditions, and recorded test, build, or task outcomes attached and queryable across sessions. |
+| **A handoff starts cold** | **Identity and lineage** and **Reconstruction** — writes bind to the process that made them, successors can declare explicit lineage, and new sessions can search or export prior findings, open conditions, and outcomes (searching requires no identity). |
 
-For captured MCP requests and responses end to end, see the [two-process walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md); to inspect a multi-agent incident in the browser without installing anything, open the [service-reload fixture demo](https://cirwel.github.io/unitares/demo.html).
+For captured MCP requests and responses end to end, see the [two-process walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md).
 
 ## Install
 
 ### Try in one process (no Docker, PostgreSQL, or Redis)
 
-Requires Python 3.14+. Run `pip install . && unitares-trial` (or `python src/mcp_server_std.py --trial`) to start the zero-dependency SQLite [trial server](src/trial_mcp.py). State lives in `~/.local/share/unitares/trial.sqlite3` (`--db PATH` overrides), and `unitares-trial export-bundle <dir>` exports findings as a portable `unitares.shared-memory.bundle`.
+Requires Python 3.14+. Run `pip install . && unitares-trial` (or `python src/mcp_server_std.py --trial`) for a zero-dependency SQLite [trial server](src/trial_mcp.py) (`~/.local/share/unitares/trial.sqlite3`, `--db PATH` overrides; `unitares-trial export-bundle <dir>` exports findings as a portable `unitares.shared-memory.bundle`).
 
 ### Run the full stack
 
-**Docker Compose** (any platform with Git, `curl`, and Docker Compose) starts the latest published release—server, PostgreSQL with AGE and pgvector, Redis, and the coordination plane:
+**Docker Compose** (Git, `curl`, and Docker Compose) starts the latest published release—server, PostgreSQL with AGE and pgvector, Redis, and the coordination plane:
 
 ```bash
 v=$(curl -fsSL https://raw.githubusercontent.com/cirwel/unitares/master/PUBLISHED_VERSION) && git clone --branch "v$v" --depth 1 https://github.com/cirwel/unitares.git && cd unitares && docker compose up -d --wait
 ```
 
-Connect MCP clients at `http://localhost:8767/mcp/` and open the dashboard at `http://localhost:8767/dashboard` ([Docker quickstart](docs/manual/02-install.md#21-docker-quickstart)).
+Point MCP clients at `http://localhost:8767/mcp/` and open the dashboard at `http://localhost:8767/dashboard` ([Docker quickstart](docs/manual/02-install.md#21-docker-quickstart)).
 
-- **macOS native preview (Apple Silicon):** install from [`cirwel/unitares`](https://github.com/cirwel/homebrew-unitares) using its [install](https://github.com/cirwel/homebrew-unitares#install), [first-time setup](https://github.com/cirwel/homebrew-unitares#first-time-setup), and [upgrades](https://github.com/cirwel/homebrew-unitares#upgrades-and-recovery) guides.
-- **Updates, profiles, and ports:** `./scripts/unitares update` backs up PostgreSQL, applies migrations, and verifies deep health ([updating](docs/manual/02-install.md#updating)). Add [`docker-compose.full.yml`](docs/manual/02-install.md#24-quickstart-defaults-and-a-full-setup) for local semantic search, use the [core profile](docs/manual/02-install.md#a-smaller-stack-the-core-profile) for server + PostgreSQL only, or—if 8767 or 8788 are in use—clone first and put `GOVERNANCE_HOST_PORT` and `LEASE_PLANE_HOST_PORT` in `.env` before `docker compose up`. Docker and Homebrew keep separate data ([installation choices](docs/install/CHOOSING_INSTALLATION.md)); run `docker compose down` (without `-v`) before starting another checkout, or use `scripts/install/launch.sh` ([managed launcher](docs/manual/02-install.md#managed-checkout-alternative)).
+- **Other install options:** [macOS Apple Silicon Homebrew preview](https://github.com/cirwel/homebrew-unitares#install) ([first-time setup](https://github.com/cirwel/homebrew-unitares#first-time-setup) · [upgrades](https://github.com/cirwel/homebrew-unitares#upgrades-and-recovery)) · [installation choices](docs/install/CHOOSING_INSTALLATION.md) (Docker and Homebrew keep separate data) · [`docker-compose.full.yml`](docs/manual/02-install.md#24-quickstart-defaults-and-a-full-setup) · [core profile](docs/manual/02-install.md#a-smaller-stack-the-core-profile) · custom `.env` ports (`GOVERNANCE_HOST_PORT`, `LEASE_PLANE_HOST_PORT` — clone first before `docker compose up`) · switching checkouts (`docker compose down` without `-v`, or [managed launcher](docs/manual/02-install.md#managed-checkout-alternative) `scripts/install/launch.sh`) · `./scripts/unitares update` ([updating](docs/manual/02-install.md#updating)).
 
 ### Connect your agents
 
@@ -77,7 +84,7 @@ See [Integrating agents](docs/manual/04-integrating-agents.md) and the agent-fac
 
 ## Who it is for
 
-Built for developers and teams running long-lived AI agents across sessions, repositories, and vendors on infrastructure they control. UNITARES is designed with agents as its users: they write to the record, and it gives its conclusions back to them. Operators deploy it on infrastructure they control and hold its authority. It works alongside Git, issue trackers, handoff notes, evals, and guardrails: each agent keeps its own loop and model, while UNITARES ties their identities, claims, reviews, and outcomes into one queryable record (see [scope and threat model](docs/SCOPE_AND_THREAT_MODEL.md)). The operator is whoever administers a deployment, one person or a team holding its operator credentials, so "single-operator" means one administrative root, not one user.
+Built for developers and teams running long-lived AI agents across sessions, repositories, and vendors. UNITARES is designed with agents as its users: they write to the record, and it gives its conclusions back to them. Operators deploy it on infrastructure they control and hold its authority. It works alongside Git, issue trackers, handoff notes, evals, and guardrails: each agent keeps its own loop and model, while UNITARES ties their identities, claims, reviews, and outcomes into one queryable record (see [scope and threat model](docs/SCOPE_AND_THREAT_MODEL.md)). The operator is whoever administers a deployment, one person or a team holding its operator credentials, so "single-operator" means one administrative root, not one user.
 
 ## How it fits together
 
