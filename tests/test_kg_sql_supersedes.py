@@ -1560,3 +1560,114 @@ async def test_rehydrate_from_postgres_serializes_with_concurrent_supersede_and_
             tx_conn, "old-1", confirmed_sources=["new-1"]
         )
     assert ("new-2", "old-1") in base_db.conn.pending_mirrors
+
+
+@pytest.mark.asyncio
+async def test_concurrent_atomic_supersede_preserves_both_resolution_notes():
+    from src.mcp_handlers.knowledge import handlers as kg_handlers
+
+    base_db = _FakeSQLDB({
+        "old-1": {
+            "agent_id": "owner-1",
+            "type": "bug_found",
+            "summary": "old bug",
+            "status": "open",
+            "severity": "low",
+            "details": "Initial details.",
+            "tags": [],
+        },
+        "new-1": {"agent_id": "a1", "type": "note", "summary": "fix 1", "status": "open", "details": "d1"},
+        "new-2": {"agent_id": "a2", "type": "note", "summary": "fix 2", "status": "open", "details": "d2"},
+    })
+
+    class _IsolatedTxConn:
+        def __init__(self, shared: _FakeSQLConn):
+            self._shared = shared
+            self._tx_depth = 0
+            self._advisory_held = False
+
+        @asynccontextmanager
+        async def transaction(self):
+            self._tx_depth += 1
+            try:
+                yield self
+            finally:
+                self._tx_depth -= 1
+                if self._tx_depth == 0 and self._advisory_held:
+                    self._advisory_held = False
+                    self._shared._advisory_lock.release()
+
+        async def execute(self, sql: str, *args):
+            if "pg_advisory_xact_lock" in sql:
+                self._shared.advisory_lock_calls += 1
+                if not self._advisory_held:
+                    await self._shared._advisory_lock.acquire()
+                    self._advisory_held = True
+                return "SELECT 1"
+            return await self._shared.execute(sql, *args)
+
+        def __getattr__(self, name: str):
+            return getattr(self._shared, name)
+
+    @asynccontextmanager
+    async def _isolated_acquire():
+        yield _IsolatedTxConn(base_db.conn)
+
+    base_db.acquire = _isolated_acquire
+
+    pg = KnowledgeGraphPostgres()
+    pg._get_db = AsyncMock(return_value=base_db)
+
+    prep_count = 0
+    both_prepped = asyncio.Event()
+    orig_get_discovery = pg.get_discovery
+
+    async def _barrier_get_discovery(discovery_id: str):
+        nonlocal prep_count
+        node = await orig_get_discovery(discovery_id)
+        if discovery_id == "old-1":
+            prep_count += 1
+            if prep_count == 2:
+                both_prepped.set()
+            # Hold both callers on their initial _prepare_supersede_notes read so
+            # both start with the pre-supersede "Initial details." snapshot.
+            await asyncio.wait_for(both_prepped.wait(), timeout=2.0)
+        return node
+
+    pg.get_discovery = _barrier_get_discovery  # type: ignore[method-assign]
+
+    server = MagicMock()
+    server.agent_metadata = {}
+    server.monitors = {}
+    with (
+        patch("src.mcp_handlers.context.get_context_agent_id", return_value=None),
+        patch("src.mcp_handlers.context.get_context_resolved_agent_id", return_value="bound-caller"),
+        patch("src.mcp_handlers.shared.get_mcp_server", return_value=server),
+        patch("src.mcp_handlers.knowledge.handlers.mcp_server", server),
+        patch("src.mcp_handlers.knowledge.mutation_helpers.mcp_server", server),
+        patch("src.mcp_handlers.knowledge.mutation_helpers.get_knowledge_graph", AsyncMock(return_value=pg)),
+        patch("src.knowledge_notices.set_notice_actor", AsyncMock()),
+    ):
+        res_a_raw, res_b_raw = await asyncio.gather(
+            kg_handlers.handle_supersede_discovery({
+                "discovery_id": "new-1",
+                "supersedes_id": "old-1",
+                "resolution_notes": "First note from A",
+            }),
+            kg_handlers.handle_supersede_discovery({
+                "discovery_id": "new-2",
+                "supersedes_id": "old-1",
+                "resolution_notes": "Second note from B",
+            }),
+        )
+
+    res_a = parse_result(res_a_raw)
+    res_b = parse_result(res_b_raw)
+    assert res_a["success"] is True
+    assert res_b["success"] is True
+    assert res_a.get("resolution_notes_appended_to") == "old-1"
+    assert res_b.get("resolution_notes_appended_to") == "old-1"
+    final_details = base_db.conn.discoveries["old-1"]["details"]
+    assert "Initial details." in final_details
+    assert "First note from A" in final_details
+    assert "Second note from B" in final_details

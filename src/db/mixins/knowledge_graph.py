@@ -1076,6 +1076,9 @@ class KnowledgeGraphMixin:
         status_updates: Dict[str, Any],
         actor: Optional[str] = None,
         created_by: Optional[str] = None,
+        resolve_updates: Optional[
+            Callable[[Optional[Dict[str, Any]]], tuple[Dict[str, Any], Optional[str]]]
+        ] = None,
         after_sql_in_tx: Optional[Callable[[Any, Dict[str, Any]], Awaitable[Optional[bool]]]] = None,
     ) -> Dict[str, Any]:
         """Atomically record ``new_id -> old_id`` supersession edge and flip ``old_id`` status in one SQL txn."""
@@ -1092,14 +1095,21 @@ class KnowledgeGraphMixin:
                 if not edge_res.get("success"):
                     return edge_res
 
+                effective_updates = dict(status_updates)
+                notes_problem: Optional[str] = None
+                if resolve_updates is not None:
+                    locked_old = await self.kg_get_discovery_for_update(conn, old_id)
+                    resolved_dict, notes_problem = resolve_updates(locked_old)
+                    effective_updates = dict(resolved_dict)
+
                 set_parts: List[str] = []
                 params: List[Any] = [old_id]
                 for key in ("status", "details", "closure_class"):
-                    if key in status_updates:
-                        params.append(status_updates[key])
+                    if key in effective_updates:
+                        params.append(effective_updates[key])
                         set_parts.append(f"{key} = ${len(params)}")
-                if "updated_at" in status_updates:
-                    val = status_updates["updated_at"]
+                if "updated_at" in effective_updates:
+                    val = effective_updates["updated_at"]
                     if isinstance(val, str):
                         val = datetime.fromisoformat(val.replace("Z", "+00:00"))
                     params.append(val)
@@ -1130,10 +1140,14 @@ class KnowledgeGraphMixin:
                     elif mirrored is True:
                         await self.kg_clear_pending_age_mirror_in_tx(conn, old_id)
 
-        return {
+        out: Dict[str, Any] = {
             **edge_res,
             "status_flipped": status_flipped,
+            "details_updated": bool(status_flipped and "details" in effective_updates),
         }
+        if notes_problem is not None:
+            out["notes_problem"] = notes_problem
+        return out
 
     async def kg_get_superseded_by(
         self,

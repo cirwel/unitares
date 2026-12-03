@@ -2066,23 +2066,34 @@ async def _prepare_supersede_notes(
     return request
 
 
-async def _supersede_flip_details(
-    graph: Any, request: _KnowledgeUpdateRequest, old_id: str
-) -> tuple[Optional[str], Optional[str]]:
-    """(details, problem) for the flip, from a fresh read of the older finding.
+def _locked_row_to_discovery_node(
+    old_id: str, row: Optional[Dict[str, Any]]
+) -> Optional[DiscoveryNode]:
+    """Build the subset of DiscoveryNode fields needed for note authorization/append."""
+    if not isinstance(row, dict):
+        return None
+    return DiscoveryNode(
+        id=str(row.get("id") or old_id),
+        agent_id=str(row.get("agent_id") or ""),
+        type=str(row.get("type") or "note"),
+        summary=str(row.get("summary") or ""),
+        details=row.get("details") or "",
+        tags=list(row.get("tags") or []),
+        severity=row.get("severity"),
+        status=str(row.get("status") or "open"),
+    )
 
-    Read after the edge is created and just before the flip, so the window
-    in which a concurrent edit can be overwritten is the read-then-write gap
-    an update has, not that gap plus the edge work. The bound and the owner
-    rule are checked again on the fresh read: if the details grew past the
-    bound meanwhile, the finding was raised to high or critical and the
-    caller is not its owner, or the finding is gone, the flip goes ahead
-    without notes and ``problem`` says why.
-    """
-    latest = await graph.get_discovery(old_id)
+
+def _supersede_flip_details_from_node(
+    request: _KnowledgeUpdateRequest,
+    latest: Optional[DiscoveryNode],
+    old_id: str,
+    *,
+    inferred_exempt: Optional[bool],
+) -> tuple[Optional[str], Optional[str]]:
+    """Compute (details, problem) for ``latest`` without releasing row/advisory locks."""
     if latest is None:
         return None, f"'{old_id}' could not be read again before the flip."
-    inferred_exempt = await _inferred_writer_exempt()
     try:
         _authorize_supersede_notes(
             request, latest, old_id, inferred_exempt=inferred_exempt
@@ -2099,6 +2110,26 @@ async def _supersede_flip_details(
             f"The details of '{old_id}' grew while the supersede ran and no "
             "longer leave room for these notes."
         )
+
+
+async def _supersede_flip_details(
+    graph: Any, request: _KnowledgeUpdateRequest, old_id: str
+) -> tuple[Optional[str], Optional[str]]:
+    """(details, problem) for the flip, from a fresh read of the older finding.
+
+    Read after the edge is created and just before the flip, so the window
+    in which a concurrent edit can be overwritten is the read-then-write gap
+    an update has, not that gap plus the edge work. The bound and the owner
+    rule are checked again on the fresh read: if the details grew past the
+    bound meanwhile, the finding was raised to high or critical and the
+    caller is not its owner, or the finding is gone, the flip goes ahead
+    without notes and ``problem`` says why.
+    """
+    latest = await graph.get_discovery(old_id)
+    inferred_exempt = await _inferred_writer_exempt()
+    return _supersede_flip_details_from_node(
+        request, latest, old_id, inferred_exempt=inferred_exempt
+    )
 
 
 async def _handle_supersede_discovery(arguments: Dict[str, Any]) -> Sequence[TextContent]:
@@ -2154,16 +2185,45 @@ async def _handle_supersede_discovery(arguments: Dict[str, Any]) -> Sequence[Tex
             "updated_at": _utc_now_iso(),
         }
         notes_problem = None
+        details_updated = False
 
         if use_atomic:
             if notes_request is not None:
-                details, notes_problem = await _supersede_flip_details(
-                    graph, notes_request, str(old_id)
+                inferred_exempt = await _inferred_writer_exempt()
+
+                def _resolve_in_tx(
+                    locked_row: Optional[Dict[str, Any]]
+                ) -> tuple[dict[str, Any], Optional[str]]:
+                    next_flip = dict(flip)
+                    latest_node = _locked_row_to_discovery_node(str(old_id), locked_row)
+                    details, problem = _supersede_flip_details_from_node(
+                        notes_request,
+                        latest_node,
+                        str(old_id),
+                        inferred_exempt=inferred_exempt,
+                    )
+                    if details is not None:
+                        next_flip["details"] = details
+                    return next_flip, problem
+
+                result = await atomic_fn(
+                    new_id=new_id,
+                    old_id=old_id,
+                    status_updates=flip,
+                    resolve_updates=_resolve_in_tx,
                 )
-                if details is not None:
-                    flip["details"] = details
-            result = await atomic_fn(new_id=new_id, old_id=old_id, status_updates=flip)
-            flipped = bool(result.get("status_flipped")) if isinstance(result, dict) else False
+            else:
+                result = await atomic_fn(
+                    new_id=new_id, old_id=old_id, status_updates=flip
+                )
+            if isinstance(result, dict):
+                flipped = bool(result.get("status_flipped"))
+                details_updated = bool(result.pop("details_updated", False))
+                tx_problem = result.pop("notes_problem", None)
+                if tx_problem:
+                    notes_problem = tx_problem
+            else:
+                flipped = False
         else:
             result = await graph.supersede_discovery(new_id=new_id, old_id=old_id)
             flipped = False
@@ -2176,12 +2236,13 @@ async def _handle_supersede_discovery(arguments: Dict[str, Any]) -> Sequence[Tex
                         flip["details"] = details
                 try:
                     flipped = await graph.update_discovery(old_id, flip)
+                    details_updated = bool(flipped and "details" in flip)
                 except Exception as exc:  # noqa: BLE001 — edge is the primary effect
                     logger.warning(f"[KG] supersede status flip for {old_id[:8]} failed: {exc}")
 
         if result.get("success"):
             if notes_request is not None:
-                if flipped and "details" in flip:
+                if flipped and details_updated:
                     result["resolution_notes_appended_to"] = old_id
                 elif notes_problem:
                     result["resolution_notes_warning"] = (

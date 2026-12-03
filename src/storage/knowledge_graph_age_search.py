@@ -2342,6 +2342,8 @@ class KnowledgeGraphAGESearchMixin:
         new_id: str,
         old_id: str,
         status_updates: Dict[str, Any],
+        *,
+        resolve_updates: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Atomically record supersession edge + status flip in SQL, then mirror AGE best-effort in-txn."""
         from src.knowledge_notices import proven_recipient
@@ -2385,19 +2387,44 @@ class KnowledgeGraphAGESearchMixin:
             old_id=old_id,
             status_updates=status_updates,
             actor=proven_recipient(),
+            resolve_updates=resolve_updates,
             after_sql_in_tx=_mirror_in_tx,
             expected_type=dict,
         )
         if sql_res is None:
             res = await self.supersede_discovery(new_id=new_id, old_id=old_id)
-            if res.get("success") and status_updates:
-                res["status_flipped"] = await self.update_discovery(old_id, status_updates)
+            if res.get("success"):
+                effective_updates = dict(status_updates)
+                notes_problem: Optional[str] = None
+                if resolve_updates is not None:
+                    node = await self.get_discovery(old_id)
+                    row_dict = (
+                        {
+                            "id": node.id,
+                            "agent_id": node.agent_id,
+                            "type": node.type,
+                            "summary": node.summary,
+                            "details": node.details,
+                            "status": node.status,
+                            "severity": node.severity,
+                            "tags": list(node.tags or []),
+                        }
+                        if node is not None
+                        else None
+                    )
+                    effective_updates, notes_problem = resolve_updates(row_dict)
+                if effective_updates:
+                    flipped = await self.update_discovery(old_id, effective_updates)
+                    res["status_flipped"] = flipped
+                    res["details_updated"] = bool(flipped and "details" in effective_updates)
+                if notes_problem is not None:
+                    res["notes_problem"] = notes_problem
             return res
 
         if not sql_res.get("success"):
             return sql_res
 
-        if "details" in status_updates or "summary" in status_updates:
+        if bool(sql_res.get("details_updated")) or "details" in status_updates or "summary" in status_updates:
             refresh_fn = getattr(self, "_schedule_embedding_refresh", None)
             if callable(refresh_fn) and not inspect.iscoroutinefunction(refresh_fn):
                 refresh_fn(old_id)

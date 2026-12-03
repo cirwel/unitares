@@ -260,6 +260,8 @@ class KnowledgeGraphPostgres:
         new_id: str,
         old_id: str,
         status_updates: Dict[str, Any],
+        *,
+        resolve_updates: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Atomically record supersession edge and flip ``old_id`` status in SQL."""
         from src.knowledge_notices import proven_recipient
@@ -270,6 +272,7 @@ class KnowledgeGraphPostgres:
             old_id=old_id,
             status_updates=status_updates,
             actor=proven_recipient(),
+            resolve_updates=resolve_updates,
         )
 
     async def get_superseded_by(
