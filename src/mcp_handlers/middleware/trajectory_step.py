@@ -26,7 +26,7 @@ async def verify_trajectory(name: str, arguments: Dict[str, Any], ctx) -> Any:
                     traj_conf = min(sims)
                     ctx.trajectory_confidence_token = set_trajectory_confidence(traj_conf)
 
-                if not verification.get("verified"):
+                if verification.get("verified") is False:
                     logger.warning(
                         f"[TRAJECTORY] Verification FAILED for {ctx.bound_agent_id[:8]}...: "
                         f"failed_tiers={verification.get('failed_tiers', [])}"

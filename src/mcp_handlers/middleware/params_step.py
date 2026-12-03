@@ -79,6 +79,30 @@ _EXPLICIT_TARGET_CALLS = call_set(
 )
 EXPLICIT_TARGET_CALLS = _EXPLICIT_TARGET_CALLS
 
+# Tools that settle the caller's identity themselves, so the session-bound id
+# is never written into their agent_id. bind_session resolves its own target.
+# use_tool forwards only the identity keys the caller put on the outer call
+# (tool_introspection.merge_use_tool_outer_identity): writing bound_id there
+# would turn a session binding into an explicit outer agent_id argument.
+_SELF_RESOLVING_IDENTITY_CALLS = call_set(
+    "inject_identity.self_resolving",
+    tools={"bind_session", "use_tool"},
+)
+SELF_RESOLVING_IDENTITY_CALLS = _SELF_RESOLVING_IDENTITY_CALLS
+
+
+def treats_agent_id_as_filter_or_target(
+    canonical_name: str, arguments: Dict[str, Any]
+) -> bool:
+    """Return True when ``agent_id`` on ``canonical_name`` is an author filter
+    or another-agent target rather than the caller's own identity."""
+    return (
+        canonical_name == "bind_session"
+        or _BROWSABLE_CALLS.matches(canonical_name, arguments)
+        or _OPERATOR_TARGET_CALLS.matches(canonical_name, arguments)
+        or _EXPLICIT_TARGET_CALLS.matches(canonical_name, arguments)
+    )
+
 
 # Reserved dispatch metadata must never be trusted merely because a caller used
 # the right private-looking key. ``validate_params`` strips these values and
@@ -389,12 +413,9 @@ async def inject_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
                     f"browsable={is_browsable}, "
                     f"bound_id={bound_id[:8] if bound_id else None}..."
                 )
-                # bind_session handles its own identity resolution — injecting
-                # the middleware-resolved agent_id overwrites its validation.
-                identity_internal_tools = {"bind_session"}
                 if (
                     not is_browsable
-                    and name not in identity_internal_tools
+                    and not _SELF_RESOLVING_IDENTITY_CALLS.matches(name, arguments)
                     and not _EXPLICIT_TARGET_CALLS.matches(name, arguments)
                 ):
                     arguments["agent_id"] = bound_id

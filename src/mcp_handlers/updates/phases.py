@@ -75,7 +75,6 @@ _STRONG_IDENTITY_SOURCES = {
     "explicit_client_session_id_scoped",
     "mcp_session_id",
     "x_session_id",
-    "oauth_client_id",
     # X-Unitares-Operator bearer token, validated against the env allowlist
     # on every call (#425 dashboard-identity decision) — per-call proof,
     # stronger than the stable-header sources above.
@@ -90,6 +89,7 @@ _STRONG_IDENTITY_SOURCES = {
 }
 
 _MEDIUM_IDENTITY_SOURCES = {
+    "oauth_client_id",
     "x_client_id",
     "pinned_onboard_session",
     "context_mcp_session_id",
@@ -1109,10 +1109,10 @@ async def execute_locked_update(ctx: UpdateContext) -> Optional[Sequence[TextCon
 
     # Ensure agent exists
     if ctx.is_new_agent:
-        # #425 Path C: when STRICT_IDENTITY_REQUIRED is on, refuse to
-        # auto-create the agent here — process_agent_update should not
-        # mint identity. Caller must onboard() first. Default off; gated
-        # by env flag for staged rollout.
+        # #425 Path C: when STRICT_IDENTITY_REQUIRED is on (the default;
+        # only an explicit falsy value turns it off), refuse to auto-create
+        # the agent here — process_agent_update should not mint identity.
+        # Caller must onboard() first.
         from src.mcp_handlers.identity_bootstrap import is_strict_identity_required
         if is_strict_identity_required():
             logger.info(

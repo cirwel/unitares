@@ -70,7 +70,11 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y postgresql-client
           python -m pip install uv
-          uv pip install --system -r "$RUNNER_TEMP/native-artifact/requirements-docker.txt" \
+          # Release promotion can test a tag cut before requirements/ existed,
+          # when the file sat at the root as requirements-docker.txt.
+          requirements="$RUNNER_TEMP/native-artifact/requirements/docker.txt"
+          [ -f "$requirements" ] || requirements="$RUNNER_TEMP/native-artifact/requirements-docker.txt"
+          uv pip install --system -r "$requirements" \
             -c "$RUNNER_TEMP/native-artifact/constraints.txt"
           uv pip install --system --no-deps "$RUNNER_TEMP/native-artifact/agents/sdk"
 

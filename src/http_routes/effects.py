@@ -370,7 +370,15 @@ async def http_effect_veto(request):
       §6 (verdict) — reads the proposer's DURABLE last-decided governance
       posture (``verdict``/``action`` from the latest
       ``core.agent_state.state_json``) and vetoes a flagged proposer:
-      verdict ``high-risk`` OR a pause/block action (∉ {approve, guide}).
+      a pause/block action (∉ {approve, guide}), or, under the ``enforce``
+      policy-actuation posture only, verdict ``high-risk``. Under the default
+      ``observe`` posture the verdict is advice: the posture rewrites the
+      decision but never the stored verdict, and before warm-up that verdict
+      comes from a cold-start prior over the agent's own reported confidence
+      and complexity, so honouring it here would let a self-report refuse a spawn or write
+      that observe promises it cannot. The verdict is still returned, with
+      ``verdict_advisory: true`` when it would have vetoed under enforce
+      (operator delegation 2026-11-28, council + cross-family consult).
 
       §7 (tier) — re-certifies the proposer's IDENTITY tier as ``strong`` from
       a forwarded ``proposer_continuity_token`` (HMAC + expiry, aid==proposer),
@@ -385,7 +393,9 @@ async def http_effect_veto(request):
 
     Policy:
       * VETO   §6 flagged  OR  §6b inactive  OR  §7 not strong (no/invalid/expired/mismatched token)
-      * ALLOW  safe/caution + approve/guide  AND  strong-tier re-cert
+      * ALLOW  approve/guide  AND  active status  AND  strong-tier re-cert,
+               with verdict safe/caution (any verdict, including high-risk,
+               under ``observe``; high-risk then returns ``verdict_advisory``)
       * UNKNOWN proposer (no governance state) → §6 fails OPEN, but §7 still
         applies: allowed only if the token re-certifies strong (a strong,
         never-flagged identity may spawn; a weak/unverified one may not).
@@ -398,7 +408,8 @@ async def http_effect_veto(request):
     Request:  ``{"proposer_agent_uuid": "...", "proposer_continuity_token": "v1...",
                  "surface": "...", "effect_type": "..."}``
     Response: ``{"ok": true, "vetoed": bool, "verdict", "action",
-                 "risk_score", "tier", "tier_ok", "reason"}``
+                 "risk_score", "tier", "tier_ok", "binding_ok", "posture",
+                 "verdict_advisory", "reason"}``
     """
     http_api_token = os.getenv("UNITARES_HTTP_API_TOKEN")
     if not access._check_http_auth(request, http_api_token=http_api_token):
@@ -472,6 +483,14 @@ async def http_effect_veto(request):
     status_ok = identity_status not in _INACTIVE_IDENTITY_STATUSES
     status_reason = None if status_ok else f"identity_status={identity_status}"
 
+    from src.agent_loop_detection import policy_actuation_posture
+
+    try:
+        posture = policy_actuation_posture()
+    except ValueError:
+        # An invalid posture refuses check-ins; keep the strict veto here.
+        posture = "invalid"
+
     if row is None or row.get("state_present", True) is False:
         # Unknown proposer. §6 (verdict) fails OPEN for newcomers — the two
         # bearers already gate access and the veto's job is to stop a KNOWN-
@@ -488,13 +507,17 @@ async def http_effect_veto(request):
             "verdict": None, "action": None, "risk_score": None,
             "tier": tier, "tier_ok": tier_ok,
             "binding_ok": binding_ok,
+            "posture": posture,
+            "verdict_advisory": False,
             "reason": (" ; ".join(unknown_reasons) if unknown_reasons else "no_governance_state"),
         })
 
     verdict = row["verdict"]
     action = row["action"]
     risk_score = row["risk_score"]
-    block_verdict = verdict == "high-risk"
+    high_risk = verdict == "high-risk"
+    block_verdict = high_risk and posture != "observe"
+    verdict_advisory = high_risk and not block_verdict
     block_action = action is not None and action not in ("approve", "guide")
     # §6 verdict/action OR §7 tier OR §8 effect-binding — any trips the veto.
     vetoed = bool(block_verdict or block_action or (not status_ok)
@@ -523,5 +546,7 @@ async def http_effect_veto(request):
         "tier": tier,
         "tier_ok": tier_ok,
         "binding_ok": binding_ok,
+        "posture": posture,
+        "verdict_advisory": verdict_advisory,
         "reason": reason,
     })

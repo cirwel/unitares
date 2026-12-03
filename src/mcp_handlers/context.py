@@ -13,6 +13,7 @@ With contextvars, session context is set once at dispatch entry and accessible e
 
 from contextvars import ContextVar
 from dataclasses import dataclass
+import re
 from typing import Any, Awaitable, Callable, Dict, Optional
 # =============================================================================
 # SESSION SIGNALS (unified transport signal capture)
@@ -560,6 +561,10 @@ def detect_client_from_user_agent(user_agent: str) -> Optional[str]:
         return "claude"
     if "antigravity" in ua or ua.startswith("agy/"):
         return "antigravity"
+    if re.search(r"(?:^|[^a-z0-9])grok[-_]cli(?:[^a-z0-9]|$)", ua):
+        return "grok_cli"
+    if re.search(r"(?:^|[^a-z0-9])(?:grok|xai)(?:[^a-z0-9]|$)", ua):
+        return "grok"
     if "vscode" in ua or "visual studio code" in ua:
         return "vscode"
 

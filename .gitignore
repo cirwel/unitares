@@ -104,6 +104,10 @@ tests/fixtures/*
 # elixir/dialectic_live (load-bearing: keeps the two normalisers in step).
 !tests/fixtures/timeline_parity/
 !tests/fixtures/timeline_parity/**
+# Digests of the sync_state reply in every pre-receipt mode (load-bearing pin;
+# see tests/test_sync_state_receipt.py).
+!tests/fixtures/sync_state_receipt/
+!tests/fixtures/sync_state_receipt/**
 tests/data/
 data/exports/
 data/mcp_server_sse*.log
@@ -170,7 +174,7 @@ site/
 !elixir/*/mix.lock
 #
 # uv.lock stays ignored, and that IS the decision, not more collateral. Nothing
-# consumes it: CI installs Python deps with `pip install -r requirements-*.txt`
+# consumes it: CI installs Python deps with `pip install -r requirements/*.txt`
 # (tracked), Dependabot scans the tracked pip ecosystem, and no workflow calls
 # uv at all. Committing a 450KB lockfile that no build reads would assert a
 # reproducibility guarantee nothing enforces. If exact Python pinning is ever

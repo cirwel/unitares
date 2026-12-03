@@ -167,7 +167,10 @@ def test_hypothetical_null_cut_preserves_multi_type_unions():
 # Like response_to (#2862), it replaces a describe_tool plus
 # use_tool(tool_name='knowledge', action='store') round trip of ~10.6 KB per
 # supersession.
-PROGRESSIVE_SURFACE_CEILING_BYTES = 42_400
+# Raised 2026-12-02 to 42,500 B: sync_state's opt-in response_mode='receipt'
+# (#3435) measures 42,415 B, adding the enum value and one cadence sentence
+# in the sync_state description on top of store_finding.supersedes.
+PROGRESSIVE_SURFACE_CEILING_BYTES = 42_500
 # Two-sided: a cut this large that leaves the ceiling where it was would let
 # the surface grow back unnoticed, so the test asks for the ceiling to follow.
 PROGRESSIVE_SURFACE_SLACK_BYTES = 2_000
