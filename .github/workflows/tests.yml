@@ -833,7 +833,12 @@ jobs:
     # run, so a skip fails the job rather than passing quietly.
     name: macos platform tests
     runs-on: macos-latest
-    timeout-minutes: 15
+    # The run itself takes about a minute, but the clock also counts time spent
+    # waiting for a hosted macOS runner. On 2026-12-02, 12 of 39 Tests runs had
+    # this job cancelled with no runner ever assigned, several at exactly 15
+    # minutes, which turned master red three times in a row with every test
+    # passing. 45 minutes absorbs the wait and still stops a hung job.
+    timeout-minutes: 45
     steps:
     - name: Checkout code
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
