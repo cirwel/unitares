@@ -1519,13 +1519,23 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
     async def _rehydrate_from_postgres(self) -> Dict[str, int]:
         """Restore AGE vertices and edges from durable PostgreSQL knowledge tables."""
         db = await self._get_db()
+        clear_pending_fn = getattr(db, "kg_clear_pending_age_mirror_in_tx", None)
+        discovery_rows: List[Any] = []
+        edges: List[Dict[str, Any]] = []
+        supersedes_edges: List[tuple[str, str]] = []
+        expected_counts: Dict[str, int] = {}
+        pending_targets: Set[str] = set()
+        confirmed_by_target: Dict[str, List[str]] = {}
 
-        async with db.acquire() as conn:
+        async with db.transaction() as conn:
+            if inspect.iscoroutinefunction(getattr(conn, "execute", None)):
+                await acquire_supersedes_advisory_lock(conn)
             discovery_rows = await conn.fetch(
                 """
                 SELECT *
                 FROM knowledge.discoveries
                 ORDER BY created_at ASC, id ASC
+                FOR SHARE
                 """
             )
             edge_rows = await conn.fetch(
@@ -1537,37 +1547,31 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                 """
             )
 
-        related_rows = [
-            r for r in edge_rows
-            if (r.get("edge_type") if hasattr(r, "get") else r["edge_type"]) in (None, "related")
-        ]
-        supersedes_rows = [
-            r for r in edge_rows
-            if (r.get("edge_type") if hasattr(r, "get") else r["edge_type"]) == "supersedes"
-        ]
-        edges = self._related_edges_to_rebuild(related_rows, discovery_rows)
-        known_ids = {r["id"] for r in discovery_rows if r.get("id")}
-        expected_counts: Dict[str, int] = {}
-        pending_targets: Set[str] = set()
-        supersedes_edges = []
-        for r in supersedes_rows:
-            src_id = r.get("src_id")
-            dst_id = r.get("dst_id")
-            if src_id in known_ids and dst_id in known_ids and src_id != dst_id:
-                supersedes_edges.append((src_id, dst_id))
-                expected_counts[dst_id] = expected_counts.get(dst_id, 0) + 1
-                meta = r.get("metadata") if hasattr(r, "get") else None
-                if isinstance(meta, str):
-                    try:
-                        meta = json.loads(meta)
-                    except (TypeError, ValueError):
-                        meta = None
-                if isinstance(meta, dict) and meta.get("age_mirror_pending"):
-                    pending_targets.add(dst_id)
+            related_rows = [
+                r for r in edge_rows
+                if (r.get("edge_type") if hasattr(r, "get") else r["edge_type"]) in (None, "related")
+            ]
+            supersedes_rows = [
+                r for r in edge_rows
+                if (r.get("edge_type") if hasattr(r, "get") else r["edge_type"]) == "supersedes"
+            ]
+            edges = self._related_edges_to_rebuild(related_rows, discovery_rows)
+            known_ids = {r["id"] for r in discovery_rows if r.get("id")}
+            for r in supersedes_rows:
+                src_id = r.get("src_id")
+                dst_id = r.get("dst_id")
+                if src_id in known_ids and dst_id in known_ids and src_id != dst_id:
+                    supersedes_edges.append((src_id, dst_id))
+                    expected_counts[dst_id] = expected_counts.get(dst_id, 0) + 1
+                    meta = r.get("metadata") if hasattr(r, "get") else None
+                    if isinstance(meta, str):
+                        try:
+                            meta = json.loads(meta)
+                        except (TypeError, ValueError):
+                            meta = None
+                    if isinstance(meta, dict) and meta.get("age_mirror_pending"):
+                        pending_targets.add(dst_id)
 
-        clear_pending_fn = getattr(db, "kg_clear_pending_age_mirror_in_tx", None)
-        confirmed_counts: Dict[str, int] = {}
-        async with db.transaction() as conn:
             for row in discovery_rows:
                 await self._import_discovery_row(conn, row)
             for edge in edges:
@@ -1577,11 +1581,14 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                 cypher, params = create_supersedes_edge(src_id, dst_id)
                 edge_res = await db.graph_query(cypher, params, conn=conn)
                 if edge_res:
-                    confirmed_counts[dst_id] = confirmed_counts.get(dst_id, 0) + 1
+                    confirmed_by_target.setdefault(dst_id, []).append(src_id)
             if inspect.iscoroutinefunction(clear_pending_fn):
                 for dst_id, expected in expected_counts.items():
-                    if confirmed_counts.get(dst_id, 0) == expected:
-                        await clear_pending_fn(conn, dst_id)
+                    confirmed_sources = confirmed_by_target.get(dst_id, [])
+                    if len(confirmed_sources) == expected:
+                        await clear_pending_fn(
+                            conn, dst_id, confirmed_sources=confirmed_sources
+                        )
 
         result = {
             "discoveries": len(discovery_rows),
@@ -1592,7 +1599,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         unconfirmed_pending = sorted(
             dst_id
             for dst_id in pending_targets
-            if confirmed_counts.get(dst_id, 0) < expected_counts.get(dst_id, 0)
+            if len(confirmed_by_target.get(dst_id, ())) < expected_counts.get(dst_id, 0)
         )
         if unconfirmed_pending:
             result["unconfirmed_pending_targets"] = unconfirmed_pending

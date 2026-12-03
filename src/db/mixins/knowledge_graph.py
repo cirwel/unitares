@@ -1213,8 +1213,37 @@ class KnowledgeGraphMixin:
         self,
         conn,
         dst_id: str,
+        *,
+        confirmed_sources: Optional[List[str]] = None,
     ) -> None:
-        """Clear pending-AGE-repair flags on SQL supersedes edges targeting ``dst_id``."""
+        """Clear pending-AGE-repair flags on SQL supersedes edges targeting ``dst_id``.
+
+        When ``confirmed_sources`` is supplied, only clear pending flags if those
+        exact sources cover every SQL ``supersedes`` edge currently targeting ``dst_id``.
+        """
+        if confirmed_sources is not None:
+            src_list = list(confirmed_sources)
+            await conn.execute(
+                """
+                UPDATE knowledge.discovery_edges
+                SET metadata = NULLIF(metadata - 'age_mirror_pending', '{}'::jsonb)
+                WHERE dst_id = $1
+                  AND edge_type = 'supersedes'
+                  AND metadata ? 'age_mirror_pending'
+                  AND src_id = ANY($2::text[])
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM knowledge.discovery_edges e2
+                      WHERE e2.dst_id = $1
+                        AND e2.edge_type = 'supersedes'
+                        AND NOT (e2.src_id = ANY($2::text[]))
+                  )
+                """,
+                dst_id,
+                src_list,
+            )
+            return
+
         await conn.execute(
             """
             UPDATE knowledge.discovery_edges

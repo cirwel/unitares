@@ -184,9 +184,23 @@ class _FakeSQLConn:
                 self.pending_mirrors.add((args[0], args[1]))
             else:
                 dst_id = args[0]
-                self.pending_mirrors = {
-                    (src, dst) for src, dst in self.pending_mirrors if dst != dst_id
-                }
+                if len(args) >= 2:
+                    confirmed = set(args[1])
+                    all_sql_sources = {
+                        src
+                        for src, dst, etype, *_ in self.edges
+                        if etype == "supersedes" and dst == dst_id
+                    }
+                    if all_sql_sources <= confirmed:
+                        self.pending_mirrors = {
+                            (src, dst)
+                            for src, dst in self.pending_mirrors
+                            if not (dst == dst_id and src in confirmed)
+                        }
+                else:
+                    self.pending_mirrors = {
+                        (src, dst) for src, dst in self.pending_mirrors if dst != dst_id
+                    }
             return "UPDATE 1"
         if "INSERT INTO knowledge.discovery_edges" in sql:
             src, dst, created_by = args[0], args[1], args[2]
@@ -1432,3 +1446,117 @@ async def test_supersede_discovery_atomic_sql_only_orphan_does_not_stick_pending
     assert [(e[0], e[1]) for e in db.conn.edges] == [("new-1", "old-1")]
     assert db.conn.pending_mirrors == set()
     assert "old-1" not in kg._stale_age_nodes
+
+
+@pytest.mark.asyncio
+async def test_rehydrate_from_postgres_serializes_with_concurrent_supersede_and_scopes_clear():
+    # Part 1: Full rehydration serializes on the supersedes advisory lock so a
+    # concurrent supersede cannot land between snapshot fetch and pending clear.
+    base_db = _FakeSQLDB({
+        "old-1": {"agent_id": "a1", "type": "note", "summary": "old", "status": "open", "details": "initial"},
+        "new-1": {"agent_id": "a2", "type": "note", "summary": "n1", "status": "open", "details": "d1"},
+        "new-2": {"agent_id": "a3", "type": "note", "summary": "n2", "status": "open", "details": "d2"},
+    })
+    base_db.conn.edges.append(("new-1", "old-1", "supersedes", "supersedes", 1.0, "a2"))
+    base_db.conn.pending_mirrors.add(("new-1", "old-1"))
+    base_db.graph_available = AsyncMock(return_value=True)
+
+    class _TxConnHandle:
+        def __init__(self, shared: _FakeSQLConn):
+            self._shared = shared
+            self._tx_depth = 0
+            self._advisory_held = False
+
+        @asynccontextmanager
+        async def transaction(self):
+            self._tx_depth += 1
+            try:
+                yield self
+            finally:
+                self._tx_depth -= 1
+                if self._tx_depth == 0 and self._advisory_held:
+                    self._advisory_held = False
+                    self._shared._advisory_lock.release()
+
+        async def execute(self, sql: str, *args):
+            if "pg_advisory_xact_lock" in sql:
+                self._shared.advisory_lock_calls += 1
+                self._shared.sql_events.append("lock")
+                if not self._advisory_held:
+                    await self._shared._advisory_lock.acquire()
+                    self._advisory_held = True
+                return "SELECT 1"
+            return await self._shared.execute(sql, *args)
+
+        def __getattr__(self, name: str):
+            return getattr(self._shared, name)
+
+    @asynccontextmanager
+    async def _isolated_tx():
+        handle = _TxConnHandle(base_db.conn)
+        async with handle.transaction() as tx_conn:
+            yield tx_conn
+
+    base_db.transaction = _isolated_tx
+
+    rehydrating = asyncio.Event()
+    release_rehydrate = asyncio.Event()
+    timeline: list[str] = []
+
+    async def _slow_import(conn, row):
+        if row["id"] == "old-1":
+            rehydrating.set()
+            await release_rehydrate.wait()
+
+    async def _age_behavior(cypher, params, **kwargs):
+        if params.get("new_id") == "new-2" or params.get("val_details") == "notes":
+            raise RuntimeError("AGE outage during concurrent supersede")
+        return [{"r": "ok"}]
+
+    base_db.graph_query = _age_behavior
+
+    kg_rehydrate = KnowledgeGraphAGE()
+    kg_rehydrate._get_db = AsyncMock(return_value=base_db)
+    kg_rehydrate._import_discovery_row = AsyncMock(side_effect=_slow_import)
+
+    kg_writer = KnowledgeGraphAGE()
+    kg_writer._get_db = AsyncMock(return_value=base_db)
+
+    async def _run_rehydrate():
+        res = await kg_rehydrate._rehydrate_from_postgres()
+        timeline.append("rehydrate_done")
+        return res
+
+    async def _run_concurrent_supersede():
+        await rehydrating.wait()
+        # Even though concurrent writer is allowed to run while rehydrate paused,
+        # its advisory lock must wait until rehydrate commits.
+        res = await kg_writer.supersede_discovery_atomic(
+            "new-2",
+            "old-1",
+            status_updates={"status": "superseded", "details": "notes"},
+        )
+        timeline.append("supersede_done")
+        return res
+
+    t_rehydrate = asyncio.create_task(_run_rehydrate())
+    t_supersede = asyncio.create_task(_run_concurrent_supersede())
+    await rehydrating.wait()
+    await asyncio.sleep(0.02)
+    assert timeline == []  # supersede cannot acquire advisory lock before rehydrate finishes
+    release_rehydrate.set()
+
+    res_rehydrate, res_supersede = await asyncio.gather(t_rehydrate, t_supersede)
+    assert res_rehydrate["supersedes_edges"] == 1
+    assert res_supersede["success"] is True
+    assert timeline == ["rehydrate_done", "supersede_done"]
+    assert ("new-2", "old-1") in base_db.conn.pending_mirrors
+    assert ("new-1", "old-1") not in base_db.conn.pending_mirrors
+    assert base_db.conn.discoveries["old-1"]["details"] == "notes"
+
+    # Part 2: Scoped clear refuses to wipe pending flags when an unconfirmed SQL edge exists.
+    async with base_db.transaction() as tx_conn:
+        await base_db.kg_clear_pending_age_mirror_in_tx(
+            tx_conn, "old-1", confirmed_sources=["new-1"]
+        )
+    assert ("new-2", "old-1") in base_db.conn.pending_mirrors
