@@ -311,6 +311,17 @@ class KnowledgeGraphAGESearchMixin:
         db = await self._get_db()
         await self._ensure_supersedes_synced(db)
 
+        is_stale = discovery_id in getattr(self, "_stale_age_nodes", ())
+        if not is_stale:
+            is_stale = bool(
+                await _try_sql_db_call(
+                    db, "kg_is_age_mirror_pending", discovery_id, expected_type=bool
+                )
+            )
+        if is_stale:
+            sql_row = await self._repair_stale_age_node_and_fetch(db, discovery_id)
+            return self._dict_to_discovery(sql_row) if sql_row else None
+
         cypher = """
             MATCH (d:Discovery {id: ${discovery_id}})
             RETURN d
@@ -323,18 +334,6 @@ class KnowledgeGraphAGESearchMixin:
             # orphans (written while backend was postgres) are still readable.
             row = await db.kg_get_discovery(discovery_id)
             return self._dict_to_discovery(row)
-
-        is_stale = discovery_id in getattr(self, "_stale_age_nodes", ())
-        if not is_stale:
-            is_stale = bool(
-                await _try_sql_db_call(
-                    db, "kg_is_age_mirror_pending", discovery_id, expected_type=bool
-                )
-            )
-        if is_stale:
-            sql_row = await self._repair_stale_age_node_and_fetch(db, discovery_id)
-            if sql_row:
-                return self._dict_to_discovery(sql_row)
 
         # Parse result (AGE returns agtype, need to convert)
         # graph_query returns parsed agtype directly

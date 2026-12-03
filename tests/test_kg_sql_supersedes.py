@@ -1671,3 +1671,50 @@ async def test_concurrent_atomic_supersede_preserves_both_resolution_notes():
     assert "Initial details." in final_details
     assert "First note from A" in final_details
     assert "Second note from B" in final_details
+
+
+@pytest.mark.asyncio
+async def test_get_discovery_recovers_from_sql_when_age_raises_for_stale_target():
+    db = _FakeSQLDB({
+        "old-1": {
+            "agent_id": "a1",
+            "type": "note",
+            "summary": "old summary",
+            "status": "open",
+            "details": "initial",
+        },
+        "new-1": {
+            "agent_id": "a2",
+            "type": "note",
+            "summary": "new",
+            "status": "open",
+            "details": "replacement",
+        },
+    })
+    db.graph_available = AsyncMock(return_value=True)
+    db.graph_query = AsyncMock(side_effect=RuntimeError("AGE still unreachable"))
+
+    kg_writer = KnowledgeGraphAGE()
+    kg_writer._get_db = AsyncMock(return_value=db)
+    res = await kg_writer.supersede_discovery_atomic(
+        new_id="new-1",
+        old_id="old-1",
+        status_updates={"status": "superseded", "details": "initial\n\nSaved notes"},
+    )
+    assert res["success"] is True
+    assert "old-1" in kg_writer._stale_age_nodes
+    assert ("new-1", "old-1") in db.conn.pending_mirrors
+
+    # While AGE remains down (graph_query continues to raise), both the writer instance
+    # (stale marker) and a separate reader (durable pending flag) must serve SQL.
+    node_writer = await kg_writer.get_discovery("old-1")
+    assert node_writer is not None
+    assert node_writer.status == "superseded"
+    assert "Saved notes" in node_writer.details
+
+    kg_reader = KnowledgeGraphAGE()
+    kg_reader._get_db = AsyncMock(return_value=db)
+    node_reader = await kg_reader.get_discovery("old-1")
+    assert node_reader is not None
+    assert node_reader.status == "superseded"
+    assert "Saved notes" in node_reader.details
