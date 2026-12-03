@@ -15,6 +15,18 @@ from ..identity_bootstrap import SET_DISPLAY_NAME_CALL
 from . import tool_catalog
 from src.logging_utils import get_logger
 from src.mcp_handlers.shared import lazy_mcp_server as mcp_server
+from src.tool_call_sets import call_set
+
+# The workflow aliases whose readings carry EISV fields (sync_state,
+# check_working_state, record_result). Their progressive descriptions omit the
+# EISV glossary, so describe_tool appends EISV_INLINE_SUMMARY to the alias
+# description. Matched on the resolved call, so an alias name answers for the
+# tool it dispatches to.
+_EISV_SUMMARY_ALIAS_CALLS = call_set(
+    "describe_tool.eisv_summary_aliases",
+    tools={"process_agent_update", "get_governance_metrics", "outcome_event"},
+)
+
 logger = get_logger(__name__)
 
 import time as _time
@@ -1256,7 +1268,7 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
                 or expand_description_pointers(alias_info.migration_note)
                 or description
             )
-            if requested_tool_name in {"sync_state", "check_working_state", "record_result"}:
+            if _EISV_SUMMARY_ALIAS_CALLS.matches(requested_tool_name):
                 from src.governance_glossary import EISV_INLINE_SUMMARY
 
                 if EISV_INLINE_SUMMARY not in (description or ""):

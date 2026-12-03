@@ -253,13 +253,16 @@ async def test_the_sdk_resolves_metrics_from_the_compact_text(handler, check_ins
     from unitares_sdk._metrics_fields import resolve_metrics_fields
     from unitares_sdk.client import GovernanceClient
 
-    payload, validated = await real_metrics_payload({}, check_ins=check_ins)
+    # The SDK's get_metrics() asks for verbosity="standard" (#3443): the
+    # default minimal tier carries no EISV/coherence readings to resolve.
+    arguments = {"verbosity": "standard"}
+    payload, validated = await real_metrics_payload(dict(arguments), check_ins=check_ins)
     env = build_experience_envelope(
         "check_working_state", "get_governance_metrics", payload, validated
     )
     handler["text"] = json.dumps(env, ensure_ascii=False)
 
-    result = await _over_mcp("call_tool", "check_working_state", {})
+    result = await _over_mcp("call_tool", "check_working_state", dict(arguments))
     text = _text(_wire(result))
     assert "\n" not in text
     assert len(text) <= len(handler["text"])
