@@ -85,6 +85,11 @@ VERDICT_DECISION_FIELDS = (
     "original_action", "original_sub_action", "gap_suppressed",
     "warmup_structural_suppressed", "cold_start_epistemic_deferred", "latest_risk_fast_trip",
 )
+# Decision gate records and the policy_evaluation keys that carry them in a result.
+GATE_POLICY_KEYS = (
+    ("cold_start_confirmation", "maturity_gate"),
+    ("cold_start_epistemic_gate", "epistemic_gate"),
+)
 # Top-level output keys whose value is the verdict or is derived from it. The
 # pause template differs from the proceed template here only (plus the nested
 # behavioral verdict directive), so a test that is sensitive to some other
@@ -137,13 +142,20 @@ def with_verdict(base: Dict[str, Any], verdict_source: Dict[str, Any]) -> Dict[s
         else:
             decision.pop(field, None)
     result["status"] = verdict_source["status"]
+    # A result's decision omits the cold-start gate records; policy_evaluation
+    # holds them. The builders read them from the decision, so hand them back.
+    built_from = dict(decision)
+    source_policy = verdict_source.get("policy_evaluation") or {}
+    for decision_key, policy_key in GATE_POLICY_KEYS:
+        if policy_key in source_policy:
+            built_from[decision_key] = copy.deepcopy(source_policy[policy_key])
     inputs = (base.get("policy_evaluation") or {}).get("inputs") or {}
     result["policy_evaluation"] = _build_policy_evaluation(
-        decision, result["metrics"],
+        built_from, result["metrics"],
         latest_risk=inputs.get("risk_score_latest"),
         s_setpoint=inputs.get("s_setpoint"),
     )
-    result["enforcement"] = _build_enforcement_stub(decision)
+    result["enforcement"] = _build_enforcement_stub(built_from)
     _rewrap_behavioral_verdict(result, decision)
     return result
 
