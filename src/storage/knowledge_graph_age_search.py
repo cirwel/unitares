@@ -2399,7 +2399,7 @@ class KnowledgeGraphAGESearchMixin:
 
         if "details" in status_updates or "summary" in status_updates:
             refresh_fn = getattr(self, "_schedule_embedding_refresh", None)
-            if callable(refresh_fn):
+            if callable(refresh_fn) and not inspect.iscoroutinefunction(refresh_fn):
                 refresh_fn(old_id)
 
         if mirrored:
