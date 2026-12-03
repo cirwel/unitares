@@ -95,15 +95,21 @@ STOP_PATHS: tuple[StopPath, ...] = (
             "Expiry: once older than `PAUSE_AUTO_EXPIRE_SECONDS` (72 h "
             "default, `UNITARES_PAUSE_AUTO_EXPIRE_SECONDS`), the next gated "
             "call commits a durable resume. `self_recovery` quick (risk at "
-            "most 0.40) or review (risk under 0.65, plus a reflection), with "
-            "no active void. A resolved dialectic review. `operator_resume_agent` "
+            "most 0.40; an agent that has never checked in is not risk-checked, "
+            "and a lost reading fails) or review (a reflection, plus risk under "
+            "0.65; an agent that has never checked in passes the risk check, "
+            "as does one whose latest persisted state proves the non-authored "
+            "cold-start trap while `GOVERNANCE_NON_AUTHORED_COLD_START_GUARD` "
+            "is on, the default; a lost reading fails), with no active void. "
+            "A resolved dialectic review. `operator_resume_agent` "
             "with the operator token, refused while a void is active or risk is "
             "above 0.80 even with `force=True` (above 0.60, or when a measured "
             "risk reading was lost, it needs `force=True`; an agent that has "
             "never checked in needs no force). `agent(action='resume')` with "
             "the operator token, which reads neither risk nor void. Risk is "
             "frozen while paused, so above 0.80 only expiry, a dialectic "
-            "review or that operator resume lifts it."
+            "review, that operator resume or, for the proven cold-start trap, "
+            "`self_recovery` review lifts it."
         ),
         symbols=(
             "src.mcp_handlers.updates.phases:resolve_identity_and_guards",
@@ -114,16 +120,18 @@ STOP_PATHS: tuple[StopPath, ...] = (
             "src.mcp_handlers.lifecycle.self_recovery:handle_self_recovery",
             "src.mcp_handlers.lifecycle.self_recovery:handle_quick_resume",
             "src.mcp_handlers.lifecycle.operations:handle_self_recovery_review",
+            "src.mcp_handlers.lifecycle.recovery_policy:read_risk_authority",
+            "src.cold_start_risk_confirmation:evaluate_non_authored_cold_start_trap",
+            "config.governance_config:GovernanceConfig.NON_AUTHORED_COLD_START_GUARD_ENABLED",
             "src.mcp_handlers.dialectic.resolution:execute_resolution",
             "src.mcp_handlers.lifecycle.self_recovery:handle_operator_resume_agent",
             "src.mcp_handlers.lifecycle.self_recovery:OPERATOR_RESUME_HARD_RISK_LIMIT",
             "src.mcp_handlers.lifecycle.operations:handle_resume_agent",
         ),
     ),
-    # Effect veto: PR #3438 makes the `high-risk` verdict term apply only
-    # under enforce and returns it as advice (`verdict_advisory`) under
-    # observe. This row describes the code on master until #3438 lands;
-    # whichever of #3438 and this table lands second updates the row.
+    # Effect veto: since #3438 the `high-risk` verdict term vetoes only under
+    # enforce (or an invalid posture value); under observe it is returned as
+    # advice (`verdict_advisory`).
     StopPath(
         name="Effect veto",
         trigger=(
@@ -135,26 +143,33 @@ STOP_PATHS: tuple[StopPath, ...] = (
             "That one effect. It is vetoed when the proposer's identity is "
             "archived, disabled, deleted or paused; its continuity token does "
             "not re-certify as strong; effect binding is enforced and the "
-            "grant does not cover the effect; or its latest stored check-in "
-            "has verdict `high-risk` or an action other than `approve` / "
-            "`guide`. A proposer with no stored state skips the verdict term "
-            "only. A failed governance read returns 503 so the caller fails "
-            "closed."
+            "grant does not cover the effect; its latest stored check-in has "
+            "an action other than `approve` / `guide`; or, except under "
+            "observe, that check-in has verdict `high-risk`. A proposer with no "
+            "stored state skips the verdict and action terms only. A failed "
+            "governance read returns 503 so the caller fails closed."
         ),
         under_observe=(
-            "Every term applies. The stored action is the effective one "
-            "(`guide` for an observed pause), so the `high-risk` verdict is "
-            "the only term that reads EISV."
+            "A `high-risk` verdict does not veto: the effect is allowed and the "
+            "response carries `verdict_advisory: true`. The stored action is "
+            "the effective one (`guide` for an observed pause), so no EISV "
+            "reading vetoes an effect. The identity, token, binding and action "
+            "terms apply."
         ),
-        under_enforce="Every term applies; a stored pause action also vetoes.",
+        under_enforce=(
+            "Every term applies: a `high-risk` verdict vetoes, and so does a "
+            "stored pause action. An invalid posture value keeps the "
+            "`high-risk` veto."
+        ),
         way_out=(
             "Clear the term that fired: present a strong continuity token, "
-            "leave the pause, or check in again with a verdict other than "
-            "`high-risk`."
+            "leave the pause, or, under enforce, check in again with a verdict "
+            "other than `high-risk`."
         ),
         symbols=(
             "src.http_routes.effects:http_effect_veto",
             "src.http_routes.effects:_INACTIVE_IDENTITY_STATUSES",
+            "src.agent_loop_detection:policy_actuation_posture",
             "src.mcp_handlers.identity.session:recertify_strong_tier",
             "src.db.mixins.identity:fetch_identity_effect_veto_state",
         ),

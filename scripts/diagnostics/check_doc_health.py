@@ -18,6 +18,7 @@ Exit codes:
 """
 
 import builtins
+import json
 import os
 import re
 import subprocess
@@ -1342,7 +1343,8 @@ _CONTESTED_CLAIMS: list[tuple[re.Pattern, str]] = [
     # prose; docs/STOP_PATHS.md, generated from src/stop_paths.py, is the
     # table these rules point at. A line that names the posture, enforce,
     # observe, or an applied or durable pause is qualified and is not flagged;
-    # the check is one line at a time, so keep the qualifier on the claim's
+    # the check is one line at a time (one sentence at a time in a JSON string
+    # value, see _contested_json_claims), so keep the qualifier on the claim's
     # line.
     (
         re.compile(
@@ -1371,17 +1373,20 @@ _CONTESTED_CLAIMS: list[tuple[re.Pattern, str]] = [
 # qualifier.
 _CONTESTED_PARAGRAPH_CLAIMS: list[tuple[re.Pattern, str]] = [
     # #3436 made the loop cooldown advisory under observe; it refuses
-    # check-ins only under enforce. Stale forms: cooldowns "outside this
-    # policy", "independent of" it, "independent controls", or enforced or
-    # applied "in both postures" (any wording within the sentence).
+    # check-ins only under enforce. Stale forms, singular or plural: a
+    # cooldown "outside this policy", "independent of" it, an "independent
+    # control", or enforced or applied "in both postures" anywhere later in
+    # the sentence. A negation (not, never, no longer, n't) or "only"
+    # between the subject and the claim marks a correction and is skipped.
     (
         re.compile(
             r"\bloop\s+cooldowns?\s+(?:"
-            r"are\s+outside\s+this\s+policy"
-            r"|remain\s+independent\s+of"
+            r"(?:are|is)\s+outside\s+(?:this|the)\s+(?:policy|posture)"
+            r"|remains?\s+independent\s+of"
             r"|(?:are|is|remains?)\s+(?:an?\s+)?independent\s+controls?"
             r")"
-            r"|\bloop\s+cooldowns?\b[^.;]{0,160}?"
+            r"|\bloop\s+cooldowns?\b"
+            r"(?:(?!\b(?:not|never|no\s+longer|only)\b|n't\b)[^.;]){0,160}?"
             r"\b(?:enforced|applied|in\s+force|active)\s+(?:in|under|across)\s+"
             r"(?:both|all|either|every)\s+postures?",
             re.IGNORECASE,
@@ -1431,21 +1436,85 @@ def check_contested_claims(md_files: list[Path]) -> list[str]:
             continue
         if any(part in _CONTESTED_SKIP_PARTS for part in rel.parts):
             continue
-        lines = fpath.read_text(errors="replace").splitlines()
-        for i, line in enumerate(lines, 1):
-            for pattern, reason in _CONTESTED_CLAIMS:
-                if pattern.search(line):
-                    warnings.append(f"  {rel}:{i}: {reason}")
-        for start_line, text, offsets in _paragraphs(lines):
-            for pattern, reason in _CONTESTED_PARAGRAPH_CLAIMS:
-                for match in pattern.finditer(text):
-                    # Report the line the match starts on.
-                    line_no = start_line
-                    for k, offset in enumerate(offsets):
-                        if offset <= match.start():
-                            line_no = start_line + k
-                    warnings.append(f"  {rel}:{line_no}: {reason}")
+        raw = fpath.read_text(errors="replace")
+        if fpath.suffix == ".json":
+            json_warnings = _contested_json_claims(rel, raw)
+            if json_warnings is not None:
+                warnings.extend(json_warnings)
+                continue
+        warnings.extend(_contested_text_claims(rel, raw.splitlines()))
     return warnings
+
+
+def _contested_text_claims(rel: Path, lines: list[str], *, report_line: int | None = None) -> list[str]:
+    """Run the line rules on each line and the paragraph rules on each
+    paragraph of ``lines``. ``report_line`` pins every warning to one line
+    (a JSON string value is reported where it starts)."""
+    warnings = []
+    for i, line in enumerate(lines, 1):
+        for pattern, reason in _CONTESTED_CLAIMS:
+            if pattern.search(line):
+                warnings.append(f"  {rel}:{report_line or i}: {reason}")
+    for start_line, text, offsets in _paragraphs(lines):
+        for pattern, reason in _CONTESTED_PARAGRAPH_CLAIMS:
+            for match in pattern.finditer(text):
+                # Report the line the match starts on.
+                line_no = start_line
+                for k, offset in enumerate(offsets):
+                    if offset <= match.start():
+                        line_no = start_line + k
+                warnings.append(f"  {rel}:{report_line or line_no}: {reason}")
+    return warnings
+
+
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+
+
+def _contested_json_claims(rel: Path, raw: str) -> list[str] | None:
+    """Scan every string value of a JSON surface. A tool description is one
+    physical line holding many sentences, so a qualifier anywhere in it would
+    exempt all of them under the line rules; here each sentence is its own
+    line, so a qualifier exempts only its own sentence. Returns None when the
+    file does not parse, so the caller falls back to plain lines."""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    raw_lines = raw.splitlines()
+    warnings = []
+    for value in _json_strings(data):
+        sentences = [
+            sentence
+            for line in value.split("\n")
+            for sentence in (_SENTENCE_END.split(line) if line.strip() else [""])
+        ]
+        warnings.extend(
+            _contested_text_claims(
+                rel, sentences, report_line=_json_value_line(raw_lines, value)
+            )
+        )
+    return warnings
+
+
+def _json_strings(node):
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for item in node.values():
+            yield from _json_strings(item)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _json_strings(item)
+
+
+def _json_value_line(raw_lines: list[str], value: str) -> int:
+    """The 1-based line where ``value``'s JSON encoding starts, else 1."""
+    for ensure_ascii in (True, False):
+        needle = json.dumps(value, ensure_ascii=ensure_ascii)[:80]
+        for i, line in enumerate(raw_lines, 1):
+            if needle in line:
+                return i
+    return 1
 
 
 def _paragraphs(lines: list[str]):

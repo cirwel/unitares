@@ -491,6 +491,10 @@ def test_ignores_lines_that_make_no_pause_claim(tmp_path, monkeypatch, doc_healt
         "authorization, archive state, existing durable pauses, and bounded loop\n"
         "cooldowns are independent controls and remain enforced in both postures.\n",
         "Loop cooldowns, like archive state, remain enforced in both postures.",
+        # Singular forms.
+        "A loop cooldown is outside this policy.",
+        "A loop cooldown remains independent of this posture.",
+        "A loop cooldown is an independent control.",
     ],
 )
 def test_flags_loop_cooldown_as_posture_independent(
@@ -519,6 +523,12 @@ def test_wrapped_loop_cooldown_claim_reports_the_line_it_starts_on(
         "`observe` a detected loop is advice and sets no cooldown.",
         "Archive state and existing durable pauses remain enforced in both postures.\n"
         "Loop cooldowns refuse only under enforce.",
+        # Negated corrections of the stale claim.
+        "Loop cooldowns are not enforced in both postures.",
+        "A loop cooldown is no longer active across both postures.",
+        "Loop cooldowns aren't applied in either posture.",
+        "Loop cooldowns refuse only under enforce, while durable pauses remain "
+        "enforced in both postures.",
     ],
 )
 def test_allows_posture_dependent_loop_cooldown_wording(
@@ -530,3 +540,40 @@ def test_allows_posture_dependent_loop_cooldown_wording(
 
 def test_tool_descriptions_are_a_contested_surface(doc_health):
     assert "src/tool_descriptions.json" in doc_health._CONTESTED_EXTRA_SURFACES
+
+
+def _json_warnings(tmp_path, monkeypatch, doc_health, descriptions: dict) -> list[str]:
+    import json
+
+    surface = tmp_path / "src" / "tool_descriptions.json"
+    surface.parent.mkdir(parents=True)
+    surface.write_text(json.dumps(descriptions, indent=2) + "\n")
+    monkeypatch.setattr(doc_health, "REPO_ROOT", tmp_path)
+    return doc_health.check_contested_claims([])
+
+
+def test_json_qualifier_exempts_only_its_own_sentence(tmp_path, monkeypatch, doc_health):
+    """A tool description is one physical line; a qualifier in one sentence
+    must not exempt an unqualified pause claim in another."""
+    warnings = _json_warnings(tmp_path, monkeypatch, doc_health, {
+        "other_tool": "Reads things.",
+        "sync_state": "Record a durable checkpoint from observed state.\n\n"
+                      "A pause holds governed writes.",
+    })
+    assert len(warnings) == 1, warnings
+    assert "src/tool_descriptions.json:3:" in warnings[0]
+    assert "unconditional pause claim" in warnings[0]
+
+
+def test_json_qualified_sentence_is_allowed(tmp_path, monkeypatch, doc_health):
+    assert _json_warnings(tmp_path, monkeypatch, doc_health, {
+        "sync_state": "Records a check-in. Under enforce, a pause holds governed writes.",
+    }) == []
+
+
+def test_json_loop_cooldown_claim_is_flagged(tmp_path, monkeypatch, doc_health):
+    warnings = _json_warnings(tmp_path, monkeypatch, doc_health, {
+        "operator_resume_agent": "Clears a pause. Loop cooldowns are independent "
+                                 "controls and remain enforced in both postures.",
+    })
+    assert any("#3436" in w for w in warnings), warnings
