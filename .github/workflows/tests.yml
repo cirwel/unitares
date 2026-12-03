@@ -833,12 +833,15 @@ jobs:
     # run, so a skip fails the job rather than passing quietly.
     name: macos platform tests
     runs-on: macos-latest
-    # The run itself takes about a minute, but the clock also counts time spent
-    # waiting for a hosted macOS runner. On 2026-12-02, 12 of 39 Tests runs had
-    # this job cancelled with no runner ever assigned, several at exactly 15
-    # minutes, which turned master red three times in a row with every test
-    # passing. 45 minutes absorbs the wait and still stops a hung job.
-    timeout-minutes: 45
+    # The run itself takes about a minute. On 2026-12-02, 12 of 39 Tests runs
+    # had this job cancelled with no runner ever assigned; five of those ended
+    # within a minute of the old 15-minute limit (the rest were superseded by
+    # a newer push), and three of them turned master red with every test
+    # passing. GitHub documents this limit as execution time, and runner
+    # acquisition can also fail on its own, so this is a measured bet: if
+    # cancellations without a runner continue at other durations, the remedy
+    # is in the aggregate check, not here.
+    timeout-minutes: 30
     steps:
     - name: Checkout code
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
