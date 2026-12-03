@@ -47,8 +47,8 @@ async def reconcile_supersedes(
         has_age = bool(
             await conn.fetchval(
                 f"""
-                SELECT to_regclass('{graph}."SUPERSEDES"') IS NOT NULL
-                   AND to_regclass('{graph}."Discovery"') IS NOT NULL
+                SELECT to_regclass('"{graph}"."SUPERSEDES"') IS NOT NULL
+                   AND to_regclass('"{graph}"."Discovery"') IS NOT NULL
                 """
             )
         )
@@ -60,9 +60,9 @@ async def reconcile_supersedes(
                 SELECT DISTINCT
                     newer.properties::text::jsonb ->> 'id' AS src_id,
                     older.properties::text::jsonb ->> 'id' AS dst_id
-                FROM {graph}."SUPERSEDES" s
-                JOIN {graph}."Discovery" newer ON newer.id::text = s.start_id::text
-                JOIN {graph}."Discovery" older ON older.id::text = s.end_id::text
+                FROM "{graph}"."SUPERSEDES" s
+                JOIN "{graph}"."Discovery" newer ON newer.id::text = s.start_id::text
+                JOIN "{graph}"."Discovery" older ON older.id::text = s.end_id::text
                 """
             )
             age_pairs = {

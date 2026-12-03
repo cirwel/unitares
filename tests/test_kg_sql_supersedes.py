@@ -490,7 +490,7 @@ async def test_reconcile_supersedes_script_preserves_status_and_reports_unresolv
             return None
 
         async def fetch(self, sql: str, *args):
-            if 'governance_graph."SUPERSEDES"' in sql:
+            if '"governance_graph"."SUPERSEDES"' in sql:
                 return [{"src_id": s, "dst_id": d} for s, d in self.age_edges]
             if "FROM knowledge.discovery_edges" in sql:
                 return [{"src_id": s, "dst_id": d} for s, d in sorted(self.sql_edges)]
@@ -1718,3 +1718,100 @@ async def test_get_discovery_recovers_from_sql_when_age_raises_for_stale_target(
     assert node_reader is not None
     assert node_reader.status == "superseded"
     assert "Saved notes" in node_reader.details
+
+
+@pytest.mark.asyncio
+async def test_pending_mirror_preserves_age_metadata_and_quotes_custom_graph_schema():
+    import importlib.util
+    from pathlib import Path
+
+    # 1) SQL fallback query() and stale get_discovery() preserve AGE confidence/provenance_chain.
+    db = _FakeSQLDB({
+        "old-1": {
+            "agent_id": "a1",
+            "type": "note",
+            "summary": "old summary",
+            "status": "superseded",
+            "details": "sql details",
+        },
+        "other-1": {
+            "agent_id": "a2",
+            "type": "insight",
+            "summary": "unrelated",
+            "status": "open",
+            "details": "body",
+        },
+    })
+    db.conn.edges.append(("new-1", "old-1", "supersedes", "supersedes", 1.0, "a2"))
+    db.conn.pending_mirrors.add(("new-1", "old-1"))
+    db.graph_available = AsyncMock(return_value=True)
+
+    async def _overlay_queries(cypher, params, **kwargs):
+        if "WHERE d.id IN" in cypher:
+            return [
+                {"id": "old-1", "metadata": {"confidence": 0.85, "provenance_chain": ["p0"]}},
+                {"id": "other-1", "metadata": {"confidence": 0.91, "provenance_chain": ["p1"]}},
+            ]
+        if "SET d." in cypher:
+            return [{"d.id": "old-1"}]
+        return [{"r": "ok"}]
+
+    db.graph_query = _overlay_queries
+    db.kg_query = AsyncMock(
+        return_value=[
+            {
+                "id": "other-1",
+                "agent_id": "a2",
+                "type": "insight",
+                "summary": "unrelated",
+                "status": "open",
+                "details": "body",
+            }
+        ]
+    )
+
+    kg = KnowledgeGraphAGE()
+    kg._get_db = AsyncMock(return_value=db)
+    kg._supersedes_synced = True
+
+    docs = await kg.query()
+    assert len(docs) == 1
+    assert docs[0].confidence == 0.91
+    assert docs[0].provenance_chain == ["p1"]
+
+    kg._stale_age_nodes.add("old-1")
+    node = await kg.get_discovery("old-1")
+    assert node is not None
+    assert node.confidence == 0.85
+    assert node.provenance_chain == ["p0"]
+
+    # 2) reconcile_supersedes quotes mixed-case graph schema names cleanly.
+    script_path = (
+        Path(__file__).resolve().parents[1]
+        / "scripts"
+        / "diagnostics"
+        / "reconcile_supersedes_edges.py"
+    )
+    spec = importlib.util.spec_from_file_location("reconcile_supersedes_edges", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    seen_sql: list[str] = []
+
+    class _MixedCaseConn:
+        async def fetchval(self, sql, *args):
+            seen_sql.append(sql)
+            return True
+
+        async def fetch(self, sql, *args):
+            seen_sql.append(sql)
+            return []
+
+        async def close(self):
+            pass
+
+    with patch("scripts.diagnostics.reconcile_supersedes_edges.asyncpg.connect", AsyncMock(return_value=_MixedCaseConn())):
+        await mod.reconcile_supersedes("postgresql://fake", apply=False, graph_name="CustomGraph")
+
+    assert any('to_regclass(\'"CustomGraph"."SUPERSEDES"\')' in q for q in seen_sql)
+    assert any('FROM "CustomGraph"."SUPERSEDES"' in q and 'JOIN "CustomGraph"."Discovery"' in q for q in seen_sql)

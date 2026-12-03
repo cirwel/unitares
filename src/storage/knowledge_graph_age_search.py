@@ -320,7 +320,12 @@ class KnowledgeGraphAGESearchMixin:
             )
         if is_stale:
             sql_row = await self._repair_stale_age_node_and_fetch(db, discovery_id)
-            return self._dict_to_discovery(sql_row) if sql_row else None
+            if not sql_row:
+                return None
+            doc = self._dict_to_discovery(sql_row)
+            if doc is not None:
+                await self._overlay_age_metadata(db, [doc])
+            return doc
 
         cypher = """
             MATCH (d:Discovery {id: ${discovery_id}})
@@ -525,12 +530,15 @@ class KnowledgeGraphAGESearchMixin:
         # reads SQL too: the vertex's `timestamp` is a string property, and
         # comparing it in Cypher would be a lexical compare across whatever
         # offsets the writers used.
-        has_pending = bool(getattr(self, "_stale_age_nodes", None))
-        if not has_pending:
-            has_pending = bool(
-                await _try_sql_db_call(db, "kg_has_any_pending_age_mirror", expected_type=bool)
-            )
-        if tags or created_after or created_before or has_pending:
+        sql_filter = bool(tags or created_after or created_before)
+        has_pending = False
+        if not sql_filter:
+            has_pending = bool(getattr(self, "_stale_age_nodes", None))
+            if not has_pending:
+                has_pending = bool(
+                    await _try_sql_db_call(db, "kg_has_any_pending_age_mirror", expected_type=bool)
+                )
+        if sql_filter or has_pending:
             return await self._query_sql_fallback(
                 db,
                 agent_id=agent_id,
@@ -548,6 +556,7 @@ class KnowledgeGraphAGESearchMixin:
                 # that it saved nothing (error_helpers). A failed read must
                 # not give that answer; the postgres backend raises here too.
                 raise_on_error=raise_on_error or bool(created_after or created_before),
+                overlay_age_metadata=has_pending,
             )
 
         # Check if graph is available
@@ -673,6 +682,7 @@ class KnowledgeGraphAGESearchMixin:
         created_after: Optional[datetime] = None,
         created_before: Optional[datetime] = None,
         raise_on_error: bool = False,
+        overlay_age_metadata: bool = False,
     ) -> List[DiscoveryNode]:
         """Read discoveries straight from knowledge.discoveries (source of truth).
 
@@ -725,6 +735,8 @@ class KnowledgeGraphAGESearchMixin:
             disc = self._dict_to_discovery(row)
             if disc:
                 discoveries.append(disc)
+        if overlay_age_metadata and discoveries:
+            await self._overlay_age_metadata(db, discoveries)
         return discoveries
 
 
