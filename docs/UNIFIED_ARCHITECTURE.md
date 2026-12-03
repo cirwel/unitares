@@ -264,8 +264,10 @@ alias. Responses carry a `margin` reporting proximity to the nearest decision
 threshold. `policy_evaluation` is the unmodified inference;
 `enforcement.posture`, `recommended_action`, `effective_action`, and `applied`
 say what authority, if any, crossed the runtime boundary. Authentication,
-authorization, archive state, existing durable pauses, and bounded loop
-cooldowns are independent controls and remain enforced in both postures.
+authorization, archive state, and existing durable pauses are independent
+controls and remain enforced in both postures. Bounded loop cooldowns refuse
+check-ins only under `enforce`; under `observe` a detected loop is advice and
+sets no cooldown. [STOP_PATHS.md](STOP_PATHS.md) lists every stop path.
 
 **Who owns what.** [Manual §5.3](manual/05-reading-the-signals.md#53-the-policy-action) owns agent-facing handling of each action and sub-action. [EISV_COMPUTATION.md](EISV_COMPUTATION.md) owns how the state and risk are computed: observation blends, EMA smoothing, warmup stages, the drift vector, risk components, margin levels, the ODE coupling, and the oscillation posture near a threshold, together with its evidence caveats (the frozen ablation read is a `NON_DETECTION`, no prevention is demonstrated, and the deployed heuristic blend is not the Paper v6 target formulation).
 

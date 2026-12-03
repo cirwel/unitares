@@ -8,7 +8,8 @@ detects fleet-wide anomalies, correlates incidents, and generates situation repo
 Unlike Vigil (cron, every 30 min, janitorial), Sentinel is:
 - Continuous (WebSocket-connected, event-driven)
 - Analytical (cross-agent correlation, fleet statistics)
-- Interventional (leaves KG notes and notifies a human; it pauses no agent)
+- Interventional (posts findings to the dashboard event stream and notifies a
+  human; it pauses no agent)
 
 Usage:
     python3 agents/sentinel/agent.py                # Run continuously
@@ -20,7 +21,7 @@ Architecture:
     2. Connects to /ws/eisv WebSocket for real-time event stream
     3. Maintains rolling EISV windows per agent (fleet state)
     4. Every 5 minutes: analyzes fleet, detects anomalies, checks in to governance
-    5. On anomaly: leaves KG notes, sends macOS notifications
+    5. On anomaly: posts dashboard findings, sends macOS notifications
     6. On --sitrep: queries audit trail, generates timeline report
 """
 

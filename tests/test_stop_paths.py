@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import re
 from pathlib import Path
 
 import pytest
@@ -81,3 +82,15 @@ def test_loop_cooldown_row_matches_observe_admission():
     row = next(path for path in STOP_PATHS if path.name == "Loop cooldown")
     assert "Advice only" in row.under_observe
     assert "refused" in row.under_enforce
+
+
+def test_row_cross_references_name_real_rows():
+    """A row points at another by name ("see the X row"), never by position,
+    and the name it gives must be a real row."""
+    names = {path.name for path in STOP_PATHS}
+    for path in STOP_PATHS:
+        text = " ".join((path.trigger, path.stops, path.under_observe,
+                         path.under_enforce, path.way_out))
+        assert not re.search(r"\((?:next|previous|above|below) row\)", text), path.name
+        for ref in re.findall(r"see the (.+?) row\b", text):
+            assert ref in names, (path.name, ref)

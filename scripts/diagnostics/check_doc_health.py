@@ -1361,11 +1361,29 @@ _CONTESTED_CLAIMS: list[tuple[re.Pattern, str]] = [
         "enforce, or a pause already in force, holds writes. Name the posture "
         "on the same line, or point at STOP_PATHS.md",
     ),
+    # The loop-cooldown rule is in _CONTESTED_PARAGRAPH_CLAIMS below: its
+    # stale sentence was found wrapped across lines.
+]
+
+# Claims matched against each paragraph (blank-line separated, lines joined
+# with a space) instead of one line at a time, so a sentence wrapped across
+# lines is still caught. Use this list only for rules that need no same-line
+# qualifier.
+_CONTESTED_PARAGRAPH_CLAIMS: list[tuple[re.Pattern, str]] = [
     # #3436 made the loop cooldown advisory under observe; it refuses
-    # check-ins only under enforce.
+    # check-ins only under enforce. Stale forms: cooldowns "outside this
+    # policy", "independent of" it, "independent controls", or enforced or
+    # applied "in both postures" (any wording within the sentence).
     (
         re.compile(
-            r"loop cooldowns?\s+(?:are outside this policy|remain independent of)",
+            r"\bloop\s+cooldowns?\s+(?:"
+            r"are\s+outside\s+this\s+policy"
+            r"|remain\s+independent\s+of"
+            r"|(?:are|is|remains?)\s+(?:an?\s+)?independent\s+controls?"
+            r")"
+            r"|\bloop\s+cooldowns?\b[^.;]{0,160}?"
+            r"\b(?:enforced|applied|in\s+force|active)\s+(?:in|under|across)\s+"
+            r"(?:both|all|either|every)\s+postures?",
             re.IGNORECASE,
         ),
         "corrected (#3436): a loop cooldown refuses check-ins only under "
@@ -1413,11 +1431,39 @@ def check_contested_claims(md_files: list[Path]) -> list[str]:
             continue
         if any(part in _CONTESTED_SKIP_PARTS for part in rel.parts):
             continue
-        for i, line in enumerate(fpath.read_text(errors="replace").splitlines(), 1):
+        lines = fpath.read_text(errors="replace").splitlines()
+        for i, line in enumerate(lines, 1):
             for pattern, reason in _CONTESTED_CLAIMS:
                 if pattern.search(line):
                     warnings.append(f"  {rel}:{i}: {reason}")
+        for start_line, text, offsets in _paragraphs(lines):
+            for pattern, reason in _CONTESTED_PARAGRAPH_CLAIMS:
+                for match in pattern.finditer(text):
+                    # Report the line the match starts on.
+                    line_no = start_line
+                    for k, offset in enumerate(offsets):
+                        if offset <= match.start():
+                            line_no = start_line + k
+                    warnings.append(f"  {rel}:{line_no}: {reason}")
     return warnings
+
+
+def _paragraphs(lines: list[str]):
+    """Yield (first line number, joined text, per-line start offsets) for each
+    blank-line separated block of ``lines``. Each line is stripped and joined
+    with one space, so a phrase wrapped across lines reads as one."""
+    block: list[tuple[int, str]] = []
+    for i, line in enumerate(lines + [""], 1):
+        if line.strip():
+            block.append((i, line.strip()))
+            continue
+        if block:
+            offsets, pos = [], 0
+            for _, part in block:
+                offsets.append(pos)
+                pos += len(part) + 1
+            yield block[0][0], " ".join(part for _, part in block), offsets
+            block = []
 
 
 # --- Check 7: Pitch-surface vocabulary (retired framing terms) ---

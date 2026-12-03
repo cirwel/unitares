@@ -462,15 +462,22 @@ def test_flags_unconditional_pause_claims(tmp_path, monkeypatch, doc_health, cla
 @pytest.mark.parametrize(
     "line",
     [
+        # Each line is a pause claim the rule would flag, carrying exactly one
+        # _PAUSE_QUALIFIER branch, so removing that branch fails its case.
         "Only an **applied** pause holds governed writes until self-recovery.",
         "Under enforce, a policy pause refuses check-ins and new entries.",
-        "Under the observe posture a reading cannot pause you.",
-        "An existing durable pause holds governed writes in both postures.",
-        "With UNITARES_POLICY_ACTUATION=enforce a reading can pause a later check-in.",
-        "Lifts a pause or other hold on your own agent.",
+        "A reading can still pause you under the observe default.",
+        "In either posture a reading this high can pause a later check-in.",
+        "An existing durable pause holds governed writes until it is lifted.",
+        "Whether a reading can pause a later check-in depends on UNITARES_POLICY_ACTUATION.",
     ],
 )
 def test_allows_posture_qualified_pause_claims(tmp_path, monkeypatch, doc_health, line):
+    assert _warnings(tmp_path, monkeypatch, doc_health, line) == []
+
+
+def test_ignores_lines_that_make_no_pause_claim(tmp_path, monkeypatch, doc_health):
+    line = "Lifts a pause or other hold on your own agent."
     assert _warnings(tmp_path, monkeypatch, doc_health, line) == []
 
 
@@ -479,6 +486,11 @@ def test_allows_posture_qualified_pause_claims(tmp_path, monkeypatch, doc_health
     [
         "existing durable pauses, and bounded loop cooldowns are outside this policy",
         "existing durable pauses, and short loop cooldowns remain independent of this",
+        # The stale UNIFIED_ARCHITECTURE.md sentence, wrapped as it was.
+        "say what authority, if any, crossed the runtime boundary. Authentication,\n"
+        "authorization, archive state, existing durable pauses, and bounded loop\n"
+        "cooldowns are independent controls and remain enforced in both postures.\n",
+        "Loop cooldowns, like archive state, remain enforced in both postures.",
     ],
 )
 def test_flags_loop_cooldown_as_posture_independent(
@@ -486,6 +498,34 @@ def test_flags_loop_cooldown_as_posture_independent(
 ):
     warnings = _warnings(tmp_path, monkeypatch, doc_health, claim)
     assert any("#3436" in w for w in warnings), claim
+
+
+def test_wrapped_loop_cooldown_claim_reports_the_line_it_starts_on(
+    tmp_path, monkeypatch, doc_health
+):
+    warnings = _warnings(
+        tmp_path, monkeypatch, doc_health,
+        "Intro paragraph.\n\nAuthentication, archive state, and bounded loop\n"
+        "cooldowns are independent controls and remain enforced in both postures.\n",
+    )
+    assert len(warnings) == 1, warnings
+    assert "reader.md:3:" in warnings[0] and "#3436" in warnings[0]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Bounded loop cooldowns refuse check-ins only under `enforce`; under\n"
+        "`observe` a detected loop is advice and sets no cooldown.",
+        "Archive state and existing durable pauses remain enforced in both postures.\n"
+        "Loop cooldowns refuse only under enforce.",
+    ],
+)
+def test_allows_posture_dependent_loop_cooldown_wording(
+    tmp_path, monkeypatch, doc_health, line
+):
+    assert [w for w in _warnings(tmp_path, monkeypatch, doc_health, line)
+            if "#3436" in w] == []
 
 
 def test_tool_descriptions_are_a_contested_surface(doc_health):

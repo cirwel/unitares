@@ -39,7 +39,7 @@ STOP_PATHS: tuple[StopPath, ...] = (
             "A check-in's policy evaluation (EISV, risk, CIRS) recommends "
             "`pause`, or the legacy `reject` label."
         ),
-        stops="Nothing directly. Under enforce it creates a durable pause (next row).",
+        stops="Nothing directly. Under enforce it creates a durable pause; see the Durable pause (write gate) row.",
         under_observe=(
             "The recommendation is kept in `policy_evaluation`; `decision` is "
             "rewritten to `proceed` / `guide` with `enforcement.applied=false`. "
