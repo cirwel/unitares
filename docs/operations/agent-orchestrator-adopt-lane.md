@@ -1,4 +1,4 @@
-# The agent orchestrator's PR adoption lane (`adopt.codex`, `adopt.agy`)
+# The agent orchestrator's PR adoption lane (`adopt.codex`)
 
 An adoption finishes another agent's stuck pull request. A pull request that
 was approved for the merge queue and then stalled (its base moved, it
@@ -14,8 +14,8 @@ The work is split in two, and this repository holds only one half:
   the facts file, and asks the orchestrator for a run. The broker reads the
   result afterwards and decides, by deterministic rules of its own, whether
   the commits are pushed. It holds the only write path to GitHub.
-- **The adopt lane** is here: two launch profiles of the agent orchestrator,
-  the client they run (`src/mcp_handlers/support/adopt_lane_client.py`) and
+- **The adopt lane** is here: one launch profile of the agent orchestrator,
+  the client it runs (`src/mcp_handlers/support/adopt_lane_client.py`) and
   the fixed brief the model is given (`docs/operations/adopt-lane-brief.md`).
   It runs the model with no credentials and local git only.
 
@@ -26,21 +26,21 @@ small, no reserved path was touched, the pull request is still approved and
 unchanged upstream), not by the model behaving or by the guardrails below
 holding.
 
-**The lane is unused until the fleet dispatcher is enabled.** The profiles
-are not generated unless the two settings under *Operating it* are given, and
+**The lane is unused until the fleet dispatcher is enabled.** The profile
+is not generated unless the two settings under *Operating it* are given, and
 nothing in this repository starts an adoption.
 
 ## What the profile fixes
 
 | Setting | Source | Meaning |
 |---|---|---|
-| `ADOPT_BACKEND` | the profile's name | `codex` or `agy`. There is no `adopt.claude`. |
-| `ADOPT_CLI` | the CLI the generator found (`UNITARES_CODEX_CLI`, `UNITARES_ANTIGRAVITY_CLI` overrides) | the CLI run, by its symlink path |
+| `ADOPT_BACKEND` | the profile's name | `codex`. There is no `adopt.claude` and no `adopt.agy` (see *Why there is no agy lane*); the client refuses any other backend. |
+| `ADOPT_CLI` | the CLI the generator found (`UNITARES_CODEX_CLI` override) | the CLI run, by its symlink path |
 | `ADOPT_ROOT` | `--adopt-root` (`AGENT_ORCHESTRATOR_PROFILES_ADOPT_ROOT`) | the directory adoption worktrees sit directly under; never `/`, the home directory or a parent of it |
 | `ADOPT_STATE_DIR` | `--adopt-state-dir` (`AGENT_ORCHESTRATOR_PROFILES_ADOPT_STATE_DIR`) | the dispatcher's state directory; each run's facts and result files sit under its `runs/` |
 | `ADOPT_BRIEF` | fixed: `docs/operations/adopt-lane-brief.md` in the deployment tree | the brief, read when the run starts; refused if group- or world-writable |
 | `max_runtime_ms` | fixed, 1 800 000 | the orchestrator kills the whole process tree at thirty minutes; the client stops the CLI at 1 700 s so its result file is written first |
-| `max_concurrent` / `max_per_hour` | fixed, 1 / 4, **for each profile** | the orchestrator counts each profile by itself and has no limit shared between profiles, so `adopt.codex` and `adopt.agy` can each have a run in flight and each admit four an hour. One adoption in flight and four an hour across both backends is enforced by the fleet dispatcher, which is the only caller |
+| `max_concurrent` / `max_per_hour` | fixed, 1 / 4 | one adoption at a time, four an hour. The orchestrator counts each profile by itself and has no limit shared between profiles, so if another adoption profile is ever added, a limit across them is the dispatcher's to keep |
 | `lineage` | `none` | the request carries none |
 
 Both profiles are omitted without the two settings. One without the other,
@@ -94,7 +94,8 @@ orchestrator and again by the client, and carries no free text:
    (`-c alias.x=`, `-calias.x=`, `--config-env`), refuses a configured alias
    (looked up with the same global options the call passed, so `-C` and
    `--git-dir` name the repository asked about), and hands every other
-   subcommand to the real `git`.
+   subcommand to the real `git`, whose path is written into the shim and
+   never read from the environment.
 5. Gives the run an object store of its own. The repository's `objects`
    directory is not writable in either sandbox, so no run can delete or
    damage an object another worktree depends on. The client creates
@@ -110,8 +111,8 @@ orchestrator and again by the client, and carries no free text:
    the run's commits with the same two variables, then deletes it. Until it
    has, `refs/heads/adopt/<pr>` names a commit the repository alone cannot
    read.
-6. Confines writes, and checks the confinement before the model starts:
-   - **codex** runs as `codex exec --ignore-user-config --ephemeral --json
+6. Confines writes, and checks the confinement before the model starts.
+     codex runs as `codex exec --ignore-user-config --ephemeral --json
      --color never -c <overrides> --model <model> -C <ADOPT_DIR>
      --output-last-message <file> -` with the prompt on standard input. The
      overrides select a fresh permission profile (reads everywhere except
@@ -131,23 +132,16 @@ orchestrator and again by the client, and carries no free text:
      carried over only when it is a plain lowercase word. The client refuses to
      start if administrator codex configuration exists or if `codex sandbox`
      under the same overrides can write outside the private directory.
-   - **agy** has no such profile, so it runs under a macOS seatbelt profile:
-     `sandbox-exec -f <profile> agy -p <prompt> --output-format json
-     --dangerously-skip-permissions --disable-slash-commands --model
-     gemini-4-neon-high`, with an isolated home holding only a link to the
-     login keychain (as the other agy lanes run). The seatbelt profile denies
-     every write outside the same set, plus that home and the keychain,
-     denies writes to the four pointer files, denies renaming or removing
-     the worktree, its git directory and the run's object store themselves
-     (`file-write-unlink` on each by name, so none can be moved aside with
-     its read-only pointer files and replaced), and denies reads of the same
-     credential directories. codex's permission syntax has no separate rule
-     for that; under the real `codex sandbox` (0.173.0) renaming those
-     directories was denied all the same, and for both backends the pointer
-     comparison after the run is what detects a swap. `XDG_RUNTIME_DIR` is neither inherited by the
-     profile nor passed to the child. agy's own `--sandbox`
-     is not used: a sandbox cannot be nested inside another. The lane refuses
-     to run where `sandbox-exec` is missing or does not confine.
+     codex's permission syntax has no separate rule against renaming a
+     writable directory itself; under the real `codex sandbox` (0.173.0)
+     renaming the worktree, its git directory and the run's object store
+     was denied all the same, and the pointer comparison after the run is
+     what detects a swap. Inside that sandbox the login keychain is not
+     usable either: `git credential-osxkeychain get` (by absolute path)
+     fails, `security list-keychains` fails, and a keychain item that is
+     found outside the sandbox is not found inside it (checked the same
+     way). `XDG_RUNTIME_DIR` is neither inherited by the profile nor passed
+     to the child.
 7. Stops the CLI at its own deadline (1 700 s). From then on it runs no git
    command in the worktree: the run could write there, so a `.git` file or a
    configuration found there is no longer the dispatcher's, and a command
@@ -179,7 +173,7 @@ orchestrator and again by the client, and carries no free text:
  "reason": "one line, at most 300 characters",
  "attempts": 0,
  "model": "the model id run",
- "family": "openai | google",
+ "family": "openai",
  "start_head": "sha at launch",
  "end_head": "sha of adopt/<pr> at exit",
  "objects_dir": "<dirname(ADOPT_RESULT_FILE)>/objects, or empty when the run was refused before it was created"}
@@ -238,8 +232,8 @@ dispatcher's, and this lane relies on them:
 - **Author family on sensitive paths.** A pull request that touches a path in
   `scripts/dev/review_policy.json` `second_family_paths` must keep all its
   committers in one model family, and a merge of the base is a commit. The
-  dispatcher must not launch a lane whose family (`adopt.codex` is `openai`,
-  `adopt.agy` is `google`) is not already an author family on such a pull
+  dispatcher must not launch a lane whose family (`adopt.codex` is
+  `openai`) is not already an author family on such a pull
   request, and the broker refuses the push in that case as well. Nothing in
   this repository checks it.
 - **One exact commit.** The broker validates and pushes the commit
@@ -249,24 +243,35 @@ dispatcher's, and this lane relies on them:
   written (a process the sweep above did not find) is then not published
   unvalidated.
 
-It also keeps the limits across both backends (see the table above).
-
 ## What this does not bound
 
 - The shims are guardrails, not a boundary: a command can call the real
   `git` by its path. What stops a push is that the child holds no credential
-  (and, for codex, that its commands have no network).
-- agy's commands keep network access. A process running as the operator's
-  user can also reach a login held in the system keychain.
-- agy runs in the worktree, so it loads the pull request's own `.agents/`
-  configuration and instruction files. codex ignores project instruction
-  files but still sees the repository's skills. The pull request's content is
+  and that its commands have no network.
+- codex ignores project instruction files but still sees the repository's
+  skills. The pull request's content is
   therefore able to steer its adopter; the broker's rules, not the brief, are
   what bound the outcome.
 - Reads are open apart from the credential directories listed above.
 - codex's commands have no network, so a test that needs a database or
   another local service fails under `adopt.codex`; the brief tells the model
   to say so and stop.
+
+## Why there is no agy lane
+
+An `adopt.agy` profile was built and then removed before this lane was first
+used. agy keeps its subscription login in the macOS login keychain, so a run
+needs that keychain, and its commands need network access to reach the
+model. The operator's GitHub credential can live in the same keychain. A run
+steered by a pull request's content could therefore read that credential and
+publish outside the broker, and no sandbox profile separates "agy's own
+token" from "everything else in the keychain". codex has neither need: its
+commands run with no network and cannot use the keychain.
+
+Adding an agy lane needs a credential store that holds only agy's own token
+(a dedicated keychain or account that carries nothing else), so that what
+the run can reach is worth nothing beyond the run. Until then the generator
+writes no `adopt.agy` profile and the client refuses `ADOPT_BACKEND=agy`.
 
 ## Operating it
 

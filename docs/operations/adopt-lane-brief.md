@@ -99,7 +99,7 @@ already fetched. You cannot fetch, and you do not need to.
      update unrelated files.
 5. Run the tests that cover what you touched, and for a failing check, the
    test or command that failed. Run focused tests, not the whole suite.
-   Commands you run have no network access in some configurations, so a test
+   Commands you run have no network access, so a test
    that needs the network or an external service may fail for that reason
    alone; say so in your reason and do not count it as a failed attempt.
 6. You have at most two attempts. An attempt is one round of editing followed

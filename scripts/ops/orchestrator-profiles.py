@@ -60,7 +60,7 @@ standard error when its CLI is not found:
   missing is an error, never a silent omission: the doctor's replay would
   otherwise read a lane's absence as current.
 
-* ``adopt.codex``, ``adopt.agy``: the PR adoption lane
+* ``adopt.codex``: the PR adoption lane
   (``adopt_lane_client.py``), which finishes another agent's stuck pull
   request in a worktree a dispatcher outside this repository prepared. The
   caller fills five variables and no free text: the worktree, accepted only
@@ -68,11 +68,11 @@ standard error when its CLI is not found:
   (``AGENT_ORCHESTRATOR_PROFILES_ADOPT_ROOT``); the base ref; the blocker;
   and a facts file and a result file under ``--adopt-state-dir``'s ``runs``
   directory (``..._ADOPT_STATE_DIR``). The brief is this checkout's
-  ``docs/operations/adopt-lane-brief.md``. Each profile admits one run at a
-  time and four an hour, for up to thirty minutes; the orchestrator counts
-  each profile by itself, so a limit across both backends is the
-  dispatcher's to keep. Both lanes are omitted without the two settings; one
-  without the other is an error.
+  ``docs/operations/adopt-lane-brief.md``. The profile admits one run at a
+  time and four an hour, for up to thirty minutes. There is no agy lane: agy
+  needs the login keychain and network access, which put the operator's
+  GitHub credential in reach of a run. The lane is omitted without the two
+  settings; one without the other is an error.
 
 The host, council, build and adopt lanes are subscription lanes: none binds a secret, and no API key
 is inherited. The reviewer binds, by name only, the MCP bearer when the
@@ -157,10 +157,9 @@ ADOPT_BASE_REF_PATTERN = r"origin/[A-Za-z0-9._/-]+"
 ADOPT_RUN_PATH_PATTERN = (r"(?:[A-Za-z0-9_@#+=:,-][A-Za-z0-9._@#+=:,-]*/)*"
                           r"[A-Za-z0-9_@#+=:,-][A-Za-z0-9._@#+=:,-]*")
 ADOPT_BLOCKERS = ("conflict", "behind", "failing_check")
-#: Backend -> (host id in CLIS, extra inherited variables). agy inherits no
-#: XDG_RUNTIME_DIR here: its lane runs only under the macOS seatbelt, where
-#: the login is in the keychain, and the client drops the variable anyway.
-ADOPT_BACKENDS = {"codex": ("codex", ("CODEX_HOME",)), "agy": ("antigravity", ())}
+#: Backend -> (host id in CLIS, extra inherited variables). codex only: see
+#: docs/operations/agent-orchestrator-adopt-lane.md for why there is no agy.
+ADOPT_BACKENDS = {"codex": ("codex", ("CODEX_HOME",))}
 
 #: A build runs for up to two hours; the client stops the CLI at its own
 #: deadline (build_lane_client.DEADLINE_S, 7000 s) so its result file is
@@ -538,15 +537,13 @@ def build_profiles(*, repo_root: str, python: str, user: str, claude_cli: str | 
     and codex council lanes, which are omitted without any. ``build``: keyword
     arguments for build_profile (roots, brief, read_roots, mcp_config), or None
     to omit the build lane. ``adopt``: keyword arguments for adopt_profile
-    (root, state_dir), or None to omit the adoption lanes."""
+    (root, state_dir), or None to omit the adoption lane."""
     common = {"repo_root": repo_root, "python": python, "user": user}
     roots = council_roots or []
     profiles: dict[str, Any] = {}
-    if adopt is not None:
-        for backend, path in (("codex", codex_cli), ("agy", antigravity_cli)):
-            if path:
-                profiles[f"adopt.{backend}"] = adopt_profile(cli=path, backend=backend,
-                                                             **common, **adopt)
+    if adopt is not None and codex_cli:
+        profiles["adopt.codex"] = adopt_profile(cli=codex_cli, backend="codex", **common,
+                                                **adopt)
     if build is not None and claude_cli:
         profiles["build.claude"] = build_profile(cli=claude_cli, **common, **build)
     for lane, path in (("claude", claude_cli), ("codex", codex_cli), ("agy", antigravity_cli)):
@@ -787,8 +784,8 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("orchestrator-profiles: the adopt lane needs both --adopt-root and "
                          "--adopt-state-dir")
     else:
-        print("orchestrator-profiles: no --adopt-root/--adopt-state-dir; adopt.codex and "
-              "adopt.agy omitted", file=sys.stderr)
+        print("orchestrator-profiles: no --adopt-root/--adopt-state-dir; adopt.codex omitted",
+              file=sys.stderr)
 
     try:
         fixed, secrets = reviewer_config.reviewer_profile_env(settings)

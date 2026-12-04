@@ -59,7 +59,7 @@ or [User Manual](../manual/README.md).
   unattended `build.claude` launch profile and scoped worktree lane for
   commissioning work via the agent orchestrator.
 - [`agent-orchestrator-adopt-lane.md`](agent-orchestrator-adopt-lane.md) —
-  `adopt.codex` and `adopt.agy` launch profiles: the credential-free half of
+  `adopt.codex` launch profile: the credential-free half of
   the PR adoption lane, with its fixed brief in
   [`adopt-lane-brief.md`](adopt-lane-brief.md).
 - [`effect-custody-recheck.md`](effect-custody-recheck.md) — file-write custody

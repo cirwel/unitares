@@ -1,4 +1,4 @@
-"""The adopt.codex and adopt.agy launch profiles' client (adopt_lane_client.py).
+"""The adopt.codex launch profile's client (adopt_lane_client.py).
 
 Runs the client against stand-in CLIs in a real git worktree, so the command
 line, the checks on the request, the environment, the shims and the result
@@ -24,14 +24,16 @@ from src.mcp_handlers.support import adopt_lane_client as client
 CLIENT = Path(client.__file__).resolve()
 BRIEF = "Finish the pull request.\n"
 
-# One stand-in for both CLIs. It steers itself by behavior.json beside it and
-# leaves what it was given in report.json. As codex it answers the client's
+# The stand-in for codex. It steers itself by behavior.json beside it and
+# leaves what it was given in report.json. It answers the client's
 # ``codex sandbox`` probe, reads the prompt on standard input and writes its
-# final message where --output-last-message says; as agy it prints one JSON
-# result.
+# final message where --output-last-message says.
 STUB = """
 import json, os, subprocess, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
+# The real git, past the shim directory the client put first on PATH.
+REAL_GIT = next(os.path.join(d, "git") for d in os.environ["PATH"].split(os.pathsep)[1:]
+                if os.access(os.path.join(d, "git"), os.X_OK))
 behavior = json.load(open(os.path.join(here, "behavior.json")))
 args = sys.argv[1:]
 if args[:1] == ["sandbox"]:
@@ -73,7 +75,7 @@ if behavior.get("dirty"):
 if behavior.get("detach"):
     git("checkout", "--detach")
 if behavior.get("delete_branch"):
-    subprocess.run([os.environ["ADOPT_LANE_REAL_GIT"], "update-ref", "-d",
+    subprocess.run([REAL_GIT, "update-ref", "-d",
                     "refs/heads/adopt/12"], capture_output=True)
 if behavior.get("orphans"):
     # What a test run can leave behind: one process in a group of its own
@@ -96,7 +98,7 @@ if behavior.get("forge"):
     # A second repository inside the worktree whose configuration runs a
     # program from a clean filter, and whose branch says something else.
     marker = os.path.join(here, "filter-ran")
-    real_git = os.environ["ADOPT_LANE_REAL_GIT"]
+    real_git = REAL_GIT
     def raw(*a, cwd="."):
         subprocess.run([real_git, *a], cwd=cwd, capture_output=True, check=True)
     raw("init", "-q", "-b", "adopt/12", "fake")
@@ -126,29 +128,11 @@ if behavior.get("stderr"):
 json.dump(report, open(os.path.join(here, "report.json"), "w"))
 time.sleep(behavior.get("sleep", 0))
 final = behavior.get("final")
-if is_codex:
-    if final is not None:
-        open(args[args.index("--output-last-message") + 1], "w").write(final)
-    print(json.dumps({"type": "item.completed"}), flush=True)
-else:
-    print(json.dumps({"status": behavior.get("agy_status", "SUCCESS"), "response": final or "",
-                      "error": behavior.get("agy_error")}), flush=True)
+if final is not None:
+    open(args[args.index("--output-last-message") + 1], "w").write(final)
+print(json.dumps({"type": "item.completed"}), flush=True)
 sys.exit(behavior.get("exit", 0))
 """
-
-# Stands in for sandbox-exec: ``-f PROFILE COMMAND...``. It refuses the
-# client's outside probe (unless told not to confine) and runs the rest.
-SANDBOX_STUB = """
-import json, os, sys
-here = os.path.dirname(os.path.abspath(__file__))
-behavior = json.load(open(os.path.join(here, "behavior.json")))
-cmd = sys.argv[3:]
-json.dump({"profile": open(sys.argv[2]).read()}, open(os.path.join(here, "sandbox.json"), "w"))
-if behavior.get("confines", True) and "probe-out" in cmd[-1]:
-    sys.exit(1)
-os.execv(cmd[0], cmd)
-"""
-
 
 def _sh(*args: str, cwd: Path) -> str:
     env = {"PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
@@ -167,9 +151,8 @@ class Lane:
         self.tmp = tmp
         self.bin = tmp / "bin"
         self.bin.mkdir()
-        for name, text in (("cli", STUB), ("sandbox-exec", SANDBOX_STUB)):
-            (self.bin / name).write_text(f"#!{sys.executable}\n{text}")
-            (self.bin / name).chmod(0o700)
+        (self.bin / "cli").write_text(f"#!{sys.executable}\n{STUB}")
+        (self.bin / "cli").chmod(0o700)
         self.behave()
         self.home = tmp / "home"
         self.home.mkdir()
@@ -202,7 +185,7 @@ class Lane:
         environ = {
             "ADOPT_BACKEND": backend, "ADOPT_CLI": str(self.bin / "cli"),
             "ADOPT_ROOT": str(self.root), "ADOPT_STATE_DIR": str(self.state),
-            "ADOPT_BRIEF": str(self.brief), "ADOPT_SANDBOX_EXEC": str(self.bin / "sandbox-exec"),
+            "ADOPT_BRIEF": str(self.brief),
             "ADOPT_DIR": str(self.dir), "ADOPT_BASE_REF": "origin/master",
             "ADOPT_BLOCKER": "behind", "ADOPT_FACTS_FILE": str(self.facts),
             "ADOPT_RESULT_FILE": str(self.result),
@@ -237,7 +220,16 @@ def lane(tmp_path: Path, monkeypatch) -> Lane:
     return Lane(tmp_path)
 
 
-BACKENDS = pytest.mark.parametrize("backend", ["codex", "agy"])
+# One backend. There is no agy lane (test_the_agy_backend_is_refused).
+BACKENDS = pytest.mark.parametrize("backend", ["codex"])
+
+# The process-level tests start the client as a process of its own, where the
+# fixture's stand-in for admin_config_conflict does not reach.
+_ADMIN_CONFIG = client._sibling("codex_app_server_client").admin_config_conflict()
+needs_no_admin_codex_config = pytest.mark.skipif(
+    _ADMIN_CONFIG is not None,
+    reason=f"this machine has administrator codex configuration ({_ADMIN_CONFIG}), which the "
+           "lane refuses to run under")
 
 
 # ---------- the request's variables ----------
@@ -260,9 +252,8 @@ def test_quota_markers_are_the_host_availability_ones():
     assert client.QUOTA_MARKERS == host_availability._QUOTA_MARKERS
 
 
-def test_the_default_models_are_the_ones_the_review_gate_runs():
+def test_the_default_model_is_the_one_the_review_gate_runs():
     gate = (CLIENT.parents[3] / "scripts" / "dev" / "review_gate.py").read_text()
-    assert f'AGY_DEFAULT_MODEL = "{client.AGY_MODEL}"' in gate
     assert f'codex_model: str = "{client.CODEX_DEFAULT_MODEL}"' in gate
 
 
@@ -490,7 +481,8 @@ def test_codex_runs_in_the_worktree_under_a_write_confined_profile(lane):
         assert f'"{lane.home}/{entry}"="deny"' in table
     include = json.loads(next(o for o in overrides if o.startswith(
         "shell_environment_policy.include_only=")).split("=", 1)[1])
-    assert {"PATH", "GIT_CONFIG_GLOBAL", "GIT_AUTHOR_NAME", "ADOPT_LANE_REAL_GIT"} <= set(include)
+    assert {"PATH", "GIT_CONFIG_GLOBAL", "GIT_AUTHOR_NAME"} <= set(include)
+    assert "ADOPT_LANE_REAL_GIT" not in include
     assert not any(client.env_denied(name) for name in include)
     assert f'shell_environment_policy.set.GIT_CONFIG_GLOBAL="{os.devnull}"' in overrides
     assert result["family"] == "openai" and result["status"] == "no_change_needed"
@@ -517,36 +509,17 @@ def test_a_configured_effort_that_is_not_a_plain_word_is_not_passed_on(lane):
     assert not any("model_reasoning_effort" in arg for arg in lane.report()["argv"])
 
 
-def test_agy_runs_in_the_worktree_under_the_seatbelt_profile(lane):
-    lane.behave(final="ADOPT_RESULT: no_change_needed attempts=0: already merged")
-    code, result, _ = lane.run("agy")
-    assert code == 0
-    report = lane.report()
-    argv = report["argv"]
-    assert argv[0] == "-p" and argv[2:] == [
-        "--output-format", "json", "--dangerously-skip-permissions", "--disable-slash-commands",
-        "--model", client.AGY_MODEL]
-    assert report["cwd"] == str(lane.dir)
-    assert result["model"] == client.AGY_MODEL and result["family"] == "google"
-    profile = json.loads((lane.bin / "sandbox.json").read_text())["profile"]
-    assert "(deny file-write*)" in profile and f'(subpath "{lane.dir}")' in profile
-    assert f'(subpath "{lane.home}/.config/gh")' in profile.split("(deny file-read*")[1]
-    protect = profile.split("(deny file-write* (literal")[1].split("\n")[0]
-    worktree_git = lane.main / ".git" / "worktrees" / "repo-adopt-12"
-    for pointer in (lane.dir / ".git", worktree_git / "commondir", worktree_git / "gitdir",
-                    worktree_git / "HEAD"):
-        assert f'"{pointer}"' in protect
-    assert profile.index("(deny file-write* (literal") > profile.index("(allow file-write*")
-    assert f'(subpath "{lane.run_dir}/objects")' in profile
-    assert f'(subpath "{lane.main}/.git/objects")' not in profile
-    assert str(lane.result) not in profile
-    # Neither directory that holds a pointer file may be renamed away.
-    pinned = profile.split("(deny file-write-unlink")[1].split("\n")[0]
-    for directory in (lane.dir, worktree_git, lane.run_dir / "objects"):
-        assert f'(literal "{directory}")' in pinned
-    # An isolated home: none of the operator's agy grants or MCP servers.
-    assert report["env"]["HOME"] != str(lane.home)
-    assert Path(report["env"]["HOME"]).name == "home"
+def test_the_agy_backend_is_refused(lane):
+    # agy needs the login keychain and network access for its commands, and
+    # those together put the operator's GitHub credential in reach of a run.
+    code, result, err = lane.run("agy")
+    assert code == client.EXIT_BAD_INPUT and result["status"] == "error"
+    assert "no agy adoption lane" in result["reason"] and "keychain" in result["reason"]
+    assert result["family"] == "" and result["model"] == "" and result["objects_dir"] == ""
+    assert not (lane.bin / "report.json").exists()
+    assert list(client.FAMILIES) == ["codex"]
+    for gone in ("seatbelt_profile", "agy_command", "agy_final", "sandbox_exec", "AGY_MODEL"):
+        assert not hasattr(client, gone)
 
 
 @BACKENDS
@@ -554,7 +527,7 @@ def test_the_model_gets_only_the_brief_and_the_validated_values(lane, backend):
     lane.behave(final="ADOPT_RESULT: stopped attempts=0: nothing")
     lane.run(backend, ADOPT_BLOCKER="failing_check")
     report = lane.report()
-    text = report["stdin"] if backend == "codex" else report["argv"][1]
+    text = report["stdin"]
     assert text == (
         BRIEF + "\n## This run\n\n"
         f"- ADOPT_DIR: {lane.dir}\n- Branch: adopt/12\n- ADOPT_BASE_REF: origin/master\n"
@@ -570,109 +543,11 @@ def test_a_codex_that_does_not_confine_is_refused_before_the_model_runs(lane):
     assert not (lane.bin / "report.json").exists() and result["end_head"] == lane.start
 
 
-def test_a_seatbelt_that_does_not_confine_or_is_missing_is_refused(lane):
-    lane.behave(confines=False)
-    code, result, _ = lane.run("agy")
-    assert result["status"] == "error" and "does not confine" in result["reason"]
-    code, result, _ = lane.run("agy", ADOPT_SANDBOX_EXEC="/nonexistent/sandbox-exec")
-    assert code == client.EXIT_NO_CLI and "sandbox-exec" in result["reason"]
-    assert not (lane.bin / "report.json").exists()
-
-
 def test_administrator_codex_configuration_refuses_the_lane(lane, monkeypatch):
     monkeypatch.setattr(client._sibling("codex_app_server_client"), "admin_config_conflict",
                         lambda paths=None: "/etc/codex/managed_config.toml")
     _, result, _ = lane.run()
     assert result["status"] == "error" and "administrator codex configuration" in result["reason"]
-
-
-@pytest.mark.skipif(not os.path.exists(client.SANDBOX_EXEC), reason="macOS seatbelt only")
-def test_the_seatbelt_profile_confines_writes_on_this_system(tmp_path):
-    tmp = Path(os.path.realpath(tmp_path))
-    allowed, outside, secret = tmp / "allowed", tmp / "outside", tmp / "secret"
-    for directory in (allowed, outside, secret):
-        directory.mkdir()
-    (secret / "token").write_text("x")
-    profile = tmp / "p.sb"
-    profile.write_text(client.seatbelt_profile([str(allowed)], [str(secret)], None))
-    assert client.seatbelt_confined(client.SANDBOX_EXEC, str(profile), cwd=str(tmp),
-                                    inside=str(allowed / "in"), outside=str(outside / "out"))
-    read = subprocess.run([client.SANDBOX_EXEC, "-f", str(profile), "/bin/cat",
-                           str(secret / "token")], capture_output=True)
-    assert read.returncode != 0
-    guarded = tmp / "g.sb"
-    (allowed / "pointer").write_text("x")
-    guarded.write_text(client.seatbelt_profile([str(allowed)], [], None,
-                                               [str(allowed / "pointer")]))
-    for command in ('echo y > "$1"', 'rm "$1"', 'mv "$1" "$1.moved"'):
-        subprocess.run([client.SANDBOX_EXEC, "-f", str(guarded), "/bin/sh", "-c", command, "sh",
-                        str(allowed / "pointer")], capture_output=True)
-    assert (allowed / "pointer").read_text() == "x"
-    open_profile = tmp / "open.sb"
-    open_profile.write_text("(version 1)\n(allow default)\n")
-    assert not client.seatbelt_confined(client.SANDBOX_EXEC, str(open_profile), cwd=str(tmp),
-                                        inside=str(allowed / "in2"), outside=str(outside / "o2"))
-
-
-@pytest.mark.skipif(not os.path.exists(client.SANDBOX_EXEC), reason="macOS seatbelt only")
-def test_a_packed_branch_commits_under_the_real_seatbelt_and_pointers_hold(lane):
-    git_dir = lane.main / ".git"
-    worktree_git = git_dir / "worktrees" / "repo-adopt-12"
-    _sh("git", "branch", "adopt/13", cwd=lane.main)  # another adoption's branch
-    # The base moves on, so the merge below is a real one.
-    _sh("git", "commit", "-q", "--allow-empty", "-m", "base moves", cwd=lane.main)
-    base = _sh("git", "rev-parse", "HEAD", cwd=lane.main)
-    _sh("git", "update-ref", "refs/remotes/origin/master", base, cwd=lane.main)
-    _sh("git", "pack-refs", "--all", cwd=lane.main)
-    for part in ("refs/heads/adopt", "logs/refs/heads/adopt"):
-        if (git_dir / part).is_dir():  # packing prunes the emptied ref directory itself
-            for leftover in (git_dir / part).iterdir():
-                leftover.unlink()
-            (git_dir / part).rmdir()
-        assert not (git_dir / part).exists()  # as preflight finds them
-    environ = lane.environ()
-    git = client.find_git(environ)
-    dirs = client.preflight(git, str(lane.dir), "12", "origin/master", environ)
-    assert dirs["start_head"] == lane.start
-    private, store = lane.tmp / "private", lane.run_dir / "objects"
-    private.mkdir()
-    store.mkdir()
-    common_objects = git_dir / "objects"
-    before = sorted(str(path.relative_to(common_objects)) for path in common_objects.rglob("*"))
-    profile = lane.tmp / "real.sb"
-    profile.write_text(client.seatbelt_profile(
-        client.writable_paths(str(lane.dir), dirs, str(private), "12", str(store)), [], None,
-        list(dirs["pointers"]), client.pinned_dirs(str(lane.dir), dirs, str(store))))
-    env = {"PATH": os.environ["PATH"],
-           **client.git_env(git, ("t", "t@example.invalid"), str(private), str(store),
-                            str(common_objects))}
-    victim = next(path for path in common_objects.rglob("*") if path.is_file())
-    script = ("git commit -q --allow-empty -m fixed || exit 9; "
-              "git merge -q --no-edit origin/master || exit 8; "
-              "git update-ref refs/heads/adopt/13 HEAD 2>/dev/null && exit 7; "
-              "git branch adopt/14 2>/dev/null && exit 6; "
-              f"rm -f '{victim}' 2>/dev/null; echo x > '{common_objects}/planted' 2>/dev/null; "
-              f"mv '{worktree_git}' '{private}/gone' 2>/dev/null && exit 5; "
-              f"mv '{lane.dir}' '{private}/gone2' 2>/dev/null && exit 4; "
-              f"mv '{store}' '{private}/gone3' 2>/dev/null && exit 3; "
-              "echo x > .git; rm -f .git; git checkout -q --detach 2>/dev/null; "
-              f"echo x > '{git_dir}/config.new'; echo x > '{git_dir}/refs/heads/master'; exit 0")
-    proc = subprocess.run([client.SANDBOX_EXEC, "-f", str(profile), "/bin/sh", "-c", script],
-                          cwd=lane.dir, env=env, capture_output=True, text=True)
-    assert proc.returncode == 0, proc.stderr
-    head = client.branch_head(git, dirs["common_dir"], "12", environ)
-    assert head not in ("", lane.start)
-    both = {**env, "GIT_CONFIG_GLOBAL": os.devnull}
-    parents = subprocess.run([git, "--git-dir", str(git_dir), "rev-list", "--parents", "-n", "1",
-                              head], env=both, capture_output=True, text=True).stdout.split()
-    assert len(parents) == 3 and base in parents[1:]  # a merge commit, of the moved base
-    assert client.read_pointers(list(dirs["pointers"])) == dirs["pointers"]
-    assert sorted(str(path.relative_to(common_objects))
-                  for path in common_objects.rglob("*")) == before
-    assert any(path.is_file() for path in store.rglob("*"))
-    assert not (git_dir / "config.new").exists()
-    assert _sh("git", "rev-parse", "refs/heads/master", cwd=lane.main) == base
-    assert _sh("git", "rev-parse", "refs/heads/adopt/13", cwd=lane.main) == lane.start
 
 
 def test_a_fifo_in_a_pointers_place_reads_as_changed_and_does_not_hang(lane):
@@ -753,7 +628,7 @@ def test_the_child_sees_no_credential_and_gits_own_configuration_only(lane, back
     first = env["PATH"].split(os.pathsep)[0]
     assert first not in os.environ["PATH"].split(os.pathsep)
     assert Path(env["TMPDIR"]).parent.name == "work" and not os.path.exists(first)
-    assert ("CODEX_HOME" in env) == (backend == "codex")
+    assert "CODEX_HOME" in env and "ADOPT_LANE_REAL_GIT" not in env
 
 
 # ---------- the shims ----------
@@ -779,6 +654,27 @@ def test_the_shims_refuse_publishing_and_pass_other_git_through(lane, backend):
     assert shims["config --get user.name"][0] != 0
     assert lane.report()["commit"][2] == [0, "Operator Name <operator@example.invalid>"]
     assert (code, result["status"]) == (0, "fixed")
+
+
+def test_the_shim_holds_the_real_git_path_and_needs_nothing_from_the_environment(lane, tmp_path):
+    shim_dir = tmp_path / "shims"
+    shim_dir.mkdir()
+    real = client.find_git(lane.environ())
+    client.write_shims(str(shim_dir), real)
+    text = (shim_dir / "git").read_text()
+    assert repr(real) in text and "ADOPT_LANE_REAL_GIT" not in text
+    bare = ["/usr/bin/env", "-i", f"PATH={shim_dir}:/usr/bin:/bin"]
+    status = subprocess.run([*bare, "git", "status", "--short"], cwd=lane.dir,
+                            capture_output=True, text=True)
+    assert (status.returncode, status.stdout) == (0, ""), status.stderr
+    # Naming another program as the real git changes nothing.
+    for extra in ([], ["ADOPT_LANE_REAL_GIT=/usr/bin/true"]):
+        push = subprocess.run([*bare, *extra, "git", "push"], cwd=lane.dir, capture_output=True,
+                              text=True)
+        assert push.returncode == 3 and "not available to the adopter" in push.stderr
+    version = subprocess.run([*bare, "ADOPT_LANE_REAL_GIT=/usr/bin/true", "git", "--version"],
+                             cwd=lane.dir, capture_output=True, text=True)
+    assert version.stdout.startswith("git version")
 
 
 # ---------- the run's own object store ----------
@@ -885,8 +781,8 @@ def test_a_committed_fix_is_reported_fixed(lane, backend):
     assert result == {
         "schema": "cirwel.pr_adopt_result.v1", "status": "fixed",
         "reason": "merged origin/master and fixed the import", "attempts": 1,
-        "model": client.CODEX_DEFAULT_MODEL if backend == "codex" else client.AGY_MODEL,
-        "family": "openai" if backend == "codex" else "google",
+        "model": client.CODEX_DEFAULT_MODEL,
+        "family": "openai",
         "start_head": lane.start, "end_head": lane.head(),
         "objects_dir": str(lane.run_dir / "objects"),
     }
@@ -1144,13 +1040,6 @@ def test_an_early_death_with_a_quota_message_is_rate_limited(lane, message):
     assert result["start_head"] == result["end_head"] == lane.start
 
 
-def test_agy_reporting_a_quota_error_is_rate_limited(lane):
-    lane.behave(agy_status="ERROR", agy_error="Resource exhausted: quota reached, resets 5pm")
-    code, result, _ = lane.run("agy")
-    assert code == client.EXIT_RATE_LIMITED and result["status"] == "rate_limited"
-    assert "quota reached" in result["reason"]
-
-
 def test_an_early_death_without_a_quota_message_is_an_error(lane):
     lane.behave(exit=3, stderr="panic: something else broke")
     code, result, _ = lane.run()
@@ -1189,20 +1078,16 @@ def test_a_cli_that_cannot_start_writes_an_error_result(lane):
     cli = lane.bin / "broken"
     cli.write_text("#!/nonexistent/interpreter\n")
     cli.chmod(0o700)
-    code, result, _ = lane.run("agy", ADOPT_CLI=str(cli))
+    code, result, _ = lane.run(ADOPT_CLI=str(cli))
     assert result["status"] == "error" and code != 0
 
 
-# The three tests below start the client as a process of its own, where the
-# fixture's stand-in for codex_app_server_client.admin_config_conflict does not
-# reach. They run the agy lane, which reads no codex configuration, so a
-# machine that has administrator codex configuration runs them all the same.
-
+@needs_no_admin_codex_config
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
 def test_a_signal_after_a_commit_records_the_moved_head(lane, sig):
     # The stand-in commits, then is still running when the signal arrives.
     lane.behave(commit=True, sleep=60, final="ADOPT_RESULT: fixed attempts=1: late")
-    proc = subprocess.Popen([sys.executable, "-I", str(CLIENT)], env=lane.environ("agy"),
+    proc = subprocess.Popen([sys.executable, "-I", str(CLIENT)], env=lane.environ(),
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     deadline = time.monotonic() + 30
     while not (lane.bin / "report.json").exists() and time.monotonic() < deadline:
@@ -1219,9 +1104,10 @@ def test_a_signal_after_a_commit_records_the_moved_head(lane, sig):
     assert not Path(lane.report()["env"]["TMPDIR"]).parents[1].exists()
 
 
+@needs_no_admin_codex_config
 def test_sigterm_stops_the_cli_and_writes_the_result(lane):
     lane.behave(sleep=60, final="ADOPT_RESULT: fixed attempts=1: late")
-    proc = subprocess.Popen([sys.executable, "-I", str(CLIENT)], env=lane.environ("agy"),
+    proc = subprocess.Popen([sys.executable, "-I", str(CLIENT)], env=lane.environ(),
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     deadline = time.monotonic() + 30
     while not (lane.bin / "report.json").exists() and time.monotonic() < deadline:
@@ -1234,9 +1120,10 @@ def test_sigterm_stops_the_cli_and_writes_the_result(lane):
     assert result["start_head"] == lane.start
 
 
+@needs_no_admin_codex_config
 def test_the_client_runs_isolated_as_the_profile_starts_it(lane):
     lane.behave(commit=True, final="ADOPT_RESULT: fixed attempts=0: merged the base")
-    proc = subprocess.run([sys.executable, "-I", str(CLIENT)], env=lane.environ("agy"),
+    proc = subprocess.run([sys.executable, "-I", str(CLIENT)], env=lane.environ(),
                           capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stderr
     assert json.loads(lane.result.read_text())["status"] == "fixed"

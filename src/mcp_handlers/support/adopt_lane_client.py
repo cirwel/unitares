@@ -1,4 +1,4 @@
-"""PR adoption lane, for the ``adopt.codex`` and ``adopt.agy`` launch profiles.
+"""PR adoption lane, for the ``adopt.codex`` launch profile.
 
 An adoption finishes another agent's stuck pull request: a dispatcher outside
 this repository prepares a worktree on a local branch ``adopt/<pr>`` at the
@@ -36,9 +36,10 @@ What the client does:
   branch's ref, lock and reflog files, and a private temporary directory, no
   network for the
   commands it runs), and the client refuses to start unless ``codex sandbox``
-  shows the profile is enforced. agy has no such profile, so it runs under a
-  macOS seatbelt profile (``sandbox-exec``) with the same write set plus its
-  isolated home, and the lane refuses to run where that is unavailable.
+  shows the profile is enforced. There is no agy lane: agy needs the login
+  keychain and network access for its own commands, which together put the
+  operator's GitHub credential in reach of a steered run, so the client
+  refuses that backend (see the operator doc).
 * **Keeps the repository's objects read-only.** New objects go to a store
   of the run's own, ``objects`` beside the result file
   (``GIT_OBJECT_DIRECTORY``), with the repository's as a read-only alternate
@@ -86,10 +87,9 @@ What the client does:
 
 **What this does not bound.** The shims are guardrails against a model going
 off-script, not a boundary: a command can call the real ``git`` by its path.
-agy's commands keep network access, and its working directory is the
-worktree, so it loads the pull request's own ``.agents`` configuration and
-instruction files; codex ignores project instruction files
-(``project_doc_max_bytes=0``) but still sees the repository's skills. Reads
+codex ignores project instruction files (``project_doc_max_bytes=0``) but
+still sees the repository's skills, so a pull request can steer its adopter.
+Reads
 are open apart from the credential directories listed in ``DENIED_READS``.
 None of this is what keeps a bad change off GitHub: the broker's rules are.
 
@@ -122,7 +122,12 @@ RESULT_SCHEMA = "cirwel.pr_adopt_result.v1"
 STATUSES = ("fixed", "no_change_needed", "stopped", "error", "rate_limited")
 BLOCKERS = ("conflict", "behind", "failing_check")
 #: Backend -> the model family its default model belongs to.
-FAMILIES = {"codex": "openai", "agy": "google"}
+FAMILIES = {"codex": "openai"}
+#: Why a backend that is not offered is refused, by name.
+REFUSED_BACKENDS = {
+    "agy": "there is no agy adoption lane: agy needs the login keychain and network access "
+           "for its commands, which put the operator's GitHub credential in reach of the run",
+}
 
 #: The profile's patterns (scripts/ops/orchestrator-profiles.py; a test holds
 #: the two equal). The directory's basename, the base ref, and one path under
@@ -155,10 +160,8 @@ QUOTA_MARKERS = (
 )
 
 #: What codex runs when the operator's configuration names no model
-#: (review_gate.py's codex default), and what agy runs
-#: (review_gate.AGY_DEFAULT_MODEL). Fixed here: the caller names no model.
+#: (review_gate.py's codex default). Fixed here: the caller names no model.
 CODEX_DEFAULT_MODEL = "gpt-6.1-sol"
-AGY_MODEL = "gemini-4-neon-high"
 MODEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,127}")
 
 REASON_MAX = 300
@@ -204,17 +207,17 @@ GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
 #: The commit identity when the operator's git configuration names none.
 FALLBACK_IDENTITY = ("adopt-lane", "adopt-lane@localhost.invalid")
 
-SANDBOX_EXEC = "/usr/bin/sandbox-exec"
-
 #: The ``git`` shim: ``push`` by any name is refused, everything else goes to
 #: the real binary. An alias is refused because it can expand to a push: one
 #: defined on the command line in any spelling (``-c alias.x=``, ``-calias.x=``,
 #: ``--config-env``), and one the configuration holds, looked up with the same
 #: global options the call passed, so ``-C`` and ``--git-dir`` name the
-#: repository asked about. Run by this interpreter in isolated mode.
+#: repository asked about. Run by this interpreter in isolated mode. The real
+#: git's path is written into the shim (``{real}``), never read from the
+#: environment, which the commands a model runs can change.
 GIT_SHIM = """import os, subprocess, sys
 # adopt lane: publishing is the broker's job.
-real = os.environ["ADOPT_LANE_REAL_GIT"]
+real = {real}
 for name in list(os.environ):
     if name.startswith(("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_",
                         "GIT_CONFIG_PARAMETERS")):
@@ -308,6 +311,8 @@ def _fixed_dir(environ: dict[str, str], name: str) -> str:
 
 def backend(environ: dict[str, str]) -> str:
     value = environ.get("ADOPT_BACKEND", "")
+    if value in REFUSED_BACKENDS:
+        raise Refusal(REFUSED_BACKENDS[value])
     if value not in FAMILIES:
         raise Refusal(f"ADOPT_BACKEND must be one of {', '.join(FAMILIES)}")
     return value
@@ -598,13 +603,6 @@ def writable_paths(directory: str, git_dirs: dict[str, Any], private: str, pr: s
     return paths
 
 
-def pinned_dirs(directory: str, git_dirs: dict[str, Any], objects: str) -> list[str]:
-    """Writable directories that may not themselves be renamed or removed:
-    moving the worktree or its git directory aside would carry the read-only
-    pointer files away with it and let others take their place."""
-    return [directory, git_dirs["git_dir"], objects]
-
-
 def run_objects_dir(result_path: str) -> str:
     """The run's own object store, ``objects`` beside the result file,
     created here. The model's git writes new objects there
@@ -666,38 +664,37 @@ def scrub(env: dict[str, str]) -> dict[str, str]:
     return {name: value for name, value in env.items() if not env_denied(name)}
 
 
-def git_env(real_git: str, who: tuple[str, str], tmp: str, objects: str,
+def git_env(who: tuple[str, str], tmp: str, objects: str,
             common_objects: str) -> dict[str, str]:
     """What every command the model runs must see, on top of the allowlist:
     new objects go to the run's store, the repository's are read-only
     alternates."""
-    return {**GIT_ENV, "ADOPT_LANE_REAL_GIT": real_git, "TMPDIR": tmp,
+    return {**GIT_ENV, "TMPDIR": tmp,
             "GIT_OBJECT_DIRECTORY": objects,
             "GIT_ALTERNATE_OBJECT_DIRECTORIES": common_objects,
             "GIT_AUTHOR_NAME": who[0], "GIT_AUTHOR_EMAIL": who[1],
             "GIT_COMMITTER_NAME": who[0], "GIT_COMMITTER_EMAIL": who[1]}
 
 
-def child_env(environ: dict[str, str], *, shim_dir: str, real_git: str,
-              who: tuple[str, str], tmp: str, objects: str, common_objects: str,
-              home: str | None = None) -> dict[str, str]:
+def child_env(environ: dict[str, str], *, shim_dir: str,
+              who: tuple[str, str], tmp: str, objects: str, common_objects: str
+              ) -> dict[str, str]:
     env = scrub(_sibling("claude_cli_client").claude_env(environ))
-    if environ.get("CODEX_HOME") and home is None:
+    if environ.get("CODEX_HOME"):
         env["CODEX_HOME"] = environ["CODEX_HOME"]
-    if home is not None:
-        env["HOME"] = home
     env["PATH"] = os.pathsep.join([shim_dir, env.get("PATH", "/usr/bin:/bin")])
-    env.update(git_env(real_git, who, tmp, objects, common_objects))
+    env.update(git_env(who, tmp, objects, common_objects))
     return env
 
 
-def write_shims(directory: str) -> None:
+def write_shims(directory: str, real_git: str) -> None:
     for name in ("gh", "unitares-github"):
         shim = Path(directory, name)
         shim.write_text(REFUSE_SHIM.format(name=name), encoding="utf-8")
         shim.chmod(0o700)
     shim = Path(directory, "git")
-    shim.write_text(f"#!{sys.executable} -I\n{GIT_SHIM}", encoding="utf-8")
+    shim.write_text(f"#!{sys.executable} -I\n" + GIT_SHIM.replace("{real}", repr(real_git)),
+                    encoding="utf-8")
     shim.chmod(0o700)
 
 
@@ -783,81 +780,6 @@ def codex_confined(path: str, overrides: list[str], *, cwd: str, inside: str,
     except (OSError, subprocess.SubprocessError):
         return False
     return os.path.exists(inside) and not os.path.exists(outside)
-
-
-# ---------- agy ----------
-
-def seatbelt_profile(writable: list[str], denied: list[str], keychains: str | None,
-                     protected: list[str] = (), pinned: list[str] = ()) -> str:
-    """A macOS sandbox profile: everything but writes is as the user's, and
-    writes are confined to ``writable`` (and the login keychain agy's
-    subscription login lives in), less the ``protected`` files inside it;
-    the ``pinned`` directories stay writable inside but may not themselves be
-    renamed or removed. The last matching rule wins."""
-    def paths(items: list[str]) -> str:
-        # ensure_ascii off: the profile language has no \u escape.
-        return " ".join(f"(subpath {json.dumps(item, ensure_ascii=False)})" for item in items)
-
-    allow = paths(writable + ([keychains] if keychains else []))
-    lines = [
-        "(version 1)",
-        "(allow default)",
-        "(deny file-write*)",
-        f'(allow file-write* {allow} (literal "/dev/null") (literal "/dev/tty") '
-        '(literal "/dev/dtracehelper") (regex #"^/dev/fd/") (regex #"^/dev/ttys[0-9]+$"))',
-    ]
-    if protected:
-        literals = " ".join(f"(literal {json.dumps(item, ensure_ascii=False)})"
-                            for item in protected)
-        lines.append(f"(deny file-write* {literals})")
-    if pinned:
-        literals = " ".join(f"(literal {json.dumps(item, ensure_ascii=False)})" for item in pinned)
-        lines.append(f"(deny file-write-unlink {literals})")
-    if denied:
-        lines.append(f"(deny file-read* {paths(denied)})")
-    return "\n".join(lines) + "\n"
-
-
-def sandbox_exec(environ: dict[str, str]) -> str:
-    path = environ.get("ADOPT_SANDBOX_EXEC") or SANDBOX_EXEC
-    if not (os.path.isabs(path) and os.path.isfile(path) and os.access(path, os.X_OK)):
-        raise Refusal("the agy lane needs sandbox-exec to confine writes, and this system "
-                      "has none", EXIT_NO_CLI)
-    return path
-
-
-def agy_command(path: str, *, sandbox: str, profile_file: str, text: str) -> list[str]:
-    """agy under the seatbelt profile. ``--dangerously-skip-permissions``
-    approves its tools without a prompt (headless mode otherwise ends the turn
-    at the first one); the seatbelt profile, not agy's own ``--sandbox``, is
-    what confines writes, and a sandbox cannot be nested inside another."""
-    return [sandbox, "-f", profile_file, path, "-p", text, "--output-format", "json",
-            "--dangerously-skip-permissions", "--disable-slash-commands", "--model", AGY_MODEL]
-
-
-def seatbelt_confined(sandbox: str, profile_file: str, *, cwd: str, inside: str,
-                      outside: str) -> bool:
-    try:
-        for target in (inside, outside):
-            subprocess.run([sandbox, "-f", profile_file, "/bin/sh", "-c", 'echo probe > "$1"',
-                            "sh", target],
-                           cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return os.path.exists(inside) and not os.path.exists(outside)
-
-
-def agy_final(stdout: str) -> tuple[str, bool, str]:
-    """(the response, whether agy reported success, its own error text)."""
-    data = _sibling("antigravity_cli_client").parse_output(stdout)
-    if not data:
-        try:
-            whole = json.loads(stdout)
-        except ValueError:
-            whole = None
-        data = whole if isinstance(whole, dict) else {}
-    response = data.get("response") if isinstance(data.get("response"), str) else ""
-    return response, data.get("status") == "SUCCESS", str(data.get("error") or "")
 
 
 # ---------- the result ----------
@@ -1186,7 +1108,7 @@ def execute(environ: dict[str, str], result: dict[str, Any], out: TextIO, err: T
     who = identity(git, directory, environ)
     root = os.path.realpath(tempfile.mkdtemp(prefix="unitares-adopt-lane-"))
     try:
-        return _run_model(environ, result, out, err, kind=kind, directory=directory, pr=pr,
+        return _run_model(environ, result, out, err, directory=directory, pr=pr,
                           path=path, text=text, limit_s=limit_s, git=git, git_dirs=git_dirs,
                           who=who, root=root, objects=objects)
     finally:
@@ -1202,7 +1124,7 @@ def execute(environ: dict[str, str], result: dict[str, Any], out: TextIO, err: T
 
 
 def _run_model(environ: dict[str, str], result: dict[str, Any], out: TextIO, err: TextIO, *,
-               kind: str, directory: str, pr: str, path: str, text: str, limit_s: float,
+               directory: str, pr: str, path: str, text: str, limit_s: float,
                git: str, git_dirs: dict[str, Any], who: tuple[str, str], root: str,
                objects: str) -> int:
     os.chmod(root, 0o700)
@@ -1210,7 +1132,7 @@ def _run_model(environ: dict[str, str], result: dict[str, Any], out: TextIO, err
     tmp = os.path.join(private, "tmp")
     for new in (shim_dir, private, tmp):
         os.mkdir(new, 0o700)
-    write_shims(shim_dir)
+    write_shims(shim_dir, git)
     writable = writable_paths(directory, git_dirs, private, pr, objects)
     protected = list(git_dirs["pointers"])
     common_objects = os.path.join(git_dirs["common_dir"], "objects")
@@ -1219,64 +1141,37 @@ def _run_model(environ: dict[str, str], result: dict[str, Any], out: TextIO, err
     inside, outside = os.path.join(tmp, "probe-in"), os.path.join(root, "probe-out")
     final_file = os.path.join(root, "last-message.txt")
 
-    if kind == "codex":
-        lane = _sibling("codex_app_server_client")
-        conflict = lane.admin_config_conflict()
-        if conflict:
-            raise Refusal(f"{conflict} is administrator codex configuration that can "
-                          "override the lane's permission profile", EXIT_ERROR)
-        env = child_env(environ, shim_dir=shim_dir, real_git=git, who=who, tmp=tmp, **stores)
-        overrides = codex_overrides(
-            lane, writable=writable, denied=denied, protected=protected,
-            command_env={**git_env(git, who, tmp, objects, common_objects),
-                         "PATH": env["PATH"]})
-        if not codex_confined(path, overrides, cwd=directory, inside=inside, outside=outside):
-            raise Refusal("this codex does not enforce the lane's permission profile "
-                          "(codex sandbox probe)", EXIT_ERROR)
-        chosen, effort = codex_model(environ)
-        cmd = codex_command(path, overrides=overrides, directory=directory, chosen=chosen,
-                            effort=effort, last_message=final_file)
-        stdin_text: str | None = text
-    else:
-        agy = _sibling("antigravity_cli_client")
-        sandbox = sandbox_exec(environ)
-        home = agy.isolated_home(private, environ.get("HOME"))
-        keychains = os.path.join(os.path.realpath(environ["HOME"]), "Library", "Keychains") \
-            if environ.get("HOME") else None
-        profile_file = os.path.join(root, "adopt.sb")
-        Path(profile_file).write_text(seatbelt_profile(
-            writable, denied, keychains if keychains and os.path.isdir(keychains) else None,
-            protected, pinned_dirs(directory, git_dirs, objects)), encoding="utf-8")
-        if not seatbelt_confined(sandbox, profile_file, cwd=directory, inside=inside,
-                                 outside=outside):
-            raise Refusal("sandbox-exec does not confine writes here", EXIT_ERROR)
-        env = child_env(environ, shim_dir=shim_dir, real_git=git, who=who, tmp=tmp, home=home,
-                        **stores)
-        chosen = AGY_MODEL
-        cmd = agy_command(path, sandbox=sandbox, profile_file=profile_file, text=text)
-        stdin_text = None
+    lane = _sibling("codex_app_server_client")
+    conflict = lane.admin_config_conflict()
+    if conflict:
+        raise Refusal(f"{conflict} is administrator codex configuration that can "
+                      "override the lane's permission profile", EXIT_ERROR)
+    env = child_env(environ, shim_dir=shim_dir, who=who, tmp=tmp, **stores)
+    overrides = codex_overrides(
+        lane, writable=writable, denied=denied, protected=protected,
+        command_env={**git_env(who, tmp, objects, common_objects), "PATH": env["PATH"]})
+    if not codex_confined(path, overrides, cwd=directory, inside=inside, outside=outside):
+        raise Refusal("this codex does not enforce the lane's permission profile "
+                      "(codex sandbox probe)", EXIT_ERROR)
+    chosen, effort = codex_model(environ)
+    cmd = codex_command(path, overrides=overrides, directory=directory, chosen=chosen,
+                        effort=effort, last_message=final_file)
     Path(inside).unlink(missing_ok=True)
     result["model"] = chosen
 
-    ran = run_cli(cmd, cwd=directory, env=env, stdin_text=stdin_text, limit_s=limit_s,
+    ran = run_cli(cmd, cwd=directory, env=env, stdin_text=text, limit_s=limit_s,
                   out=out, err=err, root=root)
     # From here nothing runs git in the worktree: the run could write there,
     # so its .git file and configuration are no longer the dispatcher's.
     intact = read_pointers(protected) == git_dirs["pointers"]
     end = branch_head(git, git_dirs["common_dir"], pr, environ)
     result["end_head"] = end
-    said = ""
-    if kind == "codex":
-        try:
-            final = Path(final_file).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            final = ""
-        cli_ok = ran["exit"] == 0
-    else:
-        final, succeeded, said = agy_final(ran["stdout"])
-        cli_ok = ran["exit"] == 0 and succeeded
+    try:
+        final = Path(final_file).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        final = ""
     status, reason, attempts = classify(
-        ran=ran, final=final, cli_ok=cli_ok, said=said, limit_s=limit_s,
+        ran=ran, final=final, cli_ok=ran["exit"] == 0, said="", limit_s=limit_s,
         moved=bool(end) and end != git_dirs["start_head"], intact=intact, end=end)
     result.update({"status": status, "reason": reason, "attempts": attempts})
     if not intact:

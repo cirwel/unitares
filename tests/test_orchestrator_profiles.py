@@ -629,21 +629,22 @@ def _adopt(**overrides):
                               adopt={**ADOPT, **overrides})["profiles"]
 
 
-def test_the_adopt_lane_is_two_profiles_and_never_a_claude_one():
+def test_the_adopt_lane_is_one_codex_profile_and_never_a_claude_or_agy_one():
+    # agy needs the login keychain and network access, which put the
+    # operator's GitHub credential in reach of a run; there is no lane for it.
     profiles = _adopt()
-    assert sorted(name for name in profiles if name.startswith("adopt.")) == [
-        "adopt.agy", "adopt.codex"]
+    assert [name for name in profiles if name.startswith("adopt.")] == ["adopt.codex"]
     assert profiles["adopt.codex"]["env"]["set"]["ADOPT_CLI"] == "/c"
-    assert profiles["adopt.agy"]["env"]["set"]["ADOPT_CLI"] == "/g"
-    only_claude = gen.build_profiles(repo_root="/r", python="/p", user="u", claude_cli="/a",
-                                     adopt=ADOPT)["profiles"]
-    assert not any(name.startswith("adopt.") for name in only_claude)
+    assert list(gen.ADOPT_BACKENDS) == ["codex"]
+    no_codex = gen.build_profiles(repo_root="/r", python="/p", user="u", claude_cli="/a",
+                                  antigravity_cli="/g", adopt=ADOPT)["profiles"]
+    assert not any(name.startswith("adopt.") for name in no_codex)
     without = gen.build_profiles(repo_root="/r", python="/p", user="u", claude_cli="/a",
                                  codex_cli="/c", antigravity_cli="/g")["profiles"]
     assert not any(name.startswith("adopt.") for name in without)
 
 
-@pytest.mark.parametrize("backend", ["codex", "agy"])
+@pytest.mark.parametrize("backend", ["codex"])
 def test_the_adopt_lane_caps_are_one_at_a_time_four_an_hour_thirty_minutes(backend):
     profile = _adopt()[f"adopt.{backend}"]
     assert profile["max_concurrent"] == 1
@@ -653,17 +654,16 @@ def test_the_adopt_lane_caps_are_one_at_a_time_four_an_hour_thirty_minutes(backe
     assert profile["args"] == ["-I", "/r/src/mcp_handlers/support/adopt_lane_client.py"]
 
 
-@pytest.mark.parametrize("backend", ["codex", "agy"])
+@pytest.mark.parametrize("backend", ["codex"])
 def test_the_adopt_lane_fixes_everything_but_five_required_variables(backend):
     profile = _adopt()[f"adopt.{backend}"]
     assert profile["env"]["set"] == {
-        "ADOPT_BACKEND": backend, "ADOPT_CLI": "/c" if backend == "codex" else "/g",
+        "ADOPT_BACKEND": backend, "ADOPT_CLI": "/c",
         "ADOPT_ROOT": "/srv/wt", "ADOPT_STATE_DIR": "/srv/state/pr-adopt",
         "ADOPT_BRIEF": "/r/docs/operations/adopt-lane-brief.md", "USER": "u"}
     assert "secrets" not in profile["env"]
     assert not any("KEY" in name or "TOKEN" in name for name in profile["env"]["inherit"])
-    assert profile["env"]["inherit"] == ["HOME", "PATH", "LANG", "TMPDIR"] + (
-        ["CODEX_HOME"] if backend == "codex" else [])
+    assert profile["env"]["inherit"] == ["HOME", "PATH", "LANG", "TMPDIR", "CODEX_HOME"]
     assert sorted(profile["vars"]) == ["ADOPT_BASE_REF", "ADOPT_BLOCKER", "ADOPT_DIR",
                                        "ADOPT_FACTS_FILE", "ADOPT_RESULT_FILE"]
     for spec in profile["vars"].values():
@@ -750,7 +750,8 @@ def test_adopt_inputs_are_recorded_and_replayed(tmp_path, capsys):
     assert gen.main([*args, "--adopt-root", str(root), "--adopt-state-dir", str(state)]) == 0
     profiles = json.loads(out.read_text())["profiles"]
     real_root, real_state = os.path.realpath(root), os.path.realpath(state)
-    for name in ("adopt.codex", "adopt.agy"):
+    assert "adopt.agy" not in profiles
+    for name in ("adopt.codex",):
         fixed = profiles[name]["env"]["set"]
         assert fixed["ADOPT_ROOT"] == real_root and fixed["ADOPT_STATE_DIR"] == real_state
         assert fixed["ADOPT_BRIEF"] == str(REPO_ROOT / "docs" / "operations" /

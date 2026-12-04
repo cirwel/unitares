@@ -27,7 +27,7 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
   }
   @council ["council.claude", "council.codex", "council.agy"]
   @build "build.claude"
-  @adopt ["adopt.codex", "adopt.agy"]
+  @adopt ["adopt.codex"]
 
   # Each stand-in echoes what its client handed the CLI: the arguments, the
   # prompt and the names of the environment, in that CLI's output shape.
@@ -191,7 +191,7 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
     end
   end
 
-  describe "adopt.codex and adopt.agy requests" do
+  describe "adopt.codex requests" do
     setup %{tmp_dir: dir} do
       %{name: start_profiles(Jason.decode!(File.read!(@fixture)), dir, %{"PATH" => "/bin"})}
     end
@@ -268,8 +268,10 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
         end
       end
 
-      assert {:error, :unknown_profile, _} =
-               Profiles.prepare(name, %{"profile" => "adopt.claude", "vars" => @adopt_vars})
+      for absent <- ["adopt.claude", "adopt.agy"] do
+        assert {:error, :unknown_profile, _} =
+                 Profiles.prepare(name, %{"profile" => absent, "vars" => @adopt_vars})
+      end
     end
   end
 
