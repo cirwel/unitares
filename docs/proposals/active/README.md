@@ -60,6 +60,7 @@ Files here are capped at 800 lines. Files already longer are listed with their c
 | [`review-gate-proportionality-v0.md`](review-gate-proportionality-v0.md) | **Built (partial)** · Proposal, 2026-09-30; Item 3 (operator waiver) built; items 1, 2, and 4 unbuilt and untouched since 2026-10-24 (re-read 2026-11-23) |
 | [`governed-effect-unitares-profile-v0.md`](governed-effect-unitares-profile-v0.md) | **Built** · Profile + runtime mapper implemented; companion to the governed-effect plane contract |
 | [`governed-reviewer-spawn-v0.md`](governed-reviewer-spawn-v0.md) | **Built** · Default-off in code; live on the reference deployment since ~2026-08-27 (spawn and effect-binding flags on; committed `governed_effect.execute` agent_spawn rows through 2026-09-23). §Activation remains the path for other installs |
+| [`age-projection-retirement-v0.md`](age-projection-retirement-v0.md) | **Active** · Draft proposal (2026-12-02, updated 2026-12-04) — scopes parity, `d.metadata` backfill, `get_stats`, `health_check`, `Tag`/`TAGGED`, `ConceptExtractor`, CI, and restore gates to retire Apache AGE into unified `PostgreSQL + pgvector`, plus the separate open question on `core.sessions` vs. live Redis TTL |
 
 ## EISV maths, coherence, and outcome grounding
 
@@ -98,6 +99,7 @@ These documents stay at their archive paths because live code, tests and the ind
 The seven decisions packaged in [`open-decisions-packet-v0.md`](../archive/open-decisions-packet-v0.md) are tracked in its own decision index. The documents below state another operator decision as pending. Merged here on 2026-10-20 from the [2026-10-10 collection](../archive/open-decisions-other-2026-10-10.md), which is archived as superseded; dates are those of each document's reading. This list records no decision and changes no status; each linked document is authoritative.
 
 - [`msg-send-assurance-gate-v0.md`](msg-send-assurance-gate-v0.md): which assurance bar gates the `msg/send` mint, a pilot before rollout, retry and retention, the stakes tier, the idempotency digest, and where the wake address lives (Q1–Q6; 2026-10-20, added at the merge).
+- [`age-projection-retirement-v0.md`](age-projection-retirement-v0.md): whether to retire Apache AGE into a unified `PostgreSQL + pgvector` backend after Gate 1–4 parity checks, how to dispose `ConceptExtractor` (`#3406`), and whether to add bounded SQL refresh for sliding-TTL sessions (2026-12-02).
 - [`dialectic-resolution-receipt-v0.md`](dialectic-resolution-receipt-v0.md): whether to enable `drr.v1` receipt minting once the preconditions in "Why it stays dormant" exist (file added 2026-09-02).
 - [`federation-component-boundaries-v0.md`](federation-component-boundaries-v0.md): ratify or change the §13 recommended dispositions for the four §10 decisions (2026-10-06).
 - [`mirror-effectiveness-measurement-v0.md`](mirror-effectiveness-measurement-v0.md): whether to proceed with operator-gated Phase 2 (2026-08-16).
