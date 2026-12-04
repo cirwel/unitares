@@ -322,20 +322,72 @@ def _receipt_state_persistence(value: Any) -> Optional[Dict[str, Any]]:
     return persistence
 
 
+_RECEIPT_EDGE_LABELS = {
+    "coherence": "stability",
+    "void": "imbalance",
+}
+
+_RECEIPT_SUB_ACTION_LABELS = {
+    "cirs_block": "stability_pause",
+    "void_pause": "imbalance_pause",
+    "coherence_pause": "stability_pause",
+    "basin_pause": "state_pause",
+}
+
+
+def _clean_receipt_text(text: str) -> str:
+    """Translate internal estimator/controller terms on receipt-sized replies."""
+    cleaned = text
+    cleaned = cleaned.replace(" under the cold-start prior", "")
+    cleaned = cleaned.replace(" under the ODE cold-start prior", "")
+    cleaned = cleaned.replace(
+        "issued on the ODE cold-start prior",
+        "issued on the initial cold-start estimate",
+    )
+    cleaned = re.sub(r" Evidence basis: [A-Za-z0-9_-]+\.", "", cleaned)
+    cleaned = cleaned.replace(
+        "unless a void is active", "unless an active stability block applies"
+    )
+    cleaned = cleaned.replace(
+        "and no void is active", "and no stability block is active"
+    )
+    if "Boundary basin" in cleaned:
+        cleaned = "Transitional state estimate — maintain current approach or inspect response_mode='full'."
+    elif "Low policy basin" in cleaned:
+        cleaned = "Degraded state estimate — inspect response_mode='full'."
+    elif "CIRS resonance detected" in cleaned:
+        cleaned = "Decision oscillation detected — inspect response_mode='full'."
+    elif (
+        "CIRS legacy control-feedback floor crossed" in cleaned
+        or "legacy control-feedback floor crossed" in cleaned
+    ):
+        cleaned = "Stability threshold crossed — inspect response_mode='full'."
+    elif "CIRS risk ceiling breached" in cleaned:
+        cleaned = "Risk ceiling breached — inspect response_mode='full'."
+    elif "CIRS hard_block" in cleaned:
+        cleaned = "Stability hard block triggered — inspect response_mode='full'."
+    elif "with degraded legacy control feedback" in cleaned:
+        cleaned = cleaned.split(" with degraded legacy control feedback")[0].rstrip() + "."
+    return cleaned
+
+
 def _receipt_verdict_caveat(
     provisional_caveat: Optional[str], edges: Any, actionable: bool
 ) -> Optional[str]:
     """Keep a bare action and risk score from reading as more than an estimate."""
     parts = []
     if provisional_caveat:
-        parts.append(provisional_caveat)
+        parts.append(_clean_receipt_text(provisional_caveat))
     elif actionable:
         parts.append(_RECEIPT_ESTIMATE_CAVEAT)
     if isinstance(edges, (list, tuple)) and edges:
+        plain_edges = [
+            _RECEIPT_EDGE_LABELS.get(str(edge), str(edge)) for edge in edges
+        ]
         parts.append(
             ("It" if parts else "Verdict")
             + " covers measured edges only; unassessed: "
-            + ", ".join(str(edge) for edge in edges) + "."
+            + ", ".join(plain_edges) + "."
         )
     return " ".join(parts) or None
 
@@ -375,21 +427,29 @@ def _project_sync_receipt(
     if action is not None:
         receipt["action"] = action
     if guided:
-        receipt["sub_action"] = sub_action
+        receipt["sub_action"] = _RECEIPT_SUB_ACTION_LABELS.get(
+            str(sub_action), sub_action
+        )
     risk = summary.get("risk_score", state.get("risk_score"))
     if risk is not None:
         receipt["risk_score"] = risk
     if actionable and summary.get("reason"):
-        receipt["reason"] = summary["reason"]
+        receipt["reason"] = _clean_receipt_text(str(summary["reason"]))
     # review_nudged is the envelope's own decision to append the review
     # nudge to next_action, so the receipt keeps exactly the step it built.
     if (stop_guidance or review_nudged) and envelope.get("next_action"):
-        receipt["next_action"] = envelope["next_action"]
+        next_act = envelope["next_action"]
+        receipt["next_action"] = (
+            _clean_receipt_text(next_act) if isinstance(next_act, str) else next_act
+        )
     # _recovery_hint speaks only when risk or state needs attention, so a
     # non-empty hint is never routine, even on an approved proceed. A pause's
     # next_action already names the recovery route, so only there is it left out.
     if not stop_guidance and envelope.get("recovery_hint"):
-        receipt["recovery_hint"] = envelope["recovery_hint"]
+        hint = envelope["recovery_hint"]
+        receipt["recovery_hint"] = (
+            _clean_receipt_text(hint) if isinstance(hint, str) else hint
+        )
     compact_checkpoint = _receipt_checkpoint(checkpoint)
     if compact_checkpoint is not None:
         receipt["checkpoint"] = compact_checkpoint
@@ -935,35 +995,46 @@ def _legacy_diagnostics(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 _COHERENCE_BADGE_KEYS = ("value", "status", "source", "role")
 
 
-def _metrics_state_summary(payload: Dict[str, Any]) -> Dict[str, Any]:
+def _metrics_state_summary(
+    payload: Dict[str, Any], *, operational_only: bool = False
+) -> Dict[str, Any]:
     """The metrics read's state, each value said once.
 
-    The canonical minimal tier annotates every EISV dimension as
-    {value, label, range, note} and risk as {value, threshold, status}; that
-    shape stays for canonical readers (the discord-bridge HUD parses it). Here
-    they are bare values: the per-dimension contract rides once on this
-    tool's description (EISV_INLINE_SUMMARY), and risk_summary carries the
-    risk band. On the minimal tier coherence keeps its inline badge in the
-    same {value, status, source, role} shape sync_state uses (#1872). The
-    canonical standard tier builds coherence as a bare float with no source
-    or role, so it passes through bare there (pre-existing; full carries
-    legacy_diagnostics instead).
+    When ``operational_only`` is True (``check_working_state`` at its default
+    ``minimal`` tier), keep only operational summary fields (verdict, meaning,
+    status, risk_score) so default callers need no EISV/basin/coherence/ODE
+    vocabulary; ``verbosity='standard'`` and ``'full'`` preserve the full
+    estimator reading.
     """
     verdict = payload.get("verdict")
     if verdict is not None:
         state = dict(verdict) if isinstance(verdict, dict) else {"verdict": verdict}
     else:
         state = {}
-    for key in (
-        "status",
-        "primary_eisv_source",
-        "E",
-        "I",
-        "S",
-        "V",
-        "coherence",
-        "risk_score",
-    ):
+    if operational_only:
+        state.pop("evidence", None)
+        if isinstance(state.get("meaning"), str):
+            state["meaning"] = (
+                state["meaning"]
+                .replace(" under the ODE cold-start prior", " (early estimate)")
+                .replace(
+                    "issued on the ODE cold-start prior",
+                    "issued on the initial cold-start estimate",
+                )
+            )
+        keys: tuple[str, ...] = ("status", "risk_score")
+    else:
+        keys = (
+            "status",
+            "primary_eisv_source",
+            "E",
+            "I",
+            "S",
+            "V",
+            "coherence",
+            "risk_score",
+        )
+    for key in keys:
         value = payload.get(key)
         if isinstance(value, dict):
             value = (
@@ -1292,6 +1363,7 @@ def _verdict_caveat(
     *,
     include_raw: bool,
     state_summary: Optional[Dict[str, Any]] = None,
+    operational_only: bool = False,
 ) -> Optional[str]:
     """Plain-language warning that the verdict is provisional, lifted from
     risk_attribution to the envelope surface.
@@ -1358,16 +1430,19 @@ def _verdict_caveat(
         )
         tail = ""
     elif cold_start:
+        prior_phrase = "" if operational_only else " under the cold-start prior"
         message = (
             "Verdict is provisional: behavioral confidence is below the assessment "
-            "threshold. 'safe'/'proceed' means no trouble detected under the "
-            "cold-start prior, not a validated all-clear."
+            f"threshold. 'safe'/'proceed' means no trouble detected{prior_phrase}, "
+            "not a validated all-clear."
         )
     else:
         message = (
             "Verdict is provisional: the behavioral baseline is still forming. "
             "'safe'/'proceed' is not a validated all-clear."
         )
+    if operational_only:
+        return message + pointer + tail
     return (
         f"{message} Evidence basis: {evidence_basis or 'unspecified'}."
         + pointer
@@ -1630,7 +1705,7 @@ _PREDICTION_BOUND_OUTCOME_HINT = (
     "prediction_id, so repeating this identical call under the same identity "
     "(pass client_session_id) with "
     "response_mode='full' returns its complete payload (including the full "
-    "EISV snapshot semantics) as a replay (idempotent_replay: true) and "
+    "state snapshot) as a replay (idempotent_replay: true) and "
     "records no second outcome, while the binding is retained. A call that "
     "changes the outcome is refused (PREDICTION_REUSE_CONFLICT). A repeat "
     "without a prediction_id records a second outcome."
@@ -1640,8 +1715,8 @@ _PREDICTION_BOUND_OUTCOME_HINT = (
 _UNBOUND_OUTCOME_HINT = (
     "This outcome's full payload cannot be read again: there is no read by "
     "outcome id, and it has no prediction_id, so a repeat records a second "
-    "outcome. To get the complete payload (including the full EISV snapshot "
-    "semantics) inline, pass response_mode='full' on a later outcome."
+    "outcome. To get the complete payload (including the full state "
+    "snapshot) inline, pass response_mode='full' on a later outcome."
 )
 
 

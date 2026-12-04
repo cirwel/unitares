@@ -227,8 +227,9 @@ def test_routine_proceed_receipt_is_small_and_has_exactly_the_receipt_keys():
     }
     assert env["prediction_id"] == _PREDICTION
     # The coherence edge is unassessed for every agent today, so a routine
-    # proceed still says the verdict covers measured edges only.
-    assert "coherence" in env["verdict_caveat"]
+    # proceed still says the verdict covers measured edges only in plain words.
+    assert "unassessed: stability" in env["verdict_caveat"]
+    assert "coherence" not in env["verdict_caveat"]
     # Routine cadence guidance is omitted; absence means keep the cadence.
     assert "next_action" not in env
     assert "reason" not in env
@@ -298,20 +299,25 @@ def test_guided_proceed_keeps_its_guidance():
 def test_approved_proceed_above_the_recovery_ceiling_keeps_its_hint():
     """An approve at risk 0.42 still carries the envelope's recovery hint:
     the hint speaks only when risk needs attention, so it is not routine."""
+    from src.mcp_handlers.middleware.envelope_helpers import _clean_receipt_text
+
     source = _source(reason="Moderate risk (42.0%)")
     source["metrics"]["risk_score"] = 0.42
     full = _envelope(_with_receipts(deepcopy(source)), "compact")
     assert full.get("recovery_hint")
     env = _receipt(_with_receipts(source))
     assert env["action"] == "proceed" and "sub_action" not in env
-    assert env["recovery_hint"] == full["recovery_hint"]
+    assert env["recovery_hint"] == _clean_receipt_text(full["recovery_hint"])
+    assert "void" not in env["recovery_hint"].lower()
 
 
 def test_provisional_proceed_keeps_the_provisional_disclosure():
     env = _receipt(_cases()["provisional"])
     assert env["action"] == "proceed"
     assert "provisional" in env["verdict_caveat"].lower()
-    assert "coherence" in env["verdict_caveat"]
+    assert "unassessed: stability" in env["verdict_caveat"]
+    assert "coherence" not in env["verdict_caveat"]
+    assert "ode_fallback" not in env["verdict_caveat"]
 
 
 def test_warnings_reach_the_receipt():
@@ -389,11 +395,14 @@ def test_review_nudge_and_recovery_hint_both_reach_the_receipt():
             "sync_state", "process_agent_update", payload, {"response_mode": mode}
         )
 
+    from src.mcp_handlers.middleware.envelope_helpers import _clean_receipt_text
+
     full = build("compact")
     assert full.get("recovery_hint") and "request_review" in full["next_action"]
     env = build("receipt")
-    assert env["next_action"] == full["next_action"]
-    assert env["recovery_hint"] == full["recovery_hint"]
+    assert env["next_action"] == _clean_receipt_text(full["next_action"])
+    assert env["recovery_hint"] == _clean_receipt_text(full["recovery_hint"])
+    assert "void" not in env["recovery_hint"].lower()
 
 
 def test_nudge_is_read_where_the_envelope_reads_it():

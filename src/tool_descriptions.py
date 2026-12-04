@@ -348,6 +348,14 @@ def _load_descriptions() -> dict:
             .replace("Void (V)", "Valence (V)")
             .replace('"V": "Void"', '"V": "Valence"')
         )
+    # Normalize self_recovery's internal 'void' phrasing into plain operational
+    # wording without touching tool_descriptions.json.
+    if "self_recovery" in descriptions:
+        descriptions["self_recovery"] = (
+            descriptions["self_recovery"]
+            .replace("while a void is active", "while an active stability block applies")
+            .replace("(risk < 0.40, no void)", "(risk < 0.40, no stability block)")
+        )
     for tool_name in _EISV_CLIENT_TOOLS:
         if tool_name in descriptions:
             descriptions[tool_name] = _with_eisv_contract(descriptions[tool_name])

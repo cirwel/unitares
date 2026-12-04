@@ -600,12 +600,12 @@ EXAMPLES:
 - **Timeout:** 15s
 - **Related:** `request_review`, `check_working_state`
 
-Lifts a pause or other hold on your own agent. action='check', the default, changes no stored state, and both resuming actions verify you own the agent. Neither resume path runs while a void is active; quick also caps risk at 0.40, review at 0.65 plus a written reflection (20+ characters) on what happened, which is recorded in the shared knowledge graph under your agent whether or not it resumes. An attempt that reaches the safety checks stamps a fresh recovery_attempt_at even when they refuse it, so a retry is not a no-op; a missing reflection is rejected before that stamp. Paused risk is frozen; try request_review. To resume an agent you do not own use operator_resume_agent.
+Lifts a pause or other hold on your own agent. action='check', the default, changes no stored state, and both resuming actions verify you own the agent. Neither resume path runs while an active stability block applies; quick also caps risk at 0.40, review at 0.65 plus a written reflection (20+ characters) on what happened, which is recorded in the shared knowledge graph under your agent whether or not it resumes. An attempt that reaches the safety checks stamps a fresh recovery_attempt_at even when they refuse it, so a retry is not a no-op; a missing reflection is rejected before that stamp. Paused risk is frozen; try request_review. To resume an agent you do not own use operator_resume_agent.
 
 ~~~text
 ACTIONS:
   check  - See what recovery options are available (read-only)
-  quick  - Fast resume for safe states (risk < 0.40, no void)
+  quick  - Fast resume for safe states (risk < 0.40, no stability block)
   review - Full recovery with reflection (for moderate states)
 ~~~
 
