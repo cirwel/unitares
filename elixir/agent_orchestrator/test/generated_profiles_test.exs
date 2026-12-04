@@ -197,14 +197,12 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
     end
 
     @adopt_vars %{
-      "ADOPT_DIR" => "/srv/wt/unitares-adopt-3491",
+      "ADOPT_RUN_DIR" => "/srv/state/pr-adopt/runs/run-1",
       "ADOPT_BASE_REF" => "origin/master",
-      "ADOPT_BLOCKER" => "failing_check",
-      "ADOPT_FACTS_FILE" => "/srv/state/pr-adopt/runs/run-1/facts.json",
-      "ADOPT_RESULT_FILE" => "/srv/state/pr-adopt/runs/run-1/result.json"
+      "ADOPT_BLOCKER" => "failing_check"
     }
 
-    test "take five checked variables, one at a time, four an hour, thirty minutes",
+    test "take three checked variables, one at a time, four an hour, thirty minutes",
          %{name: name} do
       for profile <- @adopt do
         assert {:ok, %{spec: spec}} =
@@ -216,7 +214,6 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
 
         for pair <- @adopt_vars, do: assert(pair in spec.env)
         assert spec.max_runtime_ms == 1_800_000
-        assert {"ADOPT_ROOT", "/srv/wt"} in spec.env
         assert {"ADOPT_STATE_DIR", "/srv/state/pr-adopt"} in spec.env
         assert {"ADOPT_BRIEF", "/srv/unitares/docs/operations/adopt-lane-brief.md"} in spec.env
 
@@ -230,20 +227,17 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
     test "refuse a value off its pattern, a missing or fixed variable, lineage and a longer run",
          %{name: name} do
       bad = [
-        {"ADOPT_DIR", "/srv/wt/unitares-adopt-3491/src"},
-        {"ADOPT_DIR", "/srv/wt/../wt/unitares-adopt-3491"},
-        {"ADOPT_DIR", "/srv/elsewhere/unitares-adopt-3491"},
-        {"ADOPT_DIR", "/srv/wt/unitares-3491"},
-        {"ADOPT_DIR", "/srv/wt/unitares-adopt-3491\n"},
+        {"ADOPT_RUN_DIR", "/srv/state/pr-adopt/runs/run-1/repo"},
+        {"ADOPT_RUN_DIR", "/srv/state/pr-adopt/runs/"},
+        {"ADOPT_RUN_DIR", "/srv/state/pr-adopt/mirrors/o/r.git"},
+        {"ADOPT_RUN_DIR", "/srv/elsewhere/runs/run-1"},
+        {"ADOPT_RUN_DIR", "/srv/state/pr-adopt/runs/run 1"},
+        {"ADOPT_RUN_DIR", "/srv/state/pr-adopt/runs/run-1\n"},
         {"ADOPT_BASE_REF", "master"},
         {"ADOPT_BASE_REF", "origin/x y"},
         {"ADOPT_BASE_REF", "--upload-pack=x"},
         {"ADOPT_BLOCKER", "stale"},
-        {"ADOPT_BLOCKER", "behind and also tidy the tests"},
-        {"ADOPT_FACTS_FILE", "/etc/passwd"},
-        {"ADOPT_FACTS_FILE", "/srv/state/pr-adopt/runs/../x.json"},
-        {"ADOPT_RESULT_FILE", "/srv/state/pr-adopt/result.json"},
-        {"ADOPT_RESULT_FILE", "/srv/state/pr-adopt/runs/.x/result.json"}
+        {"ADOPT_BLOCKER", "behind and also tidy the tests"}
       ]
 
       for profile <- @adopt do
@@ -256,6 +250,7 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
               %{"vars" => Map.delete(@adopt_vars, "ADOPT_BLOCKER")},
               %{"vars" => Map.put(@adopt_vars, "ADOPT_BRIEF", "/tmp/brief.md")},
               %{"vars" => Map.put(@adopt_vars, "ADOPT_CLI", "/bin/sh")},
+              %{"vars" => Map.put(@adopt_vars, "ADOPT_DIR", "/srv/wt/unitares-adopt-1")},
               %{"vars" => Map.put(@adopt_vars, "ADOPT_PROMPT", "do something else")},
               %{"vars" => @adopt_vars, "max_runtime_ms" => 1_800_001},
               %{
