@@ -35,7 +35,7 @@ What the client does:
   ``PATH`` resolves, the repository's git directory, the facts file and the
   brief, and never the home directory apart from those; writes only in
   the worktree, its own git directory, the run's own object store, the one
-  branch's ref, lock and reflog files, and a private temporary directory, no
+  branch's ref, lock and reflog files, and a private scratch directory, no
   network for the
   commands it runs), and the client refuses to start unless ``codex sandbox``
   shows the profile is enforced. There is no agy lane: agy needs the login
@@ -170,8 +170,10 @@ MODEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,127}")
 
 REASON_MAX = 300
 MISSING_BRANCH = "adopt branch missing"
-#: The run's object store, beside the result file.
-OBJECTS_NAME = "objects"
+#: The run's own directories, beside the result file: its object store,
+#: which outlives the client, and its shims and private scratch, which do not.
+OBJECTS_NAME, SHIMS_NAME, WORK_NAME = "objects", "bin", "work"
+RESERVED_NAMES = (OBJECTS_NAME, SHIMS_NAME, WORK_NAME)
 #: Bytes of each output stream kept for the final message and for a failure's
 #: last words.
 TAIL_BYTES = 2_000_000
@@ -189,7 +191,7 @@ RESULT_LINE = re.compile(
 DENIED_ENV_NAMES = frozenset({
     "AGENT_ORCHESTRATOR_BEARER_TOKEN", "UNITARES_HTTP_API_TOKEN", "LEASE_PLANE_BEARER_TOKEN",
     "SSH_AUTH_SOCK", "SSH_AGENT_PID", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_SSH", "GIT_SSH_COMMAND",
-    "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "NETRC",
+    "GIT_CONFIG_PARAMETERS", "NETRC",
     # Where a Linux session bus, and so a keyring login, is found.
     "XDG_RUNTIME_DIR",
 })
@@ -227,6 +229,17 @@ DENIED_SYSTEM_READS = ("/etc/ssh", "/private/etc/ssh", "/etc/sudoers", "/private
                        "/etc/sudoers.d", "/private/etc/sudoers.d", "/etc/master.passwd",
                        "/private/etc/master.passwd", "/etc/shadow")
 
+#: Git settings every command of a run gets, so that the run's object store
+#: holds loose objects and nothing else when the broker reads it: no
+#: automatic gc, maintenance or repack, and none of the auxiliary files
+#: (commit graph, reverse index, multi-pack index) those would write.
+GIT_QUIET_CONFIG = (
+    ("gc.auto", "0"), ("maintenance.auto", "false"), ("gc.autoDetach", "false"),
+    ("core.commitGraph", "false"), ("gc.writeCommitGraph", "false"),
+    ("fetch.writeCommitGraph", "false"), ("pack.writeReverseIndex", "false"),
+    ("core.multiPackIndex", "false"),
+)
+
 #: Git reads only the repository's own configuration and never asks.
 GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
            "GIT_TERMINAL_PROMPT": "0"}
@@ -240,14 +253,18 @@ FALLBACK_IDENTITY = ("adopt-lane", "adopt-lane@localhost.invalid")
 #: global options the call passed, so ``-C`` and ``--git-dir`` name the
 #: repository asked about. Run by this interpreter in isolated mode. The real
 #: git's path is written into the shim (``{real}``), never read from the
-#: environment, which the commands a model runs can change.
+#: environment, which the commands a model runs can change; so is the git
+#: configuration every call gets (``{quiet}``, ``GIT_QUIET_CONFIG``).
 GIT_SHIM = """import os, subprocess, sys
 # adopt lane: publishing is the broker's job.
 real = {real}
+# Configuration from the environment is dropped, whatever it says, and
+# exactly the lane's own set put in its place.
 for name in list(os.environ):
     if name.startswith(("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_",
                         "GIT_CONFIG_PARAMETERS")):
         del os.environ[name]
+os.environ.update({quiet})
 
 def refuse(what):
     sys.stderr.write("adopt lane: git %s is not available to the adopter "
@@ -435,10 +452,10 @@ def run_file(environ: dict[str, str], name: str) -> str:
         raise Refusal(f"{name}'s directory does not exist")
     if os.path.islink(raw) or os.path.isdir(raw):
         raise Refusal(f"{name} is a link or a directory")
-    if os.path.basename(raw) == OBJECTS_NAME:
-        # Beside the result file that name is the run's object store.
-        raise Refusal(f"{name} may not be named {OBJECTS_NAME}: that is the run's objects "
-                      "directory")
+    if os.path.basename(raw) in RESERVED_NAMES:
+        # Beside the result file those names are the run's own directories.
+        raise Refusal(f"{name} may not be named {os.path.basename(raw)}: that is one of the "
+                      "run's own directories")
     return os.path.join(parent, os.path.basename(raw))
 
 
@@ -629,35 +646,51 @@ def writable_paths(directory: str, git_dirs: dict[str, Any], private: str, pr: s
     return paths
 
 
-def run_objects_dir(result_path: str) -> str:
-    """The run's own object store, ``objects`` beside the result file,
-    created here. The model's git writes new objects there
-    (``GIT_OBJECT_DIRECTORY``) and reads the repository's through
-    ``GIT_ALTERNATE_OBJECT_DIRECTORIES``, so nothing a run does can delete or
-    damage an object another worktree depends on. It outlives the client: the
-    broker reads the run's commits from it the same way, then deletes it."""
-    path = os.path.join(os.path.dirname(result_path), OBJECTS_NAME)
+def run_subdir(result_path: str, name: str) -> str:
+    """One of the run's own directories, beside the result file, created
+    here. The dispatcher may have made it at launch: an empty directory of
+    this user's, and nothing else, is accepted."""
+    path = os.path.join(os.path.dirname(result_path), name)
     try:
         info = os.lstat(path)
     except FileNotFoundError:
         info = None
     except OSError as exc:
-        raise Refusal(f"cannot read the run's objects path: {type(exc).__name__}") from None
+        raise Refusal(f"cannot read the run's {name} path: {type(exc).__name__}") from None
     try:
         if info is None:
             os.mkdir(path, 0o700)
-        else:
-            # The dispatcher may have made it at launch: an empty directory of
-            # this user's, and nothing else.
-            if not stat.S_ISDIR(info.st_mode):
-                raise Refusal("the run's objects path exists and is not a plain directory")
-            if info.st_uid != os.getuid():
-                raise Refusal("the run's objects directory is owned by another user")
-            if os.listdir(path):
-                raise Refusal("the run's objects directory is not empty")
+        elif not stat.S_ISDIR(info.st_mode):
+            raise Refusal(f"the run's {name} path exists and is not a plain directory")
+        elif info.st_uid != os.getuid():
+            raise Refusal(f"the run's {name} directory is owned by another user")
+        elif os.listdir(path):
+            raise Refusal(f"the run's {name} directory is not empty")
     except OSError as exc:
-        raise Refusal(f"cannot create the run's objects directory: {type(exc).__name__}") from None
+        raise Refusal(f"cannot create the run's {name} directory: {type(exc).__name__}") from None
     return path
+
+
+def run_objects_dir(result_path: str) -> str:
+    """The run's own object store, ``objects`` beside the result file. The
+    model's git writes new objects there (``GIT_OBJECT_DIRECTORY``) and reads
+    the repository's through ``GIT_ALTERNATE_OBJECT_DIRECTORIES``, so nothing
+    a run does can delete or damage an object another worktree depends on. It
+    outlives the client: the broker reads the run's commits from it the same
+    way, then deletes it."""
+    return run_subdir(result_path, OBJECTS_NAME)
+
+
+def remove_partial_objects(objects: str) -> None:
+    """Drop what an interrupted git left in the run's store (``tmp_obj_*``,
+    ``tmp_pack_*``): the broker accepts loose objects and plain packs only."""
+    for base, _dirs, files in os.walk(objects):
+        for name in files:
+            if name.startswith("tmp_"):
+                try:
+                    os.unlink(os.path.join(base, name))
+                except OSError:
+                    pass
 
 
 def passwd_home() -> str:
@@ -684,108 +717,121 @@ def home_dir(environ: dict[str, str]) -> str:
     return real
 
 
+def codex_home(environ: dict[str, str], home: str) -> str:
+    """Where codex keeps its login and configuration: ``CODEX_HOME`` when it
+    is set, which must then be absolute, else ``.codex`` under the checked
+    home directory. The child is given this value and nothing relative."""
+    raw = environ.get("CODEX_HOME", "")
+    if not raw:
+        return os.path.join(home, ".codex")
+    if not os.path.isabs(raw):
+        raise Refusal("CODEX_HOME must be an absolute path")
+    return raw
+
+
 def _within(path: str, directory: str) -> bool:
     """Whether ``path`` is ``directory`` or inside it."""
     return path == directory or path.startswith(directory.rstrip(os.sep) + os.sep)
 
 
-def denied_reads(home: str, needed: list[str]) -> list[str]:
-    """Each credential entry as written under the home directory, under the
-    home directory's real path, and where it really is once every link on the
-    way (a symlinked ``~/.config``, say) is resolved: a sandbox judges a read
-    by the path the file is finally found at. An entry that holds one of the
-    ``needed`` paths is left out, because a denial outranks every grant
-    beneath it; that entry is then unreadable only by not being granted."""
+def shared_temp_roots() -> list[str]:
+    """The shared temporary directories, where every user and session leaves
+    scratch, and which the platform's minimal read set would leave readable."""
+    return _sibling("codex_app_server_client").temp_denials()
+
+
+def denied_reads(home: str) -> list[str]:
+    """What no command of a run may read, whatever is granted: each entry of
+    ``DENIED_READS`` as written under ``HOME``, under its real path, and where
+    the entry really is once every link on the way is resolved (a sandbox
+    judges a read by the path the file is finally found at); the system
+    credential files; and the shared temporary directories. No exceptions:
+    a run that needs a path under one of these is refused
+    (``require_reachable``)."""
     paths: list[str] = []
-    candidates = [candidate for entry in DENIED_READS for candidate in (
-        os.path.join(home, entry), os.path.join(os.path.realpath(home), entry),
-        os.path.realpath(os.path.join(home, entry)))]
-    # The shared temporary directories too, which the platform's minimal set
-    # would otherwise leave readable: every user and session leaves scratch
-    # there.
-    shared_tmp = _sibling("codex_app_server_client").temp_denials()
-    for candidate in [*candidates, *DENIED_SYSTEM_READS, *shared_tmp]:
-        if candidate in paths or any(_within(path, candidate) for path in needed):
-            continue
-        paths.append(candidate)
+    for entry in DENIED_READS:
+        for candidate in (os.path.join(home, entry),
+                          os.path.join(os.path.realpath(home), entry),
+                          os.path.realpath(os.path.join(home, entry))):
+            if candidate not in paths:
+                paths.append(candidate)
+    for candidate in (*DENIED_SYSTEM_READS, *shared_temp_roots()):
+        if candidate not in paths:
+            paths.append(candidate)
     return paths
 
 
-def readable_paths(*, home: str, path: str, cli: str, common_dir: str, facts: str,
-                   brief_path: str, real_git: str = "") -> list[str]:
+def require_reachable(needed: dict[str, str], denied: list[str]) -> None:
+    """Refuse the run when something it needs sits under a denied directory,
+    by either spelling of either path. A denial outranks every grant, so such
+    a run could not work, and no exemption is computed for it."""
+    for label, path in needed.items():
+        real = os.path.realpath(path)
+        for entry in denied:
+            resolved = os.path.realpath(entry)
+            if any(_within(a, b) for a in (path, real) for b in (entry, resolved)):
+                raise Refusal(f"needed path under a denied directory: {label} is under {entry}")
+
+
+def readable_paths(*, home: str, path: str, programs: dict[str, str], common_dir: str,
+                   facts: str, brief_path: str, shim_dir: str) -> list[str]:
     """What a run may read beyond what it may write. Nothing is readable
     unless it is here:
 
     * ``SYSTEM_READ_ROOTS`` that exist, for programs to start at all;
-    * the directory the codex binary is invoked from and its real one (its
-      sandbox helper re-executes it);
-    * each ``PATH`` directory that exists outside the home directory, and the
-      installation of each ``TOOLCHAIN`` program ``PATH`` resolves (its
-      directory and, when that is a ``bin``, the tree above it), so the
-      interpreter the repository's tests run under is readable wherever it
-      was installed, a version manager's tree under the home directory
-      included. Other ``PATH`` directories under the home directory are not
-      granted;
-    * the real git the shim hands over to (its installation, as for a
-      toolchain program);
+    * each ``PATH`` directory that exists outside the home directory;
+    * the installation of each of ``programs`` (codex, the real git, the
+      interpreter the git shim runs under) and of each ``TOOLCHAIN`` program
+      ``PATH`` resolves: the directory it was found in, its real directory
+      and, when that is a ``bin``, the tree above it;
     * the repository's git directory (the base branch's objects and refs), the
-      facts file and the brief.
+      facts file, the brief and the shim directory.
 
-    Never the home directory, a parent of it, or a directory holding one of
-    the credential entries: such a path is dropped, whatever put it on
-    ``PATH``. Other repositories, tool state and logins under the home
-    directory are therefore out of reach, as is everything else there that is
-    not named. No package cache is granted: a test that needs one fails, and
-    the brief has the model say so."""
+    The home directory is never readable, and nothing is left out quietly to
+    keep it so: a program reached through a link under the home directory, or
+    one whose installation is the home directory or holds it, is a refusal.
+    A program really installed under the home directory (a version manager's
+    tree) is granted by exactly that tree. ``PATH`` directories under the
+    home directory that hold none of these are not granted; no package cache
+    is."""
     real_home = os.path.realpath(home)
-    secrets = [os.path.realpath(os.path.join(real_home, entry)) for entry in DENIED_READS]
-    secrets += [os.path.join(real_home, entry) for entry in DENIED_READS]
+    found = [root for root in SYSTEM_READ_ROOTS if os.path.isdir(root)]
 
-    def grantable(candidate: str) -> bool:
-        if not os.path.isabs(candidate):
-            return False
-        real = os.path.realpath(candidate)
-        if _within(real_home, real) or any(ch in real for ch in '*?[]{}\\"\n\r'):
-            return False
-        return not any(_within(secret, real) or _within(real, secret) for secret in secrets)
+    def add(candidate: str) -> None:
+        if candidate not in found:
+            found.append(candidate)
 
-    found: list[str] = []
-
-    def grant(candidate: str, *, must_exist: bool = True) -> None:
-        if not candidate or not os.path.isabs(candidate):
-            return
-        real = os.path.realpath(candidate)
-        if must_exist and not os.path.exists(real):
-            return
-        if grantable(real) and real not in found:
-            found.append(real)
-
-    for root in SYSTEM_READ_ROOTS:
-        if os.path.isdir(root):
-            # As written: /etc is a link on macOS, and both names are used.
-            if root not in found:
-                found.append(root)
-    lane = _sibling("codex_app_server_client")
-    for root in lane.codex_readable_roots(cli):
-        grant(root, must_exist=False)
     directories = [entry for entry in path.split(os.pathsep) if entry and os.path.isabs(entry)]
     for entry in directories:
-        if os.path.isdir(entry) and not _within(os.path.realpath(entry), real_home):
-            grant(entry)
-    programs = [real_git] if real_git else []
+        real = os.path.realpath(entry)
+        if os.path.isdir(real) and not any(
+                _within(a, real_home) or _within(real_home, a) for a in (entry, real)):
+            add(entry)
+            add(real)
+    resolved = dict(programs)
     for name in TOOLCHAIN:
         for entry in directories:
             program = os.path.join(entry, name)
             if os.path.isfile(program) and os.access(program, os.X_OK):
-                programs.append(program)
+                resolved.setdefault(name, program)
                 break
-    for program in programs:
-        where = os.path.dirname(os.path.realpath(program))
-        grant(where)
-        if os.path.basename(where) == "bin":
-            grant(os.path.dirname(where))
-    for extra in (common_dir, facts, brief_path):
-        grant(extra, must_exist=False)
+    for label, program in resolved.items():
+        found_in = os.path.dirname(os.path.abspath(program))
+        real_dir = os.path.dirname(os.path.realpath(program))
+        if real_dir != found_in and any(
+                _within(spelling, real_home) for spelling in (found_in, os.path.realpath(found_in))):
+            raise Refusal(f"{label} is reached through a link under the home directory "
+                          f"({program})")
+        grants = [found_in, real_dir]
+        if os.path.basename(real_dir) == "bin":
+            grants.append(os.path.dirname(real_dir))
+        for grant in grants:
+            if _within(real_home, os.path.realpath(grant)):
+                raise Refusal(f"reading {label} ({program}) would make the home directory "
+                              "readable")
+            add(grant)
+    for extra in (common_dir, facts, brief_path, shim_dir):
+        add(extra)
     return found
 
 
@@ -802,24 +848,33 @@ def scrub(env: dict[str, str]) -> dict[str, str]:
     return {name: value for name, value in env.items() if not env_denied(name)}
 
 
+def git_config_env() -> dict[str, str]:
+    """``GIT_QUIET_CONFIG`` as the environment variables git reads it from."""
+    env = {"GIT_CONFIG_COUNT": str(len(GIT_QUIET_CONFIG))}
+    for index, (key, value) in enumerate(GIT_QUIET_CONFIG):
+        env[f"GIT_CONFIG_KEY_{index}"] = key
+        env[f"GIT_CONFIG_VALUE_{index}"] = value
+    return env
+
+
 def git_env(who: tuple[str, str], tmp: str, objects: str,
             common_objects: str) -> dict[str, str]:
     """What every command the model runs must see, on top of the allowlist:
     new objects go to the run's store, the repository's are read-only
-    alternates."""
+    alternates, and git writes nothing there but loose objects."""
     return {**GIT_ENV, "TMPDIR": tmp,
             "GIT_OBJECT_DIRECTORY": objects,
             "GIT_ALTERNATE_OBJECT_DIRECTORIES": common_objects,
+            **git_config_env(),
             "GIT_AUTHOR_NAME": who[0], "GIT_AUTHOR_EMAIL": who[1],
             "GIT_COMMITTER_NAME": who[0], "GIT_COMMITTER_EMAIL": who[1]}
 
 
-def child_env(environ: dict[str, str], *, shim_dir: str,
+def child_env(environ: dict[str, str], *, shim_dir: str, codex: str,
               who: tuple[str, str], tmp: str, objects: str, common_objects: str
               ) -> dict[str, str]:
     env = scrub(_sibling("claude_cli_client").claude_env(environ))
-    if environ.get("CODEX_HOME"):
-        env["CODEX_HOME"] = environ["CODEX_HOME"]
+    env["CODEX_HOME"] = codex
     env["PATH"] = os.pathsep.join([shim_dir, env.get("PATH", "/usr/bin:/bin")])
     env.update(git_env(who, tmp, objects, common_objects))
     return env
@@ -831,8 +886,8 @@ def write_shims(directory: str, real_git: str) -> None:
         shim.write_text(REFUSE_SHIM.format(name=name), encoding="utf-8")
         shim.chmod(0o700)
     shim = Path(directory, "git")
-    shim.write_text(f"#!{sys.executable} -I\n" + GIT_SHIM.replace("{real}", repr(real_git)),
-                    encoding="utf-8")
+    text = GIT_SHIM.replace("{real}", repr(real_git)).replace("{quiet}", repr(git_config_env()))
+    shim.write_text(f"#!{sys.executable} -I\n{text}", encoding="utf-8")
     shim.chmod(0o700)
 
 
@@ -850,15 +905,11 @@ def prompt(brief_text: str, *, directory: str, pr: str, ref: str, block: str, fa
 
 # ---------- codex ----------
 
-def codex_model(environ: dict[str, str], home: str) -> tuple[str, str | None]:
+def codex_model(codex: str) -> tuple[str, str | None]:
     """The operator's configured codex model and effort (the lane ignores the
-    rest of that configuration), or the default. The configuration is looked
-    for at ``CODEX_HOME`` when that is an absolute path, else under the
-    checked home directory; never at a relative path."""
-    codex_home = environ.get("CODEX_HOME", "")
-    if not os.path.isabs(codex_home):
-        codex_home = os.path.join(home, ".codex")
-    configured, effort = _sibling("council_lane_client").codex_user_model(codex_home)
+    rest of that configuration), or the default. ``codex`` is the checked
+    ``codex_home``."""
+    configured, effort = _sibling("council_lane_client").codex_user_model(codex)
     if configured and MODEL_PATTERN.fullmatch(configured):
         # The effort goes into a quoted -c value: only a plain word may.
         return configured, effort if effort and re.fullmatch(r"[a-z]{1,16}", effort) else None
@@ -1240,10 +1291,13 @@ def remove_tree(path: str) -> None:
 
 def execute(environ: dict[str, str], result: dict[str, Any], out: TextIO, err: TextIO) -> int:
     """Validate, run and classify; ``result`` is filled in as facts are known,
-    so whatever stops this leaves an honest record."""
+    so whatever stops this leaves an honest record. Everything about the
+    environment that this does not recognise is a refusal, before anything
+    is created."""
     kind = backend(environ)
     result["family"] = FAMILIES[kind]
     home = home_dir(environ)
+    codex = codex_home(environ, home)
     directory, pr = adopt_dir(environ)
     ref, block = base_ref(environ), blocker(environ)
     facts = facts_file(environ)
@@ -1253,14 +1307,26 @@ def execute(environ: dict[str, str], result: dict[str, Any], out: TextIO, err: T
     git = find_git(environ)
     git_dirs = preflight(git, directory, pr, ref, environ)
     result["start_head"] = result["end_head"] = git_dirs["start_head"]
-    objects = run_objects_dir(run_file(environ, "ADOPT_RESULT_FILE"))
+    result_path = run_file(environ, "ADOPT_RESULT_FILE")
+    denied = denied_reads(environ["HOME"])
+    require_reachable({
+        "the worktree": directory, "the worktree's git directory": git_dirs["git_dir"],
+        "the repository": git_dirs["common_dir"], "the facts file": facts,
+        "the brief": environ.get("ADOPT_BRIEF", ""),
+        "the run directory": os.path.dirname(result_path)}, denied)
+    objects = run_objects_dir(result_path)
     result["objects_dir"] = objects
     who = identity(git, directory, environ)
-    root = os.path.realpath(tempfile.mkdtemp(prefix="unitares-adopt-lane-"))
+    made: list[str] = []
     try:
+        # Beside the result file, never under a temporary directory: those
+        # are shared, and denied to the run without exception.
+        for name in (SHIMS_NAME, WORK_NAME):
+            made.append(run_subdir(result_path, name))
         return _run_model(environ, result, out, err, directory=directory, pr=pr,
                           path=path, text=text, limit_s=limit_s, git=git, git_dirs=git_dirs,
-                          who=who, root=root, objects=objects, home=home, facts=facts)
+                          who=who, shim_dir=made[0], private=made[1], objects=objects,
+                          home=home, codex=codex, facts=facts, denied=denied)
     finally:
         # Every way out of the run, a signal or an exception included, has
         # stopped the CLI by now (run_cli), so the branch is where it will
@@ -1270,51 +1336,58 @@ def execute(environ: dict[str, str], result: dict[str, Any], out: TextIO, err: T
             if not result["end_head"] and result["status"] != "error":
                 result.update({"status": "error", "reason": MISSING_BRANCH})
         finally:
-            remove_tree(root)
+            remove_partial_objects(objects)
+            for path_made in made:
+                remove_tree(path_made)
 
 
 def _run_model(environ: dict[str, str], result: dict[str, Any], out: TextIO, err: TextIO, *,
                directory: str, pr: str, path: str, text: str, limit_s: float,
-               git: str, git_dirs: dict[str, Any], who: tuple[str, str], root: str,
-               objects: str, home: str, facts: str) -> int:
-    os.chmod(root, 0o700)
-    shim_dir, private = os.path.join(root, "bin"), os.path.join(root, "work")
+               git: str, git_dirs: dict[str, Any], who: tuple[str, str], shim_dir: str,
+               private: str, objects: str, home: str, codex: str, facts: str,
+               denied: list[str]) -> int:
     tmp = os.path.join(private, "tmp")
-    for new in (shim_dir, private, tmp):
-        os.mkdir(new, 0o700)
+    os.mkdir(tmp, 0o700)
     write_shims(shim_dir, git)
     writable = writable_paths(directory, git_dirs, private, pr, objects)
     protected = list(git_dirs["pointers"])
     common_objects = os.path.join(git_dirs["common_dir"], "objects")
-    stores = {"objects": objects, "common_objects": common_objects}
-    inside, outside = os.path.join(tmp, "probe-in"), os.path.join(root, "probe-out")
-    final_file = os.path.join(root, "last-message.txt")
+    # The shim directory is readable and not writable: the probe that must
+    # fail and codex's own final message go there.
+    inside, outside = os.path.join(tmp, "probe-in"), os.path.join(shim_dir, "probe-out")
+    final_file = os.path.join(shim_dir, "last-message.txt")
 
     lane = _sibling("codex_app_server_client")
     conflict = lane.admin_config_conflict()
     if conflict:
         raise Refusal(f"{conflict} is administrator codex configuration that can "
                       "override the lane's permission profile", EXIT_ERROR)
-    env = child_env(environ, shim_dir=shim_dir, who=who, tmp=tmp, **stores)
-    readable = readable_paths(home=home, path=env["PATH"], cli=path,
-                              common_dir=git_dirs["common_dir"], facts=facts,
-                              brief_path=environ.get("ADOPT_BRIEF", ""), real_git=git)
+    env = child_env(environ, shim_dir=shim_dir, codex=codex, who=who, tmp=tmp, objects=objects,
+                    common_objects=common_objects)
+    readable = readable_paths(
+        home=home, path=env["PATH"], common_dir=git_dirs["common_dir"], facts=facts,
+        brief_path=environ.get("ADOPT_BRIEF", ""), shim_dir=shim_dir,
+        programs={"codex": path, "git": git, "the shim's interpreter": sys.executable})
+    for root in lane.codex_readable_roots(path):
+        if root not in readable:
+            readable.append(root)
+    require_reachable({entry: entry for entry in [*readable, *writable]
+                       if entry not in SYSTEM_READ_ROOTS}, denied)
     overrides = codex_overrides(
-        lane, writable=writable, readable=readable, protected=protected,
-        denied=denied_reads(home, [*readable, *writable]),
+        lane, writable=writable, readable=readable, protected=protected, denied=denied,
         command_env={**git_env(who, tmp, objects, common_objects), "PATH": env["PATH"]})
     if not codex_confined(path, overrides, cwd=directory, inside=inside, outside=outside,
                           env=env):
         raise Refusal("this codex does not enforce the lane's permission profile "
                       "(codex sandbox probe)", EXIT_ERROR)
-    chosen, effort = codex_model(environ, home)
+    chosen, effort = codex_model(codex)
     cmd = codex_command(path, overrides=overrides, directory=directory, chosen=chosen,
                         effort=effort, last_message=final_file)
     Path(inside).unlink(missing_ok=True)
     result["model"] = chosen
 
     ran = run_cli(cmd, cwd=directory, env=env, stdin_text=text, limit_s=limit_s,
-                  out=out, err=err, root=root)
+                  out=out, err=err, root=private)
     # From here nothing runs git in the worktree: the run could write there,
     # so its .git file and configuration are no longer the dispatcher's.
     intact = read_pointers(protected) == git_dirs["pointers"]

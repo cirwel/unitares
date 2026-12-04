@@ -57,7 +57,7 @@ orchestrator and again by the client, and carries no free text:
 | `ADOPT_BASE_REF` | `origin/[A-Za-z0-9._/-]+` |
 | `ADOPT_BLOCKER` | `conflict`, `behind` or `failing_check` |
 | `ADOPT_FACTS_FILE` | a path under `<ADOPT_STATE_DIR>/runs/` whose segments hold only `A-Z a-z 0-9 . _ @ # + = : , -` and never start with a dot |
-| `ADOPT_RESULT_FILE` | the same; neither file may be named `objects`, which beside the result file is the run's object store |
+| `ADOPT_RESULT_FILE` | the same; neither file may be named `objects`, `work` or `bin`, which beside the result file are the run's own directories |
 
 ## What the client does
 
@@ -106,7 +106,18 @@ orchestrator and again by the client, and carries no free text:
    `GIT_OBJECT_DIRECTORY` set to it and `GIT_ALTERNATE_OBJECT_DIRECTORIES`
    set to the repository's `objects`; for codex both are also in
    `shell_environment_policy.set`, so the commands the model runs see them.
-   New commits, trees and blobs land only there. The directory outlives the
+   New commits, trees and blobs land only there, as loose objects and
+   nothing else: every command also gets git configuration that turns off
+   automatic gc, maintenance and repacking and the commit graph, reverse
+   index and multi-pack index (`gc.auto=0`, `maintenance.auto=false`,
+   `gc.autoDetach=false`, `core.commitGraph=false`,
+   `gc.writeCommitGraph=false`, `fetch.writeCommitGraph=false`,
+   `pack.writeReverseIndex=false`, `core.multiPackIndex=false`), through
+   `GIT_CONFIG_COUNT` and its keys in the environment and in codex's
+   `shell_environment_policy.set`; the git shim drops any other
+   configuration from the environment and imposes exactly this set, and the
+   client removes partial `tmp_*` files from the store when the model has
+   exited. The directory outlives the
    client and is named in the result file as `objects_dir`: the broker reads
    the run's commits with the same two variables, then deletes it. Until it
    has, `refs/heads/adopt/<pr>` names a commit the repository alone cannot
@@ -121,7 +132,7 @@ orchestrator and again by the client, and carries no free text:
      the one
      branch (`refs/heads/adopt/<pr>`, its `.lock` and its reflog, each by
      name, so another adoption's `adopt/<n>` cannot be moved or created), and
-     a private temporary directory, with the
+     a private scratch directory, with the
      four pointer files read-only again inside that set; no network for the
      commands it runs), `approval_policy="never"`,
      `project_doc_max_bytes=0`, an allow-list of variables for commands, and
@@ -159,9 +170,11 @@ orchestrator and again by the client, and carries no free text:
    started a session of its own and left both directories is not found, and
    a process someone else starts in the worktree while a run is in flight
    does qualify.
-8. Records the outcome, then removes its private directory (read-only trees
-   a build tool left there are opened up first, and a failure to remove it
-   changes nothing), and writes `ADOPT_RESULT_FILE` atomically.
+8. Records the outcome, then removes its shim and private directories
+   (read-only trees a build tool left there are opened up first, and a
+   failure to remove them changes nothing), and writes `ADOPT_RESULT_FILE`
+   atomically. What is left in the run directory is the facts file, the
+   result file and the object store.
 
 ## The result file
 
@@ -219,7 +232,12 @@ The permission profile starts from nothing readable (`":root" = "deny"`)
 plus codex's own minimal runtime set (`":minimal"`), and grants reads by
 name. `HOME` must be set and be this user's home directory as the account
 database has it, or the run is refused: the set below and the denials under
-it are built from it.
+it are built from it. `CODEX_HOME`, when set, must be absolute; the child is
+given that value, or `.codex` under the checked home directory.
+
+The run's shims (`bin`) and private scratch (`work`, with `TMPDIR` inside
+it) are created beside the result file, in `<state>/runs/<run>/`, never
+under a temporary directory, and removed at exit.
 
 | Readable | Why |
 |---|---|
@@ -230,13 +248,18 @@ it are built from it.
 | `/dev` | devices (`/dev/null`, `/dev/urandom`) |
 | the directory the codex binary is invoked from, and its real one | codex's sandbox helper re-executes the binary |
 | each `PATH` directory outside the home directory | so the commands `PATH` names can be found |
-| the installation of `python3`, `python`, `node`, `npm`, `mix`, `elixir`, `erl`, `make` as `PATH` resolves each, and of the real `git` (the program's directory and, when that is a `bin`, the tree above it) | the interpreter and toolchain the repository's tests run under, wherever they were installed; this is the only way a path under the home directory (a version manager's tree) becomes readable |
+| the installation of `python3`, `python`, `node`, `npm`, `mix`, `elixir`, `erl`, `make` as `PATH` resolves each, and of codex, the real `git` and the interpreter the git shim runs under (the directory the program was found in, its real directory and, when that is a `bin`, the tree above it) | the interpreter and toolchain the repository's tests run under, wherever they were installed; this is the only way a path under the home directory (a version manager's tree) becomes readable |
 | the repository's git directory | the base branch's objects and refs, read-only apart from the three branch files |
 | `ADOPT_FACTS_FILE` and the brief | the run's inputs |
-| what the run may write (the worktree, its git directory, the run's object store, its private directory) | |
+| the run's shim directory | the `git`, `gh` and runner shims; read-only |
+| what the run may write (the worktree, its git directory, the run's object store, its private scratch directory) | |
 
-Never granted: the home directory, a parent of it, or any directory that
-holds one of the denied entries below, whatever put it on `PATH`. So the
+Never granted: the home directory or a parent of it. Nothing is left out
+quietly to keep it so. A program reached through a link under the home
+directory, or one whose installation is the home directory or holds it, is
+a refusal; a program really installed under the home directory (a version
+manager's tree) is granted by exactly that tree. `PATH` directories under
+the home directory that hold none of these programs are not granted. So the
 rest of the home directory is unreadable: other repositories and worktrees,
 `~/.local/state` (the orchestrator's node cookie is under it) apart from the
 facts file and the run's object store, `~/.config`, `~/.codex`, `~/.claude`,
@@ -255,10 +278,19 @@ grant, so a mistake in the read set cannot expose them: `~/.ssh`, `~/.gnupg`,
 `~/Library/Application Support`, `~/Library/Cookies` (each as written, under
 the home directory's real path, and where it resolves through symlinks), the
 system credential files named above, and the shared temporary directories
-(`/tmp`, `/var/tmp`). A denial that would swallow something the run must
-reach is left out and that path is then unreadable only by not being
-granted; `~/.local/state` is not denied whole for that reason, since the
-dispatcher's state directory is usually under it.
+(`/tmp`, `/var/tmp`). There are no exceptions to these. Before anything is
+created, the client resolves what the run needs (the worktree and its git
+directory, the repository, the facts file, the brief, the run directory,
+and afterwards every path it is about to grant) and every denied entry, and
+refuses the run when one is under the other by either spelling: `needed
+path under a denied directory: <which> is under <entry>`. A state directory
+under `~/.local/state/unitares`, `~/.config` or `/tmp` is refused that way.
+`~/.local/state` is not denied whole, because the dispatcher's state
+directory (`~/.local/state/cirwel/pr-adopt` as deployed) is under it; the
+rest of it is unreadable by not being granted.
+
+Every environment the client does not recognise ends the same way: exit 2
+and an `error` result with a one-line reason, before the model is started.
 
 The `codex sandbox` probe that precedes every run uses the same overrides
 and the child's own scrubbed environment.

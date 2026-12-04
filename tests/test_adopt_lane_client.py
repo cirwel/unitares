@@ -84,6 +84,12 @@ if behavior.get("dirty"):
     open("left-behind.txt", "w").write("x\\n")
 if behavior.get("detach"):
     git("checkout", "--detach")
+if behavior.get("stray_objects"):
+    store = os.environ["GIT_OBJECT_DIRECTORY"]
+    os.makedirs(os.path.join(store, "ab"), exist_ok=True)
+    os.makedirs(os.path.join(store, "pack"), exist_ok=True)
+    for name in ("tmp_obj_Xy12", "ab/tmp_obj_Zz34", "pack/tmp_pack_Qq56"):
+        open(os.path.join(store, name), "w").write("partial")
 if behavior.get("delete_branch"):
     subprocess.run([REAL_GIT, "update-ref", "-d",
                     "refs/heads/adopt/12"], capture_output=True)
@@ -156,11 +162,13 @@ class Lane:
     """A prepared adoption: a repository, the worktree on adopt/12, the
     dispatcher's run directory and the stand-in CLIs."""
 
-    def __init__(self, tmp: Path) -> None:
+    def __init__(self, tmp: Path, state: str | None = None) -> None:
         tmp = Path(os.path.realpath(tmp))
         self.tmp = tmp
-        self.bin = tmp / "bin"
-        self.bin.mkdir()
+        # Under a prefix of its own: reading the CLI's installation must not
+        # take in the stand-in home directory beside it.
+        self.bin = tmp / "stub" / "bin"
+        self.bin.mkdir(parents=True)
         (self.bin / "cli").write_text(f"#!{sys.executable}\n{STUB}")
         (self.bin / "cli").chmod(0o700)
         self.behave()
@@ -181,7 +189,9 @@ class Lane:
         self.dir = self.root / "repo-adopt-12"
         _sh("git", "worktree", "add", "-q", str(self.dir), "-b", "adopt/12", cwd=self.main)
         self.start = _sh("git", "rev-parse", "HEAD", cwd=self.dir)
-        self.state = tmp / "state" / "pr-adopt"
+        # ``state``: where under the stand-in home the dispatcher keeps its
+        # state; by default outside it.
+        self.state = self.home / state if state else tmp / "state" / "pr-adopt"
         self.run_dir = self.state / "runs" / "run-1"
         self.run_dir.mkdir(parents=True)
         self.facts = self.run_dir / "facts.json"
@@ -228,9 +238,37 @@ def lane(tmp_path: Path, monkeypatch) -> Lane:
     monkeypatch.setattr(client._sibling("codex_app_server_client"), "admin_config_conflict",
                         lambda paths=None: None)
     made = Lane(tmp_path)
+    _stand_ins(made, monkeypatch)
+    return made
+
+
+def _stand_ins(made: Lane, monkeypatch) -> None:
     # The stand-in home is this user's home as far as the client can tell.
     monkeypatch.setattr(client, "passwd_home", lambda: str(made.home))
-    return made
+    # A stand-in for the shared temporary directories too: on Linux the test
+    # directories themselves are under /tmp.
+    monkeypatch.setattr(client, "shared_temp_roots", lambda: [str(made.tmp / "shared-tmp")])
+
+
+@pytest.fixture
+def process_lane(tmp_path: Path):
+    """A lane for the tests that start the client as a process of its own,
+    where no stand-in reaches: the real home directory, and a directory that
+    is not under a shared temporary one (the test directory is, on Linux)."""
+    base = Path(os.path.realpath(tmp_path))
+    shared = [os.path.realpath(root) for root in client.shared_temp_roots()]
+    borrowed = None
+    if any(str(base).startswith(root + os.sep) for root in shared):
+        borrowed = CLIENT.parents[3] / ".pytest_cache" / f"adopt-lane-{os.getpid()}-{time.time_ns()}"
+        borrowed.mkdir(parents=True)
+        base = borrowed
+    made = Lane(base)
+    made.home = Path(os.path.realpath(os.path.expanduser("~")))
+    try:
+        yield made
+    finally:
+        if borrowed:
+            client.remove_tree(str(borrowed))
 
 
 # One backend. There is no agy lane (test_the_agy_backend_is_refused).
@@ -501,7 +539,8 @@ def test_codex_runs_in_the_worktree_under_a_write_confined_profile(lane):
         assert f'"{pointer}"="read"' in table
         assert table.index(f'"{pointer}"="read"') > table.index(f'"{lane.dir}"="write"')
     assert [path for path in writable if path.startswith(str(lane.state))] == [
-        str(lane.run_dir / "objects")]
+        str(lane.run_dir / "objects"), str(lane.run_dir / "work")]
+    assert f'"{lane.run_dir}/bin"="read"' in table and str(lane.result) not in table
     for entry in client.DENIED_READS:
         assert f'"{lane.home}/{entry}"="deny"' in table
     for entry in (".ssh", ".config", ".codex", ".claude", ".aws", ".gnupg", "Library/Keychains",
@@ -531,7 +570,7 @@ def test_a_configured_effort_that_is_not_a_plain_word_is_not_passed_on(lane):
     (lane.home / ".codex").mkdir()
     (lane.home / ".codex" / "config.toml").write_text(
         'model = "gpt-9-test"\nmodel_reasoning_effort = "hi.gh"\n')
-    assert client.codex_model(lane.environ(), str(lane.home)) == ("gpt-9-test", None)
+    assert client.codex_model(str(lane.home / ".codex")) == ("gpt-9-test", None)
     lane.behave(final="ADOPT_RESULT: stopped attempts=0: nothing")
     lane.run()
     assert not any("model_reasoning_effort" in arg for arg in lane.report()["argv"])
@@ -600,67 +639,100 @@ def test_a_deadline_that_is_not_a_positive_finite_number_is_refused(lane, value)
     assert not (lane.bin / "report.json").exists()
 
 
-def test_credential_denials_cover_the_literal_path_and_where_it_really_is(tmp_path):
+def test_credential_denials_cover_every_spelling_with_no_exceptions(tmp_path, monkeypatch):
     tmp = Path(os.path.realpath(tmp_path))
     real_home, dotfiles = tmp / "real-home", tmp / "dotfiles"
     (dotfiles / "config" / "gh").mkdir(parents=True)
-    (dotfiles / "ssh").mkdir()
+    (dotfiles / "keys").mkdir()
     real_home.mkdir()
     (real_home / ".config").symlink_to(dotfiles / "config")  # a symlinked entry
-    (real_home / ".ssh").symlink_to(dotfiles / "ssh")
+    (real_home / ".gnupg").symlink_to(dotfiles / "keys")
     home = tmp / "home-link"
     home.symlink_to(real_home)                               # a symlinked home
-    denied = client.denied_reads(str(home), [])
+    monkeypatch.setattr(client, "shared_temp_roots", lambda: ["/shared-a", "/shared-b"])
+    denied = client.denied_reads(str(home))
     for path in (home / ".config", real_home / ".config", dotfiles / "config",
-                 home / ".ssh", real_home / ".ssh", dotfiles / "ssh",
-                 real_home / ".aws", real_home / ".codex", real_home / "Library" / "Keychains"):
+                 home / ".gnupg", real_home / ".gnupg", dotfiles / "keys",
+                 real_home / ".aws", real_home / ".codex", real_home / "Library" / "Keychains",
+                 "/shared-a", "/shared-b", *client.DENIED_SYSTEM_READS):
         assert str(path) in denied, path
     assert len(denied) == len(set(denied))
-    for shared in ("/tmp", "/private/tmp"):
-        assert (shared in denied) == os.path.isdir(shared)
-    assert "/private/etc/ssh" in denied
-    # A denial outranks every grant beneath it, so one that would swallow
-    # something the run must reach is left to the default (nothing is
-    # readable unless granted).
-    needed = str(real_home / ".config" / "tool" / "runs" / "objects")
-    kept = client.denied_reads(str(home), [needed])
-    assert str(real_home / ".config") not in kept and str(real_home / ".ssh") in kept
+    # Reaching a needed path through any spelling of a denied one is caught.
+    for needed in (home / ".config" / "tool" / "runs", real_home / ".config" / "x",
+                   dotfiles / "config" / "x", dotfiles / "keys", "/shared-a/run/work"):
+        with pytest.raises(client.Refusal, match="needed path under a denied directory"):
+            client.require_reachable({"the state directory": str(needed)}, denied)
+    client.require_reachable({"a": str(real_home / ".local" / "state" / "cirwel" / "pr-adopt"),
+                              "b": str(tmp / "elsewhere"), "c": "/etc"}, denied)
 
 
-def _table(readable, home, state="/nonexistent/state"):
-    return {"home": home, "cli": "/opt/tools/bin/codex", "directory": "/wt/r-adopt-1",
-            "common_dir": "/repos/r/.git", "facts": f"{state}/runs/a/facts.json",
-            "brief": "/deploy/docs/brief.md", "path": readable}
+def _programs(directory: Path, *names: str) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        (directory / name).write_text("#!/bin/sh\n")
+        (directory / name).chmod(0o700)
+
+
+def _read_set(home: Path, path: list[Path], **extra):
+    return client.readable_paths(
+        home=str(home), path=os.pathsep.join(str(entry) for entry in path),
+        programs={"codex": "/opt/tools/bin/codex", **extra}, common_dir="/repos/r/.git",
+        facts="/state/runs/a/facts.json", brief_path="/deploy/docs/brief.md",
+        shim_dir="/state/runs/a/bin")
 
 
 def test_the_read_set_is_named_paths_and_never_the_home_directory(tmp_path):
     tmp = Path(os.path.realpath(tmp_path))
     home = tmp / "home"
-    for made in (home / ".local" / "bin", home / ".claude" / "bin", home / "tools" / "py" / "bin",
-                 tmp / "opt" / "bin"):
-        made.mkdir(parents=True)
-    (home / "tools" / "py" / "bin" / "python3").write_text("#!/bin/sh\n")
-    (home / "tools" / "py" / "bin" / "python3").chmod(0o700)
-    path = os.pathsep.join(str(p) for p in (
-        home / ".local" / "bin", home / ".claude" / "bin", home / "tools" / "py" / "bin",
-        tmp / "opt" / "bin", home, "relative", tmp / "missing"))
-    readable = client.readable_paths(
-        home=str(home), path=path, cli="/opt/tools/bin/codex", common_dir="/repos/r/.git",
-        facts="/state/runs/a/facts.json", brief_path="/deploy/docs/brief.md")
+    (home / ".local" / "bin").mkdir(parents=True)
+    _programs(home / "tools" / "py" / "bin", "python3")   # a version manager's tree
+    _programs(tmp / "opt" / "bin", "node")
+    readable = _read_set(home, [home / ".local" / "bin", home / "tools" / "py" / "bin",
+                                tmp / "opt" / "bin", home, Path("relative"), tmp / "missing"])
     for needed in ("/repos/r/.git", "/state/runs/a/facts.json", "/deploy/docs/brief.md",
-                   "/opt/tools/bin", str(tmp / "opt" / "bin"),
-                   # A toolchain that lives under the home directory: its own
-                   # tree, by name.
-                   str(home / "tools" / "py")):
+                   "/state/runs/a/bin", "/opt/tools/bin", str(tmp / "opt" / "bin"),
+                   str(home / "tools" / "py" / "bin"), str(home / "tools" / "py")):
         assert needed in readable, needed
     for root in client.SYSTEM_READ_ROOTS:
         assert (root in readable) == os.path.isdir(root)
     for refused in (str(home), str(home.parent), "/", str(home / ".local"),
                     str(home / ".local" / "bin"),  # on PATH, but no toolchain resolves there
-                    str(home / ".claude" / "bin"), str(home / ".claude"), "relative",
-                    str(tmp / "missing"), "/state", "/state/runs", "/repos/r", "/repos"):
+                    "relative", str(tmp / "missing"), "/state", "/state/runs", "/repos/r"):
         assert refused not in readable, refused
     assert not [p for p in readable if str(home).startswith(p.rstrip("/") + "/") or p == str(home)]
+
+
+def test_the_shims_interpreter_is_readable(tmp_path):
+    tmp = Path(os.path.realpath(tmp_path))
+    (tmp / "home").mkdir()
+    real = os.path.realpath(sys.executable)
+    readable = _read_set(tmp / "home", [], **{"the shim's interpreter": sys.executable})
+    assert os.path.dirname(real) in readable
+
+
+def test_a_toolchain_reached_through_a_link_under_the_home_directory_is_refused(tmp_path):
+    tmp = Path(os.path.realpath(tmp_path))
+    home = tmp / "home"
+    _programs(tmp / "opt" / "real" / "bin", "python3")
+    (home / "bin").mkdir(parents=True)
+    (home / "bin" / "python3").symlink_to(tmp / "opt" / "real" / "bin" / "python3")
+    with pytest.raises(client.Refusal, match="link under the home directory.*python3"):
+        _read_set(home, [home / "bin"])
+    # The other way round is fine: a link outside it to an install outside it.
+    _programs(tmp / "cellar" / "node" / "bin", "node")
+    (tmp / "opt" / "links").mkdir()
+    (tmp / "opt" / "links" / "node").symlink_to(tmp / "cellar" / "node" / "bin" / "node")
+    readable = _read_set(home, [tmp / "opt" / "links"])
+    assert str(tmp / "opt" / "links") in readable and str(tmp / "cellar" / "node") in readable
+
+
+def test_a_toolchain_installed_at_the_top_of_the_home_directory_is_refused(tmp_path):
+    home = Path(os.path.realpath(tmp_path)) / "home"
+    _programs(home / "bin", "make")
+    with pytest.raises(client.Refusal, match="reading make .*would make the home directory readable"):
+        _read_set(home, [home / "bin"])
+    with pytest.raises(client.Refusal, match="the shim's interpreter"):
+        _read_set(home, [], **{"the shim's interpreter": str(home / "bin" / "make")})
 
 
 def test_a_missing_or_foreign_home_is_refused(lane):
@@ -680,14 +752,140 @@ def test_a_missing_or_foreign_home_is_refused(lane):
     assert client.home_dir({"HOME": str(link)}) == str(lane.home)
 
 
-def test_the_codex_configuration_is_never_looked_for_at_a_relative_path(lane, monkeypatch):
-    seen = []
-    council = client._sibling("council_lane_client")
-    monkeypatch.setattr(council, "codex_user_model", lambda home: seen.append(home) or (None, None))
-    client.codex_model({"CODEX_HOME": ""}, str(lane.home))
-    client.codex_model({"CODEX_HOME": "relative"}, str(lane.home))
-    client.codex_model({"CODEX_HOME": str(lane.tmp / "ch")}, str(lane.home))
-    assert seen == [str(lane.home / ".codex"), str(lane.home / ".codex"), str(lane.tmp / "ch")]
+def test_a_relative_codex_home_is_refused_and_the_child_gets_an_absolute_one(lane):
+    home = str(lane.home)
+    assert client.codex_home({}, home) == str(lane.home / ".codex")
+    assert client.codex_home({"CODEX_HOME": ""}, home) == str(lane.home / ".codex")
+    assert client.codex_home({"CODEX_HOME": str(lane.tmp / "ch")}, home) == str(lane.tmp / "ch")
+    with pytest.raises(client.Refusal, match="CODEX_HOME"):
+        client.codex_home({"CODEX_HOME": "relative/codex"}, home)
+    code, result, _ = lane.run(CODEX_HOME="relative/codex")
+    assert code == client.EXIT_BAD_INPUT and "CODEX_HOME" in result["reason"]
+    assert not (lane.bin / "report.json").exists()
+    lane.behave(final="ADOPT_RESULT: stopped attempts=0: nothing")
+    lane.run()
+    assert lane.report()["env"]["CODEX_HOME"] == str(lane.home / ".codex")
+
+
+# ---------- where the run's directories may be ----------
+
+def test_the_deployed_layout_under_local_state_is_accepted(tmp_path, monkeypatch):
+    made = Lane(tmp_path, state=".local/state/cirwel/pr-adopt")
+    _stand_ins(made, monkeypatch)
+    monkeypatch.setattr(client._sibling("codex_app_server_client"), "admin_config_conflict",
+                        lambda paths=None: None)
+    made.behave(commit=True, final="ADOPT_RESULT: fixed attempts=1: fixed it")
+    code, result, err = made.run()
+    assert (code, result["status"]) == (0, "fixed"), err
+    table = next(arg for arg in made.report()["argv"] if ".filesystem=" in arg)
+    # Unconditional: every denial is there, the shared temporary one included.
+    for denied in client.denied_reads(str(made.home)):
+        assert f'"{denied}"="deny"' in table
+    assert f'"{made.tmp}/shared-tmp"="deny"' in table
+    assert f'"{made.home}/.local/state/unitares"="deny"' in table
+
+
+@pytest.mark.parametrize("state, which", [
+    (".local/state/unitares/pr-adopt", ".local/state/unitares"),
+    (".config/cirwel/pr-adopt", ".config"),
+])
+def test_a_state_directory_under_a_denied_one_is_refused(tmp_path, monkeypatch, state, which):
+    made = Lane(tmp_path, state=state)
+    _stand_ins(made, monkeypatch)
+    code, result, _ = made.run()
+    assert code == client.EXIT_BAD_INPUT and result["status"] == "error"
+    assert "needed path under a denied directory" in result["reason"] and which in result["reason"]
+    assert not (made.bin / "report.json").exists()
+    assert sorted(path.name for path in made.run_dir.iterdir()) == ["facts.json", "result.json"]
+
+
+def test_a_run_under_a_shared_temporary_directory_is_refused(lane, monkeypatch):
+    monkeypatch.setattr(client, "shared_temp_roots", lambda: [str(lane.tmp)])
+    code, result, _ = lane.run()
+    assert code == client.EXIT_BAD_INPUT
+    assert "needed path under a denied directory" in result["reason"]
+    assert not (lane.bin / "report.json").exists()
+
+
+def test_a_brief_under_a_denied_directory_is_refused(lane):
+    hidden = lane.home / ".config" / "brief.md"
+    hidden.parent.mkdir()
+    hidden.write_text(BRIEF)
+    hidden.chmod(0o600)
+    code, result, _ = lane.run(ADOPT_BRIEF=str(hidden))
+    assert code == client.EXIT_BAD_INPUT
+    assert "needed path under a denied directory" in result["reason"]
+    assert "the brief" in result["reason"]
+
+
+def test_work_and_bin_in_the_run_directory_are_the_clients_alone(lane):
+    for name in ("work", "bin"):
+        lane.result.unlink(missing_ok=True)
+        code, result, err = lane.run(ADOPT_RESULT_FILE=str(lane.run_dir / name))
+        assert code == client.EXIT_BAD_INPUT and result is None and name in err
+        (lane.run_dir / name).mkdir()
+        (lane.run_dir / name / "left").write_text("x")
+        code, result, _ = lane.run()
+        assert code == client.EXIT_BAD_INPUT and "not empty" in result["reason"]
+        client.remove_tree(str(lane.run_dir / name))
+        client.remove_tree(str(lane.run_dir / "objects"))
+
+
+# ---------- git writes nothing but loose objects to the run's store ----------
+
+QUIET_GIT = {"gc.auto": "0", "maintenance.auto": "false", "gc.autoDetach": "false",
+             "core.commitGraph": "false", "gc.writeCommitGraph": "false",
+             "fetch.writeCommitGraph": "false", "pack.writeReverseIndex": "false",
+             "core.multiPackIndex": "false"}
+
+
+def _config_from(env: dict) -> dict:
+    return {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"]
+            for i in range(int(env["GIT_CONFIG_COUNT"]))}
+
+
+def test_the_childs_git_is_told_not_to_gc_repack_or_write_auxiliary_files(lane):
+    assert dict(client.GIT_QUIET_CONFIG) == QUIET_GIT
+    lane.behave(final="ADOPT_RESULT: stopped attempts=0: nothing")
+    lane.run()
+    report = lane.report()
+    assert _config_from(report["env"]) == QUIET_GIT
+    overrides = [report["argv"][i + 1] for i, arg in enumerate(report["argv"]) if arg == "-c"]
+    policy = {o.split("=", 1)[0].rsplit(".", 1)[1]: json.loads(o.split("=", 1)[1])
+              for o in overrides if o.startswith("shell_environment_policy.set.GIT_CONFIG_")}
+    assert _config_from(policy) == QUIET_GIT
+    include = json.loads(next(o for o in overrides if o.startswith(
+        "shell_environment_policy.include_only=")).split("=", 1)[1])
+    assert set(policy) <= set(include)
+
+
+def test_the_shim_imposes_exactly_that_configuration_whatever_the_environment_says(lane, tmp_path):
+    shim_dir = tmp_path / "shims"
+    shim_dir.mkdir()
+    client.write_shims(str(shim_dir), client.find_git(lane.environ()))
+    bare = ["/usr/bin/env", "-i", f"PATH={shim_dir}:/usr/bin:/bin", f"HOME={lane.home}",
+            "GIT_CONFIG_GLOBAL=/dev/null"]
+    hostile = ["GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_0=gc.auto", "GIT_CONFIG_VALUE_0=1",
+               "GIT_CONFIG_KEY_1=alias.p", "GIT_CONFIG_VALUE_1=push"]
+    for extra in ([], hostile):
+        for key, value in QUIET_GIT.items():
+            got = subprocess.run([*bare, *extra, "git", "config", "--get", key], cwd=lane.dir,
+                                 capture_output=True, text=True)
+            assert got.stdout.strip() == value, (key, extra)
+        alias = subprocess.run([*bare, *extra, "git", "config", "--get", "alias.p"], cwd=lane.dir,
+                               capture_output=True, text=True)
+        assert alias.returncode != 0
+
+
+def test_partial_objects_left_in_the_store_are_removed(lane):
+    lane.behave(commit=True, stray_objects=True, final="ADOPT_RESULT: fixed attempts=1: fixed it")
+    code, result, _ = lane.run()
+    assert (code, result["status"]) == (0, "fixed")
+    store = lane.run_dir / "objects"
+    names = [path.name for path in store.rglob("*") if path.is_file()]
+    assert names and not [name for name in names if name.startswith("tmp_")]
+    end = result["end_head"]
+    assert (store / end[:2] / end[2:]).is_file()
 
 
 def test_the_confinement_probe_runs_with_the_childs_scrubbed_environment(lane, monkeypatch):
@@ -712,7 +910,7 @@ def test_scrub_removes_credentials_and_github_paths():
         "ANTHROPIC_API_KEY": "x", "OPENAI_API_KEY": "x", "GEMINI_API_KEY": "x",
         "GOOGLE_APPLICATION_CREDENTIALS": "x", "SSH_AUTH_SOCK": "x", "GIT_ASKPASS": "x",
         "GIT_SSH_COMMAND": "x", "LEASE_PLANE_BEARER_TOKEN": "x", "SOME_SERVICE_SECRET": "x",
-        "db_password": "x", "gh_token": "x", "GIT_CONFIG_COUNT": "1",
+        "db_password": "x", "gh_token": "x",
         "XDG_RUNTIME_DIR": "/run/user/501",
     }
     assert client.scrub(env) == {"PATH": "/bin", "HOME": "/h", "LANG": "C", "TMPDIR": "/t",
@@ -735,9 +933,11 @@ def test_the_child_sees_no_credential_and_gits_own_configuration_only(lane, back
     assert env["GIT_TERMINAL_PROMPT"] == "0"
     assert env["GIT_AUTHOR_NAME"] == env["GIT_COMMITTER_NAME"] == "Operator Name"
     assert env["GIT_AUTHOR_EMAIL"] == "operator@example.invalid"
+    # The shims and the private directory sit in the run directory, never
+    # under a temporary directory, and are gone afterwards.
     first = env["PATH"].split(os.pathsep)[0]
-    assert first not in os.environ["PATH"].split(os.pathsep)
-    assert Path(env["TMPDIR"]).parent.name == "work" and not os.path.exists(first)
+    assert first == str(lane.run_dir / "bin") and env["TMPDIR"] == str(lane.run_dir / "work" / "tmp")
+    assert not os.path.exists(first) and not (lane.run_dir / "work").exists()
     assert "CODEX_HOME" in env and "ADOPT_LANE_REAL_GIT" not in env
 
 
@@ -1008,8 +1208,8 @@ def test_cleanup_of_a_read_only_tree_does_not_discard_the_result(lane, backend):
     code, result, err = lane.run(backend)
     assert (code, result["status"]) == (0, "fixed"), err
     assert result["end_head"] == lane.head() != lane.start
-    private_root = Path(lane.report()["env"]["TMPDIR"]).parents[1]
-    assert private_root.name.startswith("unitares-adopt-lane-") and not private_root.exists()
+    assert sorted(path.name for path in lane.run_dir.iterdir()) == ["facts.json", "objects",
+                                                                    "result.json"]
 
 
 @BACKENDS
@@ -1024,8 +1224,7 @@ def test_an_exception_after_a_commit_still_records_where_the_branch_is(lane, bac
     assert code == client.EXIT_ERROR
     assert result["status"] == "error" and result["reason"] == "client exception: RuntimeError"
     assert result["start_head"] == lane.start and result["end_head"] == lane.head() != lane.start
-    private_root = Path(lane.report()["env"]["TMPDIR"]).parents[1]
-    assert not private_root.exists()
+    assert not (lane.run_dir / "work").exists() and not (lane.run_dir / "bin").exists()
 
 
 @BACKENDS
@@ -1194,10 +1393,11 @@ def test_a_cli_that_cannot_start_writes_an_error_result(lane):
 
 @needs_no_admin_codex_config
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
-def test_a_signal_after_a_commit_records_the_moved_head(lane, sig):
+def test_a_signal_after_a_commit_records_the_moved_head(process_lane, sig):
+    lane = process_lane
     # The stand-in commits, then is still running when the signal arrives.
     lane.behave(commit=True, sleep=60, final="ADOPT_RESULT: fixed attempts=1: late")
-    proc = subprocess.Popen([sys.executable, "-I", str(CLIENT)], env=lane.environ(HOME=os.path.expanduser("~")),
+    proc = subprocess.Popen([sys.executable, "-I", str(CLIENT)], env=lane.environ(),
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     deadline = time.monotonic() + 30
     while not (lane.bin / "report.json").exists() and time.monotonic() < deadline:
@@ -1211,13 +1411,14 @@ def test_a_signal_after_a_commit_records_the_moved_head(lane, sig):
                                 else "the client was interrupted")
     assert result["start_head"] == lane.start
     assert result["end_head"] == lane.head() != lane.start
-    assert not Path(lane.report()["env"]["TMPDIR"]).parents[1].exists()
+    assert not (lane.run_dir / "work").exists() and not (lane.run_dir / "bin").exists()
 
 
 @needs_no_admin_codex_config
-def test_sigterm_stops_the_cli_and_writes_the_result(lane):
+def test_sigterm_stops_the_cli_and_writes_the_result(process_lane):
+    lane = process_lane
     lane.behave(sleep=60, final="ADOPT_RESULT: fixed attempts=1: late")
-    proc = subprocess.Popen([sys.executable, "-I", str(CLIENT)], env=lane.environ(HOME=os.path.expanduser("~")),
+    proc = subprocess.Popen([sys.executable, "-I", str(CLIENT)], env=lane.environ(),
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     deadline = time.monotonic() + 30
     while not (lane.bin / "report.json").exists() and time.monotonic() < deadline:
@@ -1231,9 +1432,10 @@ def test_sigterm_stops_the_cli_and_writes_the_result(lane):
 
 
 @needs_no_admin_codex_config
-def test_the_client_runs_isolated_as_the_profile_starts_it(lane):
+def test_the_client_runs_isolated_as_the_profile_starts_it(process_lane):
+    lane = process_lane
     lane.behave(commit=True, final="ADOPT_RESULT: fixed attempts=0: merged the base")
-    proc = subprocess.run([sys.executable, "-I", str(CLIENT)], env=lane.environ(HOME=os.path.expanduser("~")),
+    proc = subprocess.run([sys.executable, "-I", str(CLIENT)], env=lane.environ(),
                           capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stderr
     assert json.loads(lane.result.read_text())["status"] == "fixed"
