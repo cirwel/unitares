@@ -133,7 +133,9 @@ Stop, without committing a fix, when any of these is true:
 - The fix would need a file you may not edit (see below), or would be a large
   change rather than a small one.
 - The fix or its tests cannot be done without something outside the
-  repository that you cannot read.
+  repository that you cannot read, or need a tool that is not installed or
+  cannot be run here. Only tools installed in the system's own directories
+  are available; one that lives under the home directory is not.
 - What you find does not match the facts file, for example the branch is not
   where it should be or the named check does not exist.
 

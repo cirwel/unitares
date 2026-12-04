@@ -24,15 +24,16 @@ What the client does:
   ``<state>/runs/<name>``; a ``repo/`` that is not a standalone repository
   on the branch ``work`` with a clean tree, no remotes and exactly one
   alternate, a directory under ``<state>/mirrors/``; a base ref that does not
-  resolve; a ``HOME`` that is not this user's; a needed path under a denied
-  directory; a toolchain it cannot make readable without the home directory.
+  resolve; a ``HOME`` that is not this user's or a ``CODEX_HOME`` outside
+  it; a needed path under a denied directory; a codex, git or python that is
+  not installed under a system directory.
 * **Gives the model only the fixed brief**, followed by the validated values
   and the path of the facts file, whose CI log tails are untrusted data.
 * **Confines the run** with a codex permission profile: write only in
-  ``repo/`` and ``work/``; read only what is granted by name (the system's
-  programs, the toolchain ``PATH`` resolves, the mirror's ``objects``, the
-  facts file, the brief, the shims); the home directory unreadable; no
-  network for commands. It refuses to start unless ``codex sandbox`` shows
+  ``repo/`` and ``work/``; read only a fixed list of system directories,
+  the mirror's ``objects``, the facts file and the shims; nothing under the
+  home directory but those; no network for commands. A tool installed under
+  the home directory is not there for the run. It refuses to start unless ``codex sandbox`` shows
   the profile is enforced.
 * **Strips the environment** to an allowlist, less anything
   credential-shaped, and gives git a fixed configuration: its own repository
@@ -58,9 +59,11 @@ ignores project instruction files but still sees the repository's skills, so
 a pull request can steer its adopter. None of this is what keeps a bad change
 off GitHub: the broker's checks on the bundle are.
 
-Exit statuses: 0 when the model reported a result, 1 for a run that ended in
-``error``, 2 for a refused request, 75 for ``rate_limited``, 124 at the
-client's deadline, 127 for a missing CLI. Stdlib only.
+Exit statuses: 0 when the model reported a result; 2 for a run refused before
+the model started (with an ``error`` result, except when the run directory
+itself is not valid and there is nowhere to write one); 1 for a run that
+started and ended in ``error``; 75 for ``rate_limited``; 124 at the client's
+deadline. Stdlib only.
 """
 
 from __future__ import annotations
@@ -111,7 +114,6 @@ EXIT_ERROR = 1
 EXIT_BAD_INPUT = 2
 EXIT_RATE_LIMITED = 75
 EXIT_DEADLINE = 124
-EXIT_NO_CLI = 127
 
 #: The profile's max_runtime_ms is 1_800_000; the client stops the CLI first
 #: so the result file is written before the orchestrator's kill.
@@ -162,19 +164,17 @@ DENIED_ENV_PREFIXES = (
 DENIED_ENV_MARKS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "API_KEY",
                     "PRIVATE_KEY", "BEARER")
 
-#: What commands need to run at all, granted when it exists here: the
-#: system's programs and libraries (``/usr``, ``/bin``, ``/sbin``, ``/lib``,
-#: ``/lib64``, ``/System``), installed frameworks and developer tools
-#: (``/Library``: the python.org interpreter and the command line tools live
-#: there), the Homebrew tree (git, the Erlang and Elixir toolchain, node),
-#: system configuration (``/etc``, ``/private/etc``: resolver, certificates,
-#: time zone; its credential files are denied below) and devices (``/dev``).
-#: Nothing under a home directory.
+#: The whole of what a run may read outside its own directory and the
+#: mirror's objects, fixed: the system's programs and libraries (``/usr``,
+#: ``/bin``, ``/sbin``, ``/lib``, ``/lib64``, ``/System``), installed
+#: frameworks and developer tools (``/Library``), the Homebrew tree, system
+#: configuration (``/etc``, ``/private/etc``; its credential files are denied
+#: below) and devices (``/dev``). Nothing under a home directory, and nothing
+#: is added for any program: codex, git and the shim's python must be
+#: installed under these or the run is refused, and any other tool that is
+#: not simply is not there for the run.
 SYSTEM_READ_ROOTS = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/System", "/Library",
                      "/opt/homebrew", "/etc", "/private/etc", "/dev")
-#: Programs whose own installation is made readable when PATH resolves them
-#: to somewhere outside the roots above (a version manager's tree, say).
-TOOLCHAIN = ("python3", "python", "node", "npm", "mix", "elixir", "erl", "make")
 
 #: A second layer under the read set, which already leaves all of this
 #: unreadable by granting none of it: a denial outranks every grant, so a
@@ -213,7 +213,7 @@ FALLBACK_IDENTITY = ("adopt-lane", "adopt-lane@localhost.invalid")
 #: defined on the command line in any spelling (``-c alias.x=``, ``-calias.x=``,
 #: ``--config-env``), and one the configuration holds, looked up with the same
 #: global options the call passed, so ``-C`` and ``--git-dir`` name the
-#: repository asked about. Run by this interpreter in isolated mode. The real
+#: repository asked about. Run by a system python in isolated mode. The real
 #: git's path is written into the shim (``{real}``), never read from the
 #: environment, which the commands a model runs can change; so is the git
 #: configuration every call gets (``{quiet}``, ``GIT_QUIET_CONFIG``).
@@ -278,9 +278,8 @@ exit 3
 
 
 class Refusal(Exception):
-    def __init__(self, message: str, code: int = EXIT_BAD_INPUT) -> None:
-        super().__init__(message)
-        self.code = code
+    """The run does not start: exit 2 and, once the run directory is known,
+    an ``error`` result with this one-line reason."""
 
 
 class Terminated(BaseException):
@@ -296,7 +295,7 @@ def _sibling(name: str) -> ModuleType:
     path = Path(__file__).resolve().with_name(f"{name}.py")
     spec = importlib.util.spec_from_file_location(key, path)
     if spec is None or spec.loader is None:
-        raise Refusal(f"cannot load {path}", EXIT_NO_CLI)
+        raise Refusal(f"cannot load {path}")
     module = importlib.util.module_from_spec(spec)
     # Registered before it runs: a dataclass looks its module up there.
     sys.modules[key] = module
@@ -328,7 +327,7 @@ def cli(environ: dict[str, str]) -> str:
     if not path or not os.path.isabs(path):
         raise Refusal("ADOPT_CLI must be an absolute path")
     if not (os.path.isfile(path) and os.access(path, os.X_OK)):
-        raise Refusal(f"adopt CLI {path} is not an executable file", EXIT_NO_CLI)
+        raise Refusal(f"adopt CLI {path} is not an executable file")
     return path
 
 
@@ -398,12 +397,39 @@ def blocker(environ: dict[str, str]) -> str:
 
 # ---------- git ----------
 
-def find_git(environ: dict[str, str]) -> str:
-    for candidate in environ.get("PATH", "/usr/bin:/bin").split(os.pathsep):
-        git = os.path.join(candidate, "git")
-        if candidate and os.path.isfile(git) and os.access(git, os.X_OK):
-            return git
-    raise Refusal("no git on PATH", EXIT_NO_CLI)
+def under_system_root(path: str) -> bool:
+    """Whether ``path`` really is under one of ``SYSTEM_READ_ROOTS``."""
+    real = os.path.realpath(path)
+    return any(_within(real, os.path.realpath(root)) for root in SYSTEM_READ_ROOTS
+               if os.path.isdir(root))
+
+
+def require_system(label: str, program: str) -> None:
+    """Refuse a program the run cannot do without unless it is installed
+    under a system directory: nothing under the home directory is made
+    readable for it."""
+    if not under_system_root(program):
+        raise Refusal(f"{label} is not installed under a system directory ({program})")
+
+
+def system_path(path: str) -> list[str]:
+    """The ``PATH`` entries that are directories under a system directory, in
+    order: the whole ``PATH`` of the commands a run starts, after the shims."""
+    found: list[str] = []
+    for entry in path.split(os.pathsep):
+        if (os.path.isabs(entry) and os.path.isdir(entry) and under_system_root(entry)
+                and entry not in found):
+            found.append(entry)
+    return found
+
+
+def find_program(name: str, directories: list[str], label: str) -> str:
+    for directory in directories:
+        program = os.path.join(directory, name)
+        if os.path.isfile(program) and os.access(program, os.X_OK):
+            require_system(label, program)
+            return program
+    raise Refusal(f"no {name} in a system directory on PATH")
 
 
 def _git(git: str, directory: str, *args: str, environ: dict[str, str],
@@ -526,13 +552,14 @@ def home_dir(environ: dict[str, str]) -> str:
 
 def codex_home(environ: dict[str, str], home: str) -> str:
     """Where codex keeps its login and configuration: ``CODEX_HOME`` when it
-    is set, which must then be absolute, else ``.codex`` under the checked
-    home directory. The child is given this value and nothing relative."""
-    raw = environ.get("CODEX_HOME", "")
-    if not raw:
-        return os.path.join(home, ".codex")
-    if not os.path.isabs(raw):
-        raise Refusal("CODEX_HOME must be an absolute path")
+    is set, else ``.codex`` under the checked home directory. It must be
+    under that home directory, where nothing is readable to the run unless
+    granted (and this is denied by name besides): anywhere else it could sit
+    inside a directory the run may read."""
+    raw = environ.get("CODEX_HOME", "") or os.path.join(home, ".codex")
+    if (not os.path.isabs(raw) or not _within(os.path.realpath(raw), home)
+            or os.path.realpath(raw) == home):
+        raise Refusal("CODEX_HOME must be an absolute path under this user's home directory")
     return raw
 
 
@@ -580,68 +607,6 @@ def require_reachable(needed: dict[str, str], denied: list[str]) -> None:
                 raise Refusal(f"needed path under a denied directory: {label} is under {entry}")
 
 
-def readable_paths(*, home: str, path: str, programs: dict[str, str],
-                   extra: list[str]) -> list[str]:
-    """What a run may read beyond what it may write. Nothing is readable
-    unless it is here:
-
-    * ``SYSTEM_READ_ROOTS`` that exist, for programs to start at all;
-    * each ``PATH`` directory that exists outside the home directory;
-    * the installation of each of ``programs`` (codex, the real git, the
-      interpreter the git shim runs under) and of each ``TOOLCHAIN`` program
-      ``PATH`` resolves: the directory it was found in, its real directory
-      and, when that is a ``bin``, the tree above it;
-    * ``extra``: the mirror's ``objects`` directory, the facts file, the
-      brief and the shim directory.
-
-    The home directory is never readable, and nothing is left out quietly to
-    keep it so: a program reached through a link under the home directory, or
-    one whose installation is the home directory or holds it, is a refusal.
-    A program really installed under the home directory (a version manager's
-    tree) is granted by exactly that tree. ``PATH`` directories under the
-    home directory that hold none of these are not granted; no package cache
-    is."""
-    real_home = os.path.realpath(home)
-    found = [root for root in SYSTEM_READ_ROOTS if os.path.isdir(root)]
-
-    def add(candidate: str) -> None:
-        if candidate not in found:
-            found.append(candidate)
-
-    directories = [entry for entry in path.split(os.pathsep) if entry and os.path.isabs(entry)]
-    for entry in directories:
-        real = os.path.realpath(entry)
-        if os.path.isdir(real) and not any(
-                _within(a, real_home) or _within(real_home, a) for a in (entry, real)):
-            add(entry)
-            add(real)
-    resolved = dict(programs)
-    for name in TOOLCHAIN:
-        for entry in directories:
-            program = os.path.join(entry, name)
-            if os.path.isfile(program) and os.access(program, os.X_OK):
-                resolved.setdefault(name, program)
-                break
-    for label, program in resolved.items():
-        found_in = os.path.dirname(os.path.abspath(program))
-        real_dir = os.path.dirname(os.path.realpath(program))
-        if real_dir != found_in and any(
-                _within(spelling, real_home) for spelling in (found_in, os.path.realpath(found_in))):
-            raise Refusal(f"{label} is reached through a link under the home directory "
-                          f"({program})")
-        grants = [found_in, real_dir]
-        if os.path.basename(real_dir) == "bin":
-            grants.append(os.path.dirname(real_dir))
-        for grant in grants:
-            if _within(real_home, os.path.realpath(grant)):
-                raise Refusal(f"reading {label} ({program}) would make the home directory "
-                              "readable")
-            add(grant)
-    for entry in extra:
-        add(entry)
-    return found
-
-
 # ---------- the child's environment and PATH ----------
 
 def env_denied(name: str) -> bool:
@@ -672,22 +637,22 @@ def git_env(who: tuple[str, str], tmp: str) -> dict[str, str]:
 
 
 def child_env(environ: dict[str, str], *, shim_dir: str, codex: str,
-              who: tuple[str, str], tmp: str) -> dict[str, str]:
+              who: tuple[str, str], tmp: str, path: list[str]) -> dict[str, str]:
     env = scrub(_sibling("claude_cli_client").claude_env(environ))
     env["CODEX_HOME"] = codex
-    env["PATH"] = os.pathsep.join([shim_dir, env.get("PATH", "/usr/bin:/bin")])
+    env["PATH"] = os.pathsep.join([shim_dir, *path])
     env.update(git_env(who, tmp))
     return env
 
 
-def write_shims(directory: str, real_git: str) -> None:
+def write_shims(directory: str, real_git: str, python: str = sys.executable) -> None:
     for name in ("gh", "unitares-github"):
         shim = Path(directory, name)
         shim.write_text(REFUSE_SHIM.format(name=name), encoding="utf-8")
         shim.chmod(0o700)
     shim = Path(directory, "git")
     text = GIT_SHIM.replace("{real}", repr(real_git)).replace("{quiet}", repr(git_config_env()))
-    shim.write_text(f"#!{sys.executable} -I\n{text}", encoding="utf-8")
+    shim.write_text(f"#!{python} -I\n{text}", encoding="utf-8")
     shim.chmod(0o700)
 
 
@@ -1061,7 +1026,9 @@ def make_bundle(sandboxed: list[str], *, git: str, repo: str, start: str, base: 
     is there, else why not. Both the head the run started from and the base
     are excluded, by the commit ids read before the run (never by name: the
     model could move what a name means), so the bundle's prerequisites are at
-    most those two commits. The command runs inside the run's own sandbox
+    most those two commits; the branch is named in full and the revisions
+    end with ``--``, so a tag or a file of the same name changes nothing. The
+    command runs inside the run's own sandbox
     profile (``sandboxed`` is ``codex sandbox`` with the run's overrides): the
     model could configure its repository to run anything, so no git runs
     there outside it. Only the bundle's bytes cross back, under a size and a
@@ -1070,7 +1037,8 @@ def make_bundle(sandboxed: list[str], *, git: str, repo: str, start: str, base: 
     late: list[bool] = []
     try:
         proc = subprocess.Popen(
-            [*sandboxed, "--", git, "bundle", "create", "-", BRANCH, f"^{start}", f"^{base}"],
+            [*sandboxed, "--", git, "bundle", "create", "-", f"refs/heads/{BRANCH}",
+             f"^{start}", f"^{base}", "--"],
             cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError as exc:
@@ -1129,21 +1097,27 @@ def execute(environ: dict[str, str], result: dict[str, Any], run: str, state: st
     if os.path.lexists(bundle):
         raise Refusal(f"the run directory already holds {BUNDLE_NAME}")
     path = cli(environ)
+    require_system("codex", path)
     text = prompt(brief(environ), repo=repo, ref=ref, block=block, facts=facts)
     limit_s = deadline_s(environ)
-    git = find_git(environ)
+    # The commands' PATH, and where git and the shim's python come from: the
+    # system directories on PATH and nothing else.
+    directories = system_path(environ.get("PATH", ""))
+    git = find_program("git", directories, "git")
+    python = find_program("python3", directories, "a system python")
     found = preflight(git, repo, ref, state, environ)
     result["start_head"], result["base_sha"] = found["start_head"], found["base_sha"]
     denied = denied_reads(environ["HOME"])
-    require_reachable({"the run directory": run, "the mirror": found["alternate"],
-                       "the brief": environ.get("ADOPT_BRIEF", "")}, denied)
+    require_reachable({"the run directory": run, "the mirror": found["alternate"]}, denied)
+    # Wherever codex keeps its login, by both names.
+    denied += [entry for entry in (codex, os.path.realpath(codex)) if entry not in denied]
     who = identity(git, repo, environ)
     # Beside the result file, never under a temporary directory: those are
     # shared, and denied to the run without exception.
     shim_dir, private = run_subdir(run, SHIMS_NAME), run_subdir(run, WORK_NAME)
     tmp = os.path.join(private, "tmp")
     os.mkdir(tmp, 0o700)
-    write_shims(shim_dir, git)
+    write_shims(shim_dir, git, python)
     # The shim directory is readable and not writable: the probe that must
     # fail and codex's own final message go there.
     inside, outside = os.path.join(tmp, "probe-in"), os.path.join(shim_dir, "probe-out")
@@ -1153,26 +1127,22 @@ def execute(environ: dict[str, str], result: dict[str, Any], run: str, state: st
     conflict = lane.admin_config_conflict()
     if conflict:
         raise Refusal(f"{conflict} is administrator codex configuration that can "
-                      "override the lane's permission profile", EXIT_ERROR)
-    env = child_env(environ, shim_dir=shim_dir, codex=codex, who=who, tmp=tmp)
+                      "override the lane's permission profile")
+    env = child_env(environ, shim_dir=shim_dir, codex=codex, who=who, tmp=tmp,
+                    path=directories)
     # codex keeps a ``.git`` inside a writable directory read-only unless it
     # is granted by name, and the run must commit.
     writable = [repo, os.path.join(repo, ".git"), private]
-    readable = readable_paths(
-        home=home, path=env["PATH"],
-        extra=[found["alternate"], facts, environ.get("ADOPT_BRIEF", ""), shim_dir],
-        programs={"codex": path, "git": git, "the shim's interpreter": sys.executable})
-    for root in lane.codex_readable_roots(path):
-        if root not in readable:
-            readable.append(root)
-    require_reachable({entry: entry for entry in [*readable, *writable]
-                       if entry not in SYSTEM_READ_ROOTS}, denied)
+    # The fixed system directories, the mirror's objects, the facts file and
+    # the shims. Nothing else, and nothing for any program.
+    readable = [*(root for root in SYSTEM_READ_ROOTS if os.path.isdir(root)),
+                found["alternate"], facts, shim_dir]
     overrides = codex_overrides(
         lane, writable=writable, readable=readable, denied=denied,
         command_env={**git_env(who, tmp), "PATH": env["PATH"]})
     if not codex_confined(path, overrides, cwd=repo, inside=inside, outside=outside, env=env):
         raise Refusal("this codex does not enforce the lane's permission profile "
-                      "(codex sandbox probe)", EXIT_ERROR)
+                      "(codex sandbox probe)")
     chosen, effort = codex_model(codex)
     cmd = codex_command(path, overrides=overrides, directory=repo, chosen=chosen,
                         effort=effort, last_message=final_file)
@@ -1211,7 +1181,7 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
     except Refusal as refusal:
         # Nowhere validated to write: the broker reads the missing file as an error.
         err.write(f"adopt_lane_client: {refusal}\n")
-        return refusal.code
+        return EXIT_BAD_INPUT
     result_path = os.path.join(run, RESULT_NAME)
     result: dict[str, Any] = {
         "schema": RESULT_SCHEMA, "status": "error", "reason": "the client did not finish",
@@ -1233,7 +1203,7 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
     except Refusal as refusal:
         err.write(f"adopt_lane_client: {refusal}\n")
         result.update({"status": "error", "reason": one_line(f"refused: {refusal}")})
-        code = refusal.code
+        code = EXIT_BAD_INPUT
     except Terminated:
         result.update({"status": "error", "reason": "the client was terminated"})
         code = 128 + signal.SIGTERM

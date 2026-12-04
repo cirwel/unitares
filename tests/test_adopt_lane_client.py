@@ -93,6 +93,11 @@ if behavior.get("commit"):
     open("fixed.txt", "w").write("fixed\\n")
     report["commit"] = [git("add", "fixed.txt"), git("commit", "-m", "fix the blocker"),
                         git("log", "-1", "--format=%an <%ae>")]
+if behavior.get("decoys"):
+    # A tag and a file with the branch's name.
+    git("tag", "work", "refs/remotes/origin/master")
+    open("work", "w").write("a file named like the branch\\n")
+    git("add", "work")
 if behavior.get("move_base"):
     git("update-ref", "refs/remotes/origin/master", "HEAD~1")
 if behavior.get("orphans"):
@@ -243,6 +248,9 @@ def _stand_ins(made: Lane, monkeypatch) -> None:
     # A stand-in for the shared temporary directories too: on Linux the test
     # directories themselves are under /tmp.
     monkeypatch.setattr(client, "shared_temp_roots", lambda: [str(made.tmp / "shared-tmp")])
+    # And for where programs may be installed: the stand-in CLI is not under
+    # /usr or the like.
+    monkeypatch.setattr(client, "SYSTEM_READ_ROOTS", (*REAL_ROOTS, str(made.tmp / "stub")))
 
 
 @pytest.fixture
@@ -281,6 +289,26 @@ def process_lane(tmp_path: Path):
 
 
 FIXED = "ADOPT_RESULT: fixed attempts=1: merged the base and fixed the import"
+REAL_ROOTS = client.SYSTEM_READ_ROOTS
+
+# The tests that start the client as a process of its own cannot stand in for
+# anything inside it, so they start it through this: the client, with the
+# stand-in CLI's directory added to where programs may be installed.
+LAUNCHER = """
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("adopt_lane_client", {client!r})
+module = importlib.util.module_from_spec(spec)
+sys.modules["adopt_lane_client"] = module
+spec.loader.exec_module(module)
+module.SYSTEM_READ_ROOTS = (*module.SYSTEM_READ_ROOTS, {stub!r})
+sys.exit(module.run(dict(os.environ)))
+"""
+
+
+def _launch(lane) -> list[str]:
+    launcher = lane.bin / "launcher.py"
+    launcher.write_text(LAUNCHER.format(client=str(CLIENT), stub=str(lane.tmp / "stub")))
+    return [sys.executable, "-I", str(launcher)]
 
 
 # ---------- the request's variables ----------
@@ -376,6 +404,8 @@ def test_an_unusable_run_directory_leaves_nothing_and_never_starts(lane):
     ({"ADOPT_BACKEND": "agy"}, "no agy adoption lane"),
     ({"ADOPT_BRIEF": "/nonexistent/brief.md"}, "brief"),
     ({"ADOPT_CLI": "relative"}, "ADOPT_CLI"),
+    ({"ADOPT_CLI": "/nonexistent/codex"}, "not an executable file"),
+    ({"PATH": "/nonexistent/bin"}, "no git in a system directory on PATH"),
     ({"ADOPT_DEADLINE_S": "soon"}, "ADOPT_DEADLINE_S"),
     ({"ADOPT_DEADLINE_S": "inf"}, "ADOPT_DEADLINE_S"),
     ({"ADOPT_DEADLINE_S": "nan"}, "ADOPT_DEADLINE_S"),
@@ -497,12 +527,24 @@ def test_a_fix_without_a_merge_bundles_with_one_prerequisite(lane, tmp_path):
     assert _fetch(lane, Path(os.path.realpath(tmp_path))) == lane.head()
 
 
+def test_a_tag_and_a_file_named_like_the_branch_change_nothing(lane, tmp_path):
+    lane.behave(merge=True, decoys=True, commit=True, final=FIXED)
+    code, result, err = lane.run()
+    assert (code, result["status"]) == (0, "fixed"), (result, err)
+    assert _sh("git", "rev-parse", "refs/tags/work", cwd=lane.repo) == lane.base
+    assert (lane.repo / "work").is_file()
+    header = lane.bundle.read_bytes().split(b"\n\n", 1)[0].decode().splitlines()
+    assert [line for line in header[1:] if not line.startswith("-")] == [
+        f"{lane.head()} refs/heads/work"]
+    assert _fetch(lane, Path(os.path.realpath(tmp_path))) == lane.head() != lane.base
+
+
 def test_the_exclusions_are_the_commits_read_before_the_run_not_names(lane):
     # A run that moves the base ref does not change what is left out.
     lane.behave(merge=True, commit=True, move_base=True, final=FIXED)
     lane.run()
     made = next(entry for entry in lane.sandboxed() if "bundle" in entry["cmd"])
-    assert made["cmd"][-2:] == [f"^{lane.start}", f"^{lane.base}"]
+    assert made["cmd"][-3:] == [f"^{lane.start}", f"^{lane.base}", "--"]
     assert _sh("git", "rev-parse", "refs/remotes/origin/master", cwd=lane.repo) != lane.base
 
 
@@ -528,18 +570,15 @@ def test_codex_runs_in_the_repository_under_the_runs_profile(lane):
     # Writes: the run's repository and its private scratch. Nothing else.
     assert re.findall(r'"([^"]+)"="write"', table) == [
         str(lane.repo), str(lane.repo / ".git"), str(lane.run_dir / "work")]
-    # Reads are granted by name from nothing.
+    # Reads are granted by name from nothing: the fixed system directories
+    # that exist here, and three paths of the run's own. Nothing else, and
+    # nothing for any program by itself.
     assert '":root"="deny"' in table and '":minimal"="read"' in table
     readable = re.findall(r'"([^"]+)"="read"', table)
-    for path in (lane.mirror / "objects", lane.facts, lane.brief, lane.run_dir / "bin"):
-        assert str(path) in readable, path
-    home = str(lane.home)
-    assert not [path for path in readable
-                if path != ":minimal" and (home == path or home.startswith(path + "/")
-                                           or path.startswith(home + "/"))]
-    # Of the mirror only its objects; of the run directory not the result.
-    for path in (lane.mirror, lane.state, lane.run_dir, lane.result, lane.state / "mirrors"):
-        assert str(path) not in readable, path
+    assert readable == [":minimal", *(root for root in client.SYSTEM_READ_ROOTS
+                                      if os.path.isdir(root)),
+                        str(lane.mirror / "objects"), str(lane.facts), str(lane.run_dir / "bin")]
+    assert str(lane.brief) not in table  # the brief is in the prompt
     assert str(lane.result) not in table and str(lane.bundle) not in table
     for denied in client.denied_reads(str(lane.home)):
         assert f'"{denied}"="deny"' in table
@@ -579,7 +618,7 @@ def test_the_model_gets_only_the_brief_and_the_validated_values(lane):
 def test_a_codex_that_does_not_confine_is_refused_before_the_model_runs(lane):
     lane.behave(confines=False, final=FIXED, commit=True)
     code, result, _ = lane.run()
-    assert code == client.EXIT_ERROR and result["status"] == "error"
+    assert code == client.EXIT_BAD_INPUT and result["status"] == "error"
     assert "does not enforce" in result["reason"]
     assert not lane.started() and lane.head() == lane.start
 
@@ -587,7 +626,8 @@ def test_a_codex_that_does_not_confine_is_refused_before_the_model_runs(lane):
 def test_administrator_codex_configuration_refuses_the_lane(lane, monkeypatch):
     monkeypatch.setattr(client._sibling("codex_app_server_client"), "admin_config_conflict",
                         lambda paths=None: "/etc/codex/managed_config.toml")
-    _, result, _ = lane.run()
+    code, result, _ = lane.run()
+    assert code == client.EXIT_BAD_INPUT
     assert result["status"] == "error" and "administrator codex configuration" in result["reason"]
 
 
@@ -611,7 +651,15 @@ def test_the_deployed_layout_under_local_state_is_accepted(tmp_path, monkeypatch
     made.behave(merge=True, commit=True, final=FIXED)
     code, result, err = made.run()
     assert (code, result["status"]) == (0, "fixed"), err
-    assert f'"{made.home}/.local/state/unitares"="deny"' in made.table()
+    table = made.table()
+    assert f'"{made.home}/.local/state/unitares"="deny"' in table
+    # Under the home directory the run can reach its own directory's files
+    # and the mirror's objects, and nothing else.
+    granted = re.findall(r'"([^"]+)"="(?:read|write)"', table)
+    under_home = [path for path in granted if path.startswith(str(made.home) + "/")]
+    assert sorted(under_home) == sorted(str(path) for path in (
+        made.repo, made.repo / ".git", made.run_dir / "work", made.run_dir / "bin", made.facts,
+        made.mirror / "objects"))
 
 
 @pytest.mark.parametrize("state, which", [
@@ -634,32 +682,43 @@ def test_a_run_under_a_shared_temporary_directory_is_refused(lane, monkeypatch):
     _refused(lane, "needed path under a denied directory")
 
 
-def test_a_brief_under_a_denied_directory_is_refused(lane):
-    hidden = lane.home / ".config" / "brief.md"
-    hidden.parent.mkdir()
-    hidden.write_text(BRIEF)
-    hidden.chmod(0o600)
-    code, result, _ = lane.run(ADOPT_BRIEF=str(hidden))
-    assert code == client.EXIT_BAD_INPUT
-    assert "needed path under a denied directory" in result["reason"]
-    assert "the brief" in result["reason"]
-
-
-def test_home_must_be_this_users_and_codex_home_absolute(lane):
+def test_home_must_be_this_users(lane):
     link = lane.tmp / "home-link"
     link.symlink_to(lane.home)  # the same directory by another name is the same home
     assert client.home_dir({"HOME": str(link)}) == str(lane.home)
-    home = str(lane.home)
-    assert client.codex_home({}, home) == str(lane.home / ".codex")
-    assert client.codex_home({"CODEX_HOME": str(lane.tmp / "ch")}, home) == str(lane.tmp / "ch")
     environ = lane.environ()
     del environ["HOME"]
     err = io.StringIO()
     assert client.run(environ, io.StringIO(), err) == client.EXIT_BAD_INPUT
     assert "HOME" in err.getvalue()
+
+
+def test_codex_home_is_under_the_home_directory_and_always_denied(lane):
+    home = str(lane.home)
+    assert client.codex_home({}, home) == str(lane.home / ".codex")
+    custom = lane.home / "logins" / "codex"
+    custom.mkdir(parents=True)
+    (custom / "auth.json").write_text("{}")
+    link = lane.home / "codex-link"
+    link.symlink_to(custom)
+    assert client.codex_home({"CODEX_HOME": str(link)}, home) == str(link)
+    # Anywhere else it could sit inside a directory the run may read.
+    for outside in (str(lane.tmp / "ch"), "/opt/homebrew/var/codex", "/usr/local/codex"):
+        with pytest.raises(client.Refusal, match="CODEX_HOME"):
+            client.codex_home({"CODEX_HOME": outside}, home)
+        code, result, _ = lane.run(CODEX_HOME=outside)
+        assert code == client.EXIT_BAD_INPUT and "CODEX_HOME" in result["reason"]
+        assert not lane.started()
+        lane.again()
     lane.behave(final="ADOPT_RESULT: stopped attempts=0: nothing")
+    lane.run(CODEX_HOME=str(link))
+    assert lane.report()["env"]["CODEX_HOME"] == str(link)
+    table = lane.table()
+    assert f'"{link}"="deny"' in table and f'"{custom}"="deny"' in table
+    lane.again()
     lane.run()
     assert lane.report()["env"]["CODEX_HOME"] == str(lane.home / ".codex")
+    assert f'"{lane.home}/.codex"="deny"' in lane.table()
 
 
 def test_credential_denials_cover_every_spelling_with_no_exceptions(tmp_path, monkeypatch):
@@ -689,63 +748,72 @@ def test_credential_denials_cover_every_spelling_with_no_exceptions(tmp_path, mo
                               "b": str(tmp / "elsewhere"), "c": "/etc"}, denied)
 
 
-def _programs(directory: Path, *names: str) -> None:
-    directory.mkdir(parents=True, exist_ok=True)
-    for name in names:
-        (directory / name).write_text("#!/bin/sh\n")
-        (directory / name).chmod(0o700)
+def _program(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n")
+    path.chmod(0o700)
+    return path
 
 
-def _read_set(home: Path, path: list[Path], **extra):
-    return client.readable_paths(
-        home=str(home), path=os.pathsep.join(str(entry) for entry in path),
-        programs={"codex": "/opt/tools/bin/codex", **extra},
-        extra=["/state/mirrors/o/r.git/objects", "/state/runs/a/facts.json", "/state/runs/a/bin"])
+def test_required_programs_must_be_installed_under_a_system_directory(lane, monkeypatch):
+    system = lane.tmp / "system"
+    monkeypatch.setattr(client, "SYSTEM_READ_ROOTS", (str(system),))
+    inside = _program(system / "bin" / "tool")
+    client.require_system("the tool", str(inside))
+    # Under the home directory, in a version manager's tree or anywhere else:
+    # refused, never granted.
+    at_home = _program(lane.home / "tools" / "py" / "bin" / "tool")
+    (system / "bin" / "linked").symlink_to(at_home)  # a system name for a home install
+    for refused in (at_home, system / "bin" / "linked", lane.tmp / "elsewhere" / "tool"):
+        with pytest.raises(client.Refusal, match="the tool is not installed under a system"):
+            client.require_system("the tool", str(refused))
 
 
-def test_the_read_set_is_named_paths_and_never_the_home_directory(tmp_path):
-    tmp = Path(os.path.realpath(tmp_path))
-    home = tmp / "home"
-    (home / ".local" / "bin").mkdir(parents=True)
-    _programs(home / "tools" / "py" / "bin", "python3")   # a version manager's tree
-    _programs(tmp / "opt" / "bin", "node")
-    readable = _read_set(home, [home / ".local" / "bin", home / "tools" / "py" / "bin",
-                                tmp / "opt" / "bin", home, Path("relative"), tmp / "missing"])
-    for needed in ("/state/mirrors/o/r.git/objects", "/state/runs/a/facts.json",
-                   "/state/runs/a/bin", "/opt/tools/bin", str(tmp / "opt" / "bin"),
-                   str(home / "tools" / "py" / "bin"), str(home / "tools" / "py")):
-        assert needed in readable, needed
-    for root in client.SYSTEM_READ_ROOTS:
-        assert (root in readable) == os.path.isdir(root)
-    for refused in (str(home), str(home.parent), "/", str(home / ".local"),
-                    str(home / ".local" / "bin"),  # on PATH, but no toolchain resolves there
-                    "relative", str(tmp / "missing"), "/state", "/state/runs",
-                    "/state/mirrors/o/r.git"):
-        assert refused not in readable, refused
-    real = os.path.realpath(sys.executable)
-    with_interpreter = _read_set(home, [], **{"the shim's interpreter": sys.executable})
-    assert os.path.dirname(real) in with_interpreter
+def test_the_commands_path_is_the_system_directories_on_path_and_nothing_else(lane, monkeypatch):
+    system = lane.tmp / "system"
+    monkeypatch.setattr(client, "SYSTEM_READ_ROOTS", (str(system),))
+    for made in (system / "bin", system / "sbin", lane.home / ".local" / "bin",
+                 lane.home / "tools" / "bin", lane.tmp / "elsewhere"):
+        made.mkdir(parents=True)
+    (system / "links").symlink_to(lane.home / "tools" / "bin")  # resolves under home
+    entries = [lane.home / ".local" / "bin", system / "bin", lane.home / "tools" / "bin",
+               system / "links", lane.tmp / "elsewhere", system / "missing", system / "sbin",
+               system / "bin", Path("relative")]
+    assert client.system_path(os.pathsep.join(str(entry) for entry in entries)) == [
+        str(system / "bin"), str(system / "sbin")]
+    _program(system / "sbin" / "python3")
+    assert client.find_program("python3", [str(system / "bin"), str(system / "sbin")],
+                               "a system python") == str(system / "sbin" / "python3")
+    with pytest.raises(client.Refusal, match="no git in a system directory on PATH"):
+        client.find_program("git", [str(system / "bin")], "git")
 
 
-def test_a_toolchain_that_would_open_the_home_directory_is_refused(tmp_path):
-    tmp = Path(os.path.realpath(tmp_path))
-    home = tmp / "home"
-    _programs(tmp / "opt" / "real" / "bin", "python3")
-    (home / "links").mkdir(parents=True)
-    (home / "links" / "python3").symlink_to(tmp / "opt" / "real" / "bin" / "python3")
-    with pytest.raises(client.Refusal, match="link under the home directory.*python3"):
-        _read_set(home, [home / "links"])
-    _programs(home / "bin", "make")
-    with pytest.raises(client.Refusal, match="reading make .*would make the home directory readable"):
-        _read_set(home, [home / "bin"])
-    with pytest.raises(client.Refusal, match="the shim's interpreter"):
-        _read_set(home, [], **{"the shim's interpreter": str(home / "bin" / "make")})
-    # A link outside the home directory to an install outside it is fine.
-    _programs(tmp / "cellar" / "node" / "bin", "node")
-    (tmp / "opt" / "links").mkdir()
-    (tmp / "opt" / "links" / "node").symlink_to(tmp / "cellar" / "node" / "bin" / "node")
-    readable = _read_set(home, [tmp / "opt" / "links"])
-    assert str(tmp / "opt" / "links") in readable and str(tmp / "cellar" / "node") in readable
+def test_a_cli_outside_the_system_directories_is_refused(lane):
+    elsewhere = _program(lane.tmp / "elsewhere" / "bin" / "codex")
+    code, result, _ = lane.run(ADOPT_CLI=str(elsewhere))
+    assert code == client.EXIT_BAD_INPUT
+    assert "codex is not installed under a system directory" in result["reason"]
+    at_home = _program(lane.home / ".local" / "bin" / "codex")
+    lane.again()
+    code, result, _ = lane.run(ADOPT_CLI=str(at_home))
+    assert code == client.EXIT_BAD_INPUT and "not installed under a system" in result["reason"]
+    assert not lane.started()
+
+
+def test_the_run_gets_a_path_of_system_directories_and_a_system_python_for_the_shim(lane):
+    extra = lane.home / "tools" / "bin"
+    extra.mkdir(parents=True)
+    lane.behave(final="ADOPT_RESULT: stopped attempts=0: nothing")
+    lane.run(PATH=os.pathsep.join([str(extra), str(lane.tmp / "elsewhere"), os.environ["PATH"]]))
+    path = lane.report()["env"]["PATH"].split(os.pathsep)
+    assert path[0] == str(lane.run_dir / "bin")
+    assert path[1:] and all(client.under_system_root(entry) for entry in path[1:])
+    assert not [entry for entry in path if entry.startswith(str(lane.home))]
+    # The shim runs under a python from one of those directories, whatever
+    # interpreter (a virtualenv's, say) is running the client.
+    shebang = (lane.run_dir / "bin" / "git").read_text().splitlines()[0]
+    interpreter = shebang[2:].split()[0]
+    assert os.path.dirname(interpreter) in path[1:] and client.under_system_root(interpreter)
 
 
 # ---------- the environment ----------
@@ -830,8 +898,9 @@ def test_the_shims_refuse_publishing_and_pass_other_git_through(lane):
 def test_the_shim_needs_nothing_from_the_environment_and_imposes_its_configuration(lane, tmp_path):
     shim_dir = tmp_path / "shims"
     shim_dir.mkdir()
-    real = client.find_git(lane.environ())
-    client.write_shims(str(shim_dir), real)
+    directories = client.system_path(os.environ["PATH"])
+    real = client.find_program("git", directories, "git")
+    client.write_shims(str(shim_dir), real, client.find_program("python3", directories, "python"))
     text = (shim_dir / "git").read_text()
     assert repr(real) in text and "ADOPT_LANE_REAL_GIT" not in text
     bare = ["/usr/bin/env", "-i", f"PATH={shim_dir}:/usr/bin:/bin", f"HOME={lane.home}",
@@ -893,8 +962,8 @@ def test_a_committed_fix_is_reported_fixed_with_a_bundle_the_broker_can_fetch(la
     # It was made inside the run's sandbox profile, in the child's environment.
     made = [entry for entry in lane.sandboxed() if "bundle" in entry["cmd"]]
     assert len(made) == 1 and made[0]["cwd"] == str(lane.repo)
-    assert made[0]["cmd"][1:] == ["bundle", "create", "-", "work", f"^{lane.start}",
-                                  f"^{lane.base}"]
+    assert made[0]["cmd"][1:] == ["bundle", "create", "-", "refs/heads/work", f"^{lane.start}",
+                                  f"^{lane.base}", "--"]
     assert made[0]["env"] == lane.report()["env"]
     # And nothing was added to the mirror.
     assert _sh("git", "cat-file", "-t", lane.start, cwd=lane.mirror) == "commit"
@@ -1046,7 +1115,8 @@ def test_a_cli_that_cannot_start_writes_an_error_result(lane):
     cli.write_text("#!/nonexistent/interpreter\n")
     cli.chmod(0o700)
     code, result, _ = lane.run(ADOPT_CLI=str(cli))
-    assert result["status"] == "error" and code != 0
+    assert result["status"] == "error" and code == client.EXIT_BAD_INPUT
+    assert not hasattr(client, "EXIT_NO_CLI")
 
 
 def test_writing_the_result_onto_a_directory_does_not_raise(lane):
@@ -1066,7 +1136,7 @@ def test_writing_the_result_onto_a_directory_does_not_raise(lane):
 def test_a_signal_stops_the_cli_and_writes_the_result(process_lane, sig):
     lane = process_lane
     lane.behave(commit=True, sleep=60, final=FIXED)
-    proc = subprocess.Popen([sys.executable, "-I", str(CLIENT)], env=lane.environ(),
+    proc = subprocess.Popen(_launch(lane), env=lane.environ(),
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     deadline = time.monotonic() + 30
     while not lane.started() and time.monotonic() < deadline:
@@ -1084,7 +1154,7 @@ def test_a_signal_stops_the_cli_and_writes_the_result(process_lane, sig):
 def test_the_client_runs_isolated_as_the_profile_starts_it(process_lane, tmp_path):
     lane = process_lane
     lane.behave(merge=True, commit=True, final=FIXED)
-    proc = subprocess.run([sys.executable, "-I", str(CLIENT)], env=lane.environ(),
+    proc = subprocess.run(_launch(lane), env=lane.environ(),
                           capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stderr
     assert json.loads(lane.result.read_text())["status"] == "fixed"
@@ -1168,6 +1238,8 @@ def test_the_shipped_brief_is_usable_and_names_the_result_line():
     assert "standing permission" not in text
     # The broker accepts at most a merge of the base and one commit after it.
     assert "one commit" in text and "ADOPT_DIR" not in text and "worktree" not in text
+    # A tool that lives under the home directory is not there for the run.
+    assert "cannot be run here" in text
 
 
 def test_a_brief_others_can_write_is_refused(lane):

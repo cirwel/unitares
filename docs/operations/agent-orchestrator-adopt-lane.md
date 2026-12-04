@@ -57,7 +57,7 @@ GitHub has.
 | Setting | Source | Meaning |
 |---|---|---|
 | `ADOPT_BACKEND` | the profile's name | `codex`. There is no claude profile and no agy profile (see *Why there is no agy lane*); the client refuses any other backend. |
-| `ADOPT_CLI` | the CLI the generator found (`UNITARES_CODEX_CLI` override) | the CLI run, by its symlink path |
+| `ADOPT_CLI` | the CLI the generator found (`UNITARES_CODEX_CLI` override) | the CLI run, by its symlink path; it must be installed under a system directory (Homebrew's, say), not under the home directory |
 | `ADOPT_STATE_DIR` | `--adopt-state-dir` (`AGENT_ORCHESTRATOR_PROFILES_ADOPT_STATE_DIR`) | the broker's state directory; never `/`, the home directory or a parent of it |
 | `ADOPT_BRIEF` | fixed: `docs/operations/adopt-lane-brief.md` in the deployment tree | the brief, read when the run starts; refused if group- or world-writable |
 | `max_runtime_ms` | fixed, 1 800 000 | the orchestrator kills the whole process tree at thirty minutes; the client stops the CLI at 1 700 s so the bundle and the result are written first |
@@ -80,7 +80,9 @@ and carries no free text:
 
 1. **Refuses what it does not recognise.** Every check below that fails ends
    the same way, before the model starts: exit 2 and an `error` result with a
-   one-line reason. Nothing is worked around.
+   one-line reason. Nothing is worked around. The one exception is the first
+   check: with no valid run directory there is nowhere checked to write a
+   result, so that refusal is exit 2 and a line on standard error only.
    - `ADOPT_RUN_DIR` must be `<state>/runs/<name>` as written and still be
      that directory once symlinks are resolved.
    - It must hold `facts.json` and no `out.bundle`, `bin/` or `work/`.
@@ -89,10 +91,13 @@ and carries no free text:
      alternate, a real directory under `<state>/mirrors/`; `ADOPT_BASE_REF`
      must resolve in it.
    - `HOME` must be this user's home directory as the account database has
-     it; `CODEX_HOME`, when set, must be absolute.
-   - Nothing the run needs may sit under a denied directory (see *What a run
-     can read*), and the toolchain must be readable without the home
-     directory.
+     it; `CODEX_HOME`, when set, must be under it.
+   - codex, git and a `python3` (for the git shim) must each be installed,
+     after symlinks are resolved, under one of the system directories listed
+     below; git and python are looked for only in the `PATH` entries that are
+     themselves under those directories.
+   - The run directory and the mirror may not sit under a denied directory
+     (see *What a run can write and read*).
    - There must be no administrator codex configuration, and `codex sandbox`
      under the run's own overrides must fail to write outside what the run
      may write.
@@ -135,10 +140,12 @@ and carries no free text:
    The model may write all of that repository, its configuration included,
    so any git command there could run what the model configured. When the
    model reported `fixed`, the client runs one more command inside the same
-   sandbox profile, `git bundle create - work ^<start_head> ^<base sha>`,
-   and captures its standard output into `out.bundle`, with a cap of 50 MB
-   and 60 seconds. Both exclusions are the commit ids read before the run,
-   never names: the model could move what a name means.
+   sandbox profile, `git bundle create - refs/heads/work ^<start_head>
+   ^<base sha> --`, and captures its standard output into `out.bundle`, with
+   a cap of 50 MB and 60 seconds. Both exclusions are the commit ids read
+   before the run, never names: the model could move what a name means. The
+   branch is named in full and the revisions end with `--`, so a tag or a
+   file called `work` changes nothing.
    Over either cap, a non-zero exit or no output means no bundle. No bundle
    is made for any other report.
 8. **Writes `result.json`** atomically.
@@ -151,30 +158,35 @@ codex's own minimal runtime set (`":minimal"`).
 **Write:** `<run>/repo` (all of it, `.git` included) and `<run>/work`.
 Nothing else: not `result.json`, `out.bundle`, `bin/` or the mirror.
 
-**Read**, beyond what it may write:
+**Read**, beyond what it may write, is a fixed list:
 
 | Readable | Why |
 |---|---|
 | `/usr`, `/bin`, `/sbin`, `/System` (and `/lib`, `/lib64` where they exist) | the system's programs and libraries |
 | `/Library` | installed frameworks and developer tools: the python.org interpreter and its site-packages, the command line tools |
-| `/opt/homebrew` | git, the Erlang and Elixir toolchain, node |
+| `/opt/homebrew` | codex, git, the Erlang and Elixir toolchain, node |
 | `/etc`, `/private/etc` | resolver, certificates, time zone |
 | `/dev` | devices |
-| each `PATH` directory outside the home directory | so the commands `PATH` names can be found |
-| the installation of `python3`, `python`, `node`, `npm`, `mix`, `elixir`, `erl`, `make` as `PATH` resolves each, and of codex, the real `git` and the interpreter the git shim runs under (the directory the program was found in, its real directory and, when that is a `bin`, the tree above it) | the toolchain the repository's tests run under, wherever it was installed |
 | the mirror's `objects` directory | the objects `repo/` borrows; only what GitHub has |
-| `<run>/facts.json` and the brief | the run's inputs |
+| `<run>/facts.json` | the run's input |
 | `<run>/bin` | the shims |
 
-The home directory is never readable, and nothing is left out quietly to
-keep it so: a program reached through a link under the home directory, or
-one whose installation is the home directory or holds it, is a refusal; one
-really installed under it (a version manager's tree) is granted by exactly
-that tree. So other repositories, `~/.local/state` apart from the run's own
-paths (the orchestrator's node cookie is under it), `~/.config`, `~/.codex`,
-`~/Library`, shell startup files and everything else not named are out of
-reach. No package cache is granted: a test that needs one fails, and the
-brief has the model say so.
+Nothing is added to that list for any program, and there is no read grant
+anywhere under the home directory except the run directory's own files and
+the mirror's `objects`. codex, git and the shim's python must be installed
+under those system directories or the run is refused. Any other tool
+(`node`, `mix`, a second python) is there for the run if it is installed
+under them and is not if it lives under the home directory, a version
+manager's tree included; the brief tells the model to stop when a tool it
+needs is missing. The `PATH` the model's commands get is the shim directory
+followed by the entries of the client's `PATH` that are under those system
+directories, and nothing else. The brief is not readable to the run: its text
+is in the prompt. No package cache is granted.
+
+So other repositories, `~/.local/state` apart from the run's own paths (the
+orchestrator's node cookie is under it), `~/.config`, `~/.codex`,
+`~/Library`, shell startup files and everything else under the home
+directory are out of reach.
 
 Under that sits a second layer of explicit denials, which outrank every
 grant: `~/.ssh`, `~/.gnupg`, `~/.netrc`, `~/.git-credentials`, `~/.config`,
@@ -183,8 +195,9 @@ grant: `~/.ssh`, `~/.gnupg`, `~/.netrc`, `~/.git-credentials`, `~/.config`,
 `~/Library/Application Support`, `~/Library/Cookies` (each as written, under
 the home directory's real path, and where it resolves through symlinks);
 `ssh/`, `sudoers`, `sudoers.d/`, `master.passwd` and `shadow` in `/etc`; and
-the shared temporary directories (`/tmp`, `/var/tmp`). There are no
-exceptions: a run that needs a path under one of these is refused (`needed
+the shared temporary directories (`/tmp`, `/var/tmp`); and the directory
+codex keeps its login in (`CODEX_HOME`, by the name given and by its real
+path, wherever under the home directory it is). There are no exceptions: a run that needs a path under one of these is refused (`needed
 path under a denied directory: <which> is under <entry>`).
 
 Commands have no network. Inside the sandbox the login keychain is not usable
@@ -224,14 +237,15 @@ checked to write), and a stop through the orchestrator
 (`DELETE /v1/executions/:id` or its own `max_runtime_ms`), which is a SIGKILL
 of the whole tree.
 
-Exit statuses: 0 when the model reported a result, 1 for `error`, 2 for a
-refused request, 75 for `rate_limited`, 124 at the deadline, 127 for a
-missing CLI.
+Exit statuses: 0 when the model reported a result; 2 for a run refused
+before the model started (always with an `error` result, except for an
+invalid `ADOPT_RUN_DIR` as above); 1 for a run that started and ended in
+`error`; 75 for `rate_limited`; 124 at the deadline.
 
 ## The bundle
 
-`out.bundle` is what `git bundle create - work ^<start_head> ^<base sha>`
-writes: a v2 bundle with one ref, `refs/heads/work`. Its prerequisites are at
+`out.bundle` is what `git bundle create - refs/heads/work ^<start_head>
+^<base sha> --` writes: a v2 bundle with one ref, `refs/heads/work`. Its prerequisites are at
 most those two commits: `start_head` and, when the run merged the base,
 `base_sha`. Both are in the mirror. The broker fetches
 the bundle into a repository of its own with the mirror as alternate and
@@ -270,7 +284,7 @@ this lane relies on them:
 - codex ignores project instruction files but still sees the repository's
   skills. The pull request's content is therefore able to steer its adopter;
   the broker's rules, not the brief, are what bound the outcome.
-- The read set still includes everything installed under the system roots
+- The read set includes everything installed under the system directories
   and Homebrew, and all of the mirror's objects (every branch GitHub has,
   nothing GitHub does not).
 - Commands have no network, so a test that needs a database or another local
