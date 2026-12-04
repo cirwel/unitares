@@ -76,7 +76,7 @@ orchestrator and again by the client, and carries no free text:
    `commondir`, `gitdir` and `HEAD`). It creates `refs/heads/adopt` and
    `logs/refs/heads/adopt` in the repository when a packed branch left them
    absent, because git must create the ref's lock file there and the run may
-   not write their parents.
+   not create directories in the repository.
 2. Builds the prompt: the brief, then the validated worktree, branch, base
    ref, blocker and facts-file path. Nothing else. The facts file's CI log
    tails are untrusted text; the brief tells the model to read them as data.
@@ -99,8 +99,10 @@ orchestrator and again by the client, and carries no free text:
      overrides select a fresh permission profile (reads everywhere except
      `~/.ssh`, `~/.gnupg`, `~/.netrc`, `~/.git-credentials`, `~/.config/gh`,
      `~/.config/unitares` and `~/.aws`; writes only in the worktree, its own
-     git directory, the repository's object store, the `adopt/` branch
-     namespace and its reflogs, and a private temporary directory, with the
+     git directory, the repository's object store, three files for the one
+     branch (`refs/heads/adopt/<pr>`, its `.lock` and its reflog, each by
+     name, so another adoption's `adopt/<n>` cannot be moved or created), and
+     a private temporary directory, with the
      four pointer files read-only again inside that set; no network for the
      commands it runs), `approval_policy="never"`,
      `project_doc_max_bytes=0`, an allow-list of variables for commands, and
@@ -127,7 +129,13 @@ orchestrator and again by the client, and carries no free text:
    outside the sandbox. It compares the four pointer files with the bytes
    recorded before the run, and reads the branch head from the repository
    recorded before the run, addressed by its git directory, with a query that
-   reads a ref and an object and starts no filter or hook.
+   reads a ref and an object and starts no filter or hook. Before that
+   read it kills what the CLI left running: the CLI's process group, then
+   any process still in its session, any whose command line names the run's
+   private directory, and any no older than the run whose executable or
+   working directory is inside the worktree or that directory. It reads no
+   process's environment. The sweep is best effort: a process that started
+   a session of its own and left both directories is not found.
 7. Records the outcome, then removes its private directory (read-only trees
    a build tool left there are opened up first, and a failure to remove it
    changes nothing), and writes `ADOPT_RESULT_FILE` atomically.
@@ -155,6 +163,8 @@ the model to print last, with these corrections:
   the worktree leaving its branch): `error`, reason `repository pointers
   changed`, whatever the model reported;
 - `fixed`, but the branch head did not move: `error`;
+- the branch `adopt/<pr>` is gone or names no commit at exit: `error`,
+  reason `adopt branch missing`, whatever the model reported;
 - the client's deadline: `error`;
 - the CLI failed within 30 seconds with a usage-limit or quota message:
   `rate_limited`;
@@ -178,6 +188,26 @@ of the whole tree.
 Exit statuses: 0 when the model reported a result, 1 for `error`, 2 for a
 refused request, 75 for `rate_limited`, 124 at the deadline, 127 for a
 missing CLI.
+
+## What the caller must do
+
+The client has no pull request metadata, by design: no body, no comments, no
+author data reaches it or the model. Two things are therefore the
+dispatcher's, and this lane relies on them:
+
+- **Author family on sensitive paths.** A pull request that touches a path in
+  `scripts/dev/review_policy.json` `second_family_paths` must keep all its
+  committers in one model family, and a merge of the base is a commit. The
+  dispatcher must not launch a lane whose family (`adopt.codex` is `openai`,
+  `adopt.agy` is `google`) is not already an author family on such a pull
+  request, and the broker refuses the push in that case as well. Nothing in
+  this repository checks it.
+- **One exact commit.** The broker validates and pushes the commit
+  `end_head` names, not the branch. A branch that moves after the result is
+  written (a process the sweep above did not find) is then not published
+  unvalidated.
+
+It also keeps the limits across both backends (see the table above).
 
 ## What this does not bound
 

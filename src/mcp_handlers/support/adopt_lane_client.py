@@ -32,8 +32,9 @@ What the client does:
   untrusted data the brief says to read as such.
 * **Confines writes.** codex runs under a permission profile of its own
   (reads everywhere but a short list of credential directories, writes only in
-  the worktree, the parts of the repository's git directory a commit on this
-  branch needs, and a private temporary directory, no network for the
+  the worktree, its own git directory, the object store, the one branch's
+  ref, lock and reflog files, and a private temporary directory, no network
+  for the
   commands it runs), and the client refuses to start unless ``codex sandbox``
   shows the profile is enforced. agy has no such profile, so it runs under a
   macOS seatbelt profile (``sandbox-exec``) with the same write set plus its
@@ -69,6 +70,13 @@ What the client does:
   changes is therefore not checked (``git status`` would run the clean
   filters a run could have configured); only commits can be pushed.
 
+* **Sweeps what the CLI left running.** After the CLI's process group is
+  killed, processes still in its session, processes whose command line names
+  the run's private directory, and processes no older than the run that run
+  from the worktree are killed too, before the branch head is read. This is
+  best effort. What makes a later move of the branch harmless is the broker:
+  it validates and pushes the one commit the result names, not the branch.
+
 **What this does not bound.** The shims are guardrails against a model going
 off-script, not a boundary: a command can call the real ``git`` by its path.
 agy's commands keep network access, and its working directory is the
@@ -88,6 +96,7 @@ from __future__ import annotations
 import collections
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -146,6 +155,7 @@ AGY_MODEL = "gemini-4-neon-high"
 MODEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,127}")
 
 REASON_MAX = 300
+MISSING_BRANCH = "adopt branch missing"
 #: Bytes of each output stream kept for the final message and for a failure's
 #: last words.
 TAIL_BYTES = 2_000_000
@@ -312,8 +322,8 @@ def deadline_s(environ: dict[str, str]) -> float:
         value = float(raw)
     except ValueError:
         raise Refusal("ADOPT_DEADLINE_S must be a number of seconds") from None
-    if value <= 0:
-        raise Refusal("ADOPT_DEADLINE_S must be positive")
+    if not math.isfinite(value) or value <= 0:
+        raise Refusal("ADOPT_DEADLINE_S must be a positive, finite number of seconds")
     return value
 
 
@@ -465,7 +475,9 @@ def read_pointers(paths: list[str]) -> dict[str, bytes | None]:
     for path in paths:
         found[path] = None
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            # O_NONBLOCK: a FIFO put in a pointer's place would otherwise
+            # hold this open until a writer came.
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except OSError:
             continue
         try:
@@ -512,9 +524,9 @@ def preflight(git: str, directory: str, pr: str, ref: str, environ: dict[str, st
     pointers = read_pointers(pointer_files(directory, git_dir))
     if any(value is None for value in pointers.values()):
         raise Refusal("the worktree's .git, commondir, gitdir or HEAD is not a plain file")
-    # A packed branch has no directory of its own, and git must create the
-    # ref's lock file (and its reflog) there; the run may not write their
-    # parents.
+    # A packed branch may have no directory for its loose ref, lock file and
+    # reflog, and the run may not create one: it is granted those three
+    # files by name, not the directories.
     for part in (("refs", "heads", "adopt"), ("logs", "refs", "heads", "adopt")):
         try:
             os.makedirs(os.path.join(common_dir, *part), exist_ok=True)
@@ -536,16 +548,19 @@ def identity(git: str, directory: str, environ: dict[str, str]) -> tuple[str, st
     return found[0], found[1]
 
 
-def writable_paths(directory: str, git_dirs: dict[str, Any], private: str) -> list[str]:
+def writable_paths(directory: str, git_dirs: dict[str, Any], private: str, pr: str
+                   ) -> list[str]:
     """Where a run may write: the worktree, its own git directory, the shared
-    object store, this lane's branch namespace and its reflogs (preflight
-    made sure both exist), and a private directory. Not the repository's
-    configuration, hooks or other branches, and not the pointer files
-    (``pointer_files``), which each sandbox makes read-only again."""
+    object store, a private directory, and exactly three files for the one
+    branch ``adopt/<pr>``: its loose ref, that ref's lock file and its reflog
+    (preflight made sure their directories exist). Not the repository's
+    configuration or hooks, not any other branch (another adoption's
+    ``adopt/<n>`` included), and not the pointer files (``pointer_files``),
+    which each sandbox makes read-only again."""
     common = git_dirs["common_dir"]
+    ref = os.path.join(common, "refs", "heads", "adopt", pr)
     paths = [directory, git_dirs["git_dir"], os.path.join(common, "objects"), private,
-             os.path.join(common, "refs", "heads", "adopt"),
-             os.path.join(common, "logs", "refs", "heads", "adopt")]
+             ref, ref + ".lock", os.path.join(common, "logs", "refs", "heads", "adopt", pr)]
     for path in paths:
         if any(ch in path for ch in '*?[]{}\\"\n\r'):
             raise Refusal("a git directory's path contains glob or quoting characters")
@@ -823,11 +838,125 @@ def _drain(stream: Any, sink: TextIO, tail: collections.deque) -> None:
             kept -= len(tail.popleft())
 
 
+def _etime_seconds(text: str) -> float | None:
+    """``ps``'s elapsed time, ``[[dd-]hh:]mm:ss``, in seconds."""
+    match = re.fullmatch(r"(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)", text)
+    if not match:
+        return None
+    days, hours, minutes, seconds = (int(part or 0) for part in match.groups())
+    return float(((days * 24 + hours) * 60 + minutes) * 60 + seconds)
+
+
+def _processes() -> list[dict[str, Any]]:
+    """This user's processes as far as the system shows them: pid, age in
+    seconds (or None), the command line, the executable and the working
+    directory ("" when not known). Never a process's environment: other
+    processes' environments hold credentials, and nothing here needs them."""
+    found: list[dict[str, Any]] = []
+    uid = os.getuid()
+    if os.path.isdir("/proc/self/fd"):
+        now = time.time()
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            base = f"/proc/{name}"
+            try:
+                info = os.stat(base)
+                if info.st_uid != uid:
+                    continue
+                text = Path(base, "cmdline").read_bytes().replace(b"\0", b" ")
+                exe, cwd = os.readlink(f"{base}/exe"), os.readlink(f"{base}/cwd")
+            except OSError:
+                continue
+            found.append({"pid": int(name), "age": now - info.st_ctime, "exe": exe, "cwd": cwd,
+                          "text": text.decode("utf-8", "replace")})
+        return found
+    ps = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,uid=,etime=,command="],
+                        capture_output=True, text=True, errors="replace",
+                        stdin=subprocess.DEVNULL, timeout=20)
+    cwds: dict[int, str] = {}
+    try:
+        lsof = subprocess.run(["/usr/sbin/lsof", "-a", "-d", "cwd", "-u", str(uid), "-Fpn"],
+                              capture_output=True, text=True, errors="replace",
+                              stdin=subprocess.DEVNULL, timeout=30)
+        pid = 0
+        for line in lsof.stdout.splitlines():
+            if line.startswith("p") and line[1:].isdigit():
+                pid = int(line[1:])
+            elif line.startswith("n") and pid:
+                cwds[pid] = line[1:]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    for line in ps.stdout.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 4 or not parts[0].isdigit() or parts[1] != str(uid):
+            continue
+        pid = int(parts[0])
+        found.append({"pid": pid, "age": _etime_seconds(parts[2]), "text": parts[3],
+                      "exe": parts[3].split(" ", 1)[0], "cwd": cwds.get(pid, "")})
+    return found
+
+
+def _inside(path: str, directory: str) -> bool:
+    return bool(path) and (path == directory or path.startswith(directory + os.sep))
+
+
+def survivors(session: int, root: str, directory: str, elapsed: float) -> list[int]:
+    """Processes the run started that are still alive: any in the CLI's
+    session, any whose command line names the run's private directory, and
+    any no older than the run whose executable or working directory is inside
+    the worktree or the private directory (the age keeps a shell the operator
+    already had open there out of it)."""
+    spare = {os.getpid(), os.getppid()}
+    found = []
+    for process in _processes():
+        pid = process["pid"]
+        if pid in spare:
+            continue
+        try:
+            ours = os.getsid(pid) == session
+        except OSError:
+            ours = False
+        ours = ours or root in process["text"]
+        if not ours and process["age"] is not None and process["age"] <= elapsed + 5:
+            ours = any(_inside(process[key], place) for key in ("exe", "cwd")
+                       for place in (directory, root))
+        if ours:
+            found.append(pid)
+    return found
+
+
+def sweep(session: int, root: str, directory: str, elapsed: float) -> int:
+    """Kill what outlived the CLI's process group (a command that started its
+    own group or session, say), so the branch stops moving before its head is
+    read. Best effort: a process in a session of its own that also left both
+    directories is not found, and nothing here may raise."""
+    killed = 0
+    try:
+        for _ in range(3):
+            pids = survivors(session, root, directory, elapsed)
+            if not pids:
+                break
+            for pid in pids:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                    killed += 1
+                except OSError:
+                    pass
+            time.sleep(0.2)
+    except Exception:  # noqa: BLE001 - best effort by contract
+        pass
+    return killed
+
+
 def run_cli(cmd: list[str], *, cwd: str, env: dict[str, str], stdin_text: str | None,
-            limit_s: float, out: TextIO, err: TextIO) -> dict[str, Any]:
-    """Run the CLI in its own process group until it exits or ``limit_s``
-    passes: its exit status (None at the deadline), both output tails and the
-    time it took."""
+            limit_s: float, out: TextIO, err: TextIO, root: str | None = None
+            ) -> dict[str, Any]:
+    """Run the CLI in its own session until it exits or ``limit_s`` passes:
+    its exit status (None at the deadline), both output tails and the time it
+    took. With ``root`` (the run's private directory), whatever the run
+    started outside the CLI's process group is swept afterwards, on every way
+    out."""
     began = time.monotonic()
     proc = subprocess.Popen(
         cmd, cwd=cwd, env=env,
@@ -860,6 +989,8 @@ def run_cli(cmd: list[str], *, cwd: str, env: dict[str, str], stdin_text: str | 
     finally:
         # The CLI is gone or stopped; nothing it started may outlive the run.
         _signal_group(proc.pid, signal.SIGKILL)
+        if root:
+            sweep(proc.pid, root, cwd, time.monotonic() - began)
         for thread in threads:
             thread.join(KILL_GRACE_S)
     return {"exit": code, "stdout": "".join(tails[0]), "stderr": "".join(tails[1]),
@@ -871,11 +1002,14 @@ def _last_words(text: str) -> str:
 
 
 def classify(*, ran: dict[str, Any], final: str, cli_ok: bool, said: str, limit_s: float,
-             moved: bool, intact: bool) -> tuple[str, str, int]:
+             moved: bool, intact: bool, end: str = "") -> tuple[str, str, int]:
     """(status, reason, attempts) for a run that started."""
     if not intact:
         # Whatever the run reports, the worktree no longer says what it said.
         return "error", "repository pointers changed", 0
+    if not end:
+        # Deleted, or made to name nothing: no report makes that a result.
+        return "error", MISSING_BRANCH, 0
     if ran["exit"] is None:
         return "error", f"stopped at the client's deadline ({limit_s:g} s)", 0
     parsed = parse_result_line(final) if cli_ok else None
@@ -942,6 +1076,8 @@ def execute(environ: dict[str, str], result: dict[str, Any], out: TextIO, err: T
         # stay: record that, not the head the run started from.
         try:
             result["end_head"] = branch_head(git, git_dirs["common_dir"], pr, environ)
+            if not result["end_head"] and result["status"] != "error":
+                result.update({"status": "error", "reason": MISSING_BRANCH})
         finally:
             remove_tree(root)
 
@@ -955,7 +1091,7 @@ def _run_model(environ: dict[str, str], result: dict[str, Any], out: TextIO, err
     for new in (shim_dir, private, tmp):
         os.mkdir(new, 0o700)
     write_shims(shim_dir)
-    writable = writable_paths(directory, git_dirs, private)
+    writable = writable_paths(directory, git_dirs, private, pr)
     protected = list(git_dirs["pointers"])
     denied = denied_reads(environ.get("HOME"))
     inside, outside = os.path.join(tmp, "probe-in"), os.path.join(root, "probe-out")
@@ -999,7 +1135,7 @@ def _run_model(environ: dict[str, str], result: dict[str, Any], out: TextIO, err
     result["model"] = chosen
 
     ran = run_cli(cmd, cwd=directory, env=env, stdin_text=stdin_text, limit_s=limit_s,
-                  out=out, err=err)
+                  out=out, err=err, root=root)
     # From here nothing runs git in the worktree: the run could write there,
     # so its .git file and configuration are no longer the dispatcher's.
     intact = read_pointers(protected) == git_dirs["pointers"]
@@ -1017,7 +1153,7 @@ def _run_model(environ: dict[str, str], result: dict[str, Any], out: TextIO, err
         cli_ok = ran["exit"] == 0 and succeeded
     status, reason, attempts = classify(
         ran=ran, final=final, cli_ok=cli_ok, said=said, limit_s=limit_s,
-        moved=bool(end) and end != git_dirs["start_head"], intact=intact)
+        moved=bool(end) and end != git_dirs["start_head"], intact=intact, end=end)
     result.update({"status": status, "reason": reason, "attempts": attempts})
     if not intact:
         err.write("adopt_lane_client: repository pointers changed\n")
@@ -1052,6 +1188,8 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
     code = EXIT_ERROR
     try:
         code = execute(environ, result, out, err)
+        if result["status"] == "error" and code == 0:
+            code = EXIT_ERROR
     except Refusal as refusal:
         err.write(f"adopt_lane_client: {refusal}\n")
         result.update({"status": "error", "reason": one_line(f"refused: {refusal}")})

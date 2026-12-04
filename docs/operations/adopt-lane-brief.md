@@ -5,6 +5,14 @@ This is the fixed brief the PR adoption lane gives its model
 values for one run under "This run" at the end. Nothing else in the prompt
 comes from a caller.
 
+Caller contract (for the operator and the dispatcher, not a step for the
+model): this brief always has the adopter commit, and a merge of the base is
+a commit. On a pull request that touches a `second_family_paths` path, every
+committer must belong to one model family, so the dispatcher must not launch
+a lane whose family is not already an author family there, and the broker
+refuses that push as well. The model is given no pull request metadata and
+cannot check this.
+
 ## What this is
 
 You are finishing another agent's pull request. The pull request was

@@ -64,6 +64,19 @@ if behavior.get("dirty"):
     open("left-behind.txt", "w").write("x\\n")
 if behavior.get("detach"):
     git("checkout", "--detach")
+if behavior.get("delete_branch"):
+    subprocess.run([os.environ["ADOPT_LANE_REAL_GIT"], "update-ref", "-d",
+                    "refs/heads/adopt/12"], capture_output=True)
+if behavior.get("orphans"):
+    # What a test run can leave behind: one process in a group of its own
+    # that left the worktree, and one in a session of its own, with an empty
+    # environment, still sitting in the worktree.
+    nap = [sys.executable, "-c", "import time; time.sleep(120)"]
+    grouped = subprocess.Popen(nap, cwd="/", process_group=0, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    sessioned = subprocess.Popen(nap, env={}, start_new_session=True, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    report["orphans"] = [grouped.pid, sessioned.pid]
 if behavior.get("readonly_tmp"):
     # What a build tool can leave behind: a directory nobody may list or write.
     locked = os.path.join(os.environ["TMPDIR"], "cache", "mod")
@@ -443,8 +456,12 @@ def test_codex_runs_in_the_worktree_under_a_write_confined_profile(lane):
     git_dir = lane.main / ".git"
     assert writable[:3] == [str(lane.dir), str(git_dir / "worktrees" / "repo-adopt-12"),
                             str(git_dir / "objects")]
-    assert str(git_dir / "refs" / "heads" / "adopt") in writable
-    assert str(git_dir / "logs" / "refs" / "heads" / "adopt") in writable
+    # One branch only: its ref, the ref's lock and its reflog, each by name.
+    ref = git_dir / "refs" / "heads" / "adopt" / "12"
+    assert writable[4:] == [str(ref), f"{ref}.lock",
+                            str(git_dir / "logs" / "refs" / "heads" / "adopt" / "12")]
+    assert str(ref.parent) not in writable
+    assert str(git_dir / "logs" / "refs" / "heads" / "adopt") not in writable
     assert str(git_dir) not in writable and str(lane.main) not in writable
     # The files that say which repository this is are read-only again.
     worktree_git = git_dir / "worktrees" / "repo-adopt-12"
@@ -586,6 +603,7 @@ def test_a_packed_branch_commits_under_the_real_seatbelt_and_pointers_hold(lane)
             for leftover in (git_dir / part).iterdir():
                 leftover.unlink()
             (git_dir / part).rmdir()
+    _sh("git", "branch", "adopt/13", cwd=lane.main)  # another adoption's branch
     environ = lane.environ()
     git = client.find_git(environ)
     dirs = client.preflight(git, str(lane.dir), "12", "origin/master", environ)
@@ -593,11 +611,14 @@ def test_a_packed_branch_commits_under_the_real_seatbelt_and_pointers_hold(lane)
     private.mkdir()
     profile = lane.tmp / "real.sb"
     profile.write_text(client.seatbelt_profile(
-        client.writable_paths(str(lane.dir), dirs, str(private)), [], None,
+        client.writable_paths(str(lane.dir), dirs, str(private), "12"), [], None,
         list(dirs["pointers"])))
     env = {"PATH": os.environ["PATH"], **client.git_env(git, ("t", "t@example.invalid"),
                                                       str(private))}
     script = ("git commit -q --allow-empty -m fixed || exit 9; "
+              "git merge -q --no-edit origin/master || exit 8; "
+              "git update-ref refs/heads/adopt/13 HEAD 2>/dev/null && exit 7; "
+              "git branch adopt/14 2>/dev/null && exit 6; "
               "echo x > .git; rm -f .git; git checkout -q --detach 2>/dev/null; "
               f"echo x > '{git_dir}/config.new'; echo x > '{git_dir}/refs/heads/master'; exit 0")
     proc = subprocess.run([client.SANDBOX_EXEC, "-f", str(profile), "/bin/sh", "-c", script],
@@ -607,6 +628,29 @@ def test_a_packed_branch_commits_under_the_real_seatbelt_and_pointers_hold(lane)
     assert client.read_pointers(list(dirs["pointers"])) == dirs["pointers"]
     assert not (git_dir / "config.new").exists()
     assert _sh("git", "rev-parse", "refs/heads/master", cwd=lane.main) == lane.start
+    assert _sh("git", "rev-parse", "refs/heads/adopt/13", cwd=lane.main) == lane.start
+
+
+def test_a_fifo_in_a_pointers_place_reads_as_changed_and_does_not_hang(lane):
+    git_dir = lane.main / ".git" / "worktrees" / "repo-adopt-12"
+    paths = client.pointer_files(str(lane.dir), str(git_dir))
+    before = client.read_pointers(paths)
+    assert all(value is not None for value in before.values())
+    (git_dir / "HEAD").unlink()
+    os.mkfifo(git_dir / "HEAD")
+    began = time.monotonic()
+    after = client.read_pointers(paths)
+    assert time.monotonic() - began < 5
+    assert after[str(git_dir / "HEAD")] is None and after != before
+
+
+@pytest.mark.parametrize("value", ["inf", "nan", "-inf", "0", "-1", "1e999", "soon"])
+def test_a_deadline_that_is_not_a_positive_finite_number_is_refused(lane, value):
+    with pytest.raises(client.Refusal):
+        client.deadline_s(lane.environ(ADOPT_DEADLINE_S=value))
+    code, result, _ = lane.run(ADOPT_DEADLINE_S=value)
+    assert code == client.EXIT_BAD_INPUT and "ADOPT_DEADLINE_S" in result["reason"]
+    assert not (lane.bin / "report.json").exists()
 
 
 # ---------- the environment ----------
@@ -781,7 +825,9 @@ def test_a_packed_branch_gets_its_ref_and_reflog_directories_before_the_run(lane
     table = next(arg for arg in lane.report()["argv"] if ".filesystem=" in arg)
     for part in ("refs/heads/adopt", "logs/refs/heads/adopt"):
         assert (git_dir / part).is_dir()
-        assert f'"{git_dir / part}"="write"' in table
+        assert f'"{git_dir / part}"="write"' not in table
+        assert f'"{git_dir / part}/12"="write"' in table
+    assert f'"{git_dir}/refs/heads/adopt/12.lock"="write"' in table
 
 
 @BACKENDS
@@ -809,6 +855,63 @@ def test_an_exception_after_a_commit_still_records_where_the_branch_is(lane, bac
     assert result["start_head"] == lane.start and result["end_head"] == lane.head() != lane.start
     private_root = Path(lane.report()["env"]["TMPDIR"]).parents[1]
     assert not private_root.exists()
+
+
+@BACKENDS
+@pytest.mark.parametrize("said", ["stopped", "no_change_needed", "fixed"])
+def test_a_missing_branch_is_an_error_whatever_the_model_reported(lane, backend, said):
+    lane.behave(delete_branch=True, final=f"ADOPT_RESULT: {said} attempts=0: all in order")
+    code, result, _ = lane.run(backend)
+    assert code == client.EXIT_ERROR
+    assert (result["status"], result["reason"]) == ("error", "adopt branch missing")
+    assert result["end_head"] == "" and result["start_head"] == lane.start
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    # A killed child of an exited parent is reaped by init; one of ours shows
+    # as a zombie until then.
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    return bool(state.stdout.strip()) and not state.stdout.strip().startswith("Z")
+
+
+@BACKENDS
+def test_processes_the_run_left_behind_are_killed_before_the_head_is_read(lane, backend):
+    lane.behave(commit=True, orphans=True, final="ADOPT_RESULT: fixed attempts=1: all good")
+    code, result, _ = lane.run(backend)
+    assert (code, result["status"]) == (0, "fixed")
+    deadline = time.monotonic() + 10
+    pids = lane.report()["orphans"]
+    while any(_alive(pid) for pid in pids) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert [pid for pid in pids if _alive(pid)] == []
+
+
+def test_the_sweep_spares_a_process_that_was_in_the_worktree_before_the_run(lane):
+    # A shell the operator already had open there is not the run's.
+    older = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],
+                             cwd=lane.dir, start_new_session=True)
+    try:
+        time.sleep(8)
+        lane.behave(commit=True, final="ADOPT_RESULT: fixed attempts=1: all good")
+        _, result, _ = lane.run()
+        assert result["status"] == "fixed" and older.poll() is None
+    finally:
+        older.kill()
+        older.wait()
+
+
+def test_a_failing_sweep_changes_nothing(lane, monkeypatch):
+    def boom():
+        raise RuntimeError("no process table")
+
+    monkeypatch.setattr(client, "_processes", boom)
+    lane.behave(commit=True, final="ADOPT_RESULT: fixed attempts=1: all good")
+    _, result, _ = lane.run()
+    assert result["status"] == "fixed"
 
 
 def test_stopped_and_no_change_needed_pass_through_with_their_reason(lane):
@@ -908,11 +1011,16 @@ def test_a_cli_that_cannot_start_writes_an_error_result(lane):
     assert result["status"] == "error" and code != 0
 
 
+# The three tests below start the client as a process of its own, where the
+# fixture's stand-in for codex_app_server_client.admin_config_conflict does not
+# reach. They run the agy lane, which reads no codex configuration, so a
+# machine that has administrator codex configuration runs them all the same.
+
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
 def test_a_signal_after_a_commit_records_the_moved_head(lane, sig):
     # The stand-in commits, then is still running when the signal arrives.
     lane.behave(commit=True, sleep=60, final="ADOPT_RESULT: fixed attempts=1: late")
-    proc = subprocess.Popen([sys.executable, "-I", str(CLIENT)], env=lane.environ(),
+    proc = subprocess.Popen([sys.executable, "-I", str(CLIENT)], env=lane.environ("agy"),
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     deadline = time.monotonic() + 30
     while not (lane.bin / "report.json").exists() and time.monotonic() < deadline:
@@ -931,7 +1039,7 @@ def test_a_signal_after_a_commit_records_the_moved_head(lane, sig):
 
 def test_sigterm_stops_the_cli_and_writes_the_result(lane):
     lane.behave(sleep=60, final="ADOPT_RESULT: fixed attempts=1: late")
-    proc = subprocess.Popen([sys.executable, "-I", str(CLIENT)], env=lane.environ(),
+    proc = subprocess.Popen([sys.executable, "-I", str(CLIENT)], env=lane.environ("agy"),
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     deadline = time.monotonic() + 30
     while not (lane.bin / "report.json").exists() and time.monotonic() < deadline:
@@ -946,7 +1054,7 @@ def test_sigterm_stops_the_cli_and_writes_the_result(lane):
 
 def test_the_client_runs_isolated_as_the_profile_starts_it(lane):
     lane.behave(commit=True, final="ADOPT_RESULT: fixed attempts=0: merged the base")
-    proc = subprocess.run([sys.executable, "-I", str(CLIENT)], env=lane.environ(),
+    proc = subprocess.run([sys.executable, "-I", str(CLIENT)], env=lane.environ("agy"),
                           capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stderr
     assert json.loads(lane.result.read_text())["status"] == "fixed"
