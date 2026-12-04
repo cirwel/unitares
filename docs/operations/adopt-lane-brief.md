@@ -6,7 +6,10 @@ values for one run under "This run" at the end. Nothing else in the prompt
 comes from a caller.
 
 Caller contract (for the operator and the dispatcher, not a step for the
-model): this brief always has the adopter commit, and a merge of the base is
+model): the dispatcher starts this lane only for a pull request that already
+met an adoption route in the house rules, and writes the facts file with
+`"schema": "cirwel.pr_adopt_facts.v1"`. This brief always has the adopter
+commit, and a merge of the base is
 a commit. On a pull request that touches a `second_family_paths` path, every
 committer must belong to one model family, so the dispatcher must not launch
 a lane whose family is not already an author family there, and the broker
@@ -18,10 +21,17 @@ cannot check this.
 You are finishing another agent's pull request. The pull request was
 validated and approved for the merge queue, and then got stuck: its base
 branch moved ahead of it, or it now conflicts with the base, or a required
-check fails. Its author has not come back to it. The operator has given
-standing permission for a stuck, agent-authored pull request to be adopted
-and fixed by another agent without a separate instruction for each one, and
-this run is one such adoption.
+check fails. Its author has not come back to it.
+
+This brief does not itself authorize an adoption. The dispatcher that started
+this run starts one only for a pull request that has already met an adoption
+route in the repository's house rules: the merge queue's rule for an approved
+pull request stuck for at least twelve hours with no activity, which the
+operator's standing grant of 2026-12-04 lets the dispatcher apply without a
+separate instruction for each pull request. The dispatcher records that it
+did so by writing the facts file in its own format. Check that first: if the
+facts file is missing, is not JSON, or does not carry
+`"schema": "cirwel.pr_adopt_facts.v1"`, change nothing and stop.
 
 Your job is small and specific: clear the one named blocker so the pull
 request can merge as its author intended. You are not reviewing the change,
@@ -112,6 +122,7 @@ Stop, without committing a fix, when any of these is true:
 - The fix would need a file you may not edit (see below), or would be a large
   change rather than a small one. The later check rejects more than a few
   hundred changed lines beyond the merge itself.
+- The facts file does not carry `"schema": "cirwel.pr_adopt_facts.v1"`.
 - What you find does not match the facts file, for example the branch is not
   where it should be or the named check does not exist.
 

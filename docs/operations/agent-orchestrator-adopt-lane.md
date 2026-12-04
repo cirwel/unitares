@@ -89,17 +89,35 @@ orchestrator and again by the client, and carries no free text:
    alias or hook path from the operator's configuration, and no prompt), and
    commits as the name and address the operator's git configuration holds.
 4. Puts a private shim directory first on `PATH`: `gh` and `unitares-github`
-   exit 3 ("the broker publishes"); `git` refuses `push`, `send-pack`,
-   `http-push` and any alias, and hands every other subcommand to the real
-   `git`.
-5. Confines writes, and checks the confinement before the model starts:
+   exit 3 ("the broker publishes"); `git` refuses `push`, `send-pack` and
+   `http-push`, refuses any call that defines an alias on the command line
+   (`-c alias.x=`, `-calias.x=`, `--config-env`), refuses a configured alias
+   (looked up with the same global options the call passed, so `-C` and
+   `--git-dir` name the repository asked about), and hands every other
+   subcommand to the real `git`.
+5. Gives the run an object store of its own. The repository's `objects`
+   directory is not writable in either sandbox, so no run can delete or
+   damage an object another worktree depends on. The client creates
+   `objects` beside the result file (`<dirname(ADOPT_RESULT_FILE)>/objects`,
+   that is `<state>/runs/<run>/objects`) and starts the model with
+   `GIT_OBJECT_DIRECTORY` set to it and `GIT_ALTERNATE_OBJECT_DIRECTORIES`
+   set to the repository's `objects`; for codex both are also in
+   `shell_environment_policy.set`, so the commands the model runs see them.
+   New commits, trees and blobs land only there. The directory outlives the
+   client and is named in the result file as `objects_dir`: the broker reads
+   the run's commits with the same two variables, then deletes it. Until it
+   has, `refs/heads/adopt/<pr>` names a commit the repository alone cannot
+   read.
+6. Confines writes, and checks the confinement before the model starts:
    - **codex** runs as `codex exec --ignore-user-config --ephemeral --json
      --color never -c <overrides> --model <model> -C <ADOPT_DIR>
      --output-last-message <file> -` with the prompt on standard input. The
      overrides select a fresh permission profile (reads everywhere except
      `~/.ssh`, `~/.gnupg`, `~/.netrc`, `~/.git-credentials`, `~/.config/gh`,
-     `~/.config/unitares` and `~/.aws`; writes only in the worktree, its own
-     git directory, the repository's object store, three files for the one
+     `~/.config/unitares` and `~/.aws`, each denied as written, under the
+     home directory's real path and where it really is once symlinks are
+     resolved; writes only in the worktree, its own git directory, the run's
+     own object store (below), three files for the one
      branch (`refs/heads/adopt/<pr>`, its `.lock` and its reflog, each by
      name, so another adoption's `adopt/<n>` cannot be moved or created), and
      a private temporary directory, with the
@@ -117,26 +135,37 @@ orchestrator and again by the client, and carries no free text:
      gemini-4-neon-high`, with an isolated home holding only a link to the
      login keychain (as the other agy lanes run). The seatbelt profile denies
      every write outside the same set, plus that home and the keychain,
-     denies writes to the four pointer files, and denies reads of the same
-     credential directories. `XDG_RUNTIME_DIR` is neither inherited by the
+     denies writes to the four pointer files, denies renaming or removing
+     the worktree, its git directory and the run's object store themselves
+     (`file-write-unlink` on each by name, so none can be moved aside with
+     its read-only pointer files and replaced), and denies reads of the same
+     credential directories. codex's permission syntax has no separate rule
+     for that; under the real `codex sandbox` (0.173.0) renaming those
+     directories was denied all the same, and for both backends the pointer
+     comparison after the run is what detects a swap. `XDG_RUNTIME_DIR` is neither inherited by the
      profile nor passed to the child. agy's own `--sandbox`
      is not used: a sandbox cannot be nested inside another. The lane refuses
      to run where `sandbox-exec` is missing or does not confine.
-6. Stops the CLI at its own deadline (1 700 s). From then on it runs no git
+7. Stops the CLI at its own deadline (1 700 s). From then on it runs no git
    command in the worktree: the run could write there, so a `.git` file or a
    configuration found there is no longer the dispatcher's, and a command
    such as `git status` would run whatever clean or process filter it named,
    outside the sandbox. It compares the four pointer files with the bytes
    recorded before the run, and reads the branch head from the repository
    recorded before the run, addressed by its git directory, with a query that
-   reads a ref and an object and starts no filter or hook. Before that
+   reads a ref (not the commit, which is in the run's own object store)
+   and starts no filter or hook. Before that
    read it kills what the CLI left running: the CLI's process group, then
    any process still in its session, any whose command line names the run's
-   private directory, and any no older than the run whose executable or
-   working directory is inside the worktree or that directory. It reads no
-   process's environment. The sweep is best effort: a process that started
-   a session of its own and left both directories is not found.
-7. Records the outcome, then removes its private directory (read-only trees
+   private directory, and any whose executable or working directory is
+   inside the worktree or that directory. It never kills a process that
+   existed before the CLI was launched (it lists the process ids first), so
+   an editor or shell already open in the worktree is left alone, and it
+   reads no process's environment. The sweep is best effort: a process that
+   started a session of its own and left both directories is not found, and
+   a process someone else starts in the worktree while a run is in flight
+   does qualify.
+8. Records the outcome, then removes its private directory (read-only trees
    a build tool left there are opened up first, and a failure to remove it
    changes nothing), and writes `ADOPT_RESULT_FILE` atomically.
 
@@ -150,7 +179,8 @@ orchestrator and again by the client, and carries no free text:
  "model": "the model id run",
  "family": "openai | google",
  "start_head": "sha at launch",
- "end_head": "sha of adopt/<pr> at exit"}
+ "end_head": "sha of adopt/<pr> at exit",
+ "objects_dir": "<dirname(ADOPT_RESULT_FILE)>/objects, or empty when the run was refused before it was created"}
 ```
 
 The client writes it, never the model, and the model cannot: the file is
@@ -192,9 +222,17 @@ missing CLI.
 ## What the caller must do
 
 The client has no pull request metadata, by design: no body, no comments, no
-author data reaches it or the model. Two things are therefore the
+author data reaches it or the model. Three things are therefore the
 dispatcher's, and this lane relies on them:
 
+- **An adoption route already met.** The lane and its brief assert no
+  authority of their own. The dispatcher starts a run only for a pull
+  request that has already met an adoption route in the house rules: the
+  queue's rule for an `approved-to-merge` pull request stuck for at least
+  twelve hours with no activity, applied without a per-request instruction
+  under the operator's standing grant of 2026-12-04. It says so by writing
+  the facts file with `"schema": "cirwel.pr_adopt_facts.v1"`; the brief
+  tells the model to stop when the facts file does not carry it.
 - **Author family on sensitive paths.** A pull request that touches a path in
   `scripts/dev/review_policy.json` `second_family_paths` must keep all its
   committers in one model family, and a merge of the base is a commit. The
@@ -203,7 +241,9 @@ dispatcher's, and this lane relies on them:
   request, and the broker refuses the push in that case as well. Nothing in
   this repository checks it.
 - **One exact commit.** The broker validates and pushes the commit
-  `end_head` names, not the branch. A branch that moves after the result is
+  `end_head` names, not the branch, reading it from `objects_dir` with the
+  repository's `objects` as an alternate, and deletes `objects_dir` when it
+  is done with the run. A branch that moves after the result is
   written (a process the sweep above did not find) is then not published
   unvalidated.
 

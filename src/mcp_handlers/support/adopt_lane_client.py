@@ -32,13 +32,19 @@ What the client does:
   untrusted data the brief says to read as such.
 * **Confines writes.** codex runs under a permission profile of its own
   (reads everywhere but a short list of credential directories, writes only in
-  the worktree, its own git directory, the object store, the one branch's
-  ref, lock and reflog files, and a private temporary directory, no network
-  for the
+  the worktree, its own git directory, the run's own object store, the one
+  branch's ref, lock and reflog files, and a private temporary directory, no
+  network for the
   commands it runs), and the client refuses to start unless ``codex sandbox``
   shows the profile is enforced. agy has no such profile, so it runs under a
   macOS seatbelt profile (``sandbox-exec``) with the same write set plus its
   isolated home, and the lane refuses to run where that is unavailable.
+* **Keeps the repository's objects read-only.** New objects go to a store
+  of the run's own, ``objects`` beside the result file
+  (``GIT_OBJECT_DIRECTORY``), with the repository's as a read-only alternate
+  (``GIT_ALTERNATE_OBJECT_DIRECTORIES``). The result names it
+  (``objects_dir``) and the client leaves it for the broker, which reads the
+  run's commits the same way and then deletes it.
 * **Strips the environment.** The child gets an allowlist
   (``claude_cli_client.ENV_ALLOWLIST``), and a deny pass over it removes the
   orchestrator's bearer, GitHub and GitHub App variables and anything named
@@ -47,7 +53,8 @@ What the client does:
   git configuration names.
 * **Refuses publishing.** A shim directory first on ``PATH`` refuses ``gh``
   and the GitHub App runner outright, and a ``git`` shim refuses ``push``
-  (with ``send-pack`` and ``http-push``, and any alias, which could hide one)
+  (with ``send-pack`` and ``http-push``, and any alias, defined on the
+  command line or configured, which could hide one)
   before handing every other subcommand to the real ``git``.
 * **Writes the result itself.** ``ADOPT_RESULT_FILE`` is written atomically
   on every exit path the client survives (refusals, exceptions, the client's
@@ -72,9 +79,9 @@ What the client does:
 
 * **Sweeps what the CLI left running.** After the CLI's process group is
   killed, processes still in its session, processes whose command line names
-  the run's private directory, and processes no older than the run that run
-  from the worktree are killed too, before the branch head is read. This is
-  best effort. What makes a later move of the branch harmless is the broker:
+  the run's private directory, and processes that run from the worktree are
+  killed too, before the branch head is read; never one that existed before
+  the CLI was launched. This is best effort. What makes a later move of the branch harmless is the broker:
   it validates and pushes the one commit the result names, not the branch.
 
 **What this does not bound.** The shims are guardrails against a model going
@@ -198,43 +205,60 @@ FALLBACK_IDENTITY = ("adopt-lane", "adopt-lane@localhost.invalid")
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 
 #: The ``git`` shim: ``push`` by any name is refused, everything else goes to
-#: the real binary. An alias is refused because it can expand to a push.
-GIT_SHIM = """#!/bin/sh
+#: the real binary. An alias is refused because it can expand to a push: one
+#: defined on the command line in any spelling (``-c alias.x=``, ``-calias.x=``,
+#: ``--config-env``), and one the configuration holds, looked up with the same
+#: global options the call passed, so ``-C`` and ``--git-dir`` name the
+#: repository asked about. Run by this interpreter in isolated mode.
+GIT_SHIM = """import os, subprocess, sys
 # adopt lane: publishing is the broker's job.
-real="$ADOPT_LANE_REAL_GIT"
-unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
-refuse() {
-  echo "adopt lane: git $1 is not available to the adopter (the broker publishes)" >&2
-  exit 3
-}
-sub=""
-want=""
-for a in "$@"; do
-  if [ -n "$want" ]; then
-    if [ "$want" = cfg ]; then
-      case "$(printf '%s' "$a" | tr 'A-Z' 'a-z')" in alias.*) refuse "with an alias" ;; esac
-    fi
-    want=""
-    continue
-  fi
-  case "$a" in
-    -c|--config-env) want=cfg ;;
-    -C|--git-dir|--work-tree|--namespace) want=skip ;;
-    --config-env=*)
-      case "$(printf '%s' "${a#--config-env=}" | tr 'A-Z' 'a-z')" in
-        alias.*) refuse "with an alias" ;;
-      esac ;;
-    -*) ;;
-    *) sub="$a"; break ;;
-  esac
-done
-case "$sub" in
-  push|send-pack|http-push) refuse "$sub" ;;
-esac
-if [ -n "$sub" ] && "$real" config --get "alias.$sub" >/dev/null 2>&1; then
-  refuse "alias $sub"
-fi
-exec "$real" "$@"
+real = os.environ["ADOPT_LANE_REAL_GIT"]
+for name in list(os.environ):
+    if name.startswith(("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_",
+                        "GIT_CONFIG_PARAMETERS")):
+        del os.environ[name]
+
+def refuse(what):
+    sys.stderr.write("adopt lane: git %s is not available to the adopter "
+                     "(the broker publishes)\\n" % what)
+    sys.exit(3)
+
+def setting(text):
+    if text.lower().startswith("alias."):
+        refuse("with an alias")
+
+args = sys.argv[1:]
+options, sub, i = [], "", 0
+while i < len(args):
+    arg = args[i]
+    if arg in ("-c", "--config-env", "-C", "--git-dir", "--work-tree", "--namespace"):
+        value = args[i + 1] if i + 1 < len(args) else ""
+        if arg in ("-c", "--config-env"):
+            setting(value)
+        options += [arg, value]
+        i += 2
+    elif arg.startswith("-"):
+        if arg.startswith("--config-env="):
+            setting(arg[len("--config-env="):])
+        elif arg.startswith("-c") and not arg.startswith("--"):
+            setting(arg[2:])
+        options.append(arg)
+        i += 1
+    else:
+        sub = arg
+        break
+if sub in ("push", "send-pack", "http-push"):
+    refuse(sub)
+if sub:
+    try:
+        known = subprocess.run([real, *options, "config", "--get", "alias." + sub],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               stdin=subprocess.DEVNULL).returncode == 0
+    except OSError:
+        known = True
+    if known:
+        refuse("alias " + sub)
+os.execv(real, [real, *args])
 """
 
 REFUSE_SHIM = """#!/bin/sh
@@ -430,15 +454,16 @@ def _git(git: str, directory: str, *args: str, environ: dict[str, str],
 def branch_head(git: str, common_dir: str, pr: str, environ: dict[str, str]) -> str:
     """The commit ``refs/heads/adopt/<pr>`` names in the repository recorded
     at preflight, or "". It addresses that git directory explicitly and never
-    the worktree, reads a ref and an object and nothing else, and so runs no
-    filter, hook or other configured program; the configuration it does read
-    is the repository's own, which no run can write."""
+    the worktree, reads a ref and nothing else (not even the commit, which
+    is in the run's own object store), and so runs no filter, hook or other
+    configured program; the configuration it does read is the repository's
+    own, which no run can write."""
     env = {"PATH": environ.get("PATH", "/usr/bin:/bin"), "LANG": "C", **GIT_ENV,
            "GIT_NO_REPLACE_OBJECTS": "1"}
     try:
         proc = subprocess.run(
             [git, "--git-dir", common_dir, "rev-parse", "--verify", "--quiet",
-             f"refs/heads/adopt/{pr}^{{commit}}"],
+             f"refs/heads/adopt/{pr}"],
             cwd=common_dir, capture_output=True, text=True, stdin=subprocess.DEVNULL,
             timeout=60, env=env)
     except (OSError, subprocess.SubprocessError):
@@ -548,18 +573,18 @@ def identity(git: str, directory: str, environ: dict[str, str]) -> tuple[str, st
     return found[0], found[1]
 
 
-def writable_paths(directory: str, git_dirs: dict[str, Any], private: str, pr: str
-                   ) -> list[str]:
-    """Where a run may write: the worktree, its own git directory, the shared
-    object store, a private directory, and exactly three files for the one
-    branch ``adopt/<pr>``: its loose ref, that ref's lock file and its reflog
-    (preflight made sure their directories exist). Not the repository's
-    configuration or hooks, not any other branch (another adoption's
-    ``adopt/<n>`` included), and not the pointer files (``pointer_files``),
-    which each sandbox makes read-only again."""
+def writable_paths(directory: str, git_dirs: dict[str, Any], private: str, pr: str,
+                   objects: str) -> list[str]:
+    """Where a run may write: the worktree, its own git directory, the run's
+    own object store, a private directory, and exactly three files for the
+    one branch ``adopt/<pr>``: its loose ref, that ref's lock file and its
+    reflog (preflight made sure their directories exist). Not the
+    repository's object store, configuration or hooks, not any other branch
+    (another adoption's ``adopt/<n>`` included), and not the pointer files
+    (``pointer_files``), which each sandbox makes read-only again."""
     common = git_dirs["common_dir"]
     ref = os.path.join(common, "refs", "heads", "adopt", pr)
-    paths = [directory, git_dirs["git_dir"], os.path.join(common, "objects"), private,
+    paths = [directory, git_dirs["git_dir"], objects, private,
              ref, ref + ".lock", os.path.join(common, "logs", "refs", "heads", "adopt", pr)]
     for path in paths:
         if any(ch in path for ch in '*?[]{}\\"\n\r'):
@@ -567,8 +592,45 @@ def writable_paths(directory: str, git_dirs: dict[str, Any], private: str, pr: s
     return paths
 
 
+def pinned_dirs(directory: str, git_dirs: dict[str, Any], objects: str) -> list[str]:
+    """Writable directories that may not themselves be renamed or removed:
+    moving the worktree or its git directory aside would carry the read-only
+    pointer files away with it and let others take their place."""
+    return [directory, git_dirs["git_dir"], objects]
+
+
+def run_objects_dir(result_path: str) -> str:
+    """The run's own object store, ``objects`` beside the result file,
+    created here. The model's git writes new objects there
+    (``GIT_OBJECT_DIRECTORY``) and reads the repository's through
+    ``GIT_ALTERNATE_OBJECT_DIRECTORIES``, so nothing a run does can delete or
+    damage an object another worktree depends on. It outlives the client: the
+    broker reads the run's commits from it the same way, then deletes it."""
+    path = os.path.join(os.path.dirname(result_path), "objects")
+    if os.path.islink(path) or (os.path.exists(path) and not os.path.isdir(path)):
+        raise Refusal("the run's objects path exists and is not a plain directory")
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise Refusal(f"cannot create the run's objects directory: {type(exc).__name__}") from None
+    return path
+
+
 def denied_reads(home: str | None) -> list[str]:
-    return [os.path.join(os.path.realpath(home), entry) for entry in DENIED_READS] if home else []
+    """Each credential entry as written under the home directory, under the
+    home directory's real path, and where it really is once every link on the
+    way (a symlinked ``~/.config``, say) is resolved: a sandbox judges a read
+    by the path the file is finally found at."""
+    if not home:
+        return []
+    paths: list[str] = []
+    for entry in DENIED_READS:
+        for candidate in (os.path.join(home, entry),
+                          os.path.join(os.path.realpath(home), entry),
+                          os.path.realpath(os.path.join(home, entry))):
+            if candidate not in paths:
+                paths.append(candidate)
+    return paths
 
 
 # ---------- the child's environment and PATH ----------
@@ -584,22 +646,28 @@ def scrub(env: dict[str, str]) -> dict[str, str]:
     return {name: value for name, value in env.items() if not env_denied(name)}
 
 
-def git_env(real_git: str, who: tuple[str, str], tmp: str) -> dict[str, str]:
-    """What every command the model runs must see, on top of the allowlist."""
+def git_env(real_git: str, who: tuple[str, str], tmp: str, objects: str,
+            common_objects: str) -> dict[str, str]:
+    """What every command the model runs must see, on top of the allowlist:
+    new objects go to the run's store, the repository's are read-only
+    alternates."""
     return {**GIT_ENV, "ADOPT_LANE_REAL_GIT": real_git, "TMPDIR": tmp,
+            "GIT_OBJECT_DIRECTORY": objects,
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": common_objects,
             "GIT_AUTHOR_NAME": who[0], "GIT_AUTHOR_EMAIL": who[1],
             "GIT_COMMITTER_NAME": who[0], "GIT_COMMITTER_EMAIL": who[1]}
 
 
 def child_env(environ: dict[str, str], *, shim_dir: str, real_git: str,
-              who: tuple[str, str], tmp: str, home: str | None = None) -> dict[str, str]:
+              who: tuple[str, str], tmp: str, objects: str, common_objects: str,
+              home: str | None = None) -> dict[str, str]:
     env = scrub(_sibling("claude_cli_client").claude_env(environ))
     if environ.get("CODEX_HOME") and home is None:
         env["CODEX_HOME"] = environ["CODEX_HOME"]
     if home is not None:
         env["HOME"] = home
     env["PATH"] = os.pathsep.join([shim_dir, env.get("PATH", "/usr/bin:/bin")])
-    env.update(git_env(real_git, who, tmp))
+    env.update(git_env(real_git, who, tmp, objects, common_objects))
     return env
 
 
@@ -609,7 +677,7 @@ def write_shims(directory: str) -> None:
         shim.write_text(REFUSE_SHIM.format(name=name), encoding="utf-8")
         shim.chmod(0o700)
     shim = Path(directory, "git")
-    shim.write_text(GIT_SHIM, encoding="utf-8")
+    shim.write_text(f"#!{sys.executable} -I\n{GIT_SHIM}", encoding="utf-8")
     shim.chmod(0o700)
 
 
@@ -700,11 +768,12 @@ def codex_confined(path: str, overrides: list[str], *, cwd: str, inside: str,
 # ---------- agy ----------
 
 def seatbelt_profile(writable: list[str], denied: list[str], keychains: str | None,
-                     protected: list[str] = ()) -> str:
+                     protected: list[str] = (), pinned: list[str] = ()) -> str:
     """A macOS sandbox profile: everything but writes is as the user's, and
     writes are confined to ``writable`` (and the login keychain agy's
-    subscription login lives in), less the ``protected`` files inside it.
-    The last matching rule wins."""
+    subscription login lives in), less the ``protected`` files inside it;
+    the ``pinned`` directories stay writable inside but may not themselves be
+    renamed or removed. The last matching rule wins."""
     def paths(items: list[str]) -> str:
         # ensure_ascii off: the profile language has no \u escape.
         return " ".join(f"(subpath {json.dumps(item, ensure_ascii=False)})" for item in items)
@@ -721,6 +790,9 @@ def seatbelt_profile(writable: list[str], denied: list[str], keychains: str | No
         literals = " ".join(f"(literal {json.dumps(item, ensure_ascii=False)})"
                             for item in protected)
         lines.append(f"(deny file-write* {literals})")
+    if pinned:
+        literals = " ".join(f"(literal {json.dumps(item, ensure_ascii=False)})" for item in pinned)
+        lines.append(f"(deny file-write-unlink {literals})")
     if denied:
         lines.append(f"(deny file-read* {paths(denied)})")
     return "\n".join(lines) + "\n"
@@ -901,13 +973,28 @@ def _inside(path: str, directory: str) -> bool:
     return bool(path) and (path == directory or path.startswith(directory + os.sep))
 
 
-def survivors(session: int, root: str, directory: str, elapsed: float) -> list[int]:
-    """Processes the run started that are still alive: any in the CLI's
-    session, any whose command line names the run's private directory, and
-    any no older than the run whose executable or working directory is inside
-    the worktree or the private directory (the age keeps a shell the operator
-    already had open there out of it)."""
-    spare = {os.getpid(), os.getppid()}
+def process_ids() -> set[int] | None:
+    """Every process id there is now, or None when they cannot be listed."""
+    try:
+        if os.path.isdir("/proc/self/fd"):
+            return {int(name) for name in os.listdir("/proc") if name.isdigit()}
+        ps = subprocess.run(["/bin/ps", "-axo", "pid="], capture_output=True, text=True,
+                            stdin=subprocess.DEVNULL, timeout=20)
+        pids = {int(word) for word in ps.stdout.split() if word.isdigit()}
+        return pids if ps.returncode == 0 and pids else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def survivors(session: int, root: str, directory: str, before: set[int] | None) -> list[int]:
+    """Processes the run started that are still alive. Never one that existed
+    before the CLI was launched (``before``): where a process runs does not
+    make it the run's. Of the rest: any in the CLI's session, any whose
+    command line names the run's private directory, and any whose executable
+    or working directory is inside the worktree or the private directory.
+    Without a snapshot (``before`` is None) the last rule is not applied,
+    since it alone could match something older than the run."""
+    spare = {os.getpid(), os.getppid(), *(before or ())}
     found = []
     for process in _processes():
         pid = process["pid"]
@@ -918,7 +1005,7 @@ def survivors(session: int, root: str, directory: str, elapsed: float) -> list[i
         except OSError:
             ours = False
         ours = ours or root in process["text"]
-        if not ours and process["age"] is not None and process["age"] <= elapsed + 5:
+        if not ours and before is not None:
             ours = any(_inside(process[key], place) for key in ("exe", "cwd")
                        for place in (directory, root))
         if ours:
@@ -926,7 +1013,7 @@ def survivors(session: int, root: str, directory: str, elapsed: float) -> list[i
     return found
 
 
-def sweep(session: int, root: str, directory: str, elapsed: float) -> int:
+def sweep(session: int, root: str, directory: str, before: set[int] | None) -> int:
     """Kill what outlived the CLI's process group (a command that started its
     own group or session, say), so the branch stops moving before its head is
     read. Best effort: a process in a session of its own that also left both
@@ -934,7 +1021,7 @@ def sweep(session: int, root: str, directory: str, elapsed: float) -> int:
     killed = 0
     try:
         for _ in range(3):
-            pids = survivors(session, root, directory, elapsed)
+            pids = survivors(session, root, directory, before)
             if not pids:
                 break
             for pid in pids:
@@ -957,6 +1044,7 @@ def run_cli(cmd: list[str], *, cwd: str, env: dict[str, str], stdin_text: str | 
     took. With ``root`` (the run's private directory), whatever the run
     started outside the CLI's process group is swept afterwards, on every way
     out."""
+    before = process_ids() if root else None
     began = time.monotonic()
     proc = subprocess.Popen(
         cmd, cwd=cwd, env=env,
@@ -990,7 +1078,7 @@ def run_cli(cmd: list[str], *, cwd: str, env: dict[str, str], stdin_text: str | 
         # The CLI is gone or stopped; nothing it started may outlive the run.
         _signal_group(proc.pid, signal.SIGKILL)
         if root:
-            sweep(proc.pid, root, cwd, time.monotonic() - began)
+            sweep(proc.pid, root, cwd, before)
         for thread in threads:
             thread.join(KILL_GRACE_S)
     return {"exit": code, "stdout": "".join(tails[0]), "stderr": "".join(tails[1]),
@@ -1064,12 +1152,14 @@ def execute(environ: dict[str, str], result: dict[str, Any], out: TextIO, err: T
     git = find_git(environ)
     git_dirs = preflight(git, directory, pr, ref, environ)
     result["start_head"] = result["end_head"] = git_dirs["start_head"]
+    objects = run_objects_dir(run_file(environ, "ADOPT_RESULT_FILE"))
+    result["objects_dir"] = objects
     who = identity(git, directory, environ)
     root = os.path.realpath(tempfile.mkdtemp(prefix="unitares-adopt-lane-"))
     try:
         return _run_model(environ, result, out, err, kind=kind, directory=directory, pr=pr,
                           path=path, text=text, limit_s=limit_s, git=git, git_dirs=git_dirs,
-                          who=who, root=root)
+                          who=who, root=root, objects=objects)
     finally:
         # Every way out of the run, a signal or an exception included, has
         # stopped the CLI by now (run_cli), so the branch is where it will
@@ -1084,15 +1174,18 @@ def execute(environ: dict[str, str], result: dict[str, Any], out: TextIO, err: T
 
 def _run_model(environ: dict[str, str], result: dict[str, Any], out: TextIO, err: TextIO, *,
                kind: str, directory: str, pr: str, path: str, text: str, limit_s: float,
-               git: str, git_dirs: dict[str, Any], who: tuple[str, str], root: str) -> int:
+               git: str, git_dirs: dict[str, Any], who: tuple[str, str], root: str,
+               objects: str) -> int:
     os.chmod(root, 0o700)
     shim_dir, private = os.path.join(root, "bin"), os.path.join(root, "work")
     tmp = os.path.join(private, "tmp")
     for new in (shim_dir, private, tmp):
         os.mkdir(new, 0o700)
     write_shims(shim_dir)
-    writable = writable_paths(directory, git_dirs, private, pr)
+    writable = writable_paths(directory, git_dirs, private, pr, objects)
     protected = list(git_dirs["pointers"])
+    common_objects = os.path.join(git_dirs["common_dir"], "objects")
+    stores = {"objects": objects, "common_objects": common_objects}
     denied = denied_reads(environ.get("HOME"))
     inside, outside = os.path.join(tmp, "probe-in"), os.path.join(root, "probe-out")
     final_file = os.path.join(root, "last-message.txt")
@@ -1103,10 +1196,11 @@ def _run_model(environ: dict[str, str], result: dict[str, Any], out: TextIO, err
         if conflict:
             raise Refusal(f"{conflict} is administrator codex configuration that can "
                           "override the lane's permission profile", EXIT_ERROR)
-        env = child_env(environ, shim_dir=shim_dir, real_git=git, who=who, tmp=tmp)
+        env = child_env(environ, shim_dir=shim_dir, real_git=git, who=who, tmp=tmp, **stores)
         overrides = codex_overrides(
             lane, writable=writable, denied=denied, protected=protected,
-            command_env={**git_env(git, who, tmp), "PATH": env["PATH"]})
+            command_env={**git_env(git, who, tmp, objects, common_objects),
+                         "PATH": env["PATH"]})
         if not codex_confined(path, overrides, cwd=directory, inside=inside, outside=outside):
             raise Refusal("this codex does not enforce the lane's permission profile "
                           "(codex sandbox probe)", EXIT_ERROR)
@@ -1123,11 +1217,12 @@ def _run_model(environ: dict[str, str], result: dict[str, Any], out: TextIO, err
         profile_file = os.path.join(root, "adopt.sb")
         Path(profile_file).write_text(seatbelt_profile(
             writable, denied, keychains if keychains and os.path.isdir(keychains) else None,
-            protected), encoding="utf-8")
+            protected, pinned_dirs(directory, git_dirs, objects)), encoding="utf-8")
         if not seatbelt_confined(sandbox, profile_file, cwd=directory, inside=inside,
                                  outside=outside):
             raise Refusal("sandbox-exec does not confine writes here", EXIT_ERROR)
-        env = child_env(environ, shim_dir=shim_dir, real_git=git, who=who, tmp=tmp, home=home)
+        env = child_env(environ, shim_dir=shim_dir, real_git=git, who=who, tmp=tmp, home=home,
+                        **stores)
         chosen = AGY_MODEL
         cmd = agy_command(path, sandbox=sandbox, profile_file=profile_file, text=text)
         stdin_text = None
@@ -1174,7 +1269,7 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
     result: dict[str, Any] = {
         "schema": RESULT_SCHEMA, "status": "error", "reason": "the client did not finish",
         "attempts": 0, "model": "", "family": FAMILIES.get(environ.get("ADOPT_BACKEND", ""), ""),
-        "start_head": "", "end_head": "",
+        "start_head": "", "end_head": "", "objects_dir": "",
     }
 
     def on_term(signum: int, frame: Any) -> None:

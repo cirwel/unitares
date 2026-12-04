@@ -51,8 +51,16 @@ if behavior.get("shims"):
     report["shims"] = {" ".join(a): git(*a) for a in (
         ["push"], ["push", "origin", "adopt/12"], ["-C", ".", "push"],
         ["-c", "alias.p=push", "p"], ["--config-env", "alias.p=X", "p"], ["send-pack", "x"],
+        ["-calias.p=push", "p"], ["-cAlias.p=push", "p"], ["--config-env=alias.p=X", "p"],
+        ["-c", "core.pager=cat", "push"], ["--no-pager", "-C", ".", "--git-dir=.git", "push"],
         ["http-push", "x"], ["shove"], ["status", "--short"], ["log", "-1", "--format=%an <%ae>"],
         ["remote", "-v"], ["config", "--get", "user.name"])}
+    # From another directory: the alias lives in the repository -C names.
+    for label, a in (("elsewhere -C shove", ["-C", os.getcwd(), "shove"]),
+                     ("elsewhere --git-dir shove", ["--git-dir=" + os.getcwd() + "/.git", "shove"]),
+                     ("elsewhere -C status", ["-C", os.getcwd(), "status", "--short"])):
+        proc = subprocess.run(["git", *a], capture_output=True, text=True, cwd="/")
+        report["shims"][label] = [proc.returncode, (proc.stdout + proc.stderr).strip()]
     for name in ("gh", "unitares-github"):
         proc = subprocess.run([name, "pr", "merge"], capture_output=True, text=True)
         report["shims"][name] = [proc.returncode, proc.stderr.strip()]
@@ -454,8 +462,15 @@ def test_codex_runs_in_the_worktree_under_a_write_confined_profile(lane):
     assert '":root"="read"' in table
     writable = re.findall(r'"([^"]+)"="write"', table)
     git_dir = lane.main / ".git"
+    # The repository's own object store is not writable: the run's objects
+    # go to a store of its own beside the result file.
     assert writable[:3] == [str(lane.dir), str(git_dir / "worktrees" / "repo-adopt-12"),
-                            str(git_dir / "objects")]
+                            str(lane.run_dir / "objects")]
+    assert str(git_dir / "objects") not in writable
+    assert f'shell_environment_policy.set.GIT_OBJECT_DIRECTORY="{lane.run_dir}/objects"' \
+        in overrides
+    assert f'shell_environment_policy.set.GIT_ALTERNATE_OBJECT_DIRECTORIES="{git_dir}/objects"' \
+        in overrides
     # One branch only: its ref, the ref's lock and its reflog, each by name.
     ref = git_dir / "refs" / "heads" / "adopt" / "12"
     assert writable[4:] == [str(ref), f"{ref}.lock",
@@ -469,9 +484,8 @@ def test_codex_runs_in_the_worktree_under_a_write_confined_profile(lane):
                     worktree_git / "HEAD"):
         assert f'"{pointer}"="read"' in table
         assert table.index(f'"{pointer}"="read"') > table.index(f'"{lane.dir}"="write"')
-    assert str(lane.run_dir) not in table.replace(str(lane.facts), "")
-    assert not any(path == str(lane.state) or path.startswith(str(lane.state) + "/")
-                   for path in writable)
+    assert [path for path in writable if path.startswith(str(lane.state))] == [
+        str(lane.run_dir / "objects")]
     for entry in client.DENIED_READS:
         assert f'"{lane.home}/{entry}"="deny"' in table
     include = json.loads(next(o for o in overrides if o.startswith(
@@ -523,7 +537,13 @@ def test_agy_runs_in_the_worktree_under_the_seatbelt_profile(lane):
                     worktree_git / "HEAD"):
         assert f'"{pointer}"' in protect
     assert profile.index("(deny file-write* (literal") > profile.index("(allow file-write*")
-    assert str(lane.state) not in profile
+    assert f'(subpath "{lane.run_dir}/objects")' in profile
+    assert f'(subpath "{lane.main}/.git/objects")' not in profile
+    assert str(lane.result) not in profile
+    # Neither directory that holds a pointer file may be renamed away.
+    pinned = profile.split("(deny file-write-unlink")[1].split("\n")[0]
+    for directory in (lane.dir, worktree_git, lane.run_dir / "objects"):
+        assert f'(literal "{directory}")' in pinned
     # An isolated home: none of the operator's agy grants or MCP servers.
     assert report["env"]["HOME"] != str(lane.home)
     assert Path(report["env"]["HOME"]).name == "home"
@@ -597,37 +617,61 @@ def test_the_seatbelt_profile_confines_writes_on_this_system(tmp_path):
 @pytest.mark.skipif(not os.path.exists(client.SANDBOX_EXEC), reason="macOS seatbelt only")
 def test_a_packed_branch_commits_under_the_real_seatbelt_and_pointers_hold(lane):
     git_dir = lane.main / ".git"
+    worktree_git = git_dir / "worktrees" / "repo-adopt-12"
+    _sh("git", "branch", "adopt/13", cwd=lane.main)  # another adoption's branch
+    # The base moves on, so the merge below is a real one.
+    _sh("git", "commit", "-q", "--allow-empty", "-m", "base moves", cwd=lane.main)
+    base = _sh("git", "rev-parse", "HEAD", cwd=lane.main)
+    _sh("git", "update-ref", "refs/remotes/origin/master", base, cwd=lane.main)
     _sh("git", "pack-refs", "--all", cwd=lane.main)
     for part in ("refs/heads/adopt", "logs/refs/heads/adopt"):
-        if (git_dir / part).is_dir():
+        if (git_dir / part).is_dir():  # packing prunes the emptied ref directory itself
             for leftover in (git_dir / part).iterdir():
                 leftover.unlink()
             (git_dir / part).rmdir()
-    _sh("git", "branch", "adopt/13", cwd=lane.main)  # another adoption's branch
+        assert not (git_dir / part).exists()  # as preflight finds them
     environ = lane.environ()
     git = client.find_git(environ)
     dirs = client.preflight(git, str(lane.dir), "12", "origin/master", environ)
-    private = lane.tmp / "private"
+    assert dirs["start_head"] == lane.start
+    private, store = lane.tmp / "private", lane.run_dir / "objects"
     private.mkdir()
+    store.mkdir()
+    common_objects = git_dir / "objects"
+    before = sorted(str(path.relative_to(common_objects)) for path in common_objects.rglob("*"))
     profile = lane.tmp / "real.sb"
     profile.write_text(client.seatbelt_profile(
-        client.writable_paths(str(lane.dir), dirs, str(private), "12"), [], None,
-        list(dirs["pointers"])))
-    env = {"PATH": os.environ["PATH"], **client.git_env(git, ("t", "t@example.invalid"),
-                                                      str(private))}
+        client.writable_paths(str(lane.dir), dirs, str(private), "12", str(store)), [], None,
+        list(dirs["pointers"]), client.pinned_dirs(str(lane.dir), dirs, str(store))))
+    env = {"PATH": os.environ["PATH"],
+           **client.git_env(git, ("t", "t@example.invalid"), str(private), str(store),
+                            str(common_objects))}
+    victim = next(path for path in common_objects.rglob("*") if path.is_file())
     script = ("git commit -q --allow-empty -m fixed || exit 9; "
               "git merge -q --no-edit origin/master || exit 8; "
               "git update-ref refs/heads/adopt/13 HEAD 2>/dev/null && exit 7; "
               "git branch adopt/14 2>/dev/null && exit 6; "
+              f"rm -f '{victim}' 2>/dev/null; echo x > '{common_objects}/planted' 2>/dev/null; "
+              f"mv '{worktree_git}' '{private}/gone' 2>/dev/null && exit 5; "
+              f"mv '{lane.dir}' '{private}/gone2' 2>/dev/null && exit 4; "
+              f"mv '{store}' '{private}/gone3' 2>/dev/null && exit 3; "
               "echo x > .git; rm -f .git; git checkout -q --detach 2>/dev/null; "
               f"echo x > '{git_dir}/config.new'; echo x > '{git_dir}/refs/heads/master'; exit 0")
     proc = subprocess.run([client.SANDBOX_EXEC, "-f", str(profile), "/bin/sh", "-c", script],
                           cwd=lane.dir, env=env, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
-    assert client.branch_head(git, dirs["common_dir"], "12", environ) not in ("", lane.start)
+    head = client.branch_head(git, dirs["common_dir"], "12", environ)
+    assert head not in ("", lane.start)
+    both = {**env, "GIT_CONFIG_GLOBAL": os.devnull}
+    parents = subprocess.run([git, "--git-dir", str(git_dir), "rev-list", "--parents", "-n", "1",
+                              head], env=both, capture_output=True, text=True).stdout.split()
+    assert len(parents) == 3 and base in parents[1:]  # a merge commit, of the moved base
     assert client.read_pointers(list(dirs["pointers"])) == dirs["pointers"]
+    assert sorted(str(path.relative_to(common_objects))
+                  for path in common_objects.rglob("*")) == before
+    assert any(path.is_file() for path in store.rglob("*"))
     assert not (git_dir / "config.new").exists()
-    assert _sh("git", "rev-parse", "refs/heads/master", cwd=lane.main) == lane.start
+    assert _sh("git", "rev-parse", "refs/heads/master", cwd=lane.main) == base
     assert _sh("git", "rev-parse", "refs/heads/adopt/13", cwd=lane.main) == lane.start
 
 
@@ -651,6 +695,25 @@ def test_a_deadline_that_is_not_a_positive_finite_number_is_refused(lane, value)
     code, result, _ = lane.run(ADOPT_DEADLINE_S=value)
     assert code == client.EXIT_BAD_INPUT and "ADOPT_DEADLINE_S" in result["reason"]
     assert not (lane.bin / "report.json").exists()
+
+
+def test_credential_denials_cover_the_literal_path_and_where_it_really_is(tmp_path):
+    tmp = Path(os.path.realpath(tmp_path))
+    real_home, dotfiles = tmp / "real-home", tmp / "dotfiles"
+    (dotfiles / "config" / "gh").mkdir(parents=True)
+    (dotfiles / "ssh").mkdir()
+    real_home.mkdir()
+    (real_home / ".config").symlink_to(dotfiles / "config")  # a symlinked parent
+    (real_home / ".ssh").symlink_to(dotfiles / "ssh")        # a symlinked entry
+    home = tmp / "home-link"
+    home.symlink_to(real_home)                               # a symlinked home
+    denied = client.denied_reads(str(home))
+    for path in (home / ".config" / "gh", real_home / ".config" / "gh", dotfiles / "config" / "gh",
+                 home / ".ssh", real_home / ".ssh", dotfiles / "ssh",
+                 real_home / ".config" / "unitares", dotfiles / "config" / "unitares",
+                 real_home / ".aws"):
+        assert str(path) in denied, path
+    assert len(denied) == len(set(denied)) and client.denied_reads(None) == []
 
 
 # ---------- the environment ----------
@@ -703,15 +766,64 @@ def test_the_shims_refuse_publishing_and_pass_other_git_through(lane, backend):
     shims = lane.report()["shims"]
     for refused in ("push", "push origin adopt/12", "-C . push", "-c alias.p=push p",
                     "--config-env alias.p=X p", "send-pack x", "http-push x", "shove",
+                    "-calias.p=push p", "-cAlias.p=push p", "--config-env=alias.p=X p",
+                    "-c core.pager=cat push", "--no-pager -C . --git-dir=.git push",
+                    "elsewhere -C shove", "elsewhere --git-dir shove",
                     "gh", "unitares-github"):
         assert shims[refused][0] == 3, refused
         assert "not available to the adopter" in shims[refused][1], refused
     assert shims["status --short"] == [0, ""]
+    assert shims["elsewhere -C status"] == [0, ""]
     assert shims["remote -v"][0] == 0
     # The operator's global configuration is out of reach of the child's git.
     assert shims["config --get user.name"][0] != 0
     assert lane.report()["commit"][2] == [0, "Operator Name <operator@example.invalid>"]
     assert (code, result["status"]) == (0, "fixed")
+
+
+# ---------- the run's own object store ----------
+
+@BACKENDS
+def test_new_objects_land_in_the_runs_store_and_the_repositorys_is_untouched(lane, backend):
+    common = lane.main / ".git" / "objects"
+    before = sorted(str(path.relative_to(common)) for path in common.rglob("*"))
+    lane.behave(commit=True, final="ADOPT_RESULT: fixed attempts=1: fixed it")
+    code, result, _ = lane.run(backend)
+    assert (code, result["status"]) == (0, "fixed")
+    store = lane.run_dir / "objects"
+    assert result["objects_dir"] == str(store) and store.is_dir()  # it survives the cleanup
+    env = lane.report()["env"]
+    assert env["GIT_OBJECT_DIRECTORY"] == str(store)
+    assert env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] == str(common)
+    assert sorted(str(path.relative_to(common)) for path in common.rglob("*")) == before
+    end = result["end_head"]
+    assert (store / end[:2] / end[2:]).is_file()
+    # The broker reads the commit the same way: the run's store, then the
+    # repository's through the alternates variable.
+    look = [client.find_git(lane.environ()), "--git-dir", str(lane.main / ".git"), "cat-file",
+            "-t", end]
+    plain = {"PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": os.devnull}
+    assert subprocess.run(look, env=plain, capture_output=True).returncode != 0
+    both = subprocess.run(look, capture_output=True, text=True, env={
+        **plain, "GIT_OBJECT_DIRECTORY": str(store),
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(common)})
+    assert both.stdout.strip() == "commit"
+
+
+def test_the_objects_dir_is_named_even_when_the_run_fails_and_never_before_it_exists(lane):
+    lane.behave(exit=3, stderr="boom")
+    _, result, _ = lane.run()
+    assert result["status"] == "error" and result["objects_dir"] == str(lane.run_dir / "objects")
+    (lane.run_dir / "objects").rmdir()
+    _, result, _ = lane.run(ADOPT_BLOCKER="tidy")
+    assert result["objects_dir"] == "" and not (lane.run_dir / "objects").exists()
+
+
+def test_an_objects_dir_that_is_a_link_is_refused(lane):
+    (lane.run_dir / "objects").symlink_to(lane.main / ".git" / "objects")
+    code, result, _ = lane.run()
+    assert code == client.EXIT_BAD_INPUT and "objects" in result["reason"]
+    assert result["objects_dir"] == "" and not (lane.bin / "report.json").exists()
 
 
 # ---------- the result file ----------
@@ -728,9 +840,11 @@ def test_a_committed_fix_is_reported_fixed(lane, backend):
         "model": client.CODEX_DEFAULT_MODEL if backend == "codex" else client.AGY_MODEL,
         "family": "openai" if backend == "codex" else "google",
         "start_head": lane.start, "end_head": lane.head(),
+        "objects_dir": str(lane.run_dir / "objects"),
     }
     assert result["end_head"] != lane.start
-    assert sorted(path.name for path in lane.run_dir.iterdir()) == ["facts.json", "result.json"]
+    assert sorted(path.name for path in lane.run_dir.iterdir()) == ["facts.json", "objects",
+                                                                    "result.json"]
     assert lane.result.stat().st_mode & 0o777 == 0o600
 
 
@@ -784,14 +898,17 @@ def test_a_forged_repository_is_an_error_and_none_of_its_programs_run(lane, back
     # The head is the real repository's, read by its recorded git directory.
     real = _sh("git", "--git-dir", str(lane.main / ".git"), "rev-parse", "refs/heads/adopt/12",
                cwd=lane.tmp)
-    forged = _sh("git", "--git-dir", str(lane.dir / "fake" / ".git"), "rev-parse", "HEAD",
-                 cwd=lane.tmp)
+    forged = (lane.dir / "fake" / ".git" / "refs" / "heads" / "adopt" / "12").read_text().strip()
     assert result["end_head"] == real != forged
     assert result["start_head"] == lane.start != real
     # The hazard is real: the status this client no longer runs after the
     # model would have started the forgery's program, outside any sandbox.
-    environ = lane.environ(backend)
-    client.tree_is_clean(client.find_git(environ), str(lane.dir), environ)
+    subprocess.run(
+        [client.find_git(lane.environ()), "-C", str(lane.dir), "status", "--porcelain"],
+        capture_output=True, env={
+            "PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_OBJECT_DIRECTORY": result["objects_dir"],
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(lane.main / ".git" / "objects")})
     assert (lane.bin / "filter-ran").exists()
 
 
@@ -891,17 +1008,34 @@ def test_processes_the_run_left_behind_are_killed_before_the_head_is_read(lane, 
 
 
 def test_the_sweep_spares_a_process_that_was_in_the_worktree_before_the_run(lane):
-    # A shell the operator already had open there is not the run's.
+    # An editor the operator opened there a moment ago is not the run's,
+    # however young it is: only what appeared during the run can be.
     older = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],
                              cwd=lane.dir, start_new_session=True)
     try:
-        time.sleep(8)
-        lane.behave(commit=True, final="ADOPT_RESULT: fixed attempts=1: all good")
+        lane.behave(commit=True, orphans=True, final="ADOPT_RESULT: fixed attempts=1: all good")
         _, result, _ = lane.run()
         assert result["status"] == "fixed" and older.poll() is None
     finally:
         older.kill()
         older.wait()
+
+
+def test_only_processes_that_appeared_during_the_run_qualify(monkeypatch):
+    table = [
+        {"pid": 11, "age": 2.0, "text": "vim notes", "exe": "/usr/bin/vim", "cwd": "/wt/r-adopt-1"},
+        {"pid": 12, "age": 2.0, "text": "sleep 9", "exe": "/bin/sleep", "cwd": "/wt/r-adopt-1"},
+        {"pid": 13, "age": 2.0, "text": "sleep 9", "exe": "/bin/sleep", "cwd": "/elsewhere"},
+        {"pid": 14, "age": 2.0, "text": "x /priv/root/bin/tool", "exe": "x", "cwd": "/"},
+        {"pid": 15, "age": 2.0, "text": "/wt/r-adopt-1/bin/server", "exe": "/wt/r-adopt-1/bin/server",
+         "cwd": "/"},
+    ]
+    monkeypatch.setattr(client, "_processes", lambda: table)
+    monkeypatch.setattr(client.os, "getsid", lambda pid: 99)
+    found = client.survivors(1, "/priv/root", "/wt/r-adopt-1", before={11, 14})
+    assert found == [12, 15]
+    # Without a snapshot nothing is judged by where it runs.
+    assert client.survivors(1, "/priv/root", "/wt/r-adopt-1", before=None) == [14]
 
 
 def test_a_failing_sweep_changes_nothing(lane, monkeypatch):
@@ -1082,6 +1216,9 @@ def test_the_shipped_brief_is_usable_and_names_the_result_line():
     assert client.parse_result_line(example) == (
         "fixed", 1, "merged the base and updated one import the merge broke")
     assert "log_tail" in text and "never rebase" in text.lower()
+    # It claims no authority of its own, and has the model check the facts file.
+    assert '"schema": "cirwel.pr_adopt_facts.v1"' in text
+    assert "standing permission" not in text
 
 
 def test_a_brief_others_can_write_is_refused(lane):
