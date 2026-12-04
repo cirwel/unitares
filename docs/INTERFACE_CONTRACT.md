@@ -81,11 +81,14 @@ The check-in response distinguishes inference from authority:
 projects to `proceed` / `guide`, carries `enforcement.applied=false`, and
 creates no pause token or write gate. `UNITARES_POLICY_ACTUATION=enforce`
 preserves the compatibility circuit breaker. This setting is deployment-owned,
-not a request parameter. Authentication, authorization, archive state,
-existing durable pauses, and bounded loop cooldowns are outside this policy
-resolver and remain enforced in both postures. The MCP `instructions` string
-states which posture the server started with ("Here it is off." or "Here it
-is on."), and states neither when the value is invalid.
+not a request parameter. Authentication, authorization, archive state, and
+existing durable pauses are outside this policy resolver and remain enforced
+in both postures; a loop cooldown refuses check-ins only under `enforce`.
+The MCP `instructions` string states which posture the server started with
+("Here it is off." or "Here it is on."), and states neither when the value is
+invalid. [STOP_PATHS.md](STOP_PATHS.md), generated from `src/stop_paths.py`,
+lists every mechanism that can stop an agent and what each does under each
+posture.
 
 These are additive diagnostic fields within the existing normalized envelope;
 the capability catalog and input schemas do not change, so the interface
