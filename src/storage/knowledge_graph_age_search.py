@@ -347,7 +347,32 @@ class KnowledgeGraphAGESearchMixin:
             node_data = self._parse_agtype_node(result["d"])
         else:
             node_data = self._parse_agtype_node(result)
-        return self._node_to_discovery(node_data)
+        node = self._node_to_discovery(node_data)
+        if node is not None:
+            await self._populate_responses_from(db, [node])
+        return node
+
+    async def _populate_responses_from(
+        self,
+        db: Any,
+        discoveries: List[DiscoveryNode],
+    ) -> None:
+        """Hydrate ``responses_from`` backlinks on AGE-fetched discoveries from SQL."""
+        ids = [d.id for d in discoveries if d and d.id]
+        if not ids:
+            return
+        try:
+            backlinks = await _try_sql_db_call(
+                db, "kg_get_backlinks_by_ids", ids, expected_type=dict
+            )
+        except Exception as e:
+            logger.debug(f"_populate_responses_from failed (non-fatal): {e}")
+            return
+        if not backlinks:
+            return
+        for d in discoveries:
+            if d and d.id in backlinks:
+                d.responses_from = list(backlinks[d.id])
 
 
     async def get_response_chain(
@@ -646,6 +671,7 @@ class KnowledgeGraphAGESearchMixin:
                 discoveries.append(discovery)
 
         if discoveries:
+            await self._populate_responses_from(db, discoveries)
             return discoveries
 
         # AGE returned nothing. Before reporting an empty result, consult the
@@ -1587,9 +1613,12 @@ class KnowledgeGraphAGESearchMixin:
         if not raw_results:
             return []
 
-        # Fetch connectivity scores in batch
-        discovery_ids = [d.id for d, _ in raw_results]
-        connectivity_scores = await self.get_connectivity_scores_batch(discovery_ids)
+        # Fetch connectivity scores only when ranking or filtering actually uses them
+        if connectivity_weight == 0.0 and not exclude_orphans:
+            connectivity_scores = {}
+        else:
+            discovery_ids = [d.id for d, _ in raw_results]
+            connectivity_scores = await self.get_connectivity_scores_batch(discovery_ids)
 
         now = datetime.now(timezone.utc)
 
