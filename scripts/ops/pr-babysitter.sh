@@ -206,7 +206,21 @@ DRY_RUN="${PR_QUEUE_DRY_RUN:-0}"
 # Which head each approval covers: "<pr> <head-sha> <labelled-at>" per line.
 STATE_FILE="${PR_QUEUE_STATE_FILE:-${XDG_STATE_HOME:-$HOME/.local/state}/unitares/pr-queues/${REPO}/approvals}"
 ATTENTION_FILE="${PR_QUEUE_ATTENTION_FILE:-$STATE_FILE.attention.jsonl}"
+# Optional per-tick structured observations for fleet PR-attention aggregation.
+# Unset by default so standalone runs keep their exact prior surface.
+OBSERVATIONS_FILE="${PR_QUEUE_OBSERVATIONS_FILE:-}"
+ADOPT_MIN="${PR_QUEUE_ADOPT_MIN:-720}"
+OBSERVATIONS_TMP=""
+OBSERVATIONS_READY=0
+EVALUATED_PRS=""
+TICK_SLOT_HOLDER=""
+TICK_QUEUE_WALKED=0
 ATTENTION_RC=0
+if [ -n "$OBSERVATIONS_FILE" ] && [ "$DRY_RUN" != "1" ]; then
+  mkdir -p "$(dirname "$OBSERVATIONS_FILE")" 2>/dev/null || true
+  OBSERVATIONS_TMP="$OBSERVATIONS_FILE.tmp.$$"
+  : >"$OBSERVATIONS_TMP" 2>/dev/null || OBSERVATIONS_TMP=""
+fi
 
 # Attention is a distinct automation outcome, not a successful tick with a log
 # line somebody must happen to notice. Preserve real command failures, but turn
@@ -214,10 +228,137 @@ ATTENTION_RC=0
 finish() {
   local rc=$?
   trap - EXIT
+  if [ -n "$OBSERVATIONS_TMP" ]; then
+    if [ "$OBSERVATIONS_READY" = "1" ] && [ "$rc" -eq 0 ] && [ "$ATTENTION_RC" != "1" ]; then
+      local open_json eval_json holder_json
+      open_json=$(jq -c '[.[].number]' <<<"${prs:-[]}" 2>/dev/null || echo '[]')
+      eval_json=$(printf '%s\n' $EVALUATED_PRS | awk 'NF && !seen[$0]++' \
+        | jq -Rsc 'split("\n") | map(select(length > 0) | tonumber)' 2>/dev/null || echo '[]')
+      holder_json="null"
+      [ -n "$TICK_SLOT_HOLDER" ] && holder_json="$TICK_SLOT_HOLDER"
+      jq -nc \
+        --arg observed_at "$(date -u +%FT%TZ)" \
+        --arg repo "$REPO" \
+        --arg base "$BASE" \
+        --argjson open_prs "$open_json" \
+        --argjson evaluated_prs "$eval_json" \
+        --argjson declared_deferred "${declared_deferred:-0}" \
+        --argjson queue_walked "$([ "$TICK_QUEUE_WALKED" = "1" ] && echo true || echo false)" \
+        --argjson slot_holder "$holder_json" \
+        '{schema:"unitares.pr_queue_tick.v1",observed_at:$observed_at,repo:$repo,base:$base,
+          open_prs:$open_prs,evaluated_prs:$evaluated_prs,declared_deferred:$declared_deferred,
+          queue_walked:$queue_walked,slot_holder:$slot_holder}' >>"$OBSERVATIONS_TMP" 2>/dev/null \
+        && mv -f "$OBSERVATIONS_TMP" "$OBSERVATIONS_FILE" 2>/dev/null \
+        || rm -f "$OBSERVATIONS_TMP" 2>/dev/null
+    else
+      rm -f "$OBSERVATIONS_TMP" 2>/dev/null
+    fi
+  fi
   if [ "$rc" -eq 0 ] && [ "$ATTENTION_RC" -ne 0 ]; then rc="$ATTENTION_RC"; fi
   exit "$rc"
 }
 trap finish EXIT
+
+mark_evaluated() {  # <pr>
+  [ -n "$OBSERVATIONS_TMP" ] || return 0
+  EVALUATED_PRS="$EVALUATED_PRS $1"
+}
+
+# Emit one machine-readable observation line per skipped/blocked PR so fleet
+# consumers read the engine's exact classification instead of re-deriving it.
+# Failure here must never abort a queue tick.
+record_observation() {  # <pr-json> <stage> <category> <reason-key> <detail> [last-substantive-at]
+  [ -n "$OBSERVATIONS_TMP" ] || return 0
+  local pr_json="$1" stage="$2" category="$3" reason_key="$4" detail="$5" last_act="${6:-}"
+  local adoptable="false" second_family_json="null" inactive_min="" head="" sfp=""
+  [ "$last_act" = "-" ] && last_act=""
+  if [ "$stage" = "queued" ] && [ "$category" = "needs_owner" ] && [ -n "$last_act" ] \
+     && ! held "$pr_json" >/dev/null 2>&1 && ! operator_only "$pr_json" >/dev/null 2>&1; then
+    case "$reason_key" in
+      conflicting|failing|parked|required|stale-push|unpinned|changed)
+        inactive_min=$(minutes_since "$last_act" 2>/dev/null) || inactive_min=""
+        case "$inactive_min" in
+          ''|*[!0-9]*) ;;
+          *)
+            if [ "$inactive_min" -ge "$ADOPT_MIN" ]; then
+              adoptable="true"
+              category="adoptable"
+              head=$(jq -r '.headRefOid // ""' <<<"$pr_json" 2>/dev/null) || head=""
+              if [ "$auth_state" = "ok" ] && [ -n "$head" ]; then
+                if sfp=$(auth_path "$head" 2>/dev/null) && [ -n "$sfp" ]; then
+                  case "$sfp" in
+                    "its diff could not be checked"|"the review policy could not be read")
+                      second_family_json='"unreadable"' ;;
+                    *)
+                      second_family_json=$(jq -Rn --arg s "$sfp" '$s') ;;
+                  esac
+                fi
+              elif [ "$auth_state" = "unreadable" ]; then
+                second_family_json='"unreadable"'
+              fi
+            fi ;;
+        esac ;;
+    esac
+  fi
+  jq -nc \
+    --arg observed_at "$(date -u +%FT%TZ)" \
+    --arg repo "$REPO" \
+    --arg base "$BASE" \
+    --arg stage "$stage" \
+    --arg category "$category" \
+    --arg reason_key "$reason_key" \
+    --arg detail "$detail" \
+    --arg last_act "$last_act" \
+    --argjson adoptable "$adoptable" \
+    --argjson second_family_path "$second_family_json" \
+    --argjson pr "$pr_json" \
+    '
+    [($pr.body // "") | splits("\\r?\\n")] as $lines
+    | (reduce $lines[] as $l ({fence: "", out: []};
+        ([$l | capture("^ {0,3}(?<m>`{3,}|~{3,})(?<rest>.*)$")] | first) as $run
+        | if $run != null then
+            if .fence == "" then
+              (if ($run.m[0:1] == "`" and ($run.rest | contains("`"))) then . else .fence = $run.m end)
+            elif ($run.m[0:1] == .fence[0:1] and ($run.m | length) >= (.fence | length)
+                  and ($run.rest | test("^\\s*$"))) then .fence = ""
+            else . end
+          elif .fence != "" or ($l | test("^\\s*>")) then .
+          else .out += [$l] end) | .out) as $plain
+    | ([$plain[] | capture("^Model:[ \\t]*(?<v>[^\\r\\n]*?)[ \\t]*$"; "i") | .v] | last // "") as $model
+    | ([$plain[] | capture("^UNITARES agent:[ \\t]*(?<v>[0-9A-Fa-f-]{36})[ \\t]*$"; "i") | .v | ascii_downcase]
+       | last // "") as $uuid
+    | [($pr.labels // [])[] | .name] as $labels
+    | (if ($model | test("^claude"; "i")) then "anthropic"
+       elif ($model | test("^(gpt|o[134](-|$)|codex)"; "i")) then "openai"
+       elif ($model | test("^gemini"; "i")) then "google"
+       elif any($labels[]; . == "agent/claude") then "anthropic"
+       elif any($labels[]; . == "agent/gpt") then "openai"
+       elif any($labels[]; . == "agent/gemini") then "google"
+       else "unclassified" end) as $family
+    | {
+        schema: "unitares.pr_queue_observation.v1",
+        observed_at: $observed_at,
+        repo: $repo,
+        base: $base,
+        pr_number: $pr.number,
+        title: (($pr.title // "")[0:120]),
+        head_ref: ($pr.headRefName // ""),
+        head_sha: ($pr.headRefOid // ""),
+        is_draft: ($pr.isDraft // false),
+        labels: $labels,
+        stage: $stage,
+        category: $category,
+        reason_key: $reason_key,
+        detail: $detail,
+        author_agent_uuid: $uuid,
+        author_model: $model,
+        author_family: $family,
+        second_family_path: $second_family_path,
+        last_substantive_activity_at: (if $last_act == "" then null else $last_act end),
+        adoptable_candidate: $adoptable
+      }
+    ' >>"$OBSERVATIONS_TMP" 2>/dev/null || true
+}
 
 log() { echo "$(date -u +%FT%TZ) $*"; }
 
@@ -299,6 +440,9 @@ case "$REQUIRE_EFFECT" in
   0|1) ;;
   *) log "PR_QUEUE_REQUIRE_EFFECT must be 0 or 1; nothing done"; exit 1 ;;
 esac
+case "$ADOPT_MIN" in
+  ''|*[!0-9]*) log "PR_QUEUE_ADOPT_MIN must be a whole number of minutes; nothing done"; exit 1 ;;
+esac
 
 READ_RETRY_DELAY="${PR_QUEUE_READ_RETRY_DELAY:-1}"
 gh_read_once_retry() {
@@ -336,8 +480,9 @@ tick_base_sha=$(gh_read_once_retry gh api "repos/$REPO/commits/$BASE" --jq .sha)
 
 # gh pr list defaults to 30 results; the queue must see every open PR.
 prs=$(gh pr list -R "$REPO" --state open --limit 500 \
-  --json number,title,isDraft,mergeable,mergeStateStatus,autoMergeRequest,baseRefName,labels,statusCheckRollup,body,headRefOid,isCrossRepository,author,updatedAt) \
+  --json number,title,isDraft,mergeable,mergeStateStatus,autoMergeRequest,baseRefName,headRefName,labels,statusCheckRollup,body,headRefOid,isCrossRepository,author,updatedAt) \
   || { log "gh pr list failed; nothing done"; exit 1; }
+OBSERVATIONS_READY=1
 
 # gh pr list caps statusCheckRollup at 100 entries per PR (no GraphQL pagination
 # on nested contexts); gh pr view paginates. Re-read any capped rollup before
@@ -528,18 +673,44 @@ subject_key() {  # <subject> [signature] -> whitespace-free value for the arm jo
 }
 
 # --- approval helpers -----------------------------------------------------------
-# When did the approval label last go on, and when was the last commit that
-# was not a base-update merge (GitHub's updater, `gh pr update-branch`)?
-# Prints "<labelled-at> <last-pushed-commit-at>"; either may be "-".
+# When did the approval label last go on, when was the last commit that was not
+# a base-update merge (GitHub's updater, `gh pr update-branch`), and when was
+# the last substantive activity (excluding babysitter notices and automated
+# retry/review-request label chatter)?
+# Prints tagged lines: `L <ts>`, `C <ts>`, and `A <ts>`.
 approval_times() {
   # --paginate without --jq prints one JSON array per page; jq reads the stream.
-  gh api --paginate "repos/$REPO/issues/$1/timeline" 2>/dev/null | jq -r --arg l "$LABEL" '
-    .[] | if .event == "labeled" and .label.name == $l then "L \(.created_at)"
-          elif .event == "committed"
-               and ((.committer.name == "GitHub" and (.message | startswith("Merge branch ")))
-                    | not)
-            then "C \(.committer.date)"
-          else empty end'
+  gh api --paginate "repos/$REPO/issues/$1/timeline" 2>/dev/null | jq -r \
+    --arg l "$LABEL" --arg r "$RETRIED_LABEL" --arg q "$REVIEW_REQUEST_LABEL" '
+    .[] | (
+      if .event == "labeled" and .label.name == $l and (.created_at // "") != "" then
+        "L \(.created_at)", "A \(.created_at)"
+      elif .event == "committed"
+           and ((.committer.name == "GitHub" and (.message | startswith("Merge branch ")))
+                | not)
+           and (.committer.date // "") != "" then
+        "C \(.committer.date)", "A \(.committer.date)"
+      elif .event == "commented" and ((.updated_at // .created_at // "") != "")
+           and ((.body // "") | contains("<!-- pr-queue-notice ") | not)
+           and ((.body // "") | contains("<!-- vigil-") | not) then
+        "A \(.updated_at // .created_at)"
+      elif .event == "reviewed" and (.submitted_at // "") != "" then
+        "A \(.submitted_at)"
+      elif (.event == "head_ref_force_pushed" or .event == "ready_for_review"
+            or .event == "convert_to_draft" or .event == "reopened")
+           and (.created_at // "") != "" then
+        "A \(.created_at)"
+      elif .event == "labeled"
+           and (.created_at // "") != ""
+           and (.label.name // "") != $r
+           and (.label.name // "") != $q then
+        "A \(.created_at)"
+      elif .event == "unlabeled"
+           and (.created_at // "") != ""
+           and (.label.name // "") != $q then
+        "A \(.created_at)"
+      else empty end
+    )'
 }
 
 # What an approval covers. First sight of a label records the PR's head and a
@@ -932,6 +1103,7 @@ while read -r pr; do
     continue
   fi
   declared_worked=$((declared_worked + 1))
+  mark_evaluated "$n"
   head=$(jq -r .headRefOid <<<"$pr")
   # Recorded at the start too, so a tick killed mid-turn still moves it back.
   record_turn "$n" "$head"
@@ -941,8 +1113,8 @@ while read -r pr; do
     # approval was pinned to the head this step validated, only the last call
     # is missing. If it was not, nothing says which head it covers, so it is
     # withdrawn and the declaration starts over on the next tick.
-    at=$(latest_label_time "$n") || { log "#$n timeline unreadable; unfinished promotion left as it is"; continue; }
-    line=$(pinned "$n" "$at") || { log "#$n approval state unreadable ($STATE_FILE); unfinished promotion left as it is"; continue; }
+    at=$(latest_label_time "$n") || { log "#$n timeline unreadable; unfinished promotion left as it is"; record_observation "$pr" declared automation_broken declared-unreadable "timeline unreadable during unfinished promotion"; continue; }
+    line=$(pinned "$n" "$at") || { log "#$n approval state unreadable ($STATE_FILE); unfinished promotion left as it is"; record_observation "$pr" declared automation_broken declared-unreadable "approval state unreadable during unfinished promotion"; continue; }
     hold=""
     for l in $READY_HOLD_LABELS; do
       q -e --arg l "$l" 'labelled($l)' <<<"$pr" >/dev/null && { hold="$l"; break; }
@@ -968,6 +1140,7 @@ while read -r pr; do
   if held_by=$(operator_only "$pr"); then
     log "#$n declared ready but is $held_by; the operator readies and merges it by hand; skipped"
     notify "$n" declared-operator-only "$head" "not promoted: this PR is $held_by, so \`$READY_LABEL\` does not apply to it and the operator handles it by hand."
+    record_observation "$pr" declared needs_owner declared-operator-only "not promoted: $held_by (operator handles by hand)"
     continue
   fi
   # Delegation does not reach this route. A sensitive diff enters the queue
@@ -978,17 +1151,20 @@ while read -r pr; do
     why="${verdict#*$'\t'}"
     if [ "$class" = "unreadable-manifest" ]; then
       log "#$n declared ready, but $why; declaration skipped this tick"
+      record_observation "$pr" declared automation_broken declared-unreadable "not promoted: $why"
       continue
     fi
     if [ "$class" = "unreadable-diff" ]; then
       if ! record_unreadable "declared-$n" "$head"; then
         log "#$n declared ready, $why, and state could not be recorded ($UNREADABLE_FILE); declaration skipped this tick"
+        record_observation "$pr" declared automation_broken declared-unreadable "not promoted: $why"
         continue
       fi
       tries=$(unreadable_ticks "declared-$n" "$head")
       if [ "$tries" -ge "$UNREADABLE_TICKS" ]; then
         log "#$n declared ready, but $why ($tries times on ${head:0:8}); skipped"
         notify "$n" declared-unreadable "$head" "not promoted: $why across $tries checks, so governance sensitivity could not be verified and \`$READY_LABEL\` cannot promote this head automatically. Its owner marks it ready and applies \`$LABEL\` once validation has passed, or merges by hand (docs/dev/GOVERNANCE_SENSITIVITY.md)."
+        record_observation "$pr" declared automation_broken declared-unreadable "not promoted: $why across $tries checks"
       else
         log "#$n declared ready, but $why ($tries of $UNREADABLE_TICKS on ${head:0:8}); declaration skipped this tick"
       fi
@@ -997,6 +1173,7 @@ while read -r pr; do
     clear_unreadable "declared-$n"
     log "#$n declared ready but touches a governance-sensitive surface ($why); skipped"
     notify "$n" declared-sensitive "$head" "not promoted: this diff touches a governance-sensitive surface (\`$why\`), so \`$READY_LABEL\` does not apply to it. Its owner marks it ready and applies \`$LABEL\` once validation has passed (docs/dev/GOVERNANCE_SENSITIVITY.md)."
+    record_observation "$pr" declared needs_owner declared-sensitive "not promoted: governance-sensitive surface ($why); owner marks ready + applies $LABEL"
     continue
   fi
   clear_unreadable "declared-$n"
@@ -1006,6 +1183,7 @@ while read -r pr; do
   done
   if [ -n "$hold" ]; then
     log "#$n declared ready but labelled $hold; skipped"
+    record_observation "$pr" declared needs_owner declared-held "not promoted: explicit hold label $hold"
     continue
   fi
   # Every declared draft must state a single classification (`fix` or
@@ -1019,34 +1197,39 @@ while read -r pr; do
   if [ -z "$declared_class" ]; then
     log "#$n declared ready without a single Classification: fix or capability in its body; skipped"
     notify "$n" declared-unclassified "$head" "not promoted: \`$READY_LABEL\` requires the PR body to state \`Classification: fix\` or \`Classification: capability\` (with no conflicting classification)."
+    record_observation "$pr" declared needs_owner declared-unclassified "not promoted: body missing single Classification: fix or capability"
     continue
   fi
   if [ "$declared_class" = "capability" ]; then
     if [ "$auth_state" != "ok" ] || ! auth_path "$head" >/dev/null; then
       log "#$n declared ready as Classification: capability outside two-family review paths; skipped"
       notify "$n" declared-capability-unlisted "$head" "not promoted: \`$READY_LABEL\` promotes a \`Classification: capability\` draft only when its diff touches a \`scripts/dev/review_policy.json\` \`second_family_paths\` file (so the \`review\` check enforces two model families). On unlisted paths, get two reviewer families first, record both in the PR body, and mark ready with \`$LABEL\` directly."
+      record_observation "$pr" declared needs_owner declared-capability-unlisted "not promoted: Classification: capability outside second_family_paths; needs two families then manual ready + $LABEL"
       continue
     fi
   fi
-  times=$(LABEL="$READY_LABEL" approval_times "$n") || { log "#$n timeline unreadable; declaration skipped"; continue; }
+  times=$(LABEL="$READY_LABEL" approval_times "$n") || { log "#$n timeline unreadable; declaration skipped"; record_observation "$pr" declared automation_broken declared-unreadable "timeline unreadable"; continue; }
   declared_at=$(grep '^L ' <<<"$times" | cut -d' ' -f2 | sort | tail -1)
   pushed_at=$(grep '^C ' <<<"$times" | cut -d' ' -f2 | sort | tail -1)
-  [ -n "$declared_at" ] || { log "#$n has no readable $READY_LABEL event; skipped"; continue; }
+  declared_last_act=$({ grep '^A ' <<<"$times" || true; } | cut -d' ' -f2 | sort | tail -1)
+  [ -n "$declared_at" ] || { log "#$n has no readable $READY_LABEL event; skipped"; record_observation "$pr" declared automation_broken declared-unreadable "no readable $READY_LABEL event" "$declared_last_act"; continue; }
   if [ -n "$pushed_at" ] && [[ "$pushed_at" > "$declared_at" ]]; then
     log "#$n has a commit from $pushed_at, after its declaration at $declared_at; remove and re-add $READY_LABEL to declare it"
     notify "$n" declared-stale-push "$head" "not promoted: a commit from $pushed_at came after the \`$READY_LABEL\` label ($declared_at), so the declaration no longer covers this head. To declare this head, remove the label, then add it (AGENTS.md says who may)."
+    record_observation "$pr" declared needs_owner declared-stale-push "not promoted: commit after $READY_LABEL ($declared_at); renew label" "$declared_last_act"
     continue
   fi
   pinned_line=$(STATE_FILE="$READY_STATE_FILE" pinned "$n" "$declared_at") \
-    || { log "#$n declaration state unreadable ($READY_STATE_FILE); skipped"; continue; }
+    || { log "#$n declaration state unreadable ($READY_STATE_FILE); skipped"; record_observation "$pr" declared automation_broken declared-unreadable "declaration state unreadable" "$declared_last_act"; continue; }
   if [ -z "$pinned_line" ]; then
     age=$(minutes_since "$declared_at")
     if [ "$age" -gt "$PIN_WINDOW_MIN" ]; then
       log "#$n declaration at $declared_at was never pinned and is ${age}m old; remove and re-add $READY_LABEL"
       notify "$n" declared-unpinned "$head" "not promoted: the \`$READY_LABEL\` label went on at $declared_at, more than ${PIN_WINDOW_MIN} minutes before the queue saw it, so it no longer says which head was declared. It needs renewing: remove the label, then add it (AGENTS.md says who may)."
+      record_observation "$pr" declared needs_owner declared-unpinned "not promoted: $READY_LABEL unpinned after ${PIN_WINDOW_MIN}m; renew label" "$declared_last_act"
       continue
     fi
-    fp=$(fingerprint "$head") || { log "#$n diff unreadable; cannot record what was declared; skipped"; continue; }
+    fp=$(fingerprint "$head") || { log "#$n diff unreadable; cannot record what was declared; skipped"; record_observation "$pr" declared automation_broken declared-unreadable "diff unreadable for pin" "$declared_last_act"; continue; }
     STATE_FILE="$READY_STATE_FILE" pin "$n" "$head" "$declared_at" "$fp" \
       || { log "#$n could not record its declaration; skipped"; continue; }
     declared_fp="$fp"
@@ -1054,10 +1237,11 @@ while read -r pr; do
     read -r pinned_sha pinned_fp <<<"$pinned_line"
     declared_fp="$pinned_fp"
     if [ "$pinned_sha" != "$head" ]; then
-      fp=$(fingerprint "$head") || { log "#$n diff unreadable; declaration skipped"; continue; }
+      fp=$(fingerprint "$head") || { log "#$n diff unreadable; declaration skipped"; record_observation "$pr" declared automation_broken declared-unreadable "diff unreadable for pin verify" "$declared_last_act"; continue; }
       if [ "$fp" != "$pinned_fp" ]; then
         log "#$n changed since its declaration at ${pinned_sha:0:8}; remove and re-add $READY_LABEL to declare ${head:0:8}"
         notify "$n" declared-changed "$head" "not promoted: the change differs from what was declared at \`${pinned_sha:0:8}\` (more than a base update). To declare \`${head:0:8}\`, remove the \`$READY_LABEL\` label, then add it (AGENTS.md says who may)."
+        record_observation "$pr" declared needs_owner declared-changed "not promoted: diff changed since declaration at ${pinned_sha:0:8}; renew $READY_LABEL" "$declared_last_act"
         continue
       fi
       STATE_FILE="$READY_STATE_FILE" pin "$n" "$head" "$declared_at" "$fp" || true
@@ -1071,14 +1255,17 @@ while read -r pr; do
     CONFLICTING)
       log "#$n declared ready but CONFLICTING; skipped"
       notify "$n" declared-conflicting "$head" "not promoted: this PR conflicts with master. Merge master in, then renew the declaration (remove the \`$READY_LABEL\` label, then add it)."
+      record_observation "$pr" declared needs_owner declared-conflicting "not promoted: conflicts with $BASE; merge $BASE and renew $READY_LABEL" "$declared_last_act"
       continue ;;
     *) continue ;;  # GitHub is still computing mergeability
   esac
 
   others='[rollup[] | select((.name // .context) != "review")] as $o | {statusCheckRollup: $o}'
   if [ "$(q "$others | failed | length" <<<"$pr")" -gt 0 ]; then
+    failed_names=$(q -r "$others | failed | map(.name // .context) | unique | join(\", \")" <<<"$pr")
     log "#$n declared ready but checks failed on ${head:0:8}; skipped"
-    notify "$n" declared-failing "$head" "not promoted: $(q -r "$others | failed | map(.name // .context) | unique | join(\", \")" <<<"$pr") failed on this head. Fix it, then renew the declaration (remove the \`$READY_LABEL\` label, then add it)."
+    notify "$n" declared-failing "$head" "not promoted: $failed_names failed on this head. Fix it, then renew the declaration (remove the \`$READY_LABEL\` label, then add it)."
+    record_observation "$pr" declared needs_owner declared-failing "not promoted: failing checks ($failed_names); fix and renew $READY_LABEL" "$declared_last_act"
     continue
   fi
 
@@ -1090,6 +1277,7 @@ while read -r pr; do
     case " $unmet" in
       *review=ACTION_REQUIRED*)
         notify "$n" declared-review "$head" "not promoted: the \`review\` check needs action on this head (open findings, or a required model family still missing). Fix or dispose the findings; a push needs the declaration renewed (remove the \`$READY_LABEL\` label, then add it)."
+        record_observation "$pr" declared needs_owner declared-review "not promoted: review=ACTION_REQUIRED (open findings or missing required family)" "$declared_last_act"
         # A missing second family reads as ACTION_REQUIRED too, and the shared
         # sweep supplies it to a draft only on request.
         if ! q -e --arg a "$REVIEW_REQUEST_LABEL" --arg h "$REVIEW_HOLD_LABEL" 'labelled($a) or labelled($h)' <<<"$pr" >/dev/null; then
@@ -1104,6 +1292,7 @@ while read -r pr; do
         if q -e --arg h "$REVIEW_HOLD_LABEL" 'labelled($h)' <<<"$pr" >/dev/null; then
           log "#$n declared ready but labelled $REVIEW_HOLD_LABEL; no review is requested for it"
           notify "$n" declared-review-held "$head" "waiting: this PR carries both \`$READY_LABEL\` and \`$REVIEW_HOLD_LABEL\`. It is promoted only once its \`review\` check passes, and the hold stops the shared host reviewing it; remove one of the two, or record a review yourself."
+          record_observation "$pr" declared needs_owner declared-review-held "waiting: carries both $READY_LABEL and $REVIEW_HOLD_LABEL" "$declared_last_act"
         elif ! q -e --arg a "$REVIEW_REQUEST_LABEL" 'labelled($a)' <<<"$pr" >/dev/null; then
           log "#$n declared ready; requesting its review"
           act gh pr edit "$n" -R "$REPO" --add-label "$REVIEW_REQUEST_LABEL" \
@@ -1115,6 +1304,7 @@ while read -r pr; do
   if [ "$declared_class" = "capability" ] && waived=$(review_waived "$n" "$head"); then
     log "#$n declared ready as Classification: capability, but $waived; skipped"
     notify "$n" declared-capability-waived "$head" "not promoted: this \`Classification: capability\` draft requires two reviewing model families, and $waived."
+    record_observation "$pr" declared needs_owner declared-capability-waived "not promoted: Classification: capability requires two reviewing families ($waived)" "$declared_last_act"
     continue
   fi
 
@@ -1122,7 +1312,9 @@ while read -r pr; do
     continue  # CI still running on this head
   fi
   if [ "$(q "$others | parked | length" <<<"$pr")" -gt 0 ]; then
-    log "#$n declared ready but requires action on $(q -r "$others | parked_check_names" <<<"$pr") (ACTION_REQUIRED); skipped"
+    parked_other=$(q -r "$others | parked_check_names" <<<"$pr")
+    log "#$n declared ready but requires action on $parked_other (ACTION_REQUIRED); skipped"
+    record_observation "$pr" declared needs_owner declared-parked "not promoted: ACTION_REQUIRED on $parked_other" "$declared_last_act"
     continue
   fi
   # Nothing failing is not the same as something passing: a head whose CI has
@@ -1403,6 +1595,8 @@ while read -r pr; do
         record_attention "$n" "$head" "$(jq -r .mergeStateStatus <<<"$pr")" "$opaque_stall" "$next_action" \
           || log "#$n attention event could not be recorded ($ATTENTION_FILE)"
         notify "$n" opaque-blocked "$head" "disarmed after ${opaque_stall} minutes in an opaque BLOCKED state with no visible failing, pending, or approval-parked check. The queue has moved on. Reconcile the missing GitHub merge requirement or repair this exact head; completion is GitHub \`MERGED\` or \`CLOSED\`."
+        mark_evaluated "$n"
+        record_observation "$pr" armed automation_broken opaque-blocked "disarmed after ${opaque_stall}m in opaque BLOCKED state with no visible failing/pending/parked check"
         ATTENTION_RC=2
       fi
     else
@@ -1432,17 +1626,20 @@ ordered=""
 while read -r pr; do
   [ -n "$pr" ] || continue
   n=$(jq -r .number <<<"$pr")
-  times=$(approval_times "$n") || { log "#$n timeline unreadable; skipped"; continue; }
+  times=$(approval_times "$n") || { log "#$n timeline unreadable; skipped"; mark_evaluated "$n"; record_observation "$pr" queued automation_broken timeline-unreadable "timeline unreadable"; continue; }
   labelled_at=$(grep '^L ' <<<"$times" | cut -d' ' -f2 | sort | tail -1)
   pushed_at=$(grep '^C ' <<<"$times" | cut -d' ' -f2 | sort | tail -1)
-  [ -n "$labelled_at" ] || { log "#$n has no readable label event; skipped"; continue; }
+  last_act=$({ grep '^A ' <<<"$times" || true; } | cut -d' ' -f2 | sort | tail -1)
+  [ -n "$labelled_at" ] || { log "#$n has no readable label event; skipped"; mark_evaluated "$n"; record_observation "$pr" queued automation_broken timeline-unreadable "no readable $LABEL event" "$last_act"; continue; }
   if [ -n "$pushed_at" ] && [[ "$pushed_at" > "$labelled_at" ]]; then
     log "#$n has a commit from $pushed_at, after its approval at $labelled_at; remove and re-add $LABEL to approve it"
     notify "$n" stale-push "$(jq -r .headRefOid <<<"$pr")" "skipped: a commit from $pushed_at came after the \`$LABEL\` label ($labelled_at), so the approval no longer covers this head. Once validation passes again, the approval needs renewing: remove the label, then add it (AGENTS.md says who may)."
+    mark_evaluated "$n"
+    record_observation "$pr" queued needs_owner stale-push "skipped: commit from $pushed_at after $LABEL ($labelled_at); renew label" "$last_act"
     continue
   fi
   head=$(jq -r .headRefOid <<<"$pr")
-  pinned_line=$(pinned "$n" "$labelled_at") || { log "#$n approval state unreadable ($STATE_FILE); skipped"; continue; }
+  pinned_line=$(pinned "$n" "$labelled_at") || { log "#$n approval state unreadable ($STATE_FILE); skipped"; mark_evaluated "$n"; record_observation "$pr" queued automation_broken state-unreadable "approval state unreadable" "$last_act"; continue; }
   if [ -z "$pinned_line" ]; then
     # Pin only a label the script sees soon after it went on. An older label
     # with no pin (the script was down, or its state was lost) no longer says
@@ -1451,23 +1648,27 @@ while read -r pr; do
     if [ "$age" -gt "$PIN_WINDOW_MIN" ]; then
       log "#$n approval at $labelled_at was never pinned and is ${age}m old; remove and re-add $LABEL to approve its head"
       notify "$n" unpinned "$head" "skipped: the \`$LABEL\` label went on at $labelled_at, more than ${PIN_WINDOW_MIN} minutes before the queue saw it, so it no longer says which head was approved. It needs renewing: remove the label, then add it (AGENTS.md says who may)."
+      mark_evaluated "$n"
+      record_observation "$pr" queued needs_owner unpinned "skipped: $LABEL unpinned after ${PIN_WINDOW_MIN}m; renew label" "$last_act"
       continue
     fi
-    fp=$(fingerprint "$head") || { log "#$n diff unreadable; cannot record what was approved; skipped"; continue; }
+    fp=$(fingerprint "$head") || { log "#$n diff unreadable; cannot record what was approved; skipped"; mark_evaluated "$n"; record_observation "$pr" queued automation_broken diff-unreadable "diff unreadable for approval pin" "$last_act"; continue; }
     pin "$n" "$head" "$labelled_at" "$fp" || { log "#$n could not record its approval; skipped"; continue; }
   else
     read -r pinned_sha pinned_fp <<<"$pinned_line"
     if [ "$pinned_sha" != "$head" ]; then
-      fp=$(fingerprint "$head") || { log "#$n diff unreadable; skipped"; continue; }
+      fp=$(fingerprint "$head") || { log "#$n diff unreadable; skipped"; mark_evaluated "$n"; record_observation "$pr" queued automation_broken diff-unreadable "diff unreadable for approval verify" "$last_act"; continue; }
       if [ "$fp" != "$pinned_fp" ]; then
         log "#$n changed since its approval at ${pinned_sha:0:8}; remove and re-add $LABEL to approve ${head:0:8}"
         notify "$n" changed "$head" "skipped: the change differs from what was approved at \`${pinned_sha:0:8}\` (more than a base update). Once validation passes on \`${head:0:8}\`, the approval needs renewing: remove the \`$LABEL\` label, then add it (AGENTS.md says who may)."
+        mark_evaluated "$n"
+        record_observation "$pr" queued needs_owner changed "skipped: diff changed since approval at ${pinned_sha:0:8}; renew $LABEL" "$last_act"
         continue
       fi
       pin "$n" "$head" "$labelled_at" "$fp" || true
     fi
   fi
-  ordered+="$labelled_at $n $head"$'\n'
+  ordered+="$labelled_at $n $head ${last_act:--}"$'\n'
 done <<<"$queued"
 
 # --- 3. a PR holds the slot ---------------------------------------------------
@@ -1503,12 +1704,17 @@ fi
 
 if [ -n "$holder" ]; then
   n=$(jq -r .number <<<"$holder")
+  TICK_SLOT_HOLDER="$n"
+  mark_evaluated "$n"
   # gh marshals a missing time as year 0001; treat that as unknown.
   armed_at=$(jq -r '.autoMergeRequest.enabledAt // empty | select(startswith("0001-") | not)' <<<"$holder")
   if [ -n "$armed_at" ]; then
     held=$(minutes_since "$armed_at")
-    [ "$held" -ge "$STALL_WARN_MIN" ] \
-      && log "#$n has held the queue for ${held}m ($(jq -r .mergeStateStatus <<<"$holder")); needs a look"
+    if [ "$held" -ge "$STALL_WARN_MIN" ]; then
+      holder_state=$(jq -r .mergeStateStatus <<<"$holder")
+      log "#$n has held the queue for ${held}m ($holder_state); needs a look"
+      record_observation "$holder" armed automation_broken slot-stalled "held the armed slot for ${held}m ($holder_state)"
+    fi
   fi
   if [ "$(jq -r .mergeStateStatus <<<"$holder")" = "BEHIND" ]; then
     # The operator's label outranks arm attribution here as in the tidy loop:
@@ -1556,19 +1762,23 @@ dependency_open() {
   return 1
 }
 
-while read -r labelled_at n head; do
+while read -r labelled_at n head last_act; do
   [ -n "${n:-}" ] || continue
   pr=$(jq -c --argjson n "$n" '.[] | select(.number == $n)' <<<"$prs")
 
   if held_by=$(operator_only "$pr"); then
     log "#$n is labelled $held_by; the operator merges it by hand; skipped"
     notify "$n" operator-only "$head" "not armed: this PR is labelled \`$held_by\`, so the operator merges it by hand (docs/SCOPE_AND_THREAT_MODEL.md). The queue has moved on to the next PR."
+    mark_evaluated "$n"
+    record_observation "$pr" queued needs_owner operator-only "not armed: labelled $held_by (operator merges by hand)" "$last_act"
     continue
   fi
 
   if held_by=$(held "$pr"); then
     log "#$n is labelled $held_by, an explicit hold; skipped"
     notify "$n" held "$head" "not armed: this PR is labelled \`$held_by\`, an explicit hold. Its approval stands; remove the label and the queue takes it in turn."
+    mark_evaluated "$n"
+    record_observation "$pr" queued needs_owner held "not armed: explicit hold label $held_by" "$last_act"
     continue
   fi
 
@@ -1595,6 +1805,8 @@ while read -r labelled_at n head; do
         if [ "$tries" -ge "$UNREADABLE_TICKS" ]; then
           log "#$n queued, but $why ($tries times on ${head:0:8}); $(hand_lander); no longer holding the queue, trying the next PR"
           notify "$n" sensitive-unreadable "$head" "not armed: $why across $tries checks, so governance sensitivity could not be verified and $(hand_lander) (docs/dev/GOVERNANCE_SENSITIVITY.md). The queue has moved on to the next PR, and retries this check on later ticks."
+          mark_evaluated "$n"
+          record_observation "$pr" queued automation_broken sensitive-unreadable "not armed: $why across $tries checks" "$last_act"
           continue
         fi
         log "#$n queued, but $why ($tries of $UNREADABLE_TICKS on ${head:0:8}); nothing armed this tick"
@@ -1602,21 +1814,29 @@ while read -r labelled_at n head; do
       reserved)
         log "#$n touches $why, which the queue never arms; $(hand_lander); skipped"
         notify "$n" sensitive-reserved "$head" "not armed: this diff touches \`$why\`. The queue never arms a change to the sensitivity manifest, its checker or its CI workflow, so $(hand_lander) (docs/dev/GOVERNANCE_SENSITIVITY.md). The queue has moved on to the next PR."
+        mark_evaluated "$n"
+        record_observation "$pr" queued needs_owner sensitive-reserved "not armed: touches $why; direct land after green CI + two-family review" "$last_act"
         continue ;;
       unreviewed)
         log "#$n touches a governance-sensitive surface ($why) outside two-family review; $(hand_lander); skipped"
         notify "$n" sensitive-unreviewed "$head" "not armed: this diff touches a governance-sensitive surface (\`$why\`), and scripts/dev/review_policy.json on the base does not put any file in it under two-family review, so $(hand_lander) (docs/dev/GOVERNANCE_SENSITIVITY.md). The queue has moved on to the next PR."
+        mark_evaluated "$n"
+        record_observation "$pr" queued needs_owner sensitive-unreviewed "not armed: governance-sensitive surface ($why) outside second_family_paths" "$last_act"
         continue ;;
       *)
         log "#$n touches a governance-sensitive surface ($why); $(hand_lander); skipped"
         notify "$n" sensitive "$head" "not armed: this diff touches a governance-sensitive surface (\`$why\`, per scripts/dev/governance_sensitivity_manifest.tsv), so $(hand_lander) (docs/SCOPE_AND_THREAT_MODEL.md). The queue has moved on to the next PR."
+        mark_evaluated "$n"
+        record_observation "$pr" queued needs_owner sensitive "not armed: governance-sensitive surface ($why)" "$last_act"
         continue ;;
     esac
     if blocker=$(delegation_blocker "$pr" "$labelled_at"); then
       log "#$n touches a governance-sensitive surface ($why): ${blocker#*$'\t'}; skipped"
+      mark_evaluated "$n"
       case "${blocker%%$'\t'*}" in
         effect)
-          notify "$n" sensitive-no-effect "$head" "not armed: this diff touches a governance-sensitive surface (\`$why\`), and the PR body has no \`Expected effect:\` line. The queue lands such a PR only when the body states the expected effect on pause and verdict rates on one line starting \`Expected effect:\` (docs/dev/GOVERNANCE_SENSITIVITY.md). The queue has moved on to the next PR." ;;
+          notify "$n" sensitive-no-effect "$head" "not armed: this diff touches a governance-sensitive surface (\`$why\`), and the PR body has no \`Expected effect:\` line. The queue lands such a PR only when the body states the expected effect on pause and verdict rates on one line starting \`Expected effect:\` (docs/dev/GOVERNANCE_SENSITIVITY.md). The queue has moved on to the next PR."
+          record_observation "$pr" queued needs_owner sensitive-no-effect "not armed: governance-sensitive ($why) missing Expected effect: line" "$last_act" ;;
         window)
           # Keyed by the label time, so a renewed label gets a fresh notice.
           notify "$n" "sensitive-veto-window-$labelled_at" "$head" "veto window open: this diff touches a governance-sensitive surface (\`$why\`). ${blocker#*$'\t'} ($VETO_WINDOW_MIN minutes after the \`$LABEL\` label at $labelled_at). Removing \`$LABEL\` before then vetoes it; re-adding the label starts the window again. After that the queue arms it once its \`review\` check has passed on this head.$(effect=$(expected_effect "$pr" | cut -c1-300) && [ -n "$effect" ] && printf ' Stated effect: %s' "$effect")" ;;
@@ -1626,6 +1846,8 @@ while read -r labelled_at n head; do
     if waived=$(review_waived "$n" "$head"); then
       log "#$n touches a governance-sensitive surface ($why): $waived; waiting for two reviewing families; skipped"
       notify "$n" sensitive-waived "$head" "not armed: this diff touches a governance-sensitive surface (\`$why\`), and $waived. The queue lands such a PR only once its \`review\` check shows two reviewing families on this head; it checks again on every tick and arms it then (docs/dev/GOVERNANCE_SENSITIVITY.md). The queue has moved on to the next PR."
+      mark_evaluated "$n"
+      record_observation "$pr" queued needs_owner sensitive-waived "not armed: governance-sensitive ($why) needs two reviewing families ($waived)" "$last_act"
       continue
     fi
     delegated=" review"
@@ -1635,6 +1857,7 @@ while read -r labelled_at n head; do
 
   if dep=$(dependency_open "$pr"); then
     log "#$n waits on $dep (merge after); skipped"
+    mark_evaluated "$n"
     continue
   fi
 
@@ -1643,6 +1866,8 @@ while read -r labelled_at n head; do
   # would recreate the invisible hours-long stall on every other tick.
   if opaque_blocked "$pr" && has_opaque_attention "$n" "$head"; then
     log "#$n remains opaquely BLOCKED on ${head:0:8}; attention receipt is active; skipped"
+    mark_evaluated "$n"
+    record_observation "$pr" queued automation_broken opaque-blocked "remains opaquely BLOCKED on ${head:0:8} (attention receipt active)" "$last_act"
     ATTENTION_RC=2
     continue
   fi
@@ -1652,6 +1877,8 @@ while read -r labelled_at n head; do
     CONFLICTING)
       log "#$n queued but CONFLICTING; skipped"
       notify "$n" conflicting "$head" "skipped: this PR conflicts with master. Once master is merged in and validation passes again, the approval needs renewing (remove the \`$LABEL\` label, then add it), by whoever the delivery contract (AGENTS.md) says may apply it."
+      mark_evaluated "$n"
+      record_observation "$pr" queued needs_owner conflicting "skipped: conflicts with $BASE; merge $BASE and renew $LABEL" "$last_act"
       continue ;;
     # GitHub is still computing mergeability, typically right after a merge.
     # Wait for it rather than letting a later PR jump the order.
@@ -1663,6 +1890,8 @@ while read -r labelled_at n head; do
     parked_names=$(q -r parked_check_names <<<"$pr")
     log "#$n requires action on $parked_names (ACTION_REQUIRED); skipped"
     notify "$n" parked "$head" "skipped: $parked_names reported ACTION_REQUIRED. See the check details for the action needed on this head."
+    mark_evaluated "$n"
+    record_observation "$pr" queued needs_owner parked "skipped: $parked_names reported ACTION_REQUIRED" "$last_act"
     # A missing second model family on a sensitive PR also reports review=ACTION_REQUIRED;
     # mirror step 0 by requesting shared-host review once unless explicitly held
     # or the per-PR review runs lookup itself failed this tick.
@@ -1704,12 +1933,16 @@ while read -r labelled_at n head; do
       continue  # its run is still going; failed jobs can be re-run once it ends
     fi
     if [ "$has_retried" -eq 1 ]; then
+      failed_names=$(q -r 'failed | map(.name // .context) | unique | join(", ")' <<<"$pr")
+      mark_evaluated "$n"
       if [ "$(refused_reruns "$n" "$head")" -ge "$RERUN_TRIES" ]; then
         log "#$n: GitHub would not re-run its failed checks on ${head:0:8}; skipped until $RETRIED_LABEL is removed"
+        record_observation "$pr" queued automation_broken rerun-refused "skipped: GitHub refused to re-run $failed_names; re-run/fix and remove $RETRIED_LABEL" "$last_act"
         continue
       fi
       log "#$n: $failed check(s) still failing after one retry; skipped until $RETRIED_LABEL is removed"
-      notify "$n" failing "$head" "skipped: $(q -r 'failed | map(.name // .context) | unique | join(", ")' <<<"$pr") still failing after one automatic re-run. Fix it, then remove the \`$RETRIED_LABEL\` label."
+      notify "$n" failing "$head" "skipped: $failed_names still failing after one automatic re-run. Fix it, then remove the \`$RETRIED_LABEL\` label."
+      record_observation "$pr" queued needs_owner failing "skipped: $failed_names still failing after auto-retry; fix and remove $RETRIED_LABEL" "$last_act"
       continue
     fi
     runs=$(q -r 'failed | [.[] | (.detailsUrl // .targetUrl // "")
@@ -1718,6 +1951,8 @@ while read -r labelled_at n head; do
       || { log "#$n could not read its failing checks; skipped"; continue; }
     if [ -z "$runs" ]; then
       log "#$n: $failed failing check(s) are not Actions runs; skipped"
+      mark_evaluated "$n"
+      record_observation "$pr" queued needs_owner failing "skipped: failing non-Actions check(s)" "$last_act"
       continue
     fi
     # Mark first: if the marker cannot be applied, re-running would repeat forever.
@@ -1742,8 +1977,11 @@ while read -r labelled_at n head; do
       tries=$(refused_reruns "$n" "$head")
       if [ "$tries" -ge "$RERUN_TRIES" ]; then
         # Toggling the label every tick would bury the PR's timeline (#3036).
+        failed_names=$(q -r 'failed | map(.name // .context) | unique | join(", ")' <<<"$pr")
         log "#$n: no re-run started in $tries tries on ${head:0:8}; leaving $RETRIED_LABEL on"
-        notify "$n" rerun-refused "$head" "skipped: GitHub would not re-run $(q -r 'failed | map(.name // .context) | unique | join(", ")' <<<"$pr") ($tries tries on this head). Re-run or fix it by hand, then remove the \`$RETRIED_LABEL\` label."
+        notify "$n" rerun-refused "$head" "skipped: GitHub would not re-run $failed_names ($tries tries on this head). Re-run or fix it by hand, then remove the \`$RETRIED_LABEL\` label."
+        mark_evaluated "$n"
+        record_observation "$pr" queued automation_broken rerun-refused "skipped: GitHub refused to re-run $failed_names ($tries tries)" "$last_act"
       elif act gh pr edit "$n" -R "$REPO" --remove-label "$RETRIED_LABEL"; then
         clear_retried_head "$n" || true
         log "#$n: no re-run started; retry not spent ($tries of $RERUN_TRIES)"
@@ -1778,6 +2016,13 @@ while read -r labelled_at n head; do
       *)
         log "#$n: $unmet (must pass before arming); skipped"
         notify "$n" required "$head" "skipped: \`$unmet\`. The queue arms a PR only after these pass; for \`review\`, run \`scripts/dev/review.sh\` and fix or dispose its findings (NEUTRAL means unreviewed)."
+        mark_evaluated "$n"
+        case " $unmet" in
+          *"could not be read"*|*"could not be checked"*)
+            record_observation "$pr" queued automation_broken required-unreadable "skipped: $unmet" "$last_act" ;;
+          *)
+            record_observation "$pr" queued needs_owner required "skipped: $unmet (must pass before arming)" "$last_act" ;;
+        esac
         # Mirror step 0: when a queued PR is held on an unreviewed `review`
         # check (e.g. a base merge reset an auth-path PR to NEUTRAL), ask the
         # shared review sweep for it once unless explicitly held. Skip when the
@@ -1802,6 +2047,7 @@ while read -r labelled_at n head; do
     # updating after would leave auto-merge on across a head nothing has
     # checked, and `review` is not branch-protected. GitHub's own updater was
     # no help anyway: it acted for 1 of 16 queue arms on 2026-09-27.
+    mark_evaluated "$n"
     log "#$n updating before arming (head of queue)"
     act gh pr update-branch "$n" -R "$REPO" || log "#$n update failed; retried next tick"
     exit 0
@@ -1866,6 +2112,7 @@ while read -r labelled_at n head; do
   fi
 
   log "#$n arming (head of queue)"
+  mark_evaluated "$n"
   # The repo deletes merged branches itself, so no --delete-branch: gh would
   # also try to delete a local branch in whatever directory this runs from.
   # --match-head-commit: arm only the head the approval covers, so a push that
@@ -1908,6 +2155,7 @@ while read -r labelled_at n head; do
     if [ "$refusals" -ge "$ARM_REFUSAL_TICKS" ]; then
       log "#$n arm refused before reaching GitHub ($refusals times on ${head:0:8}); no longer holding the queue, trying the next PR"
       notify "$n" arm-refused "$head" "not armed: the queue's pre-arm checks have refused this head $refusals times, so the PRs behind it are no longer held. The usual cause is a check that still reports pending or failed after its run has finished; re-running that job clears it. The queue tries this PR again on every tick."
+      record_observation "$pr" queued automation_broken arm-refused "not armed: pre-arm checks refused head ${head:0:8} ($refusals times)" "$last_act"
       continue
     fi
     log "#$n arm refused before reaching GitHub ($refusals of $ARM_REFUSAL_TICKS on ${head:0:8}); nothing else armed this tick"
@@ -1919,5 +2167,6 @@ while read -r labelled_at n head; do
   # it, and the next tick reads the real state.
   exit 0
 done < <(sort <<<"$ordered")
+TICK_QUEUE_WALKED=1
 
 exit 0

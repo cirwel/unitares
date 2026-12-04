@@ -3182,3 +3182,231 @@ def test_queued_unreviewed_pr_respects_no_auto_review_and_requests_once(tmp_path
     pr_other_ar = _pr(1, head="aaa", checks=[_check("test"), _check("deploy-approval", "ACTION_REQUIRED", run=5)])
     calls, _ = _run(tmp_path, [pr_other_ar], compares={"aaa": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="")
     assert calls == []
+
+
+def _read_obs(path: Path) -> tuple[dict, list[dict]]:
+    records = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    ticks = [r for r in records if r.get("schema") == "unitares.pr_queue_tick.v1"]
+    obs = [r for r in records if r.get("schema") == "unitares.pr_queue_observation.v1"]
+    assert len(ticks) == 1
+    return ticks[0], obs
+
+
+def test_observations_emitted_with_author_and_substantive_adoption_clock(tmp_path: Path) -> None:
+    _review_policy(tmp_path, "src/identity/*")
+    obs_file = tmp_path / "obs.jsonl"
+    author_uuid = "11111111-2222-3333-4444-555555555555"
+    body = (
+        "Summary\n\n"
+        "```\nModel: fake-quoted-model\nUNITARES agent: 99999999-9999-9999-9999-999999999999\n```\n\n"
+        "---\nModel: claude-opus-5-5\nUNITARES agent: 11111111-2222-3333-4444-555555555555\n"
+    )
+    # PR #1: approved-to-merge, conflicting, last substantive activity 15h ago,
+    # with recent babysitter comment + merge-retried label chatter 10m ago
+    # (must NOT reset the 12h adoption clock). Touches second_family_paths.
+    pr_old = _pr(1, head="aaa", mergeable="CONFLICTING", body=body)
+    pr_old["headRefName"] = "claude/auth-fix"
+    old_ts = _iso(15 * 60)
+    old_timeline = [
+        {"event": "committed", "committer": {"name": "a", "date": _iso(16 * 60)}, "message": "work"},
+        {"event": "labeled", "label": {"name": LABEL}, "created_at": old_ts},
+        {
+            "event": "commented",
+            "created_at": _iso(10),
+            "body": "<!-- pr-queue-notice conflicting aaa -->\n**Merge queue:** skipped",
+        },
+        {"event": "labeled", "label": {"name": RETRIED}, "created_at": _iso(5)},
+        {"event": "labeled", "label": {"name": "review-requested"}, "created_at": _iso(3)},
+    ]
+    # PR #2: approved-to-merge, conflicting, recent human/agent comment 30m ago
+    # -> NOT adoptable yet (needs_owner).
+    pr_recent = _pr(2, head="bbb", mergeable="CONFLICTING", body="---\nModel: gpt-6-astra\n")
+    pr_recent["headRefName"] = "codex/recent-fix"
+    recent_timeline = [
+        {"event": "committed", "committer": {"name": "a", "date": _iso(16 * 60)}, "message": "work"},
+        {"event": "labeled", "label": {"name": LABEL}, "created_at": old_ts},
+        {"event": "commented", "created_at": _iso(30), "body": "Working on the conflict now"},
+    ]
+    # Pre-pin both labels so step 2 accepts the 15h-old labels.
+    state_file = tmp_path / "approvals"
+    state_file.write_text(f"1 aaa {old_ts} fpaaa\n2 bbb {old_ts} fpbbb\n")
+
+    _run(
+        tmp_path,
+        [pr_old, pr_recent],
+        timelines={1: old_timeline, 2: recent_timeline},
+        compares={"aaa": AUTH, "bbb": PLAIN},
+        PR_QUEUE_STATE_FILE=str(state_file),
+        PR_QUEUE_OBSERVATIONS_FILE=str(obs_file),
+        PR_QUEUE_NOTIFY="0",
+    )
+    tick, obs = _read_obs(obs_file)
+    assert tick["queue_walked"] is True
+    assert set(tick["open_prs"]) == {1, 2}
+    assert set(tick["evaluated_prs"]) == {1, 2}
+    by_pr = {o["pr_number"]: o for o in obs}
+
+    o1 = by_pr[1]
+    assert o1["category"] == "adoptable"
+    assert o1["adoptable_candidate"] is True
+    assert o1["reason_key"] == "conflicting"
+    assert o1["head_ref"] == "claude/auth-fix"
+    assert o1["author_agent_uuid"] == author_uuid
+    assert o1["author_model"] == "claude-opus-5-5"
+    assert o1["author_family"] == "anthropic"
+    assert o1["second_family_path"] == "src/identity/deep/tokens.py"
+    assert o1["last_substantive_activity_at"] == old_ts
+
+    o2 = by_pr[2]
+    assert o2["category"] == "needs_owner"
+    assert o2["adoptable_candidate"] is False
+    assert o2["author_family"] == "openai"
+    assert o2["second_family_path"] is None
+
+
+def test_declared_draft_blockers_are_needs_owner_never_adoptable(tmp_path: Path) -> None:
+    obs_file = tmp_path / "obs.jsonl"
+    old_ts = _iso(24 * 60)
+    pr = _declared(
+        10,
+        head="aaa",
+        mergeable="CONFLICTING",
+        body="Classification: fix\n\n---\nModel: gemini-4-neon\n",
+    )
+    pr["headRefName"] = "gemini/draft-fix"
+    state_file = tmp_path / "approvals"
+    (tmp_path / "approvals.declared").write_text(f"10 aaa {old_ts} fpaaa\n")
+    _run(
+        tmp_path,
+        [pr],
+        timelines={10: [{"event": "labeled", "label": {"name": "ready-when-validated"}, "created_at": old_ts}]},
+        compares={"aaa": PLAIN},
+        PR_QUEUE_STATE_FILE=str(state_file),
+        PR_QUEUE_OBSERVATIONS_FILE=str(obs_file),
+        PR_QUEUE_NOTIFY="0",
+    )
+    tick, obs = _read_obs(obs_file)
+    assert 10 in tick["evaluated_prs"]
+    assert len(obs) == 1
+    assert obs[0]["stage"] == "declared"
+    assert obs[0]["category"] == "needs_owner"
+    assert obs[0]["adoptable_candidate"] is False
+    assert obs[0]["reason_key"] == "declared-conflicting"
+    assert obs[0]["author_family"] == "google"
+
+
+def test_opaque_block_emits_automation_broken_and_preserves_exit_2(tmp_path: Path) -> None:
+    obs_file = tmp_path / "obs.jsonl"
+    pr = _pr(7, head="aaa", armed_min_ago=120, state="BLOCKED", checks=[_check("test")])
+    calls, _out = _run(
+        tmp_path,
+        [pr],
+        arms={7: 120},
+        compares={"aaa": PLAIN},
+        PR_QUEUE_OBSERVATIONS_FILE=str(obs_file),
+        PR_QUEUE_NOTIFY="0",
+        expect_rc=2,
+    )
+    assert "pr merge 7 -R o/r --disable-auto" in calls
+    tick, obs = _read_obs(obs_file)
+    assert 7 in tick["evaluated_prs"]
+    assert any(
+        o["pr_number"] == 7 and o["category"] == "automation_broken" and o["reason_key"] == "opaque-blocked"
+        for o in obs
+    )
+
+
+def test_observations_not_written_on_dry_run_or_unset(tmp_path: Path) -> None:
+    obs_file = tmp_path / "obs.jsonl"
+    pr = _pr(1, head="aaa", mergeable="CONFLICTING")
+    _run(
+        tmp_path,
+        [pr],
+        compares={"aaa": PLAIN},
+        PR_QUEUE_DRY_RUN="1",
+        PR_QUEUE_OBSERVATIONS_FILE=str(obs_file),
+        PR_QUEUE_NOTIFY="0",
+    )
+    assert not obs_file.exists()
+    # Unset PR_QUEUE_OBSERVATIONS_FILE leaves standalone runs unchanged and writes no sidecar.
+    calls, _ = _run(
+        tmp_path,
+        [pr],
+        compares={"aaa": PLAIN},
+        PR_QUEUE_OBSERVATIONS_FILE="",
+        PR_QUEUE_NOTIFY="0",
+    )
+    assert calls == []
+    assert not (tmp_path / "approvals.observations.jsonl").exists()
+
+
+def test_observations_maps_unreadable_compare_and_counts_owner_activity_events(tmp_path: Path) -> None:
+    _review_policy(tmp_path, "src/identity/*")
+    obs_file = tmp_path / "obs.jsonl"
+    old_ts = _iso(15 * 60)
+    state_file = tmp_path / "approvals"
+    state_file.write_text(f"1 aaa {old_ts} fpaaa\n2 bbb {old_ts} fpbbb\n3 ccc {old_ts} fpccc\n")
+
+    # PR #1: adoptable, but compare fails when checking second_family_path -> sentinel "unreadable".
+    pr_unreadable = _pr(1, head="aaa", mergeable="CONFLICTING")
+    # PR #2: owner removed merge-retried 10m ago -> substantive activity, NOT adoptable.
+    pr_unlabelled = _pr(2, head="bbb", mergeable="CONFLICTING")
+    # PR #3: owner force-pushed 15m ago -> substantive activity, NOT adoptable.
+    pr_force = _pr(3, head="ccc", mergeable="CONFLICTING")
+    # PR #4: comment created 16h ago but edited 10m ago -> substantive activity, NOT adoptable.
+    pr_edited_comment = _pr(4, head="ddd", mergeable="CONFLICTING")
+    # PR #5: unpinned (>15m old) with no-auto-merge hold -> MUST stay needs_owner, never adoptable!
+    pr_held_unpinned = _pr(5, head="eee", labels=(LABEL, "no-auto-merge"), mergeable="MERGEABLE")
+    state_file.write_text(
+        f"1 aaa {old_ts} fpaaa\n2 bbb {old_ts} fpbbb\n3 ccc {old_ts} fpccc\n4 ddd {old_ts} fpddd\n"
+    )
+
+    timelines = {
+        1: [
+            {"event": "committed", "committer": {"name": "a", "date": _iso(16 * 60)}, "message": "w"},
+            {"event": "labeled", "label": {"name": LABEL}, "created_at": old_ts},
+        ],
+        2: [
+            {"event": "committed", "committer": {"name": "a", "date": _iso(16 * 60)}, "message": "w"},
+            {"event": "labeled", "label": {"name": LABEL}, "created_at": old_ts},
+            {"event": "unlabeled", "label": {"name": RETRIED}, "created_at": _iso(10)},
+        ],
+        3: [
+            {"event": "committed", "committer": {"name": "a", "date": _iso(16 * 60)}, "message": "w"},
+            {"event": "labeled", "label": {"name": LABEL}, "created_at": old_ts},
+            {"event": "head_ref_force_pushed", "created_at": _iso(15)},
+        ],
+        4: [
+            {"event": "committed", "committer": {"name": "a", "date": _iso(16 * 60)}, "message": "w"},
+            {"event": "labeled", "label": {"name": LABEL}, "created_at": old_ts},
+            {"event": "commented", "created_at": _iso(16 * 60), "updated_at": _iso(10), "body": "updated status"},
+        ],
+        5: [
+            {"event": "committed", "committer": {"name": "a", "date": _iso(16 * 60)}, "message": "w"},
+            {"event": "labeled", "label": {"name": LABEL}, "created_at": old_ts},
+        ],
+    }
+    _run(
+        tmp_path,
+        [pr_unreadable, pr_unlabelled, pr_force, pr_edited_comment, pr_held_unpinned],
+        timelines=timelines,
+        compares={"aaa": None, "bbb": PLAIN, "ccc": PLAIN, "ddd": PLAIN, "eee": PLAIN},
+        PR_QUEUE_STATE_FILE=str(state_file),
+        PR_QUEUE_OBSERVATIONS_FILE=str(obs_file),
+        PR_QUEUE_SENSITIVITY_MANIFEST="",
+        PR_QUEUE_SENSITIVE_DELEGATED="0",
+        PR_QUEUE_NOTIFY="0",
+    )
+    _tick, obs = _read_obs(obs_file)
+    by_pr = {o["pr_number"]: o for o in obs}
+    assert by_pr[1]["category"] == "adoptable"
+    assert by_pr[1]["second_family_path"] == "unreadable"
+    assert by_pr[2]["category"] == "needs_owner"
+    assert by_pr[2]["adoptable_candidate"] is False
+    assert by_pr[3]["category"] == "needs_owner"
+    assert by_pr[3]["adoptable_candidate"] is False
+    assert by_pr[4]["category"] == "needs_owner"
+    assert by_pr[4]["adoptable_candidate"] is False
+    assert by_pr[5]["category"] == "needs_owner"
+    assert by_pr[5]["adoptable_candidate"] is False
+    assert by_pr[5]["reason_key"] == "unpinned"
