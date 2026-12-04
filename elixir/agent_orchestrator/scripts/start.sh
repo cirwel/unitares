@@ -89,12 +89,8 @@ if [[ "${AGENT_ORCHESTRATOR_PROFILES_GENERATE:-}" == "1" && -n "${AGENT_ORCHESTR
     if [[ -n "${AGENT_ORCHESTRATOR_PROFILES_BUILD_MCP_CONFIG:-}" ]]; then
         profile_args+=(--build-mcp-config "$AGENT_ORCHESTRATOR_PROFILES_BUILD_MCP_CONFIG")
     fi
-    # The PR adoption lane (adopt.codex): the directory adoption
-    # worktrees sit under and the dispatcher's state directory; omitted
-    # unless the two are set.
-    if [[ -n "${AGENT_ORCHESTRATOR_PROFILES_ADOPT_ROOT:-}" ]]; then
-        profile_args+=(--adopt-root "$AGENT_ORCHESTRATOR_PROFILES_ADOPT_ROOT")
-    fi
+    # The PR adoption lane (adopt.codex): the broker's state directory, whose
+    # runs/ holds each run's directory; omitted unless it is set.
     if [[ -n "${AGENT_ORCHESTRATOR_PROFILES_ADOPT_STATE_DIR:-}" ]]; then
         profile_args+=(--adopt-state-dir "$AGENT_ORCHESTRATOR_PROFILES_ADOPT_STATE_DIR")
     fi

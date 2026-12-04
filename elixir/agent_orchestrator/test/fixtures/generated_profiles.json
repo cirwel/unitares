@@ -18,7 +18,6 @@
           "ADOPT_BACKEND": "codex",
           "ADOPT_BRIEF": "/srv/unitares/docs/operations/adopt-lane-brief.md",
           "ADOPT_CLI": "/usr/local/bin/codex",
-          "ADOPT_ROOT": "/srv/wt",
           "ADOPT_STATE_DIR": "/srv/state/pr-adopt",
           "USER": "operator"
         }
@@ -40,19 +39,9 @@
           "pattern": "conflict|behind|failing_check",
           "required": true
         },
-        "ADOPT_DIR": {
+        "ADOPT_RUN_DIR": {
           "max_bytes": 4096,
-          "pattern": "/srv/wt/[a-z0-9._-]+-adopt-[0-9]+",
-          "required": true
-        },
-        "ADOPT_FACTS_FILE": {
-          "max_bytes": 4096,
-          "pattern": "/srv/state/pr\\-adopt/runs/(?:[A-Za-z0-9_@#+=:,-][A-Za-z0-9._@#+=:,-]*/)*[A-Za-z0-9_@#+=:,-][A-Za-z0-9._@#+=:,-]*",
-          "required": true
-        },
-        "ADOPT_RESULT_FILE": {
-          "max_bytes": 4096,
-          "pattern": "/srv/state/pr\\-adopt/runs/(?:[A-Za-z0-9_@#+=:,-][A-Za-z0-9._@#+=:,-]*/)*[A-Za-z0-9_@#+=:,-][A-Za-z0-9._@#+=:,-]*",
+          "pattern": "/srv/state/pr\\-adopt/runs/[A-Za-z0-9._-]+",
           "required": true
         }
       }
