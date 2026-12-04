@@ -60,7 +60,7 @@ Files here are capped at 800 lines. Files already longer are listed with their c
 | [`review-gate-proportionality-v0.md`](review-gate-proportionality-v0.md) | **Built (partial)** · Proposal, 2026-09-30; Item 3 (operator waiver) built; items 1, 2, and 4 unbuilt and untouched since 2026-10-24 (re-read 2026-11-23) |
 | [`governed-effect-unitares-profile-v0.md`](governed-effect-unitares-profile-v0.md) | **Built** · Profile + runtime mapper implemented; companion to the governed-effect plane contract |
 | [`governed-reviewer-spawn-v0.md`](governed-reviewer-spawn-v0.md) | **Built** · Default-off in code; live on the reference deployment since ~2026-08-27 (spawn and effect-binding flags on; committed `governed_effect.execute` agent_spawn rows through 2026-09-23). §Activation remains the path for other installs |
-| [`age-projection-retirement-v0.md`](age-projection-retirement-v0.md) | **Draft** · Proposal (2026-12-02) — scopes parity, `ConceptExtractor`, CI, and restore gates to retire Apache AGE into unified `PostgreSQL + pgvector`, plus the separate open question on `core.sessions` vs. live Redis TTL |
+| [`age-projection-retirement-v0.md`](age-projection-retirement-v0.md) | **Active** · Draft proposal (2026-12-02, updated 2026-12-04) — scopes parity, `get_stats`, `Tag`/`TAGGED`, `ConceptExtractor`, CI, and restore gates to retire Apache AGE into unified `PostgreSQL + pgvector`, plus the separate open question on `core.sessions` vs. live Redis TTL |
 
 ## EISV maths, coherence, and outcome grounding
 
