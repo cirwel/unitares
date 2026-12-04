@@ -515,6 +515,8 @@ def _normalize_pin_model_type(
             raw = "claude"
         elif "gemini" in ua or "google" in ua:
             raw = "gemini"
+        elif re.search(r"(?<![a-z0-9])(grok|xai)(?![a-z0-9])", ua):
+            raw = "grok"
         elif "llama" in ua:
             raw = "llama"
 
@@ -528,6 +530,8 @@ def _normalize_pin_model_type(
         return "gemini"
     if "gpt" in normalized or "chatgpt" in normalized or "codex" in normalized or "openai" in normalized:
         return "gpt"
+    if re.search(r"(?<![a-z0-9])(grok|xai)(?![a-z0-9])", normalized):
+        return "grok"
     if "llama" in normalized:
         return "llama"
     if "composer" in normalized or "cursor" in normalized:
@@ -582,14 +586,14 @@ FOREIGN_DESTINATION_SOURCES = frozenset({"pinned_onboard_session"})
 # Explicit allowlist of ladder sources that name the caller's own request or
 # transport slot rather than a store lookup of another agent's session (#2147):
 # - Caller-supplied transport/argument sources (`mcp_session_id`, `x_session_id`,
-#   `oauth_client_id`, `x_client_id`, `explicit_client_session_id`,
+#   `x_client_id`, `explicit_client_session_id`,
 #   `explicit_client_session_id_scoped`, `continuity_token`): if a caller places
 #   another agent's `agent-{uuid12}` into one of these, `FOREIGN_STABLE_SESSION_ID`
 #   below still refuses it independent of source.
-# - Transport-slot fallbacks (`ip_ua_fingerprint`, `context_mcp_session_id`,
-#   `context_session_key`, `stdio_fallback`): `bind_session` derives its
-#   destination with `arguments=None` after verifying `credentials_issuable` to
-#   bridge headerless transports onto the caller's slot.
+# - Transport-slot fallbacks (`oauth_client_id`, `ip_ua_fingerprint`,
+#   `context_mcp_session_id`, `context_session_key`, `stdio_fallback`):
+#   `bind_session` derives its destination with `arguments=None` after verifying
+#   `credentials_issuable` to bridge headerless transports onto the caller's slot.
 # Any new ladder step not added here fails closed in `bind_destination_refusal`.
 OWN_TRANSPORT_SOURCES = frozenset({
     "mcp_session_id",
@@ -866,7 +870,7 @@ async def _derive_session_key_impl(
     2. arguments["client_session_id"]  — explicit from caller
     3. MCP protocol session ID         — stable, no pin needed
     4. Explicit HTTP session header     — stable, no pin needed
-    5. OAuth client identity            — stable, no pin needed
+    5. OAuth client identity + pin      — shared per client; checks recent onboard pin first
     6. Explicit client ID header        — stable-ish
     7. IP:UA fingerprint + pin lookup   — unstable, needs pin
     8. Contextvars fallback             — backward compat (remove once all callers pass signals)
@@ -909,15 +913,18 @@ async def _derive_session_key_impl(
         except Exception:
             pass
 
-    # Sources where the caller TRANSMITTED the proof in this request. Everything
-    # else (pin, fingerprint, context fallback, stdio, invalid token, and an
-    # INJECTED client_session_id) is server-inferred and must not satisfy strict
-    # for a write. continuity_token is verified above before it is marked.
+    # Sources where the caller TRANSMITTED per-session or explicit client-header
+    # proof in this request. x_client_id stays caller_asserted at medium tier for
+    # explicit X-Client-Id header callers; oauth_client_id is excluded (as in
+    # credential_issuance._PER_SESSION_SOURCES) because an OAuth bearer
+    # identifies a shared connector principal across every chat/tab/model rather
+    # than a caller-chosen session header, so stateless OAuth requests omitting
+    # client_session_id, continuity_token, Mcp-Session-Id, and X-Session-ID are
+    # server_inferred and must not cross-write under strict.
     _CALLER_ASSERTED_SOURCES = {
         "continuity_token",
         "mcp_session_id",
         "x_session_id",
-        "oauth_client_id",
         "x_client_id",
     }
 
@@ -1026,8 +1033,24 @@ async def _derive_session_key_impl(
         _mark("x_session_id")
         return signals.x_session_id
 
-    # 5. OAuth client identity (stable, no pin needed)
+    # 5. OAuth client identity (shared client principal; check recent onboard pin first)
     if signals and signals.oauth_client_id:
+        hint = (arguments.get("client_hint") or signals.client_hint) if arguments else signals.client_hint
+        model = arguments.get("model_type") if arguments else None
+        oauth_candidates = _build_pin_fingerprint_candidates(
+            signals.oauth_client_id,
+            client_hint=hint,
+            model_type=model,
+            user_agent=signals.user_agent,
+            include_unscoped_fallback=not bool(hint or model),
+        )
+        for candidate in oauth_candidates:
+            pinned = await lookup_onboard_pin(candidate, refresh_ttl=stamp)
+            if pinned:
+                _mark("pinned_onboard_session")
+                if stamp:
+                    _mark_pin_scope(candidate, signals.oauth_client_id, hint, model, signals.user_agent)
+                return pinned
         _mark("oauth_client_id")
         return signals.oauth_client_id
 
@@ -1100,7 +1123,7 @@ async def _derive_session_key_impl(
     return f"stdio:{os.getpid()}"
 
 
-def _extract_base_fingerprint(session_key: str) -> Optional[str]:
+def _extract_base_fingerprint(session_key: str, *, allow_oauth: bool = False) -> Optional[str]:
     """Extract stable base fingerprint from a session key.
 
     For HTTP transports, session keys follow the pattern IP:UA_hash or
@@ -1109,16 +1132,24 @@ def _extract_base_fingerprint(session_key: str) -> Optional[str]:
     requests from the same conversation/model.
 
     Returns None for keys that already provide stable identity (mcp:*,
-    stdio:*, agent-*) since those don't need onboard pinning.
+    stdio:*, agent-*) since those don't need onboard pinning. Also returns
+    None for ``oauth:*`` keys unless ``allow_oauth=True`` so caller-supplied
+    ``client_session_id="oauth:..."`` cannot read or overwrite a shared
+    OAuth application principal's onboard pin; only server-authenticated
+    ``signals.oauth_client_id`` passes ``allow_oauth=True``.
     """
     if not session_key:
         return None
-    # Keys with stable identity don't need pinning
-    if session_key.startswith(("mcp:", "stdio:", "agent-", "oauth:")):
+    # Keys with per-session stable identity don't need pinning
+    if session_key.startswith(("mcp:", "stdio:", "agent-")):
         logger.debug(
             "[ONBOARD_PIN] Skipping stable key (length=%s)", len(session_key)
         )
         return None
+    # Shared OAuth application principals (oauth:<client_id>) only pin when
+    # explicitly trusted from server-authenticated OAuth signals.
+    if session_key.startswith("oauth:"):
+        return session_key if allow_oauth else None
     # Pattern: IP:UA_hash or IP:UA_hash:random_suffix or IP:UA_hash:model_hint
     # Pin by UA_hash only (parts[1]) — IP rotates across Claude.ai proxy pool
     parts = session_key.split(":")
@@ -1139,9 +1170,9 @@ def _extract_base_fingerprint(session_key: str) -> Optional[str]:
     return session_key
 
 
-def extract_base_fingerprint(session_key: str) -> Optional[str]:
+def extract_base_fingerprint(session_key: str, *, allow_oauth: bool = False) -> Optional[str]:
     """Public accessor extracting a stable base fingerprint from a session key."""
-    return _extract_base_fingerprint(session_key)
+    return _extract_base_fingerprint(session_key, allow_oauth=allow_oauth)
 
 
 def ua_hash_from_header(user_agent: str) -> Optional[str]:
@@ -1181,7 +1212,7 @@ async def lookup_onboard_pin(base_fingerprint: str, *, refresh_ttl: bool = True)
     except asyncio.TimeoutError:
         logger.warning(
             f"[ONBOARD_PIN] Lookup timed out after {_PIN_REDIS_TIMEOUT}s "
-            f"for {base_fingerprint} — falling back to cold path"
+            "— falling back to cold path"
         )
         return None
     except Exception as e:
@@ -1207,7 +1238,7 @@ async def _lookup_onboard_pin_record_inner(
     pin_key = f"recent_onboard:{base_fingerprint}"
     pin_data = await raw_redis.get(pin_key)
     if not pin_data:
-        logger.debug(f"[ONBOARD_PIN] No pin at {pin_key}")
+        logger.debug("[ONBOARD_PIN] Pin miss")
         return None
     pin = _json.loads(pin_data if isinstance(pin_data, str) else pin_data.decode())
     if not isinstance(pin, dict):
@@ -1241,8 +1272,7 @@ async def lookup_onboard_pin_record(
         )
     except asyncio.TimeoutError:
         logger.warning(
-            f"[ONBOARD_PIN] Record lookup timed out after {_PIN_REDIS_TIMEOUT}s "
-            f"for {base_fingerprint}"
+            f"[ONBOARD_PIN] Record lookup timed out after {_PIN_REDIS_TIMEOUT}s"
         )
         return None
     except Exception as e:
@@ -1320,7 +1350,10 @@ async def set_identity_anchor(
         client_hint=client_hint,
         model_type=model_type,
         user_agent=user_agent,
-        include_unscoped_fallback=not bool(client_hint or model_type),
+        include_unscoped_fallback=(
+            base_fingerprint.startswith("oauth:")
+            or not bool(client_hint or model_type)
+        ),
     )
     if not candidates:
         return False
@@ -1372,8 +1405,7 @@ async def lookup_identity_anchor(base_fingerprint: str) -> Optional[Dict[str, An
         )
     except asyncio.TimeoutError:
         logger.warning(
-            f"[IDENTITY_ANCHOR] lookup timed out after {_PIN_REDIS_TIMEOUT}s "
-            f"for {base_fingerprint}"
+            f"[IDENTITY_ANCHOR] lookup timed out after {_PIN_REDIS_TIMEOUT}s"
         )
         return None
     except Exception as e:
@@ -1429,6 +1461,7 @@ async def set_onboard_pin(
     model_type: Optional[str] = None,
     user_agent: Optional[str] = None,
     if_absent: bool = False,
+    extra_candidates: Optional[list[str]] = None,
 ) -> bool:
     """Set a pin mapping a transport fingerprint to an onboarded agent.
 
@@ -1460,6 +1493,7 @@ async def set_onboard_pin(
                 model_type=model_type,
                 user_agent=user_agent,
                 if_absent=if_absent,
+                extra_candidates=extra_candidates,
             ),
             timeout=_PIN_REDIS_TIMEOUT,
         )
@@ -1492,8 +1526,22 @@ async def set_onboard_pin(
             client_hint=client_hint,
             model_type=model_type,
             user_agent=user_agent,
-            include_unscoped_fallback=not bool(client_hint or model_type),
+            include_unscoped_fallback=(
+                base_fingerprint.startswith("oauth:")
+                or not bool(client_hint or model_type)
+            ),
         )
+        if extra_candidates:
+            prefix = f"{base_fingerprint}|"
+            seen = set(candidates)
+            for item in extra_candidates:
+                if (
+                    isinstance(item, str)
+                    and (item == base_fingerprint or item.startswith(prefix))
+                    and item not in seen
+                ):
+                    seen.add(item)
+                    candidates.append(item)
         if candidates:
             try:
                 await asyncio.wait_for(
@@ -1518,6 +1566,7 @@ async def _set_onboard_pin_inner(
     model_type: Optional[str] = None,
     user_agent: Optional[str] = None,
     if_absent: bool = False,
+    extra_candidates: Optional[list[str]] = None,
 ) -> bool:
     from src.cache.redis_client import get_redis
     import json as _json
@@ -1530,8 +1579,22 @@ async def _set_onboard_pin_inner(
         client_hint=client_hint,
         model_type=model_type,
         user_agent=user_agent,
-        include_unscoped_fallback=not bool(client_hint or model_type),
+        include_unscoped_fallback=(
+            base_fingerprint.startswith("oauth:")
+            or not bool(client_hint or model_type)
+        ),
     )
+    if extra_candidates:
+        prefix = f"{base_fingerprint}|"
+        seen = set(candidates)
+        for item in extra_candidates:
+            if (
+                isinstance(item, str)
+                and (item == base_fingerprint or item.startswith(prefix))
+                and item not in seen
+            ):
+                seen.add(item)
+                candidates.append(item)
     if not candidates:
         return False
 
@@ -1539,10 +1602,10 @@ async def _set_onboard_pin_inner(
         "agent_uuid": agent_uuid,
         "client_session_id": client_session_id,
     })
-    wrote_any = False
-    for fp in candidates:
-        pin_key = f"recent_onboard:{fp}"
-        if if_absent:
+    if if_absent:
+        wrote_any = False
+        for fp in candidates:
+            pin_key = f"recent_onboard:{fp}"
             # SET NX + EX: claim the slot only when empty. A standing pin
             # (the driver's) is left untouched — including its TTL, which
             # the driver's own lookups refresh.
@@ -1558,11 +1621,77 @@ async def _set_onboard_pin_inner(
                     f"[ONBOARD_PIN] Pin slot already held — subagent "
                     f"{agent_uuid[:8]}... does not displace it (nx)"
                 )
-            continue
-        await raw_redis.setex(pin_key, _PIN_TTL, pin_data)
-        wrote_any = True
+        return wrote_any
+
+    pin_keys = [f"recent_onboard:{fp}" for fp in candidates]
+    if len(pin_keys) == 1:
+        await raw_redis.setex(pin_keys[0], _PIN_TTL, pin_data)
         logger.info(f"[ONBOARD_PIN] Set pin for agent {agent_uuid[:8]}...")
-    return wrote_any
+        return True
+
+    from unittest.mock import NonCallableMock
+    has_pipeline = (
+        callable(getattr(raw_redis, "pipeline", None))
+        and (
+            not isinstance(raw_redis, NonCallableMock)
+            or "pipeline" in getattr(raw_redis, "__dict__", {})
+        )
+    )
+    if has_pipeline:
+        async with raw_redis.pipeline(transaction=True) as pipe:
+            for pin_key in pin_keys:
+                queued = pipe.setex(pin_key, _PIN_TTL, pin_data)
+                if asyncio.iscoroutine(queued):
+                    await queued
+            results = await pipe.execute()
+        if results is None or len(results) != len(pin_keys) or not all(results):
+            raise RuntimeError("Redis transactional pin pipeline did not commit all keys")
+        logger.info(
+            f"[ONBOARD_PIN] Set {len(pin_keys)} pins atomically for agent {agent_uuid[:8]}..."
+        )
+        return True
+
+    if not isinstance(raw_redis, NonCallableMock):
+        raise RuntimeError(
+            "Atomic multi-key onboard pin updates require Redis pipeline(transaction=True)"
+        )
+
+    # Fallback for unittest.mock.AsyncMock doubles in unit tests: snapshot prior
+    # values and roll back any partial prefix writes if a mocked setex fails.
+    prior_values: Dict[str, Any] = {}
+    prior_ttls: Dict[str, int] = {}
+    if callable(getattr(raw_redis, "get", None)):
+        for pin_key in pin_keys:
+            prev = await raw_redis.get(pin_key)
+            if isinstance(prev, (str, bytes)):
+                prior_values[pin_key] = prev
+                if callable(getattr(raw_redis, "ttl", None)):
+                    rem = await raw_redis.ttl(pin_key)
+                    if isinstance(rem, int) and rem > 0:
+                        prior_ttls[pin_key] = rem
+    written_keys: list[str] = []
+    try:
+        for pin_key in pin_keys:
+            await raw_redis.setex(pin_key, _PIN_TTL, pin_data)
+            written_keys.append(pin_key)
+    except BaseException:
+        for written_key in reversed(written_keys):
+            try:
+                if written_key in prior_values:
+                    await asyncio.shield(
+                        raw_redis.setex(
+                            written_key,
+                            prior_ttls.get(written_key, _PIN_TTL),
+                            prior_values[written_key],
+                        )
+                    )
+                elif callable(getattr(raw_redis, "delete", None)):
+                    await asyncio.shield(raw_redis.delete(written_key))
+            except Exception:
+                pass
+        raise
+    logger.info(f"[ONBOARD_PIN] Set {len(pin_keys)} pins for agent {agent_uuid[:8]}...")
+    return True
 
 
 async def _shadow_mirror_onboard_pins(

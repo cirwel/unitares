@@ -48,6 +48,7 @@ Regenerate after a copy or palette change, from `scripts/dev/brand/`:
 ```bash
 python3 glyphs.py && python3 compose.py && python3 favicon_bold.py   # SVGs into docs/assets
 python3 render_social_preview.py                                     # PNG via headless Chrome
+python3 render_dashboard_preview.py                                  # light/dark dashboard PNGs
 ```
 
 `glyphs.py` downloads Bodoni Moda from the google/fonts repository on first use
@@ -64,6 +65,7 @@ not part of any install path. The tagline it prints is a constant at the top of
 | `unitares-lockup.svg`, `unitares-lockup-dark.svg` | Mark plus wordmark, 493×96 | README header (`<picture>`) |
 | `unitares-favicon.svg` | Heavier cut on a cream tile, 64×64 | `docs/public-site/favicon.svg` |
 | `social-preview.png` | 1280×640 share card | repo social-preview setting |
+| `dashboard-preview-light.png`, `dashboard-preview-dark.png` | Redesigned dashboard overview (`paper` and `ink`, synthetic `snapshot.js` fixture), 1280×804 | README `<picture>` preview |
 | `dashboard-overview.png` | Overview — fleet, metrics, trust tiers, Pulse | Production snapshot |
 | `dashboard-agents.png` | Agents — per-instance verdict/coherence/risk | Production snapshot |
 | `dashboard-eisv.png` | EISV — live fleet trajectory charts | Production snapshot |

@@ -1,6 +1,6 @@
 """Offline synthetic shadow comparison; never connects to the live estimator.
 
-Run from a full development environment (requirements-full.txt). Outputs JSON
+Run from a full development environment (requirements/full.txt). Outputs JSON
 on stdout or to --output. Git supplies immutable source, not working-tree code.
 """
 

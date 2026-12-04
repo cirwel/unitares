@@ -60,6 +60,11 @@ Dialectics are structured review, not punishment.
   full transcript before forming a judgment or replying). `action="list"` with
   `fields="compact"` returns the tally view. One active session per agent
   applies (`SESSION_EXISTS` gives a read call, not permission for a second).
+- Each action reads only its own parameters, and every write to a session
+  needs `session_id`: `describe_tool(tool_name="dialectic", action="<action>")`
+  lists them. A parameter sent to an action that does not read it (`concerns`
+  on a thesis, `proposed_conditions` on an antithesis) is not recorded; a
+  successful response names it under `unused_parameters` (contract 2.10.0+).
 
 ## Phase 1: Thesis
 
@@ -211,6 +216,6 @@ or `attestation` (`unsigned_by_design`) appears, read
 
 - **Treating a reading as conclusive** or assuming causality without checking inputs.
 - **Proposing unsupported conditions** or rushing synthesis to agree to
-  conditions you cannot meet (an unmet condition only guides, and the underlying
-  state can pause you again).
+  conditions you cannot meet (an unmet condition only guides; under the
+  `enforce` posture the underlying state can pause you again).
 - **Treating dialectic as adversarial**: it is structured collaborative problem-solving.

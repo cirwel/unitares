@@ -1,6 +1,6 @@
 {
   "schema": "unitares.interface-contract.v1",
-  "version": "2.8.0",
+  "version": "2.10.0",
   "scope": "tool_surface_and_lifecycle_envelopes",
   "mode": "full",
   "advertisement": {
@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "6f3c18fda46773afb3df5b5fb00b775233c5ac246310febe5616eae4b053f32b",
+  "surface_sha256": "84ff6de5fbd6e97176f4fe46e288971927b3127ee6825393768078c593d88243",
   "capabilities": [
     {
       "name": "start_session",
@@ -37,7 +37,7 @@
       "name": "sync_state",
       "implementation": "process_agent_update",
       "kind": "workflow_alias",
-      "input_schema_sha256": "476bea4c642b769519148c581ef566d1d4b8b2e993831370f498ed07b5a1d4a1",
+      "input_schema_sha256": "e60286a60292b40e50f302b6530b48d830759e9940aa12c089560cdfc3610e9d",
       "transport_names": {
         "mcp_streamable_http": "sync_state",
         "rest_v1_tools": "sync_state",
@@ -103,7 +103,7 @@
       "name": "request_review",
       "implementation": "dialectic",
       "kind": "workflow_alias",
-      "input_schema_sha256": "df7154d376086bb0af83bfcaee7e0e48d5821f347d9efce60d9487bfd7ba8e84",
+      "input_schema_sha256": "faaea32587ea422390a4175b7b5b29b003ae90a415931810fc743cb824709dc8",
       "transport_names": {
         "mcp_streamable_http": "request_review",
         "rest_v1_tools": "request_review",
@@ -136,7 +136,7 @@
       "name": "process_agent_update",
       "implementation": "process_agent_update",
       "kind": "canonical_tool",
-      "input_schema_sha256": "f2c51eac70cb5ccacbb8d1e580197cf9e49873c9b942e92b8ddc1bdc2709afa1",
+      "input_schema_sha256": "6d1d0c56f63a0830064e32f00ede8ce09cf266c471ac846c26ef77da3153733e",
       "transport_names": {
         "mcp_streamable_http": "process_agent_update",
         "rest_v1_tools": "process_agent_update",
@@ -411,7 +411,7 @@
       "name": "agent",
       "implementation": "agent",
       "kind": "canonical_tool",
-      "input_schema_sha256": "d410a1b12b271a1e6accaba6d878a05387e9391d37cf2c9fd0635db0607055ca",
+      "input_schema_sha256": "ae57ef678699c74faa9f8f7d65efa8bb0a238b1c6ef532239e73dc7873100dfd",
       "transport_names": {
         "mcp_streamable_http": "agent",
         "rest_v1_tools": "agent",
@@ -499,7 +499,7 @@
       "name": "dialectic",
       "implementation": "dialectic",
       "kind": "canonical_tool",
-      "input_schema_sha256": "7935dadbd95bbbbaf72ac52e62489701f5558cf215b3175c30d90c274e9fbeb1",
+      "input_schema_sha256": "62ad6c454e6efbe7eaed05b6049712fd2de21a8a4cd93fa09e8e7feb61fc6b9e",
       "transport_names": {
         "mcp_streamable_http": "dialectic",
         "rest_v1_tools": "dialectic",
@@ -628,7 +628,20 @@
           "recovery_hint": "string_or_object",
           "raw_governance": "object"
         },
-        "optional_fields_may_be_omitted": true
+        "optional_fields_may_be_omitted": true,
+        "opt_in_omissions": [
+          {
+            "tool": "sync_state",
+            "arguments": {
+              "response_mode": "receipt"
+            },
+            "schema": "sync_state.receipt.v1",
+            "may_omit": [
+              "next_action"
+            ],
+            "absence_means": "keep the standard check-in cadence"
+          }
+        ]
       },
       "failure_envelope": {
         "required": [

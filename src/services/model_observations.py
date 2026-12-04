@@ -113,16 +113,31 @@ async def attach_model_observation(result):
             or identity_refusal_status(payload)
         ):
             return result
+        from src.mcp_handlers.middleware.envelope_helpers import SYNC_RECEIPT_SCHEMA
+
+        receipt = payload.get("schema") == SYNC_RECEIPT_SCHEMA
         # use_tool may wrap a response that was already enriched. Preserve its
         # original observation rather than changing attribution on the way out.
-        if "caller_model_observation" in payload:
+        if "caller_model_observation" in payload or (receipt and "caller_model" in payload):
             return result
         observation = await _cached_observation(caller_uuid)
         if observation is None:
             return result
-        # A cross-agent read's agent_uuid can name its subject. This field
-        # always names the caller and carries its own UUID to avoid ambiguity.
-        payload["caller_model_observation"] = observation
+        if receipt:
+            # The opt-in sync_state receipt (#3435) keeps the caller's check on
+            # attribution at write time, compactly: the identifier and how it
+            # was verified, plus exact=false when it is not exact. observed_at,
+            # the harness and the record pointer stay in the other shapes.
+            model = observation.get("model")
+            model = model if isinstance(model, dict) else {}
+            compact = {"id": model.get("identifier"), "verification": model.get("verification")}
+            if model.get("exact") is False:
+                compact["exact"] = False
+            payload["caller_model"] = compact
+        else:
+            # A cross-agent read's agent_uuid can name its subject. This field
+            # always names the caller and carries its own UUID to avoid ambiguity.
+            payload["caller_model_observation"] = observation
         size = payload.get("_response_size")
         if isinstance(size, dict):
             measured = len(json.dumps(

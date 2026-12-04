@@ -562,7 +562,7 @@ def _attach_store_response_hints(response: dict[str, Any], state: _KnowledgeStor
     if request.supersedes_id:
         if state.supersedes_target is not None:
             response["superseded"] = request.supersedes_id
-        elif state.supersedes_warning:
+        if state.supersedes_warning:
             response["_supersedes_warning"] = state.supersedes_warning
     if request.display_name_warning:
         response["_name_hint"] = request.display_name_warning
@@ -1369,6 +1369,8 @@ def _build_discovery_updates(
     _apply_update_text_fields(request, discovery, updates)
     _refuse_oversized_details(request, updates)
     _apply_update_metadata_fields(request, updates)
+    if request.superseded_by:
+        updates["superseded_by"] = str(request.superseded_by)
     return updates, normalized_status
 
 

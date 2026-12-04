@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `2.8.0`
+**Current contract:** `unitares.interface-contract.v1`, version `2.10.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -56,7 +56,10 @@ small stable seam a separate userland needs: successful lifecycle calls carry
 and raw-governance fields may be omitted when they have nothing to say. It does
 not freeze every diagnostic field returned by Core. A checkpoint-only
 acknowledgement keeps `next_action` as neutral evidence-handling guidance; it
-does not supply a new assessment or operational policy decision.
+does not supply a new assessment or operational policy decision. The one
+exception is opt-in and listed under `success_envelope.opt_in_omissions`:
+`sync_state(response_mode='receipt')` omits a routine check-in's cadence
+`next_action`, and its absence means "keep the standard check-in cadence".
 
 The contract deliberately does **not** imply that a
 client host installs lifecycle hooks, forwards edit or stop events, schedules
@@ -78,11 +81,14 @@ The check-in response distinguishes inference from authority:
 projects to `proceed` / `guide`, carries `enforcement.applied=false`, and
 creates no pause token or write gate. `UNITARES_POLICY_ACTUATION=enforce`
 preserves the compatibility circuit breaker. This setting is deployment-owned,
-not a request parameter. Authentication, authorization, archive state,
-existing durable pauses, and bounded loop cooldowns are outside this policy
-resolver and remain enforced in both postures. The MCP `instructions` string
-states which posture the server started with ("Here it is off." or "Here it
-is on."), and states neither when the value is invalid.
+not a request parameter. Authentication, authorization, archive state, and
+existing durable pauses are outside this policy resolver and remain enforced
+in both postures; a loop cooldown refuses check-ins only under `enforce`.
+The MCP `instructions` string states which posture the server started with
+("Here it is off." or "Here it is on."), and states neither when the value is
+invalid. [STOP_PATHS.md](STOP_PATHS.md), generated from `src/stop_paths.py`,
+lists every mechanism that can stop an agent and what each does under each
+posture.
 
 These are additive diagnostic fields within the existing normalized envelope;
 the capability catalog and input schemas do not change, so the interface
@@ -1446,3 +1452,59 @@ self_recovery describes frozen risk and request_review; review accepts condition
 - **Compatibility:** purely additive. Callers omitting `supersedes` see unchanged `store_finding` behavior.
 - **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `store_finding` move (one added optional property); no other tool's digest moves.
 - **Client action:** none required for existing callers. Callers that previously routed supersession through `use_tool(tool_name='knowledge', arguments={'action': 'store', 'supersedes': ...})` may call `store_finding(..., supersedes=...)` directly.
+
+## 2.9.0 (2026-12-02)
+
+`sync_state` accepts an opt-in `response_mode='receipt'` that returns a receipt-sized check-in reply; every existing mode is unchanged.
+
+- **New input value:** `response_mode` on `sync_state` and `process_agent_update`
+  accepts `receipt`. On `sync_state` it returns a reply labelled
+  `schema: "sync_state.receipt.v1"` carrying `success`, `tool`, `action`,
+  `risk_score` (each once) and `checkpoint` as `{checkpoint_id, seq, status}`,
+  with `idempotent_replay: true` only on a replay (an unconfirmed acceptance
+  reports `{status, attempt_id}`). It adds `caller_model` (`{id, verification}`,
+  plus `exact: false` only when false) in place of `caller_model_observation`;
+  `prediction_id` when one was minted; `sub_action`, `reason`, and `next_action`
+  or `recovery_hint` when the action is not a plain proceed or a review is
+  suggested; `verdict_caveat` when an edge went unassessed, the verdict is
+  provisional, or the action is not a plain proceed; `state_persistence` only
+  when the state write is not confirmed; and this check-in's `warnings`,
+  `outcomes_in_e` and `reading_coverage` when present. With
+  `include_memory_suggestions=true` it carries `memory_suggestions` (`[]` for
+  an explicit 0-hit recall, as in the bounded modes since 2.6.1) and, when
+  recall degrades, `knowledge_surfacing_degraded` and
+  `knowledge_surfacing_note`. A routine check-in's cadence `next_action` is omitted, and its
+  absence means "keep the standard check-in cadence"; whether it is emitted
+  follows the guidance type, not its text. A receipt-only (checkpoint replay or
+  failure) reply keeps its acknowledgement `next_action`. On the canonical
+  `process_agent_update`, `receipt` returns the compact payload labelled
+  `_mode: "receipt"`.
+- **Contract:** `federation.lifecycle.success_envelope` gains
+  `opt_in_omissions`, naming this one shape as the case that may omit the
+  otherwise required `next_action`. Every other shape keeps `success`, `tool`
+  and `next_action`.
+- **Compatibility:** opt-in. `auto`, `compact`, `minimal`, `mirror`,
+  `standard` and `full` replies are unchanged, and so are the check-in, its
+  assessment, policy, enforcement and every persisted record: the receipt is
+  reply shaping only. `response_mode='full'` still returns the canonical
+  payload, including what the receipt leaves out (the full checkpoint receipt,
+  `state_summary`, `action_summary`, the full model observation).
+- **Schema digests:** `surface_sha256` and the `input_schema_sha256` of
+  `sync_state` and `process_agent_update` move (one enum value and its
+  description); no other tool's digest moves.
+- **Client action:** none for existing callers. A caller that wants the small
+  reply passes `response_mode='receipt'` and treats a missing `next_action` as
+  "keep the standard cadence". Hash-pinning clients should refresh the two
+  schema pins.
+
+## 2.10.0 (2026-12-02)
+
+`dialectic` says what each action requires, stores what a synthesis files, and names the parameters an action did not read. `agent(action='list')` states its defaults.
+
+- **Declared requirement:** `describe_tool(tool_name='dialectic', action=...)` marks `session_id` as required at call time for `thesis`, `antithesis`, `synthesis` and `reassign`, as it already did for `consult` and `reconcile_effect`. The handlers refused a call without it before this version; only the declaration is new. `position` is no longer listed for `thesis`, which never read it.
+- **Changed descriptions:** on `dialectic` and `request_review`, `agent_id` no longer reads as a get/list filter on every action: it filters sessions on `get` and `list` (a bound caller may name only itself) and names the caller elsewhere. `session_id` and `observed_metrics` say which actions use them. On `agent`, `limit` and `recent_days` state their defaults: 20 agents active in the last 7 days in lite mode, 100 and no window with `lite=false`.
+- **Changed storage:** `dialectic(action='synthesis')` stores a supplied `observed_metrics` on the synthesis message, as `antithesis` does; a `reviewer_backend` key inside it is kept unless `reviewer_provenance` is also sent, which replaces it. Before 2.10.0 the parameter was accepted on a synthesis and nothing was stored.
+- **New output:** a successful `dialectic` response carries `unused_parameters: {action, names, note}` when the caller set a declared parameter that the action does not read. `names` lists them in schema order. Not listed: a parameter left at its schema default (or that default as a string), an empty string, list or dict, a default a workflow alias injected, and a name the schema does not declare. The notice is per action, not per branch: `request` declares `proposed_conditions` for its one-call form, so a request that carries conditions and no thesis content records none of them and reports nothing. A refusal is unchanged. `request_review` advertises only parameters `request` reads, so a call through it on `/mcp/` has nothing to report; on REST, stdio and `use_tool`, where the alias accepts the router's other parameters, the notice is returned under `raw_governance` and the acknowledgement takes its full shape with `response_shape_reason: "unused_parameters"`. No other tool reports the notice.
+- **Compatibility:** additive for callers that send only what an action reads; they see no difference. A caller of `dialectic` that sent other declared parameters sees one extra top-level key on success. A reader of stored synthesis messages may find `observed_metrics` populated where it was null or held only `reviewer_backend`.
+- **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `dialectic`, `request_review` and `agent` move, from description text only. No parameter is added, removed, retyped or renamed.
+- **Client action:** none required. A client that files reviews can treat a non-empty `unused_parameters.names` as a sign that part of what it sent was not recorded.
