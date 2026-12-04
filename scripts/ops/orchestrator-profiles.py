@@ -68,9 +68,11 @@ standard error when its CLI is not found:
   (``AGENT_ORCHESTRATOR_PROFILES_ADOPT_ROOT``); the base ref; the blocker;
   and a facts file and a result file under ``--adopt-state-dir``'s ``runs``
   directory (``..._ADOPT_STATE_DIR``). The brief is this checkout's
-  ``docs/operations/adopt-lane-brief.md``. One adoption runs at a time, four
-  an hour, for up to thirty minutes. Both lanes are omitted without the two
-  settings; one without the other is an error.
+  ``docs/operations/adopt-lane-brief.md``. Each profile admits one run at a
+  time and four an hour, for up to thirty minutes; the orchestrator counts
+  each profile by itself, so a limit across both backends is the
+  dispatcher's to keep. Both lanes are omitted without the two settings; one
+  without the other is an error.
 
 The host, council, build and adopt lanes are subscription lanes: none binds a secret, and no API key
 is inherited. The reviewer binds, by name only, the MCP bearer when the
@@ -155,8 +157,10 @@ ADOPT_BASE_REF_PATTERN = r"origin/[A-Za-z0-9._/-]+"
 ADOPT_RUN_PATH_PATTERN = (r"(?:[A-Za-z0-9_@#+=:,-][A-Za-z0-9._@#+=:,-]*/)*"
                           r"[A-Za-z0-9_@#+=:,-][A-Za-z0-9._@#+=:,-]*")
 ADOPT_BLOCKERS = ("conflict", "behind", "failing_check")
-#: Backend -> (host id in CLIS, extra inherited variable).
-ADOPT_BACKENDS = {"codex": ("codex", "CODEX_HOME"), "agy": ("antigravity", "XDG_RUNTIME_DIR")}
+#: Backend -> (host id in CLIS, extra inherited variables). agy inherits no
+#: XDG_RUNTIME_DIR here: its lane runs only under the macOS seatbelt, where
+#: the login is in the keychain, and the client drops the variable anyway.
+ADOPT_BACKENDS = {"codex": ("codex", ("CODEX_HOME",)), "agy": ("antigravity", ())}
 
 #: A build runs for up to two hours; the client stops the CLI at its own
 #: deadline (build_lane_client.DEADLINE_S, 7000 s) so its result file is
@@ -449,7 +453,7 @@ def adopt_profile(*, repo_root: str, python: str, cli: str, user: str, backend: 
     return {
         "cmd": python,
         "args": ["-I", os.path.join(repo_root, ADOPT_CLIENT)],
-        "env": {"inherit": ["HOME", "PATH", "LANG", "TMPDIR", ADOPT_BACKENDS[backend][1]],
+        "env": {"inherit": ["HOME", "PATH", "LANG", "TMPDIR", *ADOPT_BACKENDS[backend][1]],
                 "set": {"ADOPT_BACKEND": backend, "ADOPT_CLI": cli, "ADOPT_ROOT": root,
                         "ADOPT_STATE_DIR": state_dir,
                         "ADOPT_BRIEF": os.path.join(repo_root, ADOPT_BRIEF), "USER": user}},

@@ -121,6 +121,10 @@ needs changing), report `no_change_needed`.
 - Never push, and never try another way to publish: `git push`, `gh`, and
   `unitares-github` are refused here, and working around the refusal is a
   failure of the task, not a solution.
+- Never switch branches, detach `HEAD`, or replace or edit the worktree's
+  `.git` file. The files that record which repository and branch this
+  worktree is are read-only here, and a run that changes them is recorded as
+  an error whatever else it did.
 - Never touch anything outside `ADOPT_DIR`. Do not create or remove
   worktrees or branches.
 - Never edit CI workflows (`.github/`), the review policy

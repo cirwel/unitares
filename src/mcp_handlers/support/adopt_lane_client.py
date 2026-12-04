@@ -20,9 +20,11 @@ them again and then against the disk.
 What the client does:
 
 * **Refuses anything but a prepared worktree.** ``ADOPT_DIR`` must be the
-  top level of a git worktree directly under the profile's root, named
-  ``<repo>-adopt-<pr>``, on the branch ``adopt/<pr>``, with a clean tree, and
-  ``ADOPT_BASE_REF`` must name an existing remote-tracking commit.
+  top level of a *linked* git worktree (never a primary checkout or a clone,
+  whose configuration, hooks and branches would sit inside it) directly under
+  the profile's root, named ``<repo>-adopt-<pr>``, on the branch
+  ``adopt/<pr>``, with a clean tree, and ``ADOPT_BASE_REF`` must name an
+  existing remote-tracking commit.
 * **Gives the model only the fixed brief.** The brief
   (``docs/operations/adopt-lane-brief.md`` in the deployment tree) is followed
   by the validated variable values and the path of the facts file. No caller
@@ -51,11 +53,21 @@ What the client does:
   own deadline, SIGTERM). ``start_head`` and ``end_head`` come from
   ``git rev-parse``; ``status`` comes from the ``ADOPT_RESULT:`` line the
   brief asks the model to print last, and is ``error`` when the line is
-  missing, when the model said ``fixed`` but the branch did not move or the
-  tree is dirty, and at the deadline. A CLI that fails within
+  missing, when the model said ``fixed`` but the branch did not move, and at
+  the deadline. A CLI that fails within
   ``RATE_LIMIT_WINDOW_S`` seconds with a quota message is ``rate_limited``.
   An orchestrator stop is a SIGKILL of the whole tree and leaves no result;
   the broker reads a missing file as ``error``.
+
+* **Trusts nothing in the worktree afterwards.** The worktree's ``.git``
+  file and its git directory's ``commondir``, ``gitdir`` and ``HEAD`` are
+  read-only inside both sandboxes and recorded at preflight; if any differs
+  after the run the status is ``error`` (``repository pointers changed``).
+  After the run no git command runs in the worktree at all: ``end_head`` is
+  read from the repository recorded at preflight, by its git directory, with
+  a query that runs no filter or hook. Whether the run left uncommitted
+  changes is therefore not checked (``git status`` would run the clean
+  filters a run could have configured); only commits can be pushed.
 
 **What this does not bound.** The shims are guardrails against a model going
 off-script, not a boundary: a command can call the real ``git`` by its path.
@@ -78,6 +90,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -151,6 +164,8 @@ DENIED_ENV_NAMES = frozenset({
     "AGENT_ORCHESTRATOR_BEARER_TOKEN", "UNITARES_HTTP_API_TOKEN", "LEASE_PLANE_BEARER_TOKEN",
     "SSH_AUTH_SOCK", "SSH_AGENT_PID", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_SSH", "GIT_SSH_COMMAND",
     "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "NETRC",
+    # Where a Linux session bus, and so a keyring login, is found.
+    "XDG_RUNTIME_DIR",
 })
 DENIED_ENV_PREFIXES = (
     "GH_", "GITHUB_", "UNITARES_GITHUB", "GITHUB_APP", "ANTHROPIC_", "OPENAI_", "GEMINI_",
@@ -379,9 +394,13 @@ def find_git(environ: dict[str, str]) -> str:
 
 def _git(git: str, directory: str, *args: str, environ: dict[str, str],
          operator_config: bool = False) -> str | None:
-    """A read-only git query's output, or None when it fails. The repository's
-    configuration cannot start a program from these queries; fsmonitor and
-    hooks are switched off anyway."""
+    """A git query in the worktree, or None when it fails. **Only for use
+    before the model runs.** Git run in a worktree trusts that worktree's
+    ``.git`` file and its git directory's ``commondir``, and a command such as
+    ``status`` runs the clean and process filters the configuration names, so
+    after a run that could write those files this would execute whatever the
+    run configured, outside the sandbox. Before the run they are the
+    dispatcher's. Afterwards only ``branch_head`` is used."""
     env = {"PATH": environ.get("PATH", "/usr/bin:/bin"), "LANG": "C"}
     if operator_config:
         if environ.get("HOME"):
@@ -398,30 +417,88 @@ def _git(git: str, directory: str, *args: str, environ: dict[str, str],
     return proc.stdout if proc.returncode == 0 else None
 
 
-def head_of(git: str, directory: str, pr: str, environ: dict[str, str]) -> str:
-    out = _git(git, directory, "rev-parse", "--verify", "--quiet",
-               f"refs/heads/adopt/{pr}^{{commit}}", environ=environ)
-    return (out or "").strip()
+def branch_head(git: str, common_dir: str, pr: str, environ: dict[str, str]) -> str:
+    """The commit ``refs/heads/adopt/<pr>`` names in the repository recorded
+    at preflight, or "". It addresses that git directory explicitly and never
+    the worktree, reads a ref and an object and nothing else, and so runs no
+    filter, hook or other configured program; the configuration it does read
+    is the repository's own, which no run can write."""
+    env = {"PATH": environ.get("PATH", "/usr/bin:/bin"), "LANG": "C", **GIT_ENV,
+           "GIT_NO_REPLACE_OBJECTS": "1"}
+    try:
+        proc = subprocess.run(
+            [git, "--git-dir", common_dir, "rev-parse", "--verify", "--quiet",
+             f"refs/heads/adopt/{pr}^{{commit}}"],
+            cwd=common_dir, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+            timeout=60, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    out = proc.stdout.strip()
+    return out if proc.returncode == 0 and re.fullmatch(r"[0-9a-f]{40,64}", out) else ""
 
 
 def tree_is_clean(git: str, directory: str, environ: dict[str, str]) -> bool:
+    """Before the run only (see ``_git``)."""
     out = _git(git, directory, "status", "--porcelain", "--untracked-files=normal",
                environ=environ)
     return out is not None and not out.strip()
 
 
 def on_branch(git: str, directory: str, pr: str, environ: dict[str, str]) -> bool:
+    """Before the run only (see ``_git``)."""
     out = _git(git, directory, "symbolic-ref", "--quiet", "HEAD", environ=environ)
     return (out or "").strip() == f"refs/heads/adopt/{pr}"
 
 
+def pointer_files(directory: str, git_dir: str) -> list[str]:
+    """The files that say which repository and branch the worktree is: its
+    ``.git`` file, and its git directory's ``commondir``, ``gitdir`` and
+    ``HEAD``. A commit on the branch rewrites none of them."""
+    return [os.path.join(directory, ".git"),
+            *(os.path.join(git_dir, name) for name in ("commondir", "gitdir", "HEAD"))]
+
+
+def read_pointers(paths: list[str]) -> dict[str, bytes | None]:
+    """Each file's bytes, or None for anything but a small regular file (a
+    link is not followed)."""
+    found: dict[str, bytes | None] = {}
+    for path in paths:
+        found[path] = None
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            continue
+        try:
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                data = os.read(fd, 8193)
+                found[path] = data if len(data) <= 8192 else None
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+    return found
+
+
 def preflight(git: str, directory: str, pr: str, ref: str, environ: dict[str, str]
-              ) -> dict[str, str]:
-    """Refuse anything but the worktree the dispatcher prepares; return the
-    branch head and the git directories a commit on it writes."""
+              ) -> dict[str, Any]:
+    """Refuse anything but the linked worktree the dispatcher prepares;
+    return the branch head, the git directories a commit on it writes and the
+    worktree's pointer files as they are now."""
     top = _git(git, directory, "rev-parse", "--show-toplevel", environ=environ)
     if top is None or os.path.realpath(top.strip()) != directory:
         raise Refusal("ADOPT_DIR is not the top level of a git worktree")
+    dirs = _git(git, directory, "rev-parse", "--path-format=absolute", "--absolute-git-dir",
+                "--git-common-dir", environ=environ)
+    lines = [line for line in (dirs or "").splitlines() if line.strip()]
+    if len(lines) != 2:
+        raise Refusal("cannot read the worktree's git directories")
+    git_dir, common_dir = os.path.realpath(lines[0]), os.path.realpath(lines[1])
+    # A primary checkout or a clone keeps its configuration, hooks and every
+    # branch inside the directory the run may write.
+    if git_dir == common_dir or os.path.dirname(git_dir) != os.path.join(common_dir, "worktrees"):
+        raise Refusal("ADOPT_DIR is a primary checkout or a clone, not a linked worktree")
+    if os.path.commonpath([common_dir, directory]) == directory:
+        raise Refusal("ADOPT_DIR holds its own repository")
     if not on_branch(git, directory, pr, environ):
         raise Refusal(f"ADOPT_DIR is not on the branch adopt/{pr}")
     if not tree_is_clean(git, directory, environ):
@@ -429,14 +506,23 @@ def preflight(git: str, directory: str, pr: str, ref: str, environ: dict[str, st
     if _git(git, directory, "rev-parse", "--verify", "--quiet",
             f"refs/remotes/{ref}^{{commit}}", environ=environ) is None:
         raise Refusal("ADOPT_BASE_REF is not a fetched remote-tracking branch")
-    start = head_of(git, directory, pr, environ)
-    dirs = _git(git, directory, "rev-parse", "--path-format=absolute", "--absolute-git-dir",
-                "--git-common-dir", environ=environ)
-    lines = [line for line in (dirs or "").splitlines() if line.strip()]
-    if not start or len(lines) != 2:
-        raise Refusal("cannot read the worktree's head or git directories")
-    return {"start_head": start, "git_dir": os.path.realpath(lines[0]),
-            "common_dir": os.path.realpath(lines[1])}
+    start = branch_head(git, common_dir, pr, environ)
+    if not start:
+        raise Refusal("cannot read the branch head")
+    pointers = read_pointers(pointer_files(directory, git_dir))
+    if any(value is None for value in pointers.values()):
+        raise Refusal("the worktree's .git, commondir, gitdir or HEAD is not a plain file")
+    # A packed branch has no directory of its own, and git must create the
+    # ref's lock file (and its reflog) there; the run may not write their
+    # parents.
+    for part in (("refs", "heads", "adopt"), ("logs", "refs", "heads", "adopt")):
+        try:
+            os.makedirs(os.path.join(common_dir, *part), exist_ok=True)
+        except OSError as exc:
+            raise Refusal(f"cannot create {'/'.join(part)} in the repository: "
+                          f"{type(exc).__name__}") from None
+    return {"start_head": start, "git_dir": git_dir, "common_dir": common_dir,
+            "pointers": pointers}
 
 
 def identity(git: str, directory: str, environ: dict[str, str]) -> tuple[str, str]:
@@ -450,16 +536,16 @@ def identity(git: str, directory: str, environ: dict[str, str]) -> tuple[str, st
     return found[0], found[1]
 
 
-def writable_paths(directory: str, git_dirs: dict[str, str], private: str) -> list[str]:
+def writable_paths(directory: str, git_dirs: dict[str, Any], private: str) -> list[str]:
     """Where a run may write: the worktree, its own git directory, the shared
-    object store, this lane's branch namespace and its reflogs, and a private
-    directory. Not the repository's configuration, hooks or other branches."""
+    object store, this lane's branch namespace and its reflogs (preflight
+    made sure both exist), and a private directory. Not the repository's
+    configuration, hooks or other branches, and not the pointer files
+    (``pointer_files``), which each sandbox makes read-only again."""
     common = git_dirs["common_dir"]
-    paths = [directory, git_dirs["git_dir"], os.path.join(common, "objects"), private]
-    for extra in (os.path.join(common, "refs", "heads", "adopt"),
-                  os.path.join(common, "logs", "refs", "heads", "adopt")):
-        if os.path.isdir(extra):
-            paths.append(extra)
+    paths = [directory, git_dirs["git_dir"], os.path.join(common, "objects"), private,
+             os.path.join(common, "refs", "heads", "adopt"),
+             os.path.join(common, "logs", "refs", "heads", "adopt")]
     for path in paths:
         if any(ch in path for ch in '*?[]{}\\"\n\r'):
             raise Refusal("a git directory's path contains glob or quoting characters")
@@ -532,21 +618,25 @@ def codex_model(environ: dict[str, str]) -> tuple[str, str | None]:
     codex_home = environ.get("CODEX_HOME") or os.path.join(environ.get("HOME", ""), ".codex")
     configured, effort = _sibling("council_lane_client").codex_user_model(codex_home)
     if configured and MODEL_PATTERN.fullmatch(configured):
-        return configured, effort
+        # The effort goes into a quoted -c value: only a plain word may.
+        return configured, effort if effort and re.fullmatch(r"[a-z]{1,16}", effort) else None
     return CODEX_DEFAULT_MODEL, None
 
 
 def codex_overrides(lane: ModuleType, *, writable: list[str], denied: list[str],
-                    command_env: dict[str, str]) -> list[str]:
+                    command_env: dict[str, str], protected: list[str] = ()) -> list[str]:
     """The ``-c`` overrides the codex lane runs with: a fresh permission
-    profile (read everywhere but ``denied``, write only in ``writable``; a
-    profile grants commands no network unless it says so), commands that see
+    profile (read everywhere but ``denied``, write only in ``writable`` and
+    not to the ``protected`` files inside it; a profile grants commands no
+    network unless it says so), commands that see
     an allow-list of variables plus ``command_env``, no approval prompts, no
     project instruction files, and no hooks, plugins, apps or browser."""
     profile = lane.new_profile_name()
     entries = {":root": "read"}
     for path in writable:
         entries[path] = "write"
+    for path in protected:
+        entries[path] = "read"
     for path in denied:
         entries[path] = "deny"
     table = ", ".join(f"{json.dumps(k)}={json.dumps(v)}" for k, v in entries.items())
@@ -594,10 +684,12 @@ def codex_confined(path: str, overrides: list[str], *, cwd: str, inside: str,
 
 # ---------- agy ----------
 
-def seatbelt_profile(writable: list[str], denied: list[str], keychains: str | None) -> str:
+def seatbelt_profile(writable: list[str], denied: list[str], keychains: str | None,
+                     protected: list[str] = ()) -> str:
     """A macOS sandbox profile: everything but writes is as the user's, and
     writes are confined to ``writable`` (and the login keychain agy's
-    subscription login lives in). The last matching rule wins."""
+    subscription login lives in), less the ``protected`` files inside it.
+    The last matching rule wins."""
     def paths(items: list[str]) -> str:
         # ensure_ascii off: the profile language has no \u escape.
         return " ".join(f"(subpath {json.dumps(item, ensure_ascii=False)})" for item in items)
@@ -610,6 +702,10 @@ def seatbelt_profile(writable: list[str], denied: list[str], keychains: str | No
         f'(allow file-write* {allow} (literal "/dev/null") (literal "/dev/tty") '
         '(literal "/dev/dtracehelper") (regex #"^/dev/fd/") (regex #"^/dev/ttys[0-9]+$"))',
     ]
+    if protected:
+        literals = " ".join(f"(literal {json.dumps(item, ensure_ascii=False)})"
+                            for item in protected)
+        lines.append(f"(deny file-write* {literals})")
     if denied:
         lines.append(f"(deny file-read* {paths(denied)})")
     return "\n".join(lines) + "\n"
@@ -775,8 +871,11 @@ def _last_words(text: str) -> str:
 
 
 def classify(*, ran: dict[str, Any], final: str, cli_ok: bool, said: str, limit_s: float,
-             moved: bool, clean: bool, branch_ok: bool) -> tuple[str, str, int]:
+             moved: bool, intact: bool) -> tuple[str, str, int]:
     """(status, reason, attempts) for a run that started."""
+    if not intact:
+        # Whatever the run reports, the worktree no longer says what it said.
+        return "error", "repository pointers changed", 0
     if ran["exit"] is None:
         return "error", f"stopped at the client's deadline ({limit_s:g} s)", 0
     parsed = parse_result_line(final) if cli_ok else None
@@ -791,14 +890,30 @@ def classify(*, ran: dict[str, Any], final: str, cli_ok: bool, said: str, limit_
     if parsed is None:
         return "error", "the model's final message has no ADOPT_RESULT line", 0
     status, attempts, reason = parsed
-    if status == "fixed":
-        if not branch_ok:
-            return "error", "the model reported fixed but left the worktree off its branch", attempts
-        if not moved:
-            return "error", "the model reported fixed but the branch head did not move", attempts
-        if not clean:
-            return "error", "the model reported fixed but left uncommitted changes", attempts
+    if status == "fixed" and not moved:
+        return "error", "the model reported fixed but the branch head did not move", attempts
     return status, reason or status.replace("_", " "), attempts
+
+
+def remove_tree(path: str) -> None:
+    """Remove the run's private directory, whatever a test or build tool left
+    in it: read-only directories are opened up first, links are not followed,
+    and a failure is not an error (the run's outcome is already recorded)."""
+    def unlock(directory: str) -> None:
+        try:
+            os.chmod(directory, 0o700)
+            entries = list(os.scandir(directory))
+        except OSError:
+            return
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                unlock(entry.path)
+
+    try:
+        unlock(path)
+    except RecursionError:
+        pass
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def execute(environ: dict[str, str], result: dict[str, Any], out: TextIO, err: TextIO) -> int:
@@ -816,79 +931,96 @@ def execute(environ: dict[str, str], result: dict[str, Any], out: TextIO, err: T
     git_dirs = preflight(git, directory, pr, ref, environ)
     result["start_head"] = result["end_head"] = git_dirs["start_head"]
     who = identity(git, directory, environ)
+    root = os.path.realpath(tempfile.mkdtemp(prefix="unitares-adopt-lane-"))
+    try:
+        return _run_model(environ, result, out, err, kind=kind, directory=directory, pr=pr,
+                          path=path, text=text, limit_s=limit_s, git=git, git_dirs=git_dirs,
+                          who=who, root=root)
+    finally:
+        # Every way out of the run, a signal or an exception included, has
+        # stopped the CLI by now (run_cli), so the branch is where it will
+        # stay: record that, not the head the run started from.
+        try:
+            result["end_head"] = branch_head(git, git_dirs["common_dir"], pr, environ)
+        finally:
+            remove_tree(root)
 
-    with tempfile.TemporaryDirectory(prefix="unitares-adopt-lane-") as made:
-        root = os.path.realpath(made)
-        os.chmod(root, 0o700)
-        shim_dir, private = os.path.join(root, "bin"), os.path.join(root, "work")
-        tmp = os.path.join(private, "tmp")
-        for new in (shim_dir, private, tmp):
-            os.mkdir(new, 0o700)
-        write_shims(shim_dir)
-        writable = writable_paths(directory, git_dirs, private)
-        denied = denied_reads(environ.get("HOME"))
-        inside, outside = os.path.join(tmp, "probe-in"), os.path.join(root, "probe-out")
-        final_file = os.path.join(root, "last-message.txt")
 
-        if kind == "codex":
-            lane = _sibling("codex_app_server_client")
-            conflict = lane.admin_config_conflict()
-            if conflict:
-                raise Refusal(f"{conflict} is administrator codex configuration that can "
-                              "override the lane's permission profile", EXIT_ERROR)
-            env = child_env(environ, shim_dir=shim_dir, real_git=git, who=who, tmp=tmp)
-            overrides = codex_overrides(
-                lane, writable=writable, denied=denied,
-                command_env={**git_env(git, who, tmp), "PATH": env["PATH"]})
-            if not codex_confined(path, overrides, cwd=directory, inside=inside,
-                                  outside=outside):
-                raise Refusal("this codex does not enforce the lane's permission profile "
-                              "(codex sandbox probe)", EXIT_ERROR)
-            chosen, effort = codex_model(environ)
-            cmd = codex_command(path, overrides=overrides, directory=directory, chosen=chosen,
-                                effort=effort, last_message=final_file)
-            stdin_text: str | None = text
-        else:
-            agy = _sibling("antigravity_cli_client")
-            sandbox = sandbox_exec(environ)
-            home = agy.isolated_home(private, environ.get("HOME"))
-            keychains = os.path.join(os.path.realpath(environ["HOME"]), "Library", "Keychains") \
-                if environ.get("HOME") else None
-            profile_file = os.path.join(root, "adopt.sb")
-            Path(profile_file).write_text(seatbelt_profile(
-                writable, denied, keychains if keychains and os.path.isdir(keychains) else None),
-                encoding="utf-8")
-            if not seatbelt_confined(sandbox, profile_file, cwd=directory, inside=inside,
-                                     outside=outside):
-                raise Refusal("sandbox-exec does not confine writes here", EXIT_ERROR)
-            env = child_env(environ, shim_dir=shim_dir, real_git=git, who=who, tmp=tmp, home=home)
-            chosen = AGY_MODEL
-            cmd = agy_command(path, sandbox=sandbox, profile_file=profile_file, text=text)
-            stdin_text = None
-        Path(inside).unlink(missing_ok=True)
-        result["model"] = chosen
+def _run_model(environ: dict[str, str], result: dict[str, Any], out: TextIO, err: TextIO, *,
+               kind: str, directory: str, pr: str, path: str, text: str, limit_s: float,
+               git: str, git_dirs: dict[str, Any], who: tuple[str, str], root: str) -> int:
+    os.chmod(root, 0o700)
+    shim_dir, private = os.path.join(root, "bin"), os.path.join(root, "work")
+    tmp = os.path.join(private, "tmp")
+    for new in (shim_dir, private, tmp):
+        os.mkdir(new, 0o700)
+    write_shims(shim_dir)
+    writable = writable_paths(directory, git_dirs, private)
+    protected = list(git_dirs["pointers"])
+    denied = denied_reads(environ.get("HOME"))
+    inside, outside = os.path.join(tmp, "probe-in"), os.path.join(root, "probe-out")
+    final_file = os.path.join(root, "last-message.txt")
 
-        ran = run_cli(cmd, cwd=directory, env=env, stdin_text=stdin_text, limit_s=limit_s,
-                      out=out, err=err)
-        said = ""
-        if kind == "codex":
-            try:
-                final = Path(final_file).read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                final = ""
-            cli_ok = ran["exit"] == 0
-        else:
-            final, succeeded, said = agy_final(ran["stdout"])
-            cli_ok = ran["exit"] == 0 and succeeded
+    if kind == "codex":
+        lane = _sibling("codex_app_server_client")
+        conflict = lane.admin_config_conflict()
+        if conflict:
+            raise Refusal(f"{conflict} is administrator codex configuration that can "
+                          "override the lane's permission profile", EXIT_ERROR)
+        env = child_env(environ, shim_dir=shim_dir, real_git=git, who=who, tmp=tmp)
+        overrides = codex_overrides(
+            lane, writable=writable, denied=denied, protected=protected,
+            command_env={**git_env(git, who, tmp), "PATH": env["PATH"]})
+        if not codex_confined(path, overrides, cwd=directory, inside=inside, outside=outside):
+            raise Refusal("this codex does not enforce the lane's permission profile "
+                          "(codex sandbox probe)", EXIT_ERROR)
+        chosen, effort = codex_model(environ)
+        cmd = codex_command(path, overrides=overrides, directory=directory, chosen=chosen,
+                            effort=effort, last_message=final_file)
+        stdin_text: str | None = text
+    else:
+        agy = _sibling("antigravity_cli_client")
+        sandbox = sandbox_exec(environ)
+        home = agy.isolated_home(private, environ.get("HOME"))
+        keychains = os.path.join(os.path.realpath(environ["HOME"]), "Library", "Keychains") \
+            if environ.get("HOME") else None
+        profile_file = os.path.join(root, "adopt.sb")
+        Path(profile_file).write_text(seatbelt_profile(
+            writable, denied, keychains if keychains and os.path.isdir(keychains) else None,
+            protected), encoding="utf-8")
+        if not seatbelt_confined(sandbox, profile_file, cwd=directory, inside=inside,
+                                 outside=outside):
+            raise Refusal("sandbox-exec does not confine writes here", EXIT_ERROR)
+        env = child_env(environ, shim_dir=shim_dir, real_git=git, who=who, tmp=tmp, home=home)
+        chosen = AGY_MODEL
+        cmd = agy_command(path, sandbox=sandbox, profile_file=profile_file, text=text)
+        stdin_text = None
+    Path(inside).unlink(missing_ok=True)
+    result["model"] = chosen
 
-    end = head_of(git, directory, pr, environ)
+    ran = run_cli(cmd, cwd=directory, env=env, stdin_text=stdin_text, limit_s=limit_s,
+                  out=out, err=err)
+    # From here nothing runs git in the worktree: the run could write there,
+    # so its .git file and configuration are no longer the dispatcher's.
+    intact = read_pointers(protected) == git_dirs["pointers"]
+    end = branch_head(git, git_dirs["common_dir"], pr, environ)
     result["end_head"] = end
+    said = ""
+    if kind == "codex":
+        try:
+            final = Path(final_file).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            final = ""
+        cli_ok = ran["exit"] == 0
+    else:
+        final, succeeded, said = agy_final(ran["stdout"])
+        cli_ok = ran["exit"] == 0 and succeeded
     status, reason, attempts = classify(
         ran=ran, final=final, cli_ok=cli_ok, said=said, limit_s=limit_s,
-        moved=bool(end) and end != git_dirs["start_head"],
-        clean=tree_is_clean(git, directory, environ),
-        branch_ok=on_branch(git, directory, pr, environ))
+        moved=bool(end) and end != git_dirs["start_head"], intact=intact)
     result.update({"status": status, "reason": reason, "attempts": attempts})
+    if not intact:
+        err.write("adopt_lane_client: repository pointers changed\n")
     if ran["exit"] is None:
         return EXIT_DEADLINE
     if status == "rate_limited":

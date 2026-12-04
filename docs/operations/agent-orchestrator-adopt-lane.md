@@ -40,7 +40,7 @@ nothing in this repository starts an adoption.
 | `ADOPT_STATE_DIR` | `--adopt-state-dir` (`AGENT_ORCHESTRATOR_PROFILES_ADOPT_STATE_DIR`) | the dispatcher's state directory; each run's facts and result files sit under its `runs/` |
 | `ADOPT_BRIEF` | fixed: `docs/operations/adopt-lane-brief.md` in the deployment tree | the brief, read when the run starts; refused if group- or world-writable |
 | `max_runtime_ms` | fixed, 1 800 000 | the orchestrator kills the whole process tree at thirty minutes; the client stops the CLI at 1 700 s so its result file is written first |
-| `max_concurrent` / `max_per_hour` | fixed, 1 / 4 | one adoption at a time |
+| `max_concurrent` / `max_per_hour` | fixed, 1 / 4, **for each profile** | the orchestrator counts each profile by itself and has no limit shared between profiles, so `adopt.codex` and `adopt.agy` can each have a run in flight and each admit four an hour. One adoption in flight and four an hour across both backends is enforced by the fleet dispatcher, which is the only caller |
 | `lineage` | `none` | the request carries none |
 
 Both profiles are omitted without the two settings. One without the other,
@@ -65,10 +65,18 @@ orchestrator and again by the client, and carries no free text:
 
 1. Validates the variables again, and then against the disk: `ADOPT_DIR`
    must still be that path once symlinks are resolved, be the top level of a
-   git worktree on the branch `adopt/<pr>` (the number in its name) with a
-   clean tree, and `ADOPT_BASE_REF` must be a fetched remote-tracking branch.
-   The facts file must exist; the result file's directory must exist. It
-   records the branch head as `start_head`.
+   *linked* git worktree on the branch `adopt/<pr>` (the number in its name)
+   with a clean tree, and `ADOPT_BASE_REF` must be a fetched remote-tracking
+   branch. A primary checkout or a clone is refused: its configuration, hooks
+   and every branch would sit inside the directory the run may write. The
+   facts file must exist; the result file's directory must exist. It records
+   the branch head as `start_head`, the worktree's git directory and the
+   repository's, and the bytes of the four files that say which repository
+   and branch the worktree is (its `.git` file, and its git directory's
+   `commondir`, `gitdir` and `HEAD`). It creates `refs/heads/adopt` and
+   `logs/refs/heads/adopt` in the repository when a packed branch left them
+   absent, because git must create the ref's lock file there and the run may
+   not write their parents.
 2. Builds the prompt: the brief, then the validated worktree, branch, base
    ref, blocker and facts-file path. Nothing else. The facts file's CI log
    tails are untrusted text; the brief tells the model to read them as data.
@@ -92,11 +100,13 @@ orchestrator and again by the client, and carries no free text:
      `~/.ssh`, `~/.gnupg`, `~/.netrc`, `~/.git-credentials`, `~/.config/gh`,
      `~/.config/unitares` and `~/.aws`; writes only in the worktree, its own
      git directory, the repository's object store, the `adopt/` branch
-     namespace and its reflogs, and a private temporary directory; no network
-     for the commands it runs), `approval_policy="never"`,
+     namespace and its reflogs, and a private temporary directory, with the
+     four pointer files read-only again inside that set; no network for the
+     commands it runs), `approval_policy="never"`,
      `project_doc_max_bytes=0`, an allow-list of variables for commands, and
      hooks, plugins, apps and browser off. The model is the one the operator's
-     codex configuration names, else `gpt-6.1-sol`. The client refuses to
+     codex configuration names, else `gpt-6.1-sol`; its reasoning effort is
+     carried over only when it is a plain lowercase word. The client refuses to
      start if administrator codex configuration exists or if `codex sandbox`
      under the same overrides can write outside the private directory.
    - **agy** has no such profile, so it runs under a macOS seatbelt profile:
@@ -104,12 +114,23 @@ orchestrator and again by the client, and carries no free text:
      --dangerously-skip-permissions --disable-slash-commands --model
      gemini-4-neon-high`, with an isolated home holding only a link to the
      login keychain (as the other agy lanes run). The seatbelt profile denies
-     every write outside the same set, plus that home and the keychain, and
-     denies reads of the same credential directories. agy's own `--sandbox`
+     every write outside the same set, plus that home and the keychain,
+     denies writes to the four pointer files, and denies reads of the same
+     credential directories. `XDG_RUNTIME_DIR` is neither inherited by the
+     profile nor passed to the child. agy's own `--sandbox`
      is not used: a sandbox cannot be nested inside another. The lane refuses
      to run where `sandbox-exec` is missing or does not confine.
-6. Stops the CLI at its own deadline (1 700 s), then writes
-   `ADOPT_RESULT_FILE` atomically.
+6. Stops the CLI at its own deadline (1 700 s). From then on it runs no git
+   command in the worktree: the run could write there, so a `.git` file or a
+   configuration found there is no longer the dispatcher's, and a command
+   such as `git status` would run whatever clean or process filter it named,
+   outside the sandbox. It compares the four pointer files with the bytes
+   recorded before the run, and reads the branch head from the repository
+   recorded before the run, addressed by its git directory, with a query that
+   reads a ref and an object and starts no filter or hook.
+7. Records the outcome, then removes its private directory (read-only trees
+   a build tool left there are opened up first, and a failure to remove it
+   changes nothing), and writes `ADOPT_RESULT_FILE` atomically.
 
 ## The result file
 
@@ -130,15 +151,24 @@ outside what a run may write. `start_head` and `end_head` come from
 the model to print last, with these corrections:
 
 - no such line in the final message: `error`;
-- `fixed`, but the branch head did not move, the tree is dirty or the
-  worktree left its branch: `error`;
+- any of the four pointer files differs from before the run (which includes
+  the worktree leaving its branch): `error`, reason `repository pointers
+  changed`, whatever the model reported;
+- `fixed`, but the branch head did not move: `error`;
 - the client's deadline: `error`;
 - the CLI failed within 30 seconds with a usage-limit or quota message:
   `rate_limited`;
 - a refused request, a failed confinement check or an exception in the
   client: `error`, with the reason.
 
-It is written on every exit path the client survives, SIGTERM included. Two
+Whether the run left uncommitted changes is not checked: that needs
+`git status` in the worktree, which is exactly what must not run there
+afterwards, and only commits can be pushed.
+
+It is written on every exit path the client survives, SIGTERM and SIGINT
+included, and on each of them `end_head` is read again after the CLI has been
+stopped, so a run that committed and was then interrupted records where the
+branch is, not where it started. Two
 cases leave no file, and the broker reads a missing file as `error`: a
 request whose `ADOPT_RESULT_FILE` itself fails validation (there is nowhere
 checked to write), and a stop through the orchestrator

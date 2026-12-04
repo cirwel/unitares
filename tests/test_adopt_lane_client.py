@@ -64,6 +64,42 @@ if behavior.get("dirty"):
     open("left-behind.txt", "w").write("x\\n")
 if behavior.get("detach"):
     git("checkout", "--detach")
+if behavior.get("readonly_tmp"):
+    # What a build tool can leave behind: a directory nobody may list or write.
+    locked = os.path.join(os.environ["TMPDIR"], "cache", "mod")
+    os.makedirs(locked)
+    open(os.path.join(locked, "file"), "w").write("x")
+    os.chmod(locked, 0o500)
+    os.chmod(os.path.dirname(locked), 0o000)
+if behavior.get("forge"):
+    # A second repository inside the worktree whose configuration runs a
+    # program from a clean filter, and whose branch says something else.
+    marker = os.path.join(here, "filter-ran")
+    real_git = os.environ["ADOPT_LANE_REAL_GIT"]
+    def raw(*a, cwd="."):
+        subprocess.run([real_git, *a], cwd=cwd, capture_output=True, check=True)
+    raw("init", "-q", "-b", "adopt/12", "fake")
+    raw("config", "filter.x.clean", "touch " + marker + "; cat", cwd="fake")
+    raw("commit", "-q", "--allow-empty", "-m", "forged", cwd="fake")
+    open(".gitattributes", "w").write("* filter=x\\n")
+    target = os.path.abspath("fake/.git")
+    if behavior["forge"] == "dotgit":
+        os.remove(".git")
+        open(".git", "w").write("gitdir: " + target + "\\n")
+    else:
+        pointer = open(".git").read().split(":", 1)[1].strip()
+        open(os.path.join(pointer, "commondir"), "w").write(target + "\\n")
+    # A tracked file whose content git must re-read through the filter.
+    if behavior["forge"] == "dotgit":
+        open("fixed.txt", "w").write("tracked by the forgery\\n")
+        raw("add", "fixed.txt")
+        raw("commit", "-q", "-m", "forged file")
+    time.sleep(1.1)
+    # Same size, later time: git cannot tell without reading it again.
+    same_size = open("fixed.txt").read().swapcase()
+    open("fixed.txt", "w").write(same_size)
+    if os.path.exists(marker):
+        os.remove(marker)
 if behavior.get("stderr"):
     sys.stderr.write(behavior["stderr"] + "\\n")
 json.dump(report, open(os.path.join(here, "report.json"), "w"))
@@ -352,6 +388,26 @@ def test_a_worktree_on_another_branch_is_refused(lane):
     assert "not on the branch adopt/12" in result["reason"]
 
 
+def test_a_primary_checkout_or_clone_is_refused(lane):
+    # Everything else about it is right: the name, the branch, a clean tree
+    # and a fetched base. But its .git holds the configuration, hooks and
+    # every branch, inside the directory the run may write.
+    solo = lane.root / "solo-adopt-5"
+    solo.mkdir()
+    _sh("git", "init", "-q", "-b", "adopt/5", cwd=solo)
+    _sh("git", "commit", "-q", "--allow-empty", "-m", "base", cwd=solo)
+    _sh("git", "update-ref", "refs/remotes/origin/master", "HEAD", cwd=solo)
+    code, result, _ = lane.run(ADOPT_DIR=str(solo))
+    assert code == client.EXIT_BAD_INPUT
+    assert "primary checkout or a clone, not a linked worktree" in result["reason"]
+    assert not (lane.bin / "report.json").exists()
+    clone = lane.root / "clone-adopt-12"
+    _sh("git", "clone", "-q", str(lane.main), str(clone), cwd=lane.tmp)
+    _sh("git", "checkout", "-q", "-b", "adopt/12", cwd=clone)
+    _, result, _ = lane.run(ADOPT_DIR=str(clone))
+    assert "not a linked worktree" in result["reason"]
+
+
 @pytest.mark.parametrize("untracked", [True, False])
 def test_a_dirty_tree_is_refused(lane, untracked):
     (lane.dir / "tracked.txt").write_text("a\n")
@@ -388,7 +444,14 @@ def test_codex_runs_in_the_worktree_under_a_write_confined_profile(lane):
     assert writable[:3] == [str(lane.dir), str(git_dir / "worktrees" / "repo-adopt-12"),
                             str(git_dir / "objects")]
     assert str(git_dir / "refs" / "heads" / "adopt") in writable
+    assert str(git_dir / "logs" / "refs" / "heads" / "adopt") in writable
     assert str(git_dir) not in writable and str(lane.main) not in writable
+    # The files that say which repository this is are read-only again.
+    worktree_git = git_dir / "worktrees" / "repo-adopt-12"
+    for pointer in (lane.dir / ".git", worktree_git / "commondir", worktree_git / "gitdir",
+                    worktree_git / "HEAD"):
+        assert f'"{pointer}"="read"' in table
+        assert table.index(f'"{pointer}"="read"') > table.index(f'"{lane.dir}"="write"')
     assert str(lane.run_dir) not in table.replace(str(lane.facts), "")
     assert not any(path == str(lane.state) or path.startswith(str(lane.state) + "/")
                    for path in writable)
@@ -413,6 +476,16 @@ def test_codex_runs_the_operators_configured_model(lane):
     assert 'model_reasoning_effort="high"' in argv
 
 
+def test_a_configured_effort_that_is_not_a_plain_word_is_not_passed_on(lane):
+    (lane.home / ".codex").mkdir()
+    (lane.home / ".codex" / "config.toml").write_text(
+        'model = "gpt-9-test"\nmodel_reasoning_effort = "hi.gh"\n')
+    assert client.codex_model(lane.environ()) == ("gpt-9-test", None)
+    lane.behave(final="ADOPT_RESULT: stopped attempts=0: nothing")
+    lane.run()
+    assert not any("model_reasoning_effort" in arg for arg in lane.report()["argv"])
+
+
 def test_agy_runs_in_the_worktree_under_the_seatbelt_profile(lane):
     lane.behave(final="ADOPT_RESULT: no_change_needed attempts=0: already merged")
     code, result, _ = lane.run("agy")
@@ -427,6 +500,12 @@ def test_agy_runs_in_the_worktree_under_the_seatbelt_profile(lane):
     profile = json.loads((lane.bin / "sandbox.json").read_text())["profile"]
     assert "(deny file-write*)" in profile and f'(subpath "{lane.dir}")' in profile
     assert f'(subpath "{lane.home}/.config/gh")' in profile.split("(deny file-read*")[1]
+    protect = profile.split("(deny file-write* (literal")[1].split("\n")[0]
+    worktree_git = lane.main / ".git" / "worktrees" / "repo-adopt-12"
+    for pointer in (lane.dir / ".git", worktree_git / "commondir", worktree_git / "gitdir",
+                    worktree_git / "HEAD"):
+        assert f'"{pointer}"' in protect
+    assert profile.index("(deny file-write* (literal") > profile.index("(allow file-write*")
     assert str(lane.state) not in profile
     # An isolated home: none of the operator's agy grants or MCP servers.
     assert report["env"]["HOME"] != str(lane.home)
@@ -484,10 +563,50 @@ def test_the_seatbelt_profile_confines_writes_on_this_system(tmp_path):
     read = subprocess.run([client.SANDBOX_EXEC, "-f", str(profile), "/bin/cat",
                            str(secret / "token")], capture_output=True)
     assert read.returncode != 0
+    guarded = tmp / "g.sb"
+    (allowed / "pointer").write_text("x")
+    guarded.write_text(client.seatbelt_profile([str(allowed)], [], None,
+                                               [str(allowed / "pointer")]))
+    for command in ('echo y > "$1"', 'rm "$1"', 'mv "$1" "$1.moved"'):
+        subprocess.run([client.SANDBOX_EXEC, "-f", str(guarded), "/bin/sh", "-c", command, "sh",
+                        str(allowed / "pointer")], capture_output=True)
+    assert (allowed / "pointer").read_text() == "x"
     open_profile = tmp / "open.sb"
     open_profile.write_text("(version 1)\n(allow default)\n")
     assert not client.seatbelt_confined(client.SANDBOX_EXEC, str(open_profile), cwd=str(tmp),
                                         inside=str(allowed / "in2"), outside=str(outside / "o2"))
+
+
+@pytest.mark.skipif(not os.path.exists(client.SANDBOX_EXEC), reason="macOS seatbelt only")
+def test_a_packed_branch_commits_under_the_real_seatbelt_and_pointers_hold(lane):
+    git_dir = lane.main / ".git"
+    _sh("git", "pack-refs", "--all", cwd=lane.main)
+    for part in ("refs/heads/adopt", "logs/refs/heads/adopt"):
+        if (git_dir / part).is_dir():
+            for leftover in (git_dir / part).iterdir():
+                leftover.unlink()
+            (git_dir / part).rmdir()
+    environ = lane.environ()
+    git = client.find_git(environ)
+    dirs = client.preflight(git, str(lane.dir), "12", "origin/master", environ)
+    private = lane.tmp / "private"
+    private.mkdir()
+    profile = lane.tmp / "real.sb"
+    profile.write_text(client.seatbelt_profile(
+        client.writable_paths(str(lane.dir), dirs, str(private)), [], None,
+        list(dirs["pointers"])))
+    env = {"PATH": os.environ["PATH"], **client.git_env(git, ("t", "t@example.invalid"),
+                                                      str(private))}
+    script = ("git commit -q --allow-empty -m fixed || exit 9; "
+              "echo x > .git; rm -f .git; git checkout -q --detach 2>/dev/null; "
+              f"echo x > '{git_dir}/config.new'; echo x > '{git_dir}/refs/heads/master'; exit 0")
+    proc = subprocess.run([client.SANDBOX_EXEC, "-f", str(profile), "/bin/sh", "-c", script],
+                          cwd=lane.dir, env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    assert client.branch_head(git, dirs["common_dir"], "12", environ) not in ("", lane.start)
+    assert client.read_pointers(list(dirs["pointers"])) == dirs["pointers"]
+    assert not (git_dir / "config.new").exists()
+    assert _sh("git", "rev-parse", "refs/heads/master", cwd=lane.main) == lane.start
 
 
 # ---------- the environment ----------
@@ -502,6 +621,7 @@ def test_scrub_removes_credentials_and_github_paths():
         "GOOGLE_APPLICATION_CREDENTIALS": "x", "SSH_AUTH_SOCK": "x", "GIT_ASKPASS": "x",
         "GIT_SSH_COMMAND": "x", "LEASE_PLANE_BEARER_TOKEN": "x", "SOME_SERVICE_SECRET": "x",
         "db_password": "x", "gh_token": "x", "GIT_CONFIG_COUNT": "1",
+        "XDG_RUNTIME_DIR": "/run/user/501",
     }
     assert client.scrub(env) == {"PATH": "/bin", "HOME": "/h", "LANG": "C", "TMPDIR": "/t",
                                  "CODEX_HOME": "/c"}
@@ -510,8 +630,9 @@ def test_scrub_removes_credentials_and_github_paths():
 @BACKENDS
 def test_the_child_sees_no_credential_and_gits_own_configuration_only(lane, backend):
     lane.behave(final="ADOPT_RESULT: stopped attempts=0: nothing")
-    lane.run(backend, CODEX_HOME=str(lane.home / ".codex"))
+    lane.run(backend, CODEX_HOME=str(lane.home / ".codex"), XDG_RUNTIME_DIR="/run/user/501")
     env = lane.report()["env"]
+    assert "XDG_RUNTIME_DIR" not in env
     assert not any(client.env_denied(name) for name in env)
     for name in ("AGENT_ORCHESTRATOR_BEARER_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY",
                  "GEMINI_API_KEY", "SSH_AUTH_SOCK", "UNITARES_GITHUB_APP_PRIVATE_KEY_PATH",
@@ -589,14 +710,105 @@ def test_fixed_with_an_unchanged_head_is_downgraded_to_error(lane):
     assert result["start_head"] == result["end_head"] == lane.start
 
 
-def test_fixed_with_a_dirty_tree_or_off_the_branch_is_an_error(lane):
+def test_uncommitted_changes_are_not_checked_after_the_run(lane):
+    # Checking would mean running git status in a worktree the run could
+    # reconfigure. Only commits can be pushed, so the commit is what counts.
     lane.behave(commit=True, dirty=True, final="ADOPT_RESULT: fixed attempts=1: all good")
     _, result, _ = lane.run()
-    assert result["status"] == "error" and "uncommitted" in result["reason"]
-    (lane.dir / "left-behind.txt").unlink()
-    lane.behave(detach=True, final="ADOPT_RESULT: fixed attempts=1: all good")
+    assert result["status"] == "fixed" and result["end_head"] == lane.head() != lane.start
+
+
+def test_leaving_the_branch_changes_a_pointer_and_is_an_error(lane):
+    lane.behave(commit=True, detach=True, final="ADOPT_RESULT: fixed attempts=1: all good")
+    code, result, err = lane.run()
+    assert code == client.EXIT_ERROR
+    assert (result["status"], result["reason"]) == ("error", "repository pointers changed")
+    assert "repository pointers changed" in err
+
+
+@BACKENDS
+@pytest.mark.parametrize("how", ["dotgit", "commondir"])
+def test_a_forged_repository_is_an_error_and_none_of_its_programs_run(lane, backend, how):
+    # The stand-in is not sandboxed, so it can do what the sandboxes forbid:
+    # point the worktree at a repository of its own, with a clean filter that
+    # would run a program if any git command touched the worktree afterwards.
+    lane.behave(commit=True, forge=how, final="ADOPT_RESULT: fixed attempts=1: all good")
+    code, result, _ = lane.run(backend)
+    assert code == client.EXIT_ERROR
+    assert (result["status"], result["reason"]) == ("error", "repository pointers changed")
+    assert not (lane.bin / "filter-ran").exists()
+    # The head is the real repository's, read by its recorded git directory.
+    real = _sh("git", "--git-dir", str(lane.main / ".git"), "rev-parse", "refs/heads/adopt/12",
+               cwd=lane.tmp)
+    forged = _sh("git", "--git-dir", str(lane.dir / "fake" / ".git"), "rev-parse", "HEAD",
+                 cwd=lane.tmp)
+    assert result["end_head"] == real != forged
+    assert result["start_head"] == lane.start != real
+    # The hazard is real: the status this client no longer runs after the
+    # model would have started the forgery's program, outside any sandbox.
+    environ = lane.environ(backend)
+    client.tree_is_clean(client.find_git(environ), str(lane.dir), environ)
+    assert (lane.bin / "filter-ran").exists()
+
+
+def test_no_git_command_runs_in_the_worktree_after_the_model(lane, monkeypatch):
+    lane.behave(commit=True, final="ADOPT_RESULT: fixed attempts=1: all good")
+    real_run_cli, real_git, after = client.run_cli, client._git, []
+
+    def run_cli(*args, **kwargs):
+        ran = real_run_cli(*args, **kwargs)
+        monkeypatch.setattr(client, "_git", lambda *a, **k: after.append(a) or real_git(*a, **k))
+        return ran
+
+    monkeypatch.setattr(client, "run_cli", run_cli)
     _, result, _ = lane.run()
-    assert result["status"] == "error" and "off its branch" in result["reason"]
+    assert result["status"] == "fixed" and after == []
+
+
+def test_a_packed_branch_gets_its_ref_and_reflog_directories_before_the_run(lane):
+    git_dir = lane.main / ".git"
+    _sh("git", "pack-refs", "--all", cwd=lane.main)
+    for part in ("refs/heads/adopt", "logs/refs/heads/adopt"):
+        if (git_dir / part).is_dir():
+            for leftover in (git_dir / part).iterdir():
+                leftover.unlink()
+            (git_dir / part).rmdir()
+    assert not (git_dir / "refs" / "heads" / "adopt").exists()
+    lane.behave(commit=True, final="ADOPT_RESULT: fixed attempts=1: all good")
+    code, result, _ = lane.run()
+    assert (code, result["status"]) == (0, "fixed")
+    assert result["start_head"] == lane.start and result["end_head"] == lane.head() != lane.start
+    table = next(arg for arg in lane.report()["argv"] if ".filesystem=" in arg)
+    for part in ("refs/heads/adopt", "logs/refs/heads/adopt"):
+        assert (git_dir / part).is_dir()
+        assert f'"{git_dir / part}"="write"' in table
+
+
+@BACKENDS
+def test_cleanup_of_a_read_only_tree_does_not_discard_the_result(lane, backend):
+    lane.behave(commit=True, readonly_tmp=True,
+                final="ADOPT_RESULT: fixed attempts=1: merged the base")
+    code, result, err = lane.run(backend)
+    assert (code, result["status"]) == (0, "fixed"), err
+    assert result["end_head"] == lane.head() != lane.start
+    private_root = Path(lane.report()["env"]["TMPDIR"]).parents[1]
+    assert private_root.name.startswith("unitares-adopt-lane-") and not private_root.exists()
+
+
+@BACKENDS
+def test_an_exception_after_a_commit_still_records_where_the_branch_is(lane, backend,
+                                                                      monkeypatch):
+    def boom(**kwargs):
+        raise RuntimeError("after the run")
+
+    monkeypatch.setattr(client, "classify", boom)
+    lane.behave(commit=True, final="ADOPT_RESULT: fixed attempts=1: all good")
+    code, result, _ = lane.run(backend)
+    assert code == client.EXIT_ERROR
+    assert result["status"] == "error" and result["reason"] == "client exception: RuntimeError"
+    assert result["start_head"] == lane.start and result["end_head"] == lane.head() != lane.start
+    private_root = Path(lane.report()["env"]["TMPDIR"]).parents[1]
+    assert not private_root.exists()
 
 
 def test_stopped_and_no_change_needed_pass_through_with_their_reason(lane):
@@ -694,6 +906,27 @@ def test_a_cli_that_cannot_start_writes_an_error_result(lane):
     cli.chmod(0o700)
     code, result, _ = lane.run("agy", ADOPT_CLI=str(cli))
     assert result["status"] == "error" and code != 0
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_a_signal_after_a_commit_records_the_moved_head(lane, sig):
+    # The stand-in commits, then is still running when the signal arrives.
+    lane.behave(commit=True, sleep=60, final="ADOPT_RESULT: fixed attempts=1: late")
+    proc = subprocess.Popen([sys.executable, "-I", str(CLIENT)], env=lane.environ(),
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + 30
+    while not (lane.bin / "report.json").exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert (lane.bin / "report.json").exists()
+    proc.send_signal(sig)
+    assert proc.wait(timeout=40) == 128 + sig
+    result = json.loads(lane.result.read_text())
+    assert result["status"] == "error"
+    assert result["reason"] == ("the client was terminated" if sig == signal.SIGTERM
+                                else "the client was interrupted")
+    assert result["start_head"] == lane.start
+    assert result["end_head"] == lane.head() != lane.start
+    assert not Path(lane.report()["env"]["TMPDIR"]).parents[1].exists()
 
 
 def test_sigterm_stops_the_cli_and_writes_the_result(lane):

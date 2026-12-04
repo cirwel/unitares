@@ -662,6 +662,8 @@ def test_the_adopt_lane_fixes_everything_but_five_required_variables(backend):
         "ADOPT_BRIEF": "/r/docs/operations/adopt-lane-brief.md", "USER": "u"}
     assert "secrets" not in profile["env"]
     assert not any("KEY" in name or "TOKEN" in name for name in profile["env"]["inherit"])
+    assert profile["env"]["inherit"] == ["HOME", "PATH", "LANG", "TMPDIR"] + (
+        ["CODEX_HOME"] if backend == "codex" else [])
     assert sorted(profile["vars"]) == ["ADOPT_BASE_REF", "ADOPT_BLOCKER", "ADOPT_DIR",
                                        "ADOPT_FACTS_FILE", "ADOPT_RESULT_FILE"]
     for spec in profile["vars"].values():
