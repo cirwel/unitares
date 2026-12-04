@@ -439,3 +439,141 @@ def test_age_pattern_ignores_opt_in_store_and_lowercase_age(
     tmp_path, monkeypatch, doc_health, line
 ):
     assert _warnings(tmp_path, monkeypatch, doc_health, line) == []
+
+
+# Unconditional pause claims (docs/STOP_PATHS.md). Under the default observe
+# posture a recommended pause holds nothing, so these must name the posture.
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "A pause holds governed writes until dialectic, recovery or expiry.",
+        "A policy pause refuses check-ins and new shared-memory entries.",
+        "A reading this high can still pause a later check-in.",
+        "An unmet condition only guides, and the underlying state can pause you again.",
+        "Check the action: `pause` means stop.",
+        "| `critical` | 0.1 or more past `nearest_edge` | Halt current approach |",
+    ],
+)
+def test_flags_unconditional_pause_claims(tmp_path, monkeypatch, doc_health, claim):
+    warnings = _warnings(tmp_path, monkeypatch, doc_health, claim)
+    assert any("unconditional pause claim" in w for w in warnings), claim
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        # Each line is a pause claim the rule would flag, carrying exactly one
+        # _PAUSE_QUALIFIER branch, so removing that branch fails its case.
+        "Only an **applied** pause holds governed writes until self-recovery.",
+        "Under enforce, a policy pause refuses check-ins and new entries.",
+        "A reading can still pause you under the observe default.",
+        "In either posture a reading this high can pause a later check-in.",
+        "An existing durable pause holds governed writes until it is lifted.",
+        "Whether a reading can pause a later check-in depends on UNITARES_POLICY_ACTUATION.",
+    ],
+)
+def test_allows_posture_qualified_pause_claims(tmp_path, monkeypatch, doc_health, line):
+    assert _warnings(tmp_path, monkeypatch, doc_health, line) == []
+
+
+def test_ignores_lines_that_make_no_pause_claim(tmp_path, monkeypatch, doc_health):
+    line = "Lifts a pause or other hold on your own agent."
+    assert _warnings(tmp_path, monkeypatch, doc_health, line) == []
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "existing durable pauses, and bounded loop cooldowns are outside this policy",
+        "existing durable pauses, and short loop cooldowns remain independent of this",
+        # The stale UNIFIED_ARCHITECTURE.md sentence, wrapped as it was.
+        "say what authority, if any, crossed the runtime boundary. Authentication,\n"
+        "authorization, archive state, existing durable pauses, and bounded loop\n"
+        "cooldowns are independent controls and remain enforced in both postures.\n",
+        "Loop cooldowns, like archive state, remain enforced in both postures.",
+        # Singular forms.
+        "A loop cooldown is outside this policy.",
+        "A loop cooldown remains independent of this posture.",
+        "A loop cooldown is an independent control.",
+    ],
+)
+def test_flags_loop_cooldown_as_posture_independent(
+    tmp_path, monkeypatch, doc_health, claim
+):
+    warnings = _warnings(tmp_path, monkeypatch, doc_health, claim)
+    assert any("#3436" in w for w in warnings), claim
+
+
+def test_wrapped_loop_cooldown_claim_reports_the_line_it_starts_on(
+    tmp_path, monkeypatch, doc_health
+):
+    warnings = _warnings(
+        tmp_path, monkeypatch, doc_health,
+        "Intro paragraph.\n\nAuthentication, archive state, and bounded loop\n"
+        "cooldowns are independent controls and remain enforced in both postures.\n",
+    )
+    assert len(warnings) == 1, warnings
+    assert "reader.md:3:" in warnings[0] and "#3436" in warnings[0]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Bounded loop cooldowns refuse check-ins only under `enforce`; under\n"
+        "`observe` a detected loop is advice and sets no cooldown.",
+        "Archive state and existing durable pauses remain enforced in both postures.\n"
+        "Loop cooldowns refuse only under enforce.",
+        # Negated corrections of the stale claim.
+        "Loop cooldowns are not enforced in both postures.",
+        "A loop cooldown is no longer active across both postures.",
+        "Loop cooldowns aren't applied in either posture.",
+        "Loop cooldowns refuse only under enforce, while durable pauses remain "
+        "enforced in both postures.",
+    ],
+)
+def test_allows_posture_dependent_loop_cooldown_wording(
+    tmp_path, monkeypatch, doc_health, line
+):
+    assert [w for w in _warnings(tmp_path, monkeypatch, doc_health, line)
+            if "#3436" in w] == []
+
+
+def test_tool_descriptions_are_a_contested_surface(doc_health):
+    assert "src/tool_descriptions.json" in doc_health._CONTESTED_EXTRA_SURFACES
+
+
+def _json_warnings(tmp_path, monkeypatch, doc_health, descriptions: dict) -> list[str]:
+    import json
+
+    surface = tmp_path / "src" / "tool_descriptions.json"
+    surface.parent.mkdir(parents=True)
+    surface.write_text(json.dumps(descriptions, indent=2) + "\n")
+    monkeypatch.setattr(doc_health, "REPO_ROOT", tmp_path)
+    return doc_health.check_contested_claims([])
+
+
+def test_json_qualifier_exempts_only_its_own_sentence(tmp_path, monkeypatch, doc_health):
+    """A tool description is one physical line; a qualifier in one sentence
+    must not exempt an unqualified pause claim in another."""
+    warnings = _json_warnings(tmp_path, monkeypatch, doc_health, {
+        "other_tool": "Reads things.",
+        "sync_state": "Record a durable checkpoint from observed state.\n\n"
+                      "A pause holds governed writes.",
+    })
+    assert len(warnings) == 1, warnings
+    assert "src/tool_descriptions.json:3:" in warnings[0]
+    assert "unconditional pause claim" in warnings[0]
+
+
+def test_json_qualified_sentence_is_allowed(tmp_path, monkeypatch, doc_health):
+    assert _json_warnings(tmp_path, monkeypatch, doc_health, {
+        "sync_state": "Records a check-in. Under enforce, a pause holds governed writes.",
+    }) == []
+
+
+def test_json_loop_cooldown_claim_is_flagged(tmp_path, monkeypatch, doc_health):
+    warnings = _json_warnings(tmp_path, monkeypatch, doc_health, {
+        "operator_resume_agent": "Clears a pause. Loop cooldowns are independent "
+                                 "controls and remain enforced in both postures.",
+    })
+    assert any("#3436" in w for w in warnings), warnings

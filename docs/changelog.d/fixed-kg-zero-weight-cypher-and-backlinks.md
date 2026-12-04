@@ -1,0 +1,1 @@
+- Skipped zero-weight AGE connectivity Cypher queries in `_blend_with_connectivity` when `connectivity_weight == 0.0` and `exclude_orphans` is false while preserving status and temporal decay weighting, and hydrated SQL `responses_from` backlinks on AGE discovery/list reads for lifecycle audit accuracy.

@@ -218,6 +218,6 @@ or `attestation` (`unsigned_by_design`) appears, read
 
 - **Treating a reading as conclusive** or assuming causality without checking inputs.
 - **Proposing unsupported conditions** or rushing synthesis to agree to
-  conditions you cannot meet (an unmet condition only guides, and the underlying
-  state can pause you again).
+  conditions you cannot meet (an unmet condition only guides; under the
+  `enforce` posture the underlying state can pause you again).
 - **Treating dialectic as adversarial**: it is structured collaborative problem-solving.
