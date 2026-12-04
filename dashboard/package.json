@@ -10,7 +10,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "eslint": "^10.15.0",
+    "eslint": "^10.16.0",
     "globals": "^17.14.0",
     "jsdom": "^31.0.1",
     "prettier": "^3.10.1",
@@ -18,7 +18,7 @@
     "vitest": "^5.1.2"
   },
   "dependencies": {
-    "chart.js": "^4.6.1",
+    "chart.js": "^4.6.2",
     "chartjs-adapter-date-fns": "^3.0.0",
     "date-fns": "^4.4.0"
   }
