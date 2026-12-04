@@ -93,6 +93,8 @@ if behavior.get("commit"):
     open("fixed.txt", "w").write("fixed\\n")
     report["commit"] = [git("add", "fixed.txt"), git("commit", "-m", "fix the blocker"),
                         git("log", "-1", "--format=%an <%ae>")]
+if behavior.get("move_base"):
+    git("update-ref", "refs/remotes/origin/master", "HEAD~1")
 if behavior.get("orphans"):
     # What a test run can leave behind: one process in a group of its own
     # that left the repository, and one in a session of its own, with an
@@ -478,16 +480,30 @@ def test_a_run_directory_without_facts_or_with_a_bundle_already_is_refused(lane)
 
 
 @pytest.mark.parametrize("name", ["work", "bin"])
-def test_work_and_bin_must_be_absent_or_empty(lane, name):
+def test_work_and_bin_are_the_clients_to_create(lane, name):
+    # The broker makes the run directory, repo/ and facts.json and nothing
+    # else; either of these already there, even empty, is a refusal.
     (lane.run_dir / name).mkdir()
-    lane.behave(final="ADOPT_RESULT: stopped attempts=0: nothing")
+    _refused(lane, f"already holds {name}")
+    assert not list((lane.run_dir / name).iterdir())
+
+
+def test_a_fix_without_a_merge_bundles_with_one_prerequisite(lane, tmp_path):
+    lane.behave(commit=True, final=FIXED)
     code, result, _ = lane.run()
-    assert (code, result["status"]) == (0, "stopped")  # an empty one of ours is accepted
-    lane.again()
-    (lane.run_dir / name).mkdir()
-    (lane.run_dir / name / "left").write_text("x")
-    (lane.bin / "report.json").unlink()
-    _refused(lane, "not empty")
+    assert (code, result["status"]) == (0, "fixed")
+    header = lane.bundle.read_bytes().split(b"\n\n", 1)[0].decode().splitlines()
+    assert [line.split()[0] for line in header[1:] if line.startswith("-")] == [f"-{lane.start}"]
+    assert _fetch(lane, Path(os.path.realpath(tmp_path))) == lane.head()
+
+
+def test_the_exclusions_are_the_commits_read_before_the_run_not_names(lane):
+    # A run that moves the base ref does not change what is left out.
+    lane.behave(merge=True, commit=True, move_base=True, final=FIXED)
+    lane.run()
+    made = next(entry for entry in lane.sandboxed() if "bundle" in entry["cmd"])
+    assert made["cmd"][-2:] == [f"^{lane.start}", f"^{lane.base}"]
+    assert _sh("git", "rev-parse", "refs/remotes/origin/master", cwd=lane.repo) != lane.base
 
 
 # ---------- the command line and what the run can reach ----------
@@ -859,27 +875,26 @@ def test_a_committed_fix_is_reported_fixed_with_a_bundle_the_broker_can_fetch(la
         "schema": "cirwel.pr_adopt_result.v2", "status": "fixed",
         "reason": "merged the base and fixed the import", "attempts": 1,
         "model": client.CODEX_DEFAULT_MODEL, "family": "openai", "start_head": lane.start,
+        "base_sha": lane.base,
     }
     assert lane.result.stat().st_mode & 0o777 == 0o600
     assert sorted(path.name for path in lane.run_dir.iterdir()) == [
         "bin", "facts.json", "out.bundle", "repo", "result.json", "work"]
     # The bundle: one ref, the branch. Its prerequisites are the head the
-    # run started from and, because the base was merged in, the commit the
-    # base and the pull request share; every one of them is in the mirror.
+    # run started from and the base it merged, both excluded by commit id
+    # and both in the mirror; nothing from the base's own history.
     header = lane.bundle.read_bytes().split(b"\n\n", 1)[0].decode().splitlines()
     assert header[0] == "# v2 git bundle"
     needs = [line.split()[0][1:] for line in header[1:] if line.startswith("-")]
-    root = _sh("git", "merge-base", lane.start, lane.base, cwd=lane.mirror)
-    assert sorted(needs) == sorted([lane.start, root])
-    for sha in needs:
-        assert _sh("git", "cat-file", "-t", sha, cwd=lane.mirror) == "commit"
+    assert sorted(needs) == sorted([lane.start, lane.base])
     assert [line for line in header[1:] if not line.startswith("-")] == [
         f"{lane.head()} refs/heads/work"]
     assert _fetch(lane, Path(os.path.realpath(tmp_path))) == lane.head() != lane.start
     # It was made inside the run's sandbox profile, in the child's environment.
     made = [entry for entry in lane.sandboxed() if "bundle" in entry["cmd"]]
     assert len(made) == 1 and made[0]["cwd"] == str(lane.repo)
-    assert made[0]["cmd"][1:] == ["bundle", "create", "-", "work", f"^{lane.start}"]
+    assert made[0]["cmd"][1:] == ["bundle", "create", "-", "work", f"^{lane.start}",
+                                  f"^{lane.base}"]
     assert made[0]["env"] == lane.report()["env"]
     # And nothing was added to the mirror.
     assert _sh("git", "cat-file", "-t", lane.start, cwd=lane.mirror) == "commit"
@@ -979,7 +994,8 @@ def test_the_deadline_stops_the_cli_and_still_writes_the_result(lane):
     assert time.monotonic() - began < 30
     assert code == client.EXIT_DEADLINE
     assert result["status"] == "error" and "deadline" in result["reason"]
-    assert result["start_head"] == lane.start and not lane.bundle.exists()
+    assert (result["start_head"], result["base_sha"]) == (lane.start, lane.base)
+    assert not lane.bundle.exists()
 
 
 @pytest.mark.parametrize("message", [

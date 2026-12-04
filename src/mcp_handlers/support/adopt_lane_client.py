@@ -42,8 +42,8 @@ What the client does:
 * **Runs no git in ``repo/`` outside the sandbox once the model has
   started.** The model could configure that repository to run anything. When
   the model reports ``fixed``, the client runs one more command inside the
-  same sandbox profile, ``git bundle create - work ^<start_head>``, and
-  captures its output into ``out.bundle`` under a size and time cap. The
+  same sandbox profile, ``git bundle create - work ^<start_head> ^<base
+  sha>``, and captures its output into ``out.bundle`` under a size and time cap. The
   broker reads the run's commits from that file and nothing else.
 * **Writes the result itself**, atomically, on every exit path it survives:
   ``status`` from the ``ADOPT_RESULT:`` line the brief asks for last;
@@ -433,8 +433,8 @@ def preflight(git: str, repo: str, ref: str, state: str, environ: dict[str, str]
               ) -> dict[str, str]:
     """Refuse anything but the repository the broker builds: standalone, on
     the branch ``work``, clean, without remotes, with exactly one alternate
-    and that a directory under ``<state>/mirrors/``. Returns the branch head
-    and the alternate."""
+    and that a directory under ``<state>/mirrors/``. Returns the branch
+    head, the base's commit and the alternate."""
     def query(*args: str) -> str | None:
         out = _git(git, repo, *args, environ=environ)
         return None if out is None else out.strip()
@@ -467,12 +467,13 @@ def preflight(git: str, repo: str, ref: str, state: str, environ: dict[str, str]
             or any(ch in alternates[0] for ch in '*?[]{}\\"')):
         raise Refusal("repo/ must have exactly one alternate, a directory under the state "
                       "directory's mirrors/")
-    if query("rev-parse", "--verify", "--quiet", f"refs/remotes/{ref}^{{commit}}") is None:
+    base = query("rev-parse", "--verify", "--quiet", f"refs/remotes/{ref}^{{commit}}")
+    if not base or not re.fullmatch(r"[0-9a-f]{40,64}", base):
         raise Refusal("ADOPT_BASE_REF does not resolve in repo/")
     start = query("rev-parse", "--verify", "--quiet", f"refs/heads/{BRANCH}^{{commit}}")
     if not start or not re.fullmatch(r"[0-9a-f]{40,64}", start):
         raise Refusal("cannot read the branch head")
-    return {"start_head": start, "alternate": alternates[0]}
+    return {"start_head": start, "base_sha": base, "alternate": alternates[0]}
 
 
 def identity(git: str, directory: str, environ: dict[str, str]) -> tuple[str, str]:
@@ -488,24 +489,12 @@ def identity(git: str, directory: str, environ: dict[str, str]) -> tuple[str, st
 
 def run_subdir(run: str, name: str) -> str:
     """One of the client's own directories in the run directory, created
-    here. The broker may have made it: an empty directory of this user's, and
-    nothing else, is accepted."""
+    here. The broker makes neither: one that is already there is a refusal."""
     path = os.path.join(run, name)
     try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        info = None
-    except OSError as exc:
-        raise Refusal(f"cannot read the run's {name} path: {type(exc).__name__}") from None
-    try:
-        if info is None:
-            os.mkdir(path, 0o700)
-        elif not stat.S_ISDIR(info.st_mode):
-            raise Refusal(f"the run's {name} path exists and is not a plain directory")
-        elif info.st_uid != os.getuid():
-            raise Refusal(f"the run's {name} directory is owned by another user")
-        elif os.listdir(path):
-            raise Refusal(f"the run's {name} directory is not empty")
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        raise Refusal(f"the run directory already holds {name}") from None
     except OSError as exc:
         raise Refusal(f"cannot create the run's {name} directory: {type(exc).__name__}") from None
     return path
@@ -1066,10 +1055,13 @@ def classify(*, ran: dict[str, Any], final: str, limit_s: float) -> tuple[str, s
     return status, reason or status.replace("_", " "), attempts
 
 
-def make_bundle(sandboxed: list[str], *, git: str, repo: str, start: str, env: dict[str, str],
-                target: str) -> str:
+def make_bundle(sandboxed: list[str], *, git: str, repo: str, start: str, base: str,
+                env: dict[str, str], target: str) -> str:
     """Write the run's new commits to ``target`` as a git bundle; "" when it
-    is there, else why not. The command runs inside the run's own sandbox
+    is there, else why not. Both the head the run started from and the base
+    are excluded, by the commit ids read before the run (never by name: the
+    model could move what a name means), so the bundle's prerequisites are at
+    most those two commits. The command runs inside the run's own sandbox
     profile (``sandboxed`` is ``codex sandbox`` with the run's overrides): the
     model could configure its repository to run anything, so no git runs
     there outside it. Only the bundle's bytes cross back, under a size and a
@@ -1078,7 +1070,7 @@ def make_bundle(sandboxed: list[str], *, git: str, repo: str, start: str, env: d
     late: list[bool] = []
     try:
         proc = subprocess.Popen(
-            [*sandboxed, "--", git, "bundle", "create", "-", BRANCH, f"^{start}"],
+            [*sandboxed, "--", git, "bundle", "create", "-", BRANCH, f"^{start}", f"^{base}"],
             cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError as exc:
@@ -1141,7 +1133,7 @@ def execute(environ: dict[str, str], result: dict[str, Any], run: str, state: st
     limit_s = deadline_s(environ)
     git = find_git(environ)
     found = preflight(git, repo, ref, state, environ)
-    result["start_head"] = found["start_head"]
+    result["start_head"], result["base_sha"] = found["start_head"], found["base_sha"]
     denied = denied_reads(environ["HOME"])
     require_reachable({"the run directory": run, "the mirror": found["alternate"],
                        "the brief": environ.get("ADOPT_BRIEF", "")}, denied)
@@ -1200,8 +1192,8 @@ def execute(environ: dict[str, str], result: dict[str, Any], run: str, state: st
         sandboxed = [path, "sandbox"]
         for override in overrides:
             sandboxed += ["-c", override]
-        why = make_bundle(sandboxed, git=git, repo=repo, start=found["start_head"], env=env,
-                          target=bundle)
+        why = make_bundle(sandboxed, git=git, repo=repo, start=found["start_head"],
+                          base=found["base_sha"], env=env, target=bundle)
         if why:
             status, reason = "error", one_line(f"the model reported fixed but there is no "
                                                f"bundle: {why}")
@@ -1224,7 +1216,7 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
     result: dict[str, Any] = {
         "schema": RESULT_SCHEMA, "status": "error", "reason": "the client did not finish",
         "attempts": 0, "model": "", "family": FAMILIES.get(environ.get("ADOPT_BACKEND", ""), ""),
-        "start_head": "",
+        "start_head": "", "base_sha": "",
     }
 
     def on_term(signum: int, frame: Any) -> None:

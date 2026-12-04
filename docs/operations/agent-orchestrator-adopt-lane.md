@@ -43,8 +43,8 @@ are fixed:
 |---|---|---|
 | `facts.json` | broker | the pull request's facts, with `"schema": "cirwel.pr_adopt_facts.v1"`; its CI log tails are untrusted text |
 | `repo/` | broker | a standalone repository: the branch `work` at the pull request's head, `refs/remotes/origin/<base>` at the base, no remotes, and one alternate, the mirror's `objects` |
-| `bin/` | client | the `git`, `gh` and runner shims, and codex's final message |
-| `work/` | client | the run's private scratch; `TMPDIR` is inside it |
+| `bin/` | client | the `git`, `gh` and runner shims, and codex's final message; refused if it already exists |
+| `work/` | client | the run's private scratch, with `TMPDIR` inside it; refused if it already exists |
 | `out.bundle` | client | the run's commits, when the model reported `fixed` |
 | `result.json` | client | the result |
 | `verify.git/` | broker | the broker's own; the client never touches it |
@@ -83,8 +83,7 @@ and carries no free text:
    one-line reason. Nothing is worked around.
    - `ADOPT_RUN_DIR` must be `<state>/runs/<name>` as written and still be
      that directory once symlinks are resolved.
-   - It must hold `facts.json` and no `out.bundle`; `bin/` and `work/` must
-     be absent or empty.
+   - It must hold `facts.json` and no `out.bundle`, `bin/` or `work/`.
    - `repo/` must be a standalone repository (not a linked worktree) on the
      branch `work` with a clean tree and no remotes, with exactly one
      alternate, a real directory under `<state>/mirrors/`; `ADOPT_BASE_REF`
@@ -136,8 +135,10 @@ and carries no free text:
    The model may write all of that repository, its configuration included,
    so any git command there could run what the model configured. When the
    model reported `fixed`, the client runs one more command inside the same
-   sandbox profile, `git bundle create - work ^<start_head>`, and captures
-   its standard output into `out.bundle`, with a cap of 50 MB and 60 seconds.
+   sandbox profile, `git bundle create - work ^<start_head> ^<base sha>`,
+   and captures its standard output into `out.bundle`, with a cap of 50 MB
+   and 60 seconds. Both exclusions are the commit ids read before the run,
+   never names: the model could move what a name means.
    Over either cap, a non-zero exit or no output means no bundle. No bundle
    is made for any other report.
 8. **Writes `result.json`** atomically.
@@ -199,7 +200,8 @@ outside is not found inside (checked under the real `codex sandbox`).
  "attempts": 0,
  "model": "the model id run",
  "family": "openai",
- "start_head": "the head of work before the run"}
+ "start_head": "the head of work before the run",
+ "base_sha": "the commit ADOPT_BASE_REF named before the run"}
 ```
 
 The client writes it, never the model, and the model cannot: the file is
@@ -228,11 +230,10 @@ missing CLI.
 
 ## The bundle
 
-`out.bundle` is what `git bundle create - work ^<start_head>` writes: a v2
-bundle with one ref, `refs/heads/work`. Its prerequisites are `start_head`
-and, when the run merged a base that had moved, the commit or commits the
-base and the pull request share (git lists every excluded commit that is a
-parent of an included one). All of them are in the mirror. The broker fetches
+`out.bundle` is what `git bundle create - work ^<start_head> ^<base sha>`
+writes: a v2 bundle with one ref, `refs/heads/work`. Its prerequisites are at
+most those two commits: `start_head` and, when the run merged the base,
+`base_sha`. Both are in the mirror. The broker fetches
 the bundle into a repository of its own with the mirror as alternate and
 checks everything there; nothing in the bundle is trusted here.
 
