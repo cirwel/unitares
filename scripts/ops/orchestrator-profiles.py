@@ -60,7 +60,21 @@ standard error when its CLI is not found:
   missing is an error, never a silent omission: the doctor's replay would
   otherwise read a lane's absence as current.
 
-The host, council and build lanes are subscription lanes: none binds a secret, and no API key
+* ``adopt.codex``: the PR adoption lane
+  (``adopt_lane_client.py``), which finishes another agent's stuck pull
+  request in a run directory a broker outside this repository built. The
+  caller fills three variables and no free text: the run directory, accepted
+  only as a directory directly under ``--adopt-state-dir``'s ``runs``
+  (``AGENT_ORCHESTRATOR_PROFILES_ADOPT_STATE_DIR``); the base ref; and the
+  blocker. Everything else is at fixed names inside the run directory. The
+  brief is this checkout's
+  ``docs/operations/adopt-lane-brief.md``. The profile admits one run at a
+  time and four an hour, for up to thirty minutes. There is no agy lane: agy
+  needs the login keychain and network access, which put the operator's
+  GitHub credential in reach of a run. The lane is omitted without the
+  setting.
+
+The host, council, build and adopt lanes are subscription lanes: none binds a secret, and no API key
 is inherited. The reviewer binds, by name only, the MCP bearer when the
 server has one and the external reviewer host's key variable when one is
 configured; the orchestrator resolves them from its own environment.
@@ -90,6 +104,7 @@ import argparse
 import json
 import os
 import pwd
+import re
 import stat
 import sys
 import tempfile
@@ -124,7 +139,24 @@ CODEX_CLIENT = "src/mcp_handlers/support/codex_app_server_client.py"
 AGY_CLIENT = "src/mcp_handlers/support/antigravity_cli_client.py"
 COUNCIL_CLIENT = "src/mcp_handlers/support/council_lane_client.py"
 BUILD_CLIENT = "src/mcp_handlers/support/build_lane_client.py"
-CLIENTS = (CLAUDE_CLIENT, CODEX_CLIENT, AGY_CLIENT, COUNCIL_CLIENT, BUILD_CLIENT)
+ADOPT_CLIENT = "src/mcp_handlers/support/adopt_lane_client.py"
+#: The adoption lane's fixed brief, read from the deployment tree.
+ADOPT_BRIEF = "docs/operations/adopt-lane-brief.md"
+CLIENTS = (CLAUDE_CLIENT, CODEX_CLIENT, AGY_CLIENT, COUNCIL_CLIENT, BUILD_CLIENT, ADOPT_CLIENT)
+
+#: An adoption runs for up to thirty minutes; the client stops the CLI at its
+#: own deadline (adopt_lane_client.DEADLINE_S, 1700 s) so its result file is
+#: written before the orchestrator's kill.
+ADOPT_MAX_RUNTIME_MS = 1_800_000
+#: The adoption lane's variables, as the client checks them again
+#: (adopt_lane_client; a test holds the two equal): the run directory's name
+#: under the state directory's runs/, and the base ref.
+ADOPT_RUN_NAME_PATTERN = r"[A-Za-z0-9._-]+"
+ADOPT_BASE_REF_PATTERN = r"origin/[A-Za-z0-9._/-]+"
+ADOPT_BLOCKERS = ("conflict", "behind", "failing_check")
+#: Backend -> (host id in CLIS, extra inherited variables). codex only: see
+#: docs/operations/agent-orchestrator-adopt-lane.md for why there is no agy.
+ADOPT_BACKENDS = {"codex": ("codex", ("CODEX_HOME",))}
 
 #: A build runs for up to two hours; the client stops the CLI at its own
 #: deadline (build_lane_client.DEADLINE_S, 7000 s) so its result file is
@@ -408,6 +440,51 @@ def build_profile(*, repo_root: str, python: str, cli: str, user: str, roots: li
     }
 
 
+def adopt_profile(*, repo_root: str, python: str, cli: str, user: str, backend: str,
+                  state_dir: str) -> dict[str, Any]:
+    """The PR adoption lane: the caller names a run directory, the base ref
+    and the blocker, each checked against a pattern; the backend, CLI, brief
+    and state directory are fixed here."""
+    return {
+        "cmd": python,
+        "args": ["-I", os.path.join(repo_root, ADOPT_CLIENT)],
+        "env": {"inherit": ["HOME", "PATH", "LANG", "TMPDIR", *ADOPT_BACKENDS[backend][1]],
+                "set": {"ADOPT_BACKEND": backend, "ADOPT_CLI": cli,
+                        "ADOPT_STATE_DIR": state_dir,
+                        "ADOPT_BRIEF": os.path.join(repo_root, ADOPT_BRIEF), "USER": user}},
+        "vars": {
+            "ADOPT_RUN_DIR": {"max_bytes": 4096, "required": True,
+                              "pattern": re.escape(state_dir) + "/runs/"
+                              + ADOPT_RUN_NAME_PATTERN},
+            "ADOPT_BASE_REF": {"max_bytes": 256, "required": True,
+                               "pattern": ADOPT_BASE_REF_PATTERN},
+            "ADOPT_BLOCKER": {"max_bytes": 32, "required": True,
+                              "pattern": "|".join(ADOPT_BLOCKERS)},
+        },
+        "lineage": "none",
+        "lease": False,
+        "max_runtime_ms": ADOPT_MAX_RUNTIME_MS,
+        "max_output_lines": 20_000,
+        "max_concurrent": 1,
+        "max_per_hour": 4,
+    }
+
+
+def adopt_state_dir(raw: str, home: str) -> str:
+    """The broker's state directory, as an absolute normal path. It need
+    not exist yet (the broker creates it); it may not be ``/``, the home
+    directory or one of its parents."""
+    path = os.path.expanduser(raw)
+    if not os.path.isabs(path):
+        raise SystemExit(f"the adopt state directory must be an absolute path: {raw}")
+    real = os.path.realpath(path)
+    if os.path.commonpath([real, os.path.realpath(home)]) == real:
+        raise SystemExit(f"adopt state directory {raw} is / or contains the home directory")
+    if "\n" in real or "\r" in real:
+        raise SystemExit("the adopt state directory's path holds a line break")
+    return real
+
+
 def council_roots(raw: list[str], home: str, what: str = "council root") -> list[str]:
     """The roots a council lane may read under, resolved. Refuses ``/``,
     the home directory and its parents, each of which would put the
@@ -448,15 +525,20 @@ def build_profiles(*, repo_root: str, python: str, user: str, claude_cli: str | 
                    codex_app_server: bool = True,
                    reviewer: dict[str, Any] | None = None,
                    council_roots: list[str] | None = None,
-                   build: dict[str, Any] | None = None) -> dict[str, Any]:
+                   build: dict[str, Any] | None = None,
+                   adopt: dict[str, Any] | None = None) -> dict[str, Any]:
     """``reviewer``: keyword arguments for reviewer_profile beyond the common
     ones, or None to omit it. ``council_roots``: resolved roots for the claude
     and codex council lanes, which are omitted without any. ``build``: keyword
     arguments for build_profile (roots, brief, read_roots, mcp_config), or None
-    to omit the build lane."""
+    to omit the build lane. ``adopt``: keyword arguments for adopt_profile
+    (state_dir), or None to omit the adoption lane."""
     common = {"repo_root": repo_root, "python": python, "user": user}
     roots = council_roots or []
     profiles: dict[str, Any] = {}
+    if adopt is not None and codex_cli:
+        profiles["adopt.codex"] = adopt_profile(cli=codex_cli, backend="codex", **common,
+                                                **adopt)
     if build is not None and claude_cli:
         profiles["build.claude"] = build_profile(cli=claude_cli, **common, **build)
     for lane, path in (("claude", claude_cli), ("codex", codex_cli), ("agy", antigravity_cli)):
@@ -533,11 +615,12 @@ def recorded_inputs(*, out: str, repo_root: str, python: str, env_files: list[st
                     launchd_plists: list[str], council_roots: list[str],
                     build_roots: list[str] = (), build_brief: str | None = None,
                     build_read_roots: list[str] = (),
-                    build_mcp_config: str | None = None) -> dict[str, Any]:
+                    build_mcp_config: str | None = None,
+                    adopt_state_dir: str | None = None) -> dict[str, Any]:
     """What a write was generated from, with every path made absolute, so a
     replay from another working directory reads the same files. The build
-    keys are written only when set, so a record from before the build lane
-    reads back unchanged."""
+    and adopt keys are written only when set, so a record from before either
+    lane reads back unchanged."""
     def absolute(paths: list[str]) -> list[str]:
         return [os.path.abspath(os.path.expanduser(path)) for path in paths]
 
@@ -558,6 +641,8 @@ def recorded_inputs(*, out: str, repo_root: str, python: str, env_files: list[st
         document["build_read_root"] = absolute(list(build_read_roots))
     if build_mcp_config:
         document["build_mcp_config"] = absolute([build_mcp_config])[0]
+    if adopt_state_dir:
+        document["adopt_state_dir"] = absolute([adopt_state_dir])[0]
     return document
 
 
@@ -575,7 +660,7 @@ def read_inputs(path: str) -> dict[str, Any]:
         value = document.get(key, [])
         if not (isinstance(value, list) and all(isinstance(v, str) for v in value)):
             raise SystemExit(f"{path}: {key} must be a list of paths")
-    for key in ("build_brief", "build_mcp_config"):
+    for key in ("build_brief", "build_mcp_config", "adopt_state_dir"):
         value = document.get(key)
         if value is not None and not (isinstance(value, str) and value):
             raise SystemExit(f"{path}: {key} must be a non-empty string")
@@ -594,6 +679,7 @@ def replay_inputs(args: argparse.Namespace, inputs: dict[str, Any]) -> None:
     args.build_brief = inputs.get("build_brief")
     args.build_read_root = list(inputs.get("build_read_root", []))
     args.build_mcp_config = inputs.get("build_mcp_config")
+    args.adopt_state_dir = inputs.get("adopt_state_dir")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -616,6 +702,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="a directory the build lane's file tools may also read")
     parser.add_argument("--build-mcp-config",
                         help="the MCP configuration file the build lane loads (absolute path)")
+    parser.add_argument("--adopt-state-dir",
+                        help="the adoption broker's state directory (its runs/ holds each "
+                             "run's directory)")
     parser.add_argument("--check", action="store_true",
                         help="exit 1 if the file differs from a fresh generation; write nothing")
     args = parser.parse_args(argv)
@@ -625,7 +714,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--out is required unless --replay names recorded inputs")
 
     repo_root = os.path.abspath(args.repo_root)
-    for client in (*CLIENTS, REVIEWER_MODULE):
+    for client in (*CLIENTS, REVIEWER_MODULE, ADOPT_BRIEF):
         if not os.path.isfile(os.path.join(repo_root, client)):
             raise SystemExit(f"{repo_root} is not a UNITARES checkout (no {client})")
     # The deployment tree's own resolution, so the profile matches the server
@@ -674,6 +763,13 @@ def main(argv: list[str] | None = None) -> int:
         print("orchestrator-profiles: no --build-root/--build-brief; build.claude omitted",
               file=sys.stderr)
 
+    adopt: dict[str, Any] | None = None
+    if args.adopt_state_dir:
+        adopt = {"state_dir": adopt_state_dir(args.adopt_state_dir, account.pw_dir)}
+    else:
+        print("orchestrator-profiles: no --adopt-state-dir; adopt.codex omitted",
+              file=sys.stderr)
+
     try:
         fixed, secrets = reviewer_config.reviewer_profile_env(settings)
     except ValueError as exc:
@@ -690,7 +786,7 @@ def main(argv: list[str] | None = None) -> int:
         claude_cli=found["claude"], codex_cli=found["codex"],
         antigravity_cli=found["antigravity"],
         codex_app_server=flag_on(settings.get("UNITARES_CODEX_APP_SERVER_INSTRUMENTATION")),
-        reviewer=reviewer, council_roots=roots, build=build))
+        reviewer=reviewer, council_roots=roots, build=build, adopt=adopt))
     out = Path(os.path.abspath(args.out))
     if args.check:
         try:
@@ -704,7 +800,8 @@ def main(argv: list[str] | None = None) -> int:
         out=str(out), repo_root=repo_root, python=python, env_files=args.env_file,
         launchd_plists=args.launchd_plist, council_roots=args.council_root,
         build_roots=args.build_root, build_brief=args.build_brief,
-        build_read_roots=args.build_read_root, build_mcp_config=args.build_mcp_config)))
+        build_read_roots=args.build_read_root, build_mcp_config=args.build_mcp_config,
+        adopt_state_dir=args.adopt_state_dir)))
     print(f"orchestrator-profiles: {out} {'written' if changed else 'unchanged'}")
     return 0
 
