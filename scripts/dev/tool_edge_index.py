@@ -24,8 +24,8 @@ and are fully live. ``docs/operations/dormant-capability-registry.md`` records
 make that class of error, because it reports what actually registered.
 
 Imports the handler package and the production registrar — no DB, no Redis, no
-running server. Needs ``requirements-full.txt``, the set CI's smoke job
-installs. The dispatch half runs on ``requirements-core.txt`` alone, but the
+running server. Needs ``requirements/full.txt``, the set CI's smoke job
+installs. The dispatch half runs on ``requirements/core.txt`` alone, but the
 exposure half builds the wire catalog through ``src/tool_registration.py``,
 which imports the Prometheus metrics registry (``prometheus-client``, a
 full-only dependency). A dependency that is not installed makes every mode exit
@@ -810,7 +810,7 @@ def _collect_wire_catalog() -> tuple[dict[str, dict[str, Any]], list[str]]:
         missing = missing_dependency(exc)
         if missing:
             # The registrar imports the Prometheus metrics registry, a
-            # requirements-full.txt dependency, so a core-only install lands
+            # requirements/full.txt dependency, so a core-only install lands
             # here. Refuse to look rather than hand back an empty catalog,
             # which reads as every orientation name having left the wire.
             raise MissingDependency(missing, exc) from exc
@@ -1544,7 +1544,7 @@ def stale_report(current: str, generated: str, *, limit: int = DIFF_LINE_LIMIT) 
     return "\n".join(lines)
 
 
-INSTALL_REMEDY = "install requirements-full.txt to generate or check this index"
+INSTALL_REMEDY = "install requirements/full.txt to generate or check this index"
 
 
 def _cannot_look(reason: str) -> int:

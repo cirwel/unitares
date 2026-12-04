@@ -4,7 +4,7 @@ description: >
   Use when an agent needs to understand UNITARES governance concepts — EISV state vectors,
   basins, policy actions, coherence, calibration. Reference material for interpreting
   governance metrics as proprioceptive state estimation, not outcome judgment.
-last_verified: "2026-11-17"
+last_verified: "2026-11-29"
 freshness_days: 21
 source_files:
   - unitares/config/governance_config.py
@@ -178,7 +178,7 @@ When numbers look surprising, do not guess first:
 
 - `identity(client_session_id=...)` — verify runtime identity; trust only when `identity_assurance.caller_proven` is true (never call with no arguments: it mints a fresh identity)
 - `health_check()` — verify server and knowledge graph health
-- `check_working_state(client_session_id=...)` — read interpreted state and risk provenance (without proof it answers `unbound`); canonical `get_governance_metrics()` also returns compatibility thresholds
+- `check_working_state(client_session_id=..., verbosity="standard")` — read interpreted EISV state, coherence, and risk provenance (without proof it answers `unbound`; the default minimal tier returns operational verdict and risk only); canonical `get_governance_metrics()` also returns compatibility thresholds
 
 ## What NOT to Do
 

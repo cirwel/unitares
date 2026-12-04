@@ -198,9 +198,9 @@ synthesis) is answered by one of:
   process under a synthetic reviewer id, so it is not an independent reviewer
 - **Peer agent** — another agent takes the antithesis role
 
-**Recovering from an applied pause.** Under the explicit `enforce` posture, a
-policy pause refuses check-ins and new shared-memory
-entries (not queued); dialectic moves still work. A paused agent's risk is
+**Recovering from an applied pause.** An applied policy pause (explicit
+`enforce` posture) refuses check-ins and new shared-memory entries (not
+queued); dialectic moves still work. A paused agent's risk is
 frozen at the reading that paused it, because it cannot write the check-in that
 would lower it, so most pauses end through a dialectic review, an operator
 (`operator_resume_agent`), or re-evaluation at auto-expiry
@@ -264,8 +264,10 @@ alias. Responses carry a `margin` reporting proximity to the nearest decision
 threshold. `policy_evaluation` is the unmodified inference;
 `enforcement.posture`, `recommended_action`, `effective_action`, and `applied`
 say what authority, if any, crossed the runtime boundary. Authentication,
-authorization, archive state, existing durable pauses, and bounded loop
-cooldowns are independent controls and remain enforced in both postures.
+authorization, archive state, and existing durable pauses are independent
+controls and remain enforced in both postures. Bounded loop cooldowns refuse
+check-ins only under `enforce`; under `observe` a detected loop is advice and
+sets no cooldown. [STOP_PATHS.md](STOP_PATHS.md) lists every stop path.
 
 **Who owns what.** [Manual §5.3](manual/05-reading-the-signals.md#53-the-policy-action) owns agent-facing handling of each action and sub-action. [EISV_COMPUTATION.md](EISV_COMPUTATION.md) owns how the state and risk are computed: observation blends, EMA smoothing, warmup stages, the drift vector, risk components, margin levels, the ODE coupling, and the oscillation posture near a threshold, together with its evidence caveats (the frozen ablation read is a `NON_DETECTION`, no prevention is demonstrated, and the deployed heuristic blend is not the Paper v6 target formulation).
 

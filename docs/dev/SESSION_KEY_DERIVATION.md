@@ -23,7 +23,7 @@ Highest to lowest (`_derive_session_key_impl` docstring is the source of truth):
 | 2 | `client_session_id` | explicit caller-provided proof string | strong, explicit |
 | 3 | `mcp_session_id` | MCP protocol `mcp-session-id` header | stable per protocol session |
 | 4 | `x_session_id` | `X-Session-ID` HTTP header | stable, client-chosen |
-| 5 | `oauth_client_id` | `oauth:CLIENT_ID` from the Bearer token | stable per OAuth client |
+| 5 | `oauth_client_id` + pin | `oauth:CLIENT_ID` from the Bearer token, checking any recent onboard pin first | per OAuth client (shared across chats; pinned to recent onboard when live) |
 | 6 | `x_client_id` | `X-Client-Id` / `X-MCP-Client-Id` header | stable-ish |
 | 7 | `ip_ua_fingerprint` + pin | `IP:MD5(UA)[:6]`, then a Redis onboard-pin lookup | **unstable** — derived, needs a pin |
 | 8 | contextvars fallback | ambient request context | backward-compat only |
@@ -52,15 +52,17 @@ Neither consults the sticky transport binding for such a read, and an
 derivation ignores both.
 
 - **`caller_asserted`** — the caller *transmitted a proof in this request*:
-  `continuity_token`, `mcp_session_id`, `x_session_id`, `oauth_client_id`,
-  `x_client_id` (the `_CALLER_ASSERTED_SOURCES` set), plus an explicit
-  `client_session_id` **only if it was not transport-injected**.
-- **`server_inferred`** — everything the server *derived* rather than received:
-  the IP/UA fingerprint, the pin lookup, the contextvar/stdio fallbacks, an
-  invalid token, and a `client_session_id` the transport injected on the
-  caller's behalf. These can resolve a session for a write, but must not
-  satisfy strict for one (a substrate-earned agent aside), and they never
-  answer a pre-onboard read.
+  `continuity_token`, `mcp_session_id`, `x_session_id`, `x_client_id` (the
+  `_CALLER_ASSERTED_SOURCES` set), plus an explicit `client_session_id`
+  **only if it was not transport-injected**.
+- **`server_inferred`** — everything the server *derived* or inferred from a
+  shared transport/client credential rather than a per-session proof:
+  `oauth_client_id` (an OAuth application principal shared across chats under
+  that connector), the IP/UA fingerprint, the pin lookup, the contextvar/stdio
+  fallbacks, an invalid token, and a `client_session_id` the transport injected
+  on the caller's behalf. These can resolve a session for a write in non-strict
+  deployments, but must not satisfy strict for one (a substrate-earned agent
+  aside), and they never answer a pre-onboard read.
 
 Why the injected-CSID carve-out matters: on REST
 (`http_routes/tools._inject_http_client_session`), a body with no

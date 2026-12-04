@@ -23,6 +23,19 @@ DIVERGENCE_LINE_THRESHOLD = 0.15
 _DIVERGENCE_NOVELTY_DELTA = 0.10
 
 
+# Cold-start gate records the monitor attaches to the decision. Each is lifted
+# once into policy_evaluation (maturity_gate / epistemic_gate), the path the
+# telemetry, the state SQL and the docs read. The result's decision and
+# enforcement carried the same object as well, so a full check-in repeated
+# ~1.5 KB three times (Grok dogfood 2026-12-02).
+_DECISION_GATE_KEYS = ("cold_start_confirmation", "cold_start_epistemic_gate")
+
+
+def _decision_for_result(decision: Dict) -> Dict:
+    """The decision as returned, without the gate records policy_evaluation holds."""
+    return {k: v for k, v in decision.items() if k not in _DECISION_GATE_KEYS}
+
+
 _POLICY_INPUT_FIELDS = (
     "coherence",
     "coherence_source",
@@ -159,14 +172,13 @@ def _build_enforcement_stub(decision: Dict) -> Dict:
         ),
     }
     if maturity_gate is not None:
-        enforcement["maturity_gate"] = maturity_gate
+        # The gate record itself lives once, in policy_evaluation; basis above
+        # already carries its enforcement_basis.
         enforcement["scope_note"] = (
             "enforcement.applied describes the runtime circuit breaker; "
-            "maturity_gate.actuation_* describes only the dormant cold-start "
-            "confirmation-deferral policy."
+            "policy_evaluation.maturity_gate.actuation_* describes only the "
+            "dormant cold-start confirmation-deferral policy."
         )
-    if epistemic_gate is not None:
-        enforcement["epistemic_gate"] = epistemic_gate
     return enforcement
 
 
@@ -427,7 +439,7 @@ def build_result(
 
     result = {
         'status': status,
-        'decision': decision,
+        'decision': _decision_for_result(decision),
         'policy_evaluation': _build_policy_evaluation(
             decision, metrics,
             latest_risk=(

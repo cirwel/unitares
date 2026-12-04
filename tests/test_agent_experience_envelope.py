@@ -954,11 +954,18 @@ def test_metrics_envelope_maps_existing_friendly_fields():
     assert "sync_state(" in env["next_action"]["example"]
     assert "check_working_state" in env["next_action"]["note"]
     assert env["state_summary"]["verdict"] == "proceed"
-    assert env["state_summary"]["E"] == 0.7
+    assert "E" not in env["state_summary"]
     assert env["state_summary"]["risk_score"] == 0.1
     assert "raw_governance" not in env
     assert env["raw_governance_available"] is True
     assert payload["verdict"] == {"verdict": "proceed", "explanation": "stable"}
+    std_env = build_experience_envelope(
+        "check_working_state",
+        "get_governance_metrics",
+        dict(payload),
+        {"verbosity": "standard"},
+    )
+    assert std_env["state_summary"]["E"] == 0.7
 
 
 def test_metrics_envelope_translates_state_summary_coaching():
@@ -986,7 +993,14 @@ def test_metrics_envelope_translates_state_summary_coaching():
     assert "sync_state" in env["next_action"]
     assert "process_agent_update" not in env["next_action"]
     assert "next_action" not in env["state_summary"]
-    assert env["state_summary"]["E"] == 0.5
+    assert "E" not in env["state_summary"]
+    std_env = build_experience_envelope(
+        "check_working_state",
+        "get_governance_metrics",
+        dict(payload),
+        {"verbosity": "standard"},
+    )
+    assert std_env["state_summary"]["E"] == 0.5
     # the source payload keeps its canonical wording
     assert "process_agent_update" in payload["verdict"]["next_action"]
 
@@ -2258,9 +2272,17 @@ def test_record_result_envelope_lifts_outcome():
     assert env["state_summary"]["outcome_type"] == "task_completed"
     assert env["state_summary"]["corroboration_grade"] == "claim_only"
     assert env["state_summary"]["claim_risk"] == "high"
-    assert env["state_summary"]["working_state"]["E"] == 0.7
-    assert env["state_summary"]["working_state"]["source"] == "ode_fallback"
-    assert "state_semantics" not in env["state_summary"]["working_state"]
+    assert "working_state" not in env["state_summary"]
+
+    full_env = build_experience_envelope(
+        "record_result",
+        "outcome_event",
+        payload,
+        {"response_mode": "full"},
+    )
+    assert full_env["state_summary"]["working_state"]["E"] == 0.7
+    assert full_env["state_summary"]["working_state"]["source"] == "ode_fallback"
+    assert "state_semantics" not in full_env["state_summary"]["working_state"]
 
 
 def test_request_review_envelope_preserves_saved_brief_next_call():

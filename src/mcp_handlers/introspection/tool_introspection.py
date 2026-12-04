@@ -15,6 +15,18 @@ from ..identity_bootstrap import SET_DISPLAY_NAME_CALL
 from . import tool_catalog
 from src.logging_utils import get_logger
 from src.mcp_handlers.shared import lazy_mcp_server as mcp_server
+from src.tool_call_sets import call_set
+
+# The workflow aliases whose readings carry EISV fields (sync_state,
+# check_working_state, record_result). Their progressive descriptions omit the
+# EISV glossary, so describe_tool appends EISV_INLINE_SUMMARY to the alias
+# description. Matched on the resolved call, so an alias name answers for the
+# tool it dispatches to.
+_EISV_SUMMARY_ALIAS_CALLS = call_set(
+    "describe_tool.eisv_summary_aliases",
+    tools={"process_agent_update", "get_governance_metrics", "outcome_event"},
+)
+
 logger = get_logger(__name__)
 
 import time as _time
@@ -101,7 +113,62 @@ def _alias_block(requested_tool_name: str, alias_info: Any) -> Dict[str, Any]:
     }
 
 
-def _resolve_json_schema_type(field_info: Dict[str, Any]) -> str:
+_LITE_ENUM_MAX_ITEMS = 20
+_LITE_ENUM_MAX_CHARS = 240
+
+
+def _deref_schema_variant(
+    variant: Dict[str, Any], defs: Optional[Dict[str, Any]]
+) -> Dict[str, Any]:
+    ref = variant.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/$defs/") and isinstance(defs, dict):
+        target = defs.get(ref[len("#/$defs/"):])
+        if isinstance(target, dict):
+            return target
+    return variant
+
+
+def _resolve_json_schema_enum(
+    field_info: Dict[str, Any], defs: Optional[Dict[str, Any]] = None
+) -> Optional[list]:
+    """The allowed values of an enum field (dereferencing ``$defs``), or None."""
+    resolved = _deref_schema_variant(field_info, defs)
+    if isinstance(resolved.get("enum"), list) and resolved["enum"]:
+        return resolved["enum"]
+    if "const" in resolved and resolved["const"] is not None:
+        return [resolved["const"]]
+    any_of = resolved.get("anyOf")
+    if isinstance(any_of, list):
+        non_null_variants = [
+            _deref_schema_variant(v, defs)
+            for v in any_of
+            if isinstance(v, dict) and v.get("type") != "null"
+        ]
+        if len(non_null_variants) == 1:
+            single = non_null_variants[0]
+            if isinstance(single.get("enum"), list) and single["enum"]:
+                return single["enum"]
+            if "const" in single and single["const"] is not None:
+                return [single["const"]]
+    return None
+
+
+def _format_enum_suffix(values: list) -> str:
+    rendered = []
+    for val in values:
+        if isinstance(val, str) and val and not any(ch in val for ch in " |\n\r\t\"'"):
+            rendered.append(val)
+        else:
+            rendered.append(json.dumps(val))
+    joined = " | ".join(rendered)
+    if len(values) <= _LITE_ENUM_MAX_ITEMS and len(joined) <= _LITE_ENUM_MAX_CHARS:
+        return f"({joined})"
+    return f"({len(values)} enum values; use lite=false)"
+
+
+def _resolve_json_schema_type(
+    field_info: Dict[str, Any], defs: Optional[Dict[str, Any]] = None
+) -> str:
     """Render a Pydantic/JSON Schema field's type for lite-mode param lists.
 
     Pydantic emits Optional[T] as ``{"anyOf": [{"type": T}, {"type": "null"}]}``
@@ -110,26 +177,54 @@ def _resolve_json_schema_type(field_info: Dict[str, Any]) -> str:
     mode — agents use lite schemas to shape arguments.
 
     Resolution:
-      - top-level ``type`` wins if present
+      - top-level ``type`` wins if present (after ``$defs`` dereferencing)
       - otherwise, walk ``anyOf`` and collect non-null ``type``s
         - 1 non-null type → return it (the Optional case)
         - 2+ non-null types → join with ``|`` (the Union case)
         - 0 non-null types or no shape info → fall back to "any"
+      - when the resolved field (or single non-null branch) carries bounded
+        ``enum`` / ``const`` values, append them inline so lite-mode callers
+        behind tight gateway output caps do not have to guess enum literals.
     """
-    t = field_info.get("type")
+    resolved = _deref_schema_variant(field_info, defs)
+    base_type: Optional[str] = None
+    t = resolved.get("type")
     if isinstance(t, str):
-        return t
-    any_of = field_info.get("anyOf")
-    if isinstance(any_of, list):
-        non_null = [variant.get("type") for variant in any_of
-                    if isinstance(variant, dict)
-                    and variant.get("type")
-                    and variant.get("type") != "null"]
-        if len(non_null) == 1:
-            return non_null[0]
-        if len(non_null) > 1:
-            return "|".join(non_null)
-    return "any"
+        base_type = t
+    else:
+        any_of = resolved.get("anyOf")
+        if isinstance(any_of, list):
+            non_null = []
+            for variant in any_of:
+                if not isinstance(variant, dict) or variant.get("type") == "null":
+                    continue
+                dv = _deref_schema_variant(variant, defs)
+                vt = dv.get("type")
+                if isinstance(vt, str):
+                    non_null.append(vt)
+            if len(non_null) == 1:
+                base_type = non_null[0]
+            elif len(non_null) > 1:
+                base_type = "|".join(dict.fromkeys(non_null))
+    enum_vals = _resolve_json_schema_enum(field_info, defs)
+    if base_type is None:
+        base_type = "string" if enum_vals and all(isinstance(v, str) for v in enum_vals) else "any"
+    if enum_vals:
+        return f"{base_type} {_format_enum_suffix(enum_vals)}"
+    return base_type
+
+
+def _format_lite_field_type(
+    field_info: Dict[str, Any], defs: Optional[Dict[str, Any]] = None
+) -> str:
+    """Format a field type for lite-mode parameter summaries, inlining bounded enums."""
+    enum_vals = _resolve_json_schema_enum(field_info, defs)
+    if enum_vals:
+        rendered = [str(v) for v in enum_vals]
+        joined = "|".join(rendered)
+        if len(enum_vals) <= _LITE_ENUM_MAX_ITEMS and len(joined) <= _LITE_ENUM_MAX_CHARS:
+            return joined
+    return _resolve_json_schema_type(field_info, defs=defs)
 
 
 def _format_lite_parameter(
@@ -138,6 +233,7 @@ def _format_lite_parameter(
     *,
     required: bool = False,
     required_at_call_time: bool = False,
+    defs: Optional[Dict[str, Any]] = None,
 ) -> str:
     if required_at_call_time:
         # The schema marks it optional (a router's flat schema can only
@@ -145,39 +241,15 @@ def _format_lite_parameter(
         # not catch its absence; the handler will.
         return f"{field_name} (required at call time)"
     if required:
+        if field_name != "action" and _resolve_json_schema_enum(field_info, defs):
+            return f"{field_name}: {_format_lite_field_type(field_info, defs=defs)} (required)"
         return f"{field_name} (required)"
 
-    field_type = _resolve_json_schema_type(field_info)
-    # A Literal field is an enum: without its values a caller can only learn
-    # the set from a PARAMETER_ERROR round trip (2026-11-28 Grok dogfood:
-    # task_type read "string (default: mixed)", and "investigation" was refused).
-    enum_values = _resolve_json_schema_enum(field_info)
-    if enum_values:
-        field_type = "|".join(str(value) for value in enum_values)
+    field_type = _format_lite_field_type(field_info, defs=defs)
     default = field_info.get("default")
     if default is not None:
         return f"{field_name}: {field_type} (default: {default})"
     return f"{field_name}: {field_type}"
-
-
-def _resolve_json_schema_enum(field_info: Dict[str, Any]) -> list[Any]:
-    """The allowed values of an enum field, or [] when it is not one.
-
-    Pydantic renders ``Literal[...]`` as a top-level ``enum`` and
-    ``Optional[Literal[...]]`` as an ``anyOf`` whose non-null variant holds
-    the ``enum`` (a single-value Literal is a ``const``).
-    """
-    variants = [field_info]
-    any_of = field_info.get("anyOf")
-    if isinstance(any_of, list):
-        variants.extend(v for v in any_of if isinstance(v, dict))
-    values: list[Any] = []
-    for variant in variants:
-        if isinstance(variant.get("enum"), list):
-            values.extend(variant["enum"])
-        elif "const" in variant and variant.get("type") != "null":
-            values.append(variant["const"])
-    return [value for value in values if value is not None]
 
 def _not_advertised_summary(tools_list, mode: str) -> dict:
     """Explain capabilities omitted from the initial advertisement."""
@@ -793,6 +865,98 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     return success_response(tools_info)
 
 
+def _nonempty_identity_value(value: Any) -> bool:
+    return value is not None and not (isinstance(value, str) and not value.strip())
+
+
+def _target_accepts_outer_field(canonical_tool: str, field_name: str) -> bool:
+    from src.tool_schemas import get_pydantic_schemas
+
+    model = get_pydantic_schemas().get(canonical_tool)
+    if model is None:
+        return True
+    if field_name in model.model_fields:
+        return True
+    return model.model_config.get("extra") != "forbid"
+
+
+def _target_treats_agent_id_as_filter_or_target(
+    target_name: str, nested: Dict[str, Any]
+) -> bool:
+    from ..middleware.params_step import treats_agent_id_as_filter_or_target
+    from ..tool_stability import resolve_tool_alias
+
+    canonical, alias_info = resolve_tool_alias(target_name)
+    effective = dict(nested)
+    if alias_info is not None and alias_info.inject_action and "action" not in effective:
+        effective["action"] = alias_info.inject_action
+    return treats_agent_id_as_filter_or_target(canonical, effective)
+
+
+def merge_use_tool_outer_identity(
+    target_name: str,
+    nested: Dict[str, Any],
+    outer_arguments: Dict[str, Any],
+    *,
+    csid_transport_injected: bool = False,
+    forward_client_session_id: bool = True,
+) -> tuple[Dict[str, Any], Optional[Sequence[TextContent]]]:
+    """Forward caller-supplied top-level identity fields from ``use_tool`` to ``nested``.
+
+    - An explicit nested ``client_session_id``, including an explicit empty
+      one, wins over the outer value; that is the established ``use_tool``
+      session contract (tests/test_use_tool.py).
+    - Rejects ambiguous calls where outer and inner both provide non-empty,
+      differing ``continuity_token`` or ``agent_id`` values (never echoing raw
+      ``continuity_token`` secrets).
+    - Skips copying outer ``client_session_id`` when ``csid_transport_injected``
+      is True so REST's transport-injected session continues through context
+      without being laundered into explicit caller proof, and when
+      ``forward_client_session_id`` is False because the active transport's
+      re-entry decides session provenance itself.
+    - Never copies outer ``agent_id`` onto browse/filter or operator-target
+      calls where an omitted ``agent_id`` means "all authors" or where
+      ``agent_id`` names another agent to act upon.
+    """
+    from ..tool_stability import resolve_tool_alias
+
+    merged = dict(nested)
+    canonical, _ = resolve_tool_alias(target_name)
+
+    for key in ("client_session_id", "continuity_token", "agent_id"):
+        if key == "client_session_id" and (
+            csid_transport_injected
+            or not forward_client_session_id
+            or key in merged
+        ):
+            continue
+        if key == "agent_id" and _target_treats_agent_id_as_filter_or_target(target_name, merged):
+            continue
+        outer_val = outer_arguments.get(key)
+        if not _nonempty_identity_value(outer_val):
+            continue
+        if key in merged and _nonempty_identity_value(merged.get(key)):
+            if str(merged[key]).strip() != str(outer_val).strip():
+                return merged, [error_response(
+                    f"Conflicting '{key}' values between top-level use_tool and nested arguments",
+                    error_code="IDENTITY_CONFLICT",
+                    error_category="validation_error",
+                    details={"tool_name": target_name, "parameter": key},
+                    recovery={
+                        "action": f"Pass '{key}' in only one place (either on use_tool or inside arguments)",
+                    },
+                )]
+            continue
+        if key in merged:
+            # Explicit empty nested value (e.g. client_session_id="") deliberately overrides outer.
+            continue
+        if not _target_accepts_outer_field(canonical, key):
+            continue
+        merged[key] = outer_val
+
+    return merged, None
+
+
 @mcp_tool("use_tool", timeout=None, requires_identity="pre_onboard")
 async def handle_use_tool(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """Invoke a public capability omitted from progressive advertisement."""
@@ -832,13 +996,28 @@ async def handle_use_tool(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             },
         )]
 
-    # The active transport owns re-entry. This preserves MCP session proof and
-    # Wave 3a routing, REST target-specific prebinding, and stdio activity plus
-    # telemetry behavior instead of approximating them in this handler.
-    from src.mcp_handlers.context import get_nested_tool_invoker
+    from src.mcp_handlers.context import (
+        get_csid_transport_injected,
+        get_nested_tool_invoker,
+    )
     from src.services.tool_usage_recorder import entered_via
 
+    # The active transport owns re-entry. This preserves MCP session proof and
+    # Wave 3a routing, REST target-specific prebinding, and stdio activity plus
+    # telemetry behavior instead of approximating them in this handler. A real
+    # transport decides session provenance itself, so the outer
+    # client_session_id is forwarded here only on the local fallback below.
     invoker = get_nested_tool_invoker()
+    nested, conflict_error = merge_use_tool_outer_identity(
+        target,
+        nested,
+        arguments,
+        csid_transport_injected=get_csid_transport_injected(),
+        forward_client_session_id=invoker is None,
+    )
+    if conflict_error is not None:
+        return conflict_error
+
     if invoker is not None:
         # The target's row is the only one this call writes; mark it so a
         # gateway call is distinguishable from a direct one.
@@ -851,8 +1030,9 @@ async def handle_use_tool(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         )]
 
     # Direct handler calls (tests and embedders) have no transport callback.
-    # Preserve their historical local fallback and propagate an explicit outer
-    # session only here; real transports decide session provenance themselves.
+    # merge_use_tool_outer_identity above already forwarded caller-supplied
+    # outer identity fields when csid_transport_injected is False; preserve
+    # transport-injected outer session propagation for in-process embedders.
     if (
         "client_session_id" not in nested
         and "client_session_id" in arguments
@@ -1088,6 +1268,11 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
                 or expand_description_pointers(alias_info.migration_note)
                 or description
             )
+            if _EISV_SUMMARY_ALIAS_CALLS.matches(requested_tool_name):
+                from src.governance_glossary import EISV_INLINE_SUMMARY
+
+                if EISV_INLINE_SUMMARY not in (description or ""):
+                    description = f"{(description or '').rstrip()}\n\n{EISV_INLINE_SUMMARY}"
 
         # A router advertises the union of every action's parameters, because
         # the wire schema must be flat. That union is not what any single call
@@ -1157,6 +1342,7 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
                 if pydantic_model:
                     schema = tool_schema or pydantic_model.model_json_schema()
                     properties = schema.get("properties", {})
+                    schema_defs = schema.get("$defs")
                     required_fields = schema.get("required", [])
 
                     params_simple = []
@@ -1180,6 +1366,7 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
                                 field_info,
                                 required=required,
                                 required_at_call_time=required_at_call_time,
+                                defs=schema_defs,
                             )
                         )
                         shown_fields.add(field_name)

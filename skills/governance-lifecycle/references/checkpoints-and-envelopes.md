@@ -38,7 +38,9 @@ finding writes):
   `response_shape_reason` names the field that kept it.
 - **`check_working_state(verbosity="standard")`**: middle tier returning basin
   and mode with meanings and guidance beside verdict, `risk_score`, and bare
-  EISV values, without full diagnostics.
+  EISV/coherence values, without full diagnostics (the default `minimal` tier
+  omits EISV, coherence, basin, and mode so routine operational reads stay free
+  of estimator vocabulary).
 - **Write acks (`store_finding`, `update_finding`, `record_result`)**: keep the
   IDs you need next (`discovery_id`, `state_summary.outcome_id`). Finding writes
   carry `agent_uuid` and `written_as` (`agent_id`, `display_name`, assurance
