@@ -85,7 +85,9 @@ already fetched. You cannot fetch, and you do not need to.
    is already up to date, continue without a merge commit. Git may print
    `Unable to create '.../packed-refs.lock': Operation not permitted` during
    a merge or commit. That file is outside what you may write and the message
-   is harmless: when the command's exit status is 0, it succeeded.
+   is harmless: when the command's exit status is 0, it succeeded. `make`
+   and the compiler may likewise print `couldn't create cache file
+   '.../xcrun_db-...'` and then run normally.
 3. If the merge conflicts, resolve each conflict so that both the base's
    change and the pull request's change keep their meaning, then complete the
    merge commit. If keeping both is not possible, see the stop conditions.
@@ -144,8 +146,12 @@ needs changing), report `no_change_needed`.
   `.git` file. The files that record which repository and branch this
   worktree is are read-only here, and a run that changes them is recorded as
   an error whatever else it did.
-- Never touch anything outside `ADOPT_DIR`. Do not create or remove
-  worktrees or branches.
+- Never touch anything outside `ADOPT_DIR`. Most of the machine is also
+  unreadable here, the home directory and other repositories included: a
+  "permission denied" on a path outside the worktree is the boundary, not a
+  problem to work around. If the fix or its tests cannot be done without
+  such a path, stop.
+- Never create or remove worktrees or branches.
 - Never edit CI workflows (`.github/`), the review policy
   (`scripts/dev/review_policy.json`), the governance sensitivity manifest or
   its checker, database migrations, or deploy scripts.

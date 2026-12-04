@@ -34,7 +34,7 @@ nothing in this repository starts an adoption.
 
 | Setting | Source | Meaning |
 |---|---|---|
-| `ADOPT_BACKEND` | the profile's name | `codex`. There is no `adopt.claude` and no `adopt.agy` (see *Why there is no agy lane*); the client refuses any other backend. |
+| `ADOPT_BACKEND` | the profile's name | `codex`. There is no claude profile and no agy profile (see *Why there is no agy lane*); the client refuses any other backend. |
 | `ADOPT_CLI` | the CLI the generator found (`UNITARES_CODEX_CLI` override) | the CLI run, by its symlink path |
 | `ADOPT_ROOT` | `--adopt-root` (`AGENT_ORCHESTRATOR_PROFILES_ADOPT_ROOT`) | the directory adoption worktrees sit directly under; never `/`, the home directory or a parent of it |
 | `ADOPT_STATE_DIR` | `--adopt-state-dir` (`AGENT_ORCHESTRATOR_PROFILES_ADOPT_STATE_DIR`) | the dispatcher's state directory; each run's facts and result files sit under its `runs/` |
@@ -43,7 +43,7 @@ nothing in this repository starts an adoption.
 | `max_concurrent` / `max_per_hour` | fixed, 1 / 4 | one adoption at a time, four an hour. The orchestrator counts each profile by itself and has no limit shared between profiles, so if another adoption profile is ever added, a limit across them is the dispatcher's to keep |
 | `lineage` | `none` | the request carries none |
 
-Both profiles are omitted without the two settings. One without the other,
+The profile is omitted without the two settings. One without the other,
 or a root that is named but missing, is an error from the generator, not a
 silent omission: the doctor's `orchestrator_profiles` check replays the
 recorded inputs, and a lane that silently disappeared would read as current.
@@ -97,7 +97,7 @@ orchestrator and again by the client, and carries no free text:
    subcommand to the real `git`, whose path is written into the shim and
    never read from the environment.
 5. Gives the run an object store of its own. The repository's `objects`
-   directory is not writable in either sandbox, so no run can delete or
+   directory is not writable in the sandbox, so no run can delete or
    damage an object another worktree depends on. The client creates
    (or accepts, when the dispatcher already made it: an empty directory of
    this user's, never a link or one with anything in it)
@@ -115,12 +115,10 @@ orchestrator and again by the client, and carries no free text:
      codex runs as `codex exec --ignore-user-config --ephemeral --json
      --color never -c <overrides> --model <model> -C <ADOPT_DIR>
      --output-last-message <file> -` with the prompt on standard input. The
-     overrides select a fresh permission profile (reads everywhere except
-     `~/.ssh`, `~/.gnupg`, `~/.netrc`, `~/.git-credentials`, `~/.config/gh`,
-     `~/.config/unitares` and `~/.aws`, each denied as written, under the
-     home directory's real path and where it really is once symlinks are
-     resolved; writes only in the worktree, its own git directory, the run's
-     own object store (below), three files for the one
+     overrides select a fresh permission profile (reads only where granted
+     by name, see *What a run can read*; writes only in the worktree, its
+     own git directory, the run's own object store (item 5), three files for
+     the one
      branch (`refs/heads/adopt/<pr>`, its `.lock` and its reflog, each by
      name, so another adoption's `adopt/<n>` cannot be moved or created), and
      a private temporary directory, with the
@@ -215,6 +213,56 @@ Exit statuses: 0 when the model reported a result, 1 for `error`, 2 for a
 refused request, 75 for `rate_limited`, 124 at the deadline, 127 for a
 missing CLI.
 
+## What a run can read
+
+The permission profile starts from nothing readable (`":root" = "deny"`)
+plus codex's own minimal runtime set (`":minimal"`), and grants reads by
+name. `HOME` must be set and be this user's home directory as the account
+database has it, or the run is refused: the set below and the denials under
+it are built from it.
+
+| Readable | Why |
+|---|---|
+| `/usr`, `/bin`, `/sbin`, `/System` (and `/lib`, `/lib64` where they exist) | the system's programs and libraries; nothing starts without them |
+| `/Library` | installed frameworks and developer tools: the python.org interpreter and its site-packages, the command line tools |
+| `/opt/homebrew` | git, the Erlang and Elixir toolchain, node |
+| `/etc`, `/private/etc` | resolver, certificates, time zone (`ssh/`, `sudoers`, `sudoers.d/`, `master.passwd` and `shadow` are denied) |
+| `/dev` | devices (`/dev/null`, `/dev/urandom`) |
+| the directory the codex binary is invoked from, and its real one | codex's sandbox helper re-executes the binary |
+| each `PATH` directory outside the home directory | so the commands `PATH` names can be found |
+| the installation of `python3`, `python`, `node`, `npm`, `mix`, `elixir`, `erl`, `make` as `PATH` resolves each, and of the real `git` (the program's directory and, when that is a `bin`, the tree above it) | the interpreter and toolchain the repository's tests run under, wherever they were installed; this is the only way a path under the home directory (a version manager's tree) becomes readable |
+| the repository's git directory | the base branch's objects and refs, read-only apart from the three branch files |
+| `ADOPT_FACTS_FILE` and the brief | the run's inputs |
+| what the run may write (the worktree, its git directory, the run's object store, its private directory) | |
+
+Never granted: the home directory, a parent of it, or any directory that
+holds one of the denied entries below, whatever put it on `PATH`. So the
+rest of the home directory is unreadable: other repositories and worktrees,
+`~/.local/state` (the orchestrator's node cookie is under it) apart from the
+facts file and the run's object store, `~/.config`, `~/.codex`, `~/.claude`,
+`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/Library`, shell startup files and
+everything else not named. No package cache (`~/.hex`, `~/.mix`, `~/.cache`,
+a user site-packages directory) is granted: on the machine this was checked
+on, `python3 -m pytest` on the repository's tests and `mix --version` ran
+without one. A test that needs one fails, and the brief has the model say
+so.
+
+Under that sits a second layer of explicit denials, which outrank every
+grant, so a mistake in the read set cannot expose them: `~/.ssh`, `~/.gnupg`,
+`~/.netrc`, `~/.git-credentials`, `~/.config`, `~/.aws`, `~/.codex`,
+`~/.claude`, `~/.docker`, `~/.kube`, `~/.local/state/unitares`,
+`~/.local/share/keyrings`, `~/Library/Keychains`,
+`~/Library/Application Support`, `~/Library/Cookies` (each as written, under
+the home directory's real path, and where it resolves through symlinks), the
+system credential files named above, and the shared temporary directories
+(`/tmp`, `/var/tmp`). A denial that would swallow something the run must
+reach is left out and that path is then unreadable only by not being
+granted; `~/.local/state` is not denied whole for that reason, since the
+dispatcher's state directory is usually under it.
+
+The `codex sandbox` probe that precedes every run uses the same overrides
+and the child's own scrubbed environment.
+
 ## What the caller must do
 
 The client has no pull request metadata, by design: no body, no comments, no
@@ -252,14 +300,16 @@ dispatcher's, and this lane relies on them:
   skills. The pull request's content is
   therefore able to steer its adopter; the broker's rules, not the brief, are
   what bound the outcome.
-- Reads are open apart from the credential directories listed above.
+- The read set still includes everything installed under the system roots
+  and Homebrew, and the whole of the repository's git directory (every
+  branch's objects, not only this pull request's).
 - codex's commands have no network, so a test that needs a database or
   another local service fails under `adopt.codex`; the brief tells the model
   to say so and stop.
 
 ## Why there is no agy lane
 
-An `adopt.agy` profile was built and then removed before this lane was first
+An agy profile was built and then removed before this lane was first
 used. agy keeps its subscription login in the macOS login keychain, so a run
 needs that keychain, and its commands need network access to reach the
 model. The operator's GitHub credential can live in the same keychain. A run
@@ -271,7 +321,7 @@ commands run with no network and cannot use the keychain.
 Adding an agy lane needs a credential store that holds only agy's own token
 (a dedicated keychain or account that carries nothing else), so that what
 the run can reach is worth nothing beyond the run. Until then the generator
-writes no `adopt.agy` profile and the client refuses `ADOPT_BACKEND=agy`.
+writes no agy profile and the client refuses `ADOPT_BACKEND=agy`.
 
 ## Operating it
 

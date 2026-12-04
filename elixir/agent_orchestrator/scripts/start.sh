@@ -89,9 +89,9 @@ if [[ "${AGENT_ORCHESTRATOR_PROFILES_GENERATE:-}" == "1" && -n "${AGENT_ORCHESTR
     if [[ -n "${AGENT_ORCHESTRATOR_PROFILES_BUILD_MCP_CONFIG:-}" ]]; then
         profile_args+=(--build-mcp-config "$AGENT_ORCHESTRATOR_PROFILES_BUILD_MCP_CONFIG")
     fi
-    # The PR adoption lanes (adopt.codex, adopt.agy): the directory adoption
+    # The PR adoption lane (adopt.codex): the directory adoption
     # worktrees sit under and the dispatcher's state directory; omitted
-    # without both.
+    # unless the two are set.
     if [[ -n "${AGENT_ORCHESTRATOR_PROFILES_ADOPT_ROOT:-}" ]]; then
         profile_args+=(--adopt-root "$AGENT_ORCHESTRATOR_PROFILES_ADOPT_ROOT")
     fi

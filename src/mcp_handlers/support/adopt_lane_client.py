@@ -31,7 +31,9 @@ What the client does:
   text reaches the model as instructions; the facts file's CI log tails are
   untrusted data the brief says to read as such.
 * **Confines writes.** codex runs under a permission profile of its own
-  (reads everywhere but a short list of credential directories, writes only in
+  (reads only where granted by name: the system's programs, the toolchain
+  ``PATH`` resolves, the repository's git directory, the facts file and the
+  brief, and never the home directory apart from those; writes only in
   the worktree, its own git directory, the run's own object store, the one
   branch's ref, lock and reflog files, and a private temporary directory, no
   network for the
@@ -70,7 +72,7 @@ What the client does:
 
 * **Trusts nothing in the worktree afterwards.** The worktree's ``.git``
   file and its git directory's ``commondir``, ``gitdir`` and ``HEAD`` are
-  read-only inside both sandboxes and recorded at preflight; if any differs
+  read-only inside the sandbox and recorded at preflight; if any differs
   after the run the status is ``error`` (``repository pointers changed``).
   After the run no git command runs in the worktree at all: ``end_head`` is
   read from the repository recorded at preflight, by its git directory, with
@@ -90,7 +92,8 @@ off-script, not a boundary: a command can call the real ``git`` by its path.
 codex ignores project instruction files (``project_doc_max_bytes=0``) but
 still sees the repository's skills, so a pull request can steer its adopter.
 Reads
-are open apart from the credential directories listed in ``DENIED_READS``.
+are confined to the named set (``readable_paths``), which still includes
+all of the system's and Homebrew's installed files.
 None of this is what keeps a bad change off GitHub: the broker's rules are.
 
 Exit statuses: 0 when the model reported a result, 1 for a run that ended in
@@ -105,6 +108,7 @@ import importlib.util
 import json
 import math
 import os
+import pwd
 import re
 import shutil
 import signal
@@ -196,10 +200,32 @@ DENIED_ENV_PREFIXES = (
 DENIED_ENV_MARKS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "API_KEY",
                     "PRIVATE_KEY", "BEARER")
 
-#: Directories and files under the home directory no command the model runs
-#: may read: logins that could reach a GitHub write path.
-DENIED_READS = (".ssh", ".gnupg", ".netrc", ".git-credentials", ".config/gh",
-                ".config/unitares", ".aws")
+#: What commands need to run at all, granted when it exists here: the
+#: system's programs and libraries (``/usr``, ``/bin``, ``/sbin``, ``/lib``,
+#: ``/lib64``, ``/System``), installed frameworks and developer tools
+#: (``/Library``: the python.org interpreter and the command line tools live
+#: there), the Homebrew tree (git, the Erlang and Elixir toolchain, node),
+#: system configuration (``/etc``, ``/private/etc``: resolver, certificates,
+#: time zone; its credential files are denied below) and devices (``/dev``).
+#: Nothing under a home directory.
+SYSTEM_READ_ROOTS = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/System", "/Library",
+                     "/opt/homebrew", "/etc", "/private/etc", "/dev")
+#: Programs whose own installation is made readable when PATH resolves them
+#: to somewhere outside the roots above (a version manager's tree, say).
+TOOLCHAIN = ("python3", "python", "node", "npm", "mix", "elixir", "erl", "make")
+
+#: A second layer under the read set, which already leaves all of this
+#: unreadable by granting none of it: a denial outranks every grant, so a
+#: mistake in the read set cannot expose these. Under the home directory:
+#: logins, keys, tool and service state (this server's own, which holds the
+#: orchestrator's node cookie), and the keychain.
+DENIED_READS = (".ssh", ".gnupg", ".netrc", ".git-credentials", ".config", ".aws", ".codex",
+                ".claude", ".docker", ".kube", ".local/state/unitares", ".local/share/keyrings",
+                "Library/Keychains", "Library/Application Support", "Library/Cookies")
+#: The same, in system configuration.
+DENIED_SYSTEM_READS = ("/etc/ssh", "/private/etc/ssh", "/etc/sudoers", "/private/etc/sudoers",
+                       "/etc/sudoers.d", "/private/etc/sudoers.d", "/etc/master.passwd",
+                       "/private/etc/master.passwd", "/etc/shadow")
 
 #: Git reads only the repository's own configuration and never asks.
 GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
@@ -592,7 +618,7 @@ def writable_paths(directory: str, git_dirs: dict[str, Any], private: str, pr: s
     reflog (preflight made sure their directories exist). Not the
     repository's object store, configuration or hooks, not any other branch
     (another adoption's ``adopt/<n>`` included), and not the pointer files
-    (``pointer_files``), which each sandbox makes read-only again."""
+    (``pointer_files``), which the sandbox makes read-only again."""
     common = git_dirs["common_dir"]
     ref = os.path.join(common, "refs", "heads", "adopt", pr)
     paths = [directory, git_dirs["git_dir"], objects, private,
@@ -634,21 +660,133 @@ def run_objects_dir(result_path: str) -> str:
     return path
 
 
-def denied_reads(home: str | None) -> list[str]:
+def passwd_home() -> str:
+    """This user's home directory as the account database has it."""
+    return pwd.getpwuid(os.getuid()).pw_dir
+
+
+def home_dir(environ: dict[str, str]) -> str:
+    """``HOME``, resolved, and only when it is this user's own home. The read
+    set and its denials are built from it, and the codex login is found
+    through it, so a missing or foreign one is refused, never guessed
+    around."""
+    home = environ.get("HOME", "")
+    if not home or not os.path.isabs(home):
+        raise Refusal("HOME must be set to this user's home directory")
+    real = os.path.realpath(home)
+    try:
+        expected = os.path.realpath(passwd_home())
+    except (KeyError, OSError):
+        raise Refusal("cannot read this user's home directory from the account database, so "
+                      "HOME cannot be checked") from None
+    if real != expected:
+        raise Refusal("HOME is not this user's home directory")
+    return real
+
+
+def _within(path: str, directory: str) -> bool:
+    """Whether ``path`` is ``directory`` or inside it."""
+    return path == directory or path.startswith(directory.rstrip(os.sep) + os.sep)
+
+
+def denied_reads(home: str, needed: list[str]) -> list[str]:
     """Each credential entry as written under the home directory, under the
     home directory's real path, and where it really is once every link on the
     way (a symlinked ``~/.config``, say) is resolved: a sandbox judges a read
-    by the path the file is finally found at."""
-    if not home:
-        return []
+    by the path the file is finally found at. An entry that holds one of the
+    ``needed`` paths is left out, because a denial outranks every grant
+    beneath it; that entry is then unreadable only by not being granted."""
     paths: list[str] = []
-    for entry in DENIED_READS:
-        for candidate in (os.path.join(home, entry),
-                          os.path.join(os.path.realpath(home), entry),
-                          os.path.realpath(os.path.join(home, entry))):
-            if candidate not in paths:
-                paths.append(candidate)
+    candidates = [candidate for entry in DENIED_READS for candidate in (
+        os.path.join(home, entry), os.path.join(os.path.realpath(home), entry),
+        os.path.realpath(os.path.join(home, entry)))]
+    # The shared temporary directories too, which the platform's minimal set
+    # would otherwise leave readable: every user and session leaves scratch
+    # there.
+    shared_tmp = _sibling("codex_app_server_client").temp_denials()
+    for candidate in [*candidates, *DENIED_SYSTEM_READS, *shared_tmp]:
+        if candidate in paths or any(_within(path, candidate) for path in needed):
+            continue
+        paths.append(candidate)
     return paths
+
+
+def readable_paths(*, home: str, path: str, cli: str, common_dir: str, facts: str,
+                   brief_path: str, real_git: str = "") -> list[str]:
+    """What a run may read beyond what it may write. Nothing is readable
+    unless it is here:
+
+    * ``SYSTEM_READ_ROOTS`` that exist, for programs to start at all;
+    * the directory the codex binary is invoked from and its real one (its
+      sandbox helper re-executes it);
+    * each ``PATH`` directory that exists outside the home directory, and the
+      installation of each ``TOOLCHAIN`` program ``PATH`` resolves (its
+      directory and, when that is a ``bin``, the tree above it), so the
+      interpreter the repository's tests run under is readable wherever it
+      was installed, a version manager's tree under the home directory
+      included. Other ``PATH`` directories under the home directory are not
+      granted;
+    * the real git the shim hands over to (its installation, as for a
+      toolchain program);
+    * the repository's git directory (the base branch's objects and refs), the
+      facts file and the brief.
+
+    Never the home directory, a parent of it, or a directory holding one of
+    the credential entries: such a path is dropped, whatever put it on
+    ``PATH``. Other repositories, tool state and logins under the home
+    directory are therefore out of reach, as is everything else there that is
+    not named. No package cache is granted: a test that needs one fails, and
+    the brief has the model say so."""
+    real_home = os.path.realpath(home)
+    secrets = [os.path.realpath(os.path.join(real_home, entry)) for entry in DENIED_READS]
+    secrets += [os.path.join(real_home, entry) for entry in DENIED_READS]
+
+    def grantable(candidate: str) -> bool:
+        if not os.path.isabs(candidate):
+            return False
+        real = os.path.realpath(candidate)
+        if _within(real_home, real) or any(ch in real for ch in '*?[]{}\\"\n\r'):
+            return False
+        return not any(_within(secret, real) or _within(real, secret) for secret in secrets)
+
+    found: list[str] = []
+
+    def grant(candidate: str, *, must_exist: bool = True) -> None:
+        if not candidate or not os.path.isabs(candidate):
+            return
+        real = os.path.realpath(candidate)
+        if must_exist and not os.path.exists(real):
+            return
+        if grantable(real) and real not in found:
+            found.append(real)
+
+    for root in SYSTEM_READ_ROOTS:
+        if os.path.isdir(root):
+            # As written: /etc is a link on macOS, and both names are used.
+            if root not in found:
+                found.append(root)
+    lane = _sibling("codex_app_server_client")
+    for root in lane.codex_readable_roots(cli):
+        grant(root, must_exist=False)
+    directories = [entry for entry in path.split(os.pathsep) if entry and os.path.isabs(entry)]
+    for entry in directories:
+        if os.path.isdir(entry) and not _within(os.path.realpath(entry), real_home):
+            grant(entry)
+    programs = [real_git] if real_git else []
+    for name in TOOLCHAIN:
+        for entry in directories:
+            program = os.path.join(entry, name)
+            if os.path.isfile(program) and os.access(program, os.X_OK):
+                programs.append(program)
+                break
+    for program in programs:
+        where = os.path.dirname(os.path.realpath(program))
+        grant(where)
+        if os.path.basename(where) == "bin":
+            grant(os.path.dirname(where))
+    for extra in (common_dir, facts, brief_path):
+        grant(extra, must_exist=False)
+    return found
 
 
 # ---------- the child's environment and PATH ----------
@@ -712,10 +850,14 @@ def prompt(brief_text: str, *, directory: str, pr: str, ref: str, block: str, fa
 
 # ---------- codex ----------
 
-def codex_model(environ: dict[str, str]) -> tuple[str, str | None]:
+def codex_model(environ: dict[str, str], home: str) -> tuple[str, str | None]:
     """The operator's configured codex model and effort (the lane ignores the
-    rest of that configuration), or the default."""
-    codex_home = environ.get("CODEX_HOME") or os.path.join(environ.get("HOME", ""), ".codex")
+    rest of that configuration), or the default. The configuration is looked
+    for at ``CODEX_HOME`` when that is an absolute path, else under the
+    checked home directory; never at a relative path."""
+    codex_home = environ.get("CODEX_HOME", "")
+    if not os.path.isabs(codex_home):
+        codex_home = os.path.join(home, ".codex")
     configured, effort = _sibling("council_lane_client").codex_user_model(codex_home)
     if configured and MODEL_PATTERN.fullmatch(configured):
         # The effort goes into a quoted -c value: only a plain word may.
@@ -724,15 +866,20 @@ def codex_model(environ: dict[str, str]) -> tuple[str, str | None]:
 
 
 def codex_overrides(lane: ModuleType, *, writable: list[str], denied: list[str],
-                    command_env: dict[str, str], protected: list[str] = ()) -> list[str]:
+                    command_env: dict[str, str], protected: list[str] = (),
+                    readable: list[str] = ()) -> list[str]:
     """The ``-c`` overrides the codex lane runs with: a fresh permission
-    profile (read everywhere but ``denied``, write only in ``writable`` and
-    not to the ``protected`` files inside it; a profile grants commands no
-    network unless it says so), commands that see
+    profile (nothing readable but the platform's minimal runtime paths,
+    ``readable`` and ``writable``; write only in ``writable`` and not to the
+    ``protected`` files inside it; ``denied`` unreadable whatever else is
+    granted; a profile grants commands no network unless it says so),
+    commands that see
     an allow-list of variables plus ``command_env``, no approval prompts, no
     project instruction files, and no hooks, plugins, apps or browser."""
     profile = lane.new_profile_name()
-    entries = {":root": "read"}
+    entries = {":root": "deny", ":minimal": "read"}
+    for path in readable:
+        entries[path] = "read"
     for path in writable:
         entries[path] = "write"
     for path in protected:
@@ -766,17 +913,19 @@ def codex_command(path: str, *, overrides: list[str], directory: str, chosen: st
 
 
 def codex_confined(path: str, overrides: list[str], *, cwd: str, inside: str,
-                   outside: str) -> bool:
+                   outside: str, env: dict[str, str]) -> bool:
     """Whether this codex enforces the permission profile: under the run's own
-    overrides ``codex sandbox`` (no model call) must write a probe inside the
-    private directory and fail to write one outside it."""
+    overrides and in the child's own scrubbed environment, ``codex sandbox``
+    (no model call) must write a probe inside the private directory and fail
+    to write one outside it."""
     base = [path, "sandbox"]
     for override in overrides:
         base += ["-c", override]
     try:
         for target in (inside, outside):
             subprocess.run([*base, "--", "/bin/sh", "-c", 'echo probe > "$1"', "sh", target],
-                           cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
+                           cwd=cwd, env=env, capture_output=True, stdin=subprocess.DEVNULL,
+                           timeout=30)
     except (OSError, subprocess.SubprocessError):
         return False
     return os.path.exists(inside) and not os.path.exists(outside)
@@ -1094,6 +1243,7 @@ def execute(environ: dict[str, str], result: dict[str, Any], out: TextIO, err: T
     so whatever stops this leaves an honest record."""
     kind = backend(environ)
     result["family"] = FAMILIES[kind]
+    home = home_dir(environ)
     directory, pr = adopt_dir(environ)
     ref, block = base_ref(environ), blocker(environ)
     facts = facts_file(environ)
@@ -1110,7 +1260,7 @@ def execute(environ: dict[str, str], result: dict[str, Any], out: TextIO, err: T
     try:
         return _run_model(environ, result, out, err, directory=directory, pr=pr,
                           path=path, text=text, limit_s=limit_s, git=git, git_dirs=git_dirs,
-                          who=who, root=root, objects=objects)
+                          who=who, root=root, objects=objects, home=home, facts=facts)
     finally:
         # Every way out of the run, a signal or an exception included, has
         # stopped the CLI by now (run_cli), so the branch is where it will
@@ -1126,7 +1276,7 @@ def execute(environ: dict[str, str], result: dict[str, Any], out: TextIO, err: T
 def _run_model(environ: dict[str, str], result: dict[str, Any], out: TextIO, err: TextIO, *,
                directory: str, pr: str, path: str, text: str, limit_s: float,
                git: str, git_dirs: dict[str, Any], who: tuple[str, str], root: str,
-               objects: str) -> int:
+               objects: str, home: str, facts: str) -> int:
     os.chmod(root, 0o700)
     shim_dir, private = os.path.join(root, "bin"), os.path.join(root, "work")
     tmp = os.path.join(private, "tmp")
@@ -1137,7 +1287,6 @@ def _run_model(environ: dict[str, str], result: dict[str, Any], out: TextIO, err
     protected = list(git_dirs["pointers"])
     common_objects = os.path.join(git_dirs["common_dir"], "objects")
     stores = {"objects": objects, "common_objects": common_objects}
-    denied = denied_reads(environ.get("HOME"))
     inside, outside = os.path.join(tmp, "probe-in"), os.path.join(root, "probe-out")
     final_file = os.path.join(root, "last-message.txt")
 
@@ -1147,13 +1296,18 @@ def _run_model(environ: dict[str, str], result: dict[str, Any], out: TextIO, err
         raise Refusal(f"{conflict} is administrator codex configuration that can "
                       "override the lane's permission profile", EXIT_ERROR)
     env = child_env(environ, shim_dir=shim_dir, who=who, tmp=tmp, **stores)
+    readable = readable_paths(home=home, path=env["PATH"], cli=path,
+                              common_dir=git_dirs["common_dir"], facts=facts,
+                              brief_path=environ.get("ADOPT_BRIEF", ""), real_git=git)
     overrides = codex_overrides(
-        lane, writable=writable, denied=denied, protected=protected,
+        lane, writable=writable, readable=readable, protected=protected,
+        denied=denied_reads(home, [*readable, *writable]),
         command_env={**git_env(who, tmp, objects, common_objects), "PATH": env["PATH"]})
-    if not codex_confined(path, overrides, cwd=directory, inside=inside, outside=outside):
+    if not codex_confined(path, overrides, cwd=directory, inside=inside, outside=outside,
+                          env=env):
         raise Refusal("this codex does not enforce the lane's permission profile "
                       "(codex sandbox probe)", EXIT_ERROR)
-    chosen, effort = codex_model(environ)
+    chosen, effort = codex_model(environ, home)
     cmd = codex_command(path, overrides=overrides, directory=directory, chosen=chosen,
                         effort=effort, last_message=final_file)
     Path(inside).unlink(missing_ok=True)
