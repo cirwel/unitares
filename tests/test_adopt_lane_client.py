@@ -1330,8 +1330,12 @@ def test_only_processes_that_appeared_during_the_run_qualify(monkeypatch):
     monkeypatch.setattr(client, "_processes", lambda: table)
     monkeypatch.setattr(client.os, "getsid", lambda pid: 99)
     assert client.survivors(1, "/run/work", "/run/repo", before={11, 14}) == [12, 15]
-    # Without a snapshot nothing is judged by where it runs.
-    assert client.survivors(1, "/run/work", "/run/repo", before=None) == [14]
+    # Without a snapshot nothing can be told from an older process by its
+    # command line, executable or working directory: only the CLI's own
+    # session is the run's.
+    assert client.survivors(1, "/run/work", "/run/repo", before=None) == []
+    monkeypatch.setattr(client.os, "getsid", lambda pid: 1 if pid == 13 else 99)
+    assert client.survivors(1, "/run/work", "/run/repo", before=None) == [13]
 
 
 def test_a_failing_sweep_changes_nothing(lane, monkeypatch):

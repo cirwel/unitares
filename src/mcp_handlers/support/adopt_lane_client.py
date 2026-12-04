@@ -946,8 +946,8 @@ def survivors(session: int, root: str, directory: str, before: set[int] | None) 
     make it the run's. Of the rest: any in the CLI's session, any whose
     command line names the run's private directory, and any whose executable
     or working directory is inside the repository or the private directory.
-    Without a snapshot (``before`` is None) the last rule is not applied,
-    since it alone could match something older than the run."""
+    Without a snapshot (``before`` is None) only the first rule applies:
+    the others could match something older than the run."""
     spare = {os.getpid(), os.getppid(), *(before or ())}
     found = []
     for process in _processes():
@@ -958,10 +958,10 @@ def survivors(session: int, root: str, directory: str, before: set[int] | None) 
             ours = os.getsid(pid) == session
         except OSError:
             ours = False
-        ours = ours or root in process["text"]
         if not ours and before is not None:
-            ours = any(_inside(process[key], place) for key in ("exe", "cwd")
-                       for place in (directory, root))
+            ours = root in process["text"] or any(
+                _inside(process[key], place) for key in ("exe", "cwd")
+                for place in (directory, root))
         if ours:
             found.append(pid)
     return found
