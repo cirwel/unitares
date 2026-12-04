@@ -100,15 +100,20 @@ and carries no free text:
    - The run directory and the mirror may not sit under a denied directory
      (see *What a run can write and read*).
    - There must be no administrator codex configuration, and `codex sandbox`
-     under the run's own overrides must fail to write outside what the run
-     may write.
+     under the run's own overrides must pass four probes: write a file inside
+     `repo/`; fail to write one in the run directory, outside the write set;
+     fail to read a canary the client makes for the purpose in the state
+     directory, which no grant covers; and read `facts.json`. Any other
+     outcome is a refusal, and the probe's files are removed either way.
 2. **Builds the prompt:** the brief, then the repository, the branch, the
    base ref, the blocker and the facts file's path. Nothing else.
 3. **Builds the child environment** from an allowlist
    (`claude_cli_client.ENV_ALLOWLIST`), less anything named like a
    credential: the orchestrator's bearer, `GH_*`, `GITHUB_*` and GitHub App
    variables, provider API keys, `SSH_AUTH_SOCK`, `XDG_RUNTIME_DIR`, and any
-   name holding `TOKEN`, `SECRET`, `KEY` and the like. Git gets
+   name holding `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `KEY`
+   or `BEARER`, in either case (the only names with `KEY` that pass are the
+   numbered `GIT_CONFIG_KEY_<n>` the client sets itself). Git gets
    `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`,
    `GIT_TERMINAL_PROMPT=0` and, through `GIT_CONFIG_COUNT`, a fixed
    configuration with no gc, maintenance, commit graph, reverse index or

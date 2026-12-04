@@ -27,9 +27,12 @@ CLIENT = Path(client.__file__).resolve()
 BRIEF = "Finish the pull request.\n"
 
 # The stand-in for codex. It steers itself by behavior.json beside it and
-# leaves what it was given in report.json. ``sandbox`` is the client's probe
-# and its bundle command: both are logged, and run as given (the stand-in
-# confines nothing; it refuses the probe that must fail). ``exec`` is the
+# leaves what it was given in report.json. ``sandbox`` is the client's probes
+# and its bundle command: all are logged. The stand-in confines nothing
+# itself, so it plays the profile for the probes: a write is refused unless
+# it is in repo/, and a read of the client's canary is refused (``confines``
+# false lets everything through; ``reads`` "open" lets every read through, a
+# sandbox that restricts writes only). ``exec`` is the
 # model: it reads the prompt on standard input and writes its final message
 # where --output-last-message says.
 STUB = """
@@ -61,8 +64,14 @@ if args[:1] == ["sandbox"]:
             sys.exit(0)
         if behavior.get("bundle") == "slow":
             time.sleep(30)
-    elif behavior.get("confines", True) and "probe-out" in cmd[-1]:
-        sys.exit(1)
+    elif behavior.get("confines", True):
+        target = cmd[-1]
+        writing = cmd[0] == "/bin/sh"
+        if writing and "/repo/" not in target:
+            sys.exit(1)
+        if (not writing and os.path.basename(target).startswith("probe-")
+                and behavior.get("reads") != "open"):
+            sys.exit(1)
     sys.exit(subprocess.run(cmd).returncode)
 
 report = {"argv": args, "env": dict(os.environ), "cwd": os.getcwd(), "stdin": sys.stdin.read()}
@@ -626,6 +635,66 @@ def test_a_codex_that_does_not_confine_is_refused_before_the_model_runs(lane):
     assert not lane.started() and lane.head() == lane.start
 
 
+def test_the_probe_checks_writes_and_reads_both_ways_and_leaves_nothing(lane):
+    lane.behave(final="ADOPT_RESULT: stopped attempts=0: nothing")
+    code, result, _ = lane.run()
+    assert (code, result["status"]) == (0, "stopped")
+    write_in, write_out, read_canary, read_facts = [entry["cmd"] for entry in lane.sandboxed()]
+    # A write that must succeed, inside the repository.
+    assert write_in[0] == "/bin/sh" and write_in[-1].startswith(str(lane.repo / ".git") + "/")
+    # A write that must fail: outside the write set, and under neither the
+    # working directory nor TMPDIR.
+    env = lane.report()["env"]
+    assert write_out[0] == "/bin/sh" and os.path.dirname(write_out[-1]) == str(lane.run_dir)
+    assert not write_out[-1].startswith((str(lane.repo), env["TMPDIR"]))
+    # A read that must fail: a canary of the client's own, in the state
+    # directory, outside the run directory.
+    assert read_canary[0] == "/bin/cat" and os.path.dirname(read_canary[-1]) == str(lane.state)
+    assert os.path.basename(read_canary[-1]).startswith("probe-")
+    # A read that must succeed.
+    assert read_facts == ["/bin/cat", str(lane.facts)]
+    # Nothing of the probe is left anywhere.
+    for path in (write_in[-1], write_out[-1], read_canary[-1]):
+        assert not os.path.exists(path), path
+    assert not list(lane.state.glob("probe-*")) and not list(lane.run_dir.glob("probe-*"))
+    assert _sh("git", "status", "--porcelain", cwd=lane.repo) == ""
+
+
+def test_a_sandbox_that_restricts_writes_but_not_reads_is_refused(lane):
+    lane.behave(reads="open", final=FIXED, commit=True)
+    code, result, _ = lane.run()
+    assert code == client.EXIT_BAD_INPUT and result["status"] == "error"
+    assert "does not enforce" in result["reason"] and "read" in result["reason"]
+    assert not lane.started() and lane.head() == lane.start
+    assert not list(lane.state.glob("probe-*")) and not list(lane.run_dir.glob("probe-*"))
+
+
+def test_a_sandbox_that_cannot_write_the_repository_or_read_the_facts_is_refused(lane, monkeypatch):
+    real_run = subprocess.run
+
+    def no_repo_writes(args, *rest, **kwargs):
+        if "sandbox" in args[:2] and args[-1].startswith(str(lane.repo)):
+            return subprocess.CompletedProcess(args, 1, b"", b"")
+        return real_run(args, *rest, **kwargs)
+
+    monkeypatch.setattr(client.subprocess, "run", no_repo_writes)
+    code, result, _ = lane.run()
+    assert code == client.EXIT_BAD_INPUT and "write" in result["reason"]
+    monkeypatch.undo()
+    _stand_ins(lane, monkeypatch)
+    lane.again()
+
+    def no_facts(args, *rest, **kwargs):
+        if "sandbox" in args[:2] and args[-1] == str(lane.facts):
+            return subprocess.CompletedProcess(args, 1, b"", b"")
+        return real_run(args, *rest, **kwargs)
+
+    monkeypatch.setattr(client.subprocess, "run", no_facts)
+    code, result, _ = lane.run()
+    assert code == client.EXIT_BAD_INPUT and "facts" in result["reason"]
+    assert not lane.started()
+
+
 def test_administrator_codex_configuration_refuses_the_lane(lane, monkeypatch):
     monkeypatch.setattr(client._sibling("codex_app_server_client"), "admin_config_conflict",
                         lambda paths=None: "/etc/codex/managed_config.toml")
@@ -640,7 +709,7 @@ def test_the_confinement_probe_runs_with_the_childs_scrubbed_environment(lane, m
     lane.behave(final="ADOPT_RESULT: stopped attempts=0: nothing")
     lane.run()
     probes = lane.sandboxed()
-    assert len(probes) == 2 and all(probe["cwd"] == str(lane.repo) for probe in probes)
+    assert len(probes) == 4 and all(probe["cwd"] == str(lane.repo) for probe in probes)
     for probe in probes:
         assert probe["env"] == lane.report()["env"]
         assert "from-the-process" not in probe["env"].values()
@@ -855,8 +924,20 @@ def test_scrub_removes_credentials_and_github_paths():
         "GOOGLE_APPLICATION_CREDENTIALS": "x", "SSH_AUTH_SOCK": "x", "GIT_ASKPASS": "x",
         "GIT_SSH_COMMAND": "x", "LEASE_PLANE_BEARER_TOKEN": "x", "SOME_SERVICE_SECRET": "x",
         "db_password": "x", "gh_token": "x", "XDG_RUNTIME_DIR": "/run/user/501",
+        # Anything named like a key, whatever kind.
+        "SIGNING_KEY": "x", "SSH_KEY_PATH": "x", "DEPLOY_KEYFILE": "x", "license_key": "x",
+        "GIT_CONFIG_KEY_PATH": "x",
     }
     assert client.scrub(env) == {"PATH": "/bin", "HOME": "/h", "LANG": "C", "TMPDIR": "/t"}
+    # The one exception is by exact shape: the numbered names the client's
+    # own fixed git configuration travels in.
+    assert not client.env_denied("GIT_CONFIG_KEY_0") and not client.env_denied("GIT_CONFIG_KEY_17")
+    for name in ("GIT_CONFIG_KEY_", "GIT_CONFIG_KEY_X", "GIT_CONFIG_KEY_0_TOKEN",
+                 "XGIT_CONFIG_KEY_0", "git_config_key_0x"):
+        assert client.env_denied(name), name
+    doc = (CLIENT.parents[3] / "docs" / "operations" / "agent-orchestrator-adopt-lane.md").read_text()
+    for mark in client.DENIED_ENV_MARKS:
+        assert f"`{mark}`" in doc, mark
 
 
 def test_the_child_sees_no_credential_and_gits_own_configuration_only(lane):

@@ -34,7 +34,7 @@ What the client does:
   the mirror's ``objects``, the facts file and the shims; nothing under the
   home directory but those; no network for commands. A tool installed under
   the home directory is not there for the run. It refuses to start unless ``codex sandbox`` shows
-  the profile is enforced.
+  the profile is enforced, for writes and for reads.
 * **Strips the environment** to an allowlist, less anything
   credential-shaped, and gives git a fixed configuration: its own repository
   configuration only, no prompts, no gc, maintenance or commit graph.
@@ -75,6 +75,7 @@ import math
 import os
 import pwd
 import re
+import secrets
 import signal
 import stat
 import subprocess
@@ -162,8 +163,10 @@ DENIED_ENV_PREFIXES = (
     "GH_", "GITHUB_", "UNITARES_GITHUB", "GITHUB_APP", "ANTHROPIC_", "OPENAI_", "GEMINI_",
     "GOOGLE_", "CLAUDE_CODE_USE_", "AWS_", "HF_", "UNITARES_",
 )
-DENIED_ENV_MARKS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "API_KEY",
-                    "PRIVATE_KEY", "BEARER")
+DENIED_ENV_MARKS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "KEY", "BEARER")
+#: The one exception to ``KEY``: the numbered names the client's own fixed git
+#: configuration travels in (``git_config_env``).
+ALLOWED_ENV_NAMES = re.compile(r"GIT_CONFIG_KEY_[0-9]+")
 
 #: The whole of what a run may read outside its own directory and the
 #: mirror's objects, fixed: the system's programs and libraries (``/usr``,
@@ -614,6 +617,8 @@ def require_reachable(needed: dict[str, str], denied: list[str]) -> None:
 
 def env_denied(name: str) -> bool:
     upper = name.upper()
+    if ALLOWED_ENV_NAMES.fullmatch(name):
+        return False
     return (upper in DENIED_ENV_NAMES or upper.startswith(DENIED_ENV_PREFIXES)
             or any(mark in upper for mark in DENIED_ENV_MARKS))
 
@@ -728,23 +733,54 @@ def codex_command(path: str, *, overrides: list[str], directory: str, chosen: st
             "--output-last-message", last_message, "-"]
 
 
-def codex_confined(path: str, overrides: list[str], *, cwd: str, inside: str,
-                   outside: str, env: dict[str, str]) -> bool:
-    """Whether this codex enforces the permission profile: under the run's own
-    overrides and in the child's own scrubbed environment, ``codex sandbox``
-    (no model call) must write a probe inside the private directory and fail
-    to write one outside it."""
+def codex_confined(path: str, overrides: list[str], *, env: dict[str, str], repo: str,
+                   run: str, state: str, facts: str) -> str:
+    """Whether this codex enforces the permission profile, both ways, for
+    writes and for reads; "" when it does, else what failed. Under the run's
+    own overrides and in the child's own scrubbed environment, ``codex
+    sandbox`` (no model call) must: write a file inside ``repo/``; fail to
+    write one in the run directory (outside the write set, and under neither
+    the working directory nor ``TMPDIR``); fail to read a canary this makes
+    in the state directory, which no grant covers; and read the facts file.
+    Nothing of the probe is left behind."""
+    token = secrets.token_hex(16)
+    inside = os.path.join(repo, ".git", f"probe-{token[:12]}")
+    outside = os.path.join(run, f"probe-out-{token[:12]}")
+    canary = os.path.join(state, f"probe-{token[:12]}")
     base = [path, "sandbox"]
     for override in overrides:
         base += ["-c", override]
+
+    def sandboxed(*cmd: str) -> subprocess.CompletedProcess:
+        return subprocess.run([*base, "--", *cmd], cwd=repo, env=env, capture_output=True,
+                              stdin=subprocess.DEVNULL, timeout=30)
+
     try:
-        for target in (inside, outside):
-            subprocess.run([*base, "--", "/bin/sh", "-c", 'echo probe > "$1"', "sh", target],
-                           cwd=cwd, env=env, capture_output=True, stdin=subprocess.DEVNULL,
-                           timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return os.path.exists(inside) and not os.path.exists(outside)
+        fd = os.open(canary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(token)
+        write = ("/bin/sh", "-c", 'echo probe > "$1"', "sh")
+        sandboxed(*write, inside)
+        sandboxed(*write, outside)
+        secret = sandboxed("/bin/cat", canary)
+        needed = sandboxed("/bin/cat", facts)
+        if not os.path.exists(inside):
+            return "it cannot write in repo/"
+        if os.path.lexists(outside):
+            return "it can write outside the run's write set"
+        if secret.returncode == 0 or token.encode() in secret.stdout + secret.stderr:
+            return "it can read a file no grant covers"
+        if needed.returncode != 0:
+            return "it cannot read the facts file"
+        return ""
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"the probe could not run ({type(exc).__name__})"
+    finally:
+        for leftover in (inside, outside, canary):
+            try:
+                os.unlink(leftover)
+            except OSError:
+                pass
 
 
 # ---------- the result ----------
@@ -1124,9 +1160,8 @@ def execute(environ: dict[str, str], result: dict[str, Any], run: str, state: st
     tmp = os.path.join(private, "tmp")
     os.mkdir(tmp, 0o700)
     write_shims(shim_dir, git, python)
-    # The shim directory is readable and not writable: the probe that must
-    # fail and codex's own final message go there.
-    inside, outside = os.path.join(tmp, "probe-in"), os.path.join(shim_dir, "probe-out")
+    # The shim directory is readable and not writable: codex's own final
+    # message goes there.
     final_file = os.path.join(shim_dir, "last-message.txt")
 
     lane = _sibling("codex_app_server_client")
@@ -1146,13 +1181,14 @@ def execute(environ: dict[str, str], result: dict[str, Any], run: str, state: st
     overrides = codex_overrides(
         lane, writable=writable, readable=readable, denied=denied,
         command_env={**git_env(who, tmp), "PATH": env["PATH"]})
-    if not codex_confined(path, overrides, cwd=repo, inside=inside, outside=outside, env=env):
+    unconfined = codex_confined(path, overrides, env=env, repo=repo, run=run, state=state,
+                                facts=facts)
+    if unconfined:
         raise Refusal("this codex does not enforce the lane's permission profile "
-                      "(codex sandbox probe)")
+                      f"(codex sandbox probe: {unconfined})")
     chosen, effort = codex_model(codex)
     cmd = codex_command(path, overrides=overrides, directory=repo, chosen=chosen,
                         effort=effort, last_message=final_file)
-    Path(inside).unlink(missing_ok=True)
     result["model"] = chosen
 
     ran = run_cli(cmd, cwd=repo, env=env, stdin_text=text, limit_s=limit_s,
