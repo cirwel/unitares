@@ -1,0 +1,220 @@
+# The agent orchestrator's PR adoption lane (`adopt.codex`, `adopt.agy`)
+
+An adoption finishes another agent's stuck pull request. A pull request that
+was approved for the merge queue and then stalled (its base moved, it
+conflicts, or a required check fails) is handed to a model that merges the
+base, fixes that one blocker and commits, in a worktree prepared for it. The
+lane exists so that such a pull request does not wait for its author's session
+to return.
+
+The work is split in two, and this repository holds only one half:
+
+- **The dispatcher and broker** live in the fleet's operations repository,
+  not here. The dispatcher picks the pull request, prepares the worktree and
+  the facts file, and asks the orchestrator for a run. The broker reads the
+  result afterwards and decides, by deterministic rules of its own, whether
+  the commits are pushed. It holds the only write path to GitHub.
+- **The adopt lane** is here: two launch profiles of the agent orchestrator,
+  the client they run (`src/mcp_handlers/support/adopt_lane_client.py`) and
+  the fixed brief the model is given (`docs/operations/adopt-lane-brief.md`).
+  It runs the model with no credentials and local git only.
+
+**The broker is the control.** Everything this lane does to keep the model in
+bounds is defence in depth in front of it. Whether anything reaches GitHub is
+decided by the broker's rules (the branch only moved forward, the change is
+small, no reserved path was touched, the pull request is still approved and
+unchanged upstream), not by the model behaving or by the guardrails below
+holding.
+
+**The lane is unused until the fleet dispatcher is enabled.** The profiles
+are not generated unless the two settings under *Operating it* are given, and
+nothing in this repository starts an adoption.
+
+## What the profile fixes
+
+| Setting | Source | Meaning |
+|---|---|---|
+| `ADOPT_BACKEND` | the profile's name | `codex` or `agy`. There is no `adopt.claude`. |
+| `ADOPT_CLI` | the CLI the generator found (`UNITARES_CODEX_CLI`, `UNITARES_ANTIGRAVITY_CLI` overrides) | the CLI run, by its symlink path |
+| `ADOPT_ROOT` | `--adopt-root` (`AGENT_ORCHESTRATOR_PROFILES_ADOPT_ROOT`) | the directory adoption worktrees sit directly under; never `/`, the home directory or a parent of it |
+| `ADOPT_STATE_DIR` | `--adopt-state-dir` (`AGENT_ORCHESTRATOR_PROFILES_ADOPT_STATE_DIR`) | the dispatcher's state directory; each run's facts and result files sit under its `runs/` |
+| `ADOPT_BRIEF` | fixed: `docs/operations/adopt-lane-brief.md` in the deployment tree | the brief, read when the run starts; refused if group- or world-writable |
+| `max_runtime_ms` | fixed, 1 800 000 | the orchestrator kills the whole process tree at thirty minutes; the client stops the CLI at 1 700 s so its result file is written first |
+| `max_concurrent` / `max_per_hour` | fixed, 1 / 4 | one adoption at a time |
+| `lineage` | `none` | the request carries none |
+
+Both profiles are omitted without the two settings. One without the other,
+or a root that is named but missing, is an error from the generator, not a
+silent omission: the doctor's `orchestrator_profiles` check replays the
+recorded inputs, and a lane that silently disappeared would read as current.
+
+A request fills five variables, each checked against a pattern by the
+orchestrator and again by the client, and carries no free text:
+
+| Variable | Accepted |
+|---|---|
+| `ADOPT_DIR` | `<ADOPT_ROOT>/<name>` where the name matches `[a-z0-9._-]+-adopt-[0-9]+` |
+| `ADOPT_BASE_REF` | `origin/[A-Za-z0-9._/-]+` |
+| `ADOPT_BLOCKER` | `conflict`, `behind` or `failing_check` |
+| `ADOPT_FACTS_FILE` | a path under `<ADOPT_STATE_DIR>/runs/` whose segments hold only `A-Z a-z 0-9 . _ @ # + = : , -` and never start with a dot |
+| `ADOPT_RESULT_FILE` | the same |
+
+## What the client does
+
+`src/mcp_handlers/support/adopt_lane_client.py`, run with `python -I`:
+
+1. Validates the variables again, and then against the disk: `ADOPT_DIR`
+   must still be that path once symlinks are resolved, be the top level of a
+   git worktree on the branch `adopt/<pr>` (the number in its name) with a
+   clean tree, and `ADOPT_BASE_REF` must be a fetched remote-tracking branch.
+   The facts file must exist; the result file's directory must exist. It
+   records the branch head as `start_head`.
+2. Builds the prompt: the brief, then the validated worktree, branch, base
+   ref, blocker and facts-file path. Nothing else. The facts file's CI log
+   tails are untrusted text; the brief tells the model to read them as data.
+3. Builds the child environment from an allowlist
+   (`claude_cli_client.ENV_ALLOWLIST`), then removes anything named like a
+   credential: the orchestrator's bearer, `GH_*`, `GITHUB_*` and GitHub App
+   variables, provider API keys, `SSH_AUTH_SOCK`, and any name holding
+   `TOKEN`, `SECRET`, `KEY` and the like. Git gets `GIT_CONFIG_GLOBAL=/dev/null`,
+   `GIT_CONFIG_NOSYSTEM=1` and `GIT_TERMINAL_PROMPT=0` (no credential helper,
+   alias or hook path from the operator's configuration, and no prompt), and
+   commits as the name and address the operator's git configuration holds.
+4. Puts a private shim directory first on `PATH`: `gh` and `unitares-github`
+   exit 3 ("the broker publishes"); `git` refuses `push`, `send-pack`,
+   `http-push` and any alias, and hands every other subcommand to the real
+   `git`.
+5. Confines writes, and checks the confinement before the model starts:
+   - **codex** runs as `codex exec --ignore-user-config --ephemeral --json
+     --color never -c <overrides> --model <model> -C <ADOPT_DIR>
+     --output-last-message <file> -` with the prompt on standard input. The
+     overrides select a fresh permission profile (reads everywhere except
+     `~/.ssh`, `~/.gnupg`, `~/.netrc`, `~/.git-credentials`, `~/.config/gh`,
+     `~/.config/unitares` and `~/.aws`; writes only in the worktree, its own
+     git directory, the repository's object store, the `adopt/` branch
+     namespace and its reflogs, and a private temporary directory; no network
+     for the commands it runs), `approval_policy="never"`,
+     `project_doc_max_bytes=0`, an allow-list of variables for commands, and
+     hooks, plugins, apps and browser off. The model is the one the operator's
+     codex configuration names, else `gpt-6.1-sol`. The client refuses to
+     start if administrator codex configuration exists or if `codex sandbox`
+     under the same overrides can write outside the private directory.
+   - **agy** has no such profile, so it runs under a macOS seatbelt profile:
+     `sandbox-exec -f <profile> agy -p <prompt> --output-format json
+     --dangerously-skip-permissions --disable-slash-commands --model
+     gemini-4-neon-high`, with an isolated home holding only a link to the
+     login keychain (as the other agy lanes run). The seatbelt profile denies
+     every write outside the same set, plus that home and the keychain, and
+     denies reads of the same credential directories. agy's own `--sandbox`
+     is not used: a sandbox cannot be nested inside another. The lane refuses
+     to run where `sandbox-exec` is missing or does not confine.
+6. Stops the CLI at its own deadline (1 700 s), then writes
+   `ADOPT_RESULT_FILE` atomically.
+
+## The result file
+
+```json
+{"schema": "cirwel.pr_adopt_result.v1",
+ "status": "fixed | no_change_needed | stopped | error | rate_limited",
+ "reason": "one line, at most 300 characters",
+ "attempts": 0,
+ "model": "the model id run",
+ "family": "openai | google",
+ "start_head": "sha at launch",
+ "end_head": "sha of adopt/<pr> at exit"}
+```
+
+The client writes it, never the model, and the model cannot: the file is
+outside what a run may write. `start_head` and `end_head` come from
+`git rev-parse`. `status` comes from the `ADOPT_RESULT:` line the brief asks
+the model to print last, with these corrections:
+
+- no such line in the final message: `error`;
+- `fixed`, but the branch head did not move, the tree is dirty or the
+  worktree left its branch: `error`;
+- the client's deadline: `error`;
+- the CLI failed within 30 seconds with a usage-limit or quota message:
+  `rate_limited`;
+- a refused request, a failed confinement check or an exception in the
+  client: `error`, with the reason.
+
+It is written on every exit path the client survives, SIGTERM included. Two
+cases leave no file, and the broker reads a missing file as `error`: a
+request whose `ADOPT_RESULT_FILE` itself fails validation (there is nowhere
+checked to write), and a stop through the orchestrator
+(`DELETE /v1/executions/:id` or its own `max_runtime_ms`), which is a SIGKILL
+of the whole tree.
+
+Exit statuses: 0 when the model reported a result, 1 for `error`, 2 for a
+refused request, 75 for `rate_limited`, 124 at the deadline, 127 for a
+missing CLI.
+
+## What this does not bound
+
+- The shims are guardrails, not a boundary: a command can call the real
+  `git` by its path. What stops a push is that the child holds no credential
+  (and, for codex, that its commands have no network).
+- agy's commands keep network access. A process running as the operator's
+  user can also reach a login held in the system keychain.
+- agy runs in the worktree, so it loads the pull request's own `.agents/`
+  configuration and instruction files. codex ignores project instruction
+  files but still sees the repository's skills. The pull request's content is
+  therefore able to steer its adopter; the broker's rules, not the brief, are
+  what bound the outcome.
+- Reads are open apart from the credential directories listed above.
+- codex's commands have no network, so a test that needs a database or
+  another local service fails under `adopt.codex`; the brief tells the model
+  to say so and stop.
+
+## Operating it
+
+The profiles file is written by `scripts/ops/orchestrator-profiles.py`, which
+the orchestrator's `elixir/agent_orchestrator/scripts/start.sh` runs before
+boot when `AGENT_ORCHESTRATOR_PROFILES_GENERATE=1`. To add the adoption
+lanes, set these beside the existing profile settings and restart the
+orchestrator the usual way:
+
+```sh
+AGENT_ORCHESTRATOR_PROFILES_FILE=...            # already required for any profile
+AGENT_ORCHESTRATOR_PROFILES_GENERATE=1
+AGENT_ORCHESTRATOR_PROFILES_ADOPT_ROOT=/path/to/worktrees
+AGENT_ORCHESTRATOR_PROFILES_ADOPT_STATE_DIR=/path/to/state/pr-adopt
+```
+
+The same thing by hand, from the deployment tree (never a worktree agents
+edit), keeping every option the file was last generated with:
+
+```sh
+python3 -I scripts/ops/orchestrator-profiles.py --out "$AGENT_ORCHESTRATOR_PROFILES_FILE" \
+  ...existing options... \
+  --adopt-root /path/to/worktrees --adopt-state-dir /path/to/state/pr-adopt
+```
+
+Each write records its inputs beside the file (`<file>.inputs.json`), the
+orchestrator re-reads the file when its digest changes, and
+`python3 -I scripts/ops/orchestrator-profiles.py --replay <file>.inputs.json
+--check` reports whether the file is current (the doctor's
+`orchestrator_profiles` check). The orchestrator regenerates the file every
+minute from the recorded inputs and refuses profile spawns while it is stale.
+
+A run is started by the dispatcher, with an idempotency key naming the pull
+request and its head:
+
+```sh
+curl -s -X POST http://127.0.0.1:8789/v1/agents \
+  -H "Authorization: Bearer $AGENT_ORCHESTRATOR_BEARER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: adopt:<owner>/<repo>#<pr>@<head sha>" \
+  -d '{"profile": "adopt.codex",
+       "vars": {"ADOPT_DIR": "/path/to/worktrees/<repo>-adopt-<pr>",
+                "ADOPT_BASE_REF": "origin/<base>",
+                "ADOPT_BLOCKER": "behind",
+                "ADOPT_FACTS_FILE": "/path/to/state/pr-adopt/runs/<run>/facts.json",
+                "ADOPT_RESULT_FILE": "/path/to/state/pr-adopt/runs/<run>/result.json"},
+       "max_runtime_ms": 1800000}'
+```
+
+The orchestrator's bearer is held by the dispatcher and never reaches the
+child. `POST /v1/executions/:id/await` clamps its timeout to 120 s and a
+finished result is retained for five minutes, so a run is followed by
+`GET /v1/executions` (live ids) and the result file, not by awaiting.

@@ -89,6 +89,15 @@ if [[ "${AGENT_ORCHESTRATOR_PROFILES_GENERATE:-}" == "1" && -n "${AGENT_ORCHESTR
     if [[ -n "${AGENT_ORCHESTRATOR_PROFILES_BUILD_MCP_CONFIG:-}" ]]; then
         profile_args+=(--build-mcp-config "$AGENT_ORCHESTRATOR_PROFILES_BUILD_MCP_CONFIG")
     fi
+    # The PR adoption lanes (adopt.codex, adopt.agy): the directory adoption
+    # worktrees sit under and the dispatcher's state directory; omitted
+    # without both.
+    if [[ -n "${AGENT_ORCHESTRATOR_PROFILES_ADOPT_ROOT:-}" ]]; then
+        profile_args+=(--adopt-root "$AGENT_ORCHESTRATOR_PROFILES_ADOPT_ROOT")
+    fi
+    if [[ -n "${AGENT_ORCHESTRATOR_PROFILES_ADOPT_STATE_DIR:-}" ]]; then
+        profile_args+=(--adopt-state-dir "$AGENT_ORCHESTRATOR_PROFILES_ADOPT_STATE_DIR")
+    fi
     if [[ -z "$PROFILES_PYTHON" ]] || ! env -i PATH="$PATH" "$PROFILES_PYTHON" -I \
             "$REPO_ROOT/scripts/ops/orchestrator-profiles.py" "${profile_args[@]}" >&2; then
         echo "[agent-orchestrator] warning: launch profiles not regenerated; the last good file, if any, stays in force" >&2

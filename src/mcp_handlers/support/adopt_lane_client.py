@@ -1,0 +1,946 @@
+"""PR adoption lane, for the ``adopt.codex`` and ``adopt.agy`` launch profiles.
+
+An adoption finishes another agent's stuck pull request: a dispatcher outside
+this repository prepares a worktree on a local branch ``adopt/<pr>`` at the
+pull request's head, asks the orchestrator for a run, and afterwards decides,
+with deterministic rules of its own, whether what the run committed is pushed.
+This client is the run. It holds no credentials and publishes nothing; the
+dispatcher's broker is the control that decides what reaches GitHub, and
+everything here is defence in depth in front of it.
+
+Each lane is a launch profile (``scripts/ops/orchestrator-profiles.py``) that
+runs this client with the interpreter in isolated mode (``python -I``). The
+profile fixes the backend, the CLI, the brief, the directory adoption
+worktrees sit under and the dispatcher's state directory. The caller fills
+five variables and no free text: ``ADOPT_DIR``, ``ADOPT_BASE_REF``,
+``ADOPT_BLOCKER``, ``ADOPT_FACTS_FILE`` and ``ADOPT_RESULT_FILE``. The
+orchestrator checks them against the profile's patterns; the client checks
+them again and then against the disk.
+
+What the client does:
+
+* **Refuses anything but a prepared worktree.** ``ADOPT_DIR`` must be the
+  top level of a git worktree directly under the profile's root, named
+  ``<repo>-adopt-<pr>``, on the branch ``adopt/<pr>``, with a clean tree, and
+  ``ADOPT_BASE_REF`` must name an existing remote-tracking commit.
+* **Gives the model only the fixed brief.** The brief
+  (``docs/operations/adopt-lane-brief.md`` in the deployment tree) is followed
+  by the validated variable values and the path of the facts file. No caller
+  text reaches the model as instructions; the facts file's CI log tails are
+  untrusted data the brief says to read as such.
+* **Confines writes.** codex runs under a permission profile of its own
+  (reads everywhere but a short list of credential directories, writes only in
+  the worktree, the parts of the repository's git directory a commit on this
+  branch needs, and a private temporary directory, no network for the
+  commands it runs), and the client refuses to start unless ``codex sandbox``
+  shows the profile is enforced. agy has no such profile, so it runs under a
+  macOS seatbelt profile (``sandbox-exec``) with the same write set plus its
+  isolated home, and the lane refuses to run where that is unavailable.
+* **Strips the environment.** The child gets an allowlist
+  (``claude_cli_client.ENV_ALLOWLIST``), and a deny pass over it removes the
+  orchestrator's bearer, GitHub and GitHub App variables and anything named
+  like a token, key or secret. Git reads only the repository's own
+  configuration, never prompts, and commits as the identity the operator's
+  git configuration names.
+* **Refuses publishing.** A shim directory first on ``PATH`` refuses ``gh``
+  and the GitHub App runner outright, and a ``git`` shim refuses ``push``
+  (with ``send-pack`` and ``http-push``, and any alias, which could hide one)
+  before handing every other subcommand to the real ``git``.
+* **Writes the result itself.** ``ADOPT_RESULT_FILE`` is written atomically
+  on every exit path the client survives (refusals, exceptions, the client's
+  own deadline, SIGTERM). ``start_head`` and ``end_head`` come from
+  ``git rev-parse``; ``status`` comes from the ``ADOPT_RESULT:`` line the
+  brief asks the model to print last, and is ``error`` when the line is
+  missing, when the model said ``fixed`` but the branch did not move or the
+  tree is dirty, and at the deadline. A CLI that fails within
+  ``RATE_LIMIT_WINDOW_S`` seconds with a quota message is ``rate_limited``.
+  An orchestrator stop is a SIGKILL of the whole tree and leaves no result;
+  the broker reads a missing file as ``error``.
+
+**What this does not bound.** The shims are guardrails against a model going
+off-script, not a boundary: a command can call the real ``git`` by its path.
+agy's commands keep network access, and its working directory is the
+worktree, so it loads the pull request's own ``.agents`` configuration and
+instruction files; codex ignores project instruction files
+(``project_doc_max_bytes=0``) but still sees the repository's skills. Reads
+are open apart from the credential directories listed in ``DENIED_READS``.
+None of this is what keeps a bad change off GitHub: the broker's rules are.
+
+Exit statuses: 0 when the model reported a result, 1 for a run that ended in
+``error``, 2 for a refused request, 75 for ``rate_limited``, 124 at the
+client's deadline, 127 for a missing CLI. Stdlib only.
+"""
+
+from __future__ import annotations
+
+import collections
+import importlib.util
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from types import ModuleType
+from typing import Any, TextIO
+
+RESULT_SCHEMA = "cirwel.pr_adopt_result.v1"
+STATUSES = ("fixed", "no_change_needed", "stopped", "error", "rate_limited")
+BLOCKERS = ("conflict", "behind", "failing_check")
+#: Backend -> the model family its default model belongs to.
+FAMILIES = {"codex": "openai", "agy": "google"}
+
+#: The profile's patterns (scripts/ops/orchestrator-profiles.py; a test holds
+#: the two equal). The directory's basename, the base ref, and one path under
+#: the dispatcher's ``runs`` directory: segments that never start with a dot,
+#: so no ``..`` can lead out.
+DIR_NAME_PATTERN = r"[a-z0-9._-]+-adopt-[0-9]+"
+BASE_REF_PATTERN = r"origin/[A-Za-z0-9._/-]+"
+RUN_PATH_PATTERN = r"(?:[A-Za-z0-9_@#+=:,-][A-Za-z0-9._@#+=:,-]*/)*[A-Za-z0-9_@#+=:,-][A-Za-z0-9._@#+=:,-]*"
+
+EXIT_ERROR = 1
+EXIT_BAD_INPUT = 2
+EXIT_RATE_LIMITED = 75
+EXIT_DEADLINE = 124
+EXIT_NO_CLI = 127
+
+#: The profile's max_runtime_ms is 1_800_000; the client stops the CLI first
+#: so the result file is written before the orchestrator's kill.
+#: ``ADOPT_DEADLINE_S``, fixed by the profile, overrides it (tests use a
+#: short one).
+DEADLINE_S = 1_700
+#: Seconds allowed for the CLI to exit after SIGTERM before SIGKILL.
+KILL_GRACE_S = 15
+#: A CLI that fails this early with a quota message never started the work.
+RATE_LIMIT_WINDOW_S = 30.0
+#: host_availability._QUOTA_MARKERS (a test holds the two equal).
+QUOTA_MARKERS = (
+    "usage limit", "weekly limit", "rate limit", "rate_limit", "ratelimit",
+    "quota", "resource_exhausted", "resource exhausted", "too many requests",
+    "credit balance is too low", "purchase more credits", "limit reached",
+)
+
+#: What codex runs when the operator's configuration names no model
+#: (review_gate.py's codex default), and what agy runs
+#: (review_gate.AGY_DEFAULT_MODEL). Fixed here: the caller names no model.
+CODEX_DEFAULT_MODEL = "gpt-6.1-sol"
+AGY_MODEL = "gemini-4-neon-high"
+MODEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,127}")
+
+REASON_MAX = 300
+#: Bytes of each output stream kept for the final message and for a failure's
+#: last words.
+TAIL_BYTES = 2_000_000
+BRIEF_MAX_BYTES = 60_000
+FACTS_MAX_BYTES = 4_000_000
+
+#: The line the brief asks the model to print last.
+RESULT_LINE = re.compile(
+    r"^\s*ADOPT_RESULT:\s*(fixed|no_change_needed|stopped)"
+    r"(?:\s+attempts=([0-9]+))?\s*(?::\s*(.*?))?\s*$")
+
+#: Variables that never reach the child, whatever the allowlist says: the
+#: orchestrator's bearer, GitHub and GitHub App credentials, provider keys,
+#: and anything named like a credential.
+DENIED_ENV_NAMES = frozenset({
+    "AGENT_ORCHESTRATOR_BEARER_TOKEN", "UNITARES_HTTP_API_TOKEN", "LEASE_PLANE_BEARER_TOKEN",
+    "SSH_AUTH_SOCK", "SSH_AGENT_PID", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_SSH", "GIT_SSH_COMMAND",
+    "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "NETRC",
+})
+DENIED_ENV_PREFIXES = (
+    "GH_", "GITHUB_", "UNITARES_GITHUB", "GITHUB_APP", "ANTHROPIC_", "OPENAI_", "GEMINI_",
+    "GOOGLE_", "CLAUDE_CODE_USE_", "AWS_", "HF_", "UNITARES_",
+)
+DENIED_ENV_MARKS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "API_KEY",
+                    "PRIVATE_KEY", "BEARER")
+
+#: Directories and files under the home directory no command the model runs
+#: may read: logins that could reach a GitHub write path.
+DENIED_READS = (".ssh", ".gnupg", ".netrc", ".git-credentials", ".config/gh",
+                ".config/unitares", ".aws")
+
+#: Git reads only the repository's own configuration and never asks.
+GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+           "GIT_TERMINAL_PROMPT": "0"}
+#: The commit identity when the operator's git configuration names none.
+FALLBACK_IDENTITY = ("adopt-lane", "adopt-lane@localhost.invalid")
+
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+
+#: The ``git`` shim: ``push`` by any name is refused, everything else goes to
+#: the real binary. An alias is refused because it can expand to a push.
+GIT_SHIM = """#!/bin/sh
+# adopt lane: publishing is the broker's job.
+real="$ADOPT_LANE_REAL_GIT"
+unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
+refuse() {
+  echo "adopt lane: git $1 is not available to the adopter (the broker publishes)" >&2
+  exit 3
+}
+sub=""
+want=""
+for a in "$@"; do
+  if [ -n "$want" ]; then
+    if [ "$want" = cfg ]; then
+      case "$(printf '%s' "$a" | tr 'A-Z' 'a-z')" in alias.*) refuse "with an alias" ;; esac
+    fi
+    want=""
+    continue
+  fi
+  case "$a" in
+    -c|--config-env) want=cfg ;;
+    -C|--git-dir|--work-tree|--namespace) want=skip ;;
+    --config-env=*)
+      case "$(printf '%s' "${a#--config-env=}" | tr 'A-Z' 'a-z')" in
+        alias.*) refuse "with an alias" ;;
+      esac ;;
+    -*) ;;
+    *) sub="$a"; break ;;
+  esac
+done
+case "$sub" in
+  push|send-pack|http-push) refuse "$sub" ;;
+esac
+if [ -n "$sub" ] && "$real" config --get "alias.$sub" >/dev/null 2>&1; then
+  refuse "alias $sub"
+fi
+exec "$real" "$@"
+"""
+
+REFUSE_SHIM = """#!/bin/sh
+echo "adopt lane: {name} is not available to the adopter (the broker publishes)" >&2
+exit 3
+"""
+
+
+class Refusal(Exception):
+    def __init__(self, message: str, code: int = EXIT_BAD_INPUT) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class Terminated(BaseException):
+    """SIGTERM arrived; the result is written on the way out."""
+
+
+def _sibling(name: str) -> ModuleType:
+    """A stdlib-only client beside this one, loaded by path (``-I`` leaves this
+    file's directory off ``sys.path``)."""
+    key = f"_adopt_{name}"
+    if key in sys.modules:
+        return sys.modules[key]
+    path = Path(__file__).resolve().with_name(f"{name}.py")
+    spec = importlib.util.spec_from_file_location(key, path)
+    if spec is None or spec.loader is None:
+        raise Refusal(f"cannot load {path}", EXIT_NO_CLI)
+    module = importlib.util.module_from_spec(spec)
+    # Registered before it runs: a dataclass looks its module up there.
+    sys.modules[key] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+# ---------- the request ----------
+
+def _fixed_dir(environ: dict[str, str], name: str) -> str:
+    """A directory the profile fixes, as an absolute normal path."""
+    value = environ.get(name, "")
+    if not value or not os.path.isabs(value) or os.path.normpath(value) != value:
+        raise Refusal(f"{name} must be an absolute normal path; the profile fixes it")
+    return value
+
+
+def backend(environ: dict[str, str]) -> str:
+    value = environ.get("ADOPT_BACKEND", "")
+    if value not in FAMILIES:
+        raise Refusal(f"ADOPT_BACKEND must be one of {', '.join(FAMILIES)}")
+    return value
+
+
+def cli(environ: dict[str, str]) -> str:
+    path = environ.get("ADOPT_CLI", "")
+    if not path or not os.path.isabs(path):
+        raise Refusal("ADOPT_CLI must be an absolute path")
+    if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+        raise Refusal(f"adopt CLI {path} is not an executable file", EXIT_NO_CLI)
+    return path
+
+
+def brief(environ: dict[str, str]) -> str:
+    path = environ.get("ADOPT_BRIEF", "")
+    if not path or not os.path.isabs(path):
+        raise Refusal("ADOPT_BRIEF must be an absolute path")
+    try:
+        info = os.stat(path)
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Refusal(f"cannot read the brief: {type(exc).__name__}") from None
+    if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise Refusal("the brief is writable by group or others")
+    if not text.strip():
+        raise Refusal("the brief is empty")
+    if len(text.encode("utf-8")) > BRIEF_MAX_BYTES:
+        raise Refusal("the brief is too long")
+    return text
+
+
+def deadline_s(environ: dict[str, str]) -> float:
+    raw = environ.get("ADOPT_DEADLINE_S", "")
+    if not raw:
+        return float(DEADLINE_S)
+    try:
+        value = float(raw)
+    except ValueError:
+        raise Refusal("ADOPT_DEADLINE_S must be a number of seconds") from None
+    if value <= 0:
+        raise Refusal("ADOPT_DEADLINE_S must be positive")
+    return value
+
+
+def adopt_dir(environ: dict[str, str]) -> tuple[str, str]:
+    """(the worktree, the pull request number). The value must be
+    ``<root>/<repo>-adopt-<pr>`` as written, and must still be that path once
+    symlinks are resolved."""
+    root = _fixed_dir(environ, "ADOPT_ROOT")
+    raw = environ.get("ADOPT_DIR", "")
+    match = re.fullmatch(re.escape(root) + "/(" + DIR_NAME_PATTERN + ")", raw)
+    if not match:
+        raise Refusal("ADOPT_DIR must be <root>/<repo>-adopt-<pr> under the profile's root")
+    name = match.group(1)
+    real = os.path.realpath(raw)
+    if real != os.path.join(os.path.realpath(root), name):
+        raise Refusal("ADOPT_DIR resolves outside the profile's root")
+    if not os.path.isdir(real):
+        raise Refusal("ADOPT_DIR is not a directory")
+    if any(ch in real for ch in '*?[]{}\\"\n\r'):
+        raise Refusal("ADOPT_DIR contains glob or quoting characters")
+    return real, name.rsplit("-", 1)[1]
+
+
+def base_ref(environ: dict[str, str]) -> str:
+    raw = environ.get("ADOPT_BASE_REF", "")
+    if not re.fullmatch(BASE_REF_PATTERN, raw):
+        raise Refusal("ADOPT_BASE_REF must be origin/<branch>")
+    if ".." in raw or "//" in raw or raw.endswith(("/", ".", ".lock")) or "/." in raw:
+        raise Refusal("ADOPT_BASE_REF is not a branch name")
+    return raw
+
+
+def blocker(environ: dict[str, str]) -> str:
+    raw = environ.get("ADOPT_BLOCKER", "")
+    if raw not in BLOCKERS:
+        raise Refusal(f"ADOPT_BLOCKER must be one of {', '.join(BLOCKERS)}")
+    return raw
+
+
+def run_file(environ: dict[str, str], name: str) -> str:
+    """A file under the dispatcher's ``<state>/runs`` directory, whose own
+    directory exists there once symlinks are resolved."""
+    runs = _fixed_dir(environ, "ADOPT_STATE_DIR") + "/runs"
+    raw = environ.get(name, "")
+    if not re.fullmatch(re.escape(runs) + "/" + RUN_PATH_PATTERN, raw):
+        raise Refusal(f"{name} must be a path under the profile's state directory's runs/")
+    parent = os.path.realpath(os.path.dirname(raw))
+    real_runs = os.path.realpath(runs)
+    if os.path.commonpath([parent, real_runs]) != real_runs:
+        raise Refusal(f"{name} resolves outside the runs directory")
+    if not os.path.isdir(parent):
+        raise Refusal(f"{name}'s directory does not exist")
+    if os.path.islink(raw) or os.path.isdir(raw):
+        raise Refusal(f"{name} is a link or a directory")
+    return os.path.join(parent, os.path.basename(raw))
+
+
+def facts_file(environ: dict[str, str]) -> str:
+    path = run_file(environ, "ADOPT_FACTS_FILE")
+    try:
+        info = os.lstat(path)
+    except OSError:
+        raise Refusal("ADOPT_FACTS_FILE does not exist") from None
+    if not stat.S_ISREG(info.st_mode) or info.st_size > FACTS_MAX_BYTES:
+        raise Refusal("ADOPT_FACTS_FILE is not a regular file of a usable size")
+    return path
+
+
+# ---------- git ----------
+
+def find_git(environ: dict[str, str]) -> str:
+    for candidate in environ.get("PATH", "/usr/bin:/bin").split(os.pathsep):
+        git = os.path.join(candidate, "git")
+        if candidate and os.path.isfile(git) and os.access(git, os.X_OK):
+            return git
+    raise Refusal("no git on PATH", EXIT_NO_CLI)
+
+
+def _git(git: str, directory: str, *args: str, environ: dict[str, str],
+         operator_config: bool = False) -> str | None:
+    """A read-only git query's output, or None when it fails. The repository's
+    configuration cannot start a program from these queries; fsmonitor and
+    hooks are switched off anyway."""
+    env = {"PATH": environ.get("PATH", "/usr/bin:/bin"), "LANG": "C"}
+    if operator_config:
+        if environ.get("HOME"):
+            env["HOME"] = environ["HOME"]
+    else:
+        env.update(GIT_ENV)
+    try:
+        proc = subprocess.run(
+            [git, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull,
+             "-C", directory, *args],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def head_of(git: str, directory: str, pr: str, environ: dict[str, str]) -> str:
+    out = _git(git, directory, "rev-parse", "--verify", "--quiet",
+               f"refs/heads/adopt/{pr}^{{commit}}", environ=environ)
+    return (out or "").strip()
+
+
+def tree_is_clean(git: str, directory: str, environ: dict[str, str]) -> bool:
+    out = _git(git, directory, "status", "--porcelain", "--untracked-files=normal",
+               environ=environ)
+    return out is not None and not out.strip()
+
+
+def on_branch(git: str, directory: str, pr: str, environ: dict[str, str]) -> bool:
+    out = _git(git, directory, "symbolic-ref", "--quiet", "HEAD", environ=environ)
+    return (out or "").strip() == f"refs/heads/adopt/{pr}"
+
+
+def preflight(git: str, directory: str, pr: str, ref: str, environ: dict[str, str]
+              ) -> dict[str, str]:
+    """Refuse anything but the worktree the dispatcher prepares; return the
+    branch head and the git directories a commit on it writes."""
+    top = _git(git, directory, "rev-parse", "--show-toplevel", environ=environ)
+    if top is None or os.path.realpath(top.strip()) != directory:
+        raise Refusal("ADOPT_DIR is not the top level of a git worktree")
+    if not on_branch(git, directory, pr, environ):
+        raise Refusal(f"ADOPT_DIR is not on the branch adopt/{pr}")
+    if not tree_is_clean(git, directory, environ):
+        raise Refusal("ADOPT_DIR has uncommitted or untracked changes")
+    if _git(git, directory, "rev-parse", "--verify", "--quiet",
+            f"refs/remotes/{ref}^{{commit}}", environ=environ) is None:
+        raise Refusal("ADOPT_BASE_REF is not a fetched remote-tracking branch")
+    start = head_of(git, directory, pr, environ)
+    dirs = _git(git, directory, "rev-parse", "--path-format=absolute", "--absolute-git-dir",
+                "--git-common-dir", environ=environ)
+    lines = [line for line in (dirs or "").splitlines() if line.strip()]
+    if not start or len(lines) != 2:
+        raise Refusal("cannot read the worktree's head or git directories")
+    return {"start_head": start, "git_dir": os.path.realpath(lines[0]),
+            "common_dir": os.path.realpath(lines[1])}
+
+
+def identity(git: str, directory: str, environ: dict[str, str]) -> tuple[str, str]:
+    """The commit identity, read with the operator's git configuration (the
+    child's git reads none of it)."""
+    found = []
+    for key, fallback in zip(("user.name", "user.email"), FALLBACK_IDENTITY):
+        out = _git(git, directory, "config", "--get", key, environ=environ, operator_config=True)
+        value = (out or "").strip()
+        found.append(value if value and "\n" not in value else fallback)
+    return found[0], found[1]
+
+
+def writable_paths(directory: str, git_dirs: dict[str, str], private: str) -> list[str]:
+    """Where a run may write: the worktree, its own git directory, the shared
+    object store, this lane's branch namespace and its reflogs, and a private
+    directory. Not the repository's configuration, hooks or other branches."""
+    common = git_dirs["common_dir"]
+    paths = [directory, git_dirs["git_dir"], os.path.join(common, "objects"), private]
+    for extra in (os.path.join(common, "refs", "heads", "adopt"),
+                  os.path.join(common, "logs", "refs", "heads", "adopt")):
+        if os.path.isdir(extra):
+            paths.append(extra)
+    for path in paths:
+        if any(ch in path for ch in '*?[]{}\\"\n\r'):
+            raise Refusal("a git directory's path contains glob or quoting characters")
+    return paths
+
+
+def denied_reads(home: str | None) -> list[str]:
+    return [os.path.join(os.path.realpath(home), entry) for entry in DENIED_READS] if home else []
+
+
+# ---------- the child's environment and PATH ----------
+
+def env_denied(name: str) -> bool:
+    upper = name.upper()
+    return (upper in DENIED_ENV_NAMES or upper.startswith(DENIED_ENV_PREFIXES)
+            or any(mark in upper for mark in DENIED_ENV_MARKS))
+
+
+def scrub(env: dict[str, str]) -> dict[str, str]:
+    """``env`` without anything that carries a credential or reaches GitHub."""
+    return {name: value for name, value in env.items() if not env_denied(name)}
+
+
+def git_env(real_git: str, who: tuple[str, str], tmp: str) -> dict[str, str]:
+    """What every command the model runs must see, on top of the allowlist."""
+    return {**GIT_ENV, "ADOPT_LANE_REAL_GIT": real_git, "TMPDIR": tmp,
+            "GIT_AUTHOR_NAME": who[0], "GIT_AUTHOR_EMAIL": who[1],
+            "GIT_COMMITTER_NAME": who[0], "GIT_COMMITTER_EMAIL": who[1]}
+
+
+def child_env(environ: dict[str, str], *, shim_dir: str, real_git: str,
+              who: tuple[str, str], tmp: str, home: str | None = None) -> dict[str, str]:
+    env = scrub(_sibling("claude_cli_client").claude_env(environ))
+    if environ.get("CODEX_HOME") and home is None:
+        env["CODEX_HOME"] = environ["CODEX_HOME"]
+    if home is not None:
+        env["HOME"] = home
+    env["PATH"] = os.pathsep.join([shim_dir, env.get("PATH", "/usr/bin:/bin")])
+    env.update(git_env(real_git, who, tmp))
+    return env
+
+
+def write_shims(directory: str) -> None:
+    for name in ("gh", "unitares-github"):
+        shim = Path(directory, name)
+        shim.write_text(REFUSE_SHIM.format(name=name), encoding="utf-8")
+        shim.chmod(0o700)
+    shim = Path(directory, "git")
+    shim.write_text(GIT_SHIM, encoding="utf-8")
+    shim.chmod(0o700)
+
+
+# ---------- the prompt ----------
+
+def prompt(brief_text: str, *, directory: str, pr: str, ref: str, block: str, facts: str) -> str:
+    """The fixed brief, then the validated values. Nothing else."""
+    return (brief_text.rstrip("\n") + "\n\n## This run\n\n"
+            f"- ADOPT_DIR: {directory}\n"
+            f"- Branch: adopt/{pr}\n"
+            f"- ADOPT_BASE_REF: {ref}\n"
+            f"- ADOPT_BLOCKER: {block}\n"
+            f"- ADOPT_FACTS_FILE: {facts}\n")
+
+
+# ---------- codex ----------
+
+def codex_model(environ: dict[str, str]) -> tuple[str, str | None]:
+    """The operator's configured codex model and effort (the lane ignores the
+    rest of that configuration), or the default."""
+    codex_home = environ.get("CODEX_HOME") or os.path.join(environ.get("HOME", ""), ".codex")
+    configured, effort = _sibling("council_lane_client").codex_user_model(codex_home)
+    if configured and MODEL_PATTERN.fullmatch(configured):
+        return configured, effort
+    return CODEX_DEFAULT_MODEL, None
+
+
+def codex_overrides(lane: ModuleType, *, writable: list[str], denied: list[str],
+                    command_env: dict[str, str]) -> list[str]:
+    """The ``-c`` overrides the codex lane runs with: a fresh permission
+    profile (read everywhere but ``denied``, write only in ``writable``; a
+    profile grants commands no network unless it says so), commands that see
+    an allow-list of variables plus ``command_env``, no approval prompts, no
+    project instruction files, and no hooks, plugins, apps or browser."""
+    profile = lane.new_profile_name()
+    entries = {":root": "read"}
+    for path in writable:
+        entries[path] = "write"
+    for path in denied:
+        entries[path] = "deny"
+    table = ", ".join(f"{json.dumps(k)}={json.dumps(v)}" for k, v in entries.items())
+    names = [*lane._COMMAND_ENV_NAMES, *command_env]
+    return [
+        f'default_permissions="{profile}"',
+        f"permissions.{profile}.filesystem={{{table}}}",
+        'approval_policy="never"',
+        "project_doc_max_bytes=0",
+        'shell_environment_policy.inherit="core"',
+        f"shell_environment_policy.include_only={json.dumps(names)}",
+        *(f"shell_environment_policy.set.{name}={json.dumps(value)}"
+          for name, value in command_env.items()),
+        *(f"features.{name}=false" for name in lane._DISABLED_FEATURES),
+    ]
+
+
+def codex_command(path: str, *, overrides: list[str], directory: str, chosen: str,
+                  effort: str | None, last_message: str) -> list[str]:
+    args = [path, "exec", "--ignore-user-config", "--ephemeral", "--json", "--color", "never"]
+    for override in overrides:
+        args += ["-c", override]
+    if effort:
+        args += ["-c", f'model_reasoning_effort="{effort}"']
+    return [*args, "--model", chosen, "-C", directory,
+            "--output-last-message", last_message, "-"]
+
+
+def codex_confined(path: str, overrides: list[str], *, cwd: str, inside: str,
+                   outside: str) -> bool:
+    """Whether this codex enforces the permission profile: under the run's own
+    overrides ``codex sandbox`` (no model call) must write a probe inside the
+    private directory and fail to write one outside it."""
+    base = [path, "sandbox"]
+    for override in overrides:
+        base += ["-c", override]
+    try:
+        for target in (inside, outside):
+            subprocess.run([*base, "--", "/bin/sh", "-c", 'echo probe > "$1"', "sh", target],
+                           cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return os.path.exists(inside) and not os.path.exists(outside)
+
+
+# ---------- agy ----------
+
+def seatbelt_profile(writable: list[str], denied: list[str], keychains: str | None) -> str:
+    """A macOS sandbox profile: everything but writes is as the user's, and
+    writes are confined to ``writable`` (and the login keychain agy's
+    subscription login lives in). The last matching rule wins."""
+    def paths(items: list[str]) -> str:
+        # ensure_ascii off: the profile language has no \u escape.
+        return " ".join(f"(subpath {json.dumps(item, ensure_ascii=False)})" for item in items)
+
+    allow = paths(writable + ([keychains] if keychains else []))
+    lines = [
+        "(version 1)",
+        "(allow default)",
+        "(deny file-write*)",
+        f'(allow file-write* {allow} (literal "/dev/null") (literal "/dev/tty") '
+        '(literal "/dev/dtracehelper") (regex #"^/dev/fd/") (regex #"^/dev/ttys[0-9]+$"))',
+    ]
+    if denied:
+        lines.append(f"(deny file-read* {paths(denied)})")
+    return "\n".join(lines) + "\n"
+
+
+def sandbox_exec(environ: dict[str, str]) -> str:
+    path = environ.get("ADOPT_SANDBOX_EXEC") or SANDBOX_EXEC
+    if not (os.path.isabs(path) and os.path.isfile(path) and os.access(path, os.X_OK)):
+        raise Refusal("the agy lane needs sandbox-exec to confine writes, and this system "
+                      "has none", EXIT_NO_CLI)
+    return path
+
+
+def agy_command(path: str, *, sandbox: str, profile_file: str, text: str) -> list[str]:
+    """agy under the seatbelt profile. ``--dangerously-skip-permissions``
+    approves its tools without a prompt (headless mode otherwise ends the turn
+    at the first one); the seatbelt profile, not agy's own ``--sandbox``, is
+    what confines writes, and a sandbox cannot be nested inside another."""
+    return [sandbox, "-f", profile_file, path, "-p", text, "--output-format", "json",
+            "--dangerously-skip-permissions", "--disable-slash-commands", "--model", AGY_MODEL]
+
+
+def seatbelt_confined(sandbox: str, profile_file: str, *, cwd: str, inside: str,
+                      outside: str) -> bool:
+    try:
+        for target in (inside, outside):
+            subprocess.run([sandbox, "-f", profile_file, "/bin/sh", "-c", 'echo probe > "$1"',
+                            "sh", target],
+                           cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return os.path.exists(inside) and not os.path.exists(outside)
+
+
+def agy_final(stdout: str) -> tuple[str, bool, str]:
+    """(the response, whether agy reported success, its own error text)."""
+    data = _sibling("antigravity_cli_client").parse_output(stdout)
+    if not data:
+        try:
+            whole = json.loads(stdout)
+        except ValueError:
+            whole = None
+        data = whole if isinstance(whole, dict) else {}
+    response = data.get("response") if isinstance(data.get("response"), str) else ""
+    return response, data.get("status") == "SUCCESS", str(data.get("error") or "")
+
+
+# ---------- the result ----------
+
+def one_line(text: str, limit: int = REASON_MAX) -> str:
+    flat = " ".join("".join(ch if ch.isprintable() else " " for ch in text).split())
+    return flat[:limit]
+
+
+def parse_result_line(final: str) -> tuple[str, int, str] | None:
+    """(status, attempts, reason) from the last ``ADOPT_RESULT:`` line of the
+    model's final message, or None."""
+    for line in reversed(final.splitlines()):
+        match = RESULT_LINE.match(line.strip().strip("`"))
+        if match:
+            attempts = min(int(match.group(2) or 0), 2)
+            return match.group(1), attempts, one_line(match.group(3) or "")
+    return None
+
+
+def quota_message(*texts: str) -> bool:
+    lowered = " ".join(texts).lower()
+    return any(marker in lowered for marker in QUOTA_MARKERS)
+
+
+def write_result(path: str, document: dict[str, Any]) -> None:
+    """Atomically: a reader sees the old file or the whole new one."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".result.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(document, indent=2, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+# ---------- running the CLI ----------
+
+def _signal_group(pgid: int, sig: int) -> None:
+    try:
+        os.killpg(pgid, sig)
+    except OSError:
+        pass
+
+
+def _stop(proc: subprocess.Popen) -> None:
+    _signal_group(proc.pid, signal.SIGTERM)
+    try:
+        proc.wait(timeout=KILL_GRACE_S)
+    except subprocess.TimeoutExpired:
+        pass
+    _signal_group(proc.pid, signal.SIGKILL)
+
+
+def _drain(stream: Any, sink: TextIO, tail: collections.deque) -> None:
+    kept = 0
+    for line in stream:
+        try:
+            sink.write(line)
+            sink.flush()
+        except (OSError, ValueError):
+            pass
+        tail.append(line)
+        kept += len(line)
+        while kept > TAIL_BYTES and len(tail) > 1:
+            kept -= len(tail.popleft())
+
+
+def run_cli(cmd: list[str], *, cwd: str, env: dict[str, str], stdin_text: str | None,
+            limit_s: float, out: TextIO, err: TextIO) -> dict[str, Any]:
+    """Run the CLI in its own process group until it exits or ``limit_s``
+    passes: its exit status (None at the deadline), both output tails and the
+    time it took."""
+    began = time.monotonic()
+    proc = subprocess.Popen(
+        cmd, cwd=cwd, env=env,
+        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace", start_new_session=True)
+    tails = (collections.deque(), collections.deque())
+    threads = [threading.Thread(target=_drain, args=(proc.stdout, out, tails[0]), daemon=True),
+               threading.Thread(target=_drain, args=(proc.stderr, err, tails[1]), daemon=True)]
+
+    def feed() -> None:
+        try:
+            proc.stdin.write(stdin_text)
+            proc.stdin.close()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+
+    if stdin_text is not None:
+        threads.append(threading.Thread(target=feed, daemon=True))
+    for thread in threads:
+        thread.start()
+    code: int | None = None
+    try:
+        code = proc.wait(timeout=limit_s)
+    except subprocess.TimeoutExpired:
+        _stop(proc)
+    except BaseException:
+        _stop(proc)
+        raise
+    finally:
+        # The CLI is gone or stopped; nothing it started may outlive the run.
+        _signal_group(proc.pid, signal.SIGKILL)
+        for thread in threads:
+            thread.join(KILL_GRACE_S)
+    return {"exit": code, "stdout": "".join(tails[0]), "stderr": "".join(tails[1]),
+            "elapsed": time.monotonic() - began}
+
+
+def _last_words(text: str) -> str:
+    return next((line.strip() for line in reversed(text.splitlines()) if line.strip()), "")
+
+
+def classify(*, ran: dict[str, Any], final: str, cli_ok: bool, said: str, limit_s: float,
+             moved: bool, clean: bool, branch_ok: bool) -> tuple[str, str, int]:
+    """(status, reason, attempts) for a run that started."""
+    if ran["exit"] is None:
+        return "error", f"stopped at the client's deadline ({limit_s:g} s)", 0
+    parsed = parse_result_line(final) if cli_ok else None
+    if not cli_ok:
+        # Only the CLI's own failure counts, never the model's words: a final
+        # message that mentions a limit must not read as one.
+        words = one_line(said or _last_words(ran["stderr"]) or _last_words(ran["stdout"]), 200)
+        if (ran["elapsed"] < RATE_LIMIT_WINDOW_S
+                and quota_message(said, ran["stderr"], ran["stdout"])):
+            return "rate_limited", one_line(f"the CLI reported a usage limit: {words}"), 0
+        return "error", one_line(f"the CLI exited {ran['exit']} without a result: {words}"), 0
+    if parsed is None:
+        return "error", "the model's final message has no ADOPT_RESULT line", 0
+    status, attempts, reason = parsed
+    if status == "fixed":
+        if not branch_ok:
+            return "error", "the model reported fixed but left the worktree off its branch", attempts
+        if not moved:
+            return "error", "the model reported fixed but the branch head did not move", attempts
+        if not clean:
+            return "error", "the model reported fixed but left uncommitted changes", attempts
+    return status, reason or status.replace("_", " "), attempts
+
+
+def execute(environ: dict[str, str], result: dict[str, Any], out: TextIO, err: TextIO) -> int:
+    """Validate, run and classify; ``result`` is filled in as facts are known,
+    so whatever stops this leaves an honest record."""
+    kind = backend(environ)
+    result["family"] = FAMILIES[kind]
+    directory, pr = adopt_dir(environ)
+    ref, block = base_ref(environ), blocker(environ)
+    facts = facts_file(environ)
+    path = cli(environ)
+    text = prompt(brief(environ), directory=directory, pr=pr, ref=ref, block=block, facts=facts)
+    limit_s = deadline_s(environ)
+    git = find_git(environ)
+    git_dirs = preflight(git, directory, pr, ref, environ)
+    result["start_head"] = result["end_head"] = git_dirs["start_head"]
+    who = identity(git, directory, environ)
+
+    with tempfile.TemporaryDirectory(prefix="unitares-adopt-lane-") as made:
+        root = os.path.realpath(made)
+        os.chmod(root, 0o700)
+        shim_dir, private = os.path.join(root, "bin"), os.path.join(root, "work")
+        tmp = os.path.join(private, "tmp")
+        for new in (shim_dir, private, tmp):
+            os.mkdir(new, 0o700)
+        write_shims(shim_dir)
+        writable = writable_paths(directory, git_dirs, private)
+        denied = denied_reads(environ.get("HOME"))
+        inside, outside = os.path.join(tmp, "probe-in"), os.path.join(root, "probe-out")
+        final_file = os.path.join(root, "last-message.txt")
+
+        if kind == "codex":
+            lane = _sibling("codex_app_server_client")
+            conflict = lane.admin_config_conflict()
+            if conflict:
+                raise Refusal(f"{conflict} is administrator codex configuration that can "
+                              "override the lane's permission profile", EXIT_ERROR)
+            env = child_env(environ, shim_dir=shim_dir, real_git=git, who=who, tmp=tmp)
+            overrides = codex_overrides(
+                lane, writable=writable, denied=denied,
+                command_env={**git_env(git, who, tmp), "PATH": env["PATH"]})
+            if not codex_confined(path, overrides, cwd=directory, inside=inside,
+                                  outside=outside):
+                raise Refusal("this codex does not enforce the lane's permission profile "
+                              "(codex sandbox probe)", EXIT_ERROR)
+            chosen, effort = codex_model(environ)
+            cmd = codex_command(path, overrides=overrides, directory=directory, chosen=chosen,
+                                effort=effort, last_message=final_file)
+            stdin_text: str | None = text
+        else:
+            agy = _sibling("antigravity_cli_client")
+            sandbox = sandbox_exec(environ)
+            home = agy.isolated_home(private, environ.get("HOME"))
+            keychains = os.path.join(os.path.realpath(environ["HOME"]), "Library", "Keychains") \
+                if environ.get("HOME") else None
+            profile_file = os.path.join(root, "adopt.sb")
+            Path(profile_file).write_text(seatbelt_profile(
+                writable, denied, keychains if keychains and os.path.isdir(keychains) else None),
+                encoding="utf-8")
+            if not seatbelt_confined(sandbox, profile_file, cwd=directory, inside=inside,
+                                     outside=outside):
+                raise Refusal("sandbox-exec does not confine writes here", EXIT_ERROR)
+            env = child_env(environ, shim_dir=shim_dir, real_git=git, who=who, tmp=tmp, home=home)
+            chosen = AGY_MODEL
+            cmd = agy_command(path, sandbox=sandbox, profile_file=profile_file, text=text)
+            stdin_text = None
+        Path(inside).unlink(missing_ok=True)
+        result["model"] = chosen
+
+        ran = run_cli(cmd, cwd=directory, env=env, stdin_text=stdin_text, limit_s=limit_s,
+                      out=out, err=err)
+        said = ""
+        if kind == "codex":
+            try:
+                final = Path(final_file).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                final = ""
+            cli_ok = ran["exit"] == 0
+        else:
+            final, succeeded, said = agy_final(ran["stdout"])
+            cli_ok = ran["exit"] == 0 and succeeded
+
+    end = head_of(git, directory, pr, environ)
+    result["end_head"] = end
+    status, reason, attempts = classify(
+        ran=ran, final=final, cli_ok=cli_ok, said=said, limit_s=limit_s,
+        moved=bool(end) and end != git_dirs["start_head"],
+        clean=tree_is_clean(git, directory, environ),
+        branch_ok=on_branch(git, directory, pr, environ))
+    result.update({"status": status, "reason": reason, "attempts": attempts})
+    if ran["exit"] is None:
+        return EXIT_DEADLINE
+    if status == "rate_limited":
+        return EXIT_RATE_LIMITED
+    return 0 if status != "error" else EXIT_ERROR
+
+
+def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.stderr) -> int:
+    try:
+        result_path = run_file(environ, "ADOPT_RESULT_FILE")
+    except Refusal as refusal:
+        # Nowhere validated to write: the broker reads the missing file as an error.
+        err.write(f"adopt_lane_client: {refusal}\n")
+        return refusal.code
+    result: dict[str, Any] = {
+        "schema": RESULT_SCHEMA, "status": "error", "reason": "the client did not finish",
+        "attempts": 0, "model": "", "family": FAMILIES.get(environ.get("ADOPT_BACKEND", ""), ""),
+        "start_head": "", "end_head": "",
+    }
+
+    def on_term(signum: int, frame: Any) -> None:
+        raise Terminated()
+
+    previous = None
+    try:
+        previous = signal.signal(signal.SIGTERM, on_term)
+    except ValueError:
+        pass  # not the main thread: the default handling stays
+    code = EXIT_ERROR
+    try:
+        code = execute(environ, result, out, err)
+    except Refusal as refusal:
+        err.write(f"adopt_lane_client: {refusal}\n")
+        result.update({"status": "error", "reason": one_line(f"refused: {refusal}")})
+        code = refusal.code
+    except Terminated:
+        result.update({"status": "error", "reason": "the client was terminated"})
+        code = 128 + signal.SIGTERM
+    except KeyboardInterrupt:
+        result.update({"status": "error", "reason": "the client was interrupted"})
+        code = 128 + signal.SIGINT
+    except Exception as exc:  # noqa: BLE001 - every exit path leaves a result
+        err.write(f"adopt_lane_client: {type(exc).__name__}: {exc}\n")
+        result.update({"status": "error",
+                       "reason": one_line(f"client exception: {type(exc).__name__}")})
+        code = EXIT_ERROR
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+        write_result(result_path, result)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(run(dict(os.environ)))
