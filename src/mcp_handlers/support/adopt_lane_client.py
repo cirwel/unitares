@@ -163,6 +163,8 @@ MODEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,127}")
 
 REASON_MAX = 300
 MISSING_BRANCH = "adopt branch missing"
+#: The run's object store, beside the result file.
+OBJECTS_NAME = "objects"
 #: Bytes of each output stream kept for the final message and for a failure's
 #: last words.
 TAIL_BYTES = 2_000_000
@@ -402,6 +404,10 @@ def run_file(environ: dict[str, str], name: str) -> str:
         raise Refusal(f"{name}'s directory does not exist")
     if os.path.islink(raw) or os.path.isdir(raw):
         raise Refusal(f"{name} is a link or a directory")
+    if os.path.basename(raw) == OBJECTS_NAME:
+        # Beside the result file that name is the run's object store.
+        raise Refusal(f"{name} may not be named {OBJECTS_NAME}: that is the run's objects "
+                      "directory")
     return os.path.join(parent, os.path.basename(raw))
 
 
@@ -606,11 +612,25 @@ def run_objects_dir(result_path: str) -> str:
     ``GIT_ALTERNATE_OBJECT_DIRECTORIES``, so nothing a run does can delete or
     damage an object another worktree depends on. It outlives the client: the
     broker reads the run's commits from it the same way, then deletes it."""
-    path = os.path.join(os.path.dirname(result_path), "objects")
-    if os.path.islink(path) or (os.path.exists(path) and not os.path.isdir(path)):
-        raise Refusal("the run's objects path exists and is not a plain directory")
+    path = os.path.join(os.path.dirname(result_path), OBJECTS_NAME)
     try:
-        os.makedirs(path, mode=0o700, exist_ok=True)
+        info = os.lstat(path)
+    except FileNotFoundError:
+        info = None
+    except OSError as exc:
+        raise Refusal(f"cannot read the run's objects path: {type(exc).__name__}") from None
+    try:
+        if info is None:
+            os.mkdir(path, 0o700)
+        else:
+            # The dispatcher may have made it at launch: an empty directory of
+            # this user's, and nothing else.
+            if not stat.S_ISDIR(info.st_mode):
+                raise Refusal("the run's objects path exists and is not a plain directory")
+            if info.st_uid != os.getuid():
+                raise Refusal("the run's objects directory is owned by another user")
+            if os.listdir(path):
+                raise Refusal("the run's objects directory is not empty")
     except OSError as exc:
         raise Refusal(f"cannot create the run's objects directory: {type(exc).__name__}") from None
     return path
@@ -863,18 +883,27 @@ def quota_message(*texts: str) -> bool:
     return any(marker in lowered for marker in QUOTA_MARKERS)
 
 
-def write_result(path: str, document: dict[str, Any]) -> None:
-    """Atomically: a reader sees the old file or the whole new one."""
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".result.", suffix=".tmp")
+def write_result(path: str, document: dict[str, Any]) -> bool:
+    """Atomically: a reader sees the old file or the whole new one. False,
+    never an exception, when the file cannot be written (a directory has
+    taken its place, say): the broker reads a missing result as an error."""
+    tmp = None
     try:
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".result.", suffix=".tmp")
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(json.dumps(document, indent=2, sort_keys=True) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
+        return True
+    except OSError:
+        if tmp:
+            Path(tmp).unlink(missing_ok=True)
+        return False
     except BaseException:
-        Path(tmp).unlink(missing_ok=True)
+        if tmp:
+            Path(tmp).unlink(missing_ok=True)
         raise
 
 
@@ -1303,7 +1332,9 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
     finally:
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)
-        write_result(result_path, result)
+        if not write_result(result_path, result):
+            err.write("adopt_lane_client: the result file could not be written\n")
+            code = code or EXIT_ERROR
     return code
 
 

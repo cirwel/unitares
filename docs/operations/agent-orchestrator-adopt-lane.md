@@ -57,7 +57,7 @@ orchestrator and again by the client, and carries no free text:
 | `ADOPT_BASE_REF` | `origin/[A-Za-z0-9._/-]+` |
 | `ADOPT_BLOCKER` | `conflict`, `behind` or `failing_check` |
 | `ADOPT_FACTS_FILE` | a path under `<ADOPT_STATE_DIR>/runs/` whose segments hold only `A-Z a-z 0-9 . _ @ # + = : , -` and never start with a dot |
-| `ADOPT_RESULT_FILE` | the same |
+| `ADOPT_RESULT_FILE` | the same; neither file may be named `objects`, which beside the result file is the run's object store |
 
 ## What the client does
 
@@ -98,6 +98,8 @@ orchestrator and again by the client, and carries no free text:
 5. Gives the run an object store of its own. The repository's `objects`
    directory is not writable in either sandbox, so no run can delete or
    damage an object another worktree depends on. The client creates
+   (or accepts, when the dispatcher already made it: an empty directory of
+   this user's, never a link or one with anything in it)
    `objects` beside the result file (`<dirname(ADOPT_RESULT_FILE)>/objects`,
    that is `<state>/runs/<run>/objects`) and starts the model with
    `GIT_OBJECT_DIRECTORY` set to it and `GIT_ALTERNATE_OBJECT_DIRECTORIES`

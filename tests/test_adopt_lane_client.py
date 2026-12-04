@@ -819,6 +819,54 @@ def test_the_objects_dir_is_named_even_when_the_run_fails_and_never_before_it_ex
     assert result["objects_dir"] == "" and not (lane.run_dir / "objects").exists()
 
 
+def test_a_request_file_may_not_be_the_runs_objects_path(lane):
+    store = lane.run_dir / "objects"
+    code, result, err = lane.run(ADOPT_RESULT_FILE=str(store))
+    assert code == client.EXIT_BAD_INPUT and result is None and "ADOPT_RESULT_FILE" in err
+    assert not store.exists() and not (lane.bin / "report.json").exists()
+    store.write_text("{}")
+    code, result, _ = lane.run(ADOPT_FACTS_FILE=str(store))
+    assert code == client.EXIT_BAD_INPUT and "ADOPT_FACTS_FILE" in result["reason"]
+    assert result["objects_dir"] == "" and not (lane.bin / "report.json").exists()
+    for name in ("ADOPT_FACTS_FILE", "ADOPT_RESULT_FILE"):
+        with pytest.raises(client.Refusal, match="objects"):
+            client.run_file(lane.environ(**{name: str(store)}), name)
+
+
+def test_writing_the_result_onto_a_directory_does_not_raise(lane):
+    blocked = lane.run_dir / "taken"
+    blocked.mkdir()
+    assert client.write_result(str(blocked), {"status": "error"}) is False
+    assert blocked.is_dir() and sorted(path.name for path in lane.run_dir.iterdir()) == [
+        "facts.json", "taken"]
+    assert client.write_result(str(lane.result), {"status": "error"}) is True
+
+
+def test_an_empty_objects_dir_the_dispatcher_made_is_accepted(lane):
+    store = lane.run_dir / "objects"
+    store.mkdir(mode=0o700)
+    lane.behave(commit=True, final="ADOPT_RESULT: fixed attempts=1: fixed it")
+    code, result, _ = lane.run()
+    assert (code, result["status"], result["objects_dir"]) == (0, "fixed", str(store))
+    assert any(path.is_file() for path in store.rglob("*"))
+
+
+def test_an_objects_dir_with_anything_in_it_is_refused(lane):
+    store = lane.run_dir / "objects"
+    (store / "pack").mkdir(parents=True)
+    code, result, _ = lane.run()
+    assert code == client.EXIT_BAD_INPUT and "not empty" in result["reason"]
+    assert result["objects_dir"] == "" and not (lane.bin / "report.json").exists()
+
+
+def test_an_objects_dir_owned_by_someone_else_is_refused(lane, monkeypatch):
+    (lane.run_dir / "objects").mkdir()
+    other = os.getuid() + 1
+    monkeypatch.setattr(client.os, "getuid", lambda: other)
+    with pytest.raises(client.Refusal, match="owned by another user"):
+        client.run_objects_dir(str(lane.result))
+
+
 def test_an_objects_dir_that_is_a_link_is_refused(lane):
     (lane.run_dir / "objects").symlink_to(lane.main / ".git" / "objects")
     code, result, _ = lane.run()
