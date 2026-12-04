@@ -479,24 +479,27 @@ def test_a_repository_with_a_remote_is_refused(lane):
 
 
 @pytest.mark.parametrize("how", ["none", "two", "outside", "the mirrors directory", "a file",
-                                 "relative", "a link"])
-def test_anything_but_one_alternate_under_the_mirrors_is_refused(lane, how):
+                                 "relative", "a link", "missing"])
+def test_anything_but_one_alternate_under_the_mirrors_is_refused(lane, how, monkeypatch):
     outside = lane.tmp / "outside" / "objects"
     outside.mkdir(parents=True)
     link = lane.state / "mirrors" / "link"
-    link.symlink_to(outside)
+    link.symlink_to(lane.mirror / "objects")  # a link to the right place is still a link
+    # From repo/.git/objects, as git itself would resolve it: the mirror's
+    # objects, by a relative path.
+    relative = os.path.relpath(lane.mirror / "objects", lane.repo / ".git" / "objects")
+    assert (lane.repo / ".git" / "objects" / relative).resolve() == lane.mirror / "objects"
     lane.alternates.write_text({
         "none": "", "two": f"{lane.mirror}/objects\n{outside}\n", "outside": f"{outside}\n",
         "the mirrors directory": f"{lane.state}/mirrors\n", "a file": f"{lane.mirror}/HEAD\n",
-        "relative": "../../../../mirrors/owner/repo.git/objects\n", "a link": f"{link}\n",
+        "relative": f"{relative}\n", "a link": f"{link}\n",
+        "missing": f"{lane.state}/mirrors/owner/absent.git/objects\n",
     }[how])
+    # The alternates file is checked before any git runs in the repository.
+    monkeypatch.setattr(client, "_git", lambda *args, **kwargs: pytest.fail("git ran first"))
     code, result, _ = lane.run()
     assert code == client.EXIT_BAD_INPUT and not lane.started()
-    # Without its objects the repository cannot even be read, which is
-    # refused one check earlier.
-    assert "exactly one alternate" in result["reason"] or "repo/" in result["reason"]
-    if how == "two":
-        assert "exactly one alternate" in result["reason"]
+    assert "exactly one alternate" in result["reason"]
 
 
 def test_a_run_directory_without_facts_or_with_a_bundle_already_is_refused(lane):
@@ -719,6 +722,18 @@ def test_codex_home_is_under_the_home_directory_and_always_denied(lane):
     lane.run()
     assert lane.report()["env"]["CODEX_HOME"] == str(lane.home / ".codex")
     assert f'"{lane.home}/.codex"="deny"' in lane.table()
+
+
+@pytest.mark.parametrize("which", ["the run directory", "the mirror"])
+def test_a_codex_home_that_holds_what_the_run_needs_is_refused(tmp_path, monkeypatch, which):
+    # The deployed layout, with the state directory under the home directory.
+    made = Lane(tmp_path, state=".local/state/cirwel/pr-adopt")
+    _stand_ins(made, monkeypatch)
+    holder = made.state / "runs" if which == "the run directory" else made.state / "mirrors"
+    code, result, _ = made.run(CODEX_HOME=str(holder))
+    assert code == client.EXIT_BAD_INPUT and not made.started()
+    assert result["reason"] == (
+        f"refused: needed path under a denied directory: {which} is under {holder}")
 
 
 def test_credential_denials_cover_every_spelling_with_no_exceptions(tmp_path, monkeypatch):
@@ -972,27 +987,56 @@ def test_a_committed_fix_is_reported_fixed_with_a_bundle_the_broker_can_fetch(la
                           capture_output=True).returncode != 0
 
 
-def test_no_git_runs_in_the_repository_outside_the_sandbox_after_the_model(lane, monkeypatch):
+def test_no_git_runs_outside_the_sandbox_once_the_model_has_started(lane, monkeypatch):
+    # Every process the client starts is seen here, whichever helper starts
+    # it. Once the model's own process has been started, a git may only be
+    # started through the sandbox command.
     lane.behave(merge=True, commit=True, final=FIXED)
-    real_run_cli, real_git, after = client.run_cli, client._git, []
+    cli = str(lane.bin / "cli")
+    started: list[list[str]] = []
+    real_popen = subprocess.Popen
 
-    def run_cli(*args, **kwargs):
-        ran = real_run_cli(*args, **kwargs)
-        monkeypatch.setattr(client, "_git", lambda *a, **k: after.append(a) or real_git(*a, **k))
-        # What a run could leave: configuration that runs a program from any
-        # git command in the repository.
-        (lane.repo / ".git" / "config").write_text(
-            "[core]\n\tfsmonitor = touch " + str(lane.bin / "ran-outside") + "\n")
-        return ran
+    class Watched(real_popen):
+        def __init__(self, args, *rest, **kwargs):
+            started.append([str(arg) for arg in args])
+            super().__init__(args, *rest, **kwargs)
 
-    monkeypatch.setattr(client, "run_cli", run_cli)
+    monkeypatch.setattr(client.subprocess, "Popen", Watched)
     _, result, _ = lane.run()
-    assert after == []
-    # The only git after the model is the bundle command, handed to the
-    # sandbox; the stand-in sandbox ran it, so the hook fired there and
-    # nowhere else did a git start.
-    assert [entry["cmd"][1] for entry in lane.sandboxed()[2:]] == ["bundle"]
-    assert result["status"] in ("fixed", "error")
+    monkeypatch.undo()
+    assert result["status"] == "fixed"
+    model = next(i for i, argv in enumerate(started) if argv[:2] == [cli, "exec"])
+    before, after = started[:model], started[model + 1:]
+
+    def is_git(argv: list[str]) -> bool:
+        return os.path.basename(argv[0]) == "git"
+
+    # The watch works: the preflight's git queries are seen before the model.
+    assert [argv for argv in before if is_git(argv)]
+    assert [argv for argv in after if is_git(argv)] == []
+    # And the one git afterwards is the bundle, behind the sandbox command.
+    sandboxed = [argv for argv in after if argv[:2] == [cli, "sandbox"]]
+    assert len(sandboxed) == 1
+    inner = sandboxed[0][sandboxed[0].index("--") + 1:]
+    assert is_git(inner) and inner[1:3] == ["bundle", "create"]
+
+
+def test_output_is_kept_in_bounded_pieces_whatever_its_line_lengths(monkeypatch):
+    monkeypatch.setattr(client, "TAIL_BYTES", 10_000)
+    import collections
+    # One line, far over the cap, with no newline anywhere.
+    stream, sink, tail = io.StringIO("x" * 1_000_000 + "THE-END"), io.StringIO(), collections.deque()
+    client._drain(stream, sink, tail)
+    kept = "".join(tail)
+    assert len(kept) <= 10_000 + client.DRAIN_CHUNK and kept.endswith("THE-END")
+    assert max(len(piece) for piece in tail) <= client.DRAIN_CHUNK
+    assert len(sink.getvalue()) == 1_000_007  # all of it still passes through
+
+
+def test_a_very_long_line_from_the_cli_does_not_break_the_run(lane):
+    lane.behave(stderr="y" * 3_000_000, final="ADOPT_RESULT: stopped attempts=0: nothing")
+    code, result, _ = lane.run()
+    assert (code, result["status"]) == (0, "stopped")
 
 
 def test_fixed_without_a_new_commit_is_an_error(lane):

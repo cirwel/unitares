@@ -89,7 +89,8 @@ and carries no free text:
    - `repo/` must be a standalone repository (not a linked worktree) on the
      branch `work` with a clean tree and no remotes, with exactly one
      alternate, a real directory under `<state>/mirrors/`; `ADOPT_BASE_REF`
-     must resolve in it.
+     must resolve in it. The alternates file is read and checked before any
+     git command runs there.
    - `HOME` must be this user's home directory as the account database has
      it; `CODEX_HOME`, when set, must be under it.
    - codex, git and a `python3` (for the git shim) must each be installed,

@@ -43,7 +43,7 @@ What the client does:
 * **Runs no git in ``repo/`` outside the sandbox once the model has
   started.** The model could configure that repository to run anything. When
   the model reports ``fixed``, the client runs one more command inside the
-  same sandbox profile, ``git bundle create - work ^<start_head> ^<base
+  same sandbox profile, ``git bundle create - refs/heads/work ^<start_head> ^<base
   sha>``, and captures its output into ``out.bundle`` under a size and time cap. The
   broker reads the run's commits from that file and nothing else.
 * **Writes the result itself**, atomically, on every exit path it survives:
@@ -140,6 +140,7 @@ REASON_MAX = 300
 #: Bytes of each output stream kept for the final message and for a failure's
 #: last words.
 TAIL_BYTES = 2_000_000
+DRAIN_CHUNK = 65_536
 BRIEF_MAX_BYTES = 60_000
 
 #: The line the brief asks the model to print last.
@@ -468,17 +469,8 @@ def preflight(git: str, repo: str, ref: str, state: str, environ: dict[str, str]
     git_dir = os.path.join(repo, ".git")
     if not os.path.isdir(git_dir) or os.path.islink(git_dir):
         raise Refusal("repo/ is not a standalone git repository")
-    top = query("rev-parse", "--show-toplevel")
-    dirs = query("rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir")
-    if (top is None or os.path.realpath(top) != repo
-            or [os.path.realpath(line) for line in (dirs or "").splitlines()] != [git_dir] * 2):
-        raise Refusal("repo/ is not a standalone git repository")
-    if query("symbolic-ref", "--quiet", "HEAD") != f"refs/heads/{BRANCH}":
-        raise Refusal(f"repo/ is not on the branch {BRANCH}")
-    if query("status", "--porcelain", "--untracked-files=normal") != "":
-        raise Refusal("repo/ has uncommitted or untracked changes")
-    if query("remote") != "":
-        raise Refusal("repo/ has a remote")
+    # Before any git runs here: git follows the alternates wherever they
+    # point.
     try:
         lines = Path(git_dir, "objects", "info", "alternates").read_text(
             encoding="utf-8").splitlines()
@@ -493,6 +485,17 @@ def preflight(git: str, repo: str, ref: str, state: str, environ: dict[str, str]
             or any(ch in alternates[0] for ch in '*?[]{}\\"')):
         raise Refusal("repo/ must have exactly one alternate, a directory under the state "
                       "directory's mirrors/")
+    top = query("rev-parse", "--show-toplevel")
+    dirs = query("rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir")
+    if (top is None or os.path.realpath(top) != repo
+            or [os.path.realpath(line) for line in (dirs or "").splitlines()] != [git_dir] * 2):
+        raise Refusal("repo/ is not a standalone git repository")
+    if query("symbolic-ref", "--quiet", "HEAD") != f"refs/heads/{BRANCH}":
+        raise Refusal(f"repo/ is not on the branch {BRANCH}")
+    if query("status", "--porcelain", "--untracked-files=normal") != "":
+        raise Refusal("repo/ has uncommitted or untracked changes")
+    if query("remote") != "":
+        raise Refusal("repo/ has a remote")
     base = query("rev-parse", "--verify", "--quiet", f"refs/remotes/{ref}^{{commit}}")
     if not base or not re.fullmatch(r"[0-9a-f]{40,64}", base):
         raise Refusal("ADOPT_BASE_REF does not resolve in repo/")
@@ -810,15 +813,17 @@ def _stop(proc: subprocess.Popen) -> None:
 
 
 def _drain(stream: Any, sink: TextIO, tail: collections.deque) -> None:
+    """Pass the stream through and keep its end, in pieces of a fixed size:
+    what is held is bounded whatever the output's line lengths."""
     kept = 0
-    for line in stream:
+    while piece := stream.read(DRAIN_CHUNK):
         try:
-            sink.write(line)
+            sink.write(piece)
             sink.flush()
         except (OSError, ValueError):
             pass
-        tail.append(line)
-        kept += len(line)
+        tail.append(piece)
+        kept += len(piece)
         while kept > TAIL_BYTES and len(tail) > 1:
             kept -= len(tail.popleft())
 
@@ -1107,10 +1112,11 @@ def execute(environ: dict[str, str], result: dict[str, Any], run: str, state: st
     python = find_program("python3", directories, "a system python")
     found = preflight(git, repo, ref, state, environ)
     result["start_head"], result["base_sha"] = found["start_head"], found["base_sha"]
+    # Wherever codex keeps its login, by both names, joins the denials before
+    # anything is checked against them.
     denied = denied_reads(environ["HOME"])
-    require_reachable({"the run directory": run, "the mirror": found["alternate"]}, denied)
-    # Wherever codex keeps its login, by both names.
     denied += [entry for entry in (codex, os.path.realpath(codex)) if entry not in denied]
+    require_reachable({"the run directory": run, "the mirror": found["alternate"]}, denied)
     who = identity(git, repo, environ)
     # Beside the result file, never under a temporary directory: those are
     # shared, and denied to the run without exception.
