@@ -34,6 +34,7 @@ fi
 # Homebrew Elixir lives at /opt/homebrew/bin on Apple Silicon. PATH inherited
 # from launchd's user environment is sparse, so set it explicitly.
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+export MIX_ENV="${MIX_ENV:-prod}"
 
 cd "$ORCHESTRATOR_DIR"
 
@@ -87,6 +88,11 @@ if [[ "${AGENT_ORCHESTRATOR_PROFILES_GENERATE:-}" == "1" && -n "${AGENT_ORCHESTR
     fi
     if [[ -n "${AGENT_ORCHESTRATOR_PROFILES_BUILD_MCP_CONFIG:-}" ]]; then
         profile_args+=(--build-mcp-config "$AGENT_ORCHESTRATOR_PROFILES_BUILD_MCP_CONFIG")
+    fi
+    # The PR adoption lane (adopt.codex): the broker's state directory, whose
+    # runs/ holds each run's directory; omitted unless it is set.
+    if [[ -n "${AGENT_ORCHESTRATOR_PROFILES_ADOPT_STATE_DIR:-}" ]]; then
+        profile_args+=(--adopt-state-dir "$AGENT_ORCHESTRATOR_PROFILES_ADOPT_STATE_DIR")
     fi
     if [[ -z "$PROFILES_PYTHON" ]] || ! env -i PATH="$PATH" "$PROFILES_PYTHON" -I \
             "$REPO_ROOT/scripts/ops/orchestrator-profiles.py" "${profile_args[@]}" >&2; then

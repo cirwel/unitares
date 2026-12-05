@@ -14,6 +14,11 @@ from src.knowledge_graph import (
     closure_evidence_from_stored,
     closure_evidence_to_json,
 )
+from src.db.mixins.knowledge_graph import (
+    SupersedesEdgeRejectedError,
+    acquire_supersedes_advisory_lock,
+    insert_supersedes_edge_or_raise,
+)
 from src.logging_utils import get_logger
 from src.storage.kg_write_budget import DEFAULT_STORES_PER_HOUR, check_store_budget
 
@@ -45,6 +50,12 @@ class KnowledgeGraphPostgres:
         self._db = None
         self._initialized = False
         self.rate_limit_stores_per_hour = DEFAULT_STORES_PER_HOUR  # Max stores per agent per hour
+        self._last_update_error: Optional[str] = None
+
+    def pop_last_update_error(self) -> Optional[str]:
+        err = self._last_update_error
+        self._last_update_error = None
+        return err
 
     async def _get_db(self):
         """Get or initialize the postgres backend."""
@@ -235,16 +246,62 @@ class KnowledgeGraphPostgres:
         db = await self._get_db()
         return await db.kg_update_status(discovery_id, status, resolved_at)
 
+    async def supersede_discovery(
+        self,
+        new_id: str,
+        old_id: str,
+    ) -> Dict[str, Any]:
+        """Record that ``new_id`` supersedes ``old_id`` in canonical SQL edges."""
+        db = await self._get_db()
+        return await db.kg_add_supersedes_edge(new_id=new_id, old_id=old_id)
+
+    async def supersede_discovery_atomic(
+        self,
+        new_id: str,
+        old_id: str,
+        status_updates: Dict[str, Any],
+        *,
+        resolve_updates: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Atomically record supersession edge and flip ``old_id`` status in SQL."""
+        from src.knowledge_notices import proven_recipient
+
+        db = await self._get_db()
+        return await db.kg_supersede_with_status(
+            new_id=new_id,
+            old_id=old_id,
+            status_updates=status_updates,
+            actor=proven_recipient(),
+            resolve_updates=resolve_updates,
+        )
+
+    async def get_superseded_by(
+        self,
+        discovery_ids: List[str],
+    ) -> Dict[str, List[str]]:
+        """Map each discovery id to replacement ids that supersede it."""
+        if not discovery_ids:
+            return {}
+        try:
+            db = await self._get_db()
+            return await db.kg_get_superseded_by(discovery_ids)
+        except Exception as e:
+            logger.debug(f"get_superseded_by SQL read failed (non-fatal): {e}")
+            return {}
+
     async def update_discovery(self, discovery_id: str, updates: Dict[str, Any]) -> bool:
         """Update discovery fields.
 
         Supports updating: status, resolved_at, updated_at, tags, severity, type,
-        summary, details, closure_class and closure_evidence. An update that
-        reopens the row (status open or disputed) clears the closure pair.
+        summary, details, closure_class, closure_evidence, and optional atomic
+        ``superseded_by`` edge creation. An update that reopens the row (status
+        open or disputed) clears the closure pair.
         """
         from src.knowledge_graph import normalize_tags
         db = await self._get_db()
         updates = apply_closure_reopen_rule(updates)
+        superseded_by = updates.get("superseded_by")
+        superseded_by = str(superseded_by).strip() if superseded_by else None
 
         # Build dynamic UPDATE query
         set_clauses = []
@@ -273,27 +330,54 @@ class KnowledgeGraphPostgres:
                 params.append(closure_evidence_to_json(value))
                 param_idx += 1
 
-        if not set_clauses:
+        self._last_update_error = None
+        if not set_clauses and not superseded_by:
             return True  # Nothing to update
-
-        query = f"""
-            UPDATE knowledge.discoveries
-            SET {', '.join(set_clauses)}
-            WHERE id = $1
-            RETURNING id
-        """
 
         from src.knowledge_notices import proven_recipient, set_notice_actor
 
         actor = proven_recipient()
-        async with db.acquire() as conn:
-            if actor:
-                async with conn.transaction():
-                    await set_notice_actor(conn, actor)
-                    result = await conn.fetchval(query, *params)
-            else:
+        if not actor and not superseded_by:
+            query = f"""
+                UPDATE knowledge.discoveries
+                SET {', '.join(set_clauses)}
+                WHERE id = $1
+                RETURNING id
+            """
+            async with db.acquire() as conn:
                 result = await conn.fetchval(query, *params)
-        return result is not None
+            return result is not None
+
+        try:
+            async with db.acquire() as conn:
+                async with conn.transaction():
+                    if superseded_by:
+                        await acquire_supersedes_advisory_lock(conn)
+                    if set_clauses:
+                        query = f"""
+                            UPDATE knowledge.discoveries
+                            SET {', '.join(set_clauses)}
+                            WHERE id = $1
+                            RETURNING id
+                        """
+                        if actor:
+                            await set_notice_actor(conn, actor)
+                        result = await conn.fetchval(query, *params)
+                        if result is None:
+                            return False
+                    if superseded_by:
+                        await insert_supersedes_edge_or_raise(
+                            db, conn, superseded_by, discovery_id
+                        )
+        except SupersedesEdgeRejectedError as exc:
+            self._last_update_error = str(exc)
+            logger.warning(
+                "Rejected supersession edge while updating %s: %s",
+                discovery_id,
+                exc,
+            )
+            return False
+        return True
 
     async def get_stats(
         self,

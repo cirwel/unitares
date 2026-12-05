@@ -2075,7 +2075,7 @@ def check_tool_edge_index_fresh(repo_root: Path) -> CheckResult:
     regenerating leaves the only readable map of dispatch silently wrong.
 
     SKIPs on exit 2 — the generator needs the handler package and the
-    production registrar importable (requirements-full.txt; a core-only install
+    production registrar importable (requirements/full.txt; a core-only install
     lacks the registrar's `prometheus_client`, and until 2026-09-11 the
     generator folded that into a false stale verdict — tool-surface audit
     2026-09-12, F3). "Cannot look" is not "looked and found drift", and this
@@ -2092,7 +2092,7 @@ def check_tool_edge_index_fresh(repo_root: Path) -> CheckResult:
         # unimportable handler package; the detail line carries which it was.
         cannot_look_message=(
             "generator could not look — missing dependency "
-            "(requirements-full.txt) or unimportable handler package"
+            "(requirements/full.txt) or unimportable handler package"
         ),
     )
 
@@ -2119,7 +2119,7 @@ def check_tool_reference_fresh(repo_root: Path) -> CheckResult:
         "scripts/diagnostics/generate_tool_docs.py", "docs/dev/TOOL_REFERENCE.md",
         cannot_look_message=(
             "generator could not look — missing dependency "
-            "(requirements-full.txt) or unimportable handler package"
+            "(requirements/full.txt) or unimportable handler package"
         ),
         refused_remedy=(
             "fix the cause it names (usually a handler module that does not "

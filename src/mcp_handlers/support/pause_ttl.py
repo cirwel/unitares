@@ -47,7 +47,7 @@ def _pause_is_stale(paused_at: Optional[str]) -> bool:
     pause rather than auto-clear on bad data).
 
     Naive timestamps are interpreted as UTC. Both the canonical write
-    path (`src/agent_loop_detection.py:514` via
+    path (`add_recent_update` in `src/agent_loop_detection.py`, via
     `datetime.now(timezone.utc).isoformat()`) and legacy persisted
     naive forms compare correctly under this convention.
     """

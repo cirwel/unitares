@@ -147,7 +147,11 @@ normalized billing measure. Zero can mean missing usage. See the intent map
 for the per-adapter counting rules. No counters or accounting change. Full
 failure diagnostics retain the backend message (at most 500 characters),
 alongside the existing unvalidated output excerpt. Both are caller-only and
-excluded from compact responses and the durable audit.
+excluded from compact responses and the durable audit. What compact failures do
+carry (contract 2.7.0) is a closed, server-assigned `hint` when a host finished
+without a usable answer (`host_needs_input`, `host_declined`, `host_no_answer`),
+read from the adapter's structured status, with fixed recovery guidance in
+place of "retry when it is ready".
 
 ## Routing and degradation
 

@@ -81,9 +81,14 @@ The check-in response distinguishes inference from authority:
 projects to `proceed` / `guide`, carries `enforcement.applied=false`, and
 creates no pause token or write gate. `UNITARES_POLICY_ACTUATION=enforce`
 preserves the compatibility circuit breaker. This setting is deployment-owned,
-not a request parameter. Authentication, authorization, archive state,
-existing durable pauses, and bounded loop cooldowns are outside this policy
-resolver and remain enforced in both postures.
+not a request parameter. Authentication, authorization, archive state, and
+existing durable pauses are outside this policy resolver and remain enforced
+in both postures; a loop cooldown refuses check-ins only under `enforce`.
+The MCP `instructions` string states which posture the server started with
+("Here it is off." or "Here it is on."), and states neither when the value is
+invalid. [STOP_PATHS.md](STOP_PATHS.md), generated from `src/stop_paths.py`,
+lists every mechanism that can stop an agent and what each does under each
+posture.
 
 These are additive diagnostic fields within the existing normalized envelope;
 the capability catalog and input schemas do not change, so the interface
@@ -1417,9 +1422,40 @@ A server's operator decides whether a harness may ask it for an identity, and `o
 - **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `update_finding` move; no other tool's digest moves.
 - **Client action:** none required unless a client pins `surface_sha256` or `update_finding`'s `input_schema_sha256`.
 
-## 2.7.0 (2026-11-28)
+## 2.6.2 (2026-11-29)
 
-sync_state accepts an opt-in response_mode='receipt' that returns a receipt-sized check-in reply; every existing mode is unchanged.
+self_recovery describes frozen risk and request_review; review accepts conditions or proposed_conditions; reflection prompt no longer presumes fault.
+
+- **Affected descriptions and outputs:** the `self_recovery` tool description says a paused agent's risk is frozen and points to `request_review`. The `reflection` parameter asks what happened and what was learned, not what went wrong; `review` also reads `proposed_conditions` as an alias of `conditions`. A refused `review` for a paused agent returns guidance and `next_steps` naming `request_review`, the expiry and an operator resume instead of "wait for metrics to improve". Agent-facing wording elsewhere (high-risk `next_action`, the cold-start hint, the meaning of `pause`, loop refusals) now depends on the policy-actuation posture; those are outputs, not schema.
+- **Compatibility:** additive. `review` now also reads `conditions`, which the schema always advertised and the handler silently dropped; `proposed_conditions` still works.
+- **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `self_recovery` move; no other tool's digest moves.
+- **Client action:** none required.
+
+## 2.7.0 (2026-11-29)
+
+`consult` failures from a host that ran to a terminal state without a usable answer carry a closed `hint` code and fixed guidance, and the `consult` and `delegate_inference` descriptions say that a host sees only the brief.
+
+- **New output:** when a thorough host finished cleanly (`dispatch_phase` terminal, nothing still running, `exit_status` 0, no provider-reported error and no provider-unavailable classification) and the adapter reported `needs_input`, `declined` or a `malformed` answer envelope, `failure.upstream` (and the `primary`/`fallback` blocks, and each council member's `failure.upstream`) gains `hint`: one of `host_needs_input`, `host_declined`, `host_no_answer`. The hint is assigned from the adapter's structured status, never from backend text, and is stored in the consultation audit record as the constant it is.
+- **Changed recovery text:** for those failures `recovery.action` is fixed server-authored guidance (a host sees only the brief, so paste the material in; `response_mode='full'` shows the host's reply) instead of "inspect the selected host ... retry when it is ready", which read as an outage. Other failures keep their recovery text.
+- **Unchanged:** the backend message and the unvalidated CLI excerpt remain full-diagnostics-only and stay out of compact responses and the durable audit.
+- **Refined descriptions:** `consult` says the host cannot open the caller's files, repository or local paths, or run the caller's commands; its `brief` field says to paste the relevant file contents or diff. `delegate_inference` says the host sees only the prompt.
+- **Compatibility:** additive. Callers that ignore unknown fields are unaffected; callers matching the old recovery sentence for these failures see the new text.
+- **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `consult` move (the `brief` field description). The `delegate_inference` description is not part of its input schema, so its digest does not move.
+- **Client action:** none required unless a client pins `surface_sha256` or `consult`'s `input_schema_sha256`.
+
+## 2.8.0 (2026-12-01)
+
+`store_finding` accepts an optional `supersedes` parameter (`discovery_id` of an older finding this one replaces), matching `knowledge(action='store')` directly on the workflow alias without forcing a `describe_tool` + `use_tool(tool_name='knowledge', arguments={'action': 'store', ...})` fallback.
+
+- **New input:** `store_finding` keeps `supersedes` in `ALIAS_SCHEMA_KEEP["store_finding"]` with a concise alias-only description (`"ID of an older finding this one replaces."`, free of router vocabulary).
+- **Refusal and discovery wording:** Path-C strict-identity refusals on `process_agent_update`/`sync_state` prescribe `start_session(force_new=true)` instead of bare `start_session()`; `_observe_operator_refusal` leads with `retry_with_client_session_id` and names progressive `use_tool(tool_name='observe', ...)` calls; `tool_catalog.py` drops synthetic `confidence=0.9` from `sync_state` basic patterns and passes `client_session_id` on `check_working_state` and getting-started examples.
+- **Compatibility:** purely additive. Callers omitting `supersedes` see unchanged `store_finding` behavior.
+- **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `store_finding` move (one added optional property); no other tool's digest moves.
+- **Client action:** none required for existing callers. Callers that previously routed supersession through `use_tool(tool_name='knowledge', arguments={'action': 'store', 'supersedes': ...})` may call `store_finding(..., supersedes=...)` directly.
+
+## 2.9.0 (2026-12-02)
+
+`sync_state` accepts an opt-in `response_mode='receipt'` that returns a receipt-sized check-in reply; every existing mode is unchanged.
 
 - **New input value:** `response_mode` on `sync_state` and `process_agent_update`
   accepts `receipt`. On `sync_state` it returns a reply labelled
@@ -1461,7 +1497,29 @@ sync_state accepts an opt-in response_mode='receipt' that returns a receipt-size
   "keep the standard cadence". Hash-pinning clients should refresh the two
   schema pins.
 
-## 3.0.0 (2026-11-29)
+## 2.10.0 (2026-12-02)
+
+`dialectic` says what each action requires, stores what a synthesis files, and names the parameters an action did not read. `agent(action='list')` states its defaults.
+
+- **Declared requirement:** `describe_tool(tool_name='dialectic', action=...)` marks `session_id` as required at call time for `thesis`, `antithesis`, `synthesis` and `reassign`, as it already did for `consult` and `reconcile_effect`. The handlers refused a call without it before this version; only the declaration is new. `position` is no longer listed for `thesis`, which never read it.
+- **Changed descriptions:** on `dialectic` and `request_review`, `agent_id` no longer reads as a get/list filter on every action: it filters sessions on `get` and `list` (a bound caller may name only itself) and names the caller elsewhere. `session_id` and `observed_metrics` say which actions use them. On `agent`, `limit` and `recent_days` state their defaults: 20 agents active in the last 7 days in lite mode, 100 and no window with `lite=false`.
+- **Changed storage:** `dialectic(action='synthesis')` stores a supplied `observed_metrics` on the synthesis message, as `antithesis` does; a `reviewer_backend` key inside it is kept unless `reviewer_provenance` is also sent, which replaces it. Before 2.10.0 the parameter was accepted on a synthesis and nothing was stored.
+- **New output:** a successful `dialectic` response carries `unused_parameters: {action, names, note}` when the caller set a declared parameter that the action does not read. `names` lists them in schema order. Not listed: a parameter left at its schema default (or that default as a string), an empty string, list or dict, a default a workflow alias injected, and a name the schema does not declare. The notice is per action, not per branch: `request` declares `proposed_conditions` for its one-call form, so a request that carries conditions and no thesis content records none of them and reports nothing. A refusal is unchanged. `request_review` advertises only parameters `request` reads, so a call through it on `/mcp/` has nothing to report; on REST, stdio and `use_tool`, where the alias accepts the router's other parameters, the notice is returned under `raw_governance` and the acknowledgement takes its full shape with `response_shape_reason: "unused_parameters"`. No other tool reports the notice.
+- **Compatibility:** additive for callers that send only what an action reads; they see no difference. A caller of `dialectic` that sent other declared parameters sees one extra top-level key on success. A reader of stored synthesis messages may find `observed_metrics` populated where it was null or held only `reviewer_backend`.
+- **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `dialectic`, `request_review` and `agent` move, from description text only. No parameter is added, removed, retyped or renamed.
+- **Client action:** none required. A client that files reviews can treat a non-empty `unused_parameters.names` as a sign that part of what it sent was not recorded.
+
+## 2.11.0 (2026-12-02)
+
+Default progressive MCP descriptions, parameter briefs, `check_working_state` minimal, `record_result` default, and `sync_state` receipt replies (including `sub_action` and `reason` values) use plain operational vocabulary; estimator diagnostics remain on `standard`/`full` tiers and `describe_tool(lite=false)`.
+
+- **Descriptions and parameter briefs:** progressive workflow alias descriptions (`sync_state`, `check_working_state`, `record_result`), `self_recovery`'s first-line routing summary, and alias parameter briefs on `start_session` (`$defs.BootstrapStateParams.context`, `ethical_drift`), `sync_state` (`ethical_drift`, `auto_export_on_significance`, `sensor_data`, `logprobs`), `check_working_state` (`verbosity`), and `record_result` (`include_semantics`) replace internal estimator/controller terms (`EISV`, `basin`, `void`, `ode_fallback`) with plain operational wording. Every parameter name, type, default, and validation rule stays unchanged (`sensor_data` and `logprobs` remain declared on `sync_state` for strict client-side schema validators). Full `EISV` contract semantics remain available on `describe_tool(tool_name=..., lite=false)`.
+- **Outputs:** `check_working_state` default (`verbosity="minimal"`) omits estimator coordinates (`E`, `I`, `S`, `V`, `coherence`, `primary_eisv_source`, `legacy_diagnostics`, `evidence_basis`) and internal cold-start prior labels, returning operational verdict, risk, guidance, and recovery pointers only; `verbosity="standard"` and `"full"` keep `E/I/S/V`, `coherence`, `basin`, and `raw_governance`. `record_result` default omits `state_summary.working_state` (still included on `response_mode="full"` alongside `raw_governance.eisv_snapshot`). `sync_state(response_mode="receipt")` translates unassessed edge and provisional caveat labels into plain operational terms (`coherence` -> `stability`, `void` -> `imbalance`), remaps internal pause `sub_action` codes (`cirs_block` and `coherence_pause` -> `stability_pause`, `void_pause` -> `imbalance_pause`, `basin_pause` -> `state_pause`), and rewrites estimator/controller `reason` messages (for example `"Boundary basin..."`, `"Low policy basin..."`, `"CIRS risk ceiling breached..."`, `"CIRS resonance detected..."`) to fixed plain operational text pointing to `response_mode="full"`; `sync_state`'s legacy `auto`, `compact`, `minimal`, `mirror`, `standard`, and `full` shapes remain byte-for-byte unchanged.
+- **Compatibility:** no capability or parameter is added, removed, retyped, or renamed, and canonical tools (`get_governance_metrics`, `process_agent_update`, `outcome_event`) are unchanged. Default output values change as listed above across `check_working_state(verbosity="minimal")`, `record_result`, and `sync_state(response_mode="receipt")`: callers reading `E/I/S/V` or `coherence` from `check_working_state` should pass `verbosity="standard"` (the Python SDK's `GovernanceClient.get_metrics()` already defaults to `verbosity="standard"` as of `#3443`), callers inspecting `working_state` on `record_result` should pass `response_mode="full"`, and callers branching on raw internal `sub_action` / `reason` strings from `sync_state` should pass `response_mode="full"` (or update receipt matching for `stability_pause` / `imbalance_pause` / `state_pause`).
+- **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `start_session`, `sync_state`, `check_working_state`, and `record_result` move due to updated parameter briefs (`self_recovery` changes only its tool description, so its `input_schema_sha256` is unchanged while `surface_sha256` moves); no canonical tool's input schema digest moves.
+- **Client action:** none for operational callers. Diagnostic callers reading `E/I/S/V` or `coherence` on `check_working_state` should pass `verbosity="standard"` or `"full"`; callers inspecting `working_state` on `record_result` should pass `response_mode="full"`. Hash-pinning clients should refresh their schema pins.
+
+## 3.0.0 (2026-12-04)
 
 sync_state returns the receipt (schema sync_state.receipt.v1) when no response_mode, agent verbosity preference or server-wide override chooses a shape; response_mode='compact' keeps the previous digest envelope and process_agent_update is unchanged.
 

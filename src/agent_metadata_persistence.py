@@ -464,43 +464,55 @@ async def load_metadata_async(force: bool = False) -> None:
         logger.error(f"Could not load metadata from PostgreSQL: {e}", exc_info=True)
         _metadata_loaded_event.set()
         raise
+    finally:
+        _model._metadata_loading = False
 
 
 def ensure_metadata_loaded() -> None:
     """
     Ensure metadata is loaded (lazy load if needed).
 
-    Schedules async load if needed, then blocks (up to 5s) until complete.
-    Thread-safe.
+    When invoked on a running asyncio event loop thread, schedules async load
+    without blocking the event loop (calling ``_metadata_loaded_event.wait()``
+    on the event loop thread would deadlock the very loop scheduled to run
+    ``load_metadata_async()`` for the full timeout). Off the event loop, waits
+    up to 5s for an in-flight async load to complete.
     """
     if _model._metadata_loaded:
         return
+
+    try:
+        running_loop = asyncio.get_running_loop()
+        on_event_loop = True
+    except RuntimeError:
+        running_loop = None
+        on_event_loop = False
 
     with _metadata_loading_lock:
         if _model._metadata_loaded:
             return
 
-        if _model._metadata_loading:
-            pass
-        else:
-            _model._metadata_loading = True
-            _metadata_loaded_event.clear()
-
-            try:
-                loop = asyncio.get_running_loop()
-                asyncio.run_coroutine_threadsafe(load_metadata_async(), loop)
+        if not _model._metadata_loading:
+            if running_loop is not None:
+                _model._metadata_loading = True
+                _metadata_loaded_event.clear()
+                asyncio.run_coroutine_threadsafe(load_metadata_async(), running_loop)
                 logger.info("Scheduled async metadata load from ensure_metadata_loaded()")
-            except RuntimeError:
-                logger.warning("No running event loop for metadata load — metadata will be empty until async load completes")
-                _model._metadata_loading = False
+            else:
+                logger.warning(
+                    "No running event loop for metadata load — metadata will be empty until async load completes"
+                )
                 return
+
+    if on_event_loop:
+        return
 
     if not _model._metadata_loaded:
         if _metadata_loaded_event.wait(timeout=5.0):
             logger.debug("ensure_metadata_loaded: async load completed")
         else:
             logger.warning("ensure_metadata_loaded: timed out waiting for async metadata load (5s)")
-        _model._metadata_loading = False
+            _model._metadata_loading = False
 
 
 def load_metadata() -> None:

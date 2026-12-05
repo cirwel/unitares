@@ -90,6 +90,10 @@ ALIAS_SCHEMA_KEEP = {
         # before this, linking needed describe_tool plus
         # use_tool(tool_name='knowledge', action='store'), about 10.6 KB.
         "response_to",
+        # Supersede a stale finding in one direct store_finding(...) call
+        # instead of FastMCP silently discarding `supersedes` and forcing a
+        # two-step describe_tool + use_tool(knowledge, action='store') fallback.
+        "supersedes",
     }),
     "update_finding": frozenset({
         "discovery_id",
@@ -192,6 +196,67 @@ ALIAS_SCHEMA_PROPERTY_OVERRIDES = {
         # client that fills in advertised defaults asks for the receipt rather
         # than the canonical 'auto'.
         "response_mode": {"default": "receipt"},
+        "ethical_drift": {
+            "description": "Optional legacy 3-float drift signal [0..1]; omit on normal check-ins.",
+            "brief": "Optional legacy 3-float drift signal [0..1]; omit on normal check-ins.",
+        },
+        "auto_export_on_significance": {
+            "description": (
+                "Opt-in: write a session snapshot when this check-in hits a "
+                "notable verdict shift or risk threshold transition."
+            ),
+            "brief": "Opt-in: write a session snapshot on a notable verdict or threshold transition.",
+        },
+        "sensor_data": {
+            "description": (
+                "Embodied or hardware agents only: physical sensor readings. "
+                "Omit for software agents."
+            ),
+            "brief": "Embodied/hardware agents only: physical sensor readings. Omit for software agents.",
+        },
+        "logprobs": {
+            "description": (
+                "Optional per-token log-probabilities from the generating "
+                "model for tier-1 uncertainty estimation."
+            ),
+            "brief": "Optional per-token log-probabilities from the generating model.",
+        },
+    },
+    "start_session": {
+        "$defs": {
+            "BootstrapStateParams": {
+                "context": {
+                    "description": "Optional bootstrap context or provenance metadata.",
+                    "brief": "Optional bootstrap context or provenance metadata.",
+                },
+                "ethical_drift": {
+                    "description": "Optional legacy 3-float drift signal [0..1]; omit on normal sessions.",
+                    "brief": "Optional legacy 3-float drift signal [0..1].",
+                },
+            },
+        },
+    },
+    "check_working_state": {
+        "verbosity": {
+            "description": (
+                "Tier: minimal (default operational summary); standard (adds "
+                "state-estimator readings and guidance under raw_governance); "
+                "full (complete canonical diagnostics)."
+            ),
+            "brief": (
+                "Tier: minimal (default operational summary); standard: "
+                "state-estimator readings and guidance; full: diagnostics."
+            ),
+        },
+    },
+    "record_result": {
+        "include_semantics": {
+            "description": (
+                "When true, include extended state-estimator role metadata "
+                "under raw_governance."
+            ),
+            "brief": "When true, include extended state-estimator role metadata.",
+        },
     },
     "search_shared_memory": {
         # The router's text for these cites get/list/update; this alias only
@@ -454,6 +519,9 @@ ALIAS_SCHEMA_PROPERTY_OVERRIDES = {
                 "elaboration, supersedes."
             ),
         },
+        "supersedes": {
+            "description": "ID of an older finding this one replaces.",
+        },
         "task_label": {"description": "Optional readable label for the bounded task."},
         "task_outcome": {"description": "Optional outcome label for the bounded task."},
         "memory_context": {
@@ -490,9 +558,23 @@ def apply_alias_schema_property_overrides(
     properties = schema.get("properties") if isinstance(schema, dict) else None
     if not isinstance(properties, dict):
         return
-    for parameter, updates in ALIAS_SCHEMA_PROPERTY_OVERRIDES.get(
-        alias_name, {}
-    ).items():
+    alias_overrides = ALIAS_SCHEMA_PROPERTY_OVERRIDES.get(alias_name, {})
+    for parameter, updates in alias_overrides.items():
+        if parameter == "$defs":
+            defs = schema.get("$defs")
+            if isinstance(defs, dict) and isinstance(updates, dict):
+                for model_name, model_updates in updates.items():
+                    model_props = (defs.get(model_name) or {}).get("properties")
+                    if isinstance(model_props, dict) and isinstance(model_updates, dict):
+                        for nested_param, nested_updates in model_updates.items():
+                            nested_def = model_props.get(nested_param)
+                            if isinstance(nested_def, dict):
+                                nested_def.update(
+                                    apply_field_description_mode(
+                                        nested_updates, field_descriptions, budget=budget
+                                    )
+                                )
+            continue
         definition = properties.get(parameter)
         if isinstance(definition, dict):
             definition.update(

@@ -77,15 +77,18 @@ from src.mcp_handlers.middleware.envelope_helpers import (
     _stopped_recovery_route,
     _MEMORY_SUMMARY_PREVIEW_CHARS,
     _MEMORY_BY_LABEL_CHARS,
+    _MEMORY_WRITER_LINE_CHARS,
     _MEMORY_TAG_LIMIT,
     _SYNC_ROUTINE_BUDGET_BYTES,
     _SYNC_RECEIPT_BUDGET_BYTES,
     _receipt_requested,
     _project_sync_receipt,
+    _clean_receipt_text,
     _SEARCH_LEAN_BUDGET_BYTES,
     _SEARCH_FULL_MODE_HINT,
     _SEARCH_MORE_BUDGET_BYTES,
     _SEARCH_MORE_SUMMARY_CHARS,
+    _SEARCH_MORE_BY_CHARS,
     _START_SESSION_BUDGET_BYTES,  # noqa: F401
     _START_SESSION_SIBLING_BUDGET_BYTES,  # noqa: F401
     _START_SESSION_NOTICE_ALLOWANCE_BYTES,  # noqa: F401
@@ -150,6 +153,13 @@ from src.mcp_handlers.middleware.envelope_helpers import (
     _RETRIEVAL_KEPT_FOR_ATTRIBUTION,
     _truncate_search_projection,
     _restore_digest_attribution,
+    _STORE_FINDING_BUDGET_BYTES,  # noqa: F401
+    _STORE_FINDING_RELATED_BUDGET_BYTES,  # noqa: F401
+    _UPDATE_FINDING_BUDGET_BYTES,  # noqa: F401
+    _RECORD_RESULT_BUDGET_BYTES,  # noqa: F401
+    _REQUEST_REVIEW_ROUTINE_BUDGET_BYTES,  # noqa: F401
+    _METRICS_MINIMAL_BUDGET_BYTES,  # noqa: F401
+    _bounded_envelope_budget,
 )
 
 # Recovery threshold quoted to agents — the same risk ceiling used by the
@@ -363,6 +373,21 @@ def _inferred_binding_assurance() -> Optional[Dict[str, Any]]:
 
 
 
+def _fit_note_reads(rows, note_reads, available_bytes):
+    """Attach ready-to-pass knowledge arguments using only spare projection space."""
+    for row, args in zip(rows, note_reads):
+        if not isinstance(row, dict):
+            continue
+        if not isinstance(args, dict) or args.get("discovery_id") != row.get("discovery_id"):
+            continue
+        # Adding a field to a populated object replaces the two braces of the
+        # standalone object with a comma and a space in our JSON encoding.
+        cost = len(json.dumps({"open_latest_note": args}, ensure_ascii=False).encode("utf-8"))
+        if cost <= available_bytes:
+            row["open_latest_note"] = args
+            available_bytes -= cost
+
+
 def _append_more_results(
     envelope: Dict[str, Any],
     source_payload: Dict[str, Any],
@@ -386,6 +411,7 @@ def _append_more_results(
     if not isinstance(candidates, list):
         return
     rows: List[Dict[str, Any]] = []
+    note_reads = []
     used = 0
     window = candidates[_MEMORY_SUGGESTION_LIMIT:limit][:_SEARCH_MORE_ROW_LIMIT]
     for item in window:
@@ -398,16 +424,30 @@ def _append_more_results(
         row.update(
             _lift(item, "type", "status", "retrieval_tier", "imported_memory", "resolution_notes")
         )
+        # Who wrote it, as a label only: one line per row has no room for the
+        # writer line or the identity, which the record's details read gives.
+        by = item.get("by")
+        if isinstance(by, str) and by and by != _UNKNOWN_WRITER:
+            if len(by) > _SEARCH_MORE_BY_CHARS:
+                row["by"] = by[: _SEARCH_MORE_BY_CHARS - 1] + "…"
+            else:
+                row["by"] = by
         summary = item.get("summary") or item.get("title")
         if isinstance(summary, str):
             row["summary"], _ = _summary_preview(summary, _SEARCH_MORE_SUMMARY_CHARS)
-        size = len(json.dumps(row, ensure_ascii=False).encode("utf-8")) + 1
+        # Each row costs its JSON plus the ", " that joins it to the next (the
+        # list's brackets take the last one's place), so the rows as sent
+        # stay within the budget.
+        size = len(json.dumps(row, ensure_ascii=False).encode("utf-8")) + 2
         if used + size > _SEARCH_MORE_BUDGET_BYTES:
             break
         used += size
         rows.append(row)
+        note_reads.append(item.get("open_latest_note"))
     if not rows:
         return
+    space = _SEARCH_MORE_BUDGET_BYTES - len(json.dumps(rows, ensure_ascii=False).encode("utf-8"))
+    _fit_note_reads(rows, note_reads, space)
     envelope["more_results"] = rows
     state = envelope.get("state_summary")
     if isinstance(state, dict):
@@ -454,9 +494,11 @@ def _memory_suggestions(payload: Dict[str, Any]) -> Optional[List[Dict[str, Any]
                 "retrieval_tier",
                 "match_source",
                 "last_activity_days",
+                "last_written_on",
                 "imported_memory",
                 "closure_class",
                 "closure_standard",
+                "open_latest_note",
                 "resolution_notes",
             )
             # A superseded row names what replaced it, so "prefer the newer
@@ -494,6 +536,12 @@ def _memory_suggestions(payload: Dict[str, Any]) -> Optional[List[Dict[str, Any]
                     suggestion["by_truncated"] = True
                 else:
                     suggestion["by"] = by
+            # The writer line (harness · model · purpose) is bounded where it
+            # is composed (knowledge/writer_line.py); anything longer under
+            # that key is not a writer line.
+            writer = item.get("writer")
+            if isinstance(writer, str) and writer and len(writer) <= _MEMORY_WRITER_LINE_CHARS:
+                suggestion["writer"] = writer
             if agent_id and str(agent_id) != _UNKNOWN_WRITER:
                 suggestion["agent_id"] = str(agent_id)
 
@@ -680,7 +728,7 @@ def _write_ack_raw_policy(
 # reviewer_agent_id, orchestrated_review, reviewer_dispatch, next_call or
 # next_step) or is the caller's own request echoed back (reason, session_type,
 # trigger_source, paused_agent_id, reviewed_work_authorship); the attribution in
-# agent_signature is lifted as agent_uuid/written_as. `note` restates
+# agent_signature is lifted as agent_uuid (plus written_as unless strong and caller-proven). `note` restates
 # whose_move in prose. An allowlist, not a blocklist, so a key the handler adds
 # later keeps the whole payload until someone decides it is routine: the same
 # positive-evidence rule as a routine start_session (#2437).
@@ -825,10 +873,11 @@ def _raw_governance_policy(
         # (runtime_queries never requests the monitor's state dict), so
         # escalating on it (#1715) only doubled the default read with a copy
         # of itself.
-        # The minimal envelope's E/I/S/V are bare values too, so what
-        # 'standard' adds is basin, mode and guidance. Before the first
-        # check-in no tier has basin or mode, so the hint names only 'full',
-        # which still returns the omitted canonical payload.
+        # The minimal envelope is operational-only; 'standard' adds bare
+        # E/I/S/V and coherence (plus interpreted state labels and guidance
+        # once check-ins exist). Before the first check-in no tier has
+        # interpreted state labels yet, so the hint names 'full' for the
+        # canonical cold-start payload.
         verdict = (payload or {}).get("verdict")
         verdict_value = verdict.get("value") if isinstance(verdict, dict) else verdict
         if verdict_value == "unbound":
@@ -843,10 +892,10 @@ def _raw_governance_policy(
         )
         return resolve_metrics_verbosity(arguments) != "minimal", (
             "Re-call check_working_state(verbosity='full') for the complete "
-            "canonical payload; basin and mode appear after the first check-in."
+            "canonical payload; interpreted state labels appear after the first check-in."
             if uninitialized
-            else "Re-call check_working_state(verbosity='standard') for basin and "
-            "mode with their meanings and guidance, or verbosity='full' for "
+            else "Re-call check_working_state(verbosity='standard') for "
+            "state-estimator readings and guidance, or verbosity='full' for "
             "the complete canonical diagnostics."
         )
 
@@ -866,8 +915,25 @@ def _raw_governance_policy(
 
 
 
+from contextlib import contextmanager
+
+
+@contextmanager
+def _reserved_more_results_shown(envelope: Dict[str, Any], more_rows: int):
+    """Hold space for state_summary.more_results_shown while search budget steps run."""
+    state = envelope.get("state_summary")
+    reserved = bool(more_rows) and isinstance(state, dict) and "more_results_shown" not in state
+    if reserved:
+        state["more_results_shown"] = more_rows
+    try:
+        yield
+    finally:
+        if reserved:
+            state.pop("more_results_shown", None)
+
+
 def _enforce_search_projection_budget(
-    envelope: Dict[str, Any], *, notes_in_more: bool = False,
+    envelope: Dict[str, Any], *, notes_in_more: bool = False, more_rows: int = 0,
 ) -> None:
     """Keep the friendly KG digest inside its declared wire budget.
 
@@ -880,38 +946,99 @@ def _enforce_search_projection_budget(
     def wire_bytes() -> int:
         return len(json.dumps(envelope, ensure_ascii=False).encode("utf-8"))
 
-    # Attribution never costs a result or its fields. Set it aside, run the
-    # budget steps exactly as for an attribution-free payload (which decides
-    # which digests and fields survive), then give each survivor back as much
-    # attribution as still fits, in rank order: label and identity, else the
-    # identity alone, else neither. An identity is only ever whole. One
-    # envelope-level marker says something was withheld.
-    suggestions = envelope.get("memory_suggestions")
-    set_aside: List[Dict[str, Any]] = []
-    if isinstance(suggestions, list):
-        for item in suggestions:
-            snap = {}
-            if isinstance(item, dict):
-                for key in _DIGEST_ATTRIBUTION_KEYS:
-                    if key in item:
-                        snap[key] = item.pop(key)
-            set_aside.append(snap)
+    with _reserved_more_results_shown(envelope, more_rows):
+        # Attribution never costs a result or its fields. Set it aside, run the
+        # budget steps exactly as for an attribution-free payload (which decides
+        # which digests and fields survive), then give each survivor back as much
+        # attribution as still fits, in rank order: all of it, else label and
+        # writer line, else the label, else the identity alone, else none
+        # (_DIGEST_ATTRIBUTION_FALLBACKS). An identity is only ever whole. One
+        # envelope-level marker says something was withheld.
+        suggestions = envelope.get("memory_suggestions")
+        note_reads = []
+        set_aside: List[Dict[str, Any]] = []
+        if isinstance(suggestions, list):
+            for item in suggestions:
+                snap = {}
+                if isinstance(item, dict):
+                    for key in _DIGEST_ATTRIBUTION_KEYS:
+                        if key in item:
+                            snap[key] = item.pop(key)
+                note_reads.append(item.pop("open_latest_note", None) if isinstance(item, dict) else None)
+                set_aside.append(snap)
 
-    # The staleness note is written before the budget steps so they measure
-    # it, and re-checked after them: it goes if no stale digest survived.
-    _note_stale_digests(envelope)
-    _note_mixed_relevance(envelope)
-    _prune_resolution_notes_hint(envelope, notes_in_more)
-    if wire_bytes() > _SEARCH_LEAN_BUDGET_BYTES:
-        _truncate_search_projection(envelope, wire_bytes, notes_in_more=notes_in_more)
+        # The staleness note is written before the budget steps so they measure
+        # it, and re-checked after them: it goes if no stale digest survived.
         _note_stale_digests(envelope)
         _note_mixed_relevance(envelope)
-    _restore_digest_attribution(envelope, set_aside, wire_bytes)
+        _prune_resolution_notes_hint(envelope, notes_in_more)
+        if wire_bytes() > _SEARCH_LEAN_BUDGET_BYTES:
+            _truncate_search_projection(envelope, wire_bytes, notes_in_more=notes_in_more)
+            _note_stale_digests(envelope)
+            _note_mixed_relevance(envelope)
+        _restore_digest_attribution(envelope, set_aside, wire_bytes)
+        if any(note_reads):
+            # The shorter hint frees room for a shortcut, but it names
+            # open_latest_note, so it stays only if a digest received one.
+            original_hint = envelope.get("resolution_notes_hint")
+            options = envelope.get("discovery_retrieval_options") or {}
+            if options.get("open_one") and original_hint:
+                hint = (
+                    "Use open_latest_note or open_one with latest_offset "
+                    "(first_offset for history). Offsets count characters. Notes are unverified."
+                )
+                if len(hint) < len(original_hint):
+                    envelope["resolution_notes_hint"] = hint
+            rows = envelope.get("memory_suggestions") or []
+            _fit_note_reads(rows, note_reads, _SEARCH_LEAN_BUDGET_BYTES - wire_bytes())
+            if not any(isinstance(row, dict) and "open_latest_note" in row for row in rows):
+                if original_hint:
+                    envelope["resolution_notes_hint"] = original_hint
 
 
 
 
 
+
+
+
+def _add_search_reading_aids(envelope, source_payload, arguments, *, more_rows: int = 0):
+    """Use spare digest space only after result handles and attribution are settled."""
+    def add_if_fits(target, key, value):
+        target[key] = value
+        if len(json.dumps(envelope, ensure_ascii=False).encode("utf-8")) > _SEARCH_LEAN_BUDGET_BYTES:
+            del target[key]
+            return False
+        return True
+
+    with _reserved_more_results_shown(envelope, more_rows):
+        suggestions = envelope.get("memory_suggestions") or []
+        hits = source_payload.get("discoveries") or []
+        previews = {
+            row.get("id") or row.get("discovery_id"): row["latest_note_preview"]
+            for row in hits[:_MEMORY_SUGGESTION_LIMIT]
+            if isinstance(row, dict) and row.get("latest_note_preview")
+        }
+        options = envelope.get("discovery_retrieval_options") or {}
+        hint = envelope.get("resolution_notes_hint")
+        if previews and options.get("open_one") and hint and "open_latest_note" not in hint:
+            compact_hint = (
+                "Appended, unverified text. Use open_one with offset=latest_offset "
+                "or first_offset for history (character offsets)."
+            )
+            if len(compact_hint) < len(hint):
+                envelope["resolution_notes_hint"] = compact_hint
+        if (source_payload.get("query") and not arguments.get("sort_by")
+                and options and any(row.get("tags") for row in suggestions)):
+            add_if_fits(options, "recent_by_tag", (
+                "Omit query. Keep filters, choose a result tag if tags is unset, "
+                "and set search_mode='fts', sort_by='created_at'."
+            ))
+        for suggestion in suggestions:
+            preview = previews.get(suggestion.get("discovery_id"))
+            if preview and suggestion.get("resolution_notes"):
+                if not add_if_fits(suggestion, "latest_note_preview", preview) and len(preview) > 64:
+                    add_if_fits(suggestion, "latest_note_preview", preview[:63].rstrip() + "…")
 
 
 
@@ -1012,11 +1139,25 @@ def build_experience_envelope(
         # full serialization diagnostics and tier ladder remain in compact.
         retrieval_options = _lift(retrieval_options, *_RETRIEVAL_KEPT_FOR_ATTRIBUTION)
 
+    operational_metrics_read = (
+        friendly_name == "check_working_state" and not include_raw
+    )
     if canonical_name in {"process_agent_update", "get_governance_metrics"}:
-        summary = _action_summary(source_payload, risk)
+        summary = _action_summary(source_payload, risk, checkpoint=checkpoint)
         if summary:
+            if operational_metrics_read:
+                summary.pop("evidence_basis", None)
+                if isinstance(summary.get("reason"), str):
+                    summary["reason"] = (
+                        summary["reason"]
+                        .replace(" under the ODE cold-start prior", " (early estimate)")
+                        .replace(
+                            "issued on the ODE cold-start prior",
+                            "issued on the initial cold-start estimate",
+                        )
+                    )
             envelope["action_summary"] = summary
-        legacy = _legacy_diagnostics(source_payload)
+        legacy = None if operational_metrics_read else _legacy_diagnostics(source_payload)
 
     bounded_sync = friendly_name == "sync_state" and not include_raw
     sync_mode = source_payload.get("_mode") if bounded_sync else None
@@ -1282,10 +1423,11 @@ def build_experience_envelope(
     elif canonical_name == "get_governance_metrics":
         if isinstance(payload.get("observation_summary"), dict):
             envelope["observation_summary"] = payload["observation_summary"]
-        # Preserve the essential EISV read at the friendly surface so compact
-        # mode can omit the repeated canonical payload without making the state
-        # tool useless.
-        state_summary = _metrics_state_summary(payload)
+        # Default minimal check_working_state stays operational-only; standard
+        # and full carry E/I/S/V, coherence, and raw_governance.
+        state_summary = _metrics_state_summary(
+            payload, operational_only=operational_metrics_read
+        )
         write_gate = payload.get("write_gate")
         if isinstance(write_gate, dict) and "writes_held" in write_gate:
             # The first read answers "am I paused, will my writes be held"
@@ -1343,9 +1485,10 @@ def build_experience_envelope(
         discovery_id, state_summary = _knowledge_write_summary(
             source_payload,
             arguments,
+            omit_echoed_summary=not include_raw,
         )
         message = source_payload.get("message")
-        if message is not None:
+        if message is not None and include_raw:
             envelope["message"] = message
         if discovery_id is not None:
             envelope["discovery_id"] = discovery_id
@@ -1521,12 +1664,24 @@ def build_experience_envelope(
         # attribution. The `low_confidence` flag stays in both places.
         if retrieval_options and retrieval_options.get("current_tier"):
             state_summary["result_tier"] = retrieval_options["current_tier"]
-        state_summary["results_shown_in_digest"] = min(
-            len(candidates),
-            _MEMORY_SUGGESTION_LIMIT,
-        )
-        if len(candidates) > _MEMORY_SUGGESTION_LIMIT:
-            state_summary["result_set_truncated"] = True
+        if include_raw:
+            # Full mode omits memory_suggestions (#1872) because raw_governance
+            # already carries the returned discoveries list whole. Report that
+            # count and mark truncation only when the handler set _more_available
+            # (an unclamped page filling its limit or a clamped request hitting
+            # the 100 ceiling; #2332), lifting the hint so state_summary explains why.
+            state_summary["results_in_raw_governance"] = len(candidates)
+            more_available = source_payload.get("_more_available")
+            state_summary["result_set_truncated"] = bool(more_available)
+            if isinstance(more_available, str) and more_available:
+                state_summary["more_available"] = more_available
+        else:
+            state_summary["results_shown_in_digest"] = min(
+                len(candidates),
+                _MEMORY_SUGGESTION_LIMIT,
+            )
+            if len(candidates) > _MEMORY_SUGGESTION_LIMIT:
+                state_summary["result_set_truncated"] = True
 
     elif canonical_name == "outcome_event":
         state_summary = _lift(
@@ -1542,7 +1697,7 @@ def build_experience_envelope(
             "corroboration_hint",
         )
         snapshot = payload.get("eisv_snapshot")
-        if isinstance(snapshot, dict):
+        if include_raw and isinstance(snapshot, dict):
             compact = _compact_eisv(snapshot)
             if compact:
                 state_summary["working_state"] = compact
@@ -1657,7 +1812,9 @@ def build_experience_envelope(
         # surface (dogfood 2026-08-20 register-mismatch report).
         envelope["state_summary"] = _friendly_action_hint(state_summary)
 
-    risk_text = _risk_summary(coherence, risk)
+    risk_text = _risk_summary(
+        None if operational_metrics_read else coherence, risk
+    )
     if risk_text:
         envelope["risk_summary"] = risk_text
 
@@ -1669,6 +1826,7 @@ def build_experience_envelope(
         source_payload,
         include_raw=include_raw,
         state_summary=envelope.get("state_summary"),
+        operational_only=operational_metrics_read,
     )
     if caveat:
         envelope["verdict_caveat"] = caveat
@@ -1738,7 +1896,9 @@ def build_experience_envelope(
 
     hint = _recovery_hint(source_payload, coherence, risk)
     if hint:
-        envelope["recovery_hint"] = hint
+        envelope["recovery_hint"] = (
+            _clean_receipt_text(hint) if operational_metrics_read else hint
+        )
 
     if (
         friendly_name in _COMPACT_WRITE_ALIASES or friendly_name == "request_review"
@@ -1759,14 +1919,20 @@ def build_experience_envelope(
             signature = source_payload.get("agent_signature")
             if isinstance(signature, dict) and signature.get("uuid"):
                 envelope["agent_uuid"] = signature["uuid"]
-                written_as = _lift(signature, "agent_id", "display_name")
                 assurance = signature.get("identity_assurance")
-                if isinstance(assurance, dict):
-                    written_as.update(_lift(
-                        assurance, "tier", "caller_proven", "proof_origin"
-                    ))
-                if written_as:
-                    envelope["written_as"] = written_as
+                routine_strong = (
+                    isinstance(assurance, dict)
+                    and assurance.get("tier") == "strong"
+                    and assurance.get("caller_proven") is True
+                )
+                if not routine_strong:
+                    written_as = _lift(signature, "agent_id", "display_name")
+                    if isinstance(assurance, dict):
+                        written_as.update(_lift(
+                            assurance, "tier", "caller_proven", "proof_origin"
+                        ))
+                    if written_as:
+                        envelope["written_as"] = written_as
 
     if include_raw:
         raw_payload = payload
@@ -1838,8 +2004,10 @@ def build_experience_envelope(
         # extras are withheld too, and the hint is reconciled at that step.
         more_preview = {"memory_suggestions": envelope.get("memory_suggestions")}
         _append_more_results(more_preview, source_payload, arguments)
-        notes_in_more = any("resolution_notes" in row for row in more_preview.get("more_results", []))
-        _enforce_search_projection_budget(envelope, notes_in_more=notes_in_more)
+        more_rows = more_preview.get("more_results", [])
+        notes_in_more = any("resolution_notes" in row for row in more_rows)
+        _enforce_search_projection_budget(envelope, notes_in_more=notes_in_more, more_rows=len(more_rows))
+        _add_search_reading_aids(envelope, source_payload, arguments or {}, more_rows=len(more_rows))
 
     # Routine sync responses should spend their budget on the decision, not on
     # a size receipt about the decision. Keep the receipt when the projection
@@ -1861,6 +2029,12 @@ def build_experience_envelope(
     elif bounded_start:
         measured_bytes = len(json.dumps(envelope, ensure_ascii=False).encode("utf-8"))
         if measured_bytes > _start_session_budget(envelope):
+            _attach_response_size(envelope, friendly_name, arguments, source_payload)
+    elif not include_raw and (
+        other_budget := _bounded_envelope_budget(friendly_name, envelope)
+    ) is not None:
+        measured_bytes = len(json.dumps(envelope, ensure_ascii=False).encode("utf-8"))
+        if measured_bytes > other_budget:
             _attach_response_size(envelope, friendly_name, arguments, source_payload)
     else:
         _attach_response_size(envelope, friendly_name, arguments, source_payload)

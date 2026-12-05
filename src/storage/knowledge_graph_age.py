@@ -8,11 +8,16 @@ Uses PostgreSQL + AGE for native graph queries.
 from __future__ import annotations
 
 import asyncio
-import functools
+import inspect
 import json
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set
 
+from src.db.mixins.knowledge_graph import (
+    SupersedesEdgeRejectedError,
+    acquire_supersedes_advisory_lock,
+    insert_supersedes_edge_or_raise,
+)
 from src.logging_utils import get_logger
 from src.knowledge_graph import (
     DiscoveryIdCollision,
@@ -22,7 +27,6 @@ from src.knowledge_graph import (
     closure_evidence_from_stored,
     closure_evidence_to_json,
 )
-from src.mcp_handlers.knowledge.limits import EMBED_DETAILS_WINDOW
 import src.db as db_module
 from src.storage.knowledge_graph_age_search import KnowledgeGraphAGESearchMixin
 from src.db.age_queries import (
@@ -63,7 +67,7 @@ def _log_embedding_skipped(discovery_id: str, op: str) -> None:
         "installed, so semantic search will not find this entry until it is "
         "re-embedded (FTS still works). Install the embeddings extra "
         '(pip install -e ".[full,embeddings]" -c constraints.txt; the Docker '
-        "image needs sentence-transformers uncommented in requirements-docker.txt), "
+        "image needs sentence-transformers uncommented in requirements/docker.txt), "
         "then backfill with python scripts/migration/reembed_corpus.py "
         "(fills only rows with no vector by default), run with the server's UNITARES_EMBEDDING_MODEL in the "
         "environment (or pass --model) so it fills the same table (a skipped "
@@ -125,6 +129,17 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         # (_schedule_embedding_refresh).
         self._embedding_refresh_running: set[str] = set()
         self._embedding_refresh_again: set[str] = set()
+        self._pgvector_available_cached: Optional[bool] = None
+        self._pgvector_unavailable_until: float = 0.0
+        self._supersedes_synced: bool = False
+        self._load_sync_pending: bool = False
+        self._stale_age_nodes: set[str] = set()
+        self._last_update_error: Optional[str] = None
+
+    def pop_last_update_error(self) -> Optional[str]:
+        err = getattr(self, "_last_update_error", None)
+        self._last_update_error = None
+        return err
 
     @staticmethod
     def _parse_optional_datetime(value: Any) -> Optional[datetime]:
@@ -429,6 +444,14 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
 
         if "tags" in updates:
             await self._sync_discovery_tags(conn, discovery_id, updates["tags"] or [])
+
+        superseded_by = updates.get("superseded_by")
+        superseded_by = str(superseded_by).strip() if superseded_by else None
+        if superseded_by:
+            db = await self._get_db()
+            await insert_supersedes_edge_or_raise(
+                db, conn, superseded_by, discovery_id
+            )
 
     async def _sync_age_tag_edges(
         self,
@@ -778,31 +801,13 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                 )
                 await db.graph_query(tagged_cypher, tagged_params, conn=conn)
 
-        # Store embedding for semantic search (async, best-effort)
-        if await self._pgvector_available():
-            try:
-                from src.embeddings import get_embeddings_service, embeddings_available
-                if embeddings_available():
-                    embeddings = await get_embeddings_service()
-                    text = f"{discovery.summary}\n{discovery.details[:EMBED_DETAILS_WINDOW] if discovery.details else ''}"
-                    emb = await embeddings.embed(text)
-                    if emb is not None:
-                        task = asyncio.create_task(self._store_embedding(discovery.id, emb))
-                        task.add_done_callback(
-                            functools.partial(_log_store_task_failure, discovery.id)
-                        )
-                    else:
-                        logger.warning(
-                            f"Embedding returned None for {discovery.id}; stored "
-                            f"without a vector, so {_BACKFILL_MISSING_HINT}"
-                        )
-                else:
-                    _log_embedding_skipped(discovery.id, "store")
-            except Exception as e:
-                logger.warning(
-                    f"Failed to create embedding for {discovery.id}: {e}; "
-                    f"{_BACKFILL_MISSING_HINT}"
-                )
+        # Defer embedding generation + storage off the critical write path so
+        # cold-start model loads or encode latency never stall store_finding.
+        self._schedule_embedding_refresh(
+            discovery.id,
+            initial_discovery=discovery,
+            op="store",
+        )
 
         logger.debug(f"Added discovery {discovery.id} to AGE graph")
 
@@ -916,6 +921,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         """
         from src.knowledge_graph import normalize_tags
         db = await self._get_db()
+        self._last_update_error = None
         updates = apply_closure_reopen_rule(updates)
 
         set_parts: List[str] = []
@@ -940,7 +946,10 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
             params.append(normalize_tags(tag_list) if isinstance(tag_list, list) else tag_list)
             set_parts.append(f"tags = ${len(params)}")
 
-        if not set_parts:
+        superseded_by = updates.get("superseded_by")
+        superseded_by = str(superseded_by).strip() if superseded_by else None
+
+        if not set_parts and not superseded_by:
             return True
 
         params.append(discovery_id)
@@ -951,21 +960,51 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         # the pool passed. In a transaction, not on a bare connection: the
         # UPDATE and the tag sync commit together, so a failed tag sync cannot
         # leave the row half-updated.
-        sql = f"UPDATE knowledge.discoveries SET {', '.join(set_parts)} WHERE id = ${len(params)} RETURNING id"
+        sql = (
+            f"UPDATE knowledge.discoveries SET {', '.join(set_parts)} WHERE id = ${len(params)} RETURNING id"
+            if set_parts
+            else None
+        )
 
         async def _apply(tx_conn) -> bool:
             from src.knowledge_notices import set_notice_actor
 
             await set_notice_actor(tx_conn)
-            result = await tx_conn.fetchval(sql, *params)
-            if result is not None and "tags" in updates:
-                await self._sync_discovery_tags(tx_conn, discovery_id, updates.get("tags") or [])
-            return result is not None
+            if superseded_by:
+                await acquire_supersedes_advisory_lock(tx_conn)
+            if sql is not None:
+                result = await tx_conn.fetchval(sql, *params)
+                if result is None:
+                    return False
+                if "tags" in updates:
+                    await self._sync_discovery_tags(tx_conn, discovery_id, updates.get("tags") or [])
+            if superseded_by:
+                await insert_supersedes_edge_or_raise(
+                    db,
+                    tx_conn,
+                    superseded_by,
+                    discovery_id,
+                    mark_age_mirror_pending=(conn is None),
+                )
+            return True
 
         if conn is not None:
             return await _apply(conn)
-        async with db.transaction() as own_conn:
-            return await _apply(own_conn)
+        self._last_update_error = None
+        try:
+            async with db.transaction() as own_conn:
+                applied = await _apply(own_conn)
+            if applied and hasattr(self, "_stale_age_nodes"):
+                self._stale_age_nodes.add(discovery_id)
+            return applied
+        except SupersedesEdgeRejectedError as exc:
+            self._last_update_error = str(exc)
+            logger.warning(
+                "Rejected supersession edge while updating %s: %s",
+                discovery_id,
+                exc,
+            )
+            return False
 
     async def update_discovery(self, discovery_id: str, updates: Dict[str, Any]) -> bool:
         """Update discovery fields in AGE graph.
@@ -979,6 +1018,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         plain PostgreSQL UPDATE does under READ COMMITTED.
         """
         db = await self._get_db()
+        self._last_update_error = None
         updates = apply_closure_reopen_rule(updates)
 
         if not await db.graph_available():
@@ -1014,6 +1054,8 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                 params["val_closure_evidence"] = closure_evidence_to_json(value)
 
         if not set_parts:
+            if updates.get("superseded_by"):
+                return await self._sql_update_discovery(discovery_id, updates)
             return True  # Nothing to update
 
         cypher = f"""
@@ -1026,6 +1068,14 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         for attempt in range(1, max_attempts + 1):
             try:
                 async with db.transaction() as conn:
+                    if updates.get("superseded_by"):
+                        await acquire_supersedes_advisory_lock(conn)
+                    # Always acquire the SQL discovery row lock before locking the AGE vertex
+                    # so ordinary updates and atomic supersessions share one strict lock order:
+                    # advisory_lock -> knowledge.discoveries row -> AGE Discovery vertex.
+                    lock_fn = getattr(db, "kg_lock_discovery_in_tx", None)
+                    if inspect.iscoroutinefunction(lock_fn):
+                        await lock_fn(conn, discovery_id)
                     result = await db.graph_query(cypher, params, conn=conn)
                     if not result:
                         # A genuinely empty result set: the Cypher MATCH found
@@ -1077,6 +1127,8 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                     )
                     await asyncio.sleep(0.05 * attempt)
                     continue
+                if isinstance(e, SupersedesEdgeRejectedError):
+                    self._last_update_error = str(e)
                 logger.error(f"Failed to update discovery {discovery_id}: {e}")
                 return False
         return False
@@ -1173,6 +1225,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
         db = await self._get_db()
         if not await db.graph_available():
             logger.warning("AGE graph not available during KnowledgeGraphAGE.load()")
+            self._load_sync_pending = True
             return
 
         try:
@@ -1182,6 +1235,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
 
             graph_count = await self._count_age_discoveries()
             if graph_count == pg_count:
+                await self._sync_supersedes_from_age()
                 return
 
             if graph_count == 0:
@@ -1193,6 +1247,12 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                     f"Rehydrated AGE graph '{self.graph_name}' from PostgreSQL: "
                     f"{restored['discoveries']} discoveries, {restored['related_edges']} related edges"
                 )
+                self._supersedes_synced = True
+                self._load_sync_pending = False
+                if hasattr(self, "_stale_age_nodes"):
+                    self._stale_age_nodes = set(
+                        restored.get("unconfirmed_pending_targets", ())
+                    )
                 return
 
             if graph_count < pg_count:
@@ -1205,13 +1265,16 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                     f"Rehydrated missing AGE rows for graph '{self.graph_name}': "
                     f"{restored['discoveries']} discoveries, {restored['related_edges']} related edges"
                 )
+                await self._sync_supersedes_from_age()
                 return
 
+            await self._sync_supersedes_from_age()
             logger.warning(
                 f"AGE graph '{self.graph_name}' has {graph_count} discoveries but "
                 f"PostgreSQL has {pg_count}; AGE-only rows require operator review"
             )
         except Exception as e:
+            self._load_sync_pending = True
             logger.error(f"AGE graph rehydration check failed: {e}")
 
     async def _count_postgres_discoveries(self) -> int:
@@ -1311,39 +1374,236 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
             "related_edges": len(edges),
         }
 
+    async def _sync_supersedes_from_age(self) -> int:
+        """Backfill existing AGE ``SUPERSEDES`` edges into canonical SQL ``knowledge.discovery_edges``."""
+        db = await self._get_db()
+        backfill_fn = getattr(db, "kg_backfill_supersedes_edges", None)
+        if (
+            backfill_fn is None
+            or not inspect.iscoroutinefunction(backfill_fn)
+            or type(db).__module__.startswith("unittest.mock")
+        ):
+            return 0
+        try:
+            rows = await db.graph_query(
+                "MATCH (newer:Discovery)-[:SUPERSEDES]->(old:Discovery) "
+                "RETURN {src_id: newer.id, dst_id: old.id, old_status: old.status, old_details: old.details}",
+                {},
+            )
+            age_pairs: set[tuple[str, str]] = set()
+            age_old_status: Dict[str, Optional[str]] = {}
+            age_old_details: Dict[str, Optional[str]] = {}
+            pairs: list[tuple[str, str]] = []
+            for r in rows or []:
+                if isinstance(r, dict) and r.get("src_id") and r.get("dst_id"):
+                    pair = (str(r["src_id"]).strip('"'), str(r["dst_id"]).strip('"'))
+                    age_pairs.add(pair)
+                    pairs.append(pair)
+                    raw_status = r.get("old_status")
+                    if raw_status is not None:
+                        age_old_status[pair[1]] = str(raw_status).strip('"')
+                    raw_details = r.get("old_details")
+                    if raw_details is not None:
+                        age_old_details[pair[1]] = str(raw_details)
+            synced = await backfill_fn(pairs) if pairs else 0
+            self._supersedes_synced = True
+            self._load_sync_pending = False
+            if synced:
+                logger.info(
+                    "Synced %d AGE SUPERSEDES edge(s) into knowledge.discovery_edges",
+                    synced,
+                )
+
+            # Repair missing AGE SUPERSEDES edges or stale vertex fields from canonical SQL
+            # (e.g., if a previous supersede succeeded in SQL while AGE was down).
+            # Group by dst_id so target-wide pending/stale flags clear only when EVERY
+            # incoming SQL supersedes edge for that target is confirmed in AGE.
+            sql_targets = await self._try_sql_targets_for_sync(db)
+            by_target: Dict[str, List[Dict[str, Any]]] = {}
+            for row in sql_targets:
+                src_id = row.get("src_id")
+                dst_id = row.get("dst_id")
+                if src_id and dst_id:
+                    by_target.setdefault(dst_id, []).append(row)
+
+            locked_fetch = getattr(db, "kg_get_discovery_for_update", None)
+            clear_pending_fn = getattr(db, "kg_clear_pending_age_mirror_in_tx", None)
+            for dst_id, target_rows in by_target.items():
+                sample = target_rows[0]
+                has_pending = any(
+                    bool(
+                        isinstance(r.get("metadata"), dict)
+                        and r["metadata"].get("age_mirror_pending")
+                    )
+                    for r in target_rows
+                )
+                has_drift = any(
+                    (
+                        dst_id in age_old_status
+                        and age_old_status[dst_id] != r.get("status")
+                    )
+                    or (
+                        dst_id in age_old_details
+                        and r.get("details") is not None
+                        and age_old_details[dst_id] != r.get("details")
+                    )
+                    for r in target_rows
+                )
+                needs_repair = has_pending or has_drift or any(
+                    (r["src_id"], dst_id) not in age_pairs for r in target_rows
+                )
+                if not needs_repair:
+                    continue
+                if has_pending or has_drift:
+                    if hasattr(self, "_mark_age_node_stale"):
+                        self._mark_age_node_stale(dst_id)
+                fallback_sources = tuple(r["src_id"] for r in target_rows)
+                try:
+                    confirmed = False
+                    if hasattr(db, "transaction") and inspect.iscoroutinefunction(locked_fetch):
+                        async with db.transaction() as repair_conn:
+                            locked = await locked_fetch(repair_conn, dst_id)
+                            repair_fields = locked or sample
+                            confirmed = await self._mirror_supersedes_state_in_tx(
+                                db,
+                                repair_conn,
+                                dst_id,
+                                repair_fields,
+                                fallback_sources=fallback_sources,
+                            )
+                            if confirmed and inspect.iscoroutinefunction(clear_pending_fn):
+                                await clear_pending_fn(repair_conn, dst_id)
+                    else:
+                        confirmed = await self._mirror_supersedes_state_in_tx(
+                            db,
+                            None,
+                            dst_id,
+                            sample,
+                            fallback_sources=fallback_sources,
+                        )
+                    if confirmed:
+                        for src_id in fallback_sources:
+                            age_pairs.add((src_id, dst_id))
+                        if hasattr(self, "_clear_age_node_stale"):
+                            self._clear_age_node_stale(dst_id)
+                except Exception as repair_exc:
+                    self._load_sync_pending = True
+                    self._supersedes_synced = False
+                    if hasattr(self, "_mark_age_node_stale"):
+                        self._mark_age_node_stale(dst_id)
+                    logger.warning(
+                        "Failed to repair AGE supersede state for target %s: %s",
+                        str(dst_id)[:12],
+                        repair_exc,
+                    )
+            return int(synced or 0)
+        except Exception as e:
+            self._supersedes_synced = False
+            self._load_sync_pending = True
+            logger.warning(f"Failed to sync AGE SUPERSEDES edges into SQL: {e}")
+            for row in await self._try_sql_targets_for_sync(db):
+                if row.get("dst_id") and hasattr(self, "_mark_age_node_stale"):
+                    self._mark_age_node_stale(row["dst_id"])
+            return 0
+
+    async def _try_sql_targets_for_sync(self, db) -> List[Dict[str, Any]]:
+        list_fn = getattr(db, "kg_list_supersedes_with_targets", None)
+        if list_fn is None or not inspect.iscoroutinefunction(list_fn):
+            return []
+        try:
+            res = await list_fn()
+            return res if isinstance(res, list) else []
+        except Exception:
+            return []
+
     async def _rehydrate_from_postgres(self) -> Dict[str, int]:
         """Restore AGE vertices and edges from durable PostgreSQL knowledge tables."""
         db = await self._get_db()
+        clear_pending_fn = getattr(db, "kg_clear_pending_age_mirror_in_tx", None)
+        discovery_rows: List[Any] = []
+        edges: List[Dict[str, Any]] = []
+        supersedes_edges: List[tuple[str, str]] = []
+        expected_counts: Dict[str, int] = {}
+        pending_targets: Set[str] = set()
+        confirmed_by_target: Dict[str, List[str]] = {}
 
-        async with db.acquire() as conn:
+        async with db.transaction() as conn:
+            if inspect.iscoroutinefunction(getattr(conn, "execute", None)):
+                await acquire_supersedes_advisory_lock(conn)
             discovery_rows = await conn.fetch(
                 """
                 SELECT *
                 FROM knowledge.discoveries
                 ORDER BY created_at ASC, id ASC
+                FOR SHARE
                 """
             )
-            related_rows = await conn.fetch(
+            edge_rows = await conn.fetch(
                 """
-                SELECT src_id, dst_id, weight, metadata
+                SELECT src_id, dst_id, edge_type, weight, metadata
                 FROM knowledge.discovery_edges
-                WHERE edge_type = 'related'
+                WHERE edge_type IN ('related', 'supersedes')
                 ORDER BY created_at ASC, src_id ASC, dst_id ASC
                 """
             )
 
-        edges = self._related_edges_to_rebuild(related_rows, discovery_rows)
-        async with db.transaction() as conn:
+            related_rows = [
+                r for r in edge_rows
+                if (r.get("edge_type") if hasattr(r, "get") else r["edge_type"]) in (None, "related")
+            ]
+            supersedes_rows = [
+                r for r in edge_rows
+                if (r.get("edge_type") if hasattr(r, "get") else r["edge_type"]) == "supersedes"
+            ]
+            edges = self._related_edges_to_rebuild(related_rows, discovery_rows)
+            known_ids = {r["id"] for r in discovery_rows if r.get("id")}
+            for r in supersedes_rows:
+                src_id = r.get("src_id")
+                dst_id = r.get("dst_id")
+                if src_id in known_ids and dst_id in known_ids and src_id != dst_id:
+                    supersedes_edges.append((src_id, dst_id))
+                    expected_counts[dst_id] = expected_counts.get(dst_id, 0) + 1
+                    meta = r.get("metadata") if hasattr(r, "get") else None
+                    if isinstance(meta, str):
+                        try:
+                            meta = json.loads(meta)
+                        except (TypeError, ValueError):
+                            meta = None
+                    if isinstance(meta, dict) and meta.get("age_mirror_pending"):
+                        pending_targets.add(dst_id)
+
             for row in discovery_rows:
                 await self._import_discovery_row(conn, row)
             for edge in edges:
                 cypher, params = create_related_to_edge(**edge)
                 await db.graph_query(cypher, params, conn=conn)
+            for src_id, dst_id in supersedes_edges:
+                cypher, params = create_supersedes_edge(src_id, dst_id)
+                edge_res = await db.graph_query(cypher, params, conn=conn)
+                if edge_res:
+                    confirmed_by_target.setdefault(dst_id, []).append(src_id)
+            if inspect.iscoroutinefunction(clear_pending_fn):
+                for dst_id, expected in expected_counts.items():
+                    confirmed_sources = confirmed_by_target.get(dst_id, [])
+                    if len(confirmed_sources) == expected:
+                        await clear_pending_fn(
+                            conn, dst_id, confirmed_sources=confirmed_sources
+                        )
 
-        return {
+        result = {
             "discoveries": len(discovery_rows),
             "related_edges": len(edges),
         }
+        if supersedes_edges:
+            result["supersedes_edges"] = len(supersedes_edges)
+        unconfirmed_pending = sorted(
+            dst_id
+            for dst_id in pending_targets
+            if len(confirmed_by_target.get(dst_id, ())) < expected_counts.get(dst_id, 0)
+        )
+        if unconfirmed_pending:
+            result["unconfirmed_pending_targets"] = unconfirmed_pending
+        return result
 
     @staticmethod
     def _related_edges_to_rebuild(

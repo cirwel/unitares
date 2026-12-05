@@ -33,7 +33,20 @@ Transport adapters can report values with the following headers:
 | `X-Unitares-Adapter-Version` | Integration version |
 
 The same shape can ride the public `provenance_context.runtime_provenance`
-slot for hook/adapter check-ins. Provider- and harness-reported values remain
+slot for hook/adapter check-ins, and a top-level `runtime_provenance` argument
+on knowledge-graph creation (`knowledge` `store`, `store_finding`,
+`leave_note`), which persists it in the row's `provenance.s22_context`.
+Only the call's own top-level argument counts: a `runtime_provenance`,
+`execution_scope` or `subagent_type` inside a `kwargs` wrapper is dropped
+before the wrapper is merged, so it can neither override a harness stamp nor
+stand in for one. That guards the dispatch merge only: the model on a row is
+the harness's best report, not proof, and a caller set on misreporting it can
+still reach the field by other routes (operator decision 2026-11-29: best
+effort). Edits
+do not re-record it, so a row keeps the model that created it. A write made
+inside a subagent also carries `execution_scope="subagent"` and
+`subagent_type`: the row is attributed to the driver identity whose session it
+ran under, and its model is the subagent's. Provider- and harness-reported values remain
 reported evidence, not cryptographic verification. Legacy flat `model` or
 `model_type` values are retained for compatibility but are classified
 `caller_declared`, `exact=false`, and cannot enter an exact-model cohort.

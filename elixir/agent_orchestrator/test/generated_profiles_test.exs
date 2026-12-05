@@ -27,6 +27,7 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
   }
   @council ["council.claude", "council.codex", "council.agy"]
   @build "build.claude"
+  @adopt ["adopt.codex"]
 
   # Each stand-in echoes what its client handed the CLI: the arguments, the
   # prompt and the names of the environment, in that CLI's output shape.
@@ -178,12 +179,94 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
     assert {:ok, profiles} = @fixture |> File.read!() |> Profiles.parse()
 
     assert Map.keys(profiles) |> Enum.sort() ==
-             Enum.sort(["dialectic.reviewer", @build | Map.keys(@clients) ++ @council])
+             Enum.sort(["dialectic.reviewer", @build | Map.keys(@clients) ++ @council ++ @adopt])
+
+    for {_name, profile} <- profiles do
+      assert profile.lease == false
+    end
 
     for {name, profile} <- profiles, not String.starts_with?(name, "dialectic.") do
       assert profile.lineage == if(name == @build, do: "caller", else: "none")
-      assert profile.lease == false
       assert profile.env.secrets == %{}
+    end
+  end
+
+  describe "adopt.codex requests" do
+    setup %{tmp_dir: dir} do
+      %{name: start_profiles(Jason.decode!(File.read!(@fixture)), dir, %{"PATH" => "/bin"})}
+    end
+
+    @adopt_vars %{
+      "ADOPT_RUN_DIR" => "/srv/state/pr-adopt/runs/run-1",
+      "ADOPT_BASE_REF" => "origin/master",
+      "ADOPT_BLOCKER" => "failing_check"
+    }
+
+    test "take three checked variables, one at a time, four an hour, thirty minutes",
+         %{name: name} do
+      for profile <- @adopt do
+        assert {:ok, %{spec: spec}} =
+                 Profiles.prepare(name, %{
+                   "profile" => profile,
+                   "vars" => @adopt_vars,
+                   "max_runtime_ms" => 1_800_000
+                 })
+
+        for pair <- @adopt_vars, do: assert(pair in spec.env)
+        assert spec.max_runtime_ms == 1_800_000
+        assert {"ADOPT_STATE_DIR", "/srv/state/pr-adopt"} in spec.env
+        assert {"ADOPT_BRIEF", "/srv/unitares/docs/operations/adopt-lane-brief.md"} in spec.env
+
+        raw = Jason.decode!(File.read!(@fixture))["profiles"][profile]
+        assert raw["max_concurrent"] == 1
+        assert raw["max_per_hour"] == 4
+        assert raw["max_runtime_ms"] == 1_800_000
+      end
+    end
+
+    test "refuse a value off its pattern, a missing or fixed variable, lineage and a longer run",
+         %{name: name} do
+      bad = [
+        {"ADOPT_RUN_DIR", "/srv/state/pr-adopt/runs/run-1/repo"},
+        {"ADOPT_RUN_DIR", "/srv/state/pr-adopt/runs/"},
+        {"ADOPT_RUN_DIR", "/srv/state/pr-adopt/mirrors/o/r.git"},
+        {"ADOPT_RUN_DIR", "/srv/elsewhere/runs/run-1"},
+        {"ADOPT_RUN_DIR", "/srv/state/pr-adopt/runs/run 1"},
+        {"ADOPT_RUN_DIR", "/srv/state/pr-adopt/runs/run-1\n"},
+        {"ADOPT_BASE_REF", "master"},
+        {"ADOPT_BASE_REF", "origin/x y"},
+        {"ADOPT_BASE_REF", "--upload-pack=x"},
+        {"ADOPT_BLOCKER", "stale"},
+        {"ADOPT_BLOCKER", "behind and also tidy the tests"}
+      ]
+
+      for profile <- @adopt do
+        for {var, value} <- bad do
+          body = %{"profile" => profile, "vars" => Map.put(@adopt_vars, var, value)}
+          assert {:error, :schema_invalid, _} = Profiles.prepare(name, body)
+        end
+
+        for body <- [
+              %{"vars" => Map.delete(@adopt_vars, "ADOPT_BLOCKER")},
+              %{"vars" => Map.put(@adopt_vars, "ADOPT_BRIEF", "/tmp/brief.md")},
+              %{"vars" => Map.put(@adopt_vars, "ADOPT_CLI", "/bin/sh")},
+              %{"vars" => Map.put(@adopt_vars, "ADOPT_DIR", "/srv/wt/unitares-adopt-1")},
+              %{"vars" => Map.put(@adopt_vars, "ADOPT_PROMPT", "do something else")},
+              %{"vars" => @adopt_vars, "max_runtime_ms" => 1_800_001},
+              %{
+                "vars" => @adopt_vars,
+                "lineage" => %{"parent_agent_uuid" => "11111111-1111-4111-8111-111111111111"}
+              }
+            ] do
+          assert {:error, :schema_invalid, _} =
+                   Profiles.prepare(name, Map.put(body, "profile", profile))
+        end
+      end
+
+      for absent <- ["adopt.claude", "adopt.agy"] do
+        assert {:error, :unknown_profile, _} =
+                 Profiles.prepare(name, %{"profile" => absent, "vars" => @adopt_vars})
+      end
     end
   end
 
@@ -337,6 +420,8 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
           "profile" => "dialectic.reviewer",
           "vars" => %{"DIALECTIC_SESSION_ID" => "0123456789abcdef"}
         })
+
+      assert prepared.spec.lease == false
 
       assert {:error, :profile_unconfigured, _} =
                Profiles.admit(name, "dialectic.reviewer", prepared.revision, "ex-1")

@@ -1,8 +1,0 @@
-{
-  "mcpServers": {
-    "unitares-governance": {
-      "type": "http",
-      "url": "http://localhost:8767/mcp/"
-    }
-  }
-}

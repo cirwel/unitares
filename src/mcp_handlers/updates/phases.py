@@ -20,8 +20,9 @@ from mcp.types import TextContent
 
 from src.logging_utils import get_logger
 from src import agent_storage
+from src.ledger_hygiene import schedule_excerpt_redacted_audit
 from src.perf_monitor import record_ms as _perf_record_ms
-from src.report_excerpt import make_report_excerpt
+from src.report_excerpt import REDACTED, count_report_excerpt_redactions, make_report_excerpt
 from src.state_persistence import (
     STATE_PERSISTENCE_UNCONFIRMED_WARNING,
     StatePersistenceReceipt,
@@ -74,7 +75,6 @@ _STRONG_IDENTITY_SOURCES = {
     "explicit_client_session_id_scoped",
     "mcp_session_id",
     "x_session_id",
-    "oauth_client_id",
     # X-Unitares-Operator bearer token, validated against the env allowlist
     # on every call (#425 dashboard-identity decision) — per-call proof,
     # stronger than the stable-header sources above.
@@ -89,6 +89,7 @@ _STRONG_IDENTITY_SOURCES = {
 }
 
 _MEDIUM_IDENTITY_SOURCES = {
+    "oauth_client_id",
     "x_client_id",
     "pinned_onboard_session",
     "context_mcp_session_id",
@@ -1108,10 +1109,10 @@ async def execute_locked_update(ctx: UpdateContext) -> Optional[Sequence[TextCon
 
     # Ensure agent exists
     if ctx.is_new_agent:
-        # #425 Path C: when STRICT_IDENTITY_REQUIRED is on, refuse to
-        # auto-create the agent here — process_agent_update should not
-        # mint identity. Caller must onboard() first. Default off; gated
-        # by env flag for staged rollout.
+        # #425 Path C: when STRICT_IDENTITY_REQUIRED is on (the default;
+        # only an explicit falsy value turns it off), refuse to auto-create
+        # the agent here — process_agent_update should not mint identity.
+        # Caller must onboard() first.
         from src.mcp_handlers.identity_bootstrap import is_strict_identity_required
         if is_strict_identity_required():
             logger.info(
@@ -1129,8 +1130,8 @@ async def execute_locked_update(ctx: UpdateContext) -> Optional[Sequence[TextCon
             return success_response(strict_identity_refusal_payload(
                 "process_agent_update",
                 hint=(
-                    "Agent is not registered. Call start_session() first to "
-                    "mint identity, then retry the update."
+                    "Agent is not registered. Call start_session(force_new=true) first to "
+                    "mint identity, then retry the update with the returned client_session_id."
                 ),
             ))
 
@@ -1490,8 +1491,19 @@ async def _persist_agent_state_row(
     agent_id = ctx.agent_id
     monitor = ctx.monitor
     # Computed once, before the write: make_report_excerpt never raises, so a
-    # bad report can cost the excerpt but never the state row.
+    # bad report can cost the excerpt but never the state row. Clean, un-truncated
+    # excerpts skip the second scan because their entire text fit without redaction.
     report_excerpt = make_report_excerpt(ctx.response_text)
+    excerpt_redactions = (
+        count_report_excerpt_redactions(ctx.response_text)
+        if ctx.response_text
+        and (
+            report_excerpt is None
+            or REDACTED in report_excerpt
+            or report_excerpt.endswith("…")
+        )
+        else {}
+    )
 
     # PostgreSQL: Record EISV state
     # Failure to receive an acknowledgement does not establish that no row
@@ -1572,6 +1584,15 @@ async def _persist_agent_state_row(
             and STATE_PERSISTENCE_UNCONFIRMED_WARNING not in ctx.warnings
         ):
             ctx.warnings.append(STATE_PERSISTENCE_UNCONFIRMED_WARNING)
+    if ctx.state_persistence.confirmed and excerpt_redactions:
+        try:
+            schedule_excerpt_redacted_audit(
+                agent_id=agent_id,
+                categories=excerpt_redactions,
+                epistemic_class=ctx.epistemic_class,
+            )
+        except Exception as e:
+            logger.debug("Could not schedule excerpt redaction audit: %s", e)
     return True
 
 

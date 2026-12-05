@@ -954,11 +954,18 @@ def test_metrics_envelope_maps_existing_friendly_fields():
     assert "sync_state(" in env["next_action"]["example"]
     assert "check_working_state" in env["next_action"]["note"]
     assert env["state_summary"]["verdict"] == "proceed"
-    assert env["state_summary"]["E"] == 0.7
+    assert "E" not in env["state_summary"]
     assert env["state_summary"]["risk_score"] == 0.1
     assert "raw_governance" not in env
     assert env["raw_governance_available"] is True
     assert payload["verdict"] == {"verdict": "proceed", "explanation": "stable"}
+    std_env = build_experience_envelope(
+        "check_working_state",
+        "get_governance_metrics",
+        dict(payload),
+        {"verbosity": "standard"},
+    )
+    assert std_env["state_summary"]["E"] == 0.7
 
 
 def test_metrics_envelope_translates_state_summary_coaching():
@@ -986,7 +993,14 @@ def test_metrics_envelope_translates_state_summary_coaching():
     assert "sync_state" in env["next_action"]
     assert "process_agent_update" not in env["next_action"]
     assert "next_action" not in env["state_summary"]
-    assert env["state_summary"]["E"] == 0.5
+    assert "E" not in env["state_summary"]
+    std_env = build_experience_envelope(
+        "check_working_state",
+        "get_governance_metrics",
+        dict(payload),
+        {"verbosity": "standard"},
+    )
+    assert std_env["state_summary"]["E"] == 0.5
     # the source payload keeps its canonical wording
     assert "process_agent_update" in payload["verdict"]["next_action"]
 
@@ -1481,7 +1495,132 @@ def test_search_envelope_full_escape_hatch_preserves_raw_payload():
     # top-N copy under memory_suggestions would just serialize the same
     # results twice in the same response.
     assert "memory_suggestions" not in env
+    assert "results_shown_in_digest" not in env["state_summary"]
+    assert env["state_summary"]["results_in_raw_governance"] == 1
+    assert env["state_summary"]["result_set_truncated"] is False
     assert env["raw_governance"]["discoveries"][0]["summary"] == "prior art"
+
+
+def test_search_full_mode_marks_complete_result_set_not_truncated():
+    """Full-mode follow-up holding all 40 results must not carry digest truncation."""
+    padding = "details-" * 140
+    payload = {
+        "success": True,
+        "count": 40,
+        "discoveries": [
+            {
+                "id": f"2026-12-01T00:00:{i:02d}.000000+00:00",
+                "summary": f"Entry {i} {padding}",
+                "type": "observation",
+                "status": "open",
+                "tags": ["dogfood", "kg"],
+                "by": "writer",
+                "_agent_id": "11111111-2222-3333-4444-555555555555",
+            }
+            for i in range(40)
+        ],
+    }
+
+    lean_env = build_experience_envelope(
+        "search_shared_memory",
+        "knowledge",
+        payload,
+        {"limit": 50, "response_mode": "lean"},
+    )
+    assert lean_env["state_summary"]["results_shown_in_digest"] == 3
+    assert lean_env["state_summary"]["result_set_truncated"] is True
+
+    full_env = build_experience_envelope(
+        "search_shared_memory",
+        "knowledge",
+        payload,
+        {"limit": 50, "response_mode": "full"},
+    )
+    assert "memory_suggestions" not in full_env
+    assert "results_shown_in_digest" not in full_env["state_summary"]
+    assert "more_available" not in full_env["state_summary"]
+    assert full_env["state_summary"]["results_in_raw_governance"] == 40
+    assert full_env["state_summary"]["result_set_truncated"] is False
+    assert len(full_env["raw_governance"]["discoveries"]) == 40
+
+
+def test_search_full_mode_empty_result_set():
+    payload = {
+        "success": True,
+        "count": 0,
+        "discoveries": [],
+    }
+    env = build_experience_envelope(
+        "search_shared_memory",
+        "knowledge",
+        payload,
+        {"response_mode": "full"},
+    )
+    assert "results_shown_in_digest" not in env["state_summary"]
+    assert env["state_summary"]["results_in_raw_governance"] == 0
+    assert env["state_summary"]["result_set_truncated"] is False
+
+
+def test_search_full_mode_clamped_limit_vs_server_ceiling_truncation():
+    # Clamped request that still returned fewer rows than the server cap -> complete.
+    untruncated_payload = {
+        "success": True,
+        "count": 40,
+        "limit_clamped_from": 150,
+        "discoveries": [{"id": f"d{i}", "summary": f"item {i}"} for i in range(40)],
+    }
+    env_complete = build_experience_envelope(
+        "search_shared_memory",
+        "knowledge",
+        untruncated_payload,
+        {"limit": 150, "response_mode": "full"},
+    )
+    assert env_complete["state_summary"]["results_in_raw_governance"] == 40
+    assert env_complete["state_summary"]["limit_clamped_from"] == 150
+    assert "more_available" not in env_complete["state_summary"]
+    assert env_complete["state_summary"]["result_set_truncated"] is False
+
+    # Clamped request hitting the server's 100-result cap -> truncated.
+    clamped_payload = {
+        "success": True,
+        "count": 100,
+        "limit_clamped_from": 150,
+        "_more_available": (
+            "You asked for 150 results; the server maximum is 100, "
+            "so results were truncated there. Narrow the query to see the rest."
+        ),
+        "discoveries": [{"id": f"d{i}", "summary": f"item {i}"} for i in range(100)],
+    }
+    env_clamped = build_experience_envelope(
+        "search_shared_memory",
+        "knowledge",
+        clamped_payload,
+        {"limit": 150, "response_mode": "full"},
+    )
+    assert env_clamped["state_summary"]["results_in_raw_governance"] == 100
+    assert env_clamped["state_summary"]["limit_clamped_from"] == 150
+    assert env_clamped["state_summary"]["result_set_truncated"] is True
+    assert "server maximum is 100" in env_clamped["state_summary"]["more_available"]
+
+
+def test_search_full_mode_unclamped_limit_hit_marks_truncated():
+    """Default limit=20 filling its page sets _more_available without limit_clamped_from."""
+    payload = {
+        "success": True,
+        "count": 20,
+        "_more_available": "Results may be limited to 20. Use limit=N (max 100) to get more.",
+        "discoveries": [{"id": f"d{i}", "summary": f"item {i}"} for i in range(20)],
+    }
+    env = build_experience_envelope(
+        "search_shared_memory",
+        "knowledge",
+        payload,
+        {"response_mode": "full"},
+    )
+    assert "results_shown_in_digest" not in env["state_summary"]
+    assert env["state_summary"]["results_in_raw_governance"] == 20
+    assert env["state_summary"]["result_set_truncated"] is True
+    assert "Use limit=N (max 100)" in env["state_summary"]["more_available"]
 
 
 def test_search_envelope_compact_mode_keeps_memory_suggestions():
@@ -1735,7 +1874,7 @@ def test_search_lean_projection_worst_case_attribution_holds_wire_budget(id_len)
         assert len(digest["by"]) == 64
 
 
-_ATTRIBUTION_KEYS = ("by", "by_truncated", "agent_id")
+_ATTRIBUTION_KEYS = ("by", "by_truncated", "writer", "agent_id")
 
 
 def _results(n_results, attributed):
@@ -1746,6 +1885,7 @@ def _results(n_results, attributed):
                "summary": ("finding " + str(i + 1) + " ") * 25}
         if attributed:
             row["by"] = "backup-investigator-session-label"
+            row["writer"] = "claude-code · claude-opus-5-5 · review"
             row["_agent_id"] = f"5b0c1f7e-1a2b-4c3d-8e9f-00000000000{i + 1}"
         rows.append(row)
     return rows
@@ -1756,14 +1896,16 @@ def test_attribution_never_costs_a_result_or_its_fields(n_results):
     """Review on #2386: attribution never costs a result or its fields.
     Swept over the envelope's free space: every digest an attribution-free
     payload keeps, the attributed payload keeps with the same
-    non-attribution fields; attribution returns as label+identity, identity
-    alone, or not at all, and an identity that survives is exact.
+    non-attribution fields; attribution returns whole, as label and writer
+    line, as the label, or not at all (the readable parts outlast the
+    identity), and an identity that survives is exact.
 
     What attribution may cost is only what is optional (the coaching the
     budget steps already drop, and a truncated digest's `expand_with`, which
     repeats `raw_governance_hint`), only instead of being withheld, and only
     as much as it takes: a piece that gave way would not fit back."""
-    saw_labels, saw_ids_only, saw_none, saw_coaching_yield = False, False, False, False
+    saw_whole, saw_readable, saw_label_only, saw_none, saw_coaching_yield = (
+        False, False, False, False, False)
     for n in range(0, 3000, 2):
         extra = {"total_count": n_results, "confidence_note": "c" * n, "success": True}
         bare = build_experience_envelope(
@@ -1781,9 +1923,10 @@ def test_attribution_never_costs_a_result_or_its_fields(n_results):
             assert env_size <= 3_000, (n, env_size)
         if bare_d or env_d:
             assert max(bare_size, env_size) <= 3_000, (n, bare_size, env_size)
-        # Every attributed row has a label and an identity, so anything
-        # missing from a digest was withheld (a dropped label included).
-        withheld = any("agent_id" not in d or "by" not in d for d in env_d)
+        # Every attributed row has a label, a writer line and an identity, so
+        # anything missing from a digest was withheld.
+        withheld = any(
+            any(key not in d for key in ("by", "writer", "agent_id")) for d in env_d)
         if withheld and bare_size <= 3_000:
             # Optional coaching or the repeated pointer always gives the
             # marker its room, so a withheld attribution is never unmarked.
@@ -1816,13 +1959,18 @@ def test_attribution_never_costs_a_result_or_its_fields(n_results):
             if "agent_id" in got:
                 assert got["agent_id"] == f"5b0c1f7e-1a2b-4c3d-8e9f-00000000000{i + 1}"
         for got in env_d:
-            if "by" in got:
-                saw_labels = True
-            elif "agent_id" in got:
-                saw_ids_only = True
+            # The identity never survives a dropped label or writer line.
+            if "agent_id" in got:
+                assert "by" in got and "writer" in got, n
+                saw_whole = True
+            elif "writer" in got:
+                assert "by" in got, n
+                saw_readable = True
+            elif "by" in got:
+                saw_label_only = True
             else:
                 saw_none = True
-    assert saw_labels and saw_ids_only and saw_none and saw_coaching_yield
+    assert saw_whole and saw_readable and saw_label_only and saw_none and saw_coaching_yield
 
 
 def test_a_short_identity_is_restored_where_the_marker_cannot_fit():
@@ -1878,7 +2026,7 @@ def test_default_lean_search_carries_attribution_end_to_end():
 
 def test_search_projection_budget_omits_pathological_identity_explicitly():
     """An identifier that cannot fit is withheld with a marker, not cut to a
-    prefix; the handle that opens the record remains."""
+    prefix; the label and the handle that opens the record remain."""
     payload = {
         "success": True,
         "results": [
@@ -1898,7 +2046,9 @@ def test_search_projection_budget_omits_pathological_identity_explicitly():
     first = env["memory_suggestions"][0]
     assert first["discovery_id"] == "d1"
     assert env["digest_attribution_omitted"] is True
-    assert "agent_id" not in first and "by" not in first
+    # The readable label outlasts an identity that cannot fit.
+    assert "agent_id" not in first
+    assert first["by"] == "backup-investigator"
 
 
 def test_search_projection_budget_drops_oversized_single_result():
@@ -1979,7 +2129,7 @@ def test_search_envelope_counts_nested_raw_governance_payload():
 
 
 def test_store_finding_envelope_keeps_the_callers_summary_verbatim():
-    """Tool-name translation is for hints, not for the caller's own words."""
+    """Untrimmed store_finding omits echoed summary; truncated summaries stay verbatim."""
     summary = "Plugin auto-onboard labels a session; call onboard() to see it"
     payload = {
         "success": True,
@@ -1994,8 +2144,14 @@ def test_store_finding_envelope_keeps_the_callers_summary_verbatim():
 
     env = build_experience_envelope("store_finding", "knowledge", payload, {"summary": summary})
 
-    assert env["state_summary"]["summary"] == summary
+    assert "summary" not in env["state_summary"]
     assert "update_finding" in env["next_action"]
+
+    truncated_payload = {**payload, "_truncated": {"summary": True}}
+    env_truncated = build_experience_envelope(
+        "store_finding", "knowledge", truncated_payload, {"summary": summary}
+    )
+    assert env_truncated["state_summary"]["summary"] == summary
 
 
 def test_store_finding_envelope_reports_write_instead_of_empty_search():
@@ -2023,16 +2179,14 @@ def test_store_finding_envelope_reports_write_instead_of_empty_search():
         {"summary": "write envelope bug"},
     )
 
-    assert env["message"] == "Discovery stored for agent 'agent-1'"
+    assert "message" not in env
     assert env["discovery_id"] == "d-new"
     assert env["state_summary"] == {
         "type": "bug_found",
         "status": "open",
         "severity": "medium",
-        "summary": "write envelope bug",
-        "discovery_id": "d-new",
-        "message": "Discovery stored for agent 'agent-1'",
     }
+    assert "_response_size" not in env
     assert "update_finding" in env["next_action"]
     assert "No prior discoveries matched" not in env["next_action"]
     assert "raw_governance" not in env
@@ -2061,10 +2215,13 @@ def test_update_finding_envelope_reports_terminal_status_and_id():
         {"discovery_id": "d-existing", "status": "resolved"},
     )
 
-    assert env["message"] == "Discovery 'd-existing' status updated to 'resolved'"
+    assert "message" not in env
     assert env["discovery_id"] == "d-existing"
+    assert "discovery_id" not in env["state_summary"]
+    assert env["state_summary"]["summary"] == "write envelope bug"
     assert env["state_summary"]["status"] == "resolved"
     assert env["state_summary"]["resolved_at"] == "2026-08-23T01:00:00+00:00"
+    assert "_response_size" not in env
     assert "is now 'resolved'" in env["next_action"]
     # The router is not on the progressive surface; the hint names use_tool.
     assert "use_tool(tool_name='knowledge'" in env["next_action"]
@@ -2089,7 +2246,8 @@ def test_update_finding_envelope_falls_back_to_argument_discovery_id():
     )
 
     assert env["discovery_id"] == "d-existing"
-    assert env["state_summary"]["discovery_id"] == "d-existing"
+    assert "state_summary" not in env
+    assert "_response_size" not in env
     assert "was updated" in env["next_action"]
     assert "No prior discoveries matched" not in env["next_action"]
 
@@ -2114,9 +2272,17 @@ def test_record_result_envelope_lifts_outcome():
     assert env["state_summary"]["outcome_type"] == "task_completed"
     assert env["state_summary"]["corroboration_grade"] == "claim_only"
     assert env["state_summary"]["claim_risk"] == "high"
-    assert env["state_summary"]["working_state"]["E"] == 0.7
-    assert env["state_summary"]["working_state"]["source"] == "ode_fallback"
-    assert "state_semantics" not in env["state_summary"]["working_state"]
+    assert "working_state" not in env["state_summary"]
+
+    full_env = build_experience_envelope(
+        "record_result",
+        "outcome_event",
+        payload,
+        {"response_mode": "full"},
+    )
+    assert full_env["state_summary"]["working_state"]["E"] == 0.7
+    assert full_env["state_summary"]["working_state"]["source"] == "ode_fallback"
+    assert "state_semantics" not in full_env["state_summary"]["working_state"]
 
 
 def test_request_review_envelope_preserves_saved_brief_next_call():
@@ -2705,7 +2871,7 @@ def test_search_explicit_limit_lists_further_results_one_line_each():
     assert [row["discovery_id"] for row in rows] == [
         item["id"] for item in payload["results"][3:10]
     ]
-    assert set(rows[0]) == {"discovery_id", "type", "status", "summary"}
+    assert set(rows[0]) == {"discovery_id", "type", "status", "by", "summary"}
     assert env["state_summary"]["more_results_shown"] == 7
     assert env["state_summary"]["result_set_truncated"] is True
 
@@ -2718,7 +2884,7 @@ def test_search_more_results_hold_their_own_budget():
     rows = env["more_results"]
     assert 0 < len(rows) <= 17
     assert all(len(row["summary"]) <= 100 for row in rows)
-    assert len(json.dumps(rows, ensure_ascii=False).encode("utf-8")) <= 2_000 + 2
+    assert len(json.dumps(rows, ensure_ascii=False).encode("utf-8")) <= 2_000
     without = dict(env)
     without.pop("more_results")
     without["state_summary"] = {
