@@ -125,84 +125,148 @@ def test_registration_gate_fails_closed_on_confirmatory_or_unregistered_runs(tmp
     # Non-plumbing run on seed >= 10,000 without approval -> exit 2
     assert v1.main(["--seed-start", "10000", "--seeds", "1"]) == 2
 
-    # Direct --worker invocation with unregistered confirmatory spec MUST ALSO fail closed (exit 2)
+    head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+
+    # Direct --worker invocation with unregistered confirmatory spec OR caller-injected registered_doc_path
+    # (e.g. pointing at README.md + HEAD) MUST fail closed (exit 2)
     worker_spec = tmp_path / "bypass_spec.json"
     worker_out = tmp_path / "bypass_out.json"
-    worker_spec.write_text(
-        json.dumps({"plumbing_only": False, "seed_start": 0, "seeds": 2, "delta": 0.01}),
-        encoding="utf-8",
-    )
-    assert v1.main(["--worker", str(worker_spec), str(worker_out)]) == 2
-    assert not worker_out.exists()
+    for bad_spec in (
+        {"plumbing_only": False, "seed_start": 0, "seeds": 2, "delta": 0.01},
+        {
+            "plumbing_only": False,
+            "seed_start": 0,
+            "seeds": 200,
+            "delta": 0.01,
+            "registered_approval_commit": head_sha,
+            "registered_doc_path": str(REPO_ROOT / "README.md"),
+        },
+    ):
+        worker_spec.write_text(json.dumps(bad_spec), encoding="utf-8")
+        assert v1.main(["--worker", str(worker_spec), str(worker_out)]) == 2
+        assert not worker_out.exists()
 
-    # Valid hex SHA still fails closed while registered/eisv-s-validation-v1.md is absent
+    # Pointing validate_registration_gate at README.md + HEAD is refused by canonical path check
+    err_readme = v1.validate_registration_gate(
+        plumbing_check=False,
+        seed_start=0,
+        seeds=200,
+        delta=0.01,
+        registered_approval_commit=head_sha,
+        registered_doc_path=REPO_ROOT / "README.md",
+        repo_root=REPO_ROOT,
+    )
+    assert err_readme is not None and "canonical" in err_readme
+
+    # Valid hex SHA still fails closed while canonical registered/eisv-s-validation-v1.md is absent
     err = v1.validate_registration_gate(
         plumbing_check=False,
         seed_start=0,
-        registered_approval_commit="deadbeef1234",
-        registered_doc_path=tmp_path / "missing-registered.md",
+        registered_approval_commit=head_sha,
     )
     assert err is not None and "not yet registered" in err
 
-    # Registered file present, but fake git SHA 'deadbeef1234' -> refused
-    reg_file = tmp_path / "registered.md"
-    reg_file.write_text("**Status:** REGISTERED\nApproved δ: 0.01\nApproved n: 200\n", encoding="utf-8")
-    err_bad_sha = v1.validate_registration_gate(
+    # Build an isolated disposable git repo in tmp_path to test commit-blob registration checks cleanly
+    mock_repo = tmp_path / "mock_repo"
+    reg_file = mock_repo / "docs" / "proposals" / "registered" / "eisv-s-validation-v1.md"
+    reg_file.parent.mkdir(parents=True)
+    subprocess.run(["git", "init"], cwd=mock_repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=mock_repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=mock_repo, check=True)
+
+    # 1. Commit a DRAFT file -> refused even when committed at canonical path
+    reg_file.write_text("# Validating S as a measurement (v1)\n\n**Status:** DRAFT\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=mock_repo, check=True)
+    subprocess.run(["git", "commit", "-m", "draft"], cwd=mock_repo, check=True, capture_output=True)
+    draft_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=mock_repo, text=True).strip()
+    assert v1.validate_registration_gate(
+        plumbing_check=False,
+        seed_start=0,
+        seeds=200,
+        delta=0.01,
+        registered_approval_commit=draft_sha,
+        registered_doc_path=reg_file,
+        repo_root=mock_repo,
+    ) is not None
+
+    # 2. Commit REGISTERED without explicit Approved δ / Approved n -> refused (no default fallback!)
+    reg_file.write_text("# Validating S as a measurement (v1)\n\n**Status:** REGISTERED\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=mock_repo, check=True)
+    subprocess.run(["git", "commit", "-m", "missing approvals"], cwd=mock_repo, check=True, capture_output=True)
+    incomplete_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=mock_repo, text=True).strip()
+    assert v1.validate_registration_gate(
+        plumbing_check=False,
+        seed_start=0,
+        seeds=200,
+        delta=0.01,
+        registered_approval_commit=incomplete_sha,
+        registered_doc_path=reg_file,
+        repo_root=mock_repo,
+    ) is not None
+
+    # 3. Commit complete REGISTERED file with explicit Approved δ and Approved n
+    reg_file.write_text(
+        "# Validating S as a measurement (v1)\n\n**Status:** REGISTERED\nApproved δ: 0.01\nApproved n: 200\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=mock_repo, check=True)
+    subprocess.run(["git", "commit", "-m", "register"], cwd=mock_repo, check=True, capture_output=True)
+    reg_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=mock_repo, text=True).strip()
+
+    # Fake git SHA 'deadbeef1234' -> refused
+    assert v1.validate_registration_gate(
         plumbing_check=False,
         seed_start=0,
         seeds=200,
         delta=0.01,
         registered_approval_commit="deadbeef1234",
         registered_doc_path=reg_file,
-    )
-    assert err_bad_sha is not None and "does not resolve to a git commit" in err_bad_sha
-
-    # Real HEAD SHA, but file still DRAFT -> refused
-    head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
-    draft_file = tmp_path / "draft.md"
-    draft_file.write_text("**Status:** DRAFT\n", encoding="utf-8")
+        repo_root=mock_repo,
+    ) is not None
+    # Earlier commit SHA where protocol was still DRAFT -> refused!
     assert v1.validate_registration_gate(
         plumbing_check=False,
         seed_start=0,
         seeds=200,
         delta=0.01,
-        registered_approval_commit=head_sha,
-        registered_doc_path=draft_file,
-    ) is not None
-
-    # Real HEAD SHA + REGISTERED file: non-zero seed_start or mismatched n/δ refused; exact match allowed
-    assert v1.validate_registration_gate(
-        plumbing_check=False,
-        seed_start=1,
-        seeds=200,
-        delta=0.01,
-        registered_approval_commit=head_sha,
+        registered_approval_commit=draft_sha,
         registered_doc_path=reg_file,
+        repo_root=mock_repo,
+    ) is not None
+    # Non-zero seed_start or mismatched n/δ -> refused; exact match -> allowed
+    assert v1.validate_registration_gate(
+        plumbing_check=False, seed_start=1, seeds=200, delta=0.01,
+        registered_approval_commit=reg_sha, registered_doc_path=reg_file, repo_root=mock_repo,
     ) is not None
     assert v1.validate_registration_gate(
-        plumbing_check=False,
-        seed_start=0,
-        seeds=50,
-        delta=0.01,
-        registered_approval_commit=head_sha,
-        registered_doc_path=reg_file,
+        plumbing_check=False, seed_start=0, seeds=50, delta=0.01,
+        registered_approval_commit=reg_sha, registered_doc_path=reg_file, repo_root=mock_repo,
     ) is not None
     assert v1.validate_registration_gate(
-        plumbing_check=False,
-        seed_start=0,
-        seeds=200,
-        delta=0.02,
-        registered_approval_commit=head_sha,
-        registered_doc_path=reg_file,
+        plumbing_check=False, seed_start=0, seeds=200, delta=0.02,
+        registered_approval_commit=reg_sha, registered_doc_path=reg_file, repo_root=mock_repo,
     ) is not None
     assert v1.validate_registration_gate(
-        plumbing_check=False,
-        seed_start=0,
-        seeds=200,
-        delta=0.01,
-        registered_approval_commit=head_sha,
-        registered_doc_path=reg_file,
+        plumbing_check=False, seed_start=0, seeds=200, delta=0.01,
+        registered_approval_commit=reg_sha, registered_doc_path=reg_file, repo_root=mock_repo,
     ) is None
+
+    # Verify relative --out works when invoked from an external working directory (tmp_path)
+    ext_proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "analysis" / "eisv_s_validation_v1.py"),
+            "--verify-step0-predictions",
+            "--out",
+            "rel_preds.json",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert ext_proc.returncode == 0
+    assert (tmp_path / "rel_preds.json").is_file()
 
 
 def test_crn_keyed_draws_p1u_domain_and_velocity_schedule():
@@ -393,12 +457,18 @@ def test_step0_gauss_hermite_predictions_and_scoring_edge_cases():
     assert late_score["criterion_4_recovery"]["P5"]["pass"] is False
     assert late_score["verdict"] == "NOT ESTABLISHED"
 
-    # Non-behavioral terminal reading MUST invalidate confirmatory scoring (invalid_procedure)
+    # Non-behavioral terminal reading OR failed replay MUST invalidate confirmatory scoring (invalid_procedure)
     bad_obs = copy.deepcopy(base_summaries)
     bad_obs[0]["attrition"]["non_behavioral_terminal"] = 1
     bad_score = v1.score_arm_summaries(bad_obs, arm="b", delta=0.01, mutant_checks_passed=True)
     assert bad_score["verdict"] == "NOT ESTABLISHED"
     assert any(r["class"] == "invalid_procedure" for r in bad_score["reasons"])
+
+    replay_bad = v1.score_arm_summaries(
+        base_summaries, arm="b", delta=0.01, mutant_checks_passed=True, replay_deterministic=False
+    )
+    assert replay_bad["verdict"] == "NOT ESTABLISHED"
+    assert any(r["class"] == "invalid_procedure" and "replay" in r["detail"] for r in replay_bad["reasons"])
 
     # M4 and M5 require mutant_state on intervention/recovery steps (never silently skip)
     dummy_inp = v1.StepInput(seconds=60.0, text="ok", claimed=0.3, confidence=0.7, cx_clipped=False, conf_clipped=False)
@@ -411,7 +481,8 @@ def test_step0_gauss_hermite_predictions_and_scoring_edge_cases():
 
 
 def test_plumbing_check_cli_end_to_end_rejects_all_mutants_and_prints_no_s(tmp_path: Path):
-    out_json = tmp_path / "plumbing.json"
+    # Invoke from tmp_path with a relative --out filename so relative path resolution across worker cwd=REPO is tested
+    out_json = tmp_path / "plumbing_rel.json"
     proc = subprocess.run(
         [
             sys.executable,
@@ -422,9 +493,9 @@ def test_plumbing_check_cli_end_to_end_rejects_all_mutants_and_prints_no_s(tmp_p
             "--seeds",
             "2",
             "--out",
-            str(out_json),
+            "plumbing_rel.json",
         ],
-        cwd=REPO_ROOT,
+        cwd=tmp_path,
         capture_output=True,
         text=True,
         timeout=240,

@@ -1227,6 +1227,7 @@ def score_arm_summaries(
     arm: str,
     delta: float = PROPOSED_DELTA,
     mutant_checks_passed: bool = True,
+    replay_deterministic: bool = True,
 ) -> Dict[str, Any]:
     """Evaluate all five §7 deciding criteria, attrition, noise ratios, and §9 AUCs."""
     bands = PERMITTED_BANDS[arm]
@@ -1379,6 +1380,8 @@ def score_arm_summaries(
         })
     if not mutant_checks_passed:
         reasons.append({"class": "invalid_procedure", "detail": "one or more M1-M5 mutants were not rejected"})
+    if not replay_deterministic:
+        reasons.append({"class": "invalid_procedure", "detail": "replay determinism check failed"})
 
     for pc, r in crit1.items():
         if not r["pass"]:
@@ -1738,17 +1741,24 @@ _MUTANT_REQUIRED_SUBSET: Dict[str, Tuple[str, ...]] = {
 }
 
 
-def _parse_registered_standard(doc_path: Path) -> Optional[Tuple[float, int]]:
-    """Extract approved ``(delta, seeds)`` from a registered protocol document, or
-    return ``None`` if the document is still ``DRAFT``."""
-    text = doc_path.read_text(encoding="utf-8")
+CANONICAL_REGISTERED_REL_PATH = Path("docs/proposals/registered/eisv-s-validation-v1.md")
+
+
+def _parse_registered_standard_text(text: str) -> Optional[Tuple[float, int]]:
+    """Extract explicit ``(delta, seeds)`` from a registered ``eisv-s-validation-v1``
+    document. Returns ``None`` unless the canonical title, ``**Status:** REGISTERED``
+    (not ``DRAFT``), ``Approved δ:``, and ``Approved n:`` are ALL explicitly present."""
+    if "# Validating S as a measurement (v1)" not in text:
+        return None
     if re.search(r"\*\*Status:\*\*\s*DRAFT\b", text, re.IGNORECASE):
+        return None
+    if not re.search(r"\*\*Status:\*\*\s*REGISTERED\b", text, re.IGNORECASE):
         return None
     m_delta = re.search(r"Approved\s+δ\s*:\s*([0-9]*\.?[0-9]+)", text)
     m_seeds = re.search(r"Approved\s+n\s*:\s*([0-9]+)", text)
-    delta_val = float(m_delta.group(1)) if m_delta else PROPOSED_DELTA
-    seeds_val = int(m_seeds.group(1)) if m_seeds else PROPOSED_SEEDS
-    return delta_val, seeds_val
+    if not m_delta or not m_seeds:
+        return None
+    return float(m_delta.group(1)), int(m_seeds.group(1))
 
 
 def validate_registration_gate(
@@ -1786,16 +1796,19 @@ def validate_registration_gate(
             "registration; pass --plumbing-check (which prints no S/ΔS) or supply "
             "--registered-approval-commit after registration."
         )
-    if not registered_doc_path.is_file():
-        disp = (
-            registered_doc_path.relative_to(repo_root)
-            if registered_doc_path.is_relative_to(repo_root)
-            else registered_doc_path
-        )
+
+    canonical_doc = (repo_root / CANONICAL_REGISTERED_REL_PATH).resolve()
+    if registered_doc_path.resolve() != canonical_doc:
         return (
-            f"refused: protocol is not yet registered at {disp}; "
+            f"refused: registered protocol path must be canonical {CANONICAL_REGISTERED_REL_PATH} "
+            f"(got {registered_doc_path})."
+        )
+    if not canonical_doc.is_file():
+        return (
+            f"refused: protocol is not yet registered at {CANONICAL_REGISTERED_REL_PATH}; "
             "keep using --plumbing-check with --seed-start >= 10000 while DRAFT."
         )
+
     commit_sha = registered_approval_commit.strip()
     git_check = subprocess.run(
         ["git", "cat-file", "-e", f"{commit_sha}^{{commit}}"],
@@ -1805,10 +1818,34 @@ def validate_registration_gate(
     if git_check.returncode != 0:
         return f"refused: --registered-approval-commit {commit_sha!r} does not resolve to a git commit in {repo_root}."
 
-    parsed = _parse_registered_standard(registered_doc_path)
-    if parsed is None:
-        return "refused: registered protocol file still carries '**Status:** DRAFT'."
-    approved_delta, approved_seeds = parsed
+    rel_posix = CANONICAL_REGISTERED_REL_PATH.as_posix()
+    blob_proc = subprocess.run(
+        ["git", "show", f"{commit_sha}:{rel_posix}"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+    )
+    if blob_proc.returncode != 0:
+        return (
+            f"refused: commit {commit_sha!r} does not contain {rel_posix}; "
+            "pass the registration commit that placed the approved protocol under registered/."
+        )
+
+    parsed_worktree = _parse_registered_standard_text(canonical_doc.read_text(encoding="utf-8"))
+    parsed_commit = _parse_registered_standard_text(blob_proc.stdout)
+    if parsed_worktree is None or parsed_commit is None:
+        return (
+            "refused: registered protocol must carry '# Validating S as a measurement (v1)', "
+            "'**Status:** REGISTERED', 'Approved δ: <float>', and 'Approved n: <int>' in both "
+            "the cited commit and working tree."
+        )
+    if parsed_worktree != parsed_commit:
+        return (
+            f"refused: working tree standard {parsed_worktree} differs from commit {commit_sha!r} "
+            f"standard {parsed_commit}."
+        )
+
+    approved_delta, approved_seeds = parsed_commit
     if seed_start != 0:
         return f"refused: registered confirmatory run must start once at --seed-start 0 (got {seed_start})."
     if seeds != approved_seeds:
@@ -1822,12 +1859,14 @@ def _worker_main(spec_json_path: str, out_json_path: str) -> int:
     import logging
 
     spec = json.loads(Path(spec_json_path).read_text(encoding="utf-8"))
+    if "registered_doc_path" in spec or "repo_root" in spec:
+        print("refused: worker spec cannot override canonical registration path or repo_root.", file=sys.stderr)
+        return 2
     seed_start = int(spec["seed_start"])
     n_seeds = int(spec["seeds"])
     plumbing_only = bool(spec["plumbing_only"])
     delta_val = float(spec.get("delta", PROPOSED_DELTA))
     reg_commit = spec.get("registered_approval_commit")
-    reg_doc = Path(spec["registered_doc_path"]) if spec.get("registered_doc_path") else REGISTERED_PROTOCOL_PATH
 
     gate_err = validate_registration_gate(
         plumbing_check=plumbing_only,
@@ -1835,7 +1874,8 @@ def _worker_main(spec_json_path: str, out_json_path: str) -> int:
         seeds=n_seeds,
         delta=delta_val,
         registered_approval_commit=reg_commit,
-        registered_doc_path=reg_doc,
+        registered_doc_path=REGISTERED_PROTOCOL_PATH,
+        repo_root=REPO,
     )
     if gate_err is not None:
         print(gate_err, file=sys.stderr)
@@ -1939,6 +1979,7 @@ def _worker_main(spec_json_path: str, out_json_path: str) -> int:
                     arm=arm_key,
                     delta=delta_val,
                     mutant_checks_passed=mutants_all_ok,
+                    replay_deterministic=replay_ok,
                 )
 
     result = {
@@ -2011,7 +2052,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.verify_step0_predictions:
         preds = compute_step0_gauss_hermite_predictions()
         if args.out:
-            Path(args.out).write_text(json.dumps(preds, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            Path(args.out).resolve().write_text(json.dumps(preds, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         print(json.dumps(preds, indent=2, sort_keys=True))
         return 0
 
@@ -2029,10 +2070,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(gate_err, file=sys.stderr)
         return 2
 
+    resolved_user_out = Path(args.out).resolve() if args.out else None
     env = build_rk1_subprocess_env()
     with tempfile.TemporaryDirectory() as tmp:
         spec_path = Path(tmp) / "spec.json"
-        out_path = Path(args.out) if args.out else (Path(tmp) / "out.json")
+        out_path = resolved_user_out if resolved_user_out is not None else (Path(tmp) / "out.json")
         spec_path.write_text(
             json.dumps(
                 {
@@ -2062,7 +2104,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0 if plumbing_assertions_ok(payload) else 1
 
     print(json.dumps(payload, indent=2, sort_keys=True))
-    return 0
+    return 0 if payload.get("replay_deterministic", False) else 1
 
 
 if __name__ == "__main__":
