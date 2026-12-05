@@ -791,3 +791,45 @@ def test_sync_state_advertises_the_receipt_default():
     schema = {"properties": {"response_mode": {"type": "string", "default": "auto"}}}
     apply_alias_schema_property_overrides("sync_state", schema)
     assert schema["properties"]["response_mode"]["default"] == "receipt"
+
+
+@pytest.mark.parametrize("source_of_choice", ["preference", "server"])
+def test_a_preferred_full_reports_full_as_the_mode_in_effect(monkeypatch, source_of_choice):
+    """A preferred or server-chosen full keeps no _mode label; the size hint
+    and response_options must still name full, not the schema default auto."""
+    from src.mcp_handlers.middleware.envelope_helpers import (
+        _attach_response_size,
+        _mode_in_effect,
+        _response_options,
+    )
+
+    arguments = {"response_mode": "auto", ALIAS_RESPONSE_MODE_KEY: "receipt"}
+    meta = None
+    if source_of_choice == "preference":
+        meta = SimpleNamespace(preferences={"verbosity": "full"})
+    else:
+        monkeypatch.setenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE", "full")
+    formatted = format_response(deepcopy(_source()), dict(arguments), meta=meta)
+    assert "_mode" not in formatted
+    assert _mode_in_effect("sync_state", dict(arguments), formatted) == "full"
+    assert _response_options("sync_state", formatted, dict(arguments))["current"] == "full"
+    big = {"success": True, "tool": "sync_state", "warnings": ["x" * 5_000]}
+    _attach_response_size(big, "sync_state", dict(arguments), formatted)
+    assert "compact" in big["_response_size"]["reduce_with"]
+
+
+def test_checkpoint_only_reply_keeps_a_server_full_override(monkeypatch):
+    """Checkpoint-only replies follow call > server override > alias default
+    for the full payload as well as for the receipt."""
+    from src.mcp_handlers.middleware.envelope_helpers import _checkpoint_only_envelope
+
+    monkeypatch.setenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE", "full")
+    receipt = {"checkpoint_id": _CHECKPOINT, "seq": 1, "status": "accepted",
+               "idempotent_replay": True}
+    arguments = {"response_mode": "auto", ALIAS_RESPONSE_MODE_KEY: "receipt"}
+    env = _checkpoint_only_envelope("sync_state", {"success": True}, dict(receipt), arguments)
+    assert "raw_governance" in env
+    env = _checkpoint_only_envelope(
+        "sync_state", {"success": True}, dict(receipt), {"response_mode": "compact"}
+    )
+    assert "raw_governance" not in env

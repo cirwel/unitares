@@ -302,12 +302,38 @@ def _receipt_requested(arguments: Optional[Dict[str, Any]], payload: Optional[Di
         if resolved:
             return resolved == "receipt"
         return canonical_response_mode(caller_response_mode(arguments) or "auto") == "receipt"
+    return _checkpoint_only_mode(arguments) == "receipt"
+
+
+def _checkpoint_only_mode(arguments: Optional[Dict[str, Any]]) -> str:
+    """The mode a checkpoint-only reply is served in.
+
+    It never reached the formatter, so the call's mode, the server override
+    and then the alias default decide in that order; the agent preference is
+    not loaded on that path.
+    """
+    arguments = arguments or {}
     requested = (
         caller_response_mode(arguments)
         or os.getenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE")
         or arguments.get(ALIAS_RESPONSE_MODE_KEY)
     )
-    return canonical_response_mode(requested or "auto") == "receipt"
+    return canonical_response_mode(requested or "auto")
+
+
+def _served_sync_mode(arguments: Dict[str, Any], payload: Optional[Dict[str, Any]]) -> str:
+    """The mode a formatted sync_state reply was served in.
+
+    Bounded modes carry the formatter's ``_mode``. Formatter full keeps no
+    label, so an unlabelled payload under the schema default ``auto`` was
+    served full, whichever of the call, the agent preference or the server
+    override chose it (the rule ``include_raw`` follows).
+    """
+    resolved = (payload or {}).get("_mode")
+    if resolved:
+        return resolved
+    requested = canonical_response_mode(arguments.get("response_mode") or "auto")
+    return "full" if requested == "auto" else requested
 
 
 def _receipt_checkpoint(receipt: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -553,7 +579,7 @@ def _checkpoint_only_envelope(friendly_name, source, receipt, arguments):
         persistence = project_state_persistence(source.get("state_persistence"))
         if persistence is not None:
             envelope["state_persistence"] = persistence
-    if canonical_response_mode((arguments or {}).get("response_mode") or "auto") == "full":
+    if _checkpoint_only_mode(arguments) == "full":
         envelope["raw_governance"] = {key: value for key, value in envelope.items() if key != "tool"}
     return envelope
 
@@ -2203,9 +2229,7 @@ def _response_options(
     """Put mode selection guidance beside the response it controls."""
     arguments = arguments or {}
     if friendly_name == "sync_state":
-        current = payload.get("_mode") or canonical_response_mode(
-            arguments.get("response_mode") or "auto"
-        )
+        current = _served_sync_mode(arguments, payload)
         return {
             "current": current,
             "routine": "compact",
@@ -2267,9 +2291,7 @@ def _mode_in_effect(
     """
     arguments = arguments or {}
     if friendly_name == "sync_state":
-        return (payload or {}).get("_mode") or canonical_response_mode(
-            arguments.get("response_mode") or "auto"
-        )
+        return _served_sync_mode(arguments, payload)
     if friendly_name == "check_working_state":
         return resolve_metrics_verbosity(arguments)
     if friendly_name == "search_shared_memory":
