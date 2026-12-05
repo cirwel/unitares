@@ -1,0 +1,1 @@
+- Both Python check-in clients return `CheckinReplay` for a repeated checkpoint. Callers that retry with an idempotency key can use `isinstance(result, CheckinReplay)` to read the acknowledgement. A replay during pause recovery preserves the original pause and its guidance.

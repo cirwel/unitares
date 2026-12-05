@@ -13,6 +13,7 @@ from unitares_sdk.errors import (
 from unitares_sdk.models import (
     ArchiveResult,
     AuditResult,
+    CheckinReplay,
     CheckinResult,
     CleanupResult,
     ConsultResult,
@@ -40,6 +41,7 @@ __all__ = [
     # Models
     "ArchiveResult",
     "AuditResult",
+    "CheckinReplay",
     "CheckinResult",
     "CleanupResult",
     "ConsultResult",
