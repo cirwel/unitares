@@ -2185,7 +2185,8 @@ def key_review_coverage(
 
 
 _UNKNOWN_AUTHORS_GUIDANCE = (
-    "no classified Model signature or claude/codex/gemini branch prefix; "
+    "no classified Model signature or claude/codex/gemini branch prefix, "
+    "or commit provenance could not be read; "
     "if written by Anthropic, OpenAI, or Google, record its Model in the PR "
     "provenance signature; unattributable authorship cannot pass this check or a "
     "waiver"
@@ -2353,8 +2354,7 @@ def waiver_refusal(changed: list[str] | None, sensitive: list[str], families: se
     if not families:
         return "no family has passed this diff yet; a waiver replaces the second review, never the first"
     if not authors:
-        return ("the PR's author families are unknown (no provenance signature or branch prefix); "
-                "a waiver needs a passing family provably outside them")
+        return f"the PR's author families are unknown ({_UNKNOWN_AUTHORS_GUIDANCE})"
     if not set(families) - set(authors):
         return (f"no family outside the authors ({', '.join(sorted(authors))}) has passed this diff; "
                 "a waiver keeps one independent review, never a self-review")
@@ -5248,6 +5248,9 @@ def branch_author_family(branch: str) -> str | None:
 _SIGNATURE_MODEL = re.compile(r"^Model:[ \t]*(\S+)[ \t]*$", re.IGNORECASE)
 _SIGNATURE_AGENT = re.compile(r"^UNITARES agent:[ \t]*[0-9A-Fa-f-]{36}[ \t]*$", re.IGNORECASE)
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_COMMIT_SUBJECT_MODEL = re.compile(r"\[model:([^\s\[\]]+)\](?: \(#[0-9]+\))?$")
+_COAUTHOR_EMAIL = re.compile(r"<([^<>]+)>[ \t]*$")
+_COMMIT_AUTHOR_EMAIL_FAMILIES = {"noreply@anthropic.com": "anthropic"}
 
 
 def signature_author_families(body: str) -> set[str]:
@@ -5287,29 +5290,65 @@ def signature_author_families(body: str) -> set[str]:
     return families
 
 
+def commit_author_families(base: str, head: str) -> set[str]:
+    """Read declared attribution from the commits unique to the PR head."""
+    if git("rev-parse", "--is-shallow-repository").strip() == "true":
+        raise SystemExit("review_gate: a shallow clone cannot verify commit provenance")
+    try:
+        log = git("-c", "trailer.separators=:", "log", "-z", "--encoding=UTF-8",
+                  "--format=%s%x00%ae%x00%(trailers:key=Co-authored-by,valueonly,unfold,separator=%x1e)",
+                  f"{base}..{head}", "--")
+    except UnicodeError as exc:
+        raise SystemExit("review_gate: Git commit provenance could not be decoded") from exc
+    fields = log.split("\0")
+    if fields[-1] or (len(fields) - 1) % 3:
+        raise SystemExit("review_gate: malformed Git commit provenance")
+    families = set()
+    for offset in range(0, len(fields) - 1, 3):
+        subject, author_email, coauthors = fields[offset:offset + 3]
+        if coauthors.startswith("%(trailers:"):
+            raise SystemExit("review_gate: Git commit trailer formatting is unavailable")
+        if match := _COMMIT_SUBJECT_MODEL.search(subject):
+            if family := reviewer_family(match[1]):
+                families.add(family)
+        addresses = [author_email]
+        for trailer in coauthors.split("\x1e"):
+            if match := _COAUTHOR_EMAIL.search(trailer):
+                addresses.append(match[1])
+        for address in addresses:
+            if family := _COMMIT_AUTHOR_EMAIL_FAMILIES.get(address.lower()):
+                families.add(family)
+    return families
+
+
 def pr_authors_or_unknown(repo: str, pr: int) -> set[str]:
-    """The author families of PR ``pr``, or an empty set when the PR cannot be
-    read; empty refuses every waiver (fails closed)."""
+    """Read authorship at GitHub's current base and head, fetching missing objects."""
     try:
         info = gh_json("api", f"repos/{repo}/pulls/{pr}")
+        base, head = info["base"]["sha"], info["head"]["sha"]
+        try:
+            git("rev-list", "--no-walk", f"{base}^{{commit}}", f"{head}^{{commit}}", "--")
+        except SystemExit:
+            git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", base, head)
+        return pr_author_families(info, commit_author_families(base, head))
     except (SystemExit, Exception):  # noqa: BLE001 - unreadable means unknown
+        print(f"[review] PR #{pr}: could not verify author families from current PR metadata or commits.",
+              file=sys.stderr)
         return set()
-    return pr_author_families({"body": info.get("body") or "",
-                               "headRefName": (info.get("head") or {}).get("ref") or ""})
 
 
-def pr_author_families(pr: dict) -> set[str]:
-    """The families that wrote a PR, which the sweep keeps out of its review.
+def pr_author_families(pr: dict, commit_families: set[str] | None = None) -> set[str]:
+    """The known PR authors and any additional families named by its commits.
 
-    Read from the provenance signature (the model, not the host that ran it:
-    Claude running in agy is Anthropic), falling back to the branch prefix only
-    when no signature names a family. Empty means unknown: any classified
-    reviewer may take it."""
+    A PR signature or its branch fallback identifies the opening author.
+    Commit attribution only adds exclusions. A co-author marker alone cannot
+    establish the opening author's family for a sensitive review."""
     families = signature_author_families(pr.get("body") or "")
-    if families:
-        return families
-    prefix = branch_author_family(pr.get("headRefName") or "")
-    return {prefix} if prefix else set()
+    if not families:
+        branch = pr.get("headRefName") or (pr.get("head") or {}).get("ref") or ""
+        if family := branch_author_family(branch):
+            families.add(family)
+    return families | (commit_families or set()) if families else set()
 
 
 def _skips_author_family(provider: str, authored_by: set[str]) -> bool:
@@ -5342,12 +5381,20 @@ def cmd_sweep(args) -> int:
         required_family = False
         lane_model = None
         n, head, base = p["number"], p["headRefOid"], p["baseRefName"]
-        authored_by = pr_author_families(p)
         git("fetch", "--quiet", "--no-tags", "origin",
             f"+refs/heads/{base}:refs/remotes/origin/{base}",
             f"+refs/pull/{n}/head:refs/review-gate/pr-{n}")
         if git("rev-parse", f"refs/review-gate/pr-{n}").strip() != head:
             continue  # pushed since the listing; next run
+        try:
+            authored_by = pr_author_families(p, commit_author_families(f"origin/{base}", head))
+        except SystemExit:
+            paths = changed_paths(f"origin/{base}", head)
+            if paths is None or sensitive_paths(paths, base_policy_paths(f"origin/{base}")):
+                print(f"[sweep] PR #{n}: commit provenance unavailable; skipping sensitive review")
+                continue
+            print(f"[sweep] PR #{n}: commit provenance unavailable; using PR authorship for ordinary review")
+            authored_by = pr_author_families(p)
         key = diff_key(f"origin/{base}", head)
         # The same records CI decides with, so the sweep does not re-review a
         # PR whose review carried across a base merge.
@@ -5573,8 +5620,12 @@ def cmd_ci(args) -> int:
     sensitive = (sensitive_paths(changed, globs) if changed is not None
                  else ["(changed paths unreadable)"])
     families = passing_families(comments, key, snapshot.records)
-    authors = pr_author_families({"body": info.get("body") or "",
-                                  "headRefName": (info.get("head") or {}).get("ref") or ""})
+    authors = set()
+    if sensitive:
+        try:
+            authors = pr_author_families(info, commit_author_families(f"origin/{base_ref}", head))
+        except SystemExit:
+            print(f"::warning::PR #{pr}: commit provenance unavailable; independent review cannot be verified.")
     held = second_family_check(conclusion, desc, sensitive, families, authors)
     if held[0] != conclusion:
         held = apply_waiver(
