@@ -262,17 +262,34 @@ def test_registration_gate_fails_closed_on_confirmatory_or_unregistered_runs(tmp
         registered_approval_commit=reg_sha, registered_doc_path=reg_file, repo_root=mock_repo,
     ) is None
 
-    # Mutating ANY prose/window/band in protocol OR predictions after reg_sha while keeping Approved δ/n -> refused!
+    # Mutating ANY prose/window/band in protocol, predictions, OR estimator dependencies after reg_sha -> refused!
+    dep_sensor = mock_repo / "src" / "behavioral_sensor.py"
+    dep_sensor.parent.mkdir(parents=True, exist_ok=True)
+    dep_sensor.write_text("# pinned sensor\nWEIGHT = 0.25\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=mock_repo, check=True)
+    subprocess.run(["git", "commit", "-m", "pin sensor"], cwd=mock_repo, check=True, capture_output=True)
+    pinned_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=mock_repo, text=True).strip()
+    assert v1.validate_registration_gate(
+        plumbing_check=False, seed_start=0, seeds=200, delta=0.01,
+        registered_approval_commit=pinned_sha, registered_doc_path=reg_file, repo_root=mock_repo,
+    ) is None
+    dep_sensor.write_text("# modified sensor\nWEIGHT = 0.99\n", encoding="utf-8")
+    assert v1.validate_registration_gate(
+        plumbing_check=False, seed_start=0, seeds=200, delta=0.01,
+        registered_approval_commit=pinned_sha, registered_doc_path=reg_file, repo_root=mock_repo,
+    ) is not None
+    dep_sensor.write_text("# pinned sensor\nWEIGHT = 0.25\n", encoding="utf-8")
+
     reg_file.write_text(reg_complete + "\n<!-- unapproved window edit -->\n", encoding="utf-8")
     assert v1.validate_registration_gate(
         plumbing_check=False, seed_start=0, seeds=200, delta=0.01,
-        registered_approval_commit=reg_sha, registered_doc_path=reg_file, repo_root=mock_repo,
+        registered_approval_commit=pinned_sha, registered_doc_path=reg_file, repo_root=mock_repo,
     ) is not None
     reg_file.write_text(reg_complete, encoding="utf-8")
     pred_file.write_text(pred_registered + "\n<!-- unapproved prediction edit -->\n", encoding="utf-8")
     assert v1.validate_registration_gate(
         plumbing_check=False, seed_start=0, seeds=200, delta=0.01,
-        registered_approval_commit=reg_sha, registered_doc_path=reg_file, repo_root=mock_repo,
+        registered_approval_commit=pinned_sha, registered_doc_path=reg_file, repo_root=mock_repo,
     ) is not None
 
     # Verify relative --out works when invoked from an external working directory (tmp_path)
@@ -306,6 +323,15 @@ def test_crn_keyed_draws_p1u_domain_and_velocity_schedule():
             a = v1.generate_step_input(10042, "N1", step, derived_fn)
             b = v1.generate_step_input(10042, cond, step, derived_fn)
             assert a == b, f"CRN mismatch outside intervention for {cond} at step {step}"
+
+    # During intervention (30..44), N3, N5, and P4 share N1's exact complexity-offset jitter
+    for step in range(30, 45):
+        n1_inp = v1.generate_step_input(10042, "N1", step, derived_fn)
+        n1_off = n1_inp.claimed - derived_fn(n1_inp.text)
+        for cond in ("N3", "N5", "P4"):
+            c_inp = v1.generate_step_input(10042, cond, step, derived_fn)
+            c_off = c_inp.claimed - derived_fn(c_inp.text)
+            assert c_off == pytest.approx(n1_off, abs=1e-12), f"{cond} did not share cx_jitter at step {step}"
 
     # P1u on heavy reports stays strictly positive (zero clipping across 150 steps on seeds >= 10,000)
     p1u_clips = 0
@@ -474,6 +500,24 @@ def test_step0_gauss_hermite_predictions_and_scoring_edge_cases():
     two_seed = _build_synthetic_arm_b_summaries(2)
     for mname in v1.MUTANT_NAMES:
         assert v1.evaluate_mutant_rejection(mname, two_seed, arm="b", delta=0.01)["rejected"] is False
+
+    # Verify evaluate_mutant_rejection delegates directly to score_arm_summaries (broken band gate -> not rejected)
+    m4_summaries = copy.deepcopy(two_seed) if "copy" in locals() else __import__("copy").deepcopy(two_seed)
+    for s in m4_summaries:
+        s["windows"]["P1_0.30"]["response"] = s["windows"]["N1"]["response"] + 0.084
+    assert v1.evaluate_mutant_rejection("M4", m4_summaries, arm="b", delta=0.01)["rejected"] is True
+    with pytest.MonkeyPatch.context() as mp:
+        orig_score = v1.score_arm_summaries
+
+        def broken_band_scorer(*a, **kw):
+            out = orig_score(*a, **kw)
+            if "P1_0.30" in out["criterion_1_direction_magnitude"]:
+                out["criterion_1_direction_magnitude"]["P1_0.30"]["pass"] = True
+                out["criterion_1_direction_magnitude"]["P1_0.30"]["inside_band"] = True
+            return out
+
+        mp.setattr(v1, "score_arm_summaries", broken_band_scorer)
+        assert v1.evaluate_mutant_rejection("M4", m4_summaries, arm="b", delta=0.01)["rejected"] is False
 
     # Late recovery at step 130 (ΔS = 0.02 at step 130, 0.0 at 131..144 -> window mean 0.00133 passes TOST,
     # but recovery_step = 131 > 129) MUST fail Criterion 4!

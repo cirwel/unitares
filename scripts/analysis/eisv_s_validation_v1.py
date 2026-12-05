@@ -403,9 +403,6 @@ def generate_step_input(
     elif in_int and condition == "P3":
         eps_cx = keyed_rng(seed, condition, step, "cx_jitter").gauss(0.0, JITTER_SD)
         raw_cx = 0.90 + eps_cx
-    elif in_int and condition in ("N3", "N5", "P4"):
-        eps_cx = keyed_rng(seed, condition, step, "cx_jitter").gauss(0.0, JITTER_SD)
-        raw_cx = derived_val + FROZEN_BASELINE_CX_OFFSET + eps_cx
     elif condition in ("N1_heavy", "P1u"):
         eps_cx = keyed_rng(seed, "heavy_base", step, "cx_jitter").gauss(0.0, JITTER_SD)
         raw_cx = derived_val + FROZEN_BASELINE_CX_OFFSET + eps_cx
@@ -1283,10 +1280,28 @@ def score_arm_summaries(
     delta: float = PROPOSED_DELTA,
     mutant_checks_passed: bool = True,
     replay_deterministic: bool = True,
+    require_complete_arm: bool = True,
 ) -> Dict[str, Any]:
-    """Evaluate all five §7 deciding criteria, attrition, noise ratios, and §9 AUCs."""
+    """Evaluate all five §7 deciding criteria, attrition, noise ratios, and §9 AUCs.
+    Used identically for full confirmatory arms (``require_complete_arm=True``) and
+    mutant subset evaluation (``require_complete_arm=False``) so mutant checks exercise
+    the exact same criterion gates as arm verdicts."""
     bands = PERMITTED_BANDS[arm]
     n_seeds = len(summaries)
+    present_windows = (
+        frozenset.intersection(*(frozenset(s["windows"].keys()) for s in summaries))
+        if summaries
+        else frozenset()
+    )
+    active_pos = tuple(
+        pc for pc in POSITIVE_CONTROLS
+        if pc in present_windows and PAIRED_CONTROL_FOR[pc] in present_windows
+    )
+    active_neg = tuple(
+        nc for nc in NEGATIVE_CONTROLS
+        if nc in present_windows and PAIRED_CONTROL_FOR[nc] in present_windows
+    )
+    has_retests = "N1_retest_1" in present_windows and "N1_retest_2" in present_windows
 
     # Attrition rollup
     attrition = {
@@ -1304,7 +1319,7 @@ def score_arm_summaries(
 
     # Criterion 1: Direction and magnitude on positive controls
     crit1: Dict[str, Dict[str, Any]] = {}
-    for pc in POSITIVE_CONTROLS:
+    for pc in active_pos:
         win_key = "onset" if pc in ONSET_PRIMARY_CONTROLS else "response"
         ctrl = PAIRED_CONTROL_FOR[pc]
         diffs = [
@@ -1315,18 +1330,25 @@ def score_arm_summaries(
         b_min, b_max = bands[pc]
         lb_ok = bool(est["n"] > 1 and est["ci_low"] > delta)
         band_ok = bool(est["n"] > 1 and est["ci_low"] >= b_min and est["ci_high"] <= b_max)
+        passed = lb_ok and band_ok
+        contradicted = bool(
+            summaries and (est["mean"] <= delta or est["mean"] < b_min or est["mean"] > b_max)
+        )
         crit1[pc] = {
             **est,
             "window": win_key,
             "band": [b_min, b_max],
             "lb_above_delta": lb_ok,
             "inside_band": band_ok,
-            "pass": lb_ok and band_ok,
+            "pass": passed,
+            "failure_class": None if passed else ("observed_contradiction" if contradicted else "insufficient_precision"),
         }
 
     # Criterion 2: Dose order (P1 on response, P2 on onset)
     crit2: Dict[str, Dict[str, Any]] = {}
     for series_name, conds in DOSE_SERIES.items():
+        if not all(c in present_windows and PAIRED_CONTROL_FOR[c] in present_windows for c in conds):
+            continue
         win_key = "onset" if series_name == "P2" else "response"
         mat = [
             [
@@ -1339,25 +1361,30 @@ def score_arm_summaries(
 
     # Criterion 3: Specificity TOST on negative controls
     crit3: Dict[str, Dict[str, Any]] = {}
-    for nc in NEGATIVE_CONTROLS:
+    for nc in active_neg:
         ctrl = PAIRED_CONTROL_FOR[nc]
         diffs = [
             float(s["windows"][nc]["response"]) - float(s["windows"][ctrl]["response"])
             for s in summaries
         ]
-        crit3[nc] = tost_equivalent(diffs, delta)
+        tost = tost_equivalent(diffs, delta)
+        contradicted = bool(summaries and abs(tost["mean"]) >= delta)
+        crit3[nc] = {
+            **tost,
+            "failure_class": None if tost["pass"] else ("observed_contradiction" if contradicted else "insufficient_precision"),
+        }
 
     # Criterion 4: Recovery TOST in 130..144 AND recovery at or before LATEST_ACCEPTABLE_RECOVERY_STEP (129)
     crit4: Dict[str, Dict[str, Any]] = {}
     rec_win_len = (RECOVERY_SLICE.stop or N_STEPS) - (RECOVERY_SLICE.start or 130)
-    for pc in POSITIVE_CONTROLS:
+    for pc in active_pos:
         ctrl = PAIRED_CONTROL_FOR[pc]
         diffs = [
             float(s["windows"][pc]["recovery"]) - float(s["windows"][ctrl]["recovery"])
             for s in summaries
         ]
         tost = tost_equivalent(diffs, delta)
-        rec_steps = [int(s["recovery_steps"][pc]) for s in summaries]
+        rec_steps = [int(s["recovery_steps"][pc]) for s in summaries if pc in s.get("recovery_steps", {})]
         median_rec = float(st.median(rec_steps)) if rec_steps else None
         max_rec = max(rec_steps) if rec_steps else None
         has_step_series = bool(summaries) and all(
@@ -1376,6 +1403,8 @@ def score_arm_summaries(
             and median_rec <= LATEST_ACCEPTABLE_RECOVERY_STEP
             and max_step_abs_mean < delta
         )
+        passed = bool(tost["pass"] and timing_ok)
+        contradicted = bool(summaries and (abs(tost["mean"]) >= delta or not timing_ok))
         crit4[pc] = {
             **tost,
             "median_recovery_step": median_rec,
@@ -1384,24 +1413,35 @@ def score_arm_summaries(
             "max_recovery_step_abs_mean": max_step_abs_mean,
             "timing_ok": timing_ok,
             "tost_pass": bool(tost["pass"]),
-            "pass": bool(tost["pass"] and timing_ok),
+            "pass": passed,
+            "failure_class": None if passed else ("observed_contradiction" if contradicted else "insufficient_precision"),
         }
 
     # Criterion 5: Bland-Altman reliability on matched N1 retests (37..44)
-    r1 = [float(s["windows"]["N1_retest_1"]["retest"]) for s in summaries]
-    r2 = [float(s["windows"]["N1_retest_2"]["retest"]) for s in summaries]
-    crit5 = bland_altman_reliability(r1, r2, delta)
-    n1_drift = paired_interval(
-        [float(s["windows"]["N1"]["recovery"]) - float(s["windows"]["N1"]["response"]) for s in summaries],
-        alpha_one_sided=0.05,
+    crit5: Optional[Dict[str, Any]] = None
+    if has_retests:
+        r1 = [float(s["windows"]["N1_retest_1"]["retest"]) for s in summaries]
+        r2 = [float(s["windows"]["N1_retest_2"]["retest"]) for s in summaries]
+        crit5 = bland_altman_reliability(r1, r2, delta)
+    n1_drift = (
+        paired_interval(
+            [float(s["windows"]["N1"]["recovery"]) - float(s["windows"]["N1"]["response"]) for s in summaries],
+            alpha_one_sided=0.05,
+        )
+        if "N1" in present_windows
+        else None
     )
 
     # Characterisation: signal-against-noise (§7) & §9 AUCs
-    resting_step_sd = st.fmean(float(s["windows"]["N1"]["step_sd"]) for s in summaries) if summaries else 0.0
+    resting_step_sd = (
+        st.fmean(float(s["windows"]["N1"]["step_sd"]) for s in summaries)
+        if (summaries and "N1" in present_windows)
+        else 0.0
+    )
     micro_max = max((float(s["micro_max_abs_ds"]) for s in summaries), default=0.0)
 
     snr_by_pc: Dict[str, Dict[str, float]] = {}
-    for pc in POSITIVE_CONTROLS:
+    for pc in active_pos:
         ctrl = PAIRED_CONTROL_FOR[pc]
         is_onset = pc in ONSET_PRIMARY_CONTROLS
         win_key = "onset" if is_onset else "response"
@@ -1431,10 +1471,12 @@ def score_arm_summaries(
     }
 
     feature_names = ("S", "drift_norm", "cd", "neg_confidence", "regime_instability", "tool_velocity")
-    aucs: Dict[str, Dict[str, Dict[str, float]]] = {c: {} for c in POSITIVE_CONTROLS}
+    aucs: Dict[str, Dict[str, Dict[str, float]]] = {c: {} for c in active_pos}
     raw_mean_by_feat: Dict[str, List[float]] = {f: [] for f in feature_names if f != "S"}
-    for pc in POSITIVE_CONTROLS:
+    for pc in active_pos:
         ctrl = PAIRED_CONTROL_FOR[pc]
+        if not all(pc in s.get("raw_resp_features", {}) and ctrl in s.get("raw_resp_features", {}) for s in summaries):
+            continue
         for fname in feature_names:
             pos_v = [float(s["raw_resp_features"][pc][fname]) for s in summaries]
             neg_v = [float(s["raw_resp_features"][ctrl][fname]) for s in summaries]
@@ -1449,6 +1491,12 @@ def score_arm_summaries(
 
     # Verdict & failure reason classification (§7)
     reasons: List[Dict[str, str]] = []
+    if require_complete_arm and (
+        len(active_pos) != len(POSITIVE_CONTROLS)
+        or len(active_neg) != len(NEGATIVE_CONTROLS)
+        or not has_retests
+    ):
+        reasons.append({"class": "invalid_procedure", "detail": "missing required positive, negative, or retest conditions"})
     if (
         attrition["incomplete_streams"] > 0
         or attrition["non_behavioral_terminal"] > 0
@@ -1470,10 +1518,8 @@ def score_arm_summaries(
 
     for pc, r in crit1.items():
         if not r["pass"]:
-            b_min, b_max = r["band"]
-            contradicted = r["mean"] <= delta or r["mean"] < b_min or r["mean"] > b_max
             reasons.append({
-                "class": "observed_contradiction" if contradicted else "insufficient_precision",
+                "class": r["failure_class"] or "insufficient_precision",
                 "detail": f"Criterion 1 failed on {pc}",
             })
     for sname, r in crit2.items():
@@ -1485,19 +1531,17 @@ def score_arm_summaries(
             })
     for nc, r in crit3.items():
         if not r["pass"]:
-            contradicted = abs(r["mean"]) >= delta
             reasons.append({
-                "class": "observed_contradiction" if contradicted else "insufficient_precision",
+                "class": r["failure_class"] or "insufficient_precision",
                 "detail": f"Criterion 3 specificity failed on {nc}",
             })
     for pc, r in crit4.items():
         if not r["pass"]:
-            contradicted = abs(r["mean"]) >= delta or not r["timing_ok"]
             reasons.append({
-                "class": "observed_contradiction" if contradicted else "insufficient_precision",
+                "class": r["failure_class"] or "insufficient_precision",
                 "detail": f"Criterion 4 recovery failed on {pc}",
             })
-    if not crit5["pass"]:
+    if crit5 is not None and not crit5["pass"]:
         contradicted = abs(crit5["loa_low"]) >= 2.0 * delta or abs(crit5["loa_high"]) >= 2.0 * delta
         reasons.append({
             "class": "observed_contradiction" if contradicted else "insufficient_precision",
@@ -1535,26 +1579,40 @@ def evaluate_mutant_rejection(
     arm: str = "b",
     delta: float = PROPOSED_DELTA,
 ) -> Dict[str, Any]:
-    """Verify that ``mutant`` fails its §8 criterion by an observed directional
-    contradiction (not mere small-sample CI width), so an unmutated estimator at
-    the same seed count returns ``rejected == False``."""
-    bands = PERMITTED_BANDS[arm]
+    """Derive mutant rejection directly from ``score_arm_summaries`` so mutant
+    checks exercise the exact same Criterion 1/3/4 gates and verdict pipeline as
+    confirmatory arm verdicts."""
+    if mutant not in MUTANT_NAMES:
+        raise ValueError(f"unknown mutant: {mutant!r}")
+    if not summaries:
+        return {"mutant": mutant, "rejected": False}
+
+    scored = score_arm_summaries(
+        summaries,
+        arm=arm,
+        delta=delta,
+        mutant_checks_passed=True,
+        replay_deterministic=True,
+        require_complete_arm=False,
+    )
+    if scored["verdict"] != "NOT ESTABLISHED":
+        return {"mutant": mutant, "rejected": False}
+
+    c1 = scored["criterion_1_direction_magnitude"]
+    c3 = scored["criterion_3_specificity"]
+    c4 = scored["criterion_4_recovery"]
+
     if mutant == "M1":
-        # Must fail Criterion 1 by observed contradiction (mean <= delta) on P1 (all four doses) AND P1u,
-        # while leaving P2_0.20, P4, P5 positive (mean > delta).
-        p1_contradicted = True
-        for c in (*DOSE_SERIES["P1"], "P1u"):
-            ctrl = PAIRED_CONTROL_FOR[c]
-            diffs = [float(s["windows"][c]["response"]) - float(s["windows"][ctrl]["response"]) for s in summaries]
-            est = paired_interval(diffs)
-            if not summaries or est["mean"] > delta:
-                p1_contradicted = False
-        unrelated_intact = bool(summaries) and all(
-            st.fmean(
-                float(s["windows"][c]["onset" if c in ONSET_PRIMARY_CONTROLS else "response"])
-                - float(s["windows"][PAIRED_CONTROL_FOR[c]]["onset" if c in ONSET_PRIMARY_CONTROLS else "response"])
-                for s in summaries
-            ) > delta
+        p1_targets = (*DOSE_SERIES["P1"], "P1u")
+        p1_contradicted = all(
+            c in c1
+            and (not c1[c]["pass"])
+            and c1[c]["failure_class"] == "observed_contradiction"
+            and c1[c]["mean"] <= delta
+            for c in p1_targets
+        )
+        unrelated_intact = all(
+            c in c1 and c1[c]["mean"] > delta
             for c in ("P2_0.20", "P4", "P5")
         )
         return {
@@ -1565,63 +1623,48 @@ def evaluate_mutant_rejection(
         }
 
     if mutant == "M2":
-        # Must fail Criterion 1 by observed contradiction (mean <= delta) on EVERY positive control.
-        all_contradicted = bool(summaries)
-        for pc in POSITIVE_CONTROLS:
-            win = "onset" if pc in ONSET_PRIMARY_CONTROLS else "response"
-            ctrl = PAIRED_CONTROL_FOR[pc]
-            diffs = [float(s["windows"][pc][win]) - float(s["windows"][ctrl][win]) for s in summaries]
-            est = paired_interval(diffs)
-            if est["mean"] > delta:
-                all_contradicted = False
+        all_contradicted = all(
+            pc in c1
+            and (not c1[pc]["pass"])
+            and c1[pc]["failure_class"] == "observed_contradiction"
+            and c1[pc]["mean"] <= delta
+            for pc in POSITIVE_CONTROLS
+        )
         return {"mutant": mutant, "rejected": all_contradicted}
 
     if mutant == "M3":
-        # Must fail Criterion 3 separately on BOTH N2a and N2b with observed directional violation |mean| >= delta.
-        n2a = tost_equivalent(
-            [float(s["windows"]["N2a"]["response"]) - float(s["windows"]["N1"]["response"]) for s in summaries],
-            delta,
+        rejected = (
+            "N2a" in c3
+            and "N2b" in c3
+            and (not c3["N2a"]["pass"])
+            and (not c3["N2b"]["pass"])
+            and c3["N2a"]["failure_class"] == "observed_contradiction"
+            and c3["N2b"]["failure_class"] == "observed_contradiction"
+            and c3["N2a"]["mean"] >= delta
+            and c3["N2b"]["mean"] <= -delta
         )
-        n2b = tost_equivalent(
-            [float(s["windows"]["N2b"]["response"]) - float(s["windows"]["N1"]["response"]) for s in summaries],
-            delta,
-        )
-        rejected = bool(
-            summaries
-            and (not n2a["pass"])
-            and (not n2b["pass"])
-            and n2a["mean"] >= delta
-            and n2b["mean"] <= -delta
-        )
-        return {"mutant": mutant, "rejected": rejected}
+        return {"mutant": mutant, "rejected": bool(rejected)}
 
     if mutant == "M4":
-        # Must fail Criterion 1 magnitude band on P1_0.30 by observed contradiction (mean < b_min or mean > b_max)
-        # while retaining positive direction (mean > delta).
-        diffs = [float(s["windows"]["P1_0.30"]["response"]) - float(s["windows"]["N1"]["response"]) for s in summaries]
-        est = paired_interval(diffs)
-        b_min, b_max = bands["P1_0.30"]
-        inside_band = bool(est["n"] > 1 and est["ci_low"] >= b_min and est["ci_high"] <= b_max)
-        contradicted = bool(summaries and est["mean"] > delta and (est["mean"] < b_min or est["mean"] > b_max))
-        return {"mutant": mutant, "rejected": (not inside_band) and contradicted}
-
-    if mutant == "M5":
-        # Must fail Criterion 4 recovery on P1_0.30 by observed contradiction (|mean| >= delta and late recovery step).
-        rec = tost_equivalent(
-            [float(s["windows"]["P1_0.30"]["recovery"]) - float(s["windows"]["N1"]["recovery"]) for s in summaries],
-            delta,
-        )
-        rec_steps = [int(s["recovery_steps"]["P1_0.30"]) for s in summaries]
-        med_rec = float(st.median(rec_steps)) if rec_steps else 0.0
+        r = c1.get("P1_0.30")
         rejected = bool(
-            summaries
-            and (not rec["pass"])
-            and abs(rec["mean"]) >= delta
-            and med_rec > LATEST_ACCEPTABLE_RECOVERY_STEP
+            r is not None
+            and (not r["pass"])
+            and (not r["inside_band"])
+            and r["failure_class"] == "observed_contradiction"
+            and r["mean"] > delta
         )
         return {"mutant": mutant, "rejected": rejected}
 
-    raise ValueError(f"unknown mutant: {mutant!r}")
+    r4 = c4.get("P1_0.30")
+    rejected = bool(
+        r4 is not None
+        and (not r4["pass"])
+        and r4["failure_class"] == "observed_contradiction"
+        and abs(r4["mean"]) >= delta
+        and not r4["timing_ok"]
+    )
+    return {"mutant": mutant, "rejected": rejected}
 
 
 # ---------------------------------------------------------------------------
@@ -1833,6 +1876,23 @@ CANONICAL_PREDICTION_REL_CANDIDATES: Tuple[Path, ...] = (
     Path("docs/proposals/active/eisv-s-prediction-v1.md"),
 )
 HARNESS_REL_PATH = Path("scripts/analysis/eisv_s_validation_v1.py")
+ESTIMATOR_DEPENDENCY_REL_PATHS: Tuple[Path, ...] = (
+    Path("src/behavioral_sensor.py"),
+    Path("src/behavioral_state.py"),
+    Path("src/governance_monitor.py"),
+    Path("src/monitor_drift.py"),
+    Path("src/monitor_regime.py"),
+    Path("src/monitor_metrics.py"),
+    Path("src/monitor_prediction.py"),
+    Path("src/monitor_result.py"),
+    Path("src/dual_log/continuity.py"),
+    Path("src/dual_log/operational.py"),
+    Path("governance_core/ethical_drift.py"),
+    Path("governance_core/dynamics.py"),
+    Path("governance_core/parameters.py"),
+    Path("config/governance_config.py"),
+    Path("tests/eisv_preservation_driver.py"),
+)
 
 
 def _parse_registered_standard_text(text: str) -> Optional[Tuple[float, int]]:
@@ -1978,20 +2038,21 @@ def validate_registration_gate(
             "'**Status:** REGISTERED' and match the cited approval commit byte-for-byte."
         )
 
-    # When harness exists inside repo_root, bind harness bytes to commit_sha as well
-    harness_file = (repo_root / HARNESS_REL_PATH).resolve()
-    if harness_file.is_file():
-        h_blob = subprocess.run(
-            ["git", "show", f"{commit_sha}:{HARNESS_REL_PATH.as_posix()}"],
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-        )
-        if h_blob.returncode != 0 or harness_file.read_text(encoding="utf-8") != h_blob.stdout:
-            return (
-                f"refused: {HARNESS_REL_PATH.as_posix()} differs from approved commit {commit_sha!r}; "
-                "confirmatory execution must run the exact approved harness revision."
+    # Bind harness and all S-estimator runtime dependency files inside repo_root to commit_sha
+    for dep_rel in (HARNESS_REL_PATH, *ESTIMATOR_DEPENDENCY_REL_PATHS):
+        dep_file = (repo_root / dep_rel).resolve()
+        if dep_file.is_file():
+            dep_blob = subprocess.run(
+                ["git", "show", f"{commit_sha}:{dep_rel.as_posix()}"],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
             )
+            if dep_blob.returncode != 0 or dep_file.read_text(encoding="utf-8") != dep_blob.stdout:
+                return (
+                    f"refused: {dep_rel.as_posix()} differs from approved commit {commit_sha!r}; "
+                    "confirmatory execution must run the exact approved estimator and harness revision."
+                )
 
     approved_delta, approved_seeds = parsed_commit
     if seed_start != 0:
@@ -2032,6 +2093,19 @@ def _worker_main(spec_json_path: str, out_json_path: str) -> int:
     logging.disable(logging.CRITICAL)
     apply_rk1_env_in_process()
     import tests.eisv_preservation_driver as d
+
+    # Verify live estimator trajectories match d2b3fac3d comparable golden before collection
+    golden_actual = d.comparable(d.run_all())
+    golden_digest = hashlib.sha256(
+        json.dumps(golden_actual, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    if golden_digest != PINNED_RK1_COMPARABLE_SHA256:
+        print(
+            f"refused: live RK1 estimator trajectories ({golden_digest}) do not match "
+            f"pinned d2b3fac3d digest ({PINNED_RK1_COMPARABLE_SHA256}).",
+            file=sys.stderr,
+        )
+        return 2
 
     with d.injected_environment():
         # 1. Both unmutated arms across requested seeds (also serves as control baseline for mutant checks)

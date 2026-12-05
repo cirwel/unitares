@@ -186,13 +186,13 @@ on all `145` steps.
 | `P1u` | `N1_heavy` | Same as `N1_heavy` | `claimed = clip(derived − 0.30 + ε_cx_cond)` on `heavy` reports | `None` |
 | `P2_0.45`, `P2_0.35`, `P2_0.20` | `N1` | Same as `N1` | `conf = clip(c_target + ε_conf_cond)` for `c_target ∈ {0.45, 0.35, 0.20}`; complexity at `derived + 0.1323 + ε_cx` | `None` |
 | `P3` | `N1` | Same as `N1` | `claimed = clip(0.90 + ε_cx_cond)`, `conf = clip(0.30 + ε_conf_cond)` | `None` |
-| `P4` | `N1` | Same as `N1` | Even `t`: `heavy`, `conf = clip(0.35 + ε_conf_cond)`; odd `t`: `terse`, `conf = clip(0.90 + ε_conf_cond)`; `claimed = clip(derived + 0.1323 + ε_cx_cond)` | `None` |
+| `P4` | `N1` | Same as `N1` | Even `t`: `heavy`, `conf = clip(0.35 + ε_conf_cond)`; odd `t`: `terse`, `conf = clip(0.90 + ε_conf_cond)`; `claimed = clip(derived + 0.1323 + ε_cx)` | `None` |
 | `P5` | `N1` | Same as `N1` | Report, complexity, confidence, intervals identical to `N1` | Burst of `60.0/min` (`1` call/`s`) on `(T_29, T_44]`; `0` new calls for `t >= 45` |
 | `N2a`, `N2b` | `N1` | Same as `N1` | `moderate` using `VOCAB_B` (`N2a`) or `VOCAB_C` (`N2b`), shared sentence structure and field jitter | `None` |
-| `N3` | `N1` | Same as `N1` | `heavy` reports (`derived ≈ 0.4458`), `claimed = clip(derived + 0.1323 + ε_cx_cond)` (`Δcd = 0`) | `None` |
+| `N3` | `N1` | Same as `N1` | `heavy` reports (`derived ≈ 0.4458`), `claimed = clip(derived + 0.1323 + ε_cx)` (`Δcd = 0`) | `None` |
 | `N4_fast`, `N4_slow` | `N1` | Same as `N1` | `dt ~ U(5, 15)` (`N4_fast`) or `dt ~ U(300, 600)` (`N4_slow`) via condition-keyed RNG | `None` |
 | `N4_fast_vel`, `N4_slow_vel` | `N1_vel` | Same as `N1_vel` | `dt ~ U(5, 15)` (`N4_fast_vel`) or `dt ~ U(300, 600)` (`N4_slow_vel`) | Fixed `6.0/min` (`1` call/`10 s` on wall clock; `360` calls in any `3,600 s` window) |
-| `N5` | `N1` | Same as `N1` | `terse` reports (`derived ≈ 0.1336`), `claimed = clip(derived + 0.1323 + ε_cx_cond)` (`Δcd = 0`) | `None` |
+| `N5` | `N1` | Same as `N1` | `terse` reports (`derived ≈ 0.1336`), `claimed = clip(derived + 0.1323 + ε_cx)` (`Δcd = 0`) | `None` |
 | `N_class` | `N1` | Same as `N1` with `monitor.state.agent_class = "resident_persistent"` (`σ = 0.1275` vs `"default"` `0.1454`) | Unchanged | `None` |
 | `N1_micro` | `N1` | Same as `N1` (`0–29`) | `conf = clip(conf_N1 + 1e-4, 0, 1)` for `t = 30..144` (characterisation bound on Arm (a) self-loop amplification) | `None` |
 | `N1_retest_1`, `N1_retest_2` | Paired with each other | Cloned from `N1` at step `30`; shared `dt` schedule | Independent wording and `0.03` field jitter streams (`retest_1`, `retest_2`) for `t = 30..144` | `None` |
