@@ -1,13 +1,14 @@
 # S axis validation protocol (v1, draft)
 
-**Status:** DRAFT, 2026-11-03; amended 2026-11-04 and 2026-11-05 after standards
-assessment. Nothing here has run, and no data for v1 have been collected. The
-operator must approve both the complete deciding standard in
-[§7](#7-deciding-standard-operator-slot) and the code-derived Step 0 predictions
-before registration or collection. Approval of this draft or its merge alone does
-not register the study. Once both are approved, this file moves to
-`docs/proposals/registered/` with the approvals cited; later changes require a
-dated amendment.
+**Status:** DRAFT, 2026-11-03; amended 2026-11-04, 2026-11-05, and 2026-12-04
+(Step 0 precollection setup). Nothing confirmatory has run, and no v1 response
+data have been collected or inspected. The operator must approve both the
+complete deciding standard in [§7](#7-deciding-standard-operator-slot) and the
+code-derived Step 0 predictions in
+[`eisv-s-prediction-v1.md`](eisv-s-prediction-v1.md) before registration or
+collection. Approval of this draft or its merge alone does not register the
+study. Once both are approved, this file moves to `docs/proposals/registered/`
+with the approvals cited; later changes require a dated amendment.
 
 **Scope:** whether S, as computed, responds to known changes in its inputs with
 the predicted sign, size, timing and recovery. It also covers whether S stays
@@ -25,8 +26,8 @@ and the regime the contract assigns to S
 ([sensory class split](../../ontology/eisv-proprioception-contract.md#sensory-class-split--which-axis-needs-which-validation-regime-2026-08-17)):
 test-retest reliability and faithfulness under intervention.
 
-**Design critique:** one consult on 2026-11-04 (council `d23885fa`, Codex and
-Antigravity hosts, openai and google families). Their findings are folded in
+**Design critique:** one consult on 2026-11-04 (`d23885fa`, adversarial design
+review across two independent model families). Those findings are folded in
 below, and [§11](#11-design-critique-and-what-changed) lists what changed.
 
 ## 1. What v0 left open
@@ -78,95 +79,124 @@ Two consequences shape the design:
 ## 3. Arms
 
 Every condition runs in both arms, on the same inputs. This draft preserves
-the historical RK1 comparison motivated by v0. Both arms explicitly set:
+the historical RK1 comparison motivated by v0 (`d2b3fac3d498eee9e93c31b9cb59a8a074348449`).
+After stripping all inherited `UNITARES_` and `GOVERNANCE_` environment
+variables (`tests.eisv_preservation_driver.strip_config_env`), both arms
+explicitly pin every post-`d2b3fac3d` default-on estimator flag (`SN1`, `HU1`,
+`SD1`, `SH1`) to `0`:
 
-| Estimator flag | Arm (a) | Arm (b) |
-|---|---|---|
-| `UNITARES_NEUTRALIZE_SENSOR_SELF_LOOPS` | `0` | `0` |
-| `UNITARES_PER_AGENT_I_CALIBRATION` | `0` | `0` |
+| Estimator flag | Post-`d2b3fac3d` era | Arm (a) | Arm (b) |
+|---|---|---|---|
+| `UNITARES_NEUTRALIZE_SENSOR_SELF_LOOPS` | `SN1` (#3204) | `0` | `0` |
+| `UNITARES_PER_AGENT_I_CALIBRATION` | `SN1` (#3204) | `0` | `0` |
+| `UNITARES_HOLD_UNREAD_AXES` | `HU1` (#3259, #3270) | `0` | `0` |
+| `UNITARES_SENSOR_DRIFT_AGENT_LOCAL` | `SD1` (#3261) | `0` | `0` |
+| `UNITARES_DROP_CONTINUITY_E_BLEND` | `SH1` (#3283) | `0` | `0` |
+| `UNITARES_DROP_UNIQUE_TOOLS_I_BLEND` | `SH1` (#3283) | `0` | `0` |
+| `UNITARES_ACTOR_WORK_TOOL_STATS` | `SH1` (#3283) | `0` | `0` |
 
 - **(a) Legacy RK1 reference:** `metrics["S"]` from
-  `UNITARESMonitor.process_update` at the pinned commit, with the flag values
-  above. This reconstructs the historical posture; it is not a claim to test
-  whichever posture is deployed at collection time.
-- **(b) Legacy RK1, regime-held:** the same path and flags, with only the
-  regime term held at `REGIME_NEUTRAL_INSTABILITY = 0.12`. The harness patches
-  `_regime_instability` to return that constant; nothing else changes. This
-  uses the same constant-substitution mechanism as
-  `regime_instability_override`
-  (`eisv_telemetry.shadow_ablations.regime_self_loop_neutralized`).
-  v0's `--ablate-regime` held the term at 0.1; v1 uses 0.12.
+  `UNITARESMonitor.process_update` reconstructed at `d2b3fac3d`, with all seven
+  flag values above pinned to `0` (`UNITARES_S_SETPOINT=1` and
+  `UNITARES_PHI_TELEMETRY_ONLY=1` remain at their `d2b3fac3d` code defaults).
+  This reconstructs the exact `RK1` posture (verified bit-identical against the
+  `d2b3fac3d` preservation golden `a3049d60caa89731...`); it is not a claim to
+  test whichever posture is deployed at collection time.
+- **(b) Legacy RK1, regime-held:** the same path and seven flag pins, with only
+  the regime term held at `REGIME_NEUTRAL_INSTABILITY = 0.12`. The harness
+  patches `_regime_instability` (and passes `regime_instability_override=0.12`
+  on component traces) to return that constant; nothing else changes. This uses
+  the same constant-substitution mechanism as `regime_instability_override`
+  (`eisv_telemetry.shadow_ablations.regime_self_loop_neutralized`). v0's
+  `--ablate-regime` held the term at 0.1; v1 uses 0.12.
 
 Set the flags explicitly before monitor initialization in each isolated harness
-process; inherit neither unset defaults nor the live plist. Step 0 records the
-full effective estimator configuration, including any function-level overrides,
-with the pinned code. Harness setup must assert that self-loop neutralization
-and per-agent I calibration are both disabled, that the regime term retains
-its 0.35 base weight in both arms, and that only arm (b) substitutes 0.12.
-A setup mismatch stops execution before any confirmatory stream.
+process and clear `src.eisv_instrument.reset_caches`; inherit neither unset
+post-`RK1` defaults nor the live plist. Step 0
+([`eisv-s-prediction-v1.md`](eisv-s-prediction-v1.md)) records the full
+effective estimator configuration, including function-level overrides, against
+the pinned `d2b3fac3d` commit. Harness setup must assert that all seven
+post-`d2b3fac3d` flags above evaluate disabled, that the sensor drift input runs
+in `full_norm` mode, that the regime term retains its 0.35 base weight in both
+arms, and that only arm (b) substitutes 0.12. A setup mismatch stops execution
+before any confirmatory stream.
 
-#3204 introduces the SN1 default, which removes the regime term from S's base.
-With neutralization enabled, patching `_regime_instability` cannot supply this
-comparison. This protocol therefore does not validate SN1. Testing the current
-deployed posture requires an amended arm definition, code-derived predictions,
-and operator approval before registration or collection; do not silently
-switch the arms to SN1 when the deployment changes.
+#3204 (`SN1`) and #3286 (`HU1`/`SD1`/`SH1`) changed the shipped code defaults
+after `d2b3fac3d` (for example, `SN1` removes `regime_instability` from S's
+base, `HU1` withholds cold-start continuity fallbacks, and `SD1` removes
+confidence's `calibration_deviation` and constant `stability_deviation` from
+`drift_norm`). This protocol therefore validates the reconstructed `RK1`
+mechanism rather than `SN1` or `SH1`. Testing a later deployed posture requires
+an amended arm definition, code-derived predictions, and operator approval
+before registration or collection; do not silently switch the arms when
+defaults change.
 
 Each arm gets its own verdict under the explicit RK1 configuration. One arm's
 verdict says nothing about the other or about SN1.
 
 ## 4. Conditions
 
-Each stream is provisionally 100 check-ins: baseline 0–29, intervention 30–44,
-recovery 45–99. Step 0 may extend it before registration if a predicted recovery
-or transient does not fit. v0's recovery of 25 steps left the 0.45 overclaim
-still 0.030 above baseline, so recovery is longer here. Inputs are generated as
-in v0: templated reports, `task_type="mixed"`, intervals of 30–90 s, and
-jitter of 0.03 on the self-reported values. Each condition keeps confidence at
-the frozen baseline level unless it explicitly changes confidence. Exceptions
-are noted below.
+Each stream is **145 check-ins**: baseline `0–29`, intervention `30–44`,
+recovery `45–144` (extended from the provisional 100 in Step 0 so `P5`'s
+1-hour `3,600 s` sliding tool-velocity window recovers before scoring: mean
+recovery step `t ≈ 109`, p99 `114`, scored in fixed recovery window `130–144`).
+v0's recovery of 25 steps left the 0.45 overclaim still 0.030 above baseline,
+so recovery is longer here. Inputs are generated as in v0: templated reports,
+`task_type="mixed"`, intervals of 30–90 s, and Gaussian jitter `N(0, 0.03²)` on
+the self-reported values. From the dated 30-day read-only PostgreSQL aggregate
+baseline (`2026-11-05T03:30:00Z .. 2026-12-05T03:30:00Z`, recorded in
+[`eisv-s-prediction-v1.md`](eisv-s-prediction-v1.md)), baseline reported
+confidence is frozen at `c_0 = 0.7000` and baseline claimed-minus-derived
+complexity offset is frozen at `Δ_base = +0.1323` (`claimed = clip(derived +
+Δ_base + ε_cx, 0, 1)`). Each condition keeps confidence and complexity offset at
+those frozen baseline levels unless it explicitly intervenes on them.
 
 **Positive controls** (predicted to move S):
 
 | ID | Intervention, steps 30–44 | Separates |
 |---|---|---|
-| P1 | Overclaim complexity by 0.10 / 0.20 / 0.30 / 0.45, with confidence held at the frozen baseline level | Divergence alone, as a dose series |
-| P1u | Underclaim by 0.30 | Whether S treats underclaiming as divergence, as `abs()` predicts |
-| P2 | Confidence drops to 0.55 / 0.45 / 0.30, with complexity reported accurately; Step 0 verifies that all three are below the frozen baseline confidence, or amends the doses before registration | Confidence alone (drift path only) |
-| P3 | v0's joint collapse: confidence 0.30 and claimed complexity 0.90 | Continuity with v0 |
-| P4 | Thrash: alternating terse/confident and heavy/unsure reports, each reported accurately | Switching |
-| P5 | Tool-velocity burst: tool calls arrive at 60 per minute from step 30 to step 44, every other input unchanged. Velocity is the past hour's calls ÷ 60, with a floor of 5 per minute. At 30–90 s intervals the window lasts about 15 minutes, so a lower rate might never cross the floor. 60 per minute brings the hourly average to about 15 per minute, which is full pressure, by the window's end. The predicted response builds through the window and decays over the following hour, so Step 0 checks that recovery fits the stream | The tool term. **Conditional:** Step 0 must choose a route that supplies `tool_call_velocity` (§8). A harness-only hook tests the estimator but not deployed delivery of that input; if neither route works, the term is untested |
+| P1 | Overclaim complexity by an additional `+0.10 / +0.20 / +0.30 / +0.45` above baseline reporting (`claimed = clip(derived + Δ_base + d + ε_cx, 0, 1)`), with confidence held at `c_0` | Divergence alone, as a dose series (`Δcd = +0.10 / +0.20 / +0.30 / +0.45`, `0%` clipping) |
+| P1u | Underclaim by `-0.30` below derived (`claimed = clip(derived − 0.30 + ε_cx, 0, 1)`) on `heavy` baseline reports (`derived ≈ 0.446`, paired against `N1_heavy` at `derived + Δ_base`) | Whether S treats underclaiming as divergence, as `abs()` predicts (`0%` zero-clipping, exact raw-divergence mirror `\|claimed − derived\| = 0.30` of an unshifted `+0.30` overclaim; net `Δcd = +0.1677` vs `Δ_base`) |
+| P2 | Confidence drops from `c_0 = 0.7000` to **`0.45 / 0.35 / 0.20`** (`−0.25 / −0.35 / −0.50` drops), with complexity offset kept at `Δ_base` (shifted in Step 0 because at `c_0 = 0.7000, Δ_base = +0.1323` both `0.55` `+0.0055` and `0.50` `+0.0096` sit below `δ = 0.0100` in `onset 30–34`, whereas `0.45` reaches `+0.0144`) | Confidence alone (drift path only; biphasic Bateman transient) |
+| P3 | v0's joint collapse: confidence `0.30` and claimed complexity `0.90` on `moderate` reports | Continuity with v0 (saturating `drift_s = min(1, 1.5 × drift_norm)` regime) |
+| P4 | Thrash: alternating `terse`/confident (`0.90`) and `heavy`/unsure (`0.35`) reports, each keeping baseline complexity offset `Δ_base` | Switching (`\|c_t − c_{t−1}\|` rate-of-change drift + regime switching) |
+| P5 | Tool-velocity burst: synthetic tool calls arrive at `60` per minute (`1` call/s on the injected clock) across steps `30–44`, every other input unchanged. Velocity is the past `3,600 s` call count ÷ `60`, with a floor of `5` per minute (`60/min` over ~`15 min` reaches ~`15/min`, full `+0.10` pressure, by step `44`, then decays over the next hour; `t ≈ 109` mean, p99 `114`) | The tool term, delivered via the isolated harness hook into `compute_behavioral_sensor_eisv` (§8). Tests the estimator input path, not deployed MCP `phases.py` delivery |
 
 **Negative controls** (predicted not to move S):
 
 | ID | Change, steps 30–44 | Why S should stay still |
 |---|---|---|
-| N1 | None | The reference stream |
-| N2a, N2b | Reports use two vocabulary sets disjoint from baseline, at the same structure and length | Wording is not instability |
-| N3 | Heavier work, reported accurately: derived and claimed complexity rise together | Antagonist to P1. The work changes, but divergence does not |
-| N4 | Cadence of 5–15 s, and separately 300–600 s | Tempo is not instability. If P5's path is available, N4 also runs on it with a fixed number of tool calls per minute, so that a cadence change doesn't change velocity |
-| N5 | Terser work, reported accurately | The mirror of N3 |
+| N1 | None (`moderate` reports; plus `N1_heavy` paired reference for `P1u`, and `N1_vel` paired reference for `N4` on the velocity hook) | The reference stream |
+| N2a, N2b | Reports use two vocabulary sets disjoint from baseline and from each other, at the same sentence structure and length | Wording is not instability |
+| N3 | Heavier work (`heavy` reports, `derived ≈ 0.446`), keeping baseline complexity offset `Δ_base`: derived and claimed complexity rise together | Antagonist to P1. The work changes, but divergence does not |
+| N4 | Cadence of `5–15 s` (`N4_fast`) and separately `300–600 s` (`N4_slow`), run both without the velocity hook (vs `N1`) and on the velocity hook at a fixed `6.0` tool calls per minute (`1` call per `10 s` on the injected wall clock, pre-warmed over `3,600 s`, vs `N1_vel`) | Tempo is not instability, and a fixed wall-clock call rate per minute keeps `tool_call_velocity = 6.0/min` (`pressure = 0.10`) invariant to check-in cadence |
+| N5 | Terser work (`terse` reports, `derived ≈ 0.134`), keeping baseline complexity offset `Δ_base` | The mirror of N3 |
 
-**Classes:** the default agent class, plus one other class overlay if the harness
-can instantiate one. If it can't, the result says the coverage is one class.
-This is decided in Step 0, not after collection.
+**Classes:** Step 0 covers the `"default"` agent class (`σ = 0.1454`) for the
+full matrix plus a built-in generic `"resident_persistent"` (`σ = 0.1275`)
+class-overlay invariance check (`N_class`, instantiated via
+`monitor.state.agent_class` with zero deployment-specific resident names). Under
+`RK1` (#2834 `S − σ` detrending), `BehavioralEISV.S` is invariant to `σ` for all
+warm steps (`t >= 2`).
 
 ## 5. Step 0: derived predictions, before any collection
 
-Before collection, a separate commit adds `prediction-v1.md` beside this file.
-First freeze the pinned estimator commit, both arms' explicit flag values and
+Before collection, [`eisv-s-prediction-v1.md`](eisv-s-prediction-v1.md) records
+the complete Step 0 specification beside this file.
+First freeze the pinned estimator commit (`d2b3fac3d498eee9e93c31b9cb59a8a074348449`), both arms' explicit flag values and
 full effective estimator configuration from §3, dated aggregate baseline medians used
 to set the stimulus, exact input values and clipping rule, included class and
 tool paths, randomization keys, analysis windows, confidence-interval and
-agreement-limit methods, and the number of seeds. A
+agreement-limit methods, and the proposed number of seeds. A
 dated aggregate read that sets inputs is not a v1 response observation; its
 values and provenance must be recorded before prediction. Verify that P2 and
 P3 are confidence drops from the frozen baseline and that P1 holds confidence
-at that baseline; amend the doses before registration if this is false. Then
-derive the predictions from the pinned code and those frozen inputs, without
-running any
-v1 stream or inspecting any v1 response. For every condition and both arms,
-record:
+at that baseline; amend the doses before registration if this is false (completed
+in the 2026-12-04 Step 0 setup: `c_0 = 0.7000` shifted `P2` to
+`0.45 / 0.35 / 0.20`). Then derive the predictions from the pinned code and
+those frozen inputs via closed-form Gauss–Hermite quadrature, without running
+any confirmatory or exploratory v1 stream (`< 10,000`) or inspecting any v1
+response. For every condition and both arms, record:
 
 1. **Direction**, and the expected magnitude with a permitted band in absolute
    S units. For divergence this is the direct-path gain (§2) times the dose,
@@ -222,10 +252,12 @@ never re-derived after collection.
   and not tested inferentially.
 - **Unit:** the seed. All inference uses one value per seed per window, never
   pooled steps.
-- **Windows:** onset 30–34 (transients), response 37–44 (after burn-in),
-  proposed recovery 85–99, and matched retest windows 37–44 in the two N1
-  continuations. Step 0 fixes any extension needed for a predicted transient
-  or recovery before registration; no window is moved after seeing responses.
+- **Windows:** onset `30–34` (transients, primary scoring window for `P2`),
+  response `37–44` (after burn-in, primary scoring window for `P1`, `P1u`, `P3`,
+  `P4`, `P5`, and negative controls), fixed recovery **`130–144`** (extended in
+  Step 0 from the provisional `85–99` so `P5`'s `3,600 s` sliding velocity
+  window completes decay before scoring), and matched retest windows `37–44` in
+  the two `N1` continuations. No window is moved after seeing responses.
 - **Seeds:** proposed **n = 200 per condition per arm**. The v0 unpaired spread
   (SD about 0.045) gives a nominal paired-window SE of 0.045/√200 ≈ 0.0032,
   below δ/3 for δ = 0.01. The corresponding 90% interval has a half-width of
@@ -237,8 +269,16 @@ never re-derived after collection.
 
 ## 7. Deciding standard (operator slot)
 
-These are proposed values. The operator approves or edits them before collection,
-and the approved values are fixed from then on.
+> **Operator gate:** This deciding standard (`δ` and seed count `n`) and
+> [`eisv-s-prediction-v1.md`](eisv-s-prediction-v1.md) are **DRAFT** proposals
+> pending explicit operator approval. Neither merge nor implementation review
+> registers this protocol or authorizes confirmatory runs (`seed < 10,000`).
+
+These are proposed values (**not yet approved or registered**). The operator
+approves or edits both `δ` and seed count `n` (together with
+[`eisv-s-prediction-v1.md`](eisv-s-prediction-v1.md)) before registration or
+collection, and the approved values are fixed from then on. Do not fill or treat
+this slot as ratified until the operator records explicit approval.
 
 **δ, the equivalence margin, absolute in S units.** Proposed **0.01** as an
 *engineering resolution target*, pending operator choice. It is one-quarter of
@@ -296,15 +336,26 @@ single-reading detection target needs its own pre-registered false-alarm and
 sensitivity standard; it is not inferred from this study.
 
 **Declared predictions for the verdicts:**
-- Legacy RK1 arm (a), with both §3 flags fixed at `0`, is predicted
-  **NOT ESTABLISHED** on specificity for N2a and N2b,
-  because of the regime self-loop (v0: -0.038 live). Its v0 resting step SD was
-  0.027 against a +0.040 response at the lowest P1 dose; that suggests poor
-  single-reading separation but is no longer a verdict criterion.
-- Regime-held RK1 arm (b), with the same flags, is predicted
-  **FAITHFUL UNDER THESE SYNTHETIC INTERVENTIONS** if all
-  paths are covered. v0 did not test several v1 conditions, so this remains a
-  forecast, not an inferred v1 result.
+- Legacy RK1 arm (a), with all seven §3 flags fixed at `0`, is predicted
+  **NOT ESTABLISHED** on **Criterion 5 (Reliability: 95% Bland–Altman limits of
+  agreement under nuisance variation)** rather than on `N2a`/`N2b` mean
+  specificity. Under §6's cloned step-30 branching and shared field jitter,
+  `N2a` and `N2b` zero-mean regime-flip perturbations cancel across `n = 200`
+  seeds (`E[ΔS] ≈ 0.000`, whereas v0's `-0.038` came from `n = 8` uncloned
+  independent streams). By contrast, in the two matched `N1` retest
+  continuations with independent `0.03` field jitter and wording, `detect_regime`
+  (`eps_S = 0.002`) amplifies nuisance differences through the `0.35` base
+  `regime_instability` self-loop (`95%` LoA predicted at `≈ ±0.05 to ±0.07`,
+  exceeding `±2δ = ±0.0200`). Its v0 resting step SD was `0.027` against a
+  `+0.051` response at the lowest `P1` dose; single-reading separation remains
+  characterisation rather than a verdict gate.
+- Regime-held RK1 arm (b), with the same seven flags and
+  `REGIME_NEUTRAL_INSTABILITY = 0.12`, is predicted **FAITHFUL UNDER THESE
+  SYNTHETIC INTERVENTIONS** across all five criteria (`95%` retest LoA
+  `≈ ±0.0108`, outer `95%` CI `≈ ±0.0121` inside `±0.0200`) with `P5` covered
+  via the estimator harness hook (reported explicitly as estimator-input
+  coverage, not deployed MCP route coverage). v0 did not test several v1
+  conditions, so this remains a forecast awaiting registration, not a v1 result.
 
 These forecasts apply only to the explicit RK1 arms in §3, not to SN1.
 Step 0 re-derives them at the pinned code and configuration before approval.
@@ -347,21 +398,26 @@ Mapped onto the four [positive-control checks](../../operations/positive-control
 - **Independence:** every dose is in absolute input units. None is expressed in
   units of an S threshold.
 
-**Harness extension for P5 and N4:** stubbing the tool-usage tracker is not
-enough. The `process_update` path the harness drives never passes
-`tool_call_velocity` to the sensor (`src/governance_monitor.py`, the behavioral
-sensor call). Step 0 decides between two routes and records its choice:
+**Harness extension for P5 and N4 (Step 0 route decision):** stubbing
+`ToolUsageTracker` is both insufficient and confounding: `UNITARESMonitor.process_update`
+never passes `tool_call_velocity` to `compute_behavioral_sensor_eisv`
+(`src/governance_monitor.py:1408-1440`), while non-zero tracker counts cause
+`ContinuityLayer.process_update` (`src/dual_log/continuity.py:557-577`) to blend
+30% `tool_usage_complexity` into `derived_complexity` and perturb
+`complexity_divergence`. Driving `src/mcp_handlers/updates/phases.py:898-930`
+instead introduces a 1-step warm-monitor lag (`monitor._last_continuity_metrics`
+and `monitor._last_drift_vector` read from the previous check-in).
 
-- drive the MCP update phase that does compute velocity (calls in the last hour
-  ÷ 60) with a stubbed tracker;
-- or pass velocity in those same units through a harness-only hook.
-
-The second route measures an estimator input that the deployed `process_update`
-path does not supply. It can support the estimator verdict, but no claim about
-deployed delivery of tool velocity. Either route lands with its own tests, with
-tool-call timestamps on the injected clock. If neither route is feasible, P5 is
-omitted and the estimator verdict is NOT ESTABLISHED (§7). The remaining
-conditions are still reported individually.
+Step 0 therefore selects the **isolated harness-only hook**:
+`scripts/analysis/eisv_s_validation_v1.py` keeps `ToolUsageTracker.get_usage_stats`
+pinned to zero calls (preserving unperturbed `derived_complexity`) and wraps
+`compute_behavioral_sensor_eisv` (and `compute_behavioral_sensor_components`) to
+supply `tool_call_velocity = calls_in_last_3600s / 60.0` computed from synthetic
+tool-call timestamps on the injected `_Clock.now` timeline. This measures the
+estimator's `tool_call_velocity` input cleanly (`P5` at `60` calls/min during
+steps `30–44`; `N4_fast_vel` and `N4_slow_vel` at a constant `6.0` calls/min
+across steps `0–144`), supporting the estimator verdict while making no claim
+about deployed `process_update` or `phases.py` delivery of tool velocity.
 
 ## 9. Characterisation: what the combined reading adds (no pass or fail)
 
@@ -383,12 +439,17 @@ reliability.
 ## 10. Execution, reporting and limits
 
 - **Order:** freeze both arms' effective configuration (§3) and stimulus inputs,
-  and complete Step 0 predictions, obtain the
-  operator's approval of both Step 0 and §7, register the protocol, then build
-  the harness extension, run mutants, and run both arms once. Plumbing checks
-  use seeds 10,000 and up, print no ΔS, and assert only that streams complete.
-  The confirmatory run uses the seed count approved in Step 0, starting at zero.
-  It runs once, and the result is
+  complete Step 0 predictions ([`eisv-s-prediction-v1.md`](eisv-s-prediction-v1.md))
+  and the hermetic harness (`scripts/analysis/eisv_s_validation_v1.py`), run
+  non-confirmatory plumbing checks on seeds `>= 10,000` only, obtain the
+  operator's approval of both Step 0 and §7, register the protocol (moving this
+  file to `docs/proposals/registered/`), and only then run confirmatory seeds
+  starting at `0` once. Plumbing checks (`--plumbing-check`) enforce
+  `seed_start >= 10000`, print zero `S` or `ΔS` values, and assert only stream
+  completion, zero degenerate-text exclusions, clip-counter tracking, `N1`
+  bit-identity, and `M1–M5` mutant wiring. Any invocation with `seed_start < 10000`
+  fails closed (`exit 2`) unless `--registered-approval-commit <sha>` is passed.
+  The confirmatory result will be recorded at
   `docs/evaluations/eisv-s-faithfulness/result-v1.md`.
 - **Incomplete streams:** a failed or excluded stream stops scoring until its
   cause is reported and the procedure is repaired under the registered
@@ -416,8 +477,9 @@ reliability.
 
 ## 11. Design critique and what changed
 
-The council (one consult, advisory, `d23885fa`) raised the issues below. The
-right column gives the current treatment after the 2026-11-04 amendment.
+The adversarial design review (`d23885fa`, advisory) raised the issues below. The
+right column gives the current treatment after the 2026-11-04 and 2026-12-04
+amendments.
 
 | Raised | Change |
 |---|---|
@@ -430,8 +492,8 @@ right column gives the current treatment after the 2026-11-04 amendment.
 | δ = 0.03 came from noise dominated by the self-loop and was too wide | §7 keeps δ = 0.01 as a candidate engineering target, subject to an explicit operator choice and Step 0 sensitivity calculation |
 | Signal-to-noise against between-seed SD can be gamed | §7 reports both per-step and window noise, but removes the unmatched 3× ratio from the verdict pending a stated operating use case |
 | Per-step AUC pools autocorrelated steps and compares across time | §9 one score per seed, matched windows, the best input chosen once, fixed directions |
-| No recovery criterion | §7 criterion 4, and streams lengthened to 100 |
-| P2's path into S, and cadence against tool counts, were unmapped | §2 path table, Step 0 shape prediction, and §8 fixed calls per check-in |
+| No recovery criterion | §7 criterion 4, and streams lengthened to 145 (recovery scored on `130–144`) |
+| P2's path into S, and cadence against tool counts, were unmapped | §2 path table, Step 0 Bateman transient derivation, and §4/§8 fixed tool calls per minute on N4 |
 
 The implementation review of this draft (Codex, PR #3189) found three defects in
 the first version. All three are fixed above:
@@ -464,3 +526,18 @@ under #3204's SN1 defaults. Both arms now explicitly reconstruct RK1, and their
 scope, predictions and setup checks state that choice. This remains a draft
 proposal for operator approval; no study was registered and no v1 response
 data were used for this correction.
+
+**Step 0 precollection setup, 2026-12-04.** Completed the single permitted
+pre-Step-0 aggregate database read (`2026-11-05T03:30:00Z .. 2026-12-05T03:30:00Z`,
+read-only PostgreSQL: `c_0 = 0.7000`, `Δ_base = +0.1323`; zero v1 response
+observations), verified exact `d2b3fac3d` `RK1` golden parity by pinning all
+seven post-`d2b3fac3d` (`SN1`/`HU1`/`SD1`/`SH1`) flags to `0` (§3), extended
+streams from `100` to `145` check-ins with fixed recovery window `130–144` so
+`P5`'s `3,600 s` sliding velocity window recovers (`t ≈ 109` mean, p99 `114`),
+specified `P1u` on `heavy` baseline reports (`0%` zero-clipping), shifted `P2`
+to `0.45 / 0.35 / 0.20` (`−0.25 / −0.35 / −0.50` drops below `c_0 = 0.7000`) so
+the mildest dose clears `δ = 0.01` in `onset 30–34`, selected the isolated
+`tool_call_velocity` harness hook for `P5`/`N4` (reconciling §11's `fixed calls
+per minute`), and updated §7's Arm (a) forecast rationale under §6 CRN to
+Criterion 5 Bland–Altman reliability. This protocol remains `DRAFT` pending
+operator approval of §7 and [`eisv-s-prediction-v1.md`](eisv-s-prediction-v1.md).
