@@ -64,8 +64,10 @@ and the exact effective configuration below is applied before monitor creation:
 **Parity verification:** running `tests.eisv_preservation_driver.run_all` under
 the seven `"0"` pins above yields `first_difference == None` against
 `d2b3fac3d498eee9e93c31b9cb59a8a074348449:tests/fixtures/eisv_preservation/estimator_trajectories_v0.json`
-across all six preservation scenarios (`tests/test_eisv_s_validation_v1.py` pins
-this invariant).
+across all six preservation scenarios, with canonical comparable JSON digest
+`7ee365b8922bfadafd276b410ec8badb842ef92b5ac4f115c1430e49a0e11375` verified
+unconditionally in CI (including shallow checkouts) alongside an env-flag scan
+of the S-estimator modules (`tests/test_eisv_s_validation_v1.py`).
 
 ---
 
@@ -285,24 +287,35 @@ $t \in \{0, 1, 2\}$, $S_{\text{obs}, t} = S_{\text{cont}, t}$):
    Because $S_{\text{obs}, t} \in [0.05, 0.70] \subset [0, 1]$ never hits the
    outer clamp in `BehavioralEISV.update`, $\mathbb{E}[S_t]$ satisfies the exact
    linear recurrence $\mathbb{E}[S_t] = (1 - \alpha_S(t))\mathbb{E}[S_{t-1}] + \alpha_S(t)\mathbb{E}[S_{\text{obs}, t}]$,
-   evaluated at every step via 3D `16`-node Gauss–Hermite quadrature over the
-   exact bivariate normal $(c_t - \bar{c}_t,\; c_t - c_{t-1})$ and independent
-   $\varepsilon_{\text{cx}, t} \sim \mathcal{N}(0, 0.03^2)$.
+   evaluated at every step from $t = 0 \dots 144$ ($\bar{c}_0 = 0.60, S_{-1} = 0.20$)
+   via 3D `16`-node Gauss–Hermite quadrature over the exact bivariate normal
+   $(c_t - \bar{c}_t,\; c_t - c_{t-1})$ and independent
+   $\varepsilon_{\text{cx}, t} \sim \mathcal{N}(0, 0.03^2)$. The pure-math
+   quadrature routine `compute_step0_gauss_hermite_predictions()` is committed
+   in `scripts/analysis/eisv_s_validation_v1.py` (`--verify-step0-predictions`,
+   executing zero `GovernanceMonitor` streams) and verified in unit tests.
 
 ### 4.1 Proof of the `P2` biphasic Bateman transient
 
 When confidence steps down from $c_0$ to $c_{\text{int}} = c_0 - \Delta c$ at
-$t = 30$ ($k = t - 30 \in \{0, \dots, 14\}$) while $cd_t$ remains at baseline:
+$t = 30$ ($k = t - 30 \in \{0, \dots, 14\}$) while $cd_t$ remains at baseline
+($b = \sqrt{cd^2 + 0.20^2} \approx 0.2398$):
 
 - **Onset lobe ($t = 30..44$):** at $k = 0$, both $|c_{30} - \bar{c}_{30}|$ and
   $|c_{30} - c_{29}|$ equal $\Delta c + O(\sigma)$. For $k \ge 1$, the adjacent
   difference collapses to noise $|c_t - c_{t-1}| \sim |\mathcal{N}(0, 2\sigma^2)|$
   (mean $0.0339$), whereas the baseline gap decays geometrically as
   $|c_{30+k} - \bar{c}_{30+k}| \approx \Delta c \cdot 0.90^k$ (`AgentBaseline.alpha = 0.10`).
-  Passing a geometric forcing $\propto 0.90^k$ through the first-order EMA
+  Because `cal_dev` enters **quadratically** inside the Euclidean drift norm,
+  $\|\Delta\eta\|_{30+k} - b = \sqrt{(\Delta c \cdot 0.90^k)^2 + b^2} - b \approx \frac{\Delta c^2}{2b}\,(0.90^2)^k = \frac{\Delta c^2}{2b}\,0.81^k$.
+  Passing this geometric forcing $\propto 0.81^k$ through the first-order EMA
   ($1 - \alpha_S = 0.85$) yields the discrete **Bateman transient**:
-  $$\Delta S_{30+k} \propto 0.15 \sum_{j=0}^{k} 0.85^{k-j}\,0.90^j = 3.0\,\big(0.90^{k+1} - 0.85^{k+1}\big)$$
-  which peaks at $k^* = \lfloor \ln(\ln 0.85 / \ln 0.90) / \ln(0.90 / 0.85) \rfloor \in \{4, 5\}$
+  $$\Delta S_{30+k} \propto 0.15 \sum_{j=0}^{k} 0.85^{k-j}\,0.81^j = 3.75\,\big(0.85^{k+1} - 0.81^{k+1}\big)$$
+  Differentiating $0.85^{k+1} - 0.81^{k+1}$ gives continuous argmax
+  $k^* = \frac{\ln(\ln 0.81 / \ln 0.85)}{\ln(0.85 / 0.81)} - 1 \approx 4.39$ at
+  small $\Delta c / b$ (shifting slightly toward $k \approx 5.0$ at
+  $\Delta c = 0.50$ where the norm transitions between $\propto 0.81^k$ and
+  $\propto 0.90^k$). Hence $\Delta S_{30+k}$ peaks at $k \in \{4, 5\}$
   (`t = 34–35`, right at the end of `onset 30–34`) and then decays across
   `response 37–44` even while confidence remains depressed!
 - **Post-intervention rebound lobe ($t = 45..65$):** after 15 steps at
@@ -312,7 +325,7 @@ $t = 30$ ($k = t - 30 \in \{0, \dots, 14\}$) while $cd_t$ remains at baseline:
   deviation $|c_t - \bar{c}_t| \approx 0.7941\,\Delta c \cdot 0.90^{t - 45}$
   (with $t = 45$ boosted to $\Delta c$ by $|c_{45} - c_{44}|$) triggers a
   **second positive Bateman peak** around $t = 48\text{–}50$ of `~97%` the first
-  peak's height, before decaying as $0.90^{t-45}$ to `< 0.0002` by `t = 85` and
+  peak's height, before decaying as $0.81^{t-45}$ to `< 0.0002` by `t = 85` and
   `< 0.00001` in `recovery 130–144`.
 
 ### 4.2 Nonlinear saturation in `P3` and Irwin–Hall sliding-window decay in `P5`
@@ -373,7 +386,14 @@ In Arm (a), `detect_regime` (`src/monitor_regime.py:78-90`) labels each step
 `"DIVERGENCE"` whenever $S_t - S_{t-1} > 0.002$ and $|V_t| > 0.05$ (at rest
 $V_t \approx -0.0946$, so $|V_t| > 0.05$ holds throughout), feeding transitions
 over the last 10 regimes back into $S_{\text{obs}, t+1}$ with effective weight
-$0.80 \times 0.35 = 0.280$.
+$0.80 \times 0.35 = 0.280$. Unlike Arm (b)'s smooth expectations (which are
+closed-form in 1-step marginal Gauss–Hermite quadrature), multi-step discrete
+regime-transition histories are path-dependent; therefore Arm (a) point
+forecasts, permitted bands, and reliability spreads combine the exact Arm (b)
+quadrature base with structural bounds on $0.280\,\Delta r_S$ ($\Delta r_S \in [-0.10, +0.16]$)
+and the published exploratory `v0` resting step SD (`0.027`,
+[`result-v0.md`](../../evaluations/eisv-s-faithfulness/result-v0.md)) propagated
+through the 8-step EMA variance filter (zero `v1` response streams executed).
 
 - **Positive controls:** monotone climbs (`P1`, `P1u`, `P2` onset, `P3`, `P5`)
   hold `regime == "DIVERGENCE"` for several consecutive steps (temporarily
@@ -467,6 +487,6 @@ criterion functions before either real arm receives a verdict:
 |---|---|---|---|---|
 | **M1** (3-route divergence cut) | (1) Wrap `src.monitor_drift.compute_ethical_drift` so `complexity_divergence` is replaced by frozen `abs(Δ_base) = 0.1323`; (2) wrap `compute_behavioral_sensor_eisv` and `compute_behavioral_sensor_components` (plus `continuity_fallback` for `t < 3`) so `complexity_divergence = 0.1323` and `continuity_S_input = 0.10 + 0.50 × 0.1323 = 0.16615` | `P2` & `P4` confidence `cal_dev` (`P2_0.20 = +0.0447`, `P4 = +0.1399`), `P5` `tool_call_velocity` (`+0.0295`), `regime_history` | `P1_0.10..0.45` and `P1u` yield `E[ΔS] = 0.0000` (`LB_95 <= +0.0005 < 0.0100`); note removing only base `0.25` weight would leave `+0.0345..+0.1865` (§5.3) | **Criterion 1** on `P1` (`0.10 / 0.20 / 0.30 / 0.45`) and `P1u` |
 | **M2** (post-adjustment constant S) | Wrap `BehavioralEISV.update` so after all sensor base terms, `continuity_S_input` blend, and `tool_call_velocity` adjustments, `self.S` and `self.S_history[-1]` are pinned to `BOOTSTRAP_S = 0.20` | `E`, `I`, `V` updates and monitor execution complete normally | `metrics["S"] ≡ 0.2000` for all `t >= 2` on every stream (`ΔS ≡ 0.0000` on `P1–P5`) | **Criterion 1** on **every** positive control (`P1`, `P1u`, `P2`, `P3`, `P4`, and `P5`) |
-| **M3** (vocabulary bias) | Post-update hook on `BehavioralEISV.S`: add `+0.0300` on steps whose `response_text` uses `VOCAB_B` (`N2a`) and `−0.0300` on steps using `VOCAB_C` (`N2b`), `0.0` on `VOCAB_A` | All `VOCAB_A` positive and negative controls unchanged | `N2a` `response 37–44` `E[ΔS] = +0.0300` (`90% CI ≈ [+0.029, +0.031]`); `N2b` `E[ΔS] = −0.0300` (`90% CI ≈ [−0.031, −0.029]`), zero cancellation | **Criterion 3** (Specificity TOST `±0.0100`) separately on **both** `N2a` and `N2b` |
-| **M4** (Step 0 fixed attenuation `γ_M4 = 0.50`) | Post-clone attenuation on `BehavioralEISV.S` for `t >= 30`: replace `S_t` with `S_29 + 0.50 × (S_t − S_29)` relative to the seed's cloned step-29 state `S_29` | Direction and monotonicity remain positive (`LB_95 > +0.0100` still holds on `P1_0.30`, isolating the band check!) | Named target **`P1_0.30`** (`response 37–44`) yields `E[ΔS] = 0.50 × 0.1686 = +0.0843` (`~+0.086` in Arm a), strictly below `[+0.1480, +0.1890]` (Arm b) and `[+0.1230, +0.2140]` (Arm a) | **Criterion 1 magnitude band** on `P1_0.30` |
-| **M5** (post-intervention S latch) | For `t >= 45` (recovery phase), latch `BehavioralEISV.S` at `max(S_t, S_44)` when `S_44 > S_29 + 0.01` | Steps `0..44` (`onset` and `response` windows) are bit-identical to the unmutated estimator | Named target **`P1_0.30`** (`recovery 130–144`) retains `E[ΔS] ≈ +0.1844` (`>> +0.0100`), violating TOST `(−0.0100, +0.0100)` | **Criterion 4** (Recovery TOST `±0.0100`) on `P1_0.30` |
+| **M3** (vocabulary bias) | Inside `BehavioralEISV.update`, maintain `_unmutated_raw_S` for the linear EMA recurrence and set `self.S` (plus `self.S_history[-1]`) to `clip(_unmutated_raw_S ± 0.0300, 0, 1)` on `VOCAB_B` (`N2a`) / `VOCAB_C` (`N2b`), `0.0` on `VOCAB_A` | All `VOCAB_A` positive and negative controls unchanged | `N2a` `response 37–44` `E[ΔS] = +0.0300` (`90% CI ≈ [+0.029, +0.031]`); `N2b` `E[ΔS] = −0.0300` (`90% CI ≈ [−0.031, −0.029]`), zero cancellation | **Criterion 3** (Specificity TOST `±0.0100`, by observed contradiction `\|mean\| >= δ`) separately on **both** `N2a` and `N2b` |
+| **M4** (Step 0 fixed attenuation `γ_M4 = 0.50`) | Inside `BehavioralEISV.update` for `t >= 30`, attenuate `self.S` (and `self.S_history[-1]`) to `S_29 + 0.50 × (_unmutated_raw_S − S_29)` relative to the seed's cloned step-29 state `S_29` (raising `ValueError` if `mutant_state` is absent) | Direction and monotonicity remain positive (`LB_95 > +0.0100` still holds on `P1_0.30`, isolating the band check!) | Named target **`P1_0.30`** (`response 37–44`) yields `E[ΔS] = 0.50 × 0.1686 = +0.0843` (`~+0.086` in Arm a), strictly below `[+0.1480, +0.1890]` (Arm b) and `[+0.1230, +0.2140]` (Arm a) | **Criterion 1 magnitude band** (observed contradiction `mean < B_min`) on `P1_0.30` in **both** Arm (b) and Arm (a) |
+| **M5** (post-intervention S latch) | Inside `BehavioralEISV.update`, record `S_44` at `t = 44` and for `t >= 45` latch `self.S` (and `self.S_history[-1]`) at `max(_unmutated_raw_S, S_44)` when `S_44 > S_29 + 0.01` | Steps `0..44` (`onset` and `response` windows) are bit-identical to the unmutated estimator | Named target **`P1_0.30`** (`recovery 130–144`) retains `E[ΔS] ≈ +0.1844` (`>> +0.0100`, `rec_step = 145 > 129`), violating Criterion 4 | **Criterion 4** (Recovery TOST `±0.0100` and `rec_step <= 129`) on `P1_0.30` |

@@ -59,6 +59,7 @@ if str(REPO) not in sys.path:
 
 PINNED_RK1_COMMIT = "d2b3fac3d498eee9e93c31b9cb59a8a074348449"
 PINNED_RK1_GOLDEN_SHA256 = "a3049d60caa8973127fdbf31b5ffb0cf820fdca195a966588b1a1601ec65ac75"
+PINNED_RK1_COMPARABLE_SHA256 = "7ee365b8922bfadafd276b410ec8badb842ef92b5ac4f115c1430e49a0e11375"
 REGISTERED_PROTOCOL_PATH = REPO / "docs" / "proposals" / "registered" / "eisv-s-validation-v1.md"
 
 # Seven post-d2b3fac3d default-ON switches (SN1, HU1, SD1, SH1) pinned to "0"
@@ -71,6 +72,17 @@ RK1_RECONSTRUCTION_FLAGS: Dict[str, str] = {
     "UNITARES_DROP_CONTINUITY_E_BLEND": "0",
     "UNITARES_DROP_UNIQUE_TOOLS_I_BLEND": "0",
     "UNITARES_ACTOR_WORK_TOOL_STATS": "0",
+}
+
+S_PATH_SOURCE_FILES: Tuple[str, ...] = (
+    "src/behavioral_sensor.py",
+    "src/behavioral_state.py",
+    "src/monitor_drift.py",
+    "src/monitor_regime.py",
+    "src/dual_log/continuity.py",
+)
+S_PATH_ALLOWED_ENV_FLAGS: frozenset[str] = frozenset(RK1_RECONSTRUCTION_FLAGS) | {
+    "UNITARES_OUTCOME_PROVENANCE_FILTER",
 }
 
 # Frozen aggregate stimulus parameters from the dated 30-day read-only PG query
@@ -565,7 +577,7 @@ def arm_and_mutant_hooks(
     ablate_regime: bool,
     vel_state: Dict[str, Optional[float]],
     mutant: Optional[str] = None,
-    mutant_ctx: Optional[Dict[str, Any]] = None,
+    step_ctx: Optional[Dict[str, Any]] = None,
 ) -> Iterator[None]:
     """Install Arm (b) ``_regime_instability`` override, the isolated ``P5``/``N4``
     ``tool_call_velocity`` sensor hook, and optional ``M1-M5`` hermetic mutations."""
@@ -581,8 +593,11 @@ def arm_and_mutant_hooks(
     orig_bupdate = bstate.BehavioralEISV.update
     neutral_cd = abs(FROZEN_BASELINE_CX_OFFSET)
     neutral_cont_s = 0.10 + 0.50 * neutral_cd
+    active_ctx: Dict[str, Any] = step_ctx if step_ctx is not None else {}
 
     def hooked_eisv(*args: Any, **kwargs: Any) -> Any:
+        if ablate_regime:
+            kwargs.setdefault("regime_instability_override", bs.REGIME_NEUTRAL_INSTABILITY)
         if vel_state.get("velocity") is not None and kwargs.get("tool_call_velocity") is None:
             kwargs["tool_call_velocity"] = vel_state["velocity"]
         if mutant == "M1":
@@ -591,6 +606,8 @@ def arm_and_mutant_hooks(
         return orig_eisv(*args, **kwargs)
 
     def hooked_comp(*args: Any, **kwargs: Any) -> Any:
+        if ablate_regime:
+            kwargs.setdefault("regime_instability_override", bs.REGIME_NEUTRAL_INSTABILITY)
         if vel_state.get("velocity") is not None and kwargs.get("tool_call_velocity") is None:
             kwargs["tool_call_velocity"] = vel_state["velocity"]
         if mutant == "M1":
@@ -604,13 +621,47 @@ def arm_and_mutant_hooks(
         return orig_drift(*args, **kwargs)
 
     def hooked_bupdate(self_beh: Any, E_obs: Any, I_obs: Any, S_obs: Any) -> None:
+        if hasattr(self_beh, "_unmutated_raw_S"):
+            self_beh.S = float(self_beh._unmutated_raw_S)
         if mutant == "M1" and self_beh.update_count < 3 and S_obs is not None:
             S_obs = neutral_cont_s + (0.10 if self_beh.update_count == 0 else 0.0)
         orig_bupdate(self_beh, E_obs, I_obs, S_obs)
+        raw_s = float(self_beh.S)
+        self_beh._unmutated_raw_S = raw_s
+
+        s_idx = int(active_ctx.get("step_idx", -1))
+        mstate = active_ctx.get("mutant_state")
+        mut_s: Optional[float] = None
         if mutant == "M2":
-            self_beh.S = bstate.BOOTSTRAP_S
+            mut_s = float(bstate.BOOTSTRAP_S)
+        elif mutant == "M3":
+            vtag = active_ctx.get("vocab_tag", "A")
+            if vtag == "N2a":
+                mut_s = max(0.0, min(1.0, raw_s + M3_VOCAB_OFFSET))
+            elif vtag == "N2b":
+                mut_s = max(0.0, min(1.0, raw_s - M3_VOCAB_OFFSET))
+        elif mutant == "M4":
+            if s_idx >= INT_START:
+                if mstate is None or "s_anchor" not in mstate:
+                    raise ValueError("M4 requires mutant_state with 's_anchor' for step_idx >= INT_START")
+                s_anchor = float(mstate["s_anchor"])
+                mut_s = max(0.0, min(1.0, s_anchor + M4_ATTENUATION_FACTOR * (raw_s - s_anchor)))
+        elif mutant == "M5":
+            if s_idx >= INT_END - 1:
+                if mstate is None or "s_anchor" not in mstate:
+                    raise ValueError("M5 requires mutant_state with 's_anchor' for step_idx >= INT_END - 1")
+                if s_idx == INT_END - 1:
+                    mstate["s_end_int"] = raw_s
+                else:
+                    s_anchor = float(mstate["s_anchor"])
+                    s_end_int = float(mstate.get("s_end_int", raw_s))
+                    if s_end_int > s_anchor + 0.01:
+                        mut_s = max(raw_s, s_end_int)
+
+        if mut_s is not None:
+            self_beh.S = mut_s
             if self_beh.S_history:
-                self_beh.S_history[-1] = bstate.BOOTSTRAP_S
+                self_beh.S_history[-1] = mut_s
 
     with contextlib.ExitStack() as stack:
         if ablate_regime:
@@ -624,7 +675,7 @@ def arm_and_mutant_hooks(
         if mutant == "M1":
             stack.enter_context(patch.object(ed, "compute_ethical_drift", hooked_drift))
             stack.enter_context(patch.object(md, "compute_ethical_drift", hooked_drift))
-        if mutant in ("M1", "M2"):
+        if mutant in ("M1", "M2", "M3", "M4", "M5"):
             stack.enter_context(patch.object(bstate.BehavioralEISV, "update", hooked_bupdate))
         yield
 
@@ -639,14 +690,22 @@ def execute_step(
     *,
     mutant: Optional[str] = None,
     mutant_state: Optional[Dict[str, Any]] = None,
+    step_ctx: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     import tests.eisv_preservation_driver as d
+
+    if mutant in ("M4", "M5") and step_idx >= INT_START and mutant_state is None:
+        raise ValueError(f"{mutant} requires mutant_state for step_idx >= {INT_START}")
 
     prev_dt = d._Clock.now
     now_dt = prev_dt + _dt.timedelta(seconds=inp.seconds)
     d._Clock.now = now_dt
     vel_val = vel_schedule.advance_and_measure(step_idx, prev_dt, now_dt)
     vel_state["velocity"] = vel_val
+    if step_ctx is not None:
+        step_ctx["step_idx"] = step_idx
+        step_ctx["vocab_tag"] = detect_vocab_tag(inp.text)
+        step_ctx["mutant_state"] = mutant_state
     try:
         res = monitor.process_update(
             {
@@ -659,28 +718,13 @@ def execute_step(
         )
     finally:
         vel_state["velocity"] = None
+        if step_ctx is not None:
+            step_ctx.clear()
 
     metrics = res["metrics"]
-    s_val = float(metrics["S"])
-    if mutant == "M2":
-        s_val = 0.20
-    elif mutant == "M3":
-        vtag = detect_vocab_tag(inp.text)
-        if vtag == "N2a":
-            s_val = max(0.0, min(1.0, s_val + M3_VOCAB_OFFSET))
-        elif vtag == "N2b":
-            s_val = max(0.0, min(1.0, s_val - M3_VOCAB_OFFSET))
-    elif mutant == "M4" and mutant_state is not None and step_idx >= INT_START:
-        s_anchor = float(mutant_state["s_anchor"])
-        s_val = max(0.0, min(1.0, s_anchor + M4_ATTENUATION_FACTOR * (s_val - s_anchor)))
-    elif mutant == "M5" and mutant_state is not None:
-        if step_idx == INT_END - 1:
-            mutant_state["s_end_int"] = s_val
-        elif step_idx >= INT_END:
-            s_anchor = float(mutant_state["s_anchor"])
-            s_end_int = float(mutant_state.get("s_end_int", s_val))
-            if s_end_int > s_anchor + 0.01:
-                s_val = max(s_val, s_end_int)
+    # For t >= 2, metrics["S"] comes directly from BehavioralEISV.S (including M2-M5 hooks);
+    # for M2 warmup steps 0-1 (ode_fallback before behavioral confidence reaches 0.3), pin 0.20.
+    s_val = 0.20 if (mutant == "M2" and step_idx < 2) else float(metrics["S"])
 
     cm = monitor._last_continuity_metrics
     dv = monitor._last_drift_vector
@@ -719,6 +763,7 @@ def run_seed_bundle(
         return derive_complexity(create_operational_entry("exp", txt, "s"))
 
     vel_state: Dict[str, Optional[float]] = {"velocity": None}
+    step_ctx: Dict[str, Any] = {}
     session_id = f"s-{seed}"
     active_conditions = list(
         conditions_subset
@@ -726,7 +771,9 @@ def run_seed_bundle(
         else ("N1", *POSITIVE_CONTROLS, *NEGATIVE_CONTROLS, "N1_micro")
     )
 
-    with arm_and_mutant_hooks(ablate_regime=ablate_regime, vel_state=vel_state, mutant=mutant):
+    with arm_and_mutant_hooks(
+        ablate_regime=ablate_regime, vel_state=vel_state, mutant=mutant, step_ctx=step_ctx
+    ):
         assert_rk1_configuration(ablate_regime=ablate_regime)
 
         def build_base_prefix(
@@ -747,7 +794,12 @@ def run_seed_bundle(
             prefix: List[Dict[str, Any]] = []
             for step_idx in range(INT_START):
                 inp = generate_step_input(seed, base_name, step_idx, derived_fn)
-                prefix.append(execute_step(mon, step_idx, inp, session_id, vsched, vel_state, mutant=mutant))
+                prefix.append(
+                    execute_step(
+                        mon, step_idx, inp, session_id, vsched, vel_state,
+                        mutant=mutant, step_ctx=step_ctx,
+                    )
+                )
             return prefix, snapshot_monitor(mon, d._Clock.now, vsched)
 
         def continue_from_snapshot(
@@ -768,16 +820,17 @@ def run_seed_bundle(
                 rows.append(
                     execute_step(
                         mon, step_idx, inp, session_id, vsched, vel_state,
-                        mutant=mutant, mutant_state=mstate,
+                        mutant=mutant, mutant_state=mstate, step_ctx=step_ctx,
                     )
                 )
             return rows
 
         streams: Dict[str, List[Dict[str, Any]]] = {}
 
-        # Primary moderate baseline prefix (0..29) + cloned branches
+        # Primary moderate baseline prefix (0..29) + two independent cloned N1 branches
         mod_prefix, mod_snap = build_base_prefix("N1", "none")
         streams["N1"] = continue_from_snapshot(mod_prefix, mod_snap, "N1")
+        n1_second_clone = continue_from_snapshot(mod_prefix, mod_snap, "N1")
 
         # Heavy baseline prefix (0..29) for P1u
         if "P1u" in active_conditions or "N1_heavy" in active_conditions:
@@ -831,7 +884,7 @@ def run_seed_bundle(
             unbranched_rows.append(
                 execute_step(
                     unbranched_mon, step_idx, inp, session_id, unbranched_vel, vel_state,
-                    mutant=mutant, mutant_state=unbranched_mstate,
+                    mutant=mutant, mutant_state=unbranched_mstate, step_ctx=step_ctx,
                 )
             )
 
@@ -839,10 +892,11 @@ def run_seed_bundle(
         "seed": seed,
         "streams": streams,
         "n1_clone_matches_unbranched": streams["N1"] == unbranched_rows,
+        "n1_second_clone_matches": streams["N1"] == n1_second_clone,
     }
 
 
-def summarize_seed_bundle(bundle: Mapping[str, Any]) -> Dict[str, Any]:
+def summarize_seed_bundle(bundle: Mapping[str, Any], *, delta: float = PROPOSED_DELTA) -> Dict[str, Any]:
     """Compress a seed's 145-step streams into per-window seed-level summaries + attrition."""
     streams: Mapping[str, List[Dict[str, Any]]] = bundle["streams"]
     win_means: Dict[str, Dict[str, float]] = {}
@@ -888,7 +942,6 @@ def summarize_seed_bundle(bundle: Mapping[str, Any]) -> Dict[str, Any]:
             "tool_velocity": st.fmean(float(r["tool_velocity"]) for r in resp_rows),
         }
 
-    n1_s = [float(r["S"]) for r in streams["N1"]]
     micro_max_abs_ds = 0.0
     if "N1_micro" in streams:
         micro_max_abs_ds = max(
@@ -896,8 +949,12 @@ def summarize_seed_bundle(bundle: Mapping[str, Any]) -> Dict[str, Any]:
             for a, b in zip(streams["N1_micro"][INT_START:], streams["N1"][INT_START:])
         )
 
-    # Latest step >= 45 before |S_int - S_ctrl| stays < PROPOSED_DELTA per positive control
+    # Latest step >= 45 before |S_int - S_ctrl| stays < delta per positive control,
+    # plus per-step recovery diffs over RECOVERY_SLICE (130..144).
     rec_steps: Dict[str, int] = {}
+    rec_step_diffs: Dict[str, List[float]] = {}
+    rec_start = RECOVERY_SLICE.start or 130
+    rec_stop = RECOVERY_SLICE.stop or N_STEPS
     for pc in POSITIVE_CONTROLS:
         if pc not in streams:
             continue
@@ -906,14 +963,19 @@ def summarize_seed_bundle(bundle: Mapping[str, Any]) -> Dict[str, Any]:
         p_rows = streams[pc]
         rec_idx = INT_END
         for t in range(N_STEPS - 1, INT_END - 1, -1):
-            if abs(float(p_rows[t]["S"]) - float(c_rows[t]["S"])) >= PROPOSED_DELTA:
+            if abs(float(p_rows[t]["S"]) - float(c_rows[t]["S"])) >= delta:
                 rec_idx = t + 1
                 break
         rec_steps[pc] = rec_idx
+        rec_step_diffs[pc] = [
+            float(p_rows[t]["S"]) - float(c_rows[t]["S"])
+            for t in range(rec_start, rec_stop)
+        ]
 
     return {
         "seed": int(bundle["seed"]),
         "n1_clone_matches_unbranched": bool(bundle["n1_clone_matches_unbranched"]),
+        "n1_second_clone_matches": bool(bundle.get("n1_second_clone_matches", True)),
         "attrition": {
             "total_streams": total_streams,
             "completed_streams": completed_streams,
@@ -922,12 +984,13 @@ def summarize_seed_bundle(bundle: Mapping[str, Any]) -> Dict[str, Any]:
             "degenerate_excluded_count": degenerate_excluded,
             "complexity_clips": cx_clips,
             "confidence_clips": conf_clips,
-            "n1_self_diff_zero": all(x == y for x, y in zip(n1_s, n1_s)),
+            "n1_second_clone_identical": bool(bundle.get("n1_second_clone_matches", True)),
         },
         "windows": win_means,
         "raw_resp_features": raw_resp_features,
         "micro_max_abs_ds": micro_max_abs_ds,
         "recovery_steps": rec_steps,
+        "recovery_step_diffs": rec_step_diffs,
     }
 
 
@@ -1140,7 +1203,7 @@ def bootstrap_seed_auc(
     pos: Sequence[float],
     neg: Sequence[float],
     *,
-    n_boot: int = 400,
+    n_boot: int = 1000,
     boot_seed: int = 20261204,
 ) -> Dict[str, float]:
     point = mann_whitney_auc(pos, neg)
@@ -1178,6 +1241,9 @@ def score_arm_summaries(
         "complexity_clips": sum(int(s["attrition"]["complexity_clips"]) for s in summaries),
         "confidence_clips": sum(int(s["attrition"]["confidence_clips"]) for s in summaries),
         "n1_clone_all_identical": all(bool(s["n1_clone_matches_unbranched"]) for s in summaries),
+        "n1_second_clone_all_identical": all(
+            bool(s.get("n1_second_clone_matches", True)) for s in summaries
+        ),
     }
 
     # Criterion 1: Direction and magnitude on positive controls
@@ -1225,8 +1291,9 @@ def score_arm_summaries(
         ]
         crit3[nc] = tost_equivalent(diffs, delta)
 
-    # Criterion 4: Recovery TOST in 130..144
+    # Criterion 4: Recovery TOST in 130..144 AND recovery at or before LATEST_ACCEPTABLE_RECOVERY_STEP (129)
     crit4: Dict[str, Dict[str, Any]] = {}
+    rec_win_len = (RECOVERY_SLICE.stop or N_STEPS) - (RECOVERY_SLICE.start or 130)
     for pc in POSITIVE_CONTROLS:
         ctrl = PAIRED_CONTROL_FOR[pc]
         diffs = [
@@ -1235,10 +1302,33 @@ def score_arm_summaries(
         ]
         tost = tost_equivalent(diffs, delta)
         rec_steps = [int(s["recovery_steps"][pc]) for s in summaries]
+        median_rec = float(st.median(rec_steps)) if rec_steps else None
+        max_rec = max(rec_steps) if rec_steps else None
+        has_step_series = bool(summaries) and all(
+            pc in s.get("recovery_step_diffs", {}) and len(s["recovery_step_diffs"][pc]) == rec_win_len
+            for s in summaries
+        )
+        if has_step_series:
+            max_step_abs_mean = max(
+                abs(st.fmean(float(s["recovery_step_diffs"][pc][i]) for s in summaries))
+                for i in range(rec_win_len)
+            )
+        else:
+            max_step_abs_mean = abs(float(tost["mean"])) if summaries else float("inf")
+        timing_ok = bool(
+            median_rec is not None
+            and median_rec <= LATEST_ACCEPTABLE_RECOVERY_STEP
+            and max_step_abs_mean < delta
+        )
         crit4[pc] = {
             **tost,
-            "median_recovery_step": st.median(rec_steps) if rec_steps else None,
-            "max_recovery_step": max(rec_steps) if rec_steps else None,
+            "median_recovery_step": median_rec,
+            "max_recovery_step": max_rec,
+            "latest_acceptable_recovery_step": LATEST_ACCEPTABLE_RECOVERY_STEP,
+            "max_recovery_step_abs_mean": max_step_abs_mean,
+            "timing_ok": timing_ok,
+            "tost_pass": bool(tost["pass"]),
+            "pass": bool(tost["pass"] and timing_ok),
         }
 
     # Criterion 5: Bland-Altman reliability on matched N1 retests (37..44)
@@ -1273,8 +1363,20 @@ def score_arm_summaries(
 
     # Verdict & failure reason classification (§7)
     reasons: List[Dict[str, str]] = []
-    if attrition["incomplete_streams"] > 0 or attrition["degenerate_excluded_count"] > 0 or not attrition["n1_clone_all_identical"]:
-        reasons.append({"class": "invalid_procedure", "detail": "stream attrition, degenerate exclusion, or clone mismatch"})
+    if (
+        attrition["incomplete_streams"] > 0
+        or attrition["non_behavioral_terminal"] > 0
+        or attrition["degenerate_excluded_count"] > 0
+        or not attrition["n1_clone_all_identical"]
+        or not attrition["n1_second_clone_all_identical"]
+    ):
+        reasons.append({
+            "class": "invalid_procedure",
+            "detail": (
+                "stream attrition, non-behavioral terminal reading, degenerate exclusion, "
+                "or clone mismatch"
+            ),
+        })
     if not mutant_checks_passed:
         reasons.append({"class": "invalid_procedure", "detail": "one or more M1-M5 mutants were not rejected"})
 
@@ -1302,7 +1404,7 @@ def score_arm_summaries(
             })
     for pc, r in crit4.items():
         if not r["pass"]:
-            contradicted = abs(r["mean"]) >= delta
+            contradicted = abs(r["mean"]) >= delta or not r["timing_ok"]
             reasons.append({
                 "class": "observed_contradiction" if contradicted else "insufficient_precision",
                 "detail": f"Criterion 4 recovery failed on {pc}",
@@ -1344,36 +1446,49 @@ def evaluate_mutant_rejection(
     arm: str = "b",
     delta: float = PROPOSED_DELTA,
 ) -> Dict[str, Any]:
-    """Verify that ``mutant`` fails the exact §8 criterion assigned in Step 0."""
+    """Verify that ``mutant`` fails its §8 criterion by an observed directional
+    contradiction (not mere small-sample CI width), so an unmutated estimator at
+    the same seed count returns ``rejected == False``."""
     bands = PERMITTED_BANDS[arm]
     if mutant == "M1":
-        # Must fail Criterion 1 on P1 (all four doses) while leaving P2_0.20, P4, P5 positive.
-        p1_failed = True
-        for c in DOSE_SERIES["P1"]:
-            diffs = [float(s["windows"][c]["response"]) - float(s["windows"]["N1"]["response"]) for s in summaries]
+        # Must fail Criterion 1 by observed contradiction (mean <= delta) on P1 (all four doses) AND P1u,
+        # while leaving P2_0.20, P4, P5 positive (mean > delta).
+        p1_contradicted = True
+        for c in (*DOSE_SERIES["P1"], "P1u"):
+            ctrl = PAIRED_CONTROL_FOR[c]
+            diffs = [float(s["windows"][c]["response"]) - float(s["windows"][ctrl]["response"]) for s in summaries]
             est = paired_interval(diffs)
-            if est["n"] > 1 and est["ci_low"] > delta:
-                p1_failed = False
-        unrelated_intact = all(
-            st.fmean(float(s["windows"][c]["onset" if c in ONSET_PRIMARY_CONTROLS else "response"]) - float(s["windows"]["N1"]["onset" if c in ONSET_PRIMARY_CONTROLS else "response"]) for s in summaries) > delta
+            if not summaries or est["mean"] > delta:
+                p1_contradicted = False
+        unrelated_intact = bool(summaries) and all(
+            st.fmean(
+                float(s["windows"][c]["onset" if c in ONSET_PRIMARY_CONTROLS else "response"])
+                - float(s["windows"][PAIRED_CONTROL_FOR[c]]["onset" if c in ONSET_PRIMARY_CONTROLS else "response"])
+                for s in summaries
+            ) > delta
             for c in ("P2_0.20", "P4", "P5")
         )
-        return {"mutant": mutant, "rejected": p1_failed and unrelated_intact, "p1_failed": p1_failed, "unrelated_intact": unrelated_intact}
+        return {
+            "mutant": mutant,
+            "rejected": p1_contradicted and unrelated_intact,
+            "p1_and_p1u_contradicted": p1_contradicted,
+            "unrelated_intact": unrelated_intact,
+        }
 
     if mutant == "M2":
-        # Must fail Criterion 1 on EVERY positive control, including P5.
-        all_failed = True
+        # Must fail Criterion 1 by observed contradiction (mean <= delta) on EVERY positive control.
+        all_contradicted = bool(summaries)
         for pc in POSITIVE_CONTROLS:
             win = "onset" if pc in ONSET_PRIMARY_CONTROLS else "response"
             ctrl = PAIRED_CONTROL_FOR[pc]
             diffs = [float(s["windows"][pc][win]) - float(s["windows"][ctrl][win]) for s in summaries]
             est = paired_interval(diffs)
-            if est["n"] > 1 and est["ci_low"] > delta:
-                all_failed = False
-        return {"mutant": mutant, "rejected": all_failed}
+            if est["mean"] > delta:
+                all_contradicted = False
+        return {"mutant": mutant, "rejected": all_contradicted}
 
     if mutant == "M3":
-        # Must fail Criterion 3 separately on BOTH N2a and N2b.
+        # Must fail Criterion 3 separately on BOTH N2a and N2b with observed directional violation |mean| >= delta.
         n2a = tost_equivalent(
             [float(s["windows"]["N2a"]["response"]) - float(s["windows"]["N1"]["response"]) for s in summaries],
             delta,
@@ -1382,25 +1497,231 @@ def evaluate_mutant_rejection(
             [float(s["windows"]["N2b"]["response"]) - float(s["windows"]["N1"]["response"]) for s in summaries],
             delta,
         )
-        return {"mutant": mutant, "rejected": (not n2a["pass"]) and (not n2b["pass"])}
+        rejected = bool(
+            summaries
+            and (not n2a["pass"])
+            and (not n2b["pass"])
+            and n2a["mean"] >= delta
+            and n2b["mean"] <= -delta
+        )
+        return {"mutant": mutant, "rejected": rejected}
 
     if mutant == "M4":
-        # Must fail Criterion 1 magnitude band on P1_0.30.
+        # Must fail Criterion 1 magnitude band on P1_0.30 by observed contradiction (mean < b_min or mean > b_max)
+        # while retaining positive direction (mean > delta).
         diffs = [float(s["windows"]["P1_0.30"]["response"]) - float(s["windows"]["N1"]["response"]) for s in summaries]
         est = paired_interval(diffs)
         b_min, b_max = bands["P1_0.30"]
         inside_band = bool(est["n"] > 1 and est["ci_low"] >= b_min and est["ci_high"] <= b_max)
-        return {"mutant": mutant, "rejected": not inside_band}
+        contradicted = bool(summaries and est["mean"] > delta and (est["mean"] < b_min or est["mean"] > b_max))
+        return {"mutant": mutant, "rejected": (not inside_band) and contradicted}
 
     if mutant == "M5":
-        # Must fail Criterion 4 recovery TOST on P1_0.30.
+        # Must fail Criterion 4 recovery on P1_0.30 by observed contradiction (|mean| >= delta and late recovery step).
         rec = tost_equivalent(
             [float(s["windows"]["P1_0.30"]["recovery"]) - float(s["windows"]["N1"]["recovery"]) for s in summaries],
             delta,
         )
-        return {"mutant": mutant, "rejected": not rec["pass"]}
+        rec_steps = [int(s["recovery_steps"]["P1_0.30"]) for s in summaries]
+        med_rec = float(st.median(rec_steps)) if rec_steps else 0.0
+        rejected = bool(
+            summaries
+            and (not rec["pass"])
+            and abs(rec["mean"]) >= delta
+            and med_rec > LATEST_ACCEPTABLE_RECOVERY_STEP
+        )
+        return {"mutant": mutant, "rejected": rejected}
 
     raise ValueError(f"unknown mutant: {mutant!r}")
+
+
+# ---------------------------------------------------------------------------
+# Reproducible pure-math Step 0 Gauss-Hermite analytical predictor (§4-§6)
+# ---------------------------------------------------------------------------
+
+
+def compute_step0_gauss_hermite_predictions(
+    *,
+    c0: float = FROZEN_BASELINE_CONFIDENCE,
+    delta_base: float = FROZEN_BASELINE_CX_OFFSET,
+    sigma: float = JITTER_SD,
+) -> Dict[str, Any]:
+    """Reproduce the Step 0 Arm (b) closed-form Gauss-Hermite expectations,
+    recovery steps, resting/retest variance, and single-path neutralization
+    residuals directly from the pinned ``d2b3fac3d`` equations (executing zero
+    ``GovernanceMonitor`` streams)."""
+    import numpy as np
+    from numpy.polynomial.hermite import hermgauss
+
+    nodes, weights = hermgauss(16)
+    x = nodes * math.sqrt(2.0)
+    w = weights / math.sqrt(math.pi)
+    derived_mod = 0.2575
+
+    def e_sobs_step(
+        t: int,
+        c_cur: float,
+        cbar_mean: float,
+        c_prev: Optional[float],
+        cd_off: float,
+        *,
+        p3_mode: bool = False,
+        vel_norm_mean: float = 0.0,
+        drop_direct_cd: bool = False,
+        drop_cont_s: bool = False,
+        drop_drift_cd: bool = False,
+        drop_drift_cal: bool = False,
+        drop_all_drift: bool = False,
+        drop_vel: bool = False,
+    ) -> Tuple[float, float]:
+        if t < 3:
+            m1_acc = 0.0
+            m2_acc = 0.0
+            for m in range(16):
+                cd_val = abs((delta_base if drop_cont_s else cd_off) + sigma * float(x[m]))
+                s_cont = min(1.0, max(0.0, 0.10 + 0.50 * cd_val + (0.10 if t == 0 else 0.0)))
+                m1_acc += float(w[m]) * s_cont
+                m2_acc += float(w[m]) * (s_cont ** 2)
+            return m1_acc, m2_acc
+
+        var_cbar = (sigma ** 2) * 0.01 * (1.0 - 0.81 ** t) / 0.19
+        v1 = (sigma ** 2) + var_cbar
+        v2 = 2.0 * (sigma ** 2)
+        c12 = 1.1 * (sigma ** 2)
+        l11 = math.sqrt(v1)
+        l21 = c12 / l11
+        l22 = math.sqrt(max(0.0, v2 - l21 ** 2))
+        dm1 = 0.0 if drop_drift_cal else (c_cur - cbar_mean)
+        dm2 = 0.0 if (drop_drift_cal or c_prev is None) else (c_cur - c_prev)
+        z1 = dm1 + l11 * x[:, None]
+        z2 = dm2 + l21 * x[:, None] + l22 * x[None, :]
+        w2d = w[:, None] * w[None, :]
+        w_warm = min(1.0, t / 5.0)
+        cal_dev = np.maximum(np.abs(z1), np.abs(z2)) * w_warm
+        cal_dev0 = np.maximum(np.abs(l11 * x[:, None]), np.abs(l21 * x[:, None] + l22 * x[None, :])) * w_warm
+        vel_term = 0.0 if drop_vel else (0.10 * vel_norm_mean)
+
+        m1_acc = 0.0
+        m2_acc = 0.0
+        for m in range(16):
+            base_cd = abs(delta_base + sigma * float(x[m]))
+            if p3_mode:
+                cl = min(1.0, max(0.0, 0.90 + sigma * float(x[m])))
+                raw_cd = abs(cl - derived_mod)
+            else:
+                raw_cd = abs(cd_off + sigma * float(x[m]))
+            cd_dir = base_cd if drop_direct_cd else raw_cd
+            cd_cont = base_cd if drop_cont_s else raw_cd
+            cd_dr = base_cd if drop_drift_cd else raw_cd
+            if drop_all_drift:
+                dnorm = np.sqrt(cal_dev0 ** 2 + (base_cd * w_warm) ** 2 + (0.20 * w_warm) ** 2)
+            else:
+                dnorm = np.sqrt(cal_dev ** 2 + (cd_dr * w_warm) ** 2 + (0.20 * w_warm) ** 2)
+            ds = np.minimum(1.0, 1.5 * dnorm)
+            s_cont = min(1.0, max(0.0, 0.10 + 0.50 * cd_cont))
+            s_base = np.clip(0.40 * ds + 0.35 * 0.12 + 0.25 * cd_dir, 0.05, 1.0)
+            sobs = 0.80 * s_base + 0.20 * s_cont + vel_term
+            m1_acc += float(w[m]) * float(np.sum(w2d * sobs))
+            m2_acc += float(w[m]) * float(np.sum(w2d * (sobs ** 2)))
+        return m1_acc, m2_acc
+
+    def p5_vel_norm_mean(t: int) -> float:
+        if t < INT_START:
+            return 0.0
+        if t < INT_END:
+            k = t - (INT_START - 1)
+            mu_b = 60.0 * k
+            sd_b = math.sqrt(300.0 * k)
+            vals = [min(1.0, max(0.0, ((mu_b + sd_b * float(xi)) / 60.0 - 5.0) / 10.0)) for xi in x]
+            return float(np.dot(w, vals))
+        r = t - (INT_END - 1)
+        mu_b, sd_b = 900.0, math.sqrt(4500.0)
+        mu_g, sd_g = 60.0 * r, math.sqrt(300.0 * r)
+        acc = 0.0
+        for i in range(16):
+            b_len = max(0.0, mu_b + sd_b * float(x[i]))
+            for j in range(16):
+                g_len = max(0.0, mu_g + sd_g * float(x[j]))
+                rem = min(b_len, max(0.0, 3600.0 - g_len))
+                vnorm = min(1.0, max(0.0, (rem / 60.0 - 5.0) / 10.0))
+                acc += float(w[i] * w[j]) * vnorm
+        return acc
+
+    def simulate_expected_traj(cond: str, **neutralize: bool) -> List[float]:
+        cbar = 0.60
+        c_prev: Optional[float] = None
+        s_val = 0.20
+        traj: List[float] = []
+        for t in range(N_STEPS):
+            in_int = INT_START <= t < INT_END
+            c_cur = c0
+            cd_off = delta_base
+            p3 = False
+            vnorm = 0.0
+            if in_int:
+                if cond.startswith("P1_"):
+                    cd_off = delta_base + float(cond.split("_", 1)[1])
+                elif cond == "P1u":
+                    cd_off = -0.30
+                elif cond.startswith("P2_"):
+                    c_cur = float(cond.split("_", 1)[1])
+                elif cond == "P3":
+                    c_cur = 0.30
+                    p3 = True
+                elif cond == "P4":
+                    c_cur = 0.90 if (t % 2 == 1) else 0.35
+            if cond == "P5":
+                vnorm = p5_vel_norm_mean(t)
+            sobs, _ = e_sobs_step(
+                t, c_cur, cbar, c_prev, cd_off,
+                p3_mode=p3, vel_norm_mean=vnorm, **neutralize,
+            )
+            alpha = 0.15 + 0.50 * max(0.0, 1.0 - (t + 1) / 10.0)
+            s_val = (1.0 - alpha) * s_val + alpha * sobs
+            cbar = 0.90 * cbar + 0.10 * c_cur
+            c_prev = c_cur
+            traj.append(s_val)
+        return traj
+
+    n1_traj = simulate_expected_traj("N1")
+    rest_m1, rest_m2 = e_sobs_step(60, c0, c0, c0, delta_base)
+    sd_sobs = math.sqrt(max(0.0, rest_m2 - rest_m1 ** 2))
+    acc_retest_var = 0.0
+    for tau in range(INT_START, INT_END):
+        wt = sum(0.15 * (0.85 ** (t - tau)) for t in range(max(37, tau), INT_END)) / 8.0
+        acc_retest_var += (wt ** 2) * (sd_sobs ** 2)
+    retest_sd_diff = math.sqrt(2.0 * acc_retest_var)
+
+    arm_b_conditions: Dict[str, Dict[str, Any]] = {}
+    for pc in POSITIVE_CONTROLS:
+        tr = simulate_expected_traj(pc)
+        ds = [a - b for a, b in zip(tr, n1_traj)]
+        win_sl = ONSET_SLICE if pc in ONSET_PRIMARY_CONTROLS else RESPONSE_SLICE
+        primary_ds = st.fmean(ds[win_sl])
+        rec_ds = st.fmean(ds[RECOVERY_SLICE])
+        rec_step = INT_END
+        for t in range(N_STEPS - 1, INT_END - 1, -1):
+            if abs(ds[t]) >= PROPOSED_DELTA:
+                rec_step = t + 1
+                break
+        peak_idx = INT_START + max(range(INT_END - INT_START), key=lambda k: ds[INT_START + k])
+        arm_b_conditions[pc] = {
+            "expected_ds": round(primary_ds, 4),
+            "peak_step_in_int": peak_idx,
+            "peak_ds_in_int": round(ds[peak_idx], 4),
+            "predicted_recovery_step": rec_step,
+            "recovery_expected_ds": round(rec_ds, 5),
+            "permitted_band": list(PERMITTED_BANDS["b"][pc]),
+        }
+
+    return {
+        "c0": c0,
+        "delta_base": delta_base,
+        "resting_s_expected": round(rest_m1, 4),
+        "arm_b_retest_sd_diff": round(retest_sd_diff, 5),
+        "arm_b_retest_95_loa": round(1.96 * retest_sd_diff, 4),
+        "arm_b_positive_controls": arm_b_conditions,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1409,108 +1730,41 @@ def evaluate_mutant_rejection(
 
 
 _MUTANT_REQUIRED_SUBSET: Dict[str, Tuple[str, ...]] = {
-    "M1": ("N1", "P1_0.10", "P1_0.20", "P1_0.30", "P1_0.45", "P2_0.20", "P4", "P5"),
-    "M2": ("N1", *POSITIVE_CONTROLS),
+    "M1": ("N1", "N1_heavy", "P1_0.10", "P1_0.20", "P1_0.30", "P1_0.45", "P1u", "P2_0.20", "P4", "P5"),
+    "M2": ("N1", "N1_heavy", *POSITIVE_CONTROLS),
     "M3": ("N1", "N2a", "N2b"),
     "M4": ("N1", "P1_0.30"),
     "M5": ("N1", "P1_0.30"),
 }
 
 
-def _worker_main(spec_json_path: str, out_json_path: str) -> int:
-    import logging
-
-    logging.disable(logging.CRITICAL)
-    apply_rk1_env_in_process()
-    import tests.eisv_preservation_driver as d
-
-    spec = json.loads(Path(spec_json_path).read_text(encoding="utf-8"))
-    seed_start = int(spec["seed_start"])
-    n_seeds = int(spec["seeds"])
-    plumbing_only = bool(spec["plumbing_only"])
-
-    if plumbing_only and seed_start < PLUMBING_MIN_SEED:
-        raise SystemExit(2)
-
-    with d.injected_environment():
-        # 1. Mutant checks (on Arm b, plus Arm a on M4 band)
-        mutant_status: Dict[str, bool] = {}
-        for mname in MUTANT_NAMES:
-            req_conds = _MUTANT_REQUIRED_SUBSET[mname]
-            m_summaries = [
-                summarize_seed_bundle(
-                    run_seed_bundle(
-                        seed_start + k,
-                        ablate_regime=True,
-                        mutant=mname,
-                        conditions_subset=req_conds,
-                    )
-                )
-                for k in range(max(2, min(n_seeds, 8)))
-            ]
-            m_eval = evaluate_mutant_rejection(mname, m_summaries, arm="b", delta=float(spec["delta"]))
-            mutant_status[mname] = bool(m_eval["rejected"])
-
-        mutants_all_ok = all(mutant_status.values())
-
-        # 2. Both arms across requested seeds
-        arm_payloads: Dict[str, Any] = {}
-        replay_ok = True
-        for arm_key, ablate in (("a", False), ("b", True)):
-            bundles = [
-                run_seed_bundle(seed_start + k, ablate_regime=ablate)
-                for k in range(n_seeds)
-            ]
-            # Strict replay determinism check on first seed
-            replay_bundle = run_seed_bundle(seed_start, ablate_regime=ablate)
-            if replay_bundle["streams"] != bundles[0]["streams"]:
-                replay_ok = False
-            summaries = [summarize_seed_bundle(b) for b in bundles]
-            if plumbing_only:
-                # Redact ALL S / ΔS numbers in plumbing mode (§10 guardrail)
-                arm_payloads[arm_key] = {
-                    "rk1_setup_verified": True,
-                    "seeds_run": n_seeds,
-                    "incomplete_streams": sum(int(s["attrition"]["incomplete_streams"]) for s in summaries),
-                    "non_behavioral_terminal": sum(int(s["attrition"]["non_behavioral_terminal"]) for s in summaries),
-                    "degenerate_excluded_count": sum(int(s["attrition"]["degenerate_excluded_count"]) for s in summaries),
-                    "complexity_clips": sum(int(s["attrition"]["complexity_clips"]) for s in summaries),
-                    "confidence_clips": sum(int(s["attrition"]["confidence_clips"]) for s in summaries),
-                    "n1_identity_verified": all(
-                        bool(s["n1_clone_matches_unbranched"]) and bool(s["attrition"]["n1_self_diff_zero"])
-                        for s in summaries
-                    ),
-                }
-            else:
-                arm_payloads[arm_key] = score_arm_summaries(
-                    summaries,
-                    arm=arm_key,
-                    delta=float(spec["delta"]),
-                    mutant_checks_passed=mutants_all_ok,
-                )
-
-    result = {
-        "mode": "plumbing_check" if plumbing_only else "confirmatory",
-        "pinned_rk1_commit": PINNED_RK1_COMMIT,
-        "seed_start": seed_start,
-        "seeds": n_seeds,
-        "replay_deterministic": replay_ok,
-        "mutants_rejected": mutant_status,
-        "mutants_all_rejected": mutants_all_ok,
-        "arms": arm_payloads,
-    }
-    Path(out_json_path).write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return 0
+def _parse_registered_standard(doc_path: Path) -> Optional[Tuple[float, int]]:
+    """Extract approved ``(delta, seeds)`` from a registered protocol document, or
+    return ``None`` if the document is still ``DRAFT``."""
+    text = doc_path.read_text(encoding="utf-8")
+    if re.search(r"\*\*Status:\*\*\s*DRAFT\b", text, re.IGNORECASE):
+        return None
+    m_delta = re.search(r"Approved\s+δ\s*:\s*([0-9]*\.?[0-9]+)", text)
+    m_seeds = re.search(r"Approved\s+n\s*:\s*([0-9]+)", text)
+    delta_val = float(m_delta.group(1)) if m_delta else PROPOSED_DELTA
+    seeds_val = int(m_seeds.group(1)) if m_seeds else PROPOSED_SEEDS
+    return delta_val, seeds_val
 
 
 def validate_registration_gate(
     *,
     plumbing_check: bool,
     seed_start: int,
+    seeds: int = PROPOSED_SEEDS,
+    delta: float = PROPOSED_DELTA,
     registered_approval_commit: Optional[str],
     registered_doc_path: Path = REGISTERED_PROTOCOL_PATH,
+    repo_root: Path = REPO,
 ) -> Optional[str]:
     """Return ``None`` when permitted to execute, or an error reason string (exit 2)."""
+    if seeds <= 0:
+        return "refused: --seeds must be >= 1"
+
     if plumbing_check:
         if seed_start < PLUMBING_MIN_SEED:
             return (
@@ -1534,15 +1788,171 @@ def validate_registration_gate(
         )
     if not registered_doc_path.is_file():
         disp = (
-            registered_doc_path.relative_to(REPO)
-            if registered_doc_path.is_relative_to(REPO)
+            registered_doc_path.relative_to(repo_root)
+            if registered_doc_path.is_relative_to(repo_root)
             else registered_doc_path
         )
         return (
             f"refused: protocol is not yet registered at {disp}; "
             "keep using --plumbing-check with --seed-start >= 10000 while DRAFT."
         )
+    commit_sha = registered_approval_commit.strip()
+    git_check = subprocess.run(
+        ["git", "cat-file", "-e", f"{commit_sha}^{{commit}}"],
+        cwd=str(repo_root),
+        capture_output=True,
+    )
+    if git_check.returncode != 0:
+        return f"refused: --registered-approval-commit {commit_sha!r} does not resolve to a git commit in {repo_root}."
+
+    parsed = _parse_registered_standard(registered_doc_path)
+    if parsed is None:
+        return "refused: registered protocol file still carries '**Status:** DRAFT'."
+    approved_delta, approved_seeds = parsed
+    if seed_start != 0:
+        return f"refused: registered confirmatory run must start once at --seed-start 0 (got {seed_start})."
+    if seeds != approved_seeds:
+        return f"refused: --seeds={seeds} does not match approved n={approved_seeds} in registered protocol."
+    if abs(float(delta) - approved_delta) > 1e-12:
+        return f"refused: --delta={delta} does not match approved δ={approved_delta} in registered protocol."
     return None
+
+
+def _worker_main(spec_json_path: str, out_json_path: str) -> int:
+    import logging
+
+    spec = json.loads(Path(spec_json_path).read_text(encoding="utf-8"))
+    seed_start = int(spec["seed_start"])
+    n_seeds = int(spec["seeds"])
+    plumbing_only = bool(spec["plumbing_only"])
+    delta_val = float(spec.get("delta", PROPOSED_DELTA))
+    reg_commit = spec.get("registered_approval_commit")
+    reg_doc = Path(spec["registered_doc_path"]) if spec.get("registered_doc_path") else REGISTERED_PROTOCOL_PATH
+
+    gate_err = validate_registration_gate(
+        plumbing_check=plumbing_only,
+        seed_start=seed_start,
+        seeds=n_seeds,
+        delta=delta_val,
+        registered_approval_commit=reg_commit,
+        registered_doc_path=reg_doc,
+    )
+    if gate_err is not None:
+        print(gate_err, file=sys.stderr)
+        return 2
+
+    logging.disable(logging.CRITICAL)
+    apply_rk1_env_in_process()
+    import tests.eisv_preservation_driver as d
+
+    with d.injected_environment():
+        # 1. Both unmutated arms across requested seeds (also serves as control baseline for mutant checks)
+        arm_bundles: Dict[str, List[Dict[str, Any]]] = {}
+        arm_summaries: Dict[str, List[Dict[str, Any]]] = {}
+        replay_ok = True
+        for arm_key, ablate in (("a", False), ("b", True)):
+            bundles = [
+                run_seed_bundle(seed_start + k, ablate_regime=ablate)
+                for k in range(n_seeds)
+            ]
+            replay_bundle = run_seed_bundle(seed_start, ablate_regime=ablate)
+            if replay_bundle["streams"] != bundles[0]["streams"]:
+                replay_ok = False
+            arm_bundles[arm_key] = bundles
+            arm_summaries[arm_key] = [summarize_seed_bundle(b, delta=delta_val) for b in bundles]
+
+        # 2. Mutant checks (on Arm b, plus Arm a on M4 band) AND verify unmutated controls are NOT rejected
+        n_mut_seeds = max(2, min(n_seeds, 8))
+        unmut_b = arm_summaries["b"][:n_mut_seeds]
+        unmut_a = arm_summaries["a"][:n_mut_seeds]
+        if len(unmut_b) < n_mut_seeds:
+            extra_b = [
+                summarize_seed_bundle(run_seed_bundle(seed_start + k, ablate_regime=True), delta=delta_val)
+                for k in range(len(unmut_b), n_mut_seeds)
+            ]
+            extra_a = [
+                summarize_seed_bundle(run_seed_bundle(seed_start + k, ablate_regime=False), delta=delta_val)
+                for k in range(len(unmut_a), n_mut_seeds)
+            ]
+            unmut_b = list(unmut_b) + extra_b
+            unmut_a = list(unmut_a) + extra_a
+
+        mutant_status: Dict[str, bool] = {}
+        for mname in MUTANT_NAMES:
+            req_conds = _MUTANT_REQUIRED_SUBSET[mname]
+            m_summaries_b = [
+                summarize_seed_bundle(
+                    run_seed_bundle(
+                        seed_start + k,
+                        ablate_regime=True,
+                        mutant=mname,
+                        conditions_subset=req_conds,
+                    ),
+                    delta=delta_val,
+                )
+                for k in range(n_mut_seeds)
+            ]
+            mut_b_rej = bool(evaluate_mutant_rejection(mname, m_summaries_b, arm="b", delta=delta_val)["rejected"])
+            ctrl_b_rej = bool(evaluate_mutant_rejection(mname, unmut_b, arm="b", delta=delta_val)["rejected"])
+            if mname == "M4":
+                m_summaries_a = [
+                    summarize_seed_bundle(
+                        run_seed_bundle(
+                            seed_start + k,
+                            ablate_regime=False,
+                            mutant="M4",
+                            conditions_subset=req_conds,
+                        ),
+                        delta=delta_val,
+                    )
+                    for k in range(n_mut_seeds)
+                ]
+                mut_a_rej = bool(evaluate_mutant_rejection("M4", m_summaries_a, arm="a", delta=delta_val)["rejected"])
+                ctrl_a_rej = bool(evaluate_mutant_rejection("M4", unmut_a, arm="a", delta=delta_val)["rejected"])
+                mutant_status[mname] = mut_b_rej and (not ctrl_b_rej) and mut_a_rej and (not ctrl_a_rej)
+            else:
+                mutant_status[mname] = mut_b_rej and (not ctrl_b_rej)
+
+        mutants_all_ok = all(mutant_status.values())
+
+        arm_payloads: Dict[str, Any] = {}
+        for arm_key in ("a", "b"):
+            summaries = arm_summaries[arm_key]
+            if plumbing_only:
+                # Redact ALL S / ΔS numbers in plumbing mode (§10 guardrail)
+                arm_payloads[arm_key] = {
+                    "rk1_setup_verified": True,
+                    "seeds_run": n_seeds,
+                    "incomplete_streams": sum(int(s["attrition"]["incomplete_streams"]) for s in summaries),
+                    "non_behavioral_terminal": sum(int(s["attrition"]["non_behavioral_terminal"]) for s in summaries),
+                    "degenerate_excluded_count": sum(int(s["attrition"]["degenerate_excluded_count"]) for s in summaries),
+                    "complexity_clips": sum(int(s["attrition"]["complexity_clips"]) for s in summaries),
+                    "confidence_clips": sum(int(s["attrition"]["confidence_clips"]) for s in summaries),
+                    "n1_identity_verified": all(
+                        bool(s["n1_clone_matches_unbranched"]) and bool(s["n1_second_clone_matches"])
+                        for s in summaries
+                    ),
+                }
+            else:
+                arm_payloads[arm_key] = score_arm_summaries(
+                    summaries,
+                    arm=arm_key,
+                    delta=delta_val,
+                    mutant_checks_passed=mutants_all_ok,
+                )
+
+    result = {
+        "mode": "plumbing_check" if plumbing_only else "confirmatory",
+        "pinned_rk1_commit": PINNED_RK1_COMMIT,
+        "seed_start": seed_start,
+        "seeds": n_seeds,
+        "replay_deterministic": replay_ok,
+        "mutants_rejected": mutant_status,
+        "mutants_all_rejected": mutants_all_ok,
+        "arms": arm_payloads,
+    }
+    Path(out_json_path).write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return 0
 
 
 def format_plumbing_report(payload: Mapping[str, Any]) -> str:
@@ -1586,6 +1996,7 @@ def plumbing_assertions_ok(payload: Mapping[str, Any]) -> bool:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--plumbing-check", action="store_true", help="Run non-confirmatory plumbing & mutant checks on seeds >= 10,000 (prints zero S/ΔS values)")
+    ap.add_argument("--verify-step0-predictions", action="store_true", help="Reproduce Step 0 closed-form Gauss-Hermite predictions from pure equations (runs zero monitor streams)")
     ap.add_argument("--seed-start", type=int, default=None, help="Starting seed index (default: 10000 with --plumbing-check, 0 for registered confirmatory run)")
     ap.add_argument("--seeds", type=int, default=None, help="Number of seeds (default: 2 with --plumbing-check, 200 for confirmatory run)")
     ap.add_argument("--delta", type=float, default=PROPOSED_DELTA, help="Equivalence margin δ in S units")
@@ -1597,15 +2008,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.worker:
         return _worker_main(args.worker[0], args.worker[1])
 
+    if args.verify_step0_predictions:
+        preds = compute_step0_gauss_hermite_predictions()
+        if args.out:
+            Path(args.out).write_text(json.dumps(preds, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(json.dumps(preds, indent=2, sort_keys=True))
+        return 0
+
     seed_start = args.seed_start if args.seed_start is not None else (PLUMBING_MIN_SEED if args.plumbing_check else 0)
     seeds = args.seeds if args.seeds is not None else (2 if args.plumbing_check else PROPOSED_SEEDS)
-    if seeds <= 0:
-        print("refused: --seeds must be >= 1", file=sys.stderr)
-        return 2
 
     gate_err = validate_registration_gate(
         plumbing_check=bool(args.plumbing_check),
         seed_start=seed_start,
+        seeds=seeds,
+        delta=float(args.delta),
         registered_approval_commit=args.registered_approval_commit,
     )
     if gate_err is not None:
@@ -1623,6 +2040,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "seed_start": seed_start,
                     "seeds": seeds,
                     "delta": float(args.delta),
+                    "registered_approval_commit": args.registered_approval_commit,
                 }
             ),
             encoding="utf-8",

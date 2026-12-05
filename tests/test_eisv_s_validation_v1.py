@@ -55,23 +55,20 @@ def test_protocol_remains_unregistered_draft_with_operator_slot_preserved():
 
 
 def test_rk1_flag_pins_reproduce_d2b3fac3d_preservation_golden_exactly():
-    check_commit = subprocess.run(
-        ["git", "cat-file", "-e", f"{v1.PINNED_RK1_COMMIT}:tests/fixtures/eisv_preservation/estimator_trajectories_v0.json"],
-        cwd=REPO_ROOT,
-        capture_output=True,
-    )
-    if check_commit.returncode != 0:
-        pytest.skip(f"Pinned commit {v1.PINNED_RK1_COMMIT} not present in shallow clone")
-
-    raw_ref = subprocess.check_output(
-        ["git", "show", f"{v1.PINNED_RK1_COMMIT}:tests/fixtures/eisv_preservation/estimator_trajectories_v0.json"],
-        cwd=REPO_ROOT,
-        text=True,
-    )
     import hashlib
 
-    assert hashlib.sha256(raw_ref.encode("utf-8")).hexdigest() == v1.PINNED_RK1_GOLDEN_SHA256
+    # 1. Static env-flag inventory check on all S-estimator modules (runs in shallow CI too)
+    discovered_flags: set[str] = set()
+    for rel in v1.S_PATH_SOURCE_FILES:
+        txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        discovered_flags.update(re.findall(r"\b(?:UNITARES|GOVERNANCE)_[A-Z0-9_]+\b", txt))
+    assert discovered_flags == set(v1.S_PATH_ALLOWED_ENV_FLAGS), (
+        f"Unpinned env flag change in S-estimator path: "
+        f"extra={sorted(discovered_flags - set(v1.S_PATH_ALLOWED_ENV_FLAGS))}, "
+        f"missing={sorted(set(v1.S_PATH_ALLOWED_ENV_FLAGS) - discovered_flags)}"
+    )
 
+    # 2. Unconditional trajectory execution + SHA-256 parity against d2b3fac3d comparable golden
     code = (
         "import json\n"
         "from scripts.analysis.eisv_s_validation_v1 import apply_rk1_env_in_process\n"
@@ -88,9 +85,25 @@ def test_rk1_flag_pins_reproduce_d2b3fac3d_preservation_golden_exactly():
         timeout=180,
     )
     assert proc.returncode == 0, proc.stderr[-2000:]
-    expected = driver.comparable(json.loads(raw_ref))
     actual = json.loads(proc.stdout)
-    assert driver.first_difference(expected, actual) is None
+    canonical = json.dumps(actual, sort_keys=True, separators=(",", ":"))
+    assert hashlib.sha256(canonical.encode("utf-8")).hexdigest() == v1.PINNED_RK1_COMPARABLE_SHA256
+
+    # 3. When full git history is present locally, also verify raw blob digest + first_difference
+    check_commit = subprocess.run(
+        ["git", "cat-file", "-e", f"{v1.PINNED_RK1_COMMIT}:tests/fixtures/eisv_preservation/estimator_trajectories_v0.json"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+    )
+    if check_commit.returncode == 0:
+        raw_ref = subprocess.check_output(
+            ["git", "show", f"{v1.PINNED_RK1_COMMIT}:tests/fixtures/eisv_preservation/estimator_trajectories_v0.json"],
+            cwd=REPO_ROOT,
+            text=True,
+        )
+        assert hashlib.sha256(raw_ref.encode("utf-8")).hexdigest() == v1.PINNED_RK1_GOLDEN_SHA256
+        expected = driver.comparable(json.loads(raw_ref))
+        assert driver.first_difference(expected, actual) is None
 
 
 @pytest.mark.parametrize("leaked_flag", tuple(v1.RK1_RECONSTRUCTION_FLAGS.keys()))
@@ -111,6 +124,17 @@ def test_registration_gate_fails_closed_on_confirmatory_or_unregistered_runs(tmp
     assert v1.main(["--plumbing-check", "--seed-start", "9999", "--seeds", "1"]) == 2
     # Non-plumbing run on seed >= 10,000 without approval -> exit 2
     assert v1.main(["--seed-start", "10000", "--seeds", "1"]) == 2
+
+    # Direct --worker invocation with unregistered confirmatory spec MUST ALSO fail closed (exit 2)
+    worker_spec = tmp_path / "bypass_spec.json"
+    worker_out = tmp_path / "bypass_out.json"
+    worker_spec.write_text(
+        json.dumps({"plumbing_only": False, "seed_start": 0, "seeds": 2, "delta": 0.01}),
+        encoding="utf-8",
+    )
+    assert v1.main(["--worker", str(worker_spec), str(worker_out)]) == 2
+    assert not worker_out.exists()
+
     # Valid hex SHA still fails closed while registered/eisv-s-validation-v1.md is absent
     err = v1.validate_registration_gate(
         plumbing_check=False,
@@ -119,6 +143,66 @@ def test_registration_gate_fails_closed_on_confirmatory_or_unregistered_runs(tmp
         registered_doc_path=tmp_path / "missing-registered.md",
     )
     assert err is not None and "not yet registered" in err
+
+    # Registered file present, but fake git SHA 'deadbeef1234' -> refused
+    reg_file = tmp_path / "registered.md"
+    reg_file.write_text("**Status:** REGISTERED\nApproved δ: 0.01\nApproved n: 200\n", encoding="utf-8")
+    err_bad_sha = v1.validate_registration_gate(
+        plumbing_check=False,
+        seed_start=0,
+        seeds=200,
+        delta=0.01,
+        registered_approval_commit="deadbeef1234",
+        registered_doc_path=reg_file,
+    )
+    assert err_bad_sha is not None and "does not resolve to a git commit" in err_bad_sha
+
+    # Real HEAD SHA, but file still DRAFT -> refused
+    head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+    draft_file = tmp_path / "draft.md"
+    draft_file.write_text("**Status:** DRAFT\n", encoding="utf-8")
+    assert v1.validate_registration_gate(
+        plumbing_check=False,
+        seed_start=0,
+        seeds=200,
+        delta=0.01,
+        registered_approval_commit=head_sha,
+        registered_doc_path=draft_file,
+    ) is not None
+
+    # Real HEAD SHA + REGISTERED file: non-zero seed_start or mismatched n/δ refused; exact match allowed
+    assert v1.validate_registration_gate(
+        plumbing_check=False,
+        seed_start=1,
+        seeds=200,
+        delta=0.01,
+        registered_approval_commit=head_sha,
+        registered_doc_path=reg_file,
+    ) is not None
+    assert v1.validate_registration_gate(
+        plumbing_check=False,
+        seed_start=0,
+        seeds=50,
+        delta=0.01,
+        registered_approval_commit=head_sha,
+        registered_doc_path=reg_file,
+    ) is not None
+    assert v1.validate_registration_gate(
+        plumbing_check=False,
+        seed_start=0,
+        seeds=200,
+        delta=0.02,
+        registered_approval_commit=head_sha,
+        registered_doc_path=reg_file,
+    ) is not None
+    assert v1.validate_registration_gate(
+        plumbing_check=False,
+        seed_start=0,
+        seeds=200,
+        delta=0.01,
+        registered_approval_commit=head_sha,
+        registered_doc_path=reg_file,
+    ) is None
 
 
 def test_crn_keyed_draws_p1u_domain_and_velocity_schedule():
@@ -206,6 +290,126 @@ def test_statistical_scorers_on_synthetic_arrays():
     assert v1.mann_whitney_auc([0.1, 0.2], [0.1, 0.2]) == pytest.approx(0.5)
 
 
+def _build_synthetic_arm_b_summaries(n_seeds: int = 20) -> list[dict]:
+    preds = v1.compute_step0_gauss_hermite_predictions()["arm_b_positive_controls"]
+    base_s = 0.2110
+    summaries = []
+    for k in range(n_seeds):
+        jitter = 0.0004 * ((k % 5) - 2)
+        windows = {
+            "N1": {"onset": base_s, "response": base_s, "recovery": base_s, "retest": base_s, "step_sd": 0.0026, "max_s": base_s + 0.004},
+            "N1_heavy": {"onset": base_s, "response": base_s, "recovery": base_s, "retest": base_s, "step_sd": 0.0026, "max_s": base_s + 0.004},
+            "N1_vel": {"onset": base_s + 0.01, "response": base_s + 0.01, "recovery": base_s + 0.01, "retest": base_s + 0.01, "step_sd": 0.0026, "max_s": base_s + 0.014},
+            "N1_retest_1": {"onset": base_s, "response": base_s, "recovery": base_s, "retest": base_s + jitter, "step_sd": 0.0026, "max_s": base_s + 0.004},
+            "N1_retest_2": {"onset": base_s, "response": base_s, "recovery": base_s, "retest": base_s - jitter, "step_sd": 0.0026, "max_s": base_s + 0.004},
+        }
+        raw_feats = {
+            name: {"S": base_s, "drift_norm": 0.24, "cd": 0.13, "neg_confidence": -0.70, "regime_instability": 0.12, "tool_velocity": 0.0}
+            for name in ("N1", "N1_heavy", "N1_vel")
+        }
+        rec_steps = {}
+        rec_step_diffs = {}
+        for pc in v1.POSITIVE_CONTROLS:
+            ctrl_s = windows[v1.PAIRED_CONTROL_FOR[pc]]["response"]
+            exp_ds = float(preds[pc]["expected_ds"]) + jitter
+            windows[pc] = {
+                "onset": ctrl_s + (exp_ds if pc in v1.ONSET_PRIMARY_CONTROLS else 0.5 * exp_ds),
+                "response": ctrl_s + exp_ds,
+                "recovery": ctrl_s + 0.0001 * ((k % 3) - 1),
+                "retest": ctrl_s + exp_ds,
+                "step_sd": 0.003,
+                "max_s": ctrl_s + exp_ds,
+            }
+            raw_feats[pc] = {"S": ctrl_s + exp_ds, "drift_norm": 0.35, "cd": 0.25, "neg_confidence": -0.60, "regime_instability": 0.12, "tool_velocity": 0.0}
+            rec_steps[pc] = int(preds[pc]["predicted_recovery_step"])
+            rec_step_diffs[pc] = [0.0001 * ((k % 3) - 1)] * 15
+        for nc in v1.NEGATIVE_CONTROLS:
+            ctrl_s = windows[v1.PAIRED_CONTROL_FOR[nc]]["response"]
+            windows[nc] = {
+                "onset": ctrl_s,
+                "response": ctrl_s + jitter,
+                "recovery": ctrl_s,
+                "retest": ctrl_s,
+                "step_sd": 0.0026,
+                "max_s": ctrl_s + 0.004,
+            }
+            raw_feats[nc] = dict(raw_feats["N1"])
+        summaries.append({
+            "seed": 10000 + k,
+            "n1_clone_matches_unbranched": True,
+            "n1_second_clone_matches": True,
+            "attrition": {
+                "total_streams": 24,
+                "completed_streams": 24,
+                "incomplete_streams": 0,
+                "non_behavioral_terminal": 0,
+                "degenerate_excluded_count": 0,
+                "complexity_clips": 0,
+                "confidence_clips": 0,
+                "n1_second_clone_identical": True,
+            },
+            "windows": windows,
+            "raw_resp_features": raw_feats,
+            "micro_max_abs_ds": 0.0001,
+            "recovery_steps": rec_steps,
+            "recovery_step_diffs": rec_step_diffs,
+        })
+    return summaries
+
+
+def test_step0_gauss_hermite_predictions_and_scoring_edge_cases():
+    preds = v1.compute_step0_gauss_hermite_predictions()
+    assert preds["resting_s_expected"] == pytest.approx(0.2110, abs=1e-4)
+    assert preds["arm_b_retest_95_loa"] == pytest.approx(0.0108, abs=2e-4)
+    p2_peaks = {c: preds["arm_b_positive_controls"][c]["peak_step_in_int"] for c in ("P2_0.45", "P2_0.35", "P2_0.20")}
+    assert p2_peaks == {"P2_0.45": 34, "P2_0.35": 35, "P2_0.20": 35}
+    assert preds["arm_b_positive_controls"]["P5"]["predicted_recovery_step"] == 109
+    for pc, info in preds["arm_b_positive_controls"].items():
+        b_min, b_max = info["permitted_band"]
+        assert b_min < info["expected_ds"] < b_max
+
+    # Baseline passing synthetic arm
+    base_summaries = _build_synthetic_arm_b_summaries(20)
+    clean_score = v1.score_arm_summaries(base_summaries, arm="b", delta=0.01, mutant_checks_passed=True)
+    assert clean_score["verdict"] == "FAITHFUL UNDER THESE SYNTHETIC INTERVENTIONS"
+
+    # Unmutated summaries at n=2 MUST NOT be flagged as rejected mutants (even with wider df=1 CIs)
+    two_seed = _build_synthetic_arm_b_summaries(2)
+    for mname in v1.MUTANT_NAMES:
+        assert v1.evaluate_mutant_rejection(mname, two_seed, arm="b", delta=0.01)["rejected"] is False
+
+    # Late recovery at step 130 (ΔS = 0.02 at step 130, 0.0 at 131..144 -> window mean 0.00133 passes TOST,
+    # but recovery_step = 131 > 129) MUST fail Criterion 4!
+    import copy
+
+    late_rec = copy.deepcopy(base_summaries)
+    for s in late_rec:
+        s["windows"]["P5"]["recovery"] = s["windows"]["N1"]["recovery"] + (0.02 / 15.0)
+        s["recovery_steps"]["P5"] = 131
+        s["recovery_step_diffs"]["P5"] = [0.02] + [0.0] * 14
+    late_score = v1.score_arm_summaries(late_rec, arm="b", delta=0.01, mutant_checks_passed=True)
+    assert late_score["criterion_4_recovery"]["P5"]["tost_pass"] is True
+    assert late_score["criterion_4_recovery"]["P5"]["timing_ok"] is False
+    assert late_score["criterion_4_recovery"]["P5"]["pass"] is False
+    assert late_score["verdict"] == "NOT ESTABLISHED"
+
+    # Non-behavioral terminal reading MUST invalidate confirmatory scoring (invalid_procedure)
+    bad_obs = copy.deepcopy(base_summaries)
+    bad_obs[0]["attrition"]["non_behavioral_terminal"] = 1
+    bad_score = v1.score_arm_summaries(bad_obs, arm="b", delta=0.01, mutant_checks_passed=True)
+    assert bad_score["verdict"] == "NOT ESTABLISHED"
+    assert any(r["class"] == "invalid_procedure" for r in bad_score["reasons"])
+
+    # M4 and M5 require mutant_state on intervention/recovery steps (never silently skip)
+    dummy_inp = v1.StepInput(seconds=60.0, text="ok", claimed=0.3, confidence=0.7, cx_clipped=False, conf_clipped=False)
+    for m in ("M4", "M5"):
+        with pytest.raises(ValueError, match="requires mutant_state"):
+            v1.execute_step(
+                None, 30, dummy_inp, "s", v1.ToolVelocitySchedule("none", _dt.datetime(2026, 1, 1)),
+                {"velocity": None}, mutant=m, mutant_state=None,
+            )
+
+
 def test_plumbing_check_cli_end_to_end_rejects_all_mutants_and_prints_no_s(tmp_path: Path):
     out_json = tmp_path / "plumbing.json"
     proc = subprocess.run(
@@ -233,6 +437,19 @@ def test_plumbing_check_cli_end_to_end_rejects_all_mutants_and_prints_no_s(tmp_p
         f"Plumbing output must not print S or ΔS floats:\n{proc.stdout}"
     )
     payload = json.loads(out_json.read_text(encoding="utf-8"))
+
+    def _collect_floats(obj: object) -> list[float]:
+        if isinstance(obj, bool):
+            return []
+        if isinstance(obj, float):
+            return [obj]
+        if isinstance(obj, dict):
+            return [f for val in obj.values() for f in _collect_floats(val)]
+        if isinstance(obj, list):
+            return [f for item in obj for f in _collect_floats(item)]
+        return []
+
+    assert _collect_floats(payload) == [], f"Saved plumbing JSON leaked float values: {payload}"
     assert payload["mode"] == "plumbing_check"
     assert payload["replay_deterministic"] is True
     assert payload["mutants_all_rejected"] is True
