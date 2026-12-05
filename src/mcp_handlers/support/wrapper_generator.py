@@ -72,7 +72,9 @@ def create_typed_wrapper(
     
     return wrapper
 
-def enable_extra_argument_passthrough(tool: Any) -> bool:
+def enable_extra_argument_passthrough(
+    tool: Any, allowed: Optional[frozenset[str]] = None
+) -> bool:
     """Preserve unknown top-level MCP arguments through FastMCP validation.
 
     FastMCP builds an internal Pydantic argument model from a wrapper's
@@ -85,6 +87,9 @@ def enable_extra_argument_passthrough(tool: Any) -> bool:
     it only swaps the registered FastMCP tool's internal argument model for a
     subclass with ``extra='allow'`` whose ``model_dump_one_level`` includes the
     retained extras.
+
+    With ``allowed``, only extras named there survive; any other unknown key
+    is dropped exactly as FastMCP would drop it without passthrough.
     """
     fn_metadata = getattr(tool, "fn_metadata", None)
     arg_model = getattr(fn_metadata, "arg_model", None)
@@ -102,6 +107,8 @@ def enable_extra_argument_passthrough(tool: Any) -> bool:
         def model_dump_one_level(self) -> dict[str, Any]:
             values = super().model_dump_one_level()
             extras = getattr(self, "__pydantic_extra__", None) or {}
+            if allowed is not None:
+                extras = {k: v for k, v in extras.items() if k in allowed}
             values.update(extras)
             return values
 
@@ -387,9 +394,9 @@ def _create_session_wrapper(
         # key is always present here; the filter below then drops the None.
         # An omitted id therefore reaches dispatch absent, and derive_session_key
         # resolves the call from transport signals (steps 3-7): a client-sent
-        # Mcp-Session-Id, an X-Session-ID header, the OAuth client id and an
-        # X-Client-Id header are caller_asserted; only the fingerprint pin is
-        # server_inferred.
+        # Mcp-Session-Id, an X-Session-ID header and an X-Client-Id header are
+        # caller_asserted; an OAuth client id, the IP/UA fingerprint and an
+        # onboard pin are server_inferred.
         # Only direct wrapper calls (tests) reach an injection. The nested
         # use_tool path (tool_registration._invoke_mcp_nested_tool) enters the
         # target through get_tool_wrapper, not this wrapper, and injects

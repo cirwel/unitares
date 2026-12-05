@@ -69,11 +69,12 @@ logs-err: ## Tail launchd server error logs
 
 # ── Documentation ────────────────────────────────────────
 
-docs: ## Regenerate the generated docs (tool reference, tool edge index, flag and port catalogs)
+docs: ## Regenerate the generated docs (tool reference, tool edge index, flag, port and stop-path catalogs)
 	@python3 scripts/diagnostics/generate_tool_docs.py
 	@python3 scripts/dev/tool_edge_index.py
 	@python3 scripts/dev/flag_catalog.py
 	@python3 scripts/dev/ports_catalog.py
+	@python3 scripts/dev/stop_paths_catalog.py
 
 validate: ## Run CI validation checks locally
 	@python3 scripts/dev/check_ci_python_version_sync.py

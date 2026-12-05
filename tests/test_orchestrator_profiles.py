@@ -42,7 +42,8 @@ def placeholder_document():
         reviewer={"fixed": fixed, "secrets": secrets, "clis": clis,
                   "max_runtime_ms": rc.reviewer_max_runtime_ms(settings)},
         build={"roots": ["/srv/builds"], "brief": "/srv/build-brief.md",
-               "read_roots": ["/srv/docs"], "mcp_config": None})
+               "read_roots": ["/srv/docs"], "mcp_config": None},
+        adopt={"state_dir": "/srv/state/pr-adopt"})
 
 
 def test_fixture_is_the_generator_output_for_placeholder_paths():
@@ -315,7 +316,7 @@ def test_reviewer_profile_takes_only_a_session_id():
     assert "UNITARES_DIALECTIC_REVIEWER_HOSTS_ERROR" in fixed
     assert not any(name.startswith("DIALECTIC_THESIS") for name in fixed)
     assert profile["lineage"] == "none"
-    assert "lease" not in profile  # best-effort presence, as the raw spawn
+    assert profile["lease"] is False  # reviewer manages its own attested presence lease via gov-mcp
     assert profile["args"] == ["-s", "-m", "agents.dialectic_reviewer"]
 
 
@@ -615,3 +616,137 @@ def test_a_build_root_holding_the_home_directory_is_refused(tmp_path, root):
     brief.write_text("build\n")
     with pytest.raises(SystemExit, match="home directory"):
         _build_main(tmp_path, "--build-root", root, "--build-brief", str(brief))
+
+
+# ---------- the PR adoption lane ----------
+
+ADOPT = {"state_dir": "/srv/state/pr-adopt"}
+
+
+def _adopt(**overrides):
+    return gen.build_profiles(repo_root="/r", python="/p", user="u", claude_cli="/a",
+                              codex_cli="/c", antigravity_cli="/g",
+                              adopt={**ADOPT, **overrides})["profiles"]
+
+
+def test_the_adopt_lane_is_one_codex_profile_and_never_a_claude_or_agy_one():
+    # agy needs the login keychain and network access, which put the
+    # operator's GitHub credential in reach of a run; there is no lane for it.
+    profiles = _adopt()
+    assert [name for name in profiles if name.startswith("adopt.")] == ["adopt.codex"]
+    assert list(gen.ADOPT_BACKENDS) == ["codex"]
+    no_codex = gen.build_profiles(repo_root="/r", python="/p", user="u", claude_cli="/a",
+                                  antigravity_cli="/g", adopt=ADOPT)["profiles"]
+    assert not any(name.startswith("adopt.") for name in no_codex)
+    without = gen.build_profiles(repo_root="/r", python="/p", user="u", claude_cli="/a",
+                                 codex_cli="/c", antigravity_cli="/g")["profiles"]
+    assert not any(name.startswith("adopt.") for name in without)
+
+
+def test_the_adopt_lane_caps_are_one_at_a_time_four_an_hour_thirty_minutes():
+    profile = _adopt()["adopt.codex"]
+    assert profile["max_concurrent"] == 1
+    assert profile["max_per_hour"] == 4
+    assert profile["max_runtime_ms"] == 1_800_000
+    assert profile["lineage"] == "none" and profile["lease"] is False
+    assert profile["args"] == ["-I", "/r/src/mcp_handlers/support/adopt_lane_client.py"]
+
+
+def test_the_adopt_lane_fixes_everything_but_three_required_variables():
+    profile = _adopt()["adopt.codex"]
+    assert profile["env"]["set"] == {
+        "ADOPT_BACKEND": "codex", "ADOPT_CLI": "/c", "ADOPT_STATE_DIR": "/srv/state/pr-adopt",
+        "ADOPT_BRIEF": "/r/docs/operations/adopt-lane-brief.md", "USER": "u"}
+    assert "secrets" not in profile["env"]
+    assert profile["env"]["inherit"] == ["HOME", "PATH", "LANG", "TMPDIR", "CODEX_HOME"]
+    assert sorted(profile["vars"]) == ["ADOPT_BASE_REF", "ADOPT_BLOCKER", "ADOPT_RUN_DIR"]
+    for spec in profile["vars"].values():
+        assert spec["required"] is True and spec["pattern"]
+
+
+def _accepts(name, value, **overrides):
+    import re
+    pattern = _adopt(**overrides)["adopt.codex"]["vars"][name]["pattern"]
+    # As the orchestrator anchors it (profiles/schema.ex compile_pattern).
+    return re.search(r"\A(?:" + pattern + r")\Z", value) is not None
+
+
+@pytest.mark.parametrize("name, value", [
+    ("ADOPT_RUN_DIR", "/srv/state/pr-adopt/runs/20261204T100000Z-3491"),
+    ("ADOPT_RUN_DIR", "/srv/state/pr-adopt/runs/run_a.b-7"),
+    ("ADOPT_BASE_REF", "origin/master"),
+    ("ADOPT_BASE_REF", "origin/release/4.1"),
+    ("ADOPT_BLOCKER", "conflict"), ("ADOPT_BLOCKER", "behind"),
+    ("ADOPT_BLOCKER", "failing_check"),
+])
+def test_adopt_variables_accepted(name, value):
+    assert _accepts(name, value)
+
+
+@pytest.mark.parametrize("name, value", [
+    ("ADOPT_RUN_DIR", "/srv/state/pr-adopt/runs/"),
+    ("ADOPT_RUN_DIR", "/srv/state/pr-adopt/runs/a/"),
+    ("ADOPT_RUN_DIR", "/srv/state/pr-adopt/runs/a/repo"),
+    ("ADOPT_RUN_DIR", "/srv/state/pr-adopt/runs/a b"),
+    ("ADOPT_RUN_DIR", "/srv/state/pr-adopt/runs/a\n"),
+    ("ADOPT_RUN_DIR", "/srv/state/pr-adopt/mirrors/o/r.git"),
+    ("ADOPT_RUN_DIR", "/srv/state/pr-adoptx/runs/a"),
+    ("ADOPT_RUN_DIR", "/srv/state/pr-adopt/runs/a#b"),
+    ("ADOPT_RUN_DIR", "/etc"),
+    ("ADOPT_BASE_REF", "master"), ("ADOPT_BASE_REF", "origin/"),
+    ("ADOPT_BASE_REF", "upstream/master"), ("ADOPT_BASE_REF", "origin/a b"),
+    ("ADOPT_BASE_REF", "origin/x;y"), ("ADOPT_BASE_REF", "--force"),
+    ("ADOPT_BASE_REF", "origin/x\n"),
+    ("ADOPT_BLOCKER", "stale"), ("ADOPT_BLOCKER", "behind "), ("ADOPT_BLOCKER", ""),
+    ("ADOPT_BLOCKER", "conflict|behind"), ("ADOPT_BLOCKER", "xbehind"),
+    ("ADOPT_BLOCKER", "also rewrite the tests"),
+])
+def test_adopt_variables_refused(name, value):
+    assert not _accepts(name, value)
+
+
+def test_an_adopt_state_dir_with_pattern_characters_is_matched_literally():
+    odd = {"state_dir": "/srv/st[a]te+(x)"}
+    assert _accepts("ADOPT_RUN_DIR", "/srv/st[a]te+(x)/runs/r", **odd)
+    assert not _accepts("ADOPT_RUN_DIR", "/srv/state+(x)/runs/r", **odd)
+
+
+def test_adopt_inputs_are_recorded_and_replayed(tmp_path, capsys):
+    cli = tmp_path / "bin" / "codex"
+    cli.parent.mkdir()
+    cli.write_text("#!/bin/sh\n")
+    cli.chmod(0o700)
+    (tmp_path / "server.env").write_text(f"UNITARES_CODEX_CLI={cli}\n")
+    state = tmp_path / "state" / "pr-adopt"  # the broker creates it later
+    out = tmp_path / "out" / "profiles.json"
+    args = ["--out", str(out), "--repo-root", str(REPO_ROOT), "--python", sys.executable,
+            "--env-file", str(tmp_path / "server.env")]
+    assert gen.main([*args, "--adopt-state-dir", str(state)]) == 0
+    profiles = json.loads(out.read_text())["profiles"]
+    assert "adopt.agy" not in profiles
+    profile = profiles["adopt.codex"]
+    fixed = profile["env"]["set"]
+    assert fixed["ADOPT_STATE_DIR"] == os.path.realpath(state) and "ADOPT_ROOT" not in fixed
+    assert fixed["ADOPT_BRIEF"] == str(REPO_ROOT / "docs" / "operations" / "adopt-lane-brief.md")
+    assert Path(fixed["ADOPT_BRIEF"]).is_file() and Path(profile["args"][1]).is_file()
+    assert (profile["max_concurrent"], profile["max_per_hour"],
+            profile["max_runtime_ms"]) == (1, 4, 1_800_000)
+    inputs_path = Path(f"{out}{gen.INPUTS_SUFFIX}")
+    inputs = json.loads(inputs_path.read_text())
+    assert inputs["adopt_state_dir"] == str(state) and "adopt_root" not in inputs
+    assert gen.main(["--replay", str(inputs_path), "--check"]) == 0
+    assert "current" in capsys.readouterr().out
+    # Without the setting the lane goes, and the record says nothing of it.
+    assert gen.main(args) == 0
+    assert not any(n.startswith("adopt.") for n in json.loads(out.read_text())["profiles"])
+    assert "adopt_state_dir" not in json.loads(inputs_path.read_text())
+
+
+def test_an_unusable_adopt_state_dir_is_an_error(tmp_path):
+    out = tmp_path / "out" / "profiles.json"
+    args = ["--out", str(out), "--repo-root", str(REPO_ROOT), "--python", sys.executable]
+    with pytest.raises(SystemExit, match="absolute"):
+        gen.main([*args, "--adopt-state-dir", "relative/state"])
+    with pytest.raises(SystemExit, match="home directory"):
+        gen.main([*args, "--adopt-state-dir", os.path.expanduser("~")])
+    assert not out.exists()

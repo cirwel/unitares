@@ -587,7 +587,7 @@ def test_conflicting_is_skipped_to_the_next(tmp_path: Path) -> None:
 def test_a_run_waiting_for_approval_is_skipped_not_rerun(tmp_path: Path) -> None:
     calls, out = _run(tmp_path, [_pr(1, state="BLOCKED", checks=[_check("test", "ACTION_REQUIRED")])])
     assert calls == []
-    assert "ACTION_REQUIRED" in out
+    assert "#1 requires action on test (ACTION_REQUIRED); skipped" in out
 
 
 def test_pending_checks_do_not_block_arming(tmp_path: Path) -> None:
@@ -872,12 +872,19 @@ def test_a_hand_armed_conflicting_pr_is_disarmed(tmp_path: Path) -> None:
     assert calls == ["pr merge 3 -R o/r --disable-auto", _arm(4)]
 
 
-def test_an_approved_armed_pr_parked_for_approval_is_disarmed(tmp_path: Path) -> None:
-    calls, _ = _run(
-        tmp_path, [_pr(3, armed_min_ago=20, state="BLOCKED", checks=[_check("review", "ACTION_REQUIRED")]), _pr(4)],
-        arms={3: 20},
+@pytest.mark.parametrize(("parked_check", "reason"), [
+    ("review", "review=ACTION_REQUIRED is not passing"),
+    ("deploy-approval", "requires action on deploy-approval (ACTION_REQUIRED)"),
+])
+def test_an_armed_pr_with_an_action_required_check_is_disarmed(tmp_path: Path, parked_check: str, reason: str) -> None:
+    pr = _pr(3, armed_min_ago=20, state="BLOCKED",
+             checks=[_check("test"), _check(parked_check, "ACTION_REQUIRED")],
+             review=None if parked_check == "review" else "SUCCESS")
+    calls, out = _run(
+        tmp_path, [pr, _pr(4)], arms={3: 20},
     )
     assert calls == ["pr merge 3 -R o/r --disable-auto", _arm(4)]
+    assert reason in out
 
 
 def test_a_stalled_dependabot_holder_emits_attention_and_releases_the_slot(tmp_path: Path) -> None:
@@ -1248,7 +1255,7 @@ def test_review_action_required_still_holds_by_default(tmp_path: Path) -> None:
     calls, out = _run(tmp_path, [pr, _pr(2)], timelines={1: _timeline(12), 2: _timeline(8)},
                       PR_QUEUE_REQUIRED_CHECKS="")
     assert _arm(1) not in calls and calls[-1] == _arm(2)
-    assert "ACTION_REQUIRED" in out
+    assert "#1 requires action on review (ACTION_REQUIRED); skipped" in out
 
 
 @pytest.mark.parametrize("case", ["fork", "operator-only", "manifest-missing", "behind", "armed-behind"])
@@ -1322,6 +1329,75 @@ def test_a_behind_head_of_queue_is_updated_unarmed_and_keeps_its_place(tmp_path:
 def test_failed_on_a_behind_head_is_updated_for_a_fresh_run(tmp_path: Path) -> None:
     calls, _ = _run(tmp_path, [_pr(9, state="BEHIND", checks=[_check("test", "FAILURE")])])
     assert calls == ["pr update-branch 9 -R o/r"]
+
+
+def test_retried_failed_on_a_behind_head_stays_skipped_so_later_prs_proceed(tmp_path: Path) -> None:
+    # Regression (#3421/#3423/#3438/#3442/#3449/#3463): once a PR already spent
+    # merge-retried and still fails, subsequent master merges move it back to
+    # BEHIND; keep skipping it instead of churning update-branch on every merge.
+    calls, out = _run(
+        tmp_path,
+        [
+            _pr(9, state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("smoke", "FAILURE")]),
+            _pr(10, state="CLEAN", head="bbb"),
+        ],
+        timelines={9: _timeline(12), 10: _timeline(8)},
+    )
+    assert calls == [_arm(10, "bbb")]
+    assert "#9: 1 check(s) still failing after one retry; skipped until merge-retried is removed" in out
+
+
+def test_retried_behind_head_whose_checks_passed_still_updates(tmp_path: Path) -> None:
+    calls, _ = _run(
+        tmp_path,
+        [_pr(9, state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("smoke", "SUCCESS")])],
+    )
+    assert calls == [f"pr edit 9 -R o/r --remove-label {RETRIED}", "pr update-branch 9 -R o/r"]
+
+
+def test_head_change_after_retried_head_clears_stale_marker_and_recovers(tmp_path: Path) -> None:
+    tl = _timeline(10, 20)
+    compares = {"aaa": CHANGE_A, "bbb": CHANGE_A_REBASED}
+    # Tick 1: head aaa fails and gets retried (records aaa in .retried).
+    calls1, _ = _run(
+        tmp_path,
+        [_pr(9, head="aaa", state="BLOCKED", checks=[_check("smoke", "FAILURE", run=77)])],
+        timelines={9: tl},
+        compares=compares,
+    )
+    assert calls1 == [f"pr edit 9 -R o/r --add-label {RETRIED}", "run rerun 77 --failed -R o/r"]
+
+    # Tick 2: PR moved cleanly to head bbb while merge-retried stayed on it; bbb fails while BEHIND.
+    # Because merge-retried belonged to aaa, the queue clears the stale marker and updates bbb.
+    calls2, _ = _run(
+        tmp_path,
+        [_pr(9, head="bbb", state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("smoke", "FAILURE", run=88)])],
+        timelines={9: tl},
+        compares=compares,
+    )
+    assert calls2 == [f"pr edit 9 -R o/r --remove-label {RETRIED}", "pr update-branch 9 -R o/r"]
+
+
+def test_preexisting_retried_label_records_head_and_clears_on_advance(tmp_path: Path) -> None:
+    tl = _timeline(10, 20)
+    compares = {"aaa": CHANGE_A, "bbb": CHANGE_A_REBASED}
+    # Tick 1: pre-existing merge-retried on aaa is skipped and records aaa.
+    calls1, _ = _run(
+        tmp_path,
+        [_pr(9, head="aaa", state="BLOCKED", labels=(LABEL, RETRIED), checks=[_check("smoke", "FAILURE", run=77)])],
+        timelines={9: tl},
+        compares=compares,
+    )
+    assert calls1 == []
+
+    # Tick 2: advancing cleanly to head bbb clears the recorded stale marker and updates bbb.
+    calls2, _ = _run(
+        tmp_path,
+        [_pr(9, head="bbb", state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("smoke", "FAILURE", run=88)])],
+        timelines={9: tl},
+        compares=compares,
+    )
+    assert calls2 == [f"pr edit 9 -R o/r --remove-label {RETRIED}", "pr update-branch 9 -R o/r"]
 
 
 def test_a_failed_update_is_retried_next_tick(tmp_path: Path) -> None:
@@ -1435,14 +1511,14 @@ def test_a_governance_sensitive_pr_is_never_armed(tmp_path: Path) -> None:
                       timelines={1: _timeline(12), 2: _timeline(8)}, PR_QUEUE_NOTIFY="1")
     assert _arm(1) not in calls and calls[-1] == _arm(2)
     notices = _notices(calls)
-    assert len(notices) == 1 and "operator merges it by hand" in notices[0]
+    assert len(notices) == 1 and AGENT_LANDS in notices[0]
 
 
 def test_a_script_armed_pr_that_becomes_governance_sensitive_is_disarmed(tmp_path: Path) -> None:
     pr = _pr(3, labels=(LABEL, "governance-sensitive"), armed_min_ago=20)
     calls, out = _run(tmp_path, [pr, _pr(4)], arms={3: 20})
     assert calls == ["pr merge 3 -R o/r --disable-auto", _arm(4)]
-    assert "only the operator merges" in out
+    assert AGENT_LANDS in out
 
 
 def test_operator_only_labels_are_configurable(tmp_path: Path) -> None:
@@ -2515,15 +2591,20 @@ def test_a_declared_draft_missing_a_review_family_gets_its_review_requested(tmp_
         assert calls == [], labels
 
 
-# --- delegated landing of governance-sensitive PRs (operator ruling, 2026-11-16) -------
-# The queue may land a sensitive PR after two-family review, an `Expected
-# effect:` line in the body, and 24 hours under the approval label.
+# --- delegated landing of governance-sensitive PRs (operator rulings, 2026-11-16/29) ---
+# The queue may land a sensitive PR after two-family review.
+# The 2026-11-16 `Expected effect:` line and 24-hour veto window were dropped
+# on 2026-11-29; PR_QUEUE_REQUIRE_EFFECT and PR_QUEUE_VETO_WINDOW_MIN restore
+# them, and the tests of those rules set them.
 
 
 EFFECT = "Expected effect: pause rate unchanged; guide verdicts rise slightly near the risk line."
 SENSITIVE = _files(("config/governance_config.py", "modified", "b1",
                     "@@ -1 +1 @@\n-RISK_APPROVE_THRESHOLD = 0.3\n+RISK_APPROVE_THRESHOLD = 0.4"))
 DAY = 24 * 60
+WINDOW = {"PR_QUEUE_VETO_WINDOW_MIN": str(DAY)}
+EFFECT_RULE = {"PR_QUEUE_REQUIRE_EFFECT": "1"}
+AGENT_LANDS = "an agent lands it directly once CI is green and two model families"
 RESERVED = (
     "scripts/dev/governance_sensitivity_manifest.tsv",
     "scripts/dev/check_governance_sensitivity.sh",
@@ -2555,7 +2636,7 @@ def _delegable(tmp_path: Path, n: int = 1, *, labelled_min_ago: float = DAY + 60
 def test_an_effect_that_merely_starts_like_a_placeholder_is_accepted(tmp_path: Path, body: str) -> None:
     pr, timeline = _delegable(tmp_path, body=body)
     calls, _ = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
-                    PR_QUEUE_REQUIRED_CHECKS="")
+                    PR_QUEUE_REQUIRED_CHECKS="", **EFFECT_RULE)
     assert calls == [_arm(1, "aaa")]
 
 
@@ -2568,21 +2649,69 @@ def test_an_effect_that_merely_starts_like_a_placeholder_is_accepted(tmp_path: P
 def test_a_placeholder_followed_by_more_words_is_still_a_placeholder(tmp_path: Path, body: str) -> None:
     pr, timeline = _delegable(tmp_path, body=body)
     calls, out = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
-                      PR_QUEUE_REQUIRED_CHECKS="")
+                      PR_QUEUE_REQUIRED_CHECKS="", **EFFECT_RULE)
     assert calls == [] and "its body has no Expected effect: line" in out
 
 
 def test_a_sensitive_pr_is_armed_after_the_veto_window(tmp_path: Path) -> None:
     pr, timeline = _delegable(tmp_path)
     calls, _ = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
+                    PR_QUEUE_REQUIRED_CHECKS="", **WINDOW, **EFFECT_RULE)
+    assert calls == [_arm(1, "aaa")]
+
+
+@pytest.mark.parametrize("window", [None, "0"])
+def test_by_default_a_sensitive_pr_is_armed_without_a_veto_window(tmp_path: Path, window: str | None) -> None:
+    # Operator ruling 2026-11-29: agents land these after green CI and
+    # two-family review. Labelled five minutes ago, it arms on this tick.
+    pr, timeline = _delegable(tmp_path, labelled_min_ago=5)
+    env = {} if window is None else {"PR_QUEUE_VETO_WINDOW_MIN": window}
+    calls, out = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
+                      PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_NOTIFY="1", **env)
+    assert calls == [_arm(1, "aaa")]
+    assert "veto window" not in out
+
+
+def test_a_window_notice_without_an_effect_line_names_no_effect(tmp_path: Path) -> None:
+    pr, timeline = _delegable(tmp_path, labelled_min_ago=60, body="No effect line here.")
+    calls, _ = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
+                    PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_NOTIFY="1", **WINDOW)
+    notices = _notices(calls)
+    assert len(notices) == 1 and "veto window open" in notices[0]
+    assert "Stated effect" not in notices[0]
+
+
+def test_by_default_a_sensitive_pr_needs_no_effect_line(tmp_path: Path) -> None:
+    pr, timeline = _delegable(tmp_path, labelled_min_ago=5, body="No effect line here.")
+    calls, _ = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
                     PR_QUEUE_REQUIRED_CHECKS="")
     assert calls == [_arm(1, "aaa")]
+    calls, out = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
+                      PR_QUEUE_REQUIRED_CHECKS="", **EFFECT_RULE)
+    assert calls == [] and "its body has no Expected effect: line" in out
+
+
+@pytest.mark.parametrize("value", ["2", "yes"])
+def test_a_malformed_effect_rule_fails_the_tick_without_acting(tmp_path: Path, value: str) -> None:
+    pr, timeline = _delegable(tmp_path)
+    calls, out = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
+                      PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_REQUIRE_EFFECT=value, expect_rc=1)
+    assert calls == [] and "PR_QUEUE_REQUIRE_EFFECT must be 0 or 1" in out
+
+
+@pytest.mark.parametrize("window", ["1d", "-5", "1.5", "1000000", "999999999999999999999999", "060", "01440"])
+def test_a_malformed_veto_window_fails_the_tick_without_acting(tmp_path: Path, window: str) -> None:
+    pr, timeline = _delegable(tmp_path)
+    calls, out = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
+                      PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_VETO_WINDOW_MIN=window, expect_rc=1)
+    assert calls == []
+    assert "PR_QUEUE_VETO_WINDOW_MIN must be a whole number of minutes" in out
 
 
 def test_a_sensitive_pr_is_not_armed_inside_the_veto_window(tmp_path: Path) -> None:
     pr, timeline = _delegable(tmp_path, labelled_min_ago=DAY - 30)
     calls, out = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
-                      PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_NOTIFY="1")
+                      PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_NOTIFY="1", **WINDOW)
     notices = _notices(calls)
     assert calls == notices and len(notices) == 1
     assert "veto window open" in notices[0] and f"Removing `{LABEL}`" in notices[0]
@@ -2597,7 +2726,7 @@ def test_a_renewed_label_restarts_the_veto_window(tmp_path: Path) -> None:
     pr, timeline = _delegable(tmp_path, labelled_min_ago=60)
     timeline.insert(0, {"event": "labeled", "label": {"name": LABEL}, "created_at": _iso(2 * DAY)})
     calls, out = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
-                      PR_QUEUE_REQUIRED_CHECKS="")
+                      PR_QUEUE_REQUIRED_CHECKS="", **WINDOW)
     assert calls == []
     assert "its veto window is open until" in out
 
@@ -2605,7 +2734,7 @@ def test_a_renewed_label_restarts_the_veto_window(tmp_path: Path) -> None:
 def test_a_waiting_sensitive_pr_does_not_hold_the_slot(tmp_path: Path) -> None:
     pr, timeline = _delegable(tmp_path, labelled_min_ago=60)
     calls, _ = _run(tmp_path, [pr, _pr(2, head="bbb")], timelines={1: timeline, 2: _timeline(8)},
-                    compares={"aaa": SENSITIVE, "bbb": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="")
+                    compares={"aaa": SENSITIVE, "bbb": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="", **WINDOW)
     assert calls == [_arm(2, "bbb")]
 
 
@@ -2623,7 +2752,8 @@ def test_a_waiting_sensitive_pr_does_not_hold_the_slot(tmp_path: Path) -> None:
 def test_a_sensitive_pr_without_a_stated_effect_is_not_armed(tmp_path: Path, body: str) -> None:
     pr, timeline = _delegable(tmp_path, body=body)
     calls, out = _run(tmp_path, [pr, _pr(2, head="bbb")], timelines={1: timeline, 2: _timeline(8)},
-                      compares={"aaa": SENSITIVE, "bbb": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_NOTIFY="1")
+                      compares={"aaa": SENSITIVE, "bbb": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_NOTIFY="1",
+                      **EFFECT_RULE)
     notices = _notices(calls)
     assert len(notices) == 1 and "no `Expected effect:` line" in notices[0]
     assert [c for c in calls if c not in notices] == [_arm(2, "bbb")]
@@ -2651,7 +2781,7 @@ def test_a_sensitive_diff_outside_two_family_review_stays_hand_merge(tmp_path: P
     calls, out = _run(tmp_path, [pr, _pr(2, head="bbb")], timelines={1: timeline, 2: _timeline(8)},
                       compares={"aaa": SENSITIVE, "bbb": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_NOTIFY="1")
     notices = _notices(calls)
-    assert len(notices) == 1 and "two-family review" in notices[0] and "by hand" in notices[0]
+    assert len(notices) == 1 and "two-family review" in notices[0] and AGENT_LANDS in notices[0]
     assert [c for c in calls if c not in notices] == [_arm(2, "bbb")]
     assert "outside two-family review" in out
 
@@ -2678,9 +2808,9 @@ def test_the_manifest_its_checker_and_its_workflow_stay_hand_merge(tmp_path: Pat
     calls, out = _run(tmp_path, [pr, _pr(2, head="bbb")], timelines={1: timeline, 2: _timeline(8)},
                       compares={"aaa": diff, "bbb": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_NOTIFY="1")
     notices = _notices(calls)
-    assert len(notices) == 1 and "hand-merge only" in notices[0] and path in notices[0]
+    assert len(notices) == 1 and "never arms" in notices[0] and AGENT_LANDS in notices[0] and path in notices[0]
     assert [c for c in calls if c not in notices] == [_arm(2, "bbb")]
-    assert f"#1 touches {path}, which stays hand-merge only" in out
+    assert f"#1 touches {path}, which the queue never arms" in out
 
 
 def test_a_rename_out_of_a_hand_merge_file_still_counts(tmp_path: Path) -> None:
@@ -2689,7 +2819,7 @@ def test_a_rename_out_of_a_hand_merge_file_still_counts(tmp_path: Path) -> None:
                         "status": "renamed", "sha": "b3", "patch": "@@ -1 +1 @@\n-a\n+b"}]}
     calls, out = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": moved}, PR_QUEUE_REQUIRED_CHECKS="")
     assert calls == []
-    assert "hand-merge only" in out
+    assert "which the queue never arms" in out
 
 
 @pytest.mark.parametrize("broken", ["manifest", "diff", "truncated", "no-patch", "timeline"])
@@ -2744,7 +2874,8 @@ def test_the_label_alone_makes_a_pr_wait_out_the_window(tmp_path: Path) -> None:
         d.mkdir()
         pr, timeline = _delegable(d, labelled_min_ago=age, labels=(LABEL, "governance-sensitive"), policy=False)
         _review_policy(d, "docs/*")
-        calls, _ = _run(d, [pr], timelines={1: timeline}, compares={"aaa": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="")
+        calls, _ = _run(d, [pr], timelines={1: timeline}, compares={"aaa": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="",
+                        **WINDOW)
         assert calls == expected, sub
 
 
@@ -2847,7 +2978,7 @@ def test_a_review_that_passed_on_a_waiver_is_not_two_families(tmp_path: Path, ti
     calls, out = _run(tmp_path, [pr, _pr(2, head="bbb")], timelines={1: timeline, 2: _timeline(8)},
                       compares={"aaa": SENSITIVE, "bbb": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="")
     assert calls == [_arm(2, "bbb")]
-    assert why in out and "the operator merges it by hand" in out
+    assert why in out and "waiting for two reviewing families" in out
 
 
 WAIVED = "second family waived by the operator (2 changed line(s) on config/governance_config.py; have: openai): tiny"
@@ -2907,7 +3038,7 @@ def test_review_runs_are_read_for_this_pr_not_for_its_head(tmp_path: Path, runs,
     if why:
         assert why in out
     if why and "MISSING" in why:
-        assert "the operator merges it by hand" not in out
+        assert "waiting for two reviewing families" not in out
 
 
 def test_unreadable_review_runs_leave_the_rollup_as_reported(tmp_path: Path) -> None:
@@ -2951,7 +3082,7 @@ def test_an_effect_line_removed_since_the_snapshot_stops_the_arm(tmp_path: Path)
     (tmp_path / "gh").mkdir()
     (tmp_path / "gh" / "prs_live.json").write_text(json.dumps([{**pr, "body": "No stated effect any more."}]))
     calls, out = _run(tmp_path, [pr], timelines={1: timeline}, compares={"aaa": SENSITIVE},
-                      PR_QUEUE_REQUIRED_CHECKS="")
+                      PR_QUEUE_REQUIRED_CHECKS="", **EFFECT_RULE)
     assert calls == []
     assert "#1 lost its Expected effect: line since this tick began; not armed" in out
 
@@ -2976,8 +3107,10 @@ def test_a_delegated_arm_that_loses_a_condition_is_disarmed(tmp_path: Path, lost
         kw["review"] = "NEUTRAL"
     elif lost == "effect":
         kw["body"] = "The effect line was edited away."
+        run_kw.update(EFFECT_RULE)
     elif lost == "window":
         kw["labelled_min_ago"] = 60  # re-labelled since it was armed
+        run_kw.update(WINDOW)
     elif lost == "timeline":
         run_kw["timeline_fails"] = (3,)
     else:
@@ -3049,3 +3182,231 @@ def test_queued_unreviewed_pr_respects_no_auto_review_and_requests_once(tmp_path
     pr_other_ar = _pr(1, head="aaa", checks=[_check("test"), _check("deploy-approval", "ACTION_REQUIRED", run=5)])
     calls, _ = _run(tmp_path, [pr_other_ar], compares={"aaa": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="")
     assert calls == []
+
+
+def _read_obs(path: Path) -> tuple[dict, list[dict]]:
+    records = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    ticks = [r for r in records if r.get("schema") == "unitares.pr_queue_tick.v1"]
+    obs = [r for r in records if r.get("schema") == "unitares.pr_queue_observation.v1"]
+    assert len(ticks) == 1
+    return ticks[0], obs
+
+
+def test_observations_emitted_with_author_and_substantive_adoption_clock(tmp_path: Path) -> None:
+    _review_policy(tmp_path, "src/identity/*")
+    obs_file = tmp_path / "obs.jsonl"
+    author_uuid = "11111111-2222-3333-4444-555555555555"
+    body = (
+        "Summary\n\n"
+        "```\nModel: fake-quoted-model\nUNITARES agent: 99999999-9999-9999-9999-999999999999\n```\n\n"
+        "---\nModel: claude-opus-5-5\nUNITARES agent: 11111111-2222-3333-4444-555555555555\n"
+    )
+    # PR #1: approved-to-merge, conflicting, last substantive activity 15h ago,
+    # with recent babysitter comment + merge-retried label chatter 10m ago
+    # (must NOT reset the 12h adoption clock). Touches second_family_paths.
+    pr_old = _pr(1, head="aaa", mergeable="CONFLICTING", body=body)
+    pr_old["headRefName"] = "claude/auth-fix"
+    old_ts = _iso(15 * 60)
+    old_timeline = [
+        {"event": "committed", "committer": {"name": "a", "date": _iso(16 * 60)}, "message": "work"},
+        {"event": "labeled", "label": {"name": LABEL}, "created_at": old_ts},
+        {
+            "event": "commented",
+            "created_at": _iso(10),
+            "body": "<!-- pr-queue-notice conflicting aaa -->\n**Merge queue:** skipped",
+        },
+        {"event": "labeled", "label": {"name": RETRIED}, "created_at": _iso(5)},
+        {"event": "labeled", "label": {"name": "review-requested"}, "created_at": _iso(3)},
+    ]
+    # PR #2: approved-to-merge, conflicting, recent human/agent comment 30m ago
+    # -> NOT adoptable yet (needs_owner).
+    pr_recent = _pr(2, head="bbb", mergeable="CONFLICTING", body="---\nModel: gpt-6-astra\n")
+    pr_recent["headRefName"] = "codex/recent-fix"
+    recent_timeline = [
+        {"event": "committed", "committer": {"name": "a", "date": _iso(16 * 60)}, "message": "work"},
+        {"event": "labeled", "label": {"name": LABEL}, "created_at": old_ts},
+        {"event": "commented", "created_at": _iso(30), "body": "Working on the conflict now"},
+    ]
+    # Pre-pin both labels so step 2 accepts the 15h-old labels.
+    state_file = tmp_path / "approvals"
+    state_file.write_text(f"1 aaa {old_ts} fpaaa\n2 bbb {old_ts} fpbbb\n")
+
+    _run(
+        tmp_path,
+        [pr_old, pr_recent],
+        timelines={1: old_timeline, 2: recent_timeline},
+        compares={"aaa": AUTH, "bbb": PLAIN},
+        PR_QUEUE_STATE_FILE=str(state_file),
+        PR_QUEUE_OBSERVATIONS_FILE=str(obs_file),
+        PR_QUEUE_NOTIFY="0",
+    )
+    tick, obs = _read_obs(obs_file)
+    assert tick["queue_walked"] is True
+    assert set(tick["open_prs"]) == {1, 2}
+    assert set(tick["evaluated_prs"]) == {1, 2}
+    by_pr = {o["pr_number"]: o for o in obs}
+
+    o1 = by_pr[1]
+    assert o1["category"] == "adoptable"
+    assert o1["adoptable_candidate"] is True
+    assert o1["reason_key"] == "conflicting"
+    assert o1["head_ref"] == "claude/auth-fix"
+    assert o1["author_agent_uuid"] == author_uuid
+    assert o1["author_model"] == "claude-opus-5-5"
+    assert o1["author_family"] == "anthropic"
+    assert o1["second_family_path"] == "src/identity/deep/tokens.py"
+    assert o1["last_substantive_activity_at"] == old_ts
+
+    o2 = by_pr[2]
+    assert o2["category"] == "needs_owner"
+    assert o2["adoptable_candidate"] is False
+    assert o2["author_family"] == "openai"
+    assert o2["second_family_path"] is None
+
+
+def test_declared_draft_blockers_are_needs_owner_never_adoptable(tmp_path: Path) -> None:
+    obs_file = tmp_path / "obs.jsonl"
+    old_ts = _iso(24 * 60)
+    pr = _declared(
+        10,
+        head="aaa",
+        mergeable="CONFLICTING",
+        body="Classification: fix\n\n---\nModel: gemini-4-neon\n",
+    )
+    pr["headRefName"] = "gemini/draft-fix"
+    state_file = tmp_path / "approvals"
+    (tmp_path / "approvals.declared").write_text(f"10 aaa {old_ts} fpaaa\n")
+    _run(
+        tmp_path,
+        [pr],
+        timelines={10: [{"event": "labeled", "label": {"name": "ready-when-validated"}, "created_at": old_ts}]},
+        compares={"aaa": PLAIN},
+        PR_QUEUE_STATE_FILE=str(state_file),
+        PR_QUEUE_OBSERVATIONS_FILE=str(obs_file),
+        PR_QUEUE_NOTIFY="0",
+    )
+    tick, obs = _read_obs(obs_file)
+    assert 10 in tick["evaluated_prs"]
+    assert len(obs) == 1
+    assert obs[0]["stage"] == "declared"
+    assert obs[0]["category"] == "needs_owner"
+    assert obs[0]["adoptable_candidate"] is False
+    assert obs[0]["reason_key"] == "declared-conflicting"
+    assert obs[0]["author_family"] == "google"
+
+
+def test_opaque_block_emits_automation_broken_and_preserves_exit_2(tmp_path: Path) -> None:
+    obs_file = tmp_path / "obs.jsonl"
+    pr = _pr(7, head="aaa", armed_min_ago=120, state="BLOCKED", checks=[_check("test")])
+    calls, _out = _run(
+        tmp_path,
+        [pr],
+        arms={7: 120},
+        compares={"aaa": PLAIN},
+        PR_QUEUE_OBSERVATIONS_FILE=str(obs_file),
+        PR_QUEUE_NOTIFY="0",
+        expect_rc=2,
+    )
+    assert "pr merge 7 -R o/r --disable-auto" in calls
+    tick, obs = _read_obs(obs_file)
+    assert 7 in tick["evaluated_prs"]
+    assert any(
+        o["pr_number"] == 7 and o["category"] == "automation_broken" and o["reason_key"] == "opaque-blocked"
+        for o in obs
+    )
+
+
+def test_observations_not_written_on_dry_run_or_unset(tmp_path: Path) -> None:
+    obs_file = tmp_path / "obs.jsonl"
+    pr = _pr(1, head="aaa", mergeable="CONFLICTING")
+    _run(
+        tmp_path,
+        [pr],
+        compares={"aaa": PLAIN},
+        PR_QUEUE_DRY_RUN="1",
+        PR_QUEUE_OBSERVATIONS_FILE=str(obs_file),
+        PR_QUEUE_NOTIFY="0",
+    )
+    assert not obs_file.exists()
+    # Unset PR_QUEUE_OBSERVATIONS_FILE leaves standalone runs unchanged and writes no sidecar.
+    calls, _ = _run(
+        tmp_path,
+        [pr],
+        compares={"aaa": PLAIN},
+        PR_QUEUE_OBSERVATIONS_FILE="",
+        PR_QUEUE_NOTIFY="0",
+    )
+    assert calls == []
+    assert not (tmp_path / "approvals.observations.jsonl").exists()
+
+
+def test_observations_maps_unreadable_compare_and_counts_owner_activity_events(tmp_path: Path) -> None:
+    _review_policy(tmp_path, "src/identity/*")
+    obs_file = tmp_path / "obs.jsonl"
+    old_ts = _iso(15 * 60)
+    state_file = tmp_path / "approvals"
+    state_file.write_text(f"1 aaa {old_ts} fpaaa\n2 bbb {old_ts} fpbbb\n3 ccc {old_ts} fpccc\n")
+
+    # PR #1: adoptable, but compare fails when checking second_family_path -> sentinel "unreadable".
+    pr_unreadable = _pr(1, head="aaa", mergeable="CONFLICTING")
+    # PR #2: owner removed merge-retried 10m ago -> substantive activity, NOT adoptable.
+    pr_unlabelled = _pr(2, head="bbb", mergeable="CONFLICTING")
+    # PR #3: owner force-pushed 15m ago -> substantive activity, NOT adoptable.
+    pr_force = _pr(3, head="ccc", mergeable="CONFLICTING")
+    # PR #4: comment created 16h ago but edited 10m ago -> substantive activity, NOT adoptable.
+    pr_edited_comment = _pr(4, head="ddd", mergeable="CONFLICTING")
+    # PR #5: unpinned (>15m old) with no-auto-merge hold -> MUST stay needs_owner, never adoptable!
+    pr_held_unpinned = _pr(5, head="eee", labels=(LABEL, "no-auto-merge"), mergeable="MERGEABLE")
+    state_file.write_text(
+        f"1 aaa {old_ts} fpaaa\n2 bbb {old_ts} fpbbb\n3 ccc {old_ts} fpccc\n4 ddd {old_ts} fpddd\n"
+    )
+
+    timelines = {
+        1: [
+            {"event": "committed", "committer": {"name": "a", "date": _iso(16 * 60)}, "message": "w"},
+            {"event": "labeled", "label": {"name": LABEL}, "created_at": old_ts},
+        ],
+        2: [
+            {"event": "committed", "committer": {"name": "a", "date": _iso(16 * 60)}, "message": "w"},
+            {"event": "labeled", "label": {"name": LABEL}, "created_at": old_ts},
+            {"event": "unlabeled", "label": {"name": RETRIED}, "created_at": _iso(10)},
+        ],
+        3: [
+            {"event": "committed", "committer": {"name": "a", "date": _iso(16 * 60)}, "message": "w"},
+            {"event": "labeled", "label": {"name": LABEL}, "created_at": old_ts},
+            {"event": "head_ref_force_pushed", "created_at": _iso(15)},
+        ],
+        4: [
+            {"event": "committed", "committer": {"name": "a", "date": _iso(16 * 60)}, "message": "w"},
+            {"event": "labeled", "label": {"name": LABEL}, "created_at": old_ts},
+            {"event": "commented", "created_at": _iso(16 * 60), "updated_at": _iso(10), "body": "updated status"},
+        ],
+        5: [
+            {"event": "committed", "committer": {"name": "a", "date": _iso(16 * 60)}, "message": "w"},
+            {"event": "labeled", "label": {"name": LABEL}, "created_at": old_ts},
+        ],
+    }
+    _run(
+        tmp_path,
+        [pr_unreadable, pr_unlabelled, pr_force, pr_edited_comment, pr_held_unpinned],
+        timelines=timelines,
+        compares={"aaa": None, "bbb": PLAIN, "ccc": PLAIN, "ddd": PLAIN, "eee": PLAIN},
+        PR_QUEUE_STATE_FILE=str(state_file),
+        PR_QUEUE_OBSERVATIONS_FILE=str(obs_file),
+        PR_QUEUE_SENSITIVITY_MANIFEST="",
+        PR_QUEUE_SENSITIVE_DELEGATED="0",
+        PR_QUEUE_NOTIFY="0",
+    )
+    _tick, obs = _read_obs(obs_file)
+    by_pr = {o["pr_number"]: o for o in obs}
+    assert by_pr[1]["category"] == "adoptable"
+    assert by_pr[1]["second_family_path"] == "unreadable"
+    assert by_pr[2]["category"] == "needs_owner"
+    assert by_pr[2]["adoptable_candidate"] is False
+    assert by_pr[3]["category"] == "needs_owner"
+    assert by_pr[3]["adoptable_candidate"] is False
+    assert by_pr[4]["category"] == "needs_owner"
+    assert by_pr[4]["adoptable_candidate"] is False
+    assert by_pr[5]["category"] == "needs_owner"
+    assert by_pr[5]["adoptable_candidate"] is False
+    assert by_pr[5]["reason_key"] == "unpinned"

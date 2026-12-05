@@ -1,0 +1,37 @@
+{
+  "schema": "unitares.skill_attestation.v1",
+  "skill": "unitares-governance",
+  "verified_at": "2026-12-02T14:22:10Z",
+  "verified_date": "2026-12-02",
+  "verifier": "gemini-4-hydrogen-high (6659606a-c4e6-4646-a0bc-435a4171f0de): re-verified skill attestations after master merge (#3424/#3484/#3480)",
+  "source_digests": {
+    "unitares/docs/EISV_COMPUTATION.md": "95d7d8a248ee2c31",
+    "unitares/skills/dialectic-reasoning/SKILL.md": "e514b9d8e1492c69",
+    "unitares/skills/governance-fundamentals/SKILL.md": "f3614d31a123adfc",
+    "unitares/skills/governance-lifecycle/SKILL.md": "0ca4f201eb6e0c8c",
+    "unitares/skills/knowledge-graph/SKILL.md": "4db4820ec4e6337e",
+    "unitares/skills/unitares-dashboard/SKILL.md": "154d44d994cb00c0",
+    "unitares/src/agent_loop_detection.py": "c913e5c9071dad0a",
+    "unitares/src/coherence_provenance.py": "f41f8d84e58fa321",
+    "unitares/src/eisv/adapter.py": "8fb7c3a47b9271fa",
+    "unitares/src/identity/lineage_semantics.py": "a6613f2493f6b97c",
+    "unitares/src/mcp_handlers/core.py": "dc6f548d84663493",
+    "unitares/src/mcp_handlers/identity/handlers.py": "9fed11020b65a49e",
+    "unitares/src/mcp_handlers/identity/session.py": "69fb163b4119da47",
+    "unitares/src/mcp_handlers/introspection/tool_introspection.py": "c6316ae3c84dd0b5",
+    "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py": "a5d26934a9bd0184",
+    "unitares/src/mcp_handlers/middleware/identity_step.py": "3b425bf199754c7e",
+    "unitares/src/mcp_handlers/schemas/identity.py": "c2e33cf58c810689",
+    "unitares/src/mcp_handlers/tool_stability.py": "92055075760d3b14",
+    "unitares/src/monitor_metrics.py": "ea5e54b19fa1d903",
+    "unitares/src/schema_brief.py": "401bbce563c30439",
+    "unitares/src/tool_modes.py": "82d927e2972a1702"
+  },
+  "skill_digest": "3f7591289ff724d0",
+  "superseded_digests": {
+    "unitares/src/mcp_handlers/middleware/envelope_step.py": [
+      "dff99dfb54ac4925"
+    ]
+  }
+}

@@ -85,6 +85,8 @@ circuit-breaker effect. Observation posture keeps the estimator running; it
 does not make the current check-in implementation assessor-free. Identity,
 authorization, archive state, existing
 durable pauses, and coordination controls remain authoritative in both modes.
+Rapid-loop cooldowns refuse only under `enforce`; under `observe` a detected
+loop is recorded and returned as advice (`loop_detection.advisory`).
 Dialectic is an optional communication and review protocol unless an actual
 applied pause needs recovery.
 

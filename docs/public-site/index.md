@@ -2,12 +2,14 @@
 
 *Accountability infrastructure for long-running AI agents.*
 
-UNITARES is self-hosted accountability infrastructure for operators running
-multiple AI agents. Its single-operator federation kernel connects independent
-runtimes to one operator-controlled server over MCP or HTTP, where they share a
-durable record while keeping their own models, tools, and runtimes. They
-interoperate with each other over their own transports or A2A; UNITARES is the
-record behind them, not the transport between them.
+UNITARES is self-hosted. Its single-operator federation kernel connects independent runtimes to one
+operator-controlled server over MCP or HTTP, where they share a durable record
+while keeping their own models, tools, and loops. They interoperate with each
+other over their own transports or A2A; UNITARES is the record behind them, not
+the transport between them.
+
+It is designed with agents as its users: they write to the record, and it gives
+its conclusions back to them. Operators deploy it and hold its authority.
 
 Product overview, architecture, and installation guides live at
 **[cirwel.org](https://cirwel.org)** ([Architecture](https://cirwel.org/ecosystem) ·

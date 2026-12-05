@@ -125,26 +125,38 @@ def _observe_operator_refusal(
                 "returning telemetry or audit evidence."
             ),
             next_step=(
-                "Call start_session(force_new=true), then retry observe(...) with "
-                "the returned client_session_id."
+                "Pass your existing client_session_id if already bound, or call "
+                "start_session(force_new=true) and retry via use_tool(tool_name='observe', ...) "
+                "with the returned client_session_id."
             ),
             safe_options=[
                 {
+                    "action": "retry_with_client_session_id",
+                    "call": (
+                        f"use_tool(tool_name='observe', arguments={{'action': '{action}', "
+                        "'client_session_id': '<your client_session_id>'})"
+                    ),
+                    "when": (
+                        "This process already called start_session(); pass its "
+                        "client_session_id instead of minting a second identity."
+                    ),
+                },
+                {
                     "action": "start_fresh",
-                    "call": "onboard(force_new=true)",
+                    "call": "start_session(force_new=true)",
                     "when": "This is a new process-instance with no causal predecessor.",
                 },
                 {
                     "action": "declare_lineage",
                     "call": (
-                        "onboard(force_new=true, parent_agent_id=<prior UUID>, "
+                        "start_session(force_new=true, parent_agent_id=<prior UUID>, "
                         "spawn_reason='explicit')"
                     ),
                     "when": "A finished predecessor explicitly handed this work to you.",
                 },
                 {
                     "action": "stay_read_only",
-                    "call": "observe(action='aggregate')",
+                    "call": "use_tool(tool_name='observe', arguments={'action': 'aggregate'})",
                     "when": "You need pre-onboard fleet-level read data only.",
                 },
                 # Not offered as read-only: an anomaly scan records each newly
@@ -153,7 +165,7 @@ def _observe_operator_refusal(
                 # so it stays on the list, labeled for what it does.
                 {
                     "action": "scan_anomalies",
-                    "call": "observe(action='anomalies')",
+                    "call": "use_tool(tool_name='observe', arguments={'action': 'anomalies'})",
                     "when": (
                         "You need pre-onboard fleet anomaly data. Not read-only: "
                         "newly detected anomalies are recorded to the audit trail."
@@ -439,4 +451,12 @@ handle_dialectic = action_router(
         "dialectic(action='consult', session_id='abc123', reasoning='...', agrees=False, reviewer_provenance={'backend': 'codex-cli', 'consult_source': '...'})",
         "dialectic(action='reconcile_effect', session_id='abc123')",
     ],
+    # The flat schema takes all 31 parameters on every action, so a call can
+    # file `proposed_conditions` with an antithesis or `concerns` with a
+    # thesis, succeed, and record nothing from them. A successful response now
+    # names them. This router qualifies because no action forwards the
+    # caller's arguments to another's handler (request builds the thesis
+    # arguments itself) and none of its parameters is read by the response
+    # envelope instead of the handler.
+    report_unused_parameters=True,
 )

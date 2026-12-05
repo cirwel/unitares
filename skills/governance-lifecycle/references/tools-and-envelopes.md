@@ -34,7 +34,8 @@ callable.
   identity once, optionally declaring lineage.
 - `sync_state()` — check in with work summary and complexity; pass `confidence`
   only for a genuine forecast.
-- `check_working_state(client_session_id=...)` — read current EISV state. Reads
+- `check_working_state(client_session_id=...)` — read current working state and
+  verdict (pass `verbosity="standard"` for EISV diagnostics). Reads
   your state only on proof sent with the call (`client_session_id`,
   `X-Session-ID`, or verified `continuity_token`); without proof it answers
   `unbound` (never a server-inferred state) and `next_action` says how to
@@ -69,7 +70,10 @@ callable.
   (`list_inference_hosts`): `effort="standard"` queries a local host, while
   `effort="thorough"` or `host_ids=[...]` (parallel 2–3 host council) requires
   `privacy="cloud_allowed"` and the opt-in CLI host-adapter extension. Cap at
-  one consult per design decision.
+  one consult per design decision. A host sees only the brief, never your files
+  or repository: paste the diff, text and source excerpts in. A failure with
+  `failure.upstream.hint` means the host ran but gave no usable answer, which is
+  usually the brief, not an outage; follow `recovery.action`.
 - `dialectic()` — structured review router (`get`, `list`, `quick`, `request`,
   `thesis`, `antithesis`, `synthesis`, `consult`, `reassign`,
   `reconcile_effect`). `consult` files an outside verdict as a record with no

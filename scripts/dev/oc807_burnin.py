@@ -65,11 +65,11 @@ def _tier_sets() -> tuple[set, set]:
         strong = {
             "continuity_token", "client_session_id", "explicit_client_session_id",
             "explicit_client_session_id_scoped", "mcp_session_id", "x_session_id",
-            "oauth_client_id", "agent_uuid_direct", "agent_uuid_direct_fastpath",
+            "agent_uuid_direct", "agent_uuid_direct_fastpath",
         }
         medium = {
-            "x_client_id", "pinned_onboard_session", "context_mcp_session_id",
-            "context_session_key",
+            "oauth_client_id", "x_client_id", "pinned_onboard_session",
+            "context_mcp_session_id", "context_session_key",
         }
         return strong, medium
 

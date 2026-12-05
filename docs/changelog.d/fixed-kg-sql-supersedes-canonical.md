@@ -1,0 +1,1 @@
+- Knowledge-graph supersession links (`SUPERSEDES`) are now persisted canonically in `knowledge.discovery_edges` alongside discovery status updates across `store`, `update`, and `supersede`, with an idempotent backfill migration (`086`) and reconciliation diagnostic.

@@ -452,6 +452,16 @@ async def _soft_verify_trajectory(
         sig = TrajectorySignature.from_dict(trajectory_signature)
         verification = await verify_trajectory_identity(agent_uuid, sig)
 
+        if verification and verification.get("checked") is False:
+            # The supplied signature is of another schema or instrument era
+            # than the stored ones, so nothing could be compared: the same
+            # standing as supplying no signature.
+            logger.info(
+                f"[TRAJECTORY] Soft warning on {source} resume for {agent_uuid[:8]}... — "
+                f"signature not comparable with the stored signatures"
+            )
+            return {"verified": False, "checked": False, "warning": "trajectory_unverified"}
+
         if verification and not verification.get("verified", True):
             lineage_sim = verification.get("tiers", {}).get("lineage", {}).get("similarity", 1.0)
             logger.info(
@@ -1941,6 +1951,7 @@ async def resolve_session_identity(
                 "public_agent_id": agent_id,
                 "agent_id": agent_id,  # Human-readable label (model+date)
                 "model_type": model_type,
+                "client_hint": client_hint,
                 "total_updates": 0,  # Initialize counter for persistence
             }
             if onboard_origin is not None:
@@ -1997,6 +2008,7 @@ async def resolve_session_identity(
             # mint that skipped PATH 1/2): binding it to this new uuid would
             # either record a mapping the resolver never uses or diverge Redis
             # from the durable PG session row.
+            from .shared import _session_identities, make_client_session_id
             from .stable_session import classify as _csid_kind
             from .stable_session import verifies_for as _csid_verifies
 
@@ -2007,6 +2019,13 @@ async def resolve_session_identity(
                     and session_key != f"agent-{str(agent_uuid).lower()[:12]}"
                 )
             )
+            _mem_entry = _session_identities.get(session_key)
+            _mem_owner = (
+                (_mem_entry.get("bound_agent_id") or _mem_entry.get("agent_uuid"))
+                if isinstance(_mem_entry, dict)
+                else None
+            )
+            _mem_mint_conflict = bool(_mem_owner and _mem_owner != agent_uuid)
             _pg_mint_conflict = False
             if force_new and not _foreign_stable_mint:
                 try:
@@ -2020,11 +2039,37 @@ async def resolve_session_identity(
                         _pg_mint_conflict = True
                 except Exception:
                     pass
-            _bind_mint_key = not (_foreign_stable_mint or _pg_mint_conflict)
-            identity = await db.get_identity(agent_uuid) if _bind_mint_key else None
+            from ..context import (
+                get_csid_injected_source,
+                get_csid_transport_injected,
+                get_session_resolution_source,
+                get_session_signals,
+            )
+            _res_signals = get_session_signals()
+            _res_source = get_session_resolution_source()
+            if (
+                get_csid_transport_injected()
+                and get_csid_injected_source() in ("pinned_onboard_session", "oauth_client_id")
+            ):
+                _res_source = get_csid_injected_source()
+            _is_oauth_mint_fallback = str(session_key or "").startswith("oauth:") or (
+                _res_source == "pinned_onboard_session"
+                and bool(getattr(_res_signals, "oauth_client_id", None))
+            )
+            _bind_mint_key = not (_foreign_stable_mint or _pg_mint_conflict or _mem_mint_conflict)
+            _persist_mint_key = (
+                session_key
+                if _bind_mint_key
+                else (
+                    make_client_session_id(agent_uuid)
+                    if _is_oauth_mint_fallback
+                    else None
+                )
+            )
+            identity = await db.get_identity(agent_uuid) if _persist_mint_key else None
             if identity:
                 await db.create_session(
-                    session_id=session_key,
+                    session_id=_persist_mint_key,
                     identity_id=identity.identity_id,
                     expires_at=datetime.now() + timedelta(hours=GovernanceConfig.SESSION_TTL_HOURS),
                     client_type="mcp",
@@ -2034,9 +2079,10 @@ async def resolve_session_identity(
             # Cache in Redis (session -> UUID + display agent_id).
             # mint_guard=True: PATH 3 must not silently overwrite an
             # existing live binding for the same session_key (S21-a).
-            if _bind_mint_key:
+            if _persist_mint_key:
                 await _cache_session(
-                    session_key, agent_uuid, display_agent_id=agent_id,
+                    _persist_mint_key, agent_uuid, display_agent_id=agent_id,
+                    label=label,
                     spawn_reason=spawn_reason,
                     mint_guard=True,
                 )
@@ -2104,6 +2150,16 @@ async def resolve_session_identity(
             spawn_reason=spawn_reason,
             mint_guard=True,
         )
+    for _lazy_key in (_lazy_cache_key, _own_lazy_key):
+        _mem_lazy = _session_identities.get(_lazy_key)
+        if (
+            isinstance(_mem_lazy, dict)
+            and (_mem_lazy.get("bound_agent_id") or _mem_lazy.get("agent_uuid")) == agent_uuid
+        ):
+            if model_type is not None:
+                _mem_lazy["model_type"] = model_type
+            if client_hint is not None:
+                _mem_lazy["client_hint"] = client_hint
     logger.debug(f"Created new agent (lazy): {agent_id} (uuid: {agent_uuid[:8]}...) label={label}")
 
     result = {

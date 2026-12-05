@@ -5,7 +5,7 @@ description: >
   requesting structured review, submitting a thesis, reviewing another agent's
   thesis, or synthesizing conditions for resolution. Covers structured
   argumentation and convergence.
-last_verified: "2026-11-05"
+last_verified: "2026-11-29"
 freshness_days: 28
 source_files:
   - unitares/docs/EISV_COMPUTATION.md
@@ -60,6 +60,11 @@ Dialectics are structured review, not punishment.
   full transcript before forming a judgment or replying). `action="list"` with
   `fields="compact"` returns the tally view. One active session per agent
   applies (`SESSION_EXISTS` gives a read call, not permission for a second).
+- Each action reads only its own parameters, and every write to a session
+  needs `session_id`: `describe_tool(tool_name="dialectic", action="<action>")`
+  lists them. A parameter sent to an action that does not read it (`concerns`
+  on a thesis, `proposed_conditions` on an antithesis) is not recorded; a
+  successful response names it under `unused_parameters` (contract 2.10.0+).
 
 ## Phase 1: Thesis
 
@@ -200,9 +205,11 @@ or `attestation` (`unsigned_by_design`) appears, read
   metric number alone does not establish recovery).
 - **Do not treat the instrument as a judge.** A pause recommendation is data,
   not permission or a moral verdict; acknowledge valid antithesis concerns.
-- **Inspect attributed evidence**: use `check_working_state(client_session_id=...)`
-  (`get_governance_metrics()` canonically) for current values and inspect
-  `risk_score_source` / `verdict_source`; `policy_evaluation` and `enforcement`
+- **Inspect attributed evidence**: use
+  `check_working_state(client_session_id=..., verbosity="standard")`
+  (`get_governance_metrics()` canonically) for current EISV values and inspect
+  `risk_score_source` / `verdict_source` (pass `verbosity="full"` when full
+  attribution diagnostics are needed); `policy_evaluation` and `enforcement`
   come from assessment-bearing `sync_state()` check-ins. EISV is proprioceptive
   state estimation (legacy `C(V)` does not validate outcome claims); see the
   [computation contract](https://github.com/cirwel/unitares/blob/master/docs/EISV_COMPUTATION.md#role-runtime-and-evidence).
@@ -211,6 +218,6 @@ or `attestation` (`unsigned_by_design`) appears, read
 
 - **Treating a reading as conclusive** or assuming causality without checking inputs.
 - **Proposing unsupported conditions** or rushing synthesis to agree to
-  conditions you cannot meet (an unmet condition only guides, and the underlying
-  state can pause you again).
+  conditions you cannot meet (an unmet condition only guides; under the
+  `enforce` posture the underlying state can pause you again).
 - **Treating dialectic as adversarial**: it is structured collaborative problem-solving.
