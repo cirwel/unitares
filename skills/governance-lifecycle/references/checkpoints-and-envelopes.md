@@ -29,7 +29,13 @@ finding writes):
   rather than the ack). A review ack carrying the review itself (verdict,
   recusal, facilitation request, or reviewer-host limit) keeps `raw_governance`
   with `response_shape: "full"` and `response_shape_reason`.
-- **Clean `sync_state` proceed**: `response_shape: "routine"` keeps
+- **`sync_state` receipt** (the default; `schema: "sync_state.receipt.v1"`):
+  top-level `action` and `risk_score`, the checkpoint as
+  `{checkpoint_id, seq, status}`, and `prediction_id` when one was minted. A
+  pause, guide or other non-routine action adds `sub_action`, `reason` and its
+  next step; a routine proceed has no `next_action`, which means keep your
+  cadence. Pass `response_mode="compact"` for the envelope below.
+- **Clean `sync_state` proceed** (`response_mode="compact"`): `response_shape: "routine"` keeps
   `action_summary.action`, `reason`, `risk_score`, and `margin` with its scope,
   dropping repeated approve/safe/healthy values. Anything unusual (a guide,
   pause, top-level `warnings`, resume miss, reactivated identity, declared

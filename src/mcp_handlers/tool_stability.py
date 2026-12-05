@@ -66,6 +66,11 @@ class ToolAlias:
     # normalized_parameters.
     param_normalizer: Optional[ParamNormalizer] = None
     experience: bool = False  # Agent-experience alias: response gets the normalized envelope
+    # The reply shape this alias uses when nothing chose one: no response_mode
+    # argument, no agent verbosity preference, no server-wide override. It
+    # ranks below all three, so it is not an inject_default (which would
+    # outrank the preference and be disclosed as a normalized parameter).
+    default_response_mode: Optional[str] = None
 
 @dataclass
 class ToolLifecycle:
@@ -186,13 +191,13 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
             "appends an audit event); to read the current verdict without "
             "writing, call check_working_state. process_agent_update is the "
             "canonical twin; "
-            "this name returns a digest envelope, and a routine check-in omits "
-            "the raw payload (response_mode='full' adds it under raw_governance). "
-            "With response_mode='receipt', a missing next_action means keep "
-            "your cadence."
+            "this name returns a receipt (a missing next_action means keep "
+            "your cadence); response_mode='compact' returns the digest "
+            "envelope, and 'full' adds the raw payload under raw_governance."
         ),
         param_normalizer=_CHECKIN_COMPLEXITY_NORMALIZER,
-        experience=True),
+        experience=True,
+        default_response_mode="receipt"),
     "check_working_state": ToolAlias(
         old_name="check_working_state", new_name="get_governance_metrics", reason="intuitive_alias",
         migration_note=(

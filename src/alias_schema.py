@@ -192,6 +192,10 @@ ALIAS_SCHEMA_PROPERTY_OVERRIDES = {
                 {"type": "null"},
             ],
         },
+        # The alias's own default (ToolAlias.default_response_mode), so a
+        # client that fills in advertised defaults asks for the receipt rather
+        # than the canonical 'auto'.
+        "response_mode": {"default": "receipt"},
         "ethical_drift": {
             "description": "Optional legacy 3-float drift signal [0..1]; omit on normal check-ins.",
             "brief": "Optional legacy 3-float drift signal [0..1]; omit on normal check-ins.",

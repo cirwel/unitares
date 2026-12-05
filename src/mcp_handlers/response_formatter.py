@@ -10,6 +10,10 @@ from typing import Any, Optional
 from src.logging_utils import get_logger
 from src.monitor_result import DIVERGENCE_LINE_THRESHOLD
 from src.state_persistence import project_state_persistence
+from src.mcp_handlers.support.param_normalization import (
+    ALIAS_RESPONSE_MODE_KEY,
+    caller_response_mode,
+)
 logger = get_logger(__name__)
 
 # Margin enum values worth surfacing in mirror mode. `compute_margin`
@@ -460,7 +464,8 @@ def format_response(
     """
     Apply response mode filtering to fully-built response_data.
 
-    Priority: per-call response_mode > agent preferences > env var > auto
+    Priority: per-call response_mode > agent preferences > env var > alias
+    default (sync_state: receipt) > auto
 
     Preferred modes:
     - "auto": compact for routine check-ins, mirror for actionable states
@@ -468,7 +473,7 @@ def format_response(
     - "standard": bounded agent-readable interpretation
     - "mirror": actionable self-awareness signals
     - "full": no filtering (return as-is)
-    - "receipt": opt-in, sync_state only (#3435). The canonical payload is the
+    - "receipt": sync_state's default (#3435). The canonical payload is the
       compact one labelled ``_mode="receipt"``; the friendly envelope projects
       it to a receipt-sized reply (envelope_step._project_sync_receipt).
 
@@ -515,11 +520,14 @@ def format_response(
     except Exception:
         pass
 
-    # Priority: per-call > agent pref > env var > auto
+    # Priority: per-call > agent pref > env var > alias default (sync_state:
+    # receipt, #3435) > auto.
     raw_response_mode = (
-        arguments.get("response_mode") or
+        caller_response_mode(arguments) or
         agent_verbosity_pref or
-        os.getenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE", "auto")
+        os.getenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE") or
+        arguments.get(ALIAS_RESPONSE_MODE_KEY) or
+        "auto"
     )
     response_mode = _resolve_response_mode(raw_response_mode, response_data)
 
