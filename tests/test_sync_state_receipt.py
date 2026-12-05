@@ -637,3 +637,199 @@ def _write_golden() -> None:  # pragma: no cover - fixture maintenance
 
 if __name__ == "__main__":  # pragma: no cover
     _write_golden()
+
+
+# --- receipt is the sync_state default (#3435 step 3) -------------------------
+
+
+from src.mcp_handlers.support.param_normalization import ALIAS_RESPONSE_MODE_KEY  # noqa: E402
+
+
+async def _resolved(name: str, arguments: dict):
+    from src.mcp_handlers.middleware.params_step import resolve_alias
+
+    ctx = DispatchContext()
+    resolved, out, out_ctx = await resolve_alias(name, dict(arguments), ctx)
+    return resolved, out, out_ctx
+
+
+@pytest.mark.asyncio
+async def test_sync_state_defaults_to_the_receipt_without_disclosing_it():
+    name, arguments, ctx = await _resolved("sync_state", {"complexity": 0.5})
+    assert name == "process_agent_update"
+    assert ctx.alias_response_mode == "receipt"
+    # Handed to the handler only by validate_params, as trusted context.
+    assert ALIAS_RESPONSE_MODE_KEY not in arguments
+    assert "response_mode" not in arguments
+    # The documented default is not a reinterpretation of caller input.
+    assert ctx.normalized_parameters is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name, arguments", [
+    ("sync_state", {"response_mode": "compact"}),
+    ("sync_state", {"response_mode": "auto"}),
+    ("process_agent_update", {}),
+])
+async def test_a_chosen_mode_or_the_canonical_name_gets_no_alias_default(name, arguments):
+    _, out, ctx = await _resolved(name, arguments)
+    assert ctx.alias_response_mode is None
+    assert ALIAS_RESPONSE_MODE_KEY not in await _validated(name, {"response_text": "x", **arguments})
+
+
+def test_alias_default_selects_the_receipt():
+    formatted = format_response(deepcopy(_source()), {ALIAS_RESPONSE_MODE_KEY: "receipt"})
+    assert formatted["_mode"] == "receipt"
+    env = build_experience_envelope(
+        "sync_state", "process_agent_update", formatted, {ALIAS_RESPONSE_MODE_KEY: "receipt"}
+    )
+    assert env["schema"] == RECEIPT_SCHEMA
+    assert "state_summary" not in env
+
+
+def test_agent_preference_and_server_override_outrank_the_alias_default(monkeypatch):
+    arguments = {ALIAS_RESPONSE_MODE_KEY: "receipt"}
+    meta = SimpleNamespace(preferences={"verbosity": "compact"})
+    assert format_response(deepcopy(_source()), dict(arguments), meta=meta)["_mode"] == "compact"
+
+    monkeypatch.setenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE", "compact")
+    assert format_response(deepcopy(_source()), dict(arguments))["_mode"] == "compact"
+
+
+def test_checkpoint_only_reply_follows_the_alias_default(monkeypatch):
+    from src.mcp_handlers.middleware.envelope_helpers import _receipt_requested
+
+    monkeypatch.delenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE", raising=False)
+    assert _receipt_requested({ALIAS_RESPONSE_MODE_KEY: "receipt"}, None)
+    assert _receipt_requested({"response_mode": "auto", ALIAS_RESPONSE_MODE_KEY: "receipt"}, None)
+    assert not _receipt_requested({ALIAS_RESPONSE_MODE_KEY: "receipt", "response_mode": "compact"}, None)
+    assert not _receipt_requested({}, None)
+    # A formatted payload with no resolved label is decided by the call alone.
+    assert not _receipt_requested({ALIAS_RESPONSE_MODE_KEY: "receipt"}, {})
+
+
+async def _validated(name: str, arguments: dict) -> dict:
+    """Arguments as the handler receives them: alias, then schema validation."""
+    from src.mcp_handlers.middleware.params_step import resolve_alias, validate_params
+
+    ctx = DispatchContext()
+    name, out, ctx = await resolve_alias(name, dict(arguments), ctx)
+    result = await validate_params(name, out, ctx)
+    assert isinstance(result, tuple), result
+    return result[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name, arguments, expected", [
+    ("sync_state", {}, "receipt"),
+    ("sync_state", {"response_mode": "auto"}, "compact"),
+    ("sync_state", {"response_mode": "compact"}, "compact"),
+    ("sync_state", {"lite": True}, "compact"),
+    ("process_agent_update", {}, "compact"),
+])
+async def test_the_validated_default_reaches_the_formatter(name, arguments, expected):
+    """Validation fills an omitted response_mode with 'auto'; that schema
+    default must not read as the caller choosing auto."""
+    validated = await _validated(name, {"response_text": "x", "complexity": 0.5, **arguments})
+    assert format_response(deepcopy(_source()), validated)["_mode"] == expected
+
+
+@pytest.mark.parametrize("chosen", ["compact", "mirror", "standard", "minimal", "full"])
+@pytest.mark.parametrize("source_of_choice", ["preference", "server"])
+def test_a_preferred_mode_survives_the_envelope(monkeypatch, chosen, source_of_choice):
+    """The formatter's resolved mode is authoritative: the alias default must
+    not re-project a preferred or server-chosen shape into a receipt."""
+    arguments = {"response_mode": "auto", ALIAS_RESPONSE_MODE_KEY: "receipt"}
+    meta = None
+    if source_of_choice == "preference":
+        meta = SimpleNamespace(preferences={"verbosity": chosen})
+    else:
+        monkeypatch.setenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE", chosen)
+    formatted = format_response(deepcopy(_source()), dict(arguments), meta=meta)
+    env = build_experience_envelope(
+        "sync_state", "process_agent_update", formatted, dict(arguments)
+    )
+    assert env.get("schema") != RECEIPT_SCHEMA, (chosen, sorted(env))
+
+
+def test_checkpoint_only_reply_keeps_the_server_override(monkeypatch):
+    """A retry must not change shape: the server override outranks the alias
+    default on a reply the formatter never saw, as it does in the formatter."""
+    from src.mcp_handlers.middleware.envelope_helpers import _receipt_requested
+
+    monkeypatch.setenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE", "compact")
+    assert not _receipt_requested({"response_mode": "auto", ALIAS_RESPONSE_MODE_KEY: "receipt"}, None)
+    assert _receipt_requested({"response_mode": "receipt"}, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["sync_state", "process_agent_update"])
+async def test_a_caller_cannot_supply_the_alias_default(name):
+    """The key is trusted context: a caller-supplied copy is stripped, so it
+    cannot turn an explicit 'auto' into the receipt."""
+    from src.mcp_handlers.middleware.params_step import remove_reserved_dispatch_keys
+
+    arguments = {"response_text": "x", "response_mode": "auto", ALIAS_RESPONSE_MODE_KEY: "receipt"}
+    remove_reserved_dispatch_keys(arguments)
+    validated = await _validated(name, arguments)
+    assert ALIAS_RESPONSE_MODE_KEY not in validated
+    assert format_response(deepcopy(_source()), validated)["_mode"] == "compact"
+
+
+@pytest.mark.asyncio
+async def test_the_alias_default_does_not_count_against_the_extras_limit():
+    from src.mcp_handlers.schemas.core import EXTRA_PASSTHROUGH_MAX_KEYS
+
+    extras = {f"x_{i}": i for i in range(EXTRA_PASSTHROUGH_MAX_KEYS)}
+    validated = await _validated("sync_state", {"response_text": "x", **extras})
+    assert validated[ALIAS_RESPONSE_MODE_KEY] == "receipt"
+
+
+def test_sync_state_advertises_the_receipt_default():
+    from src.alias_schema import apply_alias_schema_property_overrides
+
+    schema = {"properties": {"response_mode": {"type": "string", "default": "auto"}}}
+    apply_alias_schema_property_overrides("sync_state", schema)
+    assert schema["properties"]["response_mode"]["default"] == "receipt"
+
+
+@pytest.mark.parametrize("source_of_choice", ["preference", "server"])
+def test_a_preferred_full_reports_full_as_the_mode_in_effect(monkeypatch, source_of_choice):
+    """A preferred or server-chosen full keeps no _mode label; the size hint
+    and response_options must still name full, not the schema default auto."""
+    from src.mcp_handlers.middleware.envelope_helpers import (
+        _attach_response_size,
+        _mode_in_effect,
+        _response_options,
+    )
+
+    arguments = {"response_mode": "auto", ALIAS_RESPONSE_MODE_KEY: "receipt"}
+    meta = None
+    if source_of_choice == "preference":
+        meta = SimpleNamespace(preferences={"verbosity": "full"})
+    else:
+        monkeypatch.setenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE", "full")
+    formatted = format_response(deepcopy(_source()), dict(arguments), meta=meta)
+    assert "_mode" not in formatted
+    assert _mode_in_effect("sync_state", dict(arguments), formatted) == "full"
+    assert _response_options("sync_state", formatted, dict(arguments))["current"] == "full"
+    big = {"success": True, "tool": "sync_state", "warnings": ["x" * 5_000]}
+    _attach_response_size(big, "sync_state", dict(arguments), formatted)
+    assert "compact" in big["_response_size"]["reduce_with"]
+
+
+def test_checkpoint_only_reply_keeps_a_server_full_override(monkeypatch):
+    """Checkpoint-only replies follow call > server override > alias default
+    for the full payload as well as for the receipt."""
+    from src.mcp_handlers.middleware.envelope_helpers import _checkpoint_only_envelope
+
+    monkeypatch.setenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE", "full")
+    receipt = {"checkpoint_id": _CHECKPOINT, "seq": 1, "status": "accepted",
+               "idempotent_replay": True}
+    arguments = {"response_mode": "auto", ALIAS_RESPONSE_MODE_KEY: "receipt"}
+    env = _checkpoint_only_envelope("sync_state", {"success": True}, dict(receipt), arguments)
+    assert "raw_governance" in env
+    env = _checkpoint_only_envelope(
+        "sync_state", {"success": True}, dict(receipt), {"response_mode": "compact"}
+    )
+    assert "raw_governance" not in env

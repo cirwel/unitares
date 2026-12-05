@@ -276,7 +276,7 @@ DEPENDENCIES:
 - Workflow: 1. Call process_agent_update (identity auto-binds)
 
 CURRENT HIGH-VALUE PARAMETERS:
-- response_mode: auto | compact | standard | mirror | full | receipt (interpreted->standard bounded summary; lite->compact; verbose->full; legacy bare shape: minimal; receipt: opt-in receipt-sized sync_state reply, compact payload on this canonical name)
+- response_mode: auto | compact | standard | mirror | full | receipt (interpreted->standard bounded summary; lite->compact; verbose->full; legacy bare shape: minimal; receipt: sync_state's default receipt-sized reply, compact payload on this canonical name)
 - require_strong_identity: reject updates unless identity assurance is strong
 - recent_tool_results: list of ToolResultEvidence items, shaped as {tool, summary, is_bad}; kind is inferred when omitted
 

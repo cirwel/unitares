@@ -821,8 +821,8 @@ class ProcessAgentUpdateParams(AgentIdentityMixin):
     ] = Field(
         default="auto",
         description=(
-            "Agent-facing response shape. Prefer 'auto' or 'compact' for routine "
-            "check-ins. 'auto' resolves to compact for steady states and mirror "
+            "Agent-facing response shape. sync_state defaults to 'receipt'; "
+            "process_agent_update to 'auto', which resolves to compact for steady states and mirror "
             "for actionable at-risk/guide/pause states, and also for a "
             "degraded identity binding (tier weak, degraded or refused, or "
             "caller_proven false) and for any response carrying warnings. "
@@ -831,8 +831,8 @@ class ProcessAgentUpdateParams(AgentIdentityMixin):
             "payload. 'standard' returns a bounded, explained summary for "
             "agent consumption. Compatibility aliases: 'lite' -> compact, "
             "'verbose' -> full, 'interpreted' -> standard. 'minimal' remains "
-            "the legacy bare action/EISV shape. 'receipt' (opt-in, on "
-            "sync_state) returns a receipt-sized reply: action, risk_score, "
+            "the legacy bare action/EISV shape. 'receipt' (sync_state's default "
+            "when nothing else chooses) returns a receipt-sized reply: action, risk_score, "
             "checkpoint, caller_model, and prediction_id, reason, next_action "
             "and verdict_caveat when they apply. An absent next_action in "
             "'receipt' means keep the standard check-in cadence; 'full' "
@@ -841,9 +841,9 @@ class ProcessAgentUpdateParams(AgentIdentityMixin):
         ),
         json_schema_extra={
             "brief": (
-                "Response shape. 'auto' (default) or 'compact' for routine "
-                "check-ins; 'mirror' for actionable signals; 'full' for "
-                "everything."
+                "Response shape: 'receipt' (sync_state default), 'auto' or "
+                "'compact' for the digest; 'mirror' for actionable signals; "
+                "'full' for everything."
             )
         },
     )

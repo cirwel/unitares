@@ -7,6 +7,7 @@ action-summary, memory-suggestion, and search-budget helpers modular.
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -21,7 +22,9 @@ from src.mcp_handlers.response_formatter import (
     canonical_response_mode,
 )
 from src.mcp_handlers.support.param_normalization import (
+    ALIAS_RESPONSE_MODE_KEY,
     FRIENDLY_SEARCH_DETAIL_POLICY_KEY,
+    caller_response_mode,
     FRIENDLY_SEARCH_DETAILS_REQUESTED_KEY,
     resolve_metrics_verbosity,
 )
@@ -283,15 +286,54 @@ _RECEIPT_ESTIMATE_CAVEAT = "Verdict is an estimate, not a validated judgment."
 
 
 def _receipt_requested(arguments: Optional[Dict[str, Any]], payload: Optional[Dict[str, Any]]) -> bool:
-    """Whether this sync_state reply is the opt-in receipt shape (#3435).
+    """Whether this sync_state reply is the receipt shape (#3435).
 
-    The formatter labels a receipt payload ``_mode="receipt"`` whichever way the
-    mode was chosen; a receipt-only checkpoint reply never reaches the
-    formatter, so the request argument decides there.
+    A formatted payload carries the mode the formatter resolved (``_mode``),
+    which already ranks the call, the agent preference, the server override
+    and the alias default, so it decides; with no label (``full`` keeps none)
+    only an explicit receipt request selects it. A checkpoint-only reply
+    (``payload is None``) never reached the formatter, so the call's mode, the
+    server override and then the alias default decide in that order; the
+    agent preference is not loaded on that path.
     """
-    if (payload or {}).get("_mode") == "receipt":
-        return True
-    return canonical_response_mode((arguments or {}).get("response_mode") or "auto") == "receipt"
+    arguments = arguments or {}
+    if payload is not None:
+        resolved = payload.get("_mode")
+        if resolved:
+            return resolved == "receipt"
+        return canonical_response_mode(caller_response_mode(arguments) or "auto") == "receipt"
+    return _checkpoint_only_mode(arguments) == "receipt"
+
+
+def _checkpoint_only_mode(arguments: Optional[Dict[str, Any]]) -> str:
+    """The mode a checkpoint-only reply is served in.
+
+    It never reached the formatter, so the call's mode, the server override
+    and then the alias default decide in that order; the agent preference is
+    not loaded on that path.
+    """
+    arguments = arguments or {}
+    requested = (
+        caller_response_mode(arguments)
+        or os.getenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE")
+        or arguments.get(ALIAS_RESPONSE_MODE_KEY)
+    )
+    return canonical_response_mode(requested or "auto")
+
+
+def _served_sync_mode(arguments: Dict[str, Any], payload: Optional[Dict[str, Any]]) -> str:
+    """The mode a formatted sync_state reply was served in.
+
+    Bounded modes carry the formatter's ``_mode``. Formatter full keeps no
+    label, so an unlabelled payload under the schema default ``auto`` was
+    served full, whichever of the call, the agent preference or the server
+    override chose it (the rule ``include_raw`` follows).
+    """
+    resolved = (payload or {}).get("_mode")
+    if resolved:
+        return resolved
+    requested = canonical_response_mode(arguments.get("response_mode") or "auto")
+    return "full" if requested == "auto" else requested
 
 
 def _receipt_checkpoint(receipt: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -537,7 +579,7 @@ def _checkpoint_only_envelope(friendly_name, source, receipt, arguments):
         persistence = project_state_persistence(source.get("state_persistence"))
         if persistence is not None:
             envelope["state_persistence"] = persistence
-    if canonical_response_mode((arguments or {}).get("response_mode") or "auto") == "full":
+    if _checkpoint_only_mode(arguments) == "full":
         envelope["raw_governance"] = {key: value for key, value in envelope.items() if key != "tool"}
     return envelope
 
@@ -2187,9 +2229,7 @@ def _response_options(
     """Put mode selection guidance beside the response it controls."""
     arguments = arguments or {}
     if friendly_name == "sync_state":
-        current = payload.get("_mode") or canonical_response_mode(
-            arguments.get("response_mode") or "auto"
-        )
+        current = _served_sync_mode(arguments, payload)
         return {
             "current": current,
             "routine": "compact",
@@ -2251,9 +2291,7 @@ def _mode_in_effect(
     """
     arguments = arguments or {}
     if friendly_name == "sync_state":
-        return (payload or {}).get("_mode") or canonical_response_mode(
-            arguments.get("response_mode") or "auto"
-        )
+        return _served_sync_mode(arguments, payload)
     if friendly_name == "check_working_state":
         return resolve_metrics_verbosity(arguments)
     if friendly_name == "search_shared_memory":

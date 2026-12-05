@@ -107,7 +107,8 @@ The shared record answers five questions about any piece of work:
 ## 1.5 The policy action
 
 Each `sync_state` check-in returns an effective action and preserves the raw
-recommendation separately. `action_summary.action` is `proceed` or `pause`,
+recommendation separately. The effective action (`action` on the default
+receipt, `action_summary.action` in the compact envelope) is `proceed` or `pause`,
 qualified by `sub_action`:
 
 | `action` / `sub_action` | Meaning | What the agent should do |

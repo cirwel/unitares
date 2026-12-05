@@ -37,7 +37,8 @@ provenance and keep high-stakes outcome channels outside the agent's authority.
 Each `sync_state` check-in returns an effective action and preserves the raw
 policy recommendation. Internally the EISV assessment emits a `safe` /
 `caution` / `high-risk` interpretation. `policy_evaluation.action` records what
-the policy engine recommended; `action_summary.action` records what the agent
+the policy engine recommended; the effective action (`action` on the default
+receipt, `action_summary.action` in the compact envelope) records what the agent
 is operationally being asked to do; `enforcement` records whether authority was
 actually applied.
 
@@ -107,7 +108,8 @@ z-scores against a 30-read target (under `UNITARES_HOLD_UNREAD_AXES=0`, these
 boundaries sit at check-ins 1–2, 3–24, and 25). Read the state as telemetry
 against the reference available in that stage, not as an outcome judgment.
 During cold start (or `insufficient_reading`) the response marks
-`action_summary.verdict_confidence: "provisional"`, and a cold-start risk
+`action_summary.verdict_confidence: "provisional"` (the receipt says so in
+`verdict_caveat`), and a cold-start risk
 estimate does not hard-pause. The exact gates are in
 [EISV_COMPUTATION.md](../EISV_COMPUTATION.md).
 
