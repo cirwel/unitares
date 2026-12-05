@@ -13,7 +13,7 @@ import pytest
 from unitares_sdk.agent import CycleResult, GovernanceAgent
 from unitares_sdk.client import GovernanceClient
 from unitares_sdk.errors import IdentityDriftError, VerdictError
-from unitares_sdk.models import CheckinResult, IdentityResult, OnboardResult
+from unitares_sdk.models import CheckinReplay, CheckinResult, IdentityResult, OnboardResult
 
 
 # --- CycleResult ---
@@ -1001,6 +1001,41 @@ class TestOnVerdictPause:
         )
         with pytest.raises(VerdictError):
             await agent._handle_cycle_result(mock_client, CycleResult.simple("work"))
+
+    @pytest.mark.asyncio
+    async def test_checkpoint_replay_delivers_cycle_notes_and_skips_assessment_hook(self):
+        agent = SimpleAgent()
+        agent.on_after_checkin = AsyncMock()
+        client = AsyncMock()
+        client.checkin.return_value = CheckinReplay(
+            success=True, checkpoint={"status": "accepted", "idempotent_replay": True},
+        )
+        cycle = CycleResult(summary="work", notes=[("cycle note", ["cycle"])])
+
+        await agent._handle_cycle_result(client, cycle)
+
+        client.leave_note.assert_awaited_once_with(summary="cycle note", tags=["cycle"])
+        agent.on_after_checkin.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_replayed_recovery_retry_preserves_pause(self):
+        agent = SimpleAgent()
+        agent.on_verdict_pause = AsyncMock(return_value=True)
+        agent.on_after_checkin = AsyncMock()
+        client = AsyncMock()
+        pause = CheckinResult(success=True, verdict="pause", guidance="Wait for review.")
+        replay = CheckinReplay(
+            success=True, checkpoint={"status": "accepted", "idempotent_replay": True},
+        )
+        client.checkin.side_effect = [pause, replay]
+        cycle = CycleResult.simple("work")
+
+        with pytest.raises(VerdictError) as error:
+            await agent._handle_cycle_result(client, cycle)
+
+        assert error.value.guidance == pause.guidance
+        agent.on_after_checkin.assert_awaited_once_with(client, pause, cycle)
+        assert client.checkin.await_count == 2
 
     @pytest.mark.asyncio
     async def test_on_after_checkin_receives_post_retry_result(self):

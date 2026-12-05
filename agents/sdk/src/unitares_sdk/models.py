@@ -1,7 +1,7 @@
 """Pydantic response models for governance tool results."""
 
 import json
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
@@ -48,6 +48,15 @@ class CheckinResult(_GovModel):
     coherence: float | None = None
     risk: float | None = None
     metrics: dict | None = None
+
+
+class CheckinReplay(_GovModel):
+    """Acknowledgement of a previously accepted checkpoint. No assessment was repeated."""
+
+    success: Literal[True]
+    checkpoint: dict[str, Any]
+    next_action: str | None = None
+    message: str | None = None
 
 
 class NoteResult(_GovModel):

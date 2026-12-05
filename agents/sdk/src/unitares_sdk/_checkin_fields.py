@@ -27,6 +27,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from unitares_sdk.models import CheckinReplay, CheckinResult
+
 SYNC_RECEIPT_SCHEMA = "sync_state.receipt.v1"
 
 
@@ -127,3 +129,23 @@ def resolve_checkin_fields(raw: dict) -> dict[str, Any]:
         "risk": risk,
         "metrics": canonical_metrics,
     }
+
+
+def parse_checkin_result(raw: dict) -> CheckinResult | CheckinReplay:
+    """Map a successful server reply into either an assessment or its replay acknowledgement."""
+    checkpoint = _dict(raw.get("checkpoint"))
+    if (
+        raw.get("success") is True
+        and checkpoint.get("status") == "accepted"
+        and checkpoint.get("idempotent_replay") is True
+    ):
+        return CheckinReplay.model_validate(raw)
+
+    fields = resolve_checkin_fields(raw)
+    result = dict(raw, verdict=fields["verdict"], metrics=fields["metrics"])
+    if fields["guidance"]:
+        result["guidance"] = fields["guidance"]
+    for key in ("coherence", "risk"):
+        if fields[key] is not None:
+            result.setdefault(key, fields[key])
+    return CheckinResult.model_validate(result)
