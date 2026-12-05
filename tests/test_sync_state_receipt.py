@@ -521,6 +521,36 @@ async def test_replay_receipt_flags_the_replay(_no_later_notices):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["receipt", "compact", "full"])
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["async", "sync"])
+async def test_sdk_returns_checkpoint_replay_without_a_verdict(
+    _no_later_notices, mode, asynchronous
+):
+    from unitares_sdk import CheckinReplay
+    from unitares_sdk.client import GovernanceClient
+    from unitares_sdk.sync_client import SyncGovernanceClient
+
+    raw = checkpoint_boundary_response(
+        _service_ctx("replay"), code="CHECKPOINT_REPLAY",
+        message="Returning the original checkpoint without repeating assessment.", replay=True,
+    )
+    envelope = await _through_alias(raw, mode)
+    if asynchronous:
+        client = GovernanceClient()
+        client.call_tool = AsyncMock(return_value=envelope)
+        result = await client.checkin("retry", response_mode=mode, idempotency_key="stable-key")
+    else:
+        client = SyncGovernanceClient(transport="rest")
+        client.call_tool = lambda *args, **kwargs: envelope
+        result = client.checkin("retry", response_mode=mode, idempotency_key="stable-key")
+
+    assert isinstance(result, CheckinReplay)
+    assert not hasattr(result, "verdict")
+    assert result.checkpoint == envelope["checkpoint"]
+    assert result.next_action == envelope["next_action"]
+
+
+@pytest.mark.asyncio
 async def test_unconfirmed_checkpoint_receipt_names_its_attempt(_no_later_notices):
     raw = checkpoint_boundary_response(
         _service_ctx("unconfirmed"), code="CHECKPOINT_UNCONFIRMED",
