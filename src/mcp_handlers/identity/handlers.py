@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 import asyncio
 import os
 import re
+import uuid
 
 from mcp.types import TextContent
 from . import credential_issuance as _credential_issuance  # noqa: F401  (load operator.py at import time)
@@ -643,6 +644,56 @@ def _label_write_allowed(agent_uuid: Optional[str]) -> bool:
     if not allowed:
         log_withheld("identity(name)", agent_uuid, basis)
     return allowed
+
+
+async def _recorded_identity_pin_scope(
+    agent_uuid: str,
+) -> tuple[Optional[str], Optional[str], bool]:
+    """The ``(model_type, client_hint, ok)`` an identity was onboarded with.
+
+    ``ok`` is True only when the durable identity record's metadata dict was
+    read cleanly; on a database failure or missing metadata record ``ok`` is
+    False so OAuth ``bind_session`` fails closed rather than refreshing only an
+    unscoped pin and leaving a sibling chat's scoped pin active.
+    """
+    try:
+        record = await get_db().get_identity(agent_uuid)
+    except Exception as e:
+        logger.warning(f"[BIND_SESSION] pin scope lookup failed: {e}")
+        return None, None, False
+    metadata = getattr(record, "metadata", None)
+    if not isinstance(metadata, dict):
+        return None, None, False
+    raw_model = metadata.get("model_type")
+    raw_hint = metadata.get("client_hint")
+    model_val = raw_model if isinstance(raw_model, str) and raw_model.strip() else None
+    hint_val = raw_hint if isinstance(raw_hint, str) and raw_hint.strip() else None
+    return model_val, hint_val, True
+
+
+def _onboard_key_source(derived_source: Optional[str], arguments: Dict[str, Any]) -> Optional[str]:
+    """The source of the onboard's base key, seen through a REST injection.
+
+    The REST route copies the current onboard pin (or ``oauth:<client>``) into
+    ``client_session_id`` when the caller sent no session of its own, and flags
+    the value as transport-injected with the source it came from. Deriving
+    again here then reports ``explicit_client_session_id`` / ``_scoped``, which
+    would let a fresh onboard reuse the pinned agent's key as its thread seed
+    or scope ``oauth:<client>:<model>`` away from the canonical ``oauth:<client>``
+    pin base. The underlying injected source is what this onboard stands on.
+    """
+    try:
+        from ..context import get_csid_injected_source, get_csid_transport_injected
+        injected_source = get_csid_injected_source()
+        if (
+            arguments.get("client_session_id")
+            and get_csid_transport_injected()
+            and injected_source in ("pinned_onboard_session", "oauth_client_id")
+        ):
+            return injected_source
+    except Exception:
+        pass
+    return derived_source
 
 
 async def _choose_fresh_persist_session_key(session_key: str, agent_uuid: str) -> str:
@@ -1905,6 +1956,13 @@ async def handle_bind_session(arguments: Dict[str, Any]) -> Sequence[TextContent
     mcp_session_key, mcp_key_source = await derive_session_key_with_source(
         signals, stamp=False
     )
+    _bind_oauth_client_id = getattr(signals, "oauth_client_id", None)
+    if mcp_key_source == "pinned_onboard_session" and _bind_oauth_client_id:
+        # Step 5 checks any live OAuth onboard pin before returning
+        # signals.oauth_client_id; for bind_session the transport slot being
+        # rebound is the OAuth connector itself, not another chat's pinned CSID.
+        mcp_session_key = _bind_oauth_client_id
+        mcp_key_source = "oauth_client_id"
 
     # Resolve the agent from the provided client_session_id
     # resume=True is correct here — bind_session is explicitly resuming an existing identity
@@ -1994,6 +2052,57 @@ async def handle_bind_session(arguments: Dict[str, Any]) -> Sequence[TextContent
             "which is not this caller's own transport key",
             mcp_key_source,
         )
+    elif mcp_session_key and mcp_key_source == "oauth_client_id" and mcp_session_key.startswith("oauth:"):
+        # For a shared OAuth connector principal, refresh only the TTL-bounded
+        # onboard pin rather than overwriting the initial oauth:<client> session
+        # slot (which stays conflict-guarded as the Redis-less non-strict fallback
+        # for the first minter; strict mode refuses un-keyed oauth:<client> writes).
+        #
+        # The pin is written under the same scope the target's onboard wrote:
+        # a later call that names its model_type looks up the model-scoped pin
+        # first, so refreshing only the unscoped pin would leave that call on
+        # whichever chat onboarded last. A resumed identity result does not
+        # carry model_type, so it is read from the identity record.
+        from .session import _build_pin_fingerprint_candidates
+        from .shared import make_client_session_id
+        _recorded_model, _recorded_hint, _scope_ok = await _recorded_identity_pin_scope(target_uuid)
+        if not _scope_ok and not ("model_type" in target_identity and "client_hint" in target_identity):
+            rebind_refused = "pin_scope_unavailable"
+        else:
+            _arg_hint = arguments.get("client_hint")
+            _sig_hint = getattr(signals, "client_hint", None)
+            _caller_hint = _arg_hint or _sig_hint
+            _caller_model = arguments.get("model_type")
+            _caller_ua = getattr(signals, "user_agent", None)
+            _target_model_type = target_identity.get("model_type") or _recorded_model
+            _target_client_hint = (
+                target_identity.get("client_hint")
+                or _recorded_hint
+                or _caller_hint
+            )
+            _extra_pin_candidates: list[str] = []
+            for _ehint in (_arg_hint, _sig_hint):
+                for _emodel in (_caller_model or _target_model_type, _caller_model):
+                    _extra_pin_candidates.extend(
+                        _build_pin_fingerprint_candidates(
+                            mcp_session_key,
+                            client_hint=_ehint,
+                            model_type=_emodel,
+                            user_agent=_caller_ua,
+                            include_unscoped_fallback=True,
+                        )
+                    )
+            _pinned_ok = await set_onboard_pin(
+                mcp_session_key,
+                target_uuid,
+                make_client_session_id(target_uuid),
+                client_hint=_target_client_hint,
+                model_type=_target_model_type,
+                user_agent=_caller_ua,
+                extra_candidates=_extra_pin_candidates,
+            )
+            if not _pinned_ok:
+                rebind_refused = "pin_store_unavailable"
     elif mcp_session_key:
         # The helper applies the same predicate itself (#2147), and the two
         # differ. The guard above is stricter on the agent's own stable id
@@ -2050,6 +2159,14 @@ async def handle_bind_session(arguments: Dict[str, Any]) -> Sequence[TextContent
             f"session id, so it cannot be yours. Your identity is unchanged."
             if rebind_refused == FOREIGN_STABLE_SESSION_ID
             else f"Resolved agent '{target_label or target_agent_id}', but declined to "
+            f"bind this OAuth connector: the Redis onboard-pin store is unavailable, "
+            f"and shared OAuth connectors only rebind via TTL-bounded pins. Your identity is unchanged."
+            if rebind_refused == "pin_store_unavailable"
+            else f"Resolved agent '{target_label or target_agent_id}', but declined to "
+            f"bind this OAuth connector: the target agent's recorded pin scope could not be read, "
+            f"so scoped pins cannot be updated safely. Your identity is unchanged."
+            if rebind_refused == "pin_scope_unavailable"
+            else f"Resolved agent '{target_label or target_agent_id}', but declined to "
             f"bind this transport: the destination key resolved via "
             f"'{rebind_refused}', which is keyed on the User-Agent alone and can "
             f"belong to another caller. Your identity is unchanged."
@@ -2064,6 +2181,9 @@ async def handle_bind_session(arguments: Dict[str, Any]) -> Sequence[TextContent
                 "Pass the client_session_id your process received from "
                 "start_session, or a continuity_token bound to the agent."
                 if rebind_refused == "ownership_unproven"
+                else "Pass client_session_id directly on subsequent tool calls while "
+                "the Redis pin store or identity pin-scope record is unavailable."
+                if rebind_refused in ("pin_store_unavailable", "pin_scope_unavailable")
                 else "Retry from a client that carries its own session identifier "
                 "(Mcp-Session-Id or X-Session-ID), or rebind out of band."
             ),
@@ -2340,11 +2460,13 @@ def _build_tool_mode_info(verbose: bool):
     tool_mode_info = None
     if verbose:
         try:
-            from src.tool_modes import TOOL_MODE, advertised_tool_names_full, get_tools_for_mode
+            from src.tool_mode_listing import effective_tool_mode
+            from src.tool_modes import advertised_tool_names_full, get_tools_for_mode
+            active_mode = effective_tool_mode()
             all_tools = advertised_tool_names_full()
-            mode_tools = get_tools_for_mode(TOOL_MODE)
+            mode_tools = get_tools_for_mode(active_mode)
             tool_mode_info = {
-                "current_mode": TOOL_MODE,
+                "current_mode": active_mode,
                 "visible_tools": len(mode_tools),
                 "total_tools": len(all_tools),
                 "available_modes": ["progressive", "full"],
@@ -2605,9 +2727,12 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     raw_client_session_id_arg = arguments.get("client_session_id")
 
     # Derive base session key (unified — pin lookup integrated in derive_session_key)
-    from ..context import get_session_signals
+    from ..context import get_session_resolution_source, get_session_signals
     signals = get_session_signals()
     base_session_key = await derive_session_key(signals, arguments)
+    _derived_source = _onboard_key_source(
+        get_session_resolution_source(), arguments
+    )
     raw_client_session_id = arguments.get("client_session_id")
     anchor_candidates = [raw_client_session_id_arg, raw_client_session_id]
     orchestrated_thread_anchor = (
@@ -2688,7 +2813,13 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             )
         else:
             existing_identity = await resolve_session_identity(
-                base_session_key, persist=False, resume=resume,
+                base_session_key,
+                persist=False,
+                resume=resume,
+                model_type=model_type if not resume else None,
+                client_hint=client_hint if not resume else None,
+                parent_agent_id=_parent_agent_id if not resume else None,
+                spawn_reason=_spawn_reason if not resume else None,
                 token_agent_uuid=_token_agent_uuid,
             )
         # Token-based resume can fail on either branch above (PATH 2.8 in
@@ -2875,8 +3006,9 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             agent_id = existing_identity.get("agent_id", agent_uuid)
             logger.info(f"[ONBOARD] Created fresh identity {agent_uuid[:8]}... (will persist)")
 
-            # Use base session key — model_type goes into metadata, not session key
-            session_key = base_session_key
+            session_key = await _choose_fresh_persist_session_key(
+                base_session_key, agent_uuid
+            )
     else:
         # force_new requested — use base session key
         session_key = base_session_key
@@ -2904,9 +3036,18 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         # CRITICAL FIX (v2.5.7): Persist the fresh identity we already created
         # instead of calling resolve_session_identity again (which could create a different UUID)
         try:
+            _is_oauth_shared_slot = str(base_session_key or "").startswith("oauth:") or (
+                _derived_source == "pinned_onboard_session"
+                and bool(signals and signals.oauth_client_id)
+            )
+            _fresh_thread_seed = (
+                f"oauth-thread:{uuid.uuid4().hex}"
+                if _is_oauth_shared_slot
+                else session_key
+            )
             _thread_id, _thread_position, _spawn_reason = await _assign_onboard_thread(
                 arguments=arguments,
-                session_key=session_key,
+                session_key=_fresh_thread_seed,
                 agent_uuid=agent_uuid,
                 parent_agent_id=_parent_agent_id,
                 spawn_reason=_spawn_reason,
@@ -2938,13 +3079,19 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             )
 
             # Cache with the adjusted session_key (may include model suffix)
-            await _cache_session(session_key, agent_uuid, display_agent_id=agent_id)
+            await _cache_session(
+                session_key,
+                agent_uuid,
+                display_agent_id=agent_id,
+                label=existing_identity.get("label"),
+                spawn_reason=_spawn_reason,
+            )
 
             identity = existing_identity
             identity["persisted"] = True
             identity["source"] = "created"
             is_new = True
-            agent_label = None
+            agent_label = existing_identity.get("label")
         except Exception as e:
             logger.error(f"[ONBOARD] Failed to persist fresh identity: {e}")
             return error_response(f"Failed to persist identity: {e}")
@@ -2955,9 +3102,18 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         # lineage. parent_agent_id / spawn_reason are now threaded through so
         # the create path mirrors ensure_agent_persisted's write.
         try:
+            _is_oauth_shared_slot = str(session_key or "").startswith("oauth:") or (
+                _derived_source == "pinned_onboard_session"
+                and bool(signals and signals.oauth_client_id)
+            )
+            _thread_seed_key = (
+                f"oauth-thread:{uuid.uuid4().hex}"
+                if (force_new or not resume) and _is_oauth_shared_slot
+                else session_key
+            )
             _thread_id, _thread_position, _spawn_reason = await _assign_onboard_thread(
                 arguments=arguments,
-                session_key=session_key,
+                session_key=_thread_seed_key,
                 agent_uuid=None,
                 parent_agent_id=_parent_agent_id,
                 spawn_reason=_spawn_reason,
@@ -2981,6 +3137,10 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             agent_id = identity.get("agent_id", agent_uuid)
             is_new = identity.get("created", False) or force_new
             agent_label = identity.get("label")
+            if is_new and agent_uuid:
+                session_key = await _choose_fresh_persist_session_key(
+                    session_key, agent_uuid
+                )
 
             if is_new:
                 _parent_agent_id, _lineage_for_response = await _finalize_onboard_lineage(
@@ -3134,8 +3294,13 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     trajectory_signature = arguments.get("trajectory_signature")
     if trajectory_signature and isinstance(trajectory_signature, dict):
         try:
-            from src.trajectory_identity import TrajectorySignature, store_genesis_signature
-            sig = TrajectorySignature.from_dict(trajectory_signature)
+            from src.trajectory_identity import (
+                TrajectorySignature,
+                caller_signature_dict,
+                store_genesis_signature,
+            )
+            # Held to schema 1: a caller may not plant a server-schema genesis.
+            sig = TrajectorySignature.from_dict(caller_signature_dict(trajectory_signature))
             stored = await store_genesis_signature(agent_uuid, sig)
             if stored:
                 trajectory_result = {
@@ -3202,7 +3367,11 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             bool(base_session_key),
             len(base_session_key) if base_session_key else 0,
         )
-        base_fp = _extract_base_fingerprint(base_session_key)
+        _oauth_cid = getattr(signals, "oauth_client_id", None)
+        if _derived_source in ("oauth_client_id", "pinned_onboard_session") and _oauth_cid:
+            base_fp = _extract_base_fingerprint(_oauth_cid, allow_oauth=True)
+        else:
+            base_fp = _extract_base_fingerprint(base_session_key)
         from .session import DISPATCHED_CHILD_PIN_NX_SPAWN_REASONS
         await set_onboard_pin(
             base_fp,

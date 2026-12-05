@@ -85,13 +85,18 @@ MANIFEST_NAMES = {
     "smithery.yml",
     "llms.txt",
     "CITATION.cff",
-    "Dockerfile.glama",
     "build-spec.json",
     "plugin.json",
     "plugin.yaml",
     "marketplace.json",
     "mcp.json",
     ".mcp.json",
+}
+
+#: Repo paths that publish UNITARES but carry a generic file name, such as a
+#: Dockerfile, so MANIFEST_NAMES cannot name them without catching every image.
+MANIFEST_PATHS = {
+    "docker/glama/Dockerfile",
 }
 
 #: Trees whose files are test data or vendored, never a published manifest.
@@ -585,7 +590,8 @@ def offline_errors(registry: dict, root: Path = REPO_ROOT) -> list[str]:
     for rel in _tracked_files(root):
         if rel.startswith(MANIFEST_EXCLUDED_PREFIXES):
             continue
-        if Path(rel).name in MANIFEST_NAMES and rel not in registered:
+        is_manifest = Path(rel).name in MANIFEST_NAMES or rel in MANIFEST_PATHS
+        if is_manifest and rel not in registered:
             errors.append(
                 f"unregistered distribution manifest: {rel} "
                 f"(add it to a surface's paths in {REGISTRY.relative_to(REPO_ROOT)})"

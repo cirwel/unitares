@@ -2,7 +2,6 @@ name: Glama Bundle
 on:
   pull_request:
     paths:
-      - 'Dockerfile.glama'
       - 'src/**'
       - 'governance_core/**'
       - 'agents/**'
@@ -12,7 +11,7 @@ on:
       - 'VERSION'
       - 'docker/glama/**'
       - 'db/postgres/**'
-      - 'requirements-docker.txt'
+      - 'requirements/docker.txt'
       - 'constraints.txt'
       - 'elixir/lease_plane/**'
       - 'elixir/unitares_sdk/**'
@@ -31,7 +30,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: docker build -f Dockerfile.glama -t unitares-glama:local .
+      - run: docker build -f docker/glama/Dockerfile -t unitares-glama:local .
       - run: python3 scripts/ci/check_glama_bundle.py --image unitares-glama:local
       - run: docker build -f docker/glama/Dockerfile.proxy-test -t unitares-glama:proxy-test .
       - run: python3 scripts/ci/check_glama_proxy.py

@@ -606,23 +606,26 @@ async def _invoke_mcp_nested_tool(
         reset_csid_transport_injected,
         set_csid_transport_injected,
     )
+    from src.mcp_handlers.introspection.tool_introspection import (
+        merge_use_tool_outer_identity,
+    )
 
-    nested = dict(arguments or {})
-    # The target starts from what the caller sent, as a direct call does: the
-    # typed wrapper resets this flag on every direct call, and nothing on this
-    # path sets it.
+    # ``use_tool`` itself is not session-injected, so every outer identity key
+    # reached these arguments only because the caller sent it. It is caller
+    # input and behaves exactly as if it had appeared on a directly named
+    # target, which is why the flag starts down, as the typed wrapper sets it
+    # on every direct call. An explicit nested client_session_id, including an
+    # explicit empty one, wins.
+    nested, conflict_error = merge_use_tool_outer_identity(
+        tool_name,
+        dict(arguments or {}),
+        dict(outer_arguments or {}),
+        csid_transport_injected=False,
+    )
+    if conflict_error is not None:
+        return json.loads(conflict_error[0].text)
     csid_token = set_csid_transport_injected(False)
     try:
-        # ``use_tool`` itself is not session-injected, so an outer
-        # client_session_id reached these arguments only because the caller
-        # sent it. It is caller input and behaves exactly as if it had
-        # appeared on a directly named target. An explicit nested value,
-        # including an explicit empty one, wins.
-        if (
-            "client_session_id" not in nested
-            and "client_session_id" in outer_arguments
-        ):
-            nested["client_session_id"] = outer_arguments.get("client_session_id")
         return await get_tool_wrapper(tool_name)(**nested)
     finally:
         reset_csid_transport_injected(csid_token)
@@ -632,6 +635,21 @@ async def _invoke_mcp_nested_tool(
 # truth and must receive caller-supplied extra fields unchanged.
 EXTRA_ARGUMENT_PASSTHROUGH_TOOLS = {
     "process_agent_update",
+}
+
+# Knowledge-graph creation keeps exactly these unadvertised extras: the
+# harness-stamped runtime provenance of the call and the subagent marker
+# (provenance_context.py records them in the row's write context). They stay
+# out of the listed schema so agents are not invited to fill them in; any
+# other unknown argument is still dropped. An alias gets it by its own name,
+# not through its target: search_shared_memory also targets `knowledge`.
+_KG_WRITE_PROVENANCE_KEYS = frozenset(
+    {"runtime_provenance", "execution_scope", "subagent_type"}
+)
+SELECTED_ARGUMENT_PASSTHROUGH_TOOLS: Dict[str, frozenset] = {
+    "knowledge": _KG_WRITE_PROVENANCE_KEYS,
+    "store_finding": _KG_WRITE_PROVENANCE_KEYS,
+    "leave_note": _KG_WRITE_PROVENANCE_KEYS,
 }
 
 # An action-injecting alias inherits its router's WHOLE schema, so the alias
@@ -801,6 +819,11 @@ def auto_register_all_tools(mcp, *, only_missing: bool = False):
                             "Enabled extra argument passthrough for %s",
                             tool_name,
                         )
+                elif tool_name in SELECTED_ARGUMENT_PASSTHROUGH_TOOLS:
+                    enable_extra_argument_passthrough(
+                        registered_tool,
+                        SELECTED_ARGUMENT_PASSTHROUGH_TOOLS[tool_name],
+                    )
             registered_count += 1
 
         except Exception as e:
@@ -886,6 +909,13 @@ def _register_common_aliases(mcp):
                 _advertise_catalog_schema(registered_tool, actual_schema)
                 if actual in EXTRA_ARGUMENT_PASSTHROUGH_TOOLS:
                     enable_extra_argument_passthrough(registered_tool)
+                elif alias_name in SELECTED_ARGUMENT_PASSTHROUGH_TOOLS:
+                    # By the alias's own name only: search_shared_memory and
+                    # update_finding also target `knowledge` and record nothing.
+                    enable_extra_argument_passthrough(
+                        registered_tool,
+                        SELECTED_ARGUMENT_PASSTHROUGH_TOOLS[alias_name],
+                    )
             count += 1
         except Exception as e:
             logger.debug(f"[ALIAS] Failed to register {alias_name}: {e}")

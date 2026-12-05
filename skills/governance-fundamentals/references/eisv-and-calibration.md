@@ -56,6 +56,12 @@ cold-start stage math, or calibration ledger and corroboration mechanics.
   smoothing rate means V is not generally the difference of the current smoothed
   E and I values. It adds a temporal summary, not another external observation.
   "Running hot" and "running careful" are interpretations of the gap.
+- **Pre-EMA innovation (`innovation`)**: `behavioral_eisv.innovation` (and
+  `measurement.behavioral.innovation` in `eisv.telemetry.v1`) records each
+  axis's pre-EMA surprise `observation - prior_smoothed` across `E`, `I`, `S`,
+  and `V` (`None` on the first reading of an axis and on held/unread check-ins).
+  It is observational only under `SH1` — exposing single-step shocks attenuated
+  by `1 - alpha` without altering smoothed state, verdicts, or risk scores.
 
 ## Unread Axes (`HU1`) and Estimation Stages
 

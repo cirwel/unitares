@@ -24,13 +24,11 @@ from src.governance_glossary import EISV_INLINE_SUMMARY
 from src.tool_meta import TOOL_STABILITY as _TOOL_STABILITY  # noqa: F401
 from src.tool_meta import ToolStability
 
-# Every advertised description is paid for on every tools/list. The full EISV
-# field contract (#1434) is carried once on the advertised surface, by
-# check_working_state, whose envelope returns E/I/S/V; the other workflow
-# aliases point at it. The pointer is a call, not a cross-reference: a client
-# that defers tool loading and selects only sync_state never loads
-# check_working_state's description, but can call describe_tool. The
-# canonical tools keep the full contract.
+# Progressive workflow alias descriptions omit EISV/basin glossary terms so the
+# default tools/list surface needs no private vocabulary; opt-in full
+# introspection (describe_tool(..., lite=false)) appends EISV_INLINE_SUMMARY,
+# and canonical tools keep the full contract. EISV_POINTER is retained for
+# callers and expand_description_pointers compatibility.
 EISV_POINTER = "EISV field definitions: describe_tool(tool_name='check_working_state')."
 
 
@@ -182,8 +180,8 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
     "sync_state": ToolAlias(
         old_name="sync_state", new_name="process_agent_update", reason="intuitive_alias",
         migration_note=(
-            "Record a check-in: persist EISV, preserve the raw recommendation, "
-            "and return the effective action. Inferred pauses are observational "
+            "Record a milestone check-in: save a checkpoint, preserve the raw "
+            "policy recommendation, and return the effective action. Inferred pauses are observational "
             "unless the operator enables actuation. A prediction_id — only when you pass "
             "confidence — to grade that check-in later with record_result. The "
             "first call auto-binds an identity, except under strict identity, "
@@ -195,8 +193,7 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
             "canonical twin; "
             "this name returns a receipt (a missing next_action means keep "
             "your cadence); response_mode='compact' returns the digest "
-            "envelope, and 'full' adds the raw payload under raw_governance. "
-            f"{EISV_POINTER}"
+            "envelope, and 'full' adds the raw payload under raw_governance."
         ),
         param_normalizer=_CHECKIN_COMPLEXITY_NORMALIZER,
         experience=True,
@@ -213,12 +210,11 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
             "names the agent to read through use_tool or REST unless you are "
             "bound as a different agent (identity_mismatch); that read is "
             "marked identity_assurance.caller_proven=false on an inferred "
-            "session. verbosity='standard' adds mode and basin with their "
-            "meanings under raw_governance; verbosity='full' (alias "
+            "session. verbosity='standard' adds state-estimator readings and "
+            "guidance under raw_governance; verbosity='full' (alias "
             "lite=false) returns the full canonical diagnostics. sync_state "
             "also logs work and returns the effective action. "
-            "get_governance_metrics returns this read's raw payload. "
-            f"{EISV_INLINE_SUMMARY}"
+            "get_governance_metrics returns this read's raw payload."
         ),
         experience=True),
     "search_shared_memory": ToolAlias(
@@ -283,8 +279,8 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
     "record_result": ToolAlias(
         old_name="record_result", new_name="outcome_event", reason="intuitive_alias",
         migration_note=(
-            "Record a measurable outcome and pair it with this agent's EISV "
-            "snapshot so verdicts can be graded against what really happened. "
+            "Record a measurable outcome so earlier predictions and check-ins "
+            "can be graded against what really happened. "
             "Pass the prediction_id from a sync_state reply to bind the outcome "
             "to that check-in's confidence; it is consumed on first use and "
             "TTL-bound (an hour by default). Needs a bound or explicit agent_id, "
@@ -294,8 +290,7 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
             "for durable knowledge. outcome_event is the canonical twin; this "
             "name adds a digest envelope and keeps the raw payload under "
             "raw_governance only with response_mode='full' or "
-            "include_semantics=true, or when the write returned no outcome_id. "
-            f"{EISV_POINTER}"
+            "include_semantics=true, or when the write returned no outcome_id."
         ),
         experience=True),
     "request_review": ToolAlias(

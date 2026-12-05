@@ -78,7 +78,9 @@ async def test_embed_returns_list_of_floats():
     assert isinstance(result, list)
     assert len(result) == 384
     assert all(isinstance(v, float) for v in result)
-    mock_model.encode.assert_called_once_with("test text", normalize_embeddings=True)
+    mock_model.encode.assert_called_once_with(
+        "test text", normalize_embeddings=True, show_progress_bar=False
+    )
 
 
 @pytest.mark.asyncio

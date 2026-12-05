@@ -11,9 +11,11 @@ bearer+token holder still authors freely) — see the design's threat model.
 What this module is / is NOT
 ----------------------------
 - It is the **crypto primitive only**: mint + verify of the
-  ``gnt.v1.<payload_b64>.<sig_b64>`` envelope. It is single-sourced and
-  unit-tested here, and (this slice) wired into NOTHING — no endpoint mints
-  it, no veto path verifies it. It is inert until a later wiring slice.
+  ``gnt.v1.<payload_b64>.<sig_b64>`` envelope, single-sourced and unit-tested
+  here. Callers: ``src/http_routes/effects.py`` mints and verifies it for the
+  effects route, and ``src/mcp_handlers/dialectic/governed_spawn.py`` mints
+  it for governed spawn. (This docstring said "wired into NOTHING" until
+  2026-11-28, long after those callers landed.)
 - ``verify_effect_grant`` does **not** consume the nonce. Single-use
   enforcement is the *store's* job at wire-time (an atomic
   ``INSERT ... ON CONFLICT DO NOTHING`` against ``consumed_nonces``); verify

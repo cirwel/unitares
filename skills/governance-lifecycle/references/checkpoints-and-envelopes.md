@@ -44,12 +44,15 @@ finding writes):
   `response_shape_reason` names the field that kept it.
 - **`check_working_state(verbosity="standard")`**: middle tier returning basin
   and mode with meanings and guidance beside verdict, `risk_score`, and bare
-  EISV values, without full diagnostics.
+  EISV/coherence values, without full diagnostics (the default `minimal` tier
+  omits EISV, coherence, basin, and mode so routine operational reads stay free
+  of estimator vocabulary).
 - **Write acks (`store_finding`, `update_finding`, `record_result`)**: keep the
   IDs you need next (`discovery_id`, `state_summary.outcome_id`). Finding writes
   carry `agent_uuid` and `written_as` (`agent_id`, `display_name`, assurance
-  tier) — check it when bound without explicit `client_session_id`.
-  `record_result` names its writer only when binding was not server-inferred.
+  tier; omitted when `tier` is `strong` and `caller_proven` is `true`, leaving
+  `agent_uuid` alone) — check it when bound without explicit `client_session_id`.
+  `record_result` names its writer (`agent_uuid`, plus `written_as` unless `tier` is `strong` and `caller_proven` is `true`) only when binding was not server-inferred.
   No read returns the omitted ack payload, so these acks do not set
   `raw_governance_available`:
   - For a prediction-bound `record_result`, repeating the identical call under

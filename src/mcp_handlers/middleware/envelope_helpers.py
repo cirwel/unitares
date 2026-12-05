@@ -103,6 +103,12 @@ _MEMORY_SUMMARY_PREVIEW_CHARS = 240
 _MEMORY_BY_LABEL_CHARS = 64
 
 
+# The longest writer line knowledge/writer_line.py composes (WRITER_LINE_MAX,
+# pinned equal by tests/test_kg_writer_line.py). Kept here so the envelope
+# does not import the knowledge handlers.
+_MEMORY_WRITER_LINE_CHARS = 159
+
+
 _MEMORY_TAG_LIMIT = 5
 
 
@@ -128,6 +134,11 @@ _SEARCH_MORE_BUDGET_BYTES = 2_000
 
 
 _SEARCH_MORE_SUMMARY_CHARS = 100
+
+
+# A more_results row's writer label. Auto-minted labels run ~25 characters
+# (harness#uuid8); a longer claimed label is cut and ends in an ellipsis.
+_SEARCH_MORE_BY_CHARS = 40
 
 
 _START_SESSION_BUDGET_BYTES = 1_350
@@ -327,20 +338,72 @@ def _receipt_state_persistence(value: Any) -> Optional[Dict[str, Any]]:
     return persistence
 
 
+_RECEIPT_EDGE_LABELS = {
+    "coherence": "stability",
+    "void": "imbalance",
+}
+
+_RECEIPT_SUB_ACTION_LABELS = {
+    "cirs_block": "stability_pause",
+    "void_pause": "imbalance_pause",
+    "coherence_pause": "stability_pause",
+    "basin_pause": "state_pause",
+}
+
+
+def _clean_receipt_text(text: str) -> str:
+    """Translate internal estimator/controller terms on receipt-sized replies."""
+    cleaned = text
+    cleaned = cleaned.replace(" under the cold-start prior", "")
+    cleaned = cleaned.replace(" under the ODE cold-start prior", "")
+    cleaned = cleaned.replace(
+        "issued on the ODE cold-start prior",
+        "issued on the initial cold-start estimate",
+    )
+    cleaned = re.sub(r" Evidence basis: [A-Za-z0-9_-]+\.", "", cleaned)
+    cleaned = cleaned.replace(
+        "unless a void is active", "unless an active stability block applies"
+    )
+    cleaned = cleaned.replace(
+        "and no void is active", "and no stability block is active"
+    )
+    if "Boundary basin" in cleaned:
+        cleaned = "Transitional state estimate — maintain current approach or inspect response_mode='full'."
+    elif "Low policy basin" in cleaned:
+        cleaned = "Degraded state estimate — inspect response_mode='full'."
+    elif "CIRS resonance detected" in cleaned:
+        cleaned = "Decision oscillation detected — inspect response_mode='full'."
+    elif (
+        "CIRS legacy control-feedback floor crossed" in cleaned
+        or "legacy control-feedback floor crossed" in cleaned
+    ):
+        cleaned = "Stability threshold crossed — inspect response_mode='full'."
+    elif "CIRS risk ceiling breached" in cleaned:
+        cleaned = "Risk ceiling breached — inspect response_mode='full'."
+    elif "CIRS hard_block" in cleaned:
+        cleaned = "Stability hard block triggered — inspect response_mode='full'."
+    elif "with degraded legacy control feedback" in cleaned:
+        cleaned = cleaned.split(" with degraded legacy control feedback")[0].rstrip() + "."
+    return cleaned
+
+
 def _receipt_verdict_caveat(
     provisional_caveat: Optional[str], edges: Any, actionable: bool
 ) -> Optional[str]:
     """Keep a bare action and risk score from reading as more than an estimate."""
     parts = []
     if provisional_caveat:
-        parts.append(provisional_caveat)
+        parts.append(_clean_receipt_text(provisional_caveat))
     elif actionable:
         parts.append(_RECEIPT_ESTIMATE_CAVEAT)
     if isinstance(edges, (list, tuple)) and edges:
+        plain_edges = [
+            _RECEIPT_EDGE_LABELS.get(str(edge), str(edge)) for edge in edges
+        ]
         parts.append(
             ("It" if parts else "Verdict")
             + " covers measured edges only; unassessed: "
-            + ", ".join(str(edge) for edge in edges) + "."
+            + ", ".join(plain_edges) + "."
         )
     return " ".join(parts) or None
 
@@ -380,21 +443,29 @@ def _project_sync_receipt(
     if action is not None:
         receipt["action"] = action
     if guided:
-        receipt["sub_action"] = sub_action
+        receipt["sub_action"] = _RECEIPT_SUB_ACTION_LABELS.get(
+            str(sub_action), sub_action
+        )
     risk = summary.get("risk_score", state.get("risk_score"))
     if risk is not None:
         receipt["risk_score"] = risk
     if actionable and summary.get("reason"):
-        receipt["reason"] = summary["reason"]
+        receipt["reason"] = _clean_receipt_text(str(summary["reason"]))
     # review_nudged is the envelope's own decision to append the review
     # nudge to next_action, so the receipt keeps exactly the step it built.
     if (stop_guidance or review_nudged) and envelope.get("next_action"):
-        receipt["next_action"] = envelope["next_action"]
+        next_act = envelope["next_action"]
+        receipt["next_action"] = (
+            _clean_receipt_text(next_act) if isinstance(next_act, str) else next_act
+        )
     # _recovery_hint speaks only when risk or state needs attention, so a
     # non-empty hint is never routine, even on an approved proceed. A pause's
     # next_action already names the recovery route, so only there is it left out.
     if not stop_guidance and envelope.get("recovery_hint"):
-        receipt["recovery_hint"] = envelope["recovery_hint"]
+        hint = envelope["recovery_hint"]
+        receipt["recovery_hint"] = (
+            _clean_receipt_text(hint) if isinstance(hint, str) else hint
+        )
     compact_checkpoint = _receipt_checkpoint(checkpoint)
     if compact_checkpoint is not None:
         receipt["checkpoint"] = compact_checkpoint
@@ -709,6 +780,7 @@ def _one_line(value: Any, *, limit: int = 240) -> Optional[str]:
 def _action_summary(
     payload: Dict[str, Any],
     risk: Optional[float],
+    *, checkpoint: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Build the small, stable block an agent can read before anything else."""
     decision = payload.get("decision")
@@ -767,6 +839,14 @@ def _action_summary(
         summary["headline"] = (
             f"Provisional: {inferred_action}; behavioral evidence is still forming."
         )
+    if (
+        verdict_confidence == "provisional" and evidence_basis in {"ode_fallback", "phi_cold_start"}
+        and inferred_action == "proceed" and sub_action == "approve"
+        and re.fullmatch(r"Low risk \([0-9]+\.[0-9]%\) - healthy operating range", reason or "")
+    ):
+        reason = "The assessment uses a cold-start estimate."
+        if checkpoint and checkpoint.get("status") == "accepted":
+            summary["headline"] = "Check-in recorded. Work can proceed with a provisional assessment."
     if inferred_action:
         summary["action"] = inferred_action
     if sub_action:
@@ -931,35 +1011,46 @@ def _legacy_diagnostics(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 _COHERENCE_BADGE_KEYS = ("value", "status", "source", "role")
 
 
-def _metrics_state_summary(payload: Dict[str, Any]) -> Dict[str, Any]:
+def _metrics_state_summary(
+    payload: Dict[str, Any], *, operational_only: bool = False
+) -> Dict[str, Any]:
     """The metrics read's state, each value said once.
 
-    The canonical minimal tier annotates every EISV dimension as
-    {value, label, range, note} and risk as {value, threshold, status}; that
-    shape stays for canonical readers (the discord-bridge HUD parses it). Here
-    they are bare values: the per-dimension contract rides once on this
-    tool's description (EISV_INLINE_SUMMARY), and risk_summary carries the
-    risk band. On the minimal tier coherence keeps its inline badge in the
-    same {value, status, source, role} shape sync_state uses (#1872). The
-    canonical standard tier builds coherence as a bare float with no source
-    or role, so it passes through bare there (pre-existing; full carries
-    legacy_diagnostics instead).
+    When ``operational_only`` is True (``check_working_state`` at its default
+    ``minimal`` tier), keep only operational summary fields (verdict, meaning,
+    status, risk_score) so default callers need no EISV/basin/coherence/ODE
+    vocabulary; ``verbosity='standard'`` and ``'full'`` preserve the full
+    estimator reading.
     """
     verdict = payload.get("verdict")
     if verdict is not None:
         state = dict(verdict) if isinstance(verdict, dict) else {"verdict": verdict}
     else:
         state = {}
-    for key in (
-        "status",
-        "primary_eisv_source",
-        "E",
-        "I",
-        "S",
-        "V",
-        "coherence",
-        "risk_score",
-    ):
+    if operational_only:
+        state.pop("evidence", None)
+        if isinstance(state.get("meaning"), str):
+            state["meaning"] = (
+                state["meaning"]
+                .replace(" under the ODE cold-start prior", " (early estimate)")
+                .replace(
+                    "issued on the ODE cold-start prior",
+                    "issued on the initial cold-start estimate",
+                )
+            )
+        keys: tuple[str, ...] = ("status", "risk_score")
+    else:
+        keys = (
+            "status",
+            "primary_eisv_source",
+            "E",
+            "I",
+            "S",
+            "V",
+            "coherence",
+            "risk_score",
+        )
+    for key in keys:
         value = payload.get(key)
         if isinstance(value, dict):
             value = (
@@ -1208,7 +1299,11 @@ def _recovery_hint(
         )
         # Only true while the cold-start guard leaves an agent's own report
         # out (COLD_START_GUARD_INCLUDE_AUTHORED off, or the guard disabled).
-        authored_can_pause = not (
+        # Under the default observe posture no check-in applies a pause at
+        # all, so the warning would be false whatever the guard says.
+        from src.governance_glossary import policy_can_pause
+
+        authored_can_pause = policy_can_pause() and not (
             GovernanceConfig.NON_AUTHORED_COLD_START_GUARD_ENABLED
             and GovernanceConfig.COLD_START_GUARD_INCLUDE_AUTHORED
         )
@@ -1284,6 +1379,7 @@ def _verdict_caveat(
     *,
     include_raw: bool,
     state_summary: Optional[Dict[str, Any]] = None,
+    operational_only: bool = False,
 ) -> Optional[str]:
     """Plain-language warning that the verdict is provisional, lifted from
     risk_attribution to the envelope surface.
@@ -1350,16 +1446,19 @@ def _verdict_caveat(
         )
         tail = ""
     elif cold_start:
+        prior_phrase = "" if operational_only else " under the cold-start prior"
         message = (
             "Verdict is provisional: behavioral confidence is below the assessment "
-            "threshold. 'safe'/'proceed' means no trouble detected under the "
-            "cold-start prior, not a validated all-clear."
+            f"threshold. 'safe'/'proceed' means no trouble detected{prior_phrase}, "
+            "not a validated all-clear."
         )
     else:
         message = (
             "Verdict is provisional: the behavioral baseline is still forming. "
             "'safe'/'proceed' is not a validated all-clear."
         )
+    if operational_only:
+        return message + pointer + tail
     return (
         f"{message} Evidence basis: {evidence_basis or 'unspecified'}."
         + pointer
@@ -1385,7 +1484,16 @@ def _reflection(source_payload: Dict[str, Any]) -> Optional[str]:
 _UNKNOWN_WRITER = "unknown"
 
 
-_DIGEST_ATTRIBUTION_KEYS = ("by", "by_truncated", "agent_id")
+_DIGEST_ATTRIBUTION_KEYS = ("by", "by_truncated", "writer", "agent_id")
+# What a digest keeps when its whole attribution does not fit, most complete
+# first. The readable parts outlast the identity: a reader can tell writers
+# apart by label and writer line, and the label usually carries the UUID
+# prefix; the full identity is one details read away.
+_DIGEST_ATTRIBUTION_FALLBACKS = (
+    ("by", "by_truncated", "writer"),
+    ("by", "by_truncated"),
+    ("agent_id",),
+)
 
 
 def _summary_preview(summary: str, limit: int) -> tuple[str, bool]:
@@ -1458,8 +1566,19 @@ def _explicit_search_limit(arguments: Optional[Dict[str, Any]]) -> Optional[int]
 def _knowledge_write_summary(
     payload: Dict[str, Any],
     arguments: Optional[Dict[str, Any]],
+    *,
+    omit_echoed_summary: bool = False,
 ) -> tuple[Optional[str], Dict[str, Any]]:
-    """Lift the stable identity and result fields from a KG write response."""
+    """Lift the non-duplicated state fields from a KG write response.
+
+    ``discovery_id`` is lifted to the envelope's top level by the caller, and
+    ``next_action`` already states the stored/updated outcome, so neither
+    ``discovery_id`` nor ``message`` is repeated inside ``state_summary``.
+    When ``omit_echoed_summary`` is true, the caller supplied ``summary``, and
+    the handler did not truncate it (``_truncated`` absent), ``state_summary``
+    omits the echoed ``summary`` too; truncated writes and updates that did not
+    send ``summary`` keep it.
+    """
     discovery = payload.get("discovery")
     discovery = discovery if isinstance(discovery, dict) else {}
     arguments = arguments or {}
@@ -1481,6 +1600,12 @@ def _knowledge_write_summary(
         # confirms it in the ack. Absent when the record has none.
         "response_to",
     )
+    if (
+        omit_echoed_summary
+        and arguments.get("summary") is not None
+        and not payload.get("_truncated")
+    ):
+        summary.pop("summary", None)
     if not summary.get("related_to"):
         # The record's links: on store_finding, the similar findings this
         # write auto-linked; on update_finding, the stored record's existing
@@ -1488,11 +1613,6 @@ def _knowledge_write_summary(
         # are any, noise when there are none. A store_finding ack that lifts
         # related_discoveries drops this copy (same ids; see the caller).
         summary.pop("related_to", None)
-    if discovery_id is not None:
-        summary["discovery_id"] = discovery_id
-    message = payload.get("message")
-    if message is not None:
-        summary["message"] = message
     return str(discovery_id) if discovery_id is not None else None, summary
 
 
@@ -1601,7 +1721,7 @@ _PREDICTION_BOUND_OUTCOME_HINT = (
     "prediction_id, so repeating this identical call under the same identity "
     "(pass client_session_id) with "
     "response_mode='full' returns its complete payload (including the full "
-    "EISV snapshot semantics) as a replay (idempotent_replay: true) and "
+    "state snapshot) as a replay (idempotent_replay: true) and "
     "records no second outcome, while the binding is retained. A call that "
     "changes the outcome is refused (PREDICTION_REUSE_CONFLICT). A repeat "
     "without a prediction_id records a second outcome."
@@ -1611,8 +1731,8 @@ _PREDICTION_BOUND_OUTCOME_HINT = (
 _UNBOUND_OUTCOME_HINT = (
     "This outcome's full payload cannot be read again: there is no read by "
     "outcome id, and it has no prediction_id, so a repeat records a second "
-    "outcome. To get the complete payload (including the full EISV snapshot "
-    "semantics) inline, pass response_mode='full' on a later outcome."
+    "outcome. To get the complete payload (including the full state "
+    "snapshot) inline, pass response_mode='full' on a later outcome."
 )
 
 
@@ -1965,6 +2085,44 @@ def _start_session_budget(envelope: Dict[str, Any]) -> int:
         (_START_SESSION_SIBLING_BUDGET_BYTES if sibling else _START_SESSION_BUDGET_BYTES)
         + notices * _START_SESSION_NOTICE_ALLOWANCE_BYTES
     )
+
+
+_STORE_FINDING_BUDGET_BYTES = 850
+_STORE_FINDING_RELATED_BUDGET_BYTES = 1_650
+_UPDATE_FINDING_BUDGET_BYTES = 1_050
+_RECORD_RESULT_BUDGET_BYTES = 1_200
+_REQUEST_REVIEW_ROUTINE_BUDGET_BYTES = 1_050
+_METRICS_MINIMAL_BUDGET_BYTES = 2_800
+
+
+def _bounded_envelope_budget(
+    friendly_name: str, envelope: Dict[str, Any]
+) -> Optional[int]:
+    """Byte ceiling for bounded non-sync/search/start envelopes.
+
+    Applies to the pre-observation envelope built by
+    ``build_experience_envelope`` (matching ``start_session``, ``sync_state``,
+    and ``search_shared_memory``, before post-envelope
+    ``attach_model_observation`` and ``attach_notices`` run). Below this
+    ceiling ``_response_size`` is omitted so routine small acks and minimal
+    state reads do not spend ~114 B reporting that they are small; over-budget
+    envelopes and ``include_raw`` responses still attach ``_response_size``.
+    """
+    if friendly_name == "store_finding":
+        return (
+            _STORE_FINDING_RELATED_BUDGET_BYTES
+            if "related_discoveries" in envelope
+            else _STORE_FINDING_BUDGET_BYTES
+        )
+    if friendly_name == "update_finding":
+        return _UPDATE_FINDING_BUDGET_BYTES
+    if friendly_name == "record_result":
+        return _RECORD_RESULT_BUDGET_BYTES
+    if friendly_name == "request_review":
+        return _REQUEST_REVIEW_ROUTINE_BUDGET_BYTES
+    if friendly_name == "check_working_state":
+        return _METRICS_MINIMAL_BUDGET_BYTES
+    return None
 
 
 def _effective_discovery_retrieval_options(
@@ -2343,6 +2501,7 @@ def _truncate_search_projection(
                 "status",
                 "superseded_by",
                 "last_activity_days",
+                "last_written_on",
                 "imported_memory",
                 "closure_class",
                 "closure_standard",
@@ -2375,7 +2534,8 @@ def _restore_digest_attribution(
     envelope: Dict[str, Any], set_aside: List[Dict[str, Any]], wire_bytes
 ) -> None:
     """Give each surviving digest back as much attribution as fits, in rank
-    order: label and identity, else the identity alone, else neither.
+    order: all of it, else label and writer line, else the label, else the
+    identity alone, else none (_DIGEST_ATTRIBUTION_FALLBACKS).
 
     First without the withheld-marker: if everything fits, no marker is
     needed and its room is not taken from attribution. If something must be
@@ -2409,8 +2569,11 @@ def _restore_digest_attribution(
         for item, snap in zip(suggestions, set_aside):
             if not snap or not isinstance(item, dict):
                 continue
-            identity = {"agent_id": snap["agent_id"]} if "agent_id" in snap else {}
-            for attempt in (snap, identity):
+            attempts = [snap] + [
+                {key: snap[key] for key in keys if key in snap}
+                for keys in _DIGEST_ATTRIBUTION_FALLBACKS
+            ]
+            for attempt in attempts:
                 if not attempt:
                     continue
                 item.update(attempt)

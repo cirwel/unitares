@@ -1,5 +1,51 @@
 {
   "profiles": {
+    "adopt.codex": {
+      "args": [
+        "-I",
+        "/srv/unitares/src/mcp_handlers/support/adopt_lane_client.py"
+      ],
+      "cmd": "/usr/bin/python3",
+      "env": {
+        "inherit": [
+          "HOME",
+          "PATH",
+          "LANG",
+          "TMPDIR",
+          "CODEX_HOME"
+        ],
+        "set": {
+          "ADOPT_BACKEND": "codex",
+          "ADOPT_BRIEF": "/srv/unitares/docs/operations/adopt-lane-brief.md",
+          "ADOPT_CLI": "/usr/local/bin/codex",
+          "ADOPT_STATE_DIR": "/srv/state/pr-adopt",
+          "USER": "operator"
+        }
+      },
+      "lease": false,
+      "lineage": "none",
+      "max_concurrent": 1,
+      "max_output_lines": 20000,
+      "max_per_hour": 4,
+      "max_runtime_ms": 1800000,
+      "vars": {
+        "ADOPT_BASE_REF": {
+          "max_bytes": 256,
+          "pattern": "origin/[A-Za-z0-9._/-]+",
+          "required": true
+        },
+        "ADOPT_BLOCKER": {
+          "max_bytes": 32,
+          "pattern": "conflict|behind|failing_check",
+          "required": true
+        },
+        "ADOPT_RUN_DIR": {
+          "max_bytes": 4096,
+          "pattern": "/srv/state/pr\\-adopt/runs/[A-Za-z0-9._-]+",
+          "required": true
+        }
+      }
+    },
     "build.claude": {
       "args": [
         "-I",
@@ -205,6 +251,7 @@
           "USER": "operator"
         }
       },
+      "lease": false,
       "lineage": "none",
       "max_concurrent": 3,
       "max_output_lines": 2000,

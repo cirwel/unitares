@@ -1,7 +1,7 @@
 # Pip constraints applied to CI installs and the Docker image so the tested
 # and shipped dependency resolution matches what production actually runs.
 #
-# Why this file exists: the ranges in requirements-*.txt float, so "what CI
+# Why this file exists: the ranges in requirements/*.txt float, so "what CI
 # tests" silently changes whenever a new release appears on PyPI. That is how
 # mcp 2.0.0 became CI's de-facto tested version in August 2026 with no commit
 # and no decision, while production stayed on 1.x — and 2.0.0 carries client
@@ -34,7 +34,7 @@
 #
 # How to apply this file, and the one way it silently does not work:
 #
-#   pip install -r requirements-full.txt -c constraints.txt
+#   pip install -r requirements/full.txt -c constraints.txt
 #
 # A constraint binds only when pip decides to install a package. It does NOT
 # downgrade something already present that satisfies the requirement range. So
@@ -48,7 +48,7 @@
 # mismatch with production surfaces only in whatever seam that release
 # changed. On an existing environment, pin explicitly:
 #
-#   pip install "mcp==2.3.0" -r requirements-full.txt -c constraints.txt
+#   pip install "mcp==2.3.0" -r requirements/full.txt -c constraints.txt
 #
 # or rebuild the venv. `pip check` will not catch it: the newer version
 # satisfies every declared range, which is exactly why this file exists.

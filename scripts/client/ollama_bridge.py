@@ -250,7 +250,7 @@ def make_wrappers(mcp_tools: dict, identity: "IdentityConfig", session: "Session
 
     @tool
     def checkin(description: str, complexity: float, confidence: float = 0.7) -> str:
-        """Report what you did to governance. Returns EISV state and verdict.
+        """Report what you did to governance. Returns governance verdict and guidance.
         Args:
             description: What you just did or accomplished
             complexity: How complex the task was, from 0.0 (trivial) to 1.0 (very hard)
