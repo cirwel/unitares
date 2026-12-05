@@ -166,7 +166,8 @@ def test_registration_gate_fails_closed_on_confirmatory_or_unregistered_runs(tmp
     )
     assert err is not None and "not yet registered" in err
 
-    # Build an isolated disposable git repo in tmp_path to test commit-blob registration checks cleanly
+    # Build an isolated disposable git repo in tmp_path using the REAL draft protocol text
+    real_draft_text = (REPO_ROOT / "docs" / "proposals" / "active" / "eisv-s-validation-v1.md").read_text(encoding="utf-8")
     mock_repo = tmp_path / "mock_repo"
     reg_file = mock_repo / "docs" / "proposals" / "registered" / "eisv-s-validation-v1.md"
     reg_file.parent.mkdir(parents=True)
@@ -174,8 +175,8 @@ def test_registration_gate_fails_closed_on_confirmatory_or_unregistered_runs(tmp
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=mock_repo, check=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=mock_repo, check=True)
 
-    # 1. Commit a DRAFT file -> refused even when committed at canonical path
-    reg_file.write_text("# Validating S as a measurement (v1)\n\n**Status:** DRAFT\n", encoding="utf-8")
+    # 1. Commit the actual DRAFT file -> refused even when committed at canonical path
+    reg_file.write_text(real_draft_text, encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=mock_repo, check=True)
     subprocess.run(["git", "commit", "-m", "draft"], cwd=mock_repo, check=True, capture_output=True)
     draft_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=mock_repo, text=True).strip()
@@ -189,8 +190,9 @@ def test_registration_gate_fails_closed_on_confirmatory_or_unregistered_runs(tmp
         repo_root=mock_repo,
     ) is not None
 
-    # 2. Commit REGISTERED without explicit Approved δ / Approved n -> refused (no default fallback!)
-    reg_file.write_text("# Validating S as a measurement (v1)\n\n**Status:** REGISTERED\n", encoding="utf-8")
+    # 2. Flip Status to REGISTERED on the real doc without standalone Approved δ / Approved n -> refused
+    reg_no_approvals = real_draft_text.replace("**Status:** DRAFT", "**Status:** REGISTERED", 1)
+    reg_file.write_text(reg_no_approvals, encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=mock_repo, check=True)
     subprocess.run(["git", "commit", "-m", "missing approvals"], cwd=mock_repo, check=True, capture_output=True)
     incomplete_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=mock_repo, text=True).strip()
@@ -204,11 +206,14 @@ def test_registration_gate_fails_closed_on_confirmatory_or_unregistered_runs(tmp
         repo_root=mock_repo,
     ) is not None
 
-    # 3. Commit complete REGISTERED file with explicit Approved δ and Approved n
-    reg_file.write_text(
-        "# Validating S as a measurement (v1)\n\n**Status:** REGISTERED\nApproved δ: 0.01\nApproved n: 200\n",
-        encoding="utf-8",
+    # 3. Register the actual protocol document (both keeping '(v1, draft)' or updating to '(v1)') + Approved δ/n
+    reg_complete = (
+        real_draft_text
+        .replace("# S axis validation protocol (v1, draft)", "# S axis validation protocol (v1)", 1)
+        .replace("**Status:** DRAFT", "**Status:** REGISTERED", 1)
+        + "\nApproved δ: 0.01\nApproved n: 200\n"
     )
+    reg_file.write_text(reg_complete, encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=mock_repo, check=True)
     subprocess.run(["git", "commit", "-m", "register"], cwd=mock_repo, check=True, capture_output=True)
     reg_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=mock_repo, text=True).strip()
@@ -320,9 +325,12 @@ def test_crn_keyed_draws_p1u_domain_and_velocity_schedule():
 
 
 def test_statistical_scorers_on_synthetic_arrays():
-    # TOST pass vs fail
+    # TOST pass vs fail (including exact df=1 Cauchy quantile 6.3137515 without SciPy)
     assert v1.tost_equivalent([0.001, -0.001, 0.0005, -0.0005] * 20, 0.01)["pass"] is True
     assert v1.tost_equivalent([0.015, 0.014, 0.016, 0.015] * 20, 0.01)["pass"] is False
+    df1_tost = v1.tost_equivalent([-0.002, 0.002], 0.01)
+    assert df1_tost["ci_high"] == pytest.approx(0.0126275, abs=1e-6)
+    assert df1_tost["pass"] is False
 
     # Holm adjacent dose order + Page's L
     doses_inc = [

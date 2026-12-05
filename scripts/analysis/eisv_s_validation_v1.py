@@ -999,33 +999,86 @@ def summarize_seed_bundle(bundle: Mapping[str, Any], *, delta: float = PROPOSED_
 # ---------------------------------------------------------------------------
 
 
-def t_quantile(prob: float, df: int) -> float:
-    """Student-t quantile ``F^{-1}(prob; df)`` via ``scipy.stats.t`` (with normal fallback)."""
-    if df <= 0:
-        return float("nan")
-    try:
-        from scipy.stats import t as sp_t
+def _betacf(a: float, b: float, x: float) -> float:
+    """Modified Lentz continued fraction for the incomplete beta function."""
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < 1e-30:
+        d = 1e-30
+    d = 1.0 / d
+    h = d
+    for m in range(1, 201):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < 1e-30:
+            d = 1e-30
+        c = 1.0 + aa / c
+        if abs(c) < 1e-30:
+            c = 1e-30
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < 1e-30:
+            d = 1e-30
+        c = 1.0 + aa / c
+        if abs(c) < 1e-30:
+            c = 1e-30
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 1e-15:
+            break
+    return h
 
-        return float(sp_t.ppf(prob, df))
-    except Exception:
-        from statistics import NormalDist
 
-        z = NormalDist().inv_cdf(prob)
-        return z + (z ** 3 + z) / (4.0 * df)
+def _reg_inc_beta(a: float, b: float, x: float) -> float:
+    """Exact regularized incomplete beta ``I_x(a, b)`` using standard-library ``math``."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    lbeta = math.lgamma(a) + math.lgamma(b) - math.lgamma(a + b)
+    front = math.exp(a * math.log(x) + b * math.log(1.0 - x) - lbeta)
+    if x < (a + 1.0) / (a + b + 2.0):
+        return front * _betacf(a, b, x) / a
+    return 1.0 - front * _betacf(b, a, 1.0 - x) / b
 
 
 def t_survival(t_stat: float, df: int) -> float:
-    """One-sided upper tail ``P(T_df >= t_stat)``."""
+    """Exact one-sided upper tail ``P(T_df >= t_stat)`` via ``I_{df/(df+t^2)}(df/2, 1/2)``."""
     if df <= 0 or math.isnan(t_stat):
         return 1.0
-    try:
-        from scipy.stats import t as sp_t
+    if math.isinf(t_stat):
+        return 0.0 if t_stat > 0.0 else 1.0
+    x = float(df) / (float(df) + float(t_stat) * float(t_stat))
+    half_two_tail = 0.5 * _reg_inc_beta(0.5 * float(df), 0.5, x)
+    return half_two_tail if t_stat >= 0.0 else (1.0 - half_two_tail)
 
-        return float(sp_t.sf(t_stat, df))
-    except Exception:
-        from statistics import NormalDist
 
-        return 1.0 - NormalDist().cdf(t_stat)
+def t_quantile(prob: float, df: int) -> float:
+    """Exact Student-t quantile ``F^{-1}(prob; df)`` via monotone bisection on ``t_survival``."""
+    if df <= 0 or not (0.0 < prob < 1.0):
+        return float("nan")
+    if prob == 0.5:
+        return 0.0
+    target_sf = (1.0 - prob) if prob > 0.5 else prob
+    lo, hi = 0.0, 1.0
+    while t_survival(hi, df) > target_sf:
+        lo = hi
+        hi *= 2.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if t_survival(mid, df) > target_sf:
+            lo = mid
+        else:
+            hi = mid
+    val = 0.5 * (lo + hi)
+    return val if prob > 0.5 else -val
 
 
 def paired_interval(diffs: Sequence[float], alpha_one_sided: float = 0.05) -> Dict[str, float]:
@@ -1746,16 +1799,19 @@ CANONICAL_REGISTERED_REL_PATH = Path("docs/proposals/registered/eisv-s-validatio
 
 def _parse_registered_standard_text(text: str) -> Optional[Tuple[float, int]]:
     """Extract explicit ``(delta, seeds)`` from a registered ``eisv-s-validation-v1``
-    document. Returns ``None`` unless the canonical title, ``**Status:** REGISTERED``
-    (not ``DRAFT``), ``Approved δ:``, and ``Approved n:`` are ALL explicitly present."""
-    if "# Validating S as a measurement (v1)" not in text:
+    document. Returns ``None`` unless the canonical ``# S axis validation protocol (v1...)``
+    heading, ``**Status:** REGISTERED`` (not ``DRAFT``), and standalone ``Approved δ:``
+    and ``Approved n:`` lines are ALL explicitly present."""
+    if not re.search(r"^#\s+S axis validation protocol\s*\(v1\b", text, re.MULTILINE):
+        return None
+    if "## 7. Deciding standard" not in text:
         return None
     if re.search(r"\*\*Status:\*\*\s*DRAFT\b", text, re.IGNORECASE):
         return None
     if not re.search(r"\*\*Status:\*\*\s*REGISTERED\b", text, re.IGNORECASE):
         return None
-    m_delta = re.search(r"Approved\s+δ\s*:\s*([0-9]*\.?[0-9]+)", text)
-    m_seeds = re.search(r"Approved\s+n\s*:\s*([0-9]+)", text)
+    m_delta = re.search(r"^Approved\s+δ\s*:\s*([0-9]*\.?[0-9]+)\s*$", text, re.MULTILINE)
+    m_seeds = re.search(r"^Approved\s+n\s*:\s*([0-9]+)\s*$", text, re.MULTILINE)
     if not m_delta or not m_seeds:
         return None
     return float(m_delta.group(1)), int(m_seeds.group(1))
@@ -1835,9 +1891,9 @@ def validate_registration_gate(
     parsed_commit = _parse_registered_standard_text(blob_proc.stdout)
     if parsed_worktree is None or parsed_commit is None:
         return (
-            "refused: registered protocol must carry '# Validating S as a measurement (v1)', "
-            "'**Status:** REGISTERED', 'Approved δ: <float>', and 'Approved n: <int>' in both "
-            "the cited commit and working tree."
+            "refused: registered protocol must carry '# S axis validation protocol (v1...)', "
+            "'**Status:** REGISTERED', and standalone 'Approved δ: <float>' and "
+            "'Approved n: <int>' lines in both the cited commit and working tree."
         )
     if parsed_worktree != parsed_commit:
         return (

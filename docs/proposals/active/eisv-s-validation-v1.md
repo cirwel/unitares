@@ -277,8 +277,10 @@ never re-derived after collection.
 These are proposed values (**not yet approved or registered**). The operator
 approves or edits both `δ` and seed count `n` (together with
 [`eisv-s-prediction-v1.md`](eisv-s-prediction-v1.md)) before registration or
-collection, and the approved values are fixed from then on. Do not fill or treat
-this slot as ratified until the operator records explicit approval.
+collection, and the approved values are fixed from then on (recorded at
+registration on standalone lines `Approved δ: <float>` and `Approved n: <int>`
+alongside `**Status:** REGISTERED`). Do not fill or treat this slot as ratified
+until the operator records explicit approval.
 
 **δ, the equivalence margin, absolute in S units.** Proposed **0.01** as an
 *engineering resolution target*, pending operator choice. It is one-quarter of
