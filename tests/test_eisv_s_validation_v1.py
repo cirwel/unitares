@@ -166,17 +166,20 @@ def test_registration_gate_fails_closed_on_confirmatory_or_unregistered_runs(tmp
     )
     assert err is not None and "not yet registered" in err
 
-    # Build an isolated disposable git repo in tmp_path using the REAL draft protocol text
+    # Build an isolated disposable git repo in tmp_path using the REAL draft protocol + prediction texts
     real_draft_text = (REPO_ROOT / "docs" / "proposals" / "active" / "eisv-s-validation-v1.md").read_text(encoding="utf-8")
+    real_pred_text = (REPO_ROOT / "docs" / "proposals" / "active" / "eisv-s-prediction-v1.md").read_text(encoding="utf-8")
     mock_repo = tmp_path / "mock_repo"
     reg_file = mock_repo / "docs" / "proposals" / "registered" / "eisv-s-validation-v1.md"
+    pred_file = mock_repo / "docs" / "proposals" / "registered" / "eisv-s-prediction-v1.md"
     reg_file.parent.mkdir(parents=True)
     subprocess.run(["git", "init"], cwd=mock_repo, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=mock_repo, check=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=mock_repo, check=True)
 
-    # 1. Commit the actual DRAFT file -> refused even when committed at canonical path
+    # 1. Commit the actual DRAFT files -> refused even when committed at canonical path
     reg_file.write_text(real_draft_text, encoding="utf-8")
+    pred_file.write_text(real_pred_text, encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=mock_repo, check=True)
     subprocess.run(["git", "commit", "-m", "draft"], cwd=mock_repo, check=True, capture_output=True)
     draft_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=mock_repo, text=True).strip()
@@ -192,7 +195,9 @@ def test_registration_gate_fails_closed_on_confirmatory_or_unregistered_runs(tmp
 
     # 2. Flip Status to REGISTERED on the real doc without standalone Approved δ / Approved n -> refused
     reg_no_approvals = real_draft_text.replace("**Status:** DRAFT", "**Status:** REGISTERED", 1)
+    pred_registered = real_pred_text.replace("**Status:** DRAFT", "**Status:** REGISTERED", 1)
     reg_file.write_text(reg_no_approvals, encoding="utf-8")
+    pred_file.write_text(pred_registered, encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=mock_repo, check=True)
     subprocess.run(["git", "commit", "-m", "missing approvals"], cwd=mock_repo, check=True, capture_output=True)
     incomplete_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=mock_repo, text=True).strip()
@@ -206,7 +211,7 @@ def test_registration_gate_fails_closed_on_confirmatory_or_unregistered_runs(tmp
         repo_root=mock_repo,
     ) is not None
 
-    # 3. Register the actual protocol document (both keeping '(v1, draft)' or updating to '(v1)') + Approved δ/n
+    # 3. Register BOTH the protocol document and the Step 0 prediction document
     reg_complete = (
         real_draft_text
         .replace("# S axis validation protocol (v1, draft)", "# S axis validation protocol (v1)", 1)
@@ -214,6 +219,7 @@ def test_registration_gate_fails_closed_on_confirmatory_or_unregistered_runs(tmp
         + "\nApproved δ: 0.01\nApproved n: 200\n"
     )
     reg_file.write_text(reg_complete, encoding="utf-8")
+    pred_file.write_text(pred_registered, encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=mock_repo, check=True)
     subprocess.run(["git", "commit", "-m", "register"], cwd=mock_repo, check=True, capture_output=True)
     reg_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=mock_repo, text=True).strip()
@@ -255,6 +261,19 @@ def test_registration_gate_fails_closed_on_confirmatory_or_unregistered_runs(tmp
         plumbing_check=False, seed_start=0, seeds=200, delta=0.01,
         registered_approval_commit=reg_sha, registered_doc_path=reg_file, repo_root=mock_repo,
     ) is None
+
+    # Mutating ANY prose/window/band in protocol OR predictions after reg_sha while keeping Approved δ/n -> refused!
+    reg_file.write_text(reg_complete + "\n<!-- unapproved window edit -->\n", encoding="utf-8")
+    assert v1.validate_registration_gate(
+        plumbing_check=False, seed_start=0, seeds=200, delta=0.01,
+        registered_approval_commit=reg_sha, registered_doc_path=reg_file, repo_root=mock_repo,
+    ) is not None
+    reg_file.write_text(reg_complete, encoding="utf-8")
+    pred_file.write_text(pred_registered + "\n<!-- unapproved prediction edit -->\n", encoding="utf-8")
+    assert v1.validate_registration_gate(
+        plumbing_check=False, seed_start=0, seeds=200, delta=0.01,
+        registered_approval_commit=reg_sha, registered_doc_path=reg_file, repo_root=mock_repo,
+    ) is not None
 
     # Verify relative --out works when invoked from an external working directory (tmp_path)
     ext_proc = subprocess.run(
@@ -440,10 +459,16 @@ def test_step0_gauss_hermite_predictions_and_scoring_edge_cases():
         b_min, b_max = info["permitted_band"]
         assert b_min < info["expected_ds"] < b_max
 
-    # Baseline passing synthetic arm
+    # Baseline passing synthetic arm + verify §7 single-reading and window SNR characterisation
     base_summaries = _build_synthetic_arm_b_summaries(20)
     clean_score = v1.score_arm_summaries(base_summaries, arm="b", delta=0.01, mutant_checks_passed=True)
     assert clean_score["verdict"] == "FAITHFUL UNDER THESE SYNTHETIC INTERVENTIONS"
+    snr = clean_score["signal_to_noise"]
+    assert snr["within_seed_resting_step_sd"] > 0.0
+    for pc in v1.POSITIVE_CONTROLS:
+        pc_snr = snr["by_positive_control"][pc]
+        assert pc_snr["window_snr_vs_resting_step_sd"] > 1.0
+        assert pc_snr["single_reading_snr_vs_resting_step_sd"] > 1.0
 
     # Unmutated summaries at n=2 MUST NOT be flagged as rejected mutants (even with wider df=1 CIs)
     two_seed = _build_synthetic_arm_b_summaries(2)

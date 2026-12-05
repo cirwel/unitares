@@ -929,6 +929,8 @@ def summarize_seed_bundle(bundle: Mapping[str, Any], *, delta: float = PROPOSED_
             "response": st.fmean(s_vals[RESPONSE_SLICE]),
             "recovery": st.fmean(s_vals[RECOVERY_SLICE]),
             "retest": st.fmean(s_vals[RETEST_SLICE]),
+            "onset_single": s_vals[(ONSET_SLICE.stop or 35) - 1],
+            "response_single": s_vals[(RESPONSE_SLICE.stop or INT_END) - 1],
             "step_sd": st.stdev(step_diffs) if len(step_diffs) > 1 else 0.0,
             "max_s": max(s_vals[INT_START:]),
         }
@@ -1394,9 +1396,39 @@ def score_arm_summaries(
         alpha_one_sided=0.05,
     )
 
-    # Characterisation: resting noise & §9 AUCs
+    # Characterisation: signal-against-noise (§7) & §9 AUCs
     resting_step_sd = st.fmean(float(s["windows"]["N1"]["step_sd"]) for s in summaries) if summaries else 0.0
     micro_max = max((float(s["micro_max_abs_ds"]) for s in summaries), default=0.0)
+
+    snr_by_pc: Dict[str, Dict[str, float]] = {}
+    for pc in POSITIVE_CONTROLS:
+        ctrl = PAIRED_CONTROL_FOR[pc]
+        is_onset = pc in ONSET_PRIMARY_CONTROLS
+        win_key = "onset" if is_onset else "response"
+        single_key = "onset_single" if is_onset else "response_single"
+        w_mean = float(crit1[pc]["mean"])
+        w_sd = float(crit1[pc]["sd"])
+        single_diffs = [
+            float(s["windows"][pc].get(single_key, s["windows"][pc][win_key]))
+            - float(s["windows"][ctrl].get(single_key, s["windows"][ctrl][win_key]))
+            for s in summaries
+        ]
+        sr_mean = st.fmean(single_diffs) if single_diffs else float("nan")
+        sr_sd = st.stdev(single_diffs) if len(single_diffs) > 1 else 0.0
+        snr_by_pc[pc] = {
+            "window_paired_mean": w_mean,
+            "window_paired_sd": w_sd,
+            "window_snr_vs_resting_step_sd": (w_mean / resting_step_sd) if resting_step_sd > 0.0 else float("inf"),
+            "window_snr_vs_paired_sd": (w_mean / w_sd) if w_sd > 0.0 else float("inf"),
+            "single_reading_paired_mean": sr_mean,
+            "single_reading_paired_sd": sr_sd,
+            "single_reading_snr_vs_resting_step_sd": (sr_mean / resting_step_sd) if resting_step_sd > 0.0 else float("inf"),
+            "single_reading_snr_vs_paired_sd": (sr_mean / sr_sd) if sr_sd > 0.0 else float("inf"),
+        }
+    signal_to_noise = {
+        "within_seed_resting_step_sd": resting_step_sd,
+        "by_positive_control": snr_by_pc,
+    }
 
     feature_names = ("S", "drift_norm", "cd", "neg_confidence", "regime_instability", "tool_velocity")
     aucs: Dict[str, Dict[str, Dict[str, float]]] = {c: {} for c in POSITIVE_CONTROLS}
@@ -1490,6 +1522,7 @@ def score_arm_summaries(
         "criterion_5_reliability": crit5,
         "n1_baseline_drift": n1_drift,
         "resting_step_sd": resting_step_sd,
+        "signal_to_noise": signal_to_noise,
         "microstate_max_abs_ds": micro_max,
         "characterisation_auc": {"by_condition": aucs, "best_single_raw_input": best_single_raw},
     }
@@ -1795,6 +1828,11 @@ _MUTANT_REQUIRED_SUBSET: Dict[str, Tuple[str, ...]] = {
 
 
 CANONICAL_REGISTERED_REL_PATH = Path("docs/proposals/registered/eisv-s-validation-v1.md")
+CANONICAL_PREDICTION_REL_CANDIDATES: Tuple[Path, ...] = (
+    Path("docs/proposals/registered/eisv-s-prediction-v1.md"),
+    Path("docs/proposals/active/eisv-s-prediction-v1.md"),
+)
+HARNESS_REL_PATH = Path("scripts/analysis/eisv_s_validation_v1.py")
 
 
 def _parse_registered_standard_text(text: str) -> Optional[Tuple[float, int]]:
@@ -1815,6 +1853,16 @@ def _parse_registered_standard_text(text: str) -> Optional[Tuple[float, int]]:
     if not m_delta or not m_seeds:
         return None
     return float(m_delta.group(1)), int(m_seeds.group(1))
+
+
+def _is_valid_registered_prediction_text(text: str) -> bool:
+    if not re.search(r"^#\s+S axis validation\s*—\s*Step 0 code-derived predictions\s*\(v1\b", text, re.MULTILINE):
+        return False
+    if re.search(r"\*\*Status:\*\*\s*DRAFT\b", text, re.IGNORECASE):
+        return False
+    if not re.search(r"\*\*Status:\*\*\s*REGISTERED\b", text, re.IGNORECASE):
+        return False
+    return True
 
 
 def validate_registration_gate(
@@ -1874,6 +1922,14 @@ def validate_registration_gate(
     if git_check.returncode != 0:
         return f"refused: --registered-approval-commit {commit_sha!r} does not resolve to a git commit in {repo_root}."
 
+    anc_check = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", commit_sha, "HEAD"],
+        cwd=str(repo_root),
+        capture_output=True,
+    )
+    if anc_check.returncode != 0:
+        return f"refused: --registered-approval-commit {commit_sha!r} is not an ancestor of current HEAD."
+
     rel_posix = CANONICAL_REGISTERED_REL_PATH.as_posix()
     blob_proc = subprocess.run(
         ["git", "show", f"{commit_sha}:{rel_posix}"],
@@ -1887,19 +1943,55 @@ def validate_registration_gate(
             "pass the registration commit that placed the approved protocol under registered/."
         )
 
-    parsed_worktree = _parse_registered_standard_text(canonical_doc.read_text(encoding="utf-8"))
+    worktree_text = canonical_doc.read_text(encoding="utf-8")
+    if worktree_text != blob_proc.stdout:
+        return (
+            f"refused: working tree {rel_posix} differs from approved commit {commit_sha!r}; "
+            "any post-approval change requires a dated amendment commit."
+        )
+
     parsed_commit = _parse_registered_standard_text(blob_proc.stdout)
-    if parsed_worktree is None or parsed_commit is None:
+    if parsed_commit is None:
         return (
             "refused: registered protocol must carry '# S axis validation protocol (v1...)', "
             "'**Status:** REGISTERED', and standalone 'Approved δ: <float>' and "
             "'Approved n: <int>' lines in both the cited commit and working tree."
         )
-    if parsed_worktree != parsed_commit:
-        return (
-            f"refused: working tree standard {parsed_worktree} differs from commit {commit_sha!r} "
-            f"standard {parsed_commit}."
+
+    # Verify Step 0 predictions document is also REGISTERED and byte-identical to commit_sha
+    pred_verified = False
+    for pred_rel in CANONICAL_PREDICTION_REL_CANDIDATES:
+        pred_file = (repo_root / pred_rel).resolve()
+        pred_blob = subprocess.run(
+            ["git", "show", f"{commit_sha}:{pred_rel.as_posix()}"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
         )
+        if pred_blob.returncode == 0 and pred_file.is_file():
+            if pred_file.read_text(encoding="utf-8") == pred_blob.stdout and _is_valid_registered_prediction_text(pred_blob.stdout):
+                pred_verified = True
+                break
+    if not pred_verified:
+        return (
+            "refused: Step 0 predictions document (eisv-s-prediction-v1.md) must carry "
+            "'**Status:** REGISTERED' and match the cited approval commit byte-for-byte."
+        )
+
+    # When harness exists inside repo_root, bind harness bytes to commit_sha as well
+    harness_file = (repo_root / HARNESS_REL_PATH).resolve()
+    if harness_file.is_file():
+        h_blob = subprocess.run(
+            ["git", "show", f"{commit_sha}:{HARNESS_REL_PATH.as_posix()}"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+        )
+        if h_blob.returncode != 0 or harness_file.read_text(encoding="utf-8") != h_blob.stdout:
+            return (
+                f"refused: {HARNESS_REL_PATH.as_posix()} differs from approved commit {commit_sha!r}; "
+                "confirmatory execution must run the exact approved harness revision."
+            )
 
     approved_delta, approved_seeds = parsed_commit
     if seed_start != 0:
