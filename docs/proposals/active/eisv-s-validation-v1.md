@@ -232,8 +232,9 @@ never re-derived after collection.
   branch of a seed therefore gets identical nuisance inputs at every step,
   through baseline, intervention and recovery. Only a field the intervention
   itself changes takes a condition-specific draw, keyed by `(seed, condition,
-  step, field)`. For example, N2's vocabulary set draws the words it substitutes
-  that way, while sentence structure and length stay shared. The regime trajectories are expected to diverge after step 30, because
+  step, field)`. For example, N4 draws its intervention intervals that way,
+  while N2 substitutes its character-length-matched vocabulary table at the
+  shared slot indices so sentence structure and length stay identical. The regime trajectories are expected to diverge after step 30, because
   that divergence is part of the effect.
 - **Microstate sensitivity (arm a).** Add a second control stream per seed that
   differs from N1 only by ±1e-4 on reported confidence from step 30. Report the
@@ -354,7 +355,7 @@ sensitivity standard; it is not inferred from this study.
 - Regime-held RK1 arm (b), with the same seven flags and
   `REGIME_NEUTRAL_INSTABILITY = 0.12`, is predicted **FAITHFUL UNDER THESE
   SYNTHETIC INTERVENTIONS** across all five criteria (`95%` retest LoA
-  `≈ ±0.0108`, outer `95%` CI `≈ ±0.0121` inside `±0.0200`) with `P5` covered
+  `≈ ±0.0110`, outer `95%` CI `≈ ±0.0123` inside `±0.0200`) with `P5` covered
   via the estimator harness hook (reported explicitly as estimator-input
   coverage, not deployed MCP route coverage). v0 did not test several v1
   conditions, so this remains a forecast awaiting registration, not a v1 result.

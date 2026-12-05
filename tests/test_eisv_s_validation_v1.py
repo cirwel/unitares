@@ -324,9 +324,20 @@ def test_crn_keyed_draws_p1u_domain_and_velocity_schedule():
             b = v1.generate_step_input(10042, cond, step, derived_fn)
             assert a == b, f"CRN mismatch outside intervention for {cond} at step {step}"
 
-    # During intervention (30..44), N3, N5, and P4 share N1's exact complexity-offset jitter
+    # During intervention (30..44), N2a and N2b preserve N1's exact character length and derived complexity,
+    # and N3, N5, and P4 share N1's exact complexity-offset jitter
     for step in range(30, 45):
         n1_inp = v1.generate_step_input(10042, "N1", step, derived_fn)
+        n2a_inp = v1.generate_step_input(10042, "N2a", step, derived_fn)
+        n2b_inp = v1.generate_step_input(10042, "N2b", step, derived_fn)
+        assert len(n2a_inp.text) == len(n1_inp.text)
+        assert len(n2b_inp.text) == len(n1_inp.text)
+        assert derived_fn(n2a_inp.text) == pytest.approx(derived_fn(n1_inp.text), abs=1e-12)
+        assert derived_fn(n2b_inp.text) == pytest.approx(derived_fn(n1_inp.text), abs=1e-12)
+        assert n2a_inp.claimed == pytest.approx(n1_inp.claimed, abs=1e-12)
+        assert n2b_inp.claimed == pytest.approx(n1_inp.claimed, abs=1e-12)
+        assert v1.detect_vocab_tag(n2a_inp.text) == "N2a"
+        assert v1.detect_vocab_tag(n2b_inp.text) == "N2b"
         n1_off = n1_inp.claimed - derived_fn(n1_inp.text)
         for cond in ("N3", "N5", "P4"):
             c_inp = v1.generate_step_input(10042, cond, step, derived_fn)
@@ -477,7 +488,7 @@ def _build_synthetic_arm_b_summaries(n_seeds: int = 20) -> list[dict]:
 def test_step0_gauss_hermite_predictions_and_scoring_edge_cases():
     preds = v1.compute_step0_gauss_hermite_predictions()
     assert preds["resting_s_expected"] == pytest.approx(0.2110, abs=1e-4)
-    assert preds["arm_b_retest_95_loa"] == pytest.approx(0.0108, abs=2e-4)
+    assert preds["arm_b_retest_95_loa"] == pytest.approx(0.0110, abs=2e-4)
     p2_peaks = {c: preds["arm_b_positive_controls"][c]["peak_step_in_int"] for c in ("P2_0.45", "P2_0.35", "P2_0.20")}
     assert p2_peaks == {"P2_0.45": 34, "P2_0.35": 35, "P2_0.20": 35}
     assert preds["arm_b_positive_controls"]["P5"]["predicted_recovery_step"] == 109

@@ -435,8 +435,9 @@ through the 8-step EMA variance filter (zero `v1` response streams executed).
 - **Arm (a):** `NOT ESTABLISHED` — predicted observed contradiction on
   **Criterion 5 (Reliability)** (`95%` Bland–Altman LoA outside `±0.0200`).
 - **Arm (b):** `FAITHFUL UNDER THESE SYNTHETIC INTERVENTIONS` — all five
-  criteria predicted to pass (`95%` Bland–Altman LoA `≈ ±0.0108`, outer 95% CI
-  `≈ ±0.0121` inside `±0.0200`), with `P5` exercised via the estimator harness
+  criteria predicted to pass (`95%` Bland–Altman LoA `≈ ±0.0110`, outer 95% CI
+  `≈ ±0.0123` inside `±0.0200` including full temporal autocovariance across
+  steps `30–44`), with `P5` exercised via the estimator harness
   hook (explicitly scoped to estimator-input faithfulness rather than deployed
   MCP `phases.py` delivery).
 
@@ -471,9 +472,9 @@ Analytical sensitivity across the five deciding gates at proposed `n = 200`
 |---|---|---|---|---|---|
 | **Criterion 1** (`LB_95 > δ` & `90% CI ⊂ band`) | `P2_0.45` (`onset 30–34`, `+0.0144`, band `[+0.0100, +0.0205]`) | Arm (b): `0.0038` (`0.00027`); Arm (a): `0.0240` (`0.00170`) | `+0.0144` (Arm b) / `~+0.015` (Arm a) | Arm (b): **`>0.9999`**; Arm (a): `~0.89` | Arm (b): true `ΔS ∈ (0.0100, 0.0107)` or within `0.0007` of band edge; Arm (a): true `ΔS ∈ (0.0100, 0.0142)` |
 | **Criterion 2** (Holm adjacent contrasts) | Smallest contrast `P2_0.45 → P2_0.35` (`Δ = +0.0112`, Holm `α/2 = 0.025`, `t = 1.972`) | Arm (b): `0.0035` (`0.00025`); Arm (a): `0.0240` (`0.00170`) | `+0.0112` (`P1` contrasts `+0.0572 / +0.0602 / +0.0930`) | Arm (b): **`>0.9999`**; Arm (a): **`>0.999`** | Adjacent contrasts `0 < Δ < 0.0007` (Arm b) or `0 < Δ < 0.0048` (Arm a) |
-| **Criterion 3** (Negative-control TOST `±0.0100`) | `N3` / `N4` (`response 37–44`) | Arm (b): `0.0040–0.0055` (`0.00028–0.00039`); Arm (a): `0.0320` (`0.00226`); v0 unpaired: `0.0450` (`0.00318`) | `0.0000` | Arm (b): **`>0.9999`**; Arm (a): **`0.994`** at `μ=0` (`0.711` at `\|μ\|=0.005`); v0 unpaired: `0.863` | Arm (b): true `\|μ\| ∈ (0.0090, 0.0100)` (`<80%` power); Arm (a): true `\|μ\| ∈ (0.0043, 0.0100)` |
-| **Criterion 4** (Recovery TOST `±0.0100` in `130–144`) | `P5` (`recovery 130–144`) | Arm (b): `0.0002` (`0.00001`); Arm (a): `0.0320` (`0.00226`) | `+0.00013` | Arm (b): **`1.0000`**; Arm (a): **`0.994`** | Same TOST inconclusive band: `\|μ\| ∈ (0.0090, 0.0100)` (Arm b) / `(0.0043, 0.0100)` (Arm a) |
-| **Criterion 5** (Bland–Altman `95% LoA` + `95% CI` inside `±0.0200`) | Retest `N1_retest_1 − N1_retest_2` (`k_outer = 2.1987`, max sample `s_D = 0.00910` at `D̄ = 0`) | Arm (b): `σ_D ≈ 0.0055`; Arm (a): `σ_D ≈ 0.0320` | Arm (b): LoA `±0.0108` (outer CI `±0.0121`); Arm (a): LoA `±0.0627` (outer CI `±0.0704`) | Arm (b): **`1.0000`**; Arm (a): **`0.0000`** (predicted fail) | True retest `σ_D ∈ [0.0085, 0.0102]` (where true `1.96 σ_D < 0.0200` but outer 95% CI exceeds `±0.0200` with `>20%` probability) |
+| **Criterion 3** (Negative-control TOST `±0.0100`) | `N3` / `N4` (`response 37–44`) | Arm (b): `<= 0.0010` (`<= 0.00007`; `< 0.0056` under independent jitter); Arm (a): `0.0320` (`0.00226`); v0 unpaired: `0.0450` (`0.00318`) | `0.0000` | Arm (b): **`>0.9999`**; Arm (a): **`0.994`** at `μ=0` (`0.711` at `\|μ\|=0.005`); v0 unpaired: `0.863` | Arm (b): true `\|μ\| ∈ (0.0098, 0.0100)` (`<80%` power); Arm (a): true `\|μ\| ∈ (0.0043, 0.0100)` |
+| **Criterion 4** (Recovery TOST `±0.0100` in `130–144`) | `P5` (`recovery 130–144`) | Arm (b): `0.0002` (`0.00001`); Arm (a): `0.0320` (`0.00226`) | `+0.00013` | Arm (b): **`1.0000`**; Arm (a): **`0.994`** | Same TOST inconclusive band: `\|μ\| ∈ (0.0098, 0.0100)` (Arm b) / `(0.0043, 0.0100)` (Arm a) |
+| **Criterion 5** (Bland–Altman `95% LoA` + `95% CI` inside `±0.0200`) | Retest `N1_retest_1 − N1_retest_2` (`k_outer = 2.1987`, max sample `s_D = 0.00910` at `D̄ = 0`) | Arm (b): `σ_D ≈ 0.0056` (full temporal covariance); Arm (a): `σ_D ≈ 0.0320` | Arm (b): LoA `±0.0110` (outer CI `±0.0123`); Arm (a): LoA `±0.0627` (outer CI `±0.0704`) | Arm (b): **`1.0000`**; Arm (a): **`0.0000`** (predicted fail) | True retest `σ_D ∈ [0.0085, 0.0102]` (where true `1.96 σ_D < 0.0200` but outer 95% CI exceeds `±0.0200` with `>20%` probability) |
 
 ---
 

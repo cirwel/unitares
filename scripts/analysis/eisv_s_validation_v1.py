@@ -365,11 +365,11 @@ def generate_step_input(
         text = render_heavy(struct_r, word_r, VOCAB_A)
     elif in_int and condition == "N2a":
         struct_r = keyed_rng(seed, step, "struct")
-        word_r = keyed_rng(seed, condition, step, "words")
+        word_r = keyed_rng(seed, step, "words")
         text = render_moderate(struct_r, word_r, VOCAB_B)
     elif in_int and condition == "N2b":
         struct_r = keyed_rng(seed, step, "struct")
-        word_r = keyed_rng(seed, condition, step, "words")
+        word_r = keyed_rng(seed, step, "words")
         text = render_moderate(struct_r, word_r, VOCAB_C)
     elif in_int and condition == "N3":
         struct_r = keyed_rng(seed, condition, step, "struct")
@@ -1816,13 +1816,84 @@ def compute_step0_gauss_hermite_predictions(
         return traj
 
     n1_traj = simulate_expected_traj("N1")
-    rest_m1, rest_m2 = e_sobs_step(60, c0, c0, c0, delta_base)
-    sd_sobs = math.sqrt(max(0.0, rest_m2 - rest_m1 ** 2))
-    acc_retest_var = 0.0
-    for tau in range(INT_START, INT_END):
-        wt = sum(0.15 * (0.85 ** (t - tau)) for t in range(max(37, tau), INT_END)) / 8.0
-        acc_retest_var += (wt ** 2) * (sd_sobs ** 2)
-    retest_sd_diff = math.sqrt(2.0 * acc_retest_var)
+    rest_m1, _ = e_sobs_step(60, c0, c0, c0, delta_base)
+
+    # Full temporal-covariance retest spread Var(W^(1) - W^(2)) across steps 30..44,
+    # accounting for shared pre-step-30 baseline noise and cross-step Cov(S_obs,t, S_obs,s)
+    # induced by |c_t - c_{t-1}| and adapting AgentBaseline cbar_t.
+    nodes8, weights8 = hermgauss(8)
+    x8 = nodes8 * math.sqrt(2.0)
+    w8 = weights8 / math.sqrt(math.pi)
+    grid4 = np.stack(np.meshgrid(x8, x8, x8, x8, indexing="ij"), axis=-1).reshape(-1, 4)
+    w4 = np.prod(np.stack(np.meshgrid(w8, w8, w8, w8, indexing="ij"), axis=-1), axis=-1).reshape(-1)
+    grid2 = np.stack(np.meshgrid(x, x, indexing="ij"), axis=-1).reshape(-1, 2)
+    w2_flat = np.prod(np.stack(np.meshgrid(w, w, indexing="ij"), axis=-1), axis=-1).reshape(-1)
+
+    def _g_of_caldev(cdev_arr: Any) -> Any:
+        tot = np.zeros_like(cdev_arr, dtype=float)
+        for m in range(16):
+            cd_val = abs(delta_base + sigma * float(x[m]))
+            dnorm = np.sqrt(cdev_arr ** 2 + cd_val ** 2 + 0.04)
+            ds = np.minimum(1.0, 1.5 * dnorm)
+            s_cont = min(1.0, max(0.0, 0.10 + 0.50 * cd_val))
+            s_base = np.clip(0.40 * ds + 0.35 * 0.12 + 0.25 * cd_val, 0.05, 1.0)
+            tot = tot + float(w[m]) * (0.80 * s_base + 0.20 * s_cont)
+        return tot
+
+    def _z_coeffs(step_t: int, branch_id: int) -> Tuple[float, Any, float, Any]:
+        # 60 iid N(0,1) confidence innovations: 0..29 shared baseline, 30..44 retest_1, 45..59 retest_2
+        v1_vec = np.zeros(60, dtype=float)
+        v2_vec = np.zeros(60, dtype=float)
+
+        def _slot(s_idx: int) -> int:
+            return s_idx if (s_idx < INT_START or branch_id == 1) else (15 + s_idx)
+
+        v1_vec[_slot(step_t)] += sigma
+        for j in range(step_t):
+            v1_vec[_slot(j)] -= sigma * 0.10 * (0.90 ** (step_t - 1 - j))
+        m1_val = c0 - (0.60 * (0.90 ** step_t) + c0 * (1.0 - 0.90 ** step_t))
+        v2_vec[_slot(step_t)] += sigma
+        v2_vec[_slot(step_t - 1)] -= sigma
+        return m1_val, v1_vec, 0.0, v2_vec
+
+    def _pair_second_moment(t1: int, b1: int, t2: int, b2: int) -> float:
+        if t1 == t2 and b1 == b2:
+            m1a, v1a, m2a, v2a = _z_coeffs(t1, b1)
+            cov2 = np.array([[np.dot(v1a, v1a), np.dot(v1a, v2a)], [np.dot(v2a, v1a), np.dot(v2a, v2a)]])
+            evals2, evecs2 = np.linalg.eigh(cov2)
+            sqrt2 = evecs2 @ np.diag(np.sqrt(np.maximum(evals2, 0.0)))
+            zs2 = grid2 @ sqrt2.T + np.array([m1a, m2a])
+            cdev2 = np.maximum(np.abs(zs2[:, 0]), np.abs(zs2[:, 1]))
+            acc2 = 0.0
+            for m in range(16):
+                cd_val = abs(delta_base + sigma * float(x[m]))
+                dnorm = np.sqrt(cdev2 ** 2 + cd_val ** 2 + 0.04)
+                ds = np.minimum(1.0, 1.5 * dnorm)
+                s_cont = min(1.0, max(0.0, 0.10 + 0.50 * cd_val))
+                s_base = np.clip(0.40 * ds + 0.35 * 0.12 + 0.25 * cd_val, 0.05, 1.0)
+                sobs = 0.80 * s_base + 0.20 * s_cont
+                acc2 += float(w[m]) * float(np.dot(w2_flat, sobs ** 2))
+            return acc2
+
+        m1a, v1a, m2a, v2a = _z_coeffs(t1, b1)
+        m1b, v1b, m2b, v2b = _z_coeffs(t2, b2)
+        mat_v = np.vstack([v1a, v2a, v1b, v2b])
+        cov4 = mat_v @ mat_v.T
+        evals4, evecs4 = np.linalg.eigh(cov4)
+        sqrt4 = evecs4 @ np.diag(np.sqrt(np.maximum(evals4, 0.0)))
+        zs4 = grid4 @ sqrt4.T + np.array([m1a, m2a, m1b, m2b])
+        ga = _g_of_caldev(np.maximum(np.abs(zs4[:, 0]), np.abs(zs4[:, 1])))
+        gb = _g_of_caldev(np.maximum(np.abs(zs4[:, 2]), np.abs(zs4[:, 3])))
+        return float(np.dot(w4, ga * gb))
+
+    wts = [sum(0.15 * (0.85 ** (t - tau)) for t in range(max(37, tau), INT_END)) / 8.0 for tau in range(INT_START, INT_END)]
+    retest_diff_var = 0.0
+    for i, t1 in enumerate(range(INT_START, INT_END)):
+        for j, t2 in enumerate(range(INT_START, INT_END)):
+            same_b = _pair_second_moment(t1, 1, t2, 1)
+            cross_b = _pair_second_moment(t1, 1, t2, 2)
+            retest_diff_var += 2.0 * wts[i] * wts[j] * (same_b - cross_b)
+    retest_sd_diff = math.sqrt(max(0.0, retest_diff_var))
 
     arm_b_conditions: Dict[str, Dict[str, Any]] = {}
     for pc in POSITIVE_CONTROLS:
