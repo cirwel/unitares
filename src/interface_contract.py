@@ -335,7 +335,8 @@ INTERFACE_CONTRACT_SCHEMA = "unitares.interface-contract.v1"
 # 2.6.2 (2026-11-29): self_recovery describes frozen risk and request_review; review accepts conditions or proposed_conditions; reflection prompt no longer presumes fault
 # 2.7.0 (2026-11-29): consult failures from a host that finished without a usable answer carry a closed hint and fixed guidance, and consult and delegate_inference say the host sees only the brief.
 # 2.8.0 (2026-12-01): Expose optional supersedes parameter directly on store_finding workflow alias
-INTERFACE_CONTRACT_VERSION = "2.8.0"
+# 2.9.0 (2026-12-02): consult's model applies on the thorough lane when one CLI host is pinned by host_id (still refused with automatic routing or host_ids). The operator's hosts file may give each CLI host adapter a default model, which a thorough consult that names none passes to the CLI; without one the CLI runs its own default, as before. list_inference_hosts adds default_model; consult's diagnostics and record add model_source.
+INTERFACE_CONTRACT_VERSION = "2.9.0"
 LIFECYCLE_ENVELOPE_SCHEMA = "unitares.lifecycle-envelope.v1"
 SUPPORTED_MCP_SPECIFIER = ">=1.26.0,<3.0.0"
 FEDERATION_LIFECYCLE_CAPABILITIES = (

@@ -122,6 +122,10 @@ class InferenceHost:
     # src/inference_config.py (an operator file may set it). Descriptive only:
     # nothing routes on it yet (inference-hosts-config-v0 step 2).
     family: str | None = None
+    # CLI host adapters only: the model a consult that names none passes to
+    # the CLI, from the operator's hosts file. None means the CLI runs its own
+    # default. A consult that pins this host may name another with model.
+    default_model: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -429,9 +433,14 @@ def _static_hosts() -> list[InferenceHost]:
 
 
 def _base_hosts() -> list[InferenceHost]:
-    """The registry's hosts, each with its family from the shared vocabulary."""
-    return [replace(host, family=inference_config.host_family(host.host_id))
-            for host in _static_hosts()]
+    """The registry's hosts, each with its family from the shared vocabulary
+    and, for the CLI host adapters, the operator's default model."""
+    config = inference_config.load().config
+    return [replace(
+        host,
+        family=inference_config.host_family(host.host_id),
+        default_model=inference_config.default_model(host.host_id, config),
+    ) for host in _static_hosts()]
 
 
 def inference_extensions() -> dict[str, Any]:
