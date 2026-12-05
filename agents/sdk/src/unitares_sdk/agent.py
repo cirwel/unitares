@@ -26,7 +26,7 @@ from unitares_sdk.errors import (
     IdentityDriftError,
     VerdictError,
 )
-from unitares_sdk.models import CheckinResult
+from unitares_sdk.models import CheckinReplay, CheckinResult
 from unitares_sdk.utils import (
     load_json_state,
     notify,
@@ -226,7 +226,8 @@ class GovernanceAgent:
         too. Hook exceptions are logged and swallowed — a broken hook must
         not take down the cycle. When a retry occurred via
         ``on_verdict_pause``, this hook receives the post-retry result, not
-        the pre-retry pause. Default: no-op.
+        the pre-retry pause. A replay-only retry leaves the original pause
+        as the final assessment. Default: no-op.
         """
         return None
 
@@ -612,6 +613,9 @@ class GovernanceAgent:
                 except Exception as e:
                     logger.warning("%s: failed to leave note: %r", self.name, e)
 
+        if isinstance(checkin_result, CheckinReplay):
+            return  # The original checkpoint was acknowledged without a new cycle assessment.
+
         # Pause-recovery hook: retry once if the subclass recovered.
         if checkin_result.verdict == "pause":
             try:
@@ -620,7 +624,7 @@ class GovernanceAgent:
                 logger.warning("%s: on_verdict_pause raised: %r", self.name, e)
                 retry = False
             if retry:
-                checkin_result = await client.checkin(
+                retry_result = await client.checkin(
                     response_text=result.summary,
                     complexity=result.complexity,
                     confidence=result.confidence,
@@ -630,6 +634,8 @@ class GovernanceAgent:
                     ),
                 )
                 self._last_checkin_time = time.monotonic()
+                if not isinstance(retry_result, CheckinReplay):
+                    checkin_result = retry_result
 
         # State-tracking hook: runs on the FINAL checkin_result (post-retry).
         # Hook exceptions are logged and swallowed.

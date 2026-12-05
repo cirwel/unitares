@@ -15,7 +15,7 @@ from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import PaginatedRequestParams
 
-from unitares_sdk._checkin_fields import resolve_checkin_fields
+from unitares_sdk._checkin_fields import parse_checkin_result
 from unitares_sdk._metrics_fields import resolve_metrics_fields
 from unitares_sdk._mcp_httpx import mcp_httpx
 from unitares_sdk.errors import (
@@ -32,6 +32,7 @@ from unitares_sdk.models import (
     _host_ids_list,
     ArchiveResult,
     AuditResult,
+    CheckinReplay,
     CheckinResult,
     CleanupResult,
     ConsultResult,
@@ -587,8 +588,11 @@ class GovernanceClient:
         response_mode: str = "compact",
         epistemic_class: str | None = None,
         **kwargs: Any,
-    ) -> CheckinResult:
+    ) -> CheckinResult | CheckinReplay:
         """Check in with governance via the advertised ``sync_state`` tool.
+
+        A repeated idempotency key can return a ``CheckinReplay`` with the
+        accepted checkpoint and no new verdict.
 
         ``sync_state`` is the promoted agent-facing alias of the raw
         ``process_agent_update`` handler (same dispatch, same response shape;
@@ -660,28 +664,10 @@ class GovernanceClient:
             if refusal is not None:
                 raise refusal
 
-        # Extract verdict for potential error raising. sync_state answers with
-        # the experience envelope (verdict at state_summary.action, canonical
-        # payload under raw_governance only in full mode), not the canonical
-        # top-level decision/metrics this block read until #2366 — which made
-        # every compact check-in parse as "proceed". Shared with sync_client.
-        fields = resolve_checkin_fields(raw)
-        verdict = fields["verdict"]
-        guidance = fields["guidance"]
-
-        # Build result with flattened verdict
-        result_data = dict(raw)
-        result_data["verdict"] = verdict
-        if guidance:
-            result_data["guidance"] = guidance
-
-        # Flatten coherence/risk from whichever shape carried them
-        if fields["coherence"] is not None:
-            result_data.setdefault("coherence", fields["coherence"])
-        if fields["risk"] is not None:
-            result_data.setdefault("risk", fields["risk"])
-        metrics = fields["metrics"]
-        result_data["metrics"] = metrics
+        result = parse_checkin_result(raw)
+        if isinstance(result, CheckinReplay):
+            return result
+        metrics = result.metrics
 
         # RFC §7.13: emit substrate observation to lease_plane.surface_leases
         # alongside the existing process_agent_update path. Failure does NOT
@@ -704,7 +690,7 @@ class GovernanceClient:
         except Exception as exc:  # noqa: BLE001 — observational-only by contract
             logger.debug("[SDK] substrate emit failed (observational-only): %r", exc)
 
-        return CheckinResult.model_validate(result_data)
+        return result
 
     # --- Knowledge graph ---
 

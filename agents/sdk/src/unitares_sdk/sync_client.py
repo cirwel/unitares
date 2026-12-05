@@ -12,7 +12,7 @@ import urllib.request
 import warnings
 from typing import Any
 
-from unitares_sdk._checkin_fields import resolve_checkin_fields
+from unitares_sdk._checkin_fields import parse_checkin_result
 from unitares_sdk._metrics_fields import resolve_metrics_fields
 from unitares_sdk.errors import (
     GovernanceConnectionError,
@@ -27,6 +27,7 @@ from unitares_sdk.models import (
     _host_ids_list,
     ArchiveResult,
     AuditResult,
+    CheckinReplay,
     CheckinResult,
     CleanupResult,
     ConsultResult,
@@ -204,8 +205,11 @@ class SyncGovernanceClient:
         response_mode: str = "compact",
         epistemic_class: str | None = None,
         **kwargs: Any,
-    ) -> CheckinResult:
+    ) -> CheckinResult | CheckinReplay:
         """Sync mirror of :meth:`UnitaresClient.checkin`.
+
+        A repeated idempotency key can return a ``CheckinReplay`` with the
+        accepted checkpoint and no new verdict.
 
         ``confidence`` and ``epistemic_class`` default to ``None`` and are
         omitted when unset: a non-None confidence mints a scored calibration
@@ -230,23 +234,10 @@ class SyncGovernanceClient:
         raw = self.call_tool("sync_state", args)
         self._raise_for_tool_failure("sync_state", raw)
 
-        # Envelope-aware field resolution shared with client.py (#2366): the
-        # compact sync_state envelope carries no top-level decision/metrics.
-        fields = resolve_checkin_fields(raw)
-        verdict = fields["verdict"]
-        guidance = fields["guidance"]
-
-        result_data = dict(raw)
-        result_data["verdict"] = verdict
-        if guidance:
-            result_data["guidance"] = guidance
-
-        if fields["coherence"] is not None:
-            result_data.setdefault("coherence", fields["coherence"])
-        if fields["risk"] is not None:
-            result_data.setdefault("risk", fields["risk"])
-        metrics = fields["metrics"]
-        result_data["metrics"] = metrics
+        result = parse_checkin_result(raw)
+        if isinstance(result, CheckinReplay):
+            return result
+        metrics = result.metrics
 
         # RFC §7.13: emit substrate observation alongside process_agent_update
         # (mirrors UnitaresClient.checkin). Failure observational-only.
@@ -262,7 +253,7 @@ class SyncGovernanceClient:
         except Exception as exc:  # noqa: BLE001 — observational-only by contract
             logger.debug("[SDK] substrate emit failed (observational-only): %r", exc)
 
-        return CheckinResult.model_validate(result_data)
+        return result
 
     # --- Knowledge graph ---
 
