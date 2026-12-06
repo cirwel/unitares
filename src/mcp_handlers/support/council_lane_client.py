@@ -361,8 +361,9 @@ def run_agy(environ: dict[str, str], prompt: str, err: TextIO) -> int:
         home = agy.isolated_home(root, environ.get("HOME"))
         cmd = [path, "-p", text, "--mode", "plan", "--sandbox",
                "--output-format", "stream-json", *(["--model", chosen] if chosen else [])]
-        return _stream(cmd, cwd=workspace, env=agy.agy_env(environ, home=home),
-                       stdin_text=None, err=err)
+        return agy.stream_guarded(cmd, cwd=workspace, env=agy.agy_env(environ, home=home),
+                                  err=err, spawn_error_code=EXIT_NO_CLI,
+                                  error_prefix="council_lane_client")
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
