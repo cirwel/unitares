@@ -237,7 +237,11 @@ _NON_OPERATOR_QUOTE_LEAD_RE = re.compile(
     re.IGNORECASE,
 )
 _PROMPT_ANSWERED_WITH_QUOTE_TAIL_RE = re.compile(
-    r"^\s*(?:with|by\s+saying)\s+[\"'“‘]",
+    r"^\s*(?:with|by\s+(?:saying|replying))\s+[\"'“‘]",
+    re.IGNORECASE,
+)
+_ANSWER_VERB_IN_LEAD_RE = re.compile(
+    r"\b(?:answered|replied|responded)\b",
     re.IGNORECASE,
 )
 _OPERATOR_QUOTE_LEAD_RE = re.compile(
@@ -250,7 +254,7 @@ _OPERATOR_QUOTE_LEAD_RE = re.compile(
     r"\b(?:the\s+)?operator\s+"
     r"(?:said|wrote|stated|ruled|replied(?!\s+to\b)|answered|asked|directed|instructed|"
     r"clarified|noted|remarked|chose|selected|picked)\b"
-    r"|(?:^|[\n.;:—–*-])\s*\*{0,2}selected(?:\s+(?:the\s+)?named)?\s+option\*{0,2}"
+    r"|(?:^|[\n.;:—–]|(?:^|\n)\s*[-*]\s)\s*\*{0,2}selected(?:\s+(?:the\s+)?named)?\s+option\*{0,2}"
     r"\s*(?:\([^()\n]{0,40}\))?\s*:?\s*$"
     r")",
     re.IGNORECASE,
@@ -484,11 +488,12 @@ def _invalid_operator_decision_tag(
     cleaned_details, spans_with_offsets = _extract_operator_quote_spans_with_offsets(
         details_text
     )
-    terse_spans = [
-        re.sub(r"\s+", " ", span).strip()
-        for span, _, _ in spans_with_offsets
+    terse_with_offsets = [
+        (re.sub(r"\s+", " ", span).strip(), t_start)
+        for span, t_start, _ in spans_with_offsets
         if _is_terse_go_ahead_quote(span)
     ]
+    terse_spans = [text for text, _ in terse_with_offsets]
     if summary_text:
         terse_spans.extend(
             re.sub(r"\s+", " ", span).strip()
@@ -506,9 +511,19 @@ def _invalid_operator_decision_tag(
             continue
         lead_in = _quote_clause_lead_in(cleaned_details, start)
         tail = cleaned_details[end : end + 40]
-        if _NON_OPERATOR_QUOTE_LEAD_RE.search(
-            lead_in
-        ) or _PROMPT_ANSWERED_WITH_QUOTE_TAIL_RE.search(tail):
+        followed_by_same_clause_terse = bool(
+            _ANSWER_VERB_IN_LEAD_RE.search(lead_in)
+            and any(
+                t_start > end
+                and not _CLAUSE_BREAK_RE.search(cleaned_details[end:t_start])
+                for _, t_start in terse_with_offsets
+            )
+        )
+        if (
+            _NON_OPERATOR_QUOTE_LEAD_RE.search(lead_in)
+            or _PROMPT_ANSWERED_WITH_QUOTE_TAIL_RE.search(tail)
+            or followed_by_same_clause_terse
+        ):
             continue
         candidate_spans.append(span)
         if _OPERATOR_QUOTE_LEAD_RE.search(lead_in):

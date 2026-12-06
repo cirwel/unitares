@@ -187,6 +187,16 @@ class TestInvalidOperatorDecisionTagHelper:
                 "operator_go_ahead: proceed",
                 "Freeze SH1 parameters",
             ),
+            (
+                'Operator answered "should we freeze SH1 parameters now?" '
+                'and said "yes".',
+                "Freeze SH1 parameters",
+            ),
+            (
+                'The dialog\'s pre-selected option: "freeze SH1 parameters '
+                'indefinitely". operator_go_ahead: proceed',
+                "Freeze SH1 parameters",
+            ),
         ],
     )
     def test_rejects_terse_go_ahead_paired_with_agent_recommendation_quote(
