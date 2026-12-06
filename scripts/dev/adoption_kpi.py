@@ -556,6 +556,7 @@ def snapshot(
     days: int,
     *,
     experiment_id: str | None = None,
+    checkin_experiment_id: str | None = None,
     nudge_since=None,
     nudge_until=None,
     nudge_conversion_minutes: int = _REVIEW_NUDGE_CONVERSION_MINUTES,
@@ -564,6 +565,8 @@ def snapshot(
         raise ValueError("days must be positive")
     if experiment_id is not None and not experiment_id.strip():
         raise ValueError("experiment_id must be non-empty when supplied")
+    if checkin_experiment_id is not None and not checkin_experiment_id.strip():
+        raise ValueError("checkin_experiment_id must be non-empty when supplied")
     if nudge_conversion_minutes <= 0:
         raise ValueError("nudge_conversion_minutes must be positive")
 
@@ -622,6 +625,16 @@ def snapshot(
                     "receipt_gap": max(expected_steps - observed_steps, 0),
                     "cells": cells,
                 }
+            if checkin_experiment_id is not None:
+                from scripts.dev.checkin_experiment_metrics import fetch_and_compute_report
+
+                out["checkin_experiment"] = fetch_and_compute_report(
+                    conn,
+                    experiment_id=checkin_experiment_id.strip(),
+                    window_start=window_start,
+                    window_end=window_end,
+                    as_of=max(window_end, datetime.now(timezone.utc)),
+                )
     cc = out["checkin_concentration"]
     cc["top2_share_pct"] = round(100 * cc["top2"] / cc["total"], 1) if cc["total"] else None
     ec = out["surface_return_rate"]
@@ -678,6 +691,13 @@ def main() -> int:
             "agent_adoption.run.v1/step.v1 experiment id"
         ),
     )
+    parser.add_argument(
+        "--checkin-experiment-id",
+        help=(
+            "Report live-session check-in variant metrics (#3460 item 5) "
+            "for one checkin_experiment.*.v1 experiment id"
+        ),
+    )
     parser.add_argument("--nudge-since")
     parser.add_argument("--nudge-until")
     parser.add_argument(
@@ -692,6 +712,7 @@ def main() -> int:
         snap = snapshot(
             args.days,
             experiment_id=args.experiment_id,
+            checkin_experiment_id=args.checkin_experiment_id,
             nudge_since=args.nudge_since,
             nudge_until=args.nudge_until,
             nudge_conversion_minutes=args.nudge_conversion_minutes,
@@ -762,6 +783,11 @@ def main() -> int:
                 f"{cell['objective_outcomes_scored']} scored, "
                 f"{cell['failures']} failures"
             )
+    checkin_exp = snap.get("checkin_experiment")
+    if checkin_exp:
+        from scripts.dev.checkin_experiment_metrics import format_human_report
+
+        print("  " + format_human_report(checkin_exp).replace("\n", "\n  "))
     return 0
 
 
