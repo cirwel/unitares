@@ -1514,11 +1514,112 @@ def test_commit_author_families_reads_only_attribution_on_the_pr(repo):
     _git(repo, "merge", "-q", "--no-edit", "master")
     _git(repo, "commit", "-q", "--allow-empty", "-m", "Document trailer usage", "-m",
          "Co-Authored-By: Example <noreply@anthropic.com.example.invalid>")
-    assert rg.commit_author_families("master", "HEAD") == set()
+    assert rg.commit_author_families("master", "HEAD", repo="o/r", body="") == set()
     _git(repo, "commit", "-q", "--allow-empty", "-m", "Fix fixture", "-m",
          "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>")
     _git(repo, "commit", "-q", "--allow-empty", "-m", "Follow-up [model:gemini-4-carbon-high] (#2)")
-    assert rg.commit_author_families("master", "HEAD") == {"anthropic", "google"}
+    assert rg.commit_author_families("master", "HEAD", repo="o/r", body="") == {"anthropic", "google"}
+
+
+def _squash_stack(repo, monkeypatch, *, parent_fixup=False):
+    (repo / "parent.txt").write_text("parent change\n")
+    _git(repo, "add", "parent.txt")
+    _git(repo, "commit", "-qm", "Parent change", "-m", "Co-Authored-By: Claude <noreply@anthropic.com>")
+    parent_head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-qb", "child")
+    (repo / "b.txt").write_text("child change\n")
+    _git(repo, "commit", "-qam", "Child change [model:gpt-6-astra]")
+    child_head = _git(repo, "rev-parse", "HEAD")
+
+    if parent_fixup:
+        _git(repo, "checkout", "-q", "feature")
+        (repo / "fixup.txt").write_text("later parent edit\n")
+        _git(repo, "add", "fixup.txt")
+        _git(repo, "commit", "-qm", "Fix independent parent file")
+        parent_head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "master")
+    (repo / "upstream.txt").write_text("concurrent base change\n")
+    _git(repo, "add", "upstream.txt")
+    _git(repo, "commit", "-qm", "Unrelated upstream change")
+    before_squash = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "merge", "--squash", "feature")
+    _git(repo, "commit", "-qm", "Squash parent (#12)")
+    squash = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "child")
+
+    parent = {"merged": True, "merge_commit_sha": squash, "head": {"sha": parent_head}}
+    reads = []
+
+    def read_parent(*args):
+        reads.append(args)
+        return parent
+
+    monkeypatch.setattr(rg, "gh_json", read_parent)
+
+    return SimpleNamespace(parent=parent, reads=reads, parent_head=parent_head, child_head=child_head,
+                           before_squash=before_squash, squash=squash)
+
+
+def _stack_authors(body="Merge after #12", base="master", head="HEAD"):
+    return rg.commit_author_families(base, head, repo="o/r", body=body)
+
+
+@pytest.mark.parametrize("parent_fixup", [False, True])
+def test_squash_merged_stack_parent_excludes_only_inherited_commits(repo, monkeypatch, parent_fixup):
+    stack = _squash_stack(repo, monkeypatch, parent_fixup=parent_fixup)
+    assert _stack_authors(body="Merge after external/repo#12") == {"anthropic", "openai"}
+    assert stack.reads == []
+    assert _stack_authors(body="Merge after O/R#12 and merge after #12") == {"openai"}
+    assert stack.reads == [("api", "repos/o/r/pulls/12")]
+    _git(repo, "merge", "-q", "--no-edit", "master")
+    assert _stack_authors() == {"openai"}
+
+
+def test_squash_merged_stack_fetches_missing_parent_fixup(repo, tmp_path, monkeypatch):
+    stack = _squash_stack(repo, monkeypatch, parent_fixup=True)
+    _git(repo, "update-ref", "refs/pull/12/head", stack.parent_head)
+    clone = tmp_path / "ci"
+    _git(repo, "clone", "-q", "--no-local", "--single-branch", "-b", "child", str(repo), str(clone))
+    _git(clone, "fetch", "-q", "origin", "+refs/heads/master:refs/remotes/origin/master")
+    monkeypatch.chdir(clone)
+    assert rg.git("rev-parse", "--verify", f"{stack.parent_head}^{{commit}}", check=False) == ""
+    assert _stack_authors(base="origin/master") == {"openai"}
+
+
+def test_squash_merged_stack_preserves_authors_when_parent_cannot_be_verified(repo, monkeypatch):
+    stack = _squash_stack(repo, monkeypatch)
+    both = {"anthropic", "openai"}
+    assert _stack_authors(base=stack.before_squash) == both
+    stack.parent["merged"] = False
+    assert _stack_authors() == both
+    stack.parent["merged"] = True
+    stack.parent["head"]["sha"] = stack.child_head  # this work is absent from the published squash
+    assert _stack_authors() == both
+
+    def unreadable(*args):
+        raise SystemExit("parent metadata unavailable")
+
+    monkeypatch.setattr(rg, "gh_json", unreadable)
+    assert _stack_authors() == both
+
+
+def test_squash_merged_stack_keeps_side_merge_contributors(repo, monkeypatch):
+    stack = _squash_stack(repo, monkeypatch)
+    _git(repo, "checkout", "-qb", "side-merge", stack.before_squash)
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "Separate change [model:gpt-6-astra]")
+    _git(repo, "merge", "-q", "--no-edit", "feature")
+    assert _stack_authors() == {"anthropic", "openai"}
+
+
+def test_squash_merged_stack_keeps_contributors_after_target_reverts(repo, monkeypatch):
+    stack = _squash_stack(repo, monkeypatch)
+    _git(repo, "checkout", "-q", "master")
+    (repo / "after.txt").write_text("unrelated change after landing\n")
+    _git(repo, "add", "after.txt")
+    _git(repo, "commit", "-qm", "Advance target after squash")
+    assert _stack_authors(head=stack.child_head) == {"openai"}
+    _git(repo, "revert", "--no-edit", stack.squash)
+    assert _stack_authors(head=stack.child_head) == {"anthropic", "openai"}
 
 
 def test_local_authors_follow_live_base_and_fetch_missing_head(repo, tmp_path, monkeypatch):

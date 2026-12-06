@@ -5290,14 +5290,57 @@ def signature_author_families(body: str) -> set[str]:
     return families
 
 
-def commit_author_families(base: str, head: str) -> set[str]:
-    """Read declared attribution from the commits unique to the PR head."""
+_STACK_DEPENDENCY = re.compile(r"\bmerge after (?:([\w.-]+/[\w.-]+))?#([0-9]+)\b", re.I | re.ASCII)
+
+
+def landed_stack_commits(repo: str, number: str, base: str, head: str) -> list[str]:
+    """Common ancestors of a merged parent and this child that add nothing to today's base."""
+    try:
+        parent = gh_json("api", f"repos/{repo}/pulls/{number}")
+        if not isinstance(parent, dict) or parent.get("merged") is not True or not isinstance(parent.get("head"), dict):
+            return []
+        parent_head = parent["head"].get("sha")
+        landed = parent.get("merge_commit_sha")
+        if not all(isinstance(oid, str) and re.fullmatch(r"[0-9a-f]{40}", oid)
+                   for oid in (parent_head, landed)):
+            return []
+        if not _is_ancestor(landed, base) or _is_ancestor(parent_head, base):
+            return []
+        # The final parent tip may contain a fixup made after the child forked.
+        if not git("rev-parse", "--verify", f"{parent_head}^{{commit}}", check=False).strip():
+            git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", f"refs/pull/{number}/head")
+        if not _clean_auto_merge(landed, f"{landed}^1", parent_head):
+            return []
+        # A side merge can keep work the parent dropped before landing. Only
+        # trim a shared prefix on the child's own first-parent line.
+        inherited = set(git("merge-base", "--all", parent_head, head).splitlines())
+        child_line = git("rev-list", "--first-parent", f"{base}..{head}").splitlines()
+        # A later revert can make merging the child restore the parent's work.
+        return [oid for oid in child_line if oid in inherited and _clean_auto_merge(base, base, oid)]
+    except (SystemExit, GhUnavailable, ValueError):
+        # This proof is optional. Keep all contributors when it is unavailable.
+        return []
+
+
+def commit_author_families(base: str, head: str, *, repo: str, body: str) -> set[str]:
+    """Read attribution from PR commits after removing verified, landed stack parents."""
     if git("rev-parse", "--is-shallow-repository").strip() == "true":
         raise SystemExit("review_gate: a shallow clone cannot verify commit provenance")
+    parents = dict.fromkeys(number for owner_repo, number in _STACK_DEPENDENCY.findall(body)
+                            if not owner_repo or owner_repo.lower() == repo.lower())
+    excluded = []
+    if parents:
+        # Use the same snapshots for the ancestry proofs and the final log.
+        base = git("rev-parse", "--verify", f"{base}^{{commit}}").strip()
+        head = git("rev-parse", "--verify", f"{head}^{{commit}}").strip()
+        # Bound optional API lookups from the caller-controlled PR body. Every
+        # unverified parent retains its original contributor exclusions.
+        for number in list(parents)[:10]:
+            excluded.extend(landed_stack_commits(repo, number, base, head))
     try:
         log = git("-c", "trailer.separators=:", "log", "-z", "--encoding=UTF-8",
                   "--format=%s%x00%ae%x00%(trailers:key=Co-authored-by,valueonly,unfold,separator=%x1e)",
-                  f"{base}..{head}", "--")
+                  f"{base}..{head}", *(f"^{oid}" for oid in excluded), "--")
     except UnicodeError as exc:
         raise SystemExit("review_gate: Git commit provenance could not be decoded") from exc
     fields = log.split("\0")
@@ -5332,7 +5375,7 @@ def pr_authors_or_unknown(repo: str, pr: int, require_complete: bool = True) -> 
         # commits that the target has since absorbed from the PR.
         git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin",
             f"+refs/heads/{base}:refs/remotes/origin/{base}", head)
-        commits = commit_author_families(f"origin/{base}", head)
+        commits = commit_author_families(f"origin/{base}", head, repo=repo, body=info.get("body") or "")
     except (SystemExit, Exception):  # noqa: BLE001 - partial evidence cannot certify independence
         print(f"[review] PR #{pr}: could not verify author families from current PR metadata or commits.",
               file=sys.stderr)
@@ -5389,7 +5432,7 @@ def cmd_sweep(args) -> int:
             continue  # pushed since the listing; next run
         opening = pr_author_families(p)
         try:
-            authored_by = opening | commit_author_families(f"origin/{base}", head)
+            authored_by = opening | commit_author_families(f"origin/{base}", head, repo=repo, body=p.get("body") or "")
         except SystemExit:
             paths = changed_paths(f"origin/{base}", head)
             if paths is None or sensitive_paths(paths, base_policy_paths(f"origin/{base}")):
@@ -5625,7 +5668,7 @@ def cmd_ci(args) -> int:
     authors = set()
     if sensitive and (opening := pr_author_families(info)):
         try:
-            authors = opening | commit_author_families(f"origin/{base_ref}", head)
+            authors = opening | commit_author_families(f"origin/{base_ref}", head, repo=repo, body=info.get("body") or "")
         except SystemExit:
             print(f"::warning::PR #{pr}: commit provenance unavailable; independent review cannot be verified.")
     held = second_family_check(conclusion, desc, sensitive, families, authors)

@@ -192,6 +192,12 @@ veto by removing the label.
   Keep every contributor's provenance signature in the PR body. The gate
   also excludes families identified by model markers or recognized agent
   addresses in commits unique to the PR, including Git co-author trailers.
+  On a stack, keep the `merge after #N` declaration in the child PR after
+  its parent lands. The gate looks up the merged parent in the same repository
+  and verifies its published merge on the target. It excludes inherited
+  commits along the child's first-parent history when merging that shared
+  prefix into the current target would leave its tree unchanged. If the target reverted the parent or
+  the gate cannot verify the merge, those contributors stay in the author set.
   The PR signature or classified branch prefix still identifies the opening
   author's family.
 - <a id="adoption"></a>**A stuck queued PR may be adopted.** When a PR carrying
@@ -692,7 +698,8 @@ fall back to the branch prefix, and only `codex/`, `claude/` and `gemini/`
 name a family: agy and Hermes run several, so `agy/`, `antigravity/` and
 `hermes/` name none. The sweep also excludes families identified by model
 markers and recognized author or co-author addresses in commits unique to
-the PR. Those exclusions apply even on an unsigned PR. When commit history
+the PR, accounting for verified squash-merged stack parents as described
+above. Those exclusions apply even on an unsigned PR. When commit history
 is unreadable, ordinary reviews use the PR signatures or branch fallback.
 The sweep skips sensitive PRs while commit history is unreadable. The gate
 also needs a known opening author to count independent reviews or accept a waiver.
