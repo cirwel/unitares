@@ -339,7 +339,8 @@ INTERFACE_CONTRACT_SCHEMA = "unitares.interface-contract.v1"
 # 2.10.0 (2026-12-02): dialectic names session_id as a call-time requirement of thesis, antithesis, synthesis and reassign in describe_tool, stores observed_metrics filed with a synthesis, and reports parameters an action did not read under unused_parameters. The input digests of dialectic, request_review and agent and the surface digest move, from description text only.
 # 2.11.0 (2026-12-02): Default progressive MCP descriptions, parameter briefs, check_working_state minimal, record_result default, and sync_state receipt replies (plain operational edge labels, receipt sub_action mapping cirs_block/coherence_pause->stability_pause, void_pause->imbalance_pause, basin_pause->state_pause, and fixed-text receipt reason rewrites) use plain operational vocabulary; estimator diagnostics remain on standard/full tiers and describe_tool(lite=false).
 # 3.0.0 (2026-12-04): sync_state returns the receipt (schema sync_state.receipt.v1) when no response_mode, agent verbosity preference or server-wide override chooses a shape; response_mode='compact' keeps the previous digest envelope and process_agent_update is unchanged.
-INTERFACE_CONTRACT_VERSION = "3.0.0"
+# 3.1.0 (2026-12-06): On /mcp/, a response names the arguments its tool's schema does not have under unknown_parameters, with a suggestion for a near-miss name; the dropped arguments still never reach the handler.
+INTERFACE_CONTRACT_VERSION = "3.1.0"
 LIFECYCLE_ENVELOPE_SCHEMA = "unitares.lifecycle-envelope.v1"
 SUPPORTED_MCP_SPECIFIER = ">=1.26.0,<3.0.0"
 FEDERATION_LIFECYCLE_CAPABILITIES = (
