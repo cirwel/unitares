@@ -197,6 +197,20 @@ class TestInvalidOperatorDecisionTagHelper:
                 'indefinitely". operator_go_ahead: proceed',
                 "Freeze SH1 parameters",
             ),
+            (
+                'Operator answered "should we freeze SH1 parameters now?". '
+                "operator_go_ahead: proceed",
+                "Freeze SH1 parameters",
+            ),
+            (
+                'Operator answered "should we freeze SH1 parameters now?". '
+                'Reply: "yes".',
+                "Freeze SH1 parameters",
+            ),
+            (
+                'Operator selected the named option "proceed".',
+                "Selection",
+            ),
         ],
     )
     def test_rejects_terse_go_ahead_paired_with_agent_recommendation_quote(
@@ -207,7 +221,7 @@ class TestInvalidOperatorDecisionTagHelper:
         )
         assert result is not None
         message, action = result
-        assert "agent-advisory" in message or "not attributed to an agent or recommendation" in message
+        assert "agent-advisory" in message or "quoted span" in message
         assert "agent-advisory" in action
 
     def test_rejects_code_fences_single_token_quotes_and_under_length_quotes(self):
@@ -281,6 +295,18 @@ class TestInvalidOperatorDecisionTagHelper:
             "Selected option: \u2018Auto bump lane (Recommended)\u2019.",
             'Selected named option "Best-effort, ship it (Recommended)".',
             'Selected named option "Yes, standing (Recommended)".',
+            'Operator selected the named option "PostgreSQL".',
+            'Operator chose "PostgreSQL" over SQLite.',
+            'Selected: "PostgreSQL"',
+            '- **Selected option:** "PostgreSQL"',
+            (
+                'Operator replied "keep session start context quiet everywhere" '
+                'and added "thanks".'
+            ),
+            (
+                'Operator replied "keep SH1 frozen until the audit lands", '
+                'then "thanks".'
+            ),
             (
                 'The agent asked, through a choice dialog: "a job checks the PR '
                 'queue every 5 minutes". The operator selected the named option '

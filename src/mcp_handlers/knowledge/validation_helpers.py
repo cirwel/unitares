@@ -240,8 +240,22 @@ _PROMPT_ANSWERED_WITH_QUOTE_TAIL_RE = re.compile(
     r"^\s*(?:with|by\s+(?:saying|replying))\s+[\"'“‘]",
     re.IGNORECASE,
 )
-_ANSWER_VERB_IN_LEAD_RE = re.compile(
-    r"\b(?:answered|replied|responded)\b",
+_ANSWERED_LEAD_END_RE = re.compile(
+    r"\banswered\s*:?\s*$",
+    re.IGNORECASE,
+)
+_NAMED_OPTION_SELECTION_LEAD_RE = re.compile(
+    r"(?:"
+    r"(?<!\bto\s)(?<!\bfor\s)(?<!\bof\s)"
+    r"\b(?:the\s+)?operator\s+(?:selected|chose|picked)(?:\s+(?:the\s+)?(?:named\s+)?option)?\b[^.\n]{0,30}$"
+    r"|(?:^|[\n.;:—–]|(?:^|\n)\s*[-*]\s)\s*\*{0,2}selected(?:\s+(?:the\s+)?named)?\s+option:?\*{0,2}"
+    r"\s*(?:\([^()\n]{0,40}\))?\s*:?\s*$"
+    r"|(?:^|[\n.;:—–]|(?:^|\n)\s*[-*]\s)\s*\*{0,2}selected:?\*{0,2}\s*:?\s*$"
+    r")",
+    re.IGNORECASE,
+)
+_BARE_OPTION_PLACEHOLDER_RE = re.compile(
+    r"^(?:option|choice|item|variant|alternative)\s+[a-z0-9]{1,3}$",
     re.IGNORECASE,
 )
 _OPERATOR_QUOTE_LEAD_RE = re.compile(
@@ -252,15 +266,15 @@ _OPERATOR_QUOTE_LEAD_RE = re.compile(
     r"|\boperator\s*,\s*verbatim\b"
     r"|(?<!\bto\s)(?<!\bfor\s)(?<!\bof\s)(?<!\bask\s)(?<!\basked\s)"
     r"\b(?:the\s+)?operator\s+"
-    r"(?:said|wrote|stated|ruled|replied(?!\s+to\b)|answered|asked|directed|instructed|"
+    r"(?:said|wrote|stated|ruled|replied(?!\s+to\b)|answered\s*:|asked|directed|instructed|"
     r"clarified|noted|remarked|chose|selected|picked)\b"
-    r"|(?:^|[\n.;:—–]|(?:^|\n)\s*[-*]\s)\s*\*{0,2}selected(?:\s+(?:the\s+)?named)?\s+option\*{0,2}"
+    r"|(?:^|[\n.;:—–]|(?:^|\n)\s*[-*]\s)\s*\*{0,2}selected(?:\s+(?:the\s+)?named)?\s+option:?\*{0,2}"
     r"\s*(?:\([^()\n]{0,40}\))?\s*:?\s*$"
     r")",
     re.IGNORECASE,
 )
 
-_TERSE_GO_AHEAD_SEGMENTS = frozenset({
+_TERSE_GO_AHEAD_CORE_SEGMENTS = frozenset({
     ("proceed",),
     ("proceed", "best"),
     ("proceed", "all"),
@@ -320,11 +334,14 @@ _TERSE_GO_AHEAD_SEGMENTS = frozenset({
     ("use", "your", "judgement"),
     ("do", "what", "you", "think", "is", "best"),
     ("whatever", "you", "think", "is", "best"),
+})
+_COURTESY_FILLER_SEGMENTS = frozenset({
     ("please",),
     ("thanks",),
     ("thank", "you"),
     ("ty",),
 })
+_TERSE_GO_AHEAD_SEGMENTS = _TERSE_GO_AHEAD_CORE_SEGMENTS | _COURTESY_FILLER_SEGMENTS
 _MAX_TERSE_SEGMENT_LEN = max(len(seg) for seg in _TERSE_GO_AHEAD_SEGMENTS)
 
 _OPERATOR_DECISION_RECOVERY = (
@@ -423,22 +440,35 @@ def _quote_clause_lead_in(cleaned: str, start: int) -> str:
 
 
 def _is_terse_go_ahead_quote(span: str) -> bool:
-    """True when a quoted span consists solely of terse go-ahead/delegation words."""
+    """True when a quoted span consists of terse go-ahead/delegation words.
+
+    Courtesy-only words ('thanks', 'please') may accompany a go-ahead phrase
+    ('proceed, thanks') without making a standalone courtesy quote count as a
+    delegation go-ahead marker.
+    """
     folded = re.sub(r"['\u2019]", "", span.lower())
     words = tuple(re.findall(r"[a-z0-9]+", folded))
     if not words:
-        return True
+        return False
     word_count = len(words)
-    reachable = [False] * (word_count + 1)
-    reachable[0] = True
+    # Track (reachable_without_core, reachable_with_core) across word positions.
+    reachable_any = [False] * (word_count + 1)
+    reachable_core = [False] * (word_count + 1)
+    reachable_any[0] = True
     for idx in range(word_count):
-        if not reachable[idx]:
+        if not reachable_any[idx] and not reachable_core[idx]:
             continue
         upper = min(_MAX_TERSE_SEGMENT_LEN, word_count - idx)
         for width in range(1, upper + 1):
-            if words[idx : idx + width] in _TERSE_GO_AHEAD_SEGMENTS:
-                reachable[idx + width] = True
-    return reachable[word_count]
+            segment = words[idx : idx + width]
+            if segment in _TERSE_GO_AHEAD_CORE_SEGMENTS:
+                reachable_core[idx + width] = True
+            elif segment in _COURTESY_FILLER_SEGMENTS:
+                if reachable_core[idx]:
+                    reachable_core[idx + width] = True
+                if reachable_any[idx]:
+                    reachable_any[idx + width] = True
+    return reachable_core[word_count]
 
 
 def _is_substantive_operator_quote(span: str) -> bool:
@@ -450,7 +480,27 @@ def _is_substantive_operator_quote(span: str) -> bool:
         return False
     if len(re.findall(r"[A-Za-z]+", collapsed)) < 2:
         return False
-    return not _is_terse_go_ahead_quote(collapsed)
+    if _is_terse_go_ahead_quote(collapsed):
+        return False
+    folded_words = tuple(re.findall(r"[a-z0-9]+", re.sub(r"['\u2019]", "", collapsed.lower())))
+    if folded_words in _COURTESY_FILLER_SEGMENTS:
+        return False
+    return True
+
+
+def _is_valid_named_option_quote(span: str) -> bool:
+    """True when an explicitly introduced named-option quote names a real option."""
+    collapsed = re.sub(r"\s+", " ", span).strip(" \t\r\n.,;:!?-\u2014\u2013")
+    if len(re.findall(r"[A-Za-z0-9]", collapsed)) < 3:
+        return False
+    if _BARE_OPTION_PLACEHOLDER_RE.match(collapsed):
+        return False
+    if _is_terse_go_ahead_quote(collapsed):
+        return False
+    folded_words = tuple(re.findall(r"[a-z0-9]+", re.sub(r"['\u2019]", "", collapsed.lower())))
+    if folded_words in _COURTESY_FILLER_SEGMENTS:
+        return False
+    return True
 
 
 def _invalid_operator_decision_tag(
@@ -461,13 +511,14 @@ def _invalid_operator_decision_tag(
     Guards the provenance boundary from KG 2026-11-29T03:50:59.081581+00:00:
     'operator-decision' is reserved for constraints, policies, or named options
     stated or selected by the operator and quoted in details, whereas delegated
-    executed go-aheads ('proceed', 'proceed best', 'lgtm') belong under
-    'agent-advisory'. Structurally requires at least one multi-word, non-terse
-    quoted or blockquoted span (>= 12 characters, not matching non-operator or
-    ratification-only lead-in/follow-on cues), and when any terse go-ahead quote
-    or operator_go_ahead marker is present, requires an operator speech or
-    selected-option lexical cue in the introducing clause. Attribution checks
-    use bounded lexical heuristics rather than full natural-language parsing.
+    execution go-aheads ('proceed', 'proceed best', 'lgtm') belong under
+    'agent-advisory'. Structurally requires either an explicitly attributed
+    named-option quote or at least one multi-word, non-terse quoted/blockquoted
+    span (>= 12 characters, not matching non-operator or ratification-only
+    cues), and when any terse go-ahead quote or operator_go_ahead marker is
+    present, requires an operator speech or selected-option lexical cue in the
+    introducing clause. Attribution checks use bounded lexical heuristics rather
+    than full natural-language parsing.
     """
     normalized = _safe_normalized_tags(tags)
     if "operator-decision" not in normalized:
@@ -507,26 +558,28 @@ def _invalid_operator_decision_tag(
     candidate_spans: list[str] = []
     operator_attributed_spans: list[str] = []
     for span, start, end in spans_with_offsets:
-        if not _is_substantive_operator_quote(span):
-            continue
         lead_in = _quote_clause_lead_in(cleaned_details, start)
         tail = cleaned_details[end : end + 40]
-        followed_by_same_clause_terse = bool(
-            _ANSWER_VERB_IN_LEAD_RE.search(lead_in)
-            and any(
-                t_start > end
-                and not _CLAUSE_BREAK_RE.search(cleaned_details[end:t_start])
-                for _, t_start in terse_with_offsets
-            )
+        answered_question = bool(
+            _ANSWERED_LEAD_END_RE.search(lead_in)
+            and span.rstrip().endswith("?")
         )
         if (
             _NON_OPERATOR_QUOTE_LEAD_RE.search(lead_in)
             or _PROMPT_ANSWERED_WITH_QUOTE_TAIL_RE.search(tail)
-            or followed_by_same_clause_terse
+            or answered_question
         ):
             continue
+
+        is_named_option = bool(
+            _NAMED_OPTION_SELECTION_LEAD_RE.search(lead_in)
+            and _is_valid_named_option_quote(span)
+        )
+        if not is_named_option and not _is_substantive_operator_quote(span):
+            continue
+
         candidate_spans.append(span)
-        if _OPERATOR_QUOTE_LEAD_RE.search(lead_in):
+        if is_named_option or _OPERATOR_QUOTE_LEAD_RE.search(lead_in):
             operator_attributed_spans.append(span)
 
     if has_go_ahead_marker:
@@ -547,8 +600,8 @@ def _invalid_operator_decision_tag(
     return (
         "Tag 'operator-decision' requires at least one multi-word, non-terse "
         f"quoted span (>= {_MIN_OPERATOR_QUOTE_LEN} characters in quotes or a "
-        "'> ' blockquote, not attributed to an agent or recommendation) in "
-        "details to record the operator's words or named option selection. "
+        "'> ' blockquote) or an explicitly attributed named-option quote in "
+        "details to record the operator's words or selection. "
         f"{outcome}",
         _OPERATOR_DECISION_RECOVERY,
     )
