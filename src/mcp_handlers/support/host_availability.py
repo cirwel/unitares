@@ -61,9 +61,9 @@ _QUOTA_MARKERS = (
     "credit balance is too low", "purchase more credits", "limit reached",
 )
 _AUTH_MARKERS = (
-    "not logged in", "please run /login", "please sign in",
-    "you are not logged into", "authentication failed", "unauthorized",
-    "invalid api key", "account has been suspended", "account suspended",
+    "not logged in", "not signed in", "please run /login", "please sign in",
+    "you are not logged into", "authentication failed", "authentication required",
+    "unauthorized", "invalid api key", "account has been suspended", "account suspended",
 )
 
 _MONTHS = "jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec"
