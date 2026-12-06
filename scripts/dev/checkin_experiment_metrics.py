@@ -182,6 +182,7 @@ class _CanonicalSession:
     session_uid: str
     first_exposed_at: datetime
     variants_seen: set[str] = field(default_factory=set)
+    wording_variants_seen: set[str] = field(default_factory=set)
     agent_ids: set[str] = field(default_factory=set)
     session_refs: set[str] = field(default_factory=set)
     transport_refs: set[str] = field(default_factory=set)
@@ -277,9 +278,9 @@ def compute_checkin_experiment_report(
     #      fold into the matching concrete session when one exists, or stand
     #      alone when the session ended before onboarding/calling.
     sessions_by_root: dict[str, _CanonicalSession] = {}
-    csid_only_rows: list[tuple[datetime, str, Optional[str], str, str]] = []
-    agent_only_rows: list[tuple[datetime, str, Optional[str], str, str]] = []
-    transport_only_rows: list[tuple[datetime, str, str, str]] = []
+    csid_only_rows: list[tuple[datetime, str, Optional[str], str, Optional[str], str]] = []
+    agent_only_rows: list[tuple[datetime, str, Optional[str], str, Optional[str], str]] = []
+    transport_only_rows: list[tuple[datetime, str, str, Optional[str], str]] = []
 
     def _touch_session(
         uid: str,
@@ -288,7 +289,8 @@ def compute_checkin_experiment_report(
         agent_id: Optional[str] = None,
         csid: Optional[str] = None,
         transport_ref: Optional[str] = None,
-        variant: str,
+        variant: Optional[str],
+        wording_variant: Optional[str] = None,
         surface: str,
     ) -> _CanonicalSession:
         sess = sessions_by_root.get(uid)
@@ -297,7 +299,10 @@ def compute_checkin_experiment_report(
             sessions_by_root[uid] = sess
         elif ts < sess.first_exposed_at:
             sess.first_exposed_at = ts
-        sess.variants_seen.add(variant)
+        if variant:
+            sess.variants_seen.add(variant)
+        if wording_variant:
+            sess.wording_variants_seen.add(wording_variant)
         if agent_id:
             sess.agent_ids.add(agent_id)
         if csid:
@@ -324,6 +329,11 @@ def compute_checkin_experiment_report(
             else (session_ref if is_transport_sid else None)
         )
         variant = str(payload.get("variant") or "unknown").strip()
+        wording_v = (
+            str(payload["wording_variant"]).strip()
+            if payload.get("wording_variant")
+            else None
+        )
         surface = str(payload.get("exposure_surface") or "unknown").strip()
 
         if agent_id and csid:
@@ -334,16 +344,23 @@ def compute_checkin_experiment_report(
                 csid=csid,
                 transport_ref=transport_ref,
                 variant=variant,
+                wording_variant=wording_v,
                 surface=surface,
             )
         elif csid:
-            csid_only_rows.append((ts, csid, transport_ref, variant, surface))
+            csid_only_rows.append((ts, csid, transport_ref, variant, wording_v, surface))
         elif agent_id:
-            agent_only_rows.append((ts, agent_id, transport_ref, variant, surface))
+            agent_only_rows.append((ts, agent_id, transport_ref, variant, wording_v, surface))
         elif transport_ref:
-            transport_only_rows.append((ts, transport_ref, variant, surface))
+            transport_only_rows.append((ts, transport_ref, variant, wording_v, surface))
         else:
-            _touch_session(f"anon_row:{idx}", ts, variant=variant, surface=surface)
+            _touch_session(
+                f"anon_row:{idx}",
+                ts,
+                variant=variant,
+                wording_variant=wording_v,
+                surface=surface,
+            )
 
     existing_for_csid: dict[str, list[_CanonicalSession]] = defaultdict(list)
     for sess in sessions_by_root.values():
@@ -352,7 +369,7 @@ def compute_checkin_experiment_report(
     for sref in existing_for_csid:
         existing_for_csid[sref].sort(key=lambda s: s.first_exposed_at)
 
-    for ts, csid, transport_ref, variant, surface in csid_only_rows:
+    for ts, csid, transport_ref, variant, wording_v, surface in csid_only_rows:
         candidates = existing_for_csid.get(csid)
         if candidates:
             target = candidates[0]
@@ -362,6 +379,7 @@ def compute_checkin_experiment_report(
                 csid=csid,
                 transport_ref=transport_ref,
                 variant=variant,
+                wording_variant=wording_v,
                 surface=surface,
             )
         else:
@@ -371,6 +389,7 @@ def compute_checkin_experiment_report(
                 csid=csid,
                 transport_ref=transport_ref,
                 variant=variant,
+                wording_variant=wording_v,
                 surface=surface,
             )
             if sess not in existing_for_csid[csid]:
@@ -383,7 +402,7 @@ def compute_checkin_experiment_report(
     for aid in existing_for_agent:
         existing_for_agent[aid].sort(key=lambda s: s.first_exposed_at)
 
-    for ts, agent_id, transport_ref, variant, surface in agent_only_rows:
+    for ts, agent_id, transport_ref, variant, wording_v, surface in agent_only_rows:
         candidates = existing_for_agent.get(agent_id)
         if candidates:
             matching_t = (
@@ -400,6 +419,7 @@ def compute_checkin_experiment_report(
                 agent_id=agent_id,
                 transport_ref=transport_ref,
                 variant=variant,
+                wording_variant=wording_v,
                 surface=surface,
             )
         else:
@@ -409,6 +429,7 @@ def compute_checkin_experiment_report(
                 agent_id=agent_id,
                 transport_ref=transport_ref,
                 variant=variant,
+                wording_variant=wording_v,
                 surface=surface,
             )
             if sess not in existing_for_agent[agent_id]:
@@ -421,16 +442,31 @@ def compute_checkin_experiment_report(
     for tref in existing_for_transport:
         existing_for_transport[tref].sort(key=lambda s: s.first_exposed_at)
 
-    for ts, transport_ref, variant, surface in transport_only_rows:
+    for ts, transport_ref, variant, wording_v, surface in transport_only_rows:
         candidates = existing_for_transport.get(transport_ref)
         if candidates:
-            # Pre-onboard discovery attaches to the first session opened on that transport.
+            # Pre-onboard or reconnect discovery attaches to the session on that
+            # transport. When wording_variant matches the concrete session's
+            # wording (e.g. Step 2 / Step 4 fixed wording), a reconnect handshake
+            # before client_session_id arrives served identical wording and does
+            # not contaminate the session's assigned arm; if wording_variant
+            # differed (Step 3 cross-wording exposure), record variant drift.
             target = candidates[0]
+            record_arm = (
+                variant
+                if (
+                    not wording_v
+                    or not target.wording_variants_seen
+                    or wording_v not in target.wording_variants_seen
+                )
+                else None
+            )
             _touch_session(
                 target.session_uid,
                 ts,
                 transport_ref=transport_ref,
-                variant=variant,
+                variant=record_arm,
+                wording_variant=wording_v,
                 surface=surface,
             )
         else:
@@ -439,6 +475,7 @@ def compute_checkin_experiment_report(
                 ts,
                 transport_ref=transport_ref,
                 variant=variant,
+                wording_variant=wording_v,
                 surface=surface,
             )
             if sess not in existing_for_transport[transport_ref]:

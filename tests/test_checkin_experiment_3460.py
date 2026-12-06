@@ -236,7 +236,8 @@ def test_mcp_onboard_followed_by_sessionless_wrapper_emits_single_exposure():
     ]
     resolved = resolve_minted_agent_id("start_session", None, result)
     assert resolved == agent_uuid
-    assert len(ce._RECORDED_EXPOSURES) == 1
+    assert len(ce._INFLIGHT_EXPOSURES) == 1
+    assert len(ce._RECORDED_EXPOSURES) == 0
 
     # Outer MCP wrapper had session_id=None prior to onboard; must reuse the
     # minted session ref rather than emitting a second sessionless exposure.
@@ -248,7 +249,7 @@ def test_mcp_onboard_followed_by_sessionless_wrapper_emits_single_exposure():
         audit_only=True,
         actor_verified=True,
     )
-    assert len(ce._RECORDED_EXPOSURES) == 1
+    assert len(ce._INFLIGHT_EXPOSURES) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1444,5 +1445,205 @@ def test_direct_get_governance_metrics_counts_as_intervention_after_advice():
     ctrl = report["variants"]["control"]
     assert ctrl["missed_actionable_advice"]["sessions_with_actionable_advice"] == 1
     assert ctrl["missed_actionable_advice"]["missed_interventions"] == 0
+
+
+@pytest.mark.asyncio
+async def test_exposure_dedup_commits_only_after_db_persistence_succeeds(monkeypatch, tmp_path):
+    ledger_file = tmp_path / "exposure_commit_state.jsonl"
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_STATE_FILE", str(ledger_file))
+
+    agent_uuid = str(uuid.uuid4())
+    assign = ce.resolve_session_assignment(agent_id=agent_uuid, minted_session_id="agent-s-db")
+    assert assign is not None
+
+    # 1. Prepare exposure and simulate failed DB write (returns False)
+    ev1 = ce.prepare_exposure_event(assign, exposure_surface="onboard")
+    assert ev1 is not None
+    down_db = SimpleNamespace(_pool=object(), append_audit_event=AsyncMock(return_value=False))
+    monkeypatch.setattr("src.db.get_db", lambda: down_db)
+    assert await ce.persist_experiment_audit_events([ev1]) is False
+
+    # Reservation was released -> retry emits the exposure event again!
+    ev2 = ce.prepare_exposure_event(assign, exposure_surface="tool_call:sync_state")
+    assert ev2 is not None
+
+    # Even after simulated restart before any successful DB write, exposure is NOT suppressed
+    ce.reset_experiment_state_for_tests()
+    assign_after = ce.resolve_session_assignment(agent_id=agent_uuid, session_id="agent-s-db")
+    assert assign_after is not None
+    ev3 = ce.prepare_exposure_event(assign_after, exposure_surface="tool_call:sync_state")
+    assert ev3 is not None
+
+    # 2. Now DB write succeeds -> exposure commits to RAM and durable ledger
+    up_db = SimpleNamespace(_pool=object(), append_audit_event=AsyncMock(return_value=True))
+    monkeypatch.setattr("src.db.get_db", lambda: up_db)
+    assert await ce.persist_experiment_audit_events([ev3]) is True
+
+    # Subsequent exposure on same session/transport is deduplicated, even across restart
+    assert ce.prepare_exposure_event(assign_after, exposure_surface="tool_call:sync_state") is None
+    ce.reset_experiment_state_for_tests()
+    assign_reloaded = ce.resolve_session_assignment(agent_id=agent_uuid, session_id="agent-s-db")
+    assert assign_reloaded is not None
+    assert ce.prepare_exposure_event(assign_reloaded, exposure_surface="tool_call:sync_state") is None
+
+
+@pytest.mark.asyncio
+async def test_reconnecting_session_on_new_mcp_transport_links_transport_without_phantom_session(
+    monkeypatch,
+):
+    persisted_rows: list[dict[str, Any]] = []
+
+    async def _append(audit_ev):
+        persisted_rows.append(
+            {
+                "ts": audit_ev.ts,
+                "event_id": audit_ev.event_id,
+                "event_type": audit_ev.event_type,
+                "agent_id": audit_ev.agent_id,
+                "session_id": audit_ev.session_id,
+                "payload": audit_ev.payload,
+            }
+        )
+        return True
+
+    live_db = SimpleNamespace(_pool=object(), append_audit_event=_append)
+    monkeypatch.setattr("src.db.get_db", lambda: live_db)
+
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    # Pick two MCP transport IDs that hash to DIFFERENT arms so we exercise cross-arm reconnect!
+    sig_old = SessionSignals(mcp_session_id="mcp-conn-alpha-1")
+    a_old = ce.resolve_session_assignment(signals=sig_old)
+    assert a_old is not None
+    for idx in range(100):
+        candidate_sig = SessionSignals(mcp_session_id=f"mcp-conn-beta-{idx}")
+        tref = ce.transport_session_digest(candidate_sig)
+        spec = ce.assign_checkin_variant(
+            a_old.experiment_id, f"transport:{tref}", ce.resolve_experiment_config().variants
+        )
+        if spec.name != a_old.variant:
+            sig_new = candidate_sig
+            break
+    else:  # pragma: no cover
+        raise AssertionError("could not find opposite-arm transport id")
+
+    agent_uuid = str(uuid.uuid4())
+    csid = "agent-reconnect-session-1"
+
+    # Initial connection: tools/list + onboard on sig_old
+    ev_list_1 = ce.prepare_exposure_event(a_old, exposure_surface="mcp_tools_list", now=t0 + timedelta(seconds=5))
+    a_onboard = ce.resolve_session_assignment(agent_id=agent_uuid, minted_session_id=csid, signals=sig_old)
+    assert a_onboard is not None
+    ev_onboard = ce.prepare_exposure_event(a_onboard, exposure_surface="onboard", now=t0 + timedelta(seconds=10))
+    assert ev_list_1 is not None and ev_onboard is not None
+    await ce.persist_experiment_audit_events([ev_list_1, ev_onboard])
+
+    # Reconnect on sig_new: MCP transport lists tools BEFORE client_session_id is sent,
+    # then resumes existing client_session_id on sig_new
+    a_new_list = ce.resolve_session_assignment(signals=sig_new)
+    assert a_new_list is not None
+    assert a_new_list.variant != a_onboard.variant
+    ev_list_2 = ce.prepare_exposure_event(a_new_list, exposure_surface="mcp_tools_list", now=t0 + timedelta(minutes=10))
+    assert ev_list_2 is not None
+
+    a_resumed = ce.resolve_session_assignment(agent_id=agent_uuid, session_id=csid, signals=sig_new)
+    assert a_resumed is not None
+    assert a_resumed.variant == a_onboard.variant
+    ev_link = ce.prepare_exposure_event(a_resumed, exposure_surface="tool_call:sync_state", now=t0 + timedelta(minutes=11))
+    # Transport-link exposure MUST be emitted so sig_new folds into the resumed session!
+    assert ev_link is not None
+    await ce.persist_experiment_audit_events([ev_list_2, ev_link])
+
+    exposures = [r for r in persisted_rows if r["event_type"] == ce.EXPOSURE_EVENT_TYPE]
+    report = compute_checkin_experiment_report(
+        experiment_id=a_onboard.experiment_id,
+        window_start=t0,
+        window_end=t0 + timedelta(hours=1),
+        as_of=t0 + timedelta(hours=1),
+        exposures=exposures,
+    )
+    assert report["attrition"]["total_linked_sessions_seen"] == 1
+    assert report["attrition"]["eligible_exposed_sessions"] == 1
+    assert report["attrition"]["mixed_variant_sessions_excluded"] == 0
+    assert list(report["variants"].keys()) == [a_onboard.variant]
+    assert report["variants"][a_onboard.variant]["exposed_sessions"] == 1
+
+
+def test_first_checkin_forecast_not_dropped_by_exposure_timestamp_ordering():
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    agent_uuid = str(uuid.uuid4())
+    minted_epoch = (t0 + timedelta(minutes=5)).timestamp()
+    monitor = SimpleNamespace(
+        _last_prediction_id="pred-first-call",
+        _prediction_ttl_seconds=1800.0,
+        _open_predictions={"pred-first-call": {"created_at_epoch": minted_epoch}},
+    )
+    ctx = SimpleNamespace(
+        agent_uuid=agent_uuid,
+        agent_id="adopter-first",
+        arguments={"client_session_id": "agent-first-forecast"},
+        epistemic_class="agent_report",
+        checkpoint_receipt=SimpleNamespace(checkpoint_id="cp-first-1", replayed=False),
+        checkpoint_attempt_id="att-first-1",
+        result=_sample_update_payload(),
+        response_data=_sample_update_payload(),
+        monitor=monitor,
+    )
+    pending = ce.build_pending_checkin_observation(ctx)
+    assert pending is not None
+    # prepare_checkin_events runs 50ms AFTER prediction_minted_at
+    events = ce.prepare_checkin_events(
+        pending,
+        invoked_tool="sync_state",
+        final_result={"schema": "sync_state.receipt.v1", "action": "proceed", "sub_action": "approve"},
+        now=t0 + timedelta(minutes=5, milliseconds=50),
+    )
+    exposures = [e for e in events if e["event_type"] == ce.EXPOSURE_EVENT_TYPE]
+    checkins = [e for e in events if e["event_type"] == ce.CHECKIN_EVENT_TYPE]
+    forecasts = [e for e in events if e["event_type"] == ce.FORECAST_EVENT_TYPE]
+    assert len(exposures) == 1 and len(checkins) == 1 and len(forecasts) == 1
+    assert exposures[0]["ts"] <= forecasts[0]["ts"]
+
+    report = compute_checkin_experiment_report(
+        experiment_id=exposures[0]["payload"]["experiment_id"],
+        window_start=t0,
+        window_end=t0 + timedelta(hours=1),
+        as_of=t0 + timedelta(hours=2),
+        exposures=exposures,
+        checkins=checkins,
+        forecasts=forecasts,
+    )
+    assert report["attrition"]["pre_window_or_unlinked_events_excluded"] == 0
+    arm = next(iter(report["variants"].values()))
+    assert arm["due_forecast_closure"]["due_forecasts"] == 1
+    assert arm["due_forecast_closure"]["unresolved_due"] == 1
+
+
+def test_inherited_assignment_survives_self_keyed_lru_eviction_and_compaction(
+    monkeypatch, tmp_path
+):
+    ledger_file = tmp_path / "compact_state.jsonl"
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_STATE_FILE", str(ledger_file))
+    monkeypatch.setattr(ce, "_ASSIGNMENT_CACHE_MAX", 8)
+    monkeypatch.setattr(ce, "_LEDGER_COMPACT_BYTES", 256)
+
+    sig = SessionSignals(mcp_session_id="mcp-seed-transport")
+    pre = ce.resolve_session_assignment(signals=sig)
+    assert pre is not None
+    aid = str(uuid.uuid4())
+    csid = "agent-inherited-keep"
+    onb = ce.resolve_session_assignment(agent_id=aid, minted_session_id=csid, signals=sig)
+    assert onb is not None and onb.variant == pre.variant
+
+    # Churn > _ASSIGNMENT_CACHE_MAX self-keyed transport sessions + force compaction
+    for idx in range(30):
+        ce.resolve_session_assignment(signals=SessionSignals(mcp_session_id=f"churn-{idx}"))
+
+    # Simulate restart after compaction + self-keyed LRU eviction
+    ce.reset_experiment_state_for_tests()
+    recovered = ce.resolve_session_assignment(agent_id=aid, session_id=csid)
+    assert recovered is not None
+    assert recovered.variant == pre.variant
+    assert recovered.assignment_key == pre.assignment_key
+
 
 
