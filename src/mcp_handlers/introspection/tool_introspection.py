@@ -633,6 +633,17 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         # already collapses to {"uuid": null}. lite=false keeps it.
         return success_response(response_data, arguments={"lite_response": True})
     
+    try:
+        from src.checkin_experiment import (
+            apply_list_tools_full_wording,
+            warm_experiment_ledger_async,
+        )
+
+        await warm_experiment_ledger_async()
+        tools_list = apply_list_tools_full_wording(tools_list, arguments=arguments)
+    except Exception:
+        pass
+
     tier_counts = {
         "essential": sum(1 for t in tools_list if t.get("tier") == "essential"),
         "common": sum(1 for t in tools_list if t.get("tier") == "common"),
@@ -1268,11 +1279,43 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
                 or expand_description_pointers(alias_info.migration_note)
                 or description
             )
+            if requested_tool_name not in tool_catalog.TOOL_DESCRIPTION_OVERRIDES:
+                try:
+                    from src.checkin_experiment import (
+                        resolve_introspection_checkin_description,
+                        warm_experiment_ledger_async,
+                    )
+
+                    await warm_experiment_ledger_async()
+                    description = resolve_introspection_checkin_description(
+                        requested_tool_name=requested_tool_name,
+                        canonical_tool_name=tool_name,
+                        default_description=description,
+                        arguments=arguments,
+                    )
+                except Exception:
+                    pass
             if _EISV_SUMMARY_ALIAS_CALLS.matches(requested_tool_name):
                 from src.governance_glossary import EISV_INLINE_SUMMARY
 
                 if EISV_INLINE_SUMMARY not in (description or ""):
                     description = f"{(description or '').rstrip()}\n\n{EISV_INLINE_SUMMARY}"
+        else:
+            try:
+                from src.checkin_experiment import (
+                    resolve_introspection_checkin_description,
+                    warm_experiment_ledger_async,
+                )
+
+                await warm_experiment_ledger_async()
+                description = resolve_introspection_checkin_description(
+                    requested_tool_name=requested_tool_name,
+                    canonical_tool_name=tool_name,
+                    default_description=description,
+                    arguments=arguments,
+                )
+            except Exception:
+                pass
 
         # A router advertises the union of every action's parameters, because
         # the wire schema must be flat. That union is not what any single call
