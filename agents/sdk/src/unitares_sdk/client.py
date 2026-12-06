@@ -339,7 +339,7 @@ class GovernanceClient:
                     return
                 # Environment only, as httpx's trust_env reads it (not macOS system proxies).
                 proxies = urllib.request.getproxies_environment()
-                if proxies.get(parts.scheme) and not urllib.request.proxy_bypass_environment(host):
+                if (proxies.get(parts.scheme) or proxies.get("all")) and not urllib.request.proxy_bypass_environment(host):
                     return
                 port = parts.port or (443 if parts.scheme == "https" else 80)
                 target = f"{host}:{port}"

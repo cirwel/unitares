@@ -81,6 +81,24 @@ async def test_probe_skipped_when_an_http_proxy_applies(real_probe, monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_probe_skipped_when_only_all_proxy_is_set(real_probe, monkeypatch):
+    for var in ("HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("ALL_PROXY", "socks5://proxy.invalid:1080")
+    c = GovernanceClient(mcp_url="http://governance.example:8767/mcp/", uds_path="")
+    await c._probe_transport()  # httpx would use ALL_PROXY, so no direct probe
+
+
+@pytest.mark.asyncio
+async def test_probe_runs_when_no_proxy_bypasses_the_host(real_probe, monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    c = GovernanceClient(mcp_url=f"http://127.0.0.1:{_closed_port()}/mcp/", uds_path="")
+    with pytest.raises(ConnectionError, match="not reachable"):
+        await c._probe_transport()
+
+
+@pytest.mark.asyncio
 async def test_connect_retries_a_missing_socket_then_raises_connection_error(real_probe, short_tmp):
     """End to end through connect(): every attempt is used, and the error is not a CancelledError."""
     c = GovernanceClient(
