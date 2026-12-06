@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.0.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.1.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1551,3 +1551,15 @@ mode is removed, and the document shape is unchanged, so its schema remains
   move.
 - **Client action:** a client that branches on `sync_state` summaries passes
   `response_mode="compact"`; hash-pinning clients refresh the three pins.
+
+## 3.1.0 (2026-12-06)
+
+On `/mcp/`, a response names the arguments its tool's schema does not have.
+
+- **New output:** a call over `/mcp/` that sends an argument its tool does not declare gets `unknown_parameters: {names, note, did_you_mean?, truncated_from?}` in the response. `names` lists the dropped argument names in sorted order, at most 20, each cut to 64 characters; `truncated_from` gives the full count when more were sent. `did_you_mean` maps a name to the declared parameter it most resembles (`discovery_ld` to `discovery_id`) when one is close.
+- **Refusals too:** unlike `dialectic`'s `unused_parameters`, the notice also rides a refusal. A call refused for a missing `discovery_id` that sent `discovery_ld` is the case it exists for.
+- **Unchanged behaviour:** the dropped arguments still never reach the handler. The tool's argument model drops them exactly as the MCP SDK did before; it now hands their names to the wrapper instead of discarding them unseen. `process_agent_update` and `sync_state` keep passing every extra argument through, and `knowledge`, `store_finding` and `leave_note` keep passing their runtime-provenance arguments; neither is named. The reserved key the wrapper reads is never passed through, by any tool, so a caller cannot make a response name an argument that was read.
+- **Not covered:** REST and stdio, where undeclared arguments are not dropped at the transport but carried into dispatch; and `use_tool`'s nested `arguments` object, which is passed to the target unvalidated by the transport.
+- **Compatibility:** additive. A call that sends only declared arguments gets an unchanged response. The notice is added after the response envelope, so an envelope's `_response_size` receipt does not count it.
+- **Schema digests:** no input schema changes, so no `input_schema_sha256` and not `surface_sha256` moves; the version records the output change.
+- **Client action:** none required. A client may treat a non-empty `unknown_parameters.names` as a sign that part of what it sent was not read.

@@ -1,0 +1,328 @@
+"""A /mcp/ call names the arguments its tool's schema does not have.
+
+FastMCP builds each tool's argument model from the typed wrapper's signature,
+and Pydantic ignores a key the model does not name. So a misspelled or stray
+argument (``discovery_ld`` for ``discovery_id``, ``proposed_conditions`` on a
+tool that has none) was dropped before dispatch, and the call answered as if it
+had never been sent: a success, or a refusal for the parameter the caller
+thought it had supplied. Found 2026-11-26 while fixing the dialectic schema
+(#3402): "a field you thought you filed can vanish without an error".
+
+The registrars now give every tool without a passthrough of its own an argument
+model that still drops those keys but hands their names to the wrapper, which
+adds ``unknown_parameters`` to the response. Nothing that reached dispatch
+before reaches it now, and nothing more does.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from mcp.types import TextContent
+
+from src.mcp_compat import InternalTool as Tool
+from src.mcp_handlers.support.wrapper_generator import (
+    DROPPED_ARGUMENTS_KEY,
+    attach_unknown_parameters,
+    create_typed_wrapper,
+    enable_extra_argument_passthrough,
+    unknown_parameters_notice,
+)
+
+
+def _run(tool, arguments):
+    params = inspect.signature(tool.run).parameters
+    if "context" in params and params["context"].default is inspect.Parameter.empty:
+        return asyncio.run(tool.run(arguments, None))
+    return asyncio.run(tool.run(arguments))
+
+
+def _payload(result) -> dict:
+    if isinstance(result, dict):
+        return result
+    if isinstance(result, (list, tuple)):
+        result = result[0]
+    return json.loads(result.text)
+
+
+SCHEMA = {
+    "properties": {
+        "discovery_id": {"type": "string"},
+        "status": {"type": "string"},
+    },
+    "required": [],
+}
+
+
+def _tool(*, inject_session=False, allowed=frozenset(), reply=None, calls=None):
+    calls = calls if calls is not None else []
+
+    def get_handler(name):
+        async def handler(**kwargs):
+            calls.append(dict(kwargs))
+            return dict(reply) if reply is not None else {"success": True}
+
+        return handler
+
+    wrapper = create_typed_wrapper(
+        "probe",
+        SCHEMA,
+        get_handler,
+        inject_session=inject_session,
+        session_extractor=(lambda ctx: None) if inject_session else None,
+    )
+    tool = Tool.from_function(wrapper, structured_output=False)
+    enable_extra_argument_passthrough(tool, allowed)
+    return tool, calls
+
+
+# ---------------------------------------------------------------------------
+# The wrapper
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("inject_session", [False, True])
+def test_an_unknown_argument_is_dropped_and_named(inject_session):
+    tool, calls = _tool(inject_session=inject_session)
+    answered = _payload(_run(tool, {"discovery_ld": "x", "status": "open"}))
+
+    assert calls == [{"status": "open"}]
+    notice = answered["unknown_parameters"]
+    assert notice["names"] == ["discovery_ld"]
+    assert notice["did_you_mean"] == {"discovery_ld": "discovery_id"}
+    assert "describe_tool(tool_name='probe')" in notice["note"]
+
+
+def test_a_call_with_only_declared_arguments_carries_no_notice():
+    tool, calls = _tool()
+    answered = _payload(_run(tool, {"discovery_id": "x"}))
+    assert calls == [{"discovery_id": "x"}]
+    assert "unknown_parameters" not in answered
+
+
+def test_a_refusal_carries_the_notice_too():
+    """The misspelling is usually why the call was refused."""
+    tool, _ = _tool(reply={"success": False, "error": "discovery_id is required"})
+    answered = _payload(_run(tool, {"discovery_ld": "x"}))
+    assert answered["success"] is False
+    assert answered["unknown_parameters"]["names"] == ["discovery_ld"]
+
+
+def test_an_allowed_extra_passes_through_and_is_not_named():
+    tool, calls = _tool(allowed=frozenset({"runtime_provenance"}))
+    answered = _payload(
+        _run(tool, {"runtime_provenance": {"h": 1}, "stray": 1, "status": "open"})
+    )
+    assert calls == [{"runtime_provenance": {"h": 1}, "status": "open"}]
+    assert answered["unknown_parameters"]["names"] == ["stray"]
+
+
+def test_full_passthrough_names_nothing():
+    """process_agent_update keeps every extra, so nothing is dropped."""
+    tool, calls = _tool(allowed=None)
+    answered = _payload(_run(tool, {"harness_type": "r6", "status": "open"}))
+    assert calls == [{"harness_type": "r6", "status": "open"}]
+    assert "unknown_parameters" not in answered
+
+
+def test_a_caller_cannot_forge_the_dropped_list():
+    """The reserved key is itself an unknown argument and never reaches dispatch."""
+    tool, calls = _tool()
+    answered = _payload(
+        _run(tool, {DROPPED_ARGUMENTS_KEY: ["status"], "status": "open"})
+    )
+    assert calls == [{"status": "open"}]
+    assert answered["unknown_parameters"]["names"] == [DROPPED_ARGUMENTS_KEY]
+
+    forged_inside_kwargs = _payload(
+        _run(tool, {"kwargs": {DROPPED_ARGUMENTS_KEY: ["x"], "status": "open"}})
+    )
+    assert all(DROPPED_ARGUMENTS_KEY not in call for call in calls)
+    assert forged_inside_kwargs["unknown_parameters"]["names"] == ["kwargs"]
+
+
+def test_a_full_passthrough_cannot_be_made_to_name_what_it_read():
+    """process_agent_update passes every extra on, but never the reserved key.
+
+    Found in review of #3507: a forged list reached the wrapper through the
+    full passthrough and was reported as dropped, naming agent_id, which the
+    handler reads.
+    """
+    tool, calls = _tool(allowed=None)
+    answered = _payload(
+        _run(tool, {DROPPED_ARGUMENTS_KEY: ["agent_id"], "agent_id": "a", "status": "open"})
+    )
+    assert calls == [{"agent_id": "a", "status": "open"}]
+    assert answered["unknown_parameters"]["names"] == [DROPPED_ARGUMENTS_KEY]
+
+
+def test_truncation_counts_names_not_other_values():
+    notice = unknown_parameters_notice("probe", ["a", 1, {"b": 2}], ["status"])
+    assert notice["names"] == ["a"]
+    assert "truncated_from" not in notice
+
+
+def test_the_wrapper_without_the_model_upgrade_behaves_as_before():
+    """A tool registered without the upgrade drops silently, exactly as the SDK does."""
+
+    def get_handler(name):
+        async def handler(**kwargs):
+            return {"success": True, "got": sorted(kwargs)}
+
+        return handler
+
+    wrapper = create_typed_wrapper("probe", SCHEMA, get_handler)
+    tool = Tool.from_function(wrapper, structured_output=False)
+    answered = _payload(_run(tool, {"discovery_ld": "x", "status": "open"}))
+    assert answered == {"success": True, "got": ["status"]}
+
+
+# ---------------------------------------------------------------------------
+# The notice
+# ---------------------------------------------------------------------------
+
+
+def test_the_notice_is_bounded():
+    names = [f"stray_{i:03d}_" + "x" * 200 for i in range(50)]
+    notice = unknown_parameters_notice("probe", names, ["status"])
+    assert len(notice["names"]) == 20
+    assert all(len(n) <= 64 for n in notice["names"])
+    assert notice["truncated_from"] == 50
+
+
+def test_no_suggestion_for_a_name_unlike_any_parameter():
+    notice = unknown_parameters_notice("probe", ["zebra"], ["discovery_id", "status"])
+    assert "did_you_mean" not in notice
+
+
+def test_attach_renders_a_text_block_with_the_same_serializer():
+    block = TextContent(type="text", text='{"success":true,"a":1}')
+    attached = attach_unknown_parameters(block, {"names": ["x"], "note": "n"})
+    assert isinstance(attached, TextContent)
+    assert json.loads(attached.text) == {
+        "success": True,
+        "a": 1,
+        "unknown_parameters": {"names": ["x"], "note": "n"},
+    }
+    # Compact, as _mcp_wire_result renders it.
+    assert "\n" not in attached.text
+
+
+@pytest.mark.parametrize("text", ["plain text", "[1, 2]", ""])
+def test_attach_leaves_a_non_object_result_alone(text):
+    block = TextContent(type="text", text=text)
+    assert attach_unknown_parameters(block, {"names": ["x"], "note": "n"}) is block
+
+
+# ---------------------------------------------------------------------------
+# The registered /mcp/ surface
+# ---------------------------------------------------------------------------
+
+
+def _registered(name):
+    from src import mcp_server
+
+    return mcp_server.mcp._tool_manager.get_tool(name)
+
+
+# One valid value per required argument, so validation reaches the extras.
+_REQUIRED = {
+    "knowledge": {"action": "search"},
+    "agent": {"action": "list"},
+    "update_finding": {"discovery_id": "2026-01-01T00:00:00+00:00"},
+}
+
+
+@pytest.mark.parametrize(
+    "name", ["knowledge", "dialectic", "agent", "search_shared_memory", "update_finding"]
+)
+def test_registered_tools_report_what_they_drop(name):
+    model = _registered(name).fn_metadata.arg_model
+    dumped = model.model_validate(
+        {**_REQUIRED.get(name, {}), "definitely_not_a_parameter": 1}
+    ).model_dump_one_level()
+    assert dumped[DROPPED_ARGUMENTS_KEY] == ["definitely_not_a_parameter"]
+    assert "definitely_not_a_parameter" not in dumped
+
+
+def test_every_registered_tool_either_passes_extras_or_reports_them():
+    """No tool is left silently dropping a name.
+
+    Read off the argument model rather than by calling each one: a tool's
+    required arguments differ, and what matters is that its model keeps the
+    extras it is given, either to pass them or to name them.
+    """
+    from src import mcp_server
+
+    silent = sorted(
+        name
+        for name, tool in mcp_server.mcp._tool_manager._tools.items()
+        if tool.fn_metadata.arg_model.model_config.get("extra") != "allow"
+    )
+    assert silent == []
+
+
+def test_kg_provenance_still_passes_and_a_typo_is_named_end_to_end():
+    """Through the real typed wrapper, tool wrapper and /mcp/ rendering."""
+    reply = [TextContent(type="text", text='{"success": false, "error": "discovery_id is required"}')]
+    dispatch = AsyncMock(return_value=reply)
+    with patch("src.tool_registration.dispatch_tool", dispatch):
+        result = _run(
+            _registered("knowledge"),
+            {
+                "action": "update",
+                "discovery_ld": "2026-01-01T00:00:00+00:00",
+                "runtime_provenance": {"harness": "probe"},
+            },
+        )
+
+    sent = dispatch.await_args.args[1]
+    assert "discovery_ld" not in sent
+    assert DROPPED_ARGUMENTS_KEY not in sent
+    assert sent["runtime_provenance"] == {"harness": "probe"}
+
+    answered = _payload(result)
+    assert answered["success"] is False
+    assert answered["unknown_parameters"]["names"] == ["discovery_ld"]
+    assert answered["unknown_parameters"]["did_you_mean"] == {"discovery_ld": "discovery_id"}
+
+
+def test_a_tool_with_no_passthrough_names_a_typo_end_to_end():
+    """dialectic gets the plain upgrade (no allowed keys) from the registrar."""
+    reply = [TextContent(type="text", text='{"success": true, "sessions": []}')]
+    dispatch = AsyncMock(return_value=reply)
+    with patch("src.tool_registration.dispatch_tool", dispatch):
+        result = _run(_registered("dialectic"), {"action": "list", "sesion_id": "abc"})
+
+    sent = dispatch.await_args.args[1]
+    assert "sesion_id" not in sent and DROPPED_ARGUMENTS_KEY not in sent
+    notice = _payload(result)["unknown_parameters"]
+    assert notice["names"] == ["sesion_id"]
+    assert notice["did_you_mean"] == {"sesion_id": "session_id"}
+
+
+def test_sync_state_cannot_be_made_to_name_what_it_read_end_to_end():
+    reply = [TextContent(type="text", text='{"success": true}')]
+    dispatch = AsyncMock(return_value=reply)
+    with patch("src.tool_registration.dispatch_tool", dispatch):
+        result = _run(
+            _registered("sync_state"),
+            {"response_text": "x", DROPPED_ARGUMENTS_KEY: ["response_text"]},
+        )
+
+    assert DROPPED_ARGUMENTS_KEY not in dispatch.await_args.args[1]
+    assert _payload(result)["unknown_parameters"]["names"] == [DROPPED_ARGUMENTS_KEY]
+
+
+def test_sync_state_still_passes_every_extra_end_to_end():
+    reply = [TextContent(type="text", text='{"success": true}')]
+    dispatch = AsyncMock(return_value=reply)
+    with patch("src.tool_registration.dispatch_tool", dispatch):
+        result = _run(_registered("sync_state"), {"response_text": "x", "harness_type": "r6"})
+
+    assert dispatch.await_args.args[1]["harness_type"] == "r6"
+    assert "unknown_parameters" not in _payload(result)
