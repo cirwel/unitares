@@ -322,7 +322,18 @@ class ToolUsageMixin:
 
                 owns_claim = str(claim["claim_token"]) == str(claim_token)
                 if not owns_claim:
-                    return _result("existing", claim)
+                    result = _result("existing", claim)
+                    # A replay reports the first write's calibration answer.
+                    # Its delivery row, if any, was written in that
+                    # transaction, and cleanup removes a delivery only after
+                    # its binding, so the row is here for as long as a
+                    # replay can be.
+                    result["calibration_queued"] = bool(await conn.fetchval(
+                        "SELECT EXISTS (SELECT 1 FROM audit.outcome_calibration_deliveries "
+                        "WHERE outcome_id = $1)",
+                        claim["canonical_outcome_id"],
+                    ))
+                    return result
 
                 await conn.fetchrow(
                     """

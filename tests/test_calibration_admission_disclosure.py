@@ -18,7 +18,8 @@ from src.calibration_delivery import (
     NOT_ADMITTED_BELOW_FLOOR,
     NOT_ADMITTED_EXCLUDED,
     NOT_ADMITTED_NO_CONFIDENCE,
-    calibration_admission,
+    NOT_ADMITTED_NOT_QUEUED,
+    calibration_admission_refusals as calibration_admission,
     enqueue_delivery,
 )
 from src.outcomes import record_outcome
@@ -38,6 +39,13 @@ def test_every_failing_condition_is_listed_in_order():
         NOT_ADMITTED_EXCLUDED,
         NOT_ADMITTED_BELOW_FLOOR,
     ]
+
+
+def test_a_nan_weight_is_refused():
+    """The bound gate's "< floor" admitted NaN; the unbound gate's ">= floor"
+    refused it. The shared rule refuses it on both paths."""
+    detail = {"reported_confidence": 0.8, "evidence_weight": float("nan")}
+    assert calibration_admission(detail) == [NOT_ADMITTED_BELOW_FLOOR]
 
 
 def test_claim_only_row_is_refused_for_weight_not_exclusion():
@@ -160,6 +168,32 @@ async def test_admitted_unbound_outcome_is_reported_recorded():
 
 
 @pytest.mark.asyncio
+async def test_a_write_that_raises_after_another_succeeded_is_failed_not_unchanged():
+    """record_prediction succeeds, the tactical write raises: calibration did
+    change in part, so the state is "failed" (did not complete), never a claim
+    that nothing changed."""
+    checker = MagicMock()
+    checker.record_tactical_decision.side_effect = RuntimeError("tactical sink down")
+    response, _ = await _record(
+        {
+            "confidence": 0.8,
+            "outcome_type": "test_passed",
+            "detail": {"kind": "test", "tool": "pytest", "exit_code": 0},
+        },
+        checker=checker,
+    )
+    checker.record_prediction.assert_called_once()
+    assert response["calibration_admission"] == "failed"
+    env = _envelope({
+        "calibration_excluded": False,
+        "calibration_admission": response["calibration_admission"],
+        "calibration_admission_reasons": response["calibration_admission_reasons"],
+    })
+    assert "did not complete" in env["next_action"]
+    assert "did not change" not in env["next_action"]
+
+
+@pytest.mark.asyncio
 async def test_a_raising_calibration_write_is_reported_failed():
     checker = MagicMock()
     checker.record_prediction.side_effect = RuntimeError("sink unavailable")
@@ -213,12 +247,23 @@ async def _record_bound(db, detail):
 @pytest.mark.asyncio
 async def test_bound_outcome_reports_the_outbox_answer_not_a_rederivation():
     """The detail clears the rule, but the store reports it queued nothing:
-    the reply follows the store."""
+    the reply follows the store and names that, rather than an empty list."""
     db = _mock_db(queued=False)
     response = await _record_bound(
         db, {"kind": "test", "tool": "pytest", "exit_code": 0},
     )
     assert response["calibration_admission"] == "not_admitted"
+    assert response["calibration_admission_reasons"] == [NOT_ADMITTED_NOT_QUEUED]
+
+
+@pytest.mark.asyncio
+async def test_a_queued_outcome_carries_no_refusal_reasons():
+    """If the store says queued, the reply says queued with no reasons, even
+    if the rule would list some: state and reasons never contradict."""
+    db = _mock_db(queued=True)
+    response = await _record_bound(db, {"summary": "fixed it"})
+    assert response["calibration_admission"] == "queued"
+    assert response["calibration_admission_reasons"] == []
 
 
 @pytest.mark.asyncio
@@ -241,10 +286,43 @@ async def test_bound_claim_only_outcome_is_reported_not_admitted():
     assert NOT_ADMITTED_BELOW_FLOOR in response["calibration_admission_reasons"]
 
 
+def _replaying_db(*, queued=None):
+    db = _mock_db()
+
+    async def replay(**kwargs):
+        result = {
+            "status": "existing",
+            "outcome_id": "outcome-id",
+            "outcome_type": kwargs["outcome_type"],
+            "outcome_score": kwargs["outcome_score"],
+            "is_bad": kwargs["is_bad"],
+            "detail": kwargs["detail"],
+            "eisv_snapshot": kwargs["eisv_snapshot"],
+        }
+        if queued is not None:
+            result["calibration_queued"] = queued
+        return result
+
+    db.record_bound_outcome_event = AsyncMock(side_effect=replay)
+    return db
+
+
 @pytest.mark.asyncio
-async def test_bound_replay_reads_the_same_rule_over_the_stored_detail():
-    """A replay has no outbox answer of its own; the delivery (or not) was
-    decided in the first write's transaction by the same rule."""
+async def test_bound_replay_reports_the_outbox_state_the_store_read():
+    """The store reads whether the first write left a delivery row; a replay
+    reports that, so a later rule change cannot rewrite history."""
+    response = await _record_bound(
+        _replaying_db(queued=False), {"kind": "test", "tool": "pytest", "exit_code": 0},
+    )
+    assert response["idempotent_replay"] is True
+    assert response["calibration_admission"] == "not_admitted"
+    assert response["calibration_admission_reasons"] == [NOT_ADMITTED_NOT_QUEUED]
+
+
+@pytest.mark.asyncio
+async def test_bound_replay_falls_back_to_the_rule_when_the_store_does_not_say():
+    """A store that does not report calibration_queued: the same rule over
+    the same stored detail."""
     db = _mock_db()
 
     async def replay(**kwargs):
@@ -317,7 +395,7 @@ def test_envelope_keeps_the_exclusion_message_for_an_excluded_row():
 @pytest.mark.parametrize("state, phrase", [
     ("queued", "queued for calibration"),
     ("recorded", "applied to calibration"),
-    ("failed", "calibration write failed"),
+    ("failed", "calibration write did not complete"),
 ])
 def test_envelope_reports_each_admission_state(state, phrase):
     env = _envelope({
@@ -340,3 +418,25 @@ def test_envelope_without_admission_keeps_the_previous_reply():
     })
     assert "calibration_admission" not in env["state_summary"]
     assert env["next_action"].startswith("Outcome recorded - continue")
+
+
+def test_envelope_keeps_other_reasons_beside_the_exclusion_message():
+    env = _envelope({
+        "prediction_binding": "prev_confidence_fallback",
+        "calibration_excluded": True,
+        "calibration_admission": "not_admitted",
+        "calibration_admission_reasons": [NOT_ADMITTED_EXCLUDED, NOT_ADMITTED_BELOW_FLOOR],
+    })
+    assert "stamped calibration_excluded" in env["next_action"]
+    assert "Also not admitted: below_evidence_floor." in env["next_action"]
+
+
+def test_envelope_offers_both_ways_to_supply_a_confidence():
+    env = _envelope({
+        "calibration_excluded": False,
+        "calibration_admission": "not_admitted",
+        "calibration_admission_reasons": [NOT_ADMITTED_NO_CONFIDENCE, NOT_ADMITTED_BELOW_FLOOR],
+    })
+    assert "state a confidence" in env["next_action"]
+    assert "prediction_id" in env["next_action"]
+    assert "(no_confidence, below_evidence_floor)" in env["next_action"]

@@ -31,13 +31,17 @@ CONFIDENCE_BINS = [(0.0, 0.5), (0.5, 0.7), (0.7, 0.8), (0.8, 0.9), (0.9, 1.0)]
 NOT_ADMITTED_NO_CONFIDENCE = "no_confidence"
 NOT_ADMITTED_EXCLUDED = "calibration_excluded"
 NOT_ADMITTED_BELOW_FLOOR = "below_evidence_floor"
+#: The outbox wrote no delivery row although the rule above lists no refusal.
+#: Unreachable while both read one rule over one detail; reported rather than
+#: left as an empty reason list if they ever diverge.
+NOT_ADMITTED_NOT_QUEUED = "not_queued"
 
 #: The evidence weight an outcome must reach to train calibration: the
 #: tool_observed grade weight.
 ADMISSION_WEIGHT_FLOOR = GRADE_WEIGHTS[TOOL_OBSERVED]
 
 
-def calibration_admission(detail: dict) -> list[str]:
+def calibration_admission_refusals(detail: dict) -> list[str]:
     """The reasons a graded outcome is NOT admitted to calibration; empty if it is.
 
     The one admission rule for both outcome paths: the unbound recorder in
@@ -52,7 +56,9 @@ def calibration_admission(detail: dict) -> list[str]:
         reasons.append(NOT_ADMITTED_NO_CONFIDENCE)
     if detail.get("calibration_excluded"):
         reasons.append(NOT_ADMITTED_EXCLUDED)
-    if float(detail.get("evidence_weight") or 0) < ADMISSION_WEIGHT_FLOOR:
+    # Written as "not >=" so a NaN weight is refused, as the unbound gate's
+    # ">= floor" refused it; the bound gate's "< floor" had let it through.
+    if not float(detail.get("evidence_weight") or 0) >= ADMISSION_WEIGHT_FLOOR:
         reasons.append(NOT_ADMITTED_BELOW_FLOOR)
     return reasons
 
@@ -90,12 +96,12 @@ async def enqueue_delivery(conn, *, claim, agent_id: str, prediction_id: str) ->
     """Called only by the owner of a newly inserted canonical binding.
 
     Returns True when a delivery row was written in this transaction, False
-    when ``calibration_admission`` refused the outcome.
+    when ``calibration_admission_refusals`` refused the outcome.
     """
     detail = claim["canonical_detail"]
     detail = json.loads(detail) if isinstance(detail, str) else detail
     confidence = detail.get("reported_confidence")
-    if calibration_admission(detail):
+    if calibration_admission_refusals(detail):
         return False
     class_tag = None
     if detail.get("eprocess_eligible"):

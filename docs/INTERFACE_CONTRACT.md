@@ -1560,23 +1560,29 @@ record_result and the harness outcome reply say what calibration did with the ou
   `calibration_admission` and `calibration_admission_reasons`. The state is
   `queued` when a prediction-bound outcome wrote a calibration delivery row in
   its own transaction (applied later by the delivery worker), `recorded` when an
-  unbound outcome was applied in process, `not_admitted` when the admission rule
-  refused it, and `failed` when an unbound outcome was admitted but the in-process
-  calibration write raised. Reasons list every failing condition, in order:
+  unbound outcome was applied in process, `not_admitted` when it was refused, and
+  `failed` when an unbound outcome was admitted but an in-process calibration
+  write raised (possibly after another succeeded, so "did not complete", not
+  "did not change"). Reasons list every failing condition, in order:
   `no_confidence`, `calibration_excluded`, `below_evidence_floor` (an
-  `evidence_weight` under the `tool_observed` weight, 0.65). A replay of a bound
-  outcome reads the same rule over the stored detail, since its delivery was
-  decided in the first write's transaction. The `record_result` envelope lifts
+  `evidence_weight` under the `tool_observed` weight, 0.65); `not_queued` names a
+  bound outcome the outbox did not queue although no condition failed. A queued
+  outcome carries no reasons. A replay of a bound outcome reports whether the
+  first write left a delivery row (`audit.outcome_calibration_deliveries`, kept
+  for as long as the binding that makes a replay possible). The `record_result` envelope lifts
   both into `state_summary` (reasons only when non-empty) and words
   `next_action` by state; a refused row that is not `calibration_excluded` now
   reads "Outcome recorded, but not admitted to calibration (...)" instead of
-  "Outcome recorded - continue". An excluded row keeps its existing message.
+  "Outcome recorded - continue". An excluded row keeps its existing message and
+  names any other reason after it.
   `POST /v1/harness/outcome` returns both fields on success.
-- **Unchanged decision:** one function, `calibration_admission` in
-  `src/calibration_delivery.py`, now decides admission for both the unbound
+- **One rule:** `calibration_admission_refusals` in
+  `src/calibration_delivery.py` now decides admission for both the unbound
   recorder and the bound outbox; its three conditions are the ones both gates
-  already applied. No outcome is admitted or refused differently.
-  `enqueue_delivery` returns whether it wrote a row.
+  already applied. The only decision that moves: a NaN `evidence_weight`, which
+  the bound gate's `< 0.65` admitted and the unbound gate's `>= 0.65` refused,
+  is refused on both. Graded weights come from fixed grade constants, so no
+  stored outcome has one. `enqueue_delivery` returns whether it wrote a row.
 - **Compatibility:** additive. `calibration_excluded` keeps its value and
   meaning. A client that matched the `record_result` `next_action` text sees new
   wording for queued, recorded, failed and refused outcomes; one that reads no

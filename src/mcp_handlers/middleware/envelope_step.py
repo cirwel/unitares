@@ -1745,14 +1745,14 @@ def build_experience_envelope(
             )
         elif admission == "failed":
             next_action = (
-                "Outcome recorded, but the calibration write failed; the outcome "
-                "is stored and calibration did not change."
+                "Outcome stored, but the calibration write did not complete."
             )
         elif admission == "not_admitted" and not binding.get("calibration_excluded"):
             advice = []
             if "no_confidence" in admission_reasons:
                 advice.append(
-                    "pass the prediction_id from the sync_state you are grading"
+                    "state a confidence, or pass the prediction_id from the "
+                    "sync_state you are grading"
                 )
             if "below_evidence_floor" in admission_reasons:
                 advice.append(
@@ -1774,6 +1774,9 @@ def build_experience_envelope(
                 "not train calibration. Pass the prediction_id from the "
                 "sync_state you are grading to bind the outcome to it."
             )
+            other_reasons = [r for r in admission_reasons if r != "calibration_excluded"]
+            if other_reasons:
+                next_action += " Also not admitted: " + ", ".join(other_reasons) + "."
 
     elif canonical_name == "dialectic":
         state_summary = _lift(
