@@ -57,6 +57,7 @@ from .validation_helpers import (
     _degenerate_write_response,
     _write_bound_refusal,
     _oversized_tags,
+    _invalid_operator_decision_tag,
     _oversized_metadata,
     _invalid_enum_response,
     _annotate_knowledge_confidence_authority,
@@ -1497,6 +1498,21 @@ def _prepare_batch_discovery(
     if oversized_tags:
         raise _BatchItemError(" ".join(oversized_tags))
 
+    raw_batch_details = disc_data.get("details") or disc_data.get("content") or ""
+    stored_batch_details = (
+        raw_batch_details[:MAX_DETAILS_LEN]
+        if isinstance(raw_batch_details, str)
+        else raw_batch_details
+    )
+    invalid_operator_tag = _invalid_operator_decision_tag(
+        disc_data.get("tags"),
+        stored_batch_details,
+        summary,
+        "It was not stored.",
+    )
+    if invalid_operator_tag:
+        raise _BatchItemError(" ".join(invalid_operator_tag))
+
     truncated_fields = []
     summary, summary_truncation = _truncate_batch_summary(summary)
     if summary_truncation:
@@ -2456,11 +2472,17 @@ async def _handle_promote_memory_claim(
         provenance["transition_receipt"] = transition_receipt
         _annotate_knowledge_confidence_authority(claim)
         # Measured on the stored list, which includes the two promotion tags.
-        oversized = _oversized_tags(
-            tags,
-            f"The stored list includes the tags '{PROMOTION_TAG}' and "
-            "'promoted-from-memory', which promotion adds. Nothing was stored.",
-        ) or _oversized_metadata(claim)
+        oversized = (
+            _oversized_tags(
+                tags,
+                f"The stored list includes the tags '{PROMOTION_TAG}' and "
+                "'promoted-from-memory', which promotion adds. Nothing was stored.",
+            )
+            or _invalid_operator_decision_tag(
+                tags, details, summary, "Nothing was stored."
+            )
+            or _oversized_metadata(claim)
+        )
         if oversized:
             return [_write_bound_refusal(*oversized)]
         # The claim id is also the promotion timestamp inside the receipt,
