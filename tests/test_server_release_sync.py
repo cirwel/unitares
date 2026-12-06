@@ -343,3 +343,61 @@ def test_unreadable_registry_is_indeterminate_not_synced(tmp_path, monkeypatch):
     assert report["status"] == "indeterminate"
     assert report["synced"] is False
     assert _codes(report) == {"registry_unreadable"}
+
+
+def _converged(**latest) -> dict:
+    return assess(
+        source="2.23.0",
+        published="2.23.0",
+        tagged={"2.22.1", "2.23.0"},
+        on_head={"2.22.1", "2.23.0"},
+        released={"2.22.1", "2.23.0"},
+        digests={"latest": B, "v2.23.0": B, "v2.22.1": A},
+        **latest,
+    )
+
+
+def test_github_latest_badge_on_an_older_release_is_drift():
+    report = _converged(latest_release="v2.22.1", latest_release_read=True)
+    assert _codes(report) == {"github_latest_not_published_version"}
+    assert report["issues"][0]["next_command"] == "unitares-github -- gh release edit v2.23.0 --latest"
+
+
+def test_github_latest_badge_on_the_published_release_is_synced():
+    assert _converged(latest_release="v2.23.0", latest_release_read=True)["synced"] is True
+
+
+def test_missing_github_latest_badge_is_drift():
+    assert _codes(_converged(latest_release=None, latest_release_read=True)) == {
+        "github_latest_not_published_version"
+    }
+
+
+def test_github_latest_badge_on_a_release_awaiting_promotion_is_not_reported_twice():
+    report = assess(
+        source="2.24.0",
+        published="2.23.0",
+        tagged={"2.23.0", "2.24.0"},
+        on_head={"2.23.0", "2.24.0"},
+        released={"2.23.0", "2.24.0"},
+        digests={"latest": B, "v2.23.0": B, "v2.24.0": C},
+        latest_release="v2.24.0",
+        latest_release_read=True,
+    )
+    assert "github_latest_not_published_version" not in _codes(report)
+    assert "release_awaiting_publication" in _codes(report)
+
+
+def test_latest_release_tag_reads_the_badge_and_maps_404_to_none(monkeypatch):
+    def fake_urlopen(request, timeout, context):
+        assert request.full_url.endswith("/releases/latest")
+        return _Response(json.dumps({"tag_name": "v2.23.0"}).encode())
+
+    monkeypatch.setattr(server_release_sync.urllib.request, "urlopen", fake_urlopen)
+    assert server_release_sync.latest_release_tag() == "v2.23.0"
+
+    def missing(request, timeout, context):
+        raise _http_error(request.full_url, 404)
+
+    monkeypatch.setattr(server_release_sync.urllib.request, "urlopen", missing)
+    assert server_release_sync.latest_release_tag() is None
