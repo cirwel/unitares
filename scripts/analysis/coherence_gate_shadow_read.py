@@ -138,9 +138,19 @@ V_FRESHNESS_ORDER = (
     "v_held_recent_lt10",
     "v_held_stale_ge10",
     "v_never_read_in_era",
+    "v_freshness_ambiguous",
 )
 
+# Round-off tolerance between e.payload.current_v (6 decimals) and
+# state_json.behavioral_eisv.V (4 decimals in BehavioralEISV.to_dict).
+V_STATE_MATCH_TOL = 0.00015
+
 # Note: E is read from sr.state_json->>'E' (never sr.entropy, which stores S).
+# Shadow evaluation runs in governance_monitor.process_update before
+# record_agent_state persists core.agent_state, so candidate state rows are
+# ranked by V value agreement first, forward persistence (recorded_at >= e.ts -
+# 50ms) second, and nearest |dt| third; conflicting freshness buckets within
+# the +/-10s window are flagged explicitly rather than guessed.
 FETCH_QUERY = f"""
     SELECT
       e.agent_id,
@@ -153,27 +163,98 @@ FETCH_QUERY = f"""
       st.state_e_raw,
       st.hold_unread_raw,
       st.v_readings_raw,
-      st.v_since_raw
+      st.v_since_raw,
+      st.state_beh_v_raw,
+      st.state_forward,
+      st.correlated_candidates,
+      st.conflicting_correlated_freshness
     FROM audit.events e
     LEFT JOIN core.identities ident ON ident.agent_id = e.agent_id
     LEFT JOIN LATERAL (
       SELECT
         true AS matched_state,
-        COALESCE(NULLIF(sr.state_json->>'sensor_eisv_source', ''), '{UNRECORDED}') AS sensor_class,
-        sr.state_json->'eisv_instrument' AS eisv_instrument,
-        sr.state_json->>'E' AS state_e_raw,
-        sr.state_json->'behavioral_eisv'->>'hold_unread' AS hold_unread_raw,
-        sr.state_json->'behavioral_eisv'->'readings'->>'V' AS v_readings_raw,
-        sr.state_json->'behavioral_eisv'->'since_reading'->>'V' AS v_since_raw
-      FROM core.agent_state sr
-      WHERE sr.identity_id = ident.identity_id
-        AND sr.recorded_at >= GREATEST(
-              e.ts - interval '{int(JOIN_SLACK.total_seconds())} seconds',
-              $3::timestamptz
-            )
-        AND sr.recorded_at <= e.ts + interval '{int(JOIN_SLACK.total_seconds())} seconds'
-        AND sr.recorded_at < $4::timestamptz
-      ORDER BY abs(extract(epoch from sr.recorded_at - e.ts))
+        ranked.sensor_class,
+        ranked.eisv_instrument,
+        ranked.state_e_raw,
+        ranked.hold_unread_raw,
+        ranked.v_readings_raw,
+        ranked.v_since_raw,
+        ranked.state_beh_v_raw,
+        ranked.state_forward,
+        count(*) FILTER (
+          WHERE ranked.state_forward AND ranked.v_mismatch_rank = 0
+        ) OVER () AS correlated_candidates,
+        COALESCE(
+          min(ranked.freshness_code) FILTER (
+            WHERE ranked.state_forward AND ranked.v_mismatch_rank = 0
+          ) OVER ()
+          <>
+          max(ranked.freshness_code) FILTER (
+            WHERE ranked.state_forward AND ranked.v_mismatch_rank = 0
+          ) OVER (),
+          false
+        ) AS conflicting_correlated_freshness
+      FROM (
+        SELECT
+          COALESCE(NULLIF(sr.state_json->>'sensor_eisv_source', ''), '{UNRECORDED}') AS sensor_class,
+          sr.state_json->'eisv_instrument' AS eisv_instrument,
+          sr.state_json->>'E' AS state_e_raw,
+          sr.state_json->'behavioral_eisv'->>'hold_unread' AS hold_unread_raw,
+          sr.state_json->'behavioral_eisv'->'readings'->>'V' AS v_readings_raw,
+          sr.state_json->'behavioral_eisv'->'since_reading'->>'V' AS v_since_raw,
+          sr.state_json->'behavioral_eisv'->>'V' AS state_beh_v_raw,
+          (sr.recorded_at >= e.ts - interval '50 milliseconds') AS state_forward,
+          CASE
+            WHEN jsonb_typeof(sr.state_json->'behavioral_eisv'->'V') = 'number'
+             AND jsonb_typeof(e.payload->'current_v') = 'number'
+             AND abs((sr.state_json->'behavioral_eisv'->>'V')::double precision
+                   - (e.payload->>'current_v')::double precision) <= {V_STATE_MATCH_TOL}
+            THEN 0
+            WHEN jsonb_typeof(e.payload->'current_v') <> 'number'
+            THEN 0
+            ELSE 1
+          END AS v_mismatch_rank,
+          abs(extract(epoch from sr.recorded_at - e.ts)) AS abs_dt,
+          CASE
+            WHEN jsonb_typeof(sr.state_json->'behavioral_eisv'->'readings'->'V') <> 'number'
+             AND jsonb_typeof(sr.state_json->'behavioral_eisv'->'since_reading'->'V') <> 'number'
+            THEN 'none'
+            WHEN COALESCE(
+                   CASE WHEN jsonb_typeof(sr.state_json->'behavioral_eisv'->'readings'->'V') = 'number'
+                        THEN (sr.state_json->'behavioral_eisv'->'readings'->>'V')::bigint
+                        ELSE 0 END,
+                   0
+                 ) <= 0
+            THEN 'never'
+            WHEN COALESCE(
+                   CASE WHEN jsonb_typeof(sr.state_json->'behavioral_eisv'->'since_reading'->'V') = 'number'
+                        THEN (sr.state_json->'behavioral_eisv'->'since_reading'->>'V')::bigint
+                        ELSE 0 END,
+                   0
+                 ) <= 0
+            THEN 'stepped'
+            WHEN COALESCE(
+                   CASE WHEN jsonb_typeof(sr.state_json->'behavioral_eisv'->'since_reading'->'V') = 'number'
+                        THEN (sr.state_json->'behavioral_eisv'->'since_reading'->>'V')::bigint
+                        ELSE 0 END,
+                   0
+                 ) < {STALE_AFTER_UPDATES}
+            THEN 'held_lt10'
+            ELSE 'held_ge10'
+          END AS freshness_code
+        FROM core.agent_state sr
+        WHERE sr.identity_id = ident.identity_id
+          AND sr.recorded_at >= GREATEST(
+                e.ts - interval '{int(JOIN_SLACK.total_seconds())} seconds',
+                $3::timestamptz
+              )
+          AND sr.recorded_at <= e.ts + interval '{int(JOIN_SLACK.total_seconds())} seconds'
+          AND sr.recorded_at < $4::timestamptz
+      ) ranked
+      ORDER BY
+        ranked.v_mismatch_rank ASC,
+        CASE WHEN ranked.state_forward THEN 0 ELSE 1 END ASC,
+        ranked.abs_dt ASC
       LIMIT 1
     ) st ON true
     WHERE e.event_type = 'coherence_gate_shadow'
@@ -363,12 +444,36 @@ def classify_settlement(
 
 
 def classify_v_freshness(row: Mapping[str, Any]) -> Optional[str]:
-    """Classify whether `V` stepped on this check-in or was held under `hold_unread`."""
+    """Classify whether `V` stepped on this check-in or was held under `hold_unread`.
+
+    Returns `"v_freshness_ambiguous"` when the matched `core.agent_state` row
+    cannot be uniquely correlated to this shadow event (e.g. only an earlier
+    check-in's state row existed at `< e.ts - 50ms`, `behavioral_eisv.V`
+    disagreed with `payload.current_v` beyond rounding tolerance, or multiple
+    state rows in the +/-10s join window carried conflicting freshness states).
+    """
     v_readings = _int_or_none(row.get("v_readings"))
     v_since = _int_or_none(row.get("v_since_reading"))
     hold_unread = _bool_or_none(row.get("hold_unread"))
-    if v_readings is None and v_since is None and not hold_unread:
+    if (
+        v_readings is None
+        and v_since is None
+        and not hold_unread
+        and not row.get("v_freshness_ambiguous")
+    ):
         return None
+    if _bool_or_none(row.get("v_freshness_ambiguous")) is True:
+        return "v_freshness_ambiguous"
+    if _bool_or_none(row.get("state_forward")) is False:
+        return "v_freshness_ambiguous"
+    cur_v = _float_or_none(row.get("current_v"))
+    state_beh_v = _float_or_none(row.get("state_beh_v"))
+    if (
+        cur_v is not None
+        and state_beh_v is not None
+        and abs(state_beh_v - cur_v) > V_STATE_MATCH_TOL
+    ):
+        return "v_freshness_ambiguous"
     if (v_readings or 0) <= 0:
         return "v_never_read_in_era"
     since = v_since or 0
@@ -1064,12 +1169,18 @@ def render_soak_report(report: Dict[str, Any]) -> str:
 
 
 def render(summary: Dict[str, Any]) -> str:
+    per_agent_map = summary.get("per_agent")
+    n_agents_elig = (
+        summary["n_agents_eligible"]
+        if "n_agents_eligible" in summary
+        else len(per_agent_map or {})
+    )
     lines = ["== coherence gate shadow — soak read =="]
     lines.extend(summary.get("eisv_era_provenance") or [])
     lines.append(f"rows: {summary['n_rows']}  by version: {summary['by_statistic_version']}")
     lines.append(
         f"v2 rows: {summary['n_v2']}  eligible: {summary['n_eligible']} "
-        f"(agents: {summary.get('n_agents_eligible', len(summary['per_agent']))})  "
+        f"(agents: {n_agents_elig})  "
         f"ineligible: {summary['ineligible_reasons']}"
     )
     floor_share = summary.get("floor_scale_share")
@@ -1096,16 +1207,19 @@ def render(summary: Dict[str, Any]) -> str:
         elif k == K_FLOOR:
             marker = "   <- k_floor"
         lines.append(f"  k={k:>4}: {count:>6}  ({100.0 * count / n:.3f}%){marker}")
-    lines.append("per-agent (eligible):")
-    for agent_id, stats in sorted(summary["per_agent"].items()):
-        label_suffix = f" ({stats['label']})" if stats.get("label") else ""
-        lines.append(
-            f"  {agent_id[:12]:>12}{label_suffix}  n={stats['n_eligible']:>5}  "
-            f"p50={stats['p50']}  mean={stats.get('mean')}  "
-            f"p90={stats['p90']}  p99={stats['p99']}  "
-            f"max={stats['max']}  fired(pause/block/floor)="
-            f"{stats['fired_pause']}/{stats['fired_block']}/{stats['fired_floor']}"
-        )
+    if per_agent_map is not None:
+        lines.append("per-agent (eligible):")
+        for agent_id, stats in sorted(per_agent_map.items()):
+            label_suffix = f" ({stats['label']})" if stats.get("label") else ""
+            lines.append(
+                f"  {agent_id[:12]:>12}{label_suffix}  n={stats['n_eligible']:>5}  "
+                f"p50={stats['p50']}  mean={stats.get('mean')}  "
+                f"p90={stats['p90']}  p99={stats['p99']}  "
+                f"max={stats['max']}  fired(pause/block/floor)="
+                f"{stats['fired_pause']}/{stats['fired_block']}/{stats['fired_floor']}"
+            )
+    else:
+        lines.append("per-agent (eligible): omitted in compact summary")
     agr = summary["agreement"]
     lines.append(
         f"agreement (attributable rows only): {agr['agree']}/{agr['n_attributable']}"
@@ -1408,6 +1522,32 @@ def _row_from_record(
     v_since = _int_or_none(record.get("v_since_raw"))
     if v_since is not None:
         row["v_since_reading"] = v_since
+    state_beh_v = _float_or_none(record.get("state_beh_v_raw"))
+    if state_beh_v is not None:
+        row["state_beh_v"] = state_beh_v
+    state_forward = _bool_or_none(record.get("state_forward"))
+    if state_forward is not None:
+        row["state_forward"] = state_forward
+    correlated = _int_or_none(record.get("correlated_candidates"))
+    conflicting = _bool_or_none(record.get("conflicting_correlated_freshness"))
+    cur_v = _float_or_none(row.get("current_v"))
+    if matched_state and (
+        v_readings is not None or v_since is not None or hold_unread
+    ):
+        v_mismatch = (
+            cur_v is not None
+            and (
+                state_beh_v is None
+                or abs(state_beh_v - cur_v) > V_STATE_MATCH_TOL
+            )
+        )
+        if (
+            state_forward is False
+            or v_mismatch
+            or (correlated is not None and correlated == 0)
+            or conflicting is True
+        ):
+            row["v_freshness_ambiguous"] = True
     return row
 
 

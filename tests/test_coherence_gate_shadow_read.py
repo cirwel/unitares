@@ -670,15 +670,78 @@ def test_cli_jsonl_with_positive_control_and_output_file(tmp_path: Path):
     assert written["reachability"]["all_attainable"] is True
 
 
-def test_committed_2026_12_05_soak_receipt_reconciles():
-    receipt_path = (
-        Path(__file__).resolve().parents[1]
-        / "docs"
-        / "evaluations"
-        / "coherence-gate-shadow-2026-12-05"
-        / "results.json"
+def test_render_tolerates_compact_summary_without_per_agent():
+    empty_compact = summarize([], include_per_agent=False)
+    assert "per_agent" not in empty_compact
+    rendered_empty = render(empty_compact)
+    assert "(agents: 0)" in rendered_empty
+    assert "per-agent (eligible): omitted in compact summary" in rendered_empty
+
+    populated_compact = summarize(
+        [_row(agent_id="a1"), _row(agent_id="a2")], include_per_agent=False
     )
-    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    rendered_pop = render(populated_compact)
+    assert "(agents: 2)" in rendered_pop
+    assert "per-agent (eligible): omitted in compact summary" in rendered_pop
+
+    sensor_compact = summarize_by_sensor_class(
+        [_row(sensor_class="behavioral")], include_per_agent=False
+    )
+    assert "omitted in compact summary" in render_by_sensor_class(sensor_compact)
+
+
+def test_v_freshness_flags_stale_prior_checkin_value_mismatch_and_window_conflicts():
+    """Guard against borrowing reading counters from a neighboring check-in in +/-10s."""
+    # Forward, V-value-correlated match succeeds.
+    good_rec = {
+        "agent_id": "a1",
+        "payload": {
+            "statistic_version": STATISTIC_VERSION,
+            "eligible": True,
+            "v_deviation_magnitude": 0.6,
+            "current_v": 0.054371,
+        },
+        "matched_state": True,
+        "sensor_class": "behavioral",
+        "hold_unread_raw": "true",
+        "v_readings_raw": "110",
+        "v_since_raw": "0",
+        "state_beh_v_raw": "0.0544",
+        "state_forward": True,
+        "correlated_candidates": 1,
+        "conflicting_correlated_freshness": False,
+    }
+    good_row = reader._row_from_record(good_rec)
+    assert classify_v_freshness(good_row) == "v_stepped_this_checkin"
+
+    # Earlier check-in persisted at t - 1s (state_forward=False) must NOT be trusted.
+    prior_rec = dict(good_rec, state_forward=False, correlated_candidates=0)
+    assert classify_v_freshness(reader._row_from_record(prior_rec)) == "v_freshness_ambiguous"
+
+    # Value mismatch between payload.current_v and behavioral_eisv.V -> ambiguous.
+    mismatch_rec = dict(good_rec, state_beh_v_raw="-0.1200", correlated_candidates=0)
+    assert classify_v_freshness(reader._row_from_record(mismatch_rec)) == "v_freshness_ambiguous"
+
+    # Two forward V-compatible rows in +/-10s with different freshness codes -> ambiguous.
+    conflict_rec = dict(
+        good_rec, correlated_candidates=2, conflicting_correlated_freshness=True
+    )
+    assert classify_v_freshness(reader._row_from_record(conflict_rec)) == "v_freshness_ambiguous"
+
+
+def test_committed_2026_12_05_soak_receipt_reconciles():
+    import hashlib
+    import re
+
+    repo_root = Path(__file__).resolve().parents[1]
+    eval_dir = repo_root / "docs" / "evaluations" / "coherence-gate-shadow-2026-12-05"
+    receipt = json.loads((eval_dir / "results.json").read_text(encoding="utf-8"))
+    report_md = (eval_dir / "result.md").read_text(encoding="utf-8")
+    script_sha = hashlib.sha256(
+        (repo_root / "scripts" / "analysis" / "coherence_gate_shadow_read.py").read_bytes()
+    ).hexdigest()
+
+    assert f"sha256 = {script_sha}" in report_md
     assert receipt["n_rows"] == sum(receipt["era_counts"].values())
     assert receipt["n_rows"] == sum(receipt["sensor_class_counts"].values())
     assert receipt["n_v2"] + receipt["n_pre_v2_excluded"] == receipt["n_rows"]
@@ -694,3 +757,42 @@ def test_committed_2026_12_05_soak_receipt_reconciles():
             assert summary["magnitude_summary"]["n"] == summary["n_eligible"]
             sweep_counts = [summary["k_sweep"][str(k)] for k in K_SWEEP]
             assert sweep_counts == sorted(sweep_counts, reverse=True)
+
+    # Reconcile Table 1A in result.md directly against results.json so prose and
+    # receipt counts cannot drift.
+    expected_slices = [
+        ("pre_registry", "behavioral", receipt["by_era"]["pre_registry"]["by_sensor_class"]["behavioral"]),
+        ("pre_registry", "physical", receipt["by_era"]["pre_registry"]["by_sensor_class"]["physical"]),
+        ("pre_registry", "unrecorded", receipt["by_era"]["pre_registry"]["by_sensor_class"]["unrecorded"]),
+        ("RK1", "behavioral", receipt["by_era"]["RK1"]["by_sensor_class"]["behavioral"]),
+        ("RK1", "physical", receipt["by_era"]["RK1"]["by_sensor_class"]["physical"]),
+        ("RK1", "unrecorded", receipt["by_era"]["RK1"]["by_sensor_class"]["unrecorded"]),
+        ("SN1", "behavioral", receipt["by_era"]["SN1"]["by_sensor_class"]["behavioral"]),
+        ("SN1", "physical", receipt["by_era"]["SN1"]["by_sensor_class"]["physical"]),
+        ("SN1", "unrecorded", receipt["by_era"]["SN1"]["by_sensor_class"]["unrecorded"]),
+        ("SH1 (all stamped)", "behavioral", receipt["by_era"]["SH1"]["by_sensor_class"]["behavioral"]),
+        ("SH1 (V stepped only)", "behavioral", receipt["by_era"]["SH1"]["behavioral_v_freshness"]["v_stepped_this_checkin"]),
+        ("SH1 (all stamped)", "physical", receipt["by_era"]["SH1"]["by_sensor_class"]["physical"]),
+        ("SH1 (all stamped)", "unrecorded", receipt["by_era"]["SH1"]["by_sensor_class"]["unrecorded"]),
+        ("no_state_row", "no_state_row", receipt["by_era"]["no_state_row"]["by_sensor_class"]["no_state_row"]),
+    ]
+    table_lines = [
+        line
+        for line in report_md.split("### Table 1A")[1].split("### Table 1B")[0].splitlines()
+        if line.startswith("| ") and not line.startswith("| Era |") and not line.startswith("|---")
+    ]
+    assert len(table_lines) == len(expected_slices)
+    for line, (_era_label, _cls_label, expected) in zip(table_lines, expected_slices):
+        cells = [re.sub(r"[*`]", "", c).strip() for c in line.strip("|").split("|")]
+        v2_nums = [int(x.replace(",", "")) for x in re.findall(r"[\d,]+", cells[2])]
+        elig_nums = [int(x.replace(",", "")) for x in re.findall(r"[\d,]+", cells[3])]
+        assert v2_nums == [expected["n_v2"], expected["n_agents_v2"]]
+        assert elig_nums == [expected["n_eligible"], expected["n_agents_eligible"]]
+        imm_match = re.search(r"immature:\s*([\d,]+)", cells[4])
+        short_match = re.search(r"short_hist:\s*([\d,]+)", cells[4])
+        assert (int(imm_match.group(1).replace(",", "")) if imm_match else 0) == expected[
+            "ineligible_reasons"
+        ].get("behavioral_baseline_immature", 0)
+        assert (int(short_match.group(1).replace(",", "")) if short_match else 0) == expected[
+            "ineligible_reasons"
+        ].get("insufficient_recent_history", 0)
