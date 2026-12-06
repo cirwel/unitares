@@ -88,6 +88,8 @@ NON_ADOPTER_CAPABILITY_TAGS = frozenset(
 AUTO_OUTCOME_SOURCES = frozenset({"auto_checkin", "trajectory_self_validation"})
 _HTTP_SYNTHETIC_SID_RE = re.compile(r"^http:[^:]+:[0-9a-f]{8,32}$")
 _HEX6_RE = re.compile(r"^[0-9a-f]{6}$")
+_MCP_DOMAIN_HEX = b"unitares.checkin_exp.mcp_session_id.v1\x00".hex()
+_XSID_DOMAIN_HEX = b"unitares.checkin_exp.x_session_id.v1\x00".hex()
 
 
 def _transport_digest_candidates(raw_sid: str) -> list[str]:
@@ -536,21 +538,25 @@ def compute_checkin_experiment_report(
                 existing_for_transport[transport_ref].append(sess)
 
     # Index lookup maps for attaching downstream events to canonical sessions.
-    by_pair_session: dict[tuple[str, str], _CanonicalSession] = {}
+    by_pair_sessions: dict[tuple[str, str], list[_CanonicalSession]] = defaultdict(list)
     by_session_ref: dict[str, list[_CanonicalSession]] = defaultdict(list)
     by_agent_sessions: dict[str, list[_CanonicalSession]] = defaultdict(list)
     for sess in sessions_by_root.values():
         for sref in sess.session_refs:
             by_session_ref[sref].append(sess)
             for aid in sess.agent_ids:
-                by_pair_session[(aid, sref)] = sess
+                if sess not in by_pair_sessions[(aid, sref)]:
+                    by_pair_sessions[(aid, sref)].append(sess)
         for tref in sess.transport_refs:
             if sess not in by_session_ref[tref]:
                 by_session_ref[tref].append(sess)
             for aid in sess.agent_ids:
-                by_pair_session.setdefault((aid, tref), sess)
+                if sess not in by_pair_sessions[(aid, tref)]:
+                    by_pair_sessions[(aid, tref)].append(sess)
         for aid in sess.agent_ids:
             by_agent_sessions[aid].append(sess)
+    for pair_key in by_pair_sessions:
+        by_pair_sessions[pair_key].sort(key=lambda s: s.first_exposed_at)
     for sref in by_session_ref:
         by_session_ref[sref].sort(key=lambda s: s.first_exposed_at)
     for aid in by_agent_sessions:
@@ -569,9 +575,8 @@ def compute_checkin_experiment_report(
     ) -> Optional[str]:
         if session_id:
             for candidate_sid in _transport_digest_candidates(session_id):
-                if agent_id and (agent_id, candidate_sid) in by_pair_session:
-                    matched = by_pair_session[(agent_id, candidate_sid)]
-                    return matched.session_uid if matched.first_exposed_at <= event_ts else None
+                if agent_id and (agent_id, candidate_sid) in by_pair_sessions:
+                    return _pick_by_time(by_pair_sessions[(agent_id, candidate_sid)], event_ts)
                 if candidate_sid in by_session_ref:
                     return _pick_by_time(by_session_ref[candidate_sid], event_ts)
             # Server-synthesized fallback ids (e.g. REST http:<host>:<id>,
@@ -1096,8 +1101,16 @@ def fetch_and_compute_report(
         agent_ids = sorted(
             {str(r["agent_id"]).strip() for r in audit_rows if r.get("agent_id")}
         )
-        session_refs = sorted(
-            {str(r["session_id"]).strip() for r in audit_rows if r.get("session_id")}
+        session_ref_set: set[str] = {
+            str(r["session_id"]).strip() for r in audit_rows if r.get("session_id")
+        }
+        for r in audit_rows:
+            tref_val = _decode_json_dict(r.get("payload")).get("transport_session_ref")
+            if isinstance(tref_val, str) and tref_val.strip():
+                session_ref_set.add(tref_val.strip())
+        session_refs = sorted(session_ref_set)
+        transport_refs = sorted(
+            s for s in session_refs if s.startswith(("xsid:", "mcpsid:"))
         )
         prediction_ids = sorted(
             {
@@ -1135,6 +1148,18 @@ def fetch_and_compute_report(
             identities_by_agent = {row["agent_id"]: dict(row) for row in cur.fetchall()}
 
         if agent_ids or session_refs:
+            session_match_params = {
+                "window_start": window_start,
+                "as_of": effective_as_of,
+                "has_agents": bool(agent_ids),
+                "agent_ids": agent_ids or [""],
+                "has_sessions": bool(session_refs),
+                "session_refs": session_refs or [""],
+                "has_transport_refs": bool(transport_refs),
+                "transport_refs": transport_refs or [""],
+                "mcp_domain_hex": _MCP_DOMAIN_HEX,
+                "xsid_domain_hex": _XSID_DOMAIN_HEX,
+            }
             cur.execute(
                 """
                 SELECT ts, agent_id, session_id, outcome_type, is_bad, detail
@@ -1143,18 +1168,27 @@ def fetch_and_compute_report(
                   AND ts <= %(as_of)s
                   AND (
                         (%(has_agents)s AND agent_id = ANY(%(agent_ids)s))
-                     OR (%(has_sessions)s AND session_id = ANY(%(session_refs)s))
+                     OR (
+                          %(has_sessions)s
+                          AND session_id IS NOT NULL
+                          AND (
+                                session_id = ANY(%(session_refs)s)
+                             OR (
+                                  %(has_transport_refs)s
+                                  AND (
+                                        (
+                                          session_id LIKE 'mcp:%%'
+                                          AND ('mcpsid:' || left(encode(sha256(decode(%(mcp_domain_hex)s, 'hex') || convert_to(substr(session_id, 5), 'UTF8')), 'hex'), 24)) = ANY(%(transport_refs)s)
+                                        )
+                                     OR ('xsid:' || left(encode(sha256(decode(%(xsid_domain_hex)s, 'hex') || convert_to(session_id, 'UTF8')), 'hex'), 24)) = ANY(%(transport_refs)s)
+                                  )
+                                )
+                          )
+                        )
                   )
                 ORDER BY ts ASC
                 """,
-                {
-                    "window_start": window_start,
-                    "as_of": effective_as_of,
-                    "has_agents": bool(agent_ids),
-                    "agent_ids": agent_ids or [""],
-                    "has_sessions": bool(session_refs),
-                    "session_refs": session_refs or [""],
-                },
+                session_match_params,
             )
             outcomes = [dict(r) for r in cur.fetchall()]
 
@@ -1167,18 +1201,27 @@ def fetch_and_compute_report(
                   AND tool_name NOT LIKE 'lease.%%'
                   AND (
                         (%(has_agents)s AND agent_id = ANY(%(agent_ids)s))
-                     OR (%(has_sessions)s AND session_id = ANY(%(session_refs)s))
+                     OR (
+                          %(has_sessions)s
+                          AND session_id IS NOT NULL
+                          AND (
+                                session_id = ANY(%(session_refs)s)
+                             OR (
+                                  %(has_transport_refs)s
+                                  AND (
+                                        (
+                                          session_id LIKE 'mcp:%%'
+                                          AND ('mcpsid:' || left(encode(sha256(decode(%(mcp_domain_hex)s, 'hex') || convert_to(substr(session_id, 5), 'UTF8')), 'hex'), 24)) = ANY(%(transport_refs)s)
+                                        )
+                                     OR ('xsid:' || left(encode(sha256(decode(%(xsid_domain_hex)s, 'hex') || convert_to(session_id, 'UTF8')), 'hex'), 24)) = ANY(%(transport_refs)s)
+                                  )
+                                )
+                          )
+                        )
                   )
                 ORDER BY ts ASC
                 """,
-                {
-                    "window_start": window_start,
-                    "as_of": effective_as_of,
-                    "has_agents": bool(agent_ids),
-                    "agent_ids": agent_ids or [""],
-                    "has_sessions": bool(session_refs),
-                    "session_refs": session_refs or [""],
-                },
+                session_match_params,
             )
             tool_calls = [dict(r) for r in cur.fetchall()]
 

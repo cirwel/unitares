@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import json
@@ -111,7 +112,13 @@ def test_deterministic_assignment_balance_and_stage_independence():
 # ---------------------------------------------------------------------------
 
 
-def test_pre_onboard_transport_session_keeps_same_variant_through_onboard_and_checkin():
+@pytest.mark.asyncio
+async def test_pre_onboard_transport_session_keeps_same_variant_through_onboard_and_checkin(
+    monkeypatch,
+):
+    live_db = SimpleNamespace(_pool=object(), append_audit_event=AsyncMock(return_value=True))
+    monkeypatch.setattr("src.db.get_db", lambda: live_db)
+
     raw_x_sid = "secret-transport-session-token-99"
     signals = SessionSignals(
         x_session_id=raw_x_sid,
@@ -134,7 +141,7 @@ def test_pre_onboard_transport_session_keeps_same_variant_through_onboard_and_ch
         assert ev_list["session_id"].startswith("xsid:")
         assert raw_x_sid not in json.dumps(ev_list, default=str)
 
-        # Repeated tools/list in same session is deduplicated in-process
+        # Repeated tools/list in same turn (in-flight) and after DB commit is deduplicated
         assert (
             ce.record_surface_listing_exposure(
                 "http_tools_list",
@@ -143,6 +150,7 @@ def test_pre_onboard_transport_session_keeps_same_variant_through_onboard_and_ch
             )
             is None
         )
+        await asyncio.sleep(0)
 
         # Step B: start_session (onboard) on the same X-Session-ID
         ev_onboard = ce.note_onboard_exposure(
@@ -160,6 +168,7 @@ def test_pre_onboard_transport_session_keeps_same_variant_through_onboard_and_ch
         # Raw session tokens must never be echoed into readable payload JSON
         assert raw_x_sid not in json.dumps(ev_onboard["payload"])
         assert minted_csid not in json.dumps(ev_onboard["payload"])
+        await asyncio.sleep(0)
     finally:
         reset_session_signals(sig_tok)
 
@@ -172,7 +181,7 @@ def test_pre_onboard_transport_session_keeps_same_variant_through_onboard_and_ch
     assert later.variant == ev_list["payload"]["variant"]
     assert later.assignment_key == ev_list["payload"]["assignment_key"]
 
-    # Already exposed under (agent_uuid, minted_csid) -> deduplicated
+    # Already committed under (agent_uuid, minted_csid) -> deduplicated
     assert (
         ce.note_dispatched_tool_exposure(
             tool_name="search_shared_memory",
@@ -218,7 +227,13 @@ def test_stateless_loopback_listing_and_injected_csid_do_not_fabricate_sessions(
         reset_session_signals(sig_tok)
 
 
-def test_mcp_onboard_followed_by_sessionless_wrapper_emits_single_exposure():
+@pytest.mark.asyncio
+async def test_mcp_onboard_followed_by_sessionless_wrapper_emits_single_exposure(
+    monkeypatch,
+):
+    live_db = SimpleNamespace(_pool=object(), append_audit_event=AsyncMock(return_value=True))
+    monkeypatch.setattr("src.db.get_db", lambda: live_db)
+
     agent_uuid = str(uuid.uuid4())
     minted_csid = "sess-onboard-1"
     result = [
@@ -237,10 +252,9 @@ def test_mcp_onboard_followed_by_sessionless_wrapper_emits_single_exposure():
     resolved = resolve_minted_agent_id("start_session", None, result)
     assert resolved == agent_uuid
     assert len(ce._INFLIGHT_EXPOSURES) == 1
-    assert len(ce._RECORDED_EXPOSURES) == 0
 
     # Outer MCP wrapper had session_id=None prior to onboard; must reuse the
-    # minted session ref rather than emitting a second sessionless exposure.
+    # minted session ref in the same turn rather than scheduling a second exposure.
     record_tool_usage(
         tool_name="start_session",
         agent_id=resolved,
@@ -250,6 +264,10 @@ def test_mcp_onboard_followed_by_sessionless_wrapper_emits_single_exposure():
         actor_verified=True,
     )
     assert len(ce._INFLIGHT_EXPOSURES) == 1
+    await asyncio.sleep(0)
+    assert len(ce._INFLIGHT_EXPOSURES) == 0
+    assert len(ce._RECORDED_EXPOSURES) == 1
+    live_db.append_audit_event.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------
@@ -1923,6 +1941,226 @@ def test_ledger_compaction_growth_guard_prevents_back_to_back_rewrite_thrash(
     assert snapshots_taken == 1
     ce.resolve_session_assignment(signals=SessionSignals(mcp_session_id="thrash-after"))
     assert snapshots_taken == 1
+
+
+@pytest.mark.asyncio
+async def test_sync_no_event_loop_releases_inflight_reservation_so_later_async_call_emits(
+    monkeypatch,
+):
+    import threading
+
+    agent_uuid = str(uuid.uuid4())
+    csid = "agent-sync-thread-1"
+
+    def _sync_worker_call():
+        # No event loop in this thread -> _schedule_audit_events cannot persist,
+        # so it MUST release _INFLIGHT_EXPOSURES rather than leaking it!
+        ce.note_onboard_exposure(agent_id=agent_uuid, minted_session_id=csid)
+
+    worker = threading.Thread(target=_sync_worker_call)
+    worker.start()
+    worker.join()
+    assert len(ce._INFLIGHT_EXPOSURES) == 0
+    assert len(ce._RECORDED_EXPOSURES) == 0
+
+    # Subsequent call on an active event loop still emits and persists the exposure!
+    live_db = SimpleNamespace(_pool=object(), append_audit_event=AsyncMock(return_value=True))
+    monkeypatch.setattr("src.db.get_db", lambda: live_db)
+    ev = ce.note_dispatched_tool_exposure(
+        tool_name="check_working_state",
+        agent_id=agent_uuid,
+        session_id=csid,
+        success=True,
+    )
+    assert ev is not None
+    await asyncio.sleep(0)
+    live_db.append_audit_event.assert_awaited_once()
+    assert len(ce._RECORDED_EXPOSURES) == 1
+
+
+@pytest.mark.asyncio
+async def test_mcp_transport_context_with_raw_x_session_id_does_not_double_count_discovery(
+    monkeypatch,
+):
+    persisted: list[dict[str, Any]] = []
+
+    async def _append(audit_ev):
+        persisted.append(
+            {
+                "ts": audit_ev.ts,
+                "event_id": audit_ev.event_id,
+                "event_type": audit_ev.event_type,
+                "agent_id": audit_ev.agent_id,
+                "session_id": audit_ev.session_id,
+                "payload": audit_ev.payload,
+            }
+        )
+        return True
+
+    live_db = SimpleNamespace(_pool=object(), append_audit_event=_append)
+    monkeypatch.setattr("src.db.get_db", lambda: live_db)
+
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    raw_x_sid = "mcp-header-x-session-42"
+    signals = SessionSignals(
+        x_session_id=raw_x_sid,
+        x_client_id="claude-code",
+        ip_ua_fingerprint="127.0.0.1:deadbe",
+        transport="mcp",
+    )
+    # Mirror src/services/mcp_transport_service.py:472-476 verbatim!
+    sig_tok = set_session_signals(signals)
+    ctx_tok = set_session_context(
+        session_key="127.0.0.1:deadbe",
+        client_session_id=raw_x_sid,
+    )
+    try:
+        ev_disc = ce.record_surface_listing_exposure(
+            "mcp_tools_list",
+            listed_names=["start_session", "sync_state"],
+            signals=signals,
+        )
+        assert ev_disc is not None
+        assert ev_disc["session_id"].startswith("xsid:")
+        assert raw_x_sid not in json.dumps(ev_disc, default=str)
+        await asyncio.sleep(0)
+
+        agent_uuid = str(uuid.uuid4())
+        ev_onb = ce.note_onboard_exposure(
+            agent_id=agent_uuid,
+            minted_session_id="agent-minted-from-mcp",
+            signals=signals,
+        )
+        assert ev_onb is not None
+        await asyncio.sleep(0)
+    finally:
+        reset_session_context(ctx_tok)
+        reset_session_signals(sig_tok)
+
+    for row in persisted:
+        row["ts"] = t0 + timedelta(minutes=1)
+    report = compute_checkin_experiment_report(
+        experiment_id=persisted[0]["payload"]["experiment_id"],
+        window_start=t0,
+        window_end=t0 + timedelta(hours=1),
+        as_of=t0 + timedelta(hours=1),
+        exposures=persisted,
+    )
+    assert report["attrition"]["total_linked_sessions_seen"] == 1
+    assert report["attrition"]["eligible_exposed_sessions"] == 1
+
+
+def test_reused_transport_across_two_caller_sessions_attributes_later_activity_by_time():
+    exp = "checkin-reused-transport-same-agent"
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    agent_uuid = str(uuid.uuid4())
+    mcp_tref = ce.transport_session_digest(SessionSignals(mcp_session_id="shared-pipe-7"))
+    assert mcp_tref is not None
+
+    exposures = [
+        {
+            "ts": t0 + timedelta(minutes=1),
+            "agent_id": agent_uuid,
+            "session_id": "csid:first-session",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "control",
+                "transport_session_ref": mcp_tref,
+                "exposure_surface": "onboard",
+            },
+        },
+        {
+            "ts": t0 + timedelta(minutes=20),
+            "agent_id": agent_uuid,
+            "session_id": "csid:second-session",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "candidate",
+                "transport_session_ref": mcp_tref,
+                "exposure_surface": "onboard",
+            },
+        },
+    ]
+    # KG write at t+25m carries (agent_uuid, mcp:shared-pipe-7) -> must attach to
+    # second-session (candidate), NOT first-session (control)!
+    tool_calls = [
+        {
+            "ts": t0 + timedelta(minutes=25),
+            "agent_id": agent_uuid,
+            "session_id": "mcp:shared-pipe-7",
+            "tool_name": "store_finding",
+            "success": True,
+            "payload": {"canonical_tool": "knowledge", "action": "store"},
+        }
+    ]
+    report = compute_checkin_experiment_report(
+        experiment_id=exp,
+        window_start=t0,
+        window_end=t0 + timedelta(hours=1),
+        as_of=t0 + timedelta(hours=1),
+        exposures=exposures,
+        tool_calls=tool_calls,
+    )
+    assert report["variants"]["control"]["grounded_records"]["sessions_with_kg_write"] == 0
+    assert report["variants"]["candidate"]["grounded_records"]["sessions_with_kg_write"] == 1
+
+
+def test_sql_query_includes_sha256_transport_digest_matching_for_null_agent_rows():
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    mcp_tref = ce.transport_session_digest(SessionSignals(mcp_session_id="sql-mcp-99"))
+    assert mcp_tref is not None
+
+    cursor = MagicMock()
+    cursor.__enter__.return_value = cursor
+    cursor.__exit__.return_value = False
+    cursor.fetchall.side_effect = [
+        # audit.events: transport-only exposure (agent_id=None!)
+        [
+            {
+                "ts": t0 + timedelta(minutes=1),
+                "event_id": str(uuid.uuid4()),
+                "agent_id": None,
+                "session_id": mcp_tref,
+                "event_type": ce.EXPOSURE_EVENT_TYPE,
+                "payload": {
+                    "experiment_id": "sql-transport-join",
+                    "variant": "control",
+                    "transport_session_ref": mcp_tref,
+                    "exposure_surface": "mcp_tools_list",
+                },
+            }
+        ],
+        # audit.outcome_events
+        [],
+        # audit.tool_usage: agent_id=None, session_id="mcp:sql-mcp-99" returned by SQL sha256 predicate
+        [
+            {
+                "ts": t0 + timedelta(minutes=5),
+                "agent_id": None,
+                "session_id": "mcp:sql-mcp-99",
+                "tool_name": "store_finding",
+                "success": True,
+                "payload": {"canonical_tool": "knowledge", "action": "store"},
+            }
+        ],
+    ]
+    conn = MagicMock()
+    conn.cursor.return_value = cursor
+
+    report = fetch_and_compute_report(
+        conn,
+        experiment_id="sql-transport-join",
+        window_start=t0,
+        window_end=t0 + timedelta(hours=1),
+        as_of=t0 + timedelta(hours=1),
+    )
+    # Verify SQL query passed transport_refs and sha256(decode(...)) predicate
+    tool_sql, tool_params = cursor.execute.call_args_list[2].args
+    assert "sha256(decode(%(mcp_domain_hex)s, 'hex')" in tool_sql
+    assert tool_params["has_transport_refs"] is True
+    assert mcp_tref in tool_params["transport_refs"]
+    assert report["variants"]["control"]["grounded_records"]["sessions_with_kg_write"] == 1
+
 
 
 

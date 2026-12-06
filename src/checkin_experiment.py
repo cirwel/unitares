@@ -350,9 +350,18 @@ def transport_session_digest(signals: Any = None) -> Optional[str]:
     return None
 
 
-def _session_audit_ref(raw_session_id: Any, *, trusted_minted: bool = False) -> Optional[str]:
+def _session_audit_ref(
+    raw_session_id: Any,
+    *,
+    trusted_minted: bool = False,
+    signals: Any = None,
+) -> Optional[str]:
     """Return the canonical ``audit_reference`` matching ``audit.tool_usage.session_id``."""
-    from src.mcp_handlers.context import get_csid_transport_injected
+    from src.mcp_handlers.context import (
+        get_csid_transport_injected,
+        get_mcp_session_id,
+        get_session_signals,
+    )
     from src.mcp_handlers.identity.session import normalize_client_session_id
     from src.mcp_handlers.identity.stable_session import audit_reference
 
@@ -363,6 +372,22 @@ def _session_audit_ref(raw_session_id: Any, *, trusted_minted: bool = False) -> 
         return None
     if normalized.startswith(("csid:", "xsid:", "mcpsid:")):
         return normalized
+    if not trusted_minted:
+        active = signals if signals is not None else get_session_signals()
+        x_sid = normalize_client_session_id(getattr(active, "x_session_id", None) if active else None)
+        x_cid = normalize_client_session_id(getattr(active, "x_client_id", None) if active else None)
+        mcp_sid = normalize_client_session_id(
+            (getattr(active, "mcp_session_id", None) if active else None) or get_mcp_session_id()
+        )
+        # Transport headers mirrored into context/arguments by middleware are
+        # handled via transport_session_digest() (or ignored for shared X-Client-Id),
+        # never recorded as a separate caller session id.
+        if (
+            (x_sid and normalized == x_sid)
+            or (x_cid and normalized == x_cid)
+            or (mcp_sid and normalized in {mcp_sid, f"mcp:{mcp_sid}"})
+        ):
+            return None
     return audit_reference(normalized)
 
 
@@ -631,9 +656,9 @@ def resolve_session_assignment(
     if pre_resolved_session_ref is not None:
         csid_ref = pre_resolved_session_ref
     elif minted_session_id is not None:
-        csid_ref = _session_audit_ref(minted_session_id, trusted_minted=True)
+        csid_ref = _session_audit_ref(minted_session_id, trusted_minted=True, signals=signals)
     else:
-        csid_ref = _session_audit_ref(session_id, trusted_minted=False)
+        csid_ref = _session_audit_ref(session_id, trusted_minted=False, signals=signals)
 
     if valid_agent and csid_ref:
         ref_key = (cfg.experiment_id, valid_agent)
@@ -816,6 +841,7 @@ def _schedule_audit_events(events: list[dict[str, Any]], *, task_name: str) -> N
     try:
         asyncio.get_running_loop()
     except RuntimeError:
+        _release_uncommitted_inflight(events)
         return
     try:
         from src.background_tasks import create_tracked_task
@@ -916,14 +942,15 @@ def record_surface_listing_exposure(
             names = {str(n) for n in listed_names if n}
             if "sync_state" not in names and "process_agent_update" not in names:
                 return None
-        from src.mcp_handlers.context import (
-            get_context_client_session_id,
-            get_context_resolved_agent_id,
-        )
+        from src.mcp_handlers.context import get_context_resolved_agent_id
 
+        # Discovery requests (MCP tools/list, GET /v1/tools) carry no tool
+        # arguments; get_context_client_session_id() holds transport middleware's
+        # raw X-Session-ID or X-Client-Id, so pass session_id=None and rely on
+        # transport_session_digest(signals) + resolved agent context only.
         assignment = resolve_session_assignment(
             agent_id=get_context_resolved_agent_id(),
-            session_id=get_context_client_session_id(),
+            session_id=None,
             signals=signals,
         )
         if assignment is None:
