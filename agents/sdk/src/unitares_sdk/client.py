@@ -370,7 +370,7 @@ class GovernanceClient:
         """Whether httpx would connect to ``mcp_url`` directly rather than via a proxy.
 
         Asks the HTTP library in use, so proxy and NO_PROXY handling (environment,
-        and macOS system proxies under httpx 0.x) match the real connection
+        and system proxies such as macOS settings) match the real connection
         exactly; urllib reads NO_PROXY entries differently. The answer is cached
         per client. Without that routing hook, any configured proxy for the
         scheme counts as "not direct", which only skips the probe.

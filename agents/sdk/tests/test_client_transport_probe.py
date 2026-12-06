@@ -54,6 +54,10 @@ def clean_proxies(monkeypatch):
         if var.lower().endswith("_proxy"):
             monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(urllib.request, "getproxies", urllib.request.getproxies_environment)
+    # httpx binds getproxies at import, so also blank the system lookups it falls back to.
+    for name in ("getproxies_macosx_sysconf", "getproxies_registry"):
+        if hasattr(urllib.request, name):
+            monkeypatch.setattr(urllib.request, name, lambda: {})
     return monkeypatch
 
 
