@@ -145,6 +145,27 @@ def test_a_caller_cannot_forge_the_dropped_list():
     assert forged_inside_kwargs["unknown_parameters"]["names"] == ["kwargs"]
 
 
+def test_a_full_passthrough_cannot_be_made_to_name_what_it_read():
+    """process_agent_update passes every extra on, but never the reserved key.
+
+    Found in review of #3507: a forged list reached the wrapper through the
+    full passthrough and was reported as dropped, naming agent_id, which the
+    handler reads.
+    """
+    tool, calls = _tool(allowed=None)
+    answered = _payload(
+        _run(tool, {DROPPED_ARGUMENTS_KEY: ["agent_id"], "agent_id": "a", "status": "open"})
+    )
+    assert calls == [{"agent_id": "a", "status": "open"}]
+    assert answered["unknown_parameters"]["names"] == [DROPPED_ARGUMENTS_KEY]
+
+
+def test_truncation_counts_names_not_other_values():
+    notice = unknown_parameters_notice("probe", ["a", 1, {"b": 2}], ["status"])
+    assert notice["names"] == ["a"]
+    assert "truncated_from" not in notice
+
+
 def test_the_wrapper_without_the_model_upgrade_behaves_as_before():
     """A tool registered without the upgrade drops silently, exactly as the SDK does."""
 
@@ -268,6 +289,33 @@ def test_kg_provenance_still_passes_and_a_typo_is_named_end_to_end():
     assert answered["success"] is False
     assert answered["unknown_parameters"]["names"] == ["discovery_ld"]
     assert answered["unknown_parameters"]["did_you_mean"] == {"discovery_ld": "discovery_id"}
+
+
+def test_a_tool_with_no_passthrough_names_a_typo_end_to_end():
+    """dialectic gets the plain upgrade (no allowed keys) from the registrar."""
+    reply = [TextContent(type="text", text='{"success": true, "sessions": []}')]
+    dispatch = AsyncMock(return_value=reply)
+    with patch("src.tool_registration.dispatch_tool", dispatch):
+        result = _run(_registered("dialectic"), {"action": "list", "sesion_id": "abc"})
+
+    sent = dispatch.await_args.args[1]
+    assert "sesion_id" not in sent and DROPPED_ARGUMENTS_KEY not in sent
+    notice = _payload(result)["unknown_parameters"]
+    assert notice["names"] == ["sesion_id"]
+    assert notice["did_you_mean"] == {"sesion_id": "session_id"}
+
+
+def test_sync_state_cannot_be_made_to_name_what_it_read_end_to_end():
+    reply = [TextContent(type="text", text='{"success": true}')]
+    dispatch = AsyncMock(return_value=reply)
+    with patch("src.tool_registration.dispatch_tool", dispatch):
+        result = _run(
+            _registered("sync_state"),
+            {"response_text": "x", DROPPED_ARGUMENTS_KEY: ["response_text"]},
+        )
+
+    assert DROPPED_ARGUMENTS_KEY not in dispatch.await_args.args[1]
+    assert _payload(result)["unknown_parameters"]["names"] == [DROPPED_ARGUMENTS_KEY]
 
 
 def test_sync_state_still_passes_every_extra_end_to_end():

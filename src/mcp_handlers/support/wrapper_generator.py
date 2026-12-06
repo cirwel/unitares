@@ -100,7 +100,8 @@ def unknown_parameters_notice(
     """
     if not isinstance(dropped, (list, tuple)) or not dropped:
         return None
-    names = _bounded_names([n for n in dropped if isinstance(n, str)])
+    strings = [n for n in dropped if isinstance(n, str)]
+    names = _bounded_names(strings)
     if not names:
         return None
     known = [n for n in (declared or ()) if isinstance(n, str)]
@@ -117,8 +118,8 @@ def unknown_parameters_notice(
             f"describe_tool(tool_name='{tool_name}') lists its parameters."
         ),
     }
-    if len(dropped) > len(names):
-        notice["truncated_from"] = len(dropped)
+    if len(strings) > len(names):
+        notice["truncated_from"] = len(strings)
     if did_you_mean:
         notice["did_you_mean"] = did_you_mean
     return notice
@@ -196,12 +197,20 @@ def enable_extra_argument_passthrough(
         def model_dump_one_level(self) -> dict[str, Any]:
             values = super().model_dump_one_level()
             extras = dict(getattr(self, "__pydantic_extra__", None) or {})
+            # A caller-sent copy of the reserved key is never passed on, even
+            # by a full passthrough: the wrapper would read it as this model's
+            # list and name arguments that were in fact read. It is dropped
+            # and named like any other unknown argument.
+            dropped = []
+            if DROPPED_ARGUMENTS_KEY in extras:
+                extras.pop(DROPPED_ARGUMENTS_KEY)
+                dropped.append(DROPPED_ARGUMENTS_KEY)
             if allowed is not None:
-                dropped = [k for k in extras if k not in allowed]
+                dropped += [k for k in extras if k not in allowed]
                 extras = {k: v for k, v in extras.items() if k in allowed}
-                if dropped:
-                    values[DROPPED_ARGUMENTS_KEY] = dropped
             values.update(extras)
+            if dropped:
+                values[DROPPED_ARGUMENTS_KEY] = dropped
             return values
 
     ExtraPassthroughArgModel.__name__ = f"{arg_model.__name__}ExtraPassthrough"
