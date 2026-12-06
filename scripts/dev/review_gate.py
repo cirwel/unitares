@@ -3490,8 +3490,13 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
                 auth_failed = False
                 if callable(poll_fn):
                     if poll_fn() is not None:
-                        auth_failed = _inspect_agy_startup_auth(
-                            agy_home, prior_offsets, log, stderr_offset) == "failed"
+                        if _inspect_agy_startup_auth(
+                                agy_home, prior_offsets, log, stderr_offset) == "failed":
+                            auth_failed = True
+                            try:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                            except OSError:
+                                pass
                     else:
                         started = time.monotonic()
                         auth_cap = min(AGY_AUTH_LOCK_TIMEOUT_S, max(0.0, remaining_after_lock))
@@ -3509,7 +3514,17 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
                                 except Exception:  # noqa: BLE001 - best-effort reap
                                     pass
                                 break
-                            if state == "ok" or poll_fn() is not None:
+                            if state == "ok":
+                                poll_waited_s = time.monotonic() - started
+                                break
+                            if poll_fn() is not None:
+                                if _inspect_agy_startup_auth(
+                                        agy_home, prior_offsets, log, stderr_offset) == "failed":
+                                    auth_failed = True
+                                    try:
+                                        os.killpg(proc.pid, signal.SIGKILL)
+                                    except OSError:
+                                        pass
                                 poll_waited_s = time.monotonic() - started
                                 break
                             elapsed = time.monotonic() - started

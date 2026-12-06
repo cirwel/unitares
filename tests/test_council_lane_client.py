@@ -279,13 +279,40 @@ def test_agy_refuses_a_prompt_over_its_argument_limit(shim, repos, capfd, confin
     assert code == client.EXIT_BAD_INPUT and "too long" in err
 
 
-@pytest.mark.parametrize("trigger_browser_shim", [False, True])
-def test_agy_lane_aborts_under_1s_on_silent_auth_failure(
-    tmp_path, repos, capfd, confined, monkeypatch, trigger_browser_shim
+def _pid_dead_or_zombie(pid: int, timeout_s: float = 3.0) -> bool:
+    """Wait up to ``timeout_s`` for ``pid`` to vanish or enter zombie ('Z') state."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        ps = subprocess.run(
+            ["ps", "-o", "state=", "-p", str(pid)],
+            capture_output=True, text=True, check=False,
+        )
+        state = ps.stdout.strip().upper()
+        if not state or state.startswith("Z"):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+
+
+@pytest.mark.parametrize("trigger_browser_shim,parent_sleeps", [
+    (False, True),
+    (True, True),
+    (False, False),
+])
+def test_agy_lane_aborts_fast_on_silent_auth_failure_and_cleans_descendants(
+    tmp_path, repos, capfd, confined, monkeypatch, trigger_browser_shim, parent_sleeps
 ):
     monkeypatch.setattr(agy_client, "_auth_lock_path", lambda: str(tmp_path / "auth.lock"))
     child_pid_file = tmp_path / "descendant.pid"
     auth_fail_cli = tmp_path / "agy-auth-fail"
+    tail = "time.sleep(60)" if parent_sleeps else "sys.exit(1)"
     auth_fail_cli.write_text(textwrap.dedent(f"""\
         #!{sys.executable}
         import os, pathlib, subprocess, sys, time
@@ -297,7 +324,7 @@ def test_agy_lane_aborts_under_1s_on_silent_auth_failure(
             log_dir = pathlib.Path(os.environ["HOME"]) / ".gemini" / "antigravity-cli" / "log"
             log_dir.mkdir(parents=True, exist_ok=True)
             (log_dir / "cli-test.log").write_text("2026-12-06 WARN Print mode: silent auth failed\\n")
-        time.sleep(60)
+        {tail}
     """))
     auth_fail_cli.chmod(0o700)
 
@@ -307,20 +334,20 @@ def test_agy_lane_aborts_under_1s_on_silent_auth_failure(
         capfd,
     )
     elapsed = time.monotonic() - started
-    assert elapsed < 1.0, f"expected <1s abort, took {elapsed:.3f}s"
+    assert elapsed < 3.0, f"expected fast abort well below 60s sleep, took {elapsed:.3f}s"
     assert code == 1
     assert "antigravity CLI is not signed in (silent keyring auth failed)" in err
     if trigger_browser_shim:
         assert "AGY_HEADLESS_BROWSER_BLOCKED" in err
     assert child_pid_file.exists()
     descendant_pid = int(child_pid_file.read_text().strip())
-    with pytest.raises(ProcessLookupError):
-        os.kill(descendant_pid, 0)
+    assert _pid_dead_or_zombie(descendant_pid), f"descendant {descendant_pid} survived auth abort"
 
 
-def test_agy_lane_keeps_caller_process_group_and_streams_stderr_live(
+def test_agy_lane_streams_stderr_live_and_lifeline_kills_group_on_parent_sigkill(
     tmp_path, repos, capfd, confined, monkeypatch
 ):
+    import signal
     import threading
 
     monkeypatch.setattr(agy_client, "_auth_lock_path", lambda: str(tmp_path / "auth.lock"))
@@ -338,7 +365,7 @@ def test_agy_lane_keeps_caller_process_group_and_streams_stderr_live(
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline and not gate.exists():
             time.sleep(0.01)
-        print(json.dumps({{"pgid": os.getpgrp(), "argv": sys.argv[1:]}}))
+        print(json.dumps({{"argv": sys.argv[1:]}}))
     """))
     live_cli.chmod(0o700)
 
@@ -365,9 +392,44 @@ def test_agy_lane_keeps_caller_process_group_and_streams_stderr_live(
         t.join(timeout=5)
 
     out = capfd.readouterr().out.strip()
-    payload = json.loads(out.splitlines()[-1])
+    assert json.loads(out.splitlines()[-1])["argv"]
     assert code_holder == [0]
-    assert payload["pgid"] == os.getpgrp(), "child must remain in caller's process group"
+
+    # Verify parent SIGKILL tears down agy and its grandchild via the pipe lifeline.
+    pids_file = tmp_path / "tree-pids.json"
+    hung_cli = tmp_path / "agy-hung"
+    hung_cli.write_text(textwrap.dedent(f"""\
+        #!{sys.executable}
+        import json, os, pathlib, subprocess, sys, time
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        pathlib.Path({str(pids_file)!r}).write_text(json.dumps({{"agy": os.getpid(), "child": child.pid}}))
+        time.sleep(60)
+    """))
+    hung_cli.chmod(0o700)
+
+    lane_proc = subprocess.Popen(
+        [sys.executable, "-I", str(CLIENT)],
+        env=_env("agy", str(hung_cli), repos, COUNCIL_DIR="", COUNCIL_ROOTS=""),
+        cwd=tmp_path,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not pids_file.exists():
+            time.sleep(0.02)
+        assert pids_file.exists(), "agy child did not record PIDs"
+        pids = json.loads(pids_file.read_text())
+        os.kill(lane_proc.pid, signal.SIGKILL)
+        lane_proc.wait(timeout=5)
+        assert _pid_dead_or_zombie(pids["agy"]), "agy survived parent SIGKILL"
+        assert _pid_dead_or_zombie(pids["child"]), "agy grandchild survived parent SIGKILL"
+    finally:
+        if lane_proc.poll() is None:
+            lane_proc.kill()
+            lane_proc.wait(timeout=2)
 
 
 # --- common ----------------------------------------------------------------

@@ -369,63 +369,47 @@ def _kill_group(proc: subprocess.Popen[Any]) -> None:
         pass
 
 
-def _descendant_pids(root_pid: int) -> list[int]:
-    """Current descendant PIDs of ``root_pid`` (deepest children first)."""
+def _start_parent_lifeline(pgid: int) -> tuple[int | None, subprocess.Popen[bytes] | None]:
+    """Attach a pipe-EOF watcher that kills ``-pgid`` if this parent dies (even via SIGKILL)."""
+    if os.name != "posix" or not os.path.exists("/bin/sh"):
+        return None, None
+    r_fd, w_fd = os.pipe()
     try:
-        out = subprocess.run(
-            ["ps", "-e", "-o", "pid=,ppid="],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2,
-            env={"PATH": "/bin:/usr/bin", "LC_ALL": "C"},
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return []
-    children_map: dict[int, list[int]] = {}
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) != 2:
-            continue
-        try:
-            pid_val, ppid_val = int(parts[0]), int(parts[1])
-        except ValueError:
-            continue
-        children_map.setdefault(ppid_val, []).append(pid_val)
-    ordered: list[int] = []
-    queue = list(children_map.get(root_pid, ()))
-    seen = {root_pid}
-    while queue:
-        cur = queue.pop(0)
-        if cur in seen:
-            continue
-        seen.add(cur)
-        try:
-            os.kill(cur, signal.SIGSTOP)
-        except OSError:
-            pass
-        ordered.append(cur)
-        queue.extend(children_map.get(cur, ()))
-    ordered.reverse()
-    return ordered
+        watcher = subprocess.Popen(
+            [
+                "/bin/sh",
+                "-c",
+                f'trap "" HUP INT TERM; IFS= read -r _ <&{r_fd} || :; kill -9 -{pgid} 2>/dev/null',
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(r_fd,),
+            start_new_session=True,
+        )
+    except OSError:
+        os.close(r_fd)
+        os.close(w_fd)
+        return None, None
+    os.close(r_fd)
+    return w_fd, watcher
 
 
-def _kill_tree(proc: subprocess.Popen[Any]) -> None:
-    """Kill ``proc`` and its descendants while keeping the caller's process group intact."""
-    try:
-        os.kill(proc.pid, signal.SIGSTOP)
-    except OSError:
-        pass
-    for pid_val in _descendant_pids(proc.pid):
+def _stop_parent_lifeline(w_fd: int | None, watcher: subprocess.Popen[bytes] | None) -> None:
+    if w_fd is not None:
         try:
-            os.kill(pid_val, signal.SIGKILL)
+            os.close(w_fd)
         except OSError:
             pass
-    try:
-        proc.kill()
-    except OSError:
-        pass
-    try:
-        proc.wait(timeout=5)
-    except Exception:  # noqa: BLE001 - best-effort reap after SIGKILL
-        pass
+    if watcher is not None:
+        try:
+            watcher.wait(timeout=2)
+        except Exception:  # noqa: BLE001 - best-effort reap
+            try:
+                watcher.kill()
+                watcher.wait(timeout=1)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _run(cmd: list[str], *, cwd: str, env: dict[str, str], timeout_s: float
@@ -463,8 +447,10 @@ def _run(cmd: list[str], *, cwd: str, env: dict[str, str], timeout_s: float
             if use_auth_guard:
                 err_fd = err_fh.fileno()
                 if proc.poll() is not None:
-                    auth_failed = _inspect_startup_auth(
-                        home, prior_offsets, _read_fd_tail(err_fd)) == "failed"
+                    if _inspect_startup_auth(
+                            home, prior_offsets, _read_fd_tail(err_fd)) == "failed":
+                        auth_failed = True
+                        _kill_group(proc)
                 else:
                     started = time.monotonic()
                     auth_cap = min(AUTH_LOCK_TIMEOUT_S, max(0.0, remaining_after_lock))
@@ -475,7 +461,14 @@ def _run(cmd: list[str], *, cwd: str, env: dict[str, str], timeout_s: float
                             auth_failed = True
                             _kill_group(proc)
                             break
-                        if state == "ok" or proc.poll() is not None:
+                        if state == "ok":
+                            poll_waited_s = time.monotonic() - started
+                            break
+                        if proc.poll() is not None:
+                            if _inspect_startup_auth(
+                                    home, prior_offsets, _read_fd_tail(err_fd)) == "failed":
+                                auth_failed = True
+                                _kill_group(proc)
                             poll_waited_s = time.monotonic() - started
                             break
                         elapsed = time.monotonic() - started
@@ -526,15 +519,18 @@ def stream_guarded(
 ) -> int:
     """Stream an isolated ``agy`` invocation onto ``sys.stdout`` and ``err``.
 
-    Keeps the child in the caller's process group so an outer orchestrator's
-    process-group kill reaches ``agy``, streams ``stderr`` live to ``err`` so
-    mid-run kills never lose diagnostics, serializes startup keyring auth, and
-    aborts immediately on silent-auth failure.
+    Runs ``agy`` in its own process group paired with a POSIX pipe-EOF lifeline
+    so both fast-exiting helpers and an unexpected ``SIGKILL`` of this client
+    terminate the entire ``agy`` group; streams ``stderr`` live to ``err``;
+    serializes startup keyring auth; and aborts immediately on silent-auth
+    failure.
     """
     home = env.get("HOME") or ""
     use_auth_guard = fcntl is not None and bool(home)
     lock_fd: int | None = None
     proc: subprocess.Popen[bytes] | None = None
+    lifeline_fd: int | None = None
+    lifeline_proc: subprocess.Popen[bytes] | None = None
     tee: threading.Thread | None = None
     stop_tee = threading.Event()
     try:
@@ -550,12 +546,13 @@ def stream_guarded(
         try:
             proc = subprocess.Popen(
                 cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.PIPE, start_new_session=True,
             )
         except OSError as exc:
             err.write(f"{error_prefix}: CLI spawn failed: {type(exc).__name__}\n")
             err.flush()
             return spawn_error_code
+        lifeline_fd, lifeline_proc = _start_parent_lifeline(proc.pid)
 
         assert proc.stderr is not None
         fd_num = proc.stderr.fileno()
@@ -599,9 +596,11 @@ def stream_guarded(
         auth_failed = False
         if use_auth_guard:
             if proc.poll() is not None:
-                tee.join(timeout=0.5)
-                auth_failed = _inspect_startup_auth(
-                    home, prior_offsets, _startup_err_snapshot()) == "failed"
+                tee.join(timeout=0.05)
+                if _inspect_startup_auth(
+                        home, prior_offsets, _startup_err_snapshot()) == "failed":
+                    auth_failed = True
+                    _kill_group(proc)
             else:
                 started = time.monotonic()
                 while True:
@@ -609,9 +608,16 @@ def stream_guarded(
                         home, prior_offsets, _startup_err_snapshot())
                     if state == "failed":
                         auth_failed = True
-                        _kill_tree(proc)
+                        _kill_group(proc)
                         break
-                    if state == "ok" or proc.poll() is not None:
+                    if state == "ok":
+                        break
+                    if proc.poll() is not None:
+                        tee.join(timeout=0.05)
+                        if _inspect_startup_auth(
+                                home, prior_offsets, _startup_err_snapshot()) == "failed":
+                            auth_failed = True
+                            _kill_group(proc)
                         break
                     elapsed = time.monotonic() - started
                     if elapsed >= AUTH_LOCK_TIMEOUT_S:
@@ -629,6 +635,7 @@ def stream_guarded(
             err.flush()
             return 1
         rc = proc.wait()
+        _kill_group(proc)
         tee.join(timeout=0.5)
         stop_tee.set()
         tee.join(timeout=0.5)
@@ -638,6 +645,9 @@ def stream_guarded(
         err.flush()
         return spawn_error_code
     finally:
+        if proc is not None:
+            _kill_group(proc)
+        _stop_parent_lifeline(lifeline_fd, lifeline_proc)
         stop_tee.set()
         if tee is not None:
             tee.join(timeout=0.5)
