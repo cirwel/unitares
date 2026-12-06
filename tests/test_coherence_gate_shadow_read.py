@@ -20,13 +20,23 @@ import pytest
 import scripts.analysis.coherence_gate_shadow_read as reader
 import src.coherence_gate_shadow as gate
 from scripts.analysis.coherence_gate_shadow_read import (
+    FETCH_QUERY,
     K_SWEEP,
+    PRE_REGISTRY_ERA,
+    UNMATCHED,
+    UNRECORDED,
+    classify_era,
+    classify_settlement,
+    classify_v_freshness,
     positive_control,
     reachability_report,
     render,
-    render_positive_control,
     render_by_sensor_class,
+    render_positive_control,
+    render_soak_report,
+    resolve_era_window,
     summarize,
+    summarize_by_era_and_sensor,
     summarize_by_sensor_class,
 )
 from src.behavioral_state import V_MAX, V_MIN
@@ -310,3 +320,377 @@ def test_render_prints_era_provenance_lines():
     summary = summarize([_row()])
     summary["eisv_era_provenance"] = ["EISV instrument window: a .. b."]
     assert "EISV instrument window: a .. b." in render(summary)
+
+
+def test_fetch_query_reads_state_json_e_never_entropy_or_outcomes():
+    """core.agent_state.entropy stores S, not E; outcome_events is out of scope."""
+    assert "state_json->>'E'" in FETCH_QUERY
+    assert "entropy" not in FETCH_QUERY.lower()
+    assert "outcome_events" not in FETCH_QUERY.lower()
+
+
+def test_era_and_sensor_split_never_pools_eras_or_sensors_and_calls_out_untagged():
+    rows = [
+        # Pre-registry v1 row: counted in n_rows, excluded from v2 metrics.
+        _row(
+            agent_id="legacy-v1",
+            statistic_version="behavioral_v_welford_v1",
+            sensor_class="behavioral",
+            v_deviation_magnitude=9.5,
+        ),
+        # Pre-registry v2 behavioral vs physical vs untagged Pi-plugin sync (e.g. Steward).
+        _row(
+            agent_id="pre-beh",
+            sensor_class="behavioral",
+            scale_source="floor",
+            v_deviation_magnitude=0.05,
+        ),
+        _row(
+            agent_id="pre-phys",
+            sensor_class="physical",
+            scale_source="floor",
+            v_deviation_magnitude=2.4,
+        ),
+        _row(
+            agent_id="9a6681ec-1d16-4143-ada9-282f14483fea",
+            agent_label="Steward",
+            sensor_class=UNRECORDED,
+            scale_source="floor",
+            state_e=0.4118,
+            v_deviation_magnitude=2.1,
+        ),
+        # Stamped SN1 row.
+        _row(
+            agent_id="sn1-beh",
+            sensor_class="behavioral",
+            scale_source="floor",
+            v_deviation_magnitude=0.08,
+            eisv_instrument={
+                "era": "SN1",
+                "id": "SN1:fa9417b331219443",
+                "carried_from": "RK1:92a47c19ddf301d8",
+                "updates_since_change": 60,
+            },
+        ),
+        # Stamped SH1 behavioral firing vs SH1 physical vs SH1 cold-start untagged.
+        _row(
+            agent_id="sh1-beh",
+            agent_label="Watcher",
+            sensor_class="behavioral",
+            scale_source="floor",
+            v_deviation_magnitude=3.5,
+            would_action="coherence_pause",
+            eisv_instrument={
+                "era": "SH1",
+                "id": "SH1:fbc957e0556229e2",
+                "carried_from": "SN1:fa9417b331219443",
+                "updates_since_change": 110,
+            },
+            hold_unread=True,
+            v_readings=110,
+            v_since_reading=0,
+        ),
+        _row(
+            agent_id="sh1-phys",
+            agent_label="Lumen",
+            sensor_class="physical",
+            scale_source="floor",
+            v_deviation_magnitude=0.48,
+            eisv_instrument={
+                "era": "SH1",
+                "id": "SH1:fbc957e0556229e2",
+                "carried_from": "SN1:fa9417b331219443",
+                "updates_since_change": 80,
+            },
+        ),
+        _row(
+            agent_id="sh1-ephemeral",
+            sensor_class=UNRECORDED,
+            eligible=False,
+            eligibility_reason="behavioral_baseline_immature",
+            v_deviation_magnitude=None,
+            state_e=0.725,
+            eisv_instrument={
+                "era": "SH1",
+                "id": "SH1:fbc957e0556229e2",
+                "carried_from": None,
+                "updates_since_change": 1,
+            },
+        ),
+        # Post-registry event with no matched state row must NOT leak into pre_registry or SH1.
+        _row(
+            agent_id="late-unmatched",
+            sensor_class=UNMATCHED,
+            ts="2026-12-02T14:52:12Z",
+            v_deviation_magnitude=0.3,
+        ),
+    ]
+
+    assert classify_era(rows[1]) == PRE_REGISTRY_ERA
+    assert classify_era(rows[4]) == "SN1"
+    assert classify_era(rows[5]) == "SH1"
+    assert classify_era(rows[-1]) == UNMATCHED
+
+    report = summarize_by_era_and_sensor(rows)
+    assert list(report["era_counts"].keys()) == [
+        PRE_REGISTRY_ERA,
+        "SN1",
+        "SH1",
+        UNMATCHED,
+    ]
+    assert report["pooled_across_eras"] is True
+    assert report["n_rows"] == 9
+    assert report["n_v2"] == 8
+    assert report["n_pre_v2_excluded"] == 1
+
+    pre = report["by_era"][PRE_REGISTRY_ERA]
+    assert pre["n_rows"] == 4
+    assert pre["n_v2"] == 3
+    assert pre["n_pre_v2_excluded"] == 1
+    assert pre["by_sensor_class"]["behavioral"]["magnitude_percentiles"]["max"] == 0.05
+    assert pre["by_sensor_class"]["physical"]["magnitude_percentiles"]["max"] == 2.4
+    assert pre["unrecorded_agents"][0]["label"] == "Steward"
+    assert pre["unrecorded_agents"][0]["state_e_p50"] == pytest.approx(0.4118)
+    assert pre["unrecorded_agents"][0]["n_eligible"] == 1
+
+    sh1 = report["by_era"]["SH1"]
+    assert sh1["instrument_id_counts"] == {"SH1:fbc957e0556229e2": 3}
+    sh1_beh = sh1["by_sensor_class"]["behavioral"]
+    sh1_phys = sh1["by_sensor_class"]["physical"]
+    sh1_unrec = sh1["by_sensor_class"][UNRECORDED]
+    assert sh1_beh["would_actions"] == {"coherence_pause": 1}
+    assert sh1_beh["floor_scale_share"] == 1.0
+    assert sh1_beh["magnitude_summary"] == {
+        "n": 1,
+        "p50": 3.5,
+        "mean": 3.5,
+        "p90": 3.5,
+        "p99": 3.5,
+        "max": 3.5,
+    }
+    assert sh1_phys["would_actions"] == {"proceed": 1}
+    assert sh1_phys["magnitude_percentiles"]["max"] == 0.48
+    assert sh1_unrec["n_eligible"] == 0
+    assert sh1_unrec["ineligible_reasons"] == {"behavioral_baseline_immature": 1}
+
+    rendered = render_soak_report(report)
+    assert "=== era: pre_registry ===" in rendered
+    assert "=== era: SH1 ===" in rendered
+    assert "UNTAGGED (sensor_eisv_source absent) CALLOUT" in rendered
+    assert "(Steward)" in rendered
+    assert "POLICY & SEQUENCING GUARD" in rendered
+
+
+def test_sh1_settlement_and_held_axis_v_freshness_splits():
+    rows = [
+        # Unsettled carried monitor (< 50 updates since SH1 cutover).
+        _row(
+            agent_id="carried-resident",
+            sensor_class="physical",
+            v_deviation_magnitude=0.20,
+            eisv_instrument={
+                "era": "SH1",
+                "id": "SH1:fbc957e0556229e2",
+                "carried_from": "SN1:fa9417b331219443",
+                "updates_since_change": 12,
+            },
+        ),
+        # Settled carried monitor (>= 50 updates), V never read in SH1 (held-axis echo).
+        _row(
+            agent_id="held-sentinel",
+            sensor_class="behavioral",
+            v_deviation_magnitude=1.206,
+            eisv_instrument={
+                "era": "SH1",
+                "id": "SH1:fbc957e0556229e2",
+                "carried_from": "SN1:fa9417b331219443",
+                "updates_since_change": 75,
+            },
+            hold_unread=True,
+            v_readings=0,
+            v_since_reading=75,
+        ),
+        # Settled fresh monitor (carried_from=None is settled from first check-in), V stepped.
+        _row(
+            agent_id="fresh-worker",
+            sensor_class="behavioral",
+            v_deviation_magnitude=0.45,
+            eisv_instrument={
+                "era": "SH1",
+                "id": "SH1:fbc957e0556229e2",
+                "carried_from": None,
+                "updates_since_change": 35,
+            },
+            hold_unread=True,
+            v_readings=32,
+            v_since_reading=0,
+        ),
+        # Held stale (>= 10 check-ins since last V reading).
+        _row(
+            agent_id="stale-watcher",
+            sensor_class="behavioral",
+            v_deviation_magnitude=2.10,
+            eisv_instrument={
+                "era": "SH1",
+                "id": "SH1:fbc957e0556229e2",
+                "carried_from": "SN1:fa9417b331219443",
+                "updates_since_change": 200,
+            },
+            hold_unread=True,
+            v_readings=50,
+            v_since_reading=18,
+        ),
+    ]
+
+    assert classify_settlement(rows[0]) == ("unsettled", "unsettled_carried")
+    assert classify_settlement(rows[1]) == ("settled", "settled_carried")
+    assert classify_settlement(rows[2]) == ("settled", "settled_fresh")
+
+    assert classify_v_freshness(rows[1]) == "v_never_read_in_era"
+    assert classify_v_freshness(rows[2]) == "v_stepped_this_checkin"
+    assert classify_v_freshness(rows[3]) == "v_held_stale_ge10"
+
+    sh1 = summarize_by_era_and_sensor(rows)["by_era"]["SH1"]
+    assert sh1["settlement_counts"] == {"settled": 3, "unsettled": 1}
+    assert sh1["settlement_detail_counts"] == {
+        "settled_carried": 2,
+        "settled_fresh": 1,
+        "unsettled_carried": 1,
+    }
+    assert (
+        sh1["by_settlement"]["unsettled"]["by_sensor_class"]["physical"]["n_eligible"]
+        == 1
+    )
+    assert (
+        sh1["by_settlement"]["settled"]["by_sensor_class"]["behavioral"]["n_eligible"]
+        == 3
+    )
+
+    freshness = sh1["behavioral_v_freshness"]
+    assert list(freshness.keys()) == [
+        "v_stepped_this_checkin",
+        "v_held_stale_ge10",
+        "v_never_read_in_era",
+    ]
+    assert freshness["v_stepped_this_checkin"]["magnitude_percentiles"]["p50"] == 0.45
+    assert freshness["v_never_read_in_era"]["magnitude_percentiles"]["p50"] == 1.206
+
+
+def test_rk1_subwindows_split_rr1_and_td1_by_hash_and_time():
+    rows = [
+        _row(
+            agent_id="rk1-a",
+            sensor_class="behavioral",
+            ts="2026-10-18T12:00:00Z",
+            v_deviation_magnitude=0.10,
+            eisv_instrument={"era": "RK1", "id": "RK1:a2579740d3bea62a"},
+        ),
+        _row(
+            agent_id="rr1-a",
+            sensor_class="behavioral",
+            ts="2026-10-28T12:00:00Z",
+            v_deviation_magnitude=0.20,
+            eisv_instrument={"era": "RK1", "id": "RK1:92a47c19ddf301d8"},
+        ),
+        _row(
+            agent_id="td1-a",
+            sensor_class="behavioral",
+            ts="2026-11-04T12:00:00Z",
+            v_deviation_magnitude=0.35,
+            eisv_instrument={"era": "RK1", "id": "RK1:92a47c19ddf301d8"},
+        ),
+    ]
+    rk1 = summarize_by_era_and_sensor(rows)["by_era"]["RK1"]
+    assert list(rk1["rk1_subwindows"].keys()) == [
+        "RK1_pre_RR1",
+        "RR1_pre_TD1",
+        "TD1",
+    ]
+    assert (
+        rk1["rk1_subwindows"]["TD1"]["by_sensor_class"]["behavioral"][
+            "magnitude_percentiles"
+        ]["max"]
+        == 0.35
+    )
+
+
+def test_single_era_flag_resolves_without_cross_era_slack_bleed(monkeypatch):
+    """--era SN1 and --era SH1 must pass the pre-connect era guard without --allow-cross-era."""
+    _forbid_connect(monkeypatch)
+    for era_id in ("RK1", "SN1", "SH1"):
+        win = resolve_era_window(era_id)
+        assert win.end > win.start
+        with pytest.raises(_ConnectCalled):
+            reader.main(["--era", era_id, "--until", "2026-12-05T00:00:00Z"])
+
+    # --era and --since are mutually exclusive.
+    assert reader.main(["--era", "SH1", "--since", "2026-11-20T00:00:00Z"]) == 2
+
+
+def test_cli_jsonl_with_positive_control_and_output_file(tmp_path: Path):
+    export = tmp_path / "mixed.jsonl"
+    out_json = tmp_path / "receipt.json"
+    rows = [
+        _row(
+            agent_id="beh-1",
+            sensor_class="behavioral",
+            v_deviation_magnitude=0.6,
+            eisv_instrument={"era": "SH1", "id": "SH1:fbc957e0556229e2"},
+        ),
+        _row(
+            agent_id="phys-1",
+            sensor_class="physical",
+            v_deviation_magnitude=0.4,
+            eisv_instrument={"era": "SH1", "id": "SH1:fbc957e0556229e2"},
+        ),
+    ]
+    export.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "scripts/analysis/coherence_gate_shadow_read.py",
+            "--input",
+            str(export),
+            "--with-positive-control",
+            "--output",
+            str(out_json),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    written = json.loads(out_json.read_text(encoding="utf-8"))
+    assert written["era_counts"] == {"SH1": 2}
+    assert written["by_era"]["SH1"]["sensor_class_counts"] == {
+        "behavioral": 1,
+        "physical": 1,
+    }
+    assert all(r["passed"] for r in written["positive_control"])
+    assert written["reachability"]["all_attainable"] is True
+
+
+def test_committed_2026_12_05_soak_receipt_reconciles():
+    receipt_path = (
+        Path(__file__).resolve().parents[1]
+        / "docs"
+        / "evaluations"
+        / "coherence-gate-shadow-2026-12-05"
+        / "results.json"
+    )
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["n_rows"] == sum(receipt["era_counts"].values())
+    assert receipt["n_rows"] == sum(receipt["sensor_class_counts"].values())
+    assert receipt["n_v2"] + receipt["n_pre_v2_excluded"] == receipt["n_rows"]
+    assert set(receipt["era_counts"].keys()) >= {"pre_registry", "RK1", "SN1", "SH1"}
+    assert all(r["passed"] for r in receipt["positive_control"])
+
+    for era, era_data in receipt["by_era"].items():
+        assert era_data["n_rows"] == receipt["era_counts"][era]
+        assert era_data["n_rows"] == sum(era_data["sensor_class_counts"].values())
+        for _cls, summary in era_data["by_sensor_class"].items():
+            assert summary["n_eligible"] == sum(summary["scale_sources"].values())
+            assert summary["n_eligible"] == sum(summary["would_actions"].values())
+            assert summary["magnitude_summary"]["n"] == summary["n_eligible"]
+            sweep_counts = [summary["k_sweep"][str(k)] for k in K_SWEEP]
+            assert sweep_counts == sorted(sweep_counts, reverse=True)
