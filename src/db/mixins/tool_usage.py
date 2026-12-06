@@ -327,7 +327,10 @@ class ToolUsageMixin:
                     # Its delivery row, if any, was written in that
                     # transaction, and cleanup removes a delivery only after
                     # its binding, so the row is here for as long as a
-                    # replay can be.
+                    # replay can be. A concurrent replay's binding insert
+                    # waits on the owner's unique key, and under the default
+                    # READ COMMITTED this separate statement then sees the
+                    # owner's committed delivery row.
                     result["calibration_queued"] = bool(await conn.fetchval(
                         "SELECT EXISTS (SELECT 1 FROM audit.outcome_calibration_deliveries "
                         "WHERE outcome_id = $1)",
