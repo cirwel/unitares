@@ -55,6 +55,8 @@ RERANK_DETAILS_WINDOW_SERVING = 2000
 FIRST_STAGE_POOL = 50
 EVAL_TOP_K = 20
 GATE_THRESHOLD_DISCOVERIES = 5000
+AUTO_HYBRID_MAX_TERMS = 12
+SHIPPED_EXPANSION_MISSING_CAP = 30
 
 _VECTOR_LITERAL_RE = re.compile(r"'\[[^]]+\]'::vector")
 _SHA_HEX_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -311,6 +313,7 @@ def aggregate_arm_rows(
     flat_misses = sum(1 for r in per_query if r["flat_miss"])
     out: Dict[str, Any] = {
         "n": n,
+        "latency_basis": str(per_query[0].get("latency_basis", "measured_uncached")) if per_query else "measured_uncached",
         "flat_miss_count": flat_misses,
         "flat_miss_rate": round(flat_misses / n, 4) if n else None,
         "labels_out_of_scope": labels_out_of_scope,
@@ -366,6 +369,7 @@ def format_markdown_summary_table(
         r5 = agg["recall@5"]
         r20 = agg["recall@20"]
         lat = agg["latency_ms"]
+        est_mark = "*" if agg.get("latency_basis") != "measured_uncached" else ""
         miss_str = f"{agg['flat_miss_count']}/{n} ({agg['flat_miss_rate'] * 100:.1f}%)"
         lines.append(
             f"| `{arm_name}` | {n} "
@@ -374,9 +378,66 @@ def format_markdown_summary_table(
             f"| {r5['p50']:.3f} / {r5['mean']:.3f} "
             f"| {r20['p50']:.3f} / {r20['mean']:.3f} "
             f"| {miss_str} "
-            f"| {lat['p50']:.1f} / {lat['p95']:.1f} / {lat['mean']:.1f} |"
+            f"| {lat['p50']:.1f} / {lat['p95']:.1f} / {lat['mean']:.1f}{est_mark} |"
         )
     return "\n".join(lines)
+
+
+def compute_hybrid_first_stage_ms(
+    *,
+    embed_ms: float,
+    pgvec_ms: float,
+    fts_and_ms: float,
+    fts_or_ms: float,
+    fuse_ms: float,
+) -> float:
+    """Compute serving hybrid first-stage latency respecting sequential OR fallback.
+
+    ``handlers.py:_retrieve_hybrid_candidates`` runs ``semantic_search`` and
+    ``full_text_search(operator='AND')`` concurrently via ``asyncio.gather``, and
+    issues the ``OR`` fallback query sequentially only after ``gather`` returns
+    zero visible ``AND`` matches.
+    """
+    return max(embed_ms + pgvec_ms, fts_and_ms) + fts_or_ms + fuse_ms
+
+
+def apply_shipped_pool_cap(
+    initial_pool_ids: Set[str],
+    shipped_fused: Sequence[Tuple[str, float]],
+    *,
+    max_missing_fetch: int = SHIPPED_EXPANSION_MISSING_CAP,
+) -> Tuple[List[Tuple[str, float]], List[str]]:
+    """Reproduce ``handlers.py:_expand_hybrid_neighbors`` 30-neighbor hydration cap.
+
+    Neighbors already in ``initial_pool_ids`` (first-stage semantic U FTS results)
+    need no DB read; up to ``max_missing_fetch`` unseen neighbor IDs are fetched,
+    and any overflow unseen neighbor IDs beyond ``missing_ids[:30]`` are dropped
+    when ``handlers.py:935`` builds ``[pool[did] for did, _ in fused if did in pool]``.
+    """
+    missing_ids = [did for did, _ in shipped_fused if did not in initial_pool_ids]
+    capped_missing = missing_ids[:max_missing_fetch]
+    allowed_ids = set(initial_pool_ids) | set(capped_missing)
+    retained_fused = [(did, sc) for did, sc in shipped_fused if did in allowed_ids]
+    return retained_fused, capped_missing
+
+
+def select_combined_rerank_pool(
+    pre_fused: Sequence[Tuple[str, float]],
+    expanded_fused: Sequence[Tuple[str, float]],
+    *,
+    first_stage_pool: int = FIRST_STAGE_POOL,
+    max_added_neighbors: int = 10,
+) -> List[str]:
+    """Build combined graph+reranker candidate IDs without admitting RRF overflow.
+
+    Excludes ALL pre-expansion RRF IDs (including ranks 51..100 when semantic and
+    FTS legs are partially disjoint) so the extra ``max_added_neighbors`` slots
+    admit only genuine 1-hop graph-expanded neighbors.
+    """
+    base_top = [did for did, _ in pre_fused[:first_stage_pool]]
+    all_pre_ids = {did for did, _ in pre_fused}
+    genuine_neighbors = [did for did, _ in expanded_fused if did not in all_pre_ids][:max_added_neighbors]
+    return base_top + genuine_neighbors
 
 
 def _row_to_node(row: Mapping[str, Any]) -> DiscoveryNode:
@@ -466,6 +527,7 @@ def _resolve_hf_snapshot_revision(model_obj: Any, repo_id: Optional[str] = None)
 class QueryPrimitives:
     query_id: str
     query_text: str
+    query_term_count: int
     topic: Optional[str]
     origin: Optional[str]
     relevant_ids: List[str]
@@ -476,7 +538,8 @@ class QueryPrimitives:
     fts_ranked: List[Tuple[str, float]]
     fts_operator_used: str
     fts_fallback_used: bool
-    fts_ms: float
+    fts_and_ms: float
+    fts_or_ms: float
 
 
 async def _fetch_corpus_census(conn: Any, sample_vec_text: str) -> Dict[str, Any]:
@@ -714,8 +777,13 @@ async def _run_fts_query_with_fallback(
     limit: int,
     include_archived: bool,
     include_cold: bool,
-) -> Tuple[List[Tuple[str, float]], str, bool, float]:
-    """Match serving ``_retrieve_fts_candidates`` / ``_retrieve_hybrid_candidates`` FTS leg."""
+) -> Tuple[List[Tuple[str, float]], str, bool, float, float]:
+    """Match serving ``_retrieve_fts_candidates`` / ``_retrieve_hybrid_candidates`` FTS leg.
+
+    Returns ``(ranked, op_used, fallback_used, fts_and_ms, fts_or_ms)`` so hybrid
+    timing only overlaps the initial ``AND`` leg with semantic retrieval and adds
+    any sequential ``OR`` fallback afterwards.
+    """
     clauses: List[str] = []
     if not include_archived:
         clauses.append("AND status IS DISTINCT FROM 'archived'")
@@ -732,25 +800,46 @@ async def _run_fts_query_with_fallback(
         LIMIT $2
     """
     term_count = len(query_text.split())
-    t0 = time.perf_counter()
+    t_and = time.perf_counter()
     and_q = _apply_operator(query_text, operator="AND")
     rows = await conn.fetch(sql, and_q, limit)
+    fts_and_ms = (time.perf_counter() - t_and) * 1000.0
+    fts_or_ms = 0.0
     op_used = "AND"
     fallback_used = False
     if not rows and term_count > 1 and term_count <= 24:
+        t_or = time.perf_counter()
         or_q = _apply_operator(query_text, operator="OR")
         or_rows = await conn.fetch(sql, or_q, limit)
+        fts_or_ms = (time.perf_counter() - t_or) * 1000.0
         if or_rows:
             rows = or_rows
             op_used = "OR"
             fallback_used = True
-    dt_ms = (time.perf_counter() - t0) * 1000.0
     return (
         [(str(r["id"]), float(r["rank"])) for r in rows],
         op_used,
         fallback_used,
-        dt_ms,
+        fts_and_ms,
+        fts_or_ms,
     )
+
+
+async def _hydrate_shipped_missing_neighbors_ms(
+    conn: Any,
+    capped_missing_ids: Sequence[str],
+) -> float:
+    """Measure DB hydration latency matching ``handlers.py:_expand_hybrid_neighbors``."""
+    if not capped_missing_ids:
+        return 0.0
+    t0 = time.perf_counter()
+    for did in capped_missing_ids:
+        await conn.fetchrow("SELECT * FROM knowledge.discoveries WHERE id = $1", did)
+        await conn.fetch(
+            "SELECT id FROM knowledge.discoveries WHERE response_to_id = $1 ORDER BY created_at",
+            did,
+        )
+    return (time.perf_counter() - t0) * 1000.0
 
 
 async def _fetch_sql_edges_for_seeds(
@@ -1026,6 +1115,8 @@ ARM_ORDER: Tuple[str, ...] = (
     "fts_lexical",
     "semantic_pgvector",
     "semantic_rerank",
+    "serving_auto",
+    "serving_auto_rerank",
     "hybrid_rrf",
     "hybrid_rrf_rerank",
     "hybrid_rrf_graph_shipped",
@@ -1098,17 +1189,20 @@ async def evaluate_corpus_scope(
             include_archived=include_archived,
             include_cold=include_cold,
         )
-        fts_ranked, fts_op, fts_fb, fts_ms = await _run_fts_query_with_fallback(
+        fts_ranked, fts_op, fts_fb, fts_and_ms, fts_or_ms = await _run_fts_query_with_fallback(
             conn,
             qtext,
             limit=FIRST_STAGE_POOL,
             include_archived=include_archived,
             include_cold=include_cold,
         )
+        fts_total_ms = fts_and_ms + fts_or_ms
+        q_term_count = len(qtext.split())
 
         prim = QueryPrimitives(
             query_id=qid,
             query_text=qtext,
+            query_term_count=q_term_count,
             topic=str(topic) if topic else None,
             origin=str(origin) if origin else None,
             relevant_ids=rel_ids,
@@ -1119,7 +1213,8 @@ async def evaluate_corpus_scope(
             fts_ranked=fts_ranked,
             fts_operator_used=fts_op,
             fts_fallback_used=fts_fb,
-            fts_ms=fts_ms,
+            fts_and_ms=fts_and_ms,
+            fts_or_ms=fts_or_ms,
         )
 
         def _record(
@@ -1127,15 +1222,19 @@ async def evaluate_corpus_scope(
             ranked_ids: List[str],
             latency_ms: float,
             extra: Optional[Dict[str, Any]] = None,
+            *,
+            latency_basis: str = "measured_uncached",
         ) -> None:
             entry: Dict[str, Any] = {
                 "query_id": prim.query_id,
+                "query_term_count": prim.query_term_count,
                 "topic": prim.topic,
                 "origin": prim.origin,
                 "relevant_ids": prim.relevant_ids,
                 "out_of_scope_ids": prim.out_of_scope_ids,
                 **score_query_ranking(ranked_ids, prim.relevant_ids, top_k=EVAL_TOP_K),
                 "latency_ms": round(latency_ms, 2),
+                "latency_basis": latency_basis,
                 "top5_ids": ranked_ids[:5],
             }
             if extra:
@@ -1152,7 +1251,7 @@ async def evaluate_corpus_scope(
             include_archived=include_archived,
             include_cold=include_cold,
         )
-        _record("fts_lexical", fts_final, fts_ms, {"fts_operator": fts_op})
+        _record("fts_lexical", fts_final, fts_total_ms, {"fts_operator": fts_op})
 
         # 2. Semantic pgvector (with serving FTS fallback when <0.3 returns empty)
         sem_ids = [did for did, _ in pgvec_ranked]
@@ -1167,10 +1266,10 @@ async def evaluate_corpus_scope(
         sem_lat = embed_ms + pgvec_ms
         if not sem_final and fts_final:
             sem_final = list(fts_final)
-            sem_lat += fts_ms
+            sem_lat += fts_total_ms
         _record("semantic_pgvector", sem_final, sem_lat)
 
-        # 3. Hybrid RRF (serving production path: parallel semantic + FTS)
+        # 3. Forced Hybrid RRF (search_mode='hybrid' / retrieval_eval.py --hybrid)
         fts_weight = 0.5 if fts_fb else 1.0
         t_fuse = time.perf_counter()
         fused = (
@@ -1179,8 +1278,13 @@ async def evaluate_corpus_scope(
             else rrf_fuse([sem_ids, fts_ids], k=60)
         )
         fuse_ms = (time.perf_counter() - t_fuse) * 1000.0
-        # Serving runs semantic (embed + pgvector) concurrently with FTS via asyncio.gather
-        hybrid_first_stage_ms = max(embed_ms + pgvec_ms, fts_ms) + fuse_ms
+        hybrid_first_stage_ms = compute_hybrid_first_stage_ms(
+            embed_ms=embed_ms,
+            pgvec_ms=pgvec_ms,
+            fts_and_ms=fts_and_ms,
+            fts_or_ms=fts_or_ms,
+            fuse_ms=fuse_ms,
+        )
         fused_ids = [did for did, _ in fused]
         fused_scores = dict(fused)
         hybrid_final = _authority_order_ids(
@@ -1192,7 +1296,19 @@ async def evaluate_corpus_scope(
         )
         _record("hybrid_rrf", hybrid_final, hybrid_first_stage_ms)
 
-        # 4. Hybrid RRF + Cross-Encoder Reranker (uncached full-pool timing per query)
+        # 4. Serving Auto Mode (search_mode='auto' + UNITARES_ENABLE_HYBRID=1:
+        # skips hybrid RRF when query_term_count > 12 per handlers.py:767-772)
+        auto_uses_hybrid = q_term_count <= AUTO_HYBRID_MAX_TERMS
+        auto_final = hybrid_final if auto_uses_hybrid else sem_final
+        auto_lat = hybrid_first_stage_ms if auto_uses_hybrid else sem_lat
+        _record(
+            "serving_auto",
+            auto_final,
+            auto_lat,
+            {"auto_routed_mode": "hybrid_rrf" if auto_uses_hybrid else "semantic_pgvector"},
+        )
+
+        # 5. Hybrid RRF + Cross-Encoder Reranker (uncached full-pool timing per query)
         query_ce_cache: Dict[Tuple[str, str, int], float] = {}
         hyb_rerank_final, hyb_rerank_ms, per_pair_ms = _score_cross_encoder_arm(
             reranker_model,
@@ -1212,9 +1328,12 @@ async def evaluate_corpus_scope(
             hyb_rerank_final,
             hybrid_first_stage_ms + hyb_rerank_ms,
             {"rerank_ms": round(hyb_rerank_ms, 2)},
+            latency_basis="measured_uncached",
         )
 
-        # 5. Semantic + Cross-Encoder Reranker (reuses per-query score cache for shared docs)
+        # 6. Semantic + Cross-Encoder Reranker
+        # Force uncached timing on >12-term queries so serving_auto_rerank has 100%
+        # directly measured uncached latency on every query; reuse score_cache on <=12-term queries.
         sem_pool_ids = sem_ids if sem_ids else fts_ids
         sem_rerank_final, sem_rerank_ms, _ = _score_cross_encoder_arm(
             reranker_model,
@@ -1227,19 +1346,50 @@ async def evaluate_corpus_scope(
             details_window=RERANK_DETAILS_WINDOW_SERVING,
             rerank_pool_size=FIRST_STAGE_POOL,
             score_cache=query_ce_cache,
-            force_uncached_timing=False,
+            force_uncached_timing=not auto_uses_hybrid,
             fallback_per_pair_ms=per_pair_ms,
         )
-        _record("semantic_rerank", sem_rerank_final, sem_lat + sem_rerank_ms)
+        _record(
+            "semantic_rerank",
+            sem_rerank_final,
+            sem_lat + sem_rerank_ms,
+            {"rerank_ms": round(sem_rerank_ms, 2)},
+            latency_basis="hybrid_cache_interpolated",
+        )
+
+        # 7. Serving Auto + Cross-Encoder Reranker (100% directly measured uncached!)
+        auto_rerank_final = hyb_rerank_final if auto_uses_hybrid else sem_rerank_final
+        auto_rerank_lat = (
+            (hybrid_first_stage_ms + hyb_rerank_ms)
+            if auto_uses_hybrid
+            else (sem_lat + sem_rerank_ms)
+        )
+        _record(
+            "serving_auto_rerank",
+            auto_rerank_final,
+            auto_rerank_lat,
+            {
+                "auto_routed_mode": "hybrid_rrf_rerank" if auto_uses_hybrid else "semantic_rerank",
+                "rerank_ms": round(hyb_rerank_ms if auto_uses_hybrid else sem_rerank_ms, 2),
+            },
+            latency_basis="measured_uncached",
+        )
 
         # Top-10 RRF seeds for 1-hop graph expansion arms
         seed_ids = [did for did, _ in fused[:10]]
+        initial_pool_ids = set(sem_ids) | set(fts_ids)
 
-        # 7. Shipped column-based expansion (related_to + response_to)
+        # 8. Shipped column-based expansion (related_to + response_to + missing_ids[:30] DB hydration)
         t_ship = time.perf_counter()
         shipped_nbrs = build_shipped_column_neighbors(docs_by_id, seed_ids)
-        shipped_fused = expand_with_neighbors(fused, shipped_nbrs, edge_weight=0.5, max_seeds=10)
-        ship_ms = (time.perf_counter() - t_ship) * 1000.0
+        shipped_fused_raw = expand_with_neighbors(fused, shipped_nbrs, edge_weight=0.5, max_seeds=10)
+        shipped_fused, capped_missing = apply_shipped_pool_cap(
+            initial_pool_ids,
+            shipped_fused_raw,
+            max_missing_fetch=SHIPPED_EXPANSION_MISSING_CAP,
+        )
+        ship_cpu_ms = (time.perf_counter() - t_ship) * 1000.0
+        ship_db_ms = await _hydrate_shipped_missing_neighbors_ms(conn, capped_missing)
         shipped_final = _authority_order_ids(
             [did for did, _ in shipped_fused],
             docs_by_id,
@@ -1250,8 +1400,10 @@ async def evaluate_corpus_scope(
         _record(
             "hybrid_rrf_graph_shipped",
             shipped_final,
-            hybrid_first_stage_ms + ship_ms,
+            hybrid_first_stage_ms + ship_cpu_ms + ship_db_ms,
             {
+                "missing_hydrated_count": len(capped_missing),
+                "hydration_db_ms": round(ship_db_ms, 3),
                 "expansion": _expansion_diagnostics(
                     fused,
                     shipped_fused,
@@ -1259,7 +1411,7 @@ async def evaluate_corpus_scope(
                     include_archived=include_archived,
                     include_cold=include_cold,
                     final_top20=shipped_final,
-                )
+                ),
             },
         )
 
@@ -1347,14 +1499,15 @@ async def evaluate_corpus_scope(
             },
         )
 
-        # 14. Combined Hybrid RRF + SQL Typed-Edge Expansion + Cross-Encoder Reranker
-        # Build expanded candidate pool that explicitly admits top-10 1-hop neighbors
-        # even when RRF inheritance (0.5 * 1/61 = 0.0082) sits below rank-50 RRF (0.0091),
-        # capping total cross-encoder pairs at 60.
-        base_top50 = [did for did, _ in fused[:FIRST_STAGE_POOL]]
-        base_set = set(base_top50)
-        expanded_only = [did for did, _ in sql_all_fused if did not in base_set][:10]
-        combined_pool_ids = base_top50 + expanded_only
+        # 15. Combined Hybrid RRF + SQL Typed-Edge Expansion + Cross-Encoder Reranker
+        # Build expanded candidate pool that admits only genuine 1-hop graph neighbors
+        # (never pre-expansion RRF overflow ranks 51..100), capping total pairs at 60.
+        combined_pool_ids = select_combined_rerank_pool(
+            fused,
+            sql_all_fused,
+            first_stage_pool=FIRST_STAGE_POOL,
+            max_added_neighbors=10,
+        )
         comb_final, comb_rerank_ms, _ = _score_cross_encoder_arm(
             reranker_model,
             torch_mod,
@@ -1374,6 +1527,7 @@ async def evaluate_corpus_scope(
             comb_final,
             hybrid_first_stage_ms + sql_edge_ms + comb_rerank_ms,
             {"rerank_ms": round(comb_rerank_ms, 2)},
+            latency_basis="hybrid_cache_interpolated",
         )
         if (idx + 1) % 10 == 0 or (idx + 1) == len(pairs):
             print(f"  [{corpus_name}:{scope_name}] {idx + 1}/{len(pairs)} queries scored", flush=True)
@@ -1426,13 +1580,15 @@ async def evaluate_corpus_scope(
             "arms": in_scope_arms,
         }
 
-    # Paired comparisons against hybrid_rrf
+    # Paired comparisons against hybrid_rrf AND against serving_auto
     paired_vs_hybrid: Dict[str, Any] = {}
     base_rows = arms_per_query["hybrid_rrf"]
     for cand_arm in (
         "fts_lexical",
         "semantic_pgvector",
         "semantic_rerank",
+        "serving_auto",
+        "serving_auto_rerank",
         "hybrid_rrf_rerank",
         "hybrid_rrf_graph_shipped",
         "hybrid_rrf_graph_sql_all",
@@ -1444,12 +1600,24 @@ async def evaluate_corpus_scope(
             for metric in ("ndcg@10", "mrr", "recall@5", "recall@20")
         }
 
+    paired_vs_serving_auto = {
+        "serving_auto_rerank": {
+            metric: paired_comparison(
+                arms_per_query["serving_auto"],
+                arms_per_query["serving_auto_rerank"],
+                metric=metric,
+            )
+            for metric in ("ndcg@10", "mrr", "recall@5", "recall@20")
+        }
+    }
+
     compact_queries: List[Dict[str, Any]] = []
     for q_idx in range(len(pairs)):
         base_q = arms_per_query["hybrid_rrf"][q_idx]
         compact_queries.append(
             {
                 "query_id": base_q["query_id"],
+                "query_term_count": base_q["query_term_count"],
                 "topic": base_q["topic"],
                 "origin": base_q["origin"],
                 "relevant_count": len(base_q["relevant_ids"]),
@@ -1466,6 +1634,8 @@ async def evaluate_corpus_scope(
                         "fts_lexical",
                         "semantic_pgvector",
                         "semantic_rerank",
+                        "serving_auto",
+                        "serving_auto_rerank",
                         "hybrid_rrf",
                         "hybrid_rrf_rerank",
                         "hybrid_rrf_graph_shipped",
@@ -1476,6 +1646,14 @@ async def evaluate_corpus_scope(
                 },
             }
         )
+
+    sql_edge_summary = summarize_series(sql_edge_latencies, decimals=3)
+    age_edge_summary = summarize_series(age_edge_latencies, decimals=3)
+    speedup_p50 = (
+        round(float(age_edge_summary["p50"]) / float(sql_edge_summary["p50"]), 1)
+        if sql_edge_summary["p50"]
+        else None
+    )
     try:
         rel_labels_path = str(labels_path.resolve().relative_to(REPO_ROOT))
     except ValueError:
@@ -1489,6 +1667,9 @@ async def evaluate_corpus_scope(
         "labels_path": rel_labels_path,
         "labels_sha256": sha256_file(labels_path),
         "query_count": len(pairs),
+        "queries_over_auto_hybrid_12_term_cap": sum(
+            1 for r in arms_per_query["hybrid_rrf"] if r["query_term_count"] > AUTO_HYBRID_MAX_TERMS
+        ),
         "label_health": {
             "unique_target_ids": len(all_target_ids),
             "by_status": dict(sorted(by_target_status.items())),
@@ -1505,13 +1686,15 @@ async def evaluate_corpus_scope(
         },
         "edge_backend_comparison": {
             "sql_vs_age_top20_rank_mismatches": sql_vs_age_rank_mismatches,
-            "sql_edge_query_ms": summarize_series(sql_edge_latencies, decimals=3),
-            "age_cypher_edge_query_ms": summarize_series(age_edge_latencies, decimals=3),
+            "age_vs_sql_p50_speedup_ratio": speedup_p50,
+            "sql_edge_query_ms": sql_edge_summary,
+            "age_cypher_edge_query_ms": age_edge_summary,
         },
         "arms": arms_agg,
         "by_origin": by_origin,
         "in_scope_only_diagnostic": in_scope_slice,
         "paired_vs_hybrid_rrf": paired_vs_hybrid,
+        "paired_vs_serving_auto": paired_vs_serving_auto,
         "per_query": compact_queries,
     }
 

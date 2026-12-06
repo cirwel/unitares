@@ -157,6 +157,54 @@ def test_format_markdown_summary_table_includes_n_and_p50_alongside_mean():
     assert "1/2 (50.0%)" in md
 
 
+def test_compute_hybrid_first_stage_ms_adds_sequential_or_fallback():
+    # Semantic (50 ms) runs concurrently with AND FTS (5 ms), followed sequentially
+    # by OR fallback (20 ms) when AND returns zero visible hits.
+    lat = bench.compute_hybrid_first_stage_ms(
+        embed_ms=20.0,
+        pgvec_ms=30.0,
+        fts_and_ms=5.0,
+        fts_or_ms=20.0,
+        fuse_ms=0.5,
+    )
+    assert lat == pytest.approx(70.5)
+
+
+def test_select_combined_rerank_pool_excludes_pre_fused_overflow_beyond_top50():
+    # Two disjoint 50-result legs yield 100 pre-expansion RRF candidates whose
+    # tail scores (0.0091) still exceed single-leg neighbor inheritance (0.0082).
+    pre_fused = [(f"orig_{i}", 1.0 / (60 + i + 1)) for i in range(100)]
+    expanded_fused = list(pre_fused) + [("nbr_1", 0.0082), ("nbr_2", 0.0081)]
+    pool = bench.select_combined_rerank_pool(
+        pre_fused,
+        expanded_fused,
+        first_stage_pool=50,
+        max_added_neighbors=10,
+    )
+    assert len(pool) == 52
+    assert pool[:50] == [f"orig_{i}" for i in range(50)]
+    assert pool[50:] == ["nbr_1", "nbr_2"]
+
+
+def test_apply_shipped_pool_cap_limits_unseen_neighbors_to_30():
+    initial_pool = {"seed_1", "in_pool_nbr"}
+    shipped_fused = (
+        [("seed_1", 0.03), ("in_pool_nbr", 0.015)]
+        + [(f"missing_{i}", 0.01 - i * 1e-5) for i in range(35)]
+    )
+    retained, capped_missing = bench.apply_shipped_pool_cap(
+        initial_pool,
+        shipped_fused,
+        max_missing_fetch=30,
+    )
+    assert len(capped_missing) == 30
+    assert capped_missing[-1] == "missing_29"
+    retained_ids = {did for did, _ in retained}
+    assert "in_pool_nbr" in retained_ids
+    assert "missing_29" in retained_ids
+    assert "missing_30" not in retained_ids
+
+
 def test_published_remeasure_receipt_reconciles_per_query_to_aggregates():
     import json
     from pathlib import Path
@@ -175,6 +223,7 @@ def test_published_remeasure_receipt_reconciles_per_query_to_aggregates():
         assert parity["age_only"] == 0
 
     for run in data["runs"].values():
+        assert run["edge_backend_comparison"]["sql_vs_age_top20_rank_mismatches"] == 0
         n_queries = run["query_count"]
         assert len(run["per_query"]) == n_queries
         sample_arms = run["per_query"][0]["arms"].keys()
