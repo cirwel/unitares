@@ -296,9 +296,16 @@ class TestInvalidOperatorDecisionTagHelper:
             'Selected named option "Best-effort, ship it (Recommended)".',
             'Selected named option "Yes, standing (Recommended)".',
             'Operator selected the named option "PostgreSQL".',
+            'Operator selected the named option "Go".',
+            'Operator selected the named option "S3".',
+            'Operator selected the named option "C++".',
             'Operator chose "PostgreSQL" over SQLite.',
             'Selected: "PostgreSQL"',
             '- **Selected option:** "PostgreSQL"',
+            (
+                'Operator answered: "keep session start context quiet everywhere". '
+                'Reply: "proceed".'
+            ),
             (
                 'Operator replied "keep session start context quiet everywhere" '
                 'and added "thanks".'

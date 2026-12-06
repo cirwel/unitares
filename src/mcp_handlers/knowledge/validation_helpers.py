@@ -266,8 +266,8 @@ _OPERATOR_QUOTE_LEAD_RE = re.compile(
     r"|\boperator\s*,\s*verbatim\b"
     r"|(?<!\bto\s)(?<!\bfor\s)(?<!\bof\s)(?<!\bask\s)(?<!\basked\s)"
     r"\b(?:the\s+)?operator\s+"
-    r"(?:said|wrote|stated|ruled|replied(?!\s+to\b)|answered\s*:|asked|directed|instructed|"
-    r"clarified|noted|remarked|chose|selected|picked)\b"
+    r"(?:(?:said|wrote|stated|ruled|replied(?!\s+to\b)|asked|directed|instructed|"
+    r"clarified|noted|remarked|chose|selected|picked)\b|answered\s*:)"
     r"|(?:^|[\n.;:—–]|(?:^|\n)\s*[-*]\s)\s*\*{0,2}selected(?:\s+(?:the\s+)?named)?\s+option:?\*{0,2}"
     r"\s*(?:\([^()\n]{0,40}\))?\s*:?\s*$"
     r")",
@@ -491,7 +491,7 @@ def _is_substantive_operator_quote(span: str) -> bool:
 def _is_valid_named_option_quote(span: str) -> bool:
     """True when an explicitly introduced named-option quote names a real option."""
     collapsed = re.sub(r"\s+", " ", span).strip(" \t\r\n.,;:!?-\u2014\u2013")
-    if len(re.findall(r"[A-Za-z0-9]", collapsed)) < 3:
+    if not re.search(r"[A-Za-z0-9]", collapsed):
         return False
     if _BARE_OPTION_PLACEHOLDER_RE.match(collapsed):
         return False
