@@ -46,7 +46,7 @@ It speaks MCP, the standard way AI tools connect to outside services, and plain 
 
 ## Install
 
-**Quick trial, one process, no database** (needs Python 3.14 or newer): clone the repository, then run `pip install . && unitares-trial`. The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows what agents send and get back.
+**Quick trial, one process, no separate database server** (needs Python 3.14 or newer): clone the repository, then run `pip install . && unitares-trial`. Trial data is kept in `~/.local/share/unitares/trial.sqlite3` (`--db PATH` changes it). The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows what agents send and get back.
 
 **Full server with Docker** (needs Git, `curl`, and Docker Compose):
 
