@@ -76,6 +76,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import fnmatch
 import hashlib
 import json
@@ -1910,9 +1911,13 @@ def _ensure_agy_no_browser_bin(root: str) -> str:
     return shim_dir
 
 
-def _open_agy_auth_lock() -> int | None:
+class _AgyAuthLockTimeoutError(Exception):
+    """Raised when waiting for the shared agy keyring-auth lock exhausts the launch budget."""
+
+
+def _open_agy_auth_lock(timeout_s: float | None = None) -> tuple[int | None, float]:
     if fcntl is None or not hasattr(os, "getuid"):
-        return None
+        return None, 0.0
     uid = os.getuid()
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(_agy_auth_lock_path(), flags, 0o600)
@@ -1924,11 +1929,34 @@ def _open_agy_auth_lock() -> int | None:
             os.fchmod(fd, 0o600)
         except OSError:
             pass
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd, 0.0
+        except BlockingIOError:
+            pass
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+        started = time.monotonic()
+        limit = None if timeout_s is None else max(0.0, timeout_s)
+        while True:
+            elapsed = time.monotonic() - started
+            if limit is not None and elapsed >= limit:
+                raise _AgyAuthLockTimeoutError("timed out waiting for Antigravity keyring auth lock")
+            step = AGY_AUTH_POLL_INTERVAL_S if limit is None else min(AGY_AUTH_POLL_INTERVAL_S, limit - elapsed)
+            if step > 0:
+                time.sleep(step)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd, time.monotonic() - started
+            except BlockingIOError:
+                continue
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
     except BaseException:
         os.close(fd)
         raise
-    return fd
 
 
 def _release_agy_auth_lock(fd: int | None) -> None:
@@ -3433,11 +3461,22 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
         try:
             fh.flush()
             stderr_offset = log.stat().st_size if log.exists() else 0
-            prior_offsets = _agy_log_offsets(agy_home) if isolated else {}
+            lock_waited_s = 0.0
             # stdin=DEVNULL: codex blocks reading an open non-TTY stdin.
             try:
                 if isolated:
-                    lock_fd = _open_agy_auth_lock()
+                    lock_fd, lock_waited_s = _open_agy_auth_lock(timeout)
+            except _AgyAuthLockTimeoutError:
+                return None, f"killed at the {budget_s}s budget"
+            except OSError as exc:
+                return None, f"could not start {reviewer}: {exc.__class__.__name__}|{exc}"
+            remaining_after_lock = (
+                max(0.0, timeout - lock_waited_s) if lock_waited_s > 0.0 else timeout
+            )
+            if isolated and lock_waited_s > 0.0 and remaining_after_lock <= 0.0:
+                return None, f"killed at the {budget_s}s budget"
+            prior_offsets = _agy_log_offsets(agy_home) if isolated else {}
+            try:
                 proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out,
                                         stderr=fh if separate else subprocess.STDOUT,
                                         cwd=agy_cwd or (codex_dir.name if codex_dir else None),
@@ -3445,7 +3484,7 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
                                         start_new_session=True)
             except OSError as exc:  # reviewer CLI missing or not executable
                 return None, f"could not start {reviewer}: {exc.__class__.__name__}|{exc}"
-            waited_s = 0.0
+            poll_waited_s = 0.0
             if isolated:
                 poll_fn = getattr(proc, "poll", None)
                 auth_failed = False
@@ -3455,7 +3494,7 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
                             agy_home, prior_offsets, log, stderr_offset) == "failed"
                     else:
                         started = time.monotonic()
-                        auth_cap = min(AGY_AUTH_LOCK_TIMEOUT_S, max(0.0, timeout))
+                        auth_cap = min(AGY_AUTH_LOCK_TIMEOUT_S, max(0.0, remaining_after_lock))
                         while True:
                             state = _inspect_agy_startup_auth(
                                 agy_home, prior_offsets, log, stderr_offset)
@@ -3471,14 +3510,14 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
                                     pass
                                 break
                             if state == "ok" or poll_fn() is not None:
-                                waited_s = time.monotonic() - started
+                                poll_waited_s = time.monotonic() - started
                                 break
                             elapsed = time.monotonic() - started
                             if elapsed >= auth_cap:
-                                waited_s = elapsed
+                                poll_waited_s = elapsed
                                 break
                             time.sleep(min(AGY_AUTH_POLL_INTERVAL_S, auth_cap - elapsed))
-                            waited_s = time.monotonic() - started
+                            poll_waited_s = time.monotonic() - started
                 else:
                     fh.flush()
                     auth_failed = _inspect_agy_startup_auth(
@@ -3489,7 +3528,8 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
                     fh.write(f"\n[review_gate] {AGY_SILENT_AUTH_FAILED_ERROR}\n")
                     fh.flush()
                     return None, AGY_SILENT_AUTH_FAILED_ERROR
-            wait_timeout = max(0.0, timeout - waited_s) if waited_s > 0.0 else timeout
+            total_waited_s = lock_waited_s + poll_waited_s
+            wait_timeout = max(0.0, timeout - total_waited_s) if total_waited_s > 0.0 else timeout
             try:
                 return proc.wait(timeout=wait_timeout), None
             except subprocess.TimeoutExpired:

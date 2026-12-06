@@ -482,3 +482,45 @@ def test_startup_lock_serializes_auth_and_releases_once_silent_auth_succeeds(tmp
     assert by_key[("w2", "spawned")] >= by_key[("w1", "auth_logged")]
     # ...and w2 completes while w1 is still running its post-auth turn!
     assert by_key[("w2", "turn_done")] < by_key[("w1", "turn_done")]
+
+
+def test_contended_auth_lock_bounds_wait_and_deducts_from_deadline(tmp_path, monkeypatch):
+    import fcntl
+
+    lock_file = tmp_path / "contended.lock"
+    monkeypatch.setattr(client, "_auth_lock_path", lambda: str(lock_file))
+    script, calls_log = _fake_agy(tmp_path, [ANSWERED], sleep_s=10)
+
+    # Case 1: Lock held beyond caller's 1s budget -> times out at ~1s without spawning agy.
+    holder_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(holder_fd, fcntl.LOCK_EX)
+    try:
+        started = time.monotonic()
+        code, result = _run(script, HA_TIMEOUT_S="1")
+        elapsed = time.monotonic() - started
+    finally:
+        fcntl.flock(holder_fd, fcntl.LOCK_UN)
+        os.close(holder_fd)
+
+    assert 0.9 <= elapsed < 1.6, f"expected ~1s bounded lock timeout, got {elapsed:.3f}s"
+    assert code == 1 and result["error"] == "Antigravity CLI timed out"
+    assert not calls_log.exists()
+
+    # Case 2: Lock held for 0.4s of a 1.0s budget -> remaining wait is ~0.6s (total ~1.0s, not 1.4s+).
+    holder_fd2 = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(holder_fd2, fcntl.LOCK_EX)
+
+    def release_soon() -> None:
+        time.sleep(0.4)
+        fcntl.flock(holder_fd2, fcntl.LOCK_UN)
+        os.close(holder_fd2)
+
+    releaser = threading.Thread(target=release_soon)
+    releaser.start()
+    started2 = time.monotonic()
+    code2, result2 = _run(script, HA_TIMEOUT_S="1")
+    elapsed2 = time.monotonic() - started2
+    releaser.join(timeout=5)
+
+    assert code2 == 1 and result2["error"] == "Antigravity CLI timed out"
+    assert elapsed2 < 1.35, f"lock wait was not deducted from turn timeout (took {elapsed2:.3f}s)"

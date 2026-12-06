@@ -12,6 +12,8 @@ import json
 import os
 import subprocess
 import sys
+import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -275,6 +277,38 @@ def test_agy_refuses_a_prompt_over_its_argument_limit(shim, repos, capfd, confin
     code, _, err = _run(_env("agy", shim, repos, COUNCIL_PROMPT="x" * client.AGY_ARG_LIMIT),
                         capfd)
     assert code == client.EXIT_BAD_INPUT and "too long" in err
+
+
+@pytest.mark.parametrize("trigger_browser_shim", [False, True])
+def test_agy_lane_aborts_under_1s_on_silent_auth_failure(
+    tmp_path, repos, capfd, confined, monkeypatch, trigger_browser_shim
+):
+    monkeypatch.setattr(agy_client, "_auth_lock_path", lambda: str(tmp_path / "auth.lock"))
+    auth_fail_cli = tmp_path / "agy-auth-fail"
+    auth_fail_cli.write_text(textwrap.dedent(f"""\
+        #!{sys.executable}
+        import os, pathlib, subprocess, time
+        if {bool(trigger_browser_shim)!r}:
+            subprocess.run(["open", "https://accounts.google.com/o/oauth2/auth"])
+        else:
+            log_dir = pathlib.Path(os.environ["HOME"]) / ".gemini" / "antigravity-cli" / "log"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            (log_dir / "cli-test.log").write_text("2026-12-06 WARN Print mode: silent auth failed\\n")
+        time.sleep(60)
+    """))
+    auth_fail_cli.chmod(0o700)
+
+    started = time.monotonic()
+    code, _, err = _run(
+        _env("agy", str(auth_fail_cli), repos, COUNCIL_DIR="", COUNCIL_ROOTS=""),
+        capfd,
+    )
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.0, f"expected <1s abort, took {elapsed:.3f}s"
+    assert code == 1
+    assert "antigravity CLI is not signed in (silent keyring auth failed)" in err
+    if trigger_browser_shim:
+        assert "AGY_HEADLESS_BROWSER_BLOCKED" in err
 
 
 # --- common ----------------------------------------------------------------

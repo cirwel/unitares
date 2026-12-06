@@ -236,3 +236,62 @@ def test_agy_startup_lock_releases_as_soon_as_silent_auth_succeeds(tmp_path, mon
     by_key = {(e["worker"], e["event"]): e["t"] for e in events}
     assert by_key[("w2", "spawned")] >= by_key[("w1", "auth_logged")]
     assert by_key[("w2", "turn_done")] < by_key[("w1", "turn_done")]
+
+
+def test_agy_contended_auth_lock_bounds_wait_and_deducts_from_budget(tmp_path, monkeypatch):
+    import fcntl
+
+    lock_file = tmp_path / "agy-contended.lock"
+    monkeypatch.setattr(rg, "_agy_auth_lock_path", lambda: str(lock_file))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls_log = tmp_path / "calls.jsonl"
+    fake_agy = bin_dir / "agy"
+    fake_agy.write_text(textwrap.dedent(f"""\
+        #!{sys.executable}
+        import pathlib, time
+        with open({str(calls_log)!r}, "a") as fh:
+            fh.write("spawned\\n")
+        time.sleep(10)
+    """))
+    fake_agy.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}")
+
+    # Case 1: Lock held past the 1s budget -> times out at ~1s without spawning agy.
+    out1 = tmp_path / "out1"
+    out1.mkdir()
+    holder_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(holder_fd, fcntl.LOCK_EX)
+    try:
+        started = time.monotonic()
+        _, note1 = rg.run_reviewer("antigravity", "PROMPT", out1, 1)
+        elapsed1 = time.monotonic() - started
+    finally:
+        fcntl.flock(holder_fd, fcntl.LOCK_UN)
+        os.close(holder_fd)
+
+    assert note1 == "killed at the 1s budget"
+    assert 0.9 <= elapsed1 < 1.6, f"expected ~1s bounded lock timeout, got {elapsed1:.3f}s"
+    assert not calls_log.exists()
+
+    # Case 2: Lock held for 0.4s of a 1s budget -> remaining wait is ~0.6s (total ~1.0s).
+    out2 = tmp_path / "out2"
+    out2.mkdir()
+    holder_fd2 = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(holder_fd2, fcntl.LOCK_EX)
+
+    def release_soon() -> None:
+        time.sleep(0.4)
+        fcntl.flock(holder_fd2, fcntl.LOCK_UN)
+        os.close(holder_fd2)
+
+    releaser = threading.Thread(target=release_soon)
+    releaser.start()
+    started2 = time.monotonic()
+    _, note2 = rg.run_reviewer("antigravity", "PROMPT", out2, 1)
+    elapsed2 = time.monotonic() - started2
+    releaser.join(timeout=5)
+
+    assert note2 == "killed at the 1s budget"
+    assert elapsed2 < 1.35, f"lock wait was not deducted from budget (took {elapsed2:.3f}s)"
+

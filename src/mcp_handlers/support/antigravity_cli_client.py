@@ -44,6 +44,7 @@ and exits 0 only when agy delivered a non-empty SUCCESS response. Stdlib only.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import signal
@@ -118,6 +119,7 @@ HEADLESS_SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 22"
 #: Startup keyring-auth serialization window (go-keyring Delete+Set token refresh)
 #: and silent-auth log markers under $HOME/.gemini/antigravity-cli/log/cli-*.log.
 AUTH_LOCK_TIMEOUT_S = 20.0
+STREAM_LOCK_WAIT_CAP_S = 120.0
 AUTH_POLL_INTERVAL_S = 0.05
 SILENT_AUTH_OK_MARK = "Print mode: silent auth succeeded"
 SILENT_AUTH_FAIL_MARK = "Print mode: silent auth failed"
@@ -229,9 +231,18 @@ def add_usage(total: dict[str, Any], usage: Any) -> None:
         total.update(counters)
 
 
-def _open_auth_lock() -> int | None:
+class _AuthLockTimeoutError(Exception):
+    """Raised when waiting for the startup keyring-auth lock exhausts the caller's timeout."""
+
+
+def _open_auth_lock(timeout_s: float | None = None) -> tuple[int | None, float]:
+    """Acquire the shared keyring-auth flock, bounded by ``timeout_s``.
+
+    Returns ``(fd, waited_seconds)``. Uses non-blocking ``LOCK_EX | LOCK_NB``
+    first so uncontended launches add zero sleep or clock overhead.
+    """
     if fcntl is None or not hasattr(os, "getuid"):
-        return None
+        return None, 0.0
     uid = os.getuid()
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(_auth_lock_path(), flags, 0o600)
@@ -243,11 +254,34 @@ def _open_auth_lock() -> int | None:
             os.fchmod(fd, 0o600)
         except OSError:
             pass
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd, 0.0
+        except BlockingIOError:
+            pass
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+        started = time.monotonic()
+        limit = None if timeout_s is None else max(0.0, timeout_s)
+        while True:
+            elapsed = time.monotonic() - started
+            if limit is not None and elapsed >= limit:
+                raise _AuthLockTimeoutError("timed out waiting for Antigravity keyring auth lock")
+            step = AUTH_POLL_INTERVAL_S if limit is None else min(AUTH_POLL_INTERVAL_S, limit - elapsed)
+            if step > 0:
+                time.sleep(step)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd, time.monotonic() - started
+            except BlockingIOError:
+                continue
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
     except BaseException:
         os.close(fd)
         raise
-    return fd
 
 
 def _release_auth_lock(fd: int | None) -> None:
@@ -347,15 +381,24 @@ def _run(cmd: list[str], *, cwd: str, env: dict[str, str], timeout_s: float
     lock_fd: int | None = None
     with tempfile.TemporaryFile(mode="w+b") as out_fh, tempfile.TemporaryFile(mode="w+b") as err_fh:
         try:
-            prior_offsets = _cli_log_offsets(home) if use_auth_guard else {}
+            lock_waited_s = 0.0
             if use_auth_guard:
-                lock_fd = _open_auth_lock()
+                try:
+                    lock_fd, lock_waited_s = _open_auth_lock(timeout_s)
+                except _AuthLockTimeoutError:
+                    return None, "", ""
+            remaining_after_lock = (
+                max(0.0, timeout_s - lock_waited_s) if lock_waited_s > 0.0 else timeout_s
+            )
+            if use_auth_guard and lock_waited_s > 0.0 and remaining_after_lock <= 0.0:
+                return None, "", ""
+            prior_offsets = _cli_log_offsets(home) if use_auth_guard else {}
             proc = subprocess.Popen(
                 cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                 stdout=out_fh, stderr=err_fh, start_new_session=True,
             )
             auth_failed = False
-            waited_s = 0.0
+            poll_waited_s = 0.0
             if use_auth_guard:
                 err_fd = err_fh.fileno()
                 if proc.poll() is not None:
@@ -363,7 +406,7 @@ def _run(cmd: list[str], *, cwd: str, env: dict[str, str], timeout_s: float
                         home, prior_offsets, _read_fd_tail(err_fd)) == "failed"
                 else:
                     started = time.monotonic()
-                    auth_cap = min(AUTH_LOCK_TIMEOUT_S, max(0.0, timeout_s))
+                    auth_cap = min(AUTH_LOCK_TIMEOUT_S, max(0.0, remaining_after_lock))
                     while True:
                         state = _inspect_startup_auth(
                             home, prior_offsets, _read_fd_tail(err_fd))
@@ -372,14 +415,14 @@ def _run(cmd: list[str], *, cwd: str, env: dict[str, str], timeout_s: float
                             _kill_group(proc)
                             break
                         if state == "ok" or proc.poll() is not None:
-                            waited_s = time.monotonic() - started
+                            poll_waited_s = time.monotonic() - started
                             break
                         elapsed = time.monotonic() - started
                         if elapsed >= auth_cap:
-                            waited_s = elapsed
+                            poll_waited_s = elapsed
                             break
                         time.sleep(min(AUTH_POLL_INTERVAL_S, auth_cap - elapsed))
-                        waited_s = time.monotonic() - started
+                        poll_waited_s = time.monotonic() - started
                 fd, lock_fd = lock_fd, None
                 _release_auth_lock(fd)
             if auth_failed:
@@ -389,7 +432,8 @@ def _run(cmd: list[str], *, cwd: str, env: dict[str, str], timeout_s: float
                 err = err_fh.read().decode("utf-8", "replace")
                 err = f"{err}\n{SILENT_AUTH_FAILED_ERROR}\n" if err else f"{SILENT_AUTH_FAILED_ERROR}\n"
                 return proc.returncode or 1, out, err
-            remaining = max(0.0, timeout_s - waited_s) if waited_s > 0.0 else timeout_s
+            total_waited_s = lock_waited_s + poll_waited_s
+            remaining = max(0.0, timeout_s - total_waited_s) if total_waited_s > 0.0 else timeout_s
             try:
                 rc = proc.wait(timeout=remaining)
             except subprocess.TimeoutExpired:
@@ -404,6 +448,88 @@ def _run(cmd: list[str], *, cwd: str, env: dict[str, str], timeout_s: float
             err_fh.seek(0)
             err = err_fh.read().decode("utf-8", "replace")
             return rc, out, err
+        finally:
+            fd, lock_fd = lock_fd, None
+            _release_auth_lock(fd)
+
+
+def stream_guarded(
+    cmd: list[str],
+    *,
+    cwd: str,
+    env: dict[str, str],
+    err: Any,
+    spawn_error_code: int = 127,
+    lock_timeout_s: float = STREAM_LOCK_WAIT_CAP_S,
+    error_prefix: str = "antigravity",
+) -> int:
+    """Stream an isolated ``agy`` invocation onto ``sys.stdout`` with startup
+    keyring-auth serialization and fast abort on silent-auth failure."""
+    home = env.get("HOME") or ""
+    use_auth_guard = fcntl is not None and bool(home)
+    lock_fd: int | None = None
+    with tempfile.TemporaryFile(mode="w+b") as err_fh:
+        try:
+            sys.stdout.flush()
+            if use_auth_guard:
+                try:
+                    lock_fd, _ = _open_auth_lock(lock_timeout_s)
+                except _AuthLockTimeoutError:
+                    err.write(f"{error_prefix}: timed out waiting for Antigravity keyring auth lock\n")
+                    err.flush()
+                    return 1
+            prior_offsets = _cli_log_offsets(home) if use_auth_guard else {}
+            try:
+                proc = subprocess.Popen(
+                    cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                    stderr=err_fh, start_new_session=True,
+                )
+            except OSError as exc:
+                err.write(f"{error_prefix}: CLI spawn failed: {type(exc).__name__}\n")
+                err.flush()
+                return spawn_error_code
+            auth_failed = False
+            if use_auth_guard:
+                err_fd = err_fh.fileno()
+                if proc.poll() is not None:
+                    auth_failed = _inspect_startup_auth(
+                        home, prior_offsets, _read_fd_tail(err_fd)) == "failed"
+                else:
+                    started = time.monotonic()
+                    while True:
+                        state = _inspect_startup_auth(
+                            home, prior_offsets, _read_fd_tail(err_fd))
+                        if state == "failed":
+                            auth_failed = True
+                            _kill_group(proc)
+                            break
+                        if state == "ok" or proc.poll() is not None:
+                            break
+                        elapsed = time.monotonic() - started
+                        if elapsed >= AUTH_LOCK_TIMEOUT_S:
+                            break
+                        time.sleep(min(AUTH_POLL_INTERVAL_S, AUTH_LOCK_TIMEOUT_S - elapsed))
+                fd, lock_fd = lock_fd, None
+                _release_auth_lock(fd)
+            if auth_failed:
+                err_fh.seek(0)
+                captured = err_fh.read().decode("utf-8", "replace")
+                if captured:
+                    err.write(captured if captured.endswith("\n") else f"{captured}\n")
+                err.write(f"{error_prefix}: {SILENT_AUTH_FAILED_ERROR}\n")
+                err.flush()
+                return 1
+            rc = proc.wait()
+            err_fh.seek(0)
+            captured = err_fh.read().decode("utf-8", "replace")
+            if captured:
+                err.write(captured)
+                err.flush()
+            return rc
+        except OSError as exc:
+            err.write(f"{error_prefix}: CLI spawn failed: {type(exc).__name__}\n")
+            err.flush()
+            return spawn_error_code
         finally:
             fd, lock_fd = lock_fd, None
             _release_auth_lock(fd)
@@ -445,9 +571,13 @@ def run(environ: dict[str, str], stream: Any = sys.stdout) -> int:
         env = agy_env(environ, home=isolated_home(root, environ.get("HOME")))
         cmd = [cli, "-p", prompt, *flags]
         while True:
+            remaining_budget = deadline - time.monotonic()
+            if remaining_budget <= 0:
+                return _emit({"status": "ERROR", "error": "Antigravity CLI timed out",
+                              "resumes": resumes}, stream)
             try:
                 code, out, err = _run(cmd, cwd=workspace, env=env,
-                                      timeout_s=max(1.0, deadline - time.monotonic()))
+                                      timeout_s=remaining_budget)
             except OSError as exc:
                 return _emit({"status": "ERROR",
                               "error": f"Antigravity CLI spawn failed: {type(exc).__name__}",
