@@ -143,8 +143,12 @@ async def http_list_tools(request):
         filtered_tools = get_public_tool_definitions(query_mode)
         all_tools = get_public_tool_definitions("full")
         try:
-            from src.checkin_experiment import record_surface_listing_exposure
+            from src.checkin_experiment import (
+                record_surface_listing_exposure,
+                warm_experiment_ledger_async,
+            )
 
+            await warm_experiment_ledger_async()
             record_surface_listing_exposure(
                 "http_tools_list",
                 listed_names=(tool.name for tool in filtered_tools),

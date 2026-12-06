@@ -75,6 +75,13 @@ async def run_tool_dispatch_pipeline(
     if resolve_tool_alias(name)[0] not in TOOL_HANDLERS:
         return tool_not_found_error(name, list(TOOL_HANDLERS.keys()))
 
+    try:
+        from src.checkin_experiment import warm_experiment_ledger_async
+
+        await warm_experiment_ledger_async()
+    except Exception:
+        pass
+
     for step in pre_steps:
         result = await step(name, arguments, ctx)
         if isinstance(result, list):

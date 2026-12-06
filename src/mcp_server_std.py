@@ -748,6 +748,13 @@ async def main():
             logger.info(continuity_message)
         else:
             logger.warning(continuity_message)
+    if not _proxied or not STDIO_PROXY_STRICT:
+        try:
+            from src.checkin_experiment import warm_experiment_ledger_async
+
+            await warm_experiment_ledger_async()
+        except Exception as exc:
+            logger.debug("Check-in experiment ledger preload skipped: %s", exc)
 
     async def startup_background_tasks():
         """Run startup tasks in background after server starts"""

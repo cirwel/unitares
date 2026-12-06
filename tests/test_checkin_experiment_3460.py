@@ -1947,10 +1947,10 @@ def test_ledger_compaction_growth_guard_prevents_back_to_back_rewrite_thrash(
 
     monkeypatch.setattr(ce, "_snapshot_for_compaction", _counted_snap)
 
-    # Grow past 600B (~4 records at ~155B each) so first compaction fires once,
+    # Grow past 600B (~3-4 records at ~185B each) so first compaction fires once,
     # then verify subsequent writes below the 600B growth guard do NOT re-compact
     # even though the compacted file itself remains > 300B.
-    for idx in range(5):
+    for idx in range(4):
         ce.resolve_session_assignment(signals=SessionSignals(mcp_session_id=f"thrash-{idx}"))
     assert snapshots_taken == 1
     ce.resolve_session_assignment(signals=SessionSignals(mcp_session_id="thrash-after"))
@@ -2374,6 +2374,106 @@ def test_agent_only_call_followed_by_first_csid_keeps_same_variant():
         assert second is not None
         assert second.variant == first.variant
         assert second.assignment_key == first.assignment_key
+
+
+def test_compaction_preserves_newer_agent_binding_from_other_process(monkeypatch, tmp_path):
+    ledger_file = tmp_path / "multiprocess_overwrite.jsonl"
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_STATE_FILE", str(ledger_file))
+
+    agent_a = str(uuid.UUID(int=123_456))
+    # Process P1 binds agent A to session X in memory and on disk
+    p1_initial = ce.resolve_session_assignment(agent_id=agent_a, session_id="session-X")
+    assert p1_initial is not None
+    session_y_ref = ce._session_audit_ref("session-Y", trusted_minted=False)
+    assert session_y_ref is not None
+    session_y_ak = ce._assignment_key_for_session_ref("csid", session_y_ref)
+
+    # Drain P1's initial write so the file exists with P1's u_1 timestamp
+    pending = list(ce._PENDING_LEDGER_FUTURES)
+    if pending:
+        import concurrent.futures
+
+        concurrent.futures.wait(pending, timeout=2.0)
+
+    # Simulate Process P2 later binding agent A to session Y on disk (newer u_2)
+    newer_u = ce._next_ledger_ns() + 10_000
+    p2_records = [
+        {
+            "k": "agent_ref",
+            "e": ce.DEFAULT_EXPERIMENT_ID,
+            "a": agent_a,
+            "c": session_y_ref,
+            "tr": None,
+            "u": newer_u,
+        },
+        {
+            "k": "assign",
+            "e": ce.DEFAULT_EXPERIMENT_ID,
+            "t": f"agent:{agent_a}",
+            "ak": session_y_ak,
+            "ak_kind": "caller_session",
+            "u": newer_u + 1,
+        },
+    ]
+    with ledger_file.open("a", encoding="utf-8") as fh:
+        for rec in p2_records:
+            fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+
+    # P1 still holds stale A -> session-X in memory when unrelated traffic triggers compaction
+    monkeypatch.setattr(ce, "_LEDGER_COMPACT_BYTES", 100)
+    monkeypatch.setattr(ce, "_LEDGER_MIN_GROWTH_FOR_COMPACT", 100)
+    for idx in range(5):
+        ce.resolve_session_assignment(signals=SessionSignals(mcp_session_id=f"p1-other-{idx}"))
+
+    # Restart and verify A resolves to P2's newer session Y rather than rolling back to X
+    ce.reset_experiment_state_for_tests()
+    reloaded = ce.resolve_session_assignment(agent_id=agent_a)
+    assert reloaded is not None
+    assert reloaded.session_ref == session_y_ref
+    assert reloaded.assignment_key == session_y_ak
+
+
+@pytest.mark.asyncio
+async def test_cold_async_entrypoints_preload_ledger_off_event_loop(monkeypatch, tmp_path):
+    import threading
+    from types import SimpleNamespace
+    from src.tool_mode_listing import mode_filtered_server_class
+
+    ledger_file = tmp_path / "cold_preload.jsonl"
+    seed = {
+        "k": "assign",
+        "e": ce.DEFAULT_EXPERIMENT_ID,
+        "t": "csid:csid:preloaded1234567890abcdef",
+        "ak": "transport:mcpsid:preloadedpipe1234567890ab",
+        "ak_kind": "transport_session",
+        "u": 42,
+    }
+    ledger_file.write_text(json.dumps(seed) + "\n", encoding="utf-8")
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_STATE_FILE", str(ledger_file))
+
+    event_loop_thread = threading.current_thread()
+    load_threads: list[threading.Thread] = []
+    real_ensure = ce._ensure_ledger_loaded
+
+    def _tracked_ensure():
+        if ce._LEDGER_LOADED_PATH != ledger_file:
+            load_threads.append(threading.current_thread())
+        return real_ensure()
+
+    monkeypatch.setattr(ce, "_ensure_ledger_loaded", _tracked_ensure)
+
+    class _BaseServer:
+        async def list_tools(self):
+            return [SimpleNamespace(name="sync_state")]
+
+    Filtered = mode_filtered_server_class(_BaseServer)
+    srv = Filtered()
+    await srv.list_tools()
+
+    assert ce._LEDGER_LOADED_PATH == ledger_file
+    assert len(load_threads) == 1
+    assert load_threads[0] is not event_loop_thread
+
 
 
 

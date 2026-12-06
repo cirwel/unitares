@@ -194,8 +194,12 @@ def mode_filtered_server_class(base: type) -> type:
                 )
                 advertised = listed
             try:
-                from src.checkin_experiment import record_surface_listing_exposure
+                from src.checkin_experiment import (
+                    record_surface_listing_exposure,
+                    warm_experiment_ledger_async,
+                )
 
+                await warm_experiment_ledger_async()
                 record_surface_listing_exposure(
                     "mcp_tools_list",
                     listed_names=(getattr(t, "name", None) for t in advertised),

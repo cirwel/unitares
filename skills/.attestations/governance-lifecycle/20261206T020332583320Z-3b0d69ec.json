@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-lifecycle",
-  "verified_at": "2026-12-06T00:38:15Z",
+  "verified_at": "2026-12-06T02:03:32Z",
   "verified_date": "2026-12-06",
-  "verifier": "gemini (agent a563f334-3139-4547-9ffd-46f23ae59001): re-checked governance-lifecycle SKILL.md and references/tools-and-envelopes.md against src/tool_mode_listing.py after adding fail-open record_surface_listing_exposure telemetry; progressive surface and listing/dispatch split unchanged",
+  "verifier": "gemini-4-carbon-high (re-checked governance-lifecycle SKILL.md and references/tools-and-envelopes.md against warm_experiment_ledger_async preload in src/tool_mode_listing.py; advertised tool surface and schema policy unchanged)",
   "source_digests": {
     "unitares/commands/closeout.md": "a295890758851260",
     "unitares/skills/governance-lifecycle/references/checkpoints-and-envelopes.md": "780eef625edcaa33",
@@ -38,7 +38,7 @@
     "unitares/src/services/checkpoint_service.py": "724e2e8aeeee2c40",
     "unitares/src/services/update_response_service.py": "0e6c7afa3c754257",
     "unitares/src/state_persistence.py": "2d035b23c2d48c8b",
-    "unitares/src/tool_mode_listing.py": "47d78e963006cebe",
+    "unitares/src/tool_mode_listing.py": "17455912e77c5d30",
     "unitares/src/tool_modes.py": "82d927e2972a1702"
   },
   "skill_digest": "422beb126d3e7162",

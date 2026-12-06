@@ -36,6 +36,7 @@ import os
 from pathlib import Path
 import re
 import threading
+import time
 from typing import Any, Iterator, Optional
 import uuid
 
@@ -84,19 +85,21 @@ _DEFAULT_STATE_FILE = (
     / "checkin_experiment_state.jsonl"
 )
 
-# Maps (experiment_id, agent_id) -> (csid_ref, transport_ref) most recently
-# observed for that agent so calls arriving without an explicit client_session_id
-# (e.g. onboard's outer tool_usage wrapper or explicit-UUID REST calls) attach
-# to the agent's active session without bleeding across distinct X-Session-IDs.
-_AGENT_SESSION_REFS: OrderedDict[tuple[str, str], tuple[str, Optional[str]]] = OrderedDict()
+# Maps (experiment_id, agent_id) -> (csid_ref, transport_ref, updated_ns) most
+# recently observed for that agent so calls arriving without an explicit
+# client_session_id (e.g. onboard's outer tool_usage wrapper or explicit-UUID
+# REST calls) attach to the agent's active session without bleeding across
+# distinct X-Session-IDs.
+_AGENT_SESSION_REFS: OrderedDict[tuple[str, str], tuple[str, Optional[str], int]] = OrderedDict()
 # Cross-token aliases where lookup_token != assignment_key (e.g. csid inheriting
-# a pre-onboard transport assignment). Kept in a dedicated map and merged with
-# on-disk records under an advisory file lock during compaction so neither LRU
-# eviction of self-keyed tokens nor another process's compaction drops them.
-_INHERITED_ASSIGNMENTS: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
+# a pre-onboard transport assignment): (experiment_id, token) -> (ak, ak_kind, updated_ns).
+# Kept in a dedicated map and merged with on-disk records by monotonic updated_ns
+# under an advisory file lock during compaction so neither LRU eviction of
+# self-keyed tokens nor another process's compaction drops or rolls back newer bindings.
+_INHERITED_ASSIGNMENTS: OrderedDict[tuple[str, str], tuple[str, str, int]] = OrderedDict()
 # Self-keyed bindings (lookup_token == assignment_key), e.g. pre-onboard
-# transport sessions awaiting start_session.
-_SESSION_ASSIGNMENT_KEYS: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
+# transport sessions awaiting start_session: (experiment_id, token) -> (ak, ak_kind, updated_ns).
+_SESSION_ASSIGNMENT_KEYS: OrderedDict[tuple[str, str], tuple[str, str, int]] = OrderedDict()
 
 # Committed exposures confirmed written to PostgreSQL:
 # (experiment_id, dedup_session, agent_id) -> set of linked transport_session_refs.
@@ -106,14 +109,18 @@ _RECORDED_EXPOSURES: OrderedDict[tuple[str, str, Optional[str]], set[str]] = Ord
 _INFLIGHT_EXPOSURES: set[tuple[str, str, Optional[str], Optional[str]]] = set()
 
 # _LEDGER_IO_LOCK is acquired only on the background writer thread (and test
-# teardown); initial one-time startup load uses _LEDGER_LOAD_LOCK over the
-# atomically-replaced ledger file so callers never wait behind writer I/O.
+# teardown); cold preload runs off the asyncio event loop via
+# warm_experiment_ledger_async() (at HTTP/stdio server startup and on cold async
+# listing/dispatch entry points) under _LEDGER_LOAD_LOCK over the atomically
+# replaced ledger file, with synchronous fallback for direct sync callers.
 _LEDGER_IO_LOCK = threading.Lock()
 _LEDGER_LOAD_LOCK = threading.Lock()
+_LEDGER_NS_LOCK = threading.Lock()
 _EXECUTOR_INIT_LOCK = threading.Lock()
 _LEDGER_LOADED_PATH: Optional[Path] = None
 _LEDGER_APPROX_BYTES: int = 0
 _LEDGER_BYTES_SINCE_COMPACT: int = 0
+_LAST_LEDGER_NS: int = 0
 _LEDGER_EXECUTOR: Optional[concurrent.futures.ThreadPoolExecutor] = None
 _PENDING_LEDGER_FUTURES: set[concurrent.futures.Future[Any]] = set()
 
@@ -200,12 +207,12 @@ _checkin_dispatch_scope: ContextVar[Optional[_CheckinDispatchScope]] = ContextVa
 
 def reset_experiment_state_for_tests() -> None:
     """Drain background ledger writes and clear in-process caches between unit tests."""
-    global _LEDGER_LOADED_PATH, _LEDGER_APPROX_BYTES, _LEDGER_BYTES_SINCE_COMPACT
+    global _LEDGER_LOADED_PATH, _LEDGER_APPROX_BYTES, _LEDGER_BYTES_SINCE_COMPACT, _LAST_LEDGER_NS
     pending = list(_PENDING_LEDGER_FUTURES)
     if pending:
         concurrent.futures.wait(pending, timeout=2.0)
         _PENDING_LEDGER_FUTURES.clear()
-    with _LEDGER_IO_LOCK, _LEDGER_LOAD_LOCK:
+    with _LEDGER_IO_LOCK, _LEDGER_LOAD_LOCK, _LEDGER_NS_LOCK:
         _AGENT_SESSION_REFS.clear()
         _INHERITED_ASSIGNMENTS.clear()
         _SESSION_ASSIGNMENT_KEYS.clear()
@@ -216,6 +223,7 @@ def reset_experiment_state_for_tests() -> None:
         _LEDGER_LOADED_PATH = None
         _LEDGER_APPROX_BYTES = 0
         _LEDGER_BYTES_SINCE_COMPACT = 0
+        _LAST_LEDGER_NS = 0
 
 
 def unattributed_surface_counts() -> dict[str, int]:
@@ -425,45 +433,102 @@ def _resolve_state_file_path() -> Optional[Path]:
     return _DEFAULT_STATE_FILE
 
 
-def _apply_ledger_record(rec: Mapping[str, Any]) -> None:
+def _next_ledger_ns() -> int:
+    """Return a strictly increasing nanosecond timestamp for ledger overwrite ordering."""
+    global _LAST_LEDGER_NS
+    now_ns = time.time_ns()
+    with _LEDGER_NS_LOCK:
+        if now_ns <= _LAST_LEDGER_NS:
+            now_ns = _LAST_LEDGER_NS + 1
+        _LAST_LEDGER_NS = now_ns
+        return now_ns
+
+
+def _bump_ledger_ns_floor(observed_ns: int) -> None:
+    """Advance local timestamp floor to at least ``observed_ns`` when within plausible skew."""
+    global _LAST_LEDGER_NS
+    if observed_ns <= 0:
+        return
+    if observed_ns > time.time_ns() + 1_000_000_000:
+        return
+    with _LEDGER_NS_LOCK:
+        if observed_ns > _LAST_LEDGER_NS:
+            _LAST_LEDGER_NS = observed_ns
+
+
+def _record_updated_ns(rec: Mapping[str, Any]) -> int:
+    raw = rec.get("u")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+        return raw
+    return 0
+
+
+def _ingest_ledger_record_into(
+    rec: Mapping[str, Any],
+    *,
+    inherited: OrderedDict[tuple[str, str], tuple[str, str, int]],
+    self_keyed: OrderedDict[tuple[str, str], tuple[str, str, int]],
+    agent_refs: OrderedDict[tuple[str, str], tuple[str, Optional[str], int]],
+    exposures: OrderedDict[tuple[str, str, Optional[str]], set[str]],
+    strict_newer_for_overwritable: bool,
+) -> int:
+    """Ingest one serialized ledger record into target maps, returning its ``u`` timestamp."""
     kind = rec.get("k")
     exp = rec.get("e")
     if not isinstance(exp, str) or not exp:
-        return
+        return 0
+    rec_u = _record_updated_ns(rec)
     if kind == "assign":
-        tok = rec.get("t")
-        akey = rec.get("ak")
-        akind = rec.get("ak_kind")
+        tok, akey, akind = rec.get("t"), rec.get("ak"), rec.get("ak_kind")
         if isinstance(tok, str) and isinstance(akey, str) and isinstance(akind, str):
-            if tok != akey:
-                _lru_put(_INHERITED_ASSIGNMENTS, (exp, tok), (akey, akind), _INHERITED_CACHE_MAX)
+            ckey = (exp, tok)
+            if tok.startswith("agent:"):
+                cur = inherited.get(ckey) or self_keyed.get(ckey)
+                allow = cur is None or (
+                    rec_u > cur[2] if strict_newer_for_overwritable else rec_u >= cur[2]
+                )
+                if allow:
+                    if tok != akey:
+                        _lru_put(inherited, ckey, (akey, akind, rec_u), _INHERITED_CACHE_MAX)
+                        self_keyed.pop(ckey, None)
+                    else:
+                        _lru_put(self_keyed, ckey, (akey, akind, rec_u), _ASSIGNMENT_CACHE_MAX)
+                        inherited.pop(ckey, None)
             else:
-                _lru_put(_SESSION_ASSIGNMENT_KEYS, (exp, tok), (akey, akind), _ASSIGNMENT_CACHE_MAX)
+                if tok != akey:
+                    if ckey not in inherited:
+                        _lru_put(inherited, ckey, (akey, akind, rec_u), _INHERITED_CACHE_MAX)
+                        self_keyed.pop(ckey, None)
+                elif ckey not in inherited and ckey not in self_keyed:
+                    _lru_put(self_keyed, ckey, (akey, akind, rec_u), _ASSIGNMENT_CACHE_MAX)
     elif kind == "agent_ref":
-        aid = rec.get("a")
-        csid = rec.get("c")
-        tref = rec.get("tr")
+        aid, csid, tref = rec.get("a"), rec.get("c"), rec.get("tr")
         if isinstance(aid, str) and isinstance(csid, str):
-            _lru_put(
-                _AGENT_SESSION_REFS,
-                (exp, aid),
-                (csid, tref if isinstance(tref, str) else None),
-                _ASSIGNMENT_CACHE_MAX,
+            rkey = (exp, aid)
+            cur_ref = agent_refs.get(rkey)
+            allow_ref = cur_ref is None or (
+                rec_u > cur_ref[2] if strict_newer_for_overwritable else rec_u >= cur_ref[2]
             )
+            if allow_ref:
+                _lru_put(
+                    agent_refs,
+                    rkey,
+                    (csid, tref if isinstance(tref, str) else None, rec_u),
+                    _ASSIGNMENT_CACHE_MAX,
+                )
     elif kind == "exposure":
-        ds = rec.get("s")
-        aid = rec.get("a")
-        tref = rec.get("tr")
+        ds, aid, tref = rec.get("s"), rec.get("a"), rec.get("tr")
         if isinstance(ds, str):
-            base_key = (exp, ds, aid if isinstance(aid, str) else None)
-            transports = _RECORDED_EXPOSURES.get(base_key)
-            if transports is None:
-                transports = set()
-                _lru_put(_RECORDED_EXPOSURES, base_key, transports, _EXPOSURE_DEDUP_MAX)
+            bkey = (exp, ds, aid if isinstance(aid, str) else None)
+            tset = exposures.get(bkey)
+            if tset is None:
+                tset = set()
+                _lru_put(exposures, bkey, tset, _EXPOSURE_DEDUP_MAX)
             else:
-                _RECORDED_EXPOSURES.move_to_end(base_key)
+                exposures.move_to_end(bkey)
             if isinstance(tref, str) and tref:
-                transports.add(tref)
+                tset.add(tref)
+    return rec_u
 
 
 def _ensure_ledger_loaded() -> Optional[Path]:
@@ -477,7 +542,12 @@ def _ensure_ledger_loaded() -> Optional[Path]:
     with _LEDGER_LOAD_LOCK:
         if _LEDGER_LOADED_PATH == path:
             return path
+        staged_inherited: OrderedDict[tuple[str, str], tuple[str, str, int]] = OrderedDict()
+        staged_self_keyed: OrderedDict[tuple[str, str], tuple[str, str, int]] = OrderedDict()
+        staged_agent_refs: OrderedDict[tuple[str, str], tuple[str, Optional[str], int]] = OrderedDict()
+        staged_exposures: OrderedDict[tuple[str, str, Optional[str]], set[str]] = OrderedDict()
         loaded_bytes = 0
+        max_u = 0
         try:
             with path.open("r", encoding="utf-8") as fh:
                 for raw_line in fh:
@@ -489,11 +559,49 @@ def _ensure_ledger_loaded() -> Optional[Path]:
                     except Exception:
                         continue
                     if isinstance(loaded, Mapping):
-                        _apply_ledger_record(loaded)
+                        obs_u = _ingest_ledger_record_into(
+                            loaded,
+                            inherited=staged_inherited,
+                            self_keyed=staged_self_keyed,
+                            agent_refs=staged_agent_refs,
+                            exposures=staged_exposures,
+                            strict_newer_for_overwritable=False,
+                        )
+                        if obs_u > max_u:
+                            max_u = obs_u
         except FileNotFoundError:
             loaded_bytes = 0
         except OSError as exc:
             logger.debug("[CHECKIN_EXPERIMENT] initial state load skipped: %s", exc)
+        _bump_ledger_ns_floor(max_u)
+        for ckey, val in staged_inherited.items():
+            if ckey[1].startswith("agent:"):
+                cur = _INHERITED_ASSIGNMENTS.get(ckey) or _SESSION_ASSIGNMENT_KEYS.get(ckey)
+                if cur is None or val[2] >= cur[2]:
+                    _lru_put(_INHERITED_ASSIGNMENTS, ckey, val, _INHERITED_CACHE_MAX)
+                    _SESSION_ASSIGNMENT_KEYS.pop(ckey, None)
+            elif ckey not in _INHERITED_ASSIGNMENTS:
+                _lru_put(_INHERITED_ASSIGNMENTS, ckey, val, _INHERITED_CACHE_MAX)
+                _SESSION_ASSIGNMENT_KEYS.pop(ckey, None)
+        for ckey, val in staged_self_keyed.items():
+            if ckey[1].startswith("agent:"):
+                cur = _INHERITED_ASSIGNMENTS.get(ckey) or _SESSION_ASSIGNMENT_KEYS.get(ckey)
+                if cur is None or val[2] >= cur[2]:
+                    _lru_put(_SESSION_ASSIGNMENT_KEYS, ckey, val, _ASSIGNMENT_CACHE_MAX)
+                    _INHERITED_ASSIGNMENTS.pop(ckey, None)
+            elif ckey not in _INHERITED_ASSIGNMENTS and ckey not in _SESSION_ASSIGNMENT_KEYS:
+                _lru_put(_SESSION_ASSIGNMENT_KEYS, ckey, val, _ASSIGNMENT_CACHE_MAX)
+        for rkey, rval in staged_agent_refs.items():
+            cur_ref = _AGENT_SESSION_REFS.get(rkey)
+            if cur_ref is None or rval[2] >= cur_ref[2]:
+                _lru_put(_AGENT_SESSION_REFS, rkey, rval, _ASSIGNMENT_CACHE_MAX)
+        for bkey, tset in staged_exposures.items():
+            existing_set = _RECORDED_EXPOSURES.get(bkey)
+            if existing_set is None:
+                _lru_put(_RECORDED_EXPOSURES, bkey, set(tset), _EXPOSURE_DEDUP_MAX)
+            else:
+                _RECORDED_EXPOSURES.move_to_end(bkey)
+                existing_set.update(tset)
         _LEDGER_APPROX_BYTES = loaded_bytes
         _LEDGER_BYTES_SINCE_COMPACT = 0
         _LEDGER_LOADED_PATH = path
@@ -501,53 +609,24 @@ def _ensure_ledger_loaded() -> Optional[Path]:
 
 
 async def warm_experiment_ledger_async() -> None:
-    """Preload the durable ledger off the asyncio event loop at server startup."""
+    """Preload the active experiment's durable ledger off the asyncio event loop."""
+    path = _resolve_state_file_path()
+    if path is None or _LEDGER_LOADED_PATH == path:
+        return
+    cfg = resolve_experiment_config()
+    if not cfg.enabled or not cfg.variants:
+        return
     await asyncio.to_thread(_ensure_ledger_loaded)
 
 
 def _merge_records_for_compaction(
     disk_path: Path, local_snapshot: Sequence[Mapping[str, Any]]
 ) -> list[dict[str, Any]]:
-    """Merge on-disk records from other processes with ``local_snapshot`` before rewrite."""
-    inherited: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
-    self_keyed: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
-    agent_refs: OrderedDict[tuple[str, str], tuple[str, Optional[str]]] = OrderedDict()
+    """Merge on-disk records from other processes with ``local_snapshot`` without rolling back newer writes."""
+    inherited: OrderedDict[tuple[str, str], tuple[str, str, int]] = OrderedDict()
+    self_keyed: OrderedDict[tuple[str, str], tuple[str, str, int]] = OrderedDict()
+    agent_refs: OrderedDict[tuple[str, str], tuple[str, Optional[str], int]] = OrderedDict()
     exposures: OrderedDict[tuple[str, str, Optional[str]], set[str]] = OrderedDict()
-
-    def _ingest(rec: Mapping[str, Any]) -> None:
-        kind = rec.get("k")
-        exp = rec.get("e")
-        if not isinstance(exp, str) or not exp:
-            return
-        if kind == "assign":
-            tok, akey, akind = rec.get("t"), rec.get("ak"), rec.get("ak_kind")
-            if isinstance(tok, str) and isinstance(akey, str) and isinstance(akind, str):
-                if tok != akey:
-                    _lru_put(inherited, (exp, tok), (akey, akind), _INHERITED_CACHE_MAX)
-                    self_keyed.pop((exp, tok), None)
-                elif (exp, tok) not in inherited:
-                    _lru_put(self_keyed, (exp, tok), (akey, akind), _ASSIGNMENT_CACHE_MAX)
-        elif kind == "agent_ref":
-            aid, csid, tref = rec.get("a"), rec.get("c"), rec.get("tr")
-            if isinstance(aid, str) and isinstance(csid, str):
-                _lru_put(
-                    agent_refs,
-                    (exp, aid),
-                    (csid, tref if isinstance(tref, str) else None),
-                    _ASSIGNMENT_CACHE_MAX,
-                )
-        elif kind == "exposure":
-            ds, aid, tref = rec.get("s"), rec.get("a"), rec.get("tr")
-            if isinstance(ds, str):
-                bkey = (exp, ds, aid if isinstance(aid, str) else None)
-                tset = exposures.get(bkey)
-                if tset is None:
-                    tset = set()
-                    _lru_put(exposures, bkey, tset, _EXPOSURE_DEDUP_MAX)
-                else:
-                    exposures.move_to_end(bkey)
-                if isinstance(tref, str) and tref:
-                    tset.add(tref)
 
     try:
         with disk_path.open("r", encoding="utf-8") as fh:
@@ -559,19 +638,33 @@ def _merge_records_for_compaction(
                 except Exception:
                     continue
                 if isinstance(parsed, Mapping):
-                    _ingest(parsed)
+                    _ingest_ledger_record_into(
+                        parsed,
+                        inherited=inherited,
+                        self_keyed=self_keyed,
+                        agent_refs=agent_refs,
+                        exposures=exposures,
+                        strict_newer_for_overwritable=False,
+                    )
     except OSError:
         pass
     for item in local_snapshot:
-        _ingest(item)
+        _ingest_ledger_record_into(
+            item,
+            inherited=inherited,
+            self_keyed=self_keyed,
+            agent_refs=agent_refs,
+            exposures=exposures,
+            strict_newer_for_overwritable=True,
+        )
 
     merged: list[dict[str, Any]] = []
-    for (exp, tok), (akey, akind) in inherited.items():
-        merged.append({"k": "assign", "e": exp, "t": tok, "ak": akey, "ak_kind": akind})
-    for (exp, tok), (akey, akind) in self_keyed.items():
-        merged.append({"k": "assign", "e": exp, "t": tok, "ak": akey, "ak_kind": akind})
-    for (exp, aid), (csid, tref) in agent_refs.items():
-        merged.append({"k": "agent_ref", "e": exp, "a": aid, "c": csid, "tr": tref})
+    for (exp, tok), (akey, akind, u_ns) in inherited.items():
+        merged.append({"k": "assign", "e": exp, "t": tok, "ak": akey, "ak_kind": akind, "u": u_ns})
+    for (exp, tok), (akey, akind, u_ns) in self_keyed.items():
+        merged.append({"k": "assign", "e": exp, "t": tok, "ak": akey, "ak_kind": akind, "u": u_ns})
+    for (exp, aid), (csid, tref, u_ns) in agent_refs.items():
+        merged.append({"k": "agent_ref", "e": exp, "a": aid, "c": csid, "tr": tref, "u": u_ns})
     for (exp, ds, aid), transports in exposures.items():
         if not transports:
             merged.append({"k": "exposure", "e": exp, "s": ds, "a": aid, "tr": None})
@@ -582,19 +675,20 @@ def _merge_records_for_compaction(
 
 
 def _snapshot_for_compaction() -> list[dict[str, Any]]:
-    """Capture a consistent snapshot for atomic compaction, preserving inherited aliases."""
+    """Capture a consistent snapshot for atomic compaction, preserving per-record timestamps."""
     rows: list[dict[str, Any]] = []
-    for (exp, tok), (akey, akind) in _INHERITED_ASSIGNMENTS.items():
-        rows.append({"k": "assign", "e": exp, "t": tok, "ak": akey, "ak_kind": akind})
-    for (exp, tok), (akey, akind) in _SESSION_ASSIGNMENT_KEYS.items():
-        rows.append({"k": "assign", "e": exp, "t": tok, "ak": akey, "ak_kind": akind})
-    for (exp, aid), (csid, tref) in _AGENT_SESSION_REFS.items():
-        rows.append({"k": "agent_ref", "e": exp, "a": aid, "c": csid, "tr": tref})
-    for (exp, ds, aid), transports in _RECORDED_EXPOSURES.items():
-        if not transports:
+    for (exp, tok), (akey, akind, u_ns) in list(_INHERITED_ASSIGNMENTS.items()):
+        rows.append({"k": "assign", "e": exp, "t": tok, "ak": akey, "ak_kind": akind, "u": u_ns})
+    for (exp, tok), (akey, akind, u_ns) in list(_SESSION_ASSIGNMENT_KEYS.items()):
+        rows.append({"k": "assign", "e": exp, "t": tok, "ak": akey, "ak_kind": akind, "u": u_ns})
+    for (exp, aid), (csid, tref, u_ns) in list(_AGENT_SESSION_REFS.items()):
+        rows.append({"k": "agent_ref", "e": exp, "a": aid, "c": csid, "tr": tref, "u": u_ns})
+    for (exp, ds, aid), transports in list(_RECORDED_EXPOSURES.items()):
+        snap_transports = sorted(transports)
+        if not snap_transports:
             rows.append({"k": "exposure", "e": exp, "s": ds, "a": aid, "tr": None})
         else:
-            for tref in sorted(transports):
+            for tref in snap_transports:
                 rows.append({"k": "exposure", "e": exp, "s": ds, "a": aid, "tr": tref})
     return rows
 
@@ -690,15 +784,22 @@ def _persist_ledger_records(path: Optional[Path], records: Sequence[Mapping[str,
 
 
 def _store_assignment_binding(
-    experiment_id: str, token: str, resolved: tuple[str, str]
+    experiment_id: str,
+    token: str,
+    resolved: tuple[str, str],
+    *,
+    updated_ns: int,
 ) -> None:
-    akey, _akind = resolved
+    akey, akind = resolved
     ckey = (experiment_id, token)
+    entry = (akey, akind, updated_ns)
     if token != akey:
-        _lru_put(_INHERITED_ASSIGNMENTS, ckey, resolved, _INHERITED_CACHE_MAX)
+        _lru_put(_INHERITED_ASSIGNMENTS, ckey, entry, _INHERITED_CACHE_MAX)
         _SESSION_ASSIGNMENT_KEYS.pop(ckey, None)
     else:
-        _lru_put(_SESSION_ASSIGNMENT_KEYS, ckey, resolved, _ASSIGNMENT_CACHE_MAX)
+        _lru_put(_SESSION_ASSIGNMENT_KEYS, ckey, entry, _ASSIGNMENT_CACHE_MAX)
+        if token.startswith("agent:"):
+            _INHERITED_ASSIGNMENTS.pop(ckey, None)
 
 
 def _get_assignment_binding(
@@ -709,12 +810,12 @@ def _get_assignment_binding(
     if inherited is not None:
         if touch:
             _INHERITED_ASSIGNMENTS.move_to_end(ckey)
-        return inherited
+        return (inherited[0], inherited[1])
     self_keyed = _SESSION_ASSIGNMENT_KEYS.get(ckey)
     if self_keyed is not None:
         if touch:
             _SESSION_ASSIGNMENT_KEYS.move_to_end(ckey)
-        return self_keyed
+        return (self_keyed[0], self_keyed[1])
     return None
 
 
@@ -764,16 +865,27 @@ def resolve_session_assignment(
     else:
         csid_ref = _session_audit_ref(session_id, trusted_minted=False, signals=signals)
 
-    prior_saved_ref = (
+    prior_saved_entry = (
         _AGENT_SESSION_REFS.get((cfg.experiment_id, valid_agent))
         if valid_agent
+        else None
+    )
+    prior_saved_ref = (
+        (prior_saved_entry[0], prior_saved_entry[1])
+        if prior_saved_entry is not None
         else None
     )
     if valid_agent and csid_ref:
         ref_key = (cfg.experiment_id, valid_agent)
         new_ref = (csid_ref, transport_ref)
         if prior_saved_ref != new_ref:
-            _lru_put(_AGENT_SESSION_REFS, ref_key, new_ref, _ASSIGNMENT_CACHE_MAX)
+            ref_u = _next_ledger_ns()
+            _lru_put(
+                _AGENT_SESSION_REFS,
+                ref_key,
+                (csid_ref, transport_ref, ref_u),
+                _ASSIGNMENT_CACHE_MAX,
+            )
             ledger_writes.append(
                 {
                     "k": "agent_ref",
@@ -781,6 +893,7 @@ def resolve_session_assignment(
                     "a": valid_agent,
                     "c": csid_ref,
                     "tr": transport_ref,
+                    "u": ref_u,
                 }
             )
     elif valid_agent and not csid_ref:
@@ -829,7 +942,10 @@ def resolve_session_assignment(
             continue
         existing = _get_assignment_binding(cfg.experiment_id, tok, touch=True)
         if existing is None or (overwrite and existing != resolved):
-            _store_assignment_binding(cfg.experiment_id, tok, resolved)
+            assign_u = _next_ledger_ns()
+            _store_assignment_binding(
+                cfg.experiment_id, tok, resolved, updated_ns=assign_u
+            )
             ledger_writes.append(
                 {
                     "k": "assign",
@@ -837,6 +953,7 @@ def resolve_session_assignment(
                     "t": tok,
                     "ak": assignment_key,
                     "ak_kind": assignment_key_kind,
+                    "u": assign_u,
                 }
             )
 
