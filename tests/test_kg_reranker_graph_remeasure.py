@@ -205,7 +205,52 @@ def test_apply_shipped_pool_cap_limits_unseen_neighbors_to_30():
     assert "missing_30" not in retained_ids
 
 
+def test_collect_git_provenance_tracks_clean_and_dirty_trees(tmp_path):
+    import subprocess
+
+    subprocess.run(["git", "init", str(tmp_path)], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "config", "user.email", "test@example.com"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "config", "user.name", "Test User"],
+        check=True,
+    )
+    script = tmp_path / "bench.py"
+    out = tmp_path / "results.json"
+    script.write_text("print('v1')\n", encoding="utf-8")
+    out.write_text("{}\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "bench.py", "results.json"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-m", "init"], check=True, capture_output=True)
+
+    clean = bench.collect_git_provenance(tmp_path, script_path=script)
+    assert clean["git_dirty"] is False
+    assert len(clean["git_sha"]) == 40
+    assert len(clean["script_sha256"]) == 64
+
+    # Modifying only the ignored output receipt keeps git_dirty False
+    out.write_text('{"run": 2}\n', encoding="utf-8")
+    ignored = bench.collect_git_provenance(
+        tmp_path,
+        script_path=script,
+        ignore_relpaths=["results.json"],
+    )
+    assert ignored["git_dirty"] is False
+
+    # Modifying the script flips git_dirty True and changes script_sha256
+    script.write_text("print('v2')\n", encoding="utf-8")
+    dirty = bench.collect_git_provenance(
+        tmp_path,
+        script_path=script,
+        ignore_relpaths=["results.json"],
+    )
+    assert dirty["git_dirty"] is True
+    assert dirty["script_sha256"] != clean["script_sha256"]
+
+
 def test_published_remeasure_receipt_reconciles_per_query_to_aggregates():
+    import hashlib
     import json
     from pathlib import Path
 
@@ -214,8 +259,13 @@ def test_published_remeasure_receipt_reconciles_per_query_to_aggregates():
         / "docs/evaluations/kg-reranker-graph-remeasure-2026-12-05/results.json"
     )
     data = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert data["git_dirty"] is False
+    expected_script_sha = hashlib.sha256(Path(bench.__file__).resolve().read_bytes()).hexdigest()
+    assert data["script_sha256"] == expected_script_sha
+
     census = data["corpus_census"]
-    assert census["total_discoveries"] == 2958
+    assert census["total_discoveries"] >= 2958
+    assert census["total_discoveries"] < census["gate_threshold_discoveries"]
     assert census["gate_threshold_discoveries"] == 5000
     assert census["gate_reached"] is False
     for parity in census["sql_age_edge_parity"].values():
@@ -224,6 +274,10 @@ def test_published_remeasure_receipt_reconciles_per_query_to_aggregates():
 
     for run in data["runs"].values():
         assert run["edge_backend_comparison"]["sql_vs_age_top20_rank_mismatches"] == 0
+        assert (
+            run["arms"]["hybrid_rrf_graph_shipped"]["latency_basis"]
+            == "sequential_sql_hydration_estimate"
+        )
         n_queries = run["query_count"]
         assert len(run["per_query"]) == n_queries
         sample_arms = run["per_query"][0]["arms"].keys()

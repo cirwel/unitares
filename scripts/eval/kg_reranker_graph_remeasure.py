@@ -369,7 +369,13 @@ def format_markdown_summary_table(
         r5 = agg["recall@5"]
         r20 = agg["recall@20"]
         lat = agg["latency_ms"]
-        est_mark = "*" if agg.get("latency_basis") != "measured_uncached" else ""
+        basis = agg.get("latency_basis", "measured_uncached")
+        if basis == "sequential_sql_hydration_estimate":
+            est_mark = "†"
+        elif basis != "measured_uncached":
+            est_mark = "*"
+        else:
+            est_mark = ""
         miss_str = f"{agg['flat_miss_count']}/{n} ({agg['flat_miss_rate'] * 100:.1f}%)"
         lines.append(
             f"| `{arm_name}` | {n} "
@@ -829,7 +835,17 @@ async def _hydrate_shipped_missing_neighbors_ms(
     conn: Any,
     capped_missing_ids: Sequence[str],
 ) -> float:
-    """Measure DB hydration latency matching ``handlers.py:_expand_hybrid_neighbors``."""
+    """Sequential single-connection SQL row + backlink hydration estimate for
+    ``missing_ids[:30]`` inside the repeatable-read transaction.
+
+    Note: Production ``_expand_hybrid_neighbors`` issues concurrent
+    ``asyncio.gather(*(graph.get_discovery(did) ...))`` across the backend pool
+    (which on ``KnowledgeGraphAGE`` checks ``age_mirror_pending``, runs a
+    per-node AGE Cypher ``MATCH``, and queries SQL backlinks). Keeping a single
+    ``REPEATABLE READ READ ONLY`` connection preserves snapshot isolation across
+    all arms; rows using this helper are tagged
+    ``latency_basis='sequential_sql_hydration_estimate'``.
+    """
     if not capped_missing_ids:
         return 0.0
     t0 = time.perf_counter()
@@ -1413,6 +1429,7 @@ async def evaluate_corpus_scope(
                     final_top20=shipped_final,
                 ),
             },
+            latency_basis="sequential_sql_hydration_estimate",
         )
 
         # Fetch canonical SQL discovery_edges once per query (covers all SQL edge arms)
@@ -1699,12 +1716,48 @@ async def evaluate_corpus_scope(
     }
 
 
+def collect_git_provenance(
+    repo_root: Path = REPO_ROOT,
+    *,
+    script_path: Optional[Path] = None,
+    ignore_relpaths: Sequence[str] = (),
+) -> Dict[str, Any]:
+    """Capture HEAD commit SHA, working-tree cleanliness, and script SHA-256."""
+    target_script = (script_path or Path(__file__)).resolve()
+    script_sha256 = hashlib.sha256(target_script.read_bytes()).hexdigest()
+    git_sha = subprocess.check_output(
+        ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+        text=True,
+    ).strip()
+    status_out = subprocess.check_output(
+        ["git", "-C", str(repo_root), "status", "--porcelain", "--untracked-files=normal"],
+        text=True,
+    )
+    ignored = {p.strip("/") for p in ignore_relpaths if p}
+    dirty_lines: List[str] = []
+    for raw_line in status_out.splitlines():
+        if not raw_line.strip():
+            continue
+        rel = raw_line[3:].strip().strip('"')
+        if " -> " in rel:
+            rel = rel.split(" -> ", 1)[1].strip().strip('"')
+        if rel in ignored:
+            continue
+        dirty_lines.append(raw_line)
+    return {
+        "git_sha": git_sha,
+        "git_dirty": bool(dirty_lines),
+        "script_sha256": script_sha256,
+    }
+
+
 async def run_benchmark(
     *,
     database: str,
     seed_labels_path: Path,
     pilot_labels_path: Path,
     allow_hf_online: bool = False,
+    ignore_dirty_relpaths: Sequence[str] = (),
 ) -> Dict[str, Any]:
     if not allow_hf_online:
         os.environ.setdefault("HF_HUB_OFFLINE", "1")
@@ -1813,15 +1866,18 @@ async def run_benchmark(
     finally:
         await conn.close()
 
-    git_sha = subprocess.check_output(
-        ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
-        text=True,
-    ).strip()
+    provenance = collect_git_provenance(
+        REPO_ROOT,
+        script_path=Path(__file__),
+        ignore_relpaths=ignore_dirty_relpaths,
+    )
 
     return {
         "schema_version": 1,
         "issue": "cirwel/unitares#1699",
-        "git_sha": git_sha,
+        "git_sha": provenance["git_sha"],
+        "git_dirty": provenance["git_dirty"],
+        "script_sha256": provenance["script_sha256"],
         "environment": {
             "python_version": platform.python_version(),
             "platform": f"{platform.system()}-{platform.machine()}",
@@ -1862,12 +1918,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    ignore_rel: List[str] = []
+    try:
+        ignore_rel.append(args.output.resolve().relative_to(REPO_ROOT.resolve()).as_posix())
+    except ValueError:
+        pass
+
     result = asyncio.run(
         run_benchmark(
             database=args.database,
             seed_labels_path=args.seed_labels,
             pilot_labels_path=args.pilot_labels,
             allow_hf_online=args.allow_hf_online,
+            ignore_dirty_relpaths=ignore_rel,
         )
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
