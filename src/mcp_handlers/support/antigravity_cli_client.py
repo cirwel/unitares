@@ -52,6 +52,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -463,76 +464,120 @@ def stream_guarded(
     lock_timeout_s: float = STREAM_LOCK_WAIT_CAP_S,
     error_prefix: str = "antigravity",
 ) -> int:
-    """Stream an isolated ``agy`` invocation onto ``sys.stdout`` with startup
-    keyring-auth serialization and fast abort on silent-auth failure."""
+    """Stream an isolated ``agy`` invocation onto ``sys.stdout`` and ``err``.
+
+    Keeps the child in the caller's process group so an outer orchestrator's
+    process-group kill reaches ``agy``, streams ``stderr`` live to ``err`` so
+    mid-run kills never lose diagnostics, serializes startup keyring auth, and
+    aborts immediately on silent-auth failure.
+    """
     home = env.get("HOME") or ""
     use_auth_guard = fcntl is not None and bool(home)
     lock_fd: int | None = None
-    with tempfile.TemporaryFile(mode="w+b") as err_fh:
-        try:
-            sys.stdout.flush()
-            if use_auth_guard:
-                try:
-                    lock_fd, _ = _open_auth_lock(lock_timeout_s)
-                except _AuthLockTimeoutError:
-                    err.write(f"{error_prefix}: timed out waiting for Antigravity keyring auth lock\n")
-                    err.flush()
-                    return 1
-            prior_offsets = _cli_log_offsets(home) if use_auth_guard else {}
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        sys.stdout.flush()
+        if use_auth_guard:
             try:
-                proc = subprocess.Popen(
-                    cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                    stderr=err_fh, start_new_session=True,
-                )
-            except OSError as exc:
-                err.write(f"{error_prefix}: CLI spawn failed: {type(exc).__name__}\n")
-                err.flush()
-                return spawn_error_code
-            auth_failed = False
-            if use_auth_guard:
-                err_fd = err_fh.fileno()
-                if proc.poll() is not None:
-                    auth_failed = _inspect_startup_auth(
-                        home, prior_offsets, _read_fd_tail(err_fd)) == "failed"
-                else:
-                    started = time.monotonic()
-                    while True:
-                        state = _inspect_startup_auth(
-                            home, prior_offsets, _read_fd_tail(err_fd))
-                        if state == "failed":
-                            auth_failed = True
-                            _kill_group(proc)
-                            break
-                        if state == "ok" or proc.poll() is not None:
-                            break
-                        elapsed = time.monotonic() - started
-                        if elapsed >= AUTH_LOCK_TIMEOUT_S:
-                            break
-                        time.sleep(min(AUTH_POLL_INTERVAL_S, AUTH_LOCK_TIMEOUT_S - elapsed))
-                fd, lock_fd = lock_fd, None
-                _release_auth_lock(fd)
-            if auth_failed:
-                err_fh.seek(0)
-                captured = err_fh.read().decode("utf-8", "replace")
-                if captured:
-                    err.write(captured if captured.endswith("\n") else f"{captured}\n")
-                err.write(f"{error_prefix}: {SILENT_AUTH_FAILED_ERROR}\n")
+                lock_fd, _ = _open_auth_lock(lock_timeout_s)
+            except _AuthLockTimeoutError:
+                err.write(f"{error_prefix}: timed out waiting for Antigravity keyring auth lock\n")
                 err.flush()
                 return 1
-            rc = proc.wait()
-            err_fh.seek(0)
-            captured = err_fh.read().decode("utf-8", "replace")
-            if captured:
-                err.write(captured)
-                err.flush()
-            return rc
+        prior_offsets = _cli_log_offsets(home) if use_auth_guard else {}
+        try:
+            proc = subprocess.Popen(
+                cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
         except OSError as exc:
             err.write(f"{error_prefix}: CLI spawn failed: {type(exc).__name__}\n")
             err.flush()
             return spawn_error_code
-        finally:
+
+        startup_stderr: list[str] = []
+        stderr_lock = threading.Lock()
+        capturing_startup = True
+
+        def _tee_stderr() -> None:
+            assert proc is not None and proc.stderr is not None
+            fd_num = proc.stderr.fileno()
+            while True:
+                try:
+                    chunk = os.read(fd_num, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                text = chunk.decode("utf-8", "replace")
+                with stderr_lock:
+                    if capturing_startup and len(startup_stderr) < 64:
+                        startup_stderr.append(text)
+                try:
+                    err.write(text)
+                    err.flush()
+                except OSError:
+                    pass
+
+        tee = threading.Thread(target=_tee_stderr, daemon=True)
+        tee.start()
+
+        def _startup_err_snapshot() -> str:
+            with stderr_lock:
+                return "".join(startup_stderr)
+
+        auth_failed = False
+        if use_auth_guard:
+            if proc.poll() is not None:
+                tee.join(timeout=1.0)
+                auth_failed = _inspect_startup_auth(
+                    home, prior_offsets, _startup_err_snapshot()) == "failed"
+            else:
+                started = time.monotonic()
+                while True:
+                    state = _inspect_startup_auth(
+                        home, prior_offsets, _startup_err_snapshot())
+                    if state == "failed":
+                        auth_failed = True
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                        try:
+                            proc.wait(timeout=5)
+                        except Exception:  # noqa: BLE001 - best-effort reap
+                            pass
+                        break
+                    if state == "ok" or proc.poll() is not None:
+                        break
+                    elapsed = time.monotonic() - started
+                    if elapsed >= AUTH_LOCK_TIMEOUT_S:
+                        break
+                    time.sleep(min(AUTH_POLL_INTERVAL_S, AUTH_LOCK_TIMEOUT_S - elapsed))
+            with stderr_lock:
+                capturing_startup = False
             fd, lock_fd = lock_fd, None
             _release_auth_lock(fd)
+        if auth_failed:
+            tee.join(timeout=1.0)
+            err.write(f"{error_prefix}: {SILENT_AUTH_FAILED_ERROR}\n")
+            err.flush()
+            return 1
+        rc = proc.wait()
+        tee.join(timeout=2.0)
+        return rc
+    except OSError as exc:
+        err.write(f"{error_prefix}: CLI spawn failed: {type(exc).__name__}\n")
+        err.flush()
+        return spawn_error_code
+    finally:
+        fd, lock_fd = lock_fd, None
+        _release_auth_lock(fd)
+        if proc is not None and proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
 
 
 def _emit(result: dict[str, Any], stream: Any) -> int:

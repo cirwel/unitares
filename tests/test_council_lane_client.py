@@ -311,6 +311,54 @@ def test_agy_lane_aborts_under_1s_on_silent_auth_failure(
         assert "AGY_HEADLESS_BROWSER_BLOCKED" in err
 
 
+def test_agy_lane_keeps_caller_process_group_and_streams_stderr_live(
+    tmp_path, repos, capfd, confined, monkeypatch
+):
+    import threading
+
+    monkeypatch.setattr(agy_client, "_auth_lock_path", lambda: str(tmp_path / "auth.lock"))
+    live_cli = tmp_path / "agy-live"
+    live_cli.write_text(textwrap.dedent(f"""\
+        #!{sys.executable}
+        import json, os, pathlib, sys, time
+        log_dir = pathlib.Path(os.environ["HOME"]) / ".gemini" / "antigravity-cli" / "log"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "cli-turn.log").write_text("2026-12-06 INFO Print mode: silent auth succeeded\\n")
+        sys.stderr.write("LIVE_STDERR_MARKER\\n")
+        sys.stderr.flush()
+        time.sleep(0.35)
+        print(json.dumps({{"pgid": os.getpgrp(), "argv": sys.argv[1:]}}))
+    """))
+    live_cli.chmod(0o700)
+
+    seen_mid_run = {"live": False}
+
+    class LiveBuffer(io.StringIO):
+        def write(self, s: str) -> int:
+            res = super().write(s)
+            if "LIVE_STDERR_MARKER" in self.getvalue():
+                seen_mid_run["live"] = True
+            return res
+
+    buf = LiveBuffer()
+    code_holder: list[int] = []
+    env = _env("agy", str(live_cli), repos, COUNCIL_DIR="", COUNCIL_ROOTS="")
+
+    t = threading.Thread(target=lambda: code_holder.append(client.run(env, buf)))
+    t.start()
+    deadline = time.monotonic() + 0.25
+    while time.monotonic() < deadline and not seen_mid_run["live"]:
+        time.sleep(0.01)
+    saw_before_exit = seen_mid_run["live"] and t.is_alive()
+    t.join(timeout=5)
+
+    out = capfd.readouterr().out.strip()
+    payload = json.loads(out.splitlines()[-1])
+    assert code_holder == [0]
+    assert saw_before_exit, "stderr should stream live before child exits"
+    assert payload["pgid"] == os.getpgrp(), "child must remain in caller's process group"
+
+
 # --- common ----------------------------------------------------------------
 
 @pytest.mark.parametrize("environ, message, expected", [
