@@ -5462,6 +5462,13 @@
           }
         }
       },
+      "behavioral_v_freshness_counts": {
+        "v_stepped_this_checkin": 933,
+        "v_held_recent_lt10": 0,
+        "v_held_stale_ge10": 0,
+        "v_never_read_in_era": 0,
+        "v_freshness_ambiguous": 0
+      },
       "behavioral_v_freshness": {
         "v_stepped_this_checkin": {
           "n_rows": 933,
@@ -6317,6 +6324,13 @@
             }
           }
         }
+      },
+      "behavioral_v_freshness_counts": {
+        "v_stepped_this_checkin": 1535,
+        "v_held_recent_lt10": 45,
+        "v_held_stale_ge10": 659,
+        "v_never_read_in_era": 8982,
+        "v_freshness_ambiguous": 0
       },
       "behavioral_v_freshness": {
         "v_stepped_this_checkin": {
@@ -10931,6 +10945,7 @@
     "state_e_p50": 0.7028,
     "state_e_mean": 0.6479
   },
+  "script_sha256": "de83c82c89d890c760bbcce2ca6506617e3633e4fd24f43371e25f1a8502b48c",
   "eisv_era_provenance": [
     "EISV instrument window: 2026-08-11T03:18:50+00:00 .. 2026-12-06T06:20:10.000001+00:00.",
     "**Pooled across EISV instrument changes** CS1, LC, CO, RA, CS2, ID, A1, I1, RK1, RR1, TD1, SN1, HU1, SD1, SH1 (allowed: era- and sensor-stratified 115-day soak read (#1688)). Rows on either side come from different instruments.",

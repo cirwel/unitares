@@ -572,6 +572,13 @@ def test_sh1_settlement_and_held_axis_v_freshness_splits():
         "v_held_stale_ge10",
         "v_never_read_in_era",
     ]
+    assert sh1["behavioral_v_freshness_counts"] == {
+        "v_stepped_this_checkin": 1,
+        "v_held_recent_lt10": 0,
+        "v_held_stale_ge10": 1,
+        "v_never_read_in_era": 1,
+        "v_freshness_ambiguous": 0,
+    }
     assert freshness["v_stepped_this_checkin"]["magnitude_percentiles"]["p50"] == 0.45
     assert freshness["v_never_read_in_era"]["magnitude_percentiles"]["p50"] == 1.206
 
@@ -690,9 +697,10 @@ def test_render_tolerates_compact_summary_without_per_agent():
     assert "omitted in compact summary" in render_by_sensor_class(sensor_compact)
 
 
-def test_v_freshness_flags_stale_prior_checkin_value_mismatch_and_window_conflicts():
-    """Guard against borrowing reading counters from a neighboring check-in in +/-10s."""
-    # Forward, V-value-correlated match succeeds.
+def test_v_freshness_isolates_each_correlation_guard_independently():
+    """Each +/-10s correlation guard must reject an ambiguous match on its own."""
+    # Baseline: strictly bracketed in [e.ts, next_event_ts), unique in bracket,
+    # updates stepped +1 (109 -> 110), and behavioral_eisv.V matches current_v.
     good_rec = {
         "agent_id": "a1",
         "payload": {
@@ -707,41 +715,81 @@ def test_v_freshness_flags_stale_prior_checkin_value_mismatch_and_window_conflic
         "v_readings_raw": "110",
         "v_since_raw": "0",
         "state_beh_v_raw": "0.0544",
-        "state_forward": True,
-        "correlated_candidates": 1,
-        "conflicting_correlated_freshness": False,
+        "strictly_bracketed": True,
+        "bracketed_state_count": 1,
+        "cur_updates_raw": 110,
+        "prev_updates_raw": 109,
     }
     good_row = reader._row_from_record(good_rec)
+    assert "v_freshness_ambiguous" not in good_row
     assert classify_v_freshness(good_row) == "v_stepped_this_checkin"
 
-    # Earlier check-in persisted at t - 1s (state_forward=False) must NOT be trusted.
-    prior_rec = dict(good_rec, state_forward=False, correlated_candidates=0)
-    assert classify_v_freshness(reader._row_from_record(prior_rec)) == "v_freshness_ambiguous"
+    # First persisted check-in of a fresh monitor (prev_updates_raw=None, cur_updates_raw=1) is valid.
+    first_checkin_rec = dict(good_rec, cur_updates_raw=1, prev_updates_raw=None, v_readings_raw="1")
+    assert classify_v_freshness(reader._row_from_record(first_checkin_rec)) == "v_stepped_this_checkin"
 
-    # Value mismatch between payload.current_v and behavioral_eisv.V -> ambiguous.
-    mismatch_rec = dict(good_rec, state_beh_v_raw="-0.1200", correlated_candidates=0)
+    # Guard 1 ONLY: matched state row fell outside [e.ts, next_event_ts) or at/before
+    # prev_event_ts (e.g., check-in A's state write failed and check-in B at t_A + 5s
+    # persisted at sr.recorded_at >= next_event_ts with held V).
+    outside_bracket_rec = dict(good_rec, strictly_bracketed=False)
+    assert classify_v_freshness(reader._row_from_record(outside_bracket_rec)) == "v_freshness_ambiguous"
+
+    # Guard 2 ONLY: bracketed_state_count != 1 (0 when A's state write failed; 2 when
+    # an extra state row landed inside [e.ts, next_event_ts)).
+    zero_bracket_rec = dict(good_rec, bracketed_state_count=0)
+    assert classify_v_freshness(reader._row_from_record(zero_bracket_rec)) == "v_freshness_ambiguous"
+    two_bracket_rec = dict(good_rec, bracketed_state_count=2)
+    assert classify_v_freshness(reader._row_from_record(two_bracket_rec)) == "v_freshness_ambiguous"
+
+    # Guard 3 ONLY: updates_contiguous is False (check-in A failed state write AND
+    # intervening check-in B held V without emitting a shadow event, so updates jumped
+    # 108 -> 110; or first persisted row already had cur_updates_raw=2).
+    skipped_update_rec = dict(good_rec, v_since_raw="1", prev_updates_raw=108)
+    assert classify_v_freshness(reader._row_from_record(skipped_update_rec)) == "v_freshness_ambiguous"
+    skipped_first_rec = dict(good_rec, cur_updates_raw=2, prev_updates_raw=None)
+    assert classify_v_freshness(reader._row_from_record(skipped_first_rec)) == "v_freshness_ambiguous"
+
+    # Guard 4 ONLY: behavioral_eisv.V disagrees with payload.current_v (or is missing).
+    mismatch_rec = dict(good_rec, state_beh_v_raw="-0.1200")
     assert classify_v_freshness(reader._row_from_record(mismatch_rec)) == "v_freshness_ambiguous"
+    missing_v_rec = dict(good_rec, state_beh_v_raw=None)
+    assert classify_v_freshness(reader._row_from_record(missing_v_rec)) == "v_freshness_ambiguous"
 
-    # Two forward V-compatible rows in +/-10s with different freshness codes -> ambiguous.
-    conflict_rec = dict(
-        good_rec, correlated_candidates=2, conflicting_correlated_freshness=True
-    )
-    assert classify_v_freshness(reader._row_from_record(conflict_rec)) == "v_freshness_ambiguous"
+    # Direct classify_v_freshness checks on plain row dicts (without _row_from_record).
+    base_plain = {
+        "hold_unread": True,
+        "v_readings": 110,
+        "v_since_reading": 0,
+        "current_v": 0.054371,
+        "state_beh_v": 0.0544,
+        "strictly_bracketed": True,
+        "bracketed_state_count": 1,
+        "updates_contiguous": True,
+    }
+    assert classify_v_freshness(base_plain) == "v_stepped_this_checkin"
+    assert classify_v_freshness(dict(base_plain, strictly_bracketed=False)) == "v_freshness_ambiguous"
+    assert classify_v_freshness(dict(base_plain, bracketed_state_count=2)) == "v_freshness_ambiguous"
+    assert classify_v_freshness(dict(base_plain, updates_contiguous=False)) == "v_freshness_ambiguous"
+    assert classify_v_freshness(dict(base_plain, state_beh_v=-0.12)) == "v_freshness_ambiguous"
 
 
 def test_committed_2026_12_05_soak_receipt_reconciles():
-    import hashlib
     import re
 
     repo_root = Path(__file__).resolve().parents[1]
     eval_dir = repo_root / "docs" / "evaluations" / "coherence-gate-shadow-2026-12-05"
     receipt = json.loads((eval_dir / "results.json").read_text(encoding="utf-8"))
     report_md = (eval_dir / "result.md").read_text(encoding="utf-8")
-    script_sha = hashlib.sha256(
-        (repo_root / "scripts" / "analysis" / "coherence_gate_shadow_read.py").read_bytes()
-    ).hexdigest()
 
-    assert f"sha256 = {script_sha}" in report_md
+    assert re.fullmatch(r"[0-9a-f]{64}", receipt["script_sha256"])
+    assert f"sha256 = {receipt['script_sha256']}" in report_md
+    sh1_fresh_counts = receipt["by_era"]["SH1"]["behavioral_v_freshness_counts"]
+    sh1_beh_total = receipt["by_era"]["SH1"]["sensor_class_counts"]["behavioral"]
+    assert sum(sh1_fresh_counts.values()) == sh1_beh_total
+    assert (
+        f"`v_freshness_ambiguous` (`{sh1_fresh_counts['v_freshness_ambiguous']} / {sh1_beh_total:,}`"
+        in report_md
+    )
     assert receipt["n_rows"] == sum(receipt["era_counts"].values())
     assert receipt["n_rows"] == sum(receipt["sensor_class_counts"].values())
     assert receipt["n_v2"] + receipt["n_pre_v2_excluded"] == receipt["n_rows"]

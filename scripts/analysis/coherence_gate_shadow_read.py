@@ -80,6 +80,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -147,11 +148,27 @@ V_STATE_MATCH_TOL = 0.00015
 
 # Note: E is read from sr.state_json->>'E' (never sr.entropy, which stores S).
 # Shadow evaluation runs in governance_monitor.process_update before
-# record_agent_state persists core.agent_state, so candidate state rows are
-# ranked by V value agreement first, forward persistence (recorded_at >= e.ts -
-# 50ms) second, and nearest |dt| third; conflicting freshness buckets within
-# the +/-10s window are flagged explicitly rather than guessed.
+# record_agent_state persists core.agent_state, so a check-in's own state row
+# must lie strictly inside [e.ts, next_event_ts) and strictly after
+# prev_event_ts (`strictly_bracketed`), be the unique state row in that bracket
+# (`bracketed_state_count == 1`), agree with payload.current_v within rounding
+# tolerance, and step behavioral_eisv.updates by +1 from the prior persisted
+# state row (`updates_contiguous`, catching even an unlogged intervening check-in
+# after a failed state write). Any row failing those checks is isolated in
+# `v_freshness_ambiguous` rather than borrowing a neighbor's reading counters.
 FETCH_QUERY = f"""
+    WITH ev AS (
+      SELECT
+        e.agent_id,
+        e.ts,
+        e.payload,
+        LAG(e.ts) OVER (PARTITION BY e.agent_id ORDER BY e.ts) AS prev_event_ts,
+        LEAD(e.ts) OVER (PARTITION BY e.agent_id ORDER BY e.ts) AS next_event_ts
+      FROM audit.events e
+      WHERE e.event_type = 'coherence_gate_shadow'
+        AND e.ts >= $1::timestamptz - interval '{int(JOIN_SLACK.total_seconds())} seconds'
+        AND e.ts < $2::timestamptz + interval '{int(JOIN_SLACK.total_seconds())} seconds'
+    )
     SELECT
       e.agent_id,
       e.ts,
@@ -165,14 +182,16 @@ FETCH_QUERY = f"""
       st.v_readings_raw,
       st.v_since_raw,
       st.state_beh_v_raw,
-      st.state_forward,
-      st.correlated_candidates,
-      st.conflicting_correlated_freshness
-    FROM audit.events e
+      st.strictly_bracketed,
+      st.bracketed_state_count,
+      st.cur_updates_raw,
+      prev_st.prev_updates_raw
+    FROM ev e
     LEFT JOIN core.identities ident ON ident.agent_id = e.agent_id
     LEFT JOIN LATERAL (
       SELECT
         true AS matched_state,
+        ranked.recorded_at,
         ranked.sensor_class,
         ranked.eisv_instrument,
         ranked.state_e_raw,
@@ -180,22 +199,12 @@ FETCH_QUERY = f"""
         ranked.v_readings_raw,
         ranked.v_since_raw,
         ranked.state_beh_v_raw,
-        ranked.state_forward,
-        count(*) FILTER (
-          WHERE ranked.state_forward AND ranked.v_mismatch_rank = 0
-        ) OVER () AS correlated_candidates,
-        COALESCE(
-          min(ranked.freshness_code) FILTER (
-            WHERE ranked.state_forward AND ranked.v_mismatch_rank = 0
-          ) OVER ()
-          <>
-          max(ranked.freshness_code) FILTER (
-            WHERE ranked.state_forward AND ranked.v_mismatch_rank = 0
-          ) OVER (),
-          false
-        ) AS conflicting_correlated_freshness
+        ranked.strictly_bracketed,
+        ranked.cur_updates_raw,
+        count(*) FILTER (WHERE ranked.strictly_bracketed) OVER () AS bracketed_state_count
       FROM (
         SELECT
+          sr.recorded_at,
           COALESCE(NULLIF(sr.state_json->>'sensor_eisv_source', ''), '{UNRECORDED}') AS sensor_class,
           sr.state_json->'eisv_instrument' AS eisv_instrument,
           sr.state_json->>'E' AS state_e_raw,
@@ -203,7 +212,16 @@ FETCH_QUERY = f"""
           sr.state_json->'behavioral_eisv'->'readings'->>'V' AS v_readings_raw,
           sr.state_json->'behavioral_eisv'->'since_reading'->>'V' AS v_since_raw,
           sr.state_json->'behavioral_eisv'->>'V' AS state_beh_v_raw,
-          (sr.recorded_at >= e.ts - interval '50 milliseconds') AS state_forward,
+          CASE
+            WHEN jsonb_typeof(sr.state_json->'behavioral_eisv'->'updates') = 'number'
+            THEN (sr.state_json->'behavioral_eisv'->>'updates')::bigint
+            ELSE NULL
+          END AS cur_updates_raw,
+          (
+            sr.recorded_at >= e.ts
+            AND (e.prev_event_ts IS NULL OR sr.recorded_at > e.prev_event_ts)
+            AND (e.next_event_ts IS NULL OR sr.recorded_at < e.next_event_ts)
+          ) AS strictly_bracketed,
           CASE
             WHEN jsonb_typeof(sr.state_json->'behavioral_eisv'->'V') = 'number'
              AND jsonb_typeof(e.payload->'current_v') = 'number'
@@ -214,34 +232,7 @@ FETCH_QUERY = f"""
             THEN 0
             ELSE 1
           END AS v_mismatch_rank,
-          abs(extract(epoch from sr.recorded_at - e.ts)) AS abs_dt,
-          CASE
-            WHEN jsonb_typeof(sr.state_json->'behavioral_eisv'->'readings'->'V') <> 'number'
-             AND jsonb_typeof(sr.state_json->'behavioral_eisv'->'since_reading'->'V') <> 'number'
-            THEN 'none'
-            WHEN COALESCE(
-                   CASE WHEN jsonb_typeof(sr.state_json->'behavioral_eisv'->'readings'->'V') = 'number'
-                        THEN (sr.state_json->'behavioral_eisv'->'readings'->>'V')::bigint
-                        ELSE 0 END,
-                   0
-                 ) <= 0
-            THEN 'never'
-            WHEN COALESCE(
-                   CASE WHEN jsonb_typeof(sr.state_json->'behavioral_eisv'->'since_reading'->'V') = 'number'
-                        THEN (sr.state_json->'behavioral_eisv'->'since_reading'->>'V')::bigint
-                        ELSE 0 END,
-                   0
-                 ) <= 0
-            THEN 'stepped'
-            WHEN COALESCE(
-                   CASE WHEN jsonb_typeof(sr.state_json->'behavioral_eisv'->'since_reading'->'V') = 'number'
-                        THEN (sr.state_json->'behavioral_eisv'->'since_reading'->>'V')::bigint
-                        ELSE 0 END,
-                   0
-                 ) < {STALE_AFTER_UPDATES}
-            THEN 'held_lt10'
-            ELSE 'held_ge10'
-          END AS freshness_code
+          abs(extract(epoch from sr.recorded_at - e.ts)) AS abs_dt
         FROM core.agent_state sr
         WHERE sr.identity_id = ident.identity_id
           AND sr.recorded_at >= GREATEST(
@@ -252,13 +243,27 @@ FETCH_QUERY = f"""
           AND sr.recorded_at < $4::timestamptz
       ) ranked
       ORDER BY
+        CASE WHEN ranked.strictly_bracketed THEN 0 ELSE 1 END ASC,
         ranked.v_mismatch_rank ASC,
-        CASE WHEN ranked.state_forward THEN 0 ELSE 1 END ASC,
         ranked.abs_dt ASC
       LIMIT 1
     ) st ON true
-    WHERE e.event_type = 'coherence_gate_shadow'
-      AND e.ts >= $1::timestamptz AND e.ts < $2::timestamptz
+    LEFT JOIN LATERAL (
+      SELECT
+        CASE
+          WHEN jsonb_typeof(srp.state_json->'behavioral_eisv'->'updates') = 'number'
+          THEN (srp.state_json->'behavioral_eisv'->>'updates')::bigint
+          ELSE NULL
+        END AS prev_updates_raw
+      FROM core.agent_state srp
+      WHERE st.matched_state IS TRUE
+        AND st.cur_updates_raw IS NOT NULL
+        AND srp.identity_id = ident.identity_id
+        AND srp.recorded_at < st.recorded_at
+      ORDER BY srp.recorded_at DESC
+      LIMIT 1
+    ) prev_st ON true
+    WHERE e.ts >= $1::timestamptz AND e.ts < $2::timestamptz
       AND ($5::text IS NULL OR st.eisv_instrument->>'era' = $5::text)
     ORDER BY e.ts
 """
@@ -287,6 +292,11 @@ class EraWindow:
 # ---------------------------------------------------------------------------
 # Parsing & classification helpers
 # ---------------------------------------------------------------------------
+
+
+def script_sha256() -> str:
+    """SHA-256 hex digest of this analysis script for receipt provenance."""
+    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 
 def _parse_iso_utc(raw: str) -> datetime:
@@ -447,10 +457,13 @@ def classify_v_freshness(row: Mapping[str, Any]) -> Optional[str]:
     """Classify whether `V` stepped on this check-in or was held under `hold_unread`.
 
     Returns `"v_freshness_ambiguous"` when the matched `core.agent_state` row
-    cannot be uniquely correlated to this shadow event (e.g. only an earlier
-    check-in's state row existed at `< e.ts - 50ms`, `behavioral_eisv.V`
-    disagreed with `payload.current_v` beyond rounding tolerance, or multiple
-    state rows in the +/-10s join window carried conflicting freshness states).
+    cannot be uniquely correlated to this shadow event: it fell outside
+    `[e.ts, next_event_ts)` or at/before `prev_event_ts` (`strictly_bracketed`
+    is False), the bracket did not hold a unique state row
+    (`bracketed_state_count != 1`), `behavioral_eisv.updates` did not step by
+    `+1` from the prior state row (`updates_contiguous` is False, e.g. after a
+    failed state write followed by an unlogged check-in), or `behavioral_eisv.V`
+    disagreed with `payload.current_v` beyond rounding tolerance.
     """
     v_readings = _int_or_none(row.get("v_readings"))
     v_since = _int_or_none(row.get("v_since_reading"))
@@ -464,7 +477,14 @@ def classify_v_freshness(row: Mapping[str, Any]) -> Optional[str]:
         return None
     if _bool_or_none(row.get("v_freshness_ambiguous")) is True:
         return "v_freshness_ambiguous"
+    if _bool_or_none(row.get("strictly_bracketed")) is False:
+        return "v_freshness_ambiguous"
     if _bool_or_none(row.get("state_forward")) is False:
+        return "v_freshness_ambiguous"
+    bracketed_count = _int_or_none(row.get("bracketed_state_count"))
+    if bracketed_count is not None and bracketed_count != 1:
+        return "v_freshness_ambiguous"
+    if _bool_or_none(row.get("updates_contiguous")) is False:
         return "v_freshness_ambiguous"
     cur_v = _float_or_none(row.get("current_v"))
     state_beh_v = _float_or_none(row.get("state_beh_v"))
@@ -948,6 +968,12 @@ def summarize_by_era_and_sensor(
             ordered_fresh = [
                 k for k in V_FRESHNESS_ORDER if k in freshness_groups
             ] + sorted(k for k in freshness_groups if k not in V_FRESHNESS_ORDER)
+            count_keys = list(V_FRESHNESS_ORDER) + sorted(
+                k for k in freshness_groups if k not in V_FRESHNESS_ORDER
+            )
+            era_entry["behavioral_v_freshness_counts"] = {
+                k: len(freshness_groups.get(k, ())) for k in count_keys
+            }
             era_entry["behavioral_v_freshness"] = {
                 k: summarize(freshness_groups[k], include_per_agent=False)
                 for k in ordered_fresh
@@ -1525,11 +1551,29 @@ def _row_from_record(
     state_beh_v = _float_or_none(record.get("state_beh_v_raw"))
     if state_beh_v is not None:
         row["state_beh_v"] = state_beh_v
+    strictly_bracketed = _bool_or_none(record.get("strictly_bracketed"))
+    if strictly_bracketed is not None:
+        row["strictly_bracketed"] = strictly_bracketed
     state_forward = _bool_or_none(record.get("state_forward"))
     if state_forward is not None:
         row["state_forward"] = state_forward
-    correlated = _int_or_none(record.get("correlated_candidates"))
-    conflicting = _bool_or_none(record.get("conflicting_correlated_freshness"))
+    bracketed_count = _int_or_none(record.get("bracketed_state_count"))
+    if bracketed_count is not None:
+        row["bracketed_state_count"] = bracketed_count
+    cur_updates = _int_or_none(record.get("cur_updates_raw"))
+    prev_updates = _int_or_none(record.get("prev_updates_raw"))
+    if record.get("updates_contiguous") is not None:
+        updates_contiguous = _bool_or_none(record.get("updates_contiguous"))
+    elif cur_updates is not None:
+        updates_contiguous = (
+            (cur_updates == 1)
+            if prev_updates is None
+            else (cur_updates - prev_updates == 1)
+        )
+    else:
+        updates_contiguous = None
+    if updates_contiguous is not None:
+        row["updates_contiguous"] = updates_contiguous
     cur_v = _float_or_none(row.get("current_v"))
     if matched_state and (
         v_readings is not None or v_since is not None or hold_unread
@@ -1542,10 +1586,11 @@ def _row_from_record(
             )
         )
         if (
-            state_forward is False
+            strictly_bracketed is False
+            or state_forward is False
             or v_mismatch
-            or (correlated is not None and correlated == 0)
-            or conflicting is True
+            or (bracketed_count is not None and bracketed_count != 1)
+            or updates_contiguous is False
         ):
             row["v_freshness_ambiguous"] = True
     return row
@@ -1776,6 +1821,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
 
     report = summarize_by_era_and_sensor(rows)
+    report["script_sha256"] = script_sha256()
     report["eisv_era_provenance"] = era_lines
     if window_meta is not None:
         report["window"] = window_meta
