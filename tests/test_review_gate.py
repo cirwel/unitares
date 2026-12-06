@@ -1521,30 +1521,27 @@ def test_commit_author_families_reads_only_attribution_on_the_pr(repo):
     assert rg.commit_author_families("master", "HEAD") == {"anthropic", "google"}
 
 
-def test_a_commit_coauthor_cannot_establish_unknown_pr_authorship():
-    assert rg.pr_author_families({"headRefName": "topic/fix"}, {"anthropic"}) == set()
+def test_local_authors_follow_live_base_and_fetch_missing_head(repo, tmp_path, monkeypatch):
+    original_base = _git(repo, "rev-parse", "master")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "Shared change [model:gpt-6-astra]")
+    shared = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "PR change", "-m",
+         "Co-Authored-By: Claude <noreply@anthropic.com>")
+    head = _git(repo, "rev-parse", "HEAD")
+    checkout = tmp_path / "review"
+    _git(repo, "clone", "-q", "--no-local", "--single-branch", "-b", "master", str(repo), str(checkout))
+    monkeypatch.chdir(checkout)
+    info = {"body": _signed("gemini-4-carbon-high"), "base": {"ref": "master", "sha": original_base},
+            "head": {"ref": "topic/fix", "sha": head}}
+    monkeypatch.setattr(rg, "gh_json", lambda *args: info)
 
-
-def test_local_author_lookup_fetches_missing_pr_objects(monkeypatch):
-    base, head = "b" * 40, "a" * 40
-    monkeypatch.setattr(rg, "gh_json", lambda *args: {
-        "body": _signed("gemini-4-carbon-high"), "base": {"sha": base}, "head": {"sha": head},
-    })
-    fetched = []
-
-    def git(*args):
-        if args[0] == "rev-list":
-            raise SystemExit("missing base commit")
-        if args[0] == "fetch":
-            fetched.append(args)
-        if args[0] == "-c":
-            assert args[-2] == f"{base}..{head}"
-            return "Fix fixture\0t@example.invalid\0Claude <noreply@anthropic.com>\0"
-        return ""
-
-    monkeypatch.setattr(rg, "git", git)
+    assert rg.pr_authors_or_unknown("o/r", 1) == {"google", "openai", "anthropic"}
+    _git(repo, "branch", "-f", "master", shared)
     assert rg.pr_authors_or_unknown("o/r", 1) == {"google", "anthropic"}
-    assert fetched == [("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", base, head)]
+
+    info["body"] = ""
+    assert rg.pr_authors_or_unknown("o/r", 1, require_complete=False) == {"anthropic"}
+    assert rg.pr_authors_or_unknown("o/r", 1) == set()
 
 
 def test_sweep_routes_a_claude_pr_from_agy_away_from_claude(monkeypatch, tmp_path):
@@ -1553,9 +1550,9 @@ def test_sweep_routes_a_claude_pr_from_agy_away_from_claude(monkeypatch, tmp_pat
     assert len(calls) == 1 and calls[0][1]["env"]["UNITARES_REVIEWER"] == "codex"
 
 
-def test_sweep_excludes_a_commit_coauthor_without_a_pr_signature(monkeypatch, tmp_path):
-    calls = _author_sweep(monkeypatch, tmp_path, "gemini/fix", ["claude", "codex", "antigravity"],
-                          body=_signed("gemini-4-carbon-high"),
+@pytest.mark.parametrize("branch,body", [("topic/fix", ""), ("gemini/fix", _signed("gemini-4-carbon-high"))])
+def test_sweep_excludes_a_commit_coauthor(monkeypatch, tmp_path, branch, body):
+    calls = _author_sweep(monkeypatch, tmp_path, branch, ["claude", "codex", "antigravity"], body=body,
                           commit_log="Fix fixture\0t@example.invalid\0Claude <noreply@anthropic.com>\0")
     assert len(calls) == 1 and calls[0][1]["env"]["UNITARES_REVIEWER"] == "codex"
 
@@ -4861,7 +4858,7 @@ def test_local_review_accepts_the_same_waiver_ci_does(monkeypatch, capsys):
     comments = [_comment(_full_clean(key)), _waiver(key)]
     monkeypatch.setattr(rg, "pr_comments", lambda *a: comments)
     monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview([]))
-    monkeypatch.setattr(rg, "gh_json", lambda *a: {"body": _SIGNED_BODY, "head": {"ref": "b", "sha": "h"}, "base": {"sha": "base"}})
+    monkeypatch.setattr(rg, "gh_json", lambda *a: {"body": _SIGNED_BODY, "head": {"ref": "b", "sha": "h"}, "base": {"ref": "master", "sha": "base"}})
     monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     args = SimpleNamespace(base="origin/master", branch="b")
     assert rg.second_family_pass(args, "o/r", 1, key, "h", 0) == 0
@@ -4877,7 +4874,7 @@ def test_the_workflow_wakes_on_a_waiver_comment():
 
 def test_a_multiline_reason_is_posted_as_one_line_that_ci_accepts(monkeypatch):
     monkeypatch.setattr(rg, "gh_json", lambda *a: {"type": "User", "body": _SIGNED_BODY,
-                                                    "head": {"ref": "b", "sha": "h"}, "base": {"sha": "base"}})
+                                                    "head": {"ref": "b", "sha": "h"}, "base": {"ref": "master", "sha": "base"}})
     posted = []
     monkeypatch.setattr(rg, "_resolve", lambda a: (1, "o/r", "c" * 64, "b"))
     monkeypatch.setattr(rg, "git", lambda *a, **k: "HEAD" if "rev-parse" in a else "")
@@ -6750,7 +6747,7 @@ def test_the_held_message_names_the_facts_and_the_route_but_no_command():
 def test_waive_records_the_allowance_and_authors_and_refuses_an_allowance_below_the_change(monkeypatch):
     key = "c" * 64
     monkeypatch.setattr(rg, "gh_json", lambda *a: {"type": "User", "body": _SIGNED_BODY.replace(
-        "claude-opus-5-5", "gpt-6"), "head": {"ref": "b", "sha": "h"}, "base": {"sha": "base"}})
+        "claude-opus-5-5", "gpt-6"), "head": {"ref": "b", "sha": "h"}, "base": {"ref": "master", "sha": "base"}})
     posted = []
     monkeypatch.setattr(rg, "_resolve", lambda a: (1, "o/r", key, "b"))
     monkeypatch.setattr(rg, "git", lambda *a, **k: "HEAD" if "rev-parse" in a else "")
@@ -6895,6 +6892,8 @@ def test_ci_fails_closed_on_unsigned_pr_and_excludes_author_family_reviews(monke
     gemini = _signed("gemini-4-carbon-high")
     assert run_ci(gemini, both)[3] == "success"
     claude_coauthor = "Fix fixture\0t@example.invalid\0Claude Opus 5.5 <noreply@anthropic.com>\0"
+    unsigned = run_ci("", both, commit_log=claude_coauthor)
+    assert unsigned[3] == "action_required" and "authors: unknown" in unsigned[4]
     with_commit_author = run_ci(gemini, both, commit_log=claude_coauthor)
     assert with_commit_author[3] == "action_required"
     assert "have: openai; authors: anthropic, google" in with_commit_author[4]

@@ -1090,7 +1090,12 @@ def test_same_family_join_matches_native_and_capped_records_without_rerunning(re
     assert race_out == [1]
 
 
-def test_second_family_runs_over_open_findings_without_hiding_them_and_labels_skips(repo, monkeypatch, capsys):
+@pytest.mark.parametrize("branch,body", [
+    ("claude/fix", ""),
+    ("gemini/fix", "Model: claude-opus-5-5\nUNITARES agent: 9203c516-50c5-4ce1-aec5-765a030f0fda"),
+])
+def test_second_family_runs_over_open_findings_without_hiding_them_and_labels_skips(
+        repo, monkeypatch, capsys, branch, body):
     head = _git(repo, "rev-parse", "HEAD")
     base = _git(repo, "rev-parse", "master")
     key = rg.diff_key(base, head)
@@ -1105,10 +1110,14 @@ def test_second_family_runs_over_open_findings_without_hiding_them_and_labels_sk
         ),
     ]
 
-    monkeypatch.setattr(rg, "_resolve", lambda a: (60, "o/r", key, "claude/sync-state-receipt-mode"))
+    monkeypatch.setattr(rg, "_resolve", lambda a: (60, "o/r", key, branch))
     monkeypatch.setattr(rg, "changed_paths", lambda *a: ["a.txt"])
     monkeypatch.setattr(rg, "base_policy_paths", lambda *a: [])
-    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: set())
+    # This local repo has no origin. Ordinary review still knows the signed
+    # author even when the branch prefix identifies a different family.
+    monkeypatch.setattr(rg, "gh_json", lambda *a: {
+        "body": body, "head": {"sha": head, "ref": branch}, "base": {"ref": "master", "sha": base},
+    })
     monkeypatch.setattr(rg, "pr_comments", lambda *a: list(comments))
 
     ran: list[str] = []
@@ -1145,7 +1154,7 @@ def test_second_family_runs_over_open_findings_without_hiding_them_and_labels_sk
         assert "NOT RUN: --reviewer codex skipped" in out_same
         assert "unresolved findings must be fixed or disposed" in out_same
 
-    # 2) PR author family (claude -> anthropic from branch prefix) is skipped with explicit NOT RUN banner.
+    # 2) PR author family (Anthropic) is skipped with explicit NOT RUN banner.
     rc_author = rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=False, full=False, reviewer="claude"))
     out_author = capsys.readouterr().out
     assert rc_author == 1
