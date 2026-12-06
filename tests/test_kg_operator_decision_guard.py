@@ -299,6 +299,7 @@ class TestInvalidOperatorDecisionTagHelper:
             'Operator selected the named option "Go".',
             'Operator selected the named option "S3".',
             'Operator selected the named option "C++".',
+            'Operator selected "Go" with "S3" for object storage.',
             'Operator chose "PostgreSQL" over SQLite.',
             'Selected: "PostgreSQL"',
             '- **Selected option:** "PostgreSQL"',

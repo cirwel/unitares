@@ -1,7 +1,7 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "knowledge-graph",
-  "verified_at": "2026-12-06T10:07:30Z",
+  "verified_at": "2026-12-06T10:11:45Z",
   "verified_date": "2026-12-06",
   "verifier": "antigravity (a1c6be72): re-verified knowledge-graph tagging, operator-decision vs agent-advisory provenance rules, and write bounds against handlers.py and validation_helpers.py",
   "source_digests": {
@@ -20,7 +20,7 @@
     "unitares/src/mcp_handlers/knowledge/read_metadata.py": "e2fbee168992c99e",
     "unitares/src/mcp_handlers/knowledge/search_helpers.py": "fe5acdc3ac07f35c",
     "unitares/src/mcp_handlers/knowledge/synthesis.py": "20e8291dd8791785",
-    "unitares/src/mcp_handlers/knowledge/validation_helpers.py": "458db750f24b38cd",
+    "unitares/src/mcp_handlers/knowledge/validation_helpers.py": "02432e22cd22ba30",
     "unitares/src/mcp_handlers/middleware/envelope_step.py#_MEMORY_SUGGESTION_LIMIT": "2dfb81538d8a6f3a",
     "unitares/src/mcp_handlers/middleware/envelope_step.py#_SEARCH_MORE_ROW_LIMIT": "e734715e4042bb2d",
     "unitares/src/mcp_handlers/middleware/envelope_step.py#_append_more_results": "3509d4f8937145c4",

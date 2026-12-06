@@ -240,6 +240,10 @@ _PROMPT_ANSWERED_WITH_QUOTE_TAIL_RE = re.compile(
     r"^\s*(?:with|by\s+(?:saying|replying))\s+[\"'“‘]",
     re.IGNORECASE,
 )
+_ANSWER_OR_REPLY_LEAD_RE = re.compile(
+    r"\b(?:answered|replied|responded)\b",
+    re.IGNORECASE,
+)
 _ANSWERED_LEAD_END_RE = re.compile(
     r"\banswered\s*:?\s*$",
     re.IGNORECASE,
@@ -564,9 +568,13 @@ def _invalid_operator_decision_tag(
             _ANSWERED_LEAD_END_RE.search(lead_in)
             and span.rstrip().endswith("?")
         )
+        answered_with_quote = bool(
+            _ANSWER_OR_REPLY_LEAD_RE.search(lead_in)
+            and _PROMPT_ANSWERED_WITH_QUOTE_TAIL_RE.search(tail)
+        )
         if (
             _NON_OPERATOR_QUOTE_LEAD_RE.search(lead_in)
-            or _PROMPT_ANSWERED_WITH_QUOTE_TAIL_RE.search(tail)
+            or answered_with_quote
             or answered_question
         ):
             continue
