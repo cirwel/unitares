@@ -46,7 +46,13 @@ It speaks MCP, the standard way AI tools connect to outside services, and plain 
 
 ## Install
 
-**Quick trial, one process, no separate database server** (needs Python 3.14 or newer): clone the repository, then run `pip install . && unitares-trial`. Trial data is kept in `~/.local/share/unitares/trial.sqlite3` (`--db PATH` changes it). The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows what agents send and get back.
+**Quick trial, one command, no separate database server.** With [uv](https://docs.astral.sh/uv/getting-started/installation/) installed (it fetches the right Python for you), add the trial server to your agent:
+
+- Claude Code: `claude mcp add unitares-trial -- uvx --from git+https://github.com/cirwel/unitares unitares-trial`
+- Codex: `codex mcp add unitares-trial -- uvx --from git+https://github.com/cirwel/unitares unitares-trial`
+- Any other MCP client: use `uvx --from git+https://github.com/cirwel/unitares unitares-trial` as a local (stdio) server command.
+
+The trial runs the current development version and keeps its data in `~/.local/share/unitares/trial.sqlite3` (`--db PATH` changes it). From a clone, `pip install . && unitares-trial` starts the same server. The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows what agents send and get back.
 
 **Full server with Docker** (needs Git, `curl`, and Docker Compose):
 
