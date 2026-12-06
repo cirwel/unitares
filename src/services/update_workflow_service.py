@@ -167,6 +167,12 @@ async def run_process_update_workflow(ctx, *, serializer=None) -> Sequence[TextC
             state_persistence=ctx.state_persistence,
             checkpoint=checkpoint_response(ctx),
         )
+        try:
+            from src.checkin_experiment import record_workflow_checkin_observation
+
+            record_workflow_checkin_observation(ctx, result)
+        except Exception as exp_err:
+            logger.debug(f"Check-in experiment observation skipped: {exp_err}")
         _tick("serialize")
         return result
     except CheckpointBoundaryStop as exc:

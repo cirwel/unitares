@@ -1,0 +1,1233 @@
+#!/usr/bin/env python3
+"""Live-session check-in experiment report (#3460 step 2, item 5).
+
+Computes per-variant metrics for one ``experiment_id`` without pooling across
+experiment stages:
+
+  * Exposed live sessions (including sessions with zero check-in calls), linked
+    across pre-onboard transport session headers and post-onboard identities.
+  * Within-session repeat rate (agent-authored check-ins only; hook/substrate
+    check-ins and idempotent checkpoint replays excluded and disclosed).
+  * Evidence-backed closure among due forecasts (cohort anchored on
+    ``due_at <= as_of`` to prevent right-censoring and early-closure bias;
+    self-graded ``claim_only`` / ``self_report_with_refs`` closures reported
+    separately and excluded from evidence-backed closure).
+  * Missed actionable advice:
+      1. ``unsurfaced_actionable_advice`` (computed actionable recommendation
+         omitted from the served reply),
+      2. ``missed_interventions`` (in-session post-advice escalation to pause
+         or corroborated bad outcome without an intervening verification,
+         review, or recovery call), and
+      3. ``unwarned_adverse_sessions`` (exposed sessions experiencing a
+         corroborated bad outcome with no prior actionable advice).
+  * Grounded records (corroborated non-auto outcomes, evidence-backed forecast
+    closures, and tool-evidenced check-ins) alongside KG write rates, for the
+    item 5 failure checks ("wording raises calls without raising grounded
+    records" and "removing default advice increases missed interventions").
+
+Statistical deciding thresholds and sample-size floors are operator-reserved
+(``AGENTS.md`` *Measurement authority*); ``arm_comparisons`` reports exact
+counts, medians, rates, and descriptive deltas only.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+from statistics import median
+import sys
+from typing import Any, Optional
+
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from src.checkin_experiment import (  # noqa: E402
+    CHECKIN_EVENT_TYPE,
+    DEFAULT_EXPERIMENT_ID,
+    EXPOSURE_EVENT_TYPE,
+    FORECAST_EVENT_TYPE,
+)
+
+EVIDENCE_BACKED_GRADES = frozenset(
+    {"tool_observed", "substrate_observed", "externally_verified"}
+)
+UNVERIFIED_CLOSURE_GRADES = frozenset({"claim_only", "self_report_with_refs"})
+AGENT_CHECKIN_EPISTEMIC_CLASSES = frozenset({"agent_report", "prediction"})
+
+NON_ADOPTER_SPAWN_REASONS = frozenset(
+    {
+        "dispatch_beam_harness",
+        "dispatch_beam_harness_wiring_test",
+        "dispatch_beam_codex_harness",
+        "dispatch_beam_agy_harness",
+        "operator_credential",
+        "dialectic_reviewer",
+        "burnin_probe",
+        "perf_profile_load",
+        "scheduled_kg_audit",
+        "orchestrated_thread_anchor",
+        "auto_onboard_no_session",
+        "compaction",
+        "rename_from_anon",
+    }
+)
+NON_ADOPTER_CAPABILITY_TAGS = frozenset(
+    {"persistent", "autonomous", "embodied", "protected"}
+)
+SCHEDULED_LABEL_PREFIXES = (
+    "canary_",
+    "operator_",
+    "memory-kg-sync",
+    "kg-gardener",
+    "kg-sweep",
+    "Hermes Agent",
+)
+AUTO_OUTCOME_SOURCES = frozenset({"auto_checkin", "trajectory_self_validation"})
+CONTROLLED_FIXTURE_FLAGS = frozenset(
+    {
+        "synthetic_calibration_fixture",
+        "do_not_use_for_live_validation",
+        "synthetic_negative_control",
+        "do_not_persist",
+        "calibration_excluded",
+    }
+)
+
+
+def normalize_utc_timestamp(value: Any, *, name: str) -> datetime:
+    """Parse an ISO-8601 string or aware ``datetime`` into UTC."""
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError(f"{name} must be an ISO-8601 timestamp") from exc
+    elif isinstance(value, datetime):
+        parsed = value
+    else:
+        raise ValueError(f"{name} must be a datetime or ISO-8601 string")
+    if parsed.tzinfo is None:
+        raise ValueError(f"{name} must include an explicit UTC offset")
+    return parsed.astimezone(timezone.utc)
+
+
+def _decode_json_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            loaded = json.loads(raw)
+            return dict(loaded) if isinstance(loaded, Mapping) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _decode_json_list(raw: Any) -> list[Any]:
+    if isinstance(raw, (list, tuple)):
+        return list(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            loaded = json.loads(raw)
+            return list(loaded) if isinstance(loaded, list) else []
+        except Exception:
+            return []
+    return []
+
+
+def _truthy_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "t", "yes", "y"}
+    return False
+
+
+def is_controlled_fixture_detail(detail: Mapping[str, Any]) -> bool:
+    """True when ``detail`` marks a synthetic/fixture outcome excluded from live reads.
+
+    Note: ``calibration_excluded`` is NOT checked blindly when its only reason
+    is ``scraped_confidence`` / ``shadow_write`` on an unbound row; however for
+    controlled fixtures we inspect explicit ``exclusion_reasons`` first so real
+    outcomes stamped for calibration-channel gating are not misread as fixtures
+    (the #3180 lesson in ``unitares-eisv-maths``).
+    """
+    reasons = detail.get("exclusion_reasons")
+    if isinstance(reasons, list):
+        if "controlled_fixture" in reasons:
+            return True
+        other_flags = CONTROLLED_FIXTURE_FLAGS - {"calibration_excluded"}
+        if any(_truthy_flag(detail.get(flag)) for flag in other_flags):
+            return True
+        return detail.get("prediction_binding") == "synthetic_negative_control"
+    if any(_truthy_flag(detail.get(flag)) for flag in CONTROLLED_FIXTURE_FLAGS):
+        return True
+    return detail.get("prediction_binding") == "synthetic_negative_control"
+
+
+def _rate(numerator: int, denominator: int) -> Optional[float]:
+    if denominator <= 0:
+        return None
+    return round(numerator / denominator, 4)
+
+
+def _delta(candidate: Optional[float], control: Optional[float]) -> Optional[float]:
+    if candidate is None or control is None:
+        return None
+    return round(candidate - control, 4)
+
+
+@dataclass
+class _CanonicalSession:
+    session_uid: str
+    first_exposed_at: datetime
+    variants_seen: set[str] = field(default_factory=set)
+    agent_ids: set[str] = field(default_factory=set)
+    session_refs: set[str] = field(default_factory=set)
+    transport_refs: set[str] = field(default_factory=set)
+    surfaces: set[str] = field(default_factory=set)
+
+
+def _classify_non_adopter_reason(
+    agent_ids: Iterable[str],
+    agents_by_id: Mapping[str, Mapping[str, Any]],
+    identities_by_agent: Mapping[str, Mapping[str, Any]],
+    resident_labels_lower: set[str],
+) -> Optional[str]:
+    for aid in sorted(agent_ids):
+        agent = agents_by_id.get(aid) or {}
+        spawn_reason = str(agent.get("spawn_reason") or "").strip()
+        if spawn_reason in NON_ADOPTER_SPAWN_REASONS:
+            return f"spawn_reason:{spawn_reason}"
+        label = str(agent.get("label") or "").strip()
+        if label:
+            if label.lower() in resident_labels_lower:
+                return "resident_roster"
+            for prefix in SCHEDULED_LABEL_PREFIXES:
+                if label.lower().startswith(prefix.lower()):
+                    return f"scheduled_label:{prefix}"
+        ident = identities_by_agent.get(aid) or {}
+        meta = _decode_json_dict(ident.get("metadata"))
+        tags = [str(t).strip().lower() for t in _decode_json_list(meta.get("tags")) if t]
+        for tag in tags:
+            if tag in NON_ADOPTER_CAPABILITY_TAGS or tag.startswith("cadence."):
+                return f"capability_tag:{tag}"
+    return None
+
+
+def _is_intervention_response_call(tool_row: Mapping[str, Any]) -> bool:
+    """True when ``tool_row`` is a verification, recovery, or review move after advice."""
+    if not tool_row.get("success", True):
+        return False
+    tool_name = str(tool_row.get("tool_name") or "")
+    payload = _decode_json_dict(tool_row.get("payload"))
+    canonical = str(payload.get("canonical_tool") or tool_name)
+    action = str(payload.get("action") or "").lower()
+    if tool_name == "check_working_state" or canonical == "self_recovery":
+        return True
+    if tool_name == "request_review":
+        return True
+    if canonical == "dialectic" and action in {"request", "thesis", "quick"}:
+        return True
+    return False
+
+
+def _is_kg_write_call(tool_row: Mapping[str, Any]) -> bool:
+    if not tool_row.get("success", True):
+        return False
+    tool_name = str(tool_row.get("tool_name") or "")
+    if tool_name in {"store_finding", "update_finding"}:
+        return True
+    payload = _decode_json_dict(tool_row.get("payload"))
+    canonical = str(payload.get("canonical_tool") or tool_name)
+    action = str(payload.get("action") or "").lower()
+    return canonical == "knowledge" and action in {"store", "update"}
+
+
+def compute_checkin_experiment_report(
+    *,
+    experiment_id: str,
+    window_start: datetime,
+    window_end: datetime,
+    as_of: datetime,
+    exposures: Sequence[Mapping[str, Any]],
+    checkins: Sequence[Mapping[str, Any]] = (),
+    forecasts: Sequence[Mapping[str, Any]] = (),
+    bindings: Sequence[Mapping[str, Any]] = (),
+    outcomes: Sequence[Mapping[str, Any]] = (),
+    tool_calls: Sequence[Mapping[str, Any]] = (),
+    agents_by_id: Mapping[str, Mapping[str, Any]] = (),
+    identities_by_agent: Mapping[str, Mapping[str, Any]] = (),
+    resident_labels: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Pure, deterministic evaluation of one check-in experiment window."""
+    if not experiment_id or not experiment_id.strip():
+        raise ValueError("experiment_id must be non-empty")
+    if window_start >= window_end:
+        raise ValueError("window_start must be earlier than window_end")
+    if as_of < window_end:
+        raise ValueError("as_of must be at or after window_end")
+
+    agents_map = dict(agents_by_id) if isinstance(agents_by_id, Mapping) else {}
+    identities_map = dict(identities_by_agent) if isinstance(identities_by_agent, Mapping) else {}
+    resident_lower = {str(lbl).strip().lower() for lbl in resident_labels if str(lbl).strip()}
+
+    # 1. Link exposure rows into canonical live sessions without transitive bridges:
+    #    - Concrete (agent_id, csid) pairs form distinct sessions (so two
+    #      start_session(force_new=true) runs over one persistent MCP transport or
+    #      one resumed agent_id across processes never collapse together).
+    #    - Partial rows (csid-only, agent-only, or pre-onboard transport-only)
+    #      fold into the matching concrete session when one exists, or stand
+    #      alone when the session ended before onboarding/calling.
+    sessions_by_root: dict[str, _CanonicalSession] = {}
+    csid_only_rows: list[tuple[datetime, str, Optional[str], str, str]] = []
+    agent_only_rows: list[tuple[datetime, str, Optional[str], str, str]] = []
+    transport_only_rows: list[tuple[datetime, str, str, str]] = []
+
+    def _touch_session(
+        uid: str,
+        ts: datetime,
+        *,
+        agent_id: Optional[str] = None,
+        csid: Optional[str] = None,
+        transport_ref: Optional[str] = None,
+        variant: str,
+        surface: str,
+    ) -> _CanonicalSession:
+        sess = sessions_by_root.get(uid)
+        if sess is None:
+            sess = _CanonicalSession(session_uid=uid, first_exposed_at=ts)
+            sessions_by_root[uid] = sess
+        elif ts < sess.first_exposed_at:
+            sess.first_exposed_at = ts
+        sess.variants_seen.add(variant)
+        if agent_id:
+            sess.agent_ids.add(agent_id)
+        if csid:
+            sess.session_refs.add(csid)
+        if transport_ref:
+            sess.transport_refs.add(transport_ref)
+        sess.surfaces.add(surface)
+        return sess
+
+    for idx, row in enumerate(exposures):
+        payload = _decode_json_dict(row.get("payload"))
+        if payload.get("experiment_id") != experiment_id:
+            continue
+        ts = normalize_utc_timestamp(row["ts"], name="exposure.ts")
+        agent_id = str(row["agent_id"]).strip() if row.get("agent_id") else None
+        session_ref = str(row["session_id"]).strip() if row.get("session_id") else None
+        is_transport_sid = bool(
+            session_ref and session_ref.startswith(("xsid:", "mcpsid:"))
+        )
+        csid = session_ref if (session_ref and not is_transport_sid) else None
+        transport_ref = (
+            str(payload["transport_session_ref"]).strip()
+            if payload.get("transport_session_ref")
+            else (session_ref if is_transport_sid else None)
+        )
+        variant = str(payload.get("variant") or "unknown").strip()
+        surface = str(payload.get("exposure_surface") or "unknown").strip()
+
+        if agent_id and csid:
+            _touch_session(
+                f"agent_csid:{agent_id}:{csid}",
+                ts,
+                agent_id=agent_id,
+                csid=csid,
+                transport_ref=transport_ref,
+                variant=variant,
+                surface=surface,
+            )
+        elif csid:
+            csid_only_rows.append((ts, csid, transport_ref, variant, surface))
+        elif agent_id:
+            agent_only_rows.append((ts, agent_id, transport_ref, variant, surface))
+        elif transport_ref:
+            transport_only_rows.append((ts, transport_ref, variant, surface))
+        else:
+            _touch_session(f"anon_row:{idx}", ts, variant=variant, surface=surface)
+
+    existing_for_csid: dict[str, list[_CanonicalSession]] = defaultdict(list)
+    for sess in sessions_by_root.values():
+        for sref in sess.session_refs:
+            existing_for_csid[sref].append(sess)
+    for sref in existing_for_csid:
+        existing_for_csid[sref].sort(key=lambda s: s.first_exposed_at)
+
+    for ts, csid, transport_ref, variant, surface in csid_only_rows:
+        candidates = existing_for_csid.get(csid)
+        if candidates:
+            target = candidates[0]
+            _touch_session(
+                target.session_uid,
+                ts,
+                csid=csid,
+                transport_ref=transport_ref,
+                variant=variant,
+                surface=surface,
+            )
+        else:
+            sess = _touch_session(
+                f"csid:{csid}",
+                ts,
+                csid=csid,
+                transport_ref=transport_ref,
+                variant=variant,
+                surface=surface,
+            )
+            if sess not in existing_for_csid[csid]:
+                existing_for_csid[csid].append(sess)
+
+    existing_for_agent: dict[str, list[_CanonicalSession]] = defaultdict(list)
+    for sess in sessions_by_root.values():
+        for aid in sess.agent_ids:
+            existing_for_agent[aid].append(sess)
+    for aid in existing_for_agent:
+        existing_for_agent[aid].sort(key=lambda s: s.first_exposed_at)
+
+    for ts, agent_id, transport_ref, variant, surface in agent_only_rows:
+        candidates = existing_for_agent.get(agent_id)
+        if candidates:
+            matching_t = (
+                [s for s in candidates if transport_ref in s.transport_refs]
+                if transport_ref
+                else []
+            )
+            pool = matching_t or candidates
+            prior = [s for s in pool if s.first_exposed_at <= ts]
+            target = prior[-1] if prior else pool[0]
+            _touch_session(
+                target.session_uid,
+                ts,
+                agent_id=agent_id,
+                transport_ref=transport_ref,
+                variant=variant,
+                surface=surface,
+            )
+        else:
+            sess = _touch_session(
+                f"agent_only:{agent_id}",
+                ts,
+                agent_id=agent_id,
+                transport_ref=transport_ref,
+                variant=variant,
+                surface=surface,
+            )
+            if sess not in existing_for_agent[agent_id]:
+                existing_for_agent[agent_id].append(sess)
+
+    existing_for_transport: dict[str, list[_CanonicalSession]] = defaultdict(list)
+    for sess in sessions_by_root.values():
+        for tref in sess.transport_refs:
+            existing_for_transport[tref].append(sess)
+    for tref in existing_for_transport:
+        existing_for_transport[tref].sort(key=lambda s: s.first_exposed_at)
+
+    for ts, transport_ref, variant, surface in transport_only_rows:
+        candidates = existing_for_transport.get(transport_ref)
+        if candidates:
+            # Pre-onboard discovery attaches to the first session opened on that transport.
+            target = candidates[0]
+            _touch_session(
+                target.session_uid,
+                ts,
+                transport_ref=transport_ref,
+                variant=variant,
+                surface=surface,
+            )
+        else:
+            sess = _touch_session(
+                f"transport:{transport_ref}",
+                ts,
+                transport_ref=transport_ref,
+                variant=variant,
+                surface=surface,
+            )
+            if sess not in existing_for_transport[transport_ref]:
+                existing_for_transport[transport_ref].append(sess)
+
+    # Index lookup maps for attaching downstream events to canonical sessions.
+    by_pair_session: dict[tuple[str, str], _CanonicalSession] = {}
+    by_session_ref: dict[str, list[_CanonicalSession]] = defaultdict(list)
+    by_agent_sessions: dict[str, list[_CanonicalSession]] = defaultdict(list)
+    for sess in sessions_by_root.values():
+        for sref in sess.session_refs:
+            by_session_ref[sref].append(sess)
+            for aid in sess.agent_ids:
+                by_pair_session[(aid, sref)] = sess
+        for tref in sess.transport_refs:
+            if sess not in by_session_ref[tref]:
+                by_session_ref[tref].append(sess)
+            for aid in sess.agent_ids:
+                by_pair_session.setdefault((aid, tref), sess)
+        for aid in sess.agent_ids:
+            by_agent_sessions[aid].append(sess)
+    for sref in by_session_ref:
+        by_session_ref[sref].sort(key=lambda s: s.first_exposed_at)
+    for aid in by_agent_sessions:
+        by_agent_sessions[aid].sort(key=lambda s: s.first_exposed_at)
+
+    def _pick_by_time(
+        candidates: Sequence[_CanonicalSession], event_ts: datetime
+    ) -> str:
+        prior = [s for s in candidates if s.first_exposed_at <= event_ts]
+        return (prior[-1] if prior else candidates[0]).session_uid
+
+    def _resolve_event_session(
+        agent_id: Optional[str], session_id: Optional[str], event_ts: datetime
+    ) -> Optional[str]:
+        if agent_id and session_id and (agent_id, session_id) in by_pair_session:
+            return by_pair_session[(agent_id, session_id)].session_uid
+        if session_id and session_id in by_session_ref:
+            return _pick_by_time(by_session_ref[session_id], event_ts)
+        if agent_id and agent_id in by_agent_sessions:
+            return _pick_by_time(by_agent_sessions[agent_id], event_ts)
+        return None
+
+    # Record variant drift if a downstream check-in or forecast reported another variant.
+    pre_window_events_excluded = 0
+    for ev_list in (checkins, forecasts):
+        for row in ev_list:
+            payload = _decode_json_dict(row.get("payload"))
+            if payload.get("experiment_id") != experiment_id:
+                continue
+            ev_ts = normalize_utc_timestamp(row["ts"], name="event.ts")
+            aid = str(row["agent_id"]).strip() if row.get("agent_id") else None
+            sid = str(row["session_id"]).strip() if row.get("session_id") else None
+            uid = _resolve_event_session(aid, sid, ev_ts)
+            if uid is None:
+                pre_window_events_excluded += 1
+                continue
+            variant = str(payload.get("variant") or "").strip()
+            if variant:
+                sessions_by_root[uid].variants_seen.add(variant)
+
+    # 2. Apply enrollment window [window_start, window_end) and cohort eligibility.
+    attrition_by_reason: dict[str, int] = Counter()
+    outside_window_sessions = 0
+    mixed_variant_sessions = 0
+    eligible_sessions: dict[str, tuple[_CanonicalSession, str]] = {}
+
+    for uid, sess in sorted(sessions_by_root.items()):
+        if not (window_start <= sess.first_exposed_at < window_end):
+            outside_window_sessions += 1
+            continue
+        non_adopter = _classify_non_adopter_reason(
+            sess.agent_ids, agents_map, identities_map, resident_lower
+        )
+        if non_adopter is not None:
+            attrition_by_reason[non_adopter] += 1
+            continue
+        if len(sess.variants_seen) != 1:
+            mixed_variant_sessions += 1
+            continue
+        variant_name = next(iter(sess.variants_seen))
+        eligible_sessions[uid] = (sess, variant_name)
+
+    # 3. Collect per-session check-ins, forecasts, outcomes, and tool calls up to as_of.
+    session_agent_checkins: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    session_seen_checkpoints: dict[str, set[str]] = defaultdict(set)
+    session_hook_checkins: Counter[str] = Counter()
+
+    for row in checkins:
+        payload = _decode_json_dict(row.get("payload"))
+        if payload.get("experiment_id") != experiment_id:
+            continue
+        ev_ts = normalize_utc_timestamp(row["ts"], name="checkin.ts")
+        if ev_ts > as_of:
+            continue
+        aid = str(row["agent_id"]).strip() if row.get("agent_id") else None
+        sid = str(row["session_id"]).strip() if row.get("session_id") else None
+        uid = _resolve_event_session(aid, sid, ev_ts)
+        if uid not in eligible_sessions:
+            continue
+        ep_class = str(payload.get("epistemic_class") or "agent_report")
+        if ep_class not in AGENT_CHECKIN_EPISTEMIC_CLASSES:
+            session_hook_checkins[uid] += 1
+            continue
+        cp_key = str(payload.get("checkpoint_id") or row.get("event_id") or id(row))
+        if cp_key in session_seen_checkpoints[uid]:
+            continue
+        session_seen_checkpoints[uid].add(cp_key)
+        session_agent_checkins[uid].append({"ts": ev_ts, "payload": payload})
+
+    for uid in session_agent_checkins:
+        session_agent_checkins[uid].sort(key=lambda item: item["ts"])
+
+    # Index bindings by (agent_id, prediction_id) and also prediction_id alone for
+    # authorized-successor / external closure attribution (#3460 item 4).
+    bindings_by_pair: dict[tuple[str, str], dict[str, Any]] = {}
+    bindings_by_pid: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for brow in bindings:
+        b_aid = str(brow.get("agent_id") or "").strip()
+        b_pid = str(brow.get("prediction_id") or "").strip()
+        if not b_pid:
+            continue
+        b_ts = normalize_utc_timestamp(
+            brow["canonical_outcome_ts"], name="binding.canonical_outcome_ts"
+        )
+        if b_ts > as_of:
+            continue
+        b_detail = _decode_json_dict(brow.get("canonical_detail"))
+        record = {
+            "agent_id": b_aid,
+            "prediction_id": b_pid,
+            "outcome_ts": b_ts,
+            "is_bad": bool(brow.get("canonical_is_bad", False)),
+            "detail": b_detail,
+            "grade": str(b_detail.get("corroboration_grade") or "").strip().lower(),
+            "is_fixture": is_controlled_fixture_detail(b_detail),
+        }
+        if b_aid:
+            bindings_by_pair[(b_aid, b_pid)] = record
+        bindings_by_pid[b_pid].append(record)
+
+    session_forecasts: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    seen_forecast_ids: set[tuple[str, str]] = set()
+    non_advertised_forecasts_excluded = 0
+    hook_forecasts_excluded = 0
+
+    for frow in forecasts:
+        payload = _decode_json_dict(frow.get("payload"))
+        if payload.get("experiment_id") != experiment_id:
+            continue
+        ev_ts = normalize_utc_timestamp(frow["ts"], name="forecast.ts")
+        if ev_ts > as_of:
+            continue
+        aid = str(frow["agent_id"]).strip() if frow.get("agent_id") else None
+        sid = str(frow["session_id"]).strip() if frow.get("session_id") else None
+        uid = _resolve_event_session(aid, sid, ev_ts)
+        if uid not in eligible_sessions:
+            continue
+        if str(payload.get("source") or "advertised") != "advertised":
+            non_advertised_forecasts_excluded += 1
+            continue
+        ep_class = str(payload.get("epistemic_class") or "agent_report")
+        if ep_class not in AGENT_CHECKIN_EPISTEMIC_CLASSES:
+            hook_forecasts_excluded += 1
+            continue
+        pid = str(payload.get("prediction_id") or "").strip()
+        if not pid or (uid, pid) in seen_forecast_ids:
+            continue
+        seen_forecast_ids.add((uid, pid))
+        minted_at = normalize_utc_timestamp(
+            payload.get("minted_at") or frow["ts"], name="forecast.minted_at"
+        )
+        due_at = normalize_utc_timestamp(payload["due_at"], name="forecast.due_at")
+        binding = bindings_by_pair.get((aid or "", pid))
+        if binding is None and bindings_by_pid.get(pid):
+            binding = min(bindings_by_pid[pid], key=lambda item: item["outcome_ts"])
+        session_forecasts[uid].append(
+            {
+                "prediction_id": pid,
+                "agent_id": aid,
+                "minted_at": minted_at,
+                "due_at": due_at,
+                "binding": binding,
+            }
+        )
+
+    session_outcomes: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for orow in outcomes:
+        o_ts = normalize_utc_timestamp(orow["ts"], name="outcome.ts")
+        if o_ts > as_of:
+            continue
+        aid = str(orow["agent_id"]).strip() if orow.get("agent_id") else None
+        sid = str(orow["session_id"]).strip() if orow.get("session_id") else None
+        uid = _resolve_event_session(aid, sid, o_ts)
+        if uid not in eligible_sessions:
+            continue
+        detail = _decode_json_dict(orow.get("detail"))
+        if is_controlled_fixture_detail(detail):
+            continue
+        source = str(detail.get("source") or "").strip().lower()
+        grade = str(detail.get("corroboration_grade") or "").strip().lower()
+        session_outcomes[uid].append(
+            {
+                "ts": o_ts,
+                "is_bad": bool(orow.get("is_bad", False)),
+                "is_auto": source in AUTO_OUTCOME_SOURCES,
+                "grade": grade,
+                "evidence_backed": grade in EVIDENCE_BACKED_GRADES,
+            }
+        )
+    for uid in session_outcomes:
+        session_outcomes[uid].sort(key=lambda item: item["ts"])
+
+    session_tools: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for trow in tool_calls:
+        t_ts = normalize_utc_timestamp(trow["ts"], name="tool_usage.ts")
+        if t_ts > as_of:
+            continue
+        aid = str(trow["agent_id"]).strip() if trow.get("agent_id") else None
+        sid = str(trow["session_id"]).strip() if trow.get("session_id") else None
+        uid = _resolve_event_session(aid, sid, t_ts)
+        if uid not in eligible_sessions:
+            continue
+        session_tools[uid].append({**dict(trow), "ts": t_ts})
+    for uid in session_tools:
+        session_tools[uid].sort(key=lambda item: item["ts"])
+
+    # 4. Aggregate per variant arm.
+    uids_by_variant: dict[str, list[str]] = defaultdict(list)
+    for uid, (_sess, vname) in eligible_sessions.items():
+        uids_by_variant[vname].append(uid)
+
+    variants_report: dict[str, dict[str, Any]] = {}
+    for vname in sorted(uids_by_variant):
+        uids = uids_by_variant[vname]
+        exposed_n = len(uids)
+        zero_call_n = 0
+        calling_n = 0
+        repeat_n = 0
+        calling_counts: list[int] = []
+        agent_checkins_total = 0
+        hook_checkins_total = 0
+
+        forecasts_minted_total = 0
+        forecasts_not_yet_due = 0
+        due_forecasts = 0
+        evidence_backed_closed = 0
+        self_graded_closed = 0
+        late_closed_after_due = 0
+        fixture_closed_excluded = 0
+        unresolved_due = 0
+
+        actionable_checkins = 0
+        unsurfaced_advice = 0
+        sessions_with_advice = 0
+        missed_interventions = 0
+        unwarned_adverse_sessions = 0
+
+        grounded_outcome_records = 0
+        tool_evidenced_checkins = 0
+        sessions_with_grounded = 0
+        sessions_with_kg_write = 0
+
+        for uid in uids:
+            c_rows = session_agent_checkins.get(uid, [])
+            f_rows = session_forecasts.get(uid, [])
+            o_rows = session_outcomes.get(uid, [])
+            t_rows = session_tools.get(uid, [])
+            hook_checkins_total += session_hook_checkins.get(uid, 0)
+
+            n_calls = len(c_rows)
+            agent_checkins_total += n_calls
+            if n_calls == 0:
+                zero_call_n += 1
+            else:
+                calling_n += 1
+                calling_counts.append(n_calls)
+                if n_calls >= 2:
+                    repeat_n += 1
+
+            session_has_evidence_closure = False
+            for f_item in f_rows:
+                binding = f_item["binding"]
+                if binding is not None and binding["is_fixture"]:
+                    fixture_closed_excluded += 1
+                    continue
+                forecasts_minted_total += 1
+                if f_item["due_at"] > as_of:
+                    forecasts_not_yet_due += 1
+                    continue
+                due_forecasts += 1
+                if binding is None:
+                    unresolved_due += 1
+                    continue
+                if binding["outcome_ts"] > f_item["due_at"]:
+                    late_closed_after_due += 1
+                    continue
+                if binding["grade"] in EVIDENCE_BACKED_GRADES:
+                    evidence_backed_closed += 1
+                    session_has_evidence_closure = True
+                else:
+                    self_graded_closed += 1
+
+            # Actionable advice & missed interventions within session
+            advice_times: list[datetime] = []
+            session_tool_evidenced = False
+            for c_item in c_rows:
+                cp = c_item["payload"]
+                if cp.get("has_tool_evidence") is True:
+                    tool_evidenced_checkins += 1
+                    session_tool_evidenced = True
+                if cp.get("actionable_computed") is True:
+                    actionable_checkins += 1
+                    advice_times.append(c_item["ts"])
+                    if cp.get("advice_surfaced") is not True:
+                        unsurfaced_advice += 1
+
+            corroborated_non_auto_outcomes = [
+                o for o in o_rows if not o["is_auto"] and o["evidence_backed"]
+            ]
+            corroborated_bad_outcomes = [
+                o for o in corroborated_non_auto_outcomes if o["is_bad"]
+            ]
+            grounded_outcome_records += len(corroborated_non_auto_outcomes)
+
+            if advice_times:
+                sessions_with_advice += 1
+                first_advice_ts = advice_times[0]
+                adverse_events: list[datetime] = [
+                    o["ts"] for o in corroborated_bad_outcomes if o["ts"] > first_advice_ts
+                ]
+                for c_item in c_rows:
+                    if c_item["ts"] <= first_advice_ts:
+                        continue
+                    cp = c_item["payload"]
+                    if (
+                        str(cp.get("effective_action") or "").lower() == "pause"
+                        or str(cp.get("raw_action") or "").lower() == "pause"
+                        or cp.get("enforced_gate") is True
+                    ):
+                        adverse_events.append(c_item["ts"])
+                if adverse_events:
+                    first_adverse_ts = min(adverse_events)
+                    intervened = any(
+                        first_advice_ts < t["ts"] <= first_adverse_ts
+                        and _is_intervention_response_call(t)
+                        for t in t_rows
+                    )
+                    if not intervened:
+                        missed_interventions += 1
+                # Also check whether a corroborated bad outcome happened BEFORE any advice!
+                if any(o["ts"] < first_advice_ts for o in corroborated_bad_outcomes):
+                    unwarned_adverse_sessions += 1
+            elif corroborated_bad_outcomes:
+                unwarned_adverse_sessions += 1
+
+            if (
+                corroborated_non_auto_outcomes
+                or session_has_evidence_closure
+                or session_tool_evidenced
+            ):
+                sessions_with_grounded += 1
+
+            if any(_is_kg_write_call(t) for t in t_rows):
+                sessions_with_kg_write += 1
+
+        p50_calls = float(median(calling_counts)) if calling_counts else None
+
+        variants_report[vname] = {
+            "exposed_sessions": exposed_n,
+            "zero_call_sessions": zero_call_n,
+            "sessions_with_checkin": calling_n,
+            "checkin_session_rate": _rate(calling_n, exposed_n),
+            "agent_checkins_total": agent_checkins_total,
+            "checkins_per_calling_session_p50": p50_calls,
+            "hook_checkins_excluded": hook_checkins_total,
+            "within_session_repeat": {
+                "calling_sessions": calling_n,
+                "repeat_sessions": repeat_n,
+                "conditional_repeat_rate": _rate(repeat_n, calling_n),
+                "unconditional_repeat_rate": _rate(repeat_n, exposed_n),
+            },
+            "due_forecast_closure": {
+                "forecasts_minted_total": forecasts_minted_total,
+                "forecasts_not_yet_due": forecasts_not_yet_due,
+                "due_forecasts": due_forecasts,
+                "evidence_backed_closed": evidence_backed_closed,
+                "evidence_backed_closure_rate": _rate(evidence_backed_closed, due_forecasts),
+                "self_graded_or_unverified_closed": self_graded_closed,
+                "late_closed_after_due": late_closed_after_due,
+                "fixture_closed_excluded": fixture_closed_excluded,
+                "unresolved_due": unresolved_due,
+            },
+            "missed_actionable_advice": {
+                "actionable_checkins": actionable_checkins,
+                "unsurfaced_actionable_advice": unsurfaced_advice,
+                "unsurfaced_advice_rate": _rate(unsurfaced_advice, actionable_checkins),
+                "sessions_with_actionable_advice": sessions_with_advice,
+                "missed_interventions": missed_interventions,
+                "missed_intervention_rate": _rate(missed_interventions, sessions_with_advice),
+                "missed_interventions_per_exposed_session": _rate(
+                    missed_interventions, exposed_n
+                ),
+                "unwarned_adverse_sessions": unwarned_adverse_sessions,
+                "unwarned_adverse_rate": _rate(unwarned_adverse_sessions, exposed_n),
+            },
+            "grounded_records": {
+                "grounded_outcome_records": grounded_outcome_records,
+                "tool_evidenced_checkins": tool_evidenced_checkins,
+                "sessions_with_grounded_record": sessions_with_grounded,
+                "grounded_record_session_rate": _rate(sessions_with_grounded, exposed_n),
+                "sessions_with_kg_write": sessions_with_kg_write,
+                "kg_write_session_rate": _rate(sessions_with_kg_write, exposed_n),
+            },
+        }
+
+    comparisons: dict[str, dict[str, Any]] = {}
+    control = variants_report.get("control")
+    if control is not None:
+        for vname, arm in variants_report.items():
+            if vname == "control":
+                continue
+            call_rate_delta = _delta(
+                arm["checkin_session_rate"], control["checkin_session_rate"]
+            )
+            grounded_rate_delta = _delta(
+                arm["grounded_records"]["grounded_record_session_rate"],
+                control["grounded_records"]["grounded_record_session_rate"],
+            )
+            missed_per_exp_delta = _delta(
+                arm["missed_actionable_advice"]["missed_interventions_per_exposed_session"],
+                control["missed_actionable_advice"]["missed_interventions_per_exposed_session"],
+            )
+            unsurfaced_delta = _delta(
+                arm["missed_actionable_advice"]["unsurfaced_advice_rate"],
+                control["missed_actionable_advice"]["unsurfaced_advice_rate"],
+            )
+            comparisons[f"{vname}_vs_control"] = {
+                "authority": "descriptive_only; deciding_thresholds_operator_reserved",
+                "checkin_session_rate_delta": call_rate_delta,
+                "conditional_repeat_rate_delta": _delta(
+                    arm["within_session_repeat"]["conditional_repeat_rate"],
+                    control["within_session_repeat"]["conditional_repeat_rate"],
+                ),
+                "unconditional_repeat_rate_delta": _delta(
+                    arm["within_session_repeat"]["unconditional_repeat_rate"],
+                    control["within_session_repeat"]["unconditional_repeat_rate"],
+                ),
+                "evidence_backed_closure_rate_delta": _delta(
+                    arm["due_forecast_closure"]["evidence_backed_closure_rate"],
+                    control["due_forecast_closure"]["evidence_backed_closure_rate"],
+                ),
+                "grounded_record_session_rate_delta": grounded_rate_delta,
+                "unsurfaced_advice_rate_delta": unsurfaced_delta,
+                "missed_intervention_rate_delta": _delta(
+                    arm["missed_actionable_advice"]["missed_intervention_rate"],
+                    control["missed_actionable_advice"]["missed_intervention_rate"],
+                ),
+                "missed_interventions_per_exposed_delta": missed_per_exp_delta,
+                "unwarned_adverse_rate_delta": _delta(
+                    arm["missed_actionable_advice"]["unwarned_adverse_rate"],
+                    control["missed_actionable_advice"]["unwarned_adverse_rate"],
+                ),
+                "directional_flags": {
+                    "calls_up_without_grounded_records": bool(
+                        call_rate_delta is not None
+                        and call_rate_delta > 0.0
+                        and grounded_rate_delta is not None
+                        and grounded_rate_delta <= 0.0
+                    ),
+                    "missed_interventions_up": bool(
+                        (missed_per_exp_delta is not None and missed_per_exp_delta > 0.0)
+                        or (unsurfaced_delta is not None and unsurfaced_delta > 0.0)
+                    ),
+                },
+            }
+
+    return {
+        "schema": "unitares.checkin_experiment.report.v1",
+        "experiment_id": experiment_id,
+        "window": {
+            "since": window_start.isoformat(),
+            "until": window_end.isoformat(),
+            "as_of": as_of.isoformat(),
+        },
+        "attrition": {
+            "total_linked_sessions_seen": len(sessions_by_root),
+            "eligible_exposed_sessions": len(eligible_sessions),
+            "outside_enrollment_window_sessions": outside_window_sessions,
+            "mixed_variant_sessions_excluded": mixed_variant_sessions,
+            "non_adopter_sessions_excluded": dict(sorted(attrition_by_reason.items())),
+            "pre_window_or_unlinked_events_excluded": pre_window_events_excluded,
+            "non_advertised_forecasts_excluded": non_advertised_forecasts_excluded,
+            "hook_forecasts_excluded": hook_forecasts_excluded,
+        },
+        "variants": variants_report,
+        "arm_comparisons": comparisons,
+    }
+
+
+def fetch_and_compute_report(
+    conn: Any,
+    *,
+    experiment_id: str,
+    window_start: datetime,
+    window_end: datetime,
+    as_of: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """Fetch rows for ``experiment_id`` over an open psycopg2 connection and score."""
+    import psycopg2.extras  # type: ignore
+
+    from src.grounding.class_indicator import load_resident_labels
+
+    effective_as_of = as_of or max(window_end, datetime.now(timezone.utc))
+    # Pull exposures slightly before window_start too so pre-window sessions are
+    # recognized and cleanly excluded rather than misread as unlinked events.
+    lookback_start = window_start - timedelta(days=7)
+
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """
+            SELECT ts, event_id::text AS event_id, agent_id, session_id, event_type, payload
+            FROM audit.events
+            WHERE ts >= %(lookback_start)s
+              AND ts <= %(as_of)s
+              AND event_type IN (%(exp_type)s, %(chk_type)s, %(fcast_type)s)
+              AND payload->>'experiment_id' = %(experiment_id)s
+            ORDER BY ts ASC
+            """,
+            {
+                "lookback_start": lookback_start,
+                "as_of": effective_as_of,
+                "exp_type": EXPOSURE_EVENT_TYPE,
+                "chk_type": CHECKIN_EVENT_TYPE,
+                "fcast_type": FORECAST_EVENT_TYPE,
+                "experiment_id": experiment_id,
+            },
+        )
+        audit_rows = [dict(r) for r in cur.fetchall()]
+
+        exposures = [r for r in audit_rows if r["event_type"] == EXPOSURE_EVENT_TYPE]
+        checkins = [r for r in audit_rows if r["event_type"] == CHECKIN_EVENT_TYPE]
+        forecasts = [r for r in audit_rows if r["event_type"] == FORECAST_EVENT_TYPE]
+
+        agent_ids = sorted(
+            {str(r["agent_id"]).strip() for r in audit_rows if r.get("agent_id")}
+        )
+        session_refs = sorted(
+            {str(r["session_id"]).strip() for r in audit_rows if r.get("session_id")}
+        )
+        prediction_ids = sorted(
+            {
+                str(_decode_json_dict(r.get("payload")).get("prediction_id") or "").strip()
+                for r in forecasts
+                if _decode_json_dict(r.get("payload")).get("prediction_id")
+            }
+        )
+
+        agents_by_id: dict[str, dict[str, Any]] = {}
+        identities_by_agent: dict[str, dict[str, Any]] = {}
+        outcomes: list[dict[str, Any]] = []
+        tool_calls: list[dict[str, Any]] = []
+        bindings: list[dict[str, Any]] = []
+
+        if agent_ids:
+            cur.execute(
+                """
+                SELECT id::text AS id, label, spawn_reason
+                FROM core.agents
+                WHERE id::text = ANY(%(agent_ids)s)
+                """,
+                {"agent_ids": agent_ids},
+            )
+            agents_by_id = {row["id"]: dict(row) for row in cur.fetchall()}
+
+            cur.execute(
+                """
+                SELECT agent_id, metadata
+                FROM core.identities
+                WHERE agent_id = ANY(%(agent_ids)s)
+                """,
+                {"agent_ids": agent_ids},
+            )
+            identities_by_agent = {row["agent_id"]: dict(row) for row in cur.fetchall()}
+
+        if agent_ids or session_refs:
+            cur.execute(
+                """
+                SELECT ts, agent_id, session_id, outcome_type, is_bad, detail
+                FROM audit.outcome_events
+                WHERE ts >= %(window_start)s
+                  AND ts <= %(as_of)s
+                  AND (
+                        (%(has_agents)s AND agent_id = ANY(%(agent_ids)s))
+                     OR (%(has_sessions)s AND session_id = ANY(%(session_refs)s))
+                  )
+                ORDER BY ts ASC
+                """,
+                {
+                    "window_start": window_start,
+                    "as_of": effective_as_of,
+                    "has_agents": bool(agent_ids),
+                    "agent_ids": agent_ids or [""],
+                    "has_sessions": bool(session_refs),
+                    "session_refs": session_refs or [""],
+                },
+            )
+            outcomes = [dict(r) for r in cur.fetchall()]
+
+            cur.execute(
+                """
+                SELECT ts, agent_id, session_id, tool_name, success, payload
+                FROM audit.tool_usage
+                WHERE ts >= %(window_start)s
+                  AND ts <= %(as_of)s
+                  AND tool_name NOT LIKE 'lease.%%'
+                  AND (
+                        (%(has_agents)s AND agent_id = ANY(%(agent_ids)s))
+                     OR (%(has_sessions)s AND session_id = ANY(%(session_refs)s))
+                  )
+                ORDER BY ts ASC
+                """,
+                {
+                    "window_start": window_start,
+                    "as_of": effective_as_of,
+                    "has_agents": bool(agent_ids),
+                    "agent_ids": agent_ids or [""],
+                    "has_sessions": bool(session_refs),
+                    "session_refs": session_refs or [""],
+                },
+            )
+            tool_calls = [dict(r) for r in cur.fetchall()]
+
+        if prediction_ids:
+            cur.execute(
+                """
+                SELECT agent_id, prediction_id, canonical_outcome_ts,
+                       canonical_is_bad, canonical_detail
+                FROM audit.outcome_prediction_bindings
+                WHERE prediction_id = ANY(%(prediction_ids)s)
+                """,
+                {"prediction_ids": prediction_ids},
+            )
+            bindings = [dict(r) for r in cur.fetchall()]
+
+    return compute_checkin_experiment_report(
+        experiment_id=experiment_id,
+        window_start=window_start,
+        window_end=window_end,
+        as_of=effective_as_of,
+        exposures=exposures,
+        checkins=checkins,
+        forecasts=forecasts,
+        bindings=bindings,
+        outcomes=outcomes,
+        tool_calls=tool_calls,
+        agents_by_id=agents_by_id,
+        identities_by_agent=identities_by_agent,
+        resident_labels=load_resident_labels(),
+    )
+
+
+def connect():
+    import psycopg2  # type: ignore
+
+    dsn = os.environ.get(
+        "GOVERNANCE_DATABASE_URL",
+        "postgresql://postgres:postgres@localhost:5432/governance",
+    )
+    return psycopg2.connect(dsn)
+
+
+def format_human_report(report: Mapping[str, Any]) -> str:
+    """Render a readable multi-line summary with attrition first."""
+    win = report["window"]
+    att = report["attrition"]
+    lines = [
+        f"Check-in experiment report — {report['experiment_id']}",
+        f"  window: [{win['since']}, {win['until']})  as_of: {win['as_of']}",
+        (
+            f"  attrition: {att['eligible_exposed_sessions']}/{att['total_linked_sessions_seen']} "
+            f"eligible exposed sessions "
+            f"(outside_window={att['outside_enrollment_window_sessions']}, "
+            f"mixed_variant={att['mixed_variant_sessions_excluded']}, "
+            f"non_adopter={att['non_adopter_sessions_excluded']})"
+        ),
+    ]
+    variants = report.get("variants") or {}
+    if not variants:
+        lines.append("  variants: no eligible exposed sessions recorded in window")
+        return "\n".join(lines)
+
+    for vname, arm in variants.items():
+        rep = arm["within_session_repeat"]
+        dfc = arm["due_forecast_closure"]
+        maa = arm["missed_actionable_advice"]
+        grd = arm["grounded_records"]
+        lines.append(f"  [{vname}] exposed={arm['exposed_sessions']} (zero_call={arm['zero_call_sessions']})")
+        lines.append(
+            f"    calls & repeat: {arm['sessions_with_checkin']}/{arm['exposed_sessions']} "
+            f"called ({arm['checkin_session_rate']}); "
+            f"repeat >=2: {rep['repeat_sessions']}/{rep['calling_sessions']} "
+            f"conditional ({rep['conditional_repeat_rate']}), "
+            f"unconditional ({rep['unconditional_repeat_rate']}); "
+            f"n_calls={arm['agent_checkins_total']} (p50={arm['checkins_per_calling_session_p50']} among callers; "
+            f"hook_excluded={arm['hook_checkins_excluded']})"
+        )
+        lines.append(
+            f"    due forecasts: {dfc['evidence_backed_closed']}/{dfc['due_forecasts']} "
+            f"evidence-backed ({dfc['evidence_backed_closure_rate']}); "
+            f"self_graded={dfc['self_graded_or_unverified_closed']}, "
+            f"unresolved={dfc['unresolved_due']}, not_yet_due={dfc['forecasts_not_yet_due']}"
+        )
+        lines.append(
+            f"    missed advice: unsurfaced={maa['unsurfaced_actionable_advice']}/{maa['actionable_checkins']} "
+            f"({maa['unsurfaced_advice_rate']}); "
+            f"missed_interventions={maa['missed_interventions']}/{maa['sessions_with_actionable_advice']} "
+            f"({maa['missed_intervention_rate']}); "
+            f"unwarned_adverse={maa['unwarned_adverse_sessions']}/{arm['exposed_sessions']}"
+        )
+        lines.append(
+            f"    grounded records: {grd['sessions_with_grounded_record']}/{arm['exposed_sessions']} "
+            f"sessions ({grd['grounded_record_session_rate']}); "
+            f"kg_writers={grd['sessions_with_kg_write']}/{arm['exposed_sessions']}"
+        )
+    return "\n".join(lines)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--experiment-id", default=DEFAULT_EXPERIMENT_ID)
+    parser.add_argument("--days", type=int, default=14)
+    parser.add_argument("--since")
+    parser.add_argument("--until")
+    parser.add_argument("--as-of")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.days <= 0:
+            raise ValueError("days must be positive")
+        if not args.experiment_id or not args.experiment_id.strip():
+            raise ValueError("experiment_id must be non-empty")
+        now = datetime.now(timezone.utc)
+        until = normalize_utc_timestamp(args.until, name="until") if args.until else now
+        since = (
+            normalize_utc_timestamp(args.since, name="since")
+            if args.since
+            else until - timedelta(days=args.days)
+        )
+        as_of = (
+            normalize_utc_timestamp(args.as_of, name="as_of")
+            if args.as_of
+            else max(until, now)
+        )
+        if since >= until:
+            raise ValueError("since must be earlier than until")
+        if as_of < until:
+            raise ValueError("as_of must be at or after until")
+    except ValueError as exc:
+        parser.error(str(exc))
+        return 2
+
+    with connect() as conn:
+        report = fetch_and_compute_report(
+            conn,
+            experiment_id=args.experiment_id.strip(),
+            window_start=since,
+            window_end=until,
+            as_of=as_of,
+        )
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_human_report(report))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

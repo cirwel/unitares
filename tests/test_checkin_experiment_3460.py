@@ -1,0 +1,1236 @@
+"""Tests for #3460 step 2: live-session variant assignment, zero-call exposure, and metrics."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+import uuid
+
+from mcp.types import TextContent
+import pytest
+
+from scripts.dev.checkin_experiment_metrics import (
+    compute_checkin_experiment_report,
+    fetch_and_compute_report,
+    format_human_report,
+    is_controlled_fixture_detail,
+)
+from src import checkin_experiment as ce
+from src.checkpoints import CheckpointReceipt
+from src.mcp_handlers.context import (
+    SessionSignals,
+    reset_csid_transport_injected,
+    reset_session_context,
+    reset_session_signals,
+    set_csid_transport_injected,
+    set_session_context,
+    set_session_signals,
+)
+from src.mcp_handlers.middleware import (
+    POST_EXECUTION_STEPS,
+    POST_VALIDATION_STEPS,
+    PRE_DISPATCH_STEPS,
+)
+from src.mcp_handlers.middleware.envelope_step import build_experience_envelope
+from src.mcp_handlers.response_formatter import format_response
+from src.services.tool_dispatch_service import run_tool_dispatch_pipeline
+from src.services.tool_usage_recorder import record_tool_usage, resolve_minted_agent_id
+
+UTC = timezone.utc
+
+
+@pytest.fixture(autouse=True)
+def _clean_experiment_state(monkeypatch):
+    monkeypatch.delenv("UNITARES_CHECKIN_EXPERIMENT_ID", raising=False)
+    monkeypatch.delenv("UNITARES_CHECKIN_EXPERIMENT_VARIANTS", raising=False)
+    ce.reset_experiment_state_for_tests()
+    yield
+    ce.reset_experiment_state_for_tests()
+
+
+# ---------------------------------------------------------------------------
+# 1. Variant configuration & deterministic assignment
+# ---------------------------------------------------------------------------
+
+
+def test_default_step2_config_pins_baseline_wording_and_receipt_on_all_arms():
+    cfg = ce.resolve_experiment_config()
+    assert cfg.enabled is True
+    assert cfg.experiment_id == ce.DEFAULT_EXPERIMENT_ID
+    assert [v.name for v in cfg.variants] == ["control", "candidate"]
+    assert [v.weight for v in cfg.variants] == [50, 50]
+    for arm in cfg.variants:
+        assert arm.wording == "baseline"
+        assert arm.reply == "receipt_v1"
+
+
+@pytest.mark.parametrize("disabled", ["", "0", "false", "OFF", "none", "disabled"])
+def test_experiment_can_be_disabled_cleanly(monkeypatch, disabled):
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_ID", disabled)
+    cfg = ce.resolve_experiment_config()
+    assert cfg.enabled is False
+    assert ce.resolve_session_assignment(agent_id=str(uuid.uuid4())) is None
+
+
+def test_malformed_config_degrades_safely(monkeypatch):
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_ID", "bad space id!")
+    assert ce.resolve_experiment_config().enabled is False
+
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_ID", "pilot-step2")
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_VARIANTS", "dup:10,dup:20")
+    fallback = ce.resolve_experiment_config()
+    assert fallback.enabled is True
+    assert [v.name for v in fallback.variants] == ["control", "candidate"]
+
+
+def test_deterministic_assignment_balance_and_stage_independence():
+    variants = ce.parse_variant_specs("control:50,candidate:50")
+    counts = {"control": 0, "candidate": 0}
+    re_randomized_diffs = 0
+    for i in range(2_000):
+        key = f"agent:{uuid.UUID(int=i + 1)}"
+        arm_a = ce.assign_checkin_variant("exp-step2", key, variants)
+        arm_a_repeat = ce.assign_checkin_variant("exp-step2", key, variants)
+        assert arm_a == arm_a_repeat
+        counts[arm_a.name] += 1
+        arm_b = ce.assign_checkin_variant("exp-step3", key, variants)
+        if arm_a.name != arm_b.name:
+            re_randomized_diffs += 1
+
+    # 2,000 draws at p=0.5 has sd ~22.36; [900, 1100] is >4.4 sigma.
+    assert 900 <= counts["control"] <= 1_100
+    assert 900 <= counts["candidate"] <= 1_100
+    assert 800 <= re_randomized_diffs <= 1_200
+
+
+# ---------------------------------------------------------------------------
+# 2. Pre-onboard -> onboard -> check-in session continuity & redaction
+# ---------------------------------------------------------------------------
+
+
+def test_pre_onboard_transport_session_keeps_same_variant_through_onboard_and_checkin():
+    raw_x_sid = "secret-transport-session-token-99"
+    signals = SessionSignals(
+        x_session_id=raw_x_sid,
+        ip_ua_fingerprint="127.0.0.1:abc123",
+        transport="http",
+    )
+    agent_uuid = str(uuid.uuid4())
+    minted_csid = "custom-client-session-token-77"
+
+    # Step A: pre-onboard tools/list carrying X-Session-ID
+    sig_tok = set_session_signals(signals)
+    try:
+        ev_list = ce.record_surface_listing_exposure(
+            "http_tools_list",
+            listed_names=["start_session", "sync_state", "list_tools"],
+            signals=signals,
+        )
+        assert ev_list is not None
+        assert ev_list["agent_id"] is None
+        assert ev_list["session_id"].startswith("xsid:")
+        assert raw_x_sid not in json.dumps(ev_list, default=str)
+
+        # Repeated tools/list in same session is deduplicated in-process
+        assert (
+            ce.record_surface_listing_exposure(
+                "http_tools_list",
+                listed_names=["sync_state"],
+                signals=signals,
+            )
+            is None
+        )
+
+        # Step B: start_session (onboard) on the same X-Session-ID
+        ev_onboard = ce.note_onboard_exposure(
+            agent_id=agent_uuid,
+            minted_session_id=minted_csid,
+            signals=signals,
+        )
+        assert ev_onboard is not None
+        assert ev_onboard["agent_id"] == agent_uuid
+        assert ev_onboard["payload"]["variant"] == ev_list["payload"]["variant"]
+        assert (
+            ev_onboard["payload"]["transport_session_ref"]
+            == ev_list["session_id"]
+        )
+        # Raw session tokens must never be echoed into readable payload JSON
+        assert raw_x_sid not in json.dumps(ev_onboard["payload"])
+        assert minted_csid not in json.dumps(ev_onboard["payload"])
+    finally:
+        reset_session_signals(sig_tok)
+
+    # Step C: later tool call WITHOUT X-Session-ID, carrying only client_session_id
+    later = ce.resolve_session_assignment(
+        agent_id=agent_uuid,
+        session_id=minted_csid,
+    )
+    assert later is not None
+    assert later.variant == ev_list["payload"]["variant"]
+    assert later.assignment_key == ev_list["payload"]["assignment_key"]
+
+    # Already exposed under (agent_uuid, minted_csid) -> deduplicated
+    assert (
+        ce.note_dispatched_tool_exposure(
+            tool_name="search_shared_memory",
+            agent_id=agent_uuid,
+            session_id=minted_csid,
+            success=True,
+        )
+        is None
+    )
+
+
+def test_stateless_loopback_listing_and_injected_csid_do_not_fabricate_sessions():
+    loopback_only = SessionSignals(
+        ip_ua_fingerprint="127.0.0.1:deadbe",
+        x_client_id="claude-code",
+        oauth_client_id="static-client",
+        transport="mcp",
+    )
+    sig_tok = set_session_signals(loopback_only)
+    ctx_tok = set_session_context(session_key="127.0.0.1:deadbe", client_session_id=None)
+    inj_tok = set_csid_transport_injected(True)
+    try:
+        ev = ce.record_surface_listing_exposure(
+            "mcp_tools_list",
+            listed_names=["sync_state", "start_session"],
+        )
+        assert ev is None
+        assert ce.unattributed_surface_counts()["mcp_tools_list"] == 1
+
+        # Unbound REST failure with transport-injected fallback session id
+        assert (
+            ce.note_dispatched_tool_exposure(
+                tool_name="sync_state",
+                agent_id=None,
+                session_id="127.0.0.1:deadbe",
+                success=False,
+            )
+            is None
+        )
+    finally:
+        reset_csid_transport_injected(inj_tok)
+        reset_session_context(ctx_tok)
+        reset_session_signals(sig_tok)
+
+
+def test_mcp_onboard_followed_by_sessionless_wrapper_emits_single_exposure():
+    agent_uuid = str(uuid.uuid4())
+    minted_csid = "sess-onboard-1"
+    result = [
+        TextContent(
+            type="text",
+            text=json.dumps(
+                {
+                    "success": True,
+                    "tool": "start_session",
+                    "agent_uuid": agent_uuid,
+                    "client_session_id": minted_csid,
+                }
+            ),
+        )
+    ]
+    resolved = resolve_minted_agent_id("start_session", None, result)
+    assert resolved == agent_uuid
+    assert len(ce._RECORDED_EXPOSURES) == 1
+
+    # Outer MCP wrapper had session_id=None prior to onboard; must reuse the
+    # minted session ref rather than emitting a second sessionless exposure.
+    record_tool_usage(
+        tool_name="start_session",
+        agent_id=resolved,
+        success=True,
+        session_id=None,
+        audit_only=True,
+        actor_verified=True,
+    )
+    assert len(ce._RECORDED_EXPOSURES) == 1
+
+
+# ---------------------------------------------------------------------------
+# 3. Reply byte-invariance & post-envelope check-in/forecast staging
+# ---------------------------------------------------------------------------
+
+
+def _sample_update_payload(*, sub_action="approve", action="proceed", risk=0.24) -> dict:
+    return {
+        "success": True,
+        "agent_id": "88d266a0-c058-4053-bc38-13f6bcfb7551",
+        "status": "healthy",
+        "prediction_id": "64c5d92a-fe16-46a5-93f0-4e7c2848aa06",
+        "decision": {
+            "action": action,
+            "sub_action": sub_action,
+            "reason": "Drift rising - narrow scope." if sub_action != "approve" else "Healthy",
+            "margin": "comfortable",
+            "unmeasurable_edges": ["coherence"],
+        },
+        "policy_evaluation": {"action": action, "reason": "Healthy"},
+        "enforcement": {"applied": action == "pause"},
+        "metrics": {
+            "E": 0.72,
+            "I": 0.79,
+            "S": 0.21,
+            "V": -0.02,
+            "coherence": 0.48,
+            "risk_score": risk,
+            "verdict": "safe" if action == "proceed" else "high-risk",
+            "primary_eisv_source": "behavioral",
+        },
+        "checkpoint": CheckpointReceipt(
+            checkpoint_id="bd7fd3ae-10d7-4124-9b55-d2f5d44ed6f7",
+            identity_id=41,
+            seq=7,
+            prev_checkpoint_id=None,
+            recorded_at=datetime(2026, 12, 5, 12, 0, tzinfo=UTC),
+            accepted_attempt_id="c9d2be90-f0ca-42b6-b8b6-8c00a42ff151",
+            replayed=False,
+            retry_safe=True,
+        ).to_dict(),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exp_id", ["off", "pilot-a", "pilot-b"])
+async def test_dispatch_sync_state_reply_is_byte_identical_and_stages_once(
+    monkeypatch, exp_id
+):
+    agent_uuid = "88d266a0-c058-4053-bc38-13f6bcfb7551"
+    pred_id = "64c5d92a-fe16-46a5-93f0-4e7c2848aa06"
+    mint_epoch = datetime(2026, 12, 5, 12, 0, tzinfo=UTC).timestamp()
+
+    fake_monitor = SimpleNamespace(
+        _last_prediction_id=pred_id,
+        _prediction_ttl_seconds=3600.0,
+        _open_predictions={pred_id: {"created_at_epoch": mint_epoch, "confidence": 0.8}},
+    )
+    fake_ctx = SimpleNamespace(
+        agent_uuid=agent_uuid,
+        agent_id=agent_uuid,
+        arguments={"client_session_id": "sess-1", "recent_tool_results": [{"tool": "pytest", "summary": "ok", "is_bad": False}]},
+        epistemic_class="agent_report",
+        checkpoint_receipt=SimpleNamespace(
+            checkpoint_id="bd7fd3ae-10d7-4124-9b55-d2f5d44ed6f7",
+            replayed=False,
+        ),
+        checkpoint_attempt_id="c9d2be90-f0ca-42b6-b8b6-8c00a42ff151",
+        result=_sample_update_payload(sub_action="guide", risk=0.45),
+        response_data=_sample_update_payload(sub_action="guide", risk=0.45),
+        monitor=fake_monitor,
+    )
+
+    emitted: list[dict] = []
+    monkeypatch.setattr(
+        ce,
+        "_schedule_audit_events",
+        lambda rows, *, task_name: emitted.extend(rows),
+    )
+    monkeypatch.setattr(
+        "src.services.model_observations.attach_model_observation",
+        AsyncMock(side_effect=lambda r: r),
+    )
+    monkeypatch.setattr(
+        "src.knowledge_notices.attach_notices",
+        AsyncMock(side_effect=lambda name, arguments, ctx, r: r),
+    )
+
+    async def _fake_handler(arguments):
+        formatted = format_response(deepcopy(fake_ctx.result), dict(arguments))
+        formatted["checkpoint"] = deepcopy(fake_ctx.result["checkpoint"])
+        raw = [TextContent(type="text", text=json.dumps(formatted, ensure_ascii=False))]
+        ce.record_workflow_checkin_observation(fake_ctx, raw)
+        return raw
+
+    from src import mcp_handlers
+
+    monkeypatch.setitem(mcp_handlers.TOOL_HANDLERS, "process_agent_update", _fake_handler)
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_ID", exp_id)
+
+    async def _noop_pre(name, arguments, ctx):
+        ctx.bound_agent_id = agent_uuid
+        return name, arguments, ctx
+
+    from src.mcp_handlers.middleware.params_step import resolve_alias, validate_params
+
+    res = await run_tool_dispatch_pipeline(
+        name="sync_state",
+        arguments={"response_text": "verified tests", "complexity": 0.4, "confidence": 0.8},
+        pre_steps=[_noop_pre, resolve_alias, validate_params],
+        post_steps=[],
+        post_execution_steps=POST_EXECUTION_STEPS,
+    )
+    assert res and len(res) == 1
+    body = json.loads(res[0].text)
+    assert body["schema"] == "sync_state.receipt.v1"
+    assert body["sub_action"] == "guide"
+
+    if exp_id == "off":
+        assert emitted == []
+    else:
+        by_type = {r["event_type"]: r for r in emitted}
+        assert set(by_type) == {
+            ce.EXPOSURE_EVENT_TYPE,
+            ce.CHECKIN_EVENT_TYPE,
+            ce.FORECAST_EVENT_TYPE,
+        }
+        chk = by_type[ce.CHECKIN_EVENT_TYPE]["payload"]
+        assert chk["invoked_tool"] == "sync_state"
+        assert chk["served_mode"] == "receipt"
+        assert chk["actionable_computed"] is True
+        assert chk["advice_surfaced"] is True
+        assert chk["has_tool_evidence"] is True
+        fcast = by_type[ce.FORECAST_EVENT_TYPE]["payload"]
+        assert fcast["prediction_id"] == pred_id
+        assert fcast["due_at"] == "2026-12-05T13:00:00+00:00"
+    return res[0].text
+
+
+@pytest.mark.asyncio
+async def test_enabled_vs_disabled_produces_exact_same_reply_bytes(monkeypatch):
+    off_text = await test_dispatch_sync_state_reply_is_byte_identical_and_stages_once(
+        monkeypatch, "off"
+    )
+    ce.reset_experiment_state_for_tests()
+    on_text = await test_dispatch_sync_state_reply_is_byte_identical_and_stages_once(
+        monkeypatch, "pilot-live"
+    )
+    assert off_text == on_text
+
+
+def test_direct_workflow_checkin_flushes_immediately_and_replays_are_skipped(monkeypatch):
+    agent_uuid = str(uuid.uuid4())
+    emitted: list[dict] = []
+    monkeypatch.setattr(
+        ce, "_schedule_audit_events", lambda rows, *, task_name: emitted.extend(rows)
+    )
+
+    replay_ctx = SimpleNamespace(
+        agent_uuid=agent_uuid,
+        agent_id=agent_uuid,
+        arguments={},
+        epistemic_class="agent_report",
+        checkpoint_receipt=SimpleNamespace(checkpoint_id="cp-replay", replayed=True),
+        checkpoint_attempt_id="att-1",
+        result=_sample_update_payload(),
+        response_data=_sample_update_payload(),
+        monitor=None,
+    )
+    assert ce.record_workflow_checkin_observation(replay_ctx, []) == []
+    assert emitted == []
+
+    no_pred_payload = _sample_update_payload()
+    no_pred_payload.pop("prediction_id", None)
+    fresh_ctx = SimpleNamespace(
+        agent_uuid=agent_uuid,
+        agent_id=agent_uuid,
+        arguments={},
+        epistemic_class="agent_report",
+        checkpoint_receipt=SimpleNamespace(checkpoint_id="cp-fresh", replayed=False),
+        checkpoint_attempt_id="att-2",
+        result=no_pred_payload,
+        response_data=no_pred_payload,
+        monitor=None,
+    )
+    raw = [TextContent(type="text", text=json.dumps(no_pred_payload))]
+    out = ce.record_workflow_checkin_observation(fresh_ctx, raw)
+    assert [e["event_type"] for e in out] == [
+        ce.EXPOSURE_EVENT_TYPE,
+        ce.CHECKIN_EVENT_TYPE,
+    ]
+    assert out[1]["payload"]["invoked_tool"] == "process_agent_update"
+    assert out[1]["payload"]["actionable_computed"] is False
+    assert out[1]["payload"]["advice_surfaced"] is False
+
+
+def test_advice_surfacing_detects_omitted_advice_on_modified_receipt():
+    guided = _sample_update_payload(sub_action="guide", risk=0.44)
+    formatted = format_response(deepcopy(guided), {"response_mode": "receipt"})
+    receipt = build_experience_envelope(
+        "sync_state", "process_agent_update", formatted, {"response_mode": "receipt"}
+    )
+    assert ce.inspect_reply_advice_surfaced(receipt, invoked_tool="sync_state") == (
+        True,
+        "receipt",
+    )
+
+    # Simulate a buggy reply variant that stripped sub_action, reason, and recovery_hint
+    stripped = {
+        k: v
+        for k, v in receipt.items()
+        if k not in {"sub_action", "reason", "recovery_hint", "next_action"}
+    }
+    assert ce.inspect_reply_advice_surfaced(stripped, invoked_tool="sync_state") == (
+        False,
+        "receipt",
+    )
+
+
+@pytest.mark.asyncio
+async def test_persist_experiment_audit_events_is_fail_open_and_pool_guarded(monkeypatch):
+    sample = [
+        {
+            "ts": datetime(2026, 12, 5, 12, 0, tzinfo=UTC),
+            "event_id": str(uuid.uuid4()),
+            "event_type": ce.EXPOSURE_EVENT_TYPE,
+            "agent_id": str(uuid.uuid4()),
+            "session_id": "csid:abc",
+            "payload": {"schema": ce.EXPOSURE_SCHEMA},
+        }
+    ]
+    uninit_db = SimpleNamespace(_pool=None, append_audit_event=AsyncMock())
+    monkeypatch.setattr("src.db.get_db", lambda: uninit_db)
+    assert await ce.persist_experiment_audit_events(sample) is False
+    uninit_db.append_audit_event.assert_not_awaited()
+
+    live_db = SimpleNamespace(_pool=object(), append_audit_event=AsyncMock(return_value=True))
+    monkeypatch.setattr("src.db.get_db", lambda: live_db)
+    assert await ce.persist_experiment_audit_events(sample) is True
+    live_db.append_audit_event.assert_awaited_once()
+
+    failing_db = SimpleNamespace(
+        _pool=object(), append_audit_event=AsyncMock(side_effect=RuntimeError("db down"))
+    )
+    monkeypatch.setattr("src.db.get_db", lambda: failing_db)
+    assert await ce.persist_experiment_audit_events(sample) is False
+
+
+# ---------------------------------------------------------------------------
+# 4. Metrics & attrition evaluation (scripts/dev/checkin_experiment_metrics.py)
+# ---------------------------------------------------------------------------
+
+
+def test_fixture_detail_classifier_respects_exclusion_reasons():
+    # Scraped-confidence calibration_excluded stamp on a real outcome is NOT a fixture (#3180)
+    assert (
+        is_controlled_fixture_detail(
+            {
+                "calibration_excluded": True,
+                "exclusion_reasons": ["scraped_confidence"],
+                "corroboration_grade": "tool_observed",
+            }
+        )
+        is False
+    )
+    assert (
+        is_controlled_fixture_detail(
+            {
+                "calibration_excluded": True,
+                "exclusion_reasons": ["controlled_fixture"],
+            }
+        )
+        is True
+    )
+    assert is_controlled_fixture_detail({"synthetic_calibration_fixture": True}) is True
+
+
+def test_compute_checkin_experiment_report_covers_zero_calls_repeats_forecasts_and_advice():
+    exp = "checkin-3460-test"
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    win_end = t0 + timedelta(hours=4)
+    as_of = t0 + timedelta(hours=5)
+
+    # Control sessions:
+    # - c_zero: pre-onboard X-Session-ID exposure only, 0 check-ins, 1 unwarned bad outcome
+    # - c_one: onboarded, 1 check-in + 2 hook check-ins (excluded) + 1 due forecast closed tool_observed
+    #          + 1 not-yet-due forecast (excluded from due denominator)
+    # - c_repeat: pre-onboard X-Session-ID + onboard linked into 1 session, 2 check-ins:
+    #             checkin 1 has actionable advice -> agent calls request_review -> later pause (NOT missed!)
+    a_c_one = str(uuid.uuid4())
+    a_c_rep = str(uuid.uuid4())
+
+    # Candidate sessions:
+    # - t_zero: onboarded, 0 check-ins
+    # - t_miss: onboarded, 2 check-ins:
+    #           checkin 1 has actionable advice (unsurfaced!) -> NO review/recovery -> bad outcome (missed intervention!)
+    #           + 1 due forecast closed claim_only (self-graded, NOT evidence-backed!)
+    #           + 1 due forecast unresolved
+    a_t_zero = str(uuid.uuid4())
+    a_t_miss = str(uuid.uuid4())
+
+    # Excluded sessions (attrition):
+    # - resident (capability_tag:persistent), beam harness (spawn_reason), mixed-variant session
+    a_res = str(uuid.uuid4())
+    a_beam = str(uuid.uuid4())
+    a_mixed = str(uuid.uuid4())
+
+    exposures = [
+        # Control
+        {
+            "ts": t0 + timedelta(minutes=1),
+            "agent_id": None,
+            "session_id": "xsid:c_zero",
+            "payload": {"experiment_id": exp, "variant": "control", "exposure_surface": "http_tools_list"},
+        },
+        {
+            "ts": t0 + timedelta(minutes=5),
+            "agent_id": a_c_one,
+            "session_id": "csid:c_one",
+            "payload": {"experiment_id": exp, "variant": "control", "exposure_surface": "onboard"},
+        },
+        # Sessionless wrapper row for a_c_one folds into csid:c_one
+        {
+            "ts": t0 + timedelta(minutes=5, seconds=1),
+            "agent_id": a_c_one,
+            "session_id": None,
+            "payload": {"experiment_id": exp, "variant": "control", "exposure_surface": "tool_call:start_session"},
+        },
+        {
+            "ts": t0 + timedelta(minutes=10),
+            "agent_id": None,
+            "session_id": "xsid:c_rep_pre",
+            "payload": {"experiment_id": exp, "variant": "control", "exposure_surface": "mcp_tools_list"},
+        },
+        {
+            "ts": t0 + timedelta(minutes=11),
+            "agent_id": a_c_rep,
+            "session_id": "csid:c_rep",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "control",
+                "transport_session_ref": "xsid:c_rep_pre",
+                "exposure_surface": "onboard",
+            },
+        },
+        # Candidate
+        {
+            "ts": t0 + timedelta(minutes=15),
+            "agent_id": a_t_zero,
+            "session_id": "csid:t_zero",
+            "payload": {"experiment_id": exp, "variant": "candidate", "exposure_surface": "onboard"},
+        },
+        {
+            "ts": t0 + timedelta(minutes=20),
+            "agent_id": a_t_miss,
+            "session_id": "csid:t_miss",
+            "payload": {"experiment_id": exp, "variant": "candidate", "exposure_surface": "onboard"},
+        },
+        # Attrition rows
+        {
+            "ts": t0 + timedelta(minutes=25),
+            "agent_id": a_res,
+            "session_id": "csid:res",
+            "payload": {"experiment_id": exp, "variant": "control", "exposure_surface": "onboard"},
+        },
+        {
+            "ts": t0 + timedelta(minutes=26),
+            "agent_id": a_beam,
+            "session_id": "csid:beam",
+            "payload": {"experiment_id": exp, "variant": "candidate", "exposure_surface": "onboard"},
+        },
+        {
+            "ts": t0 + timedelta(minutes=27),
+            "agent_id": a_mixed,
+            "session_id": "csid:mixed",
+            "payload": {"experiment_id": exp, "variant": "control", "exposure_surface": "onboard"},
+        },
+    ]
+
+    checkins = [
+        # c_one: 1 agent_report + duplicate replay of cp-1 + 2 hook substrate_interpretation rows
+        {
+            "ts": t0 + timedelta(minutes=12),
+            "agent_id": a_c_one,
+            "session_id": "csid:c_one",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "control",
+                "checkpoint_id": "cp-c1",
+                "epistemic_class": "agent_report",
+                "has_tool_evidence": False,
+                "actionable_computed": False,
+                "advice_surfaced": False,
+                "effective_action": "proceed",
+                "raw_action": "proceed",
+            },
+        },
+        {
+            "ts": t0 + timedelta(minutes=12, seconds=5),
+            "agent_id": a_c_one,
+            "session_id": "csid:c_one",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "control",
+                "checkpoint_id": "cp-c1",  # duplicate checkpoint_id ignored
+                "epistemic_class": "agent_report",
+                "actionable_computed": False,
+                "advice_surfaced": False,
+            },
+        },
+        {
+            "ts": t0 + timedelta(minutes=13),
+            "agent_id": a_c_one,
+            "session_id": "csid:c_one",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "control",
+                "checkpoint_id": "cp-hook-1",
+                "epistemic_class": "substrate_interpretation",
+                "actionable_computed": False,
+                "advice_surfaced": False,
+            },
+        },
+        # c_rep: 2 check-ins (actionable advice surfaced -> request_review -> later pause)
+        {
+            "ts": t0 + timedelta(minutes=30),
+            "agent_id": a_c_rep,
+            "session_id": "csid:c_rep",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "control",
+                "checkpoint_id": "cp-crep-1",
+                "epistemic_class": "agent_report",
+                "has_tool_evidence": True,
+                "actionable_computed": True,
+                "advice_surfaced": True,
+                "effective_action": "proceed",
+                "raw_action": "proceed",
+                "sub_action": "guide",
+            },
+        },
+        {
+            "ts": t0 + timedelta(minutes=50),
+            "agent_id": a_c_rep,
+            "session_id": "csid:c_rep",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "control",
+                "checkpoint_id": "cp-crep-2",
+                "epistemic_class": "agent_report",
+                "has_tool_evidence": False,
+                "actionable_computed": True,
+                "advice_surfaced": True,
+                "effective_action": "pause",
+                "raw_action": "pause",
+            },
+        },
+        # t_miss: 2 check-ins, first has unsurfaced actionable advice -> bad outcome with no intervention
+        {
+            "ts": t0 + timedelta(minutes=35),
+            "agent_id": a_t_miss,
+            "session_id": "csid:t_miss",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "candidate",
+                "checkpoint_id": "cp-tmiss-1",
+                "epistemic_class": "agent_report",
+                "has_tool_evidence": False,
+                "actionable_computed": True,
+                "advice_surfaced": False,
+                "effective_action": "proceed",
+                "raw_action": "pause",
+            },
+        },
+        {
+            "ts": t0 + timedelta(minutes=55),
+            "agent_id": a_t_miss,
+            "session_id": "csid:t_miss",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "candidate",
+                "checkpoint_id": "cp-tmiss-2",
+                "epistemic_class": "agent_report",
+                "has_tool_evidence": False,
+                "actionable_computed": False,
+                "advice_surfaced": False,
+                "effective_action": "proceed",
+                "raw_action": "proceed",
+            },
+        },
+        # Mixed variant drift on a_mixed -> quarantined in attrition
+        {
+            "ts": t0 + timedelta(minutes=40),
+            "agent_id": a_mixed,
+            "session_id": "csid:mixed",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "candidate",
+                "checkpoint_id": "cp-mixed-1",
+                "epistemic_class": "agent_report",
+            },
+        },
+    ]
+
+    forecasts = [
+        # c_one: 1 due forecast closed by authorized successor / external verifier, 1 not-yet-due
+        {
+            "ts": t0 + timedelta(minutes=12),
+            "agent_id": a_c_one,
+            "session_id": "csid:c_one",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "control",
+                "prediction_id": "pred-due-verified",
+                "minted_at": (t0 + timedelta(minutes=12)).isoformat(),
+                "due_at": (t0 + timedelta(hours=1, minutes=12)).isoformat(),
+                "epistemic_class": "agent_report",
+                "source": "advertised",
+            },
+        },
+        {
+            "ts": t0 + timedelta(hours=4, minutes=30),
+            "agent_id": a_c_one,
+            "session_id": "csid:c_one",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "control",
+                "prediction_id": "pred-not-yet-due",
+                "minted_at": (t0 + timedelta(hours=4, minutes=30)).isoformat(),
+                "due_at": (t0 + timedelta(hours=5, minutes=30)).isoformat(),  # > as_of!
+                "epistemic_class": "agent_report",
+                "source": "advertised",
+            },
+        },
+        # t_miss: 1 due forecast closed claim_only, 1 due forecast unresolved
+        {
+            "ts": t0 + timedelta(minutes=35),
+            "agent_id": a_t_miss,
+            "session_id": "csid:t_miss",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "candidate",
+                "prediction_id": "pred-self-graded",
+                "minted_at": (t0 + timedelta(minutes=35)).isoformat(),
+                "due_at": (t0 + timedelta(hours=1, minutes=35)).isoformat(),
+                "epistemic_class": "agent_report",
+                "source": "advertised",
+            },
+        },
+        {
+            "ts": t0 + timedelta(minutes=55),
+            "agent_id": a_t_miss,
+            "session_id": "csid:t_miss",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "candidate",
+                "prediction_id": "pred-open-expired",
+                "minted_at": (t0 + timedelta(minutes=55)).isoformat(),
+                "due_at": (t0 + timedelta(hours=1, minutes=55)).isoformat(),
+                "epistemic_class": "agent_report",
+                "source": "advertised",
+            },
+        },
+    ]
+
+    bindings = [
+        # Closed by a successor UUID (different agent_id!) with external verification -> still binds by prediction_id!
+        {
+            "agent_id": str(uuid.uuid4()),
+            "prediction_id": "pred-due-verified",
+            "canonical_outcome_ts": t0 + timedelta(minutes=45),
+            "canonical_is_bad": False,
+            "canonical_detail": {"corroboration_grade": "externally_verified"},
+        },
+        # Early closure of pred-not-yet-due MUST NOT enter due numerator/denominator before due_at <= as_of
+        {
+            "agent_id": a_c_one,
+            "prediction_id": "pred-not-yet-due",
+            "canonical_outcome_ts": t0 + timedelta(hours=4, minutes=40),
+            "canonical_is_bad": False,
+            "canonical_detail": {"corroboration_grade": "tool_observed"},
+        },
+        # Self-graded claim_only closure
+        {
+            "agent_id": a_t_miss,
+            "prediction_id": "pred-self-graded",
+            "canonical_outcome_ts": t0 + timedelta(minutes=50),
+            "canonical_is_bad": False,
+            "canonical_detail": {"corroboration_grade": "claim_only"},
+        },
+    ]
+
+    outcomes = [
+        # c_zero: unwarned corroborated bad outcome on a zero-call session
+        {
+            "ts": t0 + timedelta(minutes=20),
+            "agent_id": None,
+            "session_id": "xsid:c_zero",
+            "is_bad": True,
+            "detail": {"corroboration_grade": "tool_observed"},
+        },
+        # t_miss: corroborated bad outcome AFTER unsurfaced advice with no intervening review/recovery
+        {
+            "ts": t0 + timedelta(minutes=48),
+            "agent_id": a_t_miss,
+            "session_id": "csid:t_miss",
+            "is_bad": True,
+            "detail": {"corroboration_grade": "substrate_observed"},
+        },
+        # Auto-checkin outcome on t_zero must NOT count as a grounded outcome record
+        {
+            "ts": t0 + timedelta(minutes=30),
+            "agent_id": a_t_zero,
+            "session_id": "csid:t_zero",
+            "is_bad": False,
+            "detail": {"source": "auto_checkin", "corroboration_grade": "tool_observed"},
+        },
+    ]
+
+    tool_calls = [
+        # c_rep intervened via request_review between advice (t0+30m) and pause (t0+50m)
+        {
+            "ts": t0 + timedelta(minutes=40),
+            "agent_id": a_c_rep,
+            "session_id": "csid:c_rep",
+            "tool_name": "request_review",
+            "success": True,
+            "payload": {"canonical_tool": "dialectic", "action": "request"},
+        },
+        {
+            "ts": t0 + timedelta(minutes=42),
+            "agent_id": a_c_rep,
+            "session_id": "csid:c_rep",
+            "tool_name": "store_finding",
+            "success": True,
+            "payload": {"canonical_tool": "knowledge", "action": "store"},
+        },
+    ]
+
+    report = compute_checkin_experiment_report(
+        experiment_id=exp,
+        window_start=t0,
+        window_end=win_end,
+        as_of=as_of,
+        exposures=exposures,
+        checkins=checkins,
+        forecasts=forecasts,
+        bindings=bindings,
+        outcomes=outcomes,
+        tool_calls=tool_calls,
+        agents_by_id={
+            a_beam: {"id": a_beam, "label": "beam-1", "spawn_reason": "dispatch_beam_harness"},
+        },
+        identities_by_agent={
+            a_res: {"agent_id": a_res, "metadata": {"tags": ["persistent", "autonomous"]}},
+        },
+    )
+
+    att = report["attrition"]
+    assert att["eligible_exposed_sessions"] == 5
+    assert att["mixed_variant_sessions_excluded"] == 1
+    assert att["non_adopter_sessions_excluded"] == {
+        "capability_tag:persistent": 1,
+        "spawn_reason:dispatch_beam_harness": 1,
+    }
+
+    ctrl = report["variants"]["control"]
+    assert ctrl["exposed_sessions"] == 3
+    assert ctrl["zero_call_sessions"] == 1
+    assert ctrl["sessions_with_checkin"] == 2
+    assert ctrl["agent_checkins_total"] == 3
+    assert ctrl["hook_checkins_excluded"] == 1
+    assert ctrl["checkins_per_calling_session_p50"] == 1.5
+    assert ctrl["within_session_repeat"] == {
+        "calling_sessions": 2,
+        "repeat_sessions": 1,
+        "conditional_repeat_rate": 0.5,
+        "unconditional_repeat_rate": round(1 / 3, 4),
+    }
+    assert ctrl["due_forecast_closure"] == {
+        "forecasts_minted_total": 2,
+        "forecasts_not_yet_due": 1,
+        "due_forecasts": 1,
+        "evidence_backed_closed": 1,
+        "evidence_backed_closure_rate": 1.0,
+        "self_graded_or_unverified_closed": 0,
+        "late_closed_after_due": 0,
+        "fixture_closed_excluded": 0,
+        "unresolved_due": 0,
+    }
+    assert ctrl["missed_actionable_advice"]["unsurfaced_actionable_advice"] == 0
+    assert ctrl["missed_actionable_advice"]["missed_interventions"] == 0
+    assert ctrl["missed_actionable_advice"]["unwarned_adverse_sessions"] == 1
+    assert ctrl["grounded_records"]["sessions_with_grounded_record"] == 3
+    assert ctrl["grounded_records"]["sessions_with_kg_write"] == 1
+
+    cand = report["variants"]["candidate"]
+    assert cand["exposed_sessions"] == 2
+    assert cand["zero_call_sessions"] == 1
+    assert cand["due_forecast_closure"]["due_forecasts"] == 2
+    assert cand["due_forecast_closure"]["evidence_backed_closed"] == 0
+    assert cand["due_forecast_closure"]["self_graded_or_unverified_closed"] == 1
+    assert cand["due_forecast_closure"]["unresolved_due"] == 1
+    assert cand["missed_actionable_advice"]["unsurfaced_actionable_advice"] == 1
+    assert cand["missed_actionable_advice"]["missed_interventions"] == 1
+    # a_t_zero's auto_checkin outcome did NOT count as grounded; a_t_miss had 1 corroborated outcome
+    assert cand["grounded_records"]["sessions_with_grounded_record"] == 1
+
+    cmp_block = report["arm_comparisons"]["candidate_vs_control"]
+    assert cmp_block["directional_flags"]["missed_interventions_up"] is True
+    text = format_human_report(report)
+    assert "[control]" in text and "[candidate]" in text
+
+
+def test_resumed_agent_with_distinct_session_ids_counts_as_separate_sessions():
+    exp = "checkin-resume-split"
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    agent_uuid = str(uuid.uuid4())
+
+    exposures = [
+        {
+            "ts": t0 + timedelta(minutes=1),
+            "agent_id": agent_uuid,
+            "session_id": "csid:session-morning",
+            "payload": {"experiment_id": exp, "variant": "control", "exposure_surface": "onboard"},
+        },
+        {
+            "ts": t0 + timedelta(hours=2),
+            "agent_id": agent_uuid,
+            "session_id": "csid:session-afternoon",
+            "payload": {"experiment_id": exp, "variant": "control", "exposure_surface": "onboard"},
+        },
+    ]
+    report = compute_checkin_experiment_report(
+        experiment_id=exp,
+        window_start=t0,
+        window_end=t0 + timedelta(hours=4),
+        as_of=t0 + timedelta(hours=4),
+        exposures=exposures,
+    )
+    assert report["variants"]["control"]["exposed_sessions"] == 2
+    assert report["variants"]["control"]["zero_call_sessions"] == 2
+
+
+def test_fetch_and_compute_report_sql_adapter_over_mock_connection():
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    agent_uuid = str(uuid.uuid4())
+
+    cursor = MagicMock()
+    cursor.__enter__.return_value = cursor
+    cursor.__exit__.return_value = False
+    cursor.fetchall.side_effect = [
+        # audit.events
+        [
+            {
+                "ts": t0 + timedelta(minutes=1),
+                "event_id": str(uuid.uuid4()),
+                "agent_id": agent_uuid,
+                "session_id": "csid:s1",
+                "event_type": ce.EXPOSURE_EVENT_TYPE,
+                "payload": {"experiment_id": "sql-pilot", "variant": "control", "exposure_surface": "onboard"},
+            }
+        ],
+        # core.agents
+        [{"id": agent_uuid, "label": "adopter-1", "spawn_reason": None}],
+        # core.identities
+        [{"agent_id": agent_uuid, "metadata": {"tags": ["ephemeral"]}}],
+        # audit.outcome_events
+        [],
+        # audit.tool_usage
+        [],
+    ]
+    conn = MagicMock()
+    conn.cursor.return_value = cursor
+
+    report = fetch_and_compute_report(
+        conn,
+        experiment_id="sql-pilot",
+        window_start=t0,
+        window_end=t0 + timedelta(hours=1),
+        as_of=t0 + timedelta(hours=1),
+    )
+    assert report["variants"]["control"]["exposed_sessions"] == 1
+    assert report["variants"]["control"]["zero_call_sessions"] == 1
+
+
+def test_onboard_with_x_session_id_and_tool_usage_does_not_duplicate_exposure(monkeypatch):
+    scheduled: list[list[dict[str, Any]]] = []
+    monkeypatch.setattr(
+        ce, "_schedule_audit_events", lambda events, *, task_name: scheduled.append(events)
+    )
+    agent_uuid = str(uuid.uuid4())
+    signals = SessionSignals(x_session_id="req-x-sess-99")
+    token = set_session_context(session_signals=signals)
+    try:
+        ev1 = ce.note_onboard_exposure(
+            agent_id=agent_uuid,
+            minted_session_id="agent-minted-99",
+            signals=signals,
+        )
+        assert ev1 is not None
+        # Outer record_tool_usage immediately after start_session passes session_id=None
+        ev2 = ce.note_dispatched_tool_exposure(
+            tool_name="start_session",
+            agent_id=agent_uuid,
+            session_id=None,
+            success=True,
+        )
+        assert ev2 is None
+        assert len(scheduled) == 1
+    finally:
+        reset_session_context(token)
+
+
+def test_two_force_new_sessions_sharing_mcp_transport_do_not_collapse_into_repeat():
+    exp = "checkin-shared-transport"
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    a1 = str(uuid.uuid4())
+    a2 = str(uuid.uuid4())
+
+    exposures = [
+        {
+            "ts": t0 + timedelta(seconds=10),
+            "agent_id": None,
+            "session_id": "mcpsid:pipe-1",
+            "payload": {"experiment_id": exp, "variant": "control", "exposure_surface": "mcp_tools_list"},
+        },
+        {
+            "ts": t0 + timedelta(minutes=1),
+            "agent_id": a1,
+            "session_id": "csid:s1",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "control",
+                "transport_session_ref": "mcpsid:pipe-1",
+                "exposure_surface": "onboard",
+            },
+        },
+        {
+            "ts": t0 + timedelta(minutes=20),
+            "agent_id": a2,
+            "session_id": "csid:s2",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "control",
+                "transport_session_ref": "mcpsid:pipe-1",
+                "exposure_surface": "onboard",
+            },
+        },
+    ]
+    checkins = [
+        {
+            "ts": t0 + timedelta(minutes=5),
+            "agent_id": a1,
+            "session_id": "csid:s1",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "control",
+                "checkpoint_id": "cp-s1",
+                "epistemic_class": "agent_report",
+            },
+        },
+        {
+            "ts": t0 + timedelta(minutes=25),
+            "agent_id": a2,
+            "session_id": "csid:s2",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "control",
+                "checkpoint_id": "cp-s2",
+                "epistemic_class": "agent_report",
+            },
+        },
+    ]
+    report = compute_checkin_experiment_report(
+        experiment_id=exp,
+        window_start=t0,
+        window_end=t0 + timedelta(hours=1),
+        as_of=t0 + timedelta(hours=1),
+        exposures=exposures,
+        checkins=checkins,
+    )
+    ctrl = report["variants"]["control"]
+    assert ctrl["exposed_sessions"] == 2
+    assert ctrl["sessions_with_checkin"] == 2
+    assert ctrl["within_session_repeat"]["repeat_sessions"] == 0
+
+
+def test_due_forecast_partition_invariant_and_as_of_binding_cutoff():
+    exp = "checkin-forecast-invariant"
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    as_of = t0 + timedelta(hours=2)
+    agent_uuid = str(uuid.uuid4())
+
+    exposures = [
+        {
+            "ts": t0 + timedelta(minutes=1),
+            "agent_id": agent_uuid,
+            "session_id": "csid:s1",
+            "payload": {"experiment_id": exp, "variant": "control", "exposure_surface": "onboard"},
+        }
+    ]
+    forecasts = [
+        {
+            "ts": t0 + timedelta(minutes=5),
+            "agent_id": agent_uuid,
+            "session_id": "csid:s1",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "control",
+                "prediction_id": pid,
+                "minted_at": (t0 + timedelta(minutes=5)).isoformat(),
+                "due_at": (t0 + timedelta(hours=1)).isoformat(),
+                "epistemic_class": "agent_report",
+                "source": "advertised",
+            },
+        }
+        for pid in ("p-ev", "p-self", "p-late", "p-after-asof", "p-fixture")
+    ]
+    bindings = [
+        {
+            "agent_id": agent_uuid,
+            "prediction_id": "p-ev",
+            "canonical_outcome_ts": t0 + timedelta(minutes=30),
+            "canonical_is_bad": False,
+            "canonical_detail": {"corroboration_grade": "tool_observed"},
+        },
+        {
+            "agent_id": agent_uuid,
+            "prediction_id": "p-self",
+            "canonical_outcome_ts": t0 + timedelta(minutes=40),
+            "canonical_is_bad": False,
+            "canonical_detail": {"corroboration_grade": "claim_only"},
+        },
+        {
+            "agent_id": agent_uuid,
+            "prediction_id": "p-late",
+            "canonical_outcome_ts": t0 + timedelta(hours=1, minutes=30),  # > due_at, <= as_of
+            "canonical_is_bad": False,
+            "canonical_detail": {"corroboration_grade": "tool_observed"},
+        },
+        {
+            "agent_id": agent_uuid,
+            "prediction_id": "p-after-asof",
+            "canonical_outcome_ts": t0 + timedelta(hours=2, minutes=30),  # > as_of -> unresolved at as_of!
+            "canonical_is_bad": False,
+            "canonical_detail": {"corroboration_grade": "tool_observed"},
+        },
+        {
+            "agent_id": agent_uuid,
+            "prediction_id": "p-fixture",
+            "canonical_outcome_ts": t0 + timedelta(minutes=25),
+            "canonical_is_bad": False,
+            "canonical_detail": {"synthetic_calibration_fixture": True},
+        },
+    ]
+    report = compute_checkin_experiment_report(
+        experiment_id=exp,
+        window_start=t0,
+        window_end=t0 + timedelta(hours=1, minutes=30),
+        as_of=as_of,
+        exposures=exposures,
+        forecasts=forecasts,
+        bindings=bindings,
+    )
+    dfc = report["variants"]["control"]["due_forecast_closure"]
+    assert dfc == {
+        "forecasts_minted_total": 4,
+        "forecasts_not_yet_due": 0,
+        "due_forecasts": 4,
+        "evidence_backed_closed": 1,
+        "evidence_backed_closure_rate": 0.25,
+        "self_graded_or_unverified_closed": 1,
+        "late_closed_after_due": 1,
+        "fixture_closed_excluded": 1,
+        "unresolved_due": 1,
+    }
+    assert dfc["due_forecasts"] == (
+        dfc["evidence_backed_closed"]
+        + dfc["self_graded_or_unverified_closed"]
+        + dfc["late_closed_after_due"]
+        + dfc["unresolved_due"]
+    )
+
