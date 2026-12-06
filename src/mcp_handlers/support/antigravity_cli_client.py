@@ -47,6 +47,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import selectors
 import signal
 import stat
 import subprocess
@@ -368,6 +369,65 @@ def _kill_group(proc: subprocess.Popen[Any]) -> None:
         pass
 
 
+def _descendant_pids(root_pid: int) -> list[int]:
+    """Current descendant PIDs of ``root_pid`` (deepest children first)."""
+    try:
+        out = subprocess.run(
+            ["ps", "-e", "-o", "pid=,ppid="],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2,
+            env={"PATH": "/bin:/usr/bin", "LC_ALL": "C"},
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    children_map: dict[int, list[int]] = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        try:
+            pid_val, ppid_val = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        children_map.setdefault(ppid_val, []).append(pid_val)
+    ordered: list[int] = []
+    queue = list(children_map.get(root_pid, ()))
+    seen = {root_pid}
+    while queue:
+        cur = queue.pop(0)
+        if cur in seen:
+            continue
+        seen.add(cur)
+        try:
+            os.kill(cur, signal.SIGSTOP)
+        except OSError:
+            pass
+        ordered.append(cur)
+        queue.extend(children_map.get(cur, ()))
+    ordered.reverse()
+    return ordered
+
+
+def _kill_tree(proc: subprocess.Popen[Any]) -> None:
+    """Kill ``proc`` and its descendants while keeping the caller's process group intact."""
+    try:
+        os.kill(proc.pid, signal.SIGSTOP)
+    except OSError:
+        pass
+    for pid_val in _descendant_pids(proc.pid):
+        try:
+            os.kill(pid_val, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:  # noqa: BLE001 - best-effort reap after SIGKILL
+        pass
+
+
 def _run(cmd: list[str], *, cwd: str, env: dict[str, str], timeout_s: float
          ) -> tuple[int | None, str, str]:
     """(exit status or None on timeout, stdout, stderr).
@@ -475,6 +535,8 @@ def stream_guarded(
     use_auth_guard = fcntl is not None and bool(home)
     lock_fd: int | None = None
     proc: subprocess.Popen[bytes] | None = None
+    tee: threading.Thread | None = None
+    stop_tee = threading.Event()
     try:
         sys.stdout.flush()
         if use_auth_guard:
@@ -495,29 +557,37 @@ def stream_guarded(
             err.flush()
             return spawn_error_code
 
+        assert proc.stderr is not None
+        fd_num = proc.stderr.fileno()
+        os.set_blocking(fd_num, False)
         startup_stderr: list[str] = []
         stderr_lock = threading.Lock()
         capturing_startup = True
 
         def _tee_stderr() -> None:
-            assert proc is not None and proc.stderr is not None
-            fd_num = proc.stderr.fileno()
-            while True:
-                try:
-                    chunk = os.read(fd_num, 4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                text = chunk.decode("utf-8", "replace")
-                with stderr_lock:
-                    if capturing_startup and len(startup_stderr) < 64:
-                        startup_stderr.append(text)
-                try:
-                    err.write(text)
-                    err.flush()
-                except OSError:
-                    pass
+            with selectors.DefaultSelector() as sel:
+                sel.register(fd_num, selectors.EVENT_READ)
+                while not stop_tee.is_set():
+                    if not sel.select(timeout=0.05):
+                        continue
+                    while True:
+                        try:
+                            chunk = os.read(fd_num, 4096)
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            return
+                        if not chunk:
+                            return
+                        text = chunk.decode("utf-8", "replace")
+                        with stderr_lock:
+                            if capturing_startup and len(startup_stderr) < 64:
+                                startup_stderr.append(text)
+                        try:
+                            err.write(text)
+                            err.flush()
+                        except OSError:
+                            pass
 
         tee = threading.Thread(target=_tee_stderr, daemon=True)
         tee.start()
@@ -529,7 +599,7 @@ def stream_guarded(
         auth_failed = False
         if use_auth_guard:
             if proc.poll() is not None:
-                tee.join(timeout=1.0)
+                tee.join(timeout=0.5)
                 auth_failed = _inspect_startup_auth(
                     home, prior_offsets, _startup_err_snapshot()) == "failed"
             else:
@@ -539,14 +609,7 @@ def stream_guarded(
                         home, prior_offsets, _startup_err_snapshot())
                     if state == "failed":
                         auth_failed = True
-                        try:
-                            proc.kill()
-                        except OSError:
-                            pass
-                        try:
-                            proc.wait(timeout=5)
-                        except Exception:  # noqa: BLE001 - best-effort reap
-                            pass
+                        _kill_tree(proc)
                         break
                     if state == "ok" or proc.poll() is not None:
                         break
@@ -559,21 +622,28 @@ def stream_guarded(
             fd, lock_fd = lock_fd, None
             _release_auth_lock(fd)
         if auth_failed:
-            tee.join(timeout=1.0)
+            tee.join(timeout=0.5)
+            stop_tee.set()
+            tee.join(timeout=0.5)
             err.write(f"{error_prefix}: {SILENT_AUTH_FAILED_ERROR}\n")
             err.flush()
             return 1
         rc = proc.wait()
-        tee.join(timeout=2.0)
+        tee.join(timeout=0.5)
+        stop_tee.set()
+        tee.join(timeout=0.5)
         return rc
     except OSError as exc:
         err.write(f"{error_prefix}: CLI spawn failed: {type(exc).__name__}\n")
         err.flush()
         return spawn_error_code
     finally:
+        stop_tee.set()
+        if tee is not None:
+            tee.join(timeout=0.5)
         fd, lock_fd = lock_fd, None
         _release_auth_lock(fd)
-        if proc is not None and proc.stderr is not None:
+        if proc is not None and proc.stderr is not None and (tee is None or not tee.is_alive()):
             try:
                 proc.stderr.close()
             except OSError:

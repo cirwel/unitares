@@ -284,10 +284,13 @@ def test_agy_lane_aborts_under_1s_on_silent_auth_failure(
     tmp_path, repos, capfd, confined, monkeypatch, trigger_browser_shim
 ):
     monkeypatch.setattr(agy_client, "_auth_lock_path", lambda: str(tmp_path / "auth.lock"))
+    child_pid_file = tmp_path / "descendant.pid"
     auth_fail_cli = tmp_path / "agy-auth-fail"
     auth_fail_cli.write_text(textwrap.dedent(f"""\
         #!{sys.executable}
-        import os, pathlib, subprocess, time
+        import os, pathlib, subprocess, sys, time
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid))
         if {bool(trigger_browser_shim)!r}:
             subprocess.run(["open", "https://accounts.google.com/o/oauth2/auth"])
         else:
@@ -309,6 +312,10 @@ def test_agy_lane_aborts_under_1s_on_silent_auth_failure(
     assert "antigravity CLI is not signed in (silent keyring auth failed)" in err
     if trigger_browser_shim:
         assert "AGY_HEADLESS_BROWSER_BLOCKED" in err
+    assert child_pid_file.exists()
+    descendant_pid = int(child_pid_file.read_text().strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(descendant_pid, 0)
 
 
 def test_agy_lane_keeps_caller_process_group_and_streams_stderr_live(
@@ -317,6 +324,7 @@ def test_agy_lane_keeps_caller_process_group_and_streams_stderr_live(
     import threading
 
     monkeypatch.setattr(agy_client, "_auth_lock_path", lambda: str(tmp_path / "auth.lock"))
+    exit_gate = tmp_path / "allow-exit"
     live_cli = tmp_path / "agy-live"
     live_cli.write_text(textwrap.dedent(f"""\
         #!{sys.executable}
@@ -326,18 +334,21 @@ def test_agy_lane_keeps_caller_process_group_and_streams_stderr_live(
         (log_dir / "cli-turn.log").write_text("2026-12-06 INFO Print mode: silent auth succeeded\\n")
         sys.stderr.write("LIVE_STDERR_MARKER\\n")
         sys.stderr.flush()
-        time.sleep(0.35)
+        gate = pathlib.Path({str(exit_gate)!r})
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not gate.exists():
+            time.sleep(0.01)
         print(json.dumps({{"pgid": os.getpgrp(), "argv": sys.argv[1:]}}))
     """))
     live_cli.chmod(0o700)
 
-    seen_mid_run = {"live": False}
+    seen_mid_run = threading.Event()
 
     class LiveBuffer(io.StringIO):
         def write(self, s: str) -> int:
             res = super().write(s)
             if "LIVE_STDERR_MARKER" in self.getvalue():
-                seen_mid_run["live"] = True
+                seen_mid_run.set()
             return res
 
     buf = LiveBuffer()
@@ -346,16 +357,16 @@ def test_agy_lane_keeps_caller_process_group_and_streams_stderr_live(
 
     t = threading.Thread(target=lambda: code_holder.append(client.run(env, buf)))
     t.start()
-    deadline = time.monotonic() + 0.25
-    while time.monotonic() < deadline and not seen_mid_run["live"]:
-        time.sleep(0.01)
-    saw_before_exit = seen_mid_run["live"] and t.is_alive()
-    t.join(timeout=5)
+    try:
+        assert seen_mid_run.wait(timeout=5.0), "stderr should stream live while child is running"
+        assert t.is_alive(), "child should still be waiting on exit_gate"
+    finally:
+        exit_gate.write_text("go\n")
+        t.join(timeout=5)
 
     out = capfd.readouterr().out.strip()
     payload = json.loads(out.splitlines()[-1])
     assert code_holder == [0]
-    assert saw_before_exit, "stderr should stream live before child exits"
     assert payload["pgid"] == os.getpgrp(), "child must remain in caller's process group"
 
 
