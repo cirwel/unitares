@@ -50,6 +50,7 @@ from typing import Any, Iterator, Optional
 import uuid
 
 from src.logging_utils import get_logger
+from src.tool_call_sets import call_set
 
 logger = get_logger(__name__)
 
@@ -84,7 +85,10 @@ VALID_WORDING_VARIANTS = frozenset(
         RECORD_NOT_GRADE_WORDING_VARIANT,
     }
 )
-CHECKIN_WORDING_TOOLS = frozenset({"sync_state", "process_agent_update"})
+CHECKIN_WORDING_CALLS = call_set(
+    "checkin_experiment.wording_tools",
+    tools={"process_agent_update"},
+)
 WORDING_EXPOSURE_SURFACES = frozenset(
     {"mcp_tools_list", "http_tools_list", "list_tools_full"}
 )
@@ -1585,6 +1589,10 @@ def prepare_exposure_event(
     }
 
 
+def _is_checkin_wording_tool(name: Any) -> bool:
+    return isinstance(name, str) and bool(name) and CHECKIN_WORDING_CALLS.matches(name)
+
+
 def record_surface_listing_exposure(
     surface: str,
     *,
@@ -1597,7 +1605,7 @@ def record_surface_listing_exposure(
     try:
         if listed_names is not None:
             names = {str(n) for n in listed_names if n}
-            if not (names & CHECKIN_WORDING_TOOLS):
+            if not any(_is_checkin_wording_tool(n) for n in names):
                 return None
         resolved_assignment = assignment
         if resolved_assignment is None:
@@ -1650,7 +1658,7 @@ def apply_listed_tools_wording(
     listed = list(tools)
     try:
         names = {str(getattr(t, "name", "")) for t in listed if getattr(t, "name", None)}
-        if not (names & CHECKIN_WORDING_TOOLS):
+        if not any(_is_checkin_wording_tool(n) for n in names):
             return listed
         from src.mcp_handlers.context import get_context_resolved_agent_id
 
@@ -1671,7 +1679,7 @@ def apply_listed_tools_wording(
             rewritten: list[Any] = []
             for tool in listed:
                 tname = getattr(tool, "name", None)
-                if tname in CHECKIN_WORDING_TOOLS:
+                if _is_checkin_wording_tool(tname):
                     new_desc = checkin_tool_description(
                         tname,
                         wording_variant=served_wording,
@@ -1706,7 +1714,7 @@ def apply_list_tools_full_wording(
     """Apply per-session check-in wording to ``list_tools(lite=false)`` rows."""
     try:
         names = {str(item.get("name") or "") for item in tools_list if isinstance(item, Mapping)}
-        if not (names & CHECKIN_WORDING_TOOLS):
+        if not any(_is_checkin_wording_tool(n) for n in names):
             return tools_list
         from src.mcp_handlers.context import get_context_resolved_agent_id, get_session_signals
 
@@ -1726,7 +1734,7 @@ def apply_list_tools_full_wording(
         if served_wording != BASELINE_WORDING_VARIANT:
             for item in tools_list:
                 tname = item.get("name")
-                if tname in CHECKIN_WORDING_TOOLS:
+                if _is_checkin_wording_tool(tname):
                     item["description"] = checkin_tool_description(
                         tname,
                         wording_variant=served_wording,
@@ -1758,8 +1766,8 @@ def resolve_introspection_checkin_description(
     """Return per-session check-in description for ``describe_tool`` and record exposure."""
     target = (
         requested_tool_name
-        if requested_tool_name in CHECKIN_WORDING_TOOLS
-        else (canonical_tool_name if canonical_tool_name in CHECKIN_WORDING_TOOLS else None)
+        if _is_checkin_wording_tool(requested_tool_name)
+        else (canonical_tool_name if _is_checkin_wording_tool(canonical_tool_name) else None)
     )
     if target is None:
         return default_description
