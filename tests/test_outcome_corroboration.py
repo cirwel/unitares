@@ -753,6 +753,8 @@ def test_verified_fields_follow_whole_word_markers(source, verified):
     ("\ufeffci", ["ci"], True),          # a byte-order mark still separates words
     ("\u200eci\u200f", ["ci"], True),    # so do bidi controls
     ("ci\u200dx", ["ci"], False),        # a zero-width joiner is inside the word
+    ("\u200bci\u200b", ["ci"], True),    # a zero-width space separates words
+    ("x\u200dci", ["ci"], False),        # a joiner before the match joins it too
 ])
 def test_mentions_directly(source, markers, expected):
     assert _mentions(source, markers) is expected
