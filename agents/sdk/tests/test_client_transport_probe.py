@@ -118,22 +118,23 @@ async def test_probe_skipped_when_only_a_system_proxy_applies(real_probe, clean_
     clean_proxies.setattr(urllib.request, "getproxies", lambda: {"http": "http://sys.invalid:3128"})
 
     def must_not_be_called(host):
-        raise AssertionError("system exception lists can block on DNS; never consult them")
+        raise AssertionError("exception lists can block on DNS; never consult them")
 
     clean_proxies.setattr(urllib.request, "proxy_bypass", must_not_be_called)
+    clean_proxies.setattr(urllib.request, "proxy_bypass_environment", must_not_be_called)
     c = GovernanceClient(mcp_url="http://governance.example:8767/mcp/", uds_path="")
     await c._probe_transport()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("no_proxy", ["127.0.0.1", "127.0.0.1:{port}"])
-async def test_probe_runs_when_no_proxy_bypasses_the_host(real_probe, clean_proxies, no_proxy):
-    port = _closed_port()
+@pytest.mark.parametrize("no_proxy", ["governance.example", ".example", "*"])
+async def test_probe_skipped_under_a_proxy_whatever_no_proxy_says(real_probe, clean_proxies, no_proxy):
+    """urllib and httpx read NO_PROXY entries differently (a leading dot, for one),
+    so the probe never second-guesses routing: any proxy means no direct probe."""
     clean_proxies.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
-    clean_proxies.setenv("NO_PROXY", no_proxy.format(port=port))
-    c = GovernanceClient(mcp_url=f"http://127.0.0.1:{port}/mcp/", uds_path="")
-    with pytest.raises(ConnectionError, match="not reachable"):
-        await c._probe_transport()
+    clean_proxies.setenv("NO_PROXY", no_proxy)
+    c = GovernanceClient(mcp_url="http://governance.example:8767/mcp/", uds_path="")
+    await c._probe_transport()  # would fail to resolve if it probed directly
 
 
 @pytest.mark.asyncio

@@ -327,10 +327,8 @@ class GovernanceClient:
         job started at login before the governance socket was up. The probe
         turns "nothing is listening" into a ``ConnectionError``, which
         connect() retries. It checks reachability only and sends no request.
-        Skipped when any proxy urllib can see applies to the URL (environment,
-        or macOS system settings, which httpx 0.x also reads), because httpx
-        would reach the server through it. Skipping is the safe direction: it
-        only falls back to the behaviour without the probe.
+        Skipped whenever a proxy is configured for the URL's scheme, because
+        httpx may reach the server through it; see the comment at the check.
         """
         timeout = self.connect_timeout if timeout is None else timeout
         try:
@@ -346,20 +344,14 @@ class GovernanceClient:
                     return
                 port = parts.port or (443 if parts.scheme == "https" else 80)
                 target = f"{host}:{port}"
-                env_proxies = urllib.request.getproxies_environment()
-                if env_proxies:
-                    # host:port, so port-qualified NO_PROXY entries match too.
-                    if (env_proxies.get(parts.scheme) or env_proxies.get("all")) and not (
-                        urllib.request.proxy_bypass_environment(target)
-                    ):
-                        return
-                else:
-                    # System proxies (macOS settings): httpx 0.x uses them without
-                    # consulting their exception list, and urllib's check for that
-                    # list can block on DNS. Skip the probe whenever one is set.
-                    system_proxies = urllib.request.getproxies()
-                    if system_proxies.get(parts.scheme) or system_proxies.get("all"):
-                        return
+                # Any proxy for this scheme (environment, or macOS system settings,
+                # which httpx 0.x also reads): skip the probe. NO_PROXY is ignored
+                # on purpose: urllib and httpx read its entries differently, and
+                # urllib's macOS exception check can block on DNS. Skipping only
+                # falls back to the behaviour without the probe.
+                proxies = urllib.request.getproxies()
+                if proxies.get(parts.scheme) or proxies.get("all"):
+                    return
                 # Happy Eyeballs, as httpx's own connector does: a first address that
                 # drops packets must not time the probe out before the next is tried.
                 _, writer = await asyncio.wait_for(
