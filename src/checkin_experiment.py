@@ -26,6 +26,10 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import json
 import os
@@ -86,9 +90,9 @@ _DEFAULT_STATE_FILE = (
 # to the agent's active session without bleeding across distinct X-Session-IDs.
 _AGENT_SESSION_REFS: OrderedDict[tuple[str, str], tuple[str, Optional[str]]] = OrderedDict()
 # Cross-token aliases where lookup_token != assignment_key (e.g. csid inheriting
-# a pre-onboard transport assignment). Kept in a dedicated map and always
-# preserved across compaction so LRU eviction of self-keyed tokens never drops
-# an inherited arm.
+# a pre-onboard transport assignment). Kept in a dedicated map and merged with
+# on-disk records under an advisory file lock during compaction so neither LRU
+# eviction of self-keyed tokens nor another process's compaction drops them.
 _INHERITED_ASSIGNMENTS: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
 # Self-keyed bindings (lookup_token == assignment_key), e.g. pre-onboard
 # transport sessions awaiting start_session.
@@ -101,9 +105,11 @@ _RECORDED_EXPOSURES: OrderedDict[tuple[str, str, Optional[str]], set[str]] = Ord
 # (experiment_id, dedup_session, agent_id, transport_session_ref).
 _INFLIGHT_EXPOSURES: set[tuple[str, str, Optional[str], Optional[str]]] = set()
 
-# Worker-only lock serializing file append/compaction; never acquired by
-# _persist_ledger_records on the asyncio event loop.
+# _LEDGER_IO_LOCK is acquired only on the background writer thread (and test
+# teardown); initial one-time startup load uses _LEDGER_LOAD_LOCK over the
+# atomically-replaced ledger file so callers never wait behind writer I/O.
 _LEDGER_IO_LOCK = threading.Lock()
+_LEDGER_LOAD_LOCK = threading.Lock()
 _EXECUTOR_INIT_LOCK = threading.Lock()
 _LEDGER_LOADED_PATH: Optional[Path] = None
 _LEDGER_APPROX_BYTES: int = 0
@@ -199,7 +205,7 @@ def reset_experiment_state_for_tests() -> None:
     if pending:
         concurrent.futures.wait(pending, timeout=2.0)
         _PENDING_LEDGER_FUTURES.clear()
-    with _LEDGER_IO_LOCK:
+    with _LEDGER_IO_LOCK, _LEDGER_LOAD_LOCK:
         _AGENT_SESSION_REFS.clear()
         _INHERITED_ASSIGNMENTS.clear()
         _SESSION_ASSIGNMENT_KEYS.clear()
@@ -461,14 +467,14 @@ def _apply_ledger_record(rec: Mapping[str, Any]) -> None:
 
 
 def _ensure_ledger_loaded() -> Optional[Path]:
-    """Load the durable state ledger once on first access per (process, path)."""
+    """Load the durable state ledger once per (process, path) without holding ``_LEDGER_IO_LOCK``."""
     global _LEDGER_LOADED_PATH, _LEDGER_APPROX_BYTES, _LEDGER_BYTES_SINCE_COMPACT
     path = _resolve_state_file_path()
     if path is None:
         return None
     if _LEDGER_LOADED_PATH == path:
         return path
-    with _LEDGER_IO_LOCK:
+    with _LEDGER_LOAD_LOCK:
         if _LEDGER_LOADED_PATH == path:
             return path
         loaded_bytes = 0
@@ -489,9 +495,90 @@ def _ensure_ledger_loaded() -> Optional[Path]:
         except OSError as exc:
             logger.debug("[CHECKIN_EXPERIMENT] initial state load skipped: %s", exc)
         _LEDGER_APPROX_BYTES = loaded_bytes
-        _LEDGER_BYTES_SINCE_COMPACT = loaded_bytes
+        _LEDGER_BYTES_SINCE_COMPACT = 0
         _LEDGER_LOADED_PATH = path
     return path
+
+
+async def warm_experiment_ledger_async() -> None:
+    """Preload the durable ledger off the asyncio event loop at server startup."""
+    await asyncio.to_thread(_ensure_ledger_loaded)
+
+
+def _merge_records_for_compaction(
+    disk_path: Path, local_snapshot: Sequence[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    """Merge on-disk records from other processes with ``local_snapshot`` before rewrite."""
+    inherited: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
+    self_keyed: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
+    agent_refs: OrderedDict[tuple[str, str], tuple[str, Optional[str]]] = OrderedDict()
+    exposures: OrderedDict[tuple[str, str, Optional[str]], set[str]] = OrderedDict()
+
+    def _ingest(rec: Mapping[str, Any]) -> None:
+        kind = rec.get("k")
+        exp = rec.get("e")
+        if not isinstance(exp, str) or not exp:
+            return
+        if kind == "assign":
+            tok, akey, akind = rec.get("t"), rec.get("ak"), rec.get("ak_kind")
+            if isinstance(tok, str) and isinstance(akey, str) and isinstance(akind, str):
+                if tok != akey:
+                    _lru_put(inherited, (exp, tok), (akey, akind), _INHERITED_CACHE_MAX)
+                    self_keyed.pop((exp, tok), None)
+                elif (exp, tok) not in inherited:
+                    _lru_put(self_keyed, (exp, tok), (akey, akind), _ASSIGNMENT_CACHE_MAX)
+        elif kind == "agent_ref":
+            aid, csid, tref = rec.get("a"), rec.get("c"), rec.get("tr")
+            if isinstance(aid, str) and isinstance(csid, str):
+                _lru_put(
+                    agent_refs,
+                    (exp, aid),
+                    (csid, tref if isinstance(tref, str) else None),
+                    _ASSIGNMENT_CACHE_MAX,
+                )
+        elif kind == "exposure":
+            ds, aid, tref = rec.get("s"), rec.get("a"), rec.get("tr")
+            if isinstance(ds, str):
+                bkey = (exp, ds, aid if isinstance(aid, str) else None)
+                tset = exposures.get(bkey)
+                if tset is None:
+                    tset = set()
+                    _lru_put(exposures, bkey, tset, _EXPOSURE_DEDUP_MAX)
+                else:
+                    exposures.move_to_end(bkey)
+                if isinstance(tref, str) and tref:
+                    tset.add(tref)
+
+    try:
+        with disk_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    parsed = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(parsed, Mapping):
+                    _ingest(parsed)
+    except OSError:
+        pass
+    for item in local_snapshot:
+        _ingest(item)
+
+    merged: list[dict[str, Any]] = []
+    for (exp, tok), (akey, akind) in inherited.items():
+        merged.append({"k": "assign", "e": exp, "t": tok, "ak": akey, "ak_kind": akind})
+    for (exp, tok), (akey, akind) in self_keyed.items():
+        merged.append({"k": "assign", "e": exp, "t": tok, "ak": akey, "ak_kind": akind})
+    for (exp, aid), (csid, tref) in agent_refs.items():
+        merged.append({"k": "agent_ref", "e": exp, "a": aid, "c": csid, "tr": tref})
+    for (exp, ds, aid), transports in exposures.items():
+        if not transports:
+            merged.append({"k": "exposure", "e": exp, "s": ds, "a": aid, "tr": None})
+        else:
+            for tref in sorted(transports):
+                merged.append({"k": "exposure", "e": exp, "s": ds, "a": aid, "tr": tref})
+    return merged
 
 
 def _snapshot_for_compaction() -> list[dict[str, Any]]:
@@ -517,22 +604,28 @@ def _write_ledger_records_sync(
     payload: str,
     compact_snapshot: Optional[list[dict[str, Any]]] = None,
 ) -> None:
-    """Append serialized records (and compact if scheduled) in the worker thread."""
+    """Append serialized records (and cross-process-safe compact) in the worker thread."""
     global _LEDGER_APPROX_BYTES
     with _LEDGER_IO_LOCK:
+        lock_fh = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
+            if fcntl is not None:
+                lock_path = path.with_suffix(f"{path.suffix}.lock")
+                lock_fh = lock_path.open("a+", encoding="utf-8")
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
             with path.open("a", encoding="utf-8") as fh:
                 fh.write(payload)
                 fh.flush()
             st = path.stat()
             _LEDGER_APPROX_BYTES = st.st_size
             if st.st_size > _LEDGER_COMPACT_BYTES and compact_snapshot is not None:
+                merged_items = _merge_records_for_compaction(path, compact_snapshot)
                 tmp = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}")
                 try:
                     compacted = "".join(
                         json.dumps(item, separators=(",", ":")) + "\n"
-                        for item in compact_snapshot
+                        for item in merged_items
                     )
                     with tmp.open("w", encoding="utf-8") as cfh:
                         cfh.write(compacted)
@@ -545,6 +638,17 @@ def _write_ledger_records_sync(
                         pass
         except OSError as exc:
             logger.debug("[CHECKIN_EXPERIMENT] state write skipped: %s", exc)
+        finally:
+            if lock_fh is not None:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    lock_fh.close()
+                except OSError:
+                    pass
 
 
 def _persist_ledger_records(path: Optional[Path], records: Sequence[Mapping[str, Any]]) -> None:
@@ -660,10 +764,15 @@ def resolve_session_assignment(
     else:
         csid_ref = _session_audit_ref(session_id, trusted_minted=False, signals=signals)
 
+    prior_saved_ref = (
+        _AGENT_SESSION_REFS.get((cfg.experiment_id, valid_agent))
+        if valid_agent
+        else None
+    )
     if valid_agent and csid_ref:
         ref_key = (cfg.experiment_id, valid_agent)
         new_ref = (csid_ref, transport_ref)
-        if _AGENT_SESSION_REFS.get(ref_key) != new_ref:
+        if prior_saved_ref != new_ref:
             _lru_put(_AGENT_SESSION_REFS, ref_key, new_ref, _ASSIGNMENT_CACHE_MAX)
             ledger_writes.append(
                 {
@@ -675,9 +784,8 @@ def resolve_session_assignment(
                 }
             )
     elif valid_agent and not csid_ref:
-        saved = _AGENT_SESSION_REFS.get((cfg.experiment_id, valid_agent))
-        if saved is not None:
-            saved_csid, saved_transport = saved
+        if prior_saved_ref is not None:
+            saved_csid, saved_transport = prior_saved_ref
             if transport_ref is None or transport_ref == saved_transport:
                 csid_ref = saved_csid
 
@@ -690,7 +798,11 @@ def resolve_session_assignment(
         lookup_tokens.append(csid_token)
     if transport_token:
         lookup_tokens.append(transport_token)
-    if agent_token and not csid_token:
+    # Include agent_token when csid_token is absent OR when valid_agent had no
+    # prior csid session ref yet (so a session first seen via agent-only call
+    # keeps its arm when its client_session_id first appears, without bleeding
+    # across distinct resumed csid sessions).
+    if agent_token and (not csid_token or prior_saved_ref is None):
         lookup_tokens.append(agent_token)
 
     if not lookup_tokens and not agent_token:
@@ -1000,6 +1112,7 @@ def note_dispatched_tool_exposure(
     agent_id: Any,
     session_id: Any,
     success: bool,
+    latency_ms: Optional[int] = None,
 ) -> Optional[dict[str, Any]]:
     """Record exposure for a dispatched tool call carrying a real session or agent key."""
     try:
@@ -1019,7 +1132,12 @@ def note_dispatched_tool_exposure(
         if assignment is None:
             return None
         surface = f"tool_call:{tool_name[:48]}"
-        event = prepare_exposure_event(assignment, exposure_surface=surface)
+        # Backdate exposure to the start of tool execution so outcomes/tool rows
+        # written inside the handler (e.g. first-call record_result) never precede
+        # the session's first_exposed_at timestamp.
+        elapsed_ms = max(0, int(latency_ms)) if isinstance(latency_ms, (int, float)) else 0
+        call_start = datetime.now(timezone.utc) - timedelta(milliseconds=elapsed_ms + 5)
+        event = prepare_exposure_event(assignment, exposure_surface=surface, now=call_start)
         if event is not None:
             _schedule_audit_events([event], task_name="checkin_experiment_exposure")
         return event

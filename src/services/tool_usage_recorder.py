@@ -647,6 +647,7 @@ def record_tool_usage(
             agent_id=resolved_audit_id,
             session_id=session_id,
             success=success,
+            latency_ms=latency_ms,
         )
     except Exception as e:  # pragma: no cover - telemetry never breaks calls
         logger.debug(f"checkin experiment tool exposure failed (non-fatal): {e}")

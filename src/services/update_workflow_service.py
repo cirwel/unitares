@@ -186,10 +186,17 @@ async def run_process_update_workflow(ctx, *, serializer=None) -> Sequence[TextC
         # Do not turn record acceptance into a synthetic operational verdict.
         await finish_checkpoint_assessment(ctx, failed=True)
         logger.exception("Assessment failed after checkpoint acceptance")
-        return checkpoint_boundary_response(
+        boundary_result = checkpoint_boundary_response(
             ctx, code="CHECKPOINT_ASSESSMENT_FAILED",
             message="Checkpoint accepted, but assessment did not complete. Effects may be partial; retrying the same key returns the receipt without repeating assessment.",
         )
+        try:
+            from src.checkin_experiment import record_workflow_checkin_observation
+
+            record_workflow_checkin_observation(ctx, boundary_result)
+        except Exception as exp_err:
+            logger.debug(f"Check-in experiment observation skipped: {exp_err}")
+        return boundary_result
     finally:
         total_ms = int((time.perf_counter() - _t_total) * 1000)
         phases_str = " ".join(f"{k}={v}ms" for k, v in _phase_ms.items())

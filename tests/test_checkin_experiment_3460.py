@@ -2246,6 +2246,137 @@ def test_minimal_mode_advice_surfacing_and_unadvertised_forecast_exclusion():
     assert arm["due_forecast_closure"]["due_forecasts"] == 0
 
 
+@pytest.mark.asyncio
+async def test_checkpoint_accepted_assessment_failure_records_checkin_observation(monkeypatch):
+    from src.mcp_handlers.updates import phases as uphases
+    from src.services import update_workflow_service as uws
+
+    agent_uuid = str(uuid.uuid4())
+    emitted: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        ce, "_schedule_audit_events", lambda rows, *, task_name: emitted.extend(rows)
+    )
+    monkeypatch.setattr(uws, "capture_checkpoint_request", lambda ctx: None)
+    monkeypatch.setattr(uphases, "resolve_identity_and_guards", AsyncMock(return_value=None))
+    monkeypatch.setattr(uphases, "handle_onboarding_and_resume", AsyncMock(return_value=None))
+    monkeypatch.setattr(uphases, "transform_inputs", lambda ctx: None)
+
+    async def _accept_then_fail(ctx):
+        ctx.checkpoint_receipt = SimpleNamespace(checkpoint_id="cp-fail-1", replayed=False)
+        raise RuntimeError("assessment boom after checkpoint accepted")
+
+    monkeypatch.setattr(uphases, "prepare_unlocked_inputs", _accept_then_fail)
+    monkeypatch.setattr(uws, "finish_checkpoint_assessment", AsyncMock())
+    monkeypatch.setattr(
+        uws,
+        "checkpoint_boundary_response",
+        lambda ctx, **kw: [TextContent(type="text", text=json.dumps({"success": True, "code": kw["code"]}))],
+    )
+
+    ctx = SimpleNamespace(
+        agent_uuid=agent_uuid,
+        agent_id=agent_uuid,
+        arguments={"client_session_id": "agent-cp-fail"},
+        epistemic_class="agent_report",
+        checkpoint_receipt=None,
+        checkpoint_attempt_id="att-fail-1",
+        result={},
+        response_data={},
+        monitor=None,
+    )
+    res = await uws.run_process_update_workflow(ctx)
+    assert json.loads(res[0].text)["code"] == "CHECKPOINT_ASSESSMENT_FAILED"
+    assert {e["event_type"] for e in emitted} == {
+        ce.EXPOSURE_EVENT_TYPE,
+        ce.CHECKIN_EVENT_TYPE,
+    }
+
+
+@pytest.mark.asyncio
+async def test_first_call_record_result_backdates_exposure_before_handler_outcome(monkeypatch):
+    live_db = SimpleNamespace(_pool=object(), append_audit_event=AsyncMock(return_value=True))
+    monkeypatch.setattr("src.db.get_db", lambda: live_db)
+
+    agent_uuid = str(uuid.uuid4())
+    # Outcome row written inside record_result 20ms before record_tool_usage runs
+    outcome_ts = datetime.now(UTC) - timedelta(milliseconds=20)
+    ev = ce.note_dispatched_tool_exposure(
+        tool_name="record_result",
+        agent_id=agent_uuid,
+        session_id="csid:first-outcome-sess",
+        success=True,
+        latency_ms=40,
+    )
+    assert ev is not None
+    assert ev["ts"] <= outcome_ts
+
+    t0 = outcome_ts - timedelta(minutes=1)
+    report = compute_checkin_experiment_report(
+        experiment_id=ev["payload"]["experiment_id"],
+        window_start=t0,
+        window_end=outcome_ts + timedelta(minutes=5),
+        as_of=outcome_ts + timedelta(minutes=5),
+        exposures=[ev],
+        outcomes=[
+            {
+                "ts": outcome_ts,
+                "agent_id": agent_uuid,
+                "session_id": "csid:first-outcome-sess",
+                "is_bad": True,
+                "detail": {"corroboration_grade": "tool_observed"},
+            }
+        ],
+    )
+    arm = next(iter(report["variants"].values()))
+    assert arm["grounded_records"]["grounded_outcome_records"] == 1
+    assert arm["missed_actionable_advice"]["unwarned_adverse_sessions"] == 1
+
+
+@pytest.mark.asyncio
+async def test_compaction_merges_on_disk_records_from_other_processes(monkeypatch, tmp_path):
+    ledger_file = tmp_path / "multiprocess_state.jsonl"
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_STATE_FILE", str(ledger_file))
+    await ce.warm_experiment_ledger_async()
+
+    # Simulate another process appending an inherited assignment directly to disk
+    other_aid = str(uuid.uuid4())
+    other_record = {
+        "k": "assign",
+        "e": ce.DEFAULT_EXPERIMENT_ID,
+        "t": "csid:csid:otherproc1234567890abcdef",
+        "ak": "transport:mcpsid:otherpipe1234567890abcdef",
+        "ak_kind": "transport_session",
+    }
+    ledger_file.write_text(json.dumps(other_record) + "\n", encoding="utf-8")
+
+    # Force compaction in THIS process (which did not have other_record in RAM!)
+    monkeypatch.setattr(ce, "_LEDGER_COMPACT_BYTES", 100)
+    monkeypatch.setattr(ce, "_LEDGER_MIN_GROWTH_FOR_COMPACT", 100)
+    for idx in range(4):
+        ce.resolve_session_assignment(signals=SessionSignals(mcp_session_id=f"local-{idx}"))
+
+    # Wait for background writer and reload from compacted file: other_record MUST survive!
+    ce.reset_experiment_state_for_tests()
+    recovered = ce.resolve_session_assignment(
+        agent_id=other_aid,
+        pre_resolved_session_ref="csid:otherproc1234567890abcdef",
+    )
+    assert recovered is not None
+    assert recovered.assignment_key == "transport:mcpsid:otherpipe1234567890abcdef"
+
+
+def test_agent_only_call_followed_by_first_csid_keeps_same_variant():
+    for idx in range(40):
+        aid = str(uuid.UUID(int=90_000 + idx))
+        first = ce.resolve_session_assignment(agent_id=aid)
+        assert first is not None
+        second = ce.resolve_session_assignment(agent_id=aid, session_id=f"late-csid-{idx}")
+        assert second is not None
+        assert second.variant == first.variant
+        assert second.assignment_key == first.assignment_key
+
+
+
 
 
 
