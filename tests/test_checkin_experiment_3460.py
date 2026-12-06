@@ -2475,6 +2475,60 @@ async def test_cold_async_entrypoints_preload_ledger_off_event_loop(monkeypatch,
     assert load_threads[0] is not event_loop_thread
 
 
+def test_fetch_and_compute_report_survives_stubbed_or_missing_psycopg2(monkeypatch):
+    import sys
+    import types
+    from scripts.dev.checkin_experiment_metrics import fetch_and_compute_report
+
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+
+    for stub_mode in ("bare_module_stub", "missing_psycopg2"):
+        if stub_mode == "bare_module_stub":
+            monkeypatch.setitem(sys.modules, "psycopg2", types.ModuleType("psycopg2"))
+            monkeypatch.setitem(sys.modules, "psycopg2.extras", types.ModuleType("psycopg2.extras"))
+        else:
+            monkeypatch.setitem(sys.modules, "psycopg2", None)
+            monkeypatch.setitem(sys.modules, "psycopg2.extras", None)
+
+        cursor = MagicMock()
+        cursor.__enter__.return_value = cursor
+        cursor.__exit__.return_value = False
+        cursor.description = None
+        cursor.fetchall.return_value = [
+            (
+                t0 + timedelta(minutes=1),
+                str(uuid.uuid4()),
+                None,
+                "xsid:stubbed1234567890abcdef01",
+                ce.EXPOSURE_EVENT_TYPE,
+                {
+                    "experiment_id": "stub-pg-exp",
+                    "variant": "control",
+                    "transport_session_ref": "xsid:stubbed1234567890abcdef01",
+                    "exposure_surface": "http_tools_list",
+                },
+            )
+        ]
+        # Subsequent queries return empty
+        cursor.fetchall.side_effect = [
+            cursor.fetchall.return_value,
+            [],
+            [],
+        ]
+        conn = MagicMock()
+        conn.cursor.return_value = cursor
+
+        report = fetch_and_compute_report(
+            conn,
+            experiment_id="stub-pg-exp",
+            window_start=t0,
+            window_end=t0 + timedelta(hours=1),
+            as_of=t0 + timedelta(hours=1),
+        )
+        assert report["variants"]["control"]["exposed_sessions"] == 1
+
+
+
 
 
 

@@ -1054,6 +1054,46 @@ def compute_checkin_experiment_report(
     }
 
 
+def _open_dict_cursor(conn: Any) -> Any:
+    """Open a dict cursor when ``psycopg2.extras.RealDictCursor`` is available, else default cursor."""
+    real_dict_cursor = None
+    try:
+        import importlib
+
+        pg_extras = importlib.import_module("psycopg2.extras")
+        real_dict_cursor = getattr(pg_extras, "RealDictCursor", None)
+    except ImportError:
+        real_dict_cursor = None
+    if real_dict_cursor is not None:
+        return conn.cursor(cursor_factory=real_dict_cursor)
+    return conn.cursor()
+
+
+def _fetchall_dicts(cur: Any, fallback_columns: Sequence[str]) -> list[dict[str, Any]]:
+    """Normalize cursor rows to ``dict`` across ``RealDictCursor``, mock dicts, and tuple cursors."""
+    raw_rows = cur.fetchall()
+    if not raw_rows:
+        return []
+    desc = getattr(cur, "description", None)
+    col_names: Sequence[str] = (
+        [
+            col[0] if isinstance(col, (tuple, list)) else getattr(col, "name", str(col))
+            for col in desc
+        ]
+        if isinstance(desc, (tuple, list)) and desc
+        else fallback_columns
+    )
+    rows: list[dict[str, Any]] = []
+    for row in raw_rows:
+        if isinstance(row, Mapping):
+            rows.append(dict(row))
+        elif isinstance(row, (tuple, list)) and col_names:
+            rows.append(dict(zip(col_names, row)))
+        else:
+            rows.append(dict(row))
+    return rows
+
+
 def fetch_and_compute_report(
     conn: Any,
     *,
@@ -1062,15 +1102,13 @@ def fetch_and_compute_report(
     window_end: datetime,
     as_of: Optional[datetime] = None,
 ) -> dict[str, Any]:
-    """Fetch rows for ``experiment_id`` over an open psycopg2 connection and score."""
-    import psycopg2.extras  # type: ignore
-
+    """Fetch rows for ``experiment_id`` over an open DB-API2 / psycopg2 connection and score."""
     effective_as_of = as_of or max(window_end, datetime.now(timezone.utc))
     # Pull exposures slightly before window_start too so pre-window sessions are
     # recognized and cleanly excluded rather than misread as unlinked events.
     lookback_start = window_start - timedelta(days=7)
 
-    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+    with _open_dict_cursor(conn) as cur:
         cur.execute(
             """
             SELECT ts, event_id::text AS event_id, agent_id, session_id, event_type, payload
@@ -1090,7 +1128,9 @@ def fetch_and_compute_report(
                 "experiment_id": experiment_id,
             },
         )
-        audit_rows = [dict(r) for r in cur.fetchall()]
+        audit_rows = _fetchall_dicts(
+            cur, ("ts", "event_id", "agent_id", "session_id", "event_type", "payload")
+        )
 
         exposures = [r for r in audit_rows if r["event_type"] == EXPOSURE_EVENT_TYPE]
         checkins = [r for r in audit_rows if r["event_type"] == CHECKIN_EVENT_TYPE]
@@ -1133,7 +1173,9 @@ def fetch_and_compute_report(
                 """,
                 {"agent_ids": agent_ids},
             )
-            agents_by_id = {row["id"]: dict(row) for row in cur.fetchall()}
+            agents_by_id = {
+                row["id"]: row for row in _fetchall_dicts(cur, ("id", "spawn_reason"))
+            }
 
             cur.execute(
                 """
@@ -1143,7 +1185,10 @@ def fetch_and_compute_report(
                 """,
                 {"agent_ids": agent_ids},
             )
-            identities_by_agent = {row["agent_id"]: dict(row) for row in cur.fetchall()}
+            identities_by_agent = {
+                row["agent_id"]: row
+                for row in _fetchall_dicts(cur, ("agent_id", "metadata"))
+            }
 
         if agent_ids or session_refs:
             session_match_params = {
@@ -1188,7 +1233,9 @@ def fetch_and_compute_report(
                 """,
                 session_match_params,
             )
-            outcomes = [dict(r) for r in cur.fetchall()]
+            outcomes = _fetchall_dicts(
+                cur, ("ts", "agent_id", "session_id", "outcome_type", "is_bad", "detail")
+            )
 
             cur.execute(
                 """
@@ -1221,7 +1268,9 @@ def fetch_and_compute_report(
                 """,
                 session_match_params,
             )
-            tool_calls = [dict(r) for r in cur.fetchall()]
+            tool_calls = _fetchall_dicts(
+                cur, ("ts", "agent_id", "session_id", "tool_name", "success", "payload")
+            )
 
         if prediction_ids:
             cur.execute(
@@ -1233,7 +1282,16 @@ def fetch_and_compute_report(
                 """,
                 {"prediction_ids": prediction_ids},
             )
-            bindings = [dict(r) for r in cur.fetchall()]
+            bindings = _fetchall_dicts(
+                cur,
+                (
+                    "agent_id",
+                    "prediction_id",
+                    "canonical_outcome_ts",
+                    "canonical_is_bad",
+                    "canonical_detail",
+                ),
+            )
 
     return compute_checkin_experiment_report(
         experiment_id=experiment_id,
