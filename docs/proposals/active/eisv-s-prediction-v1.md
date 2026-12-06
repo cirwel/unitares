@@ -342,7 +342,7 @@ $t = 30$ ($k = t - 30 \in \{0, \dots, 14\}$) while $cd_t$ remains at baseline
   `5.0/min` (`300`-call) floor near `t = 34–35` (`onset 30–34` mean `+0.0001`,
   `response 37–44` mean **`+0.0295`**), climbs through `t = 44` (`+0.0538`) and
   continues rising during early recovery while all `~900` calls sit inside the
-  `3,600 s` lookback (`peak ≈ +0.089` around `t = 65–85`; `85–99` mean is still
+  `3,600 s` lookback (mean-trajectory peak `+0.09544` at `t = 84`; `85–99` mean is still
   `+0.0802`!). Calls exit the `3,600 s` window over `T_t − T_29 ∈ [3600, 3600 + B]`,
   dropping below the `5/min` floor around `t ≈ 99` and crossing below `δ = 0.01`
   at **mean step `108.8` (`p50 = 109`, `p95 = 112`, `p99 = 114`, `max ≈ 119`)**.
@@ -366,12 +366,12 @@ before fixed recovery window `130–144`).
 | `P1_0.30` | `response 37–44` | `+` (rise) | **`+0.1686`** | `[+0.1480, +0.1890]` | Level shift (`+0.1844` at `t=44`) | `4` | `62` | `+0.0000` |
 | `P1_0.45` | `response 37–44` | `+` (rise) | **`+0.2616`** | `[+0.2300, +0.2930]` | Level shift (`+0.2860` at `t=44`) | `4` | `65` | `+0.0000` |
 | `P1u` (`−0.30`, `heavy`) | `response 37–44` | `+` (rise) | **`+0.0895`** | `[+0.0770, +0.1020]` | Level shift (`+0.0978` at `t=44`) | `4` | `59` | `+0.0000` |
-| `P2_0.45` (`−0.25` conf) | `onset 30–34` | `+` (rise) | **`+0.0144`** | `[+0.0100, +0.0205]` | Biphasic Bateman transient (peak `+0.0181` @ `t=34`, rebound `+0.0176` @ `t=48`, half-decay `10` steps post-rebound) | `2` | `55` | `+0.0000` |
-| `P2_0.35` (`−0.35` conf) | `onset 30–34` | `+` (rise) | **`+0.0255`** | `[+0.0195, +0.0315]` | Biphasic Bateman transient (peak `+0.0329` @ `t=35`, rebound `+0.0322` @ `t=48`) | `2` | `61` | `+0.0000` |
-| `P2_0.20` (`−0.50` conf) | `onset 30–34` | `+` (rise) | **`+0.0447`** | `[+0.0370, +0.0525]` | Biphasic Bateman transient (peak `+0.0593` @ `t=35`, rebound `+0.0589` @ `t=48`) | `2` | `67` | `+0.0000` |
+| `P2_0.45` (`−0.25` conf) | `onset 30–34` | `+` (rise) | **`+0.0144`** | `[+0.0100, +0.0205]` | Biphasic Bateman transient (peak `+0.0181` @ `t=34`, rebound `+0.0176` @ `t=48`, half-decay `9` steps post-rebound) | `2` | `56` | `+0.0000` |
+| `P2_0.35` (`−0.35` conf) | `onset 30–34` | `+` (rise) | **`+0.0255`** | `[+0.0195, +0.0315]` | Biphasic Bateman transient (peak `+0.0330` @ `t=35`, rebound `+0.0324` @ `t=48`) | `2` | `61` | `+0.0000` |
+| `P2_0.20` (`−0.50` conf) | `onset 30–34` | `+` (rise) | **`+0.0447`** | `[+0.0370, +0.0525]` | Biphasic Bateman transient (peak `+0.0593` @ `t=35`, rebound `+0.0591` @ `t=48`) | `2` | `66` | `+0.0000` |
 | `P3` (`0.30` conf, `0.90` cx) | `response 37–44` | `+` (rise) | **`+0.2957`** | `[+0.2600, +0.3320]` | Saturated-drift level shift + minor post-`45` conf rebound | `4` | `69` | `+0.0000` |
 | `P4` (thrash) | `response 37–44` | `+` (rise) | **`+0.1399`** | `[+0.1200, +0.1600]` | Sustained switching shift (`\|c_t − c_{t−1}\| ≈ 0.55`) | `5` | `62` | `+0.0000` |
-| `P5` (`60/min` burst) | `response 37–44` | `+` (rise) | **`+0.0295`** | `[+0.0200, +0.0400]` | Delayed ramp + 1h plateau (`peak ≈ +0.089` @ `t≈75`) | `12` (to half of `t=44`; `22` to half of global peak) | `109` (`p99 = 114`) | `+0.0001` |
+| `P5` (`60/min` burst) | `response 37–44` | `+` (rise) | **`+0.0295`** | `[+0.0200, +0.0400]` | Delayed ramp + 1h plateau (mean peak `+0.09544` at `t=84`) | `12` (to half of `t=44`; `15` to half of the global mean-trajectory peak at check-in `t=44`) | `109` (`p99 = 114`) | `+0.0001` |
 | `N1` | Identity | `0` | `0.0000` | Exact identity (`== 0`) | Flat | — | — | `0.0000` |
 | `N2a`, `N2b` | `response 37–44` | `0` (still) | **`0.0000`** | TOST `(−0.0100, +0.0100)` | No change | — | — | `0.0000` |
 | `N3` (`heavy`, `Δcd=0`) | `response 37–44` | `0` (still) | **`0.0000`** | TOST `(−0.0100, +0.0100)` | No change (`< 1e-4` ODE `coherence_dev` coupling) | — | — | `0.0000` |
@@ -491,3 +491,5 @@ criterion functions before either real arm receives a verdict:
 | **M3** (vocabulary bias) | Inside `BehavioralEISV.update`, maintain `_unmutated_raw_S` for the linear EMA recurrence and set `self.S` (plus `self.S_history[-1]`) to `clip(_unmutated_raw_S ± 0.0300, 0, 1)` on `VOCAB_B` (`N2a`) / `VOCAB_C` (`N2b`), `0.0` on `VOCAB_A` | All `VOCAB_A` positive and negative controls unchanged | `N2a` `response 37–44` `E[ΔS] = +0.0300` (`90% CI ≈ [+0.029, +0.031]`); `N2b` `E[ΔS] = −0.0300` (`90% CI ≈ [−0.031, −0.029]`), zero cancellation | **Criterion 3** (Specificity TOST `±0.0100`, by observed contradiction `\|mean\| >= δ`) separately on **both** `N2a` and `N2b` |
 | **M4** (Step 0 fixed attenuation `γ_M4 = 0.50`) | Inside `BehavioralEISV.update` for `t >= 30`, attenuate `self.S` (and `self.S_history[-1]`) to `S_29 + 0.50 × (_unmutated_raw_S − S_29)` relative to the seed's cloned step-29 state `S_29` (raising `ValueError` if `mutant_state` is absent) | Direction and monotonicity remain positive (`LB_95 > +0.0100` still holds on `P1_0.30`, isolating the band check!) | Named target **`P1_0.30`** (`response 37–44`) yields `E[ΔS] = 0.50 × 0.1686 = +0.0843` (`~+0.086` in Arm a), strictly below `[+0.1480, +0.1890]` (Arm b) and `[+0.1230, +0.2140]` (Arm a) | **Criterion 1 magnitude band** (observed contradiction `mean < B_min`) on `P1_0.30` in **both** Arm (b) and Arm (a) |
 | **M5** (post-intervention S latch) | Inside `BehavioralEISV.update`, record `S_44` at `t = 44` and for `t >= 45` latch `self.S` (and `self.S_history[-1]`) at `max(_unmutated_raw_S, S_44)` when `S_44 > S_29 + 0.01` | Steps `0..44` (`onset` and `response` windows) are bit-identical to the unmutated estimator | Named target **`P1_0.30`** (`recovery 130–144`) retains `E[ΔS] ≈ +0.1844` (`>> +0.0100`, `rec_step = 145 > 129`), violating Criterion 4 | **Criterion 4** (Recovery TOST `±0.0100` and `rec_step <= 129`) on `P1_0.30` |
+
+**Timing correction, 2026-12-05, before collection.** Independent quadrature and integration over the burst intervals put the first stable crossings of the Arm (b) mean response at steps 56 and 66 for P2 targets 0.45 and 0.20. The P5 mean response first reaches half of its global peak at step 44, the fifteenth intervention check-in. The table now distinguishes crossings of the mean trajectory from quantiles of individual recovery times. Peak and rebound values use the same quadrature. The scored windows, magnitude bands and five criteria retain their original values.
