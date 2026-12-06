@@ -195,14 +195,14 @@ def mode_filtered_server_class(base: type) -> type:
                 advertised = listed
             try:
                 from src.checkin_experiment import (
-                    record_surface_listing_exposure,
+                    apply_listed_tools_wording,
                     warm_experiment_ledger_async,
                 )
 
                 await warm_experiment_ledger_async()
-                record_surface_listing_exposure(
-                    "mcp_tools_list",
-                    listed_names=(getattr(t, "name", None) for t in advertised),
+                advertised = apply_listed_tools_wording(
+                    advertised,
+                    surface="mcp_tools_list",
                 )
             except Exception as exc:  # pragma: no cover - telemetry never breaks discovery
                 logger.debug("tools/list exposure telemetry skipped: %s", exc)

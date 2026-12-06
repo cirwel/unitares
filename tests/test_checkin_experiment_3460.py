@@ -57,13 +57,23 @@ def _clean_experiment_state(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_default_step2_config_pins_baseline_wording_and_receipt_on_all_arms():
+def test_default_step3_and_explicit_step2_config_variants(monkeypatch):
     cfg = ce.resolve_experiment_config()
     assert cfg.enabled is True
-    assert cfg.experiment_id == ce.DEFAULT_EXPERIMENT_ID
-    assert [v.name for v in cfg.variants] == ["control", "candidate"]
+    assert cfg.experiment_id == ce.DEFAULT_EXPERIMENT_ID == ce.STEP3_EXPERIMENT_ID
+    assert cfg.varies_wording is True
+    assert [v.name for v in cfg.variants] == ["control", "record_not_grade_wording"]
     assert [v.weight for v in cfg.variants] == [50, 50]
+    assert [v.wording for v in cfg.variants] == ["baseline", "record_not_grade_wording"]
     for arm in cfg.variants:
+        assert arm.reply == "receipt_v1"
+
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_ID", ce.STEP2_EXPERIMENT_ID)
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_VARIANTS", ce.STEP2_VARIANT_SPEC)
+    step2_cfg = ce.resolve_experiment_config()
+    assert step2_cfg.varies_wording is False
+    assert [v.name for v in step2_cfg.variants] == ["control", "candidate"]
+    for arm in step2_cfg.variants:
         assert arm.wording == "baseline"
         assert arm.reply == "receipt_v1"
 
@@ -84,7 +94,7 @@ def test_malformed_config_degrades_safely(monkeypatch):
     monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_VARIANTS", "dup:10,dup:20")
     fallback = ce.resolve_experiment_config()
     assert fallback.enabled is True
-    assert [v.name for v in fallback.variants] == ["control", "candidate"]
+    assert [v.name for v in fallback.variants] == ["control", "record_not_grade_wording"]
 
 
 def test_deterministic_assignment_balance_and_stage_independence():
@@ -1527,6 +1537,10 @@ async def test_reconnecting_session_on_new_mcp_transport_links_transport_without
 
     live_db = SimpleNamespace(_pool=object(), append_audit_event=_append)
     monkeypatch.setattr("src.db.get_db", lambda: live_db)
+    # Fixed-wording stage (Step 2 / Step 4): reconnecting across opposite arms
+    # serves identical wording so no mixed-wording drift occurs.
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_ID", ce.STEP2_EXPERIMENT_ID)
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_VARIANTS", ce.STEP2_VARIANT_SPEC)
 
     t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
     # Pick two MCP transport IDs that hash to DIFFERENT arms so we exercise cross-arm reconnect!
@@ -1587,7 +1601,9 @@ async def test_reconnecting_session_on_new_mcp_transport_links_transport_without
     assert report["variants"][a_onboard.variant]["exposed_sessions"] == 1
 
 
-def test_first_checkin_forecast_not_dropped_by_exposure_timestamp_ordering():
+def test_first_checkin_forecast_not_dropped_by_exposure_timestamp_ordering(monkeypatch):
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_ID", ce.STEP2_EXPERIMENT_ID)
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_VARIANTS", ce.STEP2_VARIANT_SPEC)
     t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
     agent_uuid = str(uuid.uuid4())
     minted_epoch = (t0 + timedelta(minutes=5)).timestamp()
@@ -1784,7 +1800,9 @@ def test_server_injected_and_transport_header_tool_calls_attach_to_session():
     assert ctrl["grounded_records"]["sessions_with_kg_write"] == 2
 
 
-def test_self_reported_recent_tool_results_do_not_inflate_grounded_records():
+def test_self_reported_recent_tool_results_do_not_inflate_grounded_records(monkeypatch):
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_ID", ce.STEP2_EXPERIMENT_ID)
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_VARIANTS", ce.STEP2_VARIANT_SPEC)
     agent_uuid = str(uuid.uuid4())
     ctx = SimpleNamespace(
         agent_uuid=agent_uuid,
@@ -2013,6 +2031,10 @@ async def test_mcp_transport_context_with_raw_x_session_id_does_not_double_count
 
     live_db = SimpleNamespace(_pool=object(), append_audit_event=_append)
     monkeypatch.setattr("src.db.get_db", lambda: live_db)
+    # Fixed-wording stage (Step 2 / Step 4): reconnecting across opposite arms
+    # serves identical wording so no mixed-wording drift occurs.
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_ID", ce.STEP2_EXPERIMENT_ID)
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_VARIANTS", ce.STEP2_VARIANT_SPEC)
 
     t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
     raw_x_sid = "mcp-header-x-session-42"
@@ -2176,7 +2198,9 @@ def test_sql_query_includes_sha256_transport_digest_matching_for_null_agent_rows
     assert report["variants"]["control"]["grounded_records"]["sessions_with_kg_write"] == 1
 
 
-def test_minimal_mode_advice_surfacing_and_unadvertised_forecast_exclusion():
+def test_minimal_mode_advice_surfacing_and_unadvertised_forecast_exclusion(monkeypatch):
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_ID", ce.STEP2_EXPERIMENT_ID)
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_VARIANTS", ce.STEP2_VARIANT_SPEC)
     t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
     agent_uuid = str(uuid.uuid4())
 
@@ -2294,6 +2318,8 @@ async def test_checkpoint_accepted_assessment_failure_records_checkin_observatio
 
 @pytest.mark.asyncio
 async def test_first_call_record_result_backdates_exposure_before_handler_outcome(monkeypatch):
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_ID", ce.STEP2_EXPERIMENT_ID)
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_VARIANTS", ce.STEP2_VARIANT_SPEC)
     live_db = SimpleNamespace(_pool=object(), append_audit_event=AsyncMock(return_value=True))
     monkeypatch.setattr("src.db.get_db", lambda: live_db)
 

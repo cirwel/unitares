@@ -1,19 +1,27 @@
-"""Live-session variant assignment and observational telemetry for check-ins (#3460 step 2).
+"""Live-session variant assignment, wording variants, and observational telemetry (#3460 steps 2-3).
 
-Implements item 5 of ``cirwel/unitares#3460`` (*Check-ins: record, not grade*),
-sequenced before any wording or reply change:
+Implements item 5 and sequencing steps 2-3 of ``cirwel/unitares#3460``
+(*Check-ins: record, not grade*):
 
 1. Deterministic assignment of live sessions to stable variants, scoped by an
    explicit ``experiment_id`` so consecutive experiment stages never pool.
-2. Exposure recording across tool-discovery surfaces (``tools/list``,
-   ``GET /v1/tools``) and session/tool entry points (``start_session`` /
-   ``onboard`` and caller-session-attributed calls), counting exposed sessions
-   **including those that make zero check-in calls** while refusing to fabricate
-   sessions from shared loopback fingerprints or transport-injected fallbacks.
-3. Post-execution check-in and forecast-mint observation to ``audit.events``,
+2. Per-session check-in wording variants (``baseline`` vs
+   ``record_not_grade_wording``) across session-attributed discovery and
+   introspection surfaces (``tools/list`` with ``Mcp-Session-Id`` /
+   ``X-Session-ID``, ``GET /v1/tools`` with ``X-Session-ID`` / ``Mcp-Session-Id``,
+   ``list_tools(lite=false)``, and ``describe_tool``), while keeping unbound /
+   stateless catalog snapshots deterministic on ``baseline`` and keeping the
+   ``sync_state`` receipt reply 100% identical across arms ("wording first with
+   the receipt fixed").
+3. Honest exposure attribution in the durable ledger and ``audit.events``:
+   records which ``wording_variant`` a session actually received and whether an
+   attributed wording surface delivered it (``wording_delivered``), refusing to
+   claim non-baseline wording exposure for sessions whose only discovery was an
+   unattributed stateless ``tools/list``.
+4. Post-execution check-in and forecast-mint observation to ``audit.events``,
    recording minted ``prediction_id`` deadlines (``due_at``) and whether
    computed actionable advice reached the served reply, with **zero change** to
-   check-in replies, tool descriptions, schemas, or the ``SH1`` EISV estimator.
+   check-in replies, input schemas, or the ``SH1`` EISV estimator.
 """
 
 from __future__ import annotations
@@ -24,6 +32,7 @@ from collections.abc import Iterable, Mapping, Sequence
 import concurrent.futures
 from contextlib import contextmanager
 from contextvars import ContextVar
+import copy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 try:
@@ -41,6 +50,7 @@ from typing import Any, Iterator, Optional
 import uuid
 
 from src.logging_utils import get_logger
+from src.tool_call_sets import call_set
 
 logger = get_logger(__name__)
 
@@ -53,13 +63,76 @@ CHECKIN_SCHEMA = "checkin_experiment.checkin.v1"
 FORECAST_EVENT_TYPE = "checkin_experiment.forecast_minted.v1"
 FORECAST_SCHEMA = "checkin_experiment.forecast_minted.v1"
 
-DEFAULT_EXPERIMENT_ID = "checkin-record-not-grade-3460-step2"
-DEFAULT_VARIANT_SPEC = "control:50,candidate:50"
+STEP2_EXPERIMENT_ID = "checkin-record-not-grade-3460-step2"
+STEP2_VARIANT_SPEC = "control:50,candidate:50"
 
-# Step 2 pins both dimensions to the shipped #3457 baseline on every arm
-# ("Variant assignment and metrics (item 5), with no reply change").
-STEP2_WORDING_VARIANT = "baseline"
+STEP3_EXPERIMENT_ID = "checkin-record-not-grade-3460-step3"
+STEP3_VARIANT_SPEC = "control:50,record_not_grade_wording:50"
+
+DEFAULT_EXPERIMENT_ID = STEP3_EXPERIMENT_ID
+DEFAULT_VARIANT_SPEC = STEP3_VARIANT_SPEC
+
+BASELINE_WORDING_VARIANT = "baseline"
+RECORD_NOT_GRADE_WORDING_VARIANT = "record_not_grade_wording"
+# Backwards-compatible aliases from Step 2; Step 3 keeps reply fixed on receipt_v1
+# across every arm ("wording first with the receipt fixed").
+STEP2_WORDING_VARIANT = BASELINE_WORDING_VARIANT
 STEP2_REPLY_VARIANT = "receipt_v1"
+
+VALID_WORDING_VARIANTS = frozenset(
+    {
+        BASELINE_WORDING_VARIANT,
+        RECORD_NOT_GRADE_WORDING_VARIANT,
+    }
+)
+CHECKIN_WORDING_CALLS = call_set(
+    "checkin_experiment.wording_tools",
+    tools={"process_agent_update"},
+)
+WORDING_EXPOSURE_SURFACES = frozenset(
+    {"mcp_tools_list", "http_tools_list", "list_tools_full"}
+)
+WORDING_EXPOSURE_PREFIXES = ("describe_tool:",)
+
+_RECORD_NOT_GRADE_SYNC_STATE_DESCRIPTION = (
+    "Record a milestone note for your session log: save a checkpoint and an "
+    "observational state estimate, not a grade. Routine check-ins return a "
+    "receipt (a missing next_action means keep your cadence); non-routine "
+    "advice is observational unless an operator actuator or admission gate "
+    "applies. Pass confidence only for a genuine forecast to mint a "
+    "prediction_id closed later with outcome evidence via record_result. "
+    "Under strict identity, bind first with start_session and pass "
+    "client_session_id (non-strict auto-binds). Neither no-write path is a "
+    "parameter of this tool: to preview a check-in without advancing state, "
+    "call the separate simulate_update tool (it still appends an audit "
+    "event); to read recorded state without writing, call "
+    "check_working_state. process_agent_update is the canonical twin; "
+    "response_mode='compact' returns the digest envelope, and 'full' adds "
+    "the raw payload under raw_governance."
+)
+
+_RECORD_NOT_GRADE_PAU_LEAD = (
+    "Record a milestone work note in your session log, saving a durable "
+    "checkpoint and an observational state estimate rather than a grade. "
+    "After admission, a fresh checkpoint is accepted before synchronous "
+    "EISV state estimation; checkpoint acceptance and state persistence "
+    "carry separate receipts, and a keyed replay returns the original "
+    "checkpoint without repeating estimation. On an assessment-bearing "
+    "response, policy_evaluation records the observational recommendation, "
+    "decision carries the effective action, and enforcement reports "
+    "posture and any applied lifecycle gate. Default observe posture "
+    "leaves inferred pauses advisory while existing lifecycle holds "
+    "still apply. Supply confidence only for a genuine forecast to mint "
+    "a single-use prediction_id that outcome_event (alias record_result) "
+    "can close with outcome evidence. Pass start_session's "
+    "client_session_id under strict identity (non-strict auto-binds on "
+    "first call). Neither no-write path is a parameter of this tool: "
+    "get_governance_metrics reads recorded state without writing, and "
+    "the separate simulate_update tool previews one without advancing "
+    "state, though it still appends an audit event. sync_state reaches "
+    "this same handler and returns a compact receipt by default; this "
+    "canonical name returns the raw payload unchanged."
+)
 
 _RECOVERY_RISK_CEILING = 0.40
 _DEFAULT_PREDICTION_TTL_SECONDS = 3600.0
@@ -101,12 +174,21 @@ _INHERITED_ASSIGNMENTS: OrderedDict[tuple[str, str], tuple[str, str, int]] = Ord
 # transport sessions awaiting start_session: (experiment_id, token) -> (ak, ak_kind, updated_ns).
 _SESSION_ASSIGNMENT_KEYS: OrderedDict[tuple[str, str], tuple[str, str, int]] = OrderedDict()
 
+# Maps (experiment_id, assignment_key) -> (served_wording_variant, updated_ns)
+# when a wording-bearing discovery/introspection surface actually served that
+# wording to the session.
+_DELIVERED_WORDING: OrderedDict[tuple[str, str], tuple[str, int]] = OrderedDict()
 # Committed exposures confirmed written to PostgreSQL:
 # (experiment_id, dedup_session, agent_id) -> set of linked transport_session_refs.
 _RECORDED_EXPOSURES: OrderedDict[tuple[str, str, Optional[str]], set[str]] = OrderedDict()
+# Subset of _RECORDED_EXPOSURES confirmed persisted with wording_delivered=True:
+# (experiment_id, dedup_session, agent_id) -> (variant, served_wording_variant).
+_RECORDED_WORDING_EXPOSURES: OrderedDict[
+    tuple[str, str, Optional[str]], tuple[str, str]
+] = OrderedDict()
 # Uncommitted in-flight exposure reservations awaiting persistence confirmation:
-# (experiment_id, dedup_session, agent_id, transport_session_ref).
-_INFLIGHT_EXPOSURES: set[tuple[str, str, Optional[str], Optional[str]]] = set()
+# (experiment_id, dedup_session, agent_id, transport_session_ref, wording_delivered).
+_INFLIGHT_EXPOSURES: set[tuple[str, str, Optional[str], Optional[str], bool]] = set()
 
 # _LEDGER_IO_LOCK is acquired only on the background writer thread (and test
 # teardown); cold preload runs off the asyncio event loop via
@@ -153,6 +235,10 @@ class CheckinExperimentConfig:
     def total_weight(self) -> int:
         return sum(v.weight for v in self.variants)
 
+    @property
+    def varies_wording(self) -> bool:
+        return any(v.wording != BASELINE_WORDING_VARIANT for v in self.variants)
+
 
 @dataclass(frozen=True)
 class SessionVariantAssignment:
@@ -167,6 +253,7 @@ class SessionVariantAssignment:
     agent_id: Optional[str]
     session_ref: Optional[str]
     transport_session_ref: Optional[str]
+    experiment_varies_wording: bool = False
 
 
 @dataclass
@@ -216,7 +303,9 @@ def reset_experiment_state_for_tests() -> None:
         _AGENT_SESSION_REFS.clear()
         _INHERITED_ASSIGNMENTS.clear()
         _SESSION_ASSIGNMENT_KEYS.clear()
+        _DELIVERED_WORDING.clear()
         _RECORDED_EXPOSURES.clear()
+        _RECORDED_WORDING_EXPOSURES.clear()
         _INFLIGHT_EXPOSURES.clear()
         _UNATTRIBUTED_SURFACE_COUNTS.clear()
         _WARNED_CONFIGS.clear()
@@ -241,11 +330,21 @@ def _warn_once(kind: str, detail: str) -> None:
     logger.warning("[CHECKIN_EXPERIMENT] %s: %s", kind, detail)
 
 
-def parse_variant_specs(raw: str) -> tuple[CheckinVariantSpec, ...]:
-    """Parse ``name[:weight],...`` into Step 2 variant specifications.
+def _default_wording_for_arm(name: str) -> str:
+    if name == RECORD_NOT_GRADE_WORDING_VARIANT:
+        return RECORD_NOT_GRADE_WORDING_VARIANT
+    return BASELINE_WORDING_VARIANT
 
-    Step 2 pins ``wording='baseline'`` and ``reply='receipt_v1'`` on every arm
-    so variant assignment and metrics validate with zero reply/wording change.
+
+def parse_variant_specs(raw: str) -> tuple[CheckinVariantSpec, ...]:
+    """Parse ``name[:weight][@wording],...`` into check-in variant specifications.
+
+    Arms named ``record_not_grade_wording`` default to
+    ``wording='record_not_grade_wording'``; ``control``, ``candidate`` (Step 2's
+    A/A null arm), and other arm names default to ``wording='baseline'`` unless
+    an explicit ``@<wording>`` suffix is given. Every arm pins
+    ``reply='receipt_v1'`` in Steps 2 and 3 ("wording first with the receipt
+    fixed").
     """
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("variant spec must be a non-empty comma-separated string")
@@ -255,15 +354,32 @@ def parse_variant_specs(raw: str) -> tuple[CheckinVariantSpec, ...]:
         item = part.strip()
         if not item:
             raise ValueError("empty entry in variant spec")
-        if ":" in item:
-            name_part, weight_part = item.split(":", 1)
+        explicit_wording: Optional[str] = None
+        if "@" in item:
+            at_parts = item.split("@")
+            if len(at_parts) != 2 or not at_parts[0].strip() or not at_parts[1].strip():
+                raise ValueError(f"invalid wording selector in {item!r}")
+            left_part = at_parts[0].strip()
+            right_part = at_parts[1].strip()
+            if ":" in right_part and ":" not in left_part:
+                w_part, weight_str = right_part.split(":", 1)
+                explicit_wording = w_part.strip().lower()
+                item_core = f"{left_part}:{weight_str}"
+            else:
+                explicit_wording = right_part.lower()
+                item_core = left_part
+        else:
+            item_core = item
+
+        if ":" in item_core:
+            name_part, weight_part = item_core.split(":", 1)
             name = name_part.strip().lower()
             try:
                 weight = int(weight_part.strip())
             except ValueError as exc:
                 raise ValueError(f"invalid weight for arm {name!r}") from exc
         else:
-            name = item.lower()
+            name = item_core.strip().lower()
             weight = 50
         if not _VARIANT_NAME_RE.fullmatch(name):
             raise ValueError(f"invalid variant arm name {name!r}")
@@ -271,12 +387,22 @@ def parse_variant_specs(raw: str) -> tuple[CheckinVariantSpec, ...]:
             raise ValueError(f"duplicate variant arm name {name!r}")
         if not (1 <= weight <= _MAX_WEIGHT):
             raise ValueError(f"variant weight for {name!r} must be in 1..{_MAX_WEIGHT}")
+        wording = (
+            explicit_wording
+            if explicit_wording is not None
+            else _default_wording_for_arm(name)
+        )
+        if wording not in VALID_WORDING_VARIANTS:
+            raise ValueError(
+                f"invalid wording variant {wording!r} for arm {name!r}; "
+                f"expected one of {sorted(VALID_WORDING_VARIANTS)}"
+            )
         seen.add(name)
         parsed.append(
             CheckinVariantSpec(
                 name=name,
                 weight=weight,
-                wording=STEP2_WORDING_VARIANT,
+                wording=wording,
                 reply=STEP2_REPLY_VARIANT,
             )
         )
@@ -469,7 +595,9 @@ def _ingest_ledger_record_into(
     inherited: OrderedDict[tuple[str, str], tuple[str, str, int]],
     self_keyed: OrderedDict[tuple[str, str], tuple[str, str, int]],
     agent_refs: OrderedDict[tuple[str, str], tuple[str, Optional[str], int]],
+    delivered_wording: OrderedDict[tuple[str, str], tuple[str, int]],
     exposures: OrderedDict[tuple[str, str, Optional[str]], set[str]],
+    wording_exposures: OrderedDict[tuple[str, str, Optional[str]], tuple[str, str]],
     strict_newer_for_overwritable: bool,
 ) -> int:
     """Ingest one serialized ledger record into target maps, returning its ``u`` timestamp."""
@@ -516,6 +644,16 @@ def _ingest_ledger_record_into(
                     (csid, tref if isinstance(tref, str) else None, rec_u),
                     _ASSIGNMENT_CACHE_MAX,
                 )
+    elif kind == "wording":
+        akey, wv = rec.get("ak"), rec.get("wv")
+        if isinstance(akey, str) and akey and isinstance(wv, str) and wv:
+            wkey = (exp, akey)
+            cur_w = delivered_wording.get(wkey)
+            allow_w = cur_w is None or (
+                rec_u > cur_w[1] if strict_newer_for_overwritable else rec_u >= cur_w[1]
+            )
+            if allow_w:
+                _lru_put(delivered_wording, wkey, (wv, rec_u), _INHERITED_CACHE_MAX)
     elif kind == "exposure":
         ds, aid, tref = rec.get("s"), rec.get("a"), rec.get("tr")
         if isinstance(ds, str):
@@ -528,6 +666,16 @@ def _ingest_ledger_record_into(
                 exposures.move_to_end(bkey)
             if isinstance(tref, str) and tref:
                 tset.add(tref)
+            if rec.get("wd") is True:
+                v_str = rec.get("v")
+                wv_str = rec.get("wv")
+                if isinstance(wv_str, str) and wv_str:
+                    _lru_put(
+                        wording_exposures,
+                        bkey,
+                        (v_str if isinstance(v_str, str) else "", wv_str),
+                        _EXPOSURE_DEDUP_MAX,
+                    )
     return rec_u
 
 
@@ -545,7 +693,11 @@ def _ensure_ledger_loaded() -> Optional[Path]:
         staged_inherited: OrderedDict[tuple[str, str], tuple[str, str, int]] = OrderedDict()
         staged_self_keyed: OrderedDict[tuple[str, str], tuple[str, str, int]] = OrderedDict()
         staged_agent_refs: OrderedDict[tuple[str, str], tuple[str, Optional[str], int]] = OrderedDict()
+        staged_delivered_wording: OrderedDict[tuple[str, str], tuple[str, int]] = OrderedDict()
         staged_exposures: OrderedDict[tuple[str, str, Optional[str]], set[str]] = OrderedDict()
+        staged_wording_exposures: OrderedDict[
+            tuple[str, str, Optional[str]], tuple[str, str]
+        ] = OrderedDict()
         loaded_bytes = 0
         max_u = 0
         try:
@@ -564,7 +716,9 @@ def _ensure_ledger_loaded() -> Optional[Path]:
                             inherited=staged_inherited,
                             self_keyed=staged_self_keyed,
                             agent_refs=staged_agent_refs,
+                            delivered_wording=staged_delivered_wording,
                             exposures=staged_exposures,
+                            wording_exposures=staged_wording_exposures,
                             strict_newer_for_overwritable=False,
                         )
                         if obs_u > max_u:
@@ -595,6 +749,10 @@ def _ensure_ledger_loaded() -> Optional[Path]:
             cur_ref = _AGENT_SESSION_REFS.get(rkey)
             if cur_ref is None or rval[2] >= cur_ref[2]:
                 _lru_put(_AGENT_SESSION_REFS, rkey, rval, _ASSIGNMENT_CACHE_MAX)
+        for wkey, wval in staged_delivered_wording.items():
+            cur_w = _DELIVERED_WORDING.get(wkey)
+            if cur_w is None or wval[1] >= cur_w[1]:
+                _lru_put(_DELIVERED_WORDING, wkey, wval, _INHERITED_CACHE_MAX)
         for bkey, tset in staged_exposures.items():
             existing_set = _RECORDED_EXPOSURES.get(bkey)
             if existing_set is None:
@@ -602,6 +760,9 @@ def _ensure_ledger_loaded() -> Optional[Path]:
             else:
                 _RECORDED_EXPOSURES.move_to_end(bkey)
                 existing_set.update(tset)
+        for bkey, wpair in staged_wording_exposures.items():
+            if bkey not in _RECORDED_WORDING_EXPOSURES:
+                _lru_put(_RECORDED_WORDING_EXPOSURES, bkey, wpair, _EXPOSURE_DEDUP_MAX)
         _LEDGER_APPROX_BYTES = loaded_bytes
         _LEDGER_BYTES_SINCE_COMPACT = 0
         _LEDGER_LOADED_PATH = path
@@ -626,7 +787,9 @@ def _merge_records_for_compaction(
     inherited: OrderedDict[tuple[str, str], tuple[str, str, int]] = OrderedDict()
     self_keyed: OrderedDict[tuple[str, str], tuple[str, str, int]] = OrderedDict()
     agent_refs: OrderedDict[tuple[str, str], tuple[str, Optional[str], int]] = OrderedDict()
+    delivered_wording: OrderedDict[tuple[str, str], tuple[str, int]] = OrderedDict()
     exposures: OrderedDict[tuple[str, str, Optional[str]], set[str]] = OrderedDict()
+    wording_exposures: OrderedDict[tuple[str, str, Optional[str]], tuple[str, str]] = OrderedDict()
 
     try:
         with disk_path.open("r", encoding="utf-8") as fh:
@@ -643,7 +806,9 @@ def _merge_records_for_compaction(
                         inherited=inherited,
                         self_keyed=self_keyed,
                         agent_refs=agent_refs,
+                        delivered_wording=delivered_wording,
                         exposures=exposures,
+                        wording_exposures=wording_exposures,
                         strict_newer_for_overwritable=False,
                     )
     except OSError:
@@ -654,7 +819,9 @@ def _merge_records_for_compaction(
             inherited=inherited,
             self_keyed=self_keyed,
             agent_refs=agent_refs,
+            delivered_wording=delivered_wording,
             exposures=exposures,
+            wording_exposures=wording_exposures,
             strict_newer_for_overwritable=True,
         )
 
@@ -665,12 +832,18 @@ def _merge_records_for_compaction(
         merged.append({"k": "assign", "e": exp, "t": tok, "ak": akey, "ak_kind": akind, "u": u_ns})
     for (exp, aid), (csid, tref, u_ns) in agent_refs.items():
         merged.append({"k": "agent_ref", "e": exp, "a": aid, "c": csid, "tr": tref, "u": u_ns})
+    for (exp, akey), (wv, u_ns) in delivered_wording.items():
+        merged.append({"k": "wording", "e": exp, "ak": akey, "wv": wv, "u": u_ns})
     for (exp, ds, aid), transports in exposures.items():
+        wpair = wording_exposures.get((exp, ds, aid))
+        extra_w: dict[str, Any] = (
+            {"v": wpair[0], "wv": wpair[1], "wd": True} if wpair is not None else {}
+        )
         if not transports:
-            merged.append({"k": "exposure", "e": exp, "s": ds, "a": aid, "tr": None})
+            merged.append({"k": "exposure", "e": exp, "s": ds, "a": aid, "tr": None, **extra_w})
         else:
             for tref in sorted(transports):
-                merged.append({"k": "exposure", "e": exp, "s": ds, "a": aid, "tr": tref})
+                merged.append({"k": "exposure", "e": exp, "s": ds, "a": aid, "tr": tref, **extra_w})
     return merged
 
 
@@ -683,13 +856,20 @@ def _snapshot_for_compaction() -> list[dict[str, Any]]:
         rows.append({"k": "assign", "e": exp, "t": tok, "ak": akey, "ak_kind": akind, "u": u_ns})
     for (exp, aid), (csid, tref, u_ns) in list(_AGENT_SESSION_REFS.items()):
         rows.append({"k": "agent_ref", "e": exp, "a": aid, "c": csid, "tr": tref, "u": u_ns})
+    for (exp, akey), (wv, u_ns) in list(_DELIVERED_WORDING.items()):
+        rows.append({"k": "wording", "e": exp, "ak": akey, "wv": wv, "u": u_ns})
+    wording_exp_snap = dict(_RECORDED_WORDING_EXPOSURES)
     for (exp, ds, aid), transports in list(_RECORDED_EXPOSURES.items()):
+        wpair = wording_exp_snap.get((exp, ds, aid))
+        extra_w: dict[str, Any] = (
+            {"v": wpair[0], "wv": wpair[1], "wd": True} if wpair is not None else {}
+        )
         snap_transports = sorted(transports)
         if not snap_transports:
-            rows.append({"k": "exposure", "e": exp, "s": ds, "a": aid, "tr": None})
+            rows.append({"k": "exposure", "e": exp, "s": ds, "a": aid, "tr": None, **extra_w})
         else:
             for tref in snap_transports:
-                rows.append({"k": "exposure", "e": exp, "s": ds, "a": aid, "tr": tref})
+                rows.append({"k": "exposure", "e": exp, "s": ds, "a": aid, "tr": tref, **extra_w})
     return rows
 
 
@@ -902,6 +1082,26 @@ def resolve_session_assignment(
             if transport_ref is None or transport_ref == saved_transport:
                 csid_ref = saved_csid
 
+    # If a client first onboarded without transport headers (minting a caller
+    # client_session_id) and later transmits that exact client_session_id via
+    # X-Session-ID on tools/list or GET /v1/tools (e.g. scripts/unitares or
+    # mcp_call.py), match the already-recorded csid binding instead of splitting
+    # onto a separate transport:xsid:... assignment key.
+    if not csid_ref and pre_resolved_session_ref is None:
+        from src.mcp_handlers.context import get_session_signals
+        from src.mcp_handlers.identity.session import normalize_client_session_id
+        from src.mcp_handlers.identity.stable_session import audit_reference
+
+        active_sig = signals if signals is not None else get_session_signals()
+        raw_xsid = normalize_client_session_id(
+            getattr(active_sig, "x_session_id", None) if active_sig else None
+        )
+        if raw_xsid and not raw_xsid.startswith(("csid:", "xsid:", "mcpsid:")):
+            candidate_csid_ref = audit_reference(raw_xsid)
+            candidate_csid_tok = _assignment_key_for_session_ref("csid", candidate_csid_ref)
+            if _get_assignment_binding(cfg.experiment_id, candidate_csid_tok, touch=True) is not None:
+                csid_ref = candidate_csid_ref
+
     csid_token = _assignment_key_for_session_ref("csid", csid_ref) if csid_ref else None
     transport_token = f"transport:{transport_ref}" if transport_ref else None
     agent_token = f"agent:{valid_agent}" if valid_agent else None
@@ -970,12 +1170,122 @@ def resolve_session_assignment(
         agent_id=valid_agent,
         session_ref=csid_ref or transport_ref,
         transport_session_ref=transport_ref,
+        experiment_varies_wording=cfg.varies_wording,
     )
+
+
+def is_wording_exposure_surface(surface: str) -> bool:
+    """True when ``surface`` actually renders check-in tool description prose."""
+    if not surface:
+        return False
+    return surface in WORDING_EXPOSURE_SURFACES or surface.startswith(
+        WORDING_EXPOSURE_PREFIXES
+    )
+
+
+def _note_delivered_wording(
+    experiment_id: str,
+    assignment_key: str,
+    served_wording_variant: str,
+) -> None:
+    """Record in memory and durable ledger that ``assignment_key`` received ``served_wording_variant``."""
+    if not experiment_id or not assignment_key or not served_wording_variant:
+        return
+    ledger_path = _ensure_ledger_loaded()
+    wkey = (experiment_id, assignment_key)
+    existing = _DELIVERED_WORDING.get(wkey)
+    if existing is not None and existing[0] == served_wording_variant:
+        _DELIVERED_WORDING.move_to_end(wkey)
+        return
+    u_ns = _next_ledger_ns()
+    _lru_put(_DELIVERED_WORDING, wkey, (served_wording_variant, u_ns), _INHERITED_CACHE_MAX)
+    _persist_ledger_records(
+        ledger_path,
+        [
+            {
+                "k": "wording",
+                "e": experiment_id,
+                "ak": assignment_key,
+                "wv": served_wording_variant,
+                "u": u_ns,
+            }
+        ],
+    )
+
+
+def _get_delivered_wording(experiment_id: str, assignment_key: str) -> Optional[str]:
+    wkey = (experiment_id, assignment_key)
+    existing = _DELIVERED_WORDING.get(wkey)
+    if existing is not None:
+        _DELIVERED_WORDING.move_to_end(wkey)
+        return existing[0]
+    return None
+
+
+def checkin_tool_description(
+    tool_name: str,
+    *,
+    wording_variant: str,
+    verbosity: str = "short",
+    fallback: Optional[str] = None,
+) -> str:
+    """Render ``sync_state`` or ``process_agent_update`` description for ``wording_variant``.
+
+    ``baseline`` returns the shipped catalog prose unchanged so unbound listings
+    and ``control`` sessions remain byte-identical to the static catalog.
+    """
+    from src.tool_schemas import first_line
+
+    is_short = (verbosity or "short").strip().lower() == "short"
+    if wording_variant != RECORD_NOT_GRADE_WORDING_VARIANT:
+        if fallback is not None:
+            return first_line(fallback) if (is_short and tool_name == "process_agent_update") else fallback
+        if tool_name == "sync_state":
+            from src.mcp_handlers.tool_stability import resolve_tool_alias
+
+            _, alias_info = resolve_tool_alias("sync_state")
+            return (alias_info.migration_note if alias_info else "") or ""
+        if tool_name == "process_agent_update":
+            from src.tool_descriptions import TOOL_DESCRIPTIONS
+
+            raw = TOOL_DESCRIPTIONS.get("process_agent_update", "")
+            return first_line(raw) if is_short else raw
+        return fallback or ""
+
+    if tool_name == "sync_state":
+        return _RECORD_NOT_GRADE_SYNC_STATE_DESCRIPTION
+
+    if tool_name == "process_agent_update":
+        from src.governance_glossary import EISV_INLINE_SUMMARY
+        from src.tool_descriptions import TOOL_DESCRIPTIONS
+
+        lead_with_summary = f"{_RECORD_NOT_GRADE_PAU_LEAD} {EISV_INLINE_SUMMARY}"
+        if is_short:
+            return lead_with_summary
+        base_full = fallback or TOOL_DESCRIPTIONS.get("process_agent_update", "")
+        _old_first, sep, remainder = base_full.partition("\n")
+        rewritten_body = (
+            remainder.replace(
+                "Check current state WITHOUT logging work (read-only)",
+                "Read recorded state WITHOUT logging work (read-only)",
+            )
+            .replace(
+                "Assessment-bearing responses return an effective decision (proceed/pause)",
+                "Assessment-bearing responses record an observational estimate and effective action (proceed/pause)",
+            )
+            .replace(
+                "Update state and get decision",
+                "Record a milestone checkpoint and state estimate",
+            )
+        )
+        return f"{lead_with_summary}{sep}{rewritten_body}" if sep else lead_with_summary
+
+    return fallback or ""
 
 
 def _exposure_reservation_from_row(
     row: Mapping[str, Any]
-) -> Optional[tuple[str, str, Optional[str], Optional[str]]]:
+) -> Optional[tuple[str, str, Optional[str], Optional[str], bool, str, str]]:
     if row.get("event_type") != EXPOSURE_EVENT_TYPE:
         return None
     payload = row.get("payload")
@@ -991,14 +1301,17 @@ def _exposure_reservation_from_row(
     aid_str = aid if isinstance(aid, str) and aid else None
     tref = payload.get("transport_session_ref")
     tref_str = tref if isinstance(tref, str) and tref else None
-    return (exp, dedup_session, aid_str, tref_str)
+    wd = payload.get("wording_delivered") is True
+    var_str = str(payload.get("variant") or "")
+    wv_str = str(payload.get("wording_variant") or BASELINE_WORDING_VARIANT)
+    return (exp, dedup_session, aid_str, tref_str, wd, var_str, wv_str)
 
 
 def _commit_persisted_exposure(
-    reservation: tuple[str, str, Optional[str], Optional[str]]
+    reservation: tuple[str, str, Optional[str], Optional[str], bool, str, str]
 ) -> None:
-    exp, dedup_session, aid, tref = reservation
-    _INFLIGHT_EXPOSURES.discard(reservation)
+    exp, dedup_session, aid, tref, wd, var_str, wv_str = reservation
+    _INFLIGHT_EXPOSURES.discard((exp, dedup_session, aid, tref, wd))
     base_key = (exp, dedup_session, aid)
     transports = _RECORDED_EXPOSURES.get(base_key)
     if transports is None:
@@ -1008,17 +1321,32 @@ def _commit_persisted_exposure(
         _RECORDED_EXPOSURES.move_to_end(base_key)
     if tref:
         transports.add(tref)
-    _persist_ledger_records(
-        _resolve_state_file_path(),
-        [{"k": "exposure", "e": exp, "s": dedup_session, "a": aid, "tr": tref}],
-    )
+    if wd:
+        _lru_put(
+            _RECORDED_WORDING_EXPOSURES,
+            base_key,
+            (var_str, wv_str),
+            _EXPOSURE_DEDUP_MAX,
+        )
+    ledger_row: dict[str, Any] = {
+        "k": "exposure",
+        "e": exp,
+        "s": dedup_session,
+        "a": aid,
+        "tr": tref,
+        "v": var_str,
+        "wv": wv_str,
+        "wd": wd,
+    }
+    _persist_ledger_records(_resolve_state_file_path(), [ledger_row])
 
 
 def _release_uncommitted_inflight(events: Sequence[Mapping[str, Any]]) -> None:
     for row in events:
         res = _exposure_reservation_from_row(row)
         if res is not None:
-            _INFLIGHT_EXPOSURES.discard(res)
+            exp, dedup_session, aid, tref, wd, _v, _wv = res
+            _INFLIGHT_EXPOSURES.discard((exp, dedup_session, aid, tref, wd))
 
 
 async def persist_experiment_audit_events(events: list[dict[str, Any]]) -> bool:
@@ -1088,19 +1416,39 @@ def _is_exposure_already_covered(
     dedup_session: str,
     agent_id: Optional[str],
     transport_ref: Optional[str],
+    *,
+    wording_delivered: bool = False,
 ) -> bool:
     base_key = (experiment_id, dedup_session, agent_id)
+    base_covered = False
     committed = _RECORDED_EXPOSURES.get(base_key)
     if committed is not None:
         _RECORDED_EXPOSURES.move_to_end(base_key)
         if transport_ref is None or transport_ref in committed:
-            return True
+            base_covered = True
     # Also suppress concurrent bursts in the same turn while a matching write is in flight.
-    if (experiment_id, dedup_session, agent_id, transport_ref) in _INFLIGHT_EXPOSURES:
+    if not base_covered:
+        if any(
+            exp == experiment_id
+            and ds == dedup_session
+            and aid == agent_id
+            and (transport_ref is None or tr == transport_ref)
+            for (exp, ds, aid, tr, _wd) in _INFLIGHT_EXPOSURES
+        ):
+            base_covered = True
+    if not base_covered:
+        return False
+    if not wording_delivered:
         return True
-    if transport_ref is None and any(
-        exp == experiment_id and ds == dedup_session and aid == agent_id
-        for (exp, ds, aid, _tr) in _INFLIGHT_EXPOSURES
+    # If base session was previously recorded with wording_delivered=False (e.g.
+    # onboard after a stateless tools/list) and now hits an attributed wording
+    # surface, emit the wording-delivery upgrade row!
+    if base_key in _RECORDED_WORDING_EXPOSURES:
+        _RECORDED_WORDING_EXPOSURES.move_to_end(base_key)
+        return True
+    if any(
+        exp == experiment_id and ds == dedup_session and aid == agent_id and wd
+        for (exp, ds, aid, _tr, wd) in _INFLIGHT_EXPOSURES
     ):
         return True
     return False
@@ -1112,36 +1460,118 @@ def prepare_exposure_event(
     exposure_surface: str,
     now: Optional[datetime] = None,
     deduplicate: bool = True,
+    served_wording_variant: Optional[str] = None,
+    wording_delivered: Optional[bool] = None,
 ) -> Optional[dict[str, Any]]:
-    """Build one ``checkin_experiment.exposure.v1`` event, reserving dedup until DB commit."""
+    """Build one ``checkin_experiment.exposure.v1`` event, reserving dedup until DB commit.
+
+    Honest wording attribution: ``wording_variant`` records the wording the
+    session **actually received** so far. On a wording-delivering surface
+    (``mcp_tools_list``, ``http_tools_list``, ``list_tools_full``,
+    ``describe_tool:*``), ``served_wording_variant`` defaults to
+    ``assignment.wording_variant`` and is memoized against
+    ``assignment.assignment_key``. On non-wording entry points (``onboard``,
+    ``tool_call:*``, ``checkin:*``), ``wording_variant`` reflects the memoized
+    delivered wording when one exists, or ``'baseline'`` with
+    ``wording_delivered=False`` when the session has never hit an attributed
+    wording surface.
+    """
     if deduplicate:
         _ensure_ledger_loaded()
+
+    surface_delivers_wording = (
+        wording_delivered
+        if wording_delivered is not None
+        else is_wording_exposure_surface(exposure_surface)
+    )
+    if surface_delivers_wording:
+        effective_wording = served_wording_variant or assignment.wording_variant
+        _note_delivered_wording(
+            assignment.experiment_id, assignment.assignment_key, effective_wording
+        )
+        effective_delivered = True
+    else:
+        prior_delivered = _get_delivered_wording(
+            assignment.experiment_id, assignment.assignment_key
+        )
+        if prior_delivered is not None:
+            effective_wording = prior_delivered
+            effective_delivered = True
+        else:
+            effective_wording = BASELINE_WORDING_VARIANT
+            effective_delivered = False
+
     dedup_session = assignment.session_ref or assignment.assignment_key
     tref = assignment.transport_session_ref
     if deduplicate and _is_exposure_already_covered(
-        assignment.experiment_id, dedup_session, assignment.agent_id, tref
+        assignment.experiment_id,
+        dedup_session,
+        assignment.agent_id,
+        tref,
+        wording_delivered=effective_delivered,
     ):
         return None
 
     base_key = (assignment.experiment_id, dedup_session, assignment.agent_id)
+    prior_transports = _RECORDED_EXPOSURES.get(base_key) if deduplicate else None
+    has_prior_base = prior_transports is not None or (
+        deduplicate
+        and any(
+            exp == assignment.experiment_id
+            and ds == dedup_session
+            and aid == assignment.agent_id
+            for (exp, ds, aid, _tr, _wd) in _INFLIGHT_EXPOSURES
+        )
+    )
     is_transport_link_update = bool(
-        deduplicate and tref is not None and base_key in _RECORDED_EXPOSURES
+        deduplicate
+        and tref is not None
+        and prior_transports is not None
+        and tref not in prior_transports
+    )
+    is_wording_upgrade = bool(
+        deduplicate
+        and has_prior_base
+        and not is_transport_link_update
+        and effective_delivered
+        and base_key not in _RECORDED_WORDING_EXPOSURES
     )
     if deduplicate:
-        _INFLIGHT_EXPOSURES.add((assignment.experiment_id, dedup_session, assignment.agent_id, tref))
+        _INFLIGHT_EXPOSURES.add(
+            (
+                assignment.experiment_id,
+                dedup_session,
+                assignment.agent_id,
+                tref,
+                effective_delivered,
+            )
+        )
 
     ts = now or datetime.now(timezone.utc)
-    id_material = (
-        f"exposure_link\x00{assignment.experiment_id}\x00{dedup_session}\x00{assignment.agent_id or ''}\x00{tref}"
-        if is_transport_link_update
-        else f"exposure\x00{assignment.experiment_id}\x00{dedup_session}\x00{assignment.agent_id or ''}"
-    )
+    if is_transport_link_update:
+        id_material = (
+            f"exposure_link\x00{assignment.experiment_id}\x00{dedup_session}\x00"
+            f"{assignment.agent_id or ''}\x00{tref}"
+        )
+    elif is_wording_upgrade:
+        id_material = (
+            f"exposure_wording\x00{assignment.experiment_id}\x00{dedup_session}\x00"
+            f"{assignment.agent_id or ''}\x00{effective_wording}"
+        )
+    else:
+        id_material = (
+            f"exposure\x00{assignment.experiment_id}\x00{dedup_session}\x00"
+            f"{assignment.agent_id or ''}"
+        )
     event_id = str(uuid.uuid5(_EVENT_NAMESPACE, id_material))
     payload: dict[str, Any] = {
         "schema": EXPOSURE_SCHEMA,
         "experiment_id": assignment.experiment_id,
         "variant": assignment.variant,
-        "wording_variant": assignment.wording_variant,
+        "wording_variant": effective_wording,
+        "assigned_wording_variant": assignment.wording_variant,
+        "wording_delivered": effective_delivered,
+        "experiment_varies_wording": assignment.experiment_varies_wording,
         "reply_variant": assignment.reply_variant,
         "assignment_key": assignment.assignment_key,
         "assignment_key_kind": assignment.assignment_key_kind,
@@ -1159,24 +1589,79 @@ def prepare_exposure_event(
     }
 
 
+def _is_checkin_wording_tool(name: Any) -> bool:
+    return isinstance(name, str) and bool(name) and CHECKIN_WORDING_CALLS.matches(name)
+
+
 def record_surface_listing_exposure(
     surface: str,
     *,
     listed_names: Optional[Iterable[Any]] = None,
     signals: Any = None,
+    assignment: Optional[SessionVariantAssignment] = None,
+    served_wording_variant: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     """Record session exposure when ``tools/list`` or ``GET /v1/tools`` advertises check-ins."""
     try:
         if listed_names is not None:
             names = {str(n) for n in listed_names if n}
-            if "sync_state" not in names and "process_agent_update" not in names:
+            if not any(_is_checkin_wording_tool(n) for n in names):
                 return None
+        resolved_assignment = assignment
+        if resolved_assignment is None:
+            from src.mcp_handlers.context import get_context_resolved_agent_id
+
+            # Discovery requests (MCP tools/list, GET /v1/tools) carry no tool
+            # arguments; get_context_client_session_id() holds transport middleware's
+            # raw X-Session-ID or X-Client-Id, so pass session_id=None and rely on
+            # transport_session_digest(signals) + resolved agent context only.
+            resolved_assignment = resolve_session_assignment(
+                agent_id=get_context_resolved_agent_id(),
+                session_id=None,
+                signals=signals,
+            )
+        if resolved_assignment is None:
+            cfg = resolve_experiment_config()
+            if cfg.enabled:
+                _UNATTRIBUTED_SURFACE_COUNTS[surface[:64]] += 1
+            return None
+        event = prepare_exposure_event(
+            resolved_assignment,
+            exposure_surface=surface,
+            served_wording_variant=served_wording_variant or resolved_assignment.wording_variant,
+            wording_delivered=True,
+        )
+        if event is not None:
+            _schedule_audit_events([event], task_name="checkin_experiment_exposure")
+        return event
+    except Exception as exc:
+        logger.debug("[CHECKIN_EXPERIMENT] listing exposure skipped: %s", exc)
+        return None
+
+
+def apply_listed_tools_wording(
+    tools: Sequence[Any],
+    *,
+    surface: str,
+    signals: Any = None,
+) -> list[Any]:
+    """Apply per-session check-in wording to ``tools/list`` or ``GET /v1/tools`` items.
+
+    Stateless / unbound discovery requests carrying no ``Mcp-Session-Id``,
+    ``X-Session-ID``, or resolved agent context return ``tools`` untouched
+    (``baseline`` wording) so static schema/description snapshots stay 100%
+    deterministic. When a session is resolved and assigned a non-baseline
+    wording variant, only shallow copies of ``sync_state`` /
+    ``process_agent_update`` are updated so shared FastMCP ``Tool`` instances
+    are never mutated.
+    """
+    listed = list(tools)
+    try:
+        names = {str(getattr(t, "name", "")) for t in listed if getattr(t, "name", None)}
+        if not any(_is_checkin_wording_tool(n) for n in names):
+            return listed
         from src.mcp_handlers.context import get_context_resolved_agent_id
 
-        # Discovery requests (MCP tools/list, GET /v1/tools) carry no tool
-        # arguments; get_context_client_session_id() holds transport middleware's
-        # raw X-Session-ID or X-Client-Id, so pass session_id=None and rely on
-        # transport_session_digest(signals) + resolved agent context only.
         assignment = resolve_session_assignment(
             agent_id=get_context_resolved_agent_id(),
             session_id=None,
@@ -1186,14 +1671,145 @@ def record_surface_listing_exposure(
             cfg = resolve_experiment_config()
             if cfg.enabled:
                 _UNATTRIBUTED_SURFACE_COUNTS[surface[:64]] += 1
-            return None
-        event = prepare_exposure_event(assignment, exposure_surface=surface)
+            return listed
+
+        served_wording = assignment.wording_variant
+        if served_wording != BASELINE_WORDING_VARIANT:
+            verbosity = os.getenv("UNITARES_TOOL_SCHEMA_VERBOSITY", "short").strip().lower()
+            rewritten: list[Any] = []
+            for tool in listed:
+                tname = getattr(tool, "name", None)
+                if _is_checkin_wording_tool(tname):
+                    new_desc = checkin_tool_description(
+                        tname,
+                        wording_variant=served_wording,
+                        verbosity=verbosity,
+                        fallback=getattr(tool, "description", None),
+                    )
+                    cloned = copy.copy(tool)
+                    cloned.description = new_desc
+                    rewritten.append(cloned)
+                else:
+                    rewritten.append(tool)
+            listed = rewritten
+
+        record_surface_listing_exposure(
+            surface,
+            listed_names=names,
+            signals=signals,
+            assignment=assignment,
+            served_wording_variant=served_wording,
+        )
+        return listed
+    except Exception as exc:
+        logger.debug("[CHECKIN_EXPERIMENT] apply_listed_tools_wording skipped: %s", exc)
+        return listed
+
+
+def apply_list_tools_full_wording(
+    tools_list: list[dict[str, Any]],
+    *,
+    arguments: Optional[Mapping[str, Any]] = None,
+) -> list[dict[str, Any]]:
+    """Apply per-session check-in wording to ``list_tools(lite=false)`` rows."""
+    try:
+        names = {str(item.get("name") or "") for item in tools_list if isinstance(item, Mapping)}
+        if not any(_is_checkin_wording_tool(n) for n in names):
+            return tools_list
+        from src.mcp_handlers.context import get_context_resolved_agent_id, get_session_signals
+
+        args = arguments or {}
+        assignment = resolve_session_assignment(
+            agent_id=get_context_resolved_agent_id(),
+            session_id=args.get("client_session_id"),
+            signals=get_session_signals(),
+        )
+        if assignment is None:
+            cfg = resolve_experiment_config()
+            if cfg.enabled:
+                _UNATTRIBUTED_SURFACE_COUNTS["list_tools_full"] += 1
+            return tools_list
+
+        served_wording = assignment.wording_variant
+        if served_wording != BASELINE_WORDING_VARIANT:
+            for item in tools_list:
+                tname = item.get("name")
+                if _is_checkin_wording_tool(tname):
+                    item["description"] = checkin_tool_description(
+                        tname,
+                        wording_variant=served_wording,
+                        verbosity="short",
+                        fallback=item.get("description"),
+                    )
+
+        event = prepare_exposure_event(
+            assignment,
+            exposure_surface="list_tools_full",
+            served_wording_variant=served_wording,
+            wording_delivered=True,
+        )
         if event is not None:
             _schedule_audit_events([event], task_name="checkin_experiment_exposure")
-        return event
+        return tools_list
     except Exception as exc:
-        logger.debug("[CHECKIN_EXPERIMENT] listing exposure skipped: %s", exc)
-        return None
+        logger.debug("[CHECKIN_EXPERIMENT] list_tools_full wording skipped: %s", exc)
+        return tools_list
+
+
+def resolve_introspection_checkin_description(
+    *,
+    requested_tool_name: str,
+    canonical_tool_name: str,
+    default_description: Optional[str],
+    arguments: Optional[Mapping[str, Any]] = None,
+) -> Optional[str]:
+    """Return per-session check-in description for ``describe_tool`` and record exposure."""
+    target = (
+        requested_tool_name
+        if _is_checkin_wording_tool(requested_tool_name)
+        else (canonical_tool_name if _is_checkin_wording_tool(canonical_tool_name) else None)
+    )
+    if target is None:
+        return default_description
+    try:
+        from src.mcp_handlers.context import get_context_resolved_agent_id, get_session_signals
+
+        args = arguments or {}
+        surface = f"describe_tool:{requested_tool_name[:40]}"
+        assignment = resolve_session_assignment(
+            agent_id=get_context_resolved_agent_id(),
+            session_id=args.get("client_session_id"),
+            signals=get_session_signals(),
+        )
+        if assignment is None:
+            cfg = resolve_experiment_config()
+            if cfg.enabled:
+                _UNATTRIBUTED_SURFACE_COUNTS[surface[:64]] += 1
+            return default_description
+
+        served_wording = assignment.wording_variant
+        rendered = (
+            checkin_tool_description(
+                target,
+                wording_variant=served_wording,
+                verbosity="full",
+                fallback=default_description,
+            )
+            if served_wording != BASELINE_WORDING_VARIANT
+            else default_description
+        )
+        event = prepare_exposure_event(
+            assignment,
+            exposure_surface=surface,
+            served_wording_variant=served_wording,
+            wording_delivered=True,
+        )
+        if event is not None:
+            _schedule_audit_events([event], task_name="checkin_experiment_exposure")
+        return rendered
+    except Exception as exc:
+        logger.debug("[CHECKIN_EXPERIMENT] describe_tool wording skipped: %s", exc)
+        return default_description
 
 
 def note_onboard_exposure(
@@ -1572,11 +2188,22 @@ def prepare_checkin_events(
             f"checkin\x00{assignment.experiment_id}\x00{pending.agent_id}\x00{occurrence_key}",
         )
     )
+    delivered_wording = _get_delivered_wording(
+        assignment.experiment_id, assignment.assignment_key
+    )
+    effective_wording = (
+        delivered_wording if delivered_wording is not None else BASELINE_WORDING_VARIANT
+    )
+    wording_was_delivered = delivered_wording is not None
+
     checkin_payload: dict[str, Any] = {
         "schema": CHECKIN_SCHEMA,
         "experiment_id": assignment.experiment_id,
         "variant": assignment.variant,
-        "wording_variant": assignment.wording_variant,
+        "wording_variant": effective_wording,
+        "assigned_wording_variant": assignment.wording_variant,
+        "wording_delivered": wording_was_delivered,
+        "experiment_varies_wording": assignment.experiment_varies_wording,
         "reply_variant": assignment.reply_variant,
         "invoked_tool": invoked_tool[:48],
         "served_mode": served_mode[:32],
