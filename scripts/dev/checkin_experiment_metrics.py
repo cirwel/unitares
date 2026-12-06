@@ -379,7 +379,7 @@ def compute_checkin_experiment_report(
             sess.first_exposed_at = ts
         if variant:
             sess.variants_seen.add(variant)
-        if wording_delivered:
+        if wording_delivered and ts <= as_of:
             sess.wording_delivered = True
             if (
                 sess.first_wording_delivered_at is None
@@ -543,21 +543,25 @@ def compute_checkin_experiment_report(
         candidates = existing_for_transport.get(transport_ref)
         if candidates:
             # Pre-onboard or reconnect discovery attaches to the session on that
-            # transport. When wording_variant matches the concrete session's
-            # wording (e.g. Step 2 / Step 4 fixed wording), a reconnect handshake
-            # before client_session_id arrives served identical wording and does
-            # not contaminate the session's assigned arm; if wording_variant
-            # differed (Step 3 cross-wording exposure), record variant drift.
+            # transport. Undelivered rows (row_wd=False) carry the placeholder
+            # "baseline" label without showing wording and must not contaminate a
+            # concrete session's arm. When wording WAS delivered and matches the
+            # concrete session's wording (e.g. Step 2 / Step 4 fixed wording, or
+            # same-arm Step 3 reconnect), it does not contaminate the arm; if
+            # delivered wording differed, record variant drift.
             target = candidates[0]
-            record_arm = (
-                variant
-                if (
-                    not wording_v
-                    or not target.wording_variants_seen
-                    or wording_v not in target.wording_variants_seen
+            if not row_wd:
+                record_arm = variant if not target.variants_seen else None
+            else:
+                record_arm = (
+                    variant
+                    if (
+                        not wording_v
+                        or not target.wording_variants_seen
+                        or wording_v not in target.wording_variants_seen
+                    )
+                    else None
                 )
-                else None
-            )
             _touch_session(
                 target.session_uid,
                 ts,
@@ -651,7 +655,11 @@ def compute_checkin_experiment_report(
             if variant:
                 sessions_by_root[uid].variants_seen.add(variant)
             if is_checkin_list:
-                if payload.get("wording_delivered") is True and payload.get("wording_variant"):
+                if (
+                    ev_ts <= as_of
+                    and payload.get("wording_delivered") is True
+                    and payload.get("wording_variant")
+                ):
                     sessions_by_root[uid].wording_variants_seen.add(
                         str(payload["wording_variant"]).strip()
                     )
@@ -668,8 +676,14 @@ def compute_checkin_experiment_report(
     unexposed_wording_sessions = 0
     eligible_sessions: dict[str, tuple[_CanonicalSession, str]] = {}
 
+    def _session_enrollment_ts(sess: _CanonicalSession) -> datetime:
+        if experiment_varies_wording and sess.first_wording_delivered_at is not None:
+            return sess.first_wording_delivered_at
+        return sess.first_exposed_at
+
     for uid, sess in sorted(sessions_by_root.items()):
-        if not (window_start <= sess.first_exposed_at < window_end):
+        enrollment_ts = _session_enrollment_ts(sess)
+        if not (window_start <= enrollment_ts < window_end):
             outside_window_sessions += 1
             continue
         non_adopter = _classify_non_adopter_reason(
@@ -694,6 +708,8 @@ def compute_checkin_experiment_report(
         eligible_sessions[uid] = (sess, variant_name)
 
     # 3. Collect per-session check-ins, forecasts, outcomes, and tool calls up to as_of.
+    #    In wording-varying stages, activity before first_wording_delivered_at occurred
+    #    prior to treatment exposure and is excluded.
     session_agent_checkins: dict[str, list[dict[str, Any]]] = defaultdict(list)
     session_seen_checkpoints: dict[str, set[str]] = defaultdict(set)
     session_hook_checkins: Counter[str] = Counter()
@@ -709,6 +725,8 @@ def compute_checkin_experiment_report(
         sid = str(row["session_id"]).strip() if row.get("session_id") else None
         uid = _resolve_event_session(aid, sid, ev_ts)
         if uid not in eligible_sessions:
+            continue
+        if ev_ts < _session_enrollment_ts(eligible_sessions[uid][0]):
             continue
         ep_class = str(payload.get("epistemic_class") or "agent_report")
         if ep_class not in AGENT_CHECKIN_EPISTEMIC_CLASSES:
@@ -768,6 +786,8 @@ def compute_checkin_experiment_report(
         uid = _resolve_event_session(aid, sid, ev_ts)
         if uid not in eligible_sessions:
             continue
+        if ev_ts < _session_enrollment_ts(eligible_sessions[uid][0]):
+            continue
         if str(payload.get("source") or "advertised") != "advertised":
             non_advertised_forecasts_excluded += 1
             continue
@@ -806,6 +826,8 @@ def compute_checkin_experiment_report(
         uid = _resolve_event_session(aid, sid, o_ts)
         if uid not in eligible_sessions:
             continue
+        if o_ts < _session_enrollment_ts(eligible_sessions[uid][0]):
+            continue
         detail = _decode_json_dict(orow.get("detail"))
         if is_controlled_fixture_detail(detail):
             continue
@@ -832,6 +854,8 @@ def compute_checkin_experiment_report(
         sid = str(trow["session_id"]).strip() if trow.get("session_id") else None
         uid = _resolve_event_session(aid, sid, t_ts)
         if uid not in eligible_sessions:
+            continue
+        if t_ts < _session_enrollment_ts(eligible_sessions[uid][0]):
             continue
         session_tools[uid].append({**dict(trow), "ts": t_ts})
     for uid in session_tools:

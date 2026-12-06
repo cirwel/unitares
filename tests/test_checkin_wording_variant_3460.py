@@ -787,6 +787,293 @@ def test_checkin_before_late_wording_delivery_is_excluded_symmetrically():
     assert report["attrition"]["unexposed_wording_sessions_excluded"] == 1
 
 
+def test_undelivered_reconnect_transport_row_preserves_arm_symmetry():
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    aid_treat = str(uuid.uuid4())
+    aid_ctrl = str(uuid.uuid4())
+    exposures = [
+        # Treatment session exposed to wording on initial transport, then reconnects on a
+        # control-hashing transport where an undelivered tool_call row logs before csid binds.
+        {
+            "ts": t0 + timedelta(minutes=1),
+            "agent_id": aid_treat,
+            "session_id": "csid:treat-sym",
+            "payload": {
+                "experiment_id": ce.STEP3_EXPERIMENT_ID,
+                "variant": "record_not_grade_wording",
+                "wording_variant": "record_not_grade_wording",
+                "assigned_wording_variant": "record_not_grade_wording",
+                "wording_delivered": True,
+                "experiment_varies_wording": True,
+                "exposure_surface": "describe_tool:sync_state",
+                "transport_session_ref": "mcpsid:treat_init_0000000000001",
+            },
+        },
+        {
+            "ts": t0 + timedelta(minutes=10),
+            "agent_id": None,
+            "session_id": "mcpsid:treat_reconn_ctrl_0000001",
+            "payload": {
+                "experiment_id": ce.STEP3_EXPERIMENT_ID,
+                "variant": "control",
+                "wording_variant": "baseline",
+                "assigned_wording_variant": "baseline",
+                "wording_delivered": False,
+                "experiment_varies_wording": True,
+                "exposure_surface": "tool_call:health_check",
+                "transport_session_ref": "mcpsid:treat_reconn_ctrl_0000001",
+            },
+        },
+        {
+            "ts": t0 + timedelta(minutes=11),
+            "agent_id": aid_treat,
+            "session_id": "csid:treat-sym",
+            "payload": {
+                "experiment_id": ce.STEP3_EXPERIMENT_ID,
+                "variant": "record_not_grade_wording",
+                "wording_variant": "record_not_grade_wording",
+                "assigned_wording_variant": "record_not_grade_wording",
+                "wording_delivered": True,
+                "experiment_varies_wording": True,
+                "exposure_surface": "tool_call:sync_state",
+                "transport_session_ref": "mcpsid:treat_reconn_ctrl_0000001",
+            },
+        },
+        # Mirror control session reconnecting on a treatment-hashing transport with an
+        # undelivered row before csid binds.
+        {
+            "ts": t0 + timedelta(minutes=2),
+            "agent_id": aid_ctrl,
+            "session_id": "csid:ctrl-sym",
+            "payload": {
+                "experiment_id": ce.STEP3_EXPERIMENT_ID,
+                "variant": "control",
+                "wording_variant": "baseline",
+                "assigned_wording_variant": "baseline",
+                "wording_delivered": True,
+                "experiment_varies_wording": True,
+                "exposure_surface": "describe_tool:sync_state",
+                "transport_session_ref": "mcpsid:ctrl_init_00000000000001",
+            },
+        },
+        {
+            "ts": t0 + timedelta(minutes=12),
+            "agent_id": None,
+            "session_id": "mcpsid:ctrl_reconn_treat_0000001",
+            "payload": {
+                "experiment_id": ce.STEP3_EXPERIMENT_ID,
+                "variant": "record_not_grade_wording",
+                "wording_variant": "baseline",
+                "assigned_wording_variant": "record_not_grade_wording",
+                "wording_delivered": False,
+                "experiment_varies_wording": True,
+                "exposure_surface": "tool_call:health_check",
+                "transport_session_ref": "mcpsid:ctrl_reconn_treat_0000001",
+            },
+        },
+        {
+            "ts": t0 + timedelta(minutes=13),
+            "agent_id": aid_ctrl,
+            "session_id": "csid:ctrl-sym",
+            "payload": {
+                "experiment_id": ce.STEP3_EXPERIMENT_ID,
+                "variant": "control",
+                "wording_variant": "baseline",
+                "assigned_wording_variant": "baseline",
+                "wording_delivered": True,
+                "experiment_varies_wording": True,
+                "exposure_surface": "tool_call:sync_state",
+                "transport_session_ref": "mcpsid:ctrl_reconn_treat_0000001",
+            },
+        },
+    ]
+    report = compute_checkin_experiment_report(
+        experiment_id=ce.STEP3_EXPERIMENT_ID,
+        window_start=t0,
+        window_end=t0 + timedelta(hours=1),
+        as_of=t0 + timedelta(hours=1),
+        exposures=exposures,
+    )
+    assert report["attrition"]["mixed_variant_sessions_excluded"] == 0
+    assert report["attrition"]["eligible_exposed_sessions"] == 2
+    assert report["variants"]["control"]["exposed_sessions"] == 1
+    assert report["variants"]["record_not_grade_wording"]["exposed_sessions"] == 1
+
+
+def test_late_wording_delivery_uses_delivery_time_for_enrollment_and_excludes_prior_activity():
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    aid = str(uuid.uuid4())
+    exposures = [
+        {
+            "ts": t0 + timedelta(minutes=1),
+            "agent_id": aid,
+            "session_id": "csid:late-win",
+            "payload": {
+                "experiment_id": ce.STEP3_EXPERIMENT_ID,
+                "variant": "record_not_grade_wording",
+                "wording_variant": "baseline",
+                "assigned_wording_variant": "record_not_grade_wording",
+                "wording_delivered": False,
+                "experiment_varies_wording": True,
+                "exposure_surface": "onboard",
+            },
+        },
+        {
+            "ts": t0 + timedelta(hours=2),
+            "agent_id": aid,
+            "session_id": "csid:late-win",
+            "payload": {
+                "experiment_id": ce.STEP3_EXPERIMENT_ID,
+                "variant": "record_not_grade_wording",
+                "wording_variant": "record_not_grade_wording",
+                "assigned_wording_variant": "record_not_grade_wording",
+                "wording_delivered": True,
+                "experiment_varies_wording": True,
+                "exposure_surface": "describe_tool:sync_state",
+            },
+        },
+    ]
+    outcomes = [
+        {
+            "ts": t0 + timedelta(minutes=5),
+            "agent_id": aid,
+            "session_id": "csid:late-win",
+            "is_bad": True,
+            "detail": {"source": "ci", "corroboration_grade": "externally_verified"},
+        }
+    ]
+    # 10:00-11:00 window evaluated at 13:00: wording was delivered at 12:00, outside [10:00, 11:00).
+    early_report = compute_checkin_experiment_report(
+        experiment_id=ce.STEP3_EXPERIMENT_ID,
+        window_start=t0,
+        window_end=t0 + timedelta(hours=1),
+        as_of=t0 + timedelta(hours=3),
+        exposures=exposures,
+        outcomes=outcomes,
+    )
+    assert early_report["attrition"]["eligible_exposed_sessions"] == 0
+    assert early_report["attrition"]["outside_enrollment_window_sessions"] == 1
+
+    # 11:00-13:00 window evaluated at 13:00: session enrolls at 12:00, and the 10:05
+    # pre-wording bad outcome is NOT credited to the wording arm.
+    later_report = compute_checkin_experiment_report(
+        experiment_id=ce.STEP3_EXPERIMENT_ID,
+        window_start=t0 + timedelta(hours=1),
+        window_end=t0 + timedelta(hours=3),
+        as_of=t0 + timedelta(hours=3),
+        exposures=exposures,
+        outcomes=outcomes,
+    )
+    assert later_report["attrition"]["eligible_exposed_sessions"] == 1
+    arm = later_report["variants"]["record_not_grade_wording"]
+    assert arm["missed_actionable_advice"]["unwarned_adverse_sessions"] == 0
+    assert arm["grounded_records"]["grounded_outcome_records"] == 0
+
+
+def test_in_window_late_wording_delivery_excludes_preceding_outcomes_tools_and_hooks():
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    aid = str(uuid.uuid4())
+    exposures = [
+        {
+            "ts": t0 + timedelta(minutes=1),
+            "agent_id": aid,
+            "session_id": "csid:in-win-late",
+            "payload": {
+                "experiment_id": ce.STEP3_EXPERIMENT_ID,
+                "variant": "record_not_grade_wording",
+                "wording_variant": "baseline",
+                "assigned_wording_variant": "record_not_grade_wording",
+                "wording_delivered": False,
+                "experiment_varies_wording": True,
+                "exposure_surface": "onboard",
+            },
+        },
+        {
+            "ts": t0 + timedelta(minutes=30),
+            "agent_id": aid,
+            "session_id": "csid:in-win-late",
+            "payload": {
+                "experiment_id": ce.STEP3_EXPERIMENT_ID,
+                "variant": "record_not_grade_wording",
+                "wording_variant": "record_not_grade_wording",
+                "assigned_wording_variant": "record_not_grade_wording",
+                "wording_delivered": True,
+                "experiment_varies_wording": True,
+                "exposure_surface": "describe_tool:sync_state",
+            },
+        },
+    ]
+    checkins = [
+        {
+            "ts": t0 + timedelta(minutes=5),
+            "agent_id": aid,
+            "session_id": "csid:in-win-late",
+            "payload": {
+                "experiment_id": ce.STEP3_EXPERIMENT_ID,
+                "variant": "record_not_grade_wording",
+                "epistemic_class": "substrate_interpretation",
+                "checkpoint_id": "cp-hook-pre",
+            },
+        },
+        {
+            "ts": t0 + timedelta(minutes=45),
+            "agent_id": aid,
+            "session_id": "csid:in-win-late",
+            "payload": {
+                "experiment_id": ce.STEP3_EXPERIMENT_ID,
+                "variant": "record_not_grade_wording",
+                "wording_variant": "record_not_grade_wording",
+                "wording_delivered": True,
+                "epistemic_class": "agent_report",
+                "checkpoint_id": "cp-agent-post",
+            },
+        },
+    ]
+    outcomes = [
+        {
+            "ts": t0 + timedelta(minutes=5),
+            "agent_id": aid,
+            "session_id": "csid:in-win-late",
+            "is_bad": True,
+            "detail": {"source": "ci", "corroboration_grade": "externally_verified"},
+        },
+        {
+            "ts": t0 + timedelta(minutes=50),
+            "agent_id": aid,
+            "session_id": "csid:in-win-late",
+            "is_bad": False,
+            "detail": {"source": "ci", "corroboration_grade": "externally_verified"},
+        },
+    ]
+    tool_calls = [
+        {
+            "ts": t0 + timedelta(minutes=6),
+            "agent_id": aid,
+            "session_id": "csid:in-win-late",
+            "tool_name": "store_finding",
+            "success": True,
+            "payload": {"canonical_tool": "knowledge", "action": "store"},
+        }
+    ]
+    report = compute_checkin_experiment_report(
+        experiment_id=ce.STEP3_EXPERIMENT_ID,
+        window_start=t0,
+        window_end=t0 + timedelta(hours=1),
+        as_of=t0 + timedelta(hours=1),
+        exposures=exposures,
+        checkins=checkins,
+        outcomes=outcomes,
+        tool_calls=tool_calls,
+    )
+    assert report["attrition"]["eligible_exposed_sessions"] == 1
+    arm = report["variants"]["record_not_grade_wording"]
+    assert arm["agent_checkins_total"] == 1
+    assert arm["hook_checkins_excluded"] == 0
+    assert arm["missed_actionable_advice"]["unwarned_adverse_sessions"] == 0
+    assert arm["grounded_records"]["grounded_outcome_records"] == 1
+    assert arm["grounded_records"]["sessions_with_kg_write"] == 0
+
+
 # ---------------------------------------------------------------------------
 # 3. Fixed receipt reply & untouched SH1 / GOLDEN_PATH across Step 3 arms
 # ---------------------------------------------------------------------------
