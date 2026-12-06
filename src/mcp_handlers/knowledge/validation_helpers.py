@@ -217,6 +217,26 @@ _CURLY_SINGLE_QUOTE_RE = re.compile(
     r"(?<![A-Za-z0-9])\u2018(?=\S)((?:[^\n\u2019]|\u2019(?=[A-Za-z0-9])|\n(?!\n))+?)(?<=\S)\u2019(?![A-Za-z0-9])"
 )
 _BLOCKQUOTE_LINE_RE = re.compile(r"^\s{0,3}>+\s?(.*)$")
+_PAREN_REMARK_RE = re.compile(r"\([^()\n]{0,160}\)")
+_CLAUSE_BREAK_RE = re.compile(r"\n\s*\n|[.!?]\s+")
+_NON_OPERATOR_QUOTE_LEAD_RE = re.compile(
+    r"(?:"
+    r"\b(?:the\s+)?(?:assistant|agent|council|reviewer|model)\s+"
+    r"(?:asked|recommended|proposed|suggested|wrote|said|put|offered|presented)\b[^.\n]{0,80}$"
+    r"|\b(?:recommendation|recommended\s+plan|proposal|proposed\s+plan|"
+    r"agent(?:'s|\u2019s)?\s+plan|assistant(?:'s|\u2019s)?\s+question|"
+    r"question\s+put\s+to\s+them|canonical_tagline|tagline)\s*(?:was|is|:|\()?\s*$"
+    r")",
+    re.IGNORECASE,
+)
+_OPERATOR_QUOTE_LEAD_RE = re.compile(
+    r"(?:"
+    r"\boperator(?:'s|\u2019s)?\b"
+    r"|\b(?:selected|chose|picked)\s+(?:the\s+)?(?:named\s+)?option\b"
+    r"|\bselected\s+option\s*:"
+    r")",
+    re.IGNORECASE,
+)
 
 _TERSE_GO_AHEAD_SEGMENTS = frozenset({
     ("proceed",),
@@ -305,10 +325,12 @@ def _safe_normalized_tags(tags: Any) -> list[str]:
         return []
 
 
-def _extract_operator_quote_spans(details: str) -> list[str]:
-    """Extract explicit quoted or markdown-blockquoted spans from details."""
-    cleaned = _FENCED_CODE_BLOCK_RE.sub(" ", details)
-    spans: list[str] = []
+def _extract_operator_quote_spans_with_offsets(
+    details: str,
+) -> tuple[str, list[tuple[str, int, int]]]:
+    """Return code-fence-stripped text and (span, start, end) quote tuples."""
+    cleaned = _FENCED_CODE_BLOCK_RE.sub("\n\n", details)
+    spans: list[tuple[str, int, int]] = []
     for pattern in (
         _STRAIGHT_DOUBLE_QUOTE_RE,
         _STRAIGHT_SINGLE_QUOTE_RE,
@@ -316,26 +338,66 @@ def _extract_operator_quote_spans(details: str) -> list[str]:
         _CURLY_SINGLE_QUOTE_RE,
     ):
         for match in pattern.finditer(cleaned):
-            spans.append(match.group(1))
+            spans.append((match.group(1), match.start(), match.end()))
 
     blockquote_lines: list[str] = []
-    for line in cleaned.splitlines():
-        match = _BLOCKQUOTE_LINE_RE.match(line)
+    block_start = 0
+    pos = 0
+    for line in cleaned.splitlines(keepends=True):
+        match = _BLOCKQUOTE_LINE_RE.match(line.rstrip("\r\n"))
         if match:
             content = match.group(1).strip()
             if content:
+                if not blockquote_lines:
+                    block_start = pos
                 blockquote_lines.append(content)
+                pos += len(line)
                 continue
         if blockquote_lines:
             joined = " ".join(blockquote_lines).strip("\"'“”‘’ \t")
             if joined:
-                spans.append(joined)
+                spans.append((joined, block_start, pos))
             blockquote_lines = []
+        pos += len(line)
     if blockquote_lines:
         joined = " ".join(blockquote_lines).strip("\"'“”‘’ \t")
         if joined:
-            spans.append(joined)
-    return spans
+            spans.append((joined, block_start, pos))
+
+    spans.sort(key=lambda item: item[1])
+    return cleaned, spans
+
+
+def _extract_operator_quote_spans(details: str) -> list[str]:
+    """Extract explicit quoted or markdown-blockquoted spans from details."""
+    _, spans = _extract_operator_quote_spans_with_offsets(details)
+    return [span for span, _, _ in spans]
+
+
+def _quote_clause_lead_in(cleaned: str, start: int) -> str:
+    """Return the introducing clause immediately before a quote at ``start``.
+
+    Parenthetical asides (such as an earlier ``("i authorize")`` remark) are
+    stripped before cutting after any prior non-parenthetical quote in the same
+    clause, so ``Operator replied "proceed best" to the recommendation "..."``
+    leaves only ``to the recommendation`` for the second quote.
+    """
+    window = cleaned[max(0, start - 200) : start]
+    clause = _CLAUSE_BREAK_RE.split(window)[-1]
+    without_parens = _PAREN_REMARK_RE.sub(" ", clause)
+    last_prior_end = 0
+    for pattern in (
+        _STRAIGHT_DOUBLE_QUOTE_RE,
+        _STRAIGHT_SINGLE_QUOTE_RE,
+        _CURLY_DOUBLE_QUOTE_RE,
+        _CURLY_SINGLE_QUOTE_RE,
+    ):
+        for match in pattern.finditer(without_parens):
+            if match.end() > last_prior_end:
+                last_prior_end = match.end()
+    if last_prior_end:
+        without_parens = without_parens[last_prior_end:]
+    return without_parens.rstrip()
 
 
 def _is_terse_go_ahead_quote(span: str) -> bool:
@@ -372,13 +434,17 @@ def _is_substantive_operator_quote(span: str) -> bool:
 def _invalid_operator_decision_tag(
     tags: Any, details: Any, summary: Any, outcome: str
 ) -> Optional[tuple[str, str]]:
-    """(message, recovery action) when 'operator-decision' lacks a substantive quote in details.
+    """(message, recovery action) when 'operator-decision' fails structural quote checks.
 
-    Enforces the provenance boundary from KG 2026-11-29T03:50:59.081581+00:00:
+    Guards the provenance boundary from KG 2026-11-29T03:50:59.081581+00:00:
     'operator-decision' is reserved for constraints, policies, or named options
-    stated or selected in the operator's own words and quoted verbatim in
-    details. Delegated execution go-aheads ('proceed', 'proceed best', 'lgtm')
-    and unquoted summaries belong under 'agent-advisory'.
+    stated or selected by the operator and quoted in details, whereas delegated
+    execution go-aheads ('proceed', 'proceed best', 'lgtm') belong under
+    'agent-advisory'. Structurally requires at least one multi-word, non-terse
+    quoted or blockquoted span (>= 12 characters, not attributed to an agent,
+    assistant, or recommendation), and when any terse go-ahead quote or
+    operator_go_ahead marker is present, requires an explicit operator or
+    selected-option attribution in the clause introducing a substantive quote.
     """
     normalized = _safe_normalized_tags(tags)
     if "operator-decision" not in normalized:
@@ -389,42 +455,64 @@ def _invalid_operator_decision_tag(
 
     if not details_text:
         return (
-            "Tag 'operator-decision' requires details with a verbatim quote "
-            f"(>= {_MIN_OPERATOR_QUOTE_LEN} characters) of the operator's "
-            "stated constraint, policy, or named option selection; details is "
-            f"empty. {outcome}",
+            "Tag 'operator-decision' requires non-empty details containing a "
+            f"quoted span (>= {_MIN_OPERATOR_QUOTE_LEN} characters in quotes "
+            "or a '> ' blockquote) for the operator's words or named option "
+            f"selection; details is empty. {outcome}",
             _OPERATOR_DECISION_RECOVERY,
         )
 
-    spans = _extract_operator_quote_spans(details_text)
-    if any(_is_substantive_operator_quote(span) for span in spans):
-        return None
-
+    cleaned_details, spans_with_offsets = _extract_operator_quote_spans_with_offsets(
+        details_text
+    )
     terse_spans = [
         re.sub(r"\s+", " ", span).strip()
-        for span in spans
+        for span, _, _ in spans_with_offsets
         if _is_terse_go_ahead_quote(span)
     ]
-    if not terse_spans and summary_text:
-        terse_spans = [
+    if summary_text:
+        terse_spans.extend(
             re.sub(r"\s+", " ", span).strip()
             for span in _extract_operator_quote_spans(summary_text)
             if _is_terse_go_ahead_quote(span)
-        ]
-    if terse_spans:
-        sample = terse_spans[0][:60]
+        )
+    has_go_ahead_marker = bool(terse_spans) or (
+        "operator_go_ahead" in cleaned_details.lower()
+    )
+
+    candidate_spans: list[str] = []
+    operator_attributed_spans: list[str] = []
+    for span, start, _ in spans_with_offsets:
+        if not _is_substantive_operator_quote(span):
+            continue
+        lead_in = _quote_clause_lead_in(cleaned_details, start)
+        if _NON_OPERATOR_QUOTE_LEAD_RE.search(lead_in):
+            continue
+        candidate_spans.append(span)
+        if _OPERATOR_QUOTE_LEAD_RE.search(lead_in):
+            operator_attributed_spans.append(span)
+
+    if has_go_ahead_marker:
+        if operator_attributed_spans:
+            return None
+        sample = (terse_spans[0] if terse_spans else "operator_go_ahead")[:60]
         return (
             "Tag 'operator-decision' cannot rest on a terse go-ahead or "
-            f"delegation quote ({sample!r}); delegated approvals of agent "
-            f"recommendations are 'agent-advisory', not operator policy. {outcome}",
+            f"delegation quote ({sample!r}) without a separate "
+            "operator-attributed substantive quote in details; delegated "
+            f"approvals of agent recommendations are 'agent-advisory'. {outcome}",
             _OPERATOR_DECISION_RECOVERY,
         )
 
+    if candidate_spans:
+        return None
+
     return (
-        "Tag 'operator-decision' requires at least one verbatim quote "
-        f"(>= {_MIN_OPERATOR_QUOTE_LEN} characters in quotes or a '> ' "
-        "blockquote) of the operator's stated constraint, policy, or named "
-        f"option selection in details. {outcome}",
+        "Tag 'operator-decision' requires at least one multi-word, non-terse "
+        f"quoted span (>= {_MIN_OPERATOR_QUOTE_LEN} characters in quotes or a "
+        "'> ' blockquote, not attributed to an agent or recommendation) in "
+        "details to record the operator's words or named option selection. "
+        f"{outcome}",
         _OPERATOR_DECISION_RECOVERY,
     )
 

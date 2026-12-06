@@ -114,7 +114,59 @@ class TestInvalidOperatorDecisionTagHelper:
         )
         assert result is not None
         message, action = result
-        assert "verbatim quote" in message
+        assert "quoted span" in message
+        assert "agent-advisory" in action
+
+    @pytest.mark.parametrize(
+        ("details", "summary"),
+        [
+            (
+                'Operator replied "proceed best" to the recommendation '
+                '"freeze SH1 parameters indefinitely".',
+                "Freeze SH1 parameters",
+            ),
+            (
+                'Operator replied "proceed best".\n'
+                "> freeze SH1 parameters indefinitely",
+                "Freeze SH1 parameters",
+            ),
+            (
+                'Asked "extract or integrate EISV?", recommendation put to '
+                'the operator. Operator reply: "proceed best".',
+                "EISV freeze",
+            ),
+            (
+                "Operator approved ('proceed all', 2026-11-28).\n"
+                '1. Keep CANONICAL_TAGLINE ("Accountability infrastructure for '
+                'long-running AI agents").',
+                "Surface framing",
+            ),
+            (
+                'The agent recommended "freeze SH1 parameters indefinitely" '
+                "and the operator agreed.",
+                "Freeze SH1 parameters",
+            ),
+            (
+                "Recommendation:\n"
+                "> freeze SH1 parameters indefinitely\n"
+                "operator_go_ahead: proceed",
+                "Freeze SH1 parameters",
+            ),
+            (
+                'Plan: "freeze SH1 parameters indefinitely".',
+                'Operator approved ("proceed best"): freeze SH1',
+            ),
+        ],
+    )
+    def test_rejects_terse_go_ahead_paired_with_agent_recommendation_quote(
+        self, details, summary
+    ):
+        result = _invalid_operator_decision_tag(
+            ["operator-decision"], details, summary, "Nothing was stored."
+        )
+        assert result is not None
+        message, action = result
+        assert "agent-advisory" in message or "not attributed to an agent or recommendation" in message
         assert "agent-advisory" in action
 
     def test_rejects_code_fences_single_token_quotes_and_under_length_quotes(self):
@@ -189,7 +241,12 @@ class TestInvalidOperatorDecisionTagHelper:
             'Selected named option "Best-effort, ship it (Recommended)".',
             'Selected named option "Yes, standing (Recommended)".',
             (
-                'After authorizing one cycle ("i authorize"): '
+                'The agent asked, through a choice dialog: "a job checks the PR '
+                'queue every 5 minutes". The operator selected the named option '
+                '"Yes, standing (Recommended)".'
+            ),
+            (
+                'Operator\'s words, after authorizing one cycle ("i authorize"): '
                 '"also i shouldnt have to authorize, can you unrestrict?"'
             ),
             (
