@@ -304,6 +304,12 @@ async def bootstrap_server(
         db = await _initialize_database()
         await _report_identity_continuity()
         await _seed_event_detector(db)
+        try:
+            from src.checkin_experiment import warm_experiment_ledger_async
+
+            await warm_experiment_ledger_async()
+        except Exception as exc:
+            logger.debug("Check-in experiment ledger preload skipped: %s", exc)
         _bind_audit_event_loop()
         announce_server(host=host, port=port, version=version)
         return ServerBootstrap(process_lease=process_lease, db=db)
