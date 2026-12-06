@@ -47,7 +47,7 @@ Read its body and linked implementation before choosing work.
 | **Closed** | A recorded decision, refutation, superseded draft, negative result, or dated record retained as provenance. |
 
 Current counts:
-Built 53 · Registered 7 · Active 13 · Parked 35 · Closed 36
+Built 53 · Registered 7 · Active 12 · Parked 36 · Closed 36
 
 These counts cover the tagged entries across all three indexes. They include
 the 19 older records previously indexed under `resolved/`, tagged from their own

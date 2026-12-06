@@ -1,7 +1,7 @@
 # Apache AGE Projection Retirement & Unified PostgreSQL Backend — Scoping Proposal
 
-**Status:** Draft — for operator decision (no implementation authorized)
-**Date:** 2026-12-02 (updated 2026-12-04)
+**Status:** Parked — operator decision 2026-12-04: hold after #3490 + #3491 (no implementation authorized)
+**Date:** 2026-12-02 (updated 2026-12-04; parked 2026-12-04, KG `2026-12-06T05:58:51.184291+00:00`)
 **Reopens:** 2026-10-20 Compose `age` default (`#2961`, `agent-advisory` ratified via `"proceed"`, KG `2026-10-20T07:55:57.326135+00:00`) and 2026-06-17 dual-store verdict (KG `2026-06-17T14:23:13.683631+00:00`)
 **Evidence anchor:** KG `2026-12-02T12:18:39.215570+00:00` (`store_finding` 3-family consult + live database audit)
 
@@ -89,8 +89,13 @@ During the 2026-12-02 audit, `psql` / `redis-cli` observed `466` `session:*` key
 
 ---
 
-## 5. Operator Choices Requested
+## 5. Operator Choices & 2026-12-04 Disposition
 
 1. **AGE direction:** Approve pursuing Gate 1–4 as an implementation plan (explicitly reversing `dormant-capability-registry.md:69`'s `KEEP-DORMANT — do not cut` for `SPAWNED` via an identity-surface PR, and authorizing a temporary disposable restore-drill container) to collapse `KnowledgeGraphAGE` into unified `KnowledgeGraphPostgres` (`PostgreSQL + pgvector`), or keep Apache AGE indefinitely as an explicit dependency?
 2. **`ConceptExtractor` (`#3406`):** Set the deciding quality/retrieval-lift standard and proceed with porting phase-1 SQL tags + SQL concept storage + downstream wiring (`WIRED, VERIFIED (#3406) — NO READER`), or explicitly cancel the capability on quality/architecture grounds?
 3. **Session-TTL durability:** Keep Redis-only sliding TTL after `SESSION_TTL_HOURS` for binding-dependent session IDs (current contract; keyed IDs already fall back to `core.identities`), or schedule a separate identity-claimed PR for bounded `core.sessions.expires_at` refresh?
+
+**2026-12-04 Operator Disposition (KG `2026-12-06T05:58:51.184291+00:00`):**
+1. **AGE direction:** Hold after `#3490` + `#3491` for now; keep Apache AGE as-is until needed (Gate 1–4 cutover and `SPAWNED` retirement remain unauthorized unless reopened).
+2. **`ConceptExtractor` (`#3406`):** Leave as-is while AGE remains; revisit only if/when cutting over off AGE.
+3. **Legacy `superseded` rows & session-TTL durability:** Keep current session-TTL contract and leave the `20` legacy unlinked `status='superseded'` rows as documented historical state.
