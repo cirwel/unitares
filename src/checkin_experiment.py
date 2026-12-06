@@ -65,10 +65,14 @@ _DISABLED_VALUES = frozenset({"0", "false", "off", "none", "disabled"})
 _MAX_WEIGHT = 10_000
 
 _EVENT_NAMESPACE = uuid.UUID("c43460f2-9d74-4b2e-8a6b-1f925c0e3460")
-_ASSIGNMENT_CACHE_MAX = 32_768
-_INHERITED_CACHE_MAX = 131_072
-_EXPOSURE_DEDUP_MAX = 32_768
-_LEDGER_COMPACT_BYTES = 8 * 1024 * 1024
+# Cache sizes are bounded so a full compacted snapshot of all four maps stays
+# well under 4 MiB (<25% of _LEDGER_COMPACT_BYTES), ensuring compaction always
+# reclaims significant dead space and never re-triggers on subsequent writes.
+_ASSIGNMENT_CACHE_MAX = 4_096
+_INHERITED_CACHE_MAX = 16_384
+_EXPOSURE_DEDUP_MAX = 8_192
+_LEDGER_COMPACT_BYTES = 16 * 1024 * 1024
+_LEDGER_MIN_GROWTH_FOR_COMPACT = 8 * 1024 * 1024
 _DEFAULT_STATE_FILE = (
     Path(__file__).resolve().parent.parent
     / "data"
@@ -82,9 +86,9 @@ _DEFAULT_STATE_FILE = (
 # to the agent's active session without bleeding across distinct X-Session-IDs.
 _AGENT_SESSION_REFS: OrderedDict[tuple[str, str], tuple[str, Optional[str]]] = OrderedDict()
 # Cross-token aliases where lookup_token != assignment_key (e.g. csid inheriting
-# a pre-onboard transport assignment). Kept in a dedicated high-capacity map and
-# always preserved across compaction so LRU eviction of self-keyed tokens never
-# drops an inherited arm.
+# a pre-onboard transport assignment). Kept in a dedicated map and always
+# preserved across compaction so LRU eviction of self-keyed tokens never drops
+# an inherited arm.
 _INHERITED_ASSIGNMENTS: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
 # Self-keyed bindings (lookup_token == assignment_key), e.g. pre-onboard
 # transport sessions awaiting start_session.
@@ -97,9 +101,13 @@ _RECORDED_EXPOSURES: OrderedDict[tuple[str, str, Optional[str]], set[str]] = Ord
 # (experiment_id, dedup_session, agent_id, transport_session_ref).
 _INFLIGHT_EXPOSURES: set[tuple[str, str, Optional[str], Optional[str]]] = set()
 
-_LEDGER_LOCK = threading.Lock()
+# Worker-only lock serializing file append/compaction; never acquired by
+# _persist_ledger_records on the asyncio event loop.
+_LEDGER_IO_LOCK = threading.Lock()
+_EXECUTOR_INIT_LOCK = threading.Lock()
 _LEDGER_LOADED_PATH: Optional[Path] = None
 _LEDGER_APPROX_BYTES: int = 0
+_LEDGER_BYTES_SINCE_COMPACT: int = 0
 _LEDGER_EXECUTOR: Optional[concurrent.futures.ThreadPoolExecutor] = None
 _PENDING_LEDGER_FUTURES: set[concurrent.futures.Future[Any]] = set()
 
@@ -158,7 +166,8 @@ class PendingCheckinObservation:
     checkpoint_id: Optional[str]
     attempt_id: Optional[str]
     epistemic_class: str
-    has_tool_evidence: bool
+    submitted_tool_results: bool
+    tool_results_recorded: bool
     actionable_computed: bool
     actionable_reasons: tuple[str, ...]
     effective_action: str
@@ -185,12 +194,12 @@ _checkin_dispatch_scope: ContextVar[Optional[_CheckinDispatchScope]] = ContextVa
 
 def reset_experiment_state_for_tests() -> None:
     """Drain background ledger writes and clear in-process caches between unit tests."""
-    global _LEDGER_LOADED_PATH, _LEDGER_APPROX_BYTES
+    global _LEDGER_LOADED_PATH, _LEDGER_APPROX_BYTES, _LEDGER_BYTES_SINCE_COMPACT
     pending = list(_PENDING_LEDGER_FUTURES)
     if pending:
         concurrent.futures.wait(pending, timeout=2.0)
         _PENDING_LEDGER_FUTURES.clear()
-    with _LEDGER_LOCK:
+    with _LEDGER_IO_LOCK:
         _AGENT_SESSION_REFS.clear()
         _INHERITED_ASSIGNMENTS.clear()
         _SESSION_ASSIGNMENT_KEYS.clear()
@@ -200,6 +209,7 @@ def reset_experiment_state_for_tests() -> None:
         _WARNED_CONFIGS.clear()
         _LEDGER_LOADED_PATH = None
         _LEDGER_APPROX_BYTES = 0
+        _LEDGER_BYTES_SINCE_COMPACT = 0
 
 
 def unattributed_surface_counts() -> dict[str, int]:
@@ -426,14 +436,14 @@ def _apply_ledger_record(rec: Mapping[str, Any]) -> None:
 
 
 def _ensure_ledger_loaded() -> Optional[Path]:
-    """Load the durable state ledger at most once per (process, path)."""
-    global _LEDGER_LOADED_PATH, _LEDGER_APPROX_BYTES
+    """Load the durable state ledger once on first access per (process, path)."""
+    global _LEDGER_LOADED_PATH, _LEDGER_APPROX_BYTES, _LEDGER_BYTES_SINCE_COMPACT
     path = _resolve_state_file_path()
     if path is None:
         return None
     if _LEDGER_LOADED_PATH == path:
         return path
-    with _LEDGER_LOCK:
+    with _LEDGER_IO_LOCK:
         if _LEDGER_LOADED_PATH == path:
             return path
         loaded_bytes = 0
@@ -454,6 +464,7 @@ def _ensure_ledger_loaded() -> Optional[Path]:
         except OSError as exc:
             logger.debug("[CHECKIN_EXPERIMENT] initial state load skipped: %s", exc)
         _LEDGER_APPROX_BYTES = loaded_bytes
+        _LEDGER_BYTES_SINCE_COMPACT = loaded_bytes
         _LEDGER_LOADED_PATH = path
     return path
 
@@ -481,9 +492,9 @@ def _write_ledger_records_sync(
     payload: str,
     compact_snapshot: Optional[list[dict[str, Any]]] = None,
 ) -> None:
-    """Append serialized records (and compact if oversized) under ``_LEDGER_LOCK`` off the event loop."""
+    """Append serialized records (and compact if scheduled) in the worker thread."""
     global _LEDGER_APPROX_BYTES
-    with _LEDGER_LOCK:
+    with _LEDGER_IO_LOCK:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("a", encoding="utf-8") as fh:
@@ -512,17 +523,23 @@ def _write_ledger_records_sync(
 
 
 def _persist_ledger_records(path: Optional[Path], records: Sequence[Mapping[str, Any]]) -> None:
-    """Persist new state records via single-worker thread with zero syscalls on the event loop."""
-    global _LEDGER_EXECUTOR, _LEDGER_APPROX_BYTES
+    """Submit state-ledger appends to a single-worker background executor without holding file-I/O locks."""
+    global _LEDGER_EXECUTOR, _LEDGER_APPROX_BYTES, _LEDGER_BYTES_SINCE_COMPACT
     if path is None or not records:
         return
     payload = "".join(json.dumps(dict(r), separators=(",", ":")) + "\n" for r in records)
-    _LEDGER_APPROX_BYTES += len(payload)
-    compact_snap = (
-        _snapshot_for_compaction()
-        if _LEDGER_APPROX_BYTES > _LEDGER_COMPACT_BYTES
-        else None
-    )
+    added_len = len(payload)
+    _LEDGER_APPROX_BYTES += added_len
+    _LEDGER_BYTES_SINCE_COMPACT += added_len
+    min_growth = max(1, _LEDGER_MIN_GROWTH_FOR_COMPACT)
+    if (
+        _LEDGER_APPROX_BYTES > _LEDGER_COMPACT_BYTES
+        and _LEDGER_BYTES_SINCE_COMPACT >= min_growth
+    ):
+        _LEDGER_BYTES_SINCE_COMPACT = 0
+        compact_snap: Optional[list[dict[str, Any]]] = _snapshot_for_compaction()
+    else:
+        compact_snap = None
 
     try:
         asyncio.get_running_loop()
@@ -530,12 +547,14 @@ def _persist_ledger_records(path: Optional[Path], records: Sequence[Mapping[str,
         _write_ledger_records_sync(path, payload, compact_snap)
         return
 
-    with _LEDGER_LOCK:
-        if _LEDGER_EXECUTOR is None:
-            _LEDGER_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="checkin-exp-ledger"
-            )
-        executor = _LEDGER_EXECUTOR
+    executor = _LEDGER_EXECUTOR
+    if executor is None:
+        with _EXECUTOR_INIT_LOCK:
+            if _LEDGER_EXECUTOR is None:
+                _LEDGER_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="checkin-exp-ledger"
+                )
+            executor = _LEDGER_EXECUTOR
     fut = executor.submit(_write_ledger_records_sync, path, payload, compact_snap)
     _PENDING_LEDGER_FUTURES.add(fut)
     fut.add_done_callback(_PENDING_LEDGER_FUTURES.discard)
@@ -1168,9 +1187,13 @@ def build_pending_checkin_observation(ctx: Any) -> Optional[PendingCheckinObserv
 
     epistemic_class = str(getattr(ctx, "epistemic_class", None) or "agent_report")
     recent_tools = arguments.get("recent_tool_results")
-    has_tool_evidence = bool(isinstance(recent_tools, list) and len(recent_tools) > 0)
+    submitted_tool_results = bool(isinstance(recent_tools, list) and len(recent_tools) > 0)
 
     result_dict = getattr(ctx, "result", None) or {}
+    evidence_status = str(result_dict.get("evidence_status") or "")
+    tool_results_recorded = bool(
+        submitted_tool_results and evidence_status in {"recorded", "recorded:shadow"}
+    )
     response_data = getattr(ctx, "response_data", None) or {}
     (
         actionable,
@@ -1213,7 +1236,8 @@ def build_pending_checkin_observation(ctx: Any) -> Optional[PendingCheckinObserv
         checkpoint_id=str(checkpoint_id) if checkpoint_id else None,
         attempt_id=str(attempt_id) if attempt_id else None,
         epistemic_class=epistemic_class,
-        has_tool_evidence=has_tool_evidence,
+        submitted_tool_results=submitted_tool_results,
+        tool_results_recorded=tool_results_recorded,
         actionable_computed=actionable,
         actionable_reasons=reasons,
         effective_action=effective_action,
@@ -1279,7 +1303,8 @@ def prepare_checkin_events(
         "invoked_tool": invoked_tool[:48],
         "served_mode": served_mode[:32],
         "epistemic_class": pending.epistemic_class,
-        "has_tool_evidence": pending.has_tool_evidence,
+        "submitted_tool_results": pending.submitted_tool_results,
+        "tool_results_recorded": pending.tool_results_recorded,
         "actionable_computed": pending.actionable_computed,
         "actionable_reasons": list(pending.actionable_reasons),
         "advice_surfaced": advice_surfaced,

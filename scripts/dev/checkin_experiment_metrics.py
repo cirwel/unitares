@@ -20,10 +20,11 @@ experiment stages:
          review, or recovery call), and
       3. ``unwarned_adverse_sessions`` (exposed sessions experiencing a
          corroborated bad outcome with no prior actionable advice).
-  * Grounded records (corroborated non-auto outcomes, evidence-backed forecast
-    closures, and tool-evidenced check-ins) alongside KG write rates, for the
-    item 5 failure checks ("wording raises calls without raising grounded
-    records" and "removing default advice increases missed interventions").
+  * Grounded records (corroborated non-auto outcomes and evidence-backed
+    forecast closures, excluding self-reported ``recent_tool_results``)
+    alongside KG write rates, for the item 5 failure checks ("wording raises
+    calls without raising grounded records" and "removing default advice
+    increases missed interventions").
 
 Statistical deciding thresholds and sample-size floors are operator-reserved
 (``AGENTS.md`` *Measurement authority*); ``arm_comparisons`` reports exact
@@ -37,9 +38,12 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 from statistics import median
 import sys
 from typing import Any, Optional
@@ -82,6 +86,56 @@ NON_ADOPTER_CAPABILITY_TAGS = frozenset(
     {"persistent", "autonomous", "embodied", "protected"}
 )
 AUTO_OUTCOME_SOURCES = frozenset({"auto_checkin", "trajectory_self_validation"})
+_HTTP_SYNTHETIC_SID_RE = re.compile(r"^http:[^:]+:[0-9a-f]{8,32}$")
+_HEX6_RE = re.compile(r"^[0-9a-f]{6}$")
+
+
+def _transport_digest_candidates(raw_sid: str) -> list[str]:
+    """Candidate exposure session refs for raw MCP/HTTP transport session keys."""
+    out = [raw_sid]
+    if raw_sid.startswith(("csid:", "xsid:", "mcpsid:")):
+        return out
+    if raw_sid.startswith("mcp:") and len(raw_sid) > 4:
+        mcp_raw = raw_sid[4:]
+        d = hashlib.sha256(b"unitares.checkin_exp.mcp_session_id.v1\x00" + mcp_raw.encode("utf-8")).hexdigest()[:24]
+        out.append(f"mcpsid:{d}")
+    d_x = hashlib.sha256(b"unitares.checkin_exp.x_session_id.v1\x00" + raw_sid.encode("utf-8")).hexdigest()[:24]
+    out.append(f"xsid:{d_x}")
+    return out
+
+
+def _is_transport_synthesized_session_id(raw_sid: str) -> bool:
+    """True when ``raw_sid`` is a server-generated fallback rather than a caller session id.
+
+    Covers ``http:<host>:<id>`` (REST ``_extract_client_session_id`` fallback),
+    ``stdio`` / ``stdio:<pid>``, ``sse:...``, ``oauth:...``, and ``<ip_or_host>:<ua6>``
+    (``ip_ua_fingerprint``), none of which is recorded as a session key on
+    ``checkin_experiment.exposure.v1``.
+    """
+    if not raw_sid or raw_sid.startswith(("csid:", "xsid:", "mcpsid:", "agent-")):
+        return False
+    if _HTTP_SYNTHETIC_SID_RE.match(raw_sid):
+        return True
+    if raw_sid == "stdio" or raw_sid.startswith(("stdio:", "sse:", "oauth:")):
+        return True
+    parts = raw_sid.split(":")
+    if len(parts) >= 2:
+        host_part, sep, rest = raw_sid.partition("]:")
+        if sep:
+            host_candidate = host_part.lstrip("[")
+            ua_candidate = rest.split(":", 1)[0]
+        else:
+            host_candidate = parts[0]
+            ua_candidate = parts[1]
+        if _HEX6_RE.fullmatch(ua_candidate):
+            if host_candidate in {"localhost", "unknown"}:
+                return True
+            try:
+                ipaddress.ip_address(host_candidate)
+                return True
+            except ValueError:
+                pass
+    return False
 CONTROLLED_FIXTURE_FLAGS = frozenset(
     {
         "synthetic_calibration_fixture",
@@ -514,14 +568,18 @@ def compute_checkin_experiment_report(
         agent_id: Optional[str], session_id: Optional[str], event_ts: datetime
     ) -> Optional[str]:
         if session_id:
-            if agent_id and (agent_id, session_id) in by_pair_session:
-                matched = by_pair_session[(agent_id, session_id)]
-                return matched.session_uid if matched.first_exposed_at <= event_ts else None
-            if session_id in by_session_ref:
-                return _pick_by_time(by_session_ref[session_id], event_ts)
-            # Explicit session_id did not match any exposed session in scope:
-            # never cross-attribute an earlier/foreign session's events via agent_id.
-            return None
+            for candidate_sid in _transport_digest_candidates(session_id):
+                if agent_id and (agent_id, candidate_sid) in by_pair_session:
+                    matched = by_pair_session[(agent_id, candidate_sid)]
+                    return matched.session_uid if matched.first_exposed_at <= event_ts else None
+                if candidate_sid in by_session_ref:
+                    return _pick_by_time(by_session_ref[candidate_sid], event_ts)
+            # Server-synthesized fallback ids (e.g. REST http:<host>:<id>,
+            # ip_ua_fingerprint, stdio:<pid>) carry no caller session boundary;
+            # resolve via agent_id when present. Real unmatched session ids stay
+            # isolated and never cross-attribute across sessions.
+            if not _is_transport_synthesized_session_id(session_id):
+                return None
         if agent_id and agent_id in by_agent_sessions:
             return _pick_by_time(by_agent_sessions[agent_id], event_ts)
         return None
@@ -742,7 +800,7 @@ def compute_checkin_experiment_report(
         unwarned_adverse_sessions = 0
 
         grounded_outcome_records = 0
-        tool_evidenced_checkins = 0
+        submitted_tool_result_checkins = 0
         sessions_with_grounded = 0
         sessions_with_kg_write = 0
 
@@ -788,12 +846,13 @@ def compute_checkin_experiment_report(
 
             # Actionable advice & missed interventions within session
             advice_times: list[datetime] = []
-            session_tool_evidenced = False
             for c_item in c_rows:
                 cp = c_item["payload"]
-                if cp.get("has_tool_evidence") is True:
-                    tool_evidenced_checkins += 1
-                    session_tool_evidenced = True
+                if (
+                    cp.get("submitted_tool_results") is True
+                    or cp.get("has_tool_evidence") is True
+                ):
+                    submitted_tool_result_checkins += 1
                 if cp.get("actionable_computed") is True:
                     actionable_checkins += 1
                     advice_times.append(c_item["ts"])
@@ -825,13 +884,23 @@ def compute_checkin_experiment_report(
                     ):
                         adverse_events.append(c_item["ts"])
                 if adverse_events:
-                    first_adverse_ts = min(adverse_events)
-                    intervened = any(
-                        first_advice_ts < t["ts"] <= first_adverse_ts
-                        and _is_intervention_response_call(t)
-                        for t in t_rows
-                    )
-                    if not intervened:
+                    # Check every post-advice adverse episode: each adverse event
+                    # must have an intervention after the most recent preceding
+                    # actionable advice so an early check never masks a later miss.
+                    session_missed = False
+                    for adv_ts in sorted(set(adverse_events)):
+                        latest_prior_advice_ts = max(
+                            a_ts for a_ts in advice_times if a_ts < adv_ts
+                        )
+                        intervened = any(
+                            latest_prior_advice_ts < t["ts"] <= adv_ts
+                            and _is_intervention_response_call(t)
+                            for t in t_rows
+                        )
+                        if not intervened:
+                            session_missed = True
+                            break
+                    if session_missed:
                         missed_interventions += 1
                 # Also check whether a corroborated bad outcome happened BEFORE any advice!
                 if any(o["ts"] < first_advice_ts for o in corroborated_bad_outcomes):
@@ -839,11 +908,10 @@ def compute_checkin_experiment_report(
             elif corroborated_bad_outcomes:
                 unwarned_adverse_sessions += 1
 
-            if (
-                corroborated_non_auto_outcomes
-                or session_has_evidence_closure
-                or session_tool_evidenced
-            ):
+            # Self-reported recent_tool_results are excluded from grounded records;
+            # only corroborated non-auto outcomes and evidence-backed forecast
+            # closures count toward grounded_record_session_rate.
+            if corroborated_non_auto_outcomes or session_has_evidence_closure:
                 sessions_with_grounded += 1
 
             if any(_is_kg_write_call(t) for t in t_rows):
@@ -891,7 +959,7 @@ def compute_checkin_experiment_report(
             },
             "grounded_records": {
                 "grounded_outcome_records": grounded_outcome_records,
-                "tool_evidenced_checkins": tool_evidenced_checkins,
+                "submitted_tool_result_checkins": submitted_tool_result_checkins,
                 "sessions_with_grounded_record": sessions_with_grounded,
                 "grounded_record_session_rate": _rate(sessions_with_grounded, exposed_n),
                 "sessions_with_kg_write": sessions_with_kg_write,

@@ -383,7 +383,7 @@ async def test_dispatch_sync_state_reply_is_byte_identical_and_stages_once(
         assert chk["served_mode"] == "receipt"
         assert chk["actionable_computed"] is True
         assert chk["advice_surfaced"] is True
-        assert chk["has_tool_evidence"] is True
+        assert chk["submitted_tool_results"] is True
         fcast = by_type[ce.FORECAST_EVENT_TYPE]["payload"]
         assert fcast["prediction_id"] == pred_id
         assert fcast["due_at"] == "2026-12-05T13:00:00+00:00"
@@ -944,7 +944,8 @@ def test_compute_checkin_experiment_report_covers_zero_calls_repeats_forecasts_a
     assert ctrl["missed_actionable_advice"]["unsurfaced_actionable_advice"] == 0
     assert ctrl["missed_actionable_advice"]["missed_interventions"] == 0
     assert ctrl["missed_actionable_advice"]["unwarned_adverse_sessions"] == 1
-    assert ctrl["grounded_records"]["sessions_with_grounded_record"] == 3
+    assert ctrl["grounded_records"]["sessions_with_grounded_record"] == 2
+    assert ctrl["grounded_records"]["submitted_tool_result_checkins"] == 1
     assert ctrl["grounded_records"]["sessions_with_kg_write"] == 1
 
     cand = report["variants"]["candidate"]
@@ -1644,6 +1645,285 @@ def test_inherited_assignment_survives_self_keyed_lru_eviction_and_compaction(
     assert recovered is not None
     assert recovered.variant == pre.variant
     assert recovered.assignment_key == pre.assignment_key
+
+
+def test_server_injected_and_transport_header_tool_calls_attach_to_session():
+    exp = "checkin-injected-sid-join"
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    a_rest = str(uuid.uuid4())
+    a_mcp = str(uuid.uuid4())
+    mcp_tref = ce.transport_session_digest(SessionSignals(mcp_session_id="raw-mcp-77"))
+    assert mcp_tref is not None
+
+    exposures = [
+        # REST session exposed with minted csid, subsequent REST calls omit client_session_id
+        {
+            "ts": t0 + timedelta(minutes=1),
+            "agent_id": a_rest,
+            "session_id": "csid:rest-minted",
+            "payload": {"experiment_id": exp, "variant": "control", "exposure_surface": "onboard"},
+        },
+        # MCP session exposed via Mcp-Session-Id digest
+        {
+            "ts": t0 + timedelta(minutes=2),
+            "agent_id": a_mcp,
+            "session_id": mcp_tref,
+            "payload": {
+                "experiment_id": exp,
+                "variant": "control",
+                "transport_session_ref": mcp_tref,
+                "exposure_surface": "mcp_tools_list",
+            },
+        },
+    ]
+    checkins = [
+        {
+            "ts": t0 + timedelta(minutes=5),
+            "agent_id": a_rest,
+            "session_id": "csid:rest-minted",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "control",
+                "checkpoint_id": "cp-rest-1",
+                "epistemic_class": "agent_report",
+                "actionable_computed": True,
+                "advice_surfaced": True,
+                "effective_action": "proceed",
+                "raw_action": "proceed",
+                "sub_action": "guide",
+            },
+        },
+        {
+            "ts": t0 + timedelta(minutes=25),
+            "agent_id": a_rest,
+            "session_id": "csid:rest-minted",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "control",
+                "checkpoint_id": "cp-rest-2",
+                "epistemic_class": "agent_report",
+                "actionable_computed": True,
+                "advice_surfaced": True,
+                "effective_action": "pause",
+                "raw_action": "pause",
+            },
+        },
+    ]
+    tool_calls = [
+        # REST _inject_http_client_session synthesized http:<host>:<12hex> -> attaches via a_rest!
+        {
+            "ts": t0 + timedelta(minutes=12),
+            "agent_id": a_rest,
+            "session_id": "http:127.0.0.1:9a8b7c6d5e4f",
+            "tool_name": "self_recovery",
+            "success": True,
+            "payload": {"action": "check"},
+        },
+        # IP:UA fingerprint fallback -> attaches via a_rest!
+        {
+            "ts": t0 + timedelta(minutes=15),
+            "agent_id": a_rest,
+            "session_id": "127.0.0.1:deadbe",
+            "tool_name": "store_finding",
+            "success": True,
+            "payload": {"canonical_tool": "knowledge", "action": "store"},
+        },
+        # MCP derive_session_key recorded mcp:<raw> -> matches mcpsid:<digest>!
+        {
+            "ts": t0 + timedelta(minutes=18),
+            "agent_id": None,
+            "session_id": "mcp:raw-mcp-77",
+            "tool_name": "store_finding",
+            "success": True,
+            "payload": {"canonical_tool": "knowledge", "action": "store"},
+        },
+    ]
+    report = compute_checkin_experiment_report(
+        experiment_id=exp,
+        window_start=t0,
+        window_end=t0 + timedelta(hours=1),
+        as_of=t0 + timedelta(hours=1),
+        exposures=exposures,
+        checkins=checkins,
+        tool_calls=tool_calls,
+    )
+    ctrl = report["variants"]["control"]
+    assert ctrl["missed_actionable_advice"]["missed_interventions"] == 0
+    assert ctrl["grounded_records"]["sessions_with_kg_write"] == 2
+
+
+def test_self_reported_recent_tool_results_do_not_inflate_grounded_records():
+    agent_uuid = str(uuid.uuid4())
+    ctx = SimpleNamespace(
+        agent_uuid=agent_uuid,
+        agent_id="adopter-unverified",
+        arguments={
+            "client_session_id": "agent-self-report",
+            "recent_tool_results": [{"tool": "pytest", "exit_code": 0}],
+        },
+        epistemic_class="agent_report",
+        checkpoint_receipt=SimpleNamespace(checkpoint_id="cp-sr-1", replayed=False),
+        checkpoint_attempt_id="att-sr-1",
+        result={**_sample_update_payload(), "evidence_status": "ignored:flag_off"},
+        response_data=_sample_update_payload(),
+        monitor=None,
+    )
+    pending = ce.build_pending_checkin_observation(ctx)
+    assert pending is not None
+    assert pending.submitted_tool_results is True
+    assert pending.tool_results_recorded is False
+
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    events = ce.prepare_checkin_events(
+        pending,
+        invoked_tool="sync_state",
+        final_result={"schema": "sync_state.receipt.v1", "action": "proceed", "sub_action": "approve"},
+        now=t0 + timedelta(minutes=2),
+    )
+    exposures = [e for e in events if e["event_type"] == ce.EXPOSURE_EVENT_TYPE]
+    checkins = [e for e in events if e["event_type"] == ce.CHECKIN_EVENT_TYPE]
+    report = compute_checkin_experiment_report(
+        experiment_id=exposures[0]["payload"]["experiment_id"],
+        window_start=t0,
+        window_end=t0 + timedelta(hours=1),
+        as_of=t0 + timedelta(hours=1),
+        exposures=exposures,
+        checkins=checkins,
+    )
+    arm = next(iter(report["variants"].values()))
+    assert arm["grounded_records"]["submitted_tool_result_checkins"] == 1
+    assert arm["grounded_records"]["sessions_with_grounded_record"] == 0
+    assert arm["grounded_records"]["grounded_record_session_rate"] == 0.0
+
+
+def test_early_intervention_does_not_mask_subsequent_missed_intervention():
+    exp = "checkin-multi-episode-advice"
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    agent_uuid = str(uuid.uuid4())
+
+    exposures = [
+        {
+            "ts": t0 + timedelta(minutes=1),
+            "agent_id": agent_uuid,
+            "session_id": "csid:s1",
+            "payload": {"experiment_id": exp, "variant": "control", "exposure_surface": "onboard"},
+        }
+    ]
+    # Episode 1: advice (t+10m) -> verify (t+15m) -> pause (t+20m) [intervened]
+    # Episode 2: advice (t+30m) -> NO verify -> pause (t+40m) [MISSED!]
+    checkins = [
+        {
+            "ts": t0 + timedelta(minutes=10),
+            "agent_id": agent_uuid,
+            "session_id": "csid:s1",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "control",
+                "checkpoint_id": "cp-1",
+                "epistemic_class": "agent_report",
+                "actionable_computed": True,
+                "advice_surfaced": True,
+                "effective_action": "proceed",
+                "raw_action": "proceed",
+                "sub_action": "guide",
+            },
+        },
+        {
+            "ts": t0 + timedelta(minutes=20),
+            "agent_id": agent_uuid,
+            "session_id": "csid:s1",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "control",
+                "checkpoint_id": "cp-2",
+                "epistemic_class": "agent_report",
+                "actionable_computed": True,
+                "advice_surfaced": True,
+                "effective_action": "pause",
+                "raw_action": "pause",
+            },
+        },
+        {
+            "ts": t0 + timedelta(minutes=30),
+            "agent_id": agent_uuid,
+            "session_id": "csid:s1",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "control",
+                "checkpoint_id": "cp-3",
+                "epistemic_class": "agent_report",
+                "actionable_computed": True,
+                "advice_surfaced": True,
+                "effective_action": "proceed",
+                "raw_action": "proceed",
+                "sub_action": "guide",
+            },
+        },
+        {
+            "ts": t0 + timedelta(minutes=40),
+            "agent_id": agent_uuid,
+            "session_id": "csid:s1",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "control",
+                "checkpoint_id": "cp-4",
+                "epistemic_class": "agent_report",
+                "actionable_computed": True,
+                "advice_surfaced": True,
+                "effective_action": "pause",
+                "raw_action": "pause",
+            },
+        },
+    ]
+    tool_calls = [
+        {
+            "ts": t0 + timedelta(minutes=15),
+            "agent_id": agent_uuid,
+            "session_id": "csid:s1",
+            "tool_name": "check_working_state",
+            "success": True,
+            "payload": {},
+        }
+    ]
+    report = compute_checkin_experiment_report(
+        experiment_id=exp,
+        window_start=t0,
+        window_end=t0 + timedelta(hours=1),
+        as_of=t0 + timedelta(hours=1),
+        exposures=exposures,
+        checkins=checkins,
+        tool_calls=tool_calls,
+    )
+    assert report["variants"]["control"]["missed_actionable_advice"]["missed_interventions"] == 1
+
+
+def test_ledger_compaction_growth_guard_prevents_back_to_back_rewrite_thrash(
+    monkeypatch, tmp_path
+):
+    ledger_file = tmp_path / "no_thrash.jsonl"
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_STATE_FILE", str(ledger_file))
+    monkeypatch.setattr(ce, "_LEDGER_COMPACT_BYTES", 300)
+    monkeypatch.setattr(ce, "_LEDGER_MIN_GROWTH_FOR_COMPACT", 600)
+
+    snapshots_taken = 0
+    orig_snap = ce._snapshot_for_compaction
+
+    def _counted_snap():
+        nonlocal snapshots_taken
+        snapshots_taken += 1
+        return orig_snap()
+
+    monkeypatch.setattr(ce, "_snapshot_for_compaction", _counted_snap)
+
+    # Grow past 600B (~4 records at ~155B each) so first compaction fires once,
+    # then verify subsequent writes below the 600B growth guard do NOT re-compact
+    # even though the compacted file itself remains > 300B.
+    for idx in range(5):
+        ce.resolve_session_assignment(signals=SessionSignals(mcp_session_id=f"thrash-{idx}"))
+    assert snapshots_taken == 1
+    ce.resolve_session_assignment(signals=SessionSignals(mcp_session_id="thrash-after"))
+    assert snapshots_taken == 1
+
 
 
 
