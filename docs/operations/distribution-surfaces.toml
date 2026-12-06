@@ -40,6 +40,7 @@
 #                     with each other and with the repo's latest tag
 #   repo-description  prints each repo's description; enforces `must_contain`
 #   http-ok           URL answers 200
+#   page-contains     URL answers 200 and its page text contains every `needle`
 #   manual            `last_verified` is within `max_age_days`
 #   covered           delegated check, reported SKIP until separately inspected
 #   github-workflow   current branch head has a successful push acceptance run
@@ -98,9 +99,10 @@ source = "glama.json, docker/glama/Dockerfile, docker/glama/; listing copy is ed
 paths = ["glama.json", "docker/glama/Dockerfile", "docker/glama/build-spec.json", "docker/glama/environment-schema.json", "docs/deployment/glama.md"]
 refresh = "Bundle: glama-bundle.yml checks it on every PR. Listing copy: the operator checklist in docs/deployment/glama.md."
 covered_by = [".github/workflows/glama-bundle.yml", "scripts/ci/check_glama_bundle.py"]
-# Glama's API needs a key, so the listing is read by eye. 2026-10-06: v3.2.0,
-# 13 tools (the progressive first-party surface), Apache-2.0, DOI shown.
-probe = { type = "manual", url = "https://glama.ai/mcp/servers/cirwel/unitares", last_verified = "2026-10-06", max_age_days = 45, observed = "v3.2.0, 13 tools, short description 'A self-hosted accountability server for AI agents, exposed as MCP tools'" }
+# Glama's API needs a key, but the public listing page is readable, so the
+# weekly job checks it instead of a dated by-eye check (which went stale
+# unnoticed for weeks). The second needle is Glama's slug of the tagline.
+probe = { type = "page-contains", url = "https://glama.ai/mcp/servers/cirwel/unitares", needles = ["cirwel/unitares", "accountability-infrastructure-for-long-running-ai-agents"] }
 
 [[surface]]
 id = "governance-plugin-marketplaces"

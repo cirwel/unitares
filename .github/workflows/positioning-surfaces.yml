@@ -11,6 +11,10 @@ name: Positioning Surfaces
 # in a commit, so a push is the wrong trigger. A drift here is not urgent, but
 # it is invisible, which is why it needs its own alarm.
 #
+# A red run alone reached nobody: the distribution job failed on 2026-11-24
+# and 2026-12-01 and nobody saw it. Drift therefore opens (or comments on) one
+# deduped `ci-finding` issue, where agents pick it up, and a clean run closes it.
+#
 # GITHUB_TOKEN-only, no metered APIs (execution-cost policy).
 
 on:
@@ -40,14 +44,55 @@ jobs:
   # job reads the live surfaces. PENDING (an open PR moves it) does not fail.
   distribution:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Check every distribution surface against what is live
+        id: surfaces
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/ci/distribution_surfaces.py --report-json surface-report.json --report-markdown surface-report.md
+
+      - name: Open, update, or close the distribution-surfaces issue
+        if: always() && (steps.surfaces.outcome == 'success' || steps.surfaces.outcome == 'failure')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTCOME: ${{ steps.surfaces.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          marker='<!-- finding-fingerprint: distribution-surfaces -->'
+          existing=$(gh issue list --label ci-finding --state open \
+            --search 'distribution-surfaces in:body' \
+            --json number --jq '.[0].number // empty')
+          if [ "$OUTCOME" = "success" ]; then
+            if [ -n "$existing" ]; then
+              gh issue close "$existing" --comment "Every distribution surface matches again ($RUN_URL)."
+            fi
+            exit 0
+          fi
+          gh label create ci-finding --description "Opened by a CI audit/collector" \
+            --color D93F0B 2>/dev/null || true
+          body_file=$(mktemp)
+          {
+            echo "$marker"
+            echo 'A published or listed UNITARES surface no longer matches what docs/operations/distribution-surfaces.toml expects.'
+            echo
+            if [ -f surface-report.md ]; then cat surface-report.md; else echo "No report was written; see $RUN_URL"; fi
+            echo
+            echo 'Fix each DRIFT line through the refresh path its surface names in docs/operations/distribution-surfaces.toml. A clean weekly run closes this issue.'
+            echo
+            echo "_Filed by \`.github/workflows/positioning-surfaces.yml\` ($RUN_URL)._"
+          } > "$body_file"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body-file "$body_file"
+          else
+            gh issue create --title "Distribution surfaces have drifted" \
+              --label ci-finding --body-file "$body_file"
+          fi
 
       - name: Show the surface report
         if: always()
