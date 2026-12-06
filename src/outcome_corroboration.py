@@ -212,10 +212,18 @@ def _substrate_markers() -> frozenset[str]:
     return _TRUSTED_SUBSTRATE_MARKERS | extra_substrate_markers()
 
 
+#: A letter or digit in any script. ``[^\W_]`` is a word character that is not
+#: an underscore, so underscores stay separators while "ê" in "ciência" does not.
+_LETTER_OR_DIGIT = r"[^\W_]"
+
+
 @lru_cache(maxsize=64)
 def _marker_pattern(markers: frozenset[str]) -> re.Pattern[str]:
     alternatives = "|".join(re.escape(m) for m in sorted(markers, key=len, reverse=True))
-    return re.compile(rf"(?<![a-z0-9])(?:{alternatives})(?![a-z0-9])")
+    return re.compile(
+        rf"(?<!{_LETTER_OR_DIGIT})(?:{alternatives})(?!{_LETTER_OR_DIGIT})",
+        re.IGNORECASE,
+    )
 
 
 def _mentions(source: str, markers: Iterable[str]) -> bool:
@@ -223,11 +231,16 @@ def _mentions(source: str, markers: Iterable[str]) -> bool:
 
     A plain substring test let short markers fire inside ordinary words:
     "gh" in "high", "ci" in "decision", "git" in "digit". A marker now has
-    to start and end at a non-alphanumeric boundary. Underscores, spaces,
-    slashes and hyphens are boundaries, so "github_actions", "ci/cd" and
-    "post_tool_use hook" still match their markers.
+    to start and end next to something that is not a letter or digit in any
+    script. Underscores, spaces, slashes and hyphens are separators, so
+    "github_actions", "build_ci_job", "ci/cd" and "post_tool_use hook" still
+    match. Matching is case-insensitive whether or not the caller lowercased.
+
+    What it cannot see: a marker that is itself a whole word inside a label
+    meaning the opposite ("non_ci_check", "fake_gh_token") still matches,
+    and a suffixed label ("pytest3", "githubactions") no longer does.
     """
-    frozen = frozenset(markers)
+    frozen = frozenset(m for m in markers if m)
     if not source or not frozen:
         return False
     return _marker_pattern(frozen).search(source) is not None

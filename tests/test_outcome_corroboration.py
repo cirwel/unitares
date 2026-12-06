@@ -638,6 +638,8 @@ def test_a_deployment_runtime_marker_is_operator_config(monkeypatch, setting,
     "decision log",
     "digit check",
     "legitimate result",     # "git" must not fire inside "legitimate"
+    "ciência aplicada",      # a non-ASCII letter is part of the word, not a separator
+    "HIGH confidence",       # case does not open a boundary
 ])
 def test_a_marker_inside_an_ordinary_word_earns_no_external_grade(source):
     result = assess_outcome_corroboration(
@@ -655,6 +657,8 @@ def test_a_marker_inside_an_ordinary_word_earns_no_external_grade(source):
     "gh-actions",
     "pytest -q",
     "local-git",
+    "build_ci_job",          # underscores separate words inside a snake_case label
+    "nightly_gh_runner",
 ])
 def test_a_marker_standing_as_its_own_word_still_counts(source):
     result = assess_outcome_corroboration(
@@ -690,5 +694,40 @@ def test_an_operator_substrate_marker_also_matches_as_a_word(monkeypatch):
         {"source": "eisv_rt", "substrate_verified": True},
         "agent_reported_tool_result", ceiling=NO_CEILING,
     )
-    assert inside.grade != "substrate_observed"
+    assert inside.grade == "claim_only"
     assert alone.grade == "substrate_observed"
+
+
+def test_an_operator_marker_with_regex_metacharacters_is_matched_literally(monkeypatch):
+    monkeypatch.setenv("UNITARES_TRUSTED_SUBSTRATE_MARKERS", "rt.v1")
+    dot_as_wildcard = assess_outcome_corroboration(
+        "task_completed",
+        {"source": "rtxv1", "substrate_verified": True},
+        "agent_reported_tool_result", ceiling=NO_CEILING,
+    )
+    literal = assess_outcome_corroboration(
+        "task_completed",
+        {"source": "rt.v1", "substrate_verified": True},
+        "agent_reported_tool_result", ceiling=NO_CEILING,
+    )
+    assert dot_as_wildcard.grade == "claim_only"
+    assert literal.grade == "substrate_observed"
+
+
+@pytest.mark.parametrize("source, verified", [
+    ("digit check", False),
+    ("git check", True),
+])
+def test_verified_fields_follow_whole_word_markers(source, verified):
+    """_verified_fields_from_contexts filters nested contexts by the same
+    markers; a marker inside a word must not leak a verified field."""
+    result = assess_outcome_corroboration(
+        "task_completed",
+        {
+            "commit_sha": "abc123",
+            "evidence": [{"source": source, "verified": True, "commit_sha": "abc123"}],
+        },
+        "agent_reported_tool_result",
+        ceiling=NO_CEILING,
+    )
+    assert ("commit" in result.verified_fields) is verified
