@@ -1234,3 +1234,215 @@ def test_due_forecast_partition_invariant_and_as_of_binding_cutoff():
         + dfc["unresolved_due"]
     )
 
+
+def test_fleet_neutrality_renaming_agent_label_never_changes_cohort_eligibility():
+    exp = "checkin-fleet-neutral"
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    agent_uuid = str(uuid.uuid4())
+    exposures = [
+        {
+            "ts": t0 + timedelta(minutes=1),
+            "agent_id": agent_uuid,
+            "session_id": "csid:s1",
+            "payload": {"experiment_id": exp, "variant": "control", "exposure_surface": "onboard"},
+        }
+    ]
+    for label in ("ordinary-worker", "canary_probe", "operator_shell", "scheduled-agent", "resident-alpha"):
+        rep = compute_checkin_experiment_report(
+            experiment_id=exp,
+            window_start=t0,
+            window_end=t0 + timedelta(hours=1),
+            as_of=t0 + timedelta(hours=1),
+            exposures=exposures,
+            agents_by_id={agent_uuid: {"id": agent_uuid, "label": label, "spawn_reason": None}},
+            identities_by_agent={agent_uuid: {"agent_id": agent_uuid, "metadata": {"tags": ["ephemeral"]}}},
+        )
+        assert rep["attrition"]["eligible_exposed_sessions"] == 1
+        assert rep["attrition"]["non_adopter_sessions_excluded"] == {}
+
+
+def test_assignment_continuity_survives_cache_loss_and_server_restart_with_new_transport(
+    monkeypatch, tmp_path
+):
+    ledger_file = tmp_path / "checkin_experiment_state.jsonl"
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_STATE_FILE", str(ledger_file))
+
+    # Case A (Codex repro): onboard with X-Session-ID (no prior tools/list), wipe
+    # in-memory state AND even delete ledger, then call without X-Session-ID.
+    for i in range(40):
+        aid = str(uuid.UUID(int=10_000 + i))
+        csid = f"agent-session-{i}"
+        onboard_assign = ce.resolve_session_assignment(
+            agent_id=aid,
+            minted_session_id=csid,
+            signals=SessionSignals(x_session_id=f"x-hdr-{i}"),
+        )
+        assert onboard_assign is not None
+        ce.reset_experiment_state_for_tests()
+        ledger_file.unlink(missing_ok=True)
+        after_wipe = ce.resolve_session_assignment(agent_id=aid, session_id=csid)
+        assert after_wipe is not None
+        assert after_wipe.variant == onboard_assign.variant
+        assert after_wipe.assignment_key == onboard_assign.assignment_key
+
+    # Case B (Claude repro): tools/list on Mcp-Session-Id X -> onboard -> restart
+    # (clear RAM) -> reconnect on NEW Mcp-Session-Id Y (calling tools/list on Y,
+    # then sync_state with same client_session_id). Must keep original arm across
+    # dozens of random draws so accidental 50% agreement cannot pass by luck.
+    for i in range(40):
+        aid = str(uuid.UUID(int=20_000 + i))
+        csid = f"agent-reconnect-{i}"
+        sig_x = SessionSignals(mcp_session_id=f"mcp-old-{i}")
+        pre_list = ce.resolve_session_assignment(signals=sig_x)
+        assert pre_list is not None
+        onboard_x = ce.resolve_session_assignment(
+            agent_id=aid, minted_session_id=csid, signals=sig_x
+        )
+        assert onboard_x is not None
+        assert onboard_x.variant == pre_list.variant
+
+        # Simulate full server restart (all in-memory caches cleared; ledger kept)
+        ce.reset_experiment_state_for_tests()
+
+        sig_y = SessionSignals(mcp_session_id=f"mcp-new-{i}")
+        # Client reconnect handshake lists tools on new transport Y
+        _ = ce.resolve_session_assignment(signals=sig_y)
+        # Subsequent call for existing session S1 over new transport Y
+        resumed = ce.resolve_session_assignment(
+            agent_id=aid, session_id=csid, signals=sig_y
+        )
+        assert resumed is not None
+        assert resumed.variant == pre_list.variant
+        assert resumed.assignment_key == pre_list.assignment_key
+        # Sessionless call for aid also recovers the exact arm across restart
+        sessionless = ce.resolve_session_assignment(agent_id=aid)
+        assert sessionless is not None
+        assert sessionless.variant == pre_list.variant
+
+
+def test_earlier_or_unmatched_session_outcomes_never_contaminate_later_exposed_session():
+    exp = "checkin-session-boundary"
+    t0 = datetime(2026, 12, 5, 0, 0, tzinfo=UTC)
+    agent_uuid = str(uuid.uuid4())
+
+    # Exposure of new session starts at 01:00
+    exposures = [
+        {
+            "ts": t0 + timedelta(hours=1),
+            "agent_id": agent_uuid,
+            "session_id": "csid:new-session",
+            "payload": {"experiment_id": exp, "variant": "control", "exposure_surface": "onboard"},
+        }
+    ]
+    outcomes = [
+        # Old session bad outcome at 00:10 with unmatched explicit session_id
+        {
+            "ts": t0 + timedelta(minutes=10),
+            "agent_id": agent_uuid,
+            "session_id": "csid:old-session",
+            "is_bad": True,
+            "detail": {"corroboration_grade": "tool_observed"},
+        },
+        # Sessionless bad outcome at 00:20 BEFORE the 01:00 exposure
+        {
+            "ts": t0 + timedelta(minutes=20),
+            "agent_id": agent_uuid,
+            "session_id": None,
+            "is_bad": True,
+            "detail": {"corroboration_grade": "tool_observed"},
+        },
+        # Concurrent other-session bad outcome at 01:30 with foreign session_id
+        {
+            "ts": t0 + timedelta(hours=1, minutes=30),
+            "agent_id": agent_uuid,
+            "session_id": "csid:foreign-session",
+            "is_bad": True,
+            "detail": {"corroboration_grade": "tool_observed"},
+        },
+    ]
+    report = compute_checkin_experiment_report(
+        experiment_id=exp,
+        window_start=t0,
+        window_end=t0 + timedelta(hours=2),
+        as_of=t0 + timedelta(hours=2),
+        exposures=exposures,
+        outcomes=outcomes,
+    )
+    ctrl = report["variants"]["control"]
+    assert ctrl["exposed_sessions"] == 1
+    assert ctrl["missed_actionable_advice"]["unwarned_adverse_sessions"] == 0
+    assert ctrl["grounded_records"]["grounded_outcome_records"] == 0
+    assert ctrl["grounded_records"]["sessions_with_grounded_record"] == 0
+
+
+def test_direct_get_governance_metrics_counts_as_intervention_after_advice():
+    exp = "checkin-direct-metrics-intervention"
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    agent_uuid = str(uuid.uuid4())
+
+    exposures = [
+        {
+            "ts": t0 + timedelta(minutes=1),
+            "agent_id": agent_uuid,
+            "session_id": "csid:s1",
+            "payload": {"experiment_id": exp, "variant": "control", "exposure_surface": "onboard"},
+        }
+    ]
+    checkins = [
+        {
+            "ts": t0 + timedelta(minutes=10),
+            "agent_id": agent_uuid,
+            "session_id": "csid:s1",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "control",
+                "checkpoint_id": "cp-1",
+                "epistemic_class": "agent_report",
+                "actionable_computed": True,
+                "advice_surfaced": True,
+                "effective_action": "proceed",
+                "raw_action": "proceed",
+                "sub_action": "guide",
+            },
+        },
+        {
+            "ts": t0 + timedelta(minutes=30),
+            "agent_id": agent_uuid,
+            "session_id": "csid:s1",
+            "payload": {
+                "experiment_id": exp,
+                "variant": "control",
+                "checkpoint_id": "cp-2",
+                "epistemic_class": "agent_report",
+                "actionable_computed": True,
+                "advice_surfaced": True,
+                "effective_action": "pause",
+                "raw_action": "pause",
+            },
+        },
+    ]
+    # Direct canonical call to get_governance_metrics has empty payload (no canonical_tool key)
+    tool_calls = [
+        {
+            "ts": t0 + timedelta(minutes=20),
+            "agent_id": agent_uuid,
+            "session_id": "csid:s1",
+            "tool_name": "get_governance_metrics",
+            "success": True,
+            "payload": {},
+        }
+    ]
+    report = compute_checkin_experiment_report(
+        experiment_id=exp,
+        window_start=t0,
+        window_end=t0 + timedelta(hours=1),
+        as_of=t0 + timedelta(hours=1),
+        exposures=exposures,
+        checkins=checkins,
+        tool_calls=tool_calls,
+    )
+    ctrl = report["variants"]["control"]
+    assert ctrl["missed_actionable_advice"]["sessions_with_actionable_advice"] == 1
+    assert ctrl["missed_actionable_advice"]["missed_interventions"] == 0
+
+

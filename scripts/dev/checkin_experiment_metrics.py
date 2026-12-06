@@ -81,14 +81,6 @@ NON_ADOPTER_SPAWN_REASONS = frozenset(
 NON_ADOPTER_CAPABILITY_TAGS = frozenset(
     {"persistent", "autonomous", "embodied", "protected"}
 )
-SCHEDULED_LABEL_PREFIXES = (
-    "canary_",
-    "operator_",
-    "memory-kg-sync",
-    "kg-gardener",
-    "kg-sweep",
-    "Hermes Agent",
-)
 AUTO_OUTCOME_SOURCES = frozenset({"auto_checkin", "trajectory_self_validation"})
 CONTROLLED_FIXTURE_FLAGS = frozenset(
     {
@@ -200,20 +192,17 @@ def _classify_non_adopter_reason(
     agent_ids: Iterable[str],
     agents_by_id: Mapping[str, Mapping[str, Any]],
     identities_by_agent: Mapping[str, Mapping[str, Any]],
-    resident_labels_lower: set[str],
 ) -> Optional[str]:
+    """Classify non-adopter infrastructure sessions strictly by capabilities and spawn_reason.
+
+    Fleet neutrality: never filter or branch on agent labels, resident rosters,
+    or label prefixes; renaming an agent must never change cohort membership.
+    """
     for aid in sorted(agent_ids):
         agent = agents_by_id.get(aid) or {}
         spawn_reason = str(agent.get("spawn_reason") or "").strip()
         if spawn_reason in NON_ADOPTER_SPAWN_REASONS:
             return f"spawn_reason:{spawn_reason}"
-        label = str(agent.get("label") or "").strip()
-        if label:
-            if label.lower() in resident_labels_lower:
-                return "resident_roster"
-            for prefix in SCHEDULED_LABEL_PREFIXES:
-                if label.lower().startswith(prefix.lower()):
-                    return f"scheduled_label:{prefix}"
         ident = identities_by_agent.get(aid) or {}
         meta = _decode_json_dict(ident.get("metadata"))
         tags = [str(t).strip().lower() for t in _decode_json_list(meta.get("tags")) if t]
@@ -231,9 +220,11 @@ def _is_intervention_response_call(tool_row: Mapping[str, Any]) -> bool:
     payload = _decode_json_dict(tool_row.get("payload"))
     canonical = str(payload.get("canonical_tool") or tool_name)
     action = str(payload.get("action") or "").lower()
-    if tool_name == "check_working_state" or canonical == "self_recovery":
+    if tool_name in {"check_working_state", "get_governance_metrics", "self_recovery"}:
         return True
-    if tool_name == "request_review":
+    if canonical in {"get_governance_metrics", "self_recovery"}:
+        return True
+    if tool_name in {"request_review", "request_dialectic_review"}:
         return True
     if canonical == "dialectic" and action in {"request", "thesis", "quick"}:
         return True
@@ -244,12 +235,12 @@ def _is_kg_write_call(tool_row: Mapping[str, Any]) -> bool:
     if not tool_row.get("success", True):
         return False
     tool_name = str(tool_row.get("tool_name") or "")
-    if tool_name in {"store_finding", "update_finding"}:
+    if tool_name in {"store_finding", "update_finding", "store_knowledge_graph", "leave_note"}:
         return True
     payload = _decode_json_dict(tool_row.get("payload"))
     canonical = str(payload.get("canonical_tool") or tool_name)
     action = str(payload.get("action") or "").lower()
-    return canonical == "knowledge" and action in {"store", "update"}
+    return canonical == "knowledge" and action in {"store", "update", "note"}
 
 
 def compute_checkin_experiment_report(
@@ -266,7 +257,6 @@ def compute_checkin_experiment_report(
     tool_calls: Sequence[Mapping[str, Any]] = (),
     agents_by_id: Mapping[str, Mapping[str, Any]] = (),
     identities_by_agent: Mapping[str, Mapping[str, Any]] = (),
-    resident_labels: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Pure, deterministic evaluation of one check-in experiment window."""
     if not experiment_id or not experiment_id.strip():
@@ -278,7 +268,6 @@ def compute_checkin_experiment_report(
 
     agents_map = dict(agents_by_id) if isinstance(agents_by_id, Mapping) else {}
     identities_map = dict(identities_by_agent) if isinstance(identities_by_agent, Mapping) else {}
-    resident_lower = {str(lbl).strip().lower() for lbl in resident_labels if str(lbl).strip()}
 
     # 1. Link exposure rows into canonical live sessions without transitive bridges:
     #    - Concrete (agent_id, csid) pairs form distinct sessions (so two
@@ -478,17 +467,24 @@ def compute_checkin_experiment_report(
 
     def _pick_by_time(
         candidates: Sequence[_CanonicalSession], event_ts: datetime
-    ) -> str:
+    ) -> Optional[str]:
         prior = [s for s in candidates if s.first_exposed_at <= event_ts]
-        return (prior[-1] if prior else candidates[0]).session_uid
+        if not prior:
+            return None
+        return prior[-1].session_uid
 
     def _resolve_event_session(
         agent_id: Optional[str], session_id: Optional[str], event_ts: datetime
     ) -> Optional[str]:
-        if agent_id and session_id and (agent_id, session_id) in by_pair_session:
-            return by_pair_session[(agent_id, session_id)].session_uid
-        if session_id and session_id in by_session_ref:
-            return _pick_by_time(by_session_ref[session_id], event_ts)
+        if session_id:
+            if agent_id and (agent_id, session_id) in by_pair_session:
+                matched = by_pair_session[(agent_id, session_id)]
+                return matched.session_uid if matched.first_exposed_at <= event_ts else None
+            if session_id in by_session_ref:
+                return _pick_by_time(by_session_ref[session_id], event_ts)
+            # Explicit session_id did not match any exposed session in scope:
+            # never cross-attribute an earlier/foreign session's events via agent_id.
+            return None
         if agent_id and agent_id in by_agent_sessions:
             return _pick_by_time(by_agent_sessions[agent_id], event_ts)
         return None
@@ -522,7 +518,7 @@ def compute_checkin_experiment_report(
             outside_window_sessions += 1
             continue
         non_adopter = _classify_non_adopter_reason(
-            sess.agent_ids, agents_map, identities_map, resident_lower
+            sess.agent_ids, agents_map, identities_map
         )
         if non_adopter is not None:
             attrition_by_reason[non_adopter] += 1
@@ -961,8 +957,6 @@ def fetch_and_compute_report(
     """Fetch rows for ``experiment_id`` over an open psycopg2 connection and score."""
     import psycopg2.extras  # type: ignore
 
-    from src.grounding.class_indicator import load_resident_labels
-
     effective_as_of = as_of or max(window_end, datetime.now(timezone.utc))
     # Pull exposures slightly before window_start too so pre-window sessions are
     # recognized and cleanly excluded rather than misread as unlinked events.
@@ -1017,7 +1011,7 @@ def fetch_and_compute_report(
         if agent_ids:
             cur.execute(
                 """
-                SELECT id::text AS id, label, spawn_reason
+                SELECT id::text AS id, spawn_reason
                 FROM core.agents
                 WHERE id::text = ANY(%(agent_ids)s)
                 """,
@@ -1108,7 +1102,6 @@ def fetch_and_compute_report(
         tool_calls=tool_calls,
         agents_by_id=agents_by_id,
         identities_by_agent=identities_by_agent,
-        resident_labels=load_resident_labels(),
     )
 
 

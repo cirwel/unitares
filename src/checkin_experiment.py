@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter, OrderedDict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -28,6 +28,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 from typing import Any, Iterator, Optional
 import uuid
@@ -62,21 +63,34 @@ _DISABLED_VALUES = frozenset({"0", "false", "off", "none", "disabled"})
 _MAX_WEIGHT = 10_000
 
 _EVENT_NAMESPACE = uuid.UUID("c43460f2-9d74-4b2e-8a6b-1f925c0e3460")
-_ASSIGNMENT_CACHE_MAX = 4_096
-_EXPOSURE_DEDUP_MAX = 8_192
+_ASSIGNMENT_CACHE_MAX = 32_768
+_EXPOSURE_DEDUP_MAX = 32_768
+_LEDGER_COMPACT_BYTES = 8 * 1024 * 1024
+_DEFAULT_STATE_FILE = (
+    Path(__file__).resolve().parent.parent
+    / "data"
+    / "telemetry"
+    / "checkin_experiment_state.jsonl"
+)
 
 # Maps (experiment_id, agent_id) -> (csid_ref, transport_ref) most recently
 # observed for that agent so calls arriving without an explicit client_session_id
 # (e.g. onboard's outer tool_usage wrapper or explicit-UUID REST calls) attach
 # to the agent's active session without bleeding across distinct X-Session-IDs.
 _AGENT_SESSION_REFS: OrderedDict[tuple[str, str], tuple[str, Optional[str]]] = OrderedDict()
-# Maps (experiment_id, lookup_token) -> (assignment_key, assignment_key_kind)
-# start_session keeps the exact same assignment key after onboarding.
+# Maps (experiment_id, lookup_token) -> (assignment_key, assignment_key_kind),
+# mirrored to an append-only JSONL ledger so live sessions keep their assigned
+# variant across LRU pressure and server restarts.
 _SESSION_ASSIGNMENT_KEYS: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
 
-# Deduplicates exposure writes within one server process; SQL deduplicates
-# across restarts by canonical session key.
+# Deduplicates exposure writes per (experiment_id, dedup_session, agent_id) in
+# memory and across restarts via the state ledger; audit.events itself keys rows
+# on (ts, event_id), so checkin_experiment_metrics.py also folds multiple
+# exposure rows per canonical session idempotently.
 _RECORDED_EXPOSURES: OrderedDict[tuple[str, str, Optional[str]], None] = OrderedDict()
+
+# Tracks (resolved_path, st_ino, byte_offset) of the synced JSONL ledger.
+_LEDGER_SYNC_CURSOR: tuple[Optional[Path], int, int] = (None, -1, 0)
 
 # In-memory diagnostic counter for stateless listings carrying no session or
 # agent identifier (never emitted as synthetic sessions).
@@ -160,11 +174,13 @@ _checkin_dispatch_scope: ContextVar[Optional[_CheckinDispatchScope]] = ContextVa
 
 def reset_experiment_state_for_tests() -> None:
     """Clear in-process caches and counters between unit tests."""
+    global _LEDGER_SYNC_CURSOR
     _AGENT_SESSION_REFS.clear()
     _SESSION_ASSIGNMENT_KEYS.clear()
     _RECORDED_EXPOSURES.clear()
     _UNATTRIBUTED_SURFACE_COUNTS.clear()
     _WARNED_CONFIGS.clear()
+    _LEDGER_SYNC_CURSOR = (None, -1, 0)
 
 
 def unattributed_surface_counts() -> dict[str, int]:
@@ -336,8 +352,195 @@ def _lru_put(store: OrderedDict, key: Any, value: Any, max_size: int) -> None:
         store.popitem(last=False)
 
 
+def _resolve_state_file_path() -> Optional[Path]:
+    """Return the durable assignment-ledger path, or ``None`` when disabled."""
+    raw = os.getenv("UNITARES_CHECKIN_EXPERIMENT_STATE_FILE")
+    if raw is not None:
+        cleaned = raw.strip()
+        if not cleaned or cleaned.lower() in _DISABLED_VALUES:
+            return None
+        return Path(cleaned).expanduser()
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return None
+    return _DEFAULT_STATE_FILE
+
+
+def _apply_ledger_record(rec: Mapping[str, Any]) -> None:
+    kind = rec.get("k")
+    exp = rec.get("e")
+    if not isinstance(exp, str) or not exp:
+        return
+    if kind == "assign":
+        tok = rec.get("t")
+        akey = rec.get("ak")
+        akind = rec.get("ak_kind")
+        if isinstance(tok, str) and isinstance(akey, str) and isinstance(akind, str):
+            _lru_put(_SESSION_ASSIGNMENT_KEYS, (exp, tok), (akey, akind), _ASSIGNMENT_CACHE_MAX)
+    elif kind == "agent_ref":
+        aid = rec.get("a")
+        csid = rec.get("c")
+        tref = rec.get("tr")
+        if isinstance(aid, str) and isinstance(csid, str):
+            _lru_put(
+                _AGENT_SESSION_REFS,
+                (exp, aid),
+                (csid, tref if isinstance(tref, str) else None),
+                _ASSIGNMENT_CACHE_MAX,
+            )
+    elif kind == "exposure":
+        ds = rec.get("s")
+        aid = rec.get("a")
+        if isinstance(ds, str):
+            _lru_put(
+                _RECORDED_EXPOSURES,
+                (exp, ds, aid if isinstance(aid, str) else None),
+                None,
+                _EXPOSURE_DEDUP_MAX,
+            )
+
+
+def _sync_from_ledger() -> Optional[Path]:
+    """Incrementally load any new assignment/exposure records from disk (fail-open)."""
+    global _LEDGER_SYNC_CURSOR
+    path = _resolve_state_file_path()
+    if path is None:
+        return None
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        _LEDGER_SYNC_CURSOR = (path, -1, 0)
+        return path
+    except OSError as exc:
+        logger.debug("[CHECKIN_EXPERIMENT] state stat skipped: %s", exc)
+        return path
+
+    prev_path, prev_ino, prev_offset = _LEDGER_SYNC_CURSOR
+    if prev_path == path and prev_ino == st.st_ino and st.st_size == prev_offset:
+        return path
+
+    start_offset = prev_offset if (prev_path == path and prev_ino == st.st_ino and st.st_size > prev_offset) else 0
+    try:
+        with path.open("rb") as fh:
+            if start_offset > 0:
+                fh.seek(start_offset)
+            raw_bytes = fh.read()
+            end_offset = fh.tell()
+        for raw_line in raw_bytes.splitlines():
+            if not raw_line:
+                continue
+            try:
+                loaded = json.loads(raw_line.decode("utf-8"))
+            except Exception:
+                continue
+            if isinstance(loaded, Mapping):
+                _apply_ledger_record(loaded)
+        _LEDGER_SYNC_CURSOR = (path, st.st_ino, end_offset)
+    except OSError as exc:
+        logger.debug("[CHECKIN_EXPERIMENT] state read skipped: %s", exc)
+    return path
+
+
+def _compact_ledger(path: Path) -> None:
+    """Atomically compact the JSONL ledger when it grows past ``_LEDGER_COMPACT_BYTES``."""
+    global _LEDGER_SYNC_CURSOR
+    tmp = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}")
+    try:
+        with tmp.open("w", encoding="utf-8") as fh:
+            for (exp, tok), (akey, akind) in _SESSION_ASSIGNMENT_KEYS.items():
+                fh.write(
+                    json.dumps(
+                        {"k": "assign", "e": exp, "t": tok, "ak": akey, "ak_kind": akind},
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                )
+            for (exp, aid), (csid, tref) in _AGENT_SESSION_REFS.items():
+                fh.write(
+                    json.dumps(
+                        {"k": "agent_ref", "e": exp, "a": aid, "c": csid, "tr": tref},
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                )
+            for exp, ds, aid in _RECORDED_EXPOSURES.keys():
+                fh.write(
+                    json.dumps(
+                        {"k": "exposure", "e": exp, "s": ds, "a": aid},
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                )
+        os.replace(tmp, path)
+        st = path.stat()
+        _LEDGER_SYNC_CURSOR = (path, st.st_ino, st.st_size)
+    except OSError as exc:
+        logger.debug("[CHECKIN_EXPERIMENT] state compaction skipped: %s", exc)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _append_ledger_records(path: Optional[Path], records: Sequence[Mapping[str, Any]]) -> None:
+    """Append newly established session bindings to the durable JSONL ledger."""
+    global _LEDGER_SYNC_CURSOR
+    if path is None or not records:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            end_offset = fh.tell()
+        st = path.stat()
+        prev_path, prev_ino, _ = _LEDGER_SYNC_CURSOR
+        if prev_path == path and (prev_ino == st.st_ino or prev_ino == -1):
+            _LEDGER_SYNC_CURSOR = (path, st.st_ino, end_offset)
+        if st.st_size > _LEDGER_COMPACT_BYTES:
+            _compact_ledger(path)
+    except OSError as exc:
+        logger.debug("[CHECKIN_EXPERIMENT] state append skipped: %s", exc)
+
+
+def _lookup_ledger_on_eviction(
+    path: Optional[Path], experiment_id: str, lookup_tokens: Sequence[str]
+) -> Optional[tuple[str, str]]:
+    """Scan the durable ledger if an older session token was evicted from RAM."""
+    if path is None or not lookup_tokens:
+        return None
+    wanted = set(lookup_tokens)
+    found: dict[str, tuple[str, str]] = {}
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                if (
+                    isinstance(rec, Mapping)
+                    and rec.get("k") == "assign"
+                    and rec.get("e") == experiment_id
+                    and rec.get("t") in wanted
+                ):
+                    akey = rec.get("ak")
+                    akind = rec.get("ak_kind")
+                    if isinstance(akey, str) and isinstance(akind, str):
+                        found[str(rec["t"])] = (akey, akind)
+    except OSError:
+        return None
+    for tok in lookup_tokens:
+        if tok in found:
+            _lru_put(_SESSION_ASSIGNMENT_KEYS, (experiment_id, tok), found[tok], _ASSIGNMENT_CACHE_MAX)
+            return found[tok]
+    return None
+
+
 def _lookup_cached_assignment(
-    experiment_id: str, lookup_tokens: Iterable[str]
+    experiment_id: str, lookup_tokens: Sequence[str], *, ledger_path: Optional[Path] = None
 ) -> Optional[tuple[str, str]]:
     for token in lookup_tokens:
         cache_key = (experiment_id, token)
@@ -345,7 +548,7 @@ def _lookup_cached_assignment(
         if cached is not None:
             _SESSION_ASSIGNMENT_KEYS.move_to_end(cache_key)
             return cached
-    return None
+    return _lookup_ledger_on_eviction(ledger_path, experiment_id, lookup_tokens)
 
 
 def resolve_session_assignment(
@@ -368,6 +571,9 @@ def resolve_session_assignment(
     if not cfg.enabled or not cfg.variants:
         return None
 
+    ledger_path = _sync_from_ledger()
+    ledger_writes: list[dict[str, Any]] = []
+
     valid_agent = _canonical_uuid(agent_id)
     transport_ref = (
         pre_resolved_transport_ref
@@ -382,12 +588,19 @@ def resolve_session_assignment(
         csid_ref = _session_audit_ref(session_id, trusted_minted=False)
 
     if valid_agent and csid_ref:
-        _lru_put(
-            _AGENT_SESSION_REFS,
-            (cfg.experiment_id, valid_agent),
-            (csid_ref, transport_ref),
-            _ASSIGNMENT_CACHE_MAX,
-        )
+        ref_key = (cfg.experiment_id, valid_agent)
+        new_ref = (csid_ref, transport_ref)
+        if _AGENT_SESSION_REFS.get(ref_key) != new_ref:
+            _lru_put(_AGENT_SESSION_REFS, ref_key, new_ref, _ASSIGNMENT_CACHE_MAX)
+            ledger_writes.append(
+                {
+                    "k": "agent_ref",
+                    "e": cfg.experiment_id,
+                    "a": valid_agent,
+                    "c": csid_ref,
+                    "tr": transport_ref,
+                }
+            )
     elif valid_agent and not csid_ref:
         saved = _AGENT_SESSION_REFS.get((cfg.experiment_id, valid_agent))
         if saved is not None:
@@ -395,30 +608,72 @@ def resolve_session_assignment(
             if transport_ref is None or transport_ref == saved_transport:
                 csid_ref = saved_csid
 
-    tokens: list[str] = []
-    if transport_ref:
-        tokens.append(f"transport:{transport_ref}")
-    if csid_ref:
-        tokens.append(_assignment_key_for_session_ref("csid", csid_ref))
-    if valid_agent:
-        tokens.append(f"agent:{valid_agent}")
+    csid_token = _assignment_key_for_session_ref("csid", csid_ref) if csid_ref else None
+    transport_token = f"transport:{transport_ref}" if transport_ref else None
+    agent_token = f"agent:{valid_agent}" if valid_agent else None
 
-    if not tokens:
+    # Lookup order:
+    # 1. Explicit caller/minted session token first (so reconnecting after a
+    #    restart with a new Mcp-Session-Id keeps the session's bound variant).
+    # 2. Transport session token second (so start_session inherits the arm
+    #    assigned on pre-onboard tools/list over the same transport session).
+    # 3. Agent fallback token third, ONLY when csid_ref is absent (so resumed
+    #    sessions with a new csid get fresh session assignments rather than
+    #    inheriting an older session's arm).
+    lookup_tokens: list[str] = []
+    if csid_token:
+        lookup_tokens.append(csid_token)
+    if transport_token:
+        lookup_tokens.append(transport_token)
+    if agent_token and not csid_token:
+        lookup_tokens.append(agent_token)
+
+    if not lookup_tokens and not agent_token:
         return None
 
-    resolved = _lookup_cached_assignment(cfg.experiment_id, tokens)
+    resolved = _lookup_cached_assignment(
+        cfg.experiment_id, lookup_tokens, ledger_path=ledger_path
+    )
     if resolved is None:
-        if transport_ref:
-            resolved = (f"transport:{transport_ref}", "transport_session")
-        elif valid_agent:
-            resolved = (f"agent:{valid_agent}", "agent_uuid")
+        # Fresh session with no prior pre-onboard transport assignment:
+        # prefer durable caller_session (csid) over agent_uuid over transport
+        # so subsequent calls without transport headers match even statelessly.
+        if csid_token:
+            resolved = (csid_token, "caller_session")
+        elif agent_token:
+            resolved = (agent_token, "agent_uuid")
         else:
-            assert csid_ref is not None
-            resolved = (_assignment_key_for_session_ref("csid", csid_ref), "caller_session")
+            assert transport_token is not None
+            resolved = (transport_token, "transport_session")
 
     assignment_key, assignment_key_kind = resolved
-    for token in tokens:
-        _lru_put(_SESSION_ASSIGNMENT_KEYS, (cfg.experiment_id, token), resolved, _ASSIGNMENT_CACHE_MAX)
+
+    # Bind session-specific tokens if not already bound (never clobbering an
+    # existing session/transport binding), and update the active agent fallback.
+    for tok, overwrite in (
+        (csid_token, False),
+        (transport_token, False),
+        (agent_token, True),
+    ):
+        if not tok:
+            continue
+        ckey = (cfg.experiment_id, tok)
+        existing = _SESSION_ASSIGNMENT_KEYS.get(ckey)
+        if existing is None or (overwrite and existing != resolved):
+            _lru_put(_SESSION_ASSIGNMENT_KEYS, ckey, resolved, _ASSIGNMENT_CACHE_MAX)
+            ledger_writes.append(
+                {
+                    "k": "assign",
+                    "e": cfg.experiment_id,
+                    "t": tok,
+                    "ak": assignment_key,
+                    "ak_kind": assignment_key_kind,
+                }
+            )
+        else:
+            _SESSION_ASSIGNMENT_KEYS.move_to_end(ckey)
+
+    _append_ledger_records(ledger_path, ledger_writes)
 
     spec = assign_checkin_variant(cfg.experiment_id, assignment_key, cfg.variants)
     return SessionVariantAssignment(
@@ -492,6 +747,7 @@ def prepare_exposure_event(
     deduplicate: bool = True,
 ) -> Optional[dict[str, Any]]:
     """Build one ``checkin_experiment.exposure.v1`` event, deduplicated per session."""
+    ledger_path = _sync_from_ledger() if deduplicate else None
     dedup_session = assignment.session_ref or assignment.assignment_key
     dedup_key = (assignment.experiment_id, dedup_session, assignment.agent_id)
     if deduplicate and dedup_key in _RECORDED_EXPOSURES:
@@ -499,6 +755,17 @@ def prepare_exposure_event(
         return None
     if deduplicate:
         _lru_put(_RECORDED_EXPOSURES, dedup_key, None, _EXPOSURE_DEDUP_MAX)
+        _append_ledger_records(
+            ledger_path,
+            [
+                {
+                    "k": "exposure",
+                    "e": assignment.experiment_id,
+                    "s": dedup_session,
+                    "a": assignment.agent_id,
+                }
+            ],
+        )
 
     ts = now or datetime.now(timezone.utc)
     event_id = str(
