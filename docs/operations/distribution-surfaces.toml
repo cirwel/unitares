@@ -40,7 +40,9 @@
 #                     with each other and with the repo's latest tag
 #   repo-description  prints each repo's description; enforces `must_contain`
 #   http-ok           URL answers 200
-#   page-contains     URL answers 200 and its page text contains every `needle`
+#   page-contains     URL answers 200, its page text contains every `needle`
+#                     and none of the retired phrases in `absent`; an optional
+#                     `last_verified` / `max_age_days` covers fields it cannot read
 #   manual            `last_verified` is within `max_age_days`
 #   covered           delegated check, reported SKIP until separately inspected
 #   github-workflow   current branch head has a successful push acceptance run
@@ -100,9 +102,11 @@ paths = ["glama.json", "docker/glama/Dockerfile", "docker/glama/build-spec.json"
 refresh = "Bundle: glama-bundle.yml checks it on every PR. Listing copy: the operator checklist in docs/deployment/glama.md."
 covered_by = [".github/workflows/glama-bundle.yml", "scripts/ci/check_glama_bundle.py"]
 # Glama's API needs a key, but the public listing page is readable, so the
-# weekly job checks it instead of a dated by-eye check (which went stale
-# unnoticed for weeks). The second needle is Glama's slug of the tagline.
-probe = { type = "page-contains", url = "https://glama.ai/mcp/servers/cirwel/unitares", needles = ["cirwel/unitares", "accountability-infrastructure-for-long-running-ai-agents"] }
+# weekly job reads it. `absent` holds the retired platform copy the listing
+# still showed on 2026-12-06; it clears only by refreshing the listing on
+# Glama (docs/deployment/glama.md). The cached version and tool inspection
+# are not on the page, so they keep a dated by-eye check.
+probe = { type = "page-contains", url = "https://glama.ai/mcp/servers/cirwel/unitares", needles = ["cirwel/unitares"], absent = ["Runtime governance for AI-agent fleets", "returns verdicts"], last_verified = "2026-12-06", max_age_days = 45, observed = "listing description is the retired 'Runtime governance for AI-agent fleets ... returns verdicts' copy; version and tool inspection not shown on the public page" }
 
 [[surface]]
 id = "governance-plugin-marketplaces"

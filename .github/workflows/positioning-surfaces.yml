@@ -65,9 +65,10 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           marker='<!-- finding-fingerprint: distribution-surfaces -->'
+          # The search is fuzzy; only an issue carrying this exact marker is ours.
           existing=$(gh issue list --label ci-finding --state open \
-            --search 'distribution-surfaces in:body' \
-            --json number --jq '.[0].number // empty')
+            --search 'distribution-surfaces in:body' --json number,body \
+            --jq "map(select(.body | contains(\"$marker\"))) | .[0].number // empty")
           if [ "$OUTCOME" = "success" ]; then
             [ -n "$existing" ] || exit 0
             # No DRIFT is not the same as every surface checked: a probe that

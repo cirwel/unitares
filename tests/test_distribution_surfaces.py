@@ -447,3 +447,20 @@ def test_report_only_surface_is_not_unknown():
     results = [ds.Result("INFO", "repos", "owner/repo: a description")]
     report = ds.make_report(registry, results, [], ds.deployment_observation(PROJECT_ROOT, False))
     assert report["surfaces"][0]["status"] == "INFO"
+
+
+def test_page_contains_drifts_on_retired_wording() -> None:
+    probe = {**PAGE_PROBE, "absent": ["returns verdicts"]}
+    net = FakeNet(http={PAGE: 200}, pages={PAGE: "cirwel/unitares Accountability; it Returns Verdicts"})
+    [result] = ds.probe_page_contains("p", probe, net, PROJECT_ROOT)
+    assert result.status == "DRIFT"
+    assert "retired wording" in result.message
+
+
+def test_page_contains_keeps_a_deadline_for_fields_it_cannot_read() -> None:
+    probe = {**PAGE_PROBE, "last_verified": "2026-10-01", "max_age_days": 45, "observed": "seen"}
+    net = FakeNet(http={PAGE: 200}, pages={PAGE: "cirwel/unitares Accountability"})
+    fresh = ds.probe_page_contains("p", probe, net, PROJECT_ROOT, today=dt.date(2026, 11, 1))
+    stale = ds.probe_page_contains("p", probe, net, PROJECT_ROOT, today=dt.date(2026, 12, 1))
+    assert _statuses(fresh) == ["OK", "OK"]
+    assert _statuses(stale) == ["OK", "DRIFT"]

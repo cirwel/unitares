@@ -461,21 +461,35 @@ def probe_http_ok(sid: str, probe: dict, net: Net, _root: Path) -> list[Result]:
     return [_http_result(sid, probe["url"], net)]
 
 
-def probe_page_contains(sid: str, probe: dict, net: Net, _root: Path) -> list[Result]:
-    """Read a public page and require every needle, so a listing is checked
-    by the weekly job instead of by eye."""
+def probe_page_contains(
+    sid: str, probe: dict, net: Net, root: Path, today: dt.date | None = None
+) -> list[Result]:
+    """Read a public page: every `needle` must appear and no retired phrase in
+    `absent` may. Fields the page cannot show (a cached version, platform copy
+    behind a login) keep an optional `last_verified` / `max_age_days` deadline."""
     url = probe["url"]
+    results: list[Result] = []
     reached = _http_result(sid, url, net)
     if reached.status == "DRIFT":
-        return [reached]
-    text = net.http_text(url)
-    if text is None:
-        return [Result("SKIP", sid, f"could not read {url}")]
-    folded = text.casefold()
-    missing = [n for n in probe["needles"] if n.casefold() not in folded]
-    if missing:
-        return [Result("DRIFT", sid, f"{url} no longer mentions {', '.join(repr(n) for n in missing)}")]
-    return [Result("OK", sid, f"{url} mentions {', '.join(repr(n) for n in probe['needles'])}")]
+        results.append(reached)
+    else:
+        text = net.http_text(url)
+        if text is None:
+            results.append(Result("SKIP", sid, f"could not read {url}"))
+        else:
+            folded = text.casefold()
+            missing = [n for n in probe["needles"] if n.casefold() not in folded]
+            retired = [n for n in probe.get("absent", []) if n.casefold() in folded]
+            if missing:
+                results.append(Result("DRIFT", sid, f"{url} no longer mentions {', '.join(repr(n) for n in missing)}"))
+            if retired:
+                results.append(Result("DRIFT", sid, f"{url} still shows retired wording {', '.join(repr(n) for n in retired)}"))
+            if not missing and not retired:
+                results.append(Result("OK", sid, f"{url} mentions every needle and no retired wording"))
+    if "last_verified" in probe and "max_age_days" in probe:
+        manual = {k: v for k, v in probe.items() if k != "url"}
+        results.extend(probe_manual(sid, manual, net, root, today=today))
+    return results
 
 
 def probe_manual(
@@ -602,7 +616,9 @@ def offline_errors(registry: dict, root: Path = REPO_ROOT) -> list[str]:
             not isinstance(probe.get("needles"), list) or not probe.get("needles")
         ):
             errors.append(f"{sid}: probe page-contains needs a non-empty needles list")
-        if ptype == "manual" and "last_verified" in probe:
+        if ptype == "page-contains" and not isinstance(probe.get("absent", []), list):
+            errors.append(f"{sid}: probe page-contains absent must be a list")
+        if ptype in ("manual", "page-contains") and "last_verified" in probe:
             try:
                 dt.date.fromisoformat(probe["last_verified"])
             except ValueError:
