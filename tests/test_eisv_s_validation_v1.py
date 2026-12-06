@@ -1,8 +1,8 @@
 """Tests for the Step 0 S-axis validation harness (`eisv_s_validation_v1.py`).
 
 Guardrails verified here:
-1. `docs/proposals/active/eisv-s-validation-v1.md` and `eisv-s-prediction-v1.md`
-   remain unregistered `DRAFT` specs with the §7 operator slot preserved;
+1. `docs/proposals/registered/eisv-s-validation-v1.md` and `eisv-s-prediction-v1.md`
+   are registered with the approved §7 margin and sample size;
 2. The seven `RK1_RECONSTRUCTION_FLAGS` reproduce the `d2b3fac3d` (`RK1`)
    instrument-preservation golden bit-for-bit, and `assert_rk1_configuration`
    fails closed if any post-`RK1` switch leaks in;
@@ -35,21 +35,11 @@ from tests import eisv_preservation_driver as driver
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_protocol_remains_unregistered_draft_with_operator_slot_preserved():
-    val_doc = REPO_ROOT / "docs" / "proposals" / "active" / "eisv-s-validation-v1.md"
-    pred_doc = REPO_ROOT / "docs" / "proposals" / "active" / "eisv-s-prediction-v1.md"
-    reg_doc = REPO_ROOT / "docs" / "proposals" / "registered" / "eisv-s-validation-v1.md"
-
-    assert val_doc.is_file()
-    assert pred_doc.is_file()
-    assert not reg_doc.exists(), "Draft protocol must not move to registered/ without operator approval"
-
-    val_text = val_doc.read_text(encoding="utf-8")
-    pred_text = pred_doc.read_text(encoding="utf-8")
-    assert "**Status:** DRAFT" in val_text
-    assert "**Status:** DRAFT" in pred_text
-    assert "## 7. Deciding standard (operator slot)" in val_text
-    assert "pending explicit operator approval" in val_text.lower() or "pending operator choice" in val_text.lower()
+def test_registered_protocol_and_step_zero_match_the_operator_decision():
+    val_text = v1.REGISTERED_PROTOCOL_PATH.read_text(encoding="utf-8")
+    pred_text = v1.REGISTERED_PROTOCOL_PATH.with_name("eisv-s-prediction-v1.md").read_text(encoding="utf-8")
+    assert v1._parse_registered_standard_text(val_text) == (0.010, 200)
+    assert v1._is_valid_registered_prediction_text(pred_text)
     assert v1.PINNED_RK1_COMMIT in pred_text
     assert "0.7000" in pred_text and "+0.1323" in pred_text
 
@@ -158,17 +148,13 @@ def test_registration_gate_fails_closed_on_confirmatory_or_unregistered_runs(tmp
     )
     assert err_readme is not None and "canonical" in err_readme
 
-    # Valid hex SHA still fails closed while canonical registered/eisv-s-validation-v1.md is absent
-    err = v1.validate_registration_gate(
-        plumbing_check=False,
-        seed_start=0,
-        registered_approval_commit=head_sha,
-    )
-    assert err is not None and "not yet registered" in err
-
-    # Build an isolated disposable git repo in tmp_path using the REAL draft protocol + prediction texts
-    real_draft_text = (REPO_ROOT / "docs" / "proposals" / "active" / "eisv-s-validation-v1.md").read_text(encoding="utf-8")
-    real_pred_text = (REPO_ROOT / "docs" / "proposals" / "active" / "eisv-s-prediction-v1.md").read_text(encoding="utf-8")
+    # Exercise the draft gate in an isolated repository. The live protocol is now registered.
+    registered = v1.REGISTERED_PROTOCOL_PATH.read_text(encoding="utf-8")
+    real_draft_text = re.sub(r"^Approved (?:δ|n):.*$", "", registered, flags=re.MULTILINE)
+    real_draft_text = real_draft_text.replace("**Status:** REGISTERED", "**Status:** DRAFT", 1)
+    real_pred_text = v1.REGISTERED_PROTOCOL_PATH.with_name("eisv-s-prediction-v1.md").read_text(
+        encoding="utf-8"
+    ).replace("**Status:** REGISTERED", "**Status:** DRAFT", 1)
     mock_repo = tmp_path / "mock_repo"
     reg_file = mock_repo / "docs" / "proposals" / "registered" / "eisv-s-validation-v1.md"
     pred_file = mock_repo / "docs" / "proposals" / "registered" / "eisv-s-prediction-v1.md"
@@ -176,6 +162,12 @@ def test_registration_gate_fails_closed_on_confirmatory_or_unregistered_runs(tmp
     subprocess.run(["git", "init"], cwd=mock_repo, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=mock_repo, check=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=mock_repo, check=True)
+
+    missing = v1.validate_registration_gate(
+        plumbing_check=False, seed_start=0, registered_approval_commit=head_sha,
+        registered_doc_path=reg_file, repo_root=mock_repo,
+    )
+    assert missing is not None and "not yet registered" in missing
 
     # 1. Commit the actual DRAFT files -> refused even when committed at canonical path
     reg_file.write_text(real_draft_text, encoding="utf-8")
