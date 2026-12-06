@@ -218,13 +218,24 @@ def _substrate_markers() -> frozenset[str]:
 _LETTER_OR_DIGIT = r"[^\W_]"
 
 
-@lru_cache(maxsize=64)
-def _marker_pattern(markers: frozenset[str]) -> re.Pattern[str]:
-    alternatives = "|".join(re.escape(m) for m in sorted(markers, key=len, reverse=True))
+@lru_cache(maxsize=256)
+def _marker_pattern(marker: str) -> re.Pattern[str]:
     return re.compile(
-        rf"(?<!{_LETTER_OR_DIGIT})(?:{alternatives})(?!{_LETTER_OR_DIGIT})",
+        rf"(?<!{_LETTER_OR_DIGIT}){re.escape(marker)}(?!{_LETTER_OR_DIGIT})",
         re.IGNORECASE,
     )
+
+
+def _joins_word(ch: str) -> bool:
+    """A combining mark (M*) or format character (Cf: soft hyphen, ZWJ).
+
+    Python's ``\\w`` excludes both, so the regex alone reads them as
+    separators even though they sit inside a word.
+    """
+    if not ch:
+        return False
+    category = unicodedata.category(ch)
+    return category.startswith("M") or category == "Cf"
 
 
 def _mentions(source: str, markers: Iterable[str]) -> bool:
@@ -238,8 +249,9 @@ def _mentions(source: str, markers: Iterable[str]) -> bool:
     match. Matching is case-insensitive whether or not the caller lowercased.
 
     Source text is NFC-normalized first, so "círculo" typed with a combining
-    accent reads like the precomposed spelling, and a combining mark left
-    beside a match counts as part of the word.
+    accent reads like the precomposed spelling, and a combining mark or
+    format character (soft hyphen, zero-width joiner) beside a match counts
+    as part of the word.
 
     What it cannot see: a marker that is itself a whole word inside a label
     meaning the opposite ("non_ci_check", "fake_gh_token") still matches, a
@@ -251,12 +263,15 @@ def _mentions(source: str, markers: Iterable[str]) -> bool:
     if not source or not frozen:
         return False
     text = unicodedata.normalize("NFC", source)
-    for match in _marker_pattern(frozen).finditer(text):
-        before = text[match.start() - 1] if match.start() else ""
-        after = text[match.end()] if match.end() < len(text) else ""
-        if any(ch and unicodedata.category(ch).startswith("M") for ch in (before, after)):
-            continue
-        return True
+    # Each marker is searched on its own, so a rejected match of one marker
+    # ("foo_bar" beside a combining mark) cannot hide an overlapping valid
+    # match of another ("bar").
+    for marker in frozen:
+        for match in _marker_pattern(marker).finditer(text):
+            before = text[match.start() - 1] if match.start() else ""
+            after = text[match.end()] if match.end() < len(text) else ""
+            if not (_joins_word(before) or _joins_word(after)):
+                return True
     return False
 
 

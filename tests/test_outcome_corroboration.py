@@ -744,6 +744,11 @@ def test_verified_fields_follow_whole_word_markers(source, verified):
     ("ci\u0301rculo", ["ci"], False),    # the same word with a combining accent
     ("ci\u0301", ["ci"], False),         # composes to "c\u00ed" under NFC
     ("ci\u0332x", ["ci"], False),        # no precomposed form: the mark joins the word
+    ("x\u0332ci", ["ci"], False),        # a mark before the match joins it too
+    ("ci\u0332x ci", ["ci"], True),      # a rejected match does not end the search
+    ("x\u0332foo_bar", ["bar", "foo_bar"], True),  # nor hide an overlapping marker
+    ("ci\u00adrcle", ["ci"], False),     # a soft hyphen is inside the word
+    ("c\u00edrculo", ["ci\u0301rculo"], True),   # a decomposed marker is normalized too
 ])
 def test_mentions_directly(source, markers, expected):
     assert _mentions(source, markers) is expected
