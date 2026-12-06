@@ -678,17 +678,26 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
             admission_reasons = []
         else:
             calibration_admission_state = "not_admitted"
-            admission_reasons = admission_refusals or [NOT_ADMITTED_NOT_QUEUED]
+            # A first write names the conditions that failed. A replay knows
+            # only that nothing was queued: today's rule may differ from the
+            # one that decided, so it attributes no reason.
+            admission_reasons = (
+                admission_refusals
+                if persistence_status == "created" and admission_refusals
+                else [NOT_ADMITTED_NOT_QUEUED]
+            )
     elif admission_refusals:
         calibration_admission_state = "not_admitted"
     else:
-        # Admitted; "recorded" only once the in-process write below returns.
-        calibration_admission_state = "failed"
+        # Admitted but not yet written; the block below decides.
+        calibration_admission_state = None
     if (
         not prediction_id  # Bound outcomes use the durable outbox, including replay.
         and persistence_status == "created"
         and not admission_refusals
     ):
+        # "recorded" only once every in-process write returns.
+        calibration_admission_state = "failed"
         try:
             from src.calibration import calibration_checker
             calibration_checker.record_prediction(
@@ -793,8 +802,10 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
         # in-process write raised, possibly after another one succeeded).
         # calibration_excluded alone could not say this: a claim_only row is
         # not excluded and is still not admitted.
-        "calibration_admission": calibration_admission_state,
-        "calibration_admission_reasons": admission_reasons,
+        "calibration_admission": calibration_admission_state or "not_admitted",
+        "calibration_admission_reasons": (
+            admission_reasons if calibration_admission_state else [NOT_ADMITTED_NOT_QUEUED]
+        ),
     }
     if prediction_id:
         response["idempotent_replay"] = persistence_status == "existing"

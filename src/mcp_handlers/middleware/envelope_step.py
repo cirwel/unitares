@@ -1767,14 +1767,19 @@ def build_experience_envelope(
                 + (": " + "; ".join(advice) if advice else "")
                 + "."
             )
-        if binding.get("calibration_excluded"):
+        # The exclusion message explains a refusal; it does not override a
+        # producer that reports the outcome was queued, recorded or failed.
+        if binding.get("calibration_excluded") and admission in (None, "not_admitted"):
             next_action = (
                 "Outcome recorded, but stamped calibration_excluded (binding: "
                 f"{binding.get('prediction_binding') or 'unknown'}), so it does "
                 "not train calibration. Pass the prediction_id from the "
                 "sync_state you are grading to bind the outcome to it."
             )
-            other_reasons = [r for r in admission_reasons if r != "calibration_excluded"]
+            other_reasons = [
+                r for r in admission_reasons
+                if r not in {"calibration_excluded", "not_queued"}
+            ]
             if other_reasons:
                 next_action += " Also not admitted: " + ", ".join(other_reasons) + "."
 

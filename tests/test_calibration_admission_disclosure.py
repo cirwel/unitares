@@ -320,6 +320,15 @@ async def test_bound_replay_reports_the_outbox_state_the_store_read():
 
 
 @pytest.mark.asyncio
+async def test_a_replay_attributes_no_reason_today_s_rule_would_give():
+    """Nothing was queued on the first write; today's rule refuses the detail
+    for weight. The replay says not_queued and does not claim that was why."""
+    response = await _record_bound(_replaying_db(queued=False), {"summary": "fixed it"})
+    assert response["calibration_admission"] == "not_admitted"
+    assert response["calibration_admission_reasons"] == [NOT_ADMITTED_NOT_QUEUED]
+
+
+@pytest.mark.asyncio
 async def test_bound_replay_falls_back_to_the_rule_when_the_store_does_not_say():
     """A store that does not report calibration_queued: the same rule over
     the same stored detail."""
@@ -440,3 +449,25 @@ def test_envelope_offers_both_ways_to_supply_a_confidence():
     assert "state a confidence" in env["next_action"]
     assert "prediction_id" in env["next_action"]
     assert "(no_confidence, below_evidence_floor)" in env["next_action"]
+
+
+def test_a_queued_reply_is_not_overridden_by_an_exclusion_flag():
+    env = _envelope({
+        "prediction_binding": "registry",
+        "calibration_excluded": True,
+        "calibration_admission": "queued",
+        "calibration_admission_reasons": [],
+    })
+    assert "queued for calibration" in env["next_action"]
+    assert "stamped calibration_excluded" not in env["next_action"]
+
+
+def test_the_exclusion_message_does_not_echo_the_not_queued_placeholder():
+    env = _envelope({
+        "prediction_binding": "registry",
+        "calibration_excluded": True,
+        "calibration_admission": "not_admitted",
+        "calibration_admission_reasons": [NOT_ADMITTED_NOT_QUEUED],
+    })
+    assert "stamped calibration_excluded" in env["next_action"]
+    assert "Also not admitted" not in env["next_action"]

@@ -31,9 +31,10 @@ CONFIDENCE_BINS = [(0.0, 0.5), (0.5, 0.7), (0.7, 0.8), (0.8, 0.9), (0.9, 1.0)]
 NOT_ADMITTED_NO_CONFIDENCE = "no_confidence"
 NOT_ADMITTED_EXCLUDED = "calibration_excluded"
 NOT_ADMITTED_BELOW_FLOOR = "below_evidence_floor"
-#: The outbox wrote no delivery row although the rule above lists no refusal.
-#: Unreachable while both read one rule over one detail; reported rather than
-#: left as an empty reason list if they ever diverge.
+#: No calibration write was made, and this reply does not attribute a reason:
+#: a replay whose first write queued nothing (the reasons were in the first
+#: reply, and the rule may have changed since), or a write that did not run
+#: although the rule above lists no refusal.
 NOT_ADMITTED_NOT_QUEUED = "not_queued"
 
 #: The evidence weight an outcome must reach to train calibration: the
@@ -58,7 +59,7 @@ def calibration_admission_refusals(detail: dict) -> list[str]:
         reasons.append(NOT_ADMITTED_EXCLUDED)
     # Written as "not >=" so a NaN weight is refused, as the unbound gate's
     # ">= floor" refused it; the bound gate's "< floor" had let it through.
-    if not float(detail.get("evidence_weight") or 0) >= ADMISSION_WEIGHT_FLOOR:
+    if not (float(detail.get("evidence_weight") or 0) >= ADMISSION_WEIGHT_FLOOR):
         reasons.append(NOT_ADMITTED_BELOW_FLOOR)
     return reasons
 
