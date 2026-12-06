@@ -223,6 +223,11 @@ _NON_OPERATOR_QUOTE_LEAD_RE = re.compile(
     r"(?:"
     r"\b(?:the\s+)?(?:assistant|agent|council|reviewer|model)\s+"
     r"(?:asked|recommended|proposed|suggested|wrote|said|put|offered|presented)\b[^.\n]{0,80}$"
+    r"|\b(?:question|prompt|options?|recommendation|proposal|plan)\b[^.\n]{0,60}"
+    r"\b(?:to|for)\s+(?:the\s+)?(?:operator|them)\s*:?\s*$"
+    r"|\b(?:the\s+)?operator\s+"
+    r"(?:ratified|approved|agreed(?:\s+(?:to|with))?|accepted|endorsed|signed\s+off(?:\s+on)?)"
+    r"\s*(?:the\s+(?:plan|proposal|recommendation)\s*)?:?\s*$"
     r"|\b(?:recommendation|recommended\s+plan|proposal|proposed\s+plan|"
     r"agent(?:'s|\u2019s)?\s+plan|assistant(?:'s|\u2019s)?\s+question|"
     r"question\s+put\s+to\s+them|canonical_tagline|tagline)\s*(?:was|is|:|\()?\s*$"
@@ -231,7 +236,14 @@ _NON_OPERATOR_QUOTE_LEAD_RE = re.compile(
 )
 _OPERATOR_QUOTE_LEAD_RE = re.compile(
     r"(?:"
-    r"\boperator(?:'s|\u2019s)?\b"
+    r"\boperator(?:'s|\u2019s)?\s+"
+    r"(?:words?|quote|verbatim|ruling|decision|direction|instruction|guidance|"
+    r"policy|constraint|prompt|remark|answer|reply|response|choice|selection)\b"
+    r"|\boperator\s*,\s*verbatim\b"
+    r"|(?<!\bto\s)(?<!\bfor\s)(?<!\bof\s)(?<!\bask\s)(?<!\basked\s)"
+    r"\b(?:the\s+)?operator\s+"
+    r"(?:said|wrote|stated|ruled|replied|answered|asked|directed|instructed|"
+    r"clarified|noted|remarked|chose|selected|picked)\b"
     r"|\b(?:selected|chose|picked)\s+(?:the\s+)?(?:named\s+)?option\b"
     r"|\bselected\s+option\s*:"
     r")",
@@ -439,12 +451,13 @@ def _invalid_operator_decision_tag(
     Guards the provenance boundary from KG 2026-11-29T03:50:59.081581+00:00:
     'operator-decision' is reserved for constraints, policies, or named options
     stated or selected by the operator and quoted in details, whereas delegated
-    execution go-aheads ('proceed', 'proceed best', 'lgtm') belong under
+    executed go-aheads ('proceed', 'proceed best', 'lgtm') belong under
     'agent-advisory'. Structurally requires at least one multi-word, non-terse
     quoted or blockquoted span (>= 12 characters, not attributed to an agent,
-    assistant, or recommendation), and when any terse go-ahead quote or
-    operator_go_ahead marker is present, requires an explicit operator or
-    selected-option attribution in the clause introducing a substantive quote.
+    assistant, recommendation, or bare ratification verb), and when any terse
+    go-ahead quote or operator_go_ahead marker is present, requires an explicit
+    operator speech/directive or selected-option cue in the clause introducing
+    a substantive quote.
     """
     normalized = _safe_normalized_tags(tags)
     if "operator-decision" not in normalized:

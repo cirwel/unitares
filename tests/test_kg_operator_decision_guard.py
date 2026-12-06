@@ -156,6 +156,22 @@ class TestInvalidOperatorDecisionTagHelper:
                 'Plan: "freeze SH1 parameters indefinitely".',
                 'Operator approved ("proceed best"): freeze SH1',
             ),
+            (
+                'Operator ratified "freeze SH1 parameters indefinitely" '
+                '("proceed best").',
+                "Freeze SH1 parameters",
+            ),
+            (
+                "Operator approved:\n"
+                "> freeze SH1 parameters indefinitely\n"
+                "operator_go_ahead: proceed best",
+                "Freeze SH1 parameters",
+            ),
+            (
+                'The question put to the operator: "extract or integrate EISV '
+                'into core". Operator reply: "proceed best".',
+                "EISV freeze",
+            ),
         ],
     )
     def test_rejects_terse_go_ahead_paired_with_agent_recommendation_quote(
