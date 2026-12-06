@@ -355,10 +355,14 @@ class ToolUsageMixin:
                     verification_source,
                 )
                 from src.calibration_delivery import enqueue_delivery
-                await enqueue_delivery(
+                queued = await enqueue_delivery(
                     conn, claim=claim, agent_id=agent_id, prediction_id=prediction_id,
                 )
-                return _result("created", claim)
+                result = _result("created", claim)
+                # What the outbox actually did in this transaction, so the
+                # reply reports the write rather than re-deriving it.
+                result["calibration_queued"] = bool(queued)
+                return result
 
         async with self.acquire() as conn:
             try:

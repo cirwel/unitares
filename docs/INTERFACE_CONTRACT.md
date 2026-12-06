@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.0.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.1.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1551,3 +1551,37 @@ mode is removed, and the document shape is unchanged, so its schema remains
   move.
 - **Client action:** a client that branches on `sync_state` summaries passes
   `response_mode="compact"`; hash-pinning clients refresh the three pins.
+
+## 3.1.0 (2026-12-06)
+
+record_result and the harness outcome reply say what calibration did with the outcome: calibration_admission is queued, recorded, not_admitted or failed, with calibration_admission_reasons for a refusal.
+
+- **New output:** `outcome_event` (and so `record_result`) returns
+  `calibration_admission` and `calibration_admission_reasons`. The state is
+  `queued` when a prediction-bound outcome wrote a calibration delivery row in
+  its own transaction (applied later by the delivery worker), `recorded` when an
+  unbound outcome was applied in process, `not_admitted` when the admission rule
+  refused it, and `failed` when an unbound outcome was admitted but the in-process
+  calibration write raised. Reasons list every failing condition, in order:
+  `no_confidence`, `calibration_excluded`, `below_evidence_floor` (an
+  `evidence_weight` under the `tool_observed` weight, 0.65). A replay of a bound
+  outcome reads the same rule over the stored detail, since its delivery was
+  decided in the first write's transaction. The `record_result` envelope lifts
+  both into `state_summary` (reasons only when non-empty) and words
+  `next_action` by state; a refused row that is not `calibration_excluded` now
+  reads "Outcome recorded, but not admitted to calibration (...)" instead of
+  "Outcome recorded - continue". An excluded row keeps its existing message.
+  `POST /v1/harness/outcome` returns both fields on success.
+- **Unchanged decision:** one function, `calibration_admission` in
+  `src/calibration_delivery.py`, now decides admission for both the unbound
+  recorder and the bound outbox; its three conditions are the ones both gates
+  already applied. No outcome is admitted or refused differently.
+  `enqueue_delivery` returns whether it wrote a row.
+- **Compatibility:** additive. `calibration_excluded` keeps its value and
+  meaning. A client that matched the `record_result` `next_action` text sees new
+  wording for queued, recorded, failed and refused outcomes; one that reads no
+  `calibration_admission` (an older server) gets the previous text.
+- **Schema digests:** none move. No input schema or description changes.
+- **Client action:** none required. A client that wants to know whether an
+  outcome trained calibration reads `calibration_admission` instead of inferring
+  it from `calibration_excluded`.

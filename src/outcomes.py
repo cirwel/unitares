@@ -109,7 +109,7 @@ _HARD_EXOGENOUS_DETAIL_KEYS = (
 # Both this constant and the gate inside record_outcome must stay in
 # sync; the classifier below is driven from _HARD_EXOGENOUS_TYPE_TO_CHANNEL,
 # and the recording gate uses HARD_EXOGENOUS_TYPES directly.
-from src.calibration_delivery import HARD_EXOGENOUS_CHANNELS
+from src.calibration_delivery import HARD_EXOGENOUS_CHANNELS, calibration_admission
 HARD_EXOGENOUS_TYPES = frozenset(HARD_EXOGENOUS_CHANNELS)
 
 _CONTROLLED_FIXTURE_FLAGS = frozenset(
@@ -657,12 +657,26 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
 
     # Record calibration from outcome event (never for self-declared synthetic
     # fixtures — they persist above but do not train the calibration channels).
+    # One admission rule for both paths (calibration_delivery), read off the
+    # canonical detail, so the reply below reports the gate's own decision.
+    admission_refusals = calibration_admission(detail)
+    if prediction_id:
+        # Bound: the outbox row, if any, was written in the outcome's own
+        # transaction. A first write reports what enqueue_delivery returned;
+        # a replay reads the same rule over the same stored detail.
+        if persistence_status == "created" and "calibration_queued" in persistence:
+            queued = bool(persistence["calibration_queued"])
+        else:
+            queued = not admission_refusals
+        calibration_admission_state = "queued" if queued else "not_admitted"
+    elif admission_refusals:
+        calibration_admission_state = "not_admitted"
+    else:
+        calibration_admission_state = "recorded"
     if (
         not prediction_id  # Bound outcomes use the durable outbox, including replay.
         and persistence_status == "created"
-        and _confidence is not None
-        and evidence_weight >= _MIN_TACTICAL_EVIDENCE_WEIGHT
-        and not calibration_excluded
+        and not admission_refusals
     ):
         try:
             from src.calibration import calibration_checker
@@ -685,6 +699,7 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
                     agent_id=agent_id,
                 )
         except Exception as e_cal:
+            calibration_admission_state = "failed"
             logger.debug(f"Calibration from outcome_event skipped: {e_cal}")
 
         if eprocess_eligible:
@@ -757,6 +772,14 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
         # it (with the source of the confidence) at every recording surface.
         "calibration_excluded": calibration_excluded,
         "prediction_source": prediction_source,
+        # What calibration did with this outcome: "queued" (bound; written to
+        # the delivery outbox in the outcome's transaction, applied later),
+        # "recorded" (unbound; applied in-process), "not_admitted" (reasons
+        # in calibration_admission_reasons), or "failed" (admitted, but the
+        # in-process write raised). calibration_excluded alone could not say
+        # this: a claim_only row is not excluded and is still not admitted.
+        "calibration_admission": calibration_admission_state,
+        "calibration_admission_reasons": admission_refusals,
     }
     if prediction_id:
         response["idempotent_replay"] = persistence_status == "existing"

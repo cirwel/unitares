@@ -1723,7 +1723,50 @@ def build_experience_envelope(
         ).items():
             if value != []:
                 state_summary[key] = value
+        # Admission is what calibration did with the row. calibration_excluded
+        # is one reason among three, so a row with no confidence or a weight
+        # below the floor read "excluded: false" and looked counted.
+        admission = source_payload.get("calibration_admission")
+        admission_reasons = list(source_payload.get("calibration_admission_reasons") or [])
+        if admission is not None:
+            state_summary["calibration_admission"] = admission
+        if admission_reasons:
+            state_summary["calibration_admission_reasons"] = admission_reasons
         next_action = "Outcome recorded - continue, or sync_state to fold it into your working state."
+        if admission == "queued":
+            next_action = (
+                "Outcome recorded and queued for calibration - continue, or "
+                "sync_state to fold it into your working state."
+            )
+        elif admission == "recorded":
+            next_action = (
+                "Outcome recorded and applied to calibration - continue, or "
+                "sync_state to fold it into your working state."
+            )
+        elif admission == "failed":
+            next_action = (
+                "Outcome recorded, but the calibration write failed; the outcome "
+                "is stored and calibration did not change."
+            )
+        elif admission == "not_admitted" and not binding.get("calibration_excluded"):
+            advice = []
+            if "no_confidence" in admission_reasons:
+                advice.append(
+                    "pass the prediction_id from the sync_state you are grading"
+                )
+            if "below_evidence_floor" in admission_reasons:
+                advice.append(
+                    "corroboration_hint names evidence that would raise the grade"
+                    if state_summary.get("corroboration_hint")
+                    else "its evidence grade is below the calibration floor"
+                )
+            next_action = (
+                "Outcome recorded, but not admitted to calibration ("
+                + ", ".join(admission_reasons or ["not_admitted"])
+                + ")"
+                + (": " + "; ".join(advice) if advice else "")
+                + "."
+            )
         if binding.get("calibration_excluded"):
             next_action = (
                 "Outcome recorded, but stamped calibration_excluded (binding: "
