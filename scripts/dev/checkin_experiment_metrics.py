@@ -86,7 +86,9 @@ NON_ADOPTER_CAPABILITY_TAGS = frozenset(
     {"persistent", "autonomous", "embodied", "protected"}
 )
 AUTO_OUTCOME_SOURCES = frozenset({"auto_checkin", "trajectory_self_validation"})
-_HTTP_SYNTHETIC_SID_RE = re.compile(r"^http:[^:]+:[0-9a-f]{8,32}$")
+# Matches REST _extract_client_session_id fallback f"http:{host}:{str(uuid4())[:12]}"
+# (where host may be IPv4, IPv6 such as ::1, or "unknown", and uuid[:12] is 8hex-3hex).
+_HTTP_SYNTHETIC_SID_RE = re.compile(r"^http:.+:(?:[0-9a-f]{8}-[0-9a-f]{3}|[0-9a-f]{8,32})$")
 _HEX6_RE = re.compile(r"^[0-9a-f]{6}$")
 _MCP_DOMAIN_HEX = b"unitares.checkin_exp.mcp_session_id.v1\x00".hex()
 _XSID_DOMAIN_HEX = b"unitares.checkin_exp.x_session_id.v1\x00".hex()
@@ -121,22 +123,18 @@ def _is_transport_synthesized_session_id(raw_sid: str) -> bool:
     if raw_sid == "stdio" or raw_sid.startswith(("stdio:", "sse:", "oauth:")):
         return True
     parts = raw_sid.split(":")
-    if len(parts) >= 2:
-        host_part, sep, rest = raw_sid.partition("]:")
-        if sep:
-            host_candidate = host_part.lstrip("[")
-            ua_candidate = rest.split(":", 1)[0]
-        else:
-            host_candidate = parts[0]
-            ua_candidate = parts[1]
-        if _HEX6_RE.fullmatch(ua_candidate):
-            if host_candidate in {"localhost", "unknown"}:
-                return True
-            try:
-                ipaddress.ip_address(host_candidate)
-                return True
-            except ValueError:
-                pass
+    for idx in range(1, len(parts)):
+        ua_candidate = parts[idx]
+        if not _HEX6_RE.fullmatch(ua_candidate):
+            continue
+        host_candidate = ":".join(parts[:idx]).strip("[]")
+        if host_candidate in {"localhost", "unknown"}:
+            return True
+        try:
+            ipaddress.ip_address(host_candidate)
+            return True
+        except ValueError:
+            continue
     return False
 CONTROLLED_FIXTURE_FLAGS = frozenset(
     {
@@ -277,13 +275,13 @@ def _is_intervention_response_call(tool_row: Mapping[str, Any]) -> bool:
     payload = _decode_json_dict(tool_row.get("payload"))
     canonical = str(payload.get("canonical_tool") or tool_name)
     action = str(payload.get("action") or "").lower()
-    if tool_name in {"check_working_state", "get_governance_metrics", "self_recovery"}:
+    if tool_name in {"check_working_state", "get_governance_metrics", "self_recovery", "consult"}:
         return True
-    if canonical in {"get_governance_metrics", "self_recovery"}:
+    if canonical in {"get_governance_metrics", "self_recovery", "consult"}:
         return True
     if tool_name in {"request_review", "request_dialectic_review"}:
         return True
-    if canonical == "dialectic" and action in {"request", "thesis", "quick"}:
+    if canonical == "dialectic" and action in {"request", "thesis", "quick", "consult"}:
         return True
     return False
 

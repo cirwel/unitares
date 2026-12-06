@@ -65,9 +65,9 @@ _DISABLED_VALUES = frozenset({"0", "false", "off", "none", "disabled"})
 _MAX_WEIGHT = 10_000
 
 _EVENT_NAMESPACE = uuid.UUID("c43460f2-9d74-4b2e-8a6b-1f925c0e3460")
-# Cache sizes are bounded so a full compacted snapshot of all four maps stays
-# well under 4 MiB (<25% of _LEDGER_COMPACT_BYTES), ensuring compaction always
-# reclaims significant dead space and never re-triggers on subsequent writes.
+# Cache sizes keep a typical compacted snapshot around ~5.5–6 MiB (well below
+# the 16 MiB _LEDGER_COMPACT_BYTES threshold), while _LEDGER_MIN_GROWTH_FOR_COMPACT
+# (8 MiB of new appends) guarantees compaction never re-runs back-to-back.
 _ASSIGNMENT_CACHE_MAX = 4_096
 _INHERITED_CACHE_MAX = 16_384
 _EXPOSURE_DEDUP_MAX = 8_192
@@ -1149,6 +1149,7 @@ def inspect_reply_advice_surfaced(
                 bool(action_summary.get("reason")),
                 bool(reply_payload.get("recovery_hint")),
                 "request_review" in next_action,
+                "consult(" in next_action,
                 next_action.lower().startswith("paused"),
                 raw_policy.get("action") not in (None, "proceed"),
                 bool(raw_loop.get("advisory")),
@@ -1156,7 +1157,7 @@ def inspect_reply_advice_surfaced(
         )
         return surfaced, served_mode
 
-    # Canonical process_agent_update payload (compact, minimal, standard, full).
+    # Canonical process_agent_update payload (compact/mirror, minimal, standard, full).
     served_mode = str(reply_payload.get("_mode") or "full")
     decision = reply_payload.get("decision")
     decision = decision if isinstance(decision, Mapping) else {}
@@ -1170,14 +1171,29 @@ def inspect_reply_advice_surfaced(
         if isinstance(verdict, Mapping)
         else str(verdict or "").lower()
     )
+    mirror_lines = reply_payload.get("mirror")
+    mirror_surfaced = bool(
+        isinstance(mirror_lines, list)
+        and any(
+            "request_review" in str(line)
+            or "consult(" in str(line)
+            or "Loop pattern" in str(line)
+            for line in mirror_lines
+        )
+    )
+    top_action = reply_payload.get("action")
+    top_sub_action = reply_payload.get("sub_action")
     surfaced = any(
         (
-            decision.get("action") not in (None, "proceed"),
+            decision.get("action") not in (None, "proceed", "continue"),
+            top_action not in (None, "proceed", "continue"),
             decision.get("sub_action") not in (None, "approve"),
-            policy.get("action") not in (None, "proceed"),
+            top_sub_action not in (None, "approve"),
+            policy.get("action") not in (None, "proceed", "continue"),
             bool(reply_payload.get("guidance")),
             bool(reply_payload.get("review_suggested")),
             bool(loop_det.get("advisory")),
+            mirror_surfaced,
             verdict_val in {"caution", "high-risk", "guide", "pause", "reject"},
         )
     )
@@ -1362,6 +1378,21 @@ def prepare_checkin_events(
         and pending.prediction_minted_at is not None
         and pending.prediction_due_at is not None
     ):
+        raw_gov = (
+            reply_payload.get("raw_governance")
+            if isinstance(reply_payload, Mapping)
+            else None
+        )
+        reply_exposes_prediction = bool(
+            isinstance(reply_payload, Mapping)
+            and (
+                reply_payload.get("prediction_id") == pending.prediction_id
+                or (
+                    isinstance(raw_gov, Mapping)
+                    and raw_gov.get("prediction_id") == pending.prediction_id
+                )
+            )
+        )
         forecast_event_id = str(
             uuid.uuid5(
                 _EVENT_NAMESPACE,
@@ -1377,7 +1408,7 @@ def prepare_checkin_events(
             "due_at": pending.prediction_due_at.isoformat(),
             "ttl_seconds": pending.prediction_ttl_seconds,
             "epistemic_class": pending.epistemic_class,
-            "source": "advertised",
+            "source": "advertised" if reply_exposes_prediction else "unadvertised",
         }
         if pending.checkpoint_id is not None:
             forecast_payload["checkpoint_id"] = pending.checkpoint_id

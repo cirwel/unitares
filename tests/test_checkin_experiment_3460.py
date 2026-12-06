@@ -1613,7 +1613,12 @@ def test_first_checkin_forecast_not_dropped_by_exposure_timestamp_ordering():
     events = ce.prepare_checkin_events(
         pending,
         invoked_tool="sync_state",
-        final_result={"schema": "sync_state.receipt.v1", "action": "proceed", "sub_action": "approve"},
+        final_result={
+            "schema": "sync_state.receipt.v1",
+            "action": "proceed",
+            "sub_action": "approve",
+            "prediction_id": "pred-first-call",
+        },
         now=t0 + timedelta(minutes=5, milliseconds=50),
     )
     exposures = [e for e in events if e["event_type"] == ce.EXPOSURE_EVENT_TYPE]
@@ -1728,23 +1733,32 @@ def test_server_injected_and_transport_header_tool_calls_attach_to_session():
         },
     ]
     tool_calls = [
-        # REST _inject_http_client_session synthesized http:<host>:<12hex> -> attaches via a_rest!
+        # Real REST _extract_client_session_id format f"http:{host}:{str(uuid4())[:12]}"
+        # (including hyphen at index 8 AND unbracketed IPv6 ::1!)
         {
             "ts": t0 + timedelta(minutes=12),
             "agent_id": a_rest,
-            "session_id": "http:127.0.0.1:9a8b7c6d5e4f",
-            "tool_name": "self_recovery",
+            "session_id": f"http:127.0.0.1:{str(uuid.uuid4())[:12]}",
+            "tool_name": "consult",
             "success": True,
-            "payload": {"action": "check"},
+            "payload": {"purpose": "critique"},
         },
-        # IP:UA fingerprint fallback -> attaches via a_rest!
+        # IPv6 http fallback + IPv6 ip_ua_fingerprint -> attaches via a_rest!
         {
             "ts": t0 + timedelta(minutes=15),
             "agent_id": a_rest,
-            "session_id": "127.0.0.1:deadbe",
+            "session_id": f"http:::1:{str(uuid.uuid4())[:12]}",
             "tool_name": "store_finding",
             "success": True,
             "payload": {"canonical_tool": "knowledge", "action": "store"},
+        },
+        {
+            "ts": t0 + timedelta(minutes=16),
+            "agent_id": a_rest,
+            "session_id": "::1:deadbe:0123abcd",
+            "tool_name": "get_governance_metrics",
+            "success": True,
+            "payload": {},
         },
         # MCP derive_session_key recorded mcp:<raw> -> matches mcpsid:<digest>!
         {
@@ -2160,6 +2174,77 @@ def test_sql_query_includes_sha256_transport_digest_matching_for_null_agent_rows
     assert tool_params["has_transport_refs"] is True
     assert mcp_tref in tool_params["transport_refs"]
     assert report["variants"]["control"]["grounded_records"]["sessions_with_kg_write"] == 1
+
+
+def test_minimal_mode_advice_surfacing_and_unadvertised_forecast_exclusion():
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    agent_uuid = str(uuid.uuid4())
+
+    # Build a real minimal-mode response with action="pause", sub_action="reject",
+    # safe behavioral verdict, AND a minted prediction_id (which _format_minimal omits!)
+    raw_update = _sample_update_payload(action="pause", sub_action="reject", risk=0.22)
+    minimal_reply = format_response(deepcopy(raw_update), {"response_mode": "minimal"})
+    assert minimal_reply.get("_mode") == "minimal"
+    assert "prediction_id" not in minimal_reply
+
+    surfaced, mode = ce.inspect_reply_advice_surfaced(
+        minimal_reply, invoked_tool="process_agent_update"
+    )
+    assert mode == "minimal"
+    assert surfaced is True
+
+    # Routine minimal reply with action="proceed", sub_action="approve" stays False
+    routine_minimal = format_response(deepcopy(_sample_update_payload()), {"response_mode": "minimal"})
+    assert ce.inspect_reply_advice_surfaced(
+        routine_minimal, invoked_tool="process_agent_update"
+    ) == (False, "minimal")
+
+    # Minted forecast omitted by minimal reply gets source="unadvertised" and stays out of due_forecasts
+    minted_epoch = (t0 + timedelta(minutes=5)).timestamp()
+    pred_id = raw_update["prediction_id"]
+    monitor = SimpleNamespace(
+        _last_prediction_id=pred_id,
+        _prediction_ttl_seconds=1800.0,
+        _open_predictions={pred_id: {"created_at_epoch": minted_epoch}},
+    )
+    ctx = SimpleNamespace(
+        agent_uuid=agent_uuid,
+        agent_id="adopter-minimal",
+        arguments={"client_session_id": "agent-minimal-1", "response_mode": "minimal"},
+        epistemic_class="agent_report",
+        checkpoint_receipt=SimpleNamespace(checkpoint_id="cp-min-1", replayed=False),
+        checkpoint_attempt_id="att-min-1",
+        result=raw_update,
+        response_data=raw_update,
+        monitor=monitor,
+    )
+    pending = ce.build_pending_checkin_observation(ctx)
+    assert pending is not None
+    events = ce.prepare_checkin_events(
+        pending,
+        invoked_tool="process_agent_update",
+        final_result=minimal_reply,
+        now=t0 + timedelta(minutes=5, seconds=1),
+    )
+    exposures = [e for e in events if e["event_type"] == ce.EXPOSURE_EVENT_TYPE]
+    checkins = [e for e in events if e["event_type"] == ce.CHECKIN_EVENT_TYPE]
+    forecasts = [e for e in events if e["event_type"] == ce.FORECAST_EVENT_TYPE]
+    assert forecasts[0]["payload"]["source"] == "unadvertised"
+    assert checkins[0]["payload"]["advice_surfaced"] is True
+
+    report = compute_checkin_experiment_report(
+        experiment_id=exposures[0]["payload"]["experiment_id"],
+        window_start=t0,
+        window_end=t0 + timedelta(hours=1),
+        as_of=t0 + timedelta(hours=2),
+        exposures=exposures,
+        checkins=checkins,
+        forecasts=forecasts,
+    )
+    assert report["attrition"]["non_advertised_forecasts_excluded"] == 1
+    arm = next(iter(report["variants"].values()))
+    assert arm["due_forecast_closure"]["due_forecasts"] == 0
+
 
 
 
