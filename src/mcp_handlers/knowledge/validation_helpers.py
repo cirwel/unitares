@@ -222,7 +222,9 @@ _CLAUSE_BREAK_RE = re.compile(r"\n\s*\n|[.!?]\s+")
 _NON_OPERATOR_QUOTE_LEAD_RE = re.compile(
     r"(?:"
     r"\b(?:the\s+)?(?:assistant|agent|council|reviewer|model)\s+"
-    r"(?:asked|recommended|proposed|suggested|wrote|said|put|offered|presented)\b[^.\n]{0,80}$"
+    r"(?:asked|recommended|proposed|suggested|wrote|said|put|offered|presented|"
+    r"picked|chose|selected|decided)\b[^.\n]{0,80}$"
+    r"|\b(?:replied|responded)\s+to\s*$"
     r"|\b(?:question|prompt|options?|recommendation|proposal|plan)\b[^.\n]{0,60}"
     r"\b(?:to|for)\s+(?:the\s+)?(?:operator|them)\s*:?\s*$"
     r"|\b(?:the\s+)?operator\s+"
@@ -234,6 +236,10 @@ _NON_OPERATOR_QUOTE_LEAD_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_PROMPT_ANSWERED_WITH_QUOTE_TAIL_RE = re.compile(
+    r"^\s*(?:with|by\s+saying)\s+[\"'“‘]",
+    re.IGNORECASE,
+)
 _OPERATOR_QUOTE_LEAD_RE = re.compile(
     r"(?:"
     r"\boperator(?:'s|\u2019s)?\s+"
@@ -242,10 +248,10 @@ _OPERATOR_QUOTE_LEAD_RE = re.compile(
     r"|\boperator\s*,\s*verbatim\b"
     r"|(?<!\bto\s)(?<!\bfor\s)(?<!\bof\s)(?<!\bask\s)(?<!\basked\s)"
     r"\b(?:the\s+)?operator\s+"
-    r"(?:said|wrote|stated|ruled|replied|answered|asked|directed|instructed|"
+    r"(?:said|wrote|stated|ruled|replied(?!\s+to\b)|answered|asked|directed|instructed|"
     r"clarified|noted|remarked|chose|selected|picked)\b"
-    r"|\b(?:selected|chose|picked)\s+(?:the\s+)?(?:named\s+)?option\b"
-    r"|\bselected\s+option\s*:"
+    r"|(?:^|[\n.;:—–*-])\s*\*{0,2}selected(?:\s+(?:the\s+)?named)?\s+option\*{0,2}"
+    r"\s*(?:\([^()\n]{0,40}\))?\s*:?\s*$"
     r")",
     re.IGNORECASE,
 )
@@ -453,11 +459,11 @@ def _invalid_operator_decision_tag(
     stated or selected by the operator and quoted in details, whereas delegated
     executed go-aheads ('proceed', 'proceed best', 'lgtm') belong under
     'agent-advisory'. Structurally requires at least one multi-word, non-terse
-    quoted or blockquoted span (>= 12 characters, not attributed to an agent,
-    assistant, recommendation, or bare ratification verb), and when any terse
-    go-ahead quote or operator_go_ahead marker is present, requires an explicit
-    operator speech/directive or selected-option cue in the clause introducing
-    a substantive quote.
+    quoted or blockquoted span (>= 12 characters, not matching non-operator or
+    ratification-only lead-in/follow-on cues), and when any terse go-ahead quote
+    or operator_go_ahead marker is present, requires an operator speech or
+    selected-option lexical cue in the introducing clause. Attribution checks
+    use bounded lexical heuristics rather than full natural-language parsing.
     """
     normalized = _safe_normalized_tags(tags)
     if "operator-decision" not in normalized:
@@ -495,11 +501,14 @@ def _invalid_operator_decision_tag(
 
     candidate_spans: list[str] = []
     operator_attributed_spans: list[str] = []
-    for span, start, _ in spans_with_offsets:
+    for span, start, end in spans_with_offsets:
         if not _is_substantive_operator_quote(span):
             continue
         lead_in = _quote_clause_lead_in(cleaned_details, start)
-        if _NON_OPERATOR_QUOTE_LEAD_RE.search(lead_in):
+        tail = cleaned_details[end : end + 40]
+        if _NON_OPERATOR_QUOTE_LEAD_RE.search(
+            lead_in
+        ) or _PROMPT_ANSWERED_WITH_QUOTE_TAIL_RE.search(tail):
             continue
         candidate_spans.append(span)
         if _OPERATOR_QUOTE_LEAD_RE.search(lead_in):
