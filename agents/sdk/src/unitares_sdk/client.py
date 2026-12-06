@@ -8,6 +8,7 @@ import anyio
 import json
 import logging
 import os
+import time
 import urllib.request
 import warnings
 from typing import Any
@@ -271,7 +272,10 @@ class GovernanceClient:
         # client is the type this mcp's transport calls .sse() on — httpx2
         # carries uds= on AsyncHTTPTransport just as httpx 0.x does, so the
         # UDS boundary is unchanged by the move.
-        await self._probe_transport()
+        # One deadline for the probe and the handshake, so an attempt still costs at
+        # most connect_timeout (the budget documented in __init__).
+        deadline = time.monotonic() + self.connect_timeout
+        await self._probe_transport(timeout=self.connect_timeout)
         auth_headers = (
             {"Authorization": f"Bearer {self.bearer_token}"}
             if self.bearer_token
@@ -308,11 +312,11 @@ class GovernanceClient:
         # Bound the handshake: an anyio-stream hang inside initialize() is not
         # covered by httpx's timeout, so without this it blocks until the
         # caller's outer cycle timeout cancels the whole cycle.
-        with anyio.fail_after(self.connect_timeout):
+        with anyio.fail_after(max(0.0, deadline - time.monotonic())):
             await self._session.initialize()
             await self._discover_tools()
 
-    async def _probe_transport(self) -> None:
+    async def _probe_transport(self, timeout: float | None = None) -> None:
         """Open and close one plain connection to the server before the MCP handshake.
 
         Under mcp 2.x a refused connection (no listener, or a missing UDS
@@ -323,29 +327,40 @@ class GovernanceClient:
         job started at login before the governance socket was up. The probe
         turns "nothing is listening" into a ``ConnectionError``, which
         connect() retries. It checks reachability only and sends no request.
-        Skipped when an HTTP proxy applies to the URL, because httpx would
-        reach the server through the proxy, not directly.
+        Skipped when any proxy urllib can see applies to the URL (environment,
+        or macOS system settings, which httpx 0.x also reads), because httpx
+        would reach the server through it. Skipping is the safe direction: it
+        only falls back to the behaviour without the probe.
         """
+        timeout = self.connect_timeout if timeout is None else timeout
         try:
             if self.uds_path:
                 target = self.uds_path
                 _, writer = await asyncio.wait_for(
-                    asyncio.open_unix_connection(self.uds_path), self.connect_timeout,
+                    asyncio.open_unix_connection(self.uds_path), timeout,
                 )
             else:
                 parts = urlsplit(self.mcp_url)
                 host = parts.hostname
                 if not host or parts.scheme not in ("http", "https"):
                     return
-                # Environment only, as httpx's trust_env reads it (not macOS system proxies).
-                proxies = urllib.request.getproxies_environment()
-                if (proxies.get(parts.scheme) or proxies.get("all")) and not urllib.request.proxy_bypass_environment(host):
-                    return
                 port = parts.port or (443 if parts.scheme == "https" else 80)
                 target = f"{host}:{port}"
+                proxies = urllib.request.getproxies()
+                # host:port, so port-qualified NO_PROXY entries match too.
+                if (proxies.get(parts.scheme) or proxies.get("all")) and not urllib.request.proxy_bypass(target):
+                    return
+                # Happy Eyeballs, as httpx's own connector does: a first address that
+                # drops packets must not time the probe out before the next is tried.
                 _, writer = await asyncio.wait_for(
-                    asyncio.open_connection(host, port), self.connect_timeout,
+                    asyncio.open_connection(host, port, happy_eyeballs_delay=0.25),
+                    timeout,
                 )
+        except TimeoutError as e:
+            # TimeoutError subclasses OSError; keep it a timeout (also retryable).
+            raise TimeoutError(
+                f"governance server at {target} did not accept a connection within {timeout}s"
+            ) from e
         except OSError as e:
             raise ConnectionError(f"governance server not reachable at {target}: {e}") from e
         writer.close()

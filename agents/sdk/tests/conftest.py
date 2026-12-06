@@ -33,7 +33,7 @@ def _stub_transport_probe(request, monkeypatch):
         return
     from unitares_sdk.client import GovernanceClient
 
-    async def _no_probe(self):
+    async def _no_probe(self, timeout=None):
         return None
 
     monkeypatch.setattr(GovernanceClient, "_probe_transport", _no_probe)

@@ -44,13 +44,41 @@ async def test_missing_uds_socket_raises_retryable_connection_error(real_probe, 
         await c._probe_transport()
 
 
-@pytest.mark.asyncio
-async def test_refused_tcp_port_raises_retryable_connection_error(real_probe, monkeypatch):
-    for var in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+_PROXY_VARS = ["http_proxy", "https_proxy", "all_proxy", "no_proxy"]
+
+
+@pytest.fixture
+def clean_proxies(monkeypatch):
+    """No inherited proxy settings, upper or lower case, and no macOS system proxies."""
+    import urllib.request
+
+    for var in _PROXY_VARS:
         monkeypatch.delenv(var, raising=False)
+        monkeypatch.delenv(var.upper(), raising=False)
+    monkeypatch.setattr(urllib.request, "getproxies", urllib.request.getproxies_environment)
+    monkeypatch.setattr(urllib.request, "proxy_bypass", urllib.request.proxy_bypass_environment)
+    return monkeypatch
+
+
+@pytest.mark.asyncio
+async def test_refused_tcp_port_raises_retryable_connection_error(real_probe, clean_proxies):
     c = GovernanceClient(mcp_url=f"http://127.0.0.1:{_closed_port()}/mcp/", uds_path="")
     with pytest.raises(ConnectionError, match="not reachable"):
         await c._probe_transport()
+
+
+@pytest.mark.asyncio
+async def test_probe_timeout_stays_a_timeout(real_probe, clean_proxies):
+    """TimeoutError subclasses OSError; it must not be relabelled ConnectionError."""
+
+    async def never_connects(host, port, **kwargs):
+        await asyncio.sleep(10)
+
+    clean_proxies.setattr(asyncio, "open_connection", never_connects)
+    c = GovernanceClient(mcp_url="http://governance.example:8767/mcp/", uds_path="")
+    with pytest.raises(TimeoutError, match="did not accept a connection") as exc:
+        await c._probe_transport(timeout=0.05)
+    assert not isinstance(exc.value, ConnectionError)
 
 
 @pytest.mark.asyncio
@@ -72,30 +100,89 @@ async def test_listening_uds_socket_passes_probe(real_probe, short_tmp):
 
 
 @pytest.mark.asyncio
-async def test_probe_skipped_when_an_http_proxy_applies(real_probe, monkeypatch):
-    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
-    monkeypatch.delenv("NO_PROXY", raising=False)
-    monkeypatch.delenv("no_proxy", raising=False)
+async def test_probe_skipped_when_an_http_proxy_applies(real_probe, clean_proxies):
+    clean_proxies.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
     c = GovernanceClient(mcp_url="http://governance.example:8767/mcp/", uds_path="")
     await c._probe_transport()  # would fail to resolve if it probed directly
 
 
 @pytest.mark.asyncio
-async def test_probe_skipped_when_only_all_proxy_is_set(real_probe, monkeypatch):
-    for var in ("HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"):
-        monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("ALL_PROXY", "socks5://proxy.invalid:1080")
+async def test_probe_skipped_when_only_all_proxy_is_set(real_probe, clean_proxies):
+    clean_proxies.setenv("ALL_PROXY", "socks5://proxy.invalid:1080")
     c = GovernanceClient(mcp_url="http://governance.example:8767/mcp/", uds_path="")
     await c._probe_transport()  # httpx would use ALL_PROXY, so no direct probe
 
 
 @pytest.mark.asyncio
-async def test_probe_runs_when_no_proxy_bypasses_the_host(real_probe, monkeypatch):
-    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
-    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
-    c = GovernanceClient(mcp_url=f"http://127.0.0.1:{_closed_port()}/mcp/", uds_path="")
+async def test_probe_skipped_when_only_a_system_proxy_applies(real_probe, clean_proxies):
+    """httpx 0.x also reads macOS system proxies, which urllib.request.getproxies() reports."""
+    import urllib.request
+
+    clean_proxies.setattr(urllib.request, "getproxies", lambda: {"http": "http://sys.invalid:3128"})
+    clean_proxies.setattr(urllib.request, "proxy_bypass", lambda host: False)
+    c = GovernanceClient(mcp_url="http://governance.example:8767/mcp/", uds_path="")
+    await c._probe_transport()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("no_proxy", ["127.0.0.1", "127.0.0.1:{port}"])
+async def test_probe_runs_when_no_proxy_bypasses_the_host(real_probe, clean_proxies, no_proxy):
+    port = _closed_port()
+    clean_proxies.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
+    clean_proxies.setenv("NO_PROXY", no_proxy.format(port=port))
+    c = GovernanceClient(mcp_url=f"http://127.0.0.1:{port}/mcp/", uds_path="")
     with pytest.raises(ConnectionError, match="not reachable"):
         await c._probe_transport()
+
+
+@pytest.mark.asyncio
+async def test_tcp_probe_uses_happy_eyeballs(real_probe, clean_proxies):
+    """httpx falls back across a host's addresses; the probe must not be stricter."""
+    seen = {}
+
+    async def fake_open_connection(host, port, **kwargs):
+        seen.update(kwargs)
+        raise ConnectionRefusedError("refused")
+
+    clean_proxies.setattr(asyncio, "open_connection", fake_open_connection)
+    c = GovernanceClient(mcp_url="http://governance.example:8767/mcp/", uds_path="")
+    with pytest.raises(ConnectionError):
+        await c._probe_transport()
+    assert seen.get("happy_eyeballs_delay") is not None
+
+
+@pytest.mark.asyncio
+async def test_probe_and_handshake_share_one_connect_timeout(monkeypatch):
+    """A slow probe leaves the handshake only what is left of connect_timeout."""
+    import time as _time
+    from unittest.mock import AsyncMock, MagicMock
+
+    c = GovernanceClient(connect_timeout=0.3)
+
+    async def slow_probe(self, timeout=None):
+        await asyncio.sleep(0.25)
+
+    monkeypatch.setattr(GovernanceClient, "_probe_transport", slow_probe)
+    fake_cm = MagicMock()
+    fake_cm.__aenter__ = AsyncMock(return_value=(MagicMock(), MagicMock(), None))
+    fake_cm.__aexit__ = AsyncMock(return_value=None)
+    monkeypatch.setattr("unitares_sdk.client.streamable_http_client", lambda *a, **k: fake_cm)
+    hanging = MagicMock()
+
+    async def hang():
+        await asyncio.sleep(10)
+
+    hanging.initialize = hang
+    session_cm = MagicMock()
+    session_cm.__aenter__ = AsyncMock(return_value=hanging)
+    session_cm.__aexit__ = AsyncMock(return_value=None)
+    monkeypatch.setattr("unitares_sdk.client.ClientSession", lambda *a, **k: session_cm)
+
+    t0 = _time.monotonic()
+    with pytest.raises(TimeoutError):
+        await c._open_session()
+    assert _time.monotonic() - t0 < 0.5, "probe and handshake each got a full connect_timeout"
+    await c.disconnect()
 
 
 @pytest.mark.asyncio
@@ -107,9 +194,9 @@ async def test_connect_retries_a_missing_socket_then_raises_connection_error(rea
     calls = {"n": 0}
     real = GovernanceClient._probe_transport
 
-    async def counting(self):
+    async def counting(self, timeout=None):
         calls["n"] += 1
-        await real(self)
+        await real(self, timeout=timeout)
 
     c._probe_transport = counting.__get__(c)
     with pytest.raises(ConnectionError):
@@ -126,10 +213,10 @@ async def test_connect_succeeds_once_the_socket_appears(real_probe, short_tmp, m
     attempts = {"n": 0}
     real = GovernanceClient._probe_transport
 
-    async def probe_then_start(self):
+    async def probe_then_start(self, timeout=None):
         attempts["n"] += 1
         try:
-            await real(self)
+            await real(self, timeout=timeout)
         except ConnectionError:
             if not servers:
                 servers.append(await asyncio.start_unix_server(lambda r, w: w.close(), path=path))
@@ -138,7 +225,7 @@ async def test_connect_succeeds_once_the_socket_appears(real_probe, short_tmp, m
     c._probe_transport = probe_then_start.__get__(c)
 
     async def open_session_probe_only(self):
-        await self._probe_transport()
+        await self._probe_transport(timeout=self.connect_timeout)
 
     monkeypatch.setattr(GovernanceClient, "_open_session", open_session_probe_only)
     try:
