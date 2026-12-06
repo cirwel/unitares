@@ -76,7 +76,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
 import fnmatch
 import hashlib
 import json
@@ -84,6 +83,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -94,6 +94,11 @@ import uuid
 from dataclasses import dataclass, field, replace as dc_replace
 from datetime import datetime
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 _STDLIB_POPEN = subprocess.Popen
 
@@ -1878,10 +1883,131 @@ REVIEWER_ENV_ALLOWLIST = AGY_ENV_ALLOWLIST + (
 )
 
 
+AGY_NO_BROWSER_BIN_NAME = "no-browser-bin"
+AGY_NO_BROWSER_SHIM = '#!/bin/sh\necho "AGY_HEADLESS_BROWSER_BLOCKED" >&2\nexit 1\n'
+AGY_HEADLESS_SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 22"
+AGY_AUTH_LOCK_TIMEOUT_S = 20.0
+AGY_AUTH_POLL_INTERVAL_S = 0.05
+AGY_SILENT_AUTH_OK_MARK = "Print mode: silent auth succeeded"
+AGY_SILENT_AUTH_FAIL_MARK = "Print mode: silent auth failed"
+AGY_STDERR_AUTH_FAIL_MARKS = ("Authentication required", "AGY_HEADLESS_BROWSER_BLOCKED")
+AGY_SILENT_AUTH_FAILED_ERROR = "antigravity CLI is not signed in (silent keyring auth failed)"
+
+
+def _agy_auth_lock_path() -> str:
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return f"/tmp/unitares-agy-keyring-auth-{uid}.lock"
+
+
+def _ensure_agy_no_browser_bin(root: str) -> str:
+    shim_dir = os.path.join(root, AGY_NO_BROWSER_BIN_NAME)
+    os.makedirs(shim_dir, mode=0o755, exist_ok=True)
+    for name in ("open", "xdg-open"):
+        shim = os.path.join(shim_dir, name)
+        with open(shim, "w", encoding="utf-8") as fh:
+            fh.write(AGY_NO_BROWSER_SHIM)
+        os.chmod(shim, 0o755)
+    return shim_dir
+
+
+def _open_agy_auth_lock() -> int | None:
+    if fcntl is None or not hasattr(os, "getuid"):
+        return None
+    uid = os.getuid()
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(_agy_auth_lock_path(), flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid:
+            raise OSError("unsafe keyring auth lockfile ownership or mode")
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _release_agy_auth_lock(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _agy_log_offsets(home: str | None) -> dict[Path, int]:
+    if not home:
+        return {}
+    log_dir = Path(home, ".gemini", "antigravity-cli", "log")
+    if not log_dir.is_dir():
+        return {}
+    offsets: dict[Path, int] = {}
+    for entry in log_dir.glob("cli-*.log"):
+        try:
+            offsets[entry] = entry.stat().st_size
+        except OSError:
+            pass
+    return offsets
+
+
+def _inspect_agy_startup_auth(
+    home: str | None,
+    prior_offsets: dict[Path, int],
+    stderr_log: Path,
+    stderr_offset: int,
+) -> str | None:
+    """Return 'ok', 'failed', or None while agy startup auth is in progress."""
+    try:
+        if stderr_log.exists():
+            with open(stderr_log, "rb") as err_fh:
+                if stderr_offset:
+                    err_fh.seek(stderr_offset)
+                err_text = err_fh.read().decode("utf-8", "replace")
+            if any(mark in err_text for mark in AGY_STDERR_AUTH_FAIL_MARKS):
+                return "failed"
+    except OSError:
+        pass
+    if not home:
+        return None
+    log_dir = Path(home, ".gemini", "antigravity-cli", "log")
+    if not log_dir.is_dir():
+        return None
+    saw_ok = False
+    for entry in sorted(log_dir.glob("cli-*.log")):
+        start = prior_offsets.get(entry, 0)
+        try:
+            with open(entry, "rb") as fh:
+                if start:
+                    fh.seek(start)
+                text = fh.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        if AGY_SILENT_AUTH_FAIL_MARK in text:
+            return "failed"
+        if AGY_SILENT_AUTH_OK_MARK in text:
+            saw_ok = True
+    return "ok" if saw_ok else None
+
+
 def agy_env(home: str | None = None) -> dict[str, str]:
     env = {k: os.environ[k] for k in AGY_ENV_ALLOWLIST if k in os.environ}
     if home is not None:
         env["HOME"] = home
+        env["SSH_CONNECTION"] = AGY_HEADLESS_SSH_CONNECTION
+        shim_dir = os.path.join(os.path.dirname(home), AGY_NO_BROWSER_BIN_NAME)
+        if os.path.isdir(shim_dir):
+            base_path = env.get("PATH") or os.defpath
+            env["PATH"] = f"{shim_dir}{os.pathsep}{base_path}" if base_path else shim_dir
     return env
 
 
@@ -1892,9 +2018,11 @@ def agy_isolated_home(root: str) -> str:
     under the home directory, shell commands, tool calls) and MCP servers.
     Headless mode denies only what has no standing grant, so a PR diff could
     otherwise steer the reviewer into reading secrets into a PUBLIC review
-    comment. The keychain link keeps agy's subscription login. Same rule as
-    src/mcp_handlers/support/antigravity_cli_client.py.
+    comment. The keychain link keeps agy's subscription login, while a sibling
+    ``no-browser-bin`` directory in ``root`` blocks interactive browser tabs.
+    Same rule as src/mcp_handlers/support/antigravity_cli_client.py.
     """
+    _ensure_agy_no_browser_bin(root)
     home = os.path.join(root, "home")
     os.mkdir(home, 0o700)
     keychains = Path(os.path.expanduser("~"), "Library", "Keychains")
@@ -2788,7 +2916,8 @@ def remember_unavailable(reviewer: str, text: str, note: str, *,
     reasons = {
         "quota": ("weekly limit", "usage limit", "rate limit", "rate_limit", "quota",
                   "resource_exhausted"),
-        "authentication": ("not logged in", "authentication failed", "unauthorized", "login required"),
+        "authentication": ("not logged in", "not signed in", "authentication failed",
+                           "authentication required", "unauthorized", "login required"),
         "startup": ("could not start",),
     }
     reason = next((name for name, matches in reasons.items()
@@ -3300,9 +3429,15 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
         # toward its reasoning (PR #2500, native Codex review). Codex writes its
         # answer to `last` itself (--output-last-message).
         out = open(last, "w") if separate else fh
+        lock_fd: int | None = None
         try:
+            fh.flush()
+            stderr_offset = log.stat().st_size if log.exists() else 0
+            prior_offsets = _agy_log_offsets(agy_home) if isolated else {}
             # stdin=DEVNULL: codex blocks reading an open non-TTY stdin.
             try:
+                if isolated:
+                    lock_fd = _open_agy_auth_lock()
                 proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out,
                                         stderr=fh if separate else subprocess.STDOUT,
                                         cwd=agy_cwd or (codex_dir.name if codex_dir else None),
@@ -3310,13 +3445,60 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
                                         start_new_session=True)
             except OSError as exc:  # reviewer CLI missing or not executable
                 return None, f"could not start {reviewer}: {exc.__class__.__name__}|{exc}"
+            waited_s = 0.0
+            if isolated:
+                poll_fn = getattr(proc, "poll", None)
+                auth_failed = False
+                if callable(poll_fn):
+                    if poll_fn() is not None:
+                        auth_failed = _inspect_agy_startup_auth(
+                            agy_home, prior_offsets, log, stderr_offset) == "failed"
+                    else:
+                        started = time.monotonic()
+                        auth_cap = min(AGY_AUTH_LOCK_TIMEOUT_S, max(0.0, timeout))
+                        while True:
+                            state = _inspect_agy_startup_auth(
+                                agy_home, prior_offsets, log, stderr_offset)
+                            if state == "failed":
+                                auth_failed = True
+                                try:
+                                    os.killpg(proc.pid, signal.SIGKILL)
+                                except OSError:
+                                    pass
+                                try:
+                                    proc.wait(timeout=5)
+                                except Exception:  # noqa: BLE001 - best-effort reap
+                                    pass
+                                break
+                            if state == "ok" or poll_fn() is not None:
+                                waited_s = time.monotonic() - started
+                                break
+                            elapsed = time.monotonic() - started
+                            if elapsed >= auth_cap:
+                                waited_s = elapsed
+                                break
+                            time.sleep(min(AGY_AUTH_POLL_INTERVAL_S, auth_cap - elapsed))
+                            waited_s = time.monotonic() - started
+                else:
+                    fh.flush()
+                    auth_failed = _inspect_agy_startup_auth(
+                        agy_home, prior_offsets, log, stderr_offset) == "failed"
+                fd, lock_fd = lock_fd, None
+                _release_agy_auth_lock(fd)
+                if auth_failed:
+                    fh.write(f"\n[review_gate] {AGY_SILENT_AUTH_FAILED_ERROR}\n")
+                    fh.flush()
+                    return None, AGY_SILENT_AUTH_FAILED_ERROR
+            wait_timeout = max(0.0, timeout - waited_s) if waited_s > 0.0 else timeout
             try:
-                return proc.wait(timeout=timeout), None
+                return proc.wait(timeout=wait_timeout), None
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
                 return None, f"killed at the {budget_s}s budget"
         finally:
+            fd, lock_fd = lock_fd, None
+            _release_agy_auth_lock(fd)
             if out is not fh:
                 out.close()
 

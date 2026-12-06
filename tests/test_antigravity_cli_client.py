@@ -8,8 +8,13 @@ into the script, and plays a scripted sequence of replies.
 import io
 import json
 import os
+import signal
+import stat
+import subprocess
 import sys
 import textwrap
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -295,3 +300,185 @@ def test_a_nonzero_exit_keeps_agys_own_error_for_classification(tmp_path):
     script2, _ = _fake_agy(tmp_path / "b", [logged_out])
     _, result2 = _run(script2)
     assert host_availability.classify(result2["error"])["reason"] == "auth"
+
+
+def test_no_browser_shims_block_open_and_xdg_open_while_preserving_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(client, "_auth_lock_path", lambda: str(tmp_path / "auth.lock"))
+    tool_dir = tmp_path / "real-tools"
+    tool_dir.mkdir()
+    probe_tool = tool_dir / "probe-real-tool"
+    probe_tool.write_text("#!/bin/sh\necho REAL_TOOL_OK\n")
+    probe_tool.chmod(0o755)
+
+    report = tmp_path / "browser-probe.json"
+    script = tmp_path / "agy"
+    script.write_text(textwrap.dedent(f"""\
+        #!{sys.executable}
+        import json, os, subprocess
+        open_res = subprocess.run(["open", "https://example.invalid"],
+                                  capture_output=True, text=True)
+        xdg_res = subprocess.run(["xdg-open", "https://example.invalid"],
+                                 capture_output=True, text=True)
+        real_res = subprocess.run(["probe-real-tool"],
+                                  capture_output=True, text=True)
+        with open({str(report)!r}, "w") as fh:
+            json.dump({{
+                "ssh": os.environ.get("SSH_CONNECTION"),
+                "path": os.environ.get("PATH", ""),
+                "open_rc": open_res.returncode,
+                "open_err": open_res.stderr,
+                "xdg_rc": xdg_res.returncode,
+                "xdg_err": xdg_res.stderr,
+                "real_rc": real_res.returncode,
+                "real_out": real_res.stdout,
+            }}, fh)
+        print(json.dumps({ANSWERED["stdout"]!r}))
+    """))
+    script.chmod(0o755)
+
+    orig_path = f"{tool_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}"
+    code, result = _run(script, PATH=orig_path, SSH_CONNECTION="caller-value")
+    assert code == 0 and result["status"] == "SUCCESS"
+
+    data = json.loads(report.read_text())
+    assert data["ssh"] == "127.0.0.1 0 127.0.0.1 22"
+    assert data["path"].split(os.pathsep)[0].endswith("/no-browser-bin")
+    assert str(tool_dir) in data["path"].split(os.pathsep)[1:]
+    assert data["open_rc"] == 1 and "AGY_HEADLESS_BROWSER_BLOCKED" in data["open_err"]
+    assert data["xdg_rc"] == 1 and "AGY_HEADLESS_BROWSER_BLOCKED" in data["xdg_err"]
+    assert data["real_rc"] == 0 and data["real_out"].strip() == "REAL_TOOL_OK"
+
+
+def test_silent_auth_failed_in_cli_log_kills_agy_under_1s_without_resumes(tmp_path, monkeypatch):
+    from src.mcp_handlers.support import host_availability
+
+    lock_file = tmp_path / "auth.lock"
+    monkeypatch.setattr(client, "_auth_lock_path", lambda: str(lock_file))
+    calls_log = tmp_path / "calls.jsonl"
+    child_pid_file = tmp_path / "child.pid"
+    script = tmp_path / "agy"
+    script.write_text(textwrap.dedent(f"""\
+        #!{sys.executable}
+        import json, os, pathlib, subprocess, sys, time
+        with open({str(calls_log)!r}, "a") as fh:
+            fh.write(json.dumps({{"argv": sys.argv[1:]}}) + "\\n")
+        log_dir = pathlib.Path(os.environ["HOME"]) / ".gemini" / "antigravity-cli" / "log"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "cli-test.log").write_text(
+            "2026-12-06 INFO Print mode: not authenticated, trying silent auth\\n"
+            "2026-12-06 WARN Print mode: silent auth failed\\n"
+        )
+        # Emit a stall envelope too so any missing guard would attempt resumes.
+        sys.stdout.write(json.dumps({DENIED["stdout"]!r}) + "\\n")
+        sys.stdout.flush()
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid))
+        time.sleep(60)
+    """))
+    script.chmod(0o755)
+
+    started = time.monotonic()
+    code, result = _run(script, HA_TIMEOUT_S="60")
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 1.0, f"expected <1s abort on silent auth failure, took {elapsed:.3f}s"
+    assert code == 1
+    assert result["status"] == "ERROR"
+    assert result["error"] == "antigravity CLI is not signed in (silent keyring auth failed)"
+    assert result["resumes"] == {}
+    assert len(_calls(calls_log)) == 1
+    assert host_availability.classify(result["error"])["reason"] == "auth"
+    if child_pid_file.exists():
+        child_pid = int(child_pid_file.read_text().strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)
+
+
+@pytest.mark.parametrize("trigger_browser_shim", [False, True])
+def test_stderr_auth_required_or_browser_shim_aborts_under_1s(tmp_path, monkeypatch, trigger_browser_shim):
+    monkeypatch.setattr(client, "_auth_lock_path", lambda: str(tmp_path / "auth.lock"))
+    calls_log = tmp_path / "calls.jsonl"
+    script = tmp_path / "agy"
+    action = (
+        'subprocess.run(["open", "https://accounts.google.com/o/oauth2/auth"])'
+        if trigger_browser_shim
+        else 'sys.stderr.write("Authentication required. Please visit the URL to log in:\\n"); sys.stderr.flush()'
+    )
+    script.write_text(textwrap.dedent(f"""\
+        #!{sys.executable}
+        import json, subprocess, sys, time
+        with open({str(calls_log)!r}, "a") as fh:
+            fh.write(json.dumps({{"argv": sys.argv[1:]}}) + "\\n")
+        {action}
+        time.sleep(60)
+    """))
+    script.chmod(0o755)
+
+    started = time.monotonic()
+    code, result = _run(script, HA_TIMEOUT_S="60")
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 1.0, f"expected <1s abort, took {elapsed:.3f}s"
+    assert code == 1
+    assert result["error"] == "antigravity CLI is not signed in (silent keyring auth failed)"
+    assert result["resumes"] == {}
+    assert len(_calls(calls_log)) == 1
+
+
+def test_startup_lock_serializes_auth_and_releases_once_silent_auth_succeeds(tmp_path, monkeypatch):
+    assert client._auth_lock_path() == f"/tmp/unitares-agy-keyring-auth-{os.getuid()}.lock"
+
+    lock_file = tmp_path / "keyring-auth.lock"
+    monkeypatch.setattr(client, "_auth_lock_path", lambda: str(lock_file))
+    events_file = tmp_path / "events.jsonl"
+
+    def make_worker_script(name: str, pre_auth_s: float, post_auth_s: float) -> Path:
+        script = tmp_path / f"agy-{name}"
+        script.write_text(textwrap.dedent(f"""\
+            #!{sys.executable}
+            import json, os, pathlib, time
+            def rec(ev):
+                with open({str(events_file)!r}, "a") as fh:
+                    fh.write(json.dumps({{"worker": {name!r}, "event": ev, "t": time.monotonic()}}) + "\\n")
+            rec("spawned")
+            time.sleep({pre_auth_s})
+            log_dir = pathlib.Path(os.environ["HOME"]) / ".gemini" / "antigravity-cli" / "log"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            (log_dir / "cli-turn.log").write_text("2026-12-06 INFO Print mode: silent auth succeeded\\n")
+            rec("auth_logged")
+            time.sleep({post_auth_s})
+            rec("turn_done")
+            print(json.dumps({ANSWERED["stdout"]!r}))
+        """))
+        script.chmod(0o755)
+        return script
+
+    script1 = make_worker_script("w1", pre_auth_s=0.20, post_auth_s=0.60)
+    script2 = make_worker_script("w2", pre_auth_s=0.02, post_auth_s=0.02)
+    results: dict[str, tuple[int, dict]] = {}
+
+    def run_worker(name: str, script: Path) -> None:
+        results[name] = _run(script, HA_TIMEOUT_S="15")
+
+    t1 = threading.Thread(target=run_worker, args=("w1", script1))
+    t2 = threading.Thread(target=run_worker, args=("w2", script2))
+    t1.start()
+    # Wait until w1 has spawned inside the lock before starting w2.
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if events_file.exists() and '"w1"' in events_file.read_text():
+            break
+        time.sleep(0.01)
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    assert results["w1"][0] == 0 and results["w2"][0] == 0
+    assert stat.S_IMODE(lock_file.stat().st_mode) == 0o600
+
+    events = [json.loads(line) for line in events_file.read_text().splitlines()]
+    by_key = {(e["worker"], e["event"]): e["t"] for e in events}
+    # w2 cannot spawn until w1 logs silent auth succeeded...
+    assert by_key[("w2", "spawned")] >= by_key[("w1", "auth_logged")]
+    # ...and w2 completes while w1 is still running its post-auth turn!
+    assert by_key[("w2", "turn_done")] < by_key[("w1", "turn_done")]
