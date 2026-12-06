@@ -56,7 +56,6 @@ def clean_proxies(monkeypatch):
         monkeypatch.delenv(var, raising=False)
         monkeypatch.delenv(var.upper(), raising=False)
     monkeypatch.setattr(urllib.request, "getproxies", urllib.request.getproxies_environment)
-    monkeypatch.setattr(urllib.request, "proxy_bypass", urllib.request.proxy_bypass_environment)
     return monkeypatch
 
 
@@ -119,7 +118,11 @@ async def test_probe_skipped_when_only_a_system_proxy_applies(real_probe, clean_
     import urllib.request
 
     clean_proxies.setattr(urllib.request, "getproxies", lambda: {"http": "http://sys.invalid:3128"})
-    clean_proxies.setattr(urllib.request, "proxy_bypass", lambda host: False)
+
+    def must_not_be_called(host):
+        raise AssertionError("system exception lists can block on DNS; never consult them")
+
+    clean_proxies.setattr(urllib.request, "proxy_bypass", must_not_be_called)
     c = GovernanceClient(mcp_url="http://governance.example:8767/mcp/", uds_path="")
     await c._probe_transport()
 

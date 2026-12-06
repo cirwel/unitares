@@ -346,10 +346,20 @@ class GovernanceClient:
                     return
                 port = parts.port or (443 if parts.scheme == "https" else 80)
                 target = f"{host}:{port}"
-                proxies = urllib.request.getproxies()
-                # host:port, so port-qualified NO_PROXY entries match too.
-                if (proxies.get(parts.scheme) or proxies.get("all")) and not urllib.request.proxy_bypass(target):
-                    return
+                env_proxies = urllib.request.getproxies_environment()
+                if env_proxies:
+                    # host:port, so port-qualified NO_PROXY entries match too.
+                    if (env_proxies.get(parts.scheme) or env_proxies.get("all")) and not (
+                        urllib.request.proxy_bypass_environment(target)
+                    ):
+                        return
+                else:
+                    # System proxies (macOS settings): httpx 0.x uses them without
+                    # consulting their exception list, and urllib's check for that
+                    # list can block on DNS. Skip the probe whenever one is set.
+                    system_proxies = urllib.request.getproxies()
+                    if system_proxies.get(parts.scheme) or system_proxies.get("all"):
+                        return
                 # Happy Eyeballs, as httpx's own connector does: a first address that
                 # drops packets must not time the probe out before the next is tried.
                 _, writer = await asyncio.wait_for(
