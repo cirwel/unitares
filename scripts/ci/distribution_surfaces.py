@@ -700,7 +700,9 @@ def make_report(registry: dict, results: list[Result], errors: list[str], deploy
             continue
         observed = [r for r in results if r.surface == surface["id"]]
         states = {r.status for r in observed}
-        state = next((s for s in ("DRIFT", "SKIP", "PENDING", "OK") if s in states), "SKIP")
+        # A report-only surface (INFO, e.g. printed descriptions) was read; it
+        # is not unverified, so it must not read as UNKNOWN.
+        state = next((s for s in ("DRIFT", "SKIP", "PENDING", "OK", "INFO") if s in states), "SKIP")
         rows.append({
             "id": surface["id"], "title": surface["title"],
             "status": "UNKNOWN" if state == "SKIP" else state,

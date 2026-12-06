@@ -439,3 +439,11 @@ def test_page_contains_needs_a_needles_list() -> None:
         ],
     }
     assert "x: probe page-contains needs a non-empty needles list" in ds.offline_errors(registry, PROJECT_ROOT)
+
+
+def test_report_only_surface_is_not_unknown():
+    """INFO-only surfaces were read; the weekly issue must be able to close."""
+    registry = {"surface": [{"id": "repos", "title": "Repos", "where": "x", "probe": {"type": "repo-description"}, "refresh": "x"}]}
+    results = [ds.Result("INFO", "repos", "owner/repo: a description")]
+    report = ds.make_report(registry, results, [], ds.deployment_observation(PROJECT_ROOT, False))
+    assert report["surfaces"][0]["status"] == "INFO"

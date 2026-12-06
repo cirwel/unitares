@@ -69,8 +69,15 @@ jobs:
             --search 'distribution-surfaces in:body' \
             --json number --jq '.[0].number // empty')
           if [ "$OUTCOME" = "success" ]; then
-            if [ -n "$existing" ]; then
-              gh issue close "$existing" --comment "Every distribution surface matches again ($RUN_URL)."
+            [ -n "$existing" ] || exit 0
+            # No DRIFT is not the same as every surface checked: a probe that
+            # could not reach its surface reports SKIP and exits 0. Delegated
+            # (`covered`) probes always skip here and are not counted.
+            unverified=$(jq -r '[.surfaces[] | select(.status == "UNKNOWN" and .probe != "covered") | .id] | join(", ")' surface-report.json 2>/dev/null || echo "report unreadable")
+            if [ -n "$unverified" ]; then
+              gh issue comment "$existing" --body "No drift found, but these surfaces could not be checked, so this stays open: $unverified ($RUN_URL)."
+            else
+              gh issue close "$existing" --comment "Every distribution surface was checked and matches again ($RUN_URL)."
             fi
             exit 0
           fi
