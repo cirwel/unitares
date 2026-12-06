@@ -749,6 +749,10 @@ def test_verified_fields_follow_whole_word_markers(source, verified):
     ("x\u0332foo_bar", ["bar", "foo_bar"], True),  # nor hide an overlapping marker
     ("ci\u00adrcle", ["ci"], False),     # a soft hyphen is inside the word
     ("c\u00edrculo", ["ci\u0301rculo"], True),   # a decomposed marker is normalized too
+    ("x\u0332a_a_a", ["a_a"], True),     # a rejected match resumes one character on
+    ("\ufeffci", ["ci"], True),          # a byte-order mark still separates words
+    ("\u200eci\u200f", ["ci"], True),    # so do bidi controls
+    ("ci\u200dx", ["ci"], False),        # a zero-width joiner is inside the word
 ])
 def test_mentions_directly(source, markers, expected):
     assert _mentions(source, markers) is expected

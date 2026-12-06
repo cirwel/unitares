@@ -226,16 +226,21 @@ def _marker_pattern(marker: str) -> re.Pattern[str]:
     )
 
 
+#: Format characters that sit inside a word: soft hyphen, zero-width
+#: non-joiner and joiner, word joiner. Other format characters (a byte-order
+#: mark, bidi controls, a zero-width space) still separate words.
+_INTRA_WORD_FORMAT = frozenset("\u00ad\u200c\u200d\u2060")
+
+
 def _joins_word(ch: str) -> bool:
-    """A combining mark (M*) or format character (Cf: soft hyphen, ZWJ).
+    """A combining mark (M*) or an intra-word format character.
 
     Python's ``\\w`` excludes both, so the regex alone reads them as
     separators even though they sit inside a word.
     """
     if not ch:
         return False
-    category = unicodedata.category(ch)
-    return category.startswith("M") or category == "Cf"
+    return unicodedata.category(ch).startswith("M") or ch in _INTRA_WORD_FORMAT
 
 
 def _mentions(source: str, markers: Iterable[str]) -> bool:
@@ -249,9 +254,9 @@ def _mentions(source: str, markers: Iterable[str]) -> bool:
     match. Matching is case-insensitive whether or not the caller lowercased.
 
     Source text is NFC-normalized first, so "círculo" typed with a combining
-    accent reads like the precomposed spelling, and a combining mark or
-    format character (soft hyphen, zero-width joiner) beside a match counts
-    as part of the word.
+    accent reads like the precomposed spelling, and a combining mark or an
+    intra-word format character (soft hyphen, zero-width joiner) beside a
+    match counts as part of the word.
 
     What it cannot see: a marker that is itself a whole word inside a label
     meaning the opposite ("non_ci_check", "fake_gh_token") still matches, a
@@ -266,12 +271,18 @@ def _mentions(source: str, markers: Iterable[str]) -> bool:
     # Each marker is searched on its own, so a rejected match of one marker
     # ("foo_bar" beside a combining mark) cannot hide an overlapping valid
     # match of another ("bar").
+    # A rejected match resumes one character later rather than at its end,
+    # so a marker whose start repeats its end ("a_a" in "a_a_a") is not
+    # skipped either.
     for marker in frozen:
-        for match in _marker_pattern(marker).finditer(text):
+        pattern = _marker_pattern(marker)
+        match = pattern.search(text)
+        while match is not None:
             before = text[match.start() - 1] if match.start() else ""
             after = text[match.end()] if match.end() < len(text) else ""
             if not (_joins_word(before) or _joins_word(after)):
                 return True
+            match = pattern.search(text, match.start() + 1)
     return False
 
 
