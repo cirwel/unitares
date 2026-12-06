@@ -9,8 +9,10 @@ keep reading outcome_events without a schema migration.
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 
@@ -191,9 +193,9 @@ def extra_substrate_markers() -> frozenset[str]:
     """Substrate markers the operator adds to the built-in set (UNITARES_TRUSTED_SUBSTRATE_MARKERS).
 
     Comma-separated. Each entry is matched the way the built-in markers are,
-    as a case-insensitive substring of the context's source text, so an entry
-    shorter than three characters is ignored rather than trusting nearly
-    everything.
+    case-insensitively and as a word of its own in the context's source text
+    (see ``_mentions``). An entry shorter than three characters is ignored
+    rather than trusting nearly everything.
     """
     global _extra_markers_cache
     raw = os.getenv("UNITARES_TRUSTED_SUBSTRATE_MARKERS", "").strip()
@@ -208,6 +210,27 @@ def extra_substrate_markers() -> frozenset[str]:
 
 def _substrate_markers() -> frozenset[str]:
     return _TRUSTED_SUBSTRATE_MARKERS | extra_substrate_markers()
+
+
+@lru_cache(maxsize=64)
+def _marker_pattern(markers: frozenset[str]) -> re.Pattern[str]:
+    alternatives = "|".join(re.escape(m) for m in sorted(markers, key=len, reverse=True))
+    return re.compile(rf"(?<![a-z0-9])(?:{alternatives})(?![a-z0-9])")
+
+
+def _mentions(source: str, markers: Iterable[str]) -> bool:
+    """True when a marker appears in ``source`` as a word of its own.
+
+    A plain substring test let short markers fire inside ordinary words:
+    "gh" in "high", "ci" in "decision", "git" in "digit". A marker now has
+    to start and end at a non-alphanumeric boundary. Underscores, spaces,
+    slashes and hyphens are boundaries, so "github_actions", "ci/cd" and
+    "post_tool_use hook" still match their markers.
+    """
+    frozen = frozenset(markers)
+    if not source or not frozen:
+        return False
+    return _marker_pattern(frozen).search(source) is not None
 
 
 @dataclass(frozen=True)
@@ -343,7 +366,7 @@ def _has_external_evidence(detail: Mapping[str, Any], verification_source: str |
         return True
     for context in _nested_contexts(detail):
         source = _source_text(context)
-        if _has_verified_marker(context) and any(s in source for s in _TRUSTED_EXTERNAL_SOURCES):
+        if _has_verified_marker(context) and _mentions(source, _TRUSTED_EXTERNAL_SOURCES):
             return True
         # A nested verification_source is caller-authored dict content like any
         # other key here. It previously short-circuited with NO verified marker,
@@ -364,9 +387,7 @@ def _has_substrate_evidence(detail: Mapping[str, Any], verification_source: str 
         return True
     for context in _nested_contexts(detail):
         source = _source_text(context)
-        if _has_verified_marker(context) and any(
-            marker in source for marker in _substrate_markers()
-        ):
+        if _has_verified_marker(context) and _mentions(source, _substrate_markers()):
             return True
     return False
 
@@ -417,7 +438,7 @@ def tool_observation_triggers(detail: Mapping[str, Any]) -> set[str]:
     if _truthy(detail.get("phase5_emitter")):
         triggers.add("phase5_emitter")
     source = _source_text(detail)
-    if any(marker in source for marker in _TRUSTED_TOOL_SOURCES):
+    if _mentions(source, _TRUSTED_TOOL_SOURCES):
         triggers.add("trusted_tool_source")
     kind = str(detail.get("kind") or "").lower()
     if kind in {"test", "command", "lint", "build", "file_op", "tool_call"} and "exit_code" in detail:
@@ -466,9 +487,9 @@ def _verified_fields_from_contexts(
             continue
         source = _source_text(context)
         if not (
-            any(s in source for s in _TRUSTED_EXTERNAL_SOURCES)
-            or any(s in source for s in _TRUSTED_TOOL_SOURCES)
-            or any(s in source for s in _substrate_markers())
+            _mentions(source, _TRUSTED_EXTERNAL_SOURCES)
+            or _mentions(source, _TRUSTED_TOOL_SOURCES)
+            or _mentions(source, _substrate_markers())
             or context.get("verification_source") in {"external_signal", "server_observation"}
         ):
             continue

@@ -626,3 +626,69 @@ def test_a_deployment_runtime_marker_is_operator_config(monkeypatch, setting,
         "agent_reported_tool_result", ceiling=NO_CEILING,
     )
     assert (result.grade == "substrate_observed") is grade_is_substrate
+
+
+# Source markers match as whole words. A substring test let short markers fire
+# inside ordinary words, so a caller's prose could earn a grade by accident:
+# "gh" in "high", "ci" in "decision", "git" in "digit". Found by the 2026-12-06
+# council's code-review seat (KG 2026-12-06T07:12:32.866535+00:00).
+
+@pytest.mark.parametrize("source", [
+    "high confidence",
+    "decision log",
+    "digit check",
+    "legitimate result",     # "git" must not fire inside "legitimate"
+])
+def test_a_marker_inside_an_ordinary_word_earns_no_external_grade(source):
+    result = assess_outcome_corroboration(
+        "task_completed",
+        {"source": source, "verified": True, "summary": "done"},
+        "agent_reported_tool_result",
+        ceiling=NO_CEILING,
+    )
+    assert result.grade == "claim_only"
+
+
+@pytest.mark.parametrize("source", [
+    "github_actions",
+    "ci/cd pipeline",
+    "gh-actions",
+    "pytest -q",
+    "local-git",
+])
+def test_a_marker_standing_as_its_own_word_still_counts(source):
+    result = assess_outcome_corroboration(
+        "task_completed",
+        {"source": source, "verified": True, "summary": "done"},
+        "agent_reported_tool_result",
+        ceiling=NO_CEILING,
+    )
+    assert result.grade == "externally_verified"
+
+
+@pytest.mark.parametrize("source, fires", [
+    ("toolresult", False),
+    ("tool_resultset", False),          # substring "tool_result" fired here
+    ("tool_result", True),
+    ("recent_tool_results", True),
+    ("post_tool_use hook", True),
+])
+def test_trusted_tool_source_trigger_needs_a_whole_marker(source, fires):
+    triggers = tool_observation_triggers({"source": source})
+    assert ("trusted_tool_source" in triggers) is fires
+
+
+def test_an_operator_substrate_marker_also_matches_as_a_word(monkeypatch):
+    monkeypatch.setenv("UNITARES_TRUSTED_SUBSTRATE_MARKERS", "eisv_rt")
+    inside = assess_outcome_corroboration(
+        "task_completed",
+        {"source": "meisv_rtx", "substrate_verified": True},
+        "agent_reported_tool_result", ceiling=NO_CEILING,
+    )
+    alone = assess_outcome_corroboration(
+        "task_completed",
+        {"source": "eisv_rt", "substrate_verified": True},
+        "agent_reported_tool_result", ceiling=NO_CEILING,
+    )
+    assert inside.grade != "substrate_observed"
+    assert alone.grade == "substrate_observed"
