@@ -1,6 +1,6 @@
 # S axis v1 measurements
 
-**Unreviewed.** Both RK1 arms retained all 200 paired seeds, numbered 0–199. Each arm recorded zero incomplete streams, zero non-behavioral terminal states, zero excluded degenerate reports, one clipped complexity input and zero clipped confidence inputs. The baseline clones agreed in both arms. The replay matched and all five mutant checks rejected their designated perturbations.
+**Unreviewed.** Both RK1 arms retained all 200 paired seeds, numbered 0–199. Each arm recorded zero incomplete streams, zero non-behavioral terminal states, zero excluded degenerate reports, one clipped complexity input and zero clipped confidence inputs. The baseline clones agreed in both arms. The seed-0 replay matched in both arms. On seeds 0–7, all five mutant checks rejected their designated perturbations in Arm B. The extra M4 check in Arm A also succeeded.
 
 The single offline acquisition ran from 05:49:43 to 06:53:28 UTC on 2026-12-06 at registration commit `ca745a27b2d07260729cf3615f490a2633acf70a`. Arm A allowed the historical RK1 regime to switch. Arm B held its instability input at 0.12. The approved engineering margin was 0.010 S units. [Registered protocol](../../proposals/registered/eisv-s-validation-v1.md) · [Frozen predictions](../../proposals/registered/eisv-s-prediction-v1.md)
 
