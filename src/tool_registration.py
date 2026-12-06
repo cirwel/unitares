@@ -824,6 +824,10 @@ def auto_register_all_tools(mcp, *, only_missing: bool = False):
                         registered_tool,
                         SELECTED_ARGUMENT_PASSTHROUGH_TOOLS[tool_name],
                     )
+                else:
+                    # Nothing passes through; a name the schema lacks is still
+                    # dropped, and now the response says so.
+                    enable_extra_argument_passthrough(registered_tool, frozenset())
             registered_count += 1
 
         except Exception as e:
@@ -916,6 +920,8 @@ def _register_common_aliases(mcp):
                         registered_tool,
                         SELECTED_ARGUMENT_PASSTHROUGH_TOOLS[alias_name],
                     )
+                else:
+                    enable_extra_argument_passthrough(registered_tool, frozenset())
             count += 1
         except Exception as e:
             logger.debug(f"[ALIAS] Failed to register {alias_name}: {e}")
