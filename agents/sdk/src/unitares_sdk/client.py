@@ -199,6 +199,7 @@ class GovernanceClient:
         self._session: ClientSession | None = None
         self._advertised_tools: set[str] = set()
         self._http_client: Any | None = None  # _httpx.AsyncClient
+        self._routes_direct: bool | None = None  # cached by _http_routes_direct()
         self._cm_stack: list = []
 
     # --- Connection lifecycle ---
@@ -327,8 +328,8 @@ class GovernanceClient:
         job started at login before the governance socket was up. The probe
         turns "nothing is listening" into a ``ConnectionError``, which
         connect() retries. It checks reachability only and sends no request.
-        Skipped whenever a proxy is configured for the URL's scheme, because
-        httpx may reach the server through it; see the comment at the check.
+        Skipped when httpx would reach the server through a proxy, since a
+        direct probe could then fail where httpx succeeds.
         """
         timeout = self.connect_timeout if timeout is None else timeout
         try:
@@ -344,13 +345,7 @@ class GovernanceClient:
                     return
                 port = parts.port or (443 if parts.scheme == "https" else 80)
                 target = f"{host}:{port}"
-                # Any proxy for this scheme (environment, or macOS system settings,
-                # which httpx 0.x also reads): skip the probe. NO_PROXY is ignored
-                # on purpose: urllib and httpx read its entries differently, and
-                # urllib's macOS exception check can block on DNS. Skipping only
-                # falls back to the behaviour without the probe.
-                proxies = urllib.request.getproxies()
-                if proxies.get(parts.scheme) or proxies.get("all"):
+                if not await self._http_routes_direct(parts.scheme):
                     return
                 # Happy Eyeballs, as httpx's own connector does: a first address that
                 # drops packets must not time the probe out before the next is tried.
@@ -370,6 +365,30 @@ class GovernanceClient:
             await writer.wait_closed()
         except OSError:
             pass
+
+    async def _http_routes_direct(self, scheme: str) -> bool:
+        """Whether httpx would connect to ``mcp_url`` directly rather than via a proxy.
+
+        Asks the HTTP library in use, so proxy and NO_PROXY handling (environment,
+        and macOS system proxies under httpx 0.x) match the real connection
+        exactly; urllib reads NO_PROXY entries differently. The answer is cached
+        per client. Without that routing hook, any configured proxy for the
+        scheme counts as "not direct", which only skips the probe.
+        """
+        if self._routes_direct is not None:
+            return self._routes_direct
+        try:
+            probe_client = _httpx.AsyncClient(http2=False)
+            try:
+                transport = probe_client._transport_for_url(_httpx.URL(self.mcp_url))
+                direct = transport is probe_client._transport
+            finally:
+                await probe_client.aclose()
+        except Exception:  # noqa: BLE001 - routing hook missing or proxy deps absent
+            proxies = urllib.request.getproxies()
+            direct = not (proxies.get(scheme) or proxies.get("all"))
+        self._routes_direct = direct
+        return direct
 
     async def _discover_tools(self) -> None:
         """Cache the transport catalog so omitted tools use its gateway.

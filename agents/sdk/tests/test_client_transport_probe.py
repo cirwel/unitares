@@ -105,36 +105,50 @@ async def test_probe_skipped_when_an_http_proxy_applies(real_probe, clean_proxie
 
 @pytest.mark.asyncio
 async def test_probe_skipped_when_only_all_proxy_is_set(real_probe, clean_proxies):
-    clean_proxies.setenv("ALL_PROXY", "socks5://proxy.invalid:1080")
+    clean_proxies.setenv("ALL_PROXY", "http://proxy.invalid:3128")
     c = GovernanceClient(mcp_url="http://governance.example:8767/mcp/", uds_path="")
     await c._probe_transport()  # httpx would use ALL_PROXY, so no direct probe
 
 
 @pytest.mark.asyncio
-async def test_probe_skipped_when_only_a_system_proxy_applies(real_probe, clean_proxies):
-    """httpx 0.x also reads macOS system proxies, which urllib.request.getproxies() reports."""
-    import urllib.request
-
-    clean_proxies.setattr(urllib.request, "getproxies", lambda: {"http": "http://sys.invalid:3128"})
-
-    def must_not_be_called(host):
-        raise AssertionError("exception lists can block on DNS; never consult them")
-
-    clean_proxies.setattr(urllib.request, "proxy_bypass", must_not_be_called)
-    clean_proxies.setattr(urllib.request, "proxy_bypass_environment", must_not_be_called)
-    c = GovernanceClient(mcp_url="http://governance.example:8767/mcp/", uds_path="")
-    await c._probe_transport()
+@pytest.mark.parametrize("no_proxy", ["*", "127.0.0.1", "127.0.0.1:{port}"])
+async def test_probe_runs_when_httpx_would_bypass_the_proxy(real_probe, clean_proxies, no_proxy):
+    """NO_PROXY as httpx reads it: a bypassed host is connected directly, so it is probed
+    and a refused connection stays retryable."""
+    port = _closed_port()
+    clean_proxies.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
+    clean_proxies.setenv("NO_PROXY", no_proxy.format(port=port))
+    c = GovernanceClient(mcp_url=f"http://127.0.0.1:{port}/mcp/", uds_path="")
+    with pytest.raises(ConnectionError, match="not reachable"):
+        await c._probe_transport()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("no_proxy", ["governance.example", ".example", "*"])
-async def test_probe_skipped_under_a_proxy_whatever_no_proxy_says(real_probe, clean_proxies, no_proxy):
-    """urllib and httpx read NO_PROXY entries differently (a leading dot, for one),
-    so the probe never second-guesses routing: any proxy means no direct probe."""
+async def test_leading_dot_no_proxy_follows_httpx_not_urllib(real_probe, clean_proxies):
+    """httpx matches '.example.com' against subdomains only, so the bare domain is
+    proxied and must not be probed directly (urllib would say it is bypassed)."""
     clean_proxies.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
-    clean_proxies.setenv("NO_PROXY", no_proxy)
+    clean_proxies.setenv("NO_PROXY", ".example.com")
+    c = GovernanceClient(mcp_url="http://example.com:8767/mcp/", uds_path="")
+    assert await c._http_routes_direct("http") is False
+
+
+@pytest.mark.asyncio
+async def test_without_the_routing_hook_any_proxy_skips_the_probe(real_probe, clean_proxies):
+    """If the HTTP library cannot say how it routes, fall back to the safe direction."""
+    import urllib.request
+
+    from unitares_sdk import client as client_mod
+
+    class _NoHook:
+        def __init__(self, *a, **k):
+            pass
+
+    clean_proxies.setattr(client_mod._httpx, "AsyncClient", _NoHook)
+    clean_proxies.setattr(urllib.request, "getproxies", lambda: {"http": "http://sys.invalid:3128"})
     c = GovernanceClient(mcp_url="http://governance.example:8767/mcp/", uds_path="")
-    await c._probe_transport()  # would fail to resolve if it probed directly
+    assert await c._http_routes_direct("http") is False
+    await c._probe_transport()
 
 
 @pytest.mark.asyncio
