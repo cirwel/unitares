@@ -7,6 +7,7 @@ from src.outcome_corroboration import (
     enrich_detail_with_corroboration,
     tool_observation_triggers,
 )
+from src.outcome_corroboration import _mentions
 
 
 def test_agent_reported_task_completed_summary_only_is_claim_only():
@@ -731,3 +732,18 @@ def test_verified_fields_follow_whole_word_markers(source, verified):
         ceiling=NO_CEILING,
     )
     assert ("commit" in result.verified_fields) is verified
+
+
+@pytest.mark.parametrize("source, markers, expected", [
+    ("GIT", ["git"], True),          # case-insensitive
+    ("Xgit", ["git"], False),        # an uppercase letter is not a boundary
+    ("HIgh", ["gh"], False),
+    ("CI", ["ci"], True),
+    ("-", [""], False),              # an empty marker matches nothing
+    ("c\u00edrculo", ["ci"], False),     # precomposed accent
+    ("ci\u0301rculo", ["ci"], False),    # the same word with a combining accent
+    ("ci\u0301", ["ci"], False),         # composes to "c\u00ed" under NFC
+    ("ci\u0332x", ["ci"], False),        # no precomposed form: the mark joins the word
+])
+def test_mentions_directly(source, markers, expected):
+    assert _mentions(source, markers) is expected

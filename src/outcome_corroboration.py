@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
@@ -236,14 +237,27 @@ def _mentions(source: str, markers: Iterable[str]) -> bool:
     "github_actions", "build_ci_job", "ci/cd" and "post_tool_use hook" still
     match. Matching is case-insensitive whether or not the caller lowercased.
 
+    Source text is NFC-normalized first, so "círculo" typed with a combining
+    accent reads like the precomposed spelling, and a combining mark left
+    beside a match counts as part of the word.
+
     What it cannot see: a marker that is itself a whole word inside a label
-    meaning the opposite ("non_ci_check", "fake_gh_token") still matches,
-    and a suffixed label ("pytest3", "githubactions") no longer does.
+    meaning the opposite ("non_ci_check", "fake_gh_token") still matches, a
+    suffixed label ("pytest3", "githubactions") no longer does, and an
+    operator marker that begins or ends with punctuation ("_foo") does not
+    match inside "bar_foo", because the letter before it is adjacent.
     """
-    frozen = frozenset(m for m in markers if m)
+    frozen = frozenset(unicodedata.normalize("NFC", m) for m in markers if m)
     if not source or not frozen:
         return False
-    return _marker_pattern(frozen).search(source) is not None
+    text = unicodedata.normalize("NFC", source)
+    for match in _marker_pattern(frozen).finditer(text):
+        before = text[match.start() - 1] if match.start() else ""
+        after = text[match.end()] if match.end() < len(text) else ""
+        if any(ch and unicodedata.category(ch).startswith("M") for ch in (before, after)):
+            continue
+        return True
+    return False
 
 
 @dataclass(frozen=True)
