@@ -7,8 +7,7 @@
 
 ### Accountability infrastructure for long-running AI agents.
 
-**Shared memory, advisory edit leases, and structured review across agent runtimes.**
-A self-hosted record that Claude Code, Codex, Hermes, and any other MCP or HTTP client can write to and read back.
+**A shared record, advisory edit leases, and lasting review notes for your AI coding agents, so each session can see what the others found and are working on.**
 
 [![Tests](https://github.com/cirwel/unitares/actions/workflows/tests.yml/badge.svg)](https://github.com/cirwel/unitares/actions/workflows/tests.yml)
 [![Python](https://img.shields.io/badge/python-3.14+-5C544A?style=flat-square&labelColor=1A1612)](https://www.python.org/downloads/)
@@ -17,118 +16,82 @@ A self-hosted record that Claude Code, Codex, Hermes, and any other MCP or HTTP 
 
 </div>
 
-Run Claude Code, Codex, and Hermes on the same codebase and each one sees only its own conversation and its own private memory. The result is familiar:
+## The problem
+
+AI coding agents such as Claude Code, Codex, Gemini CLI, and Hermes each keep their own conversation and their own private memory. When you run more than one, or the same one across many sessions:
 
 - Two sessions edit the same file at once.
-- A later session chases a diagnosis that another tool already ruled out.
-- A reviewer's conditions stay in a chat transcript the next runtime never reads.
+- A new session chases a bug that an earlier one already ruled out.
+- A reviewer's objection stays in an old chat that the next session never reads.
 
-Git, scratchpads, and markdown notes carry code and static context. They cannot lease a file across concurrent terminals, link a superseded diagnosis to its replacement, or keep a review objection open across restarts. UNITARES is the self-hosted, operator-owned record and lease layer that sits beside them. Agents write findings, reviews, and test outcomes to it, and the next session, in any tool, reads them back.
+## What UNITARES does
 
-The server includes a live web dashboard. Companion integrations connect Claude Code, Codex, and Hermes Agent, and add advisory per-file edit leases for Claude Code and Codex.
+UNITARES is a server you run yourself. Your agents write to it and read from it, whichever tool or model they use.
 
-**[Walk through a recorded incident →](https://cirwel.github.io/unitares/demo.html)** · [Read the evidence](docs/EVIDENCE_AND_LIMITS.md) · [Install](#install)
+- **Claims and evidence.** Agents save what they found and the evidence for it. When a finding turns out wrong, it links forward to its correction, so later sessions find the right one.
+- **Edit leases.** Before editing a file, a cooperating agent can check whether another session has claimed it.
+- **Governed review.** Objections and open conditions stay attached to the work across restarts.
+- **Outcome grounding.** Test, build, and task results are recorded against the work they belong to.
+- **Identity and lineage.** Each write is tied to the agent process that made it, and a successor can say whose work it continues.
+- **Reconstruction.** A new session can look up what earlier sessions found, what is still open, and how things turned out.
+
+It speaks MCP, the standard way AI tools connect to outside services, and plain HTTP.
+
+**[See it in a recorded example →](https://cirwel.github.io/unitares/demo.html)** (no install needed)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dashboard-preview-dark.png">
-  <img src="docs/assets/dashboard-preview-light.png" alt="UNITARES operator dashboard showing active agents, check-ins, reviews, discoveries, and system health (synthetic example data)">
+  <img src="docs/assets/dashboard-preview-light.png" alt="UNITARES dashboard showing active agents, check-ins, reviews, findings, and system health (synthetic example data)">
 </picture>
-
-*Operator dashboard (`http://localhost:8767/dashboard`), rendered from synthetic example data. [Browse a recorded multi-agent incident without installing →](https://cirwel.github.io/unitares/demo.html)*
-
-## What it provides
-
-| Without a shared record | What UNITARES keeps |
-|---|---|
-| **Parallel sessions edit the same file** | **Advisory edit leases.** The coordination lease plane tracks claimed surfaces. The companion plugin adds temporary per-file leases that cooperating Claude Code and Codex sessions check before editing. |
-| **Another tool repeats a disproved diagnosis** | **Claims and evidence.** `store_finding` and `search_shared_memory` keep sourced findings outside any one context window. Superseding an entry links the old claim forward to its replacement, for example "flaky retry test" to "clock-skew bug". |
-| **Review caveats vanish across restarts** | **Governed review** and **Outcome grounding.** `request_review` and `record_result` keep reviewer objections, open conditions, and recorded test, build, or task outcomes attached and queryable across sessions. |
-| **A handoff starts cold** | **Identity and lineage** and **Reconstruction.** Writes bind to the process that made them, and a successor can declare explicit lineage. A new session can search or export prior findings, open conditions, and outcomes. Searching needs no identity. |
-
-The [two-process walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows captured MCP requests and responses end to end.
 
 ## Install
 
-### Try it in one process
+**Quick trial, one process, no database** (needs Python 3.14 or newer): clone the repository, then run `pip install . && unitares-trial`. The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows what agents send and get back.
 
-Needs Python 3.14+. No Docker, PostgreSQL, or Redis.
-
-From a checkout, run `pip install . && unitares-trial` (or `python src/mcp_server_std.py --trial`). This starts a zero-dependency SQLite [trial server](src/trial_mcp.py). Data lives in `~/.local/share/unitares/trial.sqlite3`, and `--db PATH` overrides that. `unitares-trial export-bundle <dir>` exports findings as a portable `unitares.shared-memory.bundle`.
-
-### Run the full stack
-
-Needs Git, `curl`, and Docker Compose. One command starts the latest published release: the server, PostgreSQL with AGE and pgvector, Redis, and the coordination plane.
+**Full server with Docker** (needs Git, `curl`, and Docker Compose):
 
 ```bash
 v=$(curl -fsSL https://raw.githubusercontent.com/cirwel/unitares/master/PUBLISHED_VERSION) && git clone --branch "v$v" --depth 1 https://github.com/cirwel/unitares.git && cd unitares && docker compose up -d --wait
 ```
 
-Point MCP clients at `http://localhost:8767/mcp/` and open the dashboard at `http://localhost:8767/dashboard`. The [Docker quickstart](docs/manual/02-install.md#21-docker-quickstart) has the details.
+Then point your agent at `http://localhost:8767/mcp/` and open the dashboard at `http://localhost:8767/dashboard`. Homebrew, smaller or larger setups, custom ports, and updates are in the [install guide](docs/manual/02-install.md).
 
-Other ways to install and run it:
+To switch to another checkout later, run `docker compose down` without `-v` so your data stays, or use the [managed launcher](docs/manual/02-install.md#managed-checkout-alternative), `scripts/install/launch.sh`.
 
-- **macOS on Apple Silicon:** the [Homebrew preview](https://github.com/cirwel/homebrew-unitares#install) ([first-time setup](https://github.com/cirwel/homebrew-unitares#first-time-setup) · [upgrades](https://github.com/cirwel/homebrew-unitares#upgrades-and-recovery)). Docker and Homebrew keep separate data; see [installation choices](docs/install/CHOOSING_INSTALLATION.md).
-- **A larger or smaller stack:** [`docker-compose.full.yml`](docs/manual/02-install.md#24-quickstart-defaults-and-a-full-setup) or the [core profile](docs/manual/02-install.md#a-smaller-stack-the-core-profile).
-- **Custom ports:** clone first, then set `GOVERNANCE_HOST_PORT` or `LEASE_PLANE_HOST_PORT` in `.env` before `docker compose up`.
-- **Switching checkouts:** run `docker compose down` without `-v`, or use the [managed launcher](docs/manual/02-install.md#managed-checkout-alternative), `scripts/install/launch.sh`.
-- **Updating:** `./scripts/unitares update` ([updating](docs/manual/02-install.md#updating)).
+## Connect your agent
 
-### Connect your agents
+| You use | Start here |
+|---|---|
+| Claude Code, Codex, or ChatGPT | [`unitares-governance-plugin`](https://github.com/cirwel/unitares-governance-plugin) sets up the connection and skills, and adds advisory per-file edit leases for Claude Code and Codex |
+| Hermes Agent or an OpenAI-compatible client | [`unitares-host-adapter`](https://github.com/cirwel/unitares-host-adapter) |
+| Any other MCP client | [MCP setup](docs/integration/MCP_CLIENTS.md) |
+| Your own Python agent | [Python SDK](agents/sdk/README.md) (`pip install unitares-sdk`) |
 
-[Integrating agents](docs/manual/04-integrating-agents.md) covers every client. Agents themselves can read the [lifecycle skill](skills/governance-lifecycle/SKILL.md).
+Agents can read the [lifecycle skill](skills/governance-lifecycle/SKILL.md) to learn how to use it. No paid model API is required.
 
-- **Claude Code, Codex, and ChatGPT:** [`unitares-governance-plugin`](https://github.com/cirwel/unitares-governance-plugin) wires MCP, skills, lifecycle hooks, and per-file edit leases for Claude Code and Codex. It also builds a hook-free portable skill package for [ChatGPT](https://github.com/cirwel/unitares-governance-plugin/blob/master/docs/chatgpt.md).
-- **Hermes Agent and OpenAI-compatible clients:** [`unitares-host-adapter`](https://github.com/cirwel/unitares-host-adapter).
-- **Other MCP clients and hosted connectors:** [Streamable HTTP MCP](docs/integration/MCP_CLIENTS.md). Use `npx mcp-remote` for stdio-only clients, and Bearer or OAuth on a dedicated listener for hosted connectors such as Claude.ai and ChatGPT.
-- **Python agents:** the [Python SDK](agents/sdk/README.md) (`pip install unitares-sdk`) or [`unitares-resident`](https://github.com/cirwel/unitares-resident).
-- **Optional server-side models:** the core record runs without model APIs or keys. Run `./scripts/unitares model` to connect a local OpenAI-compatible server (Ollama, vLLM, LM Studio, or llama.cpp) for `consult` ([choose a model](docs/manual/02-install.md#choose-a-model-optional)), or enable the [agent orchestrator](docs/manual/02-install.md#24-quickstart-defaults-and-a-full-setup) for cross-family CLI review.
+## Good to know
 
-## Who it is for
-
-Developers and teams running long-lived AI agents across sessions, repositories, and vendors.
-
-UNITARES is designed with agents as its users: they write to the record, and it gives its conclusions back to them. Operators deploy it on infrastructure they control and hold its authority. The operator is whoever administers a deployment, one person or a team holding its operator credentials, so "single-operator" means one administrative root, not one user.
-
-It works alongside Git, issue trackers, handoff notes, evals, and guardrails. Each agent keeps its own loop and model, while UNITARES ties their identities, claims, reviews, and outcomes into one queryable record. See the [scope and threat model](docs/SCOPE_AND_THREAT_MODEL.md).
+- **You own it.** UNITARES runs on your machine or server and keeps an operator-owned record. The operator is whoever administers a deployment, one person or a team holding its operator credentials, so "single-operator" means one administrative root, not one user.
+- **It complements your tools.** It works alongside Git, issue trackers, handoff notes, evals, and guardrails.
+- **Advisory by default.** UNITARES records and recommends. Your agents keep their own models, tools, and loops.
+- **Early project.** It is under active development by an independent researcher. Expect rough edges, and please [open an issue](https://github.com/cirwel/unitares/issues) when something is unclear.
 
 ## How it fits together
 
-UNITARES is self-hosted. Its single-operator federation kernel connects independent runtimes to one
-operator-controlled server over MCP or HTTP, where they share a durable record
-while keeping their own models, tools, and loops. They interoperate with each
-other over their own transports or A2A; UNITARES is the record behind them, not
-the transport between them.
+UNITARES is self-hosted. Its single-operator federation kernel connects independent runtimes to one operator-controlled server over MCP or HTTP, where they share a durable record while keeping their own models, tools, and loops. They interoperate with each other over their own transports or A2A; UNITARES is the record behind them, not the transport between them.
 
-The record is more than an activity log. Claims and evidence, reviews, and outcomes stay bound to the process that recorded them, and a superseded claim links forward to its replacement.
+The record holds claims and evidence, review, outcomes, and reconstruction for later sessions, each bound to the process that recorded it.
 
-Two instruments work on that record:
+When an agent checks in at a milestone, an instrument called EISV summarizes its recent behavior and returns feedback and a policy recommendation, advisory by default with opt-in hold enforcement ([computation contract](docs/EISV_COMPUTATION.md#role-runtime-and-evidence)). The project calls this **Digital proprioception**: it gives an agent runtime [proprioception](docs/ontology/eisv-proprioception-contract.md), a reading of its own state. Storage is PostgreSQL and Redis.
 
-- **EISV** runs on each successful fresh check-in, whether that comes from an
-  agent-authored `sync_state` milestone call or a host lifecycle hook. Search,
-  findings, reviews, and edit leases do not run it. It summarizes
-  behavioral observations over time and returns state feedback and a policy
-  recommendation ([computation contract](docs/EISV_COMPUTATION.md#role-runtime-and-evidence)).
-  The project calls this **Digital proprioception**: it gives an agent
-  runtime [proprioception](docs/ontology/eisv-proprioception-contract.md), a
-  reading of its own state. The recommendation is kept in the record and is
-  advisory by default (`observe`), with opt-in hold enforcement.
-- **Dialectic review** records thesis, challenge, and resolution on the work.
-  When a model endpoint or orchestrator is configured, **`consult`** queries an
-  independent model.
+## Learn more
 
-Storage is PostgreSQL (with Apache AGE for supersession graph edges and pgvector for embeddings) and Redis. No external model API is required. The server enforces identity, authorization, archive, and coordination boundaries.
-
-Empirical evaluations, operational measurements, and scope live in [Evidence and limits](docs/EVIDENCE_AND_LIMITS.md) and the [Reviewer Guide](docs/REVIEWER_GUIDE.md).
-
-## Start here
-
-| Goal | Guide |
+| Goal | Read |
 |---|---|
-| Try it | [Install](#install), then the [two-process walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) |
-| Connect an agent or application | [MCP integration](docs/integration/MCP_CLIENTS.md) · [Python SDK](agents/sdk/README.md) |
-| Operate a deployment | [Operator manual](docs/manual/README.md) |
-| Understand the product and architecture | [Product definition](docs/PRODUCT_DEFINITION.md) · [Architecture](docs/UNIFIED_ARCHITECTURE.md) |
-| Read the research | [Evidence and limits](docs/EVIDENCE_AND_LIMITS.md) · [Paper](https://doi.org/10.5281/zenodo.19647159) · [Public dataset](https://huggingface.co/datasets/hikewa/unitares-eisv-trajectories) |
+| Understand the product | [Product definition](docs/PRODUCT_DEFINITION.md) · [Architecture](docs/UNIFIED_ARCHITECTURE.md) · [Scope and threat model](docs/SCOPE_AND_THREAT_MODEL.md) |
+| Run a deployment | [Operator manual](docs/manual/README.md) |
+| See it without installing | [Recorded example](https://cirwel.github.io/unitares/demo.html) |
+| Check the evidence | [Evidence and limits](docs/EVIDENCE_AND_LIMITS.md) · [Reviewer Guide](docs/REVIEWER_GUIDE.md) · [Paper](https://doi.org/10.5281/zenodo.19647159) · [Public dataset](https://huggingface.co/datasets/hikewa/unitares-eisv-trajectories) |
 | Contribute | [Contributing](.github/CONTRIBUTING.md) · [Development guide](AGENTS.md) |
 | Everything else | [Documentation index](docs/README.md) |
 
