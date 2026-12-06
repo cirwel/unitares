@@ -3934,7 +3934,7 @@ def cmd_review(args) -> int:
                     req_fam = provider_family(reviewer)
                     req_sens = (sensitive_paths(changed, base_policy_paths(args.base))
                                 if changed is not None else ["(changed paths unreadable)"])
-                    req_auth = pr_authors_or_unknown(repo, pr)
+                    req_auth = pr_authors_or_unknown(repo, pr, bool(req_sens))
                     if not req_sens and not req_auth:
                         branch_fam = branch_author_family(branch)
                         if branch_fam:
@@ -5321,34 +5321,35 @@ def commit_author_families(base: str, head: str) -> set[str]:
     return families
 
 
-def pr_authors_or_unknown(repo: str, pr: int) -> set[str]:
-    """Read authorship at GitHub's current base and head, fetching missing objects."""
+def pr_authors_or_unknown(repo: str, pr: int, require_complete: bool = True) -> set[str]:
+    """Return verified authors for sensitive checks, or known exclusions for ordinary review."""
+    opening = set()
     try:
         info = gh_json("api", f"repos/{repo}/pulls/{pr}")
-        base, head = info["base"]["sha"], info["head"]["sha"]
-        try:
-            git("rev-list", "--no-walk", f"{base}^{{commit}}", f"{head}^{{commit}}", "--")
-        except SystemExit:
-            git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", base, head)
-        return pr_author_families(info, commit_author_families(base, head))
-    except (SystemExit, Exception):  # noqa: BLE001 - unreadable means unknown
+        opening = pr_author_families(info)
+        base, head = info["base"]["ref"], info["head"]["sha"]
+        # CI uses the live target branch. The base SHA on the PR can predate
+        # commits that the target has since absorbed from the PR.
+        git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin",
+            f"+refs/heads/{base}:refs/remotes/origin/{base}", head)
+        commits = commit_author_families(f"origin/{base}", head)
+    except (SystemExit, Exception):  # noqa: BLE001 - partial evidence cannot certify independence
         print(f"[review] PR #{pr}: could not verify author families from current PR metadata or commits.",
               file=sys.stderr)
+        return set() if require_complete else opening
+    if require_complete and not opening:
         return set()
+    return opening | commits
 
 
-def pr_author_families(pr: dict, commit_families: set[str] | None = None) -> set[str]:
-    """The known PR authors and any additional families named by its commits.
-
-    A PR signature or its branch fallback identifies the opening author.
-    Commit attribution only adds exclusions. A co-author marker alone cannot
-    establish the opening author's family for a sensitive review."""
+def pr_author_families(pr: dict) -> set[str]:
+    """Opening authorship from PR signatures or, when unclassified, the branch prefix."""
     families = signature_author_families(pr.get("body") or "")
     if not families:
         branch = pr.get("headRefName") or (pr.get("head") or {}).get("ref") or ""
         if family := branch_author_family(branch):
             families.add(family)
-    return families | (commit_families or set()) if families else set()
+    return families
 
 
 def _skips_author_family(provider: str, authored_by: set[str]) -> bool:
@@ -5386,15 +5387,16 @@ def cmd_sweep(args) -> int:
             f"+refs/pull/{n}/head:refs/review-gate/pr-{n}")
         if git("rev-parse", f"refs/review-gate/pr-{n}").strip() != head:
             continue  # pushed since the listing; next run
+        opening = pr_author_families(p)
         try:
-            authored_by = pr_author_families(p, commit_author_families(f"origin/{base}", head))
+            authored_by = opening | commit_author_families(f"origin/{base}", head)
         except SystemExit:
             paths = changed_paths(f"origin/{base}", head)
             if paths is None or sensitive_paths(paths, base_policy_paths(f"origin/{base}")):
                 print(f"[sweep] PR #{n}: commit provenance unavailable; skipping sensitive review")
                 continue
             print(f"[sweep] PR #{n}: commit provenance unavailable; using PR authorship for ordinary review")
-            authored_by = pr_author_families(p)
+            authored_by = opening
         key = diff_key(f"origin/{base}", head)
         # The same records CI decides with, so the sweep does not re-review a
         # PR whose review carried across a base merge.
@@ -5418,7 +5420,7 @@ def cmd_sweep(args) -> int:
             if sensitive:
                 native = read_native(repo, n, key, head, comments)
                 families = passing_families(comments, key, native.records)
-                if not authored_by:
+                if not opening:
                     print(f"[sweep] PR #{n}: authorship unknown on sensitive path; "
                           "skipping second-family dispatch until PR provenance identifies authors")
                 elif len(independent := independent_families(families, authored_by)) < 2:
@@ -5621,9 +5623,9 @@ def cmd_ci(args) -> int:
                  else ["(changed paths unreadable)"])
     families = passing_families(comments, key, snapshot.records)
     authors = set()
-    if sensitive:
+    if sensitive and (opening := pr_author_families(info)):
         try:
-            authors = pr_author_families(info, commit_author_families(f"origin/{base_ref}", head))
+            authors = opening | commit_author_families(f"origin/{base_ref}", head)
         except SystemExit:
             print(f"::warning::PR #{pr}: commit provenance unavailable; independent review cannot be verified.")
     held = second_family_check(conclusion, desc, sensitive, families, authors)
