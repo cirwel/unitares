@@ -186,6 +186,11 @@ async def test_uds_transport_also_carries_the_bearer(monkeypatch, tmp_path):
 
     monkeypatch.setattr(client_mod._httpx, "AsyncClient", _FakeAsyncClient)
     monkeypatch.setattr(client_mod._httpx, "AsyncHTTPTransport", _FakeTransport)
+
+    async def _no_probe(self):  # no socket exists; this test checks header plumbing only
+        return None
+
+    monkeypatch.setattr(GovernanceClient, "_probe_transport", _no_probe)
     gc = GovernanceClient(uds_path=str(tmp_path / "sock"))
     try:
         await gc.connect()

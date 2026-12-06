@@ -8,8 +8,10 @@ import anyio
 import json
 import logging
 import os
+import urllib.request
 import warnings
 from typing import Any
+from urllib.parse import urlsplit
 
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
@@ -269,6 +271,7 @@ class GovernanceClient:
         # client is the type this mcp's transport calls .sse() on — httpx2
         # carries uds= on AsyncHTTPTransport just as httpx 0.x does, so the
         # UDS boundary is unchanged by the move.
+        await self._probe_transport()
         auth_headers = (
             {"Authorization": f"Bearer {self.bearer_token}"}
             if self.bearer_token
@@ -308,6 +311,48 @@ class GovernanceClient:
         with anyio.fail_after(self.connect_timeout):
             await self._session.initialize()
             await self._discover_tools()
+
+    async def _probe_transport(self) -> None:
+        """Open and close one plain connection to the server before the MCP handshake.
+
+        Under mcp 2.x a refused connection (no listener, or a missing UDS
+        socket file) does not surface as ``httpx.ConnectError``: the
+        transport's task group cancels the pending ``initialize()``, so
+        connect() sees a ``CancelledError`` within milliseconds and, reading it
+        as caller cancellation, never retries. Seen 2026-12-05 when a daily
+        job started at login before the governance socket was up. The probe
+        turns "nothing is listening" into a ``ConnectionError``, which
+        connect() retries. It checks reachability only and sends no request.
+        Skipped when an HTTP proxy applies to the URL, because httpx would
+        reach the server through the proxy, not directly.
+        """
+        try:
+            if self.uds_path:
+                target = self.uds_path
+                _, writer = await asyncio.wait_for(
+                    asyncio.open_unix_connection(self.uds_path), self.connect_timeout,
+                )
+            else:
+                parts = urlsplit(self.mcp_url)
+                host = parts.hostname
+                if not host or parts.scheme not in ("http", "https"):
+                    return
+                # Environment only, as httpx's trust_env reads it (not macOS system proxies).
+                proxies = urllib.request.getproxies_environment()
+                if proxies.get(parts.scheme) and not urllib.request.proxy_bypass_environment(host):
+                    return
+                port = parts.port or (443 if parts.scheme == "https" else 80)
+                target = f"{host}:{port}"
+                _, writer = await asyncio.wait_for(
+                    asyncio.open_connection(host, port), self.connect_timeout,
+                )
+        except OSError as e:
+            raise ConnectionError(f"governance server not reachable at {target}: {e}") from e
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except OSError:
+            pass
 
     async def _discover_tools(self) -> None:
         """Cache the transport catalog so omitted tools use its gateway.
