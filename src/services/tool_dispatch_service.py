@@ -75,6 +75,13 @@ async def run_tool_dispatch_pipeline(
     if resolve_tool_alias(name)[0] not in TOOL_HANDLERS:
         return tool_not_found_error(name, list(TOOL_HANDLERS.keys()))
 
+    try:
+        from src.checkin_experiment import warm_experiment_ledger_async
+
+        await warm_experiment_ledger_async()
+    except Exception:
+        pass
+
     for step in pre_steps:
         result = await step(name, arguments, ctx)
         if isinstance(result, list):
@@ -107,56 +114,69 @@ async def run_tool_dispatch_pipeline(
         name, arguments, ctx = result
 
     try:
-        result = await handler(arguments)
-        if ctx.normalized_parameters:
-            result = _disclose_normalized_parameters(result, ctx.normalized_parameters)
-        if result:
-            if isinstance(result, (list, tuple)) and len(result) > 0:
-                if hasattr(result[0], "text") and "Handler not yet extracted" in result[0].text:
-                    return None
-            elif hasattr(result, "text"):
-                if "Handler not yet extracted" in result.text:
-                    return None
+        from contextlib import nullcontext
+        from src.checkin_experiment import (
+            checkin_dispatch_observation_scope,
+            flush_scoped_checkin_observation,
+        )
 
-        if ctx._transport_key:
-            try:
-                from src.mcp_handlers.context import (
-                    get_context_agent_id,
-                    get_session_resolution_source,
-                )
-                current_agent = get_context_agent_id()
-                if current_agent and current_agent != ctx.bound_agent_id:
-                    # S3: read whichever proof source the handler established
-                    # for the rebound identity (the handler will have called
-                    # set_session_resolution_source as part of its mint/bind).
-                    # Strip any prior `sticky_cache:` envelope so the new
-                    # binding records the underlying proof, not the cache-hit
-                    # marker that brought us into this request.
-                    _rebind_original = get_session_resolution_source() or "unknown"
-                    if _rebind_original.startswith("sticky_cache:"):
-                        _rebind_original = _rebind_original[len("sticky_cache:"):]
-                    update_transport_binding(
-                        ctx._transport_key,
-                        current_agent,
-                        ctx.session_key or "",
-                        f"post_handler:{name}",
-                        original_session_source=_rebind_original,
+        obs_ctx = (
+            checkin_dispatch_observation_scope(ctx.original_name or name)
+            if name == "process_agent_update"
+            else nullcontext(None)
+        )
+        with obs_ctx as checkin_scope:
+            result = await handler(arguments)
+            if ctx.normalized_parameters:
+                result = _disclose_normalized_parameters(result, ctx.normalized_parameters)
+            if result:
+                if isinstance(result, (list, tuple)) and len(result) > 0:
+                    if hasattr(result[0], "text") and "Handler not yet extracted" in result[0].text:
+                        return None
+                elif hasattr(result, "text"):
+                    if "Handler not yet extracted" in result.text:
+                        return None
+
+            if ctx._transport_key:
+                try:
+                    from src.mcp_handlers.context import (
+                        get_context_agent_id,
+                        get_session_resolution_source,
                     )
-            except Exception:
-                pass
+                    current_agent = get_context_agent_id()
+                    if current_agent and current_agent != ctx.bound_agent_id:
+                        # S3: read whichever proof source the handler established
+                        # for the rebound identity (the handler will have called
+                        # set_session_resolution_source as part of its mint/bind).
+                        # Strip any prior `sticky_cache:` envelope so the new
+                        # binding records the underlying proof, not the cache-hit
+                        # marker that brought us into this request.
+                        _rebind_original = get_session_resolution_source() or "unknown"
+                        if _rebind_original.startswith("sticky_cache:"):
+                            _rebind_original = _rebind_original[len("sticky_cache:"):]
+                        update_transport_binding(
+                            ctx._transport_key,
+                            current_agent,
+                            ctx.session_key or "",
+                            f"post_handler:{name}",
+                            original_session_source=_rebind_original,
+                        )
+                except Exception:
+                    pass
 
-        for exec_step in post_execution_steps:
-            try:
-                result = await exec_step(name, arguments, ctx, result)
-            except Exception:
-                logger.warning(
-                    "post-execution step %s failed for tool %r - response returned unmodified",
-                    getattr(exec_step, "__name__", exec_step),
-                    name,
-                    exc_info=True,
-                )
+            for exec_step in post_execution_steps:
+                try:
+                    result = await exec_step(name, arguments, ctx, result)
+                except Exception:
+                    logger.warning(
+                        "post-execution step %s failed for tool %r - response returned unmodified",
+                        getattr(exec_step, "__name__", exec_step),
+                        name,
+                        exc_info=True,
+                    )
 
-        return result
+            flush_scoped_checkin_observation(checkin_scope, result)
+            return result
     finally:
         if ctx.context_token is not None:
             reset_session_context(ctx.context_token)
