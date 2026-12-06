@@ -44,17 +44,15 @@ async def test_missing_uds_socket_raises_retryable_connection_error(real_probe, 
         await c._probe_transport()
 
 
-_PROXY_VARS = ["http_proxy", "https_proxy", "all_proxy", "no_proxy"]
-
-
 @pytest.fixture
 def clean_proxies(monkeypatch):
     """No inherited proxy settings, upper or lower case, and no macOS system proxies."""
     import urllib.request
 
-    for var in _PROXY_VARS:
-        monkeypatch.delenv(var, raising=False)
-        monkeypatch.delenv(var.upper(), raising=False)
+    # urllib reads every *_proxy variable (ftp_proxy too), in either case.
+    for var in list(os.environ):
+        if var.lower().endswith("_proxy"):
+            monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(urllib.request, "getproxies", urllib.request.getproxies_environment)
     return monkeypatch
 
