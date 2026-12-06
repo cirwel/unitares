@@ -1,0 +1,1 @@
+Add live-session check-in wording variant (`control` vs `record_not_grade_wording`) with fixed `sync_state.receipt.v1` replies and honest `wording_delivered` exposure attribution across `tools/list`, `GET /v1/tools`, `list_tools(lite=false)`, and `describe_tool` (#3460 step 3).
