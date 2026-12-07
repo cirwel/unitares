@@ -885,6 +885,8 @@ held at its observed fleet level (0.12), measurement only.
 *Amended 2026-10-15.* "Do not change S before the 2026-12-01 read" is superseded
 by the [stop-rule amendment of 2026-10-15](../proposals/registered/eisv-outcome-grounding-stop-rule-v0.md#amendment-2026-10-15-data-boundary-at-the-first-instrument-change): a live-path change no longer waits for the read. It may land once its PR records `instrument_change_at` in `REGISTERED_READ_MANIFEST`, and the read then admits only outcomes before that instant.
 
+*Registered follow-up, approved 2026-12-07.* Both reconstructed RK1 arms retained all 200 paired seeds, with one clipped complexity input per arm and zero excluded reports. With regime switching enabled, all eleven positive controls missed the recovery deadline and the outer retest bounds were −0.08854 to +0.07882 S units against an allowance of ±0.020. With regime instability held at 0.12, all five registered criteria passed and the outer bounds were −0.01250 to +0.01282. The operator approved the arm verdicts for these synthetic estimator interventions. [Signed result and criterion measurements](../evaluations/eisv-s-faithfulness/result-v1.md)
+
 **47. "E is externally referenced: decision outcomes, tool errors and outcome
 success are world facts"** (contract *The split*, E row) → **IMPLEMENTATION
 MISMATCH**, with a dated **DEPLOYMENT SNAPSHOT** of its size. `decision_history`
