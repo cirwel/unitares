@@ -276,7 +276,7 @@ DEPENDENCIES:
 - Workflow: 1. Call process_agent_update (identity auto-binds)
 
 CURRENT HIGH-VALUE PARAMETERS:
-- response_mode: auto | compact | standard | mirror | full (interpreted->standard bounded summary; lite->compact; verbose->full; legacy bare shape: minimal)
+- response_mode: auto | compact | standard | mirror | full | receipt (interpreted->standard bounded summary; lite->compact; verbose->full; legacy bare shape: minimal; receipt: sync_state's default receipt-sized reply, compact payload on this canonical name)
 - require_strong_identity: reject updates unless identity assurance is strong
 - recent_tool_results: list of ToolResultEvidence items, shaped as {tool, summary, is_bad}; kind is inferred when omitted
 
@@ -600,12 +600,12 @@ EXAMPLES:
 - **Timeout:** 15s
 - **Related:** `request_review`, `check_working_state`
 
-Lifts a pause or other hold on your own agent. action='check', the default, changes no stored state, and both resuming actions verify you own the agent. Neither resume path runs while a void is active; quick also caps risk at 0.40, review at 0.65 plus a written reflection (20+ characters) on what happened, which is recorded in the shared knowledge graph under your agent whether or not it resumes. An attempt that reaches the safety checks stamps a fresh recovery_attempt_at even when they refuse it, so a retry is not a no-op; a missing reflection is rejected before that stamp. Paused risk is frozen; try request_review. To resume an agent you do not own use operator_resume_agent.
+Lifts a pause or other hold on your own agent. action='check', the default, changes no stored state, and both resuming actions verify you own the agent. Neither resume path runs while an active stability block applies; quick also caps risk at 0.40, review at 0.65 plus a written reflection (20+ characters) on what happened, which is recorded in the shared knowledge graph under your agent whether or not it resumes. An attempt that reaches the safety checks stamps a fresh recovery_attempt_at even when they refuse it, so a retry is not a no-op; a missing reflection is rejected before that stamp. Paused risk is frozen; try request_review. To resume an agent you do not own use operator_resume_agent.
 
 ~~~text
 ACTIONS:
   check  - See what recovery options are available (read-only)
-  quick  - Fast resume for safe states (risk < 0.40, no void)
+  quick  - Fast resume for safe states (risk < 0.40, no stability block)
   review - Full recovery with reflection (for moderate states)
 ~~~
 
@@ -1670,7 +1670,7 @@ Structured peer review and recovery protocol
 - **Workflow alias:** `request_review` (action `request`)
 - **Related:** `request_review`, `process_agent_update`
 
-Open and advance governed, on-record peer review sessions. To OPEN a review, use request_review; this lane can change governance state. For advice outside a governed-review session, use consult; consultation audit metadata still applies. get and list serve unbound callers; every other action needs a bound identity, quick fails without issue_description, and thesis, antithesis, synthesis, reassign and reconcile_effect each need a session_id the schema does not mark required. request refuses with SESSION_EXISTS while your agent already has an active session. For a bound caller get with check_timeout=true becomes a write that can flag the session for facilitation or flip its phase to FAILED. By default an in-process reviewer answers on the local model. The orchestrated reviewer is an operator extension (UNITARES_DIALECTIC_ORCHESTRATED_REVIEW=1 and the agent orchestrator); UNITARES_DIALECTIC_REVIEWER_HOST picks its backend (local, codex, claude, antigravity, or external, alias gemini), and a failure there degrades to local inference and records the fallback. request_review is the one-call alias for request. The separate consult tool advises without opening a record; dialectic(action='consult') is different: it files an outside verdict on an existing session as a non-authoritative transcript record. reconcile_effect is an operator-only recovery action: it may apply a still-pending durable terminal effect, but it never automatically replays an applying or unknown-partial effect.
+Open and advance governed, on-record peer review sessions. To OPEN a review, use request_review; this lane can change governance state. For advice outside a governed-review session, use consult; consultation audit metadata still applies. get and list serve unbound callers; every other action needs a bound identity, quick fails without issue_description, and thesis, antithesis, synthesis, consult, reassign and reconcile_effect each need a session_id. The flat schema cannot mark a parameter required for one action: describe_tool(tool_name='dialectic', action=...) shows what each action reads and requires. A parameter sent to an action that does not read it is not recorded, and a successful response names it under unused_parameters. request refuses with SESSION_EXISTS while your agent already has an active session. For a bound caller get with check_timeout=true becomes a write that can flag the session for facilitation or flip its phase to FAILED. By default an in-process reviewer answers on the local model. The orchestrated reviewer is an operator extension (UNITARES_DIALECTIC_ORCHESTRATED_REVIEW=1 and the agent orchestrator); UNITARES_DIALECTIC_REVIEWER_HOST picks its backend (local, codex, claude, antigravity, or external, alias gemini), and a failure there degrades to local inference and records the fallback. request_review is the one-call alias for request. The separate consult tool advises without opening a record; dialectic(action='consult') is different: it files an outside verdict on an existing session as a non-authoritative transcript record. reconcile_effect is an operator-only recovery action: it may apply a still-pending durable terminal effect, but it never automatically replays an applying or unknown-partial effect.
 
 | Action | Identity | Timeout (at most) | Older names |
 |---|---|---|---|

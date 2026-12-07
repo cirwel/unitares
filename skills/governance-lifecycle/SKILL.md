@@ -4,7 +4,7 @@ description: >
   Use when an agent is interacting with UNITARES for the first time, needs to
   onboard, check in, or recover from an applied lifecycle hold. Covers the full
   agent lifecycle from session start through check-ins to recovery.
-last_verified: "2026-11-28"
+last_verified: "2026-12-02"
 freshness_days: 14
 source_files:
   - unitares/commands/closeout.md
@@ -62,26 +62,27 @@ source_files:
 
 # Agent Lifecycle
 
-**Last Updated:** 2026-12-01
+**Last Updated:** 2026-12-02
 
 ## Don't Panic: six rules
 
 Mostly Harmless Guide to the normal agent path, verified against interface
-contract `2.8.0` on 2026-12-01.
+contract `3.1.0` on 2026-12-06.
 
 1. **Keep process identity honest.** Call `start_session(force_new=true)` once
    per process; reuse its `client_session_id` only within that process. Restarts
    mint fresh, and proof-rebind is for the same live owner. Declare lineage only
    for a real dispatch or handoff from an exited predecessor.
-2. **Branch on control flow, not `success` alone.** Read
-   `action_summary.action` and `sub_action`; check `refused`, `status`, and
+2. **Branch on control flow, not `success` alone.** Read the action and
+   `sub_action` (top-level on a `sync_state` receipt, otherwise in
+   `action_summary`); check `refused`, `status`, and
    `rollout_flag` even when `success` is true. `proceed` and `guide` continue;
    an **applied** `pause` stops ordinary governed writes for its named recovery.
    Under the default observation posture, a raw pause recommendation appears in
    `policy_evaluation` while the effective action remains `proceed` / `guide`.
    Follow
-   `next_step` and `safe_options` rather than repeat a refusal. EISV and verdicts
-   describe state, not outcomes.
+   `next_step` and `safe_options` rather than repeat a refusal. State estimates
+   and verdicts describe process state, not task outcomes.
 3. **Use each record for its job.** Call `sync_state` only at a meaningful
    milestone when you also hold a judgment the substrate cannot infer, not
    after every tool call. Use `store_finding` / `update_finding` for durable
@@ -112,7 +113,9 @@ for clean exit and handoff; exceptions and recovery follow.
 
 Use primary task-verb tools by default; each wraps a raw tool and returns a
 normalized envelope (`next_action`, `state_summary`, `risk_summary`,
-`memory_suggestions`, `recovery_hint`).
+`memory_suggestions`, `recovery_hint`). `sync_state` instead returns a receipt
+by default (`schema: "sync_state.receipt.v1"`); `response_mode="compact"` gets
+its envelope.
 
 | Task | Primary workflow tool | Raw implementation tool |
 |------|---------------|----------------|
@@ -193,7 +196,7 @@ sync_state(
 |---|---|---|
 | `agent_report` | **you**, deliberately | you are stating something about your own work |
 | `substrate_interpretation` | a hook, from turn/tool shape | the substrate describing what it observed you do |
-| `substrate_observation` | host evidence (tool receipts, liveness) | a process fact; never EISV, progress, or intent |
+| `substrate_observation` | host evidence (tool receipts, liveness) | a process fact; never state estimates, progress, or intent |
 | `prediction` | a forward-looking estimate | not an observation of the present |
 | `synthetic` | lazy onboarding bootstrap | initialization, not a check-in |
 
@@ -225,20 +228,21 @@ and `skills/knowledge-graph/SKILL.md`.
 | **proceed / guide**, raw recommendation `pause`, `enforcement.applied=false` | Observation only; no lifecycle hold, permission check, or mandatory review exists |
 | **pause / reject**, `enforcement.posture=enforce`, `applied=false` | Compatibility directive only (no lifecycle hold committed); inspect enforcement or `self_recovery(action="check")` |
 | **pause / reject**, `enforcement.applied=true` | Check-ins and new KG writes are refused before expiry; dialectic moves still work. A paused agent cannot check in to lower its own risk, and self-review cannot close its own pause — use Recovery below |
-| **margin: tight** | Inside the band around `nearest_edge` (threshold distance, not basin); be careful with next steps |
+| **margin: tight** | Inside the band around `nearest_edge` (distance to the nearest decision threshold); be careful with next steps |
 
 ## Recovery (Quick Reference)
 
 | Situation | Tool | Notes |
 |-----------|------|-------|
 | Inspect recovery eligibility | `self_recovery(action="check")` | Read-only blockers, thresholds, and recommendations |
-| Clearly safe self-resume | `self_recovery(action="quick")` | Requires low risk and no active void |
+| Clearly safe self-resume | `self_recovery(action="quick")` | Requires low risk and no active stability hold |
 | Moderate state with reflection | `self_recovery(action="review", reflection="...")` | Requires genuine reflection; refuses at risk >= 0.65 |
 | Disagree with verdict, want structured review | `request_review(issue_description="...")` | One-call request + thesis by default |
 | Human/operator override | `operator_resume_agent(target_agent_id="...", reason="...")` | Operator-only; never resume your own pause via an operator path |
 
-Authoritative recovery checks are risk, active void, status, ownership, and
-reflection/persistence evidence — never legacy `C(V)`.
+Authoritative recovery checks are risk, active stability holds, status,
+ownership, and reflection/persistence evidence — never legacy controller
+feedback.
 
 When an applied pause blocks writes, expires, returns `legacy_unbound_session`,
 or `self_recovery(action="check")` reports blockers or `risk_authority`, read

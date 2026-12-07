@@ -46,6 +46,10 @@ class DispatchContext:
     original_name: Optional[str] = None
     client_hint: Optional[str] = None
     identity_result: Optional[dict] = None
+    # The alias's reply-shape default (ToolAlias.default_response_mode), set by
+    # resolve_alias when the caller sent no response_mode. validate_params
+    # hands it to the handler as trusted context, never from caller input.
+    alias_response_mode: Optional[str] = None
     _transport_key: Optional[str] = None  # Sticky transport binding cache key
 
 

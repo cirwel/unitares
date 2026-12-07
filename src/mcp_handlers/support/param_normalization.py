@@ -43,6 +43,26 @@ ParamNormalizer = Callable[[Dict[str, Any]], NormalizationRecords]
 # upstream digest from a full payload that was serialized and then discarded.
 FRIENDLY_SEARCH_DETAIL_POLICY_KEY = "_friendly_search_detail_policy"
 FRIENDLY_SEARCH_DETAILS_REQUESTED_KEY = "_friendly_search_details_requested"
+# The reply shape a friendly alias uses when nothing else chose one
+# (ToolAlias.default_response_mode); ranked below response_mode, the agent's
+# verbosity preference and the server-wide override.
+ALIAS_RESPONSE_MODE_KEY = "_alias_response_mode"
+
+
+def caller_response_mode(arguments: Any) -> Any:
+    """The response_mode the caller chose, or None when it chose none.
+
+    Validation fills an omitted response_mode with the schema default 'auto',
+    so 'auto' alone cannot say whether the caller asked for it. The alias
+    layer sets ALIAS_RESPONSE_MODE_KEY only when response_mode was omitted,
+    so with that key present an 'auto' is the schema default, not a choice.
+    """
+    if not isinstance(arguments, dict):
+        return None
+    requested = arguments.get("response_mode")
+    if arguments.get(ALIAS_RESPONSE_MODE_KEY) and str(requested or "auto").strip().lower() == "auto":
+        return None
+    return requested
 
 
 class ParamNormalizationError(ValueError):

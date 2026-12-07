@@ -85,27 +85,29 @@ async def test_default_read_says_each_fact_once(check_ins):
     )
     state = env["state_summary"]
 
-    # E/I/S/V and risk are bare values; their per-field contract rides once on
-    # the tool description, the risk band in risk_summary.
-    for key in ("E", "I", "S", "V"):
-        assert isinstance(state[key], (int, float)), key
+    # Default minimal read is operational-only: estimator coordinates and
+    # controller badges live behind verbosity='standard'|'full'.
+    for key in ("E", "I", "S", "V", "coherence", "primary_eisv_source"):
+        assert key not in state, key
+    assert "legacy_diagnostics" not in env
     assert not isinstance(state.get("risk_score"), dict)
 
-    # Legacy coherence keeps its inline badge (#1872) in sync_state's shape,
-    # and the separate legacy_diagnostics block that repeated it is gone.
-    assert set(state["coherence"]) == {"value", "status", "source", "role"}
-    assert state["coherence"]["role"] == "ode_control_feedback"
+    # Standard tier still carries E/I/S/V and coherence (once check-ins exist).
+    std_payload, std_validated = await real_metrics_payload(
+        {"verbosity": "standard"}, check_ins=check_ins
+    )
+    std_env = build_experience_envelope(
+        "check_working_state", "get_governance_metrics", std_payload, std_validated
+    )
+    std_state = std_env["state_summary"]
+    for key in ("E", "I", "S", "V"):
+        assert isinstance(std_state[key], (int, float)), key
     if check_ins:
-        assert "not health-rated" in state["coherence"]["status"]
-        assert "legacy_diagnostics" not in env
-    else:
-        # Before the first check-in the badge reads "pending", so the block
-        # that says "not a health score" stays.
-        assert "not health-rated" not in state["coherence"]["status"]
-        assert env["legacy_diagnostics"]["health_evidence"] is False
+        assert isinstance(std_state["coherence"], (int, float))
+    assert "raw_governance" in std_env
 
     # One tier ladder, not two. Before the first check-in it names only
-    # 'full': no tier has basin or mode yet.
+    # 'full': no tier has diagnostic fields yet.
     assert ("response_options" in env) + ("raw_governance_hint" in env) == 1
     if not check_ins:
         assert "verbosity='standard'" not in env["raw_governance_hint"]

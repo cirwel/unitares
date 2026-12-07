@@ -446,12 +446,20 @@ def run_record_demo(
                 "complexity": 0.45,
                 "confidence": 0.85,
                 "task_type": "bugfix",
+                # The demo shows action_summary (verdict_confidence); the
+                # receipt default leaves it out.
+                "response_mode": "compact",
             },
         )
         checkin_ok = not _is_error_result(checkin_b)
         raw_pred = checkin_b.get("prediction_id") if checkin_ok else None
         prediction_id = raw_pred.strip() if isinstance(raw_pred, str) and raw_pred.strip() else None
         action_summary = checkin_b.get("action_summary") if isinstance(checkin_b.get("action_summary"), dict) else {}
+        verdict_confidence = action_summary.get("verdict_confidence")
+        if verdict_confidence is None and checkin_b.get("schema") == "sync_state.receipt.v1":
+            caveat = str(checkin_b.get("verdict_caveat") or "").lower()
+            if "provisional" in caveat or "no verdict was drawn" in caveat:
+                verdict_confidence = "provisional"
 
         outcome_b: dict[str, Any] = {}
         outcome_ok = False
@@ -556,7 +564,7 @@ def run_record_demo(
             "supersede_ok": supersede_ok,
             "supersede_warning": supersede_warning,
             "action": action_summary.get("action") or checkin_b.get("action"),
-            "verdict_confidence": action_summary.get("verdict_confidence"),
+            "verdict_confidence": verdict_confidence,
             "prediction_id": prediction_id,
             "prediction_binding": outcome_summary.get("prediction_binding"),
             "corroboration_grade": outcome_summary.get("corroboration_grade"),

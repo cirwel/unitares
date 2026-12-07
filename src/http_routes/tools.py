@@ -142,6 +142,20 @@ async def http_list_tools(request):
 
         filtered_tools = get_public_tool_definitions(query_mode)
         all_tools = get_public_tool_definitions("full")
+        try:
+            from src.checkin_experiment import (
+                apply_listed_tools_wording,
+                warm_experiment_ledger_async,
+            )
+
+            await warm_experiment_ledger_async()
+            filtered_tools = apply_listed_tools_wording(
+                filtered_tools,
+                surface="http_tools_list",
+                signals=access._build_http_session_signals(request),
+            )
+        except Exception as exc:  # pragma: no cover - telemetry never breaks discovery
+            logger.debug("GET /v1/tools exposure telemetry skipped: %s", exc)
 
         openai_tools = []
         for tool in filtered_tools:

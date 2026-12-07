@@ -77,15 +77,24 @@ async def test_get_metrics_reads_the_canonical_reading_off_the_envelope(
     payload, env = await _envelope(arguments, check_ins=check_ins)
 
     for result in await _read_both(env):
-        for key in ("E", "I", "S", "V"):
-            assert result.metrics[key] == pytest.approx(
-                _value(payload[key]), abs=1e-5
-            ), key
-        assert result.coherence == pytest.approx(_value(payload["coherence"]), abs=1e-6)
         assert result.risk == _value(payload["risk_score"])
         assert result.verdict == _value(payload["verdict"])
         assert result.action == "proceed"
-        assert result.metrics["primary_eisv_source"] == payload["primary_eisv_source"]
+        if arguments:
+            for key in ("E", "I", "S", "V"):
+                assert result.metrics[key] == pytest.approx(
+                    _value(payload[key]), abs=1e-5
+                ), key
+            assert result.coherence == pytest.approx(
+                _value(payload["coherence"]), abs=1e-6
+            )
+            assert result.metrics["primary_eisv_source"] == payload["primary_eisv_source"]
+        else:
+            # Explicit verbosity='minimal' ({}) is operational-only; default
+            # SDK get_metrics() sends verbosity='standard' (tested below).
+            for key in ("E", "I", "S", "V", "primary_eisv_source"):
+                assert key not in result.metrics, key
+            assert result.coherence is None
 
 
 @pytest.mark.asyncio
@@ -99,11 +108,17 @@ async def test_a_paused_agent_reads_as_pause():
 
 @pytest.mark.asyncio
 async def test_an_uninitialized_agent_reads_as_fallback_not_as_measured():
-    _payload, env = await _envelope({}, check_ins=0)
-    for result in await _read_both(env):
+    _payload, std_env = await _envelope({"verbosity": "standard"}, check_ins=0)
+    for result in await _read_both(std_env):
         assert result.verdict == "uninitialized"
         assert result.coherence is None
         assert result.metrics["primary_eisv_source"] == "ode_fallback"
+
+    _min_payload, min_env = await _envelope({}, check_ins=0)
+    for result in await _read_both(min_env):
+        assert result.verdict == "uninitialized"
+        assert result.coherence is None
+        assert "primary_eisv_source" not in result.metrics
 
 
 @pytest.mark.asyncio

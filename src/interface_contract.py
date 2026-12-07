@@ -335,7 +335,12 @@ INTERFACE_CONTRACT_SCHEMA = "unitares.interface-contract.v1"
 # 2.6.2 (2026-11-29): self_recovery describes frozen risk and request_review; review accepts conditions or proposed_conditions; reflection prompt no longer presumes fault
 # 2.7.0 (2026-11-29): consult failures from a host that finished without a usable answer carry a closed hint and fixed guidance, and consult and delegate_inference say the host sees only the brief.
 # 2.8.0 (2026-12-01): Expose optional supersedes parameter directly on store_finding workflow alias
-INTERFACE_CONTRACT_VERSION = "2.8.0"
+# 2.9.0 (2026-12-02): sync_state accepts an opt-in response_mode='receipt' that returns a receipt-sized check-in reply; every existing mode is unchanged.
+# 2.10.0 (2026-12-02): dialectic names session_id as a call-time requirement of thesis, antithesis, synthesis and reassign in describe_tool, stores observed_metrics filed with a synthesis, and reports parameters an action did not read under unused_parameters. The input digests of dialectic, request_review and agent and the surface digest move, from description text only.
+# 2.11.0 (2026-12-02): Default progressive MCP descriptions, parameter briefs, check_working_state minimal, record_result default, and sync_state receipt replies (plain operational edge labels, receipt sub_action mapping cirs_block/coherence_pause->stability_pause, void_pause->imbalance_pause, basin_pause->state_pause, and fixed-text receipt reason rewrites) use plain operational vocabulary; estimator diagnostics remain on standard/full tiers and describe_tool(lite=false).
+# 3.0.0 (2026-12-04): sync_state returns the receipt (schema sync_state.receipt.v1) when no response_mode, agent verbosity preference or server-wide override chooses a shape; response_mode='compact' keeps the previous digest envelope and process_agent_update is unchanged.
+# 3.1.0 (2026-12-06): On /mcp/, a response names the arguments its tool's schema does not have under unknown_parameters, with a suggestion for a near-miss name; the dropped arguments still never reach the handler.
+INTERFACE_CONTRACT_VERSION = "3.1.0"
 LIFECYCLE_ENVELOPE_SCHEMA = "unitares.lifecycle-envelope.v1"
 SUPPORTED_MCP_SPECIFIER = ">=1.26.0,<3.0.0"
 FEDERATION_LIFECYCLE_CAPABILITIES = (
@@ -671,6 +676,20 @@ def build_interface_contract(mode: str = "full") -> dict[str, Any]:
                         "raw_governance": "object",
                     },
                     "optional_fields_may_be_omitted": True,
+                    # A shape that leaves out the routine next step (#3435),
+                    # chosen with the arguments shown or, where
+                    # applies_when_unset is true, when nothing else chooses a
+                    # shape. Every other shape keeps the required fields above.
+                    "opt_in_omissions": [
+                        {
+                            "tool": "sync_state",
+                            "arguments": {"response_mode": "receipt"},
+                            "applies_when_unset": True,
+                            "schema": "sync_state.receipt.v1",
+                            "may_omit": ["next_action"],
+                            "absence_means": "keep the standard check-in cadence",
+                        },
+                    ],
                 },
                 "failure_envelope": {
                     "required": ["success"],

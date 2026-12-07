@@ -17,7 +17,9 @@ with the catalog schema after registration (``_advertise_catalog_schema``).
 The signature still decides what FastMCP accepts before dispatch.
 """
 
+import difflib
 import inspect
+import json
 import logging
 from typing import Annotated, Any, Callable, Optional, Union
 
@@ -72,6 +74,90 @@ def create_typed_wrapper(
     
     return wrapper
 
+#: Where the argument model hands the wrapper the names it dropped. A key the
+#: transport never sends: a caller-sent copy is itself an unknown argument and
+#: is replaced by the model's own list.
+DROPPED_ARGUMENTS_KEY = "__unitares_dropped_arguments__"
+
+#: Bounds on what a notice echoes back, so a caller that sends a large object
+#: of stray keys does not get it reflected at full size.
+_MAX_NAMES_REPORTED = 20
+_MAX_NAME_LENGTH = 64
+
+
+def _bounded_names(names: list[str]) -> list[str]:
+    return [str(name)[:_MAX_NAME_LENGTH] for name in sorted(names)[:_MAX_NAMES_REPORTED]]
+
+
+def unknown_parameters_notice(
+    tool_name: str, dropped: Any, declared: Any
+) -> Optional[dict[str, Any]]:
+    """The ``unknown_parameters`` block for names the tool's schema lacks.
+
+    ``declared`` is the tool's parameter names. A dropped name close to one of
+    them (``discovery_ld`` for ``discovery_id``) gets a suggestion, because a
+    misspelling is the usual way a caller sends a name the tool does not have.
+    """
+    if not isinstance(dropped, (list, tuple)) or not dropped:
+        return None
+    strings = [n for n in dropped if isinstance(n, str)]
+    names = _bounded_names(strings)
+    if not names:
+        return None
+    known = [n for n in (declared or ()) if isinstance(n, str)]
+    did_you_mean = {}
+    for name in names:
+        close = difflib.get_close_matches(name, known, n=1, cutoff=0.75)
+        if close:
+            did_you_mean[name] = close[0]
+    notice: dict[str, Any] = {
+        "names": names,
+        "note": (
+            f"{tool_name} has no parameter by these names, so they were dropped "
+            "before the call ran and nothing was read from them. "
+            f"describe_tool(tool_name='{tool_name}') lists its parameters."
+        ),
+    }
+    if len(strings) > len(names):
+        notice["truncated_from"] = len(strings)
+    if did_you_mean:
+        notice["did_you_mean"] = did_you_mean
+    return notice
+
+
+def attach_unknown_parameters(result: Any, notice: Optional[dict[str, Any]]) -> Any:
+    """Add ``unknown_parameters`` to a JSON-object result, success or refusal.
+
+    Unlike ``unused_parameters`` this also rides a refusal: a call refused for
+    a missing ``discovery_id`` that sent ``discovery_ld`` is the case the
+    notice exists for. Takes the wrapper's dict or the one text block the
+    ``/mcp/`` registrar renders it to; anything else is returned untouched.
+    """
+    if not notice:
+        return result
+    try:
+        if isinstance(result, dict):
+            if "unknown_parameters" not in result:
+                result["unknown_parameters"] = notice
+            return result
+        text = getattr(result, "text", None)
+        if not isinstance(text, str):
+            return result
+        payload = json.loads(text)
+        if not isinstance(payload, dict) or "unknown_parameters" in payload:
+            return result
+        payload["unknown_parameters"] = notice
+        import pydantic_core
+
+        return type(result)(
+            type="text",
+            text=pydantic_core.to_json(payload, fallback=str).decode(),
+        )
+    except Exception as exc:  # a notice must never break a call
+        logger.debug("unknown-parameter notice skipped: %s", exc)
+        return result
+
+
 def enable_extra_argument_passthrough(
     tool: Any, allowed: Optional[frozenset[str]] = None
 ) -> bool:
@@ -89,7 +175,11 @@ def enable_extra_argument_passthrough(
     retained extras.
 
     With ``allowed``, only extras named there survive; any other unknown key
-    is dropped exactly as FastMCP would drop it without passthrough.
+    is dropped exactly as FastMCP would drop it without passthrough, and its
+    name is handed to the wrapper under ``DROPPED_ARGUMENTS_KEY`` so the
+    response can say it was dropped. ``allowed=frozenset()`` therefore keeps
+    the SDK's behaviour (every unknown key dropped) and adds only the notice;
+    the registrars apply it to every tool without a passthrough of its own.
     """
     fn_metadata = getattr(tool, "fn_metadata", None)
     arg_model = getattr(fn_metadata, "arg_model", None)
@@ -106,10 +196,21 @@ def enable_extra_argument_passthrough(
 
         def model_dump_one_level(self) -> dict[str, Any]:
             values = super().model_dump_one_level()
-            extras = getattr(self, "__pydantic_extra__", None) or {}
+            extras = dict(getattr(self, "__pydantic_extra__", None) or {})
+            # A caller-sent copy of the reserved key is never passed on, even
+            # by a full passthrough: the wrapper would read it as this model's
+            # list and name arguments that were in fact read. It is dropped
+            # and named like any other unknown argument.
+            dropped = []
+            if DROPPED_ARGUMENTS_KEY in extras:
+                extras.pop(DROPPED_ARGUMENTS_KEY)
+                dropped.append(DROPPED_ARGUMENTS_KEY)
             if allowed is not None:
+                dropped += [k for k in extras if k not in allowed]
                 extras = {k: v for k, v in extras.items() if k in allowed}
             values.update(extras)
+            if dropped:
+                values[DROPPED_ARGUMENTS_KEY] = dropped
             return values
 
     ExtraPassthroughArgModel.__name__ = f"{arg_model.__name__}ExtraPassthrough"
@@ -272,6 +373,8 @@ def _create_simple_wrapper(
         param_info: List of (name, type, is_required, description, enum_values) tuples
         get_handler: Function that returns the actual handler (e.g., get_tool_wrapper)
     """
+    declared = tuple(name for name, *_ in param_info)
+
     # Build proper signature with typed parameters, preserving schema metadata
     params = []
     for name, ptype, is_required, description, enum_values in param_info:
@@ -296,6 +399,8 @@ def _create_simple_wrapper(
     
     # The actual implementation collects kwargs
     async def typed_wrapper(**kwargs) -> dict:
+        # Names the argument model dropped (enable_extra_argument_passthrough).
+        dropped = kwargs.pop(DROPPED_ARGUMENTS_KEY, None)
         # Handle CLI's kwargs wrapping: {"kwargs": {"name": "..."}} -> {"name": "..."}
         if "kwargs" in kwargs:
             wrapped = kwargs.pop("kwargs")
@@ -308,10 +413,17 @@ def _create_simple_wrapper(
             if isinstance(wrapped, dict):
                 kwargs.update(wrapped)
 
+        # A copy carried inside a ``kwargs`` wrapper is the caller's, not the
+        # argument model's: discard it.
+        kwargs.pop(DROPPED_ARGUMENTS_KEY, None)
+
         # Filter out None values for cleaner handler calls
         filtered = {k: v for k, v in kwargs.items() if v is not None}
         handler = get_handler(tool_name)
-        return await handler(**filtered)
+        result = await handler(**filtered)
+        return attach_unknown_parameters(
+            result, unknown_parameters_notice(tool_name, dropped, declared)
+        )
 
     typed_wrapper.__signature__ = sig
     typed_wrapper.__name__ = tool_name
@@ -334,6 +446,8 @@ def _create_session_wrapper(
         session_extractor: Function to extract session_id from context (ctx -> str)
     """
     from src.mcp_compat import Context
+
+    declared = tuple(name for name, *_ in param_info)
 
     # Build signature: ctx first, then typed params
     params = [
@@ -365,6 +479,8 @@ def _create_session_wrapper(
     sig = inspect.Signature(params, return_annotation=dict)
     
     async def typed_wrapper(*, ctx=None, **kwargs) -> dict:
+        # Names the argument model dropped (enable_extra_argument_passthrough).
+        dropped = kwargs.pop(DROPPED_ARGUMENTS_KEY, None)
         # Handle CLI's kwargs wrapping: {"kwargs": {"name": "..."}} -> {"name": "..."}
         if "kwargs" in kwargs:
             wrapped = kwargs.pop("kwargs")
@@ -394,9 +510,9 @@ def _create_session_wrapper(
         # key is always present here; the filter below then drops the None.
         # An omitted id therefore reaches dispatch absent, and derive_session_key
         # resolves the call from transport signals (steps 3-7): a client-sent
-        # Mcp-Session-Id, an X-Session-ID header, the OAuth client id and an
-        # X-Client-Id header are caller_asserted; only the fingerprint pin is
-        # server_inferred.
+        # Mcp-Session-Id, an X-Session-ID header and an X-Client-Id header are
+        # caller_asserted; an OAuth client id, the IP/UA fingerprint and an
+        # onboard pin are server_inferred.
         # Only direct wrapper calls (tests) reach an injection. The nested
         # use_tool path (tool_registration._invoke_mcp_nested_tool) enters the
         # target through get_tool_wrapper, not this wrapper, and injects
@@ -419,10 +535,17 @@ def _create_session_wrapper(
                 except Exception:
                     pass
 
+        # A copy carried inside a ``kwargs`` wrapper is the caller's, not the
+        # argument model's: discard it.
+        kwargs.pop(DROPPED_ARGUMENTS_KEY, None)
+
         # Filter out None values
         filtered = {k: v for k, v in kwargs.items() if v is not None}
         handler = get_handler(tool_name)
-        return await handler(**filtered)
+        result = await handler(**filtered)
+        return attach_unknown_parameters(
+            result, unknown_parameters_notice(tool_name, dropped, declared)
+        )
 
     typed_wrapper.__signature__ = sig
     typed_wrapper.__name__ = tool_name

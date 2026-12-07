@@ -10,6 +10,10 @@ from typing import Any, Optional
 from src.logging_utils import get_logger
 from src.monitor_result import DIVERGENCE_LINE_THRESHOLD
 from src.state_persistence import project_state_persistence
+from src.mcp_handlers.support.param_normalization import (
+    ALIAS_RESPONSE_MODE_KEY,
+    caller_response_mode,
+)
 logger = get_logger(__name__)
 
 # Margin enum values worth surfacing in mirror mode. `compute_margin`
@@ -32,7 +36,9 @@ _STEADY_VERDICTS = frozenset({"proceed", "continue", "safe"})
 _ACTION_VERDICTS = frozenset({"pause", "reject"})
 _ACTIONABLE_POLICY_VERDICTS = frozenset({"caution", "high-risk"})
 _KNOWN_POLICY_VERDICTS = _STEADY_VERDICTS | _ACTIONABLE_POLICY_VERDICTS
-_SUPPORTED_RESPONSE_MODES = frozenset({"compact", "full", "mirror", "minimal", "standard"})
+_SUPPORTED_RESPONSE_MODES = frozenset(
+    {"compact", "full", "mirror", "minimal", "receipt", "standard"}
+)
 _COMPACT_TEXT_LIMIT = 240
 _RESPONSE_MODE_ALIASES = {
     "lite": "compact",
@@ -458,7 +464,8 @@ def format_response(
     """
     Apply response mode filtering to fully-built response_data.
 
-    Priority: per-call response_mode > agent preferences > env var > auto
+    Priority: per-call response_mode > agent preferences > env var > alias
+    default (sync_state: receipt) > auto
 
     Preferred modes:
     - "auto": compact for routine check-ins, mirror for actionable states
@@ -466,6 +473,9 @@ def format_response(
     - "standard": bounded agent-readable interpretation
     - "mirror": actionable self-awareness signals
     - "full": no filtering (return as-is)
+    - "receipt": sync_state's default (#3435). The canonical payload is the
+      compact one labelled ``_mode="receipt"``; the friendly envelope projects
+      it to a receipt-sized reply (envelope_step._project_sync_receipt).
 
     Compatibility modes:
     - "lite": alias for compact
@@ -510,11 +520,14 @@ def format_response(
     except Exception:
         pass
 
-    # Priority: per-call > agent pref > env var > auto
+    # Priority: per-call > agent pref > env var > alias default (sync_state:
+    # receipt, #3435) > auto.
     raw_response_mode = (
-        arguments.get("response_mode") or
+        caller_response_mode(arguments) or
         agent_verbosity_pref or
-        os.getenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE", "auto")
+        os.getenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE") or
+        arguments.get(ALIAS_RESPONSE_MODE_KEY) or
+        "auto"
     )
     response_mode = _resolve_response_mode(raw_response_mode, response_data)
 
@@ -560,14 +573,21 @@ def format_response(
     elif response_mode == "compact":
         response_data = _format_compact(response_data, using_default_mode, saved_trust_tier)
 
+    # RECEIPT MODE (#3435): the compact payload, labelled so the sync_state
+    # envelope can project it down. The label is the only difference, so the
+    # canonical process_agent_update reply stays the compact one.
+    elif response_mode == "receipt":
+        response_data = _format_compact(response_data, False, saved_trust_tier)
+        response_data["_mode"] = "receipt"
+
     # Filtered check-in responses still expose bare E/I/S/V values. Keep one
     # compact in-band contract so schema-only clients can interpret every
     # dimension without paying for the full eisv_labels object.
     from src.governance_glossary import EISV_INLINE_SUMMARY
     response_data["eisv_contract"] = EISV_INLINE_SUMMARY
 
-    # Strip optional context for minimal/compact/mirror (reduce noise for established agents)
-    if response_mode in ("minimal", "compact", "mirror"):
+    # Strip optional context for filtered modes (reduce noise for established agents)
+    if response_mode in ("minimal", "compact", "mirror", "receipt"):
         _strip_context(response_data, is_new_agent, key_was_generated, api_key_auto_retrieved)
 
     # Re-attach the review nudge (#1685): the mode builders return fresh dicts,

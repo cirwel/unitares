@@ -226,9 +226,12 @@ _INFERENCE_DESCRIPTION_OVERRIDES = {
         "For advice outside a governed-review session, use consult; consultation audit metadata still applies. get and "
         "list serve unbound callers; every other action needs a bound "
         "identity, quick fails without issue_description, and thesis, "
-        "antithesis, synthesis, reassign and reconcile_effect each need a "
-        "session_id the "
-        "schema does not mark required. request refuses "
+        "antithesis, synthesis, consult, reassign and reconcile_effect each "
+        "need a session_id. The flat schema cannot mark a parameter required "
+        "for one action: describe_tool(tool_name='dialectic', action=...) "
+        "shows what each action reads and requires. A parameter sent to an "
+        "action that does not read it is not recorded, and a successful "
+        "response names it under unused_parameters. request refuses "
         "with SESSION_EXISTS while your agent already has an active session. "
         "For a bound caller get with check_timeout=true becomes a write that "
         "can flag the session for facilitation or flip its phase to FAILED. "
@@ -263,9 +266,10 @@ _DESCRIPTION_APPENDICES = {
     ),
     "process_agent_update": (
         "\n\nCURRENT HIGH-VALUE PARAMETERS:\n"
-        "- response_mode: auto | compact | standard | mirror | full "
+        "- response_mode: auto | compact | standard | mirror | full | receipt "
         "(interpreted->standard bounded summary; lite->compact; verbose->full; "
-        "legacy bare shape: minimal)\n"
+        "legacy bare shape: minimal; receipt: sync_state's default "
+        "receipt-sized reply, compact payload on this canonical name)\n"
         "- require_strong_identity: reject updates unless identity assurance is strong\n"
         "- recent_tool_results: list of ToolResultEvidence items, shaped as "
         "{tool, summary, is_bad}; kind is inferred when omitted\n"
@@ -343,6 +347,14 @@ def _load_descriptions() -> dict:
             descriptions["process_agent_update"]
             .replace("Void (V)", "Valence (V)")
             .replace('"V": "Void"', '"V": "Valence"')
+        )
+    # Normalize self_recovery's internal 'void' phrasing into plain operational
+    # wording without touching tool_descriptions.json.
+    if "self_recovery" in descriptions:
+        descriptions["self_recovery"] = (
+            descriptions["self_recovery"]
+            .replace("while a void is active", "while an active stability block applies")
+            .replace("(risk < 0.40, no void)", "(risk < 0.40, no stability block)")
         )
     for tool_name in _EISV_CLIENT_TOOLS:
         if tool_name in descriptions:

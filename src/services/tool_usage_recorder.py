@@ -207,20 +207,40 @@ def resolve_minted_agent_id(tool_name: str, agent_id: Optional[str], result: Any
     ``agent_signature.uuid``. Returns the
     incoming ``agent_id`` unchanged in every other case; never raises.
     """
-    if agent_id or not _IDENTITY_MINTING_TOOLS.matches(tool_name):
+    if not _IDENTITY_MINTING_TOOLS.matches(tool_name):
         return agent_id
     payload = _payload_from_result(result)
-    if not isinstance(payload, dict):
-        return agent_id
-    raw = payload.get("raw_governance")
-    signature = payload.get("agent_signature")
-    uuid = (
-        payload.get("uuid")
-        or payload.get("agent_uuid")
-        or (raw.get("uuid") if isinstance(raw, dict) else None)
-        or (signature.get("uuid") if isinstance(signature, dict) else None)
-    )
-    return str(uuid) if uuid else agent_id
+    if isinstance(payload, dict):
+        raw = payload.get("raw_governance")
+        signature = payload.get("agent_signature")
+        minted_uuid = (
+            payload.get("uuid")
+            or payload.get("agent_uuid")
+            or (raw.get("uuid") if isinstance(raw, dict) else None)
+            or (signature.get("uuid") if isinstance(signature, dict) else None)
+        )
+        if (
+            minted_uuid
+            and payload.get("success") is not False
+            and "error" not in payload
+            and _identity_refusal_status(payload) is None
+        ):
+            minted_csid = payload.get("client_session_id") or (
+                raw.get("client_session_id") if isinstance(raw, dict) else None
+            )
+            try:
+                from src.checkin_experiment import note_onboard_exposure
+
+                note_onboard_exposure(
+                    agent_id=str(minted_uuid),
+                    minted_session_id=minted_csid,
+                )
+            except Exception as exc:  # pragma: no cover - telemetry never breaks calls
+                logger.debug(f"onboard exposure telemetry skipped (non-fatal): {exc}")
+        if agent_id:
+            return agent_id
+        return str(minted_uuid) if minted_uuid else agent_id
+    return agent_id
 
 
 # ---------------------------------------------------------------------------
@@ -618,6 +638,19 @@ def record_tool_usage(
         pass  # no running event loop (CLI / tests)
     except Exception as e:
         logger.debug(f"DB tool_usage persist failed (non-fatal): {e}")
+
+    try:
+        from src.checkin_experiment import note_dispatched_tool_exposure
+
+        note_dispatched_tool_exposure(
+            tool_name=tool_name,
+            agent_id=resolved_audit_id,
+            session_id=session_id,
+            success=success,
+            latency_ms=latency_ms,
+        )
+    except Exception as e:  # pragma: no cover - telemetry never breaks calls
+        logger.debug(f"checkin experiment tool exposure failed (non-fatal): {e}")
 
     if not audit_only:
         _schedule_presence_refresh(

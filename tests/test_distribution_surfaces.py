@@ -29,15 +29,19 @@ NEW = "b" * 40
 
 
 class FakeNet:
-    def __init__(self, gh: dict | None = None, http: dict | None = None) -> None:
+    def __init__(self, gh: dict | None = None, http: dict | None = None, pages: dict | None = None) -> None:
         self.gh = gh or {}
         self.http = http or {}
+        self.pages = pages or {}
 
     def gh_json(self, endpoint: str):
         return self.gh.get(endpoint)
 
     def http_status(self, url: str):
         return self.http.get(url)
+
+    def http_text(self, url: str):
+        return self.pages.get(url)
 
 
 def _file(text: str) -> dict:
@@ -68,6 +72,23 @@ def test_unregistered_manifest_is_reported(tmp_path: Path) -> None:
 
     assert errors == [
         "unregistered distribution manifest: server.json "
+        "(add it to a surface's paths in docs/operations/distribution-surfaces.toml)"
+    ]
+
+
+def test_generic_name_manifest_is_matched_by_path(tmp_path: Path) -> None:
+    # The Glama image is a plain `Dockerfile`, so it is matched by repo path;
+    # other Dockerfiles stay out of the check.
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "docker" / "glama").mkdir(parents=True)
+    (tmp_path / "docker" / "glama" / "Dockerfile").write_text("FROM x\n", encoding="utf-8")
+    (tmp_path / "Dockerfile").write_text("FROM x\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
+
+    errors = ds.offline_errors({"schema": 1, "surface": []}, root=tmp_path)
+
+    assert errors == [
+        "unregistered distribution manifest: docker/glama/Dockerfile "
         "(add it to a surface's paths in docs/operations/distribution-surfaces.toml)"
     ]
 
@@ -372,3 +393,74 @@ def test_only_filter_does_not_crash_on_malformed_registry(monkeypatch, capsys):
         ds.main(['--offline', '--only', 'missing'])
     assert error.value.code == 2
     assert '<missing id>: missing id' in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------
+# page-contains
+# --------------------------------------------------------------------------
+
+PAGE = "https://listing.example/unitares"
+PAGE_PROBE = {"type": "page-contains", "url": PAGE, "needles": ["cirwel/unitares", "Accountability"]}
+
+
+def test_page_contains_ok_when_every_needle_is_present() -> None:
+    net = FakeNet(http={PAGE: 200}, pages={PAGE: "<a>CIRWEL/unitares</a> accountability-infrastructure"})
+    assert _statuses(ds.probe_page_contains("p", PAGE_PROBE, net, PROJECT_ROOT)) == ["OK"]
+
+
+def test_page_contains_drifts_when_a_needle_is_missing() -> None:
+    net = FakeNet(http={PAGE: 200}, pages={PAGE: "<a>cirwel/unitares</a>"})
+    [result] = ds.probe_page_contains("p", PAGE_PROBE, net, PROJECT_ROOT)
+    assert result.status == "DRIFT"
+    assert "'Accountability'" in result.message
+
+
+def test_page_contains_drifts_when_the_page_is_gone() -> None:
+    net = FakeNet(http={PAGE: 404})
+    assert _statuses(ds.probe_page_contains("p", PAGE_PROBE, net, PROJECT_ROOT)) == ["DRIFT"]
+
+
+def test_page_contains_skips_an_unreadable_page() -> None:
+    assert _statuses(ds.probe_page_contains("p", PAGE_PROBE, FakeNet(http={PAGE: 200}), PROJECT_ROOT)) == ["SKIP"]
+
+
+def test_page_contains_needs_a_needles_list() -> None:
+    registry = {
+        "schema": 1,
+        "surface": [
+            {
+                "id": "x",
+                "kind": "hosted-listing",
+                "title": "x",
+                "where": PAGE,
+                "refresh": "x",
+                "probe": {"type": "page-contains", "url": PAGE, "needles": []},
+            }
+        ],
+    }
+    assert "x: probe page-contains needs a non-empty needles list" in ds.offline_errors(registry, PROJECT_ROOT)
+
+
+def test_report_only_surface_is_not_unknown():
+    """INFO-only surfaces were read; the weekly issue must be able to close."""
+    registry = {"surface": [{"id": "repos", "title": "Repos", "where": "x", "probe": {"type": "repo-description"}, "refresh": "x"}]}
+    results = [ds.Result("INFO", "repos", "owner/repo: a description")]
+    report = ds.make_report(registry, results, [], ds.deployment_observation(PROJECT_ROOT, False))
+    assert report["surfaces"][0]["status"] == "INFO"
+
+
+def test_page_contains_drifts_on_retired_wording() -> None:
+    probe = {**PAGE_PROBE, "absent": ["returns verdicts"]}
+    net = FakeNet(http={PAGE: 200}, pages={PAGE: "cirwel/unitares Accountability; it Returns Verdicts"})
+    [result] = ds.probe_page_contains("p", probe, net, PROJECT_ROOT)
+    assert result.status == "DRIFT"
+    assert "retired wording" in result.message
+
+
+def test_page_contains_keeps_a_deadline_for_fields_it_cannot_read() -> None:
+    probe = {**PAGE_PROBE, "last_verified": "2026-10-01", "max_age_days": 45, "observed": "seen"}
+    net = FakeNet(http={PAGE: 200}, pages={PAGE: "cirwel/unitares Accountability"})
+    fresh = ds.probe_page_contains("p", probe, net, PROJECT_ROOT, today=dt.date(2026, 11, 1))
+    stale = ds.probe_page_contains("p", probe, net, PROJECT_ROOT, today=dt.date(2026, 12, 1))
+    assert _statuses(fresh) == ["OK", "OK"]
+    assert _statuses(stale) == ["OK", "DRIFT"]

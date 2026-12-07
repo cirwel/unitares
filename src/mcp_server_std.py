@@ -34,14 +34,61 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-# Load .env file if present
-try:
-    from dotenv import load_dotenv
-    _env_path = _PROJECT_ROOT / ".env"
-    if _env_path.exists():
+def _dotenv_disabled() -> bool:
+    return os.getenv("PYTHON_DOTENV_DISABLED", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _load_env_file_fallback(env_path: Path) -> None:
+    """Minimal .env parser so trial flags work even without optional python-dotenv."""
+    if _dotenv_disabled():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] in {"'", '"'}:
+            end = val.find(val[0], 1)
+            if end != -1:
+                val = val[1:end]
+        elif " #" in val:
+            val = val.split(" #", 1)[0].rstrip()
+        if key:
+            os.environ.setdefault(key, val)
+
+
+# Load .env before checking UNITARES_TRIAL_MODE / UNITARES_TRIAL_DB so trial
+# flags configured in a local .env take effect prior to full-stack imports.
+_env_path = _PROJECT_ROOT / ".env"
+if _env_path.is_file() and not _dotenv_disabled():
+    try:
+        from dotenv import load_dotenv
+
         load_dotenv(_env_path)
-except ImportError:
-    pass
+    except ImportError:
+        _load_env_file_fallback(_env_path)
+
+# Pre-import dispatch: --trial / UNITARES_TRIAL_MODE runs on the single-process
+# SQLite trial path without loading PostgreSQL/Redis/full-stack modules.
+if __name__ == "__main__":
+    _trial_flag = "--trial" in sys.argv[1:]
+    _trial_env = os.getenv("UNITARES_TRIAL_MODE", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if _trial_flag or _trial_env:
+        from src.trial_mcp import cli_main as _trial_cli_main
+
+        _forwarded = [arg for arg in sys.argv[1:] if arg != "--trial"]
+        raise SystemExit(_trial_cli_main(_forwarded))
 
 from src.logging_utils import get_logger
 from src.services.identity_continuity import (
@@ -701,6 +748,13 @@ async def main():
             logger.info(continuity_message)
         else:
             logger.warning(continuity_message)
+    if not _proxied or not STDIO_PROXY_STRICT:
+        try:
+            from src.checkin_experiment import warm_experiment_ledger_async
+
+            await warm_experiment_ledger_async()
+        except Exception as exc:
+            logger.debug("Check-in experiment ledger preload skipped: %s", exc)
 
     async def startup_background_tasks():
         """Run startup tasks in background after server starts"""

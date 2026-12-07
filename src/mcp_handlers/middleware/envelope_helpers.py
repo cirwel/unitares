@@ -7,6 +7,7 @@ action-summary, memory-suggestion, and search-budget helpers modular.
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -21,7 +22,9 @@ from src.mcp_handlers.response_formatter import (
     canonical_response_mode,
 )
 from src.mcp_handlers.support.param_normalization import (
+    ALIAS_RESPONSE_MODE_KEY,
     FRIENDLY_SEARCH_DETAIL_POLICY_KEY,
+    caller_response_mode,
     FRIENDLY_SEARCH_DETAILS_REQUESTED_KEY,
     resolve_metrics_verbosity,
 )
@@ -274,8 +277,279 @@ def _checkpoint_receipt_only(payload: Dict[str, Any], receipt) -> bool:
     )
 
 
+SYNC_RECEIPT_SCHEMA = "sync_state.receipt.v1"
+# A receipt that outgrows this carries its own size receipt, so a regression is
+# visible in-band. The routine target is ~500 characters (#3435); this ceiling
+# leaves room for a pause's reason, next step and caveat.
+_SYNC_RECEIPT_BUDGET_BYTES = 1_500
+_RECEIPT_ESTIMATE_CAVEAT = "Verdict is an estimate, not a validated judgment."
+
+
+def _receipt_requested(arguments: Optional[Dict[str, Any]], payload: Optional[Dict[str, Any]]) -> bool:
+    """Whether this sync_state reply is the receipt shape (#3435).
+
+    A formatted payload carries the mode the formatter resolved (``_mode``),
+    which already ranks the call, the agent preference, the server override
+    and the alias default, so it decides; with no label (``full`` keeps none)
+    only an explicit receipt request selects it. A checkpoint-only reply
+    (``payload is None``) never reached the formatter, so the call's mode, the
+    server override and then the alias default decide in that order; the
+    agent preference is not loaded on that path.
+    """
+    arguments = arguments or {}
+    if payload is not None:
+        resolved = payload.get("_mode")
+        if resolved:
+            return resolved == "receipt"
+        return canonical_response_mode(caller_response_mode(arguments) or "auto") == "receipt"
+    return _checkpoint_only_mode(arguments) == "receipt"
+
+
+def _checkpoint_only_mode(arguments: Optional[Dict[str, Any]]) -> str:
+    """The mode a checkpoint-only reply is served in.
+
+    It never reached the formatter, so the call's mode, the server override
+    and then the alias default decide in that order; the agent preference is
+    not loaded on that path.
+    """
+    arguments = arguments or {}
+    requested = (
+        caller_response_mode(arguments)
+        or os.getenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE")
+        or arguments.get(ALIAS_RESPONSE_MODE_KEY)
+    )
+    return canonical_response_mode(requested or "auto")
+
+
+def _served_sync_mode(arguments: Dict[str, Any], payload: Optional[Dict[str, Any]]) -> str:
+    """The mode a formatted sync_state reply was served in.
+
+    Bounded modes carry the formatter's ``_mode``. Formatter full keeps no
+    label, so an unlabelled payload under the schema default ``auto`` was
+    served full, whichever of the call, the agent preference or the server
+    override chose it (the rule ``include_raw`` follows).
+    """
+    resolved = (payload or {}).get("_mode")
+    if resolved:
+        return resolved
+    requested = canonical_response_mode(arguments.get("response_mode") or "auto")
+    return "full" if requested == "auto" else requested
+
+
+def _receipt_checkpoint(receipt: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """{checkpoint_id, seq, status}; idempotent_replay only when it is true.
+
+    An unconfirmed acceptance has no checkpoint id or sequence to report, so
+    it carries the attempt id a keyed retry recovers it by.
+    """
+    if receipt is None:
+        return None
+    if receipt.get("status") == "unconfirmed":
+        return {"status": "unconfirmed", "attempt_id": receipt.get("attempt_id")}
+    compact = {
+        "checkpoint_id": receipt.get("checkpoint_id"),
+        "seq": receipt.get("seq"),
+        "status": receipt.get("status"),
+    }
+    if receipt.get("idempotent_replay") is True:
+        compact["idempotent_replay"] = True
+    return compact
+
+
+def _receipt_state_persistence(value: Any) -> Optional[Dict[str, Any]]:
+    """The assessment-write receipt, only when the write is not durable."""
+    persistence = project_state_persistence(value)
+    if persistence is None or persistence.get("status") == "recorded":
+        return None
+    return persistence
+
+
+_RECEIPT_EDGE_LABELS = {
+    "coherence": "stability",
+    "void": "imbalance",
+}
+
+_RECEIPT_SUB_ACTION_LABELS = {
+    "cirs_block": "stability_pause",
+    "void_pause": "imbalance_pause",
+    "coherence_pause": "stability_pause",
+    "basin_pause": "state_pause",
+}
+
+
+def _clean_receipt_text(text: str) -> str:
+    """Translate internal estimator/controller terms on receipt-sized replies."""
+    cleaned = text
+    cleaned = cleaned.replace(" under the cold-start prior", "")
+    cleaned = cleaned.replace(" under the ODE cold-start prior", "")
+    cleaned = cleaned.replace(
+        "issued on the ODE cold-start prior",
+        "issued on the initial cold-start estimate",
+    )
+    cleaned = re.sub(r" Evidence basis: [A-Za-z0-9_-]+\.", "", cleaned)
+    cleaned = cleaned.replace(
+        "unless a void is active", "unless an active stability block applies"
+    )
+    cleaned = cleaned.replace(
+        "and no void is active", "and no stability block is active"
+    )
+    if "Boundary basin" in cleaned:
+        cleaned = "Transitional state estimate — maintain current approach or inspect response_mode='full'."
+    elif "Low policy basin" in cleaned:
+        cleaned = "Degraded state estimate — inspect response_mode='full'."
+    elif "CIRS resonance detected" in cleaned:
+        cleaned = "Decision oscillation detected — inspect response_mode='full'."
+    elif (
+        "CIRS legacy control-feedback floor crossed" in cleaned
+        or "legacy control-feedback floor crossed" in cleaned
+    ):
+        cleaned = "Stability threshold crossed — inspect response_mode='full'."
+    elif "CIRS risk ceiling breached" in cleaned:
+        cleaned = "Risk ceiling breached — inspect response_mode='full'."
+    elif "CIRS hard_block" in cleaned:
+        cleaned = "Stability hard block triggered — inspect response_mode='full'."
+    elif "with degraded legacy control feedback" in cleaned:
+        cleaned = cleaned.split(" with degraded legacy control feedback")[0].rstrip() + "."
+    return cleaned
+
+
+def _receipt_verdict_caveat(
+    provisional_caveat: Optional[str], edges: Any, actionable: bool
+) -> Optional[str]:
+    """Keep a bare action and risk score from reading as more than an estimate."""
+    parts = []
+    if provisional_caveat:
+        parts.append(_clean_receipt_text(provisional_caveat))
+    elif actionable:
+        parts.append(_RECEIPT_ESTIMATE_CAVEAT)
+    if isinstance(edges, (list, tuple)) and edges:
+        plain_edges = [
+            _RECEIPT_EDGE_LABELS.get(str(edge), str(edge)) for edge in edges
+        ]
+        parts.append(
+            ("It" if parts else "Verdict")
+            + " covers measured edges only; unassessed: "
+            + ", ".join(plain_edges) + "."
+        )
+    return " ".join(parts) or None
+
+
+def _project_sync_receipt(
+    envelope: Dict[str, Any],
+    source_payload: Dict[str, Any],
+    checkpoint: Optional[Dict[str, Any]],
+    *,
+    stop_guidance: bool,
+    review_nudged: bool = False,
+) -> Dict[str, Any]:
+    """Project a built sync_state envelope to the opt-in receipt (#3435).
+
+    Reply shaping only: every value here was computed by the envelope for the
+    other shapes, and the check-in, its assessment and the persisted record do
+    not depend on it. ``response_mode='full'`` returns the canonical payload.
+
+    Whether next_action is emitted follows its guidance type, never its text:
+    a stop (pause) step or a review nudge is emitted, and the routine cadence
+    sentence is not, since its absence means "keep the standard cadence".
+    """
+    summary = envelope.get("action_summary")
+    summary = summary if isinstance(summary, dict) else {}
+    state = envelope.get("state_summary")
+    state = state if isinstance(state, dict) else {}
+    action = summary.get("action") or state.get("action")
+    sub_action = summary.get("sub_action") or state.get("sub_action")
+    guided = sub_action not in (None, "approve")
+    actionable = action != "proceed" or guided
+
+    receipt: Dict[str, Any] = {
+        "success": envelope.get("success", True),
+        "tool": envelope.get("tool"),
+        "schema": SYNC_RECEIPT_SCHEMA,
+    }
+    if action is not None:
+        receipt["action"] = action
+    if guided:
+        receipt["sub_action"] = _RECEIPT_SUB_ACTION_LABELS.get(
+            str(sub_action), sub_action
+        )
+    risk = summary.get("risk_score", state.get("risk_score"))
+    if risk is not None:
+        receipt["risk_score"] = risk
+    if actionable and summary.get("reason"):
+        receipt["reason"] = _clean_receipt_text(str(summary["reason"]))
+    # review_nudged is the envelope's own decision to append the review
+    # nudge to next_action, so the receipt keeps exactly the step it built.
+    if (stop_guidance or review_nudged) and envelope.get("next_action"):
+        next_act = envelope["next_action"]
+        receipt["next_action"] = (
+            _clean_receipt_text(next_act) if isinstance(next_act, str) else next_act
+        )
+    # _recovery_hint speaks only when risk or state needs attention, so a
+    # non-empty hint is never routine, even on an approved proceed. A pause's
+    # next_action already names the recovery route, so only there is it left out.
+    if not stop_guidance and envelope.get("recovery_hint"):
+        hint = envelope["recovery_hint"]
+        receipt["recovery_hint"] = (
+            _clean_receipt_text(hint) if isinstance(hint, str) else hint
+        )
+    compact_checkpoint = _receipt_checkpoint(checkpoint)
+    if compact_checkpoint is not None:
+        receipt["checkpoint"] = compact_checkpoint
+    if envelope.get("prediction_id"):
+        receipt["prediction_id"] = envelope["prediction_id"]
+    caveat = _receipt_verdict_caveat(
+        envelope.get("verdict_caveat"), state.get("unmeasurable_edges"), actionable
+    )
+    if caveat:
+        receipt["verdict_caveat"] = caveat
+    # This check-in's own notices, which no later read returns. Each is
+    # present only when it has something to say.
+    for key in ("warnings", "outcomes_in_e", "reading_coverage"):
+        if envelope.get(key):
+            receipt[key] = envelope[key]
+    # The caller opted into recall: an empty list is its answer (0 hits), and
+    # a degraded lookup tells it to search directly. Neither is filler.
+    if envelope.get("memory_suggestions") is not None:
+        receipt["memory_suggestions"] = envelope["memory_suggestions"]
+    if envelope.get("knowledge_surfacing_degraded") is True:
+        receipt["knowledge_surfacing_degraded"] = True
+        if envelope.get("knowledge_surfacing_note"):
+            receipt["knowledge_surfacing_note"] = envelope["knowledge_surfacing_note"]
+    persistence = _receipt_state_persistence(envelope.get("state_persistence"))
+    if persistence is not None:
+        receipt["state_persistence"] = persistence
+    return receipt
+
+
 def _checkpoint_only_envelope(friendly_name, source, receipt, arguments):
     """A small acknowledgement with no current-state inference, even in full mode."""
+    if _receipt_requested(arguments, None):
+        envelope = {
+            "success": source.get("success", True) is True,
+            "tool": friendly_name,
+            "schema": SYNC_RECEIPT_SCHEMA,
+            # A receipt-only reply's guidance, not the routine cadence: it is
+            # what keeps a replay from reading as a new assessment.
+            "next_action": (
+                "Keep this checkpoint acknowledgement as evidence; "
+                "no new assessment or policy decision is supplied."
+            ),
+        }
+        compact_checkpoint = _receipt_checkpoint(receipt)
+        if compact_checkpoint is not None:
+            envelope["checkpoint"] = compact_checkpoint
+        for key in ("message", "error"):
+            value = _one_line(source.get(key), limit=500)
+            if value is not None:
+                envelope[key] = value
+        code = source.get("error_code")
+        if isinstance(code, str) and re.fullmatch(r"[A-Z0-9_]{1,64}", code):
+            envelope["error_code"] = code
+        if receipt is None or receipt.get("idempotent_replay") is not True:
+            persistence = _receipt_state_persistence(source.get("state_persistence"))
+            if persistence is not None:
+                envelope["state_persistence"] = persistence
+        return envelope
     envelope = {
         "success": source.get("success", True) is True,
         "tool": friendly_name,
@@ -305,7 +579,7 @@ def _checkpoint_only_envelope(friendly_name, source, receipt, arguments):
         persistence = project_state_persistence(source.get("state_persistence"))
         if persistence is not None:
             envelope["state_persistence"] = persistence
-    if canonical_response_mode((arguments or {}).get("response_mode") or "auto") == "full":
+    if _checkpoint_only_mode(arguments) == "full":
         envelope["raw_governance"] = {key: value for key, value in envelope.items() if key != "tool"}
     return envelope
 
@@ -763,35 +1037,46 @@ def _legacy_diagnostics(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 _COHERENCE_BADGE_KEYS = ("value", "status", "source", "role")
 
 
-def _metrics_state_summary(payload: Dict[str, Any]) -> Dict[str, Any]:
+def _metrics_state_summary(
+    payload: Dict[str, Any], *, operational_only: bool = False
+) -> Dict[str, Any]:
     """The metrics read's state, each value said once.
 
-    The canonical minimal tier annotates every EISV dimension as
-    {value, label, range, note} and risk as {value, threshold, status}; that
-    shape stays for canonical readers (the discord-bridge HUD parses it). Here
-    they are bare values: the per-dimension contract rides once on this
-    tool's description (EISV_INLINE_SUMMARY), and risk_summary carries the
-    risk band. On the minimal tier coherence keeps its inline badge in the
-    same {value, status, source, role} shape sync_state uses (#1872). The
-    canonical standard tier builds coherence as a bare float with no source
-    or role, so it passes through bare there (pre-existing; full carries
-    legacy_diagnostics instead).
+    When ``operational_only`` is True (``check_working_state`` at its default
+    ``minimal`` tier), keep only operational summary fields (verdict, meaning,
+    status, risk_score) so default callers need no EISV/basin/coherence/ODE
+    vocabulary; ``verbosity='standard'`` and ``'full'`` preserve the full
+    estimator reading.
     """
     verdict = payload.get("verdict")
     if verdict is not None:
         state = dict(verdict) if isinstance(verdict, dict) else {"verdict": verdict}
     else:
         state = {}
-    for key in (
-        "status",
-        "primary_eisv_source",
-        "E",
-        "I",
-        "S",
-        "V",
-        "coherence",
-        "risk_score",
-    ):
+    if operational_only:
+        state.pop("evidence", None)
+        if isinstance(state.get("meaning"), str):
+            state["meaning"] = (
+                state["meaning"]
+                .replace(" under the ODE cold-start prior", " (early estimate)")
+                .replace(
+                    "issued on the ODE cold-start prior",
+                    "issued on the initial cold-start estimate",
+                )
+            )
+        keys: tuple[str, ...] = ("status", "risk_score")
+    else:
+        keys = (
+            "status",
+            "primary_eisv_source",
+            "E",
+            "I",
+            "S",
+            "V",
+            "coherence",
+            "risk_score",
+        )
+    for key in keys:
         value = payload.get(key)
         if isinstance(value, dict):
             value = (
@@ -1120,6 +1405,7 @@ def _verdict_caveat(
     *,
     include_raw: bool,
     state_summary: Optional[Dict[str, Any]] = None,
+    operational_only: bool = False,
 ) -> Optional[str]:
     """Plain-language warning that the verdict is provisional, lifted from
     risk_attribution to the envelope surface.
@@ -1186,16 +1472,19 @@ def _verdict_caveat(
         )
         tail = ""
     elif cold_start:
+        prior_phrase = "" if operational_only else " under the cold-start prior"
         message = (
             "Verdict is provisional: behavioral confidence is below the assessment "
-            "threshold. 'safe'/'proceed' means no trouble detected under the "
-            "cold-start prior, not a validated all-clear."
+            f"threshold. 'safe'/'proceed' means no trouble detected{prior_phrase}, "
+            "not a validated all-clear."
         )
     else:
         message = (
             "Verdict is provisional: the behavioral baseline is still forming. "
             "'safe'/'proceed' is not a validated all-clear."
         )
+    if operational_only:
+        return message + pointer + tail
     return (
         f"{message} Evidence basis: {evidence_basis or 'unspecified'}."
         + pointer
@@ -1458,7 +1747,7 @@ _PREDICTION_BOUND_OUTCOME_HINT = (
     "prediction_id, so repeating this identical call under the same identity "
     "(pass client_session_id) with "
     "response_mode='full' returns its complete payload (including the full "
-    "EISV snapshot semantics) as a replay (idempotent_replay: true) and "
+    "state snapshot) as a replay (idempotent_replay: true) and "
     "records no second outcome, while the binding is retained. A call that "
     "changes the outcome is refused (PREDICTION_REUSE_CONFLICT). A repeat "
     "without a prediction_id records a second outcome."
@@ -1468,8 +1757,8 @@ _PREDICTION_BOUND_OUTCOME_HINT = (
 _UNBOUND_OUTCOME_HINT = (
     "This outcome's full payload cannot be read again: there is no read by "
     "outcome id, and it has no prediction_id, so a repeat records a second "
-    "outcome. To get the complete payload (including the full EISV snapshot "
-    "semantics) inline, pass response_mode='full' on a later outcome."
+    "outcome. To get the complete payload (including the full state "
+    "snapshot) inline, pass response_mode='full' on a later outcome."
 )
 
 
@@ -1940,9 +2229,7 @@ def _response_options(
     """Put mode selection guidance beside the response it controls."""
     arguments = arguments or {}
     if friendly_name == "sync_state":
-        current = payload.get("_mode") or canonical_response_mode(
-            arguments.get("response_mode") or "auto"
-        )
+        current = _served_sync_mode(arguments, payload)
         return {
             "current": current,
             "routine": "compact",
@@ -2004,9 +2291,7 @@ def _mode_in_effect(
     """
     arguments = arguments or {}
     if friendly_name == "sync_state":
-        return (payload or {}).get("_mode") or canonical_response_mode(
-            arguments.get("response_mode") or "auto"
-        )
+        return _served_sync_mode(arguments, payload)
     if friendly_name == "check_working_state":
         return resolve_metrics_verbosity(arguments)
     if friendly_name == "search_shared_memory":
@@ -2080,6 +2365,11 @@ def _attach_response_size(
                 "Use response_mode='compact' for routine check-ins or 'mirror' "
                 "for actionable diagnostics."
             )
+        elif friendly_name == "sync_state" and current == "receipt":
+            # The receipt is already the smallest check-in shape; only an
+            # opt-in recall makes it large.
+            if envelope.get("memory_suggestions"):
+                reduce_with = "Leave include_memory_suggestions off for routine check-ins."
         elif friendly_name == "sync_state":
             reduce_with = (
                 "Use response_mode='minimal' only when the bare action/EISV "

@@ -8,14 +8,17 @@ import anyio
 import json
 import logging
 import os
+import time
+import urllib.request
 import warnings
 from typing import Any
+from urllib.parse import urlsplit
 
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import PaginatedRequestParams
 
-from unitares_sdk._checkin_fields import resolve_checkin_fields
+from unitares_sdk._checkin_fields import parse_checkin_result
 from unitares_sdk._metrics_fields import resolve_metrics_fields
 from unitares_sdk._mcp_httpx import mcp_httpx
 from unitares_sdk.errors import (
@@ -32,6 +35,7 @@ from unitares_sdk.models import (
     _host_ids_list,
     ArchiveResult,
     AuditResult,
+    CheckinReplay,
     CheckinResult,
     CleanupResult,
     ConsultResult,
@@ -195,6 +199,7 @@ class GovernanceClient:
         self._session: ClientSession | None = None
         self._advertised_tools: set[str] = set()
         self._http_client: Any | None = None  # _httpx.AsyncClient
+        self._routes_direct: bool | None = None  # cached by _http_routes_direct()
         self._cm_stack: list = []
 
     # --- Connection lifecycle ---
@@ -268,6 +273,10 @@ class GovernanceClient:
         # client is the type this mcp's transport calls .sse() on — httpx2
         # carries uds= on AsyncHTTPTransport just as httpx 0.x does, so the
         # UDS boundary is unchanged by the move.
+        # One deadline for the probe and the handshake, so an attempt still costs at
+        # most connect_timeout (the budget documented in __init__).
+        deadline = time.monotonic() + self.connect_timeout
+        await self._probe_transport(timeout=self.connect_timeout)
         auth_headers = (
             {"Authorization": f"Bearer {self.bearer_token}"}
             if self.bearer_token
@@ -304,9 +313,82 @@ class GovernanceClient:
         # Bound the handshake: an anyio-stream hang inside initialize() is not
         # covered by httpx's timeout, so without this it blocks until the
         # caller's outer cycle timeout cancels the whole cycle.
-        with anyio.fail_after(self.connect_timeout):
+        with anyio.fail_after(max(0.0, deadline - time.monotonic())):
             await self._session.initialize()
             await self._discover_tools()
+
+    async def _probe_transport(self, timeout: float | None = None) -> None:
+        """Open and close one plain connection to the server before the MCP handshake.
+
+        Under mcp 2.x a refused connection (no listener, or a missing UDS
+        socket file) does not surface as ``httpx.ConnectError``: the
+        transport's task group cancels the pending ``initialize()``, so
+        connect() sees a ``CancelledError`` within milliseconds and, reading it
+        as caller cancellation, never retries. Seen 2026-12-05 when a daily
+        job started at login before the governance socket was up. The probe
+        turns "nothing is listening" into a ``ConnectionError``, which
+        connect() retries. It checks reachability only and sends no request.
+        Skipped when httpx would reach the server through a proxy, since a
+        direct probe could then fail where httpx succeeds.
+        """
+        timeout = self.connect_timeout if timeout is None else timeout
+        try:
+            if self.uds_path:
+                target = self.uds_path
+                _, writer = await asyncio.wait_for(
+                    asyncio.open_unix_connection(self.uds_path), timeout,
+                )
+            else:
+                parts = urlsplit(self.mcp_url)
+                host = parts.hostname
+                if not host or parts.scheme not in ("http", "https"):
+                    return
+                port = parts.port or (443 if parts.scheme == "https" else 80)
+                target = f"{host}:{port}"
+                if not await self._http_routes_direct(parts.scheme):
+                    return
+                # Happy Eyeballs, as httpx's own connector does: a first address that
+                # drops packets must not time the probe out before the next is tried.
+                _, writer = await asyncio.wait_for(
+                    asyncio.open_connection(host, port, happy_eyeballs_delay=0.25),
+                    timeout,
+                )
+        except TimeoutError as e:
+            # TimeoutError subclasses OSError; keep it a timeout (also retryable).
+            raise TimeoutError(
+                f"governance server at {target} did not accept a connection within {timeout}s"
+            ) from e
+        except OSError as e:
+            raise ConnectionError(f"governance server not reachable at {target}: {e}") from e
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except OSError:
+            pass
+
+    async def _http_routes_direct(self, scheme: str) -> bool:
+        """Whether httpx would connect to ``mcp_url`` directly rather than via a proxy.
+
+        Asks the HTTP library in use, so proxy and NO_PROXY handling (environment,
+        and system proxies such as macOS settings) match the real connection
+        exactly; urllib reads NO_PROXY entries differently. The answer is cached
+        per client. Without that routing hook, any configured proxy for the
+        scheme counts as "not direct", which only skips the probe.
+        """
+        if self._routes_direct is not None:
+            return self._routes_direct
+        try:
+            probe_client = _httpx.AsyncClient(http2=False)
+            try:
+                transport = probe_client._transport_for_url(_httpx.URL(self.mcp_url))
+                direct = transport is probe_client._transport
+            finally:
+                await probe_client.aclose()
+        except Exception:  # noqa: BLE001 - routing hook missing or proxy deps absent
+            proxies = urllib.request.getproxies()
+            direct = not (proxies.get(scheme) or proxies.get("all"))
+        self._routes_direct = direct
+        return direct
 
     async def _discover_tools(self) -> None:
         """Cache the transport catalog so omitted tools use its gateway.
@@ -587,8 +669,11 @@ class GovernanceClient:
         response_mode: str = "compact",
         epistemic_class: str | None = None,
         **kwargs: Any,
-    ) -> CheckinResult:
+    ) -> CheckinResult | CheckinReplay:
         """Check in with governance via the advertised ``sync_state`` tool.
+
+        A repeated idempotency key can return a ``CheckinReplay`` with the
+        accepted checkpoint and no new verdict.
 
         ``sync_state`` is the promoted agent-facing alias of the raw
         ``process_agent_update`` handler (same dispatch, same response shape;
@@ -660,28 +745,10 @@ class GovernanceClient:
             if refusal is not None:
                 raise refusal
 
-        # Extract verdict for potential error raising. sync_state answers with
-        # the experience envelope (verdict at state_summary.action, canonical
-        # payload under raw_governance only in full mode), not the canonical
-        # top-level decision/metrics this block read until #2366 — which made
-        # every compact check-in parse as "proceed". Shared with sync_client.
-        fields = resolve_checkin_fields(raw)
-        verdict = fields["verdict"]
-        guidance = fields["guidance"]
-
-        # Build result with flattened verdict
-        result_data = dict(raw)
-        result_data["verdict"] = verdict
-        if guidance:
-            result_data["guidance"] = guidance
-
-        # Flatten coherence/risk from whichever shape carried them
-        if fields["coherence"] is not None:
-            result_data.setdefault("coherence", fields["coherence"])
-        if fields["risk"] is not None:
-            result_data.setdefault("risk", fields["risk"])
-        metrics = fields["metrics"]
-        result_data["metrics"] = metrics
+        result = parse_checkin_result(raw)
+        if isinstance(result, CheckinReplay):
+            return result
+        metrics = result.metrics
 
         # RFC §7.13: emit substrate observation to lease_plane.surface_leases
         # alongside the existing process_agent_update path. Failure does NOT
@@ -704,7 +771,7 @@ class GovernanceClient:
         except Exception as exc:  # noqa: BLE001 — observational-only by contract
             logger.debug("[SDK] substrate emit failed (observational-only): %r", exc)
 
-        return CheckinResult.model_validate(result_data)
+        return result
 
     # --- Knowledge graph ---
 

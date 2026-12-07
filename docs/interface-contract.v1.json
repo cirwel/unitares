@@ -1,6 +1,6 @@
 {
   "schema": "unitares.interface-contract.v1",
-  "version": "2.8.0",
+  "version": "3.1.0",
   "scope": "tool_surface_and_lifecycle_envelopes",
   "mode": "full",
   "advertisement": {
@@ -20,13 +20,13 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "6f3c18fda46773afb3df5b5fb00b775233c5ac246310febe5616eae4b053f32b",
+  "surface_sha256": "68e3527dbc77737a623167e4fe05aa50432ca812a72cbd84f27c503ff54a18fc",
   "capabilities": [
     {
       "name": "start_session",
       "implementation": "onboard",
       "kind": "workflow_alias",
-      "input_schema_sha256": "a2b9ac43663d31bba28c3a038e81ebb47a31bdc40e0b6b268f6af432adb0fb1c",
+      "input_schema_sha256": "9de08743203ae4b913bd0ad4a18d71019e55e32b4051b4a17923c2641d69e19c",
       "transport_names": {
         "mcp_streamable_http": "start_session",
         "rest_v1_tools": "start_session",
@@ -37,7 +37,7 @@
       "name": "sync_state",
       "implementation": "process_agent_update",
       "kind": "workflow_alias",
-      "input_schema_sha256": "476bea4c642b769519148c581ef566d1d4b8b2e993831370f498ed07b5a1d4a1",
+      "input_schema_sha256": "db89a5031c8449f110f78c5c68709c295a9964007fc6159a0053ce7accf02e65",
       "transport_names": {
         "mcp_streamable_http": "sync_state",
         "rest_v1_tools": "sync_state",
@@ -48,7 +48,7 @@
       "name": "check_working_state",
       "implementation": "get_governance_metrics",
       "kind": "workflow_alias",
-      "input_schema_sha256": "8200940da20fd2755d2e0647feb8a915eff49cd904e94c0d22f7be508befba3d",
+      "input_schema_sha256": "0a3bcc4dc4fe15ae8331eaf285198a3c635ef31ca246d89eefd05d097a3b040e",
       "transport_names": {
         "mcp_streamable_http": "check_working_state",
         "rest_v1_tools": "check_working_state",
@@ -92,7 +92,7 @@
       "name": "record_result",
       "implementation": "outcome_event",
       "kind": "workflow_alias",
-      "input_schema_sha256": "c4053610ae7ef878766bdaaf9a0d47c96583a16ea6410b08fef45251f54705b3",
+      "input_schema_sha256": "d13ebaf555b14c140789050242cf9c7b73ea9b5376180341542f4b39a0e0a199",
       "transport_names": {
         "mcp_streamable_http": "record_result",
         "rest_v1_tools": "record_result",
@@ -103,7 +103,7 @@
       "name": "request_review",
       "implementation": "dialectic",
       "kind": "workflow_alias",
-      "input_schema_sha256": "df7154d376086bb0af83bfcaee7e0e48d5821f347d9efce60d9487bfd7ba8e84",
+      "input_schema_sha256": "faaea32587ea422390a4175b7b5b29b003ae90a415931810fc743cb824709dc8",
       "transport_names": {
         "mcp_streamable_http": "request_review",
         "rest_v1_tools": "request_review",
@@ -136,7 +136,7 @@
       "name": "process_agent_update",
       "implementation": "process_agent_update",
       "kind": "canonical_tool",
-      "input_schema_sha256": "f2c51eac70cb5ccacbb8d1e580197cf9e49873c9b942e92b8ddc1bdc2709afa1",
+      "input_schema_sha256": "f3bf2eb39d04ff0b0923c2b46dc53a8eccd5cc6ce1d3c5190baaff7c58d2d9c9",
       "transport_names": {
         "mcp_streamable_http": "process_agent_update",
         "rest_v1_tools": "process_agent_update",
@@ -411,7 +411,7 @@
       "name": "agent",
       "implementation": "agent",
       "kind": "canonical_tool",
-      "input_schema_sha256": "d410a1b12b271a1e6accaba6d878a05387e9391d37cf2c9fd0635db0607055ca",
+      "input_schema_sha256": "ae57ef678699c74faa9f8f7d65efa8bb0a238b1c6ef532239e73dc7873100dfd",
       "transport_names": {
         "mcp_streamable_http": "agent",
         "rest_v1_tools": "agent",
@@ -499,7 +499,7 @@
       "name": "dialectic",
       "implementation": "dialectic",
       "kind": "canonical_tool",
-      "input_schema_sha256": "7935dadbd95bbbbaf72ac52e62489701f5558cf215b3175c30d90c274e9fbeb1",
+      "input_schema_sha256": "62ad6c454e6efbe7eaed05b6049712fd2de21a8a4cd93fa09e8e7feb61fc6b9e",
       "transport_names": {
         "mcp_streamable_http": "dialectic",
         "rest_v1_tools": "dialectic",
@@ -628,7 +628,21 @@
           "recovery_hint": "string_or_object",
           "raw_governance": "object"
         },
-        "optional_fields_may_be_omitted": true
+        "optional_fields_may_be_omitted": true,
+        "opt_in_omissions": [
+          {
+            "tool": "sync_state",
+            "arguments": {
+              "response_mode": "receipt"
+            },
+            "applies_when_unset": true,
+            "schema": "sync_state.receipt.v1",
+            "may_omit": [
+              "next_action"
+            ],
+            "absence_means": "keep the standard check-in cadence"
+          }
+        ]
       },
       "failure_envelope": {
         "required": [

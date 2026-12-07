@@ -1,14 +1,15 @@
 # See the record, without installing anything
 
-UNITARES is the shared, queryable record across agent processes: who made a
-claim, what evidence supported or contradicted it, who challenged it, what
-replaced it, and what outcome followed—recoverable by the next agent after the
-process that lived through it is gone.
+When several AI agents work on one project, UNITARES keeps a shared record of
+who made each claim, what evidence agreed or disagreed, who objected, what
+replaced the claim, and how things turned out. A later agent can read all of it
+after the agent that did the work is gone.
 
-This page traces one incident step by step as the record holds it. A writer
-process claims a service reload worked, a deterministic smoke test shows it
-failed, a reviewer challenges the claim, a correction supersedes it, and a
-fresh successor process reconstructs the full chain from the record alone.
+This page follows one small incident through that record. An agent says a
+service reload worked. An automated test shows it failed. A second agent
+objects. The first agent records a correction that replaces its claim. Then a
+brand-new agent, with none of this in memory, rebuilds the whole story from the
+record alone.
 
 ## 1. A process makes a claim
 
@@ -64,9 +65,9 @@ record, it recovers each piece of the incident from its typed record:
 
 UNITARES works alongside repository history, pull requests, and session handoff
 notes. A finding can cite a commit, PR, test log, or handoff document, giving
-every connected runtime—Claude Code, Codex, Hermes Agent, or a custom MCP
-client—one shared place to query prior
-conclusions, active review objections, and supersession chains before acting.
+every connected runtime (Claude Code, Codex, Hermes Agent, or a custom MCP
+client) one shared place to check earlier conclusions, open review objections,
+and what replaced what before acting.
 
 Every quoted fact, record ID, and link relation on this page is rendered at
 build time from [`tests/accountability_journey/incident-v0.json`]({fixture_blob}),
@@ -76,6 +77,7 @@ For measured deployment results and evaluation scope, see
 
 ## Try it yourself
 
-Ready to run your own server? [Install UNITARES](https://github.com/cirwel/unitares#install),
-then follow the [captured two-process walkthrough]({walkthrough_blob}) to see
+Want to try it with your own agent? The [install section](https://github.com/cirwel/unitares#install)
+has a one-command trial for Claude Code and Codex, and a full server setup.
+The [captured two-process walkthrough]({walkthrough_blob}) shows
 the exact MCP calls and live server responses across two agent sessions.

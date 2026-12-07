@@ -59,6 +59,9 @@ additions merge cleanly. -->
 | `UNITARES_CALIBRATION_STATE` | `None (no reader fallback)` | — | src/calibration.py |
 | `UNITARES_CALL_MODEL_TIMEOUT` | `None (no reader fallback)` | Wall-clock budget for one call_model round-trip | src/mcp_handlers/support/model_inference.py |
 | `UNITARES_CHECKIN_EXCERPT_CHARS` | `''` | Characters kept per check-in (UNITARES_CHECKIN_EXCERPT_CHARS) | src/report_excerpt.py |
+| `UNITARES_CHECKIN_EXPERIMENT_ID` | `DEFAULT_EXPERIMENT_ID` | Resolve ``UNITARES_CHECKIN_EXPERIMENT_ID`` and ``_VARIANTS`` safely. | src/checkin_experiment.py |
+| `UNITARES_CHECKIN_EXPERIMENT_STATE_FILE` | `None (no reader fallback)` | Return the durable assignment-ledger path, or ``None`` when disabled. | src/checkin_experiment.py |
+| `UNITARES_CHECKIN_EXPERIMENT_VARIANTS` | `DEFAULT_VARIANT_SPEC` | Resolve ``UNITARES_CHECKIN_EXPERIMENT_ID`` and ``_VARIANTS`` safely. | src/checkin_experiment.py |
 | `UNITARES_CIRS_RESONANCE_BUFFER` | `'0'` | Return whether check-in updates write resonance transitions into the in-memory buffer | src/mcp_handlers/cirs/hooks.py |
 | `UNITARES_CLASS_CALIBRATION` | `''` | Merge a deployment-local per-class calibration overlay into the class-keyed dicts, if ``UNITARES_CLASS_CALIBRATION`` names a JSON file | config/governance_config.py |
 | `UNITARES_CLAUDE_CLI` | varies: `None (no reader fallback)` (src/mcp_handlers/dialectic/orchestrator_dispatch.py); `''` (src/mcp_handlers/support/host_adapter.py) | Return the operator-pinned CLI path for a known adapter, if any | src/mcp_handlers/dialectic/orchestrator_dispatch.py, src/mcp_handlers/support/host_adapter.py |
@@ -212,7 +215,7 @@ additions merge cleanly. -->
 | `UNITARES_POLICY_ACTUATION` | `'observe'` | Return the operator-owned policy actuation posture | src/agent_loop_detection.py, src/tool_modes.py |
 | `UNITARES_PREFIX_BIND_FINGERPRINT` | varies: `'off'` (config/governance_config.py:1744); `PREFIX_BIND_FINGERPRINT_MODE` (config/governance_config.py:1753) | Runtime accessor — respects env changes set after module load | config/governance_config.py |
 | `UNITARES_PROCESS_DIR` | `None (no reader fallback)` | — | src/process_cleanup.py |
-| `UNITARES_PROCESS_UPDATE_RESPONSE_MODE` | `'auto'` | Apply response mode filtering to fully-built response_data | src/mcp_handlers/response_formatter.py, src/mcp_handlers/updates/pipeline.py |
+| `UNITARES_PROCESS_UPDATE_RESPONSE_MODE` | varies: `None (no reader fallback)` (src/mcp_handlers/middleware/envelope_helpers.py, src/mcp_handlers/response_formatter.py); `'auto'` (src/mcp_handlers/updates/pipeline.py) | The mode a checkpoint-only reply is served in | src/mcp_handlers/middleware/envelope_helpers.py, src/mcp_handlers/response_formatter.py, src/mcp_handlers/updates/pipeline.py |
 | `UNITARES_PROGRESS_FLAT_PROBE_INTERVAL_SECONDS` | `None (no reader fallback)` | Resident-progress telemetry probe | src/background_resident_monitors.py |
 | `UNITARES_PROXY_URL` | `None (no reader fallback)` | — | src/mcp_server_std.py |
 | `UNITARES_READ_ONLY_TOKENS` | `''` | Read the read-only key digests | src/http_routes/access.py |
@@ -248,10 +251,12 @@ additions merge cleanly. -->
 | `UNITARES_TOOL_SCHEMA_NULL_DEFAULTS` | `''` | Resolve what the advertised schema does with ``default: null`` | src/schema_brief.py |
 | `UNITARES_TOOL_SCHEMA_PROPERTY_TITLES` | `''` | Resolve what the advertised schema does with ``title`` keywords | src/schema_brief.py |
 | `UNITARES_TOOL_SCHEMA_STRIP_FIELD_DESCRIPTIONS` | `'0'` | Resolve the advertised field-description mode | src/schema_brief.py |
-| `UNITARES_TOOL_SCHEMA_VERBOSITY` | `'short'` | Build the list of MCP Tool objects from Pydantic schemas + descriptions | src/tool_schemas.py |
+| `UNITARES_TOOL_SCHEMA_VERBOSITY` | `'short'` | Apply per-session check-in wording to ``tools/list`` or ``GET /v1/tools`` items | src/checkin_experiment.py, src/tool_schemas.py |
 | `UNITARES_TOOL_USAGE_LOG` | `None (no reader fallback)` | read by __init__() | src/tool_usage_tracker.py |
 | `UNITARES_TRACEMALLOC` | `''` | — | src/mcp_server.py |
 | `UNITARES_TRACEMALLOC_FRAMES` | `'5'` | — | src/mcp_server.py |
+| `UNITARES_TRIAL_DB` | `''` | Return the XDG-scoped local SQLite path for single-process trial state. | src/trial_mcp.py |
+| `UNITARES_TRIAL_MODE` | `''` | — | src/mcp_server_std.py |
 | `UNITARES_TRUSTED_NETWORKS` | varies: `None (no reader fallback)` (src/mcp_handlers/dialectic/orchestrator_dispatch.py:223); `''` (src/mcp_handlers/dialectic/orchestrator_dispatch.py:255, src/trusted_networks.py) | Networks the operator adds to the built-in trusted set (UNITARES_TRUSTED_NETWORKS) | src/mcp_handlers/dialectic/orchestrator_dispatch.py, src/trusted_networks.py |
 | `UNITARES_TRUSTED_SUBSTRATE_MARKERS` | `''` | Substrate markers the operator adds to the built-in set (UNITARES_TRUSTED_SUBSTRATE_MARKERS) | src/outcome_corroboration.py |
 | `UNITARES_UDS_SOCKET` | `None (no reader fallback)` | Start the optional kernel-attested resident listener. | src/services/mcp_transport_service.py, agents/sdk/src/unitares_sdk/agent.py, agents/sdk/src/unitares_sdk/client.py |

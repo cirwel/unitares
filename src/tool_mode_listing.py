@@ -185,14 +185,28 @@ def mode_filtered_server_class(base: type) -> type:
         async def list_tools(self, *args: Any, **kwargs: Any):
             listed = await super().list_tools(*args, **kwargs)
             try:
-                return apply_listed_schema_policy(filter_listed_tools(listed))
+                advertised = apply_listed_schema_policy(filter_listed_tools(listed))
             except Exception as exc:  # pragma: no cover - defensive
                 logger.warning(
                     "tools/list mode filter failed; advertising the full "
                     "registered surface: %s",
                     exc,
                 )
-                return listed
+                advertised = listed
+            try:
+                from src.checkin_experiment import (
+                    apply_listed_tools_wording,
+                    warm_experiment_ledger_async,
+                )
+
+                await warm_experiment_ledger_async()
+                advertised = apply_listed_tools_wording(
+                    advertised,
+                    surface="mcp_tools_list",
+                )
+            except Exception as exc:  # pragma: no cover - telemetry never breaks discovery
+                logger.debug("tools/list exposure telemetry skipped: %s", exc)
+            return advertised
 
     ModeFilteredServer.__name__ = f"ModeFiltered{base.__name__}"
     ModeFilteredServer.__qualname__ = ModeFilteredServer.__name__

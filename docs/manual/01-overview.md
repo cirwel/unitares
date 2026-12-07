@@ -107,7 +107,8 @@ The shared record answers five questions about any piece of work:
 ## 1.5 The policy action
 
 Each `sync_state` check-in returns an effective action and preserves the raw
-recommendation separately. `action_summary.action` is `proceed` or `pause`,
+recommendation separately. The effective action (`action` on the default
+receipt, `action_summary.action` in the compact envelope) is `proceed` or `pause`,
 qualified by `sub_action`:
 
 | `action` / `sub_action` | Meaning | What the agent should do |
@@ -119,10 +120,11 @@ qualified by `sub_action`:
 | `pause` / `reject` | Legacy or review label for significant concern, normalized to `pause` | Request a dialectic review (`request_review`) to resolve or contest, or bring in a human |
 
 Only an **applied** pause holds governed writes until self-recovery, review, an
-operator or expiry lifts it. Authentication, authorization, archive state,
-existing durable pauses, and short loop cooldowns remain independent of this
-posture. Verdict definitions live in
-[`src/governance_glossary.py`](../../src/governance_glossary.py).
+operator or expiry lifts it. Authentication, authorization, archive state and
+existing durable pauses remain independent of this posture; a short loop
+cooldown refuses check-ins only under `enforce`. Every mechanism that can stop
+an agent is listed in [STOP_PATHS.md](../STOP_PATHS.md). Verdict definitions
+live in [`src/governance_glossary.py`](../../src/governance_glossary.py).
 
 ## 1.6 The check-in instrument: EISV
 
