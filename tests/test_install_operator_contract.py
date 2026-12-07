@@ -40,7 +40,7 @@ def test_shared_contract_http_setup_has_runnable_dependency_contract() -> None:
     assert "webauthn>=2.8.0,<4.0.0" in full
     for requirements_file in ("requirements/full.txt", "requirements/docker.txt"):
         assert "uvicorn>=0.35.0,<1.0.0" in _read(requirements_file)
-        assert "cryptography>=41.0.0,<51.0.0" in _read(requirements_file)
+        assert "cryptography>=41.0.0,<52.0.0" in _read(requirements_file)
         assert "webauthn>=2.8.0,<4.0.0" in _read(requirements_file)
 
 
