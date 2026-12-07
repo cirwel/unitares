@@ -110,6 +110,10 @@ def _not_a_sensitive_diff(monkeypatch):
     monkeypatch.setattr(rg, "changed_paths", lambda *a: [])
 
 
+def _mock_git_head_without_commit_attribution(*args, **kwargs):
+    return "" if args[0] == "-c" else "h"
+
+
 def _git(repo: Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(repo), *args], check=True,
                           capture_output=True, text=True).stdout.strip()
@@ -1363,7 +1367,7 @@ def test_unconfigured_sweep_does_not_touch_github_or_launch_a_model(monkeypatch,
 def test_sweep_uses_only_callers_ordered_choices(monkeypatch, tmp_path, choices, disabled, cooldown, native, expected):
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *a: [_pr(3)])
-    monkeypatch.setattr(rg, "git", lambda *a, **k: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
     monkeypatch.setattr(rg, "current_record", lambda *a: None)
@@ -1400,7 +1404,7 @@ def test_branch_author_family_reads_only_the_author_prefix(branch, family):
     assert rg.branch_author_family(branch) == family
 
 
-def _author_sweep(monkeypatch, tmp_path, branch, choices, agy_model=None, body=""):
+def _author_sweep(monkeypatch, tmp_path, branch, choices, agy_model=None, body="", commit_log=""):
     if agy_model is None:
         monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)  # agy's default model is Gemini
     else:
@@ -1410,7 +1414,7 @@ def _author_sweep(monkeypatch, tmp_path, branch, choices, agy_model=None, body="
     pr["body"] = body
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *a: [pr])
-    monkeypatch.setattr(rg, "git", lambda *a, **k: "h")
+    monkeypatch.setattr(rg, "git", lambda *a, **k: commit_log if a[0] == "-c" else "h")
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
     monkeypatch.setattr(rg, "current_record", lambda *a: None)
@@ -1503,10 +1507,164 @@ def test_pr_author_families_reads_the_signature_before_the_prefix(branch, body, 
     assert rg.pr_author_families({"headRefName": branch, "body": body}) == families
 
 
+def test_commit_author_families_reads_only_attribution_on_the_pr(repo):
+    _git(repo, "checkout", "-q", "master")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "Base fix [model:gpt-6-astra] (#1)")
+    _git(repo, "checkout", "-q", "feature")
+    _git(repo, "merge", "-q", "--no-edit", "master")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "Document trailer usage", "-m",
+         "Co-Authored-By: Example <noreply@anthropic.com.example.invalid>")
+    assert rg.commit_author_families("master", "HEAD", repo="o/r", body="") == set()
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "Fix fixture", "-m",
+         "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "Follow-up [model:gemini-4-carbon-high] (#2)")
+    assert rg.commit_author_families("master", "HEAD", repo="o/r", body="") == {"anthropic", "google"}
+
+
+def _squash_stack(repo, monkeypatch, *, parent_fixup=False):
+    (repo / "parent.txt").write_text("parent change\n")
+    _git(repo, "add", "parent.txt")
+    _git(repo, "commit", "-qm", "Parent change", "-m", "Co-Authored-By: Claude <noreply@anthropic.com>")
+    parent_head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-qb", "child")
+    (repo / "b.txt").write_text("child change\n")
+    _git(repo, "commit", "-qam", "Child change [model:gpt-6-astra]")
+    child_head = _git(repo, "rev-parse", "HEAD")
+
+    if parent_fixup:
+        _git(repo, "checkout", "-q", "feature")
+        (repo / "fixup.txt").write_text("later parent edit\n")
+        _git(repo, "add", "fixup.txt")
+        _git(repo, "commit", "-qm", "Fix independent parent file")
+        parent_head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "master")
+    (repo / "upstream.txt").write_text("concurrent base change\n")
+    _git(repo, "add", "upstream.txt")
+    _git(repo, "commit", "-qm", "Unrelated upstream change")
+    before_squash = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "merge", "--squash", "feature")
+    _git(repo, "commit", "-qm", "Squash parent (#12)")
+    squash = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "child")
+
+    parent = {"merged": True, "merge_commit_sha": squash, "head": {"sha": parent_head}}
+    reads = []
+
+    def read_parent(*args):
+        reads.append(args)
+        return parent
+
+    monkeypatch.setattr(rg, "gh_json", read_parent)
+
+    return SimpleNamespace(parent=parent, reads=reads, parent_head=parent_head, child_head=child_head,
+                           before_squash=before_squash, squash=squash)
+
+
+def _stack_authors(body="Merge after #12", base="master", head="HEAD"):
+    return rg.commit_author_families(base, head, repo="o/r", body=body)
+
+
+@pytest.mark.parametrize("parent_fixup", [False, True])
+def test_squash_merged_stack_parent_excludes_only_inherited_commits(repo, monkeypatch, parent_fixup):
+    stack = _squash_stack(repo, monkeypatch, parent_fixup=parent_fixup)
+    assert _stack_authors(body="Merge after external/repo#12") == {"anthropic", "openai"}
+    assert stack.reads == []
+    assert _stack_authors(body="Merge after O/R#12 and merge after #12") == {"openai"}
+    assert stack.reads == [("api", "repos/o/r/pulls/12")]
+    _git(repo, "merge", "-q", "--no-edit", "master")
+    assert _stack_authors() == {"openai"}
+
+
+def test_squash_merged_stack_fetches_missing_parent_fixup(repo, tmp_path, monkeypatch):
+    stack = _squash_stack(repo, monkeypatch, parent_fixup=True)
+    _git(repo, "update-ref", "refs/pull/12/head", stack.parent_head)
+    clone = tmp_path / "ci"
+    _git(repo, "clone", "-q", "--no-local", "--single-branch", "-b", "child", str(repo), str(clone))
+    _git(clone, "fetch", "-q", "origin", "+refs/heads/master:refs/remotes/origin/master")
+    monkeypatch.chdir(clone)
+    assert rg.git("rev-parse", "--verify", f"{stack.parent_head}^{{commit}}", check=False) == ""
+    assert _stack_authors(base="origin/master") == {"openai"}
+
+
+def test_squash_merged_stack_preserves_authors_when_parent_cannot_be_verified(repo, monkeypatch):
+    stack = _squash_stack(repo, monkeypatch)
+    both = {"anthropic", "openai"}
+    assert _stack_authors(base=stack.before_squash) == both
+    stack.parent["merged"] = False
+    assert _stack_authors() == both
+    stack.parent["merged"] = True
+    stack.parent["head"]["sha"] = stack.child_head  # this work is absent from the published squash
+    assert _stack_authors() == both
+
+    def unreadable(*args):
+        raise SystemExit("parent metadata unavailable")
+
+    monkeypatch.setattr(rg, "gh_json", unreadable)
+    assert _stack_authors() == both
+
+
+def test_squash_merged_stack_keeps_side_merge_contributors(repo, monkeypatch):
+    stack = _squash_stack(repo, monkeypatch)
+    _git(repo, "checkout", "-qb", "side-merge", stack.before_squash)
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "Separate change [model:gpt-6-astra]")
+    _git(repo, "merge", "-q", "--no-edit", "feature")
+    assert _stack_authors() == {"anthropic", "openai"}
+
+
+def test_squash_merged_stack_keeps_contributors_after_target_reverts(repo, monkeypatch):
+    stack = _squash_stack(repo, monkeypatch)
+    _git(repo, "checkout", "-q", "master")
+    (repo / "after.txt").write_text("unrelated change after landing\n")
+    _git(repo, "add", "after.txt")
+    _git(repo, "commit", "-qm", "Advance target after squash")
+    assert _stack_authors(head=stack.child_head) == {"openai"}
+    _git(repo, "revert", "--no-edit", stack.squash)
+    assert _stack_authors(head=stack.child_head) == {"anthropic", "openai"}
+
+
+def test_local_authors_follow_live_base_and_fetch_missing_head(repo, tmp_path, monkeypatch):
+    original_base = _git(repo, "rev-parse", "master")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "Shared change [model:gpt-6-astra]")
+    shared = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "PR change", "-m",
+         "Co-Authored-By: Claude <noreply@anthropic.com>")
+    head = _git(repo, "rev-parse", "HEAD")
+    checkout = tmp_path / "review"
+    _git(repo, "clone", "-q", "--no-local", "--single-branch", "-b", "master", str(repo), str(checkout))
+    monkeypatch.chdir(checkout)
+    info = {"body": _signed("gemini-4-carbon-high"), "base": {"ref": "master", "sha": original_base},
+            "head": {"ref": "topic/fix", "sha": head}}
+    monkeypatch.setattr(rg, "gh_json", lambda *args: info)
+
+    assert rg.pr_authors_or_unknown("o/r", 1) == {"google", "openai", "anthropic"}
+    _git(repo, "branch", "-f", "master", shared)
+    assert rg.pr_authors_or_unknown("o/r", 1) == {"google", "anthropic"}
+
+    info["body"] = ""
+    assert rg.pr_authors_or_unknown("o/r", 1, require_complete=False) == {"anthropic"}
+    assert rg.pr_authors_or_unknown("o/r", 1) == set()
+
+
 def test_sweep_routes_a_claude_pr_from_agy_away_from_claude(monkeypatch, tmp_path):
     calls = _author_sweep(monkeypatch, tmp_path, "agy/x", ["claude", "codex", "antigravity"],
                           body=_signed("claude-opus-5-5"))
     assert len(calls) == 1 and calls[0][1]["env"]["UNITARES_REVIEWER"] == "codex"
+
+
+@pytest.mark.parametrize("branch,body", [("topic/fix", ""), ("gemini/fix", _signed("gemini-4-carbon-high"))])
+def test_sweep_excludes_a_commit_coauthor(monkeypatch, tmp_path, branch, body):
+    calls = _author_sweep(monkeypatch, tmp_path, branch, ["claude", "codex", "antigravity"], body=body,
+                          commit_log="Fix fixture\0t@example.invalid\0Claude <noreply@anthropic.com>\0")
+    assert len(calls) == 1 and calls[0][1]["env"]["UNITARES_REVIEWER"] == "codex"
+
+
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_sweep_holds_only_sensitive_review_if_commit_provenance_is_unreadable(monkeypatch, tmp_path, sensitive):
+    monkeypatch.setattr(rg, "changed_paths", lambda *args: ["a.txt"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda *args: ["a.txt"] if sensitive else [])
+    calls = _author_sweep(monkeypatch, tmp_path, "gemini/fix", ["claude"],
+                          body=_signed("gemini-4-carbon-high"), commit_log="incomplete provenance")
+    assert len(calls) == (0 if sensitive else 1)
 
 
 def test_sweep_excludes_every_family_that_signed(monkeypatch, tmp_path):
@@ -1907,7 +2065,7 @@ def test_sweep_dry_run_reports_draft_without_launching_or_claiming_empty(monkeyp
         assert repo == "owner/repo"
         return [_pr(3, draft=True)]
     monkeypatch.setattr(rg, "open_prs", listing)
-    monkeypatch.setattr(rg, "git", lambda *args, **kwargs: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "diff_key", lambda *args: "k")
     monkeypatch.setattr(rg, "pr_comments", lambda *args: [])
     monkeypatch.setattr(rg, "review_lock", lambda *args: SimpleNamespace(holder_alive=lambda: False))
@@ -1926,7 +2084,7 @@ def test_sweep_reads_a_prs_records_as_ci_does(monkeypatch):
     monkeypatch.setattr(rg, "changed_paths", lambda *a: [])
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *args: [_pr(3, draft=True)])
-    monkeypatch.setattr(rg, "git", lambda *args, **kwargs: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "diff_key", lambda *args: "k")
     monkeypatch.setattr(rg, "base_merge_equivalents", lambda base, head: [("old", "c0ffee")])
     monkeypatch.setattr(rg, "api_pages", lambda *a: [])
@@ -1943,7 +2101,7 @@ def test_local_commands_read_a_prs_records_as_ci_does(monkeypatch):
     monkeypatch.setattr(rg, "current_pr", lambda: {
         "number": 5, "headRefOid": "h", "headRefName": "b", "baseRefName": "master",
         "state": "OPEN"})
-    monkeypatch.setattr(rg, "git", lambda *args, **kwargs: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "diff_key", lambda *args: "k")
     monkeypatch.setattr(rg, "repo_slug", lambda: "o/r")
     monkeypatch.setattr(rg, "base_merge_equivalents", lambda base, head: [("old", "c0ffee")])
@@ -2455,7 +2613,7 @@ def test_sweep_records_native_clean_without_starting_another_review(repo, monkey
     monkeypatch.setattr(rg, "changed_paths", lambda *a: [])  # not a sensitive diff
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *args: [_pr(3, draft=True)])
-    monkeypatch.setattr(rg, "git", lambda *args, **kwargs: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "diff_key", lambda *args: "k")
     monkeypatch.setattr(rg, "pr_comments", lambda *args: [])
     clean = full_record("k", "CLEAN", 0, False, "codex-native", "url", "clean evidence")
@@ -4317,7 +4475,7 @@ def test_sweep_supplies_a_missing_family_through_agy_when_its_provider_is_out(mo
     pr["labels"] = [{"name": "review-requested"}]
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *a: [pr])
-    monkeypatch.setattr(rg, "git", lambda *a, **k: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     monkeypatch.setattr(rg, "base_merge_equivalents", lambda *a: [])
     monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
@@ -4367,7 +4525,7 @@ def test_sweep_moves_on_only_when_a_review_could_not_start(monkeypatch, tmp_path
         prs.append(pr)
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *a: prs)
-    monkeypatch.setattr(rg, "git", lambda *a, **k: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     monkeypatch.setattr(rg, "base_merge_equivalents", lambda *a: [])
     monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
@@ -4474,7 +4632,7 @@ def test_the_codex_receipt_posts_even_when_another_family_is_clean(monkeypatch):
 def test_the_sweep_does_not_report_a_left_to_author_pr_as_a_failure(monkeypatch, tmp_path):
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *args: [_pr(3, draft=True)])
-    monkeypatch.setattr(rg, "git", lambda *args, **kwargs: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "diff_key", lambda *args: "k")
     monkeypatch.setattr(rg, "pr_comments", lambda *args: [])
     monkeypatch.setattr(rg, "current_record", lambda *args: None)
@@ -4591,7 +4749,7 @@ def test_cmd_review_exits_3_on_a_sensitive_diff_with_one_family(monkeypatch, cap
     second_family_pass wrapper in cmd_review fails a test."""
     monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", "k", "claude/x"))
     monkeypatch.setattr(rg, "native_enabled", lambda: False)
-    monkeypatch.setattr(rg, "git", lambda *a, **k: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     clean = full_record("k", "CLEAN", 0, False, "claude", "url", "reviewed: the gate and its tests")
     comments = [_comment(clean)]
     monkeypatch.setattr(rg, "pr_comments", lambda *a: comments)
@@ -4627,7 +4785,7 @@ def test_a_malformed_agy_model_is_never_written_into_a_marker(monkeypatch):
 
 def _sensitive_manual(monkeypatch, comments, authors=("anthropic",)):
     monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", "k", "claude/x"))
-    monkeypatch.setattr(rg, "git", lambda *a, **k: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "pr_comments", lambda *a: comments)
     monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview([]))
     monkeypatch.setattr(rg, "post_record", lambda *a: None)
@@ -4801,7 +4959,8 @@ def test_local_review_accepts_the_same_waiver_ci_does(monkeypatch, capsys):
     comments = [_comment(_full_clean(key)), _waiver(key)]
     monkeypatch.setattr(rg, "pr_comments", lambda *a: comments)
     monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview([]))
-    monkeypatch.setattr(rg, "gh_json", lambda *a: {"body": _SIGNED_BODY, "head": {"ref": "b"}})
+    monkeypatch.setattr(rg, "gh_json", lambda *a: {"body": _SIGNED_BODY, "head": {"ref": "b", "sha": "h"}, "base": {"ref": "master", "sha": "base"}})
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     args = SimpleNamespace(base="origin/master", branch="b")
     assert rg.second_family_pass(args, "o/r", 1, key, "h", 0) == 0
     assert "waived by the operator" in capsys.readouterr().out
@@ -4815,7 +4974,8 @@ def test_the_workflow_wakes_on_a_waiver_comment():
 
 
 def test_a_multiline_reason_is_posted_as_one_line_that_ci_accepts(monkeypatch):
-    monkeypatch.setattr(rg, "gh_json", lambda *a: {"type": "User", "body": _SIGNED_BODY, "head": {"ref": "b"}})
+    monkeypatch.setattr(rg, "gh_json", lambda *a: {"type": "User", "body": _SIGNED_BODY,
+                                                    "head": {"ref": "b", "sha": "h"}, "base": {"ref": "master", "sha": "base"}})
     posted = []
     monkeypatch.setattr(rg, "_resolve", lambda a: (1, "o/r", "c" * 64, "b"))
     monkeypatch.setattr(rg, "git", lambda *a, **k: "HEAD" if "rev-parse" in a else "")
@@ -4956,7 +5116,7 @@ def test_requested_sweep_continues_required_family_without_bypassing_findings(
     pr["labels"] = [{"name": "review-requested"}] if requested else []
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *a: [pr])
-    monkeypatch.setattr(rg, "git", lambda *a, **k: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
     monkeypatch.setattr(rg, "current_record", lambda *a: full_record("k", verdict, 1, False, "codex"))
@@ -4994,7 +5154,7 @@ def test_required_family_skips_the_authors_family(monkeypatch, tmp_path):
     pr["labels"] = [{"name": "review-requested"}]
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *a: [pr])
-    monkeypatch.setattr(rg, "git", lambda *a, **k: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
     monkeypatch.setattr(rg, "current_record", lambda *a: full_record("k", "CLEAN", 1, False, "codex"))
@@ -5595,7 +5755,7 @@ def test_cli_and_ci_accept_same_sensitive_followup(repo, reviewed_followup, monk
     real_git = rg.git
     monkeypatch.setattr(rg, 'git', lambda *a, **kw: '' if a[0] == 'fetch' else real_git(*a, **kw))
     monkeypatch.setattr(rg, 'gh_json', lambda *a: {'state': 'open', 'head': {'sha': fix.head, 'ref': 'gemini/x'},
-                                                'base': {'ref': 'master'}})
+                                                'base': {'ref': 'master', 'sha': fix.base}})
     monkeypatch.setattr(rg, 'pr_comments', lambda *a: comments)
     monkeypatch.setattr(rg, 'changed_paths', lambda *a: ['a.txt', 'README.md'])
     monkeypatch.setattr(rg, 'base_policy_paths', lambda *a: ['a.txt'])
@@ -6688,7 +6848,7 @@ def test_the_held_message_names_the_facts_and_the_route_but_no_command():
 def test_waive_records_the_allowance_and_authors_and_refuses_an_allowance_below_the_change(monkeypatch):
     key = "c" * 64
     monkeypatch.setattr(rg, "gh_json", lambda *a: {"type": "User", "body": _SIGNED_BODY.replace(
-        "claude-opus-5-5", "gpt-6"), "head": {"ref": "b"}})
+        "claude-opus-5-5", "gpt-6"), "head": {"ref": "b", "sha": "h"}, "base": {"ref": "master", "sha": "base"}})
     posted = []
     monkeypatch.setattr(rg, "_resolve", lambda a: (1, "o/r", key, "b"))
     monkeypatch.setattr(rg, "git", lambda *a, **k: "HEAD" if "rev-parse" in a else "")
@@ -6802,12 +6962,12 @@ def test_apply_waiver_reports_only_independent_reviewed_families():
 
 
 def test_ci_fails_closed_on_unsigned_pr_and_excludes_author_family_reviews(monkeypatch):
-    def run_ci(body, comments, branch="topic/fix"):
+    def run_ci(body, comments, branch="topic/fix", commit_log=""):
         monkeypatch.setattr(rg, "gh_json", lambda *a: {
             "state": "open", "head": {"sha": "h", "ref": branch},
             "base": {"ref": "master"}, "body": body,
         })
-        monkeypatch.setattr(rg, "git", lambda *a, **k: "")
+        monkeypatch.setattr(rg, "git", lambda *a, **k: commit_log if a[:3] == ("-c", "trailer.separators=:", "log") else "")
         monkeypatch.setattr(rg, "changed_paths", lambda *a: _PATHS)
         monkeypatch.setattr(rg, "base_policy_paths", lambda base: _PATHS)
         monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
@@ -6829,6 +6989,18 @@ def test_ci_fails_closed_on_unsigned_pr_and_excludes_author_family_reviews(monke
     assert res_self[3] == "action_required"
     assert "excluded author family: anthropic" in res_self[4]
     assert "eligible to review: google" in res_self[4]
+
+    gemini = _signed("gemini-4-carbon-high")
+    assert run_ci(gemini, both)[3] == "success"
+    claude_coauthor = "Fix fixture\0t@example.invalid\0Claude Opus 5.5 <noreply@anthropic.com>\0"
+    unsigned = run_ci("", both, commit_log=claude_coauthor)
+    assert unsigned[3] == "action_required" and "authors: unknown" in unsigned[4]
+    with_commit_author = run_ci(gemini, both, commit_log=claude_coauthor)
+    assert with_commit_author[3] == "action_required"
+    assert "have: openai; authors: anthropic, google" in with_commit_author[4]
+
+    unreadable = run_ci(gemini, both, commit_log="incomplete provenance")
+    assert unreadable[3] == "action_required" and "authors: unknown" in unreadable[4]
 
     independent_two = [
         _comment(full_record("k", "CLEAN", 0, False, "codex")),
@@ -6865,7 +7037,7 @@ def test_second_family_pass_excludes_authors_and_unknown_authorship(monkeypatch,
 def test_cmd_review_round_cap_exemption_uses_independent_families(monkeypatch):
     monkeypatch.setattr(rg, "_resolve", lambda a: (1, "o/r", "k", "claude/x"))
     monkeypatch.setattr(rg, "native_enabled", lambda: False)
-    monkeypatch.setattr(rg, "git", lambda *a, **k: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
     monkeypatch.setattr(rg, "changed_paths", lambda *a: _PATHS)
     monkeypatch.setattr(rg, "base_policy_paths", lambda base: _PATHS)
@@ -6920,7 +7092,7 @@ def test_cmd_sweep_keeps_dispatching_when_only_one_independent_family_passed(mon
     pr["labels"] = [{"name": "review-requested"}]
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *a: [pr])
-    monkeypatch.setattr(rg, "git", lambda *a, **k: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
     monkeypatch.setattr(rg, "current_record", lambda *a: full_record("k", "CLEAN", 1, False, "codex"))
