@@ -104,7 +104,7 @@ an ordinary check-in write. See `identity.md`, *Operational contract* and
 | `surface (tool)` | What actions are available to the agent right now? | `harness-substrate-plurality.md` — "Tool surface \| What actions are available?" |
 
 Note the **near-collision with a third usage**: "single-writer surface" in
-`CLAUDE.md`/`AGENTS.md` ("Before Starting Work on a Single-Writer Surface") is
+[`github-workflow-conventions.md`](../operations/github-workflow-conventions.md#single-writer-surfaces) is
 `surface (lease)` applied to source control — the same sense, just not yet
 mediated by the lease plane. That continuity is intentional; it's why the lease
 plane's first surface class is `repo_path`.
@@ -491,9 +491,9 @@ questions even when all are described as "confidence".
 
 | Sense | Question it answers | Canonical source |
 |---|---|---|
-| `review (advisory critique)` | What assumptions or alternatives should be reconsidered? `consult(purpose="critique")` returns advice, not an on-record governed verdict or completed implementation review. | `docs/CAPABILITIES_AND_DEPLOYMENT.md`; `AGENTS.md`, *Before Committing* |
+| `review (advisory critique)` | What assumptions or alternatives should be reconsidered? `consult(purpose="critique")` returns advice, not an on-record governed verdict or completed implementation review. | `docs/CAPABILITIES_AND_DEPLOYMENT.md`; [`github-workflow-conventions.md`](../operations/github-workflow-conventions.md#review-workflow) |
 | `review (governed dialectic)` | What positions, objections, conditions and resolution were recorded in this session? `request_review` opens the workflow; a request does not establish a completed review. | `docs/PRODUCT_DEFINITION.md`; `docs/REVIEWER_GUIDE.md` |
-| `review (implementation)` | Did an independent reviewer examine the actual diff and relevant context? Repository review records bind that examination to a revision; model family determines independence. | `docs/operations/github-workflow-conventions.md`; `AGENTS.md`, *Before Committing* |
+| `review (implementation)` | Did an independent reviewer examine the actual diff and relevant context? Repository review records bind that examination to a revision; model family determines independence. | [`docs/operations/github-workflow-conventions.md`](../operations/github-workflow-conventions.md#review-workflow) |
 
 No entry here changes review policy. A request, a critique, and a completed
 diff review provide different evidence; use the record appropriate to the claim.

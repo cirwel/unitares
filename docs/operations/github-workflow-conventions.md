@@ -1061,11 +1061,40 @@ once after validation (unless an external removal or veto occurred).
 This convention exists because a lot of work happens concurrently. Two
 guards keep concurrent sessions from clobbering each other:
 
-- **Single-writer surfaces** (migrations, identity/onboarding, `plan.md`, hot
-  RFC docs, large test consolidations): before touching one, check for an
-  in-flight PR and branch from its head instead of starting a parallel
-  attempt. The authoritative list lives under *"Before Starting Work on a
-  Single-Writer Surface"* in the `AGENTS.md` / `CLAUDE.md` shared contract.
+- <a id="single-writer-surfaces"></a>**Single-writer surfaces:** before
+  touching one, check for an in-flight PR (`gh pr list -R CIRWEL/unitares
+  --search "in:title,body <surface-keyword>" --state open`, and
+  `CIRWEL/unitares-governance-plugin` when cross-repo), claim it with
+  `git surface claim`, and branch from or comment on any open PR instead of
+  starting a parallel attempt. This is the authoritative list:
+  - **Migrations:** `db/postgres/migrations/`
+    (`tests/test_migration_registry_versions.py`).
+  - **Identity / onboarding**, coupled across `unitares` and
+    `unitares-governance-plugin`: docs (`docs/ontology/identity.md`,
+    `commands/governance-start.md`, `skills/governance-lifecycle/SKILL.md`,
+    and the shared contract's *Strict Identity, Simple Contract* section) and
+    code (`src/mcp_handlers/identity/`,
+    `src/mcp_handlers/middleware/identity_step.py`,
+    `src/mcp_handlers/support/agent_auth.py`,
+    `src/mcp_handlers/schemas/identity.py`).
+  - **`docs/ontology/plan.md`:** a historical ledger locator
+    (`plan-2026-06-14.md`); do not append rows. Use `docs/ROADMAP.md` and
+    issues.
+  - **Hot RFCs:** `docs/proposals/active/plexus-scope.md`,
+    `docs/proposals/active/surface-lease-plane-v0.md`,
+    `docs/proposals/active/surface-lease-plane-phase-a-plan.md`,
+    `docs/proposals/active/beam-footprint-roadmap-v0.md`,
+    `docs/ontology/beam-coordination-kernel.md`.
+  - **Large test consolidations:** open a draft PR or issue before deleting
+    more than ~200 lines of tests.
+  - **Product prose:** `README.md`, `docs/PRODUCT_DEFINITION.md`,
+    `docs/ROADMAP.md` (`check_doc_drift.py` and `check_doc_health.py` pin
+    phrasing; do not open competing rewrites from shared audits).
+  - **Plugin skill mirror** (`unitares-governance-plugin/skills/`): never
+    hand-sync. `.github/workflows/plugin-skill-sync.yml` and
+    `scripts/dev/open-plugin-skill-sync-pr.sh` own `auto/plugin-skill-sync`
+    (`SKILLS_MANIFEST.sha256`); if a manual sync is unavoidable, title it
+    `chore(skills): sync mirror …` so automation yields.
 - **Correcting an architecture fact in prose**: the same PR greps
   reader-facing docs (README, `docs/` outside `proposals/`, `skills/`,
   `AGENTS.md`/`CLAUDE.md`) for the old claim and updates every copy, and adds
