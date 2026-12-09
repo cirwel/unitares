@@ -14,6 +14,7 @@ from ..decorators import mcp_tool
 from src.governance_glossary import get_eisv_glossary
 from src.logging_utils import get_logger
 from src.mcp_handlers.shared import lazy_mcp_server as mcp_server
+from src.report_excerpt import scrub_credentials
 
 logger = get_logger(__name__)
 
@@ -45,6 +46,105 @@ _EISV_OUTCOME_KEYS = (
     "eisv_e", "eisv_i", "eisv_s", "eisv_v", "eisv_phi",
     "eisv_verdict", "eisv_coherence", "eisv_regime",
 )
+
+# The complete package's metadata layer is a file on the server's disk that
+# outlives the session that asked for it, so it is built from an allowlist:
+# a metadata field reaches the file only when it is named below. A field added
+# to AgentMetadata later stays out until someone decides it belongs here.
+#
+# Left out on purpose:
+#   api_key            the agent's ownership secret, compared in
+#                      agent_identity_auth.verify_agent_ownership.
+#   active_session_key the bound session id. A keyed id
+#                      (agent-{uuid12}-{tag}) is a bearer credential; it is
+#                      exported only as its audit reference (below).
+#   preferences        an arbitrary caller-supplied dict; only its
+#                      "verbosity" key, the one the server reads, is kept.
+#
+# Copied as stored. None of these authenticates a caller:
+_METADATA_PLAIN_FIELDS = (
+    # The public UUID the package is about, and the display handles other
+    # read surfaces (observe, agent list) already show.
+    "agent_id", "agent_uuid", "public_agent_id", "structured_id",
+    "label", "auto_label",
+    # Lifecycle state and its timestamps.
+    "status", "version", "created_at", "last_update", "paused_at",
+    "archived_at", "session_bound_at", "loop_detected_at",
+    "loop_cooldown_until", "recovery_attempt_at", "last_response_at",
+    "response_completed", "health_status", "tags",
+    # Check-in bookkeeping, which the package's validation block compares
+    # with the EISV history: counts, timestamps and decision names.
+    "total_updates", "recent_update_timestamps", "recent_decisions",
+    # Declared lineage. thread_id is a grouping key (a "t-" digest or a
+    # thread name the client chose), not something identity resolution
+    # accepts as proof.
+    "parent_agent_id", "spawn_reason", "thread_id", "node_index",
+)
+# Free text an agent or operator wrote, which could quote a secret: copied
+# through scrub_credentials, which is best effort, not a guarantee.
+_METADATA_TEXT_FIELDS = ("notes", "purpose")
+# Keys a lifecycle event is written with (AgentMetadata.add_lifecycle_event,
+# the durable pause and resume writers, pause expiry). Only reason is free
+# text; pause_token is the paused_at timestamp.
+_LIFECYCLE_EVENT_KEYS = ("event", "timestamp", "reason", "actuation_id", "pause_token")
+_PREFERENCE_KEYS = ("verbosity",)
+
+
+def _scrub_strings(value: Any) -> Any:
+    """Copy of value with every string passed through scrub_credentials."""
+    if isinstance(value, str):
+        return scrub_credentials(value)
+    if isinstance(value, dict):
+        return {k: _scrub_strings(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_scrub_strings(v) for v in value]
+    return value
+
+
+def _session_reference(session_key: Any) -> str | None:
+    """The audit reference of a keyed session id, else None.
+
+    audit_reference turns a keyed id into "csid:" plus a sha256 prefix, the
+    same value audit.events holds, so the export still correlates with the
+    audit record. It returns other session keys unchanged, and those can be
+    a transport session id or a client address fingerprint, so the export
+    carries no reference for them.
+    """
+    from src.mcp_handlers.identity.stable_session import audit_reference, classify
+
+    if not isinstance(session_key, str) or classify(session_key) != "keyed":
+        return None
+    return audit_reference(session_key)
+
+
+def _exportable_metadata(meta: Any) -> dict:
+    """The allowlisted view of an agent's metadata that an export file holds."""
+    if meta is None:
+        return {}
+    raw = meta.to_dict()
+    out = {k: raw[k] for k in _METADATA_PLAIN_FIELDS if k in raw}
+    for key in _METADATA_TEXT_FIELDS:
+        if key in raw:
+            out[key] = _scrub_strings(raw[key])
+    if "lifecycle_events" in raw:
+        out["lifecycle_events"] = [
+            {
+                k: (_scrub_strings(event[k]) if k == "reason" else event[k])
+                for k in _LIFECYCLE_EVENT_KEYS if k in event
+            }
+            for event in (raw["lifecycle_events"] or [])
+            if isinstance(event, dict)
+        ]
+    if "dialectic_conditions" in raw:
+        # Structured entries the dialectic resolver writes; the original
+        # condition text inside them is free text.
+        out["dialectic_conditions"] = _scrub_strings(raw["dialectic_conditions"] or [])
+    if "preferences" in raw:
+        prefs = raw["preferences"] if isinstance(raw["preferences"], dict) else {}
+        out["preferences"] = {k: prefs[k] for k in _PREFERENCE_KEYS if k in prefs}
+    if "active_session_key" in raw:
+        out["active_session_ref"] = _session_reference(raw["active_session_key"])
+    return out
 
 
 def _plain(key: str, value: Any) -> Any:
@@ -229,9 +329,10 @@ async def handle_export_to_file(arguments: Dict[str, Any]) -> Sequence[TextConte
         # Export complete package: metadata + history + validation
         # NOTE: Knowledge layer removed November 28, 2025
         
-        # Get metadata
+        # Get metadata: the allowlisted view, never the whole to_dict(),
+        # which carries the agent's api_key and bound session key.
         meta = mcp_server.agent_metadata.get(agent_id)
-        metadata_dict = meta.to_dict() if meta else {}
+        metadata_dict = _exportable_metadata(meta)
         
         # The accountability record, read without the estimator.
         from src.db import get_db
@@ -350,8 +451,10 @@ async def handle_export_to_file(arguments: Dict[str, Any]) -> Sequence[TextConte
         
         def _write_file_sync():
             """Synchronous file write function - runs in executor to avoid blocking event loop"""
-            # Create directory if needed (inside executor to avoid blocking)
-            os.makedirs(export_dir, exist_ok=True)
+            # Create directory if needed (inside executor to avoid blocking).
+            # A directory this creates is private to the server's user; an
+            # existing one keeps the mode its operator gave it.
+            os.makedirs(export_dir, mode=0o700, exist_ok=True)
 
             # Open relative to the directory we validated, refusing symlinks
             # at both steps (a path check followed by open(path) leaves a
@@ -366,7 +469,7 @@ async def handle_export_to_file(arguments: Dict[str, Any]) -> Sequence[TextConte
                 fd = os.open(
                     os.path.basename(file_path),
                     os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW,
-                    0o644,
+                    0o600,
                     dir_fd=dir_fd,
                 )
             finally:
@@ -375,6 +478,12 @@ async def handle_export_to_file(arguments: Dict[str, Any]) -> Sequence[TextConte
                 st = os.fstat(f.fileno())
                 if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                     raise PermissionError("export target is not a plain, singly linked file")
+                # The create mode applies only to a new file. An export
+                # overwritten by name may predate 0600 (exports were
+                # written 0644), so it is narrowed on the open descriptor
+                # before anything is written to it.
+                if stat.S_IMODE(st.st_mode) != 0o600:
+                    os.fchmod(f.fileno(), 0o600)
                 os.ftruncate(f.fileno(), 0)
                 f.write(export_data)
                 f.flush()  # Ensure buffered data written
