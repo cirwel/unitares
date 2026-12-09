@@ -89,15 +89,41 @@ _METADATA_TEXT_FIELDS = ("notes", "purpose")
 _LIFECYCLE_EVENT_KEYS = ("event", "timestamp", "reason", "actuation_id", "pause_token")
 _PREFERENCE_KEYS = ("verbosity",)
 
+# Every string in the metadata layer, free text or not, also loses two kinds
+# of credential that scrub_credentials has no pattern for:
+#   - a keyed session id anywhere in the text (the shape stable_session._KEYED
+#     accepts, unanchored). Agents are told to keep their client_session_id
+#     across compaction, so it can turn up in notes, purposes and summaries.
+#     It becomes its audit reference, which still correlates with audit.events.
+#   - the agent's own api_key and bound session key, matched exactly, since
+#     the export holds both values. Shorter values are not searched for:
+#     replacing them could rewrite unrelated text such as timestamps, and the
+#     server issues no credential that short.
+_KEYED_SESSION_IN_TEXT = re.compile(r"agent-[0-9a-f]{8}-[0-9a-f]{3}-[a-z2-7]{20}")
+_MIN_OWN_SECRET_LEN = 8
+_REDACTED = "[REDACTED]"
 
-def _scrub_strings(value: Any) -> Any:
-    """Copy of value with every string passed through scrub_credentials."""
+
+def _clean(value: Any, own_secrets: tuple[str, ...], *, free_text: bool = False) -> Any:
+    """Copy of value with credentials removed from every string in it.
+
+    Keyed ids are replaced before the exact values: a legacy session key
+    (agent-{uuid12}) is a prefix of the same agent's keyed id, and replacing
+    it first would leave the keyed id's tag behind. The deterministic
+    replacements also run before scrub_credentials, so a partial scrub cannot
+    break up a value they would have matched.
+    """
     if isinstance(value, str):
-        return scrub_credentials(value)
+        text = _KEYED_SESSION_IN_TEXT.sub(
+            lambda m: _session_reference(m.group(0)) or _REDACTED, value,
+        )
+        for secret in own_secrets:
+            text = text.replace(secret, _REDACTED)
+        return scrub_credentials(text) if free_text else text
     if isinstance(value, dict):
-        return {k: _scrub_strings(v) for k, v in value.items()}
+        return {k: _clean(v, own_secrets, free_text=free_text) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_scrub_strings(v) for v in value]
+        return [_clean(v, own_secrets, free_text=free_text) for v in value]
     return value
 
 
@@ -122,14 +148,18 @@ def _exportable_metadata(meta: Any) -> dict:
     if meta is None:
         return {}
     raw = meta.to_dict()
-    out = {k: raw[k] for k in _METADATA_PLAIN_FIELDS if k in raw}
+    own = tuple(
+        s for s in (raw.get("api_key"), raw.get("active_session_key"))
+        if isinstance(s, str) and len(s) >= _MIN_OWN_SECRET_LEN
+    )
+    out = {k: _clean(raw[k], own) for k in _METADATA_PLAIN_FIELDS if k in raw}
     for key in _METADATA_TEXT_FIELDS:
         if key in raw:
-            out[key] = _scrub_strings(raw[key])
+            out[key] = _clean(raw[key], own, free_text=True)
     if "lifecycle_events" in raw:
         out["lifecycle_events"] = [
             {
-                k: (_scrub_strings(event[k]) if k == "reason" else event[k])
+                k: _clean(event[k], own, free_text=(k == "reason"))
                 for k in _LIFECYCLE_EVENT_KEYS if k in event
             }
             for event in (raw["lifecycle_events"] or [])
@@ -138,10 +168,10 @@ def _exportable_metadata(meta: Any) -> dict:
     if "dialectic_conditions" in raw:
         # Structured entries the dialectic resolver writes; the original
         # condition text inside them is free text.
-        out["dialectic_conditions"] = _scrub_strings(raw["dialectic_conditions"] or [])
+        out["dialectic_conditions"] = _clean(raw["dialectic_conditions"] or [], own, free_text=True)
     if "preferences" in raw:
         prefs = raw["preferences"] if isinstance(raw["preferences"], dict) else {}
-        out["preferences"] = {k: prefs[k] for k in _PREFERENCE_KEYS if k in prefs}
+        out["preferences"] = {k: _clean(prefs[k], own) for k in _PREFERENCE_KEYS if k in prefs}
     if "active_session_key" in raw:
         out["active_session_ref"] = _session_reference(raw["active_session_key"])
     return out

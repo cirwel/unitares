@@ -181,12 +181,139 @@ async def test_complete_package_record_layer_is_unchanged(tmp_path):
 @pytest.mark.asyncio
 async def test_unkeyed_session_key_is_left_out(tmp_path):
     transport = "mcp:TRANSPORTSENTINEL0001"
+    meta = _meta(transport)
+    meta.notes = f"bound to {transport}"
 
-    body = await _export_file(tmp_path, {"complete_package": True}, _meta(transport))
+    body = await _export_file(tmp_path, {"complete_package": True}, meta)
 
     raw = open(body["file_path"], encoding="utf-8").read()
     assert "TRANSPORTSENTINEL0001" not in raw
-    assert json.loads(raw)["layers"]["metadata"]["active_session_ref"] is None
+    metadata = json.loads(raw)["layers"]["metadata"]
+    assert metadata["active_session_ref"] is None
+    assert metadata["notes"] == "bound to [REDACTED]"
+
+
+def _csid(session_id: str) -> str:
+    return "csid:" + hashlib.sha256(session_id.encode()).hexdigest()[:24]
+
+
+def _place(meta: AgentMetadata, field: str, text: str) -> None:
+    if field == "reason":
+        meta.lifecycle_events[0]["reason"] = text
+    elif field == "condition":
+        meta.dialectic_conditions[0]["condition"] = text
+    elif field == "tags":
+        meta.tags = ["export-test", text]
+    elif field == "verbosity":
+        meta.preferences = {"verbosity": text}
+    else:
+        setattr(meta, field, text)
+
+
+_TEXT_PLACES = (
+    "notes", "purpose", "reason", "condition",
+    "label", "tags", "spawn_reason", "thread_id", "verbosity",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", _TEXT_PLACES)
+@pytest.mark.parametrize("template", [
+    "client_session_id={}",
+    'resume with "client_session_id": "{}"',
+    "session_key: {}",
+    "handoff {}.",
+])
+async def test_keyed_session_id_in_any_string_becomes_its_reference(tmp_path, field, template):
+    """scrub_credentials has no keyed-id pattern; the export reduces it anyway."""
+    meta = _meta()
+    _place(meta, field, template.format(KEYED_SESSION))
+
+    body = await _export_file(tmp_path, {"complete_package": True}, meta)
+
+    raw = open(body["file_path"], encoding="utf-8").read()
+    _assert_no_secret(raw)
+    # Kept as the audit reference where no other scrub removed it, so the
+    # text still correlates with audit.events.
+    if not template.startswith("session_key"):
+        assert raw.count(_csid(KEYED_SESSION)) >= 2
+
+
+@pytest.mark.asyncio
+async def test_another_agents_keyed_id_in_text_is_reduced(tmp_path):
+    other = "agent-3333cccc-333-othertagothertagabcd"
+    meta = _meta()
+    meta.notes = f"reviewed by {other}"
+
+    body = await _export_file(tmp_path, {"complete_package": True}, meta)
+
+    metadata = json.loads(open(body["file_path"], encoding="utf-8").read())["layers"]["metadata"]
+    assert metadata["notes"] == f"reviewed by {_csid(other)}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", _TEXT_PLACES)
+async def test_own_api_key_in_any_string_is_redacted(tmp_path, field):
+    meta = _meta()
+    _place(meta, field, f"my api key is {SECRETS['api_key']} ok")
+
+    body = await _export_file(tmp_path, {"complete_package": True}, meta)
+
+    raw = open(body["file_path"], encoding="utf-8").read()
+    _assert_no_secret(raw)
+    assert "my api key is [REDACTED] ok" in raw
+
+
+@pytest.mark.asyncio
+async def test_legacy_session_key_does_not_strand_the_keyed_tag(tmp_path):
+    """A legacy key is a prefix of the keyed id; the tag must not survive."""
+    meta = _meta(active_session_key="agent-1111aaaa-111")
+    meta.notes = f"old agent-1111aaaa-111, new {KEYED_SESSION}"
+
+    body = await _export_file(tmp_path, {"complete_package": True}, meta)
+
+    raw = open(body["file_path"], encoding="utf-8").read()
+    _assert_no_secret(raw)
+    metadata = json.loads(raw)["layers"]["metadata"]
+    assert metadata["notes"] == f"old [REDACTED], new {_csid(KEYED_SESSION)}"
+
+
+def test_keyed_text_pattern_matches_what_classify_accepts():
+    from src.mcp_handlers.identity.stable_session import classify
+
+    samples = [
+        KEYED_SESSION,
+        "agent-1111aaaa-111",
+        "agent-1111aaaa-111-sentinelsecrettagzz",
+        "agent-1111aaaa-111-sentinelsecrettagzzzz",
+        "agent-1111AAAA-111-sentinelsecrettagzzz",
+        "agent-1111aaaa-111-SENTINELSECRETTAGZZZ",
+        "agent-1111aaaa-111-sentinelsecrettag019",
+        "mcp:TRANSPORTSENTINEL0001",
+    ]
+    for sample in samples:
+        fullmatch = export_mod._KEYED_SESSION_IN_TEXT.fullmatch(sample) is not None
+        assert fullmatch == (classify(sample) == "keyed"), sample
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("complete_package", [True, False])
+async def test_new_export_file_is_created_private(tmp_path, complete_package):
+    """The create mode itself is 0600, so a new file is never readable to others
+    between open() and the fchmod that narrows an overwritten one."""
+    real_open = os.open
+    create_modes = []
+
+    def recording_open(path, flags, *args, **kwargs):
+        if flags & os.O_CREAT:
+            create_modes.append(args[0] if args else kwargs.get("mode"))
+        return real_open(path, flags, *args, **kwargs)
+
+    with patch("os.open", side_effect=recording_open):
+        body = await _export_file(tmp_path, {"complete_package": complete_package}, _meta())
+
+    assert body["success"] is True, body
+    assert create_modes == [0o600]
 
 
 @pytest.mark.asyncio
