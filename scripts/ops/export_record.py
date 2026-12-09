@@ -22,8 +22,12 @@ transactions, so it works while the server is stopped, and writes a bundle:
 
 Both shapes are for legibility: they let someone read the record without this
 server's tooling. Neither adds a mechanism. The hash chains and digests show
-only that the files were not altered after export; nothing is signed, and the
-records do not show that the database rows were complete or accurate.
+only that the files match MANIFEST.json and that each chain is internally
+consistent. Nothing is signed, so anyone can edit a file and recompute every
+hash: an edit made after export shows only against a copy of the MANIFEST.json
+sha256 (printed at the end of each export) or of a chain's session_hash kept
+elsewhere. The records do not show that the database rows were complete or
+accurate.
 
 What is read, per identity (an identity is one process instance; one AAT
 session per identity):
@@ -34,8 +38,8 @@ session per identity):
 - neutral check-ins (core.checkpoints), findings the agent authored
   (knowledge.discoveries, with supersession from knowledge.discovery_edges),
   outcome events (audit.outcome_events, with verification_source; detail is
-  read only for its prediction_id), review sessions the agent asked for or
-  resolved and the review messages it wrote (core.dialectic_*), and tool usage
+  read only for its prediction_id), review sessions the agent asked for and
+  the review messages it wrote (core.dialectic_*), and tool usage
   (audit.tool_usage: name, time, latency, success, error type; arguments are
   never stored there). Lease-plane rows in audit.tool_usage are substrate
   heartbeats, not tool calls; they are counted, not mapped.
@@ -112,9 +116,13 @@ SPEC_PINS = {
 }
 
 INTEGRITY_STATEMENT = (
-    "The hash chains and the sha256 values in this manifest show only that these "
-    "files were not altered after export. They do not show that the database rows "
-    "were complete or accurate, and nothing in this bundle is signed."
+    "The hash chains and the sha256 values in MANIFEST.json show only that the "
+    "bundle's files match MANIFEST.json and that each chain is internally "
+    "consistent. Nothing in this bundle is signed, so anyone who edits a file can "
+    "recompute every hash and digest. An edit made after export shows only when "
+    "the sha256 of MANIFEST.json, or a chain's session_hash, is compared with a "
+    "copy kept elsewhere since the export. The hashes do not show that the "
+    "database rows were complete or accurate."
 )
 COMPLETENESS_STATEMENT = (
     "export-time snapshot of rows present in the database; the server's audit "
@@ -145,6 +153,19 @@ DECLARED_DEVIATIONS = (
     "run under the same operating-system account as the agents).",
     "trust_level is L0 on every record: a UNITARES identity is an attribution "
     "record, not a credential, and no record is signed.",
+    "Section 5.3 classification uses only the stored tool name and action, "
+    "through the fixed policy named in trust_assignment. A tool_call whose stored "
+    "action deletes data carries trust_assignment with downgraded true. Tool "
+    "arguments and call destinations are not stored, so other consequential "
+    "actions (for example data egress through a model-calling tool) cannot be "
+    "recognized; those records are L0 without trust_assignment.",
+    "One call can appear as two records. Each call the server dispatches "
+    "normally writes an audit.tool_usage row, exported as a tool_call with "
+    "unitares_record_kind 'invocation'. A call that stores something (a check-in, "
+    "finding, outcome, review request or review message) also leaves that stored "
+    "row, exported as its own record with unitares_record_kind 'stored_row'. The "
+    "two are not linked, because audit.tool_usage keeps no reference to the row a "
+    "call stored; count invocations from the 'invocation' records only.",
     "principal.authority_ref is null: no authorization artifact is recorded. "
     "The basis of authority is stated in the genesis action_detail.",
     "agent_version is '0.0.0' with unitares_agent_version_source 'unknown' when "
@@ -184,9 +205,18 @@ OTEL_NOTES = (
     "error_type; JSON-RPC codes are not stored, so the MCP server-span "
     "exemptions for protocol errors cannot be applied.",
     "Evaluation results are written as gen_ai.evaluation.result LogRecords and "
-    "copied as span events on the identity's root span, capped per span; "
-    "droppedEventsCount says how many copies were left to logs.jsonl only.",
-    "No content attributes are written unless --otel-content is given.",
+    "copied as span events on the identity's root span, capped per span by count "
+    "and by size; droppedEventsCount says how many copies were left to "
+    "logs.jsonl only.",
+    "A review evaluation is timed at the review session's last update and "
+    "carries its state at export time, so in a windowed export it can fall after "
+    "--until; the root span is widened to cover it.",
+    "gen_ai.agent.name is not set. The recorded harness type is a product or "
+    "framework type name, which the GenAI conventions advise against for this "
+    "attribute, so it goes in org.cirwel.unitares.harness.type and the root span "
+    "is named invoke_agent.",
+    "No content attributes are written unless --otel-content is given; an "
+    "explanation is then cut to a bounded length.",
 )
 
 SELF_REFERENTIAL_OUTCOMES = ("trajectory_validated", "cirs_resonance")
@@ -198,6 +228,38 @@ RECORD_HARD_LIMIT = 256 * 1024
 OTLP_MAX_ITEMS_PER_LINE = 256
 OTLP_MAX_LINE_BYTES = 512 * 1024
 OTLP_MAX_ROOT_EVENTS = 128
+OTLP_MAX_ROOT_EVENT_BYTES = 128 * 1024
+OTLP_MAX_EXPLANATION_CHARS = 4096
+# src/report_excerpt.py (the credential scrubber) uses possessive quantifiers,
+# which the re module accepts from Python 3.11. verify needs no scrubber.
+MIN_EXPORT_PYTHON = (3, 11)
+
+# Section 5.3: a tool_call or decision whose action_detail indicates deletion
+# of data, payment, production deployment, delegation or egress MUST default to
+# L2 or above unless trust_assignment records a downgrade. Only the stored tool
+# name and action are known here, so the policy lists the pairs that delete
+# data; an action of None matches a single-purpose tool.
+TRUST_POLICY = {
+    "policy": "unitares.record-export.trust-policy",
+    "version": "1",
+    "default_trust_level": "L0",
+    "consequential": [
+        {"tool_name": "agent", "action": "delete", "category": "deletion_of_data"},
+        {"tool_name": "delete_agent", "action": None, "category": "deletion_of_data"},
+    ],
+    "not_classifiable": (
+        "Tool arguments and call destinations are not stored, so egress, payment, "
+        "deployment and delegation cannot be recognized from a stored row."
+    ),
+}
+TRUST_CLASSIFIER_ID = "urn:unitares:record-export"
+RECORD_KIND_INVOCATION = "invocation"
+RECORD_KIND_STORED_ROW = "stored_row"
+STORED_ROW_NOTE = (
+    "This record is a stored row, not a call. When a call the agent made wrote "
+    "the row, that call appears as a separate tool_call with unitares_record_kind "
+    "'invocation' if its audit.tool_usage row was recorded; the two are not linked."
+)
 
 ACTION_TYPES = ("tool_call", "tool_response", "decision", "delegation", "escalation", "error", "lifecycle")
 OUTCOMES = ("success", "failure", "timeout", "denied", "escalated")
@@ -263,7 +325,10 @@ def es_number(value: Any) -> str:
     if isinstance(value, int):
         if abs(value) <= 2 ** 53:
             return str(value)
-        value = float(value)
+        try:
+            value = float(value)
+        except OverflowError:
+            raise ValueError("number out of IEEE 754 double range (RFC 8785 §3.2.2.3)") from None
     if not isinstance(value, float):
         raise TypeError(f"not a JSON number: {type(value).__name__}")
     if math.isnan(value) or math.isinf(value):
@@ -346,6 +411,28 @@ def sha256_hex(data: bytes) -> str:
 
 def jcs_sha256(value: Any) -> str:
     return sha256_hex(jcs(value))
+
+
+def trust_policy_digest() -> str:
+    return jcs_sha256(TRUST_POLICY)
+
+
+def consequential_category(tool_name: Any, action: Any) -> Optional[str]:
+    """The Section 5.3 category of a stored tool name and action, if the policy lists it."""
+    for entry in TRUST_POLICY["consequential"]:
+        if tool_name == entry["tool_name"] and (entry["action"] is None or action == entry["action"]):
+            return entry["category"]
+    return None
+
+
+def trust_assignment() -> Dict[str, Any]:
+    """Section 3.2 trust_assignment for a consequential action kept at L0."""
+    return {
+        "classifier_id": TRUST_CLASSIFIER_ID,
+        "policy_version": f"{TRUST_POLICY['policy']}/{TRUST_POLICY['version']}",
+        "policy_digest": trust_policy_digest(),
+        "downgraded": True,
+    }
 
 
 # --- identifiers and time -------------------------------------------------------
@@ -433,6 +520,9 @@ def scrubber() -> Callable[[str], str]:
     """
     global _SCRUBBER
     if _SCRUBBER is None:
+        problem = python_too_old()
+        if problem:
+            raise ExportError(problem)
         path = REPO_ROOT / "src" / "report_excerpt.py"
         try:
             spec = importlib.util.spec_from_file_location("unitares_report_excerpt", path)
@@ -443,10 +533,23 @@ def scrubber() -> Callable[[str], str]:
             _SCRUBBER = module.scrub_credentials
         except Exception as exc:  # pragma: no cover - depends on install shape
             raise ExportError(
-                f"cannot load the credential scrubber from {path} ({exc}); "
-                "this checkout or install is incomplete"
+                f"cannot load the credential scrubber from {path} under Python "
+                f"{sys.version_info[0]}.{sys.version_info[1]} ({exc}); this checkout "
+                "or install may be incomplete"
             ) from exc
     return _SCRUBBER
+
+
+def python_too_old(version: Tuple[int, ...] = tuple(sys.version_info[:2])) -> Optional[str]:
+    """A refusal message when this Python cannot load the scrubber, else None."""
+    if tuple(version[:2]) >= MIN_EXPORT_PYTHON:
+        return None
+    return (
+        f"export needs Python {MIN_EXPORT_PYTHON[0]}.{MIN_EXPORT_PYTHON[1]} or later "
+        f"(this is {version[0]}.{version[1]}): the credential scrubber in "
+        "src/report_excerpt.py uses regular-expression syntax older versions reject. "
+        "Run it with a newer python3; 'export verify' works on this version."
+    )
 
 
 def scrub_value(value: Any) -> Any:
@@ -511,7 +614,7 @@ FORBIDDEN_COLUMNS = frozenset({
 SOURCE_TABLES = tuple(IDENTITY_COLUMNS) + tuple(STREAM_COLUMNS) + ("knowledge.discovery_edges", "audit.events")
 
 SOURCE_KINDS = (
-    "checkpoint", "finding", "outcome", "tool_usage", "review_request", "review_resolution", "review_message",
+    "checkpoint", "finding", "outcome", "tool_usage", "review_request", "review_message",
 )
 
 
@@ -541,7 +644,10 @@ def _window(column: str, since: Optional[str], until: Optional[str]) -> str:
     return (" AND " + " AND ".join(parts)) if parts else ""
 
 
+# FETCH_COUNT makes psql read each SELECT through a cursor, 1000 rows at a time,
+# and print as it goes, instead of holding the whole result in its own memory.
 SESSION_PREAMBLE = """\\set QUIET on
+\\set FETCH_COUNT 1000
 SET client_encoding = 'UTF8';
 SET TimeZone = 'UTC';
 SET default_transaction_read_only = on;
@@ -752,34 +858,16 @@ def stream_sql(
             # Read for the OTLP evaluation explanation, written only with --otel-content.
             cols.append("s.resolution_json->>'root_cause' AS resolution_root_cause")
             cols.append("s.resolution_json->>'reasoning' AS resolution_reasoning")
+        # A session's resolution is not mapped as anyone's decision: the server
+        # writes resolution_json (from converged review positions, or when its
+        # sweeper or timeout closes the session), so it appears as the state of
+        # the subject's review request. Reviewers' own positions are their
+        # review messages.
         if {"s.session_id", "s.created_at"} <= set(cols):
             branch(
                 "review_request", "created_at", "session_id",
                 f"SELECT {', '.join(cols)} FROM core.dialectic_sessions s WHERE s.paused_agent_id = {aid}"
                 + _window("s.created_at", since, until),
-            )
-        if has_resolution and {"s.session_id", "s.updated_at", "s.status"} <= set(cols):
-            named = (
-                "CASE WHEN s.resolution_json->>'resolved_by' = {a} THEN 'resolved_by' "
-                "WHEN s.resolution_json->>'verdict_agent_id' = {a} THEN 'verdict_agent_id' "
-                "ELSE 'closed_by' END AS named_in"
-            ).format(a=aid)
-            res_cols = [
-                "s.session_id", "s.updated_at", "s.status", "s.resolution_json->>'action' AS resolution_action",
-                "s.resolution_json->>'root_cause' AS resolution_root_cause",
-                "s.resolution_json->>'reasoning' AS resolution_reasoning",
-                "s.resolution_json->'conditions' AS resolution_conditions",
-                named,
-            ]
-            if "phase" in present["core.dialectic_sessions"]:
-                res_cols.insert(3, "s.phase")
-            statuses = "(" + ", ".join(sql_literal(t) for t in REVIEW_TERMINAL_STATUSES) + ")"
-            branch(
-                "review_resolution", "updated_at", "session_id",
-                f"SELECT {', '.join(res_cols)} FROM core.dialectic_sessions s "
-                f"WHERE jsonb_typeof(s.resolution_json::jsonb) = 'object' AND s.status IN {statuses} AND ("
-                f"s.resolution_json->>'resolved_by' = {aid} OR s.resolution_json->>'verdict_agent_id' = {aid} "
-                f"OR s.resolution_json->>'closed_by' = {aid})" + _window("s.updated_at", since, until),
             )
     if "core.dialectic_messages" in present:
         cols = _cols("m", "core.dialectic_messages", present, STREAM_COLUMNS["core.dialectic_messages"])
@@ -938,9 +1026,10 @@ def connect(args: argparse.Namespace) -> Tuple[Psql, str]:
     else:
         dsn, source = DEFAULT_DSN, "default DSN"
     if not args.psql:
-        # The password goes to psql's environment, never its argv. An explicit
+        # The password goes to psql's environment, not its argv. An explicit
         # --psql may be a wrapper (the Compose shim) that does not forward the
-        # environment, so its DSN is passed as given.
+        # environment, so its DSN, password included, is passed on the command
+        # line as given (docs/manual/06-operating.md §6.8 says so).
         dsn, password = _strip_password(dsn)
         if password is not None:
             env["PGPASSWORD"] = password
@@ -1094,6 +1183,10 @@ def _mapped(
     }
 
 
+def _stored_row() -> Dict[str, str]:
+    return {"unitares_record_kind": RECORD_KIND_STORED_ROW, "unitares_record_kind_note": STORED_ROW_NOTE}
+
+
 _CHECKPOINT_PROVENANCE_KEYS = ("producer", "producer_version", "epistemic_class", "identity_tier", "proof_origin", "transport")
 
 
@@ -1113,6 +1206,7 @@ def map_checkpoint(row: Dict[str, Any]) -> Dict[str, Any]:
         "tool_name": _ident(provenance.get("producer")) or "process_agent_update",
         "parameters_hash": jcs_sha256(basis),
         "unitares_parameters_hash_basis": "stored_fields",
+        **_stored_row(),
         "unitares_source": _source("core.checkpoints", row["checkpoint_id"]),
         "unitares_checkpoint": checkpoint,
         "unitares_claim": "check-in text is the agent's own report, not a verified claim",
@@ -1126,7 +1220,8 @@ def map_finding(row: Dict[str, Any]) -> Dict[str, Any]:
         "id": row.get("id"),
         "type": row.get("type"),
         "severity": row.get("severity"),
-        "tags": row.get("tags") if isinstance(row.get("tags"), list) else [],
+        # Tags are free text the agent supplies, so they are scrubbed too.
+        "tags": scrub_value(row.get("tags")) if isinstance(row.get("tags"), list) else [],
         "response_to_id": row.get("response_to_id"),
         "response_type": row.get("response_type"),
         "created_at": _ts_text(row.get("created_at")),
@@ -1144,6 +1239,7 @@ def map_finding(row: Dict[str, Any]) -> Dict[str, Any]:
         "tool_name": "store_finding",
         "parameters_hash": jcs_sha256(basis),
         "unitares_parameters_hash_basis": "stored_fields",
+        **_stored_row(),
         "unitares_source": _source("knowledge.discoveries", row["id"]),
         "unitares_finding": finding,
         "unitares_finding_state": state,
@@ -1185,6 +1281,7 @@ def map_outcome(row: Dict[str, Any]) -> Dict[str, Any]:
         "tool_name": "record_result" if source == AGENT_REPORTED else "outcome_event",
         "parameters_hash": jcs_sha256(basis),
         "unitares_parameters_hash_basis": "stored_fields",
+        **_stored_row(),
         "unitares_source": _source("audit.outcome_events", row["outcome_id"]),
         "unitares_outcome": work,
     }
@@ -1224,12 +1321,19 @@ def map_tool_usage(row: Dict[str, Any]) -> Dict[str, Any]:
         "tool_name": row.get("tool_name"),
         "parameters_hash": sha256_hex(ARGUMENTS_NOT_STORED_MARKER),
         "unitares_parameters_hash_basis": "arguments_not_stored",
+        "unitares_record_kind": RECORD_KIND_INVOCATION,
         "unitares_source": _source("audit.tool_usage", row["usage_id"]),
         "unitares_tool_usage": usage,
     }
     if ref:
         detail["unitares_session_ref"] = ref
-    extra = {"latency_ms": latency} if latency is not None else {}
+    extra: Dict[str, Any] = {"latency_ms": latency} if latency is not None else {}
+    category = consequential_category(row.get("tool_name"), usage["action"])
+    if category:
+        # Kept at L0 (see DECLARED_DEVIATIONS); Section 5.3 then requires the
+        # downgrade to be recorded.
+        detail["unitares_consequential_category"] = category
+        extra["trust_assignment"] = trust_assignment()
     end = parse_ts(row["ts"])
     otel = {
         "span": {
@@ -1264,16 +1368,27 @@ def map_review_request(row: Dict[str, Any]) -> Dict[str, Any]:
         "resolution_action": row.get("resolution_action"),
         "updated_at": _ts_text(row.get("updated_at")),
     }
+    terminal = row.get("status") in REVIEW_TERMINAL_STATUSES
+    if terminal:
+        # resolution_json is written by the server, from converged review
+        # positions or when its sweeper or timeout closes the session.
+        review["resolution_recorded_by"] = "server"
     detail = {
         "escalation_reason": "review_requested" if trigger in (None, "", "manual") else "review_triggered",
         "escalation_target": _review_target(row["session_id"]),
+        **_stored_row(),
         "unitares_source": _source("core.dialectic_sessions", row["session_id"]),
         "unitares_review": review,
         "unitares_state_basis": "export_time_snapshot",
     }
     otel: Dict[str, Any] = {}
-    if row.get("status") in REVIEW_TERMINAL_STATUSES and _text(row.get("updated_at")):
+    if terminal and _text(row.get("updated_at")):
         label = row.get("resolution_action") if _ident(row.get("resolution_action")) else row.get("status")
+        explanation = "\n".join(
+            scrubber()(row[k]) for k in ("resolution_root_cause", "resolution_reasoning") if _text(row.get(k))
+        )
+        if len(explanation) > OTLP_MAX_EXPLANATION_CHARS:
+            explanation = explanation[:OTLP_MAX_EXPLANATION_CHARS] + " [truncated]"
         otel["evaluation"] = {
             "name": "unitares.review",
             "label": label,
@@ -1282,35 +1397,12 @@ def map_review_request(row: Dict[str, Any]) -> Dict[str, Any]:
             "attributes": {
                 "org.cirwel.unitares.review.session_id": str(row["session_id"]),
                 "org.cirwel.unitares.review.status": str(row["status"]),
+                "org.cirwel.unitares.review.recorded_by": "server",
                 "org.cirwel.unitares.state_basis": "export_time_snapshot",
             },
-            "explanation": "\n".join(
-                scrubber()(row[k]) for k in ("resolution_root_cause", "resolution_reasoning") if _text(row.get(k))
-            ) or None,
+            "explanation": explanation or None,
         }
     return _mapped(parse_ts(row["created_at"]), "core.dialectic_sessions", row["session_id"], "escalation", "success", detail, content, otel=otel)
-
-
-def map_review_resolution(row: Dict[str, Any]) -> Dict[str, Any]:
-    content = _content(
-        root_cause=row.get("resolution_root_cause"), reasoning=row.get("resolution_reasoning"),
-        conditions=row.get("resolution_conditions"),
-    )
-    detail = {
-        "decision_type": "review_resolution",
-        "unitares_source": _source("core.dialectic_sessions.resolution", row["session_id"]),
-        "unitares_review": {
-            "session_id": row.get("session_id"),
-            "status": row.get("status"),
-            "phase": row.get("phase"),
-            "resolution_action": row.get("resolution_action"),
-            "agent_named_in": row.get("named_in"),
-        },
-        "unitares_state_basis": "export_time_snapshot",
-    }
-    # The resolution evaluates the subject's work, so its evaluation event is
-    # written on the subject's trace (map_review_request), not the resolver's.
-    return _mapped(parse_ts(row["updated_at"]), "core.dialectic_sessions.resolution", row["session_id"], "decision", "success", detail, content)
 
 
 def map_review_message(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -1320,6 +1412,7 @@ def map_review_message(row: Dict[str, Any]) -> Dict[str, Any]:
     )
     detail = {
         "decision_type": "review_position",
+        **_stored_row(),
         "unitares_source": _source("core.dialectic_messages", row["message_id"]),
         "unitares_review_message": {
             "session_id": row.get("session_id"),
@@ -1337,7 +1430,6 @@ MAPPERS: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
     "outcome": map_outcome,
     "tool_usage": map_tool_usage,
     "review_request": map_review_request,
-    "review_resolution": map_review_resolution,
     "review_message": map_review_message,
 }
 
@@ -1497,8 +1589,12 @@ class ChainWriter:
             ),
             "unitares_trust_level_basis": (
                 "L0: a UNITARES identity is an attribution record, not a credential; no "
-                "key is bound to it and these records are unsigned."
+                "key is bound to it and these records are unsigned. A consequential "
+                "action recognized by unitares_trust_policy (Section 5.3) carries "
+                "trust_assignment with downgraded true; its policy_digest is the "
+                "SHA-256 of the JCS form of that policy."
             ),
+            "unitares_trust_policy": json.loads(json.dumps(TRUST_POLICY)),
             "unitares_content_split": CONTENT_STATEMENT,
             "unitares_declared_deviations": list(DECLARED_DEVIATIONS),
         }
@@ -1614,13 +1710,17 @@ class OtelWriter:
         self.root_span_id = ""
         self.root_record_id = ""
         self.parent = identity.get("identity_parent_agent_id") or identity.get("agent_parent_agent_id")
+        # The harness type ('claude', 'codex', ...) is a product or framework
+        # type name, which the GenAI registry says not to use as
+        # gen_ai.agent.name, so it is kept in a UNITARES attribute instead.
         name = (harness or {}).get("harness_type")
-        self.agent_name = name if isinstance(name, str) and LOW_CARDINALITY_NAME_RE.match(name) else None
+        self.harness_type = name if isinstance(name, str) and LOW_CARDINALITY_NAME_RE.match(name) else None
         self.emit_traces = emit_traces
         self.emit_logs = emit_logs
         self.spans: List[Dict[str, Any]] = []
         self.logs: List[Dict[str, Any]] = []
         self.root_events: List[Dict[str, Any]] = []
+        self.root_event_bytes = 0
         self.dropped_events = 0
         self.start: Optional[int] = None
         self.end: Optional[int] = None
@@ -1706,6 +1806,9 @@ class OtelWriter:
                 attrs["gen_ai.evaluation.explanation"] = evaluation["explanation"]
             encoded = attributes(attrs)
             when = unix_nanos(evaluation["ts"])
+            # A review is timed at its session's last update, which can be later
+            # than every row of the identity; the root span must still cover it.
+            self._widen(evaluation["ts"], evaluation["ts"])
             self.logs.append({
                 "timeUnixNano": when,
                 "severityNumber": 9,
@@ -1716,8 +1819,12 @@ class OtelWriter:
             })
             self.counts["log_records"] += 1
             self._flush("logs")
-            if len(self.root_events) < OTLP_MAX_ROOT_EVENTS:
-                self.root_events.append({"timeUnixNano": when, "name": "gen_ai.evaluation.result", "attributes": encoded})
+            event = {"timeUnixNano": when, "name": "gen_ai.evaluation.result", "attributes": encoded}
+            size = len(jcs(event))
+            if (len(self.root_events) < OTLP_MAX_ROOT_EVENTS
+                    and self.root_event_bytes + size <= OTLP_MAX_ROOT_EVENT_BYTES):
+                self.root_events.append(event)
+                self.root_event_bytes += size
             else:
                 self.dropped_events += 1
 
@@ -1725,15 +1832,15 @@ class OtelWriter:
         assert self.start is not None and self.end is not None
         attrs = {
             "gen_ai.operation.name": "invoke_agent",
-            "gen_ai.agent.name": self.agent_name,
             "org.cirwel.unitares.agent.uuid": self.agent_id,
             "org.cirwel.unitares.parent_agent_uuid": self.parent if _text(self.parent) else None,
+            "org.cirwel.unitares.harness.type": self.harness_type,
             **self._common(self.root_record_id),
         }
         root = {
             "traceId": self.trace_id,
             "spanId": self.root_span_id,
-            "name": "invoke_agent" + (f" {self.agent_name}" if self.agent_name else ""),
+            "name": "invoke_agent",
             "kind": 1,
             "startTimeUnixNano": unix_nanos(self.start),
             "endTimeUnixNano": unix_nanos(self.end),
@@ -2005,6 +2112,7 @@ def export_bundle(source: Any, scope: Scope, out: Path, force: bool = False,
         },
         "otel": {"counts": otel_counts, "notes": list(OTEL_NOTES)},
         "declared_deviations": list(DECLARED_DEVIATIONS),
+        "trust_policy": {"policy": TRUST_POLICY, "sha256": trust_policy_digest()},
         "content": CONTENT_STATEMENT if scope.content else "content.jsonl was not written (--no-content).",
         "integrity_statement": INTEGRITY_STATEMENT,
         "completeness_statement": COMPLETENESS_STATEMENT,
@@ -2032,13 +2140,42 @@ class Report:
 
 
 def _read_regular(path: Path) -> bytes:
-    if path.is_symlink():
+    """A regular file's bytes.
+
+    The file type is checked before open, and open does not block, so a FIFO
+    or device placed in an untrusted bundle cannot hang the read.
+    """
+    info = os.lstat(path)
+    if stat.S_ISLNK(info.st_mode):
         raise ExportError(f"refusing a symlink: {path}")
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    if not stat.S_ISREG(info.st_mode):
+        raise ExportError(f"not a regular file: {path}")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     with os.fdopen(fd, "rb") as handle:
         if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
             raise ExportError(f"not a regular file: {path}")
         return handle.read()
+
+
+def manifest_sha256(directory: Path) -> str:
+    return sha256_hex(_read_regular(directory / "MANIFEST.json"))
+
+
+_CHAIN_PATH_RE = re.compile(
+    r"^aat/(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|agent-[0-9a-f]{24})\.jsonl$"
+)
+
+
+def _bundle_path_ok(rel: Any) -> bool:
+    """Only paths this exporter writes; an untrusted manifest cannot point outside the bundle."""
+    if not isinstance(rel, str):
+        return False
+    return (rel in _BUNDLE_FILES and rel != "MANIFEST.json") or bool(_CHAIN_PATH_RE.match(rel))
+
+
+def _usage_action(detail: Dict[str, Any]) -> Any:
+    usage = detail.get("unitares_tool_usage")
+    return usage.get("action") if isinstance(usage, dict) else None
 
 
 def verify_chain(records: List[Any], rel: str, report: Report, raw_lines: Optional[List[bytes]] = None) -> Dict[str, Any]:
@@ -2053,6 +2190,7 @@ def verify_chain(records: List[Any], rel: str, report: Report, raw_lines: Option
     session_id = None
     seen: set = set()
     digest = hashlib.sha256()
+    policy_digest: Optional[str] = None
     for index, record in enumerate(records):
         if not isinstance(record, dict):
             report.error(rel, "line is not a JSON object", index)
@@ -2063,7 +2201,7 @@ def verify_chain(records: List[Any], rel: str, report: Report, raw_lines: Option
             report.error(rel, "missing mandatory fields: " + ", ".join(missing), index, rid)
         try:
             data = jcs(record)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, RecursionError) as exc:
             report.error(rel, f"not canonicalizable: {exc}", index, rid)
             return summary
         if raw_lines is not None and raw_lines[index] != data:
@@ -2121,7 +2259,7 @@ def verify_chain(records: List[Any], rel: str, report: Report, raw_lines: Option
         if not isinstance(detail, dict) or not detail:
             report.error(rel, "action_detail is not a non-empty object", index, rid)
             detail = {}
-        for field in DETAIL_REQUIRED.get(action_type, ()):
+        for field in DETAIL_REQUIRED.get(action_type, ()) if isinstance(action_type, str) else ():
             if field not in detail:
                 report.error(rel, f"action_detail lacks REQUIRED {field} for {action_type} (Section 7)", index, rid)
         if any(isinstance(k, str) and k.startswith("aat_") for k in detail):
@@ -2133,6 +2271,30 @@ def verify_chain(records: List[Any], rel: str, report: Report, raw_lines: Option
         for key in ("parameters_hash", "reasoning_hash", "context_hash", "response_hash", "unitares_content_sha256"):
             if key in detail and not (isinstance(detail[key], str) and HEX64_RE.match(detail[key])):
                 report.error(rel, f"action_detail.{key} is not 64 lowercase hex", index, rid)
+        if index == 0 and isinstance(detail.get("unitares_trust_policy"), dict):
+            policy_digest = jcs_sha256(detail["unitares_trust_policy"])
+        assignment = record.get("trust_assignment")
+        if "trust_assignment" in record:
+            if not isinstance(assignment, dict):
+                report.error(rel, "trust_assignment is not an object (Section 3.2)", index, rid)
+            else:
+                if not (isinstance(assignment.get("classifier_id"), str) and URI_RE.match(assignment["classifier_id"])):
+                    report.error(rel, "trust_assignment.classifier_id is not a URI (Section 3.2)", index, rid)
+                if not (isinstance(assignment.get("policy_version"), str) and assignment["policy_version"]):
+                    report.error(rel, "trust_assignment.policy_version is not a string (Section 3.2)", index, rid)
+                if not isinstance(assignment.get("downgraded"), bool):
+                    report.error(rel, "trust_assignment.downgraded is not a boolean (Section 3.2)", index, rid)
+                if "policy_digest" in assignment:
+                    if not (isinstance(assignment["policy_digest"], str) and HEX64_RE.match(assignment["policy_digest"])):
+                        report.error(rel, "trust_assignment.policy_digest is not 64 lowercase hex", index, rid)
+                    elif policy_digest is not None and assignment["policy_digest"] != policy_digest:
+                        report.error(rel, "trust_assignment.policy_digest does not match the genesis unitares_trust_policy", index, rid)
+        if action_type in ("tool_call", "decision") and trust in ("L0", "L1"):
+            category = consequential_category(detail.get("tool_name"), _usage_action(detail))
+            if category and not (isinstance(assignment, dict) and assignment.get("downgraded") is True):
+                report.warn(
+                    rel, f"{category} action at {trust} without a trust_assignment downgrade (Section 5.3)", index, rid,
+                )
         try:
             ts = parse_ts(record.get("timestamp"))
         except ValueError:
@@ -2217,8 +2379,40 @@ def _check_attributes(items: Any, where: str, rel: str, line: int, report: Repor
             report.error(rel, f"{where}: {item['key']}: {problem}", line)
 
 
-def verify_otlp(lines: List[bytes], rel: str, signal: str, report: Report) -> Dict[str, int]:
-    """Structural checks of the OTLP/JSON encoding rules (not a protobuf parse)."""
+def _objects(value: Any, what: str, where: str, rel: str, line: int, report: Report) -> List[Dict[str, Any]]:
+    """The objects of an OTLP list field; a wrong shape is reported, not raised."""
+    prefix = f"{where}: " if where else ""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        report.error(rel, f"{prefix}{what} must be a list", line)
+        return []
+    out = []
+    for entry in value:
+        if isinstance(entry, dict):
+            out.append(entry)
+        else:
+            report.error(rel, f"{prefix}each {what} entry must be an object", line)
+    return out
+
+
+def _sub_object(value: Any, what: str, where: str, rel: str, line: int, report: Report) -> Dict[str, Any]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        report.error(rel, f"{where}: {what} must be an object", line)
+        return {}
+    return value
+
+
+def verify_otlp(lines: List[bytes], rel: str, signal: str, report: Report,
+                collect: Optional[List[Tuple[str, int, str, Dict[str, Any], str]]] = None) -> Dict[str, int]:
+    """Structural checks of the OTLP/JSON encoding rules (not a protobuf parse).
+
+    Items that parse are appended to ``collect`` as (file, line, kind, item,
+    traceId), kind being 'span', 'log' or 'event', for the cross-check with
+    the chains.
+    """
     counts = {"lines": len(lines), "items": 0}
     top = "resourceSpans" if signal == "traces" else "resourceLogs"
     scope_key = "scopeSpans" if signal == "traces" else "scopeLogs"
@@ -2228,19 +2422,22 @@ def verify_otlp(lines: List[bytes], rel: str, signal: str, report: Report) -> Di
             report.error(rel, "line is 1 MiB or longer (the Collector replay default would split it)", number)
         try:
             body = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             report.error(rel, "line is not JSON", number)
             continue
         if not isinstance(body, dict) or set(body) != {top}:
             report.error(rel, f"each line must hold exactly one {top} signal", number)
             continue
-        for resource in body[top] or []:
-            _check_attributes((resource.get("resource") or {}).get("attributes"), "resource", rel, number, report)
-            for scope in resource.get(scope_key) or []:
-                _check_attributes((scope.get("scope") or {}).get("attributes"), "scope", rel, number, report)
-                for item in scope.get(item_key) or []:
+        for resource in _objects(body[top], top, "", rel, number, report):
+            res = _sub_object(resource.get("resource"), "resource", top, rel, number, report)
+            _check_attributes(res.get("attributes"), "resource", rel, number, report)
+            for scope in _objects(resource.get(scope_key), scope_key, "resource", rel, number, report):
+                sc = _sub_object(scope.get("scope"), "scope", scope_key, rel, number, report)
+                _check_attributes(sc.get("attributes"), "scope", rel, number, report)
+                for item in _objects(scope.get(item_key), item_key, "scope", rel, number, report):
                     counts["items"] += 1
-                    where = f"{item_key}[{item.get('spanId') or item.get('timeUnixNano')}]"
+                    label = item.get("spanId") or item.get("timeUnixNano")
+                    where = f"{item_key}[{str(label)[:40]}]"
                     _check_attributes(item.get("attributes"), where, rel, number, report)
                     trace_id = item.get("traceId", "")
                     span_id = item.get("spanId", "")
@@ -2252,29 +2449,149 @@ def verify_otlp(lines: List[bytes], rel: str, signal: str, report: Report) -> Di
                             report.error(rel, f"{where}: spanId must be 16 hex digits, not all zero", number)
                     if signal == "traces":
                         parent = item.get("parentSpanId", "")
-                        if parent and not _HEX16.match(str(parent)):
+                        if parent and not (isinstance(parent, str) and _HEX16.match(parent)):
                             report.error(rel, f"{where}: parentSpanId must be 16 hex digits or empty", number)
                         start, end = item.get("startTimeUnixNano"), item.get("endTimeUnixNano")
                         if not (isinstance(start, str) and _DECIMAL.match(start) and isinstance(end, str) and _DECIMAL.match(end)):
                             report.error(rel, f"{where}: *TimeUnixNano must be decimal strings", number)
                         elif int(end) < int(start):
                             report.error(rel, f"{where}: endTimeUnixNano precedes startTimeUnixNano", number)
-                        if not isinstance(item.get("kind"), int):
+                        if not isinstance(item.get("kind"), int) or isinstance(item.get("kind"), bool):
                             report.error(rel, f"{where}: kind must be an integer enum", number)
-                        status = item.get("status")
-                        if status is not None and not isinstance(status.get("code", 0), int):
+                        status = _sub_object(item.get("status"), "status", where, rel, number, report)
+                        if not isinstance(status.get("code", 0), int):
                             report.error(rel, f"{where}: status.code must be an integer enum", number)
-                        for event in item.get("events") or []:
+                        for event in _objects(item.get("events"), "events", where, rel, number, report):
                             if not (isinstance(event.get("timeUnixNano"), str) and _DECIMAL.match(event["timeUnixNano"])):
                                 report.error(rel, f"{where}: event timeUnixNano must be a decimal string", number)
                             _check_attributes(event.get("attributes"), where + ".event", rel, number, report)
+                            if collect is not None:
+                                collect.append((rel, number, "event", event, trace_id if isinstance(trace_id, str) else ""))
+                        if collect is not None:
+                            collect.append((rel, number, "span", item, trace_id if isinstance(trace_id, str) else ""))
                     else:
                         when = item.get("timeUnixNano")
                         if not (isinstance(when, str) and _DECIMAL.match(when)):
                             report.error(rel, f"{where}: timeUnixNano must be a decimal string", number)
                         if "severityNumber" in item and not isinstance(item["severityNumber"], int):
                             report.error(rel, f"{where}: severityNumber must be an integer enum", number)
+                        if collect is not None:
+                            collect.append((rel, number, "log", item, trace_id if isinstance(trace_id, str) else ""))
     return counts
+
+
+def _attr_values(items: Any) -> Dict[str, Any]:
+    """An OTLP attribute list as key -> inner value, skipping malformed entries."""
+    out: Dict[str, Any] = {}
+    if isinstance(items, list):
+        for entry in items:
+            if (isinstance(entry, dict) and isinstance(entry.get("key"), str)
+                    and isinstance(entry.get("value"), dict) and len(entry["value"]) == 1):
+                out[entry["key"]] = next(iter(entry["value"].values()))
+    return out
+
+
+def _untruncated(detail: Dict[str, Any], key: str) -> Optional[Dict[str, Any]]:
+    value = detail.get(key)
+    if isinstance(value, dict) and not value.get("unitares_truncated"):
+        return value
+    return None
+
+
+def _truncated(detail: Dict[str, Any], key: str) -> bool:
+    """True when the exporter replaced this field by a digest to keep the record under 64 KB."""
+    value = detail.get(key)
+    return isinstance(value, dict) and value.get("unitares_truncated") is True
+
+
+def cross_check_otlp(entries: List[Tuple[str, int, str, Dict[str, Any], str]],
+                     records: Dict[str, Tuple[str, Dict[str, Any]]],
+                     traces: Dict[str, str], report: Report) -> Dict[str, int]:
+    """Check that the OTLP items agree with the chain records they name.
+
+    Every span, log record and span event names its audit record in
+    org.cirwel.unitares.aat.record_id. The record must exist in a chain whose
+    trace id (from MANIFEST.json) is the item's; a tool span must carry the
+    record's tool name and fail exactly when the record's outcome is failure;
+    an evaluation must carry the outcome type, verification source and is_bad
+    of an outcome record, or the label and status of a review request. In the
+    other direction, every tool-usage record needs its span, every outcome
+    record and ended review its log record, and every chain its root span.
+    """
+    seen: Dict[str, set] = {"tool_span": set(), "log": set(), "root": set()}
+    for rel, line, kind, item, trace_id in entries:
+        attrs = _attr_values(item.get("attributes"))
+        rid = attrs.get("org.cirwel.unitares.aat.record_id")
+        where = f"{kind} for record {rid}" if isinstance(rid, str) else kind
+        if not isinstance(rid, str) or rid not in records:
+            report.error(rel, f"{where}: names no record in any chain", line)
+            continue
+        chain_rel, record = records[rid]
+        expected_trace = traces.get(chain_rel)
+        if expected_trace and trace_id.lower() != expected_trace.lower():
+            report.error(rel, f"{where}: traceId is not the trace MANIFEST.json gives for {chain_rel}", line)
+        detail = record.get("action_detail") if isinstance(record.get("action_detail"), dict) else {}
+        if kind == "span":
+            if item.get("kind") == 1:
+                seen["root"].add(rid)
+                if not (record.get("action_type") == "lifecycle" and detail.get("event") == "session_start"):
+                    report.error(rel, f"{where}: a root span must name its chain's genesis record", line)
+                continue
+            seen["tool_span"].add(rid)
+            if attrs.get("gen_ai.tool.name") != detail.get("tool_name"):
+                report.error(rel, f"{where}: gen_ai.tool.name differs from the record's tool_name", line)
+            status = item.get("status") if isinstance(item.get("status"), dict) else {}
+            if (status.get("code") == 2) != (record.get("outcome") == "failure"):
+                report.error(rel, f"{where}: span error status differs from the record's outcome", line)
+            continue
+        if kind == "log":
+            seen["log"].add(rid)
+        name = attrs.get("gen_ai.evaluation.name")
+        if _truncated(detail, "unitares_outcome") or _truncated(detail, "unitares_review"):
+            continue  # the fields to compare were replaced by a digest; nothing to compare
+        if name == "unitares.outcome":
+            work = _untruncated(detail, "unitares_outcome")
+            if work is None:
+                report.error(rel, f"{where}: an outcome evaluation names a record with no unitares_outcome", line)
+                continue
+            if attrs.get("gen_ai.evaluation.score.label") != work.get("outcome_type"):
+                report.error(rel, f"{where}: evaluation label differs from the record's outcome_type", line)
+            if attrs.get("org.cirwel.unitares.verification_source") != (work.get("verification_source") or "unrecorded"):
+                report.error(rel, f"{where}: verification_source differs from the record's", line)
+            if attrs.get("org.cirwel.unitares.outcome.is_bad") != bool(work.get("is_bad")):
+                report.error(rel, f"{where}: is_bad differs from the record's", line)
+        elif name == "unitares.review":
+            review = _untruncated(detail, "unitares_review")
+            if review is None:
+                report.error(rel, f"{where}: a review evaluation names a record with no unitares_review", line)
+                continue
+            action = review.get("resolution_action")
+            label = action if isinstance(action, str) and IDENTIFIER_RE.match(action) else review.get("status")
+            if attrs.get("gen_ai.evaluation.score.label") != label:
+                report.error(rel, f"{where}: evaluation label differs from the record's review state", line)
+            if attrs.get("org.cirwel.unitares.review.status") != str(review.get("status")):
+                report.error(rel, f"{where}: review status differs from the record's", line)
+        else:
+            report.error(rel, f"{where}: unknown gen_ai.evaluation.name {name!r}", line)
+    missing = {"tool_span": 0, "log": 0, "root": 0}
+    for rid, (chain_rel, record) in records.items():
+        detail = record.get("action_detail") if isinstance(record.get("action_detail"), dict) else {}
+        source = detail.get("unitares_source") if isinstance(detail.get("unitares_source"), dict) else {}
+        review = _untruncated(detail, "unitares_review") or {}
+        needs = []
+        if record.get("action_type") == "lifecycle" and detail.get("event") == "session_start":
+            needs.append(("root", "root span"))
+        if source.get("table") == "audit.tool_usage":
+            needs.append(("tool_span", "tool span"))
+        if _untruncated(detail, "unitares_outcome") is not None or _truncated(detail, "unitares_outcome") or (
+            review.get("resolution_recorded_by") and review.get("updated_at")
+        ):
+            needs.append(("log", "evaluation log record"))
+        for key, what in needs:
+            if rid not in seen[key]:
+                missing[key] += 1
+                report.error(chain_rel, f"no {what} in the OTLP files for this record", None, rid)
+    return {"items_checked": len(entries), "missing": sum(missing.values())}
 
 
 def _split_lines(data: bytes, rel: str, report: Report) -> List[bytes]:
@@ -2286,21 +2603,30 @@ def _split_lines(data: bytes, rel: str, report: Report) -> List[bytes]:
 
 
 def verify_bundle(directory: Path) -> Report:
+    """Check a bundle. Every input is untrusted: a wrong shape is reported, never raised."""
     report = Report()
     if directory.is_symlink() or not directory.is_dir():
         report.error(".", f"{directory} is not a directory")
         return report
     try:
-        manifest = json.loads(_read_regular(directory / "MANIFEST.json"))
-    except (OSError, ValueError, ExportError) as exc:
+        manifest_bytes = _read_regular(directory / "MANIFEST.json")
+        manifest = json.loads(manifest_bytes)
+    except (OSError, ValueError, RecursionError, ExportError) as exc:
         report.error("MANIFEST.json", f"cannot read the manifest: {exc}")
         return report
+    report.checked["MANIFEST.json"] = {"sha256": sha256_hex(manifest_bytes)}
     files = manifest.get("files") if isinstance(manifest, dict) else None
     if not isinstance(files, dict):
         report.error("MANIFEST.json", "manifest has no files table")
         return report
     contents: Dict[str, bytes] = {}
     for rel, expect in sorted(files.items()):
+        if not _bundle_path_ok(rel):
+            report.error("MANIFEST.json", f"files lists a path this exporter does not write: {str(rel)[:120]!r}")
+            continue
+        if not isinstance(expect, dict):
+            report.error(rel, "MANIFEST.json files entry is not an object")
+            continue
         path = directory / rel
         try:
             data = _read_regular(path)
@@ -2316,48 +2642,71 @@ def verify_bundle(directory: Path) -> Report:
             report.error(rel, "line count does not match MANIFEST.json")
     for sub in ("aat", "otel"):
         folder = directory / sub
-        if folder.is_dir():
+        if folder.is_dir() and not folder.is_symlink():
             for path in sorted(folder.iterdir()):
                 rel = f"{sub}/{path.name}"
                 if rel not in files:
                     report.error(rel, "file is not listed in MANIFEST.json")
     record_hashes: Dict[str, Optional[str]] = {}
+    records_by_id: Dict[str, Tuple[str, Dict[str, Any]]] = {}
     for rel in sorted(k for k in contents if k.startswith("aat/")):
         raw = _split_lines(contents[rel], rel, report)
         records = []
         for number, line in enumerate(raw):
             try:
                 records.append(json.loads(line))
-            except ValueError:
+            except (ValueError, RecursionError):
                 report.error(rel, "line is not JSON", number)
                 records.append(None)
         summary = verify_chain(records, rel, report, raw_lines=raw)
         report.checked[rel] = summary
         for record in records:
             if isinstance(record, dict) and isinstance(record.get("action_detail"), dict):
-                record_hashes[str(record.get("record_id"))] = record["action_detail"].get("unitares_content_sha256")
-    listed = {entry.get("file") for entry in manifest.get("agents", []) if isinstance(entry, dict)}
-    for rel in sorted(listed - set(contents)):
-        report.error(str(rel), "agent chain listed in MANIFEST.json is missing")
+                rid = str(record.get("record_id"))
+                record_hashes[rid] = record["action_detail"].get("unitares_content_sha256")
+                records_by_id[rid] = (rel, record)
+    agents = manifest.get("agents")
+    if not isinstance(agents, list):
+        report.error("MANIFEST.json", "agents is not a list")
+        agents = []
+    traces: Dict[str, str] = {}
+    for entry in agents:
+        if not isinstance(entry, dict) or not isinstance(entry.get("file"), str):
+            report.error("MANIFEST.json", "agents entry without a file")
+            continue
+        if entry["file"] not in contents:
+            report.error(entry["file"][:120], "agent chain listed in MANIFEST.json is missing")
+        if isinstance(entry.get("trace_id"), str):
+            traces[entry["file"]] = entry["trace_id"]
     if "content.jsonl" in contents:
         raw = _split_lines(contents["content.jsonl"], "content.jsonl", report)
         for number, line in enumerate(raw):
             try:
                 item = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 report.error("content.jsonl", "line is not JSON", number)
                 continue
-            rid = item.get("record_id")
+            if not isinstance(item, dict) or not isinstance(item.get("record_id"), str):
+                report.error("content.jsonl", "line is not an object with a string record_id", number)
+                continue
+            rid = item["record_id"]
+            try:
+                digest = jcs_sha256(item.get("content"))
+            except (TypeError, ValueError, RecursionError) as exc:
+                report.error("content.jsonl", f"content is not canonicalizable: {exc}", number, rid)
+                continue
             if rid not in record_hashes:
                 report.error("content.jsonl", "record_id is not in any chain", number, rid)
-            elif record_hashes[rid] != jcs_sha256(item.get("content")):
+            elif record_hashes[rid] != digest:
                 report.error("content.jsonl", "content does not match the record's unitares_content_sha256", number, rid)
         report.checked["content.jsonl"] = {"lines": len(raw)}
+    otlp_items: List[Tuple[str, int, str, Dict[str, Any], str]] = []
     for rel, signal in (("otel/traces.jsonl", "traces"), ("otel/logs.jsonl", "logs")):
         if rel in contents:
-            report.checked[rel] = verify_otlp(_split_lines(contents[rel], rel, report), rel, signal, report)
+            report.checked[rel] = verify_otlp(_split_lines(contents[rel], rel, report), rel, signal, report, otlp_items)
         else:
             report.error(rel, "missing")
+    report.checked["otel cross-check"] = cross_check_otlp(otlp_items, records_by_id, traces, report)
     return report
 
 
@@ -2365,6 +2714,7 @@ def print_report(report: Report, directory: Path, as_json: bool) -> None:
     if as_json:
         print(json.dumps({
             "ok": not report.errors, "errors": report.errors, "warnings": report.warnings, "checked": report.checked,
+            "integrity_statement": INTEGRITY_STATEMENT,
         }, indent=2, sort_keys=True))
         return
     print(f"Verifying {directory}")
@@ -2373,17 +2723,28 @@ def print_report(report: Report, directory: Path, as_json: bool) -> None:
         print(f"  {rel}: {bits}")
         if summary.get("tail"):
             print(f"    tail: {summary['tail']}")
+    def where(item: Dict[str, Any]) -> str:
+        if item["record_index"] is None:
+            return ""
+        unit = "record" if str(item["file"]).startswith("aat/") else "line"
+        return f" {unit} {item['record_index']}"
+
     for item in report.warnings:
-        where = f" record {item['record_index']}" if item["record_index"] is not None else ""
-        print(f"  warning: {item['file']}{where}: {item['message']}")
+        print(f"  warning: {item['file']}{where(item)}: {item['message']}")
     for item in report.errors:
-        where = f" record {item['record_index']}" if item["record_index"] is not None else ""
         rid = f" ({item['record_id']})" if item.get("record_id") else ""
-        print(f"  ERROR: {item['file']}{where}{rid}: {item['message']}")
+        print(f"  ERROR: {item['file']}{where(item)}{rid}: {item['message']}")
     if report.errors:
         print(f"FAILED: {len(report.errors)} error(s).")
     else:
-        print("OK: every chain, digest and OTLP file checks out. " + INTEGRITY_STATEMENT)
+        print(
+            "OK: the files match MANIFEST.json, every chain is internally consistent, "
+            "and the OTLP files agree with the chains."
+        )
+        manifest = report.checked.get("MANIFEST.json", {}).get("sha256")
+        if manifest:
+            print(f"MANIFEST.json sha256: {manifest} (compare it with the value kept at export time)")
+        print(INTEGRITY_STATEMENT)
 
 
 # --- CLI -------------------------------------------------------------------------
@@ -2513,6 +2874,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     records = sum(a["record_count"] for a in manifest["agents"])
     print(f"Wrote {agents} chain(s), {records} record(s), to {out}")
     print(f"Check it with: unitares export verify {out}")
+    print(f"MANIFEST.json sha256: {manifest_sha256(out)}")
+    print("Keep this value somewhere other than the bundle: it is what shows a later edit.")
     print(INTEGRITY_STATEMENT)
     return 0
 
