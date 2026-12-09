@@ -790,6 +790,8 @@ def test_verify_reports_oversize_and_out_of_range_otlp_integers(tmp_path, capsys
     root["endTimeUnixNano"] = OVER
     root.setdefault("events", []).append({"timeUnixNano": HUGE, "name": "e"})
     root["attributes"].append({"key": "x.over", "value": {"intValue": str(2 ** 63)}})
+    root["attributes"].append({"key": "x.padded", "value": {"intValue": "-" + "0" * 5000 + "7"}})
+    root["attributes"].append({"key": "x.padded.over", "value": {"intValue": "0" * 5000 + HUGE}})
     lines[0] = json.dumps(body)
     (out / "otel" / "traces.jsonl").write_text("\n".join(lines) + "\n")
     logs = (out / "otel" / "logs.jsonl").read_text().splitlines()
@@ -809,14 +811,17 @@ def test_verify_reports_oversize_and_out_of_range_otlp_integers(tmp_path, capsys
                in e["message"] for e in report["errors"]), text
     assert "x.huge: intValue must be a decimal string of a signed 64-bit integer" in text
     assert "x.over: intValue must be a decimal string of a signed 64-bit integer" in text
+    assert "x.padded.over: intValue must be a decimal string of a signed 64-bit integer" in text
+    assert "x.padded:" not in text   # leading zeros: a valid int64, converted without raising
 
 
 def test_otlp_integer_bounds():
     assert er._uint64("0") == 0 and er._uint64(str(2 ** 64 - 1)) == 2 ** 64 - 1
-    for bad in (OVER, HUGE, "01", "-1", "1\n", "١", 7, None):
+    for bad in (OVER, HUGE, "0" * 5000 + "7", "01", "-1", "1\n", "١", 7, None):
         assert er._uint64(bad) is None, bad
     assert er._int64(str(-(2 ** 63))) == -(2 ** 63) and er._int64("0007") == 7
-    for bad in (str(2 ** 63), str(-(2 ** 63) - 1), "-" + HUGE, "1.0", "١", 7):
+    assert er._int64("0" * 5000 + "7") == 7 and er._int64("-" + "0" * 5000) == 0
+    for bad in (str(2 ** 63), str(-(2 ** 63) - 1), "-" + HUGE, "0" * 5000 + HUGE, "1.0", "١", 7):
         assert er._int64(bad) is None, bad
 
 
@@ -973,6 +978,7 @@ SECRET = "s3cr3t-Pw@x/y%z"
     (["--dsn", "postgresql://u:s3cr3t-Pw%40x%2Fy%25z@localhost:5432/g"], None),
     (["--psql", "SHIM", "--dsn", "postgresql://u:s3cr3t-Pw%40x%2Fy%25z@localhost:5432/g"], None),
     (["--psql", "SHIM", "--dsn", "postgresql://u@localhost:5432/g?sslmode=disable&password=s3cr3t-Pw%40x%2Fy%25z"], None),
+    (["--psql", "SHIM", "--dsn", "postgresql://u@localhost:5432/g?passwor%64=s3cr3t-Pw%40x%2Fy%25z"], None),
     (["--psql", "SHIM"], "postgresql://u:s3cr3t-Pw%40x%2Fy%25z@[::1]:5432/g"),
     ([], "postgresql://u:s3cr3t-Pw%40x%2Fy%25z@h1:5432,h2:5433/g?target_session_attrs=any"),
 ])
@@ -1005,6 +1011,8 @@ def test_no_psql_argv_carries_the_password(tmp_path, monkeypatch, argv, env_dsn)
     "host=localhost dbname=g password=s3cr3t",
     "host=localhost dbname=g password = 's3 cr3t'",
     "postgresql://u@localhost/g?sslpassword=s3cr3t",
+    "postgresql://u@localhost/g?sslpasswor%64=s3cr3t",   # libpq decodes the key to sslpassword
+    "postgres://u@localhost/g?sslmode=require&%73slpassword=s3cr3t",
 ])
 def test_a_dsn_whose_password_would_reach_argv_is_refused(monkeypatch, dsn):
     monkeypatch.delenv("PGPASSWORD", raising=False)

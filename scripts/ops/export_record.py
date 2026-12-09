@@ -968,30 +968,35 @@ def _strip_password(dsn: str) -> Tuple[str, Optional[str]]:
     are both taken out; the rest of the URI is kept as written. A DSN that
     still names a password afterwards (a key=value string, or an sslpassword
     parameter) is refused: psql's command line is readable by other local
-    users through the process list, so no password is put there.
+    users through the process list, so no password is put there. URI query
+    keys are compared percent-decoded, as libpq reads them.
     """
+    refusal = ExportError(
+        "the DSN names a password that psql would get on its command line; give it as a "
+        "postgresql:// URI, or put the password in PGPASSWORD or a ~/.pgpass file"
+    )
     password: Optional[str] = None
     parts = urlsplit(dsn)
-    if parts.scheme in ("postgresql", "postgres"):
-        userinfo, at, hosts = parts.netloc.rpartition("@")
-        if at and ":" in userinfo:
-            user, _, secret = userinfo.partition(":")
-            parts = parts._replace(netloc=(user + "@" if user else "") + hosts)
-            password = unquote(secret)
-        kept = []
-        for segment in parts.query.split("&") if parts.query else []:
-            key, _, value = segment.partition("=")
-            if unquote(key) == "password":
-                password = unquote(value)
-            else:
-                kept.append(segment)
-        dsn = urlunsplit(parts._replace(query="&".join(kept)))
-    if re.search(r"password\s*=", dsn, re.IGNORECASE):
-        raise ExportError(
-            "the DSN names a password that psql would get on its command line; give it as a "
-            "postgresql:// URI, or put the password in PGPASSWORD or a ~/.pgpass file"
-        )
-    return dsn, password
+    if parts.scheme not in ("postgresql", "postgres"):
+        if re.search(r"password\s*=", dsn, re.IGNORECASE):
+            raise refusal
+        return dsn, None
+    userinfo, at, hosts = parts.netloc.rpartition("@")
+    if at and ":" in userinfo:
+        user, _, secret = userinfo.partition(":")
+        parts = parts._replace(netloc=(user + "@" if user else "") + hosts)
+        password = unquote(secret)
+    kept = []
+    for segment in parts.query.split("&") if parts.query else []:
+        key, _, value = segment.partition("=")
+        name = unquote(key)
+        if name == "password":
+            password = unquote(value)
+        elif "password" in name.lower():
+            raise refusal
+        else:
+            kept.append(segment)
+    return urlunsplit(parts._replace(query="&".join(kept))), password
 
 
 def _brew_prefix() -> Path:
@@ -2417,13 +2422,17 @@ def _uint64(text: Any) -> Optional[int]:
 
 
 def _int64(text: Any) -> Optional[int]:
-    """An OTLP intValue (a decimal string of a signed 64-bit integer) as its value, or None."""
+    """An OTLP intValue (a decimal string of a signed 64-bit integer) as its value, or None.
+
+    Only the significant digits are converted, after their length is
+    checked, so leading zeros cannot carry a string past the int() limit.
+    """
     if not (isinstance(text, str) and _SIGNED_DECIMAL.fullmatch(text)):
         return None
-    digits = text.lstrip("-").lstrip("0")
+    digits = text.lstrip("-").lstrip("0") or "0"
     if len(digits) > 19:
         return None
-    value = int(text)
+    value = -int(digits) if text.startswith("-") else int(digits)
     return value if -(2 ** 63) <= value < 2 ** 63 else None
 
 
