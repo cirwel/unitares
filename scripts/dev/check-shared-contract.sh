@@ -50,4 +50,16 @@ if [[ "$agents_block" != "$claude_block" ]]; then
     exit 1
 fi
 
-echo "SHARED CONTRACT: in sync ($(printf '%s\n' "$agents_block" | wc -l | tr -d ' ') lines)"
+# Size budget. Agents load this block on every turn, so each rule costs
+# attention in every session. A new rule enters only when no mechanism can
+# enforce it; when the budget refuses, move procedure into a tool or into
+# docs/operations/github-workflow-conventions.md instead of raising the cap.
+MAX_SHARED_BYTES="${MAX_SHARED_BYTES:-11000}"
+shared_bytes="$(printf '%s\n' "$agents_block" | wc -c | tr -d ' ')"
+if (( shared_bytes > MAX_SHARED_BYTES )); then
+    echo "ERROR: SHARED CONTRACT is ${shared_bytes} bytes, over the ${MAX_SHARED_BYTES}-byte budget" >&2
+    echo "       Move procedure into a tool or the conventions doc, or delete prose a mechanism now enforces." >&2
+    exit 1
+fi
+
+echo "SHARED CONTRACT: in sync ($(printf '%s\n' "$agents_block" | wc -l | tr -d ' ') lines, ${shared_bytes}/${MAX_SHARED_BYTES} bytes)"

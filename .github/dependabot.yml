@@ -65,6 +65,11 @@ updates:
       - "/docker/glama"
     ignore:
       - dependency-name: "unitares-glama"
+      # docker/glama/Dockerfile.proxy-test (the only node consumer here) must match
+      # docker/glama/build-spec.json ("nodeVersion": "24") until Glama moves its hosted builder.
+      - dependency-name: "node"
+        update-types:
+          - "version-update:semver-major"
     schedule:
       interval: "weekly"
       day: "monday"
