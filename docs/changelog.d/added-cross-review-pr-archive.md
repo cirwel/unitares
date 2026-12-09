@@ -1,0 +1,1 @@
+- **evaluation:** `scripts/eval/cross_review_pr_archive.py` freezes the public PR-metadata archive that the cross-vendor review study's `screen` step reads, keyed on the runner's own frame landings. It copies the Section 12 archive fields for every in-window PR and filters nothing; PRs whose metadata or diff cannot be fetched are listed in its manifest.

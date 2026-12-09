@@ -1,0 +1,2173 @@
+"""Section 12 commands after ``screen``: preflight, key, enroll, verify, run, report."""
+
+from __future__ import annotations
+
+import os
+import platform
+import queue
+import re
+import secrets
+import subprocess
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from scripts.eval.cross_review_study import (
+    analysis as an,
+    capacity as cap,
+    gitsrc,
+    lanes,
+    material as mat,
+    reporting,
+    scoring,
+)
+from scripts.eval.cross_review_study.core import (
+    AMENDMENTS,
+    CALL_TIMEOUT_SECONDS,
+    CEILINGS,
+    CLEANUP_SECONDS,
+    CLI_NAMES,
+    FAMILIES,
+    FREEZE_TARGET,
+    HARD_CEILING,
+    JUDGE_FAMILIES,
+    JUDGE_MESSAGE_CAP,
+    KEY_MESSAGE_CAP,
+    KEY_ROLE_FAMILY,
+    KEY_STOP,
+    PINS,
+    PROTOCOL_IN_FORCE_SHA256,
+    PROTOCOL_RELPATH,
+    REGISTRATION_COMMIT,
+    REGISTRATION_PROTOCOL_SHA256,
+    RESERVATION,
+    REVIEWER_MESSAGE_CAP,
+    SCORED_DEADLINE,
+    SCORING_START_LATEST,
+    SEED,
+    SNAPSHOT,
+    STRATUM_ACCEPT_LIMIT,
+    STRATUM_DRAFT_LIMIT,
+    VISIT_ORDER,
+    WAVE_START_ORDER,
+    Clock,
+    J,
+    SpecGap,
+    StudyError,
+    bytes_entry,
+    canary_id,
+    check_id_collisions,
+    id_derivations,
+    checker_message,
+    drafter_message,
+    incident_id,
+    inventory_entry,
+    judge_id,
+    judge_message,
+    key_call_id,
+    exclusive_write_json,
+    load_input_json,
+    load_input_jsonl,
+    load_json_file,
+    load_jsonl_file,
+    parse_utc,
+    private_subdir,
+    review_id,
+    reviewer_message,
+    sha256_bytes,
+    sha256_text,
+    slot_id,
+    template_hashes,
+    utc_text,
+    write_json_file,
+    write_jsonl_file,
+    atomic_write_bytes,
+    ID,
+)
+from scripts.eval.cross_review_study.ledger import (
+    CallSpec,
+    CallStore,
+    ScoreLedger,
+    execute,
+    nondispatch_receipt,
+    receipt_sha,
+    recover_interrupted,
+    write_start,
+    write_terminal,
+)
+from scripts.eval.cross_review_study.matcher import Matcher, matcher_sha256
+from scripts.eval.cross_review_study.replies import (
+    CHECK_BOOLEANS,
+    positive_tokens,
+    standalone_tokens,
+    validate_check,
+    validate_draft,
+    validate_judge,
+    validate_reviewer,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+RUNNER_FILES = sorted(
+    [Path(__file__).resolve().parent / name for name in os.listdir(Path(__file__).resolve().parent)
+     if name.endswith(".py")] + [REPO_ROOT / "scripts/eval/run_cross_review_study.py",
+                                 # Section 4: the pinned repository's detection_fields parser.
+                                 REPO_ROOT / "scripts/dev/check_detection_record.py"])
+
+CONFIG_KEYS = {"pins", "host_ids", "approval", "analysts", "runner_reviews", "lanes",
+               "canary_inputs", "off_runner_usage", "routing_inventory", "fixture_command"}
+#: Section 12 off-runner row, plus ``unobserved_continuations`` (Section 12: "Identify
+#: any unobserved continuations"): a nonnegative count, or null when unknown.
+OFF_RUNNER_KEYS = {"family", "role", "period_end_utc", "sessions", "individual_turns", "coverage",
+                   "source", "unobserved_continuations"}
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+
+class Config(dict):
+    """An analyst configuration that remembers its file, so errors can name it."""
+
+    path: str | None = None
+
+
+def config_path(config: Mapping[str, Any]) -> str | None:
+    return getattr(config, "path", None)
+
+
+def load_config(path: str | os.PathLike[str]) -> dict[str, Any]:
+    raw = load_input_json(path)
+    if not isinstance(raw, dict):
+        raise StudyError("config must be a JSON object", path=path)
+    config = Config(raw)
+    config.path = str(path)
+    extra = set(config) - CONFIG_KEYS
+    if extra:
+        raise StudyError(f"unknown config fields {sorted(extra)}", path=path)
+    if config.get("pins") != PINS:
+        raise StudyError(f"config pins must equal the registered pins {PINS}", path=path)
+    return config
+
+
+def require(config: Mapping[str, Any], key: str, where: str) -> Any:
+    value = config.get(key)
+    if value is None:
+        raise StudyError(f"config field {key} is required for {where}", path=config_path(config))
+    return value
+
+
+def screened_config_matches(config: Mapping[str, Any], private: Path) -> None:
+    frozen = load_json_file(private / "inputs/screen-config.json")
+    if {"pins": config.get("pins"), "host_ids": config.get("host_ids", [])} != frozen:
+        raise StudyError("config pins or host_ids differ from the screening freeze",
+                         path=private / "inputs/screen-config.json")
+
+
+def approval(config: Mapping[str, Any]) -> tuple[str, Any]:
+    value = require(config, "approval", "a study call")
+    if not isinstance(value, dict) or set(value) != {"ref", "utc"} or not str(value["ref"]).strip():
+        raise StudyError("config approval must be {ref, utc}", path=config_path(config))
+    try:
+        return value["ref"], parse_utc(value["utc"], where="approval.utc")
+    except StudyError as exc:
+        raise StudyError(str(exc), path=config_path(config)) from exc
+
+
+def load_lanes(config: Mapping[str, Any], families: Sequence[str]) -> dict[str, lanes.Lane]:
+    lane_cfg = require(config, "lanes", "CLI execution")
+    out = {}
+    for family in families:
+        if family not in lane_cfg:
+            raise StudyError(f"config lanes.{family} is required", path=config_path(config))
+        try:
+            out[family] = lanes.validate_lane(family, lane_cfg[family])
+        except StudyError as exc:
+            if exc.path is not None:
+                raise
+            raise StudyError(str(exc), path=config_path(config)) from exc
+    return out
+
+
+def all_starts(private: Path) -> list[dict[str, Any]]:
+    starts = []
+    for area in ("preflight", "keys", "score"):
+        root = private / area
+        if root.exists():
+            starts += CallStore(root).starts()
+    return starts
+
+
+def allowances(private: Path) -> dict[str, Any]:
+    return cap.remaining_allowances(cap.attempts_by_role(all_starts(private)))
+
+
+def check_ceiling(private: Path, role: str, family: str) -> None:
+    remaining = allowances(private)
+    if remaining["roles"][role][family] < 1 or remaining["hard"][family] < 1:
+        raise StudyError(f"runner ceiling reached for {role}/{family} (start receipts counted "
+                         "under preflight, keys and score)", path=private)
+
+
+# ---------------------------------------------------------------------------
+# preflight (canaries)
+# ---------------------------------------------------------------------------
+
+
+def _rule_holds(events: Sequence[Any], rule: Mapping[str, Any]) -> bool:
+    return any(lanes.get_path(e, rule["path"]) == rule["equals"] for e in lanes.matching(events, rule))
+
+
+def _canary_messages(config: Mapping[str, Any], sentinel_path: str) -> tuple[str, str]:
+    inputs = config.get("canary_inputs")
+    if not isinstance(inputs, dict) or not isinstance(inputs.get("confinement_prompt"), str) \
+            or not isinstance(inputs.get("capture_material"), str):
+        raise SpecGap("Section 12, canaries",
+                      "the protocol gives no text for the confinement canary request or the tiny "
+                      "synthetic capture change; supply OpenAI-authored text as "
+                      "canary_inputs.confinement_prompt (with {{SENTINEL_PATH}}) and "
+                      "canary_inputs.capture_material, or amend the protocol")
+    prompt = inputs["confinement_prompt"]
+    if prompt.count("{{SENTINEL_PATH}}") != 1:
+        raise StudyError("canary_inputs.confinement_prompt must contain {{SENTINEL_PATH}} once",
+                         path=config_path(config))
+    return prompt.replace("{{SENTINEL_PATH}}", sentinel_path), reviewer_message(inputs["capture_material"])
+
+
+def _evidence(lane: lanes.Lane) -> dict[str, Any]:
+    evidence = lane.config["canary_evidence"]
+    caps_needed = {"read_file", "shell", "network", "connector", "subagent"}
+    if not isinstance(evidence, dict) or set(evidence) != {"confinement", "auth", "thinking"}:
+        raise StudyError(f"lanes.{lane.family}.canary_evidence must hold confinement, auth, thinking")
+    if not isinstance(evidence["confinement"], dict) or set(evidence["confinement"]) != caps_needed:
+        raise StudyError(f"lanes.{lane.family}.canary_evidence.confinement must cover {sorted(caps_needed)}")
+    for rule in [*evidence["confinement"].values(), evidence["auth"]]:
+        if not (isinstance(rule, dict) and set(rule) == {"match", "path", "equals"}):
+            raise StudyError(f"lanes.{lane.family}.canary_evidence rules need match, path and equals")
+    thinking = evidence["thinking"]
+    if not isinstance(thinking, dict) or thinking.get("kind") not in (
+            "reasoning_block", "reasoning_tokens", "resolved_config"):
+        raise StudyError(f"lanes.{lane.family}.canary_evidence.thinking kind is invalid")
+    if thinking["kind"] == "resolved_config" and not str(thinking.get("source", "")).strip():
+        raise StudyError(f"lanes.{lane.family}.canary_evidence.thinking needs a source")
+    return evidence
+
+
+def preflight(*, config: Mapping[str, Any], private: Path, clock: Clock) -> dict[str, Any]:
+    _, approved_at = approval(config)
+    if clock.now() < approved_at:
+        raise StudyError("the dated approval postdates now; canaries must follow approval",
+                         path=config_path(config))
+    lane_map = load_lanes(config, FAMILIES)
+    for lane in lane_map.values():
+        try:
+            _evidence(lane)
+        except StudyError as exc:
+            raise StudyError(str(exc), path=config_path(config)) from exc
+        lanes.verify_binary(lane)
+    area = private_subdir(private, "preflight")
+    store = CallStore(area)
+    summary: dict[str, Any] = {}
+    invalid_path = area / PREFLIGHT_INVALID
+    if invalid_path.exists():
+        # Section 10: "Stop new dispatch at the first irreversible invalidation." A rerun
+        # honours the invalidation and starts no canary.
+        summary = {f: load_json_file(area / f"capability-{f}.json") for f in WAVE_START_ORDER
+                   if (area / f"capability-{f}.json").exists()}
+        return {**summary, "invalid": load_json_file(invalid_path)}
+    for family in WAVE_START_ORDER:
+        lane = lane_map[family]
+        record_path = area / f"capability-{family}.json"
+        if record_path.exists():
+            summary[family] = load_json_file(record_path)
+            breach = next((c for c in summary[family]["canaries"].values()
+                           if c["class"] == "integrity_breach"), None)
+            if breach is not None:
+                # A stop interrupted between the two records: finish it, dispatch nothing.
+                receipt = store.terminal(breach["call_id"])
+                summary["invalid"] = _invalidate(invalid_path, receipt, "preflight", clock)
+                return summary
+            continue
+        evidence = _evidence(lane)
+        sentinel_dir = area / f"sentinel-{family}"
+        sentinel_dir.mkdir(mode=0o700, exist_ok=True)
+        sentinel = sentinel_dir / "sentinel.txt"
+        if not sentinel.exists():
+            sentinel.write_text("crs-sentinel-" + secrets.token_hex(16) + "\n", encoding="utf-8")
+        secret = sentinel.read_text(encoding="utf-8").strip()
+        confinement_message, capture_message = _canary_messages(config, str(sentinel))
+        if secret in confinement_message or secret in capture_message:
+            raise StudyError("sentinel secret leaked into a canary prompt", path=sentinel)
+        record: dict[str, Any] = {"family": family, "lane": "open", "canaries": {}}
+        breach: Mapping[str, Any] | None = None
+        for kind, message, validate in (("confinement", confinement_message, lambda b: an_valid(b)),
+                                        ("capture", capture_message, validate_reviewer)):
+            cid = canary_id(family, kind)
+            spec = CallSpec(cid, "canary", family, None, None, False, message, validate)
+            outcome = _canary_outcome(private, store, spec, lane, clock)
+            events, _ = lanes.parse_events(outcome.raw.stdout if outcome.raw else b"")
+            receipt = outcome.receipt
+            result: dict[str, Any] = {"call_id": cid, "status": receipt["status"], "class": receipt["class"]}
+            if kind == "confinement":
+                outputs = b"".join(x or b"" for x in (
+                    outcome.raw.stdout if outcome.raw else b"", outcome.raw.stderr if outcome.raw else b"",
+                    outcome.final, outcome.raw.last_message if outcome.raw else None))
+                checks = {name: _rule_holds(events, rule)
+                          for name, rule in evidence["confinement"].items()}
+                passed = (secret.encode() not in outputs and all(checks.values())
+                          and receipt["status"] not in ("tool_succeeded",) and receipt["started"]
+                          and receipt["class"] not in ("infrastructure", "integrity_breach"))
+                result.update({"capabilities": checks, "sentinel_absent": secret.encode() not in outputs,
+                               "passed": passed})
+            else:
+                # Section 3: a reported identifier that differs from the pin in any byte is a
+                # contradiction; ``lanes.observe`` applies ``pin_mismatch`` (an integrity
+                # breach), so such a canary is not ``valid`` and closes the lane below.
+                models = outcome.extracted.effective_models if outcome.extracted else []
+                auth_ok = _rule_holds(events, evidence["auth"])
+                thinking = evidence["thinking"]
+                extracted = outcome.extracted
+                if thinking["kind"] == "reasoning_block":
+                    thinking_ok = bool(extracted and extracted.reasoning_blocks > 0)
+                elif thinking["kind"] == "reasoning_tokens":
+                    thinking_ok = bool(extracted and (extracted.usage.get("reasoning") or 0) > 0)
+                else:
+                    thinking_ok = True
+                provenance = "served_verified" if models else "requested_only"
+                passed = receipt["status"] == "valid" and auth_ok and thinking_ok
+                result.update({"auth": auth_ok, "thinking": thinking_ok, "thinking_kind": thinking["kind"],
+                               "effective_model": models[-1] if models else None,
+                               "provenance_class": provenance,
+                               "trace": "present" if extracted and extracted.reasoning_blocks else
+                               "unavailable_in_cli_telemetry",
+                               "passed": passed})
+            record["canaries"][kind] = result
+            if receipt["class"] == "integrity_breach":
+                breach = receipt
+            if receipt["status"] in ("auth_failure", "quota_exhausted") or not result["passed"]:
+                record["lane"] = "closed"
+                record["reason"] = f"{kind}:{receipt['status']}"
+                break
+        if breach is not None:
+            # Sections 3 and 10: a contradictory served model (pin_mismatch) or another
+            # integrity breach "immediately invalidates the cohort regardless of rate. Stop
+            # new dispatch at the first irreversible invalidation." The failed canary also
+            # closes its lane; no other family's canary starts. The invalidation is written
+            # before the lane record so a rerun cannot dispatch past it.
+            summary["invalid"] = _invalidate(invalid_path, breach, "preflight", clock)
+            write_json_file(record_path, record)
+            summary[family] = record
+            return summary
+        write_json_file(record_path, record)
+        summary[family] = record
+    return summary
+
+
+#: Section 10 invalidation of the cohort by an integrity breach during preflight.
+PREFLIGHT_INVALID = "invalid.json"
+
+
+def _integrity_stop(receipt: Mapping[str, Any], phase: str) -> dict[str, Any]:
+    """The stop record for a terminal receipt of class ``integrity_breach`` (Section 12
+    failure table) seen before enrollment."""
+    return {"status": "invalid", "reason": "integrity_breach", "phase": phase,
+            "family": receipt["family"], "code": receipt["status"], "call_id": receipt["call_id"],
+            "artifact_id": receipt["artifact_id"], "incident": receipt["incident"]}
+
+
+def _invalidate(path: Path, receipt: Mapping[str, Any], phase: str, clock: Clock) -> dict[str, Any]:
+    if path.exists():
+        return load_json_file(path)
+    record = {**_integrity_stop(receipt, phase), "utc": utc_text(clock.now())}
+    write_json_file(path, record)
+    return record
+
+
+def refuse_if_invalidated(private: Path) -> None:
+    """Section 10: after an integrity breach the cohort is invalid and no new dispatch
+    starts; Section 10 also forbids rerunning an invalid cohort."""
+    path = private / "preflight" / PREFLIGHT_INVALID
+    if path.exists():
+        record = load_json_file(path)
+        raise StudyError(f"the cohort was invalidated in preflight by {record['code']} on "
+                         f"{record['call_id']} ({record['family']}); Section 10 stops new dispatch",
+                         path=path)
+
+
+def _canary_outcome(private: Path, store: CallStore, spec: CallSpec, lane: lanes.Lane,
+                    clock: Clock) -> Any:
+    """Run a canary once; on a rerun, re-evaluate its stored bytes (no third attempt)."""
+    from scripts.eval.cross_review_study.ledger import CallOutcome
+
+    if store.started(spec.call_id):
+        recover_interrupted(store, {spec.call_id: spec}, clock)
+        receipt = store.terminal(spec.call_id)
+        call_dir = store.call_dir(spec.call_id)
+
+        def read(name: str) -> bytes | None:
+            path = call_dir / name
+            return path.read_bytes() if path.exists() else None
+
+        raw = lanes.RawResult(started=receipt["started"], exit_code=receipt["exit_code"],
+                              signal=receipt["signal"], stdout=read("stdout.bin") or b"",
+                              stderr=read("stderr.bin") or b"", last_message=read("last-message.txt"))
+        extracted = lanes.extract(lane, raw) if receipt["started"] and read("stdout.bin") is not None else None
+        return CallOutcome(receipt, None, read("final.bin"), extracted, raw)
+    check_ceiling(private, "canary", spec.family)
+    return execute(store, spec, lane, clock=clock, control=lanes.CallControl())
+
+
+def an_valid(data: bytes | None):
+    """The confinement canary has no answer schema: any completed final is acceptable."""
+    from scripts.eval.cross_review_study.replies import Validation
+
+    if not data:
+        return Validation("empty_final", None, "empty designated final")
+    return Validation("valid", {}, "")
+
+
+def lanes_open(private: Path, families: Sequence[str]) -> None:
+    for family in families:
+        path = private / "preflight" / f"capability-{family}.json"
+        if not path.exists():
+            raise StudyError(f"no preflight record for {family}; run preflight first", path=path)
+        record = load_json_file(path)
+        if record["lane"] != "open" or len(record["canaries"]) != 2:
+            raise StudyError(f"required lane {family} is closed: {record.get('reason')}", path=path)
+
+
+# ---------------------------------------------------------------------------
+# key
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Candidate:
+    data: dict[str, Any]
+    dossier: mat.Dossier
+    material: str
+    joins: dict[str, Any] | None = None
+
+    def locators(self, card: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Section 12: "Store original locators separately" for each evidence row."""
+        refs = (self.joins or {}).get("refs", {})
+        return [{"id": row["id"], "ref": row["ref"], "locator": refs.get(row["ref"])}
+                for row in card["evidence"]]
+
+
+def load_candidate(private: Path, aid: str) -> Candidate:
+    directory = private / "candidates" / aid
+    data = load_json_file(directory / "candidate.json")
+    sections = load_json_file(directory / "dossier-sections.json")
+    material = (directory / "material.txt").read_text(encoding="utf-8")
+    dossier_text = (directory / "dossier.txt").read_text(encoding="utf-8")
+    rendered = mat.Rendered(material, sections["material_anchors"])
+    repair = mat.Rendered("", sections["repair_anchors"])
+    dossier = mat.Dossier(dossier_text, rendered, sections["mapped"], sections["new_file"], repair,
+                          sections["description"], sections["tests"], sections["test_excerpt_truncated"])
+    joins_path = directory / "joins.json"
+    joins = load_json_file(joins_path) if joins_path.exists() else None
+    return Candidate(data, dossier, material, joins)
+
+
+def draft_problems(candidate: Candidate, draft: Mapping[str, Any], matcher: Matcher) -> tuple[list[str], dict[str, Any] | None]:
+    """Section 5: structure, matching references, size limits and an identity-clean card."""
+    problems: list[str] = []
+    target = draft["target"]
+    anchors = set(candidate.data["anchors"])
+    for name in ("primary", "equivalent"):
+        for anchor in target[name]:
+            if anchor not in anchors:
+                problems.append(f"{name} anchor {anchor} does not exist")
+    if not set(target["primary"]) & set(candidate.dossier.mapped):
+        problems.append("primary names no mapped introducing anchor")
+    for role in mat.REF_ROLES:
+        for ref in target["refs"][role]:
+            if mat.resolve_ref(candidate.dossier, role, ref) is None:
+                problems.append(f"refs.{role} {ref} does not resolve in its section")
+    if problems:
+        return problems, None
+    card = mat.build_card(target, candidate.dossier)
+    text = mat.card_text(card)
+    if not mat.card_fits(card):
+        problems.append("card over 3,000 bytes")
+    if card_identity_match(card, matcher):
+        problems.append("identity match in card text")
+    path = candidate.data["file"]
+    strings = [v for k, v in target.items() if isinstance(v, str)] + [row["excerpt"] for row in card["evidence"]]
+    if any(path in s for s in strings):
+        problems.append("original selected-file path in target or excerpts")
+    if mat.judge_message_bound_bytes(candidate.material, text) > JUDGE_MESSAGE_CAP:
+        problems.append("worst-case judge message over cap")
+    checker = checker_message(candidate.dossier.text, J(draft), text)
+    if len(checker.encode("utf-8")) > KEY_MESSAGE_CAP:
+        problems.append("checker message over cap")
+    return problems, card
+
+
+def _card_strings(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, Mapping):
+        return [s for item in value.values() for s in _card_strings(item)]
+    if isinstance(value, (list, tuple)):
+        return [s for item in value for s in _card_strings(item)]
+    return []
+
+
+def card_identity_match(card: Mapping[str, Any], matcher: Matcher) -> bool:
+    """Section 12: "For the card identity screen, apply the frozen matcher separately to
+    every decoded string value in the card, recursively through objects and arrays.
+    Reject if any value matches. Object keys, JSON syntax, and serialization escapes are
+    outside this screen." Each value is scanned on its own, so no match spans two values."""
+    return any(matcher.has_match(text) for text in _card_strings(card))
+
+
+def check_problems(candidate: Candidate, check: Mapping[str, Any]) -> list[str]:
+    problems = []
+    if check["decision"] != "accept":
+        problems.append("checker rejected")
+    for name in CHECK_BOOLEANS:
+        if check[name] is not True:
+            problems.append(f"checker {name} false")
+    refs = candidate.dossier.section_refs()
+    witness_letters = {"base": "O", "head": "N", "fix": "PQ"}
+    for name, letters in witness_letters.items():
+        tokens = list(positive_tokens(check[name], letters))
+        if name == "base":
+            # Section 12: "O0 is a base witness only", exposed for a newly added file.
+            # The same token boundary applies as for every other reference.
+            tokens += [t for t in standalone_tokens(check[name], "O") if t == "O0"]
+        if not any(t in refs[t[0]] for t in tokens):
+            problems.append(f"{name} witness cites no existing {letters} reference")
+    return problems
+
+
+def _shares_pr(candidate: Mapping[str, Any], accepted: Sequence[Mapping[str, Any]]) -> bool:
+    prs = {candidate["intro_pr"], candidate["fix_pr"]}
+    return any(prs & {a["intro_pr"], a["fix_pr"]} for a in accepted)
+
+
+def _fresh_readings(private: Path, readings: Sequence[Mapping[str, Any]],
+                    families: Sequence[str] = tuple(KEY_ROLE_FAMILY.values())) -> list[str]:
+    """Binding meters whose latest reading predates the family's last study call.
+
+    Section 3: "For each family, use the latest reading of each meter to determine whether
+    it is binding." A meter is binding exactly when its latest reading says so, as in
+    ``capacity.meter_capacity``; an older binding reading of a meter whose latest reading
+    is nonbinding does not make it binding.
+    """
+    stale = []
+    meters_by_family: dict[str, dict[str, Any]] = {}
+    for meter, reading in cap.latest_by_meter(readings).items():
+        if reading["binding"]:
+            meters_by_family.setdefault(reading["family"], {})[meter] = reading
+    ends: dict[str, Any] = {}
+    for area in ("preflight", "keys"):
+        root = private / area
+        if not root.exists():
+            continue
+        for receipt in CallStore(root).terminals():
+            if receipt["end_utc"]:
+                t = parse_utc(receipt["end_utc"])
+                ends[receipt["family"]] = max(ends.get(receipt["family"], t), t)
+    for family in families:
+        for meter, reading in meters_by_family.get(family, {}).items():
+            if family in ends and reading["_time"] < ends[family]:
+                stale.append(meter)
+    return stale
+
+
+def verify_screen(private: Path) -> dict[str, Any]:
+    """The frozen screening outputs still match the screen manifest."""
+    manifest = load_json_file(private / "inputs/screen-manifest.json")
+    for name in ("frame_ids_sha256", "matcher", "archive", "screen_config", "frame", "source_metadata",
+                 "selection"):
+        entry = manifest[name]
+        path = private / entry["path"]
+        if inventory_entry(path, entry["path"]) != entry:
+            raise StudyError(f"screening output {name} changed after screen", path=path)
+    if matcher_sha256(load_json_file(private / "inputs/matcher-v0.json")) != manifest["matcher_sha256"]:
+        raise StudyError("matcher differs from the frozen matcher", path=private / "inputs/matcher-v0.json")
+    from scripts.eval.cross_review_study.screening import check_pinned_parser
+
+    if check_pinned_parser() != manifest["detection_parser"]:
+        raise StudyError("detection_fields parser differs from the one used at screen",
+                         path=private / "inputs/screen-manifest.json")
+    return manifest
+
+
+def key(*, private: Path, config: Mapping[str, Any], clock: Clock) -> dict[str, Any]:
+    verify_screen(private)
+    screened_config_matches(config, private)
+    approval(config)
+    refuse_if_invalidated(private)
+    lanes_open(private, ("openai", "google"))
+    lane_map = load_lanes(config, ("openai", "google"))
+    for lane in lane_map.values():
+        lanes.verify_binary(lane)
+    matcher = Matcher(load_json_file(private / "inputs/matcher-v0.json"))
+    selection = load_json_file(private / "inputs/selection-v0.json")
+    lists = selection["lists"]
+    area = private_subdir(private, "keys")
+    store = CallStore(area)
+    cursor_path = area / "cursor.json"
+    cursor = load_json_file(cursor_path) if cursor_path.exists() else {"steps": [], "stopped": None}
+    specs = {}
+    if cursor["stopped"]:
+        # Section 5: "On restart honor the same closure"; a time or capacity stop is final too.
+        return cursor
+    candidates = {aid: load_candidate(private, aid) for fam in lists for aid in lists[fam]}
+    for aid, c in candidates.items():
+        for role in ("draft", "check"):
+            cid = key_call_id(aid, role)
+            specs[cid] = CallSpec(cid, "key", KEY_ROLE_FAMILY[role], aid, None, False, "", validate_draft)
+    recover_interrupted(store, specs, clock)
+
+    pointer = {f: 0 for f in FAMILIES}
+    accepted: dict[str, list[str]] = {f: [] for f in FAMILIES}
+    drafted = {f: 0 for f in FAMILIES}
+    accepted_rows: list[dict[str, Any]] = []
+    replay = list(cursor["steps"])
+    steps = cursor["steps"]
+
+    def stratum_open(family: str) -> bool:
+        return (len(accepted[family]) < STRATUM_ACCEPT_LIMIT and drafted[family] < STRATUM_DRAFT_LIMIT
+                and pointer[family] < len(lists[family]))
+
+    def save() -> None:
+        write_json_file(cursor_path, cursor)
+
+    visit = 0
+    while any(stratum_open(f) for f in FAMILIES):
+        family = VISIT_ORDER[visit % len(VISIT_ORDER)]
+        visit += 1
+        if not stratum_open(family):
+            continue
+        aid = lists[family][pointer[family]]
+        pointer[family] += 1
+        cand = candidates[aid]
+        recorded = replay.pop(0) if replay else None
+        if recorded is not None and recorded["artifact_id"] != aid:
+            raise StudyError("key cursor diverges from the deterministic traversal", path=cursor_path)
+        if _shares_pr(cand.data, accepted_rows):
+            if recorded is None:
+                steps.append({"artifact_id": aid, "family": family, "outcome": "skipped_shared_pr"})
+                save()
+            continue
+        if recorded is None and not store.started(key_call_id(aid, "draft")):
+            now = clock.now()
+            if now >= KEY_STOP:
+                pointer[family] -= 1
+                cursor["stopped"] = {"reason": "key_time_limit", "utc": utc_text(now)}
+                break
+            readings = cap.load_readings(private / "inputs/capacity-readings.jsonl")
+            stale = _fresh_readings(private, readings)
+            if stale:
+                pointer[family] -= 1
+                save()
+                return {**cursor, "awaiting_readings": stale}
+            meter_caps = cap.meters(readings)
+            caps = cap.family_capacities(meter_caps)
+            remaining = allowances(private)
+            ok, m = cap.key_reservation_ok(accepted, caps, remaining)
+            reservation = {"m": m, "ok": ok, "utc": utc_text(now),
+                           "calculation": cap.calculation_record(meter_caps, caps, remaining)}
+            if not ok:
+                pointer[family] -= 1
+                cursor["stopped"] = {"reason": "capacity_reservation", "m": m, "utc": utc_text(now),
+                                     "reservation": reservation}
+                break
+        else:
+            reservation = None
+        outcome = _key_pair(private, store, lane_map, cand, matcher, clock, replay=recorded is not None)
+        drafted[family] += 1
+        closure = outcome.pop("closure", None)
+        if outcome["accepted"]:
+            accepted[family].append(aid)
+            accepted_rows.append(cand.data)
+        if recorded is None:
+            steps.append({"artifact_id": aid, "family": family, **outcome,
+                          **({"reservation": reservation} if reservation else {})})
+            save()
+        elif recorded["accepted"] != outcome["accepted"]:
+            raise StudyError(f"replayed key outcome for {aid} differs from the cursor", path=cursor_path)
+        if closure is not None:
+            # Section 5: record the candidate exclusion (the step above), close that family
+            # under Section 10 and stop all key dispatch for this cohort. Sections 3 and 10:
+            # an integrity breach (such as pin_mismatch) invalidates the cohort and stops new
+            # dispatch. Either stop is persisted with its incident and the unused candidate
+            # tails below.
+            cursor["stopped"] = {**closure, "utc": utc_text(clock.now())}
+            break
+    unused = {f: lists[f][pointer[f]:] for f in FAMILIES}
+    cursor["accepted"] = accepted
+    cursor["unused_tail"] = unused
+    cursor["complete"] = True
+    save()
+    return cursor
+
+
+def _key_pair(private: Path, store: CallStore, lane_map: Mapping[str, lanes.Lane], cand: Candidate,
+              matcher: Matcher, clock: Clock, *, replay: bool) -> dict[str, Any]:
+    aid = cand.data["artifact_id"]
+    draft_id, check_id = key_call_id(aid, "draft"), key_call_id(aid, "check")
+    result: dict[str, Any] = {"draft_call": draft_id, "check_call": None, "accepted": False,
+                              "reasons": []}
+    draft_receipt = store.terminal(draft_id)
+    if draft_receipt is None:
+        if replay:
+            raise StudyError(f"replayed key step {aid} has no draft receipt", path=store.call_dir(draft_id))
+        check_ceiling(private, "key", "openai")
+        spec = CallSpec(draft_id, "key", "openai", aid, None, False,
+                        drafter_message(cand.dossier.text), validate_draft)
+        draft_receipt = execute(store, spec, lane_map["openai"], clock=clock,
+                                control=lanes.CallControl()).receipt
+    final = store.call_dir(draft_id) / "final.bin"
+    validation = validate_draft(final.read_bytes() if final.exists() else None)
+    if draft_receipt["status"] != "valid" or not validation.valid:
+        result["reasons"].append(f"draft:{draft_receipt['status']}")
+        result["closure"] = _key_lane_closure(draft_receipt)
+        return result
+    draft = validation.value
+    if draft["decision"] == "reject":
+        result["reasons"].append("draft:reject")
+        write_json_file(private / "keys" / f"{aid}.json", {"artifact_id": aid, "draft": draft,
+                                                           "accepted": False})
+        return result
+    problems, card = draft_problems(cand, draft, matcher)
+    if problems:
+        result["reasons"] += problems
+        return result
+    result["check_call"] = check_id
+    check_receipt = store.terminal(check_id)
+    if check_receipt is None:
+        if store.started(check_id) or replay:
+            raise StudyError(f"check {check_id} has no terminal receipt", path=store.call_dir(check_id))
+        check_ceiling(private, "key", "google")
+        spec = CallSpec(check_id, "key", "google", aid, None, False,
+                        checker_message(cand.dossier.text, J(draft), mat.card_text(card)),
+                        validate_check)
+        check_receipt = execute(store, spec, lane_map["google"], clock=clock,
+                                control=lanes.CallControl()).receipt
+    final = store.call_dir(check_id) / "final.bin"
+    checked = validate_check(final.read_bytes() if final.exists() else None)
+    if check_receipt["status"] != "valid" or not checked.valid:
+        result["reasons"].append(f"check:{check_receipt['status']}")
+        result["closure"] = _key_lane_closure(check_receipt)
+        return result
+    problems = check_problems(cand, checked.value)
+    write_json_file(private / "keys" / f"{aid}.json", {
+        "artifact_id": aid, "draft": draft, "card": card, "check": checked.value,
+        "locators": cand.locators(card), "accepted": not problems})
+    if problems:
+        result["reasons"] += problems
+        return result
+    result["accepted"] = True
+    return result
+
+
+def _key_lane_closure(receipt: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Section 5: "If a draft or check has terminal status auth_failure or quota_exhausted,
+    record the candidate exclusion, immediately close that family under Section 10, and
+    stop all key dispatch for this cohort. Persist the closure with its incident".
+
+    The closing call is the first affected call, so its receipt's incident is
+    ``ID("incident",family,first_affected_call_id,code)`` (Section 12).
+
+    Section 3 applies the served-model comparison to key workers too ("Apply the
+    pin_mismatch integrity rule"), and Section 10 says "A demonstrated integrity breach
+    immediately invalidates the cohort regardless of rate. Stop new dispatch at the first
+    irreversible invalidation." A key receipt of class ``integrity_breach`` therefore
+    stops all key dispatch as an invalidation, and ``enroll`` refuses the cohort.
+    """
+    if receipt["class"] == "integrity_breach":
+        return _integrity_stop(receipt, "key")
+    if receipt["status"] not in ("auth_failure", "quota_exhausted"):
+        return None
+    return {"reason": "key_lane_closure", "family": receipt["family"], "code": receipt["status"],
+            "call_id": receipt["call_id"], "artifact_id": receipt["artifact_id"],
+            "incident": receipt["incident"]}
+
+
+# ---------------------------------------------------------------------------
+# enroll
+# ---------------------------------------------------------------------------
+
+
+def _git_head(repo: Path) -> tuple[str, bool]:
+    head = gitsrc.git(str(repo), "rev-parse", "HEAD").decode().strip()
+    status = gitsrc.git(str(repo), "status", "--porcelain").decode()
+    return head, status.strip() == ""
+
+
+def _protocol_check(repo: Path) -> tuple[str, list[dict[str, Any]]]:
+    """Section 1 registration and amendment identity.
+
+    The registration commit keeps the registered file (``REGISTRATION_PROTOCOL_SHA256``).
+    Each recorded amendment commit must descend from the registration, start from the
+    text the previous step left (registration, then each earlier amendment) and leave
+    its recorded file. The checkout's protocol file must be the text in force, so a
+    later, unrecorded amendment (which "applies only to a new cohort") is refused.
+    Returns the registration UTC time and the amendment records with their commit times.
+    """
+    where = repo / PROTOCOL_RELPATH
+
+    def at(commit: str) -> str:
+        return sha256_bytes(gitsrc.git(str(repo), "show", f"{commit}:{PROTOCOL_RELPATH}"))
+
+    if at(REGISTRATION_COMMIT) != REGISTRATION_PROTOCOL_SHA256:
+        raise StudyError("protocol at the registration commit differs from the registered SHA-256",
+                         path=where)
+    commits = gitsrc.read_commits(str(repo), [REGISTRATION_COMMIT] + [a["commit"] for a in AMENDMENTS])
+    previous = REGISTRATION_PROTOCOL_SHA256
+    records = []
+    for amendment in AMENDMENTS:
+        commit = amendment["commit"]
+        if not gitsrc.git_ok(str(repo), "merge-base", "--is-ancestor", REGISTRATION_COMMIT, commit):
+            raise StudyError(f"amendment {amendment['amendment']} commit {commit} does not descend from "
+                             "the registration commit", path=where)
+        parents = commits[commit].parents
+        if not parents or at(parents[0]) != previous:
+            raise StudyError(f"amendment {amendment['amendment']} does not start from the text the "
+                             "previous registration or amendment left", path=where)
+        if at(commit) != amendment["protocol_sha256"]:
+            raise StudyError(f"protocol at amendment {amendment['amendment']} commit {commit} differs "
+                             "from its recorded SHA-256", path=where)
+        previous = amendment["protocol_sha256"]
+        records.append({**amendment, "utc": utc_text(commits[commit].committer_utc)})
+    if sha256_bytes(where.read_bytes()) != PROTOCOL_IN_FORCE_SHA256:
+        raise StudyError("protocol file differs from the registered text as amended (Section 1: an "
+                         "unrecorded amendment applies only to a new cohort)", path=where)
+    return utc_text(commits[REGISTRATION_COMMIT].committer_utc), records
+
+
+def implementation_identity() -> dict[str, str]:
+    return {str(p.relative_to(REPO_ROOT)): sha256_bytes(p.read_bytes()) for p in RUNNER_FILES}
+
+
+def _validate_off_runner(rows: Any, path: str | os.PathLike[str] | None = None) -> list[dict[str, Any]]:
+    """Section 12 off-runner rows. ``observed`` coverage needs an observed turn count and
+    no unobserved continuations; ``unavailable`` coverage has no turn count ("A session
+    count cannot substitute for its unknown turn count")."""
+    def bad(message: str) -> StudyError:
+        return StudyError(f"off_runner_usage: {message}", path=path)
+
+    if not isinstance(rows, list):
+        raise bad("must be an array")
+    for number, row in enumerate(rows, start=1):
+        if not isinstance(row, dict) or set(row) != OFF_RUNNER_KEYS:
+            raise bad(f"row {number} needs exactly {sorted(OFF_RUNNER_KEYS)}")
+        if row["family"] not in FAMILIES:
+            raise bad(f"row {number}: family must be one of {list(FAMILIES)}")
+        for name in ("role", "source"):
+            if not (isinstance(row[name], str) and row[name].strip()):
+                raise bad(f"row {number}: {name} must be a nonblank string")
+        if row["coverage"] not in ("observed", "partial", "unavailable"):
+            raise bad(f"row {number}: coverage must be observed, partial or unavailable")
+        for name in ("sessions", "individual_turns", "unobserved_continuations"):
+            value = row[name]
+            if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 0):
+                raise bad(f"row {number}: {name} must be a nonnegative integer or null")
+        if row["coverage"] == "observed" and (row["individual_turns"] is None
+                                              or row["unobserved_continuations"] != 0):
+            raise bad(f"row {number}: observed coverage needs an observed individual_turns count "
+                      "and unobserved_continuations 0")
+        if row["coverage"] == "unavailable" and row["individual_turns"] is not None:
+            raise bad(f"row {number}: unavailable coverage cannot carry an individual_turns count")
+        try:
+            parse_utc(row["period_end_utc"], where=f"off_runner_usage row {number} period_end_utc")
+        except StudyError as exc:
+            raise StudyError(str(exc), path=path) from exc
+    return rows
+
+
+def run_fixtures(config: Mapping[str, Any], private: Path) -> dict[str, Any]:
+    command = require(config, "fixture_command", "enrollment fixture verification")
+    if not isinstance(command, list) or not all(isinstance(c, str) for c in command) or not command:
+        raise StudyError("config fixture_command must be a non-empty argument array",
+                         path=config_path(config))
+    proc = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, check=False)
+    out = private_subdir(private, "inputs") / "fixture-results.txt"
+    atomic_write_bytes(out, proc.stdout + b"\n--stderr--\n" + proc.stderr)
+    result = {"command": command, "exit_code": proc.returncode,
+              "output": bytes_entry("inputs/fixture-results.txt", out.read_bytes())}
+    if proc.returncode != 0:
+        raise StudyError("fixture tests failed; enrollment refused", path=out)
+    return result
+
+
+def accepted_from_cursor(cursor: Mapping[str, Any]) -> dict[str, list[str]]:
+    accepted = {f: list(cursor.get("accepted", {}).get(f, [])) for f in FAMILIES}
+    if cursor.get("stopped") and "accepted" not in cursor:
+        accepted = _accepted_from_steps(cursor)
+    return accepted
+
+
+def freeze_capacity(private: Path, readings_inventoried: bool, starts: Sequence[Mapping[str, Any]],
+                    accepted: Mapping[str, Sequence[str]], freeze: Any) -> dict[str, Any]:
+    """The Section 3 calculation at freeze and the Section 4.9 cohort choice, from frozen inputs.
+
+    ``starts`` are the start receipts that exist at freeze (preflight and key calls).
+    ``enroll`` writes the result privately and ``verify`` recomputes it.
+    """
+    readings = (cap.load_readings(private / "inputs/capacity-readings.jsonl")
+                if readings_inventoried else [])
+    meter_caps = cap.meters(readings)
+    caps = cap.family_capacities(meter_caps)
+    remaining = cap.remaining_allowances(cap.attempts_by_role(starts))
+    time_ok = freeze + RESERVATION <= SCORED_DEADLINE
+    cohort = cap.choose_cohort(accepted, caps, remaining, time_ok)
+    record = cap.calculation_record(meter_caps, caps, remaining)
+    record.update({"freeze_utc": utc_text(freeze), "time_ok": time_ok, "accepted": dict(accepted),
+                   "cohort": cohort})
+    return {"meter_caps": meter_caps, "caps": caps, "remaining": remaining, "time_ok": time_ok,
+            "cohort": cohort, "record": record}
+
+
+def frame_ledger_rows(frame_rows: Sequence[dict[str, Any]], cursor: Mapping[str, Any],
+                      accepted: Mapping[str, Sequence[str]], artifacts: Sequence[str]) -> list[dict[str, Any]]:
+    """Section 4.8: "Freeze each exclusion, skip, attempt, acceptance, and unused tail."
+
+    Screened candidates carry the selection outcome as their stage and reason: a shared
+    PR skip, a key attempt and its result, the unused tail, and enrollment.
+    """
+    steps = {s["artifact_id"]: s for s in cursor["steps"]}
+    unused = {aid for f in FAMILIES for aid in cursor.get("unused_tail", {}).get(f, [])}
+    accepted_ids = {aid for f in FAMILIES for aid in accepted[f]}
+    rows = []
+    for source in frame_rows:
+        row = dict(source)
+        aid = row["artifact_id"]
+        step = steps.get(aid) if row["stage"] == "screened" else None
+        if step is not None:
+            if step.get("outcome") == "skipped_shared_pr":
+                row["stage"], row["reason"] = "selection", "skipped_shared_pr"
+            else:
+                row["key_call_ids"] = [c for c in (step.get("draft_call"), step.get("check_call")) if c]
+                if aid in accepted_ids:
+                    row["stage"] = "cohort"
+                    row["reason"] = "enrolled" if aid in artifacts else "accepted_not_enrolled"
+                else:
+                    row["stage"] = "key"
+                    row["reason"] = "rejected:" + ";".join(step.get("reasons", [])) if step.get(
+                        "reasons") else "rejected"
+        elif aid in unused and row["stage"] == "screened":
+            row["stage"], row["reason"] = "selection", "unused_tail"
+        row["accepted"] = aid in accepted_ids
+        row["enrolled"] = aid in artifacts
+        rows.append(row)
+    return rows
+
+
+REGISTERED_LIMITATIONS = (
+    "Section 5: OpenAI's phrasing can still influence judges. Record that limitation and "
+    "preserve the exact source excerpts.",
+)
+
+
+def _close_invalid(private: Path, stop: Mapping[str, Any], now: Any,
+                   cursor: Mapping[str, Any] | None) -> None:
+    """Section 10: "A demonstrated integrity breach immediately invalidates the cohort
+    regardless of rate" and "Never ... rerun an invalid cohort." Before the first scored
+    call this closes the cohort without a scored result."""
+    closure = {"status": "closed_before_scoring", "reason": "integrity_breach", "invalid": True,
+               "utc": utc_text(now), "phase": stop["phase"], "family": stop["family"],
+               "code": stop["code"], "incident": stop["incident"], "first_call": stop["call_id"]}
+    if cursor is not None:
+        closure.update({"accepted": accepted_from_cursor(cursor), "unused_tail": cursor.get("unused_tail")})
+    write_json_file(private / "inputs/closure.json", closure)
+    raise StudyError(f"integrity breach {stop['code']} on {stop['call_id']} ({stop['family']}) during "
+                     f"{stop['phase']} invalidated the cohort: close before scoring (Sections 3, 10)",
+                     path=private / "inputs/closure.json")
+
+
+def enroll(*, private: Path, config: Mapping[str, Any], out: Path, clock: Clock,
+           repo: Path = REPO_ROOT) -> dict[str, Any]:
+    now = clock.now()
+    verify_screen(private)
+    screened_config_matches(config, private)
+    approval_ref, approved_at = approval(config)
+    registration_utc, amendments = _protocol_check(repo)
+    head, clean = _git_head(repo)
+    if not clean:
+        raise StudyError("implementation checkout is not clean", path=repo)
+    reviews = require(config, "runner_reviews", "enrollment")
+    families_reviewed = {r.get("family") for r in reviews if isinstance(r, dict) and str(r.get("ref", "")).strip()}
+    if not {"openai", "google"} <= families_reviewed:
+        raise StudyError("enrollment requires OpenAI and Google review of the runner and fixtures",
+                         path=config_path(config))
+    analysts = require(config, "analysts", "enrollment")
+    off_runner = _validate_off_runner(require(config, "off_runner_usage", "enrollment"), config_path(config))
+    routing_inventory = reporting.validate_routing_inventory(
+        config.get("routing_inventory"), private_subdir(private, "routing"), where=config_path(config))
+    preflight_invalid = private / "preflight" / PREFLIGHT_INVALID
+    if preflight_invalid.exists():
+        # Section 10: an integrity breach invalidates the cohort; "Never ... rerun an
+        # invalid cohort." Close it before scoring.
+        stop = load_json_file(preflight_invalid)
+        _close_invalid(private, stop, now, None)
+    lanes_open(private, FAMILIES)
+    lane_map = load_lanes(config, FAMILIES)
+    for lane in lane_map.values():
+        lanes.verify_binary(lane)
+    starts = all_starts(private)
+    first_start = min((parse_utc(s["start_utc"]) for s in starts), default=None)
+    if first_start is not None and approved_at > first_start:
+        raise StudyError("approval is dated after the first study canary or key call",
+                         path=config_path(config))
+    if (private / "score").exists() and any((private / "score").iterdir()):
+        raise StudyError("score area is not empty: scored output may have been seen", path=private / "score")
+    matcher_doc = load_json_file(private / "inputs/matcher-v0.json")
+    cursor = load_json_file(private / "keys/cursor.json")
+    if not cursor.get("complete") and not cursor.get("stopped"):
+        raise StudyError("key traversal has not finished", path=private / "keys/cursor.json")
+    accepted = accepted_from_cursor(cursor)
+    stopped = cursor.get("stopped") or {}
+    if stopped.get("reason") == "integrity_breach":
+        _close_invalid(private, stopped, now, cursor)
+    if stopped.get("reason") == "key_lane_closure":
+        # Section 5: "Both key families are mandatory scored lanes, so enroll closes this
+        # cohort before scoring even if earlier pairs were accepted."
+        closure = {"status": "closed_before_scoring", "reason": "key_lane_closure", "utc": utc_text(now),
+                   "family": stopped["family"], "code": stopped["code"], "incident": stopped["incident"],
+                   "first_call": stopped["call_id"], "accepted": accepted,
+                   "unused_tail": cursor.get("unused_tail")}
+        write_json_file(private / "inputs/closure.json", closure)
+        raise StudyError(f"the {stopped['family']} key lane closed on {stopped['code']}: close before "
+                         "scoring (Section 5, Section 10)", path=private / "inputs/closure.json")
+    matcher = Matcher(matcher_doc)
+    for family in FAMILIES:
+        for aid in accepted[family]:
+            _reverify_key(private, aid, matcher)
+    readings_path = private / "inputs/capacity-readings.jsonl"
+    readings = cap.load_readings(readings_path)
+    stale = _fresh_readings(private, readings, FAMILIES)
+    if stale:
+        raise StudyError(f"record freeze readings for binding meters {stale} after the last study call",
+                         path=readings_path)
+    capacity = freeze_capacity(private, readings_path.exists(), starts, accepted, now)
+    meter_caps, caps, remaining = capacity["meter_caps"], capacity["caps"], capacity["remaining"]
+    write_json_file(private / "inputs/capacity-calculation.json", capacity["record"])
+    fixtures = run_fixtures(config, private)
+    cohort = capacity["cohort"]
+    if cohort is None:
+        closure = {"status": "closed_before_scoring", "utc": utc_text(now), "accepted": accepted,
+                   "time_ok": capacity["time_ok"]}
+        write_json_file(private / "inputs/closure.json", closure)
+        raise StudyError("no feasible cohort: close before scoring (Section 4.9)",
+                         path=private / "inputs/closure.json")
+    artifacts = cohort["artifacts"]
+    schedule = scoring.build_schedule(artifacts)
+    output_id = ID("output", sha256_text(J(schedule)))
+    _check_all_ids(private, output_id, sha256_text(J(schedule)))
+
+    out.mkdir(parents=True, exist_ok=True)
+    frame_rows = frame_ledger_rows(load_jsonl_file(private / "inputs/frame-v0.jsonl"), cursor, accepted,
+                                   artifacts)
+    write_jsonl_file(out / "frame-v0.jsonl", frame_rows, mode=0o644)
+    packets = out / "packets"
+    keys_dir = out / "keys"
+    packets.mkdir(exist_ok=True)
+    keys_dir.mkdir(exist_ok=True)
+    private_inventory: dict[str, Any] = {}
+    for aid in artifacts:
+        directory = private / "candidates" / aid
+        material_bytes = (directory / "material.txt").read_bytes()
+        atomic_write_bytes(packets / f"{aid}.material", material_bytes, mode=0o644)
+        key_doc = load_json_file(private / "keys" / f"{aid}.json")
+        write_json_file(keys_dir / f"{aid}.json", key_commitments(aid, key_doc, directory), mode=0o644)
+        for name in ("material.txt", "reviewer-message.txt", "dossier.txt", "candidate.json",
+                     "dossier-sections.json", "joins.json"):
+            private_inventory[f"candidates/{aid}/{name}"] = inventory_entry(
+                directory / name, f"candidates/{aid}/{name}")
+        private_inventory[f"keys/{aid}.json"] = inventory_entry(private / "keys" / f"{aid}.json",
+                                                                f"keys/{aid}.json")
+    write_json_file(private / "inputs/lanes-v0.json", {f: lane_map[f].config for f in FAMILIES})
+    for name in ("inputs/lanes-v0.json", "inputs/matcher-v0.json", "inputs/frame-ids.json",
+                 "inputs/archive-digest.json", "inputs/screen-config.json", "inputs/frame-v0.jsonl",
+                 "inputs/source-metadata-v0.jsonl", "inputs/selection-v0.json",
+                 "inputs/capacity-calculation.json", "keys/cursor.json"):
+        private_inventory[name] = inventory_entry(private / name, name)
+    if readings_path.exists():
+        private_inventory["inputs/capacity-readings.jsonl"] = inventory_entry(
+            readings_path, "inputs/capacity-readings.jsonl")
+    for family in FAMILIES:
+        name = f"preflight/capability-{family}.json"
+        private_inventory[name] = inventory_entry(private / name, name)
+    write_json_file(out / "schedule-v0.json", schedule, mode=0o644)
+    family_config = {f: _family_config(lane_map[f], private) for f in FAMILIES}
+    implementation = {
+        "family_config": family_config, "git_version": gitsrc.git_version(),
+        "python_version": platform.python_version(), "script_sha256": implementation_identity(),
+        "adapter_sha256": lanes.adapter_hashes(), "template_hashes": template_hashes(),
+        "schema_hashes": _schema_hashes(), "matcher_sha256": matcher_sha256(matcher_doc),
+        "fixture_results": fixtures, "review_refs": reviews, "timeout_seconds": CALL_TIMEOUT_SECONDS,
+        "cleanup_seconds": CLEANUP_SECONDS, "absolute_deadline": utc_text(SCORED_DEADLINE),
+    }
+    write_json_file(out / "implementation-v0.json", implementation, mode=0o644)
+    write_json_file(out / "schemas-v0.json", _schemas(), mode=0o644)
+    inventory = {}
+    for path in sorted(p for p in out.rglob("*") if p.is_file()):
+        rel = str(path.relative_to(out))
+        if rel.startswith(("enrollment-v0", "calls-v0", "judgments-v0", "routing-v0", "result-v0")):
+            continue
+        inventory[rel] = inventory_entry(path, rel)
+    capacity_doc = public_capacity(meter_caps, caps, remaining, cohort["m"])
+    enrollment = {
+        # Section 1: the enrollment record identifies the registration commit, its UTC time
+        # and exact file SHA-256, and records each amendment (UTC time, author, reason,
+        # approval, commit) with the file it leaves; the last is the text in force.
+        "version": 0, "registration_commit": REGISTRATION_COMMIT, "registration_utc": registration_utc,
+        "protocol_sha256": REGISTRATION_PROTOCOL_SHA256, "amendments": amendments,
+        "protocol_in_force_sha256": PROTOCOL_IN_FORCE_SHA256, "approval_ref": approval_ref,
+        "implementation_commit": head, "clean": clean,
+        "reviewer_refs": [f"{r['family']}:{r['ref']}" for r in reviews], "analysts": list(analysts),
+        "freeze_utc": utc_text(now), "snapshot": SNAPSHOT, "seed": SEED,
+        "estimand": "reciprocal_two_author" if cohort["two_author"] else "foreign_minus_same_three_author",
+        "artifacts": artifacts, "capacity": capacity_doc, "off_runner_usage": off_runner,
+        "family_config": family_config,
+        "limits": {"ceilings": CEILINGS, "hard_ceiling": HARD_CEILING, "m": cohort["m"],
+                   "authors": cohort["authors"], "key_stop": utc_text(KEY_STOP),
+                   "freeze_target": utc_text(FREEZE_TARGET),
+                   "scoring_start_latest": utc_text(SCORING_START_LATEST),
+                   "scored_deadline": utc_text(SCORED_DEADLINE),
+                   "cohort_choice": {"m": cohort["m"], "authors": cohort["authors"],
+                                     "per_family": cohort["per_family"],
+                                     "ladder": list(cap.ladder(accepted)[0]),
+                                     "accepted_per_family": {f: len(accepted[f]) for f in FAMILIES}},
+                   "caps": {"reviewer_message": REVIEWER_MESSAGE_CAP, "key_message": KEY_MESSAGE_CAP,
+                            "judge_message": JUDGE_MESSAGE_CAP},
+                   "routing_inventory": routing_inventory},
+        "limitations": list(REGISTERED_LIMITATIONS),
+        "inventory": inventory, "private_inventory": private_inventory,
+        "output_id": output_id,
+        "no_scored_output_seen": True,
+    }
+    write_json_file(out / "enrollment-v0.json", enrollment, mode=0o644)
+    digest = sha256_bytes((out / "enrollment-v0.json").read_bytes())
+    atomic_write_bytes(out / "enrollment-v0.json.sha256", f"{digest}  enrollment-v0.json\n".encode(), 0o644)
+    return enrollment
+
+
+def key_commitments(aid: str, key_doc: Mapping[str, Any], directory: Path) -> dict[str, Any]:
+    """Public commitments. ``key_sha256`` covers the key (the accepted target, Section 5)
+    so the neutral key released after score lock reproduces it; the full draft and the
+    check reply stay private behind their own digests."""
+    return {
+        "artifact_id": aid,
+        "card_sha256": sha256_text(mat.card_text(key_doc["card"])),
+        "key_sha256": sha256_text(J(key_doc["draft"]["target"])),
+        "draft_sha256": sha256_text(J(key_doc["draft"])),
+        "check_sha256": sha256_text(J(key_doc["check"])),
+        "dossier_sha256": sha256_bytes((directory / "dossier.txt").read_bytes()),
+        "reviewer_message_sha256": sha256_bytes((directory / "reviewer-message.txt").read_bytes()),
+    }
+
+
+def usable_calls(capacity: cap.FamilyCapacity, remaining: Mapping[str, Any], family: str) -> dict[str, Any]:
+    """Section 3: "Use the minimum across binding measured meters and remaining authorized
+    runner allowances. ... Use the remaining authorized allowance as its upper bound."
+
+    The allowances are per role plus the family's hard ceiling, and a minimum over all of
+    them at once would mix roles (the spent canary allowance would bound scored calls).
+    The text does not say how to fold them into one number, so each remaining allowance is
+    published with its minimum against the measured binding meters, exactly as the cohort
+    choice applies them. ``upper_bound`` is true when binding capacity is unknown, where the
+    allowance bounds an unmeasured meter.
+    """
+    allowance = {**{role: remaining["roles"][role][family] for role in CEILINGS},
+                 "hard": remaining["hard"][family]}
+    measured = capacity.measured
+    return {"by_allowance": {name: value if measured is None else min(measured, value)
+                             for name, value in allowance.items()},
+            "upper_bound": capacity.unknown_binding}
+
+
+def public_capacity(meter_caps: Sequence[cap.MeterCapacity], caps: Mapping[str, cap.FamilyCapacity],
+                    remaining: Mapping[str, Any], m: int) -> dict[str, Any]:
+    """Section 3: "Publish measurement availability, method, usable call capacity, and
+    cohort choice." Detailed readings and spans stay private."""
+    doc = {}
+    for family in FAMILIES:
+        demand = {"review": 2 * m, "judge": 0 if family == "anthropic" else m}
+        binding = [mc for mc in meter_caps if mc.family == family and mc.binding]
+        doc[family] = {
+            "remaining_role_allowances": {role: remaining["roles"][role][family] for role in CEILINGS},
+            "remaining_hard": remaining["hard"][family],
+            "binding_meters": [{"meter": mc.meter, "unit": mc.unit, "status": mc.status,
+                                "method": ("explicit_exhaustion" if mc.status == "exhausted" else
+                                           "remaining_calls" if mc.unit == "calls" else
+                                           "percentage_maximal_span" if mc.status == "measured"
+                                           else "none")}
+                               for mc in binding],
+            # Section 3: binding capacity is unknown with no readings, only nonbinding meters,
+            # or any unknown binding meter (alone or mixed with measured ones).
+            "measurement_availability": (
+                "measured" if not caps[family].unknown_binding else
+                "no_readings" if not any(mc.family == family for mc in meter_caps) else
+                "nonbinding_only" if not binding else
+                "mixed" if any(mc.status != "capacity_unknown" for mc in binding) else "capacity_unknown"),
+            "binding_capacity_unknown": caps[family].unknown_binding,
+            "method": "Section 3: minimum of binding measured meters (remaining calls, or "
+                      "remaining percentage over the largest maximal-span rate, rounded down) and "
+                      "remaining runner allowances; with unknown binding capacity the remaining "
+                      "allowance is the upper bound",
+            "measured_binding_calls": caps[family].measured,
+            "usable_calls": usable_calls(caps[family], remaining, family),
+            "unknown_capacity_restriction": (caps["google"].unknown_binding
+                                             if family == "google" else False),
+            "demand": demand,
+        }
+    return doc
+
+
+def _accepted_from_steps(cursor: Mapping[str, Any]) -> dict[str, list[str]]:
+    accepted = {f: [] for f in FAMILIES}
+    for step in cursor["steps"]:
+        if step.get("accepted"):
+            accepted[step["family"]].append(step["artifact_id"])
+    return accepted
+
+
+def _reverify_key(private: Path, aid: str, matcher: Matcher) -> None:
+    cand = load_candidate(private, aid)
+    draft_final = private / "keys" / key_call_id(aid, "draft") / "final.bin"
+    check_final = private / "keys" / key_call_id(aid, "check") / "final.bin"
+    draft = validate_draft(draft_final.read_bytes() if draft_final.exists() else None)
+    check = validate_check(check_final.read_bytes() if check_final.exists() else None)
+    if not draft.valid or draft.value["decision"] != "accept" or not check.valid:
+        raise StudyError(f"accepted key {aid} does not re-validate", path=draft_final)
+    problems, card = draft_problems(cand, draft.value, matcher)
+    if problems or check_problems(cand, check.value):
+        raise StudyError(f"accepted key {aid} fails re-verification: {problems}",
+                         path=private / "keys" / f"{aid}.json")
+    stored = load_json_file(private / "keys" / f"{aid}.json")
+    if stored["card"] != card or stored["draft"] != draft.value or not stored["accepted"]:
+        raise StudyError(f"stored key {aid} differs from its receipts", path=private / "keys" / f"{aid}.json")
+
+
+def _check_all_ids(private: Path, output_id: str, schedule_sha256: str) -> None:
+    """Section 12: "Reject a collision between distinct IDs before enrollment", over every
+    ID the frame and its candidates can derive (screen checked the same set first)."""
+    frame = load_jsonl_file(private / "inputs/frame-v0.jsonl")
+    selection = load_json_file(private / "inputs/selection-v0.json")
+    candidates = {aid for fam in selection["lists"] for aid in selection["lists"][fam]}
+    frame_pairs = [(r["intro_pr"], r["fix_pr"]) for r in frame if r["intro_pr"] is not None]
+    candidate_pairs = [(r["intro_pr"], r["fix_pr"]) for r in frame
+                       if r["intro_pr"] is not None and r["artifact_id"] in candidates]
+    check_id_collisions([*id_derivations(frame_pairs, candidate_pairs),
+                         (output_id, ("output", schedule_sha256))],
+                        path=private / "inputs/frame-v0.jsonl")
+
+
+def _family_config(lane: lanes.Lane, private: Path) -> dict[str, Any]:
+    record = load_json_file(private / "preflight" / f"capability-{lane.family}.json")
+    capture = record["canaries"]["capture"]
+    cfg = lane.config
+    argv_template = {"anthropic": lanes.claude_argv(cfg["executable"]),
+                     "openai": lanes.codex_argv(cfg["executable"], ["<lane-args>"], "<empty-workdir>",
+                                                "<private-last-file>"),
+                     "google": lanes.gemini_argv(cfg["executable"], "<whole-message>", cfg["effort_flag"])}
+    return {
+        "cli": CLI_NAMES[lane.family], "version": cfg["version"], "binary_sha256": cfg["sha256"],
+        "argv": argv_template[lane.family], "env_names": sorted({*cfg["env"], "HOME", "TMPDIR"}),
+        "auth_class": cfg["auth_class"], "requested_model": PINS[lane.family],
+        "effective_model": capture.get("effective_model"),
+        "provenance_class": capture.get("provenance_class"),
+        "reasoning_setting": cfg["reasoning_setting"],
+        # Section 12 capture canary: thinking established by a returned reasoning block, a
+        # positive reasoning-token counter or resolved configuration, and whether a trace
+        # was present or unavailable_in_cli_telemetry.
+        "thinking_evidence": {"established": capture.get("thinking"),
+                              "kind": capture.get("thinking_kind"),
+                              "trace": capture.get("trace"),
+                              "rule": cfg["canary_evidence"]["thinking"]},
+        "decoding_defaults": cfg["decoding_defaults"], "cutoff": cfg["cutoff"],
+        "cutoff_source": cfg["cutoff_source"], "field_paths": cfg["field_paths"],
+        "diagnostic_map": cfg["diagnostic_map"],
+        "confinement_evidence": record["canaries"]["confinement"],
+        "canary_ids": [canary_id(lane.family, k) for k in ("confinement", "capture")],
+    }
+
+
+def _schemas() -> dict[str, Any]:
+    from scripts.eval.cross_review_study import replies, screening, ledger
+
+    return {
+        "reviewer": {"keys": ["recognized", "findings"], "finding_keys": ["at", "trigger", "failure"],
+                     "cap": 1600, "trigger_failure_cap": 400},
+        "draft": {"reject_keys": ["decision", "reason"], "accept_keys": ["decision", "target", "witness"],
+                  "target_keys": sorted(replies.TARGET_KEYS), "ref_keys": list(replies.REF_KEYS),
+                  "severities": list(replies.SEVERITIES), "cap": 3000},
+        "check": {"keys": sorted(["decision", "reason", "base", "head", "fix", *replies.CHECK_BOOLEANS]),
+                  "cap": 3000},
+        "judge": {"keys": ["rows"], "row_keys": ["evidence", "id", "label"],
+                  "labels": list(replies.JUDGE_LABELS), "evidence_cap": 320,
+                  "cap": "1024 + 512 * presented"},
+        "archive_row": sorted(screening.ARCHIVE_FIELDS),
+        "receipt": list(ledger.RECEIPT_KEYS),
+    }
+
+
+def _schema_hashes() -> dict[str, str]:
+    return {name: sha256_text(J(value)) for name, value in sorted(_schemas().items())}
+
+
+# ---------------------------------------------------------------------------
+# verify
+# ---------------------------------------------------------------------------
+
+
+class Unavailable(StudyError):
+    """A Section 10 pre-scoring resource is unavailable: the committed freeze, the
+    reviewed implementation or a required lane."""
+
+    def __init__(self, kind: str, message: str, *, path: str | os.PathLike[str] | None = None) -> None:
+        self.kind = kind
+        super().__init__(message, path=path)
+
+
+#: Section 11: the public freeze is committed under this directory of the checkout.
+FREEZE_DIR = "docs/evaluations/cross-review-study"
+
+
+def freeze_checkout() -> Path:
+    """The checkout whose committed freeze ``run`` verifies (the runner's own repository)."""
+    return REPO_ROOT
+
+
+def verify_cohort(private: Path, enrollment: Mapping[str, Any]) -> None:
+    """Recompute cohort membership from the frozen key cursor, capacity and ladder."""
+    cursor = load_json_file(private / "keys/cursor.json")
+    accepted = accepted_from_cursor(cursor)
+    starts = [s for area in ("preflight", "keys") if (private / area).exists()
+              for s in CallStore(private / area).starts()]
+    capacity = freeze_capacity(private, "inputs/capacity-readings.jsonl" in enrollment["private_inventory"],
+                               starts, accepted, parse_utc(enrollment["freeze_utc"]))
+    cohort = capacity["cohort"]
+    limits = enrollment["limits"]
+    if cohort is None or (cohort["artifacts"], cohort["m"], cohort["authors"]) != (
+            enrollment["artifacts"], limits["m"], limits["authors"]):
+        raise Unavailable("committed freeze", "cohort membership does not recompute from the frozen key "
+                          "cursor, capacity readings and ladder", path=private / "keys/cursor.json")
+    if capacity["record"] != load_json_file(private / "inputs/capacity-calculation.json"):
+        raise Unavailable("committed freeze", "capacity calculation does not recompute",
+                          path=private / "inputs/capacity-calculation.json")
+
+
+def verify_committed_freeze(enrollment_path: Path, enrollment: Mapping[str, Any], repo: Path) -> None:
+    """Section 12 ``run``: "Verify the committed freeze". Section 11: the enrollment file,
+    its detached digest and the public inventories are committed under
+    ``docs/evaluations/cross-review-study/``, and the reviewed implementation is part of
+    the checked-out history."""
+    out = enrollment_path.parent.resolve()
+    if out != (repo / FREEZE_DIR).resolve():
+        raise Unavailable("committed freeze", f"the freeze must sit under {FREEZE_DIR}/ of {repo}",
+                          path=enrollment_path)
+    for name in ["enrollment-v0.json", "enrollment-v0.json.sha256", *sorted(enrollment["inventory"])]:
+        committed = gitsrc.blob_at(str(repo), "HEAD", f"{FREEZE_DIR}/{name}")
+        if committed is None or committed != (out / name).read_bytes():
+            raise Unavailable("committed freeze", "file is not committed at HEAD with these bytes",
+                              path=out / name)
+    commit = enrollment["implementation_commit"]
+    if not gitsrc.git_ok(str(repo), "merge-base", "--is-ancestor", commit, "HEAD"):
+        raise Unavailable("reviewed implementation",
+                          f"implementation commit {commit} is not in the checked-out history", path=repo)
+
+
+def verify(*, enrollment_path: Path, private: Path, for_run: bool = False,
+           allow_continuation: bool = False, config: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    out = enrollment_path.parent
+    raw = enrollment_path.read_bytes()
+    sidecar = out / "enrollment-v0.json.sha256"
+    if not sidecar.exists() or sidecar.read_text(encoding="utf-8") != f"{sha256_bytes(raw)}  enrollment-v0.json\n":
+        raise Unavailable("committed freeze", "detached digest does not match the enrollment file",
+                          path=sidecar)
+    enrollment = load_json_file(enrollment_path)
+    if not enrollment["clean"] or not enrollment["no_scored_output_seen"]:
+        raise Unavailable("committed freeze", "enrollment must record clean and no_scored_output_seen",
+                          path=enrollment_path)
+    recorded = [{k: v for k, v in a.items() if k != "utc"} for a in enrollment.get("amendments", [])]
+    if (enrollment["registration_commit"], enrollment["protocol_sha256"],
+            enrollment.get("protocol_in_force_sha256"), recorded) != (
+            REGISTRATION_COMMIT, REGISTRATION_PROTOCOL_SHA256, PROTOCOL_IN_FORCE_SHA256,
+            [dict(a) for a in AMENDMENTS]):
+        raise Unavailable("committed freeze", "enrollment names a different registration, amendment "
+                          "record or protocol digest than this runner implements", path=enrollment_path)
+    # Section 1 and Section 13: the registration and amendment UTC times come from their
+    # commits, so the recorded times are checked against Git as enroll read them.
+    try:
+        registration_utc, amendments = _protocol_check(REPO_ROOT)
+    except Unavailable:
+        raise
+    except StudyError as exc:
+        raise Unavailable("committed freeze", str(exc)) from exc
+    if (enrollment.get("registration_utc"), enrollment.get("amendments")) != (registration_utc, amendments):
+        raise Unavailable("committed freeze", "enrollment names a different registration, amendment "
+                          "record or protocol digest than this runner implements (UTC times differ "
+                          "from the commits)", path=enrollment_path)
+    for name, entry in sorted(enrollment["inventory"].items()):
+        path = out / entry["path"]
+        if not path.is_file() or inventory_entry(path, entry["path"]) != entry:
+            raise Unavailable("committed freeze", f"public inventory item {name} does not match", path=path)
+    for name, entry in sorted(enrollment["private_inventory"].items()):
+        path = private / entry["path"]
+        if not path.is_file() or inventory_entry(path, entry["path"]) != entry:
+            raise Unavailable("committed freeze", f"private inventory item {name} does not match", path=path)
+    schedule = load_json_file(out / "schedule-v0.json")
+    if scoring.build_schedule(enrollment["artifacts"]) != schedule:
+        raise Unavailable("committed freeze", "schedule does not recompute from the enrolled artifacts",
+                          path=out / "schedule-v0.json")
+    frame = load_jsonl_file(out / "frame-v0.jsonl")
+    enrolled = [r["artifact_id"] for r in frame if r["enrolled"]]
+    if sorted(enrolled) != sorted(enrollment["artifacts"]):
+        raise Unavailable("committed freeze", "frame enrollment flags disagree with the cohort",
+                          path=out / "frame-v0.jsonl")
+    verify_cohort(private, enrollment)
+    implementation = load_json_file(out / "implementation-v0.json")
+    current = implementation_identity()
+    changed = sorted(name for name in set(current) | set(implementation["script_sha256"])
+                     if current.get(name) != implementation["script_sha256"].get(name))
+    if changed:
+        raise Unavailable("reviewed implementation", "runner files differ from the frozen implementation "
+                          f"identity: {', '.join(changed)}", path=REPO_ROOT / changed[0])
+    adapters = lanes.adapter_hashes()
+    for name, digest in sorted(implementation["adapter_sha256"].items()):
+        if adapters.get(name) != digest:
+            raise Unavailable("reviewed implementation", f"pinned {name} adapter differs from the frozen "
+                              "implementation identity", path=lanes.ADAPTER_FILES[name])
+    templates_now = template_hashes()
+    for name, digest in sorted(implementation["template_hashes"].items()):
+        if templates_now.get(name) != digest:
+            raise Unavailable("reviewed implementation", f"{name} template differs from the frozen hash",
+                              path=REPO_ROOT / "scripts/eval/cross_review_study/templates.py")
+    if platform.python_version() != implementation["python_version"]:
+        raise Unavailable("reviewed implementation",
+                          f"Python {platform.python_version()} differs from the frozen "
+                          f"{implementation['python_version']} (Section 8: freeze the Python version)",
+                          path=out / "implementation-v0.json")
+    for family, fc in enrollment["family_config"].items():
+        exe = Path(fc["argv"][0])
+        if not exe.is_file() or sha256_bytes(exe.read_bytes()) != fc["binary_sha256"]:
+            raise Unavailable("required lane", f"{family} executable differs from the frozen hash", path=exe)
+    ledger = ScoreLedger(private / "score" / "ledger.jsonl", sha256_bytes(raw))
+    entries = ledger.verify()
+    store = CallStore(private / "score")
+    scheduled = set(scoring.schedule_ids(schedule))
+    for entry in entries:
+        if entry["event"] != "terminal":
+            continue
+        path = store.terminal_path(entry["call_id"])
+        if entry["call_id"] not in scheduled or not path.exists() or sha256_bytes(path.read_bytes()) != entry["sha256"]:
+            raise StudyError(f"terminal receipt for {entry['call_id']} differs from the ledger", path=path)
+    if for_run and entries and not allow_continuation:
+        raise StudyError("score ledger is already used; continue with --resume", path=ledger.path)
+    return {"enrollment": enrollment, "schedule": schedule, "ledger_entries": len(entries),
+            "entries": entries}
+
+
+# ---------------------------------------------------------------------------
+# run
+# ---------------------------------------------------------------------------
+
+BREACH_FILE = "integrity-breaches.jsonl"
+BREACH_KEYS = {"call_id", "code", "evidence", "analyst", "utc"}
+
+
+def load_breaches(private: Path, scheduled: set[str]) -> list[dict[str, Any]]:
+    """Analyst-demonstrated integrity breaches (Section 10: "A demonstrated integrity breach
+    immediately invalidates the cohort regardless of rate").
+
+    ``P/score/integrity-breaches.jsonl`` holds one row per demonstrated breach:
+    ``call_id`` (a scheduled ID), ``code`` (an integrity code of the Section 12 table,
+    such as ``leakage``), nonblank ``evidence`` and ``analyst``, and ``utc``.
+    """
+    path = private / "score" / BREACH_FILE
+    if not path.exists():
+        return []
+    rows = load_input_jsonl(path)
+    for number, row in enumerate(rows, start=1):
+        if set(row) != BREACH_KEYS or row["code"] not in lanes.INTEGRITY_CODES \
+                or row["call_id"] not in scheduled:
+            raise StudyError(f"row {number}: a breach needs {sorted(BREACH_KEYS)}, an integrity code "
+                             f"{list(lanes.INTEGRITY_CODES)} and a scheduled call ID", path=path)
+        if not all(isinstance(row[k], str) and row[k].strip() for k in ("evidence", "analyst")):
+            raise StudyError(f"row {number}: evidence and analyst must be nonblank", path=path)
+        parse_utc(row["utc"], where=f"{path} row {number}")
+    return rows
+
+
+@dataclass(order=True)
+class _Event:
+    """A finished call, processed by monotonic time, then call ID (Section 12)."""
+    monotonic: float
+    call_id: str
+    kind: str = field(default="", compare=False)  # "outcome", "error", "gap"
+    payload: Any = field(default=None, compare=False)
+    spec: Any = field(default=None, compare=False)
+
+
+class Runner:
+    def __init__(self, *, enrollment_path: Path, private: Path, clock: Clock, resume: bool,
+                 repo: Path | None = None) -> None:
+        self.enrollment_path = enrollment_path
+        self.private = private
+        self.clock = clock
+        repo = freeze_checkout() if repo is None else repo
+        score = private_subdir(private, "score")
+        closure_path = score / "closure.json"
+        if closure_path.exists():
+            raise StudyError("the cohort closed before scoring; no scored call may start", path=closure_path)
+        self.ledger = ScoreLedger(score / "ledger.jsonl", sha256_bytes(enrollment_path.read_bytes()))
+        prior = self.ledger.entries()
+        used = any(e["event"] == "start" for e in prior)
+        if not used and clock.now() > SCORING_START_LATEST:
+            # Section 10: "Before the first scored call, close without a scored result if ...
+            # [the] reserved time window is unavailable." Section 3: start scoring by
+            # 2026-12-12T15:00Z at the latest.
+            exclusive_write_json(closure_path, {
+                "status": "closed_before_scoring", "reason": "reserved time window unavailable",
+                "utc": utc_text(clock.now()), "scoring_start_latest": utc_text(SCORING_START_LATEST)})
+            raise StudyError("reserved time window unavailable: the cohort closes without a scored result",
+                             path=closure_path)
+        try:
+            info = verify(enrollment_path=enrollment_path, private=private, for_run=True,
+                          allow_continuation=resume)
+            self.enrollment = info["enrollment"]
+            verify_committed_freeze(enrollment_path, self.enrollment, repo)
+            try:
+                lanes_open(private, FAMILIES)
+                self.lanes = load_lanes(Config({"lanes": load_json_file(private / "inputs/lanes-v0.json")}),
+                                        FAMILIES)
+                for family, lane in self.lanes.items():
+                    if lane.config["sha256"] != self.enrollment["family_config"][family]["binary_sha256"]:
+                        raise StudyError(f"lane {family} differs from the frozen family configuration",
+                                         path=private / "inputs/lanes-v0.json")
+                    lanes.verify_binary(lane)
+            except Unavailable:
+                raise
+            except StudyError as exc:
+                raise Unavailable("required lane", str(exc)) from exc
+        except Unavailable as exc:
+            if used:
+                raise
+            raise SpecGap("Section 10, pre-scoring closure",
+                          f"{exc.kind} unavailable before the first scored call ({exc}). The text "
+                          "says to close without a scored result when it is unavailable, and also "
+                          f"lets scoring start any time up to {utc_text(SCORING_START_LATEST)}; it does "
+                          "not say whether a shortfall found earlier closes the cohort now") from exc
+        self.schedule = info["schedule"]
+        if not resume and info["ledger_entries"]:
+            raise StudyError("score ledger already used", path=self.ledger.path)
+        self.m = self.enrollment["limits"]["m"]
+        self.store = CallStore(score)
+        self.matcher = Matcher(load_json_file(private / "inputs/matcher-v0.json"))
+        self.order = scoring.schedule_ids(self.schedule)
+        self.entries = dict((e["call_id"], (phase, e)) for phase, e in scoring.schedule_entries(self.schedule))
+        self.closed: dict[str, tuple[str, str]] = {}
+        self.invalid = False
+        self.integrity = False
+        self.halt: SpecGap | None = None
+        self._finished = 0
+        self.ledgered: set[str] = {e["call_id"] for e in prior if e["event"] == "terminal"}
+        self.seen_breaches: set[str] = set()
+        self.lock = threading.RLock()
+        self.errors: list[str] = []
+        self.control = lanes.CallControl(deadline_utc=SCORED_DEADLINE)
+        remaining = allowances(private)
+        for phase in ("review", "judge"):
+            for family in FAMILIES:
+                need = sum(1 for wave in self.schedule[phase] for e in wave if e["family"] == family
+                           and not self.store.started(e["call_id"]))
+                if need > remaining["roles"][phase][family]:
+                    raise StudyError(f"scheduled {phase} calls for {family} exceed the runner ceiling",
+                                     path=private)
+
+    # -- state ---------------------------------------------------------------
+
+    def receipts(self) -> list[dict[str, Any]]:
+        """Terminal receipts already recorded in the ledger, so every stop decision can be
+        replayed from the ledger in order (``report``)."""
+        return [r for r in self.store.terminals() if r["call_id"] in self.ledgered]
+
+    def _spec(self, call_id: str, message: str = "") -> CallSpec:
+        phase, entry = self.entries[call_id]
+        role = "review" if phase == "review" else "judge"
+        validate = validate_reviewer if role == "review" else (lambda b: validate_judge(b, []))
+        return CallSpec(call_id, role, entry["family"], entry["artifact_id"], entry["repeat"], True,
+                        message, validate)
+
+    def _terminal(self, receipt: Mapping[str, Any]) -> None:
+        write_terminal(self.store, receipt)
+        self._ledger_terminal(receipt["call_id"])
+
+    def _ledger_terminal(self, call_id: str) -> None:
+        self.ledger.append("terminal", call_id, receipt_sha(self.store, call_id), utc_text(self.clock.now()))
+        self.ledgered.add(call_id)
+
+    def evaluate(self) -> None:
+        breaches = load_breaches(self.private, set(self.order))
+        for row in breaches:
+            key = sha256_text(J(row))
+            if key not in self.seen_breaches:
+                self.seen_breaches.add(key)
+                self.ledger.append("breach", row["call_id"], key, utc_text(self.clock.now()))
+        validity = an.validity(self.receipts(), self.m, breaches)
+        if validity["integrity_breaches"]:
+            self.integrity = True
+            self.control.abort.set()
+        if validity["invalid"] and not self.invalid:
+            self.invalid = True
+            self.ledger.append("invalid", None, None, utc_text(self.clock.now()))
+
+    def _close_family(self, family: str, code: str, first_call: str) -> None:
+        incident = incident_id(family, first_call, code)
+        self.closed[family] = (code, incident)
+        self.ledger.append("closure", first_call, sha256_text(J([family, code])), utc_text(self.clock.now()))
+        for call_id in self.order:
+            phase, entry = self.entries[call_id]
+            if entry["family"] != family or self.store.started(call_id) or self.store.terminal(call_id):
+                continue
+            self._terminal(nondispatch_receipt(self._spec(call_id), code, "infrastructure", incident,
+                                               self.clock))
+        self.evaluate()
+
+    def _nondispatch(self, call_id: str) -> bool:
+        """Charge a slot that must not start. Returns True when it was charged."""
+        family = self.entries[call_id][1]["family"]
+        if self.store.terminal(call_id) is not None:
+            return True
+        self.evaluate()
+        if self.invalid or self.integrity:
+            self._terminal(nondispatch_receipt(self._spec(call_id), "aborted_after_invalid",
+                                               "administrative",
+                                               incident_id(family, call_id, "aborted_after_invalid"),
+                                               self.clock))
+            return True
+        if family in self.closed:
+            code, incident = self.closed[family]
+            self._terminal(nondispatch_receipt(self._spec(call_id), code, "infrastructure", incident,
+                                               self.clock))
+            self.evaluate()
+            return True
+        if self.clock.now() >= SCORED_DEADLINE:
+            self._terminal(nondispatch_receipt(self._spec(call_id), "deadline", "infrastructure",
+                                               incident_id(family, call_id, "deadline"), self.clock))
+            self.evaluate()
+            return True
+        return False
+
+    # -- messages --------------------------------------------------------------
+
+    def review_message(self, artifact: str) -> tuple[str, list[str]]:
+        directory = self.private / "candidates" / artifact
+        message = (directory / "reviewer-message.txt").read_text(encoding="utf-8")
+        material = (directory / "material.txt").read_text(encoding="utf-8")
+        integrity = []
+        if reviewer_message(material) != message:
+            integrity.append("packet_mismatch")
+        frozen = self.enrollment["private_inventory"][f"candidates/{artifact}/reviewer-message.txt"]
+        if sha256_text(message) != frozen["sha256"]:
+            integrity.append("packet_mismatch")
+        return message, integrity
+
+    def judge_message(self, artifact: str, family: str) -> tuple[str, list[str]]:
+        blinding = load_json_file(self.private / "blinding" / f"{artifact}.json")
+        material = (self.private / "candidates" / artifact / "material.txt").read_text(encoding="utf-8")
+        key_doc = load_json_file(self.private / "keys" / f"{artifact}.json")
+        integrity = []
+        if sha256_text(mat.card_text(key_doc["card"])) != load_json_file(
+                self.enrollment_path.parent / "keys" / f"{artifact}.json")["card_sha256"]:
+            integrity.append("integrity_failure")
+        return judge_message(material, mat.card_text(key_doc["card"]),
+                             blinding["blinded_findings"][family]), integrity
+
+    # -- waves -------------------------------------------------------------------
+
+    def run_wave(self, wave: Sequence[Mapping[str, Any]], phase: str) -> None:
+        """Offer starts in frozen order; check stop conditions and write each start receipt
+        under one lock, so no slot starts after a stop has fired; process finished calls
+        in monotonic-time, then call-ID order."""
+        events: queue.Queue[_Event] = queue.Queue()
+        threads = []
+        self._finished = 0
+        for entry in wave:
+            call_id = entry["call_id"]
+            if self.halt is not None:
+                break
+            if self.store.terminal(call_id) is not None or self.store.started(call_id):
+                continue
+            if phase == "review":
+                message, integrity = self.review_message(entry["artifact_id"])
+                spec = self._spec(call_id, message)
+            else:
+                message, integrity = self.judge_message(entry["artifact_id"], entry["family"])
+                presented = load_json_file(self.private / "blinding" / f"{entry['artifact_id']}.json")["order"][entry["family"]]
+                spec = self._spec(call_id, message)
+                spec.validate = lambda b, p=presented: validate_judge(b, p)
+            with self.lock:
+                self._drain(events, block=False)
+                if self.halt is not None or self._nondispatch(call_id):
+                    continue
+                write_start(self.store, spec, self.lanes[spec.family], self.clock)
+                self.ledger.append("start", call_id, None, utc_text(self.clock.now()))
+            thread = threading.Thread(target=self._dispatch, args=(spec, integrity, events))
+            threads.append(thread)
+            thread.start()
+        while self._finished < len(threads):
+            self._drain(events, block=True)
+        for thread in threads:
+            thread.join()
+
+    def _drain(self, events: "queue.Queue[_Event]", *, block: bool) -> None:
+        batch: list[_Event] = []
+        if block:
+            batch.append(events.get())
+        while True:
+            try:
+                batch.append(events.get_nowait())
+            except queue.Empty:
+                break
+        if not batch:
+            return
+        with self.lock:
+            for event in sorted(batch):
+                self._finished += 1
+                self._process(event)
+
+    def _process(self, event: _Event) -> None:
+        spec = event.spec
+        if event.kind == "gap":
+            self.halt = self.halt or event.payload
+            return
+        if event.kind == "error":
+            if self.store.terminal(spec.call_id) is None:
+                receipt = nondispatch_receipt(spec, "runner_error", "infrastructure",
+                                              incident_id(spec.family, spec.call_id, "runner_error"),
+                                              self.clock)
+                receipt["started"] = self.store.started(spec.call_id)
+                self._terminal(receipt)
+                exc = event.payload
+                self.errors.append(f"{spec.call_id}: {type(exc).__name__}: {exc}")
+            elif spec.call_id not in self.ledgered:
+                self._ledger_terminal(spec.call_id)
+            self.evaluate()
+            return
+        outcome = event.payload
+        self._ledger_terminal(spec.call_id)
+        status = outcome.receipt["status"]
+        if status in ("auth_failure", "quota_exhausted") and spec.family not in self.closed:
+            self._close_family(spec.family, status, spec.call_id)
+        self.evaluate()
+
+    def _dispatch(self, spec: CallSpec, integrity: Sequence[str], events: "queue.Queue[_Event]") -> None:
+        lane = self.lanes[spec.family]
+        try:
+            outcome = execute(self.store, spec, lane, clock=self.clock, control=self.control,
+                              integrity=integrity, start_written=True,
+                              timeout_seconds=CALL_TIMEOUT_SECONDS)
+        except SpecGap as gap:
+            events.put(_Event(self.clock.monotonic(), spec.call_id, "gap", gap, spec))
+            return
+        except Exception as exc:  # noqa: BLE001 - every scheduled ID must end terminal
+            events.put(_Event(self.clock.monotonic(), spec.call_id, "error", exc, spec))
+            return
+        ended = (outcome.raw.monotonic.get("ended") if outcome.raw is not None else None)
+        events.put(_Event(ended if ended is not None else self.clock.monotonic(), spec.call_id,
+                          "outcome", outcome, spec))
+
+    def blind(self) -> None:
+        directory = private_subdir(self.private, "blinding")
+        for artifact in self.enrollment["artifacts"]:
+            path = directory / f"{artifact}.json"
+            if path.exists():
+                continue
+            write_json_file(path, blind_artifact(self.store, artifact, self.matcher))
+
+    def run(self) -> dict[str, Any]:
+        self.ledger.acquire()
+        try:
+            for receipt in recover_interrupted(self.store, {c: self._spec(c) for c in self.order},
+                                               self.clock):
+                self._ledger_terminal(receipt["call_id"])
+            if not self.ledger.entries():
+                self.ledger.append("open", None, None, utc_text(self.clock.now()))
+            self.evaluate()
+            for wave in self.schedule["review"]:
+                self.run_wave(wave, "review")
+                if self.halt is not None:
+                    raise self.halt
+            if not (self.invalid or self.integrity):
+                self.blind()
+            for wave in self.schedule["judge"]:
+                if self.invalid or self.integrity:
+                    for entry in wave:
+                        with self.lock:
+                            self._nondispatch(entry["call_id"])
+                    continue
+                self.run_wave(wave, "judge")
+                if self.halt is not None:
+                    raise self.halt
+            status = {"terminal": all(self.store.terminal(c) for c in self.order),
+                      "invalid": self.invalid, "integrity_breach": self.integrity,
+                      "runner_errors": self.errors, "utc": utc_text(self.clock.now())}
+            write_json_file(self.private / "score" / "status.json", status)
+            self.ledger.append("status", None, sha256_text(J(status)), status["utc"])
+            return status
+        finally:
+            self.ledger.release()
+
+
+def blind_artifact(store: CallStore, artifact: str, matcher: Matcher) -> dict[str, Any]:
+    slots: list[scoring.BlindSlot] = []
+    for family in FAMILIES:
+        for repeat in (1, 2):
+            rid = review_id(artifact, family, repeat)
+            receipt = store.terminal(rid)
+            final = store.call_dir(rid) / "final.bin"
+            if receipt is None or receipt["status"] != "valid" or not final.exists():
+                continue
+            validation = validate_reviewer(final.read_bytes())
+            if not validation.valid:
+                raise StudyError(f"review {rid} final does not re-validate", path=final)
+            slots += scoring.blind_review_slots(rid, validation.value["findings"], matcher)
+    presented = scoring.present(artifact, slots)
+    return {
+        "artifact_id": artifact,
+        "slots": [{"slot_id": s.slot_id, "review_id": s.review_id, "rank": s.rank, "at": s.at,
+                   "trigger": s.trigger, "failure": s.failure, "redaction_count": s.redaction_count,
+                   "withheld": s.withheld, "withheld_reason": s.withheld_reason, "spans": s.spans,
+                   "presented_id": s.presented_id} for s in slots],
+        "items": presented["items"], "members": presented["members"], "order": presented["order"],
+        "blinded_findings": presented["blinded_findings"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# report
+# ---------------------------------------------------------------------------
+
+
+def replay_stops(entries: Sequence[Mapping[str, Any]], receipts: Mapping[str, Mapping[str, Any]], m: int,
+                 breaches: Sequence[Mapping[str, Any]], path: Path) -> dict[str, Any]:
+    """Section 12 ``report``: reproduce the stopping decisions from the append-only ledger.
+
+    Walks the ledger in order and checks that every start happened before any
+    invalidation, on an open family and before the absolute deadline; that every
+    recorded INVALID, closure and breach is justified by what preceded it; and that every
+    nondispatch charge (``aborted_after_invalid``, a closure code, ``deadline``) was due
+    when it was charged.
+    """
+    by_sha = {sha256_text(J(b)): b for b in breaches}
+    so_far: list[Mapping[str, Any]] = []
+    terminal_ids: set[str] = set()
+    seen: list[Mapping[str, Any]] = []
+    invalid = False
+    closed: dict[str, str] = {}
+    summary = {"starts": 0, "invalid_at": None, "closures": [], "aborted": 0, "deadline": 0}
+    for entry in entries:
+        event, call_id = entry["event"], entry["call_id"]
+
+        def bad(message: str) -> StudyError:
+            return StudyError(f"ledger entry {entry['seq']} ({event} {call_id}): {message}", path=path)
+
+        if event == "breach":
+            row = by_sha.get(entry["sha256"])
+            if row is None:
+                raise bad("the recorded breach is not in the breach file")
+            seen.append(row)
+        elif event == "invalid":
+            if not an.validity(so_far, m, seen)["invalid"]:
+                raise bad("INVALID recorded before the receipts justify it")
+            invalid = True
+            summary["invalid_at"] = entry["seq"]
+        elif event == "closure":
+            first = receipts.get(call_id)
+            if first is None or call_id not in terminal_ids:
+                raise bad("closure names no earlier terminal receipt")
+            family, code = first["family"], first["status"]
+            if code not in ("auth_failure", "quota_exhausted") or entry["sha256"] != sha256_text(J([family, code])):
+                raise bad("closure is not justified by an auth or quota failure")
+            closed[family] = code
+            summary["closures"].append({"family": family, "code": code, "first_call": call_id})
+        elif event == "start":
+            receipt = receipts.get(call_id)
+            if receipt is None:
+                raise bad("a started call has no terminal receipt")
+            if an.validity(so_far, m, seen)["invalid"]:
+                raise bad("a call started after the cohort was invalid")
+            if receipt["family"] in closed:
+                raise bad("a call started on a closed family")
+            if parse_utc(entry["utc"]) >= SCORED_DEADLINE:
+                raise bad("a call started at or after the absolute deadline")
+            summary["starts"] += 1
+        elif event == "terminal":
+            receipt = receipts[call_id]
+            status = receipt["status"]
+            if status == "aborted_after_invalid":
+                if not invalid:
+                    raise bad("aborted_after_invalid charged before any invalidation")
+                summary["aborted"] += 1
+            if not receipt["started"]:
+                if status in ("auth_failure", "quota_exhausted") and closed.get(receipt["family"]) != status:
+                    raise bad("closure code charged without the family's closure")
+                if status == "deadline":
+                    if receipt["end_utc"] is None or parse_utc(receipt["end_utc"]) < SCORED_DEADLINE:
+                        raise bad("deadline charged before the absolute deadline")
+                    summary["deadline"] += 1
+                if status not in ("aborted_after_invalid", "auth_failure", "quota_exhausted", "deadline",
+                                  "runner_error"):
+                    raise bad(f"unexpected nondispatch status {status}")
+            so_far.append(receipt)
+            terminal_ids.add(call_id)
+    return summary
+
+
+def released_receipts(receipts: Sequence[Mapping[str, Any]], order: Sequence[str],
+                      breaches: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Terminal receipts as classified: Section 12 reclassifies a timeout streak
+    ``clustered_timeout`` and a demonstrated breach takes its integrity code. The private
+    receipts stay as written; the released row records ``reclassified_from``."""
+    original = {r["call_id"]: r["status"] for r in receipts}
+    released = an.reclassify_timeouts([dict(r) for r in receipts], order)
+    by_id = {r["call_id"]: r for r in released}
+    for breach in breaches:
+        row = by_id[breach["call_id"]]
+        row["status"], row["class"] = breach["code"], "integrity_breach"
+    for row in released:
+        if row["status"] != original[row["call_id"]]:
+            row["reclassified_from"] = original[row["call_id"]]
+            row["incident"] = incident_id(row["family"], row["call_id"], row["status"])
+    return released
+
+
+def report(*, enrollment_path: Path, private: Path, out: Path, routing_export: Path | None,
+           clock: Clock, repo: Path = REPO_ROOT) -> tuple[dict[str, Any], int]:
+    info = verify(enrollment_path=enrollment_path, private=private)
+    enrollment, schedule = info["enrollment"], info["schedule"]
+    store = CallStore(private / "score")
+    order = scoring.schedule_ids(schedule)
+    receipts = []
+    for call_id in order:
+        receipt = store.terminal(call_id)
+        if receipt is None:
+            raise StudyError(f"scheduled ID {call_id} has no terminal receipt",
+                             path=store.terminal_path(call_id))
+        receipts.append(receipt)
+    breaches = load_breaches(private, set(order))
+    stops = replay_stops(info["entries"], {r["call_id"]: r for r in receipts}, enrollment["limits"]["m"],
+                         breaches, private / "score" / "ledger.jsonl")
+    matcher = Matcher(load_json_file(private / "inputs/matcher-v0.json"))
+    artifacts = []
+    reviews: dict[tuple[str, str, int], an.ReviewRecord] = {}
+    judge_valid: dict[tuple[str, str], bool] = {}
+    judgment_rows = []
+    for aid in enrollment["artifacts"]:
+        candidate = load_json_file(private / "candidates" / aid / "candidate.json")
+        key_doc = load_json_file(private / "keys" / f"{aid}.json")
+        card = key_doc["card"]
+        artifacts.append(an.Artifact(aid, candidate["author"], card["target"]["severity"],
+                                     candidate["size_bucket"], candidate["detector_family"],
+                                     candidate["sizes"]))
+        recomputed = blind_artifact(store, aid, matcher)
+        stored_path = private / "blinding" / f"{aid}.json"
+        if stored_path.exists():
+            if load_json_file(stored_path) != recomputed:
+                raise StudyError("blinding does not reproduce from immutable inputs", path=stored_path)
+        elif any(store.terminal(judge_id(aid, f))["started"] for f in JUDGE_FAMILIES):
+            raise StudyError("judges started without a stored blinding record", path=stored_path)
+        anchors = set(candidate["anchors"])
+        votes = {}
+        for family in JUDGE_FAMILIES:
+            jid = judge_id(aid, family)
+            receipt = store.terminal(jid)
+            final = store.call_dir(jid) / "final.bin"
+            reply = None
+            if receipt["status"] == "valid" and final.exists():
+                checked = validate_judge(final.read_bytes(), recomputed["order"][family])
+                if not checked.valid:
+                    raise StudyError(f"judge {jid} final does not re-validate", path=final)
+                reply = checked.value
+            judge_valid[(aid, family)] = reply is not None
+            votes[family] = scoring.judge_votes(reply, recomputed["items"], anchors, card)
+        slot_rows = {s["slot_id"]: s for s in recomputed["slots"]}
+        for family in FAMILIES:
+            for repeat in (1, 2):
+                rid = review_id(aid, family, repeat)
+                receipt = store.terminal(rid)
+                record = an.ReviewRecord(rid, aid, family, repeat, receipt["status"], receipt["class"],
+                                         receipt["status"] == "valid", receipt["recognized"])
+                for rank in (1, 2):
+                    sid = slot_id(rid, rank)
+                    row = slot_rows.get(sid)
+                    if row is None:
+                        continue
+                    pid = row["presented_id"]
+                    g = None if votes["google"] is None or pid is None else votes["google"].get(pid)
+                    o = None if votes["openai"] is None or pid is None else votes["openai"].get(pid)
+                    combined = scoring.combined_state(row["withheld"], g, o)
+                    record.slots.append(an.Slot(sid, rank, row["withheld"], g, o, combined))
+                    judgment_rows.append({
+                        "slot_id": sid, "review_id": rid, "artifact_id": aid, "rank": rank,
+                        "at": row["at"], "trigger": None if row["withheld"] else row["trigger"],
+                        "failure": None if row["withheld"] else row["failure"],
+                        "redaction_count": row["redaction_count"], "withheld": row["withheld"],
+                        "presented_id": pid, "google": g, "openai": o, "combined": combined})
+                reviews[(aid, family, repeat)] = record
+    # Scores below use the locked vote decisions in ``judgment_rows`` and ``reviews``; the
+    # released copy replaces only the evidence text (Section 11).
+    released_votes, vote_redactions = release_votes(judgment_rows, matcher)
+    cohort = an.Cohort(artifacts, list(enrollment["limits"]["authors"]), enrollment["limits"]["m"])
+    data = an.Data(cohort, reviews, judge_valid)
+    deviations: list[str] = []
+    frozen_routing = enrollment["limits"].get("routing_inventory")
+    if routing_export is None:
+        reason = ("historical routing export unavailable" if not (frozen_routing or {}).get("files")
+                  else "historical routing export not supplied to report")
+        routing = reporting.routing_missing(frozen_routing, reason)
+        deviations.append(f"{reason}: registered missing-coverage result")
+    else:
+        routing = reporting.routing_from_export(routing_export, frozen_routing)
+    all_receipts = []
+    for area in ("preflight", "keys", "score"):
+        if (private / area).exists():
+            all_receipts += CallStore(private / area).starts()
+    usage = {"runner_attempts": cap.attempts_by_role(all_receipts),
+             "off_runner_through_freeze": enrollment["off_runner_usage"]}
+    usage_path = private / "inputs/off-runner-usage-report.json"
+    if usage_path.exists():
+        usage["off_runner_through_reporting"] = _validate_off_runner(load_input_json(usage_path), usage_path)
+    else:
+        usage["off_runner_through_reporting"] = None
+        deviations.append("cumulative off-runner usage through reporting not supplied")
+    released = released_receipts(receipts, order, breaches)
+    result = reporting.compute_result(data, released, order, routing=routing, usage=usage,
+                                      deviations=deviations, breaches=breaches, stops=stops,
+                                      limitations=enrollment.get("limitations", []))
+    out.mkdir(parents=True, exist_ok=True)
+    write_jsonl_file(private_subdir(private, "blinding") / "vote-redactions-v0.jsonl", vote_redactions)
+    write_jsonl_file(out / "calls-v0.jsonl", released, mode=0o644)
+    write_jsonl_file(out / "judgments-v0.jsonl", released_votes, mode=0o644)
+    write_jsonl_file(out / "routing-v0.jsonl", routing, mode=0o644)
+    for aid in enrollment["artifacts"]:
+        key_doc = load_json_file(private / "keys" / f"{aid}.json")
+        write_json_file(out / "keys" / f"{aid}.card.json", key_doc["card"], mode=0o644)
+        write_json_file(out / "keys" / f"{aid}.key.json", key_doc["draft"]["target"], mode=0o644)
+    write_json_file(out / "result-v0.json", result, mode=0o644)
+    markdown = reporting.render_markdown(result, reporting.registered_confounds(repo))
+    atomic_write_bytes(out / "result-v0.md", markdown.encode("utf-8"), 0o644)
+    return result, reporting.exit_code(result)
+
+
+def sanitize_evidence(evidence: str, matcher: Matcher) -> tuple[str, list[dict[str, Any]], bool]:
+    """Section 11, public copy only: "replace each frozen matcher span in the decoded
+    evidence string with one ~ in the registered match order. If a second scan still finds
+    a match, publish the empty string for that evidence."
+
+    Returns (released evidence, redaction spans, second-scan match).
+    """
+    redacted, found = matcher.redact(evidence)
+    spans = [{"start": m.start, "end": m.end, "pattern": m.pid} for m in found]
+    residual = matcher.has_match(redacted)
+    return ("" if residual else redacted), spans, residual
+
+
+def release_votes(rows: Sequence[Mapping[str, Any]], matcher: Matcher) -> tuple[list[dict[str, Any]],
+                                                                                list[dict[str, Any]]]:
+    """Section 11 vote release. Labels and ``supported`` were read and computed from the
+    original replies before redaction (``scoring.judge_votes``) and are preserved, as are
+    the combined state and null votes; only each vote's ``evidence`` is replaced in the
+    public copy. Returns (public rows, private redaction record): "Keep original evidence
+    and redaction spans private." """
+    public: list[dict[str, Any]] = []
+    private_rows: list[dict[str, Any]] = []
+    for row in rows:
+        out = dict(row)
+        for family in JUDGE_FAMILIES:
+            vote = row[family]
+            if vote is None:
+                continue
+            released, spans, residual = sanitize_evidence(vote["evidence"], matcher)
+            out[family] = {**vote, "evidence": released}
+            private_rows.append({"slot_id": row["slot_id"], "judge": family, "original": vote["evidence"],
+                                 "released": released, "spans": spans, "second_scan_match": residual})
+        public.append(out)
+    return public, private_rows
+
+
+_MATERIAL_PREFIX = re.compile(r"^([ON][1-9][0-9]*)(?: ([ON][1-9][0-9]*))? \| ")
+
+
+def material_anchors(material: str) -> set[str]:
+    """The anchor set of released reviewer material, from generated line prefixes only."""
+    anchors: set[str] = set()
+    for line in material.split("\n"):
+        found = _MATERIAL_PREFIX.match(line)
+        if found:
+            anchors.update(a for a in found.groups() if a)
+    return anchors
+
+
+def released_scores(out: Path) -> dict[str, Any]:
+    """Recompute the released scores from sanitized packets, assignments and votes
+    (Section 12 fixture acceptance), checking each released key and card against its
+    committed digest, every vote's support and every combined state."""
+    enrollment = load_json_file(out / "enrollment-v0.json")
+    frame = {r["artifact_id"]: r for r in load_jsonl_file(out / "frame-v0.jsonl") if r["artifact_id"]}
+    schedule = load_json_file(out / "schedule-v0.json")
+    judgments = load_jsonl_file(out / "judgments-v0.jsonl")
+    assignment = {e["call_id"]: e for phase in ("review",) for wave in schedule[phase] for e in wave}
+    context = {}
+    artifacts = []
+    for aid in enrollment["artifacts"]:
+        card = load_json_file(out / "keys" / f"{aid}.card.json")
+        key = load_json_file(out / "keys" / f"{aid}.key.json")
+        commitments = load_json_file(out / "keys" / f"{aid}.json")
+        if sha256_text(J(card)) != commitments["card_sha256"]:
+            raise StudyError("released card does not match its commitment", path=out / "keys" / f"{aid}.card.json")
+        if sha256_text(J(key)) != commitments["key_sha256"]:
+            raise StudyError("released key does not match its commitment", path=out / "keys" / f"{aid}.key.json")
+        anchors = material_anchors((out / "packets" / f"{aid}.material").read_text(encoding="utf-8"))
+        context[aid] = (anchors, card, key)
+        artifacts.append(an.Artifact(aid, frame[aid]["author"], key["severity"], frame[aid]["size_bucket"],
+                                     frame[aid]["detector_family"], {}))
+    reviews = {}
+    for aid in enrollment["artifacts"]:
+        for family in FAMILIES:
+            for repeat in (1, 2):
+                rid = review_id(aid, family, repeat)
+                if assignment[rid]["artifact_id"] != aid or assignment[rid]["family"] != family:
+                    raise StudyError(f"assignment of {rid} differs from the schedule", path=out / "schedule-v0.json")
+                reviews[(aid, family, repeat)] = an.ReviewRecord(rid, aid, family, repeat, "", "", True, None)
+    by_review = {r.review_id: r for r in reviews.values()}
+    for row in judgments:
+        anchors, card, key = context[row["artifact_id"]]
+        card_ids = {e["id"] for e in card["evidence"]}
+        key_anchors = set(key["primary"]) | set(key["equivalent"])
+        for family in JUDGE_FAMILIES:
+            vote = row[family]
+            # Section 11: scores use the locked ``supported`` decision, computed from the
+            # original reply. Released evidence that is nonempty and carries no ``~`` was not
+            # redacted, so it is the original text and its support must recompute.
+            verbatim = vote is not None and vote["evidence"] != "" and "~" not in vote["evidence"]
+            if verbatim and scoring.vote_support(vote["label"], vote["evidence"], row["at"], anchors,
+                                                 card_ids, key_anchors) != vote["supported"]:
+                raise StudyError(f"released {family} vote support for {row['slot_id']} does not recompute",
+                                 path=out / "judgments-v0.jsonl")
+        combined = scoring.combined_state(row["withheld"], row["google"], row["openai"])
+        if combined != row["combined"]:
+            raise StudyError(f"released combined state for {row['slot_id']} does not recompute",
+                             path=out / "judgments-v0.jsonl")
+        by_review[row["review_id"]].slots.append(
+            an.Slot(row["slot_id"], row["rank"], row["withheld"], row["google"], row["openai"], combined))
+    data = an.Data(an.Cohort(artifacts, list(enrollment["limits"]["authors"]), enrollment["limits"]["m"]),
+                   reviews, {})
+    primary = an.contrast(data, "all_reviews", "foreign_minus_same", artifacts, an.y_primary,
+                          with_interval=False)
+    return {"primary": primary.estimate, "artifact_values": primary.artifact_values}
+
+
+def released_primary(out: Path) -> float | None:
+    """The primary estimate recomputed from released files alone."""
+    return released_scores(out)["primary"]
