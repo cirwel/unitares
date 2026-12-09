@@ -4,6 +4,7 @@ Lifecycle mutation handlers — write operations for agent metadata, archiving, 
 Extracted from handlers.py for maintainability.
 """
 
+import os
 import uuid as _uuid
 from typing import Dict, Any, Optional, Sequence, Tuple
 from mcp.types import TextContent
@@ -484,6 +485,57 @@ async def handle_archive_agent(arguments: Dict[str, Any]) -> Sequence[TextConten
         "kept_in_memory": keep_in_memory
     })
 
+
+_BACKUP_NAME_ATTEMPTS = 100
+
+
+def _write_private_backup_sync(backup_dir, stem: str, backup_data: dict):
+    """Write backup_data as JSON to a new file only the server's user can read.
+
+    The archive directory is created 0700 when this creates it; an existing
+    one keeps the mode its operator gave it. The file is always new
+    (O_CREAT|O_EXCL, so nothing is written through an existing file or a
+    planted link) and is created 0600, then set to exactly 0600 on the open
+    descriptor in case the umask narrowed it further. A second backup of the
+    same agent within the same second gets a numbered name instead of
+    replacing the first. A write that fails removes its partial file, so the
+    caller's backup_path=None is accurate. Returns the path written.
+    """
+    import json
+
+    def _discard(path) -> None:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+    os.makedirs(backup_dir, mode=0o700, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    for attempt in range(_BACKUP_NAME_ATTEMPTS):
+        path = backup_dir / (f"{stem}.json" if attempt == 0 else f"{stem}_{attempt}.json")
+        try:
+            fd = os.open(path, flags, 0o600)
+        except FileExistsError:
+            continue
+        try:
+            os.fchmod(fd, 0o600)
+            f = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            _discard(path)
+            raise
+        try:
+            with f:
+                json.dump(backup_data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+        except BaseException:
+            _discard(path)
+            raise
+        return path
+    raise FileExistsError(f"no free backup name for {stem}")
+
+
 @mcp_tool("delete_agent", timeout=15.0, register=False)
 async def handle_delete_agent(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """Delete agent and archive data (protected: cannot delete pioneer agents).
@@ -542,30 +594,26 @@ async def handle_delete_agent(arguments: Dict[str, Any]) -> Sequence[TextContent
     backup_path = None
     if backup_first:
         try:
-            import json
             import asyncio
             from pathlib import Path
+            from src.agent_metadata_redaction import redacted_metadata
             backup_dir = Path(mcp_server.project_root) / "data" / "archives"
-            backup_file = backup_dir / f"{agent_id}_backup_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.json"
+            backup_stem = f"{agent_id}_backup_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
+            # The credential-free view, never the whole to_dict(), which
+            # carries the agent's api_key and bound session key. The delete
+            # is a soft delete: the identity row, api_key included, stays in
+            # PostgreSQL, so this file is an audit copy, not the restore path.
             backup_data = {
                 "agent_id": agent_id,
-                "metadata": meta.to_dict(),
+                "metadata": redacted_metadata(meta),
                 "backed_up_at": datetime.now(timezone.utc).isoformat()
             }
 
             # Write backup file in executor to avoid blocking event loop
             loop = asyncio.get_running_loop()
-            def _write_backup_sync():
-                """Synchronous backup write - runs in executor"""
-                # Create directory if needed (inside executor to avoid blocking)
-                backup_dir.mkdir(parents=True, exist_ok=True)
-
-                # Write backup file
-                with open(backup_file, 'w', encoding='utf-8') as f:
-                    json.dump(backup_data, f, indent=2)
-
-            await loop.run_in_executor(None, _write_backup_sync)
-            backup_path = str(backup_file)
+            backup_path = str(await loop.run_in_executor(
+                None, _write_private_backup_sync, backup_dir, backup_stem, backup_data,
+            ))
         except Exception as e:
             logger.warning(f"Could not backup agent before deletion: {e}")
 
