@@ -1,5 +1,5 @@
 {
-  "status": "UNREVIEWED",
+  "status": "APPROVED",
   "attrition": {
     "a": {
       "complexity_clips": 1,
@@ -24,6 +24,8 @@
   },
   "acquisition": {
     "approval_kg": "2026-12-06T05:45:33.424753+00:00",
+    "verdict_signoff_date": "2026-12-07",
+    "verdict_signoff_kg": "2026-12-07T14:26:44.413201+00:00",
     "registration_commit": "ca745a27b2d07260729cf3615f490a2633acf70a",
     "pinned_rk1": "d2b3fac3d498eee9e93c31b9cb59a8a074348449",
     "started_utc": "2026-12-06T05:49:43.509145+00:00",
@@ -1093,7 +1095,8 @@
           }
         },
         "within_seed_resting_step_sd": 0.005930172507106562
-      }
+      },
+      "verdict": "NOT ESTABLISHED"
     },
     "b": {
       "arm": "b",
@@ -2136,7 +2139,8 @@
           }
         },
         "within_seed_resting_step_sd": 0.0026137399448116216
-      }
+      },
+      "verdict": "FAITHFUL UNDER THESE SYNTHETIC INTERVENTIONS"
     }
   },
   "nonfinite_fields_serialized_as_null": []
