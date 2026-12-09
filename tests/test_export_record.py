@@ -7,12 +7,15 @@ when that database is not reachable.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
+import os
 import re
 import stat
 import struct
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -53,7 +56,8 @@ ROWS = [
     }),
     ("finding", {
         "id": "2026-12-01T10:06:00.000000", "type": "bug_found", "severity": "high", "status": "resolved",
-        "summary": "Race in the writer", "details": "Long details", "tags": ["race"], "response_to_id": None,
+        "summary": "Race in the writer", "details": "Long details",
+        "tags": ["race", "token ghp_abcdefghijklmnopqrstuvwxyz0123456789"], "response_to_id": None,
         "response_type": None, "closure_class": "fix_verified", "closure_evidence": {"observed": "ok"},
         "created_at": "2026-12-01T10:06:00+00:00", "updated_at": "2026-12-02T10:00:00+00:00",
         "resolved_at": "2026-12-02T10:00:00+00:00", "superseded_by": [], "supersedes": ["older-finding"],
@@ -83,25 +87,20 @@ ROWS = [
         "created_at": "2026-12-01T10:11:00+00:00", "updated_at": "2026-12-01T11:00:00+00:00",
         "status": "resolved", "phase": "resolved", "session_type": "review", "trigger_source": "manual",
         "dispute_type": None, "discovery_id": None, "reason": "please review", "topic": "the fix",
-        "resolution_action": "resume", "resolution_root_cause": "race", "resolution_reasoning": "agreed",
+        "resolution_action": "resume", "resolution_root_cause": "race sk-ant-abcdefghijklmnop0123456789",
+        "resolution_reasoning": "agreed",
     }),
     ("review_message", {
         "message_id": 42, "session_id": "abc123", "message_type": "thesis",
         "timestamp": "2026-12-01T10:12:00+00:00", "agrees": None, "root_cause": "race",
         "reasoning": "reasoning-omega-text", "proposed_conditions": ["add lock"], "concerns": None,
     }),
-    ("review_resolution", {
-        "session_id": "zzz999", "updated_at": "2026-12-01T11:00:00+00:00", "status": "resolved",
-        "phase": "resolved", "resolution_action": "resume", "resolution_root_cause": "x",
-        "resolution_reasoning": "agreed", "resolution_conditions": ["lock"], "named_in": "verdict_agent_id",
-    }),
 ]
 
 ROW_KEYS = {
     "checkpoint": ("recorded_at", "checkpoint_id"), "finding": ("created_at", "id"),
     "outcome": ("ts", "outcome_id"), "tool_usage": ("ts", "usage_id"),
-    "review_request": ("created_at", "session_id"), "review_resolution": ("updated_at", "session_id"),
-    "review_message": ("timestamp", "message_id"),
+    "review_request": ("created_at", "session_id"), "review_message": ("timestamp", "message_id"),
 }
 
 
@@ -369,7 +368,7 @@ def test_every_record_has_the_mandatory_fields_and_l0_principal(tmp_path):
         assert record["session_id"] == AGENT
         assert record["agent_version"] == "0.0.0"
         assert not any(k.startswith("aat_") for k in record["action_detail"])
-        assert set(record) - set(er.MANDATORY_FIELDS) <= {"latency_ms"}
+        assert set(record) - set(er.MANDATORY_FIELDS) <= {"latency_ms", "trust_assignment"}
 
 
 def test_genesis_and_close(tmp_path):
@@ -493,8 +492,7 @@ def test_review_request_is_an_escalation_and_messages_are_decisions(tmp_path):
     assert position["action_type"] == "decision" and position["outcome"] == "success"
     assert position["action_detail"]["decision_type"] == "review_position"
     assert re.match(r"^[0-9a-f]{64}$", position["action_detail"]["reasoning_hash"])
-    resolution = by_source(records)["core.dialectic_sessions.resolution"]
-    assert resolution["action_detail"]["decision_type"] == "review_resolution"
+    assert detail["unitares_review"]["resolution_recorded_by"] == "server"
     for record in records:
         assert not (record["action_type"] in ("decision", "delegation") and record["outcome"] in ("denied", "escalated"))
         assert record["action_type"] != "delegation"
@@ -508,7 +506,8 @@ def test_system_triggered_review_is_not_called_a_request():
 def test_raw_text_lives_only_in_the_content_sidecar(tmp_path):
     out, _ = export(tmp_path)
     chain = (out / "aat" / f"{AGENT}.jsonl").read_text()
-    for text in ("Fixed the bug", "Race in the writer", "please review", "reasoning-omega-text", "label-zeta"):
+    for text in ("Fixed the bug", "Race in the writer", "please review", "reasoning-omega-text", "label-zeta",
+                 "ghp_", "sk-ant-"):
         assert text not in chain
     content = [json.loads(line) for line in (out / "content.jsonl").read_text().splitlines()]
     blob = json.dumps(content)
@@ -529,14 +528,19 @@ def test_no_content_omits_the_sidecar_but_keeps_hashes(tmp_path):
     assert er.verify_bundle(out).errors == []
 
 
-def test_harness_semver_sets_agent_version_and_agent_name(tmp_path):
+def test_harness_semver_sets_agent_version_and_harness_attribute(tmp_path):
     harness = {AGENT: {"agent_id": AGENT, "harness_type": "claude", "harness_version": "2.1.0", "version_source": "harness_reported"}}
     out, _ = export(tmp_path, source=FixtureSource(harness=harness))
     records = chain_records(out)
     assert {r["agent_version"] for r in records} == {"2.1.0"}
     assert records[0]["action_detail"]["unitares_agent_version_source"] == "harness_reported"
     root = [s for s in spans(out) if s["kind"] == 1][0]
-    assert root["name"] == "invoke_agent claude"
+    # A harness type is a product type name, which the GenAI registry rules out
+    # for gen_ai.agent.name; it is kept in a UNITARES attribute.
+    assert root["name"] == "invoke_agent"
+    assert "gen_ai.agent.name" not in attrs(root)
+    assert attrs(root)["org.cirwel.unitares.harness.type"] == "claude"
+    assert er.verify_bundle(out).errors == []
 
 
 def test_non_semver_harness_version_is_not_invented():
@@ -737,7 +741,10 @@ def test_otel_content_opt_in_adds_scrubbed_explanation(tmp_path):
     scope = er.Scope(agent_ids=[AGENT], since=None, until=None, otel_content=True)
     out, _ = export(tmp_path, scope=scope)
     review = [r for r in log_records(out) if attrs(r)["gen_ai.evaluation.name"] == "unitares.review"][0]
-    assert attrs(review)["gen_ai.evaluation.explanation"] == "race\nagreed"
+    assert attrs(review)["gen_ai.evaluation.explanation"] == "race [REDACTED]\nagreed"
+    root = [s for s in spans(out) if s["kind"] == 1][0]
+    event = [e for e in root["events"] if attrs(e)["gen_ai.evaluation.name"] == "unitares.review"][0]
+    assert "sk-ant-" not in json.dumps(event)
 
 
 def test_root_span_events_are_capped_and_counted(tmp_path, monkeypatch):
@@ -932,6 +939,356 @@ def test_unitares_cli_dispatches_export():
     text = (REPO_ROOT / "scripts" / "unitares").read_text()
     assert re.search(r"^\s*export\)\s+shift; cmd_export \"\$@\" ;;$", text, re.M)
     assert "scripts/ops/export_record.py" in text
+
+
+# --- review findings: honesty of the records and the statement ---------------------------
+
+
+def reseal(records, parents=True):
+    """Recompute prev_hash, parent_record_id and the close's session_hash, as anyone can.
+
+    Nothing in a bundle is signed, so this is all an editor needs to keep the
+    chain checks passing.
+    """
+    out = [json.loads(json.dumps(records[0]))]
+    digest = hashlib.sha256()
+    for record in records[1:]:
+        record = json.loads(json.dumps(record))
+        record["prev_hash"] = er.jcs_sha256({k: v for k, v in out[-1].items() if k != "batch"})
+        if parents:
+            record["parent_record_id"] = out[-1]["record_id"]
+        digest.update(bytes.fromhex(record["prev_hash"]))
+        out.append(record)
+    if out[-1]["action_detail"].get("event") == "session_end":
+        out[-1]["action_detail"]["session_hash"] = digest.hexdigest()
+    return out
+
+
+def write_chain(out, records, agent=AGENT):
+    (out / "aat" / f"{agent}.jsonl").write_bytes(b"".join(er.jcs(r) + b"\n" for r in records))
+
+
+def reseal_manifest(out):
+    """Rewrite MANIFEST.json's digests for the files as they now are."""
+    path = out / "MANIFEST.json"
+    manifest = json.loads(path.read_text())
+    for rel in list(manifest["files"]):
+        if not isinstance(manifest["files"][rel], dict) or not (out / rel).is_file():
+            continue
+        data = (out / rel).read_bytes()
+        manifest["files"][rel] = {"sha256": er.sha256_hex(data), "bytes": len(data), "lines": data.count(b"\n")}
+    path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+
+
+def chain_errors(records):
+    report = er.Report()
+    er.verify_chain(records, "x.jsonl", report)
+    return [e["message"] for e in report.errors]
+
+
+def test_resealed_chain_passes_the_hashes_and_is_caught_only_by_the_otlp_cross_check(tmp_path):
+    out, _ = export(tmp_path)
+    before = er.manifest_sha256(out)
+    records = chain_records(out)
+    claimed = [r for r in records if r["action_detail"].get("unitares_outcome", {}).get("outcome_type") == "task_completed"][0]
+    claimed["action_detail"]["unitares_outcome"]["outcome_type"] = "task_failed"
+    write_chain(out, reseal(records))
+    reseal_manifest(out)
+    messages = [e["message"] for e in er.verify_bundle(out).errors]
+    # The chain and digest checks pass: an unsigned chain can be recomputed.
+    assert not [m for m in messages if "chain broken" in m or "MANIFEST.json" in m or "session_hash" in m]
+    assert any("evaluation label differs from the record's outcome_type" in m for m in messages)
+    # Rewriting the OTLP files the same way passes verify entirely; only the
+    # MANIFEST.json digest kept elsewhere shows the edit.
+    for rel in ("otel/logs.jsonl", "otel/traces.jsonl"):
+        path = out / rel
+        path.write_text(path.read_text().replace('"task_completed"', '"task_failed"'))
+    reseal_manifest(out)
+    assert er.verify_bundle(out).errors == []
+    assert er.manifest_sha256(out) != before
+
+
+def test_integrity_statement_claims_only_what_an_unsigned_bundle_shows():
+    statement = er.INTEGRITY_STATEMENT
+    assert "not altered after export" not in statement
+    assert "Nothing in this bundle is signed" in statement
+    assert "compared with a copy kept elsewhere" in statement
+    for path in (REPO_ROOT / "docs" / "manual" / "06-operating.md",
+                 REPO_ROOT / "docs" / "changelog.d" / "added-offline-record-export.md",
+                 REPO_ROOT / "scripts" / "ops" / "export_record.py"):
+        assert "not altered after export" not in path.read_text(), path
+
+
+def test_export_prints_the_manifest_digest_to_keep(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(er, "connect", lambda args: (None, "fixture"))
+    monkeypatch.setattr(er, "DatabaseSource", lambda db, scope: FixtureSource())
+    out = tmp_path / "bundle"
+    assert er.main(["--agent", AGENT, "--out", str(out), "--quiet"]) == 0
+    text = capsys.readouterr().out
+    assert f"MANIFEST.json sha256: {er.sha256_hex((out / 'MANIFEST.json').read_bytes())}" in text
+    assert er.INTEGRITY_STATEMENT in text
+    assert er.main(["verify", str(out)]) == 0
+    assert f"MANIFEST.json sha256: {er.manifest_sha256(out)}" in capsys.readouterr().out
+
+
+def test_stored_rows_are_marked_apart_from_invocations(tmp_path):
+    out, _ = export(tmp_path)
+    kinds = {}
+    for record in chain_records(out)[1:-1]:
+        detail = record["action_detail"]
+        kinds.setdefault(detail["unitares_source"]["table"], set()).add(detail["unitares_record_kind"])
+    assert kinds == {
+        "audit.tool_usage": {"invocation"},
+        "core.checkpoints": {"stored_row"},
+        "knowledge.discoveries": {"stored_row"},
+        "audit.outcome_events": {"stored_row"},
+        "core.dialectic_sessions": {"stored_row"},
+        "core.dialectic_messages": {"stored_row"},
+    }
+    assert any(d.startswith("One call can appear as two records") for d in er.DECLARED_DEVIATIONS)
+
+
+def test_server_written_review_resolutions_are_not_credited_to_an_agent(tmp_path):
+    sql = all_sql()
+    for key in ("resolved_by", "verdict_agent_id", "closed_by"):
+        assert key not in sql
+    assert "review_resolution" not in er.MAPPERS and "review_resolution" not in er.SOURCE_KINDS
+    out, _ = export(tmp_path)
+    decisions = [r["action_detail"]["decision_type"] for r in chain_records(out) if r["action_type"] == "decision"]
+    assert decisions == ["review_position"]
+    review = [r for r in log_records(out) if attrs(r)["gen_ai.evaluation.name"] == "unitares.review"][0]
+    assert attrs(review)["org.cirwel.unitares.review.recorded_by"] == "server"
+
+
+DELETE_ROW = ("tool_usage", {
+    "ts": "2026-12-01T10:07:30+00:00", "usage_id": "77777777-7777-4777-8777-777777777777",
+    "session_id": None, "tool_name": "agent", "latency_ms": 5, "success": True, "error_type": None,
+    "action": "delete",
+})
+
+
+def test_consequential_actions_carry_a_trust_assignment_downgrade(tmp_path):
+    out, manifest = export(tmp_path, source=FixtureSource(rows={AGENT: ROWS + [DELETE_ROW]}))
+    records = chain_records(out)
+    policy = records[0]["action_detail"]["unitares_trust_policy"]
+    assert policy == er.TRUST_POLICY and manifest["trust_policy"]["sha256"] == er.jcs_sha256(policy)
+    deleted = [r for r in records if "trust_assignment" in r]
+    assert len(deleted) == 1
+    assert deleted[0]["trust_level"] == "L0"
+    assert deleted[0]["action_detail"]["unitares_consequential_category"] == "deletion_of_data"
+    assert deleted[0]["trust_assignment"] == {
+        "classifier_id": "urn:unitares:record-export",
+        "policy_version": "unitares.record-export.trust-policy/1",
+        "policy_digest": er.jcs_sha256(policy),
+        "downgraded": True,
+    }
+    report = er.verify_bundle(out)
+    assert report.errors == [] and report.warnings == []
+    assert any("Section 5.3" in d for d in er.DECLARED_DEVIATIONS)
+
+
+def test_verify_flags_a_consequential_action_without_its_downgrade(tmp_path):
+    out, _ = export(tmp_path, source=FixtureSource(rows={AGENT: ROWS + [DELETE_ROW]}))
+    records = chain_records(out)
+    index = next(i for i, r in enumerate(records) if "trust_assignment" in r)
+    stripped = json.loads(json.dumps(records))
+    del stripped[index]["trust_assignment"]
+    report = er.Report()
+    er.verify_chain(reseal(stripped), "x.jsonl", report)
+    assert report.errors == []
+    assert [w["message"] for w in report.warnings] == [
+        "deletion_of_data action at L0 without a trust_assignment downgrade (Section 5.3)"
+    ]
+    forged = json.loads(json.dumps(records))
+    forged[index]["trust_assignment"]["policy_digest"] = "0" * 64
+    assert chain_errors(reseal(forged)) == [
+        "trust_assignment.policy_digest does not match the genesis unitares_trust_policy"
+    ]
+    forged[index]["trust_assignment"] = {"downgraded": "yes"}
+    assert set(chain_errors(reseal(forged))) == {
+        "trust_assignment.classifier_id is not a URI (Section 3.2)",
+        "trust_assignment.policy_version is not a string (Section 3.2)",
+        "trust_assignment.downgraded is not a boolean (Section 3.2)",
+    }
+
+
+def test_psql_streams_each_select_through_a_cursor():
+    assert "\\set FETCH_COUNT 1000\n" in er.SESSION_PREAMBLE
+    for statement in (
+        er.present_columns_sql(), er.identities_sql(ALL_PRESENT, [AGENT]),
+        er.activity_sql(ALL_PRESENT, "2026-12-01T00:00:00.000000Z", None, False),
+        er.harness_sql(ALL_PRESENT, [AGENT], None), er.stream_sql(ALL_PRESENT, AGENT, 7, None, None, False),
+    ):
+        assert statement.startswith(er.SESSION_PREAMBLE)
+
+
+def test_root_span_covers_evaluations_timed_after_the_last_row(tmp_path):
+    out, _ = export(tmp_path)
+    root = [s for s in spans(out) if s["kind"] == 1][0]
+    start, end = int(root["startTimeUnixNano"]), int(root["endTimeUnixNano"])
+    times = [int(e["timeUnixNano"]) for e in root["events"]] + [int(r["timeUnixNano"]) for r in log_records(out)]
+    assert times and all(start <= t <= end for t in times)
+    assert end == er.parse_ts("2026-12-01T11:00:00Z") * 1000
+
+
+def test_root_span_events_are_capped_by_size_and_explanations_are_bounded(tmp_path):
+    reviews = []
+    for n in range(130):
+        reviews.append(("review_request", dict(
+            ROWS[6][1], session_id=f"s{n:03d}", created_at=f"2026-12-01T10:{n // 60 + 20:02d}:{n % 60:02d}+00:00",
+            resolution_reasoning="r" * 5000,
+        )))
+    scope = er.Scope(agent_ids=[AGENT], since=None, until=None, otel_content=True)
+    out, _ = export(tmp_path, source=FixtureSource(rows={AGENT: ROWS + reviews}), scope=scope)
+    root = [s for s in spans(out) if s["kind"] == 1][0]
+    assert root["droppedEventsCount"] > 0
+    assert len(root["events"]) + root["droppedEventsCount"] == 133
+    assert len(er.jcs(root)) < er.OTLP_MAX_LINE_BYTES
+    assert len(log_records(out)) == 133
+    explanation = attrs([r for r in log_records(out) if attrs(r)["gen_ai.evaluation.name"] == "unitares.review"][1])
+    assert explanation["gen_ai.evaluation.explanation"].endswith(" [truncated]")
+    assert len(explanation["gen_ai.evaluation.explanation"]) == er.OTLP_MAX_EXPLANATION_CHARS + len(" [truncated]")
+    assert er.verify_bundle(out).errors == []
+
+
+def test_old_python_is_refused_with_its_version():
+    message = er.python_too_old((3, 9))
+    assert "3.11 or later" in message and "this is 3.9" in message and "verify" in message
+    assert er.python_too_old((3, 11)) is None and er.python_too_old((3, 14)) is None
+
+
+# --- verify: each chain rule, and untrusted input -------------------------------------------
+
+
+def fresh_records(tmp_path):
+    out, _ = export(tmp_path)
+    records = chain_records(out)
+    assert chain_errors(reseal(records)) == []
+    return records
+
+
+def _first(records, predicate):
+    return next(i for i, r in enumerate(records) if predicate(r))
+
+
+def test_verify_rejects_a_wrong_session_hash(tmp_path):
+    records = fresh_records(tmp_path)
+    records[-1]["action_detail"]["session_hash"] = "0" * 64
+    assert chain_errors(records) == ["session_hash does not match the chain (Section 8.3)"]
+
+
+def test_verify_rejects_a_wrong_parent_record_id(tmp_path):
+    records = fresh_records(tmp_path)
+    records[3]["parent_record_id"] = records[1]["record_id"]
+    assert chain_errors(reseal(records, parents=False)) == ["parent_record_id does not name record 2"]
+
+
+def test_verify_rejects_a_decreasing_timestamp(tmp_path):
+    records = fresh_records(tmp_path)
+    records[3]["timestamp"] = er.format_ts(er.parse_ts(records[2]["timestamp"]) - 1)
+    assert chain_errors(reseal(records)) == ["timestamp decreases (Section 3.3)"]
+
+
+def test_verify_rejects_a_missing_required_detail_field(tmp_path):
+    records = fresh_records(tmp_path)
+    index = _first(records, lambda r: r["action_type"] == "tool_call")
+    del records[index]["action_detail"]["parameters_hash"]
+    assert chain_errors(reseal(records)) == ["action_detail lacks REQUIRED parameters_hash for tool_call (Section 7)"]
+
+
+def test_verify_rejects_a_duplicate_record_id(tmp_path):
+    records = fresh_records(tmp_path)
+    records[3]["record_id"] = records[2]["record_id"]
+    assert chain_errors(reseal(records)) == ["duplicate record_id"]
+
+
+def test_verify_rejects_a_denied_decision_after_execution(tmp_path):
+    records = fresh_records(tmp_path)
+    index = _first(records, lambda r: r["action_type"] == "decision")
+    records[index]["outcome"] = "denied"
+    assert chain_errors(reseal(records)) == ["decision denied/escalated must be pre_execution (Section 4.2)"]
+
+
+def test_verify_rejects_a_record_over_256_kb(tmp_path):
+    records = fresh_records(tmp_path)
+    records[2]["action_detail"]["unitares_padding"] = "x" * (er.RECORD_HARD_LIMIT + 1)
+    assert chain_errors(reseal(records)) == ["record exceeds 256 KB (Section 3.3)"]
+
+
+def test_verify_reports_a_number_outside_double_range(tmp_path):
+    records = fresh_records(tmp_path)
+    records[1]["action_detail"]["unitares_checkpoint"]["seq"] = 10 ** 400
+    with pytest.raises(ValueError, match="IEEE 754"):
+        er.es_number(10 ** 400)
+    assert [m for m in chain_errors(records) if "not canonicalizable" in m]
+    out, _ = export(tmp_path, name="big")
+    (out / "aat" / f"{AGENT}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+    reseal_manifest(out)
+    assert er.main(["verify", str(out)]) == 1
+
+
+def test_verify_reports_a_field_of_the_wrong_type(tmp_path):
+    records = fresh_records(tmp_path)
+    records[2]["action_type"] = {"not": "a string"}
+    assert "action_type {'not': 'a string'} is not registered" in chain_errors(reseal(records))
+
+
+@pytest.mark.parametrize("rel,body,message", [
+    ("content.jsonl", b"[]\n", "line is not an object with a string record_id"),
+    ("content.jsonl", b'{"record_id": "x", "content": NaN}\n', "content is not canonicalizable"),
+    ("content.jsonl", b"[" * 200000 + b"\n", "line is not JSON"),
+    ("otel/traces.jsonl", b'{"resourceSpans": ["x"]}\n', "each resourceSpans entry must be an object"),
+    ("otel/traces.jsonl", b'{"resourceSpans": {"a": 1}}\n', "resourceSpans must be a list"),
+    ("otel/logs.jsonl", b'{"resourceLogs": [{"scopeLogs": [{"logRecords": [1]}]}]}\n', "each logRecords entry must be an object"),
+])
+def test_verify_reports_wrong_shapes_instead_of_raising(tmp_path, rel, body, message):
+    out, _ = export(tmp_path)
+    (out / rel).write_bytes(body)
+    reseal_manifest(out)
+    report = er.verify_bundle(out)
+    assert any(message in e["message"] for e in report.errors), report.errors
+
+
+def test_verify_reports_bad_manifest_entries(tmp_path):
+    out, _ = export(tmp_path)
+    (tmp_path / "secret.txt").write_text("outside the bundle")
+    manifest = json.loads((out / "MANIFEST.json").read_text())
+    manifest["files"]["content.jsonl"] = "x"
+    manifest["files"]["../secret.txt"] = {"sha256": "0" * 64, "bytes": 1, "lines": 1}
+    manifest["agents"] = "nobody"
+    (out / "MANIFEST.json").write_text(json.dumps(manifest))
+    messages = [e["message"] for e in er.verify_bundle(out).errors]
+    assert "MANIFEST.json files entry is not an object" in messages
+    assert "files lists a path this exporter does not write: '../secret.txt'" in messages
+    assert "agents is not a list" in messages
+
+
+def test_verify_does_not_block_on_a_fifo(tmp_path):
+    out, _ = export(tmp_path)
+    (out / "content.jsonl").unlink()
+    os.mkfifo(out / "content.jsonl")
+    result = {}
+    worker = threading.Thread(target=lambda: result.setdefault("report", er.verify_bundle(out)), daemon=True)
+    worker.start()
+    worker.join(10)
+    assert not worker.is_alive(), "verify blocked on a FIFO"
+    assert any("not a regular file" in e["message"] for e in result["report"].errors)
+
+
+def test_verify_cross_checks_otlp_against_the_chains(tmp_path):
+    out, _ = export(tmp_path)
+    records = chain_records(out)
+    failed = _first(records, lambda r: r["outcome"] == "failure")
+    records[failed]["outcome"] = "success"
+    write_chain(out, reseal(records))
+    reseal_manifest(out)
+    messages = [e["message"] for e in er.verify_bundle(out).errors]
+    assert any("span error status differs from the record's outcome" in m for m in messages)
+    out, _ = export(tmp_path, name="nologs")
+    (out / "otel" / "logs.jsonl").write_bytes(b"")
+    reseal_manifest(out)
+    messages = [e["message"] for e in er.verify_bundle(out).errors]
+    assert messages.count("no evaluation log record in the OTLP files for this record") == 3
 
 
 # --- live: governance_test ----------------------------------------------------------------
