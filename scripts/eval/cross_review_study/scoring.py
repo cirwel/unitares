@@ -109,7 +109,8 @@ def blind_review_slots(rid: str, findings: Sequence[Mapping[str, str]], matcher:
         withheld_reason = None
         count = 0
         for name in ("trigger", "failure"):
-            text = ascii_strip(finding[name])
+            # Schema-valid trigger and failure hold no ASCII controls, so VT and FF cannot occur.
+            text = ascii_strip(finding[name], "Section 12, Blinding: ASCII whitespace")
             redacted, found = matcher.redact(text)
             fields[name] = redacted
             count += len(found)

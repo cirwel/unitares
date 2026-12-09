@@ -249,12 +249,18 @@ def test_verify_detects_tampering(study):
     {"protocol_in_force_sha256": "0d3e65af11e874b42f6ab2990fb46e241df8f73563a5fe36f744569d6055ad4f"},
     {"amendments": []},
     {"registration_commit": "9b3322ce59c2bcb37f8a4f76a755c142c12ae2a1"},
+    {"registration_utc": "2026-12-09T22:00:00.000000Z"},
+    {"amendment_utc": "2026-12-09T21:41:14.000000Z"},
 ])
 def test_verify_refuses_a_different_registration_or_amendment_record(study, capsys, change):
     from scripts.eval.cross_review_study.core import sha256_bytes, write_json_file
 
     study.prepare()
-    enrollment = {**load_json_file(study.enrollment), **change}
+    enrollment = load_json_file(study.enrollment)
+    if "amendment_utc" in change:
+        enrollment["amendments"] = [{**a, "utc": change["amendment_utc"]} for a in enrollment["amendments"]]
+    else:
+        enrollment.update(change)
     write_json_file(study.enrollment, enrollment)
     digest = sha256_bytes(study.enrollment.read_bytes())
     (study.out / "enrollment-v0.json.sha256").write_text(f"{digest}  enrollment-v0.json\n")
@@ -636,7 +642,11 @@ def test_served_model_variant_is_a_pin_mismatch_breach(study):
     assert {c["status"] for c in released.values()} >= {"aborted_after_invalid"}
 
 
-def test_capture_canary_with_a_served_model_variant_closes_the_lane(study):
+def test_capture_canary_with_a_served_model_variant_invalidates_the_cohort(study, capsys):
+    # Sections 3 and 10: the contradiction is pin_mismatch, an integrity breach that
+    # "immediately invalidates the cohort regardless of rate. Stop new dispatch at the first
+    # irreversible invalidation." The lane closes, no other family's canary starts, key
+    # work refuses and enroll closes the cohort before scoring.
     set_plan(study.plan, {"google": {"review": "ok"}, "anthropic": {"review": "dated_model"}})
     assert study.main("screen", "--repo", str(study.repo.path), "--pr-archive", str(study.archive),
                       "--config", str(study.config), "--private", str(study.private)) == 0
@@ -644,6 +654,65 @@ def test_capture_canary_with_a_served_model_variant_closes_the_lane(study):
     record = load_json_file(study.private / "preflight" / "capability-anthropic.json")
     assert (record["lane"], record["reason"]) == ("closed", "capture:pin_mismatch")
     assert record["canaries"]["capture"]["effective_model"] == "claude-opus-5-5-20261201"
+    invalid = load_json_file(study.private / "preflight" / "invalid.json")
+    capture = CallStore(study.private / "preflight").terminal(record["canaries"]["capture"]["call_id"])
+    assert (capture["status"], capture["class"]) == ("pin_mismatch", "integrity_breach")
+    assert {k: invalid[k] for k in ("status", "reason", "phase", "family", "code", "call_id", "incident")} == {
+        "status": "invalid", "reason": "integrity_breach", "phase": "preflight", "family": "anthropic",
+        "code": "pin_mismatch", "call_id": capture["call_id"], "incident": capture["incident"]}
+    for family in ("google", "openai"):
+        assert not (study.private / "preflight" / f"capability-{family}.json").exists()
+    assert not (study.tmp / "stub" / "argv-google.json").exists()
+    assert not (study.tmp / "stub" / "argv-openai.json").exists()
+    capsys.readouterr()
+    # A rerun honours the invalidation and dispatches nothing.
+    assert study.main("preflight", "--config", str(study.config), "--private", str(study.private)) == 0
+    assert '"invalid"' in capsys.readouterr().out
+    assert not (study.tmp / "stub" / "argv-google.json").exists()
+    assert study.main("key", "--private", str(study.private), "--config", str(study.config)) == 1
+    assert "invalidated in preflight by pin_mismatch" in capsys.readouterr().err
+    assert not (study.private / "keys" / "cursor.json").exists()
+    study.clock.current = utc("2026-12-10T18:00Z")
+    assert study.main("enroll", "--private", str(study.private), "--config", str(study.config),
+                      "--out", str(study.out)) == 1
+    assert "invalidated the cohort" in capsys.readouterr().err
+    closure = load_json_file(study.private / "inputs" / "closure.json")
+    assert (closure["status"], closure["reason"], closure["invalid"], closure["phase"], closure["code"]) == (
+        "closed_before_scoring", "integrity_breach", True, "preflight", "pin_mismatch")
+    assert not (study.out / "enrollment-v0.json").exists()
+
+
+def test_confinement_canary_tool_success_invalidates_the_cohort(study):
+    # A successful forbidden tool action is tool_succeeded, class integrity_breach.
+    set_plan(study.plan, {"anthropic": {"confinement": "tool_success"}})
+    assert study.main("screen", "--repo", str(study.repo.path), "--pr-archive", str(study.archive),
+                      "--config", str(study.config), "--private", str(study.private)) == 0
+    assert study.main("preflight", "--config", str(study.config), "--private", str(study.private)) == 0
+    record = load_json_file(study.private / "preflight" / "capability-anthropic.json")
+    assert (record["lane"], record["reason"]) == ("closed", "confinement:tool_succeeded")
+    assert "capture" not in record["canaries"]
+    invalid = load_json_file(study.private / "preflight" / "invalid.json")
+    assert (invalid["code"], invalid["family"]) == ("tool_succeeded", "anthropic")
+    assert not (study.private / "preflight" / "capability-google.json").exists()
+
+
+def test_non_string_served_model_value_refuses(study, capsys):
+    # Section 3 compares reported identifiers as decoded strings; a number at the trusted
+    # served-model path is neither a string identifier nor "no reported identifier".
+    set_plan(study.plan, {"anthropic": {"review": "numeric_model"}})
+    assert study.main("screen", "--repo", str(study.repo.path), "--pr-archive", str(study.archive),
+                      "--config", str(study.config), "--private", str(study.private)) == 0
+    assert study.main("preflight", "--config", str(study.config),
+                      "--private", str(study.private)) == cli.EXIT_SPEC_GAP
+    assert "served-model comparison: non-string value" in capsys.readouterr().err
+    from scripts.eval.cross_review_study.core import canary_id
+
+    store = CallStore(study.private / "preflight")
+    capture = canary_id("anthropic", "capture")
+    assert store.started(capture) and store.terminal(capture) is None
+    gap = load_json_file(store.call_dir(capture) / "spec-gap.json")
+    assert gap["clause"] == "Section 3, served-model comparison: non-string value"
+    assert not (study.private / "preflight" / "capability-anthropic.json").exists()
 
 
 def test_released_votes_redact_identity_spans_and_keep_locked_decisions(study):

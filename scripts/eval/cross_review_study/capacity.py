@@ -72,7 +72,27 @@ def load_readings(path: Path) -> list[dict[str, Any]]:
             raise StudyError(f"{where}: value must be nonnegative", path=path)
         if resolution <= 0:
             raise StudyError(f"{where}: display_resolution must be positive", path=path)
+    seen: dict[tuple[str, Any], int] = {}
+    for number, row in enumerate(rows, start=1):
+        # Section 3 reads "the latest reading of each meter" and joins "consecutive
+        # readings"; two readings of one meter at one instant leave both undefined.
+        key = (row["meter"], row["_time"])
+        if key in seen:
+            raise StudyError(f"readings {seen[key]} and {number} record meter {row['meter']} at the "
+                             "same time; the latest and consecutive readings are not defined", path=path)
+        seen[key] = number
     return rows
+
+
+def latest_by_meter(readings: Sequence[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
+    """Section 3: "For each family, use the latest reading of each meter to determine
+    whether it is binding." The latest reading of every meter, binding or not."""
+    latest: dict[str, Mapping[str, Any]] = {}
+    for reading in readings:
+        prior = latest.get(reading["meter"])
+        if prior is None or reading["_time"] > prior["_time"]:
+            latest[reading["meter"]] = reading
+    return latest
 
 
 @dataclass
@@ -152,6 +172,12 @@ def meter_capacity(readings: Sequence[Mapping[str, Any]]) -> MeterCapacity:
                         "capacity_unknown", None)
     if {r["family"] for r in readings} != {last["family"]} or {r["unit"] for r in readings} != {last["unit"]}:
         raise StudyError(f"meter {last['meter']} changes family or unit")
+    if last["exhausted"] and not last["binding"]:
+        raise SpecGap("Section 3, capacity: exhaustion on a nonbinding meter",
+                      f"the latest reading of meter {last['meter']} ({last['time']}) records explicit "
+                      "exhaustion and binding=false; the text decides binding from the latest reading "
+                      "and gives zero capacity for explicit exhaustion, but does not say which governs "
+                      "when one reading records both")
     if last["exhausted"]:
         cap.status, cap.usable_calls = "exhausted", 0
         return cap

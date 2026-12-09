@@ -674,9 +674,43 @@ def template_hashes() -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
-def ascii_strip(text: str) -> str:
-    """Trim outer ASCII whitespace (space, TAB, LF, VT, FF, CR)."""
-    return text.strip(" \t\n\x0b\x0c\r")
+#: Sections 4 and 12 say "ASCII whitespace" without listing its members. Space, TAB, LF
+#: and CR belong to every common definition. VT and FF do not: Python's
+#: ``string.whitespace`` and C ``isspace`` include both, WHATWG Infra includes FF only,
+#: and Git's own ``isspace`` includes neither. Wherever VT or FF would change a result,
+#: the runner refuses instead of choosing a definition.
+ASCII_WHITESPACE = " \t\n\r"
+ASCII_WHITESPACE_UNDECIDED = "\x0b\x0c"
+WHITESPACE_CLAUSE = "Sections 4 and 12, ASCII whitespace"
+
+
+def _whitespace_gap(clause: str, value: Any) -> SpecGap:
+    return SpecGap(clause, f"the result for {value!r} depends on whether VT and FF are ASCII "
+                           "whitespace, which the text does not define")
+
+
+def ascii_strip(text: str, clause: str = WHITESPACE_CLAUSE) -> str:
+    """Trim outer ASCII whitespace; refuse when VT or FF would change the trimmed value."""
+    narrow = text.strip(ASCII_WHITESPACE)
+    if narrow != text.strip(ASCII_WHITESPACE + ASCII_WHITESPACE_UNDECIDED):
+        raise _whitespace_gap(clause, text)
+    return narrow
+
+
+def ascii_blank(text: str, clause: str = WHITESPACE_CLAUSE) -> bool:
+    """True when ``text`` is empty or entirely ASCII whitespace; refuse when VT or FF
+    would change the answer."""
+    narrow = text.strip(ASCII_WHITESPACE) == ""
+    if narrow != (text.strip(ASCII_WHITESPACE + ASCII_WHITESPACE_UNDECIDED) == ""):
+        raise _whitespace_gap(clause, text)
+    return narrow
+
+
+def remove_ascii_whitespace(data: bytes, *, undecided: bool) -> bytes:
+    """``data`` without ASCII whitespace bytes, with or without VT and FF. Callers compare
+    the two outcomes and refuse when they differ."""
+    chars = ASCII_WHITESPACE + (ASCII_WHITESPACE_UNDECIDED if undecided else "")
+    return data.translate(None, chars.encode("ascii"))
 
 
 def nonblank(value: Any) -> bool:

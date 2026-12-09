@@ -129,3 +129,23 @@ class _Landing:
 def test_sha_inventory_for_units_adds_each_first_parent_once():
     units = [_Landing("1" * 40, ["2" * 40, "9" * 40]), _Landing("3" * 40, ["1" * 40]), _Landing("4" * 40, [])]
     assert sha_inventory_for_units(units) == ["1" * 40, "2" * 40, "3" * 40, "4" * 40]
+
+
+def test_frozen_rule_text_is_the_registered_matcher_rules_verbatim():
+    # Section 12: "Freeze the rule text, expanded patterns, metadata sources, SHA-prefix
+    # inventory, and their digests before screening MATERIAL." The frozen rule text is the
+    # registered matcher rules as amended, byte for byte, and the matcher document commits to it.
+    from pathlib import Path
+
+    from scripts.eval.cross_review_study import core, matcher
+    from scripts.eval.cross_review_study.core import sha256_text
+
+    text = (Path(__file__).resolve().parents[1] / core.PROTOCOL_RELPATH).read_text(encoding="utf-8")
+    start = text.index("Use one matcher for reviewer material")
+    end_marker = "Consume through its end and continue."
+    end = text.index(end_marker, start) + len(end_marker)
+    assert matcher.RULE_TEXT == text[start:end]
+    assert "This set is the entire inventory for the pure-hex prefix test." in matcher.RULE_TEXT
+    doc = expand_matcher(author_emails=[], author_logins=[], host_ids=[], sha_inventory=[LETTER_SHA])
+    assert doc["rule_text"] == matcher.RULE_TEXT
+    assert doc["digests"]["rule_text_sha256"] == sha256_text(matcher.RULE_TEXT)

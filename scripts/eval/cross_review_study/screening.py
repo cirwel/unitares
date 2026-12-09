@@ -35,6 +35,7 @@ from scripts.eval.cross_review_study.core import (
     load_input_json,
     load_input_jsonl,
     private_subdir,
+    remove_ascii_whitespace,
     reviewer_message,
     sha256_bytes,
     write_json_file,
@@ -341,8 +342,15 @@ def _generated(data: bytes) -> bool:
     return any(marker in text for marker in GENERATED_MARKERS)
 
 
-def _strip_ascii_ws(data: bytes) -> bytes:
-    return re.sub(rb"[ \t\n\x0b\x0c\r]", b"", data)
+def _whitespace_only_delta(path: str, old: bytes, new: bytes) -> bool:
+    """Section 4.3: "a delta whose old and new contents are identical after removing ASCII
+    whitespace". Refuses when VT or FF would change the answer (see ``ASCII_WHITESPACE``)."""
+    narrow = remove_ascii_whitespace(old, undecided=False) == remove_ascii_whitespace(new, undecided=False)
+    if narrow != (remove_ascii_whitespace(old, undecided=True) == remove_ascii_whitespace(new, undecided=True)):
+        raise SpecGap("Section 4.3, Code filter: ASCII whitespace",
+                      f"{path!r}: whether the delta is whitespace-only depends on whether VT and FF "
+                      "are ASCII whitespace, which the text does not define")
+    return narrow
 
 
 @dataclass
@@ -384,7 +392,7 @@ def code_filter(repo: str, change: gitsrc.RawChange, *, packet: bool) -> tuple[F
                       "lines; the text does not say which side's content decides")
     if flags and all(flags):
         return None, "generated_marker"
-    if _strip_ascii_ws(old or b"") == _strip_ascii_ws(new or b""):
+    if _whitespace_only_delta(path, old or b"", new or b""):
         return None, "whitespace_only_delta"
     return FileSides(path, change.old_oid if old_present else None,
                      change.new_oid if new_present else None, old, new), "eligible"
@@ -403,7 +411,14 @@ def change_for(repo: str, parent: str, commit: str, path: str) -> gitsrc.RawChan
 
 
 def _blank(content: bytes) -> bool:
-    return _strip_ascii_ws(content) == b""
+    """Section 4.4: a deleted line "entirely ASCII whitespace". Refuses when VT or FF would
+    change the answer (see ``ASCII_WHITESPACE``)."""
+    narrow = remove_ascii_whitespace(content, undecided=False) == b""
+    if narrow != (remove_ascii_whitespace(content, undecided=True) == b""):
+        raise SpecGap("Section 4.4, Nomination: ASCII whitespace",
+                      f"whether the deleted line {content!r} is entirely ASCII whitespace depends on "
+                      "whether VT and FF are ASCII whitespace, which the text does not define")
+    return narrow
 
 
 @dataclass

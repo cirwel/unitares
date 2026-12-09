@@ -93,7 +93,10 @@ def main(argv: Sequence[str] | None = None, *, clock: Clock | None = None) -> in
         if args.command == "preflight":
             summary = commands.preflight(config=commands.load_config(args.config), private=private,
                                          clock=clock)
-            print(J({f: r["lane"] for f, r in summary.items()}))
+            state = {f: r["lane"] for f, r in summary.items() if f != "invalid"}
+            if "invalid" in summary:
+                state["invalid"] = summary["invalid"]
+            print(J(state))
             return 0
         if args.command == "key":
             cursor = commands.key(private=private, config=commands.load_config(args.config), clock=clock)

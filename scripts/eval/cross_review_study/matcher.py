@@ -31,9 +31,10 @@ LITERAL_SUBSTRINGS = (
     "anthropic", "claude", "openai", "open-ai", "open ai", "chatgpt", "codex", "gpt-",
     "google", "gemini", "antigravity", "unitares", "cirwel",
 )
-URL_PATTERN = r"https?://[^\s<>\"'\x60)]+"
+#: The registered literals, byte for byte (Section 12). No backslash precedes the double quote.
+URL_PATTERN = r"""https?://[^\s<>"'\x60)]+"""
 LOCAL_AUTHORITY = r"(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::[0-9]+)?"
-GIT_SSH_PATTERNS = (r"git@github\.com:[^\s<>\"'\x60)]+", r"(?:git|ssh)://[^\s<>\"'\x60)]+")
+GIT_SSH_PATTERNS = (r"""git@github\.com:[^\s<>"'\x60)]+""", r"""(?:git|ssh)://[^\s<>"'\x60)]+""")
 PR_TOKEN = BOUND_BEFORE + r"#[0-9]+" + BOUND_AFTER
 MIXED_HEX = (BOUND_BEFORE + r"(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}"
              + BOUND_AFTER)
@@ -42,17 +43,44 @@ UUID = (BOUND_BEFORE + r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
         + BOUND_AFTER)
 EMAIL = r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
 
-#: The rule text frozen with the matcher (Section 12 asks to freeze it).
+#: Section 12: "Freeze the rule text, expanded patterns, metadata sources, SHA-prefix
+#: inventory, and their digests before screening MATERIAL." The rule text is the registered
+#: matcher rules as amended, verbatim from the protocol (a test asserts byte equality).
 RULE_TEXT = (
-    "Section 12 identity matcher v0: literal substrings anthropic, claude, openai, open-ai, "
-    "open ai, chatgpt, codex, gpt-, google, gemini, antigravity, unitares, cirwel and the three "
-    "requested pins; bounded agy; HTTP(S) URLs unless the whole authority is local; git@github.com "
-    "and git/ssh URLs; bounded #N; bounded 7-40 hex tokens with a digit and a letter; bounded "
-    "all-letter or all-digit 7-40 hex tokens that prefix a frozen inventory SHA (the source units "
-    "retained in Section 4.1 and the immediate first parent of each, regardless of the parent's "
-    "date, parent count or PR number); bounded UUIDs; emails; archive author_emails as literals; archive "
-    "author_logins and config host_ids as bounded literals, bare and with one leading @. Leftmost, "
-    "then longest, then ascending UTF-8 pattern bytes; consume and continue."
+    'Use one matcher for reviewer material, card text, and redaction of reviewer fields. Use '
+    'Python regular expressions with `re.ASCII | re.IGNORECASE`. In the rules below, a '
+    'bounded token has `(?<![A-Za-z0-9_])` before it and `(?![A-Za-z0-9_])` after it. '
+    'Literal values are escaped using `re.escape`.\n'
+    '\n'
+    '- Match literal substrings `anthropic`, `claude`, `openai`, `open-ai`, `open ai`, '
+    '`chatgpt`, `codex`, `gpt-`, `google`, `gemini`, `antigravity`, `unitares`, `cirwel`, '
+    'and all three complete requested model pins. Match `agy` as a bounded token.\n'
+    '- For HTTP(S), find `https?://[^\\s<>"\'\\x60)]+`. The authority is the part after `://` '
+    'up to the first `/`, `?`, `#`, or token end. Match the URL unless its entire authority '
+    'matches `(?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|\\[::1\\])(?::[0-9]+)?`. Thus '
+    '`http://localhost:8767/` passes this rule, while `https://localhost.example/` and '
+    '`https://localhost@other.example/` match. An exempt URL remains subject to the other '
+    'identity rules. Also match `git@github\\.com:[^\\s<>"\'\\x60)]+` and '
+    '`(?:git|ssh)://[^\\s<>"\'\\x60)]+`.\n'
+    '- Match bounded `#[0-9]+` PR or issue tokens. Match a bounded `[0-9a-f]{7,40}` token '
+    'when it contains both a digit and a letter. Also match a bounded all-letter or '
+    'all-digit hex token of length 7 through 40 when it is a prefix of an in-window numbered '
+    "frame landing SHA or that landing's first-parent SHA. Before content screening, freeze "
+    'the distinct full SHAs of the source units retained in Section 4.1 and the immediate '
+    'first parent of each such unit. Include each parent regardless of its date, parent '
+    'count, or PR number. This set is the entire inventory for the pure-hex prefix test.\n'
+    '- Match bounded UUIDs using '
+    '`[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`. Match emails with '
+    '`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}`.\n'
+    '- From validated in-window PR archive rows use every nonempty `author_emails` value as '
+    'a literal substring. Use every nonempty `author_logins` value and every nonempty entry '
+    'of `C.host_ids` as a bounded literal, both bare and with one leading `@`. `host_ids` is '
+    'an array of bare strings in the frozen config, default `[]`. Generic `@word` is '
+    'ordinary source text. An `@dataclass` decorator or `@spec` attribute alone creates no '
+    'match unless its name independently appears in the frozen identity data.\n'
+    '\n'
+    'Choose the leftmost match, then longest at the same start, then ascending UTF-8 pattern '
+    'bytes. Consume through its end and continue.'
 )
 
 

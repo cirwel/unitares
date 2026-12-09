@@ -13,7 +13,7 @@ from typing import Iterable, Sequence
 
 from scripts.dev.check_detection_record import _plain_lines as _pinned_plain_lines
 from scripts.dev.check_detection_record import detection_fields
-from scripts.eval.cross_review_study.core import FAMILIES, REPO_SLUG, SpecGap, ascii_strip
+from scripts.eval.cross_review_study.core import FAMILIES, REPO_SLUG, SpecGap, ascii_blank, ascii_strip
 
 # ---------------------------------------------------------------------------
 # Lines
@@ -167,18 +167,38 @@ def model_family(value: str) -> str | None:
 
 
 def subject_tags(subject: str) -> list[str]:
-    return [m.group(1).strip() for m in _SUBJECT_TAG.finditer(subject)]
+    """The landing subject's ``[model:...]`` declarations, as written. Section 4.6 trims
+    outer ASCII whitespace from field values; a subject tag is not a field, and the text
+    does not say whether its value is trimmed, so the runner refuses a tag value with outer
+    whitespace instead of choosing."""
+    tags = [m.group(1) for m in _SUBJECT_TAG.finditer(subject)]
+    for tag in tags:
+        if tag != tag.strip():
+            raise SpecGap("Section 4.6, Author stratum: [model:...] tag whitespace",
+                          f"the subject tag value {tag!r} has outer whitespace; the text trims field "
+                          "values but does not say whether a [model:...] value is trimmed")
+    return tags
 
 
 def _fields(lines: Sequence[str], name: str) -> list[str]:
     """Each line that is the named field, with outer ASCII whitespace trimmed from its value."""
-    return [ascii_strip(value) for line in lines for value in [field_value(line, name)]
-            if value is not None]
+    return [ascii_strip(value, "Section 4.6, Author stratum: ASCII whitespace") for line in lines
+            for value in [field_value(line, name)] if value is not None]
 
 
 def _first_line(entry: str) -> str:
-    """An archived trailer entry is one field: the line it begins on."""
+    """Section 4.6: "For archived commit trailers, apply the same field-name and value rules
+    to each entry of commit_trailers." Those rules read a field and "the value on that line".
+    Lines are split as the pinned parser splits bodies (``str.splitlines``). An entry of one
+    line is that field. The text does not say how to read an entry that spans more than one
+    line (one field, several fields, or a field with continuation lines), so the runner
+    refuses one; the archive exporter writes one line per entry."""
     lines = entry.splitlines()
+    if len(lines) > 1:
+        raise SpecGap("Section 4.6, Author stratum: multi-line commit_trailers entry",
+                      f"the archived commit_trailers entry {entry!r} spans {len(lines)} lines; the "
+                      "text applies the field rules to each entry and reads the value on the field's "
+                      "line, but does not say how to read an entry of more than one line")
     return lines[0] if lines else ""
 
 
@@ -274,6 +294,12 @@ def author_stratum(*, archived_body: str | None, subject: str, landing_message: 
                           "text does not say whether an unmappable declaration excludes the case or "
                           "is itself excluded from consideration")
         if not families:
+            # An empty value (empty after trimming) is a field the text does not classify as
+            # an unmappable declaration or as no declaration. Both exclude the case here, so
+            # the label records the fact without choosing; beside a mappable declaration the
+            # case refuses above.
+            if all(value == "" for value in unmappable):
+                return None, "empty_model_declaration"
             return None, "unmappable_declaration"
         if len(families) > 1:
             return None, "declared_family_disagreement"
@@ -317,7 +343,7 @@ def _second_family(model: str, first: str, *, hyphen: bool) -> bool:
 
 def map_detector_value(value: str) -> tuple[str, str]:
     """(family or 'unknown', reason) for one ``Detected-by`` value."""
-    text = _ascii_fold(value.strip(" \t\n\x0b\x0c\r"))
+    text = _ascii_fold(ascii_strip(value, "Section 4, Historical detector: ASCII whitespace"))
     if text.startswith("external:"):
         text = text[len("external:"):]
     if text in FAMILIES:
@@ -543,7 +569,7 @@ def _describe(title: str, body: str, source: str) -> Description:
 def _available(value: str | None) -> bool:
     """Section 4.2: a field is usable when it contains at least one character outside ASCII
     whitespace; null, empty and all-whitespace fields are not."""
-    return value is not None and ascii_strip(value) != ""
+    return value is not None and not ascii_blank(value, "Section 4.2, Primary metadata: ASCII whitespace")
 
 
 def fix_description(*, archive_title: str | None, archive_body: str | None, has_row: bool,

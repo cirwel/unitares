@@ -87,3 +87,63 @@ def test_key_reservation_without_and_with_divergence():
     with pytest.raises(SpecGap):
         # Supply supports m=12, capacity only m=9 plus a key call.
         cap.key_reservation_ok(accepted(4, 4, 4), caps_for(google=28, openai=28), FULL)
+
+
+def test_exhaustion_on_a_nonbinding_latest_reading_refuses():
+    # Section 3 decides binding from the latest reading and gives zero capacity for explicit
+    # exhaustion; one reading recording both exhaustion and binding=false is not decided.
+    with pytest.raises(SpecGap, match="exhaustion on a nonbinding meter"):
+        cap.meter_capacity([reading(0, 0, exhausted=True, binding=False, usage=None, calls=None)])
+    # An older contradictory reading superseded by a later one is not the latest reading.
+    later = cap.meter_capacity([reading(0, 0, exhausted=True, binding=False, usage=None, calls=None),
+                                reading(40, 1, usage="non_study", binding=False)])
+    assert later.binding is False and later.status == "capacity_unknown"
+
+
+def test_two_readings_of_one_meter_at_one_time_are_rejected(tmp_path):
+    import json
+
+    from scripts.eval.cross_review_study.core import StudyError
+
+    path = tmp_path / "capacity-readings.jsonl"
+    rows = [reading(32, 0, usage=None, calls=None), reading(31, 0, binding=False)]
+    other = reading(30, 0, meter="other", usage=None, calls=None)
+    path.write_text("".join(json.dumps({k: v for k, v in r.items() if k != "_time"}) + "\n"
+                            for r in rows + [other]))
+    with pytest.raises(StudyError, match="same time"):
+        cap.load_readings(path)
+    path.write_text("".join(json.dumps({k: v for k, v in r.items() if k != "_time"}) + "\n"
+                            for r in rows[:1] + [other]))
+    assert len(cap.load_readings(path)) == 2
+
+
+def test_latest_by_meter_ignores_the_binding_flag():
+    rows = [reading(32, 0, usage=None, calls=None), reading(31, 10, binding=False),
+            reading(50, 5, meter="n", usage=None, calls=None)]
+    latest = cap.latest_by_meter(rows)
+    assert latest["m"]["time"].endswith("10:10:00Z") and latest["m"]["binding"] is False
+    assert latest["n"]["value"] == 50
+    assert cap.meter_capacity(rows[:2]).binding is False
+
+
+def test_published_usable_calls_apply_each_allowance():
+    # Section 3: "Use the minimum across binding measured meters and remaining authorized
+    # runner allowances ... Use the remaining authorized allowance as its upper bound."
+    from scripts.eval.cross_review_study import commands
+
+    starts = [{"role": "key", "family": "google"}] * 20 + [{"role": "canary", "family": "google"}] * 2
+    remaining = cap.remaining_allowances(cap.attempts_by_role(starts))
+    measured = commands.usable_calls(cap.FamilyCapacity("google", 15, False, False), remaining, "google")
+    assert measured == {"by_allowance": {"review": 15, "judge": 12, "key": 10, "canary": 0, "hard": 15},
+                        "upper_bound": False}
+    unknown = commands.usable_calls(cap.FamilyCapacity("google", None, True, False), remaining, "google")
+    assert unknown == {"by_allowance": {"review": 24, "judge": 12, "key": 10, "canary": 0, "hard": 46},
+                       "upper_bound": True}
+    meters = cap.meters([reading(17, 0, unit="calls", usage=None, calls=None)])
+    caps = cap.family_capacities(meters)
+    doc = commands.public_capacity(meters, caps, remaining, 3)
+    assert doc["google"]["measured_binding_calls"] == 17
+    assert doc["google"]["usable_calls"]["by_allowance"]["hard"] == 17
+    assert doc["openai"]["measured_binding_calls"] is None
+    assert doc["openai"]["usable_calls"] == {
+        "by_allowance": {"review": 24, "judge": 12, "key": 30, "canary": 2, "hard": 68}, "upper_bound": True}

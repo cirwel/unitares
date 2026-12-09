@@ -303,7 +303,7 @@ if behaviour == "crash":
 
 final = answer()
 if family == "anthropic":
-    model = "claude-opus-5-5-20261201" if behaviour == "dated_model" else "claude-opus-5-5"
+    model = {"dated_model": "claude-opus-5-5-20261201", "numeric_model": 55}.get(behaviour, "claude-opus-5-5")
     print(json.dumps({"type": "system", "subtype": "init", "model": model, "tools": [],
                       "mcp_servers": [], "apiKeySource": "none", "permissionMode": "dontAsk"}))
     if behaviour == "tool_success":
@@ -323,7 +323,8 @@ else:
     os.makedirs(logdir, exist_ok=True)
     with open(os.path.join(logdir, "cli-1.log"), "a") as fh:
         fh.write("Print mode: silent auth succeeded\n")
-    print(json.dumps({"type": "init", "model": "gemini-4-neon-high", "auth": "oauth-personal"}))
+    gmodel = {"dated_model": "gemini-4-neon-high-001", "numeric_model": 4}.get(behaviour, "gemini-4-neon-high")
+    print(json.dumps({"type": "init", "model": gmodel, "auth": "oauth-personal"}))
     print(json.dumps({"type": "thought", "text": "considering"}))
     print(json.dumps({"type": "result", "status": "success", "response": final,
                       "stats": {"input_tokens": 4, "output_tokens": 2, "thought_tokens": 3}}))

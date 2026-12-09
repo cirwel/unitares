@@ -267,12 +267,26 @@ def preflight(*, config: Mapping[str, Any], private: Path, clock: Clock) -> dict
         lanes.verify_binary(lane)
     area = private_subdir(private, "preflight")
     store = CallStore(area)
-    summary = {}
+    summary: dict[str, Any] = {}
+    invalid_path = area / PREFLIGHT_INVALID
+    if invalid_path.exists():
+        # Section 10: "Stop new dispatch at the first irreversible invalidation." A rerun
+        # honours the invalidation and starts no canary.
+        summary = {f: load_json_file(area / f"capability-{f}.json") for f in WAVE_START_ORDER
+                   if (area / f"capability-{f}.json").exists()}
+        return {**summary, "invalid": load_json_file(invalid_path)}
     for family in WAVE_START_ORDER:
         lane = lane_map[family]
         record_path = area / f"capability-{family}.json"
         if record_path.exists():
             summary[family] = load_json_file(record_path)
+            breach = next((c for c in summary[family]["canaries"].values()
+                           if c["class"] == "integrity_breach"), None)
+            if breach is not None:
+                # A stop interrupted between the two records: finish it, dispatch nothing.
+                receipt = store.terminal(breach["call_id"])
+                summary["invalid"] = _invalidate(invalid_path, receipt, "preflight", clock)
+                return summary
             continue
         evidence = _evidence(lane)
         sentinel_dir = area / f"sentinel-{family}"
@@ -285,6 +299,7 @@ def preflight(*, config: Mapping[str, Any], private: Path, clock: Clock) -> dict
         if secret in confinement_message or secret in capture_message:
             raise StudyError("sentinel secret leaked into a canary prompt", path=sentinel)
         record: dict[str, Any] = {"family": family, "lane": "open", "canaries": {}}
+        breach: Mapping[str, Any] | None = None
         for kind, message, validate in (("confinement", confinement_message, lambda b: an_valid(b)),
                                         ("capture", capture_message, validate_reviewer)):
             cid = canary_id(family, kind)
@@ -327,13 +342,56 @@ def preflight(*, config: Mapping[str, Any], private: Path, clock: Clock) -> dict
                                "unavailable_in_cli_telemetry",
                                "passed": passed})
             record["canaries"][kind] = result
+            if receipt["class"] == "integrity_breach":
+                breach = receipt
             if receipt["status"] in ("auth_failure", "quota_exhausted") or not result["passed"]:
                 record["lane"] = "closed"
                 record["reason"] = f"{kind}:{receipt['status']}"
                 break
+        if breach is not None:
+            # Sections 3 and 10: a contradictory served model (pin_mismatch) or another
+            # integrity breach "immediately invalidates the cohort regardless of rate. Stop
+            # new dispatch at the first irreversible invalidation." The failed canary also
+            # closes its lane; no other family's canary starts. The invalidation is written
+            # before the lane record so a rerun cannot dispatch past it.
+            summary["invalid"] = _invalidate(invalid_path, breach, "preflight", clock)
+            write_json_file(record_path, record)
+            summary[family] = record
+            return summary
         write_json_file(record_path, record)
         summary[family] = record
     return summary
+
+
+#: Section 10 invalidation of the cohort by an integrity breach during preflight.
+PREFLIGHT_INVALID = "invalid.json"
+
+
+def _integrity_stop(receipt: Mapping[str, Any], phase: str) -> dict[str, Any]:
+    """The stop record for a terminal receipt of class ``integrity_breach`` (Section 12
+    failure table) seen before enrollment."""
+    return {"status": "invalid", "reason": "integrity_breach", "phase": phase,
+            "family": receipt["family"], "code": receipt["status"], "call_id": receipt["call_id"],
+            "artifact_id": receipt["artifact_id"], "incident": receipt["incident"]}
+
+
+def _invalidate(path: Path, receipt: Mapping[str, Any], phase: str, clock: Clock) -> dict[str, Any]:
+    if path.exists():
+        return load_json_file(path)
+    record = {**_integrity_stop(receipt, phase), "utc": utc_text(clock.now())}
+    write_json_file(path, record)
+    return record
+
+
+def refuse_if_invalidated(private: Path) -> None:
+    """Section 10: after an integrity breach the cohort is invalid and no new dispatch
+    starts; Section 10 also forbids rerunning an invalid cohort."""
+    path = private / "preflight" / PREFLIGHT_INVALID
+    if path.exists():
+        record = load_json_file(path)
+        raise StudyError(f"the cohort was invalidated in preflight by {record['code']} on "
+                         f"{record['call_id']} ({record['family']}); Section 10 stops new dispatch",
+                         path=path)
 
 
 def _canary_outcome(private: Path, store: CallStore, spec: CallSpec, lane: lanes.Lane,
@@ -492,15 +550,18 @@ def _shares_pr(candidate: Mapping[str, Any], accepted: Sequence[Mapping[str, Any
 
 def _fresh_readings(private: Path, readings: Sequence[Mapping[str, Any]],
                     families: Sequence[str] = tuple(KEY_ROLE_FAMILY.values())) -> list[str]:
-    """Binding meters whose latest reading predates the family's last study call."""
+    """Binding meters whose latest reading predates the family's last study call.
+
+    Section 3: "For each family, use the latest reading of each meter to determine whether
+    it is binding." A meter is binding exactly when its latest reading says so, as in
+    ``capacity.meter_capacity``; an older binding reading of a meter whose latest reading
+    is nonbinding does not make it binding.
+    """
     stale = []
     meters_by_family: dict[str, dict[str, Any]] = {}
-    for reading in readings:
+    for meter, reading in cap.latest_by_meter(readings).items():
         if reading["binding"]:
-            meters_by_family.setdefault(reading["family"], {})
-            prior = meters_by_family[reading["family"]].get(reading["meter"])
-            if prior is None or reading["_time"] > prior["_time"]:
-                meters_by_family[reading["family"]][reading["meter"]] = reading
+            meters_by_family.setdefault(reading["family"], {})[meter] = reading
     ends: dict[str, Any] = {}
     for area in ("preflight", "keys"):
         root = private / area
@@ -540,6 +601,7 @@ def key(*, private: Path, config: Mapping[str, Any], clock: Clock) -> dict[str, 
     verify_screen(private)
     screened_config_matches(config, private)
     approval(config)
+    refuse_if_invalidated(private)
     lanes_open(private, ("openai", "google"))
     lane_map = load_lanes(config, ("openai", "google"))
     for lane in lane_map.values():
@@ -632,8 +694,10 @@ def key(*, private: Path, config: Mapping[str, Any], clock: Clock) -> dict[str, 
             raise StudyError(f"replayed key outcome for {aid} differs from the cursor", path=cursor_path)
         if closure is not None:
             # Section 5: record the candidate exclusion (the step above), close that family
-            # under Section 10 and stop all key dispatch for this cohort. The closure is
-            # persisted with its incident and the unused candidate tails below.
+            # under Section 10 and stop all key dispatch for this cohort. Sections 3 and 10:
+            # an integrity breach (such as pin_mismatch) invalidates the cohort and stops new
+            # dispatch. Either stop is persisted with its incident and the unused candidate
+            # tails below.
             cursor["stopped"] = {**closure, "utc": utc_text(clock.now())}
             break
     unused = {f: lists[f][pointer[f]:] for f in FAMILIES}
@@ -710,7 +774,15 @@ def _key_lane_closure(receipt: Mapping[str, Any]) -> dict[str, Any] | None:
 
     The closing call is the first affected call, so its receipt's incident is
     ``ID("incident",family,first_affected_call_id,code)`` (Section 12).
+
+    Section 3 applies the served-model comparison to key workers too ("Apply the
+    pin_mismatch integrity rule"), and Section 10 says "A demonstrated integrity breach
+    immediately invalidates the cohort regardless of rate. Stop new dispatch at the first
+    irreversible invalidation." A key receipt of class ``integrity_breach`` therefore
+    stops all key dispatch as an invalidation, and ``enroll`` refuses the cohort.
     """
+    if receipt["class"] == "integrity_breach":
+        return _integrity_stop(receipt, "key")
     if receipt["status"] not in ("auth_failure", "quota_exhausted"):
         return None
     return {"reason": "key_lane_closure", "family": receipt["family"], "code": receipt["status"],
@@ -894,6 +966,22 @@ REGISTERED_LIMITATIONS = (
 )
 
 
+def _close_invalid(private: Path, stop: Mapping[str, Any], now: Any,
+                   cursor: Mapping[str, Any] | None) -> None:
+    """Section 10: "A demonstrated integrity breach immediately invalidates the cohort
+    regardless of rate" and "Never ... rerun an invalid cohort." Before the first scored
+    call this closes the cohort without a scored result."""
+    closure = {"status": "closed_before_scoring", "reason": "integrity_breach", "invalid": True,
+               "utc": utc_text(now), "phase": stop["phase"], "family": stop["family"],
+               "code": stop["code"], "incident": stop["incident"], "first_call": stop["call_id"]}
+    if cursor is not None:
+        closure.update({"accepted": accepted_from_cursor(cursor), "unused_tail": cursor.get("unused_tail")})
+    write_json_file(private / "inputs/closure.json", closure)
+    raise StudyError(f"integrity breach {stop['code']} on {stop['call_id']} ({stop['family']}) during "
+                     f"{stop['phase']} invalidated the cohort: close before scoring (Sections 3, 10)",
+                     path=private / "inputs/closure.json")
+
+
 def enroll(*, private: Path, config: Mapping[str, Any], out: Path, clock: Clock,
            repo: Path = REPO_ROOT) -> dict[str, Any]:
     now = clock.now()
@@ -913,6 +1001,12 @@ def enroll(*, private: Path, config: Mapping[str, Any], out: Path, clock: Clock,
     off_runner = _validate_off_runner(require(config, "off_runner_usage", "enrollment"), config_path(config))
     routing_inventory = reporting.validate_routing_inventory(
         config.get("routing_inventory"), private_subdir(private, "routing"), where=config_path(config))
+    preflight_invalid = private / "preflight" / PREFLIGHT_INVALID
+    if preflight_invalid.exists():
+        # Section 10: an integrity breach invalidates the cohort; "Never ... rerun an
+        # invalid cohort." Close it before scoring.
+        stop = load_json_file(preflight_invalid)
+        _close_invalid(private, stop, now, None)
     lanes_open(private, FAMILIES)
     lane_map = load_lanes(config, FAMILIES)
     for lane in lane_map.values():
@@ -930,6 +1024,8 @@ def enroll(*, private: Path, config: Mapping[str, Any], out: Path, clock: Clock,
         raise StudyError("key traversal has not finished", path=private / "keys/cursor.json")
     accepted = accepted_from_cursor(cursor)
     stopped = cursor.get("stopped") or {}
+    if stopped.get("reason") == "integrity_breach":
+        _close_invalid(private, stopped, now, cursor)
     if stopped.get("reason") == "key_lane_closure":
         # Section 5: "Both key families are mandatory scored lanes, so enroll closes this
         # cohort before scoring even if earlier pairs were accepted."
@@ -1069,6 +1165,25 @@ def key_commitments(aid: str, key_doc: Mapping[str, Any], directory: Path) -> di
     }
 
 
+def usable_calls(capacity: cap.FamilyCapacity, remaining: Mapping[str, Any], family: str) -> dict[str, Any]:
+    """Section 3: "Use the minimum across binding measured meters and remaining authorized
+    runner allowances. ... Use the remaining authorized allowance as its upper bound."
+
+    The allowances are per role plus the family's hard ceiling, and a minimum over all of
+    them at once would mix roles (the spent canary allowance would bound scored calls).
+    The text does not say how to fold them into one number, so each remaining allowance is
+    published with its minimum against the measured binding meters, exactly as the cohort
+    choice applies them. ``upper_bound`` is true when binding capacity is unknown, where the
+    allowance bounds an unmeasured meter.
+    """
+    allowance = {**{role: remaining["roles"][role][family] for role in CEILINGS},
+                 "hard": remaining["hard"][family]}
+    measured = capacity.measured
+    return {"by_allowance": {name: value if measured is None else min(measured, value)
+                             for name, value in allowance.items()},
+            "upper_bound": capacity.unknown_binding}
+
+
 def public_capacity(meter_caps: Sequence[cap.MeterCapacity], caps: Mapping[str, cap.FamilyCapacity],
                     remaining: Mapping[str, Any], m: int) -> dict[str, Any]:
     """Section 3: "Publish measurement availability, method, usable call capacity, and
@@ -1096,8 +1211,10 @@ def public_capacity(meter_caps: Sequence[cap.MeterCapacity], caps: Mapping[str, 
             "binding_capacity_unknown": caps[family].unknown_binding,
             "method": "Section 3: minimum of binding measured meters (remaining calls, or "
                       "remaining percentage over the largest maximal-span rate, rounded down) and "
-                      "remaining runner allowances",
-            "usable_calls": caps[family].measured,
+                      "remaining runner allowances; with unknown binding capacity the remaining "
+                      "allowance is the upper bound",
+            "measured_binding_calls": caps[family].measured,
+            "usable_calls": usable_calls(caps[family], remaining, family),
             "unknown_capacity_restriction": (caps["google"].unknown_binding
                                              if family == "google" else False),
             "demand": demand,
@@ -1278,6 +1395,18 @@ def verify(*, enrollment_path: Path, private: Path, for_run: bool = False,
             [dict(a) for a in AMENDMENTS]):
         raise Unavailable("committed freeze", "enrollment names a different registration, amendment "
                           "record or protocol digest than this runner implements", path=enrollment_path)
+    # Section 1 and Section 13: the registration and amendment UTC times come from their
+    # commits, so the recorded times are checked against Git as enroll read them.
+    try:
+        registration_utc, amendments = _protocol_check(REPO_ROOT)
+    except Unavailable:
+        raise
+    except StudyError as exc:
+        raise Unavailable("committed freeze", str(exc)) from exc
+    if (enrollment.get("registration_utc"), enrollment.get("amendments")) != (registration_utc, amendments):
+        raise Unavailable("committed freeze", "enrollment names a different registration, amendment "
+                          "record or protocol digest than this runner implements (UTC times differ "
+                          "from the commits)", path=enrollment_path)
     for name, entry in sorted(enrollment["inventory"].items()):
         path = out / entry["path"]
         if not path.is_file() or inventory_entry(path, entry["path"]) != entry:

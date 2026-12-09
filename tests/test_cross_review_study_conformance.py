@@ -538,10 +538,29 @@ def test_landing_body_fields_anywhere_outside_code_and_quotes():
 def test_archived_commit_trailers_use_the_same_field_rules():
     assert stratum(archive_trailers=["MODEL:  gpt-6.2-sol "]).family == "openai"
     assert stratum(archive_trailers=[" Model: gpt-6.2-sol"]).reason == "no_model_declaration"
-    assert stratum(archive_trailers=["Model: gpt-6.2-sol\nModel: claude-opus-5-5"]).family == "openai"
     got = stratum(subject="feat: x [model:gpt-6.2-sol] (#1)",
                   archive_trailers=["co-authored-by: helper <gemini-4-neon-high@x.invalid>"])
     assert got.family is None and "coauthor:google" in got.basis
+
+
+@pytest.mark.parametrize("entry", [
+    "Model: gpt-6.2-sol\nModel: claude-opus-5-5",
+    "Model: gpt-6.2-sol\n continued",
+    "\nModel: gpt-6.2-sol",
+    "Model: gpt-6.2-sol\x0bModel: claude-opus-5-5",
+    "Model: gpt-6.2-sol Model: claude-opus-5-5",
+])
+def test_multi_line_commit_trailers_entry_refuses(entry):
+    # Section 4.6 applies the field rules to each entry and reads "the value on that line";
+    # it does not say how to read an entry of more than one line, so the runner refuses
+    # rather than keep only the first line.
+    with pytest.raises(SpecGap, match="multi-line commit_trailers entry"):
+        stratum(archive_trailers=[entry])
+
+
+def test_single_line_commit_trailers_entry_with_a_terminator_is_that_line():
+    # Lines split as the pinned parser splits bodies: a terminator ends the only line.
+    assert stratum(archive_trailers=["Model: gpt-6.2-sol\n"]).family == "openai"
 
 
 @pytest.mark.parametrize("coauthor, family", [
@@ -579,6 +598,52 @@ def test_unmappable_beside_mappable_declarations_still_refuses():
     with pytest.raises(SpecGap, match="unmappable declarations"):
         stratum(subject="feat: x [model:claude-opus-5-5] (#1)", landing_message="f\n\nModel: unavailable\n")
     assert stratum(landing_message="f\n\nModel: unavailable\n").reason == "unmappable_declaration"
+
+
+def test_empty_model_value_is_recorded_without_choosing_a_reading():
+    # A "Model:" field whose value is empty after trimming is a field the text does not
+    # classify. Alone, both readings exclude the case; the label states the fact.
+    assert stratum(landing_message="f\n\nModel:  \n").reason == "empty_model_declaration"
+    assert stratum(archived_body="Model: gpt-6.2-sol\n\nModel:\n").reason == "empty_model_declaration"
+    assert stratum(subject="feat: x [model:] (#1)").reason == "empty_model_declaration"
+    # Beside a mappable declaration the readings differ (excluded, or that family): refuse.
+    with pytest.raises(SpecGap, match="unmappable declarations"):
+        stratum(subject="feat: x [model:gpt-6.2-sol] (#1)", landing_message="f\n\nModel:\n")
+
+
+@pytest.mark.parametrize("subject", ["feat: x [model: gpt-6.2-sol] (#1)", "feat: x [model:gpt-6.2-sol ] (#1)",
+                                     "feat: x [model:\tgpt-6.2-sol] (#1)"])
+def test_subject_tag_with_outer_whitespace_refuses(subject):
+    # Field values lose outer ASCII whitespace; a subject tag is not a field, and the text
+    # does not say whether its value is trimmed.
+    with pytest.raises(SpecGap, match=r"\[model:\.\.\.\] tag whitespace"):
+        stratum(subject=subject)
+
+
+def test_vt_and_ff_refuse_where_they_decide_ascii_whitespace(tmp_path):
+    # Sections 4.2, 4.3 and 4.4 use "ASCII whitespace" without listing it; VT and FF are in
+    # some common definitions and not others.
+    landed = "fix: x (#2)\n\nThe landed body explains the repair.\n"
+    with pytest.raises(SpecGap, match="ASCII whitespace"):
+        sources.fix_description(archive_title="T", archive_body="\x0b", has_row=True, landed_message=landed)
+    with pytest.raises(SpecGap, match="ASCII whitespace"):
+        sources.fix_description(archive_title="\x0c ", archive_body="Body.", has_row=True, landed_message=landed)
+    # A VT or FF that changes nothing does not refuse.
+    assert sources.fix_description(archive_title="T\x0c", archive_body="Body.\x0b", has_row=True,
+                                   landed_message=landed).source == "archived_pr"
+    repo = make_repo(tmp_path)
+    old = repo.commit({"src/ff.py": "a = 1\n", "src/vt.py": "a = 1\n", "src/plain.py": "a = 1\n"},
+                      "chore: olds (#2)", when="2026-09-02T00:00:00+00:00")
+    new = repo.commit({"src/ff.py": "a = 1\n\x0c\n", "src/vt.py": "a = 1\x0b\n", "src/plain.py": "a = 1\n\n"},
+                      "feat: news (#3)", when="2026-09-03T00:00:00+00:00")
+    for path in ("src/ff.py", "src/vt.py"):
+        with pytest.raises(SpecGap, match="Section 4.3, Code filter: ASCII whitespace"):
+            screening.code_filter(str(repo.path), _change(repo, old, new, path), packet=False)
+    assert screening.code_filter(str(repo.path), _change(repo, old, new, "src/plain.py"),
+                                 packet=False)[1] == "whitespace_only_delta"
+    assert not screening._blank(b"  x") and screening._blank(b" \t")
+    with pytest.raises(SpecGap, match="Section 4.4, Nomination: ASCII whitespace"):
+        screening._blank(b"\x0c")
 
 
 # ---------------------------------------------------------------------------

@@ -9,7 +9,7 @@ import pytest
 
 from scripts.eval import run_cross_review_study as cli
 from scripts.eval.cross_review_study import commands, lanes, screening
-from scripts.eval.cross_review_study.core import PINS, artifact_id, key_call_id, load_json_file
+from scripts.eval.cross_review_study.core import PINS, artifact_id, key_call_id, load_json_file, parse_utc
 from scripts.eval.cross_review_study.ledger import CallStore
 from tests.helpers.cross_review_study import (
     FakeClock, SyntheticRepo, empty_archive, lane_configs, set_plan, study_config, utc, write_stub,
@@ -213,6 +213,78 @@ def test_auth_failure_on_a_key_lane_closes_the_family_and_stops_key_dispatch(tmp
         "closed_before_scoring", "key_lane_closure", "google", receipt["incident"])
     assert closure["accepted"]["openai"] == [first["artifact_id"]]
     assert not (out / "enrollment-v0.json").exists()
+
+
+def test_pin_mismatch_on_a_key_check_invalidates_the_cohort_and_stops_key_dispatch(tmp_path, monkeypatch,
+                                                                                  capsys):
+    # Amendment 1, Section 3: key workers' served models are compared with the pin, and a
+    # differing identifier takes the pin_mismatch integrity rule. Section 10: an integrity
+    # breach "immediately invalidates the cohort regardless of rate. Stop new dispatch at the
+    # first irreversible invalidation." Key dispatch stops at once (not exclude-and-continue),
+    # the stop persists with its incident and unused tails, a restart honours it, and enroll
+    # closes the invalid cohort before scoring.
+    repo, pairs = pairs_repo(tmp_path / "repo", 4)
+    env = KeyEnv(tmp_path, monkeypatch, repo)
+    assert env.preflight() == 0
+    set_plan(env.plan, {"google": {"check": ["ok", "dated_model"]}})
+    assert env.key() == 0
+    cursor = env.cursor()
+    first, second = cursor["steps"]
+    assert first["accepted"] is True and second["accepted"] is False
+    assert second["reasons"] == ["check:pin_mismatch"]
+    check_id = key_call_id(second["artifact_id"], "check")
+    receipt = CallStore(env.private / "keys").terminal(check_id)
+    assert (receipt["status"], receipt["class"], receipt["effective_model"]) == (
+        "pin_mismatch", "integrity_breach", "gemini-4-neon-high-001")
+    stopped = cursor["stopped"]
+    assert {k: stopped[k] for k in ("status", "reason", "phase", "family", "code", "call_id", "artifact_id",
+                                    "incident")} == {
+        "status": "invalid", "reason": "integrity_breach", "phase": "key", "family": "google",
+        "code": "pin_mismatch", "call_id": check_id, "artifact_id": second["artifact_id"],
+        "incident": receipt["incident"]}
+    assert len(cursor["unused_tail"]["openai"]) == 2 and cursor["complete"] is True
+    state = json.loads((env.tmp / "stub" / "state.json").read_text())
+    assert state.get("openai:draft") == 2 and state.get("google:check") == 2
+    assert env.key() == 0  # restart honours the stop
+    assert json.loads((env.tmp / "stub" / "state.json").read_text()) == state
+    assert env.cursor() == cursor
+    monkeypatch.setattr(commands, "_git_head", lambda repo_: ("f" * 40, True))
+    env.clock.current = utc("2026-12-10T18:00Z")
+    out = tmp_path / "public"
+    capsys.readouterr()
+    assert cli.main(["enroll", "--private", str(env.private), "--config", str(env.config), "--out", str(out)],
+                    clock=env.clock) == 1
+    assert "integrity breach pin_mismatch" in capsys.readouterr().err
+    closure = load_json_file(env.private / "inputs" / "closure.json")
+    assert (closure["status"], closure["reason"], closure["invalid"], closure["phase"], closure["family"],
+            closure["incident"]) == ("closed_before_scoring", "integrity_breach", True, "key", "google",
+                                     receipt["incident"])
+    assert closure["accepted"]["openai"] == [first["artifact_id"]]
+    assert not (out / "enrollment-v0.json").exists()
+
+
+def test_fresh_readings_use_each_meters_latest_reading(tmp_path, monkeypatch):
+    # Section 3: "For each family, use the latest reading of each meter to determine whether
+    # it is binding." A meter whose latest reading is nonbinding needs no fresh reading even
+    # when an older reading of it was binding and predates the last call.
+    repo, pairs = pairs_repo(tmp_path / "repo", 1)
+    env = KeyEnv(tmp_path, monkeypatch, repo)
+    assert env.preflight() == 0
+    from scripts.eval.cross_review_study import capacity as cap
+
+    ends = {r["family"]: r["end_utc"] for r in CallStore(env.private / "preflight").terminals()}
+    rows = [dict(reading("google", "2026-12-10T07:00:00Z", 60), meter="g"),
+            dict(reading("google", "2026-12-10T07:10:00Z", 59, "study_only", 0), meter="g", binding=False)]
+    readings_file(env, rows)
+    readings = cap.load_readings(env.private / "inputs" / "capacity-readings.jsonl")
+    assert all(parse_utc(e) > utc("2026-12-10T07:10Z") for e in ends.values())
+    assert commands._fresh_readings(env.private, readings) == []
+    meter = cap.meters(readings)[0]
+    assert meter.binding is False
+    # The same meter with a binding latest reading that predates the canaries is stale.
+    readings_file(env, [dict(reading("google", "2026-12-10T07:20:00Z", 58, "study_only", 0), meter="g")])
+    readings = cap.load_readings(env.private / "inputs" / "capacity-readings.jsonl")
+    assert commands._fresh_readings(env.private, readings) == ["g"]
 
 
 def lanes_incident(family: str, call_id: str, code: str) -> str:

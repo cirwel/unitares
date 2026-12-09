@@ -88,6 +88,50 @@ def test_registered_constants_match_protocol_text():
     assert "2026-12-12T15:00Z" in text and "**2026-10-01T00:00Z**" in text
 
 
+def test_registered_regex_literals_are_byte_equal_to_the_protocol():
+    # Sections 4, 4.5, 4.6, 5 and 12 give these patterns as literals; each runner pattern
+    # must appear byte for byte, in backticks, in the text in force.
+    from scripts.eval.cross_review_study import matcher, screening, sources
+
+    text = protocol_text()
+    literals = {
+        "4.3 basename": screening.EXCLUDED_BASENAME.pattern,
+        "4.4 fixing subject": sources.FIX_SUBJECT.pattern,
+        "4.5 Defect-in hex runs": sources._HEX_RUN.pattern,
+        "4.6 Co-authored-by model identifier": sources.COAUTHOR_MODEL_ID.pattern,
+        "4 detector model": sources._DETECTOR_MODEL.pattern,
+        "5 test tokens": sources.TEST_TOKEN.pattern.decode("ascii"),
+        "12 bounded before": matcher.BOUND_BEFORE,
+        "12 bounded after": matcher.BOUND_AFTER,
+        "12 URL": matcher.URL_PATTERN,
+        "12 local authority": matcher.LOCAL_AUTHORITY,
+        "12 git@github": matcher.GIT_SSH_PATTERNS[0],
+        "12 git/ssh": matcher.GIT_SSH_PATTERNS[1],
+        "12 email": matcher.EMAIL,
+    }
+    for name, literal in literals.items():
+        assert f"`{literal}`" in text, name
+    # "with ASCII case folding" for the Co-authored-by identifier.
+    assert sources.COAUTHOR_MODEL_ID.flags & re.ASCII and sources.COAUTHOR_MODEL_ID.flags & re.IGNORECASE
+    assert "`(?<![a-z0-9])(claude|gpt|gemini)-[a-z0-9][a-z0-9.-]*` with ASCII case folding" in text
+    assert "enumerate maximal runs of `[0-9A-Fa-f]+`" in text
+
+
+def test_ascii_whitespace_refuses_where_vt_or_ff_would_decide():
+    # Sections 4 and 12 do not list ASCII whitespace; space, TAB, LF and CR are in every
+    # common definition, VT and FF are not, so the runner refuses where they would decide.
+    assert core.ascii_strip(" \tgpt-6.2-sol\r\n") == "gpt-6.2-sol"
+    assert core.ascii_blank(" \t\r\n") and not core.ascii_blank("x")
+    assert core.ascii_strip("a\x0bb") == "a\x0bb"  # inner VT changes nothing
+    for value in ("\x0bgpt-6.2-sol", "gpt-6.2-sol\x0c"):
+        with pytest.raises(core.SpecGap, match="ASCII whitespace"):
+            core.ascii_strip(value)
+    for value in ("\x0b", " \x0c\n"):
+        with pytest.raises(core.SpecGap, match="ASCII whitespace"):
+            core.ascii_blank(value)
+    assert core.ascii_blank("") and not core.ascii_blank("x\x0b")
+
+
 def test_scored_demand_is_2m_3m_3m():
     for m in (3, 6, 9, 12):
         demand = core.scored_demand(m)

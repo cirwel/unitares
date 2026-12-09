@@ -36,6 +36,7 @@ from scripts.eval.cross_review_study.core import (
     PINS,
     PROJECT_MARKERS,
     Clock,
+    SpecGap,
     StudyError,
     sha256_bytes,
 )
@@ -273,6 +274,8 @@ class Extracted:
     unparsed_lines: int
     #: The event or stderr line behind each diagnostic code (Section 12: persist the source event).
     diagnostic_evidence: list[dict[str, Any]] = field(default_factory=list)
+    #: Values at the trusted served-model path that are neither a string nor JSON null.
+    nonstring_models: list[Any] = field(default_factory=list)
 
 
 def extract(lane: Lane, raw: RawResult) -> Extracted:
@@ -289,7 +292,10 @@ def extract(lane: Lane, raw: RawResult) -> Extracted:
             final = values[-1].encode("utf-8")
         else:
             final = "".join(values).encode("utf-8")
-    models = [v for v in values_at(events, paths["effective_model"]) if isinstance(v, str)]
+    served = values_at(events, paths["effective_model"])
+    models = [v for v in served if isinstance(v, str)]
+    # JSON null reports no identifier, as nullable fields do throughout Section 12.
+    nonstring = [v for v in served if v is not None and not isinstance(v, str)]
     usage: dict[str, Any] = {}
     for name in USAGE_KEYS:
         found = values_at(events, paths["usage"][name])
@@ -343,7 +349,7 @@ def extract(lane: Lane, raw: RawResult) -> Extracted:
                              "line": stderr_line(found[0]) if found else "silent-auth inspection failed"})
     return Extracted(final, models, values_at(events, paths["completion"]), usage,
                      finish[-1] if finish else None, attempts, successes, len(reasoning),
-                     diagnostics, unparsed, evidence)
+                     diagnostics, unparsed, evidence, nonstring)
 
 
 # ---------------------------------------------------------------------------
@@ -431,6 +437,16 @@ def observe(lane: Lane, raw: RawResult, extracted: Extracted | None,
         obs.diagnostics = list(extracted.diagnostics)
         if extracted.tool_successes:
             obs.integrity.append("tool_succeeded")
+        if extracted.nonstring_models:
+            # Section 3 compares reported identifiers "as decoded strings encoded in UTF-8"
+            # and calls a request with no reported identifier requested_only. A number,
+            # boolean, array or object at the trusted served-model path is neither, and the
+            # text does not say whether it contradicts the pin, so the call is left
+            # unclassified (``ledger.execute`` keeps its bytes and the gap).
+            raise SpecGap("Section 3, served-model comparison: non-string value",
+                          f"the trusted served-model field of the {lane.family} lane holds "
+                          f"{extracted.nonstring_models!r}; the text compares decoded strings and "
+                          "does not say whether a non-string value is a reported identifier")
         if any(not pin_matches(model, PINS[lane.family]) for model in extracted.effective_models):
             obs.integrity.append("pin_mismatch")
         completion = lane.config["field_paths"]["completion"]
