@@ -1948,7 +1948,37 @@ def _private_dir(path: Path) -> None:
 _BUNDLE_FILES = ("MANIFEST.json", "content.jsonl", "otel/traces.jsonl", "otel/logs.jsonl", "otel/collector-replay.yaml")
 
 
-def prepare_out_dir(out: Path, force: bool) -> None:
+def _previous_export_files(out: Path) -> List[Path]:
+    """The files a previous export in ``out`` wrote, as its MANIFEST.json lists them.
+
+    The manifest itself is included. Only paths this exporter writes are
+    accepted, so a manifest cannot direct the cleanup outside the bundle. A
+    MANIFEST.json this exporter did not write is refused, not replaced.
+    """
+    path = out / "MANIFEST.json"
+    if not path.exists() and not path.is_symlink():
+        return []
+    advice = "remove it or choose a new directory"
+    try:
+        manifest = json.loads(_read_regular(path))
+    except (OSError, ValueError, RecursionError, ExportError) as exc:
+        raise ExportError(f"cannot read the previous export's manifest {path}: {exc}; {advice}") from exc
+    files = manifest.get("files") if isinstance(manifest, dict) else None
+    if not isinstance(manifest, dict) or manifest.get("schema") != MANIFEST_SCHEMA or not isinstance(files, dict):
+        raise ExportError(f"{path} is not a manifest this exporter wrote; {advice}")
+    for rel in files:
+        if not _bundle_path_ok(rel):
+            raise ExportError(f"{path} lists a path this exporter does not write: {str(rel)[:120]!r}; {advice}")
+    return [path] + [out / rel for rel in sorted(files)]
+
+
+def prepare_out_dir(out: Path, force: bool, planned: Iterable[str] = ()) -> None:
+    """Make ``out`` ready for a bundle whose files are ``planned`` (paths relative to it).
+
+    With ``force``, the files the previous export's MANIFEST.json lists are
+    removed and nothing else. Every check runs before the first removal, so a
+    refusal leaves the directory as it was.
+    """
     if out.is_symlink():
         raise ExportError(f"refusing a symlinked output directory: {out}")
     if out.exists():
@@ -1957,25 +1987,34 @@ def prepare_out_dir(out: Path, force: bool) -> None:
         if any(out.iterdir()):
             if not force:
                 raise ExportError(f"{out} is not empty; choose a new directory or pass --force")
-            # --force replaces a previous export's own files and nothing else.
             for sub in ("aat", "otel"):
                 if (out / sub).is_symlink():
                     raise ExportError(f"refusing a symlinked directory: {out / sub}")
-            for name in _BUNDLE_FILES:
-                target = out / name
+            previous = _previous_export_files(out)
+            for target in previous:
                 if target.is_symlink():
                     raise ExportError(f"refusing to replace a symlink: {target}")
+                if target.exists() and not target.is_file():
+                    raise ExportError(f"refusing to replace {target}: it is not a regular file")
+            owned = set(previous)
+            for rel in planned:
+                target = out / rel
+                if target not in owned and (target.exists() or target.is_symlink()):
+                    raise ExportError(
+                        f"{target} exists and is not listed in the previous export's MANIFEST.json; "
+                        "remove it or choose a new directory"
+                    )
+            for target in previous:
                 if target.is_file():
                     target.unlink()
-            if (out / "aat").is_dir():
-                for target in (out / "aat").glob("*.jsonl"):
-                    if target.is_symlink():
-                        raise ExportError(f"refusing to replace a symlink: {target}")
-                    if target.is_file():
-                        target.unlink()
     _private_dir(out)
     _private_dir(out / "aat")
     _private_dir(out / "otel")
+
+
+def _exportable_agent_id(agent_id: Any) -> bool:
+    """False for an id that is empty, too long, or has control characters; such an identity is skipped."""
+    return bool(agent_id) and len(agent_id) <= 200 and not any(ord(c) < 0x20 or ord(c) == 0x7F for c in agent_id)
 
 
 def _agent_file(agent_id: str) -> str:
@@ -1995,7 +2034,9 @@ def export_bundle(source: Any, scope: Scope, out: Path, force: bool = False,
     identities = sorted(source.agents(), key=lambda r: r["agent_id"])
     if not identities:
         raise ExportError("no identity matches this scope; nothing to export")
-    prepare_out_dir(out, force)
+    planned = [name for name in _BUNDLE_FILES if scope.content or name != "content.jsonl"]
+    planned += [_agent_file(i["agent_id"]) for i in identities if _exportable_agent_id(i["agent_id"])]
+    prepare_out_dir(out, force, planned)
     files: Dict[str, Dict[str, Any]] = {}
     content_file = PrivateFile(out / "content.jsonl") if scope.content else None
     traces = PrivateFile(out / "otel" / "traces.jsonl")
@@ -2019,7 +2060,7 @@ def export_bundle(source: Any, scope: Scope, out: Path, force: bool = False,
     skipped: List[str] = []
     for identity in identities:
         agent_id = identity["agent_id"]
-        if not agent_id or len(agent_id) > 200 or any(ord(c) < 0x20 or ord(c) == 0x7F for c in agent_id):
+        if not _exportable_agent_id(agent_id):
             skipped.append(json.dumps(agent_id))
             continue
         if progress:
@@ -2504,6 +2545,30 @@ def _truncated(detail: Dict[str, Any], key: str) -> bool:
     return isinstance(value, dict) and value.get("unitares_truncated") is True
 
 
+_SCORE_VALUE = "gen_ai.evaluation.score.value"
+
+
+def _score_number(value: Any) -> Optional[float]:
+    """A score as the exporter writes it: a number becomes a double, anything else is left out.
+
+    An integer too large for a double gives NaN, which matches nothing.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return float(value)
+    except OverflowError:
+        return math.nan
+
+
+def _score_matches(attrs: Dict[str, Any], stored: Any) -> bool:
+    """True when score.value is absent for a record without a score, or equals the record's score."""
+    expected = _score_number(stored)
+    if _SCORE_VALUE not in attrs:
+        return expected is None
+    return expected is not None and _score_number(attrs[_SCORE_VALUE]) == expected
+
+
 def cross_check_otlp(entries: List[Tuple[str, int, str, Dict[str, Any], str]],
                      records: Dict[str, Tuple[str, Dict[str, Any]]],
                      traces: Dict[str, str], report: Report) -> Dict[str, int]:
@@ -2513,8 +2578,9 @@ def cross_check_otlp(entries: List[Tuple[str, int, str, Dict[str, Any], str]],
     org.cirwel.unitares.aat.record_id. The record must exist in a chain whose
     trace id (from MANIFEST.json) is the item's; a tool span must carry the
     record's tool name and fail exactly when the record's outcome is failure;
-    an evaluation must carry the outcome type, verification source and is_bad
-    of an outcome record, or the label and status of a review request. In the
+    an evaluation must carry the outcome type, verification source, is_bad and
+    score (or no score.value when the record has none) of an outcome record,
+    or the label and status, and no score.value, of a review request. In the
     other direction, every tool-usage record needs its span, every outcome
     record and ended review its log record, and every chain its root span.
     """
@@ -2560,11 +2626,15 @@ def cross_check_otlp(entries: List[Tuple[str, int, str, Dict[str, Any], str]],
                 report.error(rel, f"{where}: verification_source differs from the record's", line)
             if attrs.get("org.cirwel.unitares.outcome.is_bad") != bool(work.get("is_bad")):
                 report.error(rel, f"{where}: is_bad differs from the record's", line)
+            if not _score_matches(attrs, work.get("score")):
+                report.error(rel, f"{where}: evaluation score.value differs from the record's score", line)
         elif name == "unitares.review":
             review = _untruncated(detail, "unitares_review")
             if review is None:
                 report.error(rel, f"{where}: a review evaluation names a record with no unitares_review", line)
                 continue
+            if _SCORE_VALUE in attrs:
+                report.error(rel, f"{where}: a review evaluation carries a score.value its record does not have", line)
             action = review.get("resolution_action")
             label = action if isinstance(action, str) and IDENTIFIER_RE.match(action) else review.get("status")
             if attrs.get("gen_ai.evaluation.score.label") != label:
@@ -2678,8 +2748,19 @@ def verify_bundle(directory: Path) -> Report:
             report.error(entry["file"][:120], "agent chain listed in MANIFEST.json is missing")
         if isinstance(entry.get("trace_id"), str):
             traces[entry["file"]] = entry["trace_id"]
+    # With content written, every record that carries unitares_content_sha256
+    # has exactly one content.jsonl entry; --no-content writes no sidecar.
+    scope = manifest.get("scope")
+    content_written = scope.get("content_written") if isinstance(scope, dict) else None
+    if not isinstance(content_written, bool):
+        report.error("MANIFEST.json", "scope.content_written is not true or false")
+    elif content_written and "content.jsonl" not in files:
+        report.error("content.jsonl", "MANIFEST.json says content was written (scope.content_written) but lists no content.jsonl")
+    elif not content_written and "content.jsonl" in files:
+        report.error("content.jsonl", "MANIFEST.json lists content.jsonl but says content was not written (scope.content_written)")
     if "content.jsonl" in contents:
         raw = _split_lines(contents["content.jsonl"], "content.jsonl", report)
+        seen_content: set = set()
         for number, line in enumerate(raw):
             try:
                 item = json.loads(line)
@@ -2690,6 +2771,10 @@ def verify_bundle(directory: Path) -> Report:
                 report.error("content.jsonl", "line is not an object with a string record_id", number)
                 continue
             rid = item["record_id"]
+            if rid in seen_content:
+                report.error("content.jsonl", "record_id appears more than once", number, rid)
+                continue
+            seen_content.add(rid)
             try:
                 digest = jcs_sha256(item.get("content"))
             except (TypeError, ValueError, RecursionError) as exc:
@@ -2699,6 +2784,11 @@ def verify_bundle(directory: Path) -> Report:
                 report.error("content.jsonl", "record_id is not in any chain", number, rid)
             elif record_hashes[rid] != digest:
                 report.error("content.jsonl", "content does not match the record's unitares_content_sha256", number, rid)
+        if content_written is True:
+            for rid, expected in record_hashes.items():
+                if isinstance(expected, str) and rid not in seen_content:
+                    report.error("content.jsonl", f"no entry for a record in {records_by_id[rid][0]} that carries "
+                                 "unitares_content_sha256", None, rid)
         report.checked["content.jsonl"] = {"lines": len(raw)}
     otlp_items: List[Tuple[str, int, str, Dict[str, Any], str]] = []
     for rel, signal in (("otel/traces.jsonl", "traces"), ("otel/logs.jsonl", "logs")):

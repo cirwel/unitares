@@ -1291,6 +1291,158 @@ def test_verify_cross_checks_otlp_against_the_chains(tmp_path):
     assert messages.count("no evaluation log record in the OTLP files for this record") == 3
 
 
+# --- review findings: --force ownership, content coverage, evaluation scores ---------------
+
+
+def _tree(root):
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def test_force_removes_only_the_files_the_previous_manifest_lists(tmp_path):
+    second = dict(IDENTITY, agent_id=OTHER, identity_parent_agent_id=None, agent_label=None)
+    two = FixtureSource(identities=[IDENTITY, second], rows={AGENT: ROWS, OTHER: []})
+    out, _ = export(tmp_path, source=two, scope=er.Scope([AGENT, OTHER], None, None))
+    (out / "aat" / "notes.jsonl").write_text("mine\n")
+    (out / "notes.txt").write_text("mine")
+    export(tmp_path, force=True)
+    assert (out / "aat" / "notes.jsonl").read_text() == "mine\n"
+    assert (out / "notes.txt").read_text() == "mine"
+    # The previous export's chain for OTHER is gone: its MANIFEST.json listed it.
+    assert not (out / "aat" / f"{OTHER}.jsonl").exists()
+    assert [(e["file"], e["message"]) for e in er.verify_bundle(out).errors] == [
+        ("aat/notes.jsonl", "file is not listed in MANIFEST.json"),
+    ]
+
+    # A file at a path the new export writes, which the previous manifest does
+    # not list, is refused before anything is removed.
+    stray, _ = export(tmp_path, name="stray")
+    (stray / "aat" / f"{OTHER}.jsonl").write_text("not from an export\n")
+    before = _tree(stray)
+    with pytest.raises(er.ExportError, match="not listed in the previous export's MANIFEST.json"):
+        export(tmp_path, name="stray", source=two, scope=er.Scope([AGENT, OTHER], None, None), force=True)
+    assert _tree(stray) == before
+
+    # A MANIFEST.json this exporter did not write removes nothing.
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    (foreign / "MANIFEST.json").write_text('{"schema": "someone.else.v1", "files": {"content.jsonl": {}}}\n')
+    (foreign / "content.jsonl").write_text("theirs\n")
+    before = _tree(foreign)
+    with pytest.raises(er.ExportError, match="not a manifest this exporter wrote"):
+        export(tmp_path, name="foreign", force=True)
+    assert _tree(foreign) == before
+
+    # A previous manifest cannot point the cleanup outside the bundle.
+    victim = tmp_path / "victim.txt"
+    victim.write_text("outside")
+    escape, _ = export(tmp_path, name="escape")
+    manifest = json.loads((escape / "MANIFEST.json").read_text())
+    manifest["files"]["../victim.txt"] = {"sha256": "0" * 64, "bytes": 7, "lines": 0}
+    (escape / "MANIFEST.json").write_text(json.dumps(manifest))
+    before = _tree(escape)
+    with pytest.raises(er.ExportError, match="lists a path this exporter does not write"):
+        export(tmp_path, name="escape", force=True)
+    assert victim.read_text() == "outside" and _tree(escape) == before
+
+
+def test_verify_requires_one_content_entry_for_every_hashed_record(tmp_path):
+    out, manifest = export(tmp_path)
+    assert manifest["scope"]["content_written"] is True
+    hashed = [r["record_id"] for r in chain_records(out) if r["action_detail"].get("unitares_content_sha256")]
+    lines = (out / "content.jsonl").read_bytes().splitlines(keepends=True)
+    assert len(lines) == len(hashed) > 1
+    dropped = json.loads(lines[0])["record_id"]
+
+    def errors_with(body):
+        (out / "content.jsonl").write_bytes(body)
+        reseal_manifest(out)
+        return [(e["file"], e["record_id"], e["message"]) for e in er.verify_bundle(out).errors]
+
+    missing = f"no entry for a record in aat/{AGENT}.jsonl that carries unitares_content_sha256"
+    assert errors_with(b"".join(lines[1:])) == [("content.jsonl", dropped, missing)]
+    assert errors_with(b"") == [("content.jsonl", rid, missing) for rid in hashed]
+    assert errors_with(b"".join(lines) + lines[0]) == [
+        ("content.jsonl", dropped, "record_id appears more than once"),
+    ]
+    # The manifest must not drop the sidecar while saying content was written.
+    (out / "content.jsonl").unlink()
+    manifest = json.loads((out / "MANIFEST.json").read_text())
+    del manifest["files"]["content.jsonl"]
+    (out / "MANIFEST.json").write_text(json.dumps(manifest))
+    assert [(e["file"], e["message"]) for e in er.verify_bundle(out).errors] == [
+        ("content.jsonl", "MANIFEST.json says content was written (scope.content_written) but lists no content.jsonl"),
+    ]
+    # --no-content bundles still verify: the hashes stay and no sidecar is expected.
+    no_content, _ = export(tmp_path, name="none", scope=er.Scope([AGENT], None, None, content=False))
+    assert er.verify_bundle(no_content).errors == []
+
+
+def _rewrite_evaluations(out, edit):
+    """Apply edit to every OTLP attribute list in both files, then reseal MANIFEST.json."""
+    def walk(node):
+        if isinstance(node, dict):
+            if isinstance(node.get("attributes"), list):
+                node["attributes"] = edit(node["attributes"])
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    for rel in ("otel/traces.jsonl", "otel/logs.jsonl"):
+        path = out / rel
+        bodies = [json.loads(line) for line in path.read_text().splitlines()]
+        for body in bodies:
+            walk(body)
+        path.write_bytes(b"".join(er.jcs(body) + b"\n" for body in bodies))
+    reseal_manifest(out)
+
+
+def _set_score(label, value):
+    def edit(items):
+        found = {a["key"]: a["value"] for a in items}
+        if found.get("gen_ai.evaluation.score.label") != {"stringValue": label}:
+            return items
+        items = [a for a in items if a["key"] != "gen_ai.evaluation.score.value"]
+        if value is not None:
+            items.append({"key": "gen_ai.evaluation.score.value", "value": {"doubleValue": value}})
+        return items
+    return edit
+
+
+def test_verify_compares_evaluation_scores_with_the_record(tmp_path):
+    differs = "evaluation score.value differs from the record's score"
+
+    def messages(out):
+        return [e["message"] for e in er.verify_bundle(out).errors]
+
+    # test_passed carries score 1.0 in its record; a log record and a root span
+    # event each repeat it.
+    for name, value in (("changed", 0.0), ("dropped", None)):
+        out, _ = export(tmp_path, name=name)
+        _rewrite_evaluations(out, _set_score("test_passed", value))
+        found = messages(out)
+        assert len(found) == 2 and all(differs in m for m in found), found
+
+    # A record with no score: the exporter writes no score.value, and one added
+    # later is caught.
+    rows = [(kind, dict(row, outcome_score=None) if row.get("outcome_type") == "test_passed" else row)
+            for kind, row in ROWS]
+    out, _ = export(tmp_path, name="unscored", source=FixtureSource(rows={AGENT: rows}))
+    assert messages(out) == []
+    assert not [l for l in log_records(out) if attrs(l).get("gen_ai.evaluation.score.label") == "test_passed"
+                and "gen_ai.evaluation.score.value" in attrs(l)]
+    _rewrite_evaluations(out, _set_score("test_passed", 0.5))
+    found = messages(out)
+    assert len(found) == 2 and all(differs in m for m in found), found
+
+    # A review evaluation has no score in its record either.
+    out, _ = export(tmp_path, name="review")
+    _rewrite_evaluations(out, _set_score("resume", 1.0))
+    found = messages(out)
+    assert len(found) == 2 and all("a review evaluation carries a score.value" in m for m in found), found
+
+
 # --- live: governance_test ----------------------------------------------------------------
 
 
