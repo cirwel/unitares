@@ -104,7 +104,7 @@ an ordinary check-in write. See `identity.md`, *Operational contract* and
 | `surface (tool)` | What actions are available to the agent right now? | `harness-substrate-plurality.md` — "Tool surface \| What actions are available?" |
 
 Note the **near-collision with a third usage**: "single-writer surface" in
-`CLAUDE.md`/`AGENTS.md` ("Before Starting Work on a Single-Writer Surface") is
+[`github-workflow-conventions.md`](../operations/github-workflow-conventions.md#single-writer-surfaces) is
 `surface (lease)` applied to source control — the same sense, just not yet
 mediated by the lease plane. That continuity is intentional; it's why the lease
 plane's first surface class is `repo_path`.
