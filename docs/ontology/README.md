@@ -69,7 +69,7 @@ Every current document in this folder has one entry below. Dated notes that curr
 - [`openshell-federation-fit-2026-10.md`](openshell-federation-fit-2026-10.md) — NVIDIA OpenShell read in full history: the enforcement-versus-record layer split, and four candidate opt-in federation seams (gateway `post_commit`, OCSF ingest, in-sandbox MCP, subagent lineage)
 
 **Dated records kept in place**:
-- [`glossary-drift-audit-2026-11-01.md`](glossary-drift-audit-2026-11-01.md) — latest semantic sweep of [`glossary.md`](glossary.md) (policy actuation, identity, evidence boundaries, and core vocabulary); published on the public site by `scripts/dev/build_public_site.py`
+- [`glossary-drift-audit-2026-12-09.md`](glossary-drift-audit-2026-12-09.md) — latest semantic sweep of [`glossary.md`](glossary.md) (trajectory lineage gating, the three senses of "receipt", plain check-in reply labels, and the effect veto under `observe`); published on the public site by `scripts/dev/build_public_site.py`
 
 ## Archived
 
