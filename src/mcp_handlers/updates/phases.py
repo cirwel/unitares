@@ -1097,13 +1097,13 @@ async def prepare_unlocked_inputs(ctx: UpdateContext) -> None:
 
 
 
-async def execute_locked_update(ctx: UpdateContext) -> Optional[Sequence[TextContent]]:
-    """Ensure agent exists, run agent-state mutations, call ODE update.
+async def _ensure_registered_agent(ctx: UpdateContext) -> Optional[Sequence[TextContent]]:
+    """Resolve the agent's metadata and stored credential under the agent lock.
 
-    Must be called inside the agent lock context manager.
-    Caller must have already invoked prepare_unlocked_inputs(ctx) so
-    ctx.agent_state and ctx.policy_warnings are populated.
-    Returns an early-exit error response, or None to continue.
+    Shared by the assessed and the no-assessor check-in. Under strict identity
+    an unregistered agent is refused here; otherwise it is created. Returns an
+    early-exit response, or None to continue with ``ctx.meta`` and
+    ``ctx.api_key`` set.
     """
     mcp_server = ctx.mcp_server
 
@@ -1213,32 +1213,17 @@ async def execute_locked_update(ctx: UpdateContext) -> Optional[Sequence[TextCon
         except Exception:
             ctx.meta = mcp_server.agent_metadata.get(ctx.agent_id)
             ctx.api_key = ctx.meta.api_key if ctx.meta else None
+    return None
 
-    # Capture previous void state for CIRS
-    ctx.previous_void_active = False
-    try:
-        monitor = mcp_server.monitors.get(ctx.agent_id)
-        if monitor and hasattr(monitor.state, 'void_active'):
-            ctx.previous_void_active = bool(monitor.state.void_active)
-    except Exception:
-        pass
 
-    # Preload agent baseline from PostgreSQL (if not already cached in-memory)
-    try:
-        from governance_core import get_baseline_or_none, set_agent_baseline, AgentBaseline
-        if get_baseline_or_none(ctx.agent_id) is None:
-            from src.db import get_db
-            db = get_db()
-            baseline_data = await db.load_agent_baseline(ctx.agent_id)
-            if baseline_data:
-                set_agent_baseline(ctx.agent_id, AgentBaseline.from_dict(baseline_data))
-                logger.debug(f"Loaded baseline from PostgreSQL for {ctx.agent_id[:12]}...")
-    except Exception as e:
-        logger.debug(f"Baseline preload skipped: {e}")
+async def _update_thread_identity(ctx: UpdateContext) -> None:
+    """Track the thread/session node for this check-in and persist a change.
 
-    # Track Thread Identity across sessions. See `_track_thread_identity` for
-    # the #424 fix: no random-UUID mint mid-update; hydrate from PG, then fall
-    # back to deterministic derivation from session_key (matches onboard).
+    Shared by the assessed and the no-assessor check-in. See
+    ``_track_thread_identity`` for the #424 fix: no random-UUID mint
+    mid-update; hydrate from PG, then fall back to deterministic derivation
+    from session_key (matches onboard).
+    """
     session_changed = await _track_thread_identity(ctx)
 
     if session_changed:
@@ -1271,6 +1256,100 @@ async def execute_locked_update(ctx: UpdateContext) -> Optional[Sequence[TextCon
             pass
         except Exception as e:
             logger.debug(f"Could not schedule thread identity persist: {e}")
+
+
+async def execute_locked_checkpoint_only(ctx: UpdateContext) -> Optional[Sequence[TextContent]]:
+    """Admit and record a check-in when the server runs no assessor.
+
+    Must be called inside the agent lock. Runs the same agent resolution,
+    thread tracking and authenticated admission (ownership, deployment
+    posture, archive gate, loop detection) as the assessed path, then
+    commits the neutral checkpoint, its sequence and its outbox event in one
+    transaction. It claims no assessment and creates, reads and saves no
+    EISV monitor, baseline or state row. When the caller states a confidence,
+    it mints a process-local prediction id linked to the checkpoint, so
+    record_result can bind an outcome to this check-in.
+    """
+    early_exit = await _ensure_registered_agent(ctx)
+    if early_exit:
+        return early_exit
+    await _update_thread_identity(ctx)
+
+    from src.agent_loop_detection import validate_update_admission_async
+    from src.checkin_assessor import require_observe_posture
+    from src.services.checkpoint_service import accept_checkpoint_only
+
+    admission = await validate_update_admission_async(
+        ctx.agent_id, ctx.api_key, session_bound=True,
+    )
+    require_observe_posture(admission.posture)
+    await accept_checkpoint_only(ctx)
+
+    if ctx.recent_tool_results:
+        # The assessed path scores these as Phase-5 evidence (when enabled);
+        # say plainly that nothing here did.
+        warning = (
+            f"recent_tool_results ({len(ctx.recent_tool_results)} item(s)) was not "
+            "scored or recorded as outcomes: this server runs without a check-in "
+            "assessor. Use record_result to record an outcome."
+        )
+        if warning not in ctx.warnings:
+            ctx.warnings.append(warning)
+
+    if ctx.confidence is not None:
+        try:
+            from src.monitor_prediction import register_agent_prediction
+
+            ctx.checkpoint_prediction_id = register_agent_prediction(
+                ctx.agent_id,
+                float(ctx.confidence),
+                checkpoint_id=ctx.checkpoint_receipt.checkpoint_id,
+            )
+        except Exception as exc:
+            # The checkpoint is committed; an outcome can still be recorded
+            # unbound.
+            logger.debug("Checkpoint prediction id mint skipped: %s", exc)
+    return None
+
+
+async def execute_locked_update(ctx: UpdateContext) -> Optional[Sequence[TextContent]]:
+    """Ensure agent exists, run agent-state mutations, call ODE update.
+
+    Must be called inside the agent lock context manager.
+    Caller must have already invoked prepare_unlocked_inputs(ctx) so
+    ctx.agent_state and ctx.policy_warnings are populated.
+    Returns an early-exit error response, or None to continue.
+    """
+    mcp_server = ctx.mcp_server
+
+    early_exit = await _ensure_registered_agent(ctx)
+    if early_exit:
+        return early_exit
+
+    # Capture previous void state for CIRS
+    ctx.previous_void_active = False
+    try:
+        monitor = mcp_server.monitors.get(ctx.agent_id)
+        if monitor and hasattr(monitor.state, 'void_active'):
+            ctx.previous_void_active = bool(monitor.state.void_active)
+    except Exception:
+        pass
+
+    # Preload agent baseline from PostgreSQL (if not already cached in-memory)
+    try:
+        from governance_core import get_baseline_or_none, set_agent_baseline, AgentBaseline
+        if get_baseline_or_none(ctx.agent_id) is None:
+            from src.db import get_db
+            db = get_db()
+            baseline_data = await db.load_agent_baseline(ctx.agent_id)
+            if baseline_data:
+                set_agent_baseline(ctx.agent_id, AgentBaseline.from_dict(baseline_data))
+                logger.debug(f"Loaded baseline from PostgreSQL for {ctx.agent_id[:12]}...")
+    except Exception as e:
+        logger.debug(f"Baseline preload skipped: {e}")
+
+    # Track Thread Identity across sessions (shared with the no-assessor path).
+    await _update_thread_identity(ctx)
 
     # Per-agent anomaly detection: add entropy if current signals deviate from baseline
     try:

@@ -340,7 +340,8 @@ INTERFACE_CONTRACT_SCHEMA = "unitares.interface-contract.v1"
 # 2.11.0 (2026-12-02): Default progressive MCP descriptions, parameter briefs, check_working_state minimal, record_result default, and sync_state receipt replies (plain operational edge labels, receipt sub_action mapping cirs_block/coherence_pause->stability_pause, void_pause->imbalance_pause, basin_pause->state_pause, and fixed-text receipt reason rewrites) use plain operational vocabulary; estimator diagnostics remain on standard/full tiers and describe_tool(lite=false).
 # 3.0.0 (2026-12-04): sync_state returns the receipt (schema sync_state.receipt.v1) when no response_mode, agent verbosity preference or server-wide override chooses a shape; response_mode='compact' keeps the previous digest envelope and process_agent_update is unchanged.
 # 3.1.0 (2026-12-06): On /mcp/, a response names the arguments its tool's schema does not have under unknown_parameters, with a suggestion for a near-miss name; the dropped arguments still never reach the handler.
-INTERFACE_CONTRACT_VERSION = "3.1.0"
+# 3.2.0 (2026-12-09): Operators may run check-ins with no assessor (UNITARES_CHECKIN_ASSESSOR=none, which only the opt-in core Compose profile sets): sync_state returns the checkpoint receipt with assessor none and no verdict, risk or policy action, check_working_state reports identity and the latest checkpoint, and assessor-only tools answer ASSESSOR_DISABLED; the default eisv assessor and every existing reply are unchanged.
+INTERFACE_CONTRACT_VERSION = "3.2.0"
 LIFECYCLE_ENVELOPE_SCHEMA = "unitares.lifecycle-envelope.v1"
 SUPPORTED_MCP_SPECIFIER = ">=1.26.0,<3.0.0"
 FEDERATION_LIFECYCLE_CAPABILITIES = (

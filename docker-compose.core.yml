@@ -1,5 +1,6 @@
-# Core profile: the server and PostgreSQL only. Opt-in; the default stack is
-# docker-compose.yml alone.
+# Core profile: the server and PostgreSQL only, with no check-in assessor.
+# Opt-in; the default stack is docker-compose.yml alone, and it keeps the EISV
+# assessor on.
 #
 #   docker compose -f docker-compose.yml -f docker-compose.core.yml up -d --wait
 #
@@ -8,8 +9,9 @@
 #
 #   COMPOSE_FILE=docker-compose.yml:docker-compose.core.yml
 #
-# Redis and the lease plane do not start. What that costs, measured by the
-# Minimal Core Matrix workflow (it runs this file on every change to it):
+# Redis and the lease plane do not start, and check-ins are recorded without
+# an assessment. What that costs, measured by the Minimal Core Matrix workflow
+# (it runs this file on every change to it):
 #
 # - Without Redis, sessions bound by a keyed client_session_id resolve from
 #   PostgreSQL and survive a restart. Non-keyed session keys (X-Session-ID,
@@ -18,8 +20,19 @@
 #   fallback and do not work at all, so clients must pass client_session_id.
 #   Use the default stack for a long-running deployment.
 # - Without the lease plane there are no surface leases or agent messages:
-#   coordination calls that need it fail. Check-ins, identity resumption, the
-#   knowledge graph and dialectic requests work.
+#   coordination calls that need it fail. Dialectic requests use the
+#   PostgreSQL writer, because the lease plane that verifies the BEAM writer's
+#   identity is not running.
+# - With no assessor (UNITARES_CHECKIN_ASSESSOR=none), a check-in records its
+#   checkpoint and returns a receipt with no verdict, risk or policy action;
+#   no EISV state is computed or stored, and EISV-only tools say the assessor
+#   is off. Identity, findings, review, outcomes and export work. Prediction
+#   ids are kept in process memory, so one minted before a restart no longer
+#   binds an outcome after it.
+#
+# Residents, orchestrated review, governed spawn, the GitHub observer, the
+# Discord bridge, dashboard extensions and route packs are off by default in
+# docker-compose.yml as well; nothing here turns them on.
 services:
   redis:
     profiles: ["off"]
@@ -29,5 +42,14 @@ services:
     environment:
       REDIS_ENABLED: "0"
       LEASE_PLANE_BEARER_TOKEN: ""
+      # The default stack resolves dialectic writes on BEAM and enforces the
+      # lease plane's identity binding on them. With no lease plane that
+      # enforcement refuses every request (identity_verification_unavailable),
+      # so this profile writes dialectic sessions directly to PostgreSQL.
+      UNITARES_DIALECTIC_BEAM_RESOLUTION: "0"
+      UNITARES_LEASE_IDENTITY_BINDING: "off"
+      # No assessor needs UNITARES_POLICY_ACTUATION=observe, the default
+      # stack's value; the server refuses to start under enforce.
+      UNITARES_CHECKIN_ASSESSOR: "none"
     depends_on: !override
       postgres-age: {condition: service_healthy}

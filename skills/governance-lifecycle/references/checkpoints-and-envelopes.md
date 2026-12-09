@@ -108,6 +108,9 @@ New servers return `checkpoint` when neutral acceptance is known:
   returned (not atomic durability of every effect); `failed` may have partial
   effects; a crash can leave `started` ambiguous. Keyed retries never restart
   these deliveries, including ones that never started.
+- On a server with no assessor (`assessor: "none"`, the opt-in core profile)
+  the status is `not_requested`, or `not_repeated` on a keyed replay, and no
+  `state_persistence` receipt follows: no assessment row is written.
 
 On completed check-ins that reach the state writer, `state_persistence`
 describes the assessment-row acknowledgement:

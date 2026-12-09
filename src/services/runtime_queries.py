@@ -342,9 +342,94 @@ async def _read_observation_summary(agent_id: str, monitor: Any) -> dict:
     return result
 
 
+async def _latest_checkpoint(agent_id: str) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """The agent's newest neutral checkpoint, read from the record, or an error name."""
+    from src.db import get_db
+
+    try:
+        db = get_db()
+        identity = await db.get_identity(agent_id)
+        if identity is None:
+            return None, None
+        rows = await db.list_identity_checkpoints(identity.identity_id, limit=1)
+    except Exception as exc:  # noqa: BLE001 - reported in the read
+        return None, type(exc).__name__
+    if not rows:
+        return None, None
+    row = rows[0]
+    recorded_at = row.get("recorded_at")
+    if isinstance(recorded_at, datetime):
+        recorded_at = recorded_at.astimezone(timezone.utc).isoformat()
+    return {
+        "checkpoint_id": row.get("checkpoint_id"),
+        # seq is the per-identity order: the count of accepted checkpoints.
+        "seq": row.get("seq"),
+        "recorded_at": recorded_at,
+    }, None
+
+
+async def _no_assessor_metrics_data(agent_id: str, server) -> Dict[str, Any]:
+    """check_working_state on a server with no assessor (UNITARES_CHECKIN_ASSESSOR=none).
+
+    Identity, lifecycle and the latest checkpoint, read from the record. No
+    monitor is created or hydrated, and no E/I/S/V, coherence, risk, verdict
+    or margin is reported, because none is computed here.
+    """
+    meta = server.agent_metadata.get(agent_id)
+    public_agent_id, unique_handle, display_name = _resolve_agent_identity_view(
+        agent_id, meta
+    )
+    from src.mcp_handlers.support.pause_ttl import describe_write_gate
+
+    data: Dict[str, Any] = {
+        "agent_id": public_agent_id,
+        "agent_uuid": agent_id,
+        "structured_agent_id": public_agent_id,
+        "assessor": "none",
+    }
+    if unique_handle != public_agent_id:
+        data["public_handle"] = unique_handle
+    if display_name:
+        data["display_name"] = display_name
+    if meta is not None:
+        if getattr(meta, "status", None):
+            data["status"] = meta.status
+        if getattr(meta, "purpose", None):
+            data["purpose"] = meta.purpose
+    data["write_gate"] = describe_write_gate(meta)
+    last_checkpoint, read_error = await _latest_checkpoint(agent_id)
+    data["last_checkpoint"] = last_checkpoint
+    if read_error:
+        data["last_checkpoint_error"] = read_error
+    try:
+        from src.mcp_handlers.context import get_session_resolution_source
+        data["session_continuity"] = {
+            "resolution_source": get_session_resolution_source(),
+        }
+    except Exception:
+        pass
+    data["summary"] = (
+        "This server runs without a check-in assessor, so there is no state "
+        "estimate, risk or verdict to report. "
+        + (
+            f"Latest checkpoint: seq {last_checkpoint['seq']} at {last_checkpoint['recorded_at']}."
+            if last_checkpoint else "No checkpoint has been recorded yet."
+        )
+    )
+    data["next_action"] = (
+        "Record work with sync_state and outcomes with record_result; "
+        "write_gate says whether a lifecycle hold applies."
+    )
+    return data
+
+
 async def get_governance_metrics_data(agent_id: str, arguments: Dict[str, Any], server=None) -> Dict[str, Any]:
     """Build plain governance metrics data for an agent."""
     server = server or mcp_server
+    from src.checkin_assessor import assessor_enabled
+
+    if not assessor_enabled():
+        return await _no_assessor_metrics_data(agent_id, server)
     from src.mcp_handlers.support.param_normalization import resolve_metrics_verbosity
 
     verbosity = resolve_metrics_verbosity(arguments)

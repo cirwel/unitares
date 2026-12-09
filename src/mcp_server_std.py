@@ -741,6 +741,14 @@ async def main():
                 "UNITARES_ALLOW_NO_CONTINUITY_SECRET allows. Continuity tokens and effect "
                 "grants are disabled, and session ids are derivable from agent UUIDs.", exc,
             )
+        # Local handlers run check-ins here too, so the same assessor
+        # configuration the HTTP server refuses is refused here.
+        from src.checkin_assessor import assessor_startup_refusal
+
+        _assessor_refusal = assessor_startup_refusal()
+        if _assessor_refusal:
+            logger.error(_assessor_refusal)
+            raise SystemExit(1)
     if not _proxied:
         continuity_status = await probe_identity_continuity_status()
         continuity_message = format_identity_continuity_startup_message(continuity_status)

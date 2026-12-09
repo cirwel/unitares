@@ -406,3 +406,71 @@ historical review record remain unchanged. Tests must preserve object identity,
 input key presence, admission/capture/invocation order, failure and cancellation
 behavior, policy effects and existing workflow receipts; they do not establish
 production timing equivalence or complete instrument preservation.
+
+## Zero-assessor check-ins on the core profile (2026-12-09)
+
+Authorized by the boundary plan's
+[section 13.2](../proposals/active/eisv-core-boundary-v0.md#132-bounded-operator-direction-zero-assessor-check-ins-on-the-core-profile-2026-12-09).
+`UNITARES_CHECKIN_ASSESSOR` (`src/checkin_assessor.py`) is read from the server
+environment once per check-in; no request field selects it. Unset or blank is
+`eisv`, and the path above is unchanged. The only other value is `none`. The
+HTTP and stdio servers refuse to start with any other value, or with `none`
+under `UNITARES_POLICY_ACTUATION=enforce`; a check-in that still meets either
+returns `CHECKIN_ASSESSOR_CONFIG_ERROR` before acceptance. The opt-in core
+Compose profile sets `none`; nothing else does.
+
+With `none` the workflow runs identity resolution, onboarding/resume and input
+normalization as before, takes the same agent lock, resolves the agent and its
+thread node, and runs the same authenticated admission (ownership, posture,
+archive gate, loop detection). It then commits the checkpoint, its per-identity
+sequence and its outbox event in the one acceptance transaction and claims no
+assessment delivery; zero assessors is a valid outbox state. Replay, conflict,
+refusal and unconfirmed acceptance stop exactly as on the assessed path.
+
+It never prepares or runs an assessment: no behavioral-sensor reads, baseline
+preload, monitor creation or save, `core.agent_state` row, grounding, CIRS or
+drift effects, trajectory updates, automatic outcomes, enrichments or response
+formatter. Admission accounting that the assessed path does after assessment
+(`total_updates`, recent update history) is not advanced, so readers keyed on
+that count treat these agents as not yet checked in: loop detection still
+runs but has no recent history to judge, the `dashboard` tool lists only
+agents with assessed updates, the manual archive sweeps leave them alone, and
+`self_recovery(action='quick')` checks only the void flag, as it does for any
+uninitialized agent. When the caller
+states a confidence, a prediction id linked to the checkpoint is minted in the
+monitor-free registry, so `record_result` can bind an outcome to the check-in;
+that registry is process-local, as above.
+
+A fresh acceptance replies `success`, `assessor: "none"`, the checkpoint
+receipt with `assessment: {"assessor": "none", "status": "not_requested",
+"automatic_replay": false}`, a fixed message, the prediction id when one was
+minted, and `warnings` when the confidence was dampened for weak identity or
+`recent_tool_results` were sent (they are not scored or recorded; an outcome
+goes through `record_result`). A keyed replay returns the original receipt with status
+`not_repeated`; that describes this delivery, not how the checkpoint was first
+handled. A failure after acceptance returns `CHECKPOINT_FOLLOWUP_FAILED` with
+the receipt, never an assessment failure. No reply carries a verdict, risk,
+margin, E/I/S/V, coherence or policy action.
+
+Readers follow the same setting. `check_working_state` and
+`get_governance_metrics` return identity, lifecycle, the write gate and the
+latest checkpoint from the record, with no monitor. `export` writes the
+complete package without an estimator history; its history-only form and the
+tools that only read or change estimator state (`simulate_update`,
+`get_thresholds`, `set_thresholds`, `config`, `cirs_protocol`,
+`get_trajectory_status`, `verify_trajectory_identity`, `outcome_correlation`,
+`calibration`, and `observe` with `agent`, `compare` or `similar`) answer
+`ASSESSOR_DISABLED`. `observe` with `anomalies` or `aggregate` stays
+available: it skips agents with no assessed update or reads stored state
+rows, so it reports nothing rather than seed values. `record_result` attaches no EISV
+snapshot and creates no monitor. The background tasks that grade or act on
+assessor state (`auto_calibration` with its ground-truth collector,
+`class_promotion_sweeper`, `r2_lineage_eval_sweeper`, `stuck_agent_recovery`)
+do not start; the lineage sweeper would otherwise expire every declared lineage
+for lack of EISV trajectories. `calibration_delivery` keeps draining
+outcome-to-calibration work, which reads no estimator state.
+
+Remaining limits: switching a deployment between `eisv` and `none` is not a
+migration path, and historical EISV rows are not reinterpreted. Prediction ids
+do not survive a restart. Nothing here changes the estimator, its era registry
+or the registered cutoff.

@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.1.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.2.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1563,3 +1563,15 @@ On `/mcp/`, a response names the arguments its tool's schema does not have.
 - **Compatibility:** additive. A call that sends only declared arguments gets an unchanged response. The notice is added after the response envelope, so an envelope's `_response_size` receipt does not count it.
 - **Schema digests:** no input schema changes, so no `input_schema_sha256` and not `surface_sha256` moves; the version records the output change.
 - **Client action:** none required. A client may treat a non-empty `unknown_parameters.names` as a sign that part of what it sent was not read.
+
+## 3.2.0 (2026-12-09)
+
+Operators may run check-ins with no assessor (UNITARES_CHECKIN_ASSESSOR=none, which only the opt-in core Compose profile sets): sync_state returns the checkpoint receipt with assessor none and no verdict, risk or policy action, check_working_state reports identity and the latest checkpoint, and assessor-only tools answer ASSESSOR_DISABLED; the default eisv assessor and every existing reply are unchanged.
+
+- **Who sees it:** only a server whose operator sets `UNITARES_CHECKIN_ASSESSOR=none` in its environment. The opt-in core Compose profile (`docker-compose.core.yml`) is the one shipped configuration that does; unset or `eisv` keeps every reply in this contract unchanged. No request field or agent preference selects it. The server refuses to start with any other value, or with `none` under `UNITARES_POLICY_ACTUATION=enforce`.
+- **New output, check-ins:** `sync_state` and `process_agent_update` return `success`, `assessor: "none"`, the checkpoint receipt, `prediction_id` when the call stated a confidence, and `warnings` when its confidence was dampened or its `recent_tool_results` were not recorded. The receipt's `assessment` reads `{"assessor": "none", "status": "not_requested", "automatic_replay": false}` on a fresh acceptance and `status: "not_repeated"` on a keyed replay. No `action`, `sub_action`, `verdict`, `risk_score`, `margin`, E/I/S/V, coherence or policy fields appear in any response mode. A failure after acceptance returns `CHECKPOINT_FOLLOWUP_FAILED` with the receipt; a configuration problem met at check-in time returns `CHECKIN_ASSESSOR_CONFIG_ERROR` before anything is recorded.
+- **New output, reads:** `check_working_state` and `get_governance_metrics` return identity, `status`, `write_gate`, `assessor: "none"` and `last_checkpoint` (`checkpoint_id`, `seq`, `recorded_at`, or null before the first check-in) instead of a state estimate. `export(action='file', complete_package=true)` carries `assessor: "none"` and an empty `history` layer; `record_result` attaches no EISV snapshot.
+- **New refusal:** `simulate_update`, `get_thresholds`, `set_thresholds`, `config`, `cirs_protocol`, `get_trajectory_status`, `verify_trajectory_identity`, `outcome_correlation`, `calibration`, `observe(action='agent'|'compare'|'similar')`, `export(action='history')` and the history-only file export answer `error_code: "ASSESSOR_DISABLED"` (`error_category: "state_error"`) on such a server, including through `use_tool`.
+- **Compatibility:** additive for clients of the default server, whose replies do not change. A client that may meet a no-assessor server branches on `assessor == "none"` (or a missing `action`) rather than reading a missing action as `proceed`.
+- **Schema digests:** no input schema or description changes, so no `input_schema_sha256` and not `surface_sha256` moves; the version records the output change. The MCP `instructions` sentence about `sync_state` also says when no assessor runs; it is outside the digests.
+- **Client action:** none for the default server. Clients of a core-profile server read success from `success` and the checkpoint receipt.

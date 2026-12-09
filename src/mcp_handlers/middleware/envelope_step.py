@@ -1109,6 +1109,25 @@ def build_experience_envelope(
     )
     if canonical_name == "process_agent_update" and _checkpoint_receipt_only(source_payload, checkpoint):
         return _checkpoint_only_envelope(friendly_name, source_payload, checkpoint, arguments)
+    if canonical_name == "get_governance_metrics" and source_payload.get("assessor") == "none":
+        # A server with no assessor reads identity, lifecycle and the latest
+        # checkpoint. Nothing below may derive a state, risk or verdict.
+        envelope.update(_lift(
+            source_payload,
+            "agent_id", "agent_uuid", "public_handle", "display_name", "status",
+            "purpose", "assessor", "last_checkpoint", "last_checkpoint_error",
+            "summary", "next_action",
+        ))
+        write_gate = source_payload.get("write_gate")
+        if isinstance(write_gate, dict) and "writes_held" in write_gate:
+            envelope["action_summary"] = _lift(
+                write_gate, "paused", "writes_held", "expiry_eligible",
+                "held", "expires_at", "note",
+            )
+        assurance = _metrics_identity_assurance(source_payload, binding_assurance)
+        if assurance:
+            envelope["identity_assurance"] = assurance
+        return envelope
     # Resolve the tactical prediction id ONCE, canonical-source first.
     # _harvest_payload treats a nested raw_governance as the canonical payload,
     # so preferring the outer copy could hand back a stale id when a caller

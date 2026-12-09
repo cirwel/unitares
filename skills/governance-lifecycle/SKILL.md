@@ -62,12 +62,12 @@ source_files:
 
 # Agent Lifecycle
 
-**Last Updated:** 2026-12-02
+**Last Updated:** 2026-12-09
 
 ## Don't Panic: six rules
 
 Mostly Harmless Guide to the normal agent path, verified against interface
-contract `3.1.0` on 2026-12-06.
+contract `3.2.0` on 2026-12-09.
 
 1. **Keep process identity honest.** Call `start_session(force_new=true)` once
    per process; reuse its `client_session_id` only within that process. Restarts
@@ -189,6 +189,11 @@ sync_state(
 - **Identity refusals** return `refused: true`, `status`, `next_step`,
   `safe_options`, `do_not` with `success: true` — branch on `refused`/`status`,
   not `success is False`, and do not repeat the call.
+- **No assessor**: a server whose operator runs it without a check-in
+  assessor (the opt-in core profile) returns `assessor: "none"` and the
+  checkpoint receipt, with no action, verdict or risk. There is nothing to
+  branch on beyond `success` and `refused`; `check_working_state` reports the
+  latest checkpoint instead of a state.
 
 ### Epistemic classes (`epistemic_class`)
 
