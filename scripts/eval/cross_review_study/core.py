@@ -22,9 +22,42 @@ from scripts.eval.cross_review_study import templates
 # ---------------------------------------------------------------------------
 
 PROTOCOL_RELPATH = "docs/proposals/registered/cross-vendor-review-study-v0.md"
+#: Section 1: the registration commit and the exact SHA-256 of the file it introduced.
+#: Amendments never move the registration (registered-protocol index row).
 REGISTRATION_COMMIT = "663a1c5a553ccd9f0da1f667b934d052b918e816"
-PROTOCOL_SHA256 = "0d3e65af11e874b42f6ab2990fb46e241df8f73563a5fe36f744569d6055ad4f"
+REGISTRATION_PROTOCOL_SHA256 = "0d3e65af11e874b42f6ab2990fb46e241df8f73563a5fe36f744569d6055ad4f"
 REPO_SLUG = "cirwel/unitares"
+
+#: Section 1: "Record amendments with UTC time, author, reason, approval, and commit. An
+#: amendment after enrollment applies only to a new cohort." Section 13 logs each one, and
+#: "The amendment commit supplies its ID and UTC time" (the UTC time is read from that
+#: commit at enrollment). ``protocol_sha256`` is the file the amendment commit leaves;
+#: ``author``, ``reason``, ``approval`` and ``changed`` are verbatim from the log entry.
+#: The last entry is the text in force for a cohort enrolled by this runner.
+AMENDMENTS = (
+    {
+        "amendment": 1,
+        "commit": "9b3322ce59c2bcb37f8a4f76a755c142c12ae2a1",
+        "protocol_sha256": "71fee387af14a8bc04cd47d66db00fbc407c893174af3d29ab18b265221dadbe",
+        "author": "OpenAI (Codex, gpt-6.2-astra), checked by Google before commit",
+        "reason": ("resolve twelve points the registered text left undecided, found when the runner "
+                   "was built; no canary, key call, enrollment or scored call had occurred"),
+        "approval": ("the operator approved the Section 1 reserved block on 2026-12-09 (shared-memory "
+                     "record `2026-12-09T09:07:05.553702+00:00`), before this amendment. Google "
+                     "(Antigravity, `gemini-4-neon-high`) checked every edit before commit, returned "
+                     "COMMIT, and assessed the four edits that touch reserved rules (span resolution, "
+                     "unknown capacity, served-model comparison, key-phase closure) as clarifications "
+                     "of those approved rules, not changes, so no further reserved approval was "
+                     "sought."),
+        "changed": ("Changed: card screening, blame joins, span resolution, SHA citations, unknown "
+                    "capacity, author fields, frame and SHA inventory membership, test tokens, "
+                    "description fallback, served-model comparison, key-phase closure, and vote "
+                    "release."),
+    },
+)
+#: The SHA-256 of the protocol text in force: the registration as amended by every entry
+#: of ``AMENDMENTS``. The checkout's protocol file must hold exactly these bytes.
+PROTOCOL_IN_FORCE_SHA256 = AMENDMENTS[-1]["protocol_sha256"] if AMENDMENTS else REGISTRATION_PROTOCOL_SHA256
 
 # ---------------------------------------------------------------------------
 # Section 3: arms, budgets and calendar

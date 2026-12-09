@@ -11,8 +11,9 @@ import re
 from dataclasses import dataclass, field
 from typing import Iterable, Sequence
 
+from scripts.dev.check_detection_record import _plain_lines as _pinned_plain_lines
 from scripts.dev.check_detection_record import detection_fields
-from scripts.eval.cross_review_study.core import FAMILIES, REPO_SLUG, SpecGap
+from scripts.eval.cross_review_study.core import FAMILIES, REPO_SLUG, SpecGap, ascii_strip
 
 # ---------------------------------------------------------------------------
 # Lines
@@ -27,6 +28,24 @@ def text_lines(text: str) -> list[str]:
     if parts[-1] == "":
         parts.pop()
     return parts
+
+
+def plain_lines(text: str | None) -> list[str]:
+    """The pinned detection parser's plain-line filter (``_plain_lines`` of
+    ``scripts/dev/check_detection_record.py``): lines outside fenced code and block quotes."""
+    return list(_pinned_plain_lines(text or ""))
+
+
+def _ascii_fold(text: str) -> str:
+    return "".join(ch.lower() if "A" <= ch <= "Z" else ch for ch in text)
+
+
+def field_value(line: str, name: str) -> str | None:
+    """Sections 4.5 and 4.6: a field begins in column zero with its name immediately
+    followed by a colon, the name matched with ASCII case folding. Returns the raw text
+    after the colon on that line, or None when ``line`` is not that field."""
+    head, colon, rest = line.partition(":")
+    return rest if colon and _ascii_fold(head) == name else None
 
 
 def message_body(message: str) -> str:
@@ -51,7 +70,7 @@ _ANY_HASH_NUMBER = re.compile(r"#([0-9]+)")
 _QUALIFIED = re.compile(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([0-9]+)")
 _PR_URL = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)(?![0-9])",
                      re.IGNORECASE)
-_HEX_RUN = re.compile(r"[0-9a-f]+")
+_HEX_RUN = re.compile(r"[0-9A-Fa-f]+")
 
 
 def is_fix_subject(subject: str) -> bool:
@@ -110,48 +129,18 @@ def local_citations(text: str, *, fix_pr: int, candidate_prs: set[int]) -> set[i
 
 
 def defect_in_values(text: str | None) -> list[str]:
-    """The pinned parser's reading: the last standalone ``Defect-in:`` value."""
-    if not text:
-        return []
-    value = detection_fields(text).get("defect-in")
-    return [value] if value else []
+    """Section 4.5: "take every column-zero Defect-in: line outside fenced code and block
+    quotes, using the pinned detection parser's plain-line filter and ASCII
+    case-insensitive field name." Returns each such line's value."""
+    return [value for line in plain_lines(text) for value in [field_value(line, "defect-in")]
+            if value is not None]
 
 
-_DEFECT_IN_EXACT = re.compile(r"^Defect-in:[ \t]*(.*?)[ \t]*$")
-_DEFECT_IN_FOLDED = re.compile(r"^Defect-in:[ \t]*(.*?)[ \t]*$", re.IGNORECASE)
-
-
-def defect_in_readings(text: str | None) -> dict[str, list[str]]:
-    """Section 4.5 accepts "a ``Defect-in:`` value" without saying which lines carry one.
-
-    The literal readings are the pinned parser's last standalone field (outside
-    fenced code and block quotes, key case folded), every column-zero
-    ``Defect-in:`` line, and every such line with the key case folded. The
-    caller refuses when they cite different introductions.
-    """
-    if not text:
-        return {"last_standalone": [], "every_line": [], "every_line_folded": []}
-    lines = text_lines(text)
-    return {
-        "last_standalone": defect_in_values(text),
-        "every_line": [m.group(1) for m in map(_DEFECT_IN_EXACT.match, lines) if m and m.group(1)],
-        "every_line_folded": [m.group(1) for m in map(_DEFECT_IN_FOLDED.match, lines)
-                              if m and m.group(1)],
-    }
-
-
-_HEX_RUN_FOLDED = re.compile(r"[0-9A-Fa-f]+")
-
-
-def hex_prefixes(value: str) -> list[str]:
-    """Lowercase hex runs of 7 to 40 digits inside a Defect-in value."""
-    return [run for run in _HEX_RUN.findall(value) if 7 <= len(run) <= 40]
-
-
-def hex_prefixes_folded(value: str) -> list[str]:
-    """Hex runs of 7 to 40 digits with ASCII case folded (the "hex digits" reading
-    that admits ``A-F``). The caller refuses when this reading cites differently."""
-    return [run.lower() for run in _HEX_RUN_FOLDED.findall(value) if 7 <= len(run) <= 40]
+def sha_runs(value: str) -> list[str]:
+    """Section 4.5: "enumerate maximal runs of [0-9A-Fa-f]+, keep whole runs of length 7
+    through 40, and lowercase them." A longer run is dropped whole: "Never test a subrange
+    of a run." """
+    return [run.lower() for run in _HEX_RUN.findall(value) if 7 <= len(run) <= 40]
 
 
 # ---------------------------------------------------------------------------
@@ -162,109 +151,39 @@ MODEL_PREFIXES = {"claude-": "anthropic", "gpt-": "openai", "gemini-": "google"}
 BRANCH_PREFIXES = (("claude/", "anthropic"), ("codex/", "openai"), ("codex-security/", "openai"),
                    ("gemini/", "google"), ("agy/", "google"))
 _SUBJECT_TAG = re.compile(r"\[model:([^\]]*)\]")
-_MODEL_LINE = re.compile(r"^model:(.*)$", re.IGNORECASE)
-_COAUTHOR_LINE = re.compile(r"^co-authored-by:(.*)$", re.IGNORECASE)
-_MODEL_ID = re.compile(r"(?<![a-z0-9])(claude|gpt|gemini)-[a-z0-9][a-z0-9.-]*", re.IGNORECASE)
-_VENDOR_WORDS = {
-    "claude": "anthropic", "anthropic": "anthropic",
-    "gpt": "openai", "openai": "openai", "codex": "openai", "chatgpt": "openai",
-    "gemini": "google", "google": "google", "antigravity": "google", "agy": "google",
-}
-_VENDOR_RE = re.compile(r"(?<![A-Za-z0-9])(" + "|".join(sorted(_VENDOR_WORDS, key=len, reverse=True))
-                        + r")(?![A-Za-z0-9])", re.IGNORECASE)
+#: Section 4.6: "In a Co-authored-by: value, count each model identifier matched by
+#: (?<![a-z0-9])(claude|gpt|gemini)-[a-z0-9][a-z0-9.-]* with ASCII case folding."
+COAUTHOR_MODEL_ID = re.compile(r"(?<![a-z0-9])(claude|gpt|gemini)-[a-z0-9][a-z0-9.-]*",
+                               re.ASCII | re.IGNORECASE)
 
 
 def model_family(value: str) -> str | None:
-    lowered = value.strip().lower()
+    """Case-insensitive model prefixes claude-, gpt- and gemini- (ASCII case folding)."""
+    folded = _ascii_fold(value)
     for prefix, family in MODEL_PREFIXES.items():
-        if lowered.startswith(prefix):
+        if folded.startswith(prefix):
             return family
     return None
 
 
-_MODEL_LINE_EXACT = re.compile(r"^Model:(.*)$")
-_COAUTHOR_LINE_EXACT = re.compile(r"^Co-authored-by:(.*)$")
-_FENCE_LINE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-_TRAILER_LINE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*:")
-
-#: Section 4.6 says "the introducing PR body's last standalone ``Model:`` line" without
-#: defining "standalone" or the key's case. The literal readings: a column-zero line
-#: anywhere, or only outside fenced code and block quotes (the pinned detection
-#: parser's sense of standalone); the key exactly ``Model:`` or with case folded.
-BODY_MODEL_READINGS = ("anywhere_folded", "anywhere_exact", "outside_code_folded",
-                       "outside_code_exact")
-#: "corresponding declared model trailers in the landing ... commits": every
-#: column-zero line of the landing body, or only the final trailer paragraph.
-TRAILER_READINGS = ("body_lines", "trailer_block")
-
-
-def standalone_lines(text: str) -> list[str]:
-    """Lines outside fenced code and block quotes, as the pinned detection parser reads them."""
-    out = []
-    fence = ""
-    for line in text_lines(text):
-        run = _FENCE_LINE.match(line)
-        if run:
-            marker = run.group(1)
-            if not fence:
-                if not (marker[0] == "`" and "`" in run.group(2)):
-                    fence = marker
-                continue
-            if marker[0] == fence[0] and len(marker) >= len(fence) and not run.group(2).strip():
-                fence = ""
-            continue
-        if fence or line.lstrip().startswith(">"):
-            continue
-        out.append(line)
-    return out
-
-
-def trailer_block(message_body_text: str) -> list[str]:
-    """The final paragraph when every line is a ``Token: value`` trailer or a continuation."""
-    lines = text_lines(message_body_text)
-    while lines and not lines[-1].strip():
-        lines.pop()
-    block: list[str] = []
-    for line in reversed(lines):
-        if not line.strip():
-            break
-        block.append(line)
-    block.reverse()
-    if not block or not all(_TRAILER_LINE.match(l) or l[:1] in (" ", "\t") for l in block):
-        return []
-    return block
-
-
-def last_model_line(body: str | None, reading: str = "anywhere_folded") -> str | None:
-    if not body:
-        return None
-    pattern = _MODEL_LINE if reading.endswith("_folded") else _MODEL_LINE_EXACT
-    lines = standalone_lines(body) if reading.startswith("outside_code") else text_lines(body)
-    last = None
-    for line in lines:
-        match = pattern.match(line)
-        if match:
-            last = match.group(1).strip()
-    return last
-
-
-def _trailer_source(message: str, reading: str) -> list[str]:
-    body = message_body(message)
-    return trailer_block(body) if reading == "trailer_block" else text_lines(body)
-
-
-def model_lines(message: str, reading: str = "body_lines") -> list[str]:
-    return [m.group(1).strip() for line in _trailer_source(message, reading)
-            for m in [_MODEL_LINE.match(line)] if m]
-
-
-def coauthor_lines(message: str, reading: str = "body_lines") -> list[str]:
-    return [m.group(1).strip() for line in _trailer_source(message, reading)
-            for m in [_COAUTHOR_LINE.match(line)] if m]
-
-
 def subject_tags(subject: str) -> list[str]:
     return [m.group(1).strip() for m in _SUBJECT_TAG.finditer(subject)]
+
+
+def _fields(lines: Sequence[str], name: str) -> list[str]:
+    """Each line that is the named field, with outer ASCII whitespace trimmed from its value."""
+    return [ascii_strip(value) for line in lines for value in [field_value(line, name)]
+            if value is not None]
+
+
+def _first_line(entry: str) -> str:
+    """An archived trailer entry is one field: the line it begins on."""
+    lines = entry.splitlines()
+    return lines[0] if lines else ""
+
+
+def coauthor_model_ids(values: Sequence[str]) -> list[str]:
+    return [m.group(0) for value in values for m in COAUTHOR_MODEL_ID.finditer(value)]
 
 
 @dataclass
@@ -286,114 +205,97 @@ def _declaration_family_set(values: Sequence[str]) -> tuple[set[str], list[str]]
     return families, unmappable
 
 
-def coauthor_families(values: Sequence[str]) -> tuple[set[str], set[str]]:
-    """(families named by model IDs, families named only by vendor words)."""
-    by_id: set[str] = set()
-    by_word: set[str] = set()
-    for value in values:
-        ids = {MODEL_PREFIXES[m.group(1).lower() + "-"] for m in _MODEL_ID.finditer(value)}
-        if ids:
-            by_id |= ids
-        else:
-            by_word |= {_VENDOR_WORDS[m.group(1).lower()] for m in _VENDOR_RE.finditer(value)}
-    return by_id, by_word
+def _branch_family(head_branch: str | None) -> str | None:
+    for prefix, family in BRANCH_PREFIXES:
+        if head_branch is not None and head_branch.startswith(prefix):
+            return family
+    return None
 
 
 def author_stratum(*, archived_body: str | None, subject: str, landing_message: str,
                    archive_trailers: Sequence[str], head_branch: str | None) -> Attribution:
-    """Section 4.6, refusing where the literal readings of the text diverge.
+    """Section 4.6 as amended.
 
-    The undefined terms ("standalone" ``Model:`` line, the ``Model:`` key's
-    case, "declared model trailers" and "model-naming ``Co-authored-by:``
-    trailers" of the landing) each have more than one literal reading (see
-    ``BODY_MODEL_READINGS`` and ``TRAILER_READINGS``). Every combination is
-    evaluated; when they give different strata or reasons the runner refuses.
-    The recorded basis is that of the first reading.
+    Fields: the pinned parser's plain-line filter skips fenced code and block quotes in the
+    introducing PR body and the landing commit body; a field begins in column zero with its
+    name immediately followed by a colon, names fold ASCII case, and values lose outer ASCII
+    whitespace. Declarations are the last such ``Model:`` field of the PR body, the landing
+    subject's ``[model:...]`` tags, every ``Model:`` field of the landing body and every
+    ``Model:`` entry of the archived ``commit_trailers``. Every ``Co-authored-by:`` field of
+    the landing body and of ``commit_trailers`` contributes each model identifier its value
+    holds.
+
+    The text takes ``Co-authored-by:`` fields beside the ``Model:`` fields ("For landing
+    trailers, take every eligible Model: and Co-authored-by: field"), then requires "at
+    least one model declaration" and checks "model-naming Co-authored-by: trailers for
+    contradicting contributor families". Whether a Co-authored-by model identifier is itself
+    a model declaration, or only a contributor family checked for contradiction, is not
+    stated. Both readings are evaluated; the runner refuses when they give different strata.
+    When both exclude for different reasons, the recorded reason names both.
     """
-    results: list[tuple[tuple[str, str, str], Attribution]] = []
-    for body_reading in BODY_MODEL_READINGS:
-        for trailer_reading in TRAILER_READINGS:
-            for coauthor_reading in TRAILER_READINGS:
-                readings = (body_reading, trailer_reading, coauthor_reading)
-                results.append((readings, _author_stratum(
-                    archived_body=archived_body, subject=subject, landing_message=landing_message,
-                    archive_trailers=archive_trailers, head_branch=head_branch,
-                    body_reading=body_reading, trailer_reading=trailer_reading,
-                    coauthor_reading=coauthor_reading)))
-    outcomes = {(a.family, a.reason) for _, a in results}
-    if len(outcomes) > 1:
-        detail = "; ".join(f"{'/'.join(r)} -> {a.family or 'excluded'}:{a.reason}" for r, a in results)
-        raise SpecGap("Section 4.6, Author stratum: standalone Model: line and declared trailers",
-                      "the readings of 'last standalone Model: line' (anywhere or outside fenced "
-                      "code and quotes; key exact or case folded) and of the landing's declared and "
-                      "Co-authored-by trailers (any body line or the final trailer block) give "
-                      f"different strata: {detail}")
-    return results[0][1]
+    body_models = _fields(plain_lines(archived_body), "model")
+    landing_lines = plain_lines(message_body(landing_message))
+    landing_models = _fields(landing_lines, "model")
+    landing_coauthors = _fields(landing_lines, "co-authored-by")
+    archive_lines = [_first_line(entry) for entry in archive_trailers]
+    archive_models = _fields(archive_lines, "model")
+    archive_coauthors = _fields(archive_lines, "co-authored-by")
+    tags = subject_tags(subject)
 
-
-def _author_stratum(*, archived_body: str | None, subject: str, landing_message: str,
-                    archive_trailers: Sequence[str], head_branch: str | None, body_reading: str,
-                    trailer_reading: str, coauthor_reading: str) -> Attribution:
-    basis: list[str] = []
     declared: list[str] = []
-    pr_model = last_model_line(archived_body, body_reading)
-    if pr_model is not None:
-        declared.append(pr_model)
-        basis.append(f"pr_body_model:{pr_model}")
-    for tag in subject_tags(subject):
+    basis: list[str] = []
+    if body_models:
+        declared.append(body_models[-1])
+        basis.append(f"pr_body_model:{body_models[-1]}")
+    for tag in tags:
         declared.append(tag)
         basis.append(f"subject_tag:{tag}")
-    archive_models = [t.split(":", 1)[1].strip() for t in archive_trailers
-                      if t.lower().startswith("model:")]
-    archive_coauthors = [t.split(":", 1)[1].strip() for t in archive_trailers
-                         if t.lower().startswith("co-authored-by:")]
     for value in archive_models:
+        declared.append(value)
         basis.append(f"archive_trailer_model:{value}")
-    landing_models = model_lines(landing_message, trailer_reading)
     for value in landing_models:
+        declared.append(value)
         basis.append(f"landing_model:{value}")
-    families, unmappable = _declaration_family_set(declared + landing_models + archive_models)
-    if not families and not unmappable:
-        return Attribution(None, "no_model_declaration", basis)
-    if unmappable and families:
-        raise SpecGap("Section 4.6, Author stratum: unmappable declarations",
-                      f"unmappable declarations {list(unmappable)!r} accompany mappable ones; the "
-                      "text does not say whether an unmappable declaration excludes the case or is "
-                      "itself excluded from consideration")
-    if not families:
-        return Attribution(None, "unmappable_declaration", basis)
-    if len(families) > 1:
-        return Attribution(None, "declared_family_disagreement", basis)
-    family = next(iter(families))
+    coauthor_ids = coauthor_model_ids(landing_coauthors + archive_coauthors)
+    branch_family = _branch_family(head_branch)
+    basis.append("branch:unavailable" if head_branch is None else
+                 f"branch:{branch_family}" if branch_family else "branch:neutral")
+    for family in sorted({model_family(i) for i in coauthor_ids}):
+        basis.append(f"coauthor:{family}")
 
-    if head_branch is None:
-        basis.append("branch:unavailable")
-    else:
-        branch_family = None
-        for prefix, fam in BRANCH_PREFIXES:
-            if head_branch.startswith(prefix):
-                branch_family = fam
-                break
-        if branch_family is None:
-            basis.append("branch:neutral")
-        elif branch_family != family:
-            return Attribution(None, "branch_contradiction", basis + [f"branch:{branch_family}"])
-        else:
-            basis.append(f"branch:{branch_family}")
+    def decide(coauthor_declares: bool) -> tuple[str | None, str]:
+        families, unmappable = _declaration_family_set(declared + (coauthor_ids if coauthor_declares
+                                                                   else []))
+        if not families and not unmappable:
+            return None, "no_model_declaration"
+        if unmappable and families:
+            raise SpecGap("Section 4.6, Author stratum: unmappable declarations",
+                          f"unmappable declarations {list(unmappable)!r} accompany mappable ones; the "
+                          "text does not say whether an unmappable declaration excludes the case or "
+                          "is itself excluded from consideration")
+        if not families:
+            return None, "unmappable_declaration"
+        if len(families) > 1:
+            return None, "declared_family_disagreement"
+        family = next(iter(families))
+        if branch_family is not None and branch_family != family:
+            return None, "branch_contradiction"
+        if {model_family(i) for i in coauthor_ids} - {family}:
+            return None, "coauthor_contradiction"
+        return family, "declared"
 
-    coauthors = coauthor_lines(landing_message, coauthor_reading) + archive_coauthors
-    by_id, by_word = coauthor_families(coauthors)
-    if by_word - {family} - by_id:
-        raise SpecGap("Section 4.6, Author stratum: model-naming Co-authored-by trailers",
-                      f"a Co-authored-by trailer names {sorted(by_word)} by vendor or product "
-                      "word without a claude-/gpt-/gemini- model identifier, against declared "
-                      f"family {family}; the text does not define 'model-naming' or map such "
-                      "names to families")
-    if by_id - {family}:
-        return Attribution(None, "coauthor_contradiction", basis + [f"coauthor:{f}" for f in sorted(by_id)])
-    for fam in sorted(by_id):
-        basis.append(f"coauthor:{fam}")
-    return Attribution(family, "declared", basis)
+    check_only = decide(False)
+    as_declaration = decide(True)
+    if check_only[0] != as_declaration[0]:
+        raise SpecGap("Section 4.6, Author stratum: Co-authored-by model identifiers",
+                      f"Co-authored-by model identifiers {coauthor_ids!r} decide the stratum: as "
+                      f"contradiction checks only the case is "
+                      f"{check_only[0] or 'excluded (' + check_only[1] + ')'}, as model declarations "
+                      f"it is {as_declaration[0] or 'excluded (' + as_declaration[1] + ')'}; the text "
+                      "does not say whether such an identifier is a model declaration")
+    reason = check_only[1] if check_only[1] == as_declaration[1] else "|".join(
+        sorted({check_only[1], as_declaration[1]}))
+    return Attribution(check_only[0], reason, basis)
 
 
 # ---------------------------------------------------------------------------
@@ -405,10 +307,6 @@ _DETECTOR_REGEX = re.compile(r"(?:codex-|agy-|antigravity-|claude-code-)?(claude
 HOST_PREFIXES = ("codex-", "agy-", "antigravity-", "claude-code-")
 HOST_ONLY = ("codex", "agy", "antigravity", "claude-code")
 _PREFIX_FAMILY = {"claude": "anthropic", "gpt": "openai", "gemini": "google"}
-
-
-def _ascii_fold(text: str) -> str:
-    return "".join(ch.lower() if "A" <= ch <= "Z" else ch for ch in text)
 
 
 def _second_family(model: str, first: str, *, hyphen: bool) -> bool:
@@ -642,37 +540,31 @@ def _describe(title: str, body: str, source: str) -> Description:
                        [(names[0], n) for n, _ in title_lines] + [(names[1], n) for n, _ in body_lines])
 
 
-def _blank(value: str) -> bool:
-    return value.strip(" \t\n\x0b\x0c\r") == ""
+def _available(value: str | None) -> bool:
+    """Section 4.2: a field is usable when it contains at least one character outside ASCII
+    whitespace; null, empty and all-whitespace fields are not."""
+    return value is not None and ascii_strip(value) != ""
 
 
 def fix_description(*, archive_title: str | None, archive_body: str | None, has_row: bool,
                     landed_message: str) -> Description:
-    if has_row and (archive_title is None) != (archive_body is None):
-        raise SpecGap("Section 4.2, Primary metadata",
-                      "the archived PR row has exactly one of title and body; the text does not "
-                      "say whether the fallback to the landed description applies per field")
+    """Section 4.2: "Use the archived PR title and body together when both fields contain at
+    least one character outside ASCII whitespace. If the row is absent or either field is
+    null, empty, or entirely ASCII whitespace, use the landed subject and the substantive
+    fixing author's description from its commit body together, tagged landed_description.
+    Test availability before dossier cleaning." Cleaning then decides primary evidence."""
+    if has_row and _available(archive_title) and _available(archive_body):
+        return _describe(archive_title, archive_body, "archived_pr")
+    return _describe(landed_message.split("\n", 1)[0], message_body(landed_message), "landed_description")
 
-    def landed_description() -> Description:
-        return _describe(landed_message.split("\n", 1)[0], message_body(landed_message),
-                         "landed_description")
 
-    if not (has_row and archive_title is not None):
-        return landed_description()
-    archived = _describe(archive_title, archive_body or "", "archived_pr")
-    if not (_blank(archive_title) or _blank(archive_body or "")):
-        return archived
-    landed = landed_description()
-    if (archived.has_primary_evidence, archived.lines) != (landed.has_primary_evidence, landed.lines):
-        raise SpecGap("Section 4.2, Primary metadata: empty archived field",
-                      "the archived PR title or body is an empty or blank string; the text says "
-                      "to use them 'when present' without saying whether an empty string is "
-                      "present, and the archived and landed descriptions differ here")
-    return archived
+#: Section 5: whole tokens, matched on line content without the diff sign.
+TEST_TOKEN = re.compile(rb"(?<![A-Za-z_0-9])[A-Za-z_][A-Za-z_0-9]{2,}(?![A-Za-z_0-9])")
 
 
 def identifiers(lines: Iterable[bytes]) -> set[bytes]:
+    """The Section 5 token set of some lines (bytes compared case-sensitively)."""
     tokens: set[bytes] = set()
     for line in lines:
-        tokens.update(re.findall(rb"[A-Za-z_][A-Za-z_0-9]{2,}", line))
+        tokens.update(TEST_TOKEN.findall(line))
     return tokens

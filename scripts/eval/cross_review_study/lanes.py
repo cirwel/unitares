@@ -36,7 +36,6 @@ from scripts.eval.cross_review_study.core import (
     PINS,
     PROJECT_MARKERS,
     Clock,
-    SpecGap,
     StudyError,
     sha256_bytes,
 )
@@ -410,6 +409,17 @@ def classify(obs: Observation) -> tuple[str, str]:
     return "valid", "observed"
 
 
+def pin_matches(model: str, pin: str) -> bool:
+    """Section 3: "Compare every model identifier reported in a trusted served-model field
+    with the requested pin as decoded strings encoded in UTF-8. Require byte-for-byte
+    equality." A case variant, alias, prefix or suffixed version is a contradiction. A
+    decoded string that cannot be encoded in UTF-8 (a lone surrogate) is not the pin."""
+    try:
+        return model.encode("utf-8") == pin.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+
+
 def observe(lane: Lane, raw: RawResult, extracted: Extracted | None,
             validation: Validation | None, *, integrity: Sequence[str] = ()) -> Observation:
     obs = Observation(integrity=list(integrity), aborted=raw.aborted,
@@ -421,19 +431,8 @@ def observe(lane: Lane, raw: RawResult, extracted: Extracted | None,
         obs.diagnostics = list(extracted.diagnostics)
         if extracted.tool_successes:
             obs.integrity.append("tool_succeeded")
-        pin = PINS[lane.family]
-        for model in extracted.effective_models:
-            if model == pin:
-                continue
-            folded, pin_folded = model.casefold(), pin.casefold()
-            if folded == pin_folded or folded.startswith(pin_folded) or pin_folded.startswith(folded):
-                raise SpecGap("Section 3 / Section 12, served-model field",
-                              f"the {lane.family} lane reports served model {model!r} against pin "
-                              f"{pin!r}; the text calls a 'contradictory served-model field' a breach "
-                              "without saying whether a dated, aliased or case-variant name "
-                              "contradicts the pin")
+        if any(not pin_matches(model, PINS[lane.family]) for model in extracted.effective_models):
             obs.integrity.append("pin_mismatch")
-            break
         completion = lane.config["field_paths"]["completion"]
         if completion is not None and extracted.completion:
             ok = completion.get("success_values", [])

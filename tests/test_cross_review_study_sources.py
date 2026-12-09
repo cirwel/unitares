@@ -33,9 +33,10 @@ def test_citation_ambiguities_refuse():
     assert sources.local_citations("abc#999", fix_pr=201, candidate_prs={101}) == set()
 
 
-def test_defect_in_hex_prefixes():
-    assert sources.defect_in_values("x\nDefect-in: abc1234 and deadbeefcafe\n") == ["abc1234 and deadbeefcafe"]
-    assert sources.hex_prefixes("abc1234 and deadbeefcafe f00") == ["abc1234", "deadbeefcafe"]
+def test_defect_in_hex_runs():
+    assert sources.defect_in_values("x\nDefect-in: abc1234 and deadbeefcafe\n") == [" abc1234 and deadbeefcafe"]
+    assert sources.sha_runs("abc1234 and deadbeefcafe f00") == ["abc1234", "deadbeefcafe"]
+    assert sources.sha_runs("ABC1234") == ["abc1234"]
 
 
 def stratum(**kw):
@@ -64,18 +65,21 @@ def test_conflicting_and_neutral_declarations():
     assert contradicted.reason == "branch_contradiction"
     coauthor = stratum(subject="feat: x [model:gpt-6.2-sol] (#1)",
                        landing_message="feat\n\nCo-authored-by: gemini-4-neon-high <x@y>\n")
-    assert coauthor.reason == "coauthor_contradiction"
+    assert coauthor.family is None
+    assert coauthor.reason == "coauthor_contradiction|declared_family_disagreement"
     human = stratum(subject="feat: x [model:gpt-6.2-sol] (#1)",
                     landing_message="feat\n\nCo-authored-by: Dev Person <dev@example.invalid>\n")
     assert human.family == "openai"
 
 
-def test_author_stratum_refusals():
+def test_author_stratum_refusals_and_vendor_word_co_authors():
     with pytest.raises(SpecGap):
         stratum(subject="feat: x [model:claude-opus-5-5] (#1)", landing_message="f\n\nModel: unavailable\n")
-    with pytest.raises(SpecGap):
-        stratum(subject="feat: x [model:gpt-6.2-sol] (#1)",
-                landing_message="f\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n")
+    # Amendment 1: a Co-authored-by value names a model only through the registered model
+    # identifier pattern, so a vendor or product word contradicts nothing.
+    other = stratum(subject="feat: x [model:gpt-6.2-sol] (#1)",
+                    landing_message="f\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n")
+    assert other.family == "openai"
     same = stratum(subject="feat: x [model:claude-opus-5-5] (#1)",
                    landing_message="f\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n")
     assert same.family == "anthropic"
@@ -149,5 +153,6 @@ def test_fix_description_sources():
     assert not title_only.has_primary_evidence
     archived = sources.fix_description(archive_title="T", archive_body="B", has_row=True, landed_message=landed)
     assert archived.source == "archived_pr" and archived.lines == ["T", "B"]
-    with pytest.raises(SpecGap):
-        sources.fix_description(archive_title="T", archive_body=None, has_row=True, landed_message=landed)
+    # Amendment 1, Section 4.2: a null archived body sends both fields to the landed pair.
+    fallback = sources.fix_description(archive_title="T", archive_body=None, has_row=True, landed_message=landed)
+    assert fallback.source == "landed_description" and fallback.lines == desc.lines

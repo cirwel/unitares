@@ -117,12 +117,7 @@ def maximal_spans(readings: Sequence[Mapping[str, Any]]) -> tuple[list[Span], li
             reason = "non_study_usage"
         elif reading["interval_usage"] != "study_only" or reading["study_calls_since_previous"] is None:
             reason = "unknown_usage"
-        elif reading["display_resolution"] != prev["display_resolution"]:
-            raise SpecGap("Section 3, Capacity calculation: display resolution",
-                          f"meter {reading['meter']} changes display resolution between "
-                          f"{prev['time']} and {reading['time']} inside known study-only usage; "
-                          "the text breaks a span only at a reset, non-study or unknown usage "
-                          "and does not say which resolution a span uses")
+        # Section 3: "Keep the span intact across changes in display resolution".
         if reason:
             excluded.append({"from": prev["time"], "to": reading["time"], "reason": reason})
             close()
@@ -134,12 +129,19 @@ def maximal_spans(readings: Sequence[Mapping[str, Any]]) -> tuple[list[Span], li
     return spans, excluded
 
 
+def span_resolution(readings: Sequence[Mapping[str, Any]]) -> Fraction:
+    """Section 3: "Set display_resolution to the larger of the two endpoint resolutions in
+    percentage points ... ignore intermediate resolutions in the rate."""
+    return max(Fraction(str(readings[0]["display_resolution"])),
+               Fraction(str(readings[-1]["display_resolution"])))
+
+
 def _span(readings: list[Mapping[str, Any]], calls: int) -> Span:
     if calls < 2:
         return Span(list(readings), calls, None)
     start = Fraction(str(readings[0]["value"]))
     end = Fraction(str(readings[-1]["value"]))
-    resolution = Fraction(str(readings[0]["display_resolution"]))
+    resolution = span_resolution(readings)
     return Span(list(readings), calls, (max(Fraction(0), start - end) + resolution) / calls)
 
 
@@ -197,10 +199,10 @@ def remaining_allowances(attempts: Mapping[str, Mapping[str, int]]) -> dict[str,
 class FamilyCapacity:
     family: str
     measured: int | None  # minimum over measured binding meters, None if none measured
-    #: True when every binding meter is capacity_unknown; False when every binding
-    #: meter is measured or exhausted; None when the text leaves it open (no binding
-    #: meter at all, or measured and unknown binding meters together).
-    unknown_binding: bool | None
+    #: Section 3: binding capacity is unknown when the family has no readings, has
+    #: readings only for nonbinding meters, or has any binding meter whose capacity is
+    #: unknown (including a mixture of measured and unknown binding meters).
+    unknown_binding: bool
     exhausted: bool
     reason: str = ""
 
@@ -208,25 +210,30 @@ class FamilyCapacity:
 def family_capacities(meter_caps: Sequence[MeterCapacity]) -> dict[str, FamilyCapacity]:
     """Section 3: "Use the minimum across binding measured meters and remaining authorized
     allowances. A meter without a usable call count or eligible percentage span is
-    capacity_unknown ... An unknown binding Google capacity additionally caps enrollment
-    at six artifacts."
+    capacity_unknown. ... For each family, use the latest reading of each meter to
+    determine whether it is binding. Treat binding capacity as unknown if the family has
+    no readings, has readings only for nonbinding meters, or has any binding meter whose
+    capacity is unknown, including a mixture of measured and unknown binding meters.
+    Continue to apply every measured binding limit and each remaining authorized allowance."
 
-    The minimum is decided for every family (an unknown meter's upper bound is the
-    allowance, which ``demand_fits`` applies anyway). Whether the family's binding
-    capacity is "unknown" is decided only when its binding meters are all unknown or
-    all measured; the cap's use of the open cases refuses in ``cohort_fits``.
+    ``MeterCapacity.binding`` is the latest reading's flag (``meter_capacity``). An unknown
+    meter's upper bound is the remaining allowance, which ``demand_fits`` applies anyway.
     """
     out = {}
     for family in FAMILIES:
-        binding = [m for m in meter_caps if m.family == family and m.binding]
+        recorded = [m for m in meter_caps if m.family == family]
+        binding = [m for m in recorded if m.binding]
         measured = [m.usable_calls for m in binding if m.status in ("measured", "exhausted")]
         unknown = [m for m in binding if m.status == "capacity_unknown"]
-        if not binding:
-            state, reason = None, "no binding meter recorded"
-        elif unknown and measured:
-            state, reason = None, "measured and capacity_unknown binding meters together"
+        if not recorded:
+            state, reason = True, "no readings"
+        elif not binding:
+            state, reason = True, "readings only for nonbinding meters"
+        elif unknown:
+            state, reason = True, ("measured and capacity_unknown binding meters together" if measured
+                                   else "all binding meters capacity_unknown")
         else:
-            state, reason = bool(unknown), "all binding meters unknown" if unknown else "measured"
+            state, reason = False, "measured"
         out[family] = FamilyCapacity(family, min(measured) if measured else None, state,
                                      any(m.status == "exhausted" for m in binding), reason)
     return out
@@ -249,14 +256,10 @@ def demand_fits(demand: Mapping[str, Mapping[str, int]], caps: Mapping[str, Fami
 
 
 def cohort_fits(m: int, caps: Mapping[str, FamilyCapacity], allowances: Mapping[str, Any]) -> bool:
-    google = caps["google"]
-    if m > GOOGLE_UNKNOWN_CAPACITY_CAP:
-        if google.unknown_binding is True:
-            return False
-        if google.unknown_binding is None and demand_fits(scored_demand(m), caps, allowances):
-            raise SpecGap("Section 3, Capacity calculation: unknown binding Google capacity",
-                          f"a cohort of {m} artifacts otherwise fits, but whether Google's binding "
-                          f"capacity is 'unknown' (six-artifact cap) is open: {google.reason}")
+    """Section 3: "Apply the additional six-artifact cap exactly when Google's binding
+    capacity is unknown", on top of every measured limit and remaining allowance."""
+    if m > GOOGLE_UNKNOWN_CAPACITY_CAP and caps["google"].unknown_binding:
+        return False
     return demand_fits(scored_demand(m), caps, allowances)
 
 
@@ -272,7 +275,7 @@ def calculation_record(meter_caps: Sequence[MeterCapacity], caps: Mapping[str, F
             spans.append({"start": {"time": first["time"], "value": first["value"]},
                           "end": {"time": last["time"], "value": last["value"]},
                           "readings": len(span.readings), "calls": span.calls,
-                          "display_resolution": first["display_resolution"],
+                          "display_resolution": str(span_resolution(span.readings)),
                           "rate": None if span.rate is None else str(span.rate),
                           "eligible": span.rate is not None})
         rates = [s.rate for s in m.spans if s.rate is not None]

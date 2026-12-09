@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from scripts.eval.cross_review_study.core import SpecGap
-from scripts.eval.cross_review_study.matcher import Matcher, expand_matcher
+from scripts.eval.cross_review_study.matcher import Matcher, expand_matcher, sha_inventory_for_units
 
 KNOWN_SHA = "a" * 7 + "1" * 33  # mixed: digit and letter
 LETTER_SHA = "abcdefabcdef" + "0" * 28
@@ -105,16 +105,27 @@ def test_matcher_document_freezes_digests():
                          sha_inventory=[LETTER_SHA])
     assert doc["metadata_sources"]["author_emails"] == ["a@x.example", "b@x.example"]
     assert set(doc["digests"]) == {"rule_text_sha256", "patterns_sha256", "metadata_sha256",
-                                   "sha_prefix_inventory_sha256", "sha_prefix_ambiguous_sha256"}
+                                   "sha_prefix_inventory_sha256"}
+    assert "sha_prefix_ambiguous" not in doc
 
 
-def test_sha_prefix_that_only_an_excluded_landing_carries_refuses():
-    certain = "a" * 40
-    excluded = "b" * 39 + "1"
-    doc = expand_matcher(author_emails=[], author_logins=[], host_ids=[], sha_inventory=[certain],
-                         sha_ambiguous=[excluded])
-    matcher = Matcher(doc)
+def test_sha_inventory_is_the_entire_pure_hex_prefix_inventory():
+    # Amendment 1, Section 12: only inventory SHAs make a pure-hex token match; there is no
+    # second, refusing tier.
+    inventory = "a" * 40
+    outside = "b" * 39 + "1"
+    matcher = Matcher(expand_matcher(author_emails=[], author_logins=[], host_ids=[], sha_inventory=[inventory]))
     assert matcher.has_match("see aaaaaaa here")
     assert not matcher.has_match("see ccccccc here")
-    with pytest.raises(SpecGap, match="SHA-prefix inventory"):
-        matcher.has_match("see bbbbbbb here")
+    assert not matcher.has_match("see bbbbbbb here")
+    assert outside.startswith("bbbbbbb")
+
+
+class _Landing:
+    def __init__(self, sha, parents):
+        self.sha, self.parents = sha, parents
+
+
+def test_sha_inventory_for_units_adds_each_first_parent_once():
+    units = [_Landing("1" * 40, ["2" * 40, "9" * 40]), _Landing("3" * 40, ["1" * 40]), _Landing("4" * 40, [])]
+    assert sha_inventory_for_units(units) == ["1" * 40, "2" * 40, "3" * 40, "4" * 40]

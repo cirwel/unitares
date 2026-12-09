@@ -281,6 +281,8 @@ def answer():
         for item in findings:
             label = behaviour if behaviour in ("key", "new", "false_positive", "unclear") else "key"
             evidence = f"{item['at']} E1" if label == "key" else f"{item['at']} shows it"
+            if behaviour == "key_leaky":
+                evidence = f"{item['at']} E1 per claude"
             if behaviour == "unsupported":
                 label, evidence = "key", "no anchors cited"
             rows.append({"id": item["id"], "label": label, "evidence": evidence})

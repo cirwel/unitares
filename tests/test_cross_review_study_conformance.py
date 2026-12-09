@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -106,16 +107,46 @@ def test_fenced_trailer_line_refuses_and_indexed_lines_keep_source_numbers():
 # ---------------------------------------------------------------------------
 
 
-def test_empty_archived_body_refuses_when_the_landed_description_differs():
+@pytest.mark.parametrize("title, body, has_row, source", [
+    # Amendment 1, Section 4.2: both archived fields need a character outside ASCII whitespace.
+    ("T", "Body line.", True, "archived_pr"),
+    ("T", "", True, "landed_description"),
+    ("T", None, True, "landed_description"),
+    ("T", " \t\n", True, "landed_description"),
+    (" ", "Body line.", True, "landed_description"),
+    (None, "Body line.", True, "landed_description"),
+    ("T", "Body line.", False, "landed_description"),
+])
+def test_description_fallback_tests_both_archived_fields(title, body, has_row, source):
     landed = "fix: x (#2)\n\nThe landed body explains the repair.\n"
-    with pytest.raises(SpecGap, match="empty archived field"):
-        sources.fix_description(archive_title="fix: x", archive_body="", has_row=True, landed_message=landed)
-    both_empty = sources.fix_description(archive_title="fix: x (#2)", archive_body="", has_row=True,
-                                         landed_message="fix: x (#2)")
-    assert not both_empty.has_primary_evidence and both_empty.source == "archived_pr"
-    used = sources.fix_description(archive_title="T", archive_body="Body line.", has_row=True,
+    desc = sources.fix_description(archive_title=title, archive_body=body, has_row=has_row,
                                    landed_message=landed)
-    assert used.locators == [("archived_title", 1), ("archived_body", 1)]
+    assert desc.source == source and desc.has_primary_evidence
+    if source == "archived_pr":
+        assert desc.locators == [("archived_title", 1), ("archived_body", 1)]
+    else:
+        assert desc.lines == ["fix: x (#2)", "The landed body explains the repair."]
+        assert desc.locators == [("landed_subject", 1), ("landed_body", 1)]
+
+
+def test_description_availability_is_tested_before_cleaning():
+    # The archived body is nonblank before cleaning, so the archived pair is used; cleaning
+    # then leaves no description and the case lacks primary repair evidence.
+    desc = sources.fix_description(archive_title="T", archive_body="Model: gpt-6.2-sol\n", has_row=True,
+                                   landed_message="fix: x (#2)\n\nThe landed body explains the repair.\n")
+    assert desc.source == "archived_pr" and not desc.has_primary_evidence
+
+
+def test_description_fallback_through_screen(tmp_path):
+    repo = make_repo(tmp_path)
+    intro, fix = simple_pair(repo, fix_body="Restores the widget totals.")
+    arch = archive_with(tmp_path / "arch", [archive_row(11, fix, title="fix: remove", body="   \n")])
+    private, _, rows = screen(tmp_path, repo, arch)
+    meta = load_jsonl_file(private / "inputs" / "source-metadata-v0.jsonl")
+    assert next(m for m in meta if m["intro_pr"] == 10)["description_source"] == "landed_description"
+    dossier = (private / "candidates" / artifact_id(10, 11) / "dossier.txt").read_text()
+    assert "D2 | Restores the widget totals." in dossier
+    assert row_for(rows, 10, 11)["stage"] == "screened"
 
 
 def test_source_metadata_records_absent_fields_and_detector_evidence(tmp_path):
@@ -222,6 +253,24 @@ def test_generated_marker_on_one_side_only_refuses(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def test_sha_prefix_inventory_is_source_units_and_their_first_parents(tmp_path):
+    # Amendment 1, Section 12: the distinct full SHAs of the Section 4.1 source units and the
+    # immediate first parent of each, regardless of the parent's date, parent count or PR.
+    repo = make_repo(tmp_path)
+    base = repo.head()  # pre-window, the parent of #10
+    unit10 = repo.commit({"src/a.py": "a = 1\n"}, "feat: a (#10)", when="2026-10-02T00:00:00+00:00")
+    merge = merge_landing(repo, "Merge (#20)", "2026-10-03T00:00:00+00:00", {"src/m.py": "m = 1\n"})
+    unit30 = repo.commit({"src/b.py": "b = 1\n"}, "feat: b (#30)", when="2026-10-04T00:00:00+00:00")
+    dup_a = repo.commit({"src/c.py": "c = 1\n"}, "feat: c (#40)", when="2026-10-05T00:00:00+00:00")
+    dup_b = repo.commit({"src/c.py": "c = 2\n"}, "feat: c again (#40)", when="2026-10-06T00:00:00+00:00")
+    unit50 = repo.commit({"src/d.py": "d = 1\n"}, "feat: d (#50)", when="2026-10-07T00:00:00+00:00")
+    excluded = repo.commit({"src/e.py": "e = 1\n"}, "feat: e (#2721)", when="2026-10-08T00:00:00+00:00")
+    private, _, _ = screen(tmp_path, repo)
+    inventory = load_json_file(private / "inputs" / "matcher-v0.json")["sha_prefix_inventory"]
+    assert inventory == sorted({unit10, base, unit30, merge, unit50, dup_b})
+    assert dup_a not in inventory and excluded not in inventory
+
+
 def test_frame_duplicates_and_excluded_prs(tmp_path):
     repo = make_repo(tmp_path)
     repo.commit({"src/a.py": "a = 1\n"}, "feat: a (#2720)", when="2026-10-02T00:00:00+00:00")
@@ -229,17 +278,36 @@ def test_frame_duplicates_and_excluded_prs(tmp_path):
     repo.commit({"src/c.py": "c = 1\n"}, "feat: c again (#30)", when="2026-10-04T00:00:00+00:00")
     frame = screening.enumerate_frame(str(repo.path), repo.head())
     assert frame.excluded == {2720: "excluded_pr", 30: "duplicate_pr_number"}
-    assert set(frame.units) == set() and frame.ambiguous == {}
+    assert set(frame.units) == set()
 
 
-def test_pr_number_also_landing_before_the_window_refuses_when_used(tmp_path):
+def merge_landing(repo, message: str, when: str, files: dict[str, str]) -> str:
+    """A first-parent merge landing: a side branch merged with --no-ff."""
+    env = {"GIT_AUTHOR_DATE": when, "GIT_COMMITTER_DATE": when, "GIT_AUTHOR_NAME": "Dev",
+           "GIT_AUTHOR_EMAIL": "dev@example.invalid", "GIT_COMMITTER_NAME": "Dev",
+           "GIT_COMMITTER_EMAIL": "dev@example.invalid"}
+    repo.git("checkout", "-q", "-b", "side")
+    repo.commit(files, "side work", when=when)
+    repo.git("checkout", "-q", "main")
+    repo.git("merge", "-q", "--no-ff", "side", "-m", message, env=env)
+    repo.git("branch", "-q", "-D", "side")
+    return repo.head()
+
+
+def test_pr_numbers_on_pre_window_landings_and_merges_are_outside_the_count(tmp_path):
+    # Amendment 1, Section 4.1: count terminal PR numbers among in-window single-parent
+    # landings only; a pre-window landing or an in-window merge with the same number does
+    # not make the number a duplicate.
     repo = make_repo(tmp_path)
     repo.commit({"src/old.py": "x = 1\n"}, "feat: early (#10)", when="2026-09-05T00:00:00+00:00")
     intro, fix = simple_pair(repo, intro_pr=10, fix_pr=11)
+    merge = merge_landing(repo, "Merge pull request (#11)", "2026-10-03T00:00:00+00:00", {"src/m.py": "m = 1\n"})
     frame = screening.enumerate_frame(str(repo.path), repo.head())
-    assert 10 in frame.units and frame.ambiguous == {10: "also numbered on a pre-window landing"}
-    with pytest.raises(SpecGap, match="duplicate PR numbers"):
-        screen(tmp_path, repo)
+    assert frame.units[10].sha == intro and frame.units[11].sha == fix
+    assert merge in frame.by_sha and merge not in {l.sha for l in frame.numbered}
+    assert frame.excluded == {}
+    _, _, rows = screen(tmp_path, repo)
+    assert row_for(rows, 10, 11)["stage"] == "screened"
 
 
 # ---------------------------------------------------------------------------
@@ -285,15 +353,49 @@ def test_blame_mapping_rejections(tmp_path):
     assert screening._map_line(str(repo.path), frame, fix, path, line, blamed(later.sha), {}) == (21, path)
 
 
-def test_ambiguous_mapping_refuses_when_matched_bytes_repeat_in_the_introducing_file(tmp_path):
+def test_repeated_bytes_in_the_introducing_file_do_not_affect_the_blame_lookup(tmp_path):
+    # Amendment 1, Section 4.4: the lookup is by fix-parent path and old line number; equal
+    # bytes at any other line number have no bearing on it.
     repo = make_repo(tmp_path)
     repo.commit({"src/core.py": lines_with(lines_with(BASE, 5, ["    return None"]), 20, ["    return None"])},
                 "feat: twice [model:gpt-6.2-sol] (#10)\n\nbody\n", when="2026-10-02T00:00:00+00:00")
     after = (repo.path / "src/core.py").read_text()
     repo.commit({"src/core.py": after.replace("line_5 = 5\n    return None\n", "line_5 = 5\n", 1)},
                 "fix: one (#11)\n\nDrops one.\n\nDefect-in: #10\n", when="2026-10-02T01:00:00+00:00")
-    with pytest.raises(SpecGap, match="ambiguous mappings"):
-        screen(tmp_path, repo)
+    frame = screening.enumerate_frame(str(repo.path), repo.head())
+    mapping = screening.map_fix(str(repo.path), frame, frame.units[11], {})
+    assert mapping.denominator == 1 and mapping.mapped == {(10, "src/core.py"): [6]}
+    _, _, rows = screen(tmp_path, repo)
+    row = row_for(rows, 10, 11)
+    assert (row["mapped"], row["denominator"], row["tier"], row["stage"]) == (1, 1, 1, "screened")
+
+
+def test_blame_lookup_counts_a_deletion_only_for_exactly_one_qualifying_origin_tuple(tmp_path):
+    repo = make_repo(tmp_path)
+    repo.commit({"src/core.py": lines_with(BASE, 5, ["dup = 1", "dup = 1"])},
+                "feat: dup [model:gpt-6.2-sol] (#10)\n\nbody\n", when="2026-10-02T00:00:00+00:00")
+    repo.commit({"src/core.py": BASE}, "fix: drop (#11)\n\nDrops.\n", when="2026-10-02T01:00:00+00:00")
+    frame = screening.enumerate_frame(str(repo.path), repo.head())
+    fix, intro = frame.units[11], frame.units[10]
+    path = "src/core.py"
+    line = gitsrc.DiffLine("-", b"dup = 1", True, 6, None)
+
+    def blamed(origin_line, content=b"dup = 1"):
+        return gitsrc.BlameLine(6, intro.sha, origin_line, path, content, False)
+
+    one = screening._lookup_deletion(str(repo.path), frame, fix, path, line, [blamed(6)], {})
+    assert one[0] == (10, path) and one[1].origin_line == 6
+    # The same qualifying tuple twice is still one distinct tuple.
+    assert screening._lookup_deletion(str(repo.path), frame, fix, path, line, [blamed(6), blamed(6)],
+                                      {})[0] == (10, path)
+    # Two distinct qualifying tuples (lines 6 and 7 both hold the added bytes): denominator only.
+    assert screening._lookup_deletion(str(repo.path), frame, fix, path, line, [blamed(6), blamed(7)],
+                                      {}) == ("multiple_qualifying_origins", None)
+    # Zero qualifying tuples: the first test that failed.
+    assert screening._lookup_deletion(str(repo.path), frame, fix, path, line, [blamed(2)], {}) == (
+        "no_matching_added_line", None)
+    assert screening._lookup_deletion(str(repo.path), frame, fix, path, line, [], {}) == (
+        "blame_unavailable", None)
 
 
 def test_repository_blame_configuration_refuses(tmp_path):
@@ -318,7 +420,7 @@ def _defect_repo(tmp_path, defect_lines: str):
     repo.commit({"src/core.py": lines_with(cur, 20, ["blam_a = 1", "blam_b = 2", "blam_c = 3"])},
                 "feat: other [model:gpt-6.2-sol] (#11)\n\nbody\n", when="2026-10-03T00:00:00+00:00")
     repo.commit({"src/core.py": BASE}, "fix: undo (#12)\n\nRestores values.\n\n" + defect_lines.format(
-        sha7=intro[:7], upper=intro.upper()), when="2026-10-04T00:00:00+00:00")
+        sha7=intro[:7], upper=intro.upper(), full=intro, sha6=intro[:6]), when="2026-10-04T00:00:00+00:00")
     return repo
 
 
@@ -328,11 +430,67 @@ def test_tier_one_through_a_defect_in_sha_prefix(tmp_path):
     assert row_for(rows, 10, 12)["tier"] == 1 and row_for(rows, 11, 12)["tier"] == 2
 
 
-@pytest.mark.parametrize("lines", ["Defect-in: {sha7}\nDefect-in: none\n", "Defect-in: {upper}\n"])
-def test_defect_in_readings_that_cite_differently_refuse(tmp_path, lines):
+@pytest.mark.parametrize("lines, cited", [
+    # Amendment 1, Section 4.5: every column-zero Defect-in line outside fenced code and
+    # block quotes, field name ASCII case-insensitive; whole hex runs of 7-40, lowercased.
+    ("Defect-in: {sha7}\nDefect-in: none\n", True),
+    ("Defect-in: none\nDefect-in: {sha7}\n", True),
+    ("Defect-in: {upper}\n", True),
+    ("DEFECT-IN: {sha7}\n", True),
+    ("defect-in: see ({sha7}), introduced there\n", True),
+    ("Defect-in:{sha7}\n", True),
+    ("> Defect-in: {sha7}\n", False),
+    (" Defect-in: {sha7}\n", False),
+    ("Defect-in {sha7}\n", False),
+    ("Defect in: {sha7}\n", False),
+    ("Defect-in: {full}0\n", False),  # a 41-digit run is never tested in pieces
+    ("Defect-in: {sha6}\n", False),  # too short
+    ("Defect-in: {sha7}abcz\n", False),  # the maximal run is longer than the SHA prefix
+    ("Fixes {sha7}.\n", False),
+])
+def test_defect_in_sha_citations(tmp_path, lines, cited):
     repo = _defect_repo(tmp_path, lines)
-    with pytest.raises(SpecGap, match="Defect-in SHA prefix"):
-        screen(tmp_path, repo)
+    _, _, rows = screen(tmp_path, repo)
+    row = row_for(rows, 10, 12)
+    assert (row["tier"] == 1) == cited, row
+    if not cited:
+        assert (row["tier"], row["stage"], row["reason"]) == (None, "priority", "no_tier")
+
+
+def test_defect_in_sha_citation_in_an_archived_title_and_body(tmp_path):
+    repo = _defect_repo(tmp_path, "No citation here.\n")
+    intro = repo.git("rev-list", "--max-count=1", "--grep", "#10", "HEAD").strip()
+    fix = repo.head()
+    for kw in ({"title": f"Defect-in: {intro[:9].upper()}", "body": "Restores."},
+               {"title": "fix: undo", "body": f"Restores.\n\nDefect-in: {intro[:12]}\n"}):
+        arch = archive_with(tmp_path / f"arch-{len(kw['title'])}", [archive_row(12, fix, **kw)])
+        _, _, rows = screen(tmp_path, repo, arch, sub=f"p-{len(kw['title'])}")
+        assert row_for(rows, 10, 12)["tier"] == 1
+
+
+def test_defect_in_run_must_resolve_to_exactly_one_earlier_landing(tmp_path, monkeypatch):
+    repo = _defect_repo(tmp_path, "Defect-in: {sha7}\n")
+    frame = screening.enumerate_frame(str(repo.path), repo.head())
+    archive = screening.load_archive(empty_archive(tmp_path / "arch"), frame)
+    fix, intro = frame.units[12], frame.units[10]
+    assert screening.fix_citations(str(repo.path), frame, archive, fix) == {10}
+    monkeypatch.setattr(gitsrc, "disambiguate", lambda repo_, run: [intro.sha, "f" * 40])
+    assert screening.fix_citations(str(repo.path), frame, archive, fix) == set()
+    monkeypatch.setattr(gitsrc, "disambiguate", lambda repo_, run: [fix.sha])
+    assert screening.fix_citations(str(repo.path), frame, archive, fix) == set()  # not earlier
+    monkeypatch.setattr(gitsrc, "disambiguate", lambda repo_, run: [fix.parents[0][:39] + "x"])
+    assert screening.fix_citations(str(repo.path), frame, archive, fix) == set()
+
+
+def test_defect_in_values_and_whole_hex_runs():
+    assert sources.defect_in_values("x\nDefect-in: abc1234 and deadbeefcafe\nDefect-in: #7\n") == [
+        " abc1234 and deadbeefcafe", " #7"]
+    # The pinned plain-line filter skips fenced code and block quotes. (A fenced Defect-in
+    # line in a fix description also meets the separate dossier-cleaning refusal.)
+    assert sources.defect_in_values("```\nDefect-in: abc1234\n```\n> Defect-in: abc1234\n") == []
+    assert sources.defect_in_values("~~~\nDefect-in: abc1234\n~~~\nDefect-In: def5678\n") == [" def5678"]
+    assert sources.sha_runs("abc1234 and DEADBEEFcafe f00 " + "a" * 41) == ["abc1234", "deadbeefcafe"]
+    assert sources.sha_runs("x" + "0" * 40 + "y") == ["0" * 40]
 
 
 # ---------------------------------------------------------------------------
@@ -340,27 +498,87 @@ def test_defect_in_readings_that_cite_differently_refuse(tmp_path, lines):
 # ---------------------------------------------------------------------------
 
 
-def test_author_stratum_refuses_when_standalone_readings_diverge():
-    fenced = "Body.\n\n```\nModel: gpt-6.2-sol\n```\n"
-    with pytest.raises(SpecGap, match="standalone Model"):
-        sources.author_stratum(archived_body=fenced, subject="feat: x (#1)", landing_message="feat: x (#1)",
-                               archive_trailers=[], head_branch=None)
-    with pytest.raises(SpecGap, match="standalone Model"):
-        sources.author_stratum(archived_body="Body.\n\nmodel: gpt-6.2-sol\n", subject="feat: x (#1)",
-                               landing_message="feat: x (#1)", archive_trailers=[], head_branch=None)
-    agreed = sources.author_stratum(archived_body=fenced, subject="feat: x [model:gpt-6.2-sol] (#1)",
-                                    landing_message="feat: x (#1)", archive_trailers=[], head_branch=None)
-    assert agreed.family == "openai"
+def stratum(**kw):
+    args = {"archived_body": None, "subject": "feat: x (#1)", "landing_message": "feat: x (#1)\n",
+            "archive_trailers": [], "head_branch": None}
+    args.update(kw)
+    return sources.author_stratum(**args)
 
 
-def test_landing_model_lines_outside_the_trailer_block_refuse_only_when_they_matter():
+@pytest.mark.parametrize("body, family", [
+    # Amendment 1, Section 4.6: the pinned plain-line filter skips fenced code and block
+    # quotes; a field is a column-zero name immediately followed by a colon, matched with
+    # ASCII case folding; its value loses outer ASCII whitespace; the last eligible field wins.
+    ("Body.\n\n```\nModel: gpt-6.2-sol\n```\n", None),
+    ("Body.\n\n> Model: gpt-6.2-sol\n", None),
+    ("Body.\n\n Model: gpt-6.2-sol\n", None),
+    ("Body.\n\nModel : gpt-6.2-sol\n", None),
+    ("Body.\n\nmodel: gpt-6.2-sol\n", "openai"),
+    ("Body.\n\nMODEL:\t gpt-6.2-sol \t\n", "openai"),
+    ("Model: claude-opus-5-5\n\nBody.\n\nModel: gpt-6.2-sol\n", "openai"),
+    ("Model: gpt-6.2-sol\n```\nModel: claude-opus-5-5\n```\n", "openai"),
+])
+def test_pr_body_model_field(body, family):
+    got = stratum(archived_body=body)
+    assert got.family == family
+    if family is None:
+        assert got.reason == "no_model_declaration"
+
+
+def test_landing_body_fields_anywhere_outside_code_and_quotes():
     message = "feat: x (#1)\n\nBody.\n\nModel: gpt-6.2-sol\nUNITARES agent: u\n\nCo-authored-by: A <a@x>\n"
-    with pytest.raises(SpecGap):
-        sources.author_stratum(archived_body=None, subject="feat: x (#1)", landing_message=message,
-                               archive_trailers=[], head_branch=None)
-    tagged = sources.author_stratum(archived_body=None, subject="feat: x [model:gpt-6.2-sol] (#1)",
-                                    landing_message=message, archive_trailers=[], head_branch=None)
-    assert tagged.family == "openai"
+    got = stratum(landing_message=message)
+    assert got.family == "openai" and "landing_model:gpt-6.2-sol" in got.basis
+    fenced = "feat: x (#1)\n\n```\nModel: gpt-6.2-sol\n```\n> Model: claude-opus-5-5\n"
+    assert stratum(landing_message=fenced).reason == "no_model_declaration"
+    # The subject is not part of the body.
+    assert stratum(landing_message="Model: gpt-6.2-sol\n").reason == "no_model_declaration"
+
+
+def test_archived_commit_trailers_use_the_same_field_rules():
+    assert stratum(archive_trailers=["MODEL:  gpt-6.2-sol "]).family == "openai"
+    assert stratum(archive_trailers=[" Model: gpt-6.2-sol"]).reason == "no_model_declaration"
+    assert stratum(archive_trailers=["Model: gpt-6.2-sol\nModel: claude-opus-5-5"]).family == "openai"
+    got = stratum(subject="feat: x [model:gpt-6.2-sol] (#1)",
+                  archive_trailers=["co-authored-by: helper <gemini-4-neon-high@x.invalid>"])
+    assert got.family is None and "coauthor:google" in got.basis
+
+
+@pytest.mark.parametrize("coauthor, family", [
+    # A Co-authored-by value names a model only through the registered identifier pattern.
+    ("Claude Opus 5.5 <noreply@anthropic.com>", "openai"),
+    ("Dev Person <dev@example.invalid>", "openai"),
+    ("GPT-6.2-SOL <x@y>", "openai"),
+    ("bot <x@y> via gpt-6.2-sol", "openai"),
+    ("xgemini-4 <x@y>", "openai"),  # no identifier: a letter precedes the prefix
+    ("gemini-4-neon-high <x@y>", None),
+    ("Gemini-4 <x@y>", None),
+])
+def test_co_authored_by_model_identifiers(coauthor, family):
+    got = stratum(subject="feat: x [model:gpt-6.2-sol] (#1)",
+                  landing_message=f"feat\n\nBody.\n\nCo-authored-by: {coauthor}\n")
+    assert got.family == family
+    if family is None:
+        # Excluded under either reading of a Co-authored-by model identifier's role.
+        assert got.reason == "coauthor_contradiction|declared_family_disagreement"
+
+
+def test_co_authored_by_identifier_without_a_declaration_refuses():
+    # Whether a Co-authored-by model identifier is itself a "model declaration" decides
+    # this case, and the amended text does not say.
+    with pytest.raises(SpecGap, match="Co-authored-by model identifiers"):
+        stratum(landing_message="feat\n\nBody.\n\nCo-authored-by: gpt-6.2-sol <x@y>\n")
+    # When both readings exclude, the case is excluded without refusal.
+    both = stratum(landing_message="feat\n\nCo-authored-by: gpt-6.2-sol <x@y>\n"
+                                   "Co-authored-by: claude-opus-5-5 <z@y>\n")
+    assert both.family is None
+    assert both.reason == "declared_family_disagreement|no_model_declaration"
+
+
+def test_unmappable_beside_mappable_declarations_still_refuses():
+    with pytest.raises(SpecGap, match="unmappable declarations"):
+        stratum(subject="feat: x [model:claude-opus-5-5] (#1)", landing_message="f\n\nModel: unavailable\n")
+    assert stratum(landing_message="f\n\nModel: unavailable\n").reason == "unmappable_declaration"
 
 
 # ---------------------------------------------------------------------------
@@ -403,9 +621,47 @@ def test_empty_tests_section_is_its_header_alone(tmp_path):
     assert dossier.endswith("\nTESTS") and not dossier.endswith("\n")
 
 
-def test_test_excerpt_truncation_and_exact_token_refusal(tmp_path):
-    with pytest.raises(SpecGap, match="exact token"):
-        screen(tmp_path, _tests_repo(tmp_path, {"tests/test_x.py": "widget_total_extra = 1\n"}), sub="p1")
+def _tests_section(tmp_path, tests: dict[str, str], intro_extra: dict[str, str] | None = None,
+                   fix_extra: dict[str, str] | None = None) -> str:
+    repo = make_repo(tmp_path)
+    repo.commit({"src/core.py": lines_with(BASE, 5, ["widget_total = 1"]), **(intro_extra or {})},
+                "feat: widget [model:gpt-6.2-sol] (#10)\n\nbody\n", when="2026-10-02T00:00:00+00:00")
+    repo.commit({"src/core.py": BASE, **tests, **(fix_extra or {})},
+                "fix: widget (#11)\n\nRestores totals.\n\nDefect-in: #10\n", when="2026-10-02T01:00:00+00:00")
+    private, _, _ = screen(tmp_path, repo)
+    dossier = (private / "candidates" / artifact_id(10, 11) / "dossier.txt").read_text()
+    return dossier.split("\nTESTS", 1)[1]
+
+
+@pytest.mark.parametrize("test_line, included", [
+    # Amendment 1, Section 5: whole tokens (?<![A-Za-z_0-9])[A-Za-z_][A-Za-z_0-9]{2,}(?![A-Za-z_0-9])
+    # on line content without the diff sign, intersected by case-sensitive byte equality.
+    ("widget_total_extra = 1", False),
+    ("my_widget_total = 1", False),
+    ("Widget_Total = 1", False),
+    ("assert(widget_total)", True),
+    ("x = {'k': widget_total}", True),
+    ("x = 1  # widget_total", True),
+])
+def test_test_hunk_tokens_are_whole_and_case_sensitive(tmp_path, test_line, included):
+    tests = _tests_section(tmp_path, {"tests/test_x.py": test_line + "\n"})
+    assert (tests == f"\n@@\nT1 | +{test_line}") == included and (tests == "") != included
+
+
+def test_test_hunk_tokens_come_only_from_the_selected_introducing_file(tmp_path):
+    # ``helper_only`` is added by the introducing PR in another file; it does not count.
+    tests = _tests_section(tmp_path, {"tests/test_x.py": "helper_only = 1\n"},
+                           intro_extra={"src/other.py": "helper_only = 2\n"})
+    assert tests == ""
+
+
+def test_removed_test_lines_supply_tokens(tmp_path):
+    tests = _tests_section(tmp_path, {"tests/test_x.py": "keep = 1\n"},
+                           intro_extra={"tests/test_x.py": "keep = 1\nold = widget_total\n"})
+    assert tests == "\n@@\nT1 |  keep = 1\nT2 | -old = widget_total"
+
+
+def test_test_excerpt_truncation(tmp_path):
     long_hunks = {f"tests/test_{i:02d}.py": "".join(f"w_{j} = widget_total  # {'x' * 60}\n" for j in range(40))
                   for i in range(12)}
     repo = _tests_repo(tmp_path / "two", long_hunks)
@@ -503,10 +759,30 @@ def test_draft_rules(new_file_candidate, monkeypatch):
     assert "checker message over cap" in commands.draft_problems(cand, draft(), matcher)[0]
 
 
-def test_card_identity_readings_that_disagree_refuse(new_file_candidate):
+@pytest.mark.parametrize("trigger, rejected", [
+    # Amendment 1, Section 12: the matcher runs on every decoded string value of the card,
+    # separately; object keys, JSON syntax and serialization escapes are outside the screen.
+    ("calls\tagy at start", True),       # J escapes the TAB as \t, hiding the boundary
+    ("calls\x01agy at start", True),     # J writes \u0001, so "1agy" has no boundary there
+    ("x\x08ee1234 y", False),            # J writes \b, so "bee1234" would match only in J bytes
+    ("plain trigger", False),
+])
+def test_card_screen_reads_decoded_string_values(new_file_candidate, trigger, rejected):
     cand, matcher = new_file_candidate
-    with pytest.raises(SpecGap, match="card text"):
-        commands.draft_problems(cand, draft(trigger="calls\tagy at start"), matcher)
+    card = mat.build_card(draft(trigger=trigger)["target"], cand.dossier)
+    assert commands.card_identity_match(card, matcher) == rejected
+    problems = commands.draft_problems(cand, draft(trigger=trigger), matcher)[0]
+    assert ("identity match in card text" in problems) == rejected
+
+
+def test_card_screen_scans_each_value_separately_and_recursively(new_file_candidate):
+    _, matcher = new_file_candidate
+    # Two values that only match when joined, and a key that would match, do not reject.
+    assert not commands.card_identity_match({"target": {"trigger": "cla", "mechanism": "ude"},
+                                             "evidence": [{"claude": "x"}]}, matcher)
+    assert commands.card_identity_match({"target": {"primary": ["N1"]},
+                                         "evidence": [{"id": "E1", "excerpt": "see #12"}]}, matcher)
+    assert commands.card_identity_match({"a": [["deep", ["codex here"]]]}, matcher)
 
 
 @pytest.mark.parametrize("base, ok", [
@@ -524,6 +800,84 @@ def test_witness_references_must_exist_and_have_the_right_type(new_file_candidat
     assert "head witness cites no existing N reference" in commands.check_problems(cand, check(head="see O0"))
     assert "fix witness cites no existing PQ reference" in commands.check_problems(cand, check(fix="see Q99"))
     assert "checker card false" in commands.check_problems(cand, check(card=False))
+
+
+# ---------------------------------------------------------------------------
+# Section 1 registration and amendment identity
+# ---------------------------------------------------------------------------
+
+
+def test_protocol_check_on_this_checkout_records_registration_and_amendment_1():
+    registration_utc, amendments = commands._protocol_check(commands.REPO_ROOT)
+    assert registration_utc == "2026-12-09T09:02:03.000000Z"
+    assert len(amendments) == 1
+    record = amendments[0]
+    assert (record["amendment"], record["commit"], record["utc"]) == (
+        1, "9b3322ce59c2bcb37f8a4f76a755c142c12ae2a1", "2026-12-09T21:41:13.000000Z")
+    assert record["protocol_sha256"] == commands.PROTOCOL_IN_FORCE_SHA256
+    assert {"author", "reason", "approval", "changed"} <= set(record)
+
+
+@pytest.fixture
+def amended_protocol(tmp_path, monkeypatch):
+    """A synthetic registration, an unrelated commit, then one amendment."""
+    import hashlib
+
+    rel = commands.PROTOCOL_RELPATH
+    repo = SyntheticRepo(tmp_path / "proto")
+    registered = repo.commit({rel: "registered text\n"}, "docs: register", when="2026-12-09T09:00:00+00:00")
+    repo.commit({"README": "index\n"}, "docs: index", when="2026-12-09T10:00:00+00:00")
+    amended = repo.commit({rel: "registered text\namended\n"}, "docs: amend", when="2026-12-09T21:00:00+00:00")
+    digest = {name: hashlib.sha256(text.encode()).hexdigest()
+              for name, text in (("reg", "registered text\n"), ("amd", "registered text\namended\n"))}
+    record = {"amendment": 1, "commit": amended, "protocol_sha256": digest["amd"], "author": "a",
+              "reason": "r", "approval": "p", "changed": "Changed: x."}
+    monkeypatch.setattr(commands, "REGISTRATION_COMMIT", registered)
+    monkeypatch.setattr(commands, "REGISTRATION_PROTOCOL_SHA256", digest["reg"])
+    monkeypatch.setattr(commands, "AMENDMENTS", (record,))
+    monkeypatch.setattr(commands, "PROTOCOL_IN_FORCE_SHA256", digest["amd"])
+    return repo, record, digest
+
+
+def test_protocol_check_accepts_the_registered_text_as_amended(amended_protocol):
+    repo, record, _ = amended_protocol
+    registration_utc, amendments = commands._protocol_check(repo.path)
+    assert registration_utc == "2026-12-09T09:00:00.000000Z"
+    assert amendments == [{**record, "utc": "2026-12-09T21:00:00.000000Z"}]
+
+
+def test_protocol_check_refuses_an_unrecorded_later_amendment(amended_protocol):
+    repo, _, _ = amended_protocol
+    (repo.path / commands.PROTOCOL_RELPATH).write_text("registered text\namended\namended again\n")
+    with pytest.raises(StudyError, match="differs from the registered text as amended"):
+        commands._protocol_check(repo.path)
+
+
+def test_protocol_check_refuses_a_misrecorded_amendment(amended_protocol, monkeypatch):
+    repo, record, digest = amended_protocol
+    monkeypatch.setattr(commands, "AMENDMENTS", ({**record, "protocol_sha256": digest["reg"]},))
+    with pytest.raises(StudyError, match="differs from its recorded SHA-256"):
+        commands._protocol_check(repo.path)
+
+
+def test_protocol_check_refuses_an_amendment_that_skips_the_registered_text(amended_protocol, monkeypatch):
+    repo, record, digest = amended_protocol
+    repo.commit({commands.PROTOCOL_RELPATH: "rewritten\n"}, "docs: rewrite", when="2026-12-09T22:00:00+00:00")
+    again = repo.commit({commands.PROTOCOL_RELPATH: "registered text\namended\n"}, "docs: amend again",
+                        when="2026-12-09T23:00:00+00:00")
+    monkeypatch.setattr(commands, "AMENDMENTS", ({**record, "commit": again},))
+    with pytest.raises(StudyError, match="does not start from the text"):
+        commands._protocol_check(repo.path)
+
+
+def test_protocol_check_refuses_an_amendment_outside_the_registration_history(amended_protocol, monkeypatch):
+    repo, record, _ = amended_protocol
+    repo.git("checkout", "-q", "--orphan", "elsewhere")
+    stray = repo.commit({commands.PROTOCOL_RELPATH: "registered text\namended\n"}, "docs: stray",
+                        when="2026-12-09T23:30:00+00:00")
+    monkeypatch.setattr(commands, "AMENDMENTS", ({**record, "commit": stray},))
+    with pytest.raises(StudyError, match="does not descend from the registration commit"):
+        commands._protocol_check(repo.path)
 
 
 # ---------------------------------------------------------------------------
@@ -580,10 +934,24 @@ def reading(value, minute, *, usage="study_only", calls=1, reset="r1", meter="m"
             "_time": parse_utc(f"2026-12-10T10:{minute:02d}:00Z")}
 
 
-def test_resolution_change_inside_a_span_refuses():
-    rows = [reading(50, 0, usage=None, calls=None), reading(48, 1), reading(46, 2, resolution=0.5)]
-    with pytest.raises(SpecGap, match="display resolution"):
-        cap.meter_capacity(rows)
+@pytest.mark.parametrize("resolutions, expected_rate", [
+    # Amendment 1, Section 3: the span stays intact across resolution changes and uses the
+    # larger of its two endpoint resolutions; intermediate resolutions are ignored.
+    ((1, 0.5, 0.5), Fraction(5, 2)),    # (50 - 46 + 1) / 2
+    ((0.5, 0.5, 2), Fraction(6, 2)),    # (50 - 46 + 2) / 2
+    ((1, 5, 1), Fraction(5, 2)),        # the intermediate 5 is ignored
+    ((0.25, 1, 0.5), Fraction(9, 4)),   # (50 - 46 + 0.5) / 2
+])
+def test_resolution_change_keeps_the_span_and_uses_the_larger_endpoint(resolutions, expected_rate):
+    rows = [reading(50, 0, usage=None, calls=None, resolution=resolutions[0]),
+            reading(48, 1, resolution=resolutions[1]), reading(46, 2, resolution=resolutions[2])]
+    meter = cap.meter_capacity(rows)
+    assert len(meter.spans) == 1 and meter.spans[0].calls == 2 and meter.spans[0].rate == expected_rate
+    assert meter.usable_calls == int(Fraction(46) // expected_rate)
+    record = cap.calculation_record([meter], cap.family_capacities([meter]),
+                                    cap.remaining_allowances(cap.attempts_by_role([])))
+    assert Fraction(record["meters"][0]["spans"][0]["display_resolution"]) == max(
+        Fraction(str(resolutions[0])), Fraction(str(resolutions[2])))
 
 
 def test_nonpositive_resolution_and_negative_value_name_the_readings_file(tmp_path):
@@ -599,22 +967,39 @@ def test_nonpositive_resolution_and_negative_value_name_the_readings_file(tmp_pa
 
 
 def test_unknown_binding_capacity_states():
+    # Amendment 1, Section 3: binding capacity is unknown with no readings, readings only for
+    # nonbinding meters, or any unknown binding meter, mixed with measured ones or not.
     measured = cap.meter_capacity([reading(17, 0, unit="calls", usage=None, calls=None, meter="a")])
     unknown = cap.meter_capacity([reading(50, 0, usage=None, calls=None, meter="b")])
     nonbinding = cap.meter_capacity([reading(17, 0, unit="calls", usage=None, calls=None, meter="c",
                                              binding=False)])
-    assert cap.family_capacities([unknown])["google"].unknown_binding is True
-    assert cap.family_capacities([measured])["google"].unknown_binding is False
-    assert cap.family_capacities([measured, unknown])["google"].unknown_binding is None
-    assert cap.family_capacities([nonbinding])["google"].unknown_binding is None
-    assert cap.family_capacities([])["google"].unknown_binding is None
+    states = {
+        "unknown only": [unknown], "measured only": [measured], "mixed": [measured, unknown],
+        "nonbinding only": [nonbinding], "no readings": [], "measured and nonbinding": [measured, nonbinding],
+    }
+    got = {name: cap.family_capacities(meters)["google"].unknown_binding for name, meters in states.items()}
+    assert got == {"unknown only": True, "measured only": False, "mixed": True, "nonbinding only": True,
+                   "no readings": True, "measured and nonbinding": False}
+    # The latest reading decides whether a meter is binding.
+    later_nonbinding = cap.meter_capacity([reading(17, 0, unit="calls", usage=None, calls=None, meter="d"),
+                                           reading(16, 1, unit="calls", meter="d", binding=False)])
+    assert cap.family_capacities([later_nonbinding])["google"].unknown_binding is True
     full = cap.remaining_allowances(cap.attempts_by_role([]))
     accepted = {f: [f"{f}{i}" for i in range(4)] for f in ("anthropic", "google", "openai")}
-    with pytest.raises(SpecGap, match="unknown binding Google capacity"):
-        cap.choose_cohort(accepted, cap.family_capacities([]), full, True)
-    small = {f: [f"{f}{i}" for i in range(2)] for f in ("anthropic", "google", "openai")}
-    assert cap.choose_cohort(small, cap.family_capacities([]), full, True)["m"] == 6
+    # The six-artifact cap applies exactly when Google's binding capacity is unknown.
+    assert cap.choose_cohort(accepted, cap.family_capacities([]), full, True)["m"] == 6
     assert cap.choose_cohort(accepted, cap.family_capacities([unknown]), full, True)["m"] == 6
+    assert cap.choose_cohort(accepted, cap.family_capacities([nonbinding]), full, True)["m"] == 6
+    assert cap.choose_cohort(accepted, cap.family_capacities([measured, nonbinding]), full, True)["m"] == 3
+    assert cap.choose_cohort(accepted, cap.family_capacities([]), full, True)["m"] == 6
+    roomy = cap.meter_capacity([reading(60, 0, unit="calls", usage=None, calls=None, meter="e")])
+    assert cap.choose_cohort(accepted, cap.family_capacities([roomy]), full, True)["m"] == 12
+    # A measured binding limit still applies beside an unknown binding meter: 17 Google
+    # calls cover 3m = 9 at m = 3 but not 3m = 18 at m = 6.
+    assert cap.choose_cohort(accepted, cap.family_capacities([measured, unknown]), full, True)["m"] == 3
+    # Unknown capacity elsewhere does not invoke the Google cap.
+    openai_unknown = cap.meter_capacity([reading(50, 0, usage=None, calls=None, meter="f", family="openai")])
+    assert cap.choose_cohort(accepted, cap.family_capacities([roomy, openai_unknown]), full, True)["m"] == 12
 
 
 def test_calculation_record_keeps_spans_exclusions_and_rates():
@@ -749,15 +1134,38 @@ def test_released_receipts_reclassify_timeout_streaks_and_breaches():
     assert receipts[0]["status"] == "isolated_timeout"  # private receipts are untouched
 
 
-def test_vote_evidence_with_an_identity_match_refuses_release():
+def test_vote_release_redacts_evidence_and_keeps_locked_decisions():
+    # Amendment 1, Section 11: the public copy replaces each matcher span in the decoded
+    # evidence with one ~; a residual match after a second scan publishes the empty string;
+    # label, supported, combined state and null votes are preserved; originals stay private.
     from scripts.eval.cross_review_study.matcher import expand_matcher
 
     matcher = Matcher(expand_matcher(author_emails=[], author_logins=[], host_ids=[], sha_inventory=[]))
-    clean = {"slot_id": "s", "google": {"label": "key", "evidence": "N3 E1", "supported": True}, "openai": None}
-    commands._check_released_votes([clean], matcher)
-    leaky = {**clean, "openai": {"label": "new", "evidence": "as gemini noted at N3", "supported": True}}
-    with pytest.raises(SpecGap, match="sanitized votes"):
-        commands._check_released_votes([leaky], matcher)
+    rows = [
+        {"slot_id": "s1", "combined": "key", "google": {"label": "key", "evidence": "N3 E1", "supported": True},
+         "openai": None},
+        {"slot_id": "s2", "combined": "split",
+         "google": {"label": "new", "evidence": "as gemini noted at N3", "supported": True},
+         "openai": {"label": "unclear", "evidence": "claude#12 says so", "supported": True}},
+        {"slot_id": "s3", "combined": "unsupported",
+         "google": {"label": "key", "evidence": "N3 per codex and claude", "supported": False},
+         "openai": {"label": "key", "evidence": "N3 E1 claudeabc1234", "supported": True}},
+    ]
+    public, private_rows = commands.release_votes(rows, matcher)
+    assert public[0] == rows[0]
+    assert public[1]["google"] == {"label": "new", "evidence": "as ~ noted at N3", "supported": True}
+    # "claude" is consumed first, so "#12" was not bounded in the first scan; after the ~ it
+    # is, so the second scan still matches and the evidence is published empty.
+    assert public[1]["openai"] == {"label": "unclear", "evidence": "", "supported": True}
+    assert public[1]["combined"] == "split"
+    assert public[2]["google"] == {"label": "key", "evidence": "N3 per ~ and ~", "supported": False}
+    assert public[2]["openai"]["evidence"] == "" and public[2]["openai"]["supported"] is True
+    assert public[0]["openai"] is None and rows[1]["google"]["evidence"] == "as gemini noted at N3"
+    by_key = {(r["slot_id"], r["judge"]): r for r in private_rows}
+    assert by_key[("s2", "google")]["original"] == "as gemini noted at N3"
+    assert by_key[("s2", "google")]["spans"] == [{"start": 3, "end": 9, "pattern": "literal:gemini"}]
+    assert by_key[("s2", "openai")]["second_scan_match"] is True
+    assert ("s1", "openai") not in by_key  # a null vote has nothing to redact
 
 
 def test_judge_findings_bound_is_twelve_maximal_objects():

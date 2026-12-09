@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping
 
 from scripts.eval.cross_review_study.core import (
     J,
@@ -48,8 +48,9 @@ RULE_TEXT = (
     "open ai, chatgpt, codex, gpt-, google, gemini, antigravity, unitares, cirwel and the three "
     "requested pins; bounded agy; HTTP(S) URLs unless the whole authority is local; git@github.com "
     "and git/ssh URLs; bounded #N; bounded 7-40 hex tokens with a digit and a letter; bounded "
-    "all-letter or all-digit 7-40 hex tokens that prefix an in-window numbered frame landing SHA or "
-    "its first parent; bounded UUIDs; emails; archive author_emails as literals; archive "
+    "all-letter or all-digit 7-40 hex tokens that prefix a frozen inventory SHA (the source units "
+    "retained in Section 4.1 and the immediate first parent of each, regardless of the parent's "
+    "date, parent count or PR number); bounded UUIDs; emails; archive author_emails as literals; archive "
     "author_logins and config host_ids as bounded literals, bare and with one leading @. Leftmost, "
     "then longest, then ascending UTF-8 pattern bytes; consume and continue."
 )
@@ -74,15 +75,11 @@ class Match:
 
 
 def expand_matcher(*, author_emails: Iterable[str], author_logins: Iterable[str],
-                   host_ids: Iterable[str], sha_inventory: Iterable[str],
-                   sha_ambiguous: Iterable[str] = ()) -> dict[str, Any]:
+                   host_ids: Iterable[str], sha_inventory: Iterable[str]) -> dict[str, Any]:
     """Build the frozen, expanded matcher document.
 
-    ``sha_inventory`` holds the SHAs that are in-window numbered frame landings (or
-    their first parents) under every literal reading of that phrase;
-    ``sha_ambiguous`` holds those that are so under some readings only (see
-    ``sha_inventory_for_frame``). A pure hex token that prefixes only an
-    ambiguous SHA makes the matcher refuse.
+    ``sha_inventory`` is the entire inventory for the pure-hex prefix test (Section 12):
+    the source units' SHAs and their immediate first parents (``sha_inventory_for_units``).
     """
     patterns: list[dict[str, Any]] = []
 
@@ -114,8 +111,7 @@ def expand_matcher(*, author_emails: Iterable[str], author_logins: Iterable[str]
         add(f"host_id:{host}", BOUND_BEFORE + re.escape(host) + BOUND_AFTER)
         add(f"host_id_at:{host}", BOUND_BEFORE + re.escape("@" + host) + BOUND_AFTER)
     shas = sorted({s.lower() for s in sha_inventory})
-    ambiguous = sorted({s.lower() for s in sha_ambiguous} - set(shas))
-    for sha in shas + ambiguous:
+    for sha in shas:
         if not re.fullmatch(r"[0-9a-f]{40}", sha):
             raise StudyError(f"SHA inventory entry is not a full SHA-1 object ID: {sha!r}")
     ids = [p["id"] for p in patterns]
@@ -128,14 +124,12 @@ def expand_matcher(*, author_emails: Iterable[str], author_logins: Iterable[str]
         "patterns": patterns,
         "metadata_sources": {"author_emails": emails, "author_logins": logins, "host_ids": hosts},
         "sha_prefix_inventory": shas,
-        "sha_prefix_ambiguous": ambiguous,
     }
     document["digests"] = {
         "rule_text_sha256": sha256_text(RULE_TEXT),
         "patterns_sha256": sha256_text(J(patterns)),
         "metadata_sha256": sha256_text(J(document["metadata_sources"])),
         "sha_prefix_inventory_sha256": sha256_text(J(shas)),
-        "sha_prefix_ambiguous_sha256": sha256_text(J(ambiguous)),
     }
     return document
 
@@ -153,7 +147,6 @@ class Matcher:
         self._compiled = [(p, p.compiled()) for p in self.patterns]
         self._local = re.compile(LOCAL_AUTHORITY, FLAGS)
         self._shas = tuple(document["sha_prefix_inventory"])
-        self._ambiguous = tuple(document.get("sha_prefix_ambiguous", ()))
         self._url = re.compile(URL_PATTERN, FLAGS)
 
     # -- filters -----------------------------------------------------------
@@ -165,14 +158,7 @@ class Matcher:
 
     def _is_sha_prefix(self, token: str) -> bool:
         lowered = token.lower()
-        if any(sha.startswith(lowered) for sha in self._shas):
-            return True
-        if any(sha.startswith(lowered) for sha in self._ambiguous):
-            raise SpecGap("Section 12, Identity screening: SHA-prefix inventory",
-                          f"token {token!r} prefixes a SHA that is an 'in-window numbered frame "
-                          "landing' (or its first parent) under some readings only: a landing "
-                          "with a duplicate or excluded PR number, or a numbered merge")
-        return False
+        return any(sha.startswith(lowered) for sha in self._shas)
 
     def _accept(self, pattern: Pattern, text: str, match: re.Match[str]) -> bool:
         if pattern.filter is None:
@@ -257,23 +243,12 @@ class Matcher:
         return "".join(pieces), found
 
 
-def sha_inventory_for_frame(landings: Sequence[Any]) -> list[str]:
-    """Landing SHAs and their first-parent SHAs."""
+def sha_inventory_for_units(units: Iterable[Any]) -> list[str]:
+    """Section 12: the distinct full SHAs of the Section 4.1 source units and the immediate
+    first parent of each, whatever the parent's date, parent count or PR number."""
     shas: set[str] = set()
-    for landing in landings:
+    for landing in units:
         shas.add(landing.sha)
         if landing.parents:
             shas.add(landing.parents[0])
     return sorted(shas)
-
-
-def sha_inventory_readings(certain: Sequence[Any], possible: Sequence[Any]) -> tuple[list[str], list[str]]:
-    """Section 12: "a prefix of an in-window numbered frame landing SHA or that landing's
-    first-parent SHA". The frame excludes duplicate PR numbers, merges and PRs 2720
-    and 2721, and the text does not say whether those excluded but numbered in-window
-    landings are "frame landings". ``certain`` are landings under every reading (the
-    source units), ``possible`` every numbered in-window first-parent landing.
-    Returns (inventory, ambiguous)."""
-    inventory = sha_inventory_for_frame(certain)
-    everything = sha_inventory_for_frame(possible)
-    return inventory, sorted(set(everything) - set(inventory))

@@ -190,7 +190,6 @@ IDENTITY_CASES = {
 
 def test_identity_screen_through_screen(tmp_path):
     repo = make_repo(tmp_path)
-    content = BASE
     day = 2
     for pr, (line, _) in IDENTITY_CASES.items():
         target = f"src/m{pr}.py"

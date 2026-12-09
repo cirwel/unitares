@@ -175,19 +175,50 @@ def test_capacity_reservation_stops_key_work(tmp_path, monkeypatch):
     assert env.cursor()["stopped"]["reason"] == "capacity_reservation"
 
 
-def test_auth_failure_on_a_key_lane_halts_the_traversal(tmp_path, monkeypatch, capsys):
-    repo, pairs = pairs_repo(tmp_path / "repo", 3)
+def test_auth_failure_on_a_key_lane_closes_the_family_and_stops_key_dispatch(tmp_path, monkeypatch, capsys):
+    # Amendment 1, Section 5: record the candidate exclusion, close that family, stop all key
+    # dispatch, persist the closure with its incident and the unused tails, and honor it on
+    # restart; enroll then closes the cohort before scoring even with an accepted pair.
+    repo, pairs = pairs_repo(tmp_path / "repo", 4)
     env = KeyEnv(tmp_path, monkeypatch, repo)
     assert env.preflight() == 0
-    set_plan(env.plan, {"google": {"check": "auth_failure"}})
-    assert env.key() == cli.EXIT_SPEC_GAP
-    assert "key phase: lane closure" in capsys.readouterr().err
+    set_plan(env.plan, {"google": {"check": ["ok", "auth_failure"]}})
+    assert env.key() == 0
     cursor = env.cursor()
-    assert len(cursor["steps"]) == 1 and cursor["steps"][0]["reasons"] == ["check:auth_failure"]
-    assert cursor["halted"]["clause"].startswith("Section 5 / Section 12")
+    first, second = cursor["steps"]
+    assert first["accepted"] is True and second["accepted"] is False
+    assert second["reasons"] == ["check:auth_failure"]
+    check_id = key_call_id(second["artifact_id"], "check")
+    receipt = CallStore(env.private / "keys").terminal(check_id)
+    assert (receipt["status"], receipt["class"]) == ("auth_failure", "infrastructure")
+    assert receipt["incident"] == lanes_incident("google", check_id, "auth_failure")
+    stopped = cursor["stopped"]
+    assert {k: stopped[k] for k in ("reason", "family", "code", "call_id", "artifact_id", "incident")} == {
+        "reason": "key_lane_closure", "family": "google", "code": "auth_failure", "call_id": check_id,
+        "artifact_id": second["artifact_id"], "incident": receipt["incident"]}
+    assert cursor["accepted"]["openai"] == [first["artifact_id"]]
+    assert len(cursor["unused_tail"]["openai"]) == 2 and cursor["complete"] is True
     state = json.loads((env.tmp / "stub" / "state.json").read_text())
-    assert env.key() == cli.EXIT_SPEC_GAP
+    assert env.key() == 0  # restart honors the closure
     assert json.loads((env.tmp / "stub" / "state.json").read_text()) == state  # no further key call
+    assert env.cursor() == cursor
+    monkeypatch.setattr(commands, "_git_head", lambda repo_: ("f" * 40, True))
+    env.clock.current = utc("2026-12-10T18:00Z")
+    out = tmp_path / "public"
+    assert cli.main(["enroll", "--private", str(env.private), "--config", str(env.config), "--out", str(out)],
+                    clock=env.clock) == 1
+    assert "key lane closed on auth_failure" in capsys.readouterr().err
+    closure = load_json_file(env.private / "inputs" / "closure.json")
+    assert (closure["status"], closure["reason"], closure["family"], closure["incident"]) == (
+        "closed_before_scoring", "key_lane_closure", "google", receipt["incident"])
+    assert closure["accepted"]["openai"] == [first["artifact_id"]]
+    assert not (out / "enrollment-v0.json").exists()
+
+
+def lanes_incident(family: str, call_id: str, code: str) -> str:
+    from scripts.eval.cross_review_study.core import incident_id
+
+    return incident_id(family, call_id, code)
 
 
 def test_key_steps_record_the_reservation_calculation(tmp_path, monkeypatch):

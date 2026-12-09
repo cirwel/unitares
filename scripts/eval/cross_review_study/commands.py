@@ -23,6 +23,7 @@ from scripts.eval.cross_review_study import (
     scoring,
 )
 from scripts.eval.cross_review_study.core import (
+    AMENDMENTS,
     CALL_TIMEOUT_SECONDS,
     CEILINGS,
     CLEANUP_SECONDS,
@@ -36,9 +37,10 @@ from scripts.eval.cross_review_study.core import (
     KEY_ROLE_FAMILY,
     KEY_STOP,
     PINS,
+    PROTOCOL_IN_FORCE_SHA256,
     PROTOCOL_RELPATH,
-    PROTOCOL_SHA256,
     REGISTRATION_COMMIT,
+    REGISTRATION_PROTOCOL_SHA256,
     RESERVATION,
     REVIEWER_MESSAGE_CAP,
     SCORED_DEADLINE,
@@ -303,13 +305,10 @@ def preflight(*, config: Mapping[str, Any], private: Path, clock: Clock) -> dict
                 result.update({"capabilities": checks, "sentinel_absent": secret.encode() not in outputs,
                                "passed": passed})
             else:
+                # Section 3: a reported identifier that differs from the pin in any byte is a
+                # contradiction; ``lanes.observe`` applies ``pin_mismatch`` (an integrity
+                # breach), so such a canary is not ``valid`` and closes the lane below.
                 models = outcome.extracted.effective_models if outcome.extracted else []
-                if models and any(m != PINS[family] for m in models):
-                    if any(m.startswith(PINS[family]) or PINS[family].startswith(m) for m in models):
-                        raise SpecGap("Section 3 / Section 12, served-model field",
-                                      f"the {family} capture canary reports served model {models!r} "
-                                      f"against pin {PINS[family]!r}; the text does not say whether a "
-                                      "dated or aliased served name contradicts the pin")
                 auth_ok = _rule_holds(events, evidence["auth"])
                 thinking = evidence["thinking"]
                 extracted = outcome.extracted
@@ -459,22 +458,11 @@ def _card_strings(value: Any) -> list[str]:
 
 
 def card_identity_match(card: Mapping[str, Any], matcher: Matcher) -> bool:
-    """Section 12: "Reject any identity match in card text".
-
-    ``CARD`` is ``J`` of the card, whose escapes (``\\t``, ``\\"``, ``\\\\``,
-    ``\\uXXXX``) can hide or create a token boundary, while its decoded string values
-    are what a reader sees. The text does not say which is the card text, so the runner
-    applies the one matcher to both and refuses when they disagree.
-    """
-    serialized = matcher.has_match(mat.card_text(card))
-    decoded = any(matcher.has_match(text) for text in _card_strings(card))
-    if serialized != decoded:
-        raise SpecGap("Section 12, Bytes, identifiers, and material (CARD): card text",
-                      "the identity matcher finds a match in the "
-                      f"{'serialized J(card) string' if serialized else 'decoded card values'} but "
-                      f"not in the {'decoded card values' if serialized else 'serialized J(card) string'}; "
-                      "the text does not say which one is the 'card text'")
-    return serialized
+    """Section 12: "For the card identity screen, apply the frozen matcher separately to
+    every decoded string value in the card, recursively through objects and arrays.
+    Reject if any value matches. Object keys, JSON syntax, and serialization escapes are
+    outside this screen." Each value is scanned on its own, so no match spans two values."""
+    return any(matcher.has_match(text) for text in _card_strings(card))
 
 
 def check_problems(candidate: Candidate, check: Mapping[str, Any]) -> list[str]:
@@ -564,9 +552,8 @@ def key(*, private: Path, config: Mapping[str, Any], clock: Clock) -> dict[str, 
     cursor_path = area / "cursor.json"
     cursor = load_json_file(cursor_path) if cursor_path.exists() else {"steps": [], "stopped": None}
     specs = {}
-    if cursor.get("halted"):
-        raise SpecGap(cursor["halted"]["clause"], cursor["halted"]["detail"])
     if cursor["stopped"]:
+        # Section 5: "On restart honor the same closure"; a time or capacity stop is final too.
         return cursor
     candidates = {aid: load_candidate(private, aid) for fam in lists for aid in lists[fam]}
     for aid, c in candidates.items():
@@ -633,7 +620,7 @@ def key(*, private: Path, config: Mapping[str, Any], clock: Clock) -> dict[str, 
             reservation = None
         outcome = _key_pair(private, store, lane_map, cand, matcher, clock, replay=recorded is not None)
         drafted[family] += 1
-        halt = outcome.pop("halt", None)
+        closure = outcome.pop("closure", None)
         if outcome["accepted"]:
             accepted[family].append(aid)
             accepted_rows.append(cand.data)
@@ -643,10 +630,12 @@ def key(*, private: Path, config: Mapping[str, Any], clock: Clock) -> dict[str, 
             save()
         elif recorded["accepted"] != outcome["accepted"]:
             raise StudyError(f"replayed key outcome for {aid} differs from the cursor", path=cursor_path)
-        if halt is not None:
-            cursor["halted"] = halt
-            save()
-            raise SpecGap(halt["clause"], halt["detail"])
+        if closure is not None:
+            # Section 5: record the candidate exclusion (the step above), close that family
+            # under Section 10 and stop all key dispatch for this cohort. The closure is
+            # persisted with its incident and the unused candidate tails below.
+            cursor["stopped"] = {**closure, "utc": utc_text(clock.now())}
+            break
     unused = {f: lists[f][pointer[f]:] for f in FAMILIES}
     cursor["accepted"] = accepted
     cursor["unused_tail"] = unused
@@ -674,7 +663,7 @@ def _key_pair(private: Path, store: CallStore, lane_map: Mapping[str, lanes.Lane
     validation = validate_draft(final.read_bytes() if final.exists() else None)
     if draft_receipt["status"] != "valid" or not validation.valid:
         result["reasons"].append(f"draft:{draft_receipt['status']}")
-        result["halt"] = _key_lane_halt(draft_receipt)
+        result["closure"] = _key_lane_closure(draft_receipt)
         return result
     draft = validation.value
     if draft["decision"] == "reject":
@@ -701,7 +690,7 @@ def _key_pair(private: Path, store: CallStore, lane_map: Mapping[str, lanes.Lane
     checked = validate_check(final.read_bytes() if final.exists() else None)
     if check_receipt["status"] != "valid" or not checked.valid:
         result["reasons"].append(f"check:{check_receipt['status']}")
-        result["halt"] = _key_lane_halt(check_receipt)
+        result["closure"] = _key_lane_closure(check_receipt)
         return result
     problems = check_problems(cand, checked.value)
     write_json_file(private / "keys" / f"{aid}.json", {
@@ -714,17 +703,19 @@ def _key_pair(private: Path, store: CallStore, lane_map: Mapping[str, lanes.Lane
     return result
 
 
-def _key_lane_halt(receipt: Mapping[str, Any]) -> dict[str, str] | None:
-    """Section 12 closes a family on auth failure or exhaustion; Section 5 excludes the
-    candidate on a failed call. Whether key work then continues on that lane is not
-    registered, so the traversal halts (and stays halted) after recording the step."""
+def _key_lane_closure(receipt: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Section 5: "If a draft or check has terminal status auth_failure or quota_exhausted,
+    record the candidate exclusion, immediately close that family under Section 10, and
+    stop all key dispatch for this cohort. Persist the closure with its incident".
+
+    The closing call is the first affected call, so its receipt's incident is
+    ``ID("incident",family,first_affected_call_id,code)`` (Section 12).
+    """
     if receipt["status"] not in ("auth_failure", "quota_exhausted"):
         return None
-    return {"clause": "Section 5 / Section 12, key phase: lane closure",
-            "detail": f"key call {receipt['call_id']} on the {receipt['family']} lane ended "
-                      f"{receipt['status']}; the failure table closes a family for scored calls, "
-                      "and the text does not say whether key traversal stops, skips that lane, "
-                      "or continues"}
+    return {"reason": "key_lane_closure", "family": receipt["family"], "code": receipt["status"],
+            "call_id": receipt["call_id"], "artifact_id": receipt["artifact_id"],
+            "incident": receipt["incident"]}
 
 
 # ---------------------------------------------------------------------------
@@ -738,16 +729,45 @@ def _git_head(repo: Path) -> tuple[str, bool]:
     return head, status.strip() == ""
 
 
-def _protocol_check(repo: Path) -> str:
-    current = (repo / PROTOCOL_RELPATH).read_bytes()
-    if sha256_bytes(current) != PROTOCOL_SHA256:
-        raise StudyError("protocol file differs from the registered SHA-256", path=repo / PROTOCOL_RELPATH)
-    registered = gitsrc.git(str(repo), "show", f"{REGISTRATION_COMMIT}:{PROTOCOL_RELPATH}")
-    if sha256_bytes(registered) != PROTOCOL_SHA256:
+def _protocol_check(repo: Path) -> tuple[str, list[dict[str, Any]]]:
+    """Section 1 registration and amendment identity.
+
+    The registration commit keeps the registered file (``REGISTRATION_PROTOCOL_SHA256``).
+    Each recorded amendment commit must descend from the registration, start from the
+    text the previous step left (registration, then each earlier amendment) and leave
+    its recorded file. The checkout's protocol file must be the text in force, so a
+    later, unrecorded amendment (which "applies only to a new cohort") is refused.
+    Returns the registration UTC time and the amendment records with their commit times.
+    """
+    where = repo / PROTOCOL_RELPATH
+
+    def at(commit: str) -> str:
+        return sha256_bytes(gitsrc.git(str(repo), "show", f"{commit}:{PROTOCOL_RELPATH}"))
+
+    if at(REGISTRATION_COMMIT) != REGISTRATION_PROTOCOL_SHA256:
         raise StudyError("protocol at the registration commit differs from the registered SHA-256",
-                         path=repo / PROTOCOL_RELPATH)
-    commit = gitsrc.read_commits(str(repo), [REGISTRATION_COMMIT])[REGISTRATION_COMMIT]
-    return utc_text(commit.committer_utc)
+                         path=where)
+    commits = gitsrc.read_commits(str(repo), [REGISTRATION_COMMIT] + [a["commit"] for a in AMENDMENTS])
+    previous = REGISTRATION_PROTOCOL_SHA256
+    records = []
+    for amendment in AMENDMENTS:
+        commit = amendment["commit"]
+        if not gitsrc.git_ok(str(repo), "merge-base", "--is-ancestor", REGISTRATION_COMMIT, commit):
+            raise StudyError(f"amendment {amendment['amendment']} commit {commit} does not descend from "
+                             "the registration commit", path=where)
+        parents = commits[commit].parents
+        if not parents or at(parents[0]) != previous:
+            raise StudyError(f"amendment {amendment['amendment']} does not start from the text the "
+                             "previous registration or amendment left", path=where)
+        if at(commit) != amendment["protocol_sha256"]:
+            raise StudyError(f"protocol at amendment {amendment['amendment']} commit {commit} differs "
+                             "from its recorded SHA-256", path=where)
+        previous = amendment["protocol_sha256"]
+        records.append({**amendment, "utc": utc_text(commits[commit].committer_utc)})
+    if sha256_bytes(where.read_bytes()) != PROTOCOL_IN_FORCE_SHA256:
+        raise StudyError("protocol file differs from the registered text as amended (Section 1: an "
+                         "unrecorded amendment applies only to a new cohort)", path=where)
+    return utc_text(commits[REGISTRATION_COMMIT].committer_utc), records
 
 
 def implementation_identity() -> dict[str, str]:
@@ -880,7 +900,7 @@ def enroll(*, private: Path, config: Mapping[str, Any], out: Path, clock: Clock,
     verify_screen(private)
     screened_config_matches(config, private)
     approval_ref, approved_at = approval(config)
-    registration_utc = _protocol_check(repo)
+    registration_utc, amendments = _protocol_check(repo)
     head, clean = _git_head(repo)
     if not clean:
         raise StudyError("implementation checkout is not clean", path=repo)
@@ -906,11 +926,20 @@ def enroll(*, private: Path, config: Mapping[str, Any], out: Path, clock: Clock,
         raise StudyError("score area is not empty: scored output may have been seen", path=private / "score")
     matcher_doc = load_json_file(private / "inputs/matcher-v0.json")
     cursor = load_json_file(private / "keys/cursor.json")
-    if cursor.get("halted"):
-        raise SpecGap(cursor["halted"]["clause"], cursor["halted"]["detail"])
     if not cursor.get("complete") and not cursor.get("stopped"):
         raise StudyError("key traversal has not finished", path=private / "keys/cursor.json")
     accepted = accepted_from_cursor(cursor)
+    stopped = cursor.get("stopped") or {}
+    if stopped.get("reason") == "key_lane_closure":
+        # Section 5: "Both key families are mandatory scored lanes, so enroll closes this
+        # cohort before scoring even if earlier pairs were accepted."
+        closure = {"status": "closed_before_scoring", "reason": "key_lane_closure", "utc": utc_text(now),
+                   "family": stopped["family"], "code": stopped["code"], "incident": stopped["incident"],
+                   "first_call": stopped["call_id"], "accepted": accepted,
+                   "unused_tail": cursor.get("unused_tail")}
+        write_json_file(private / "inputs/closure.json", closure)
+        raise StudyError(f"the {stopped['family']} key lane closed on {stopped['code']}: close before "
+                         "scoring (Section 5, Section 10)", path=private / "inputs/closure.json")
     matcher = Matcher(matcher_doc)
     for family in FAMILIES:
         for aid in accepted[family]:
@@ -990,8 +1019,12 @@ def enroll(*, private: Path, config: Mapping[str, Any], out: Path, clock: Clock,
         inventory[rel] = inventory_entry(path, rel)
     capacity_doc = public_capacity(meter_caps, caps, remaining, cohort["m"])
     enrollment = {
+        # Section 1: the enrollment record identifies the registration commit, its UTC time
+        # and exact file SHA-256, and records each amendment (UTC time, author, reason,
+        # approval, commit) with the file it leaves; the last is the text in force.
         "version": 0, "registration_commit": REGISTRATION_COMMIT, "registration_utc": registration_utc,
-        "protocol_sha256": PROTOCOL_SHA256, "approval_ref": approval_ref,
+        "protocol_sha256": REGISTRATION_PROTOCOL_SHA256, "amendments": amendments,
+        "protocol_in_force_sha256": PROTOCOL_IN_FORCE_SHA256, "approval_ref": approval_ref,
         "implementation_commit": head, "clean": clean,
         "reviewer_refs": [f"{r['family']}:{r['ref']}" for r in reviews], "analysts": list(analysts),
         "freeze_utc": utc_text(now), "snapshot": SNAPSHOT, "seed": SEED,
@@ -1053,9 +1086,14 @@ def public_capacity(meter_caps: Sequence[cap.MeterCapacity], caps: Mapping[str, 
                                            "percentage_maximal_span" if mc.status == "measured"
                                            else "none")}
                                for mc in binding],
-            "measurement_availability": ("no_binding_meter" if not binding else
-                                         "measured" if caps[family].unknown_binding is False else
-                                         "capacity_unknown" if caps[family].unknown_binding else "mixed"),
+            # Section 3: binding capacity is unknown with no readings, only nonbinding meters,
+            # or any unknown binding meter (alone or mixed with measured ones).
+            "measurement_availability": (
+                "measured" if not caps[family].unknown_binding else
+                "no_readings" if not any(mc.family == family for mc in meter_caps) else
+                "nonbinding_only" if not binding else
+                "mixed" if any(mc.status != "capacity_unknown" for mc in binding) else "capacity_unknown"),
+            "binding_capacity_unknown": caps[family].unknown_binding,
             "method": "Section 3: minimum of binding measured meters (remaining calls, or "
                       "remaining percentage over the largest maximal-span rate, rounded down) and "
                       "remaining runner allowances",
@@ -1233,9 +1271,13 @@ def verify(*, enrollment_path: Path, private: Path, for_run: bool = False,
     if not enrollment["clean"] or not enrollment["no_scored_output_seen"]:
         raise Unavailable("committed freeze", "enrollment must record clean and no_scored_output_seen",
                           path=enrollment_path)
-    if enrollment["protocol_sha256"] != PROTOCOL_SHA256:
-        raise Unavailable("committed freeze", "enrollment names a different protocol digest",
-                          path=enrollment_path)
+    recorded = [{k: v for k, v in a.items() if k != "utc"} for a in enrollment.get("amendments", [])]
+    if (enrollment["registration_commit"], enrollment["protocol_sha256"],
+            enrollment.get("protocol_in_force_sha256"), recorded) != (
+            REGISTRATION_COMMIT, REGISTRATION_PROTOCOL_SHA256, PROTOCOL_IN_FORCE_SHA256,
+            [dict(a) for a in AMENDMENTS]):
+        raise Unavailable("committed freeze", "enrollment names a different registration, amendment "
+                          "record or protocol digest than this runner implements", path=enrollment_path)
     for name, entry in sorted(enrollment["inventory"].items()):
         path = out / entry["path"]
         if not path.is_file() or inventory_entry(path, entry["path"]) != entry:
@@ -1844,7 +1886,9 @@ def report(*, enrollment_path: Path, private: Path, out: Path, routing_export: P
                         "redaction_count": row["redaction_count"], "withheld": row["withheld"],
                         "presented_id": pid, "google": g, "openai": o, "combined": combined})
                 reviews[(aid, family, repeat)] = record
-    _check_released_votes(judgment_rows, matcher)
+    # Scores below use the locked vote decisions in ``judgment_rows`` and ``reviews``; the
+    # released copy replaces only the evidence text (Section 11).
+    released_votes, vote_redactions = release_votes(judgment_rows, matcher)
     cohort = an.Cohort(artifacts, list(enrollment["limits"]["authors"]), enrollment["limits"]["m"])
     data = an.Data(cohort, reviews, judge_valid)
     deviations: list[str] = []
@@ -1873,8 +1917,9 @@ def report(*, enrollment_path: Path, private: Path, out: Path, routing_export: P
                                       deviations=deviations, breaches=breaches, stops=stops,
                                       limitations=enrollment.get("limitations", []))
     out.mkdir(parents=True, exist_ok=True)
+    write_jsonl_file(private_subdir(private, "blinding") / "vote-redactions-v0.jsonl", vote_redactions)
     write_jsonl_file(out / "calls-v0.jsonl", released, mode=0o644)
-    write_jsonl_file(out / "judgments-v0.jsonl", judgment_rows, mode=0o644)
+    write_jsonl_file(out / "judgments-v0.jsonl", released_votes, mode=0o644)
     write_jsonl_file(out / "routing-v0.jsonl", routing, mode=0o644)
     for aid in enrollment["artifacts"]:
         key_doc = load_json_file(private / "keys" / f"{aid}.json")
@@ -1886,18 +1931,40 @@ def report(*, enrollment_path: Path, private: Path, out: Path, routing_export: P
     return result, reporting.exit_code(result)
 
 
-def _check_released_votes(rows: Sequence[Mapping[str, Any]], matcher: Matcher) -> None:
-    """Section 11 releases "sanitized findings and votes". Findings are the blinded,
-    redacted fields; "sanitized votes" is not defined. When no vote's evidence has an
-    identity match, the verbatim and redacted readings release the same bytes; otherwise
-    the runner refuses rather than choose."""
+def sanitize_evidence(evidence: str, matcher: Matcher) -> tuple[str, list[dict[str, Any]], bool]:
+    """Section 11, public copy only: "replace each frozen matcher span in the decoded
+    evidence string with one ~ in the registered match order. If a second scan still finds
+    a match, publish the empty string for that evidence."
+
+    Returns (released evidence, redaction spans, second-scan match).
+    """
+    redacted, found = matcher.redact(evidence)
+    spans = [{"start": m.start, "end": m.end, "pattern": m.pid} for m in found]
+    residual = matcher.has_match(redacted)
+    return ("" if residual else redacted), spans, residual
+
+
+def release_votes(rows: Sequence[Mapping[str, Any]], matcher: Matcher) -> tuple[list[dict[str, Any]],
+                                                                                list[dict[str, Any]]]:
+    """Section 11 vote release. Labels and ``supported`` were read and computed from the
+    original replies before redaction (``scoring.judge_votes``) and are preserved, as are
+    the combined state and null votes; only each vote's ``evidence`` is replaced in the
+    public copy. Returns (public rows, private redaction record): "Keep original evidence
+    and redaction spans private." """
+    public: list[dict[str, Any]] = []
+    private_rows: list[dict[str, Any]] = []
     for row in rows:
+        out = dict(row)
         for family in JUDGE_FAMILIES:
             vote = row[family]
-            if vote is not None and matcher.has_match(vote["evidence"]):
-                raise SpecGap("Section 11, released files: sanitized votes",
-                              f"the {family} judge's evidence for slot {row['slot_id']} has an "
-                              "identity match; the text does not define how votes are sanitized")
+            if vote is None:
+                continue
+            released, spans, residual = sanitize_evidence(vote["evidence"], matcher)
+            out[family] = {**vote, "evidence": released}
+            private_rows.append({"slot_id": row["slot_id"], "judge": family, "original": vote["evidence"],
+                                 "released": released, "spans": spans, "second_scan_match": residual})
+        public.append(out)
+    return public, private_rows
 
 
 _MATERIAL_PREFIX = re.compile(r"^([ON][1-9][0-9]*)(?: ([ON][1-9][0-9]*))? \| ")
@@ -1951,8 +2018,12 @@ def released_scores(out: Path) -> dict[str, Any]:
         key_anchors = set(key["primary"]) | set(key["equivalent"])
         for family in JUDGE_FAMILIES:
             vote = row[family]
-            if vote is not None and scoring.vote_support(vote["label"], vote["evidence"], row["at"], anchors,
-                                                         card_ids, key_anchors) != vote["supported"]:
+            # Section 11: scores use the locked ``supported`` decision, computed from the
+            # original reply. Released evidence that is nonempty and carries no ``~`` was not
+            # redacted, so it is the original text and its support must recompute.
+            verbatim = vote is not None and vote["evidence"] != "" and "~" not in vote["evidence"]
+            if verbatim and scoring.vote_support(vote["label"], vote["evidence"], row["at"], anchors,
+                                                 card_ids, key_anchors) != vote["supported"]:
                 raise StudyError(f"released {family} vote support for {row['slot_id']} does not recompute",
                                  path=out / "judgments-v0.jsonl")
         combined = scoring.combined_state(row["withheld"], row["google"], row["openai"])

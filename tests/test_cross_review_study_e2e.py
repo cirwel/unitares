@@ -103,6 +103,18 @@ def test_full_study_happy_path(study, capsys):
     assert enrollment["limits"]["m"] == 3 and len(enrollment["artifacts"]) == 3
     assert enrollment["clean"] and enrollment["no_scored_output_seen"]
     assert (study.out / "enrollment-v0.json.sha256").read_text().endswith("  enrollment-v0.json\n")
+    # Section 1: the registration stays at its commit and file digest; Amendment 1 is
+    # recorded with its commit, UTC time, author, reason, approval and the text in force.
+    assert (enrollment["registration_commit"], enrollment["registration_utc"]) == (
+        "663a1c5a553ccd9f0da1f667b934d052b918e816", "2026-12-09T09:02:03.000000Z")
+    assert enrollment["protocol_sha256"].startswith("0d3e65af")
+    assert enrollment["protocol_in_force_sha256"].startswith("71fee387")
+    [amendment] = enrollment["amendments"]
+    assert (amendment["amendment"], amendment["commit"], amendment["utc"]) == (
+        1, "9b3322ce59c2bcb37f8a4f76a755c142c12ae2a1", "2026-12-09T21:41:13.000000Z")
+    assert amendment["protocol_sha256"] == enrollment["protocol_in_force_sha256"]
+    assert amendment["author"].startswith("OpenAI (Codex, gpt-6.2-astra)")
+    assert amendment["approval"].startswith("the operator approved the Section 1 reserved block")
     preflight = {f: load_json_file(study.private / "preflight" / f"capability-{f}.json")
                  for f in ("anthropic", "google", "openai")}
     assert all(r["lane"] == "open" for r in preflight.values())
@@ -230,6 +242,24 @@ def test_verify_detects_tampering(study):
     packet = next((study.out / "packets").iterdir())
     packet.write_text(packet.read_text() + "x")
     assert study.main("verify", "--enrollment", str(study.enrollment), "--private", str(study.private)) == 1
+
+
+@pytest.mark.parametrize("change", [
+    {"protocol_sha256": "71fee387af14a8bc04cd47d66db00fbc407c893174af3d29ab18b265221dadbe"},
+    {"protocol_in_force_sha256": "0d3e65af11e874b42f6ab2990fb46e241df8f73563a5fe36f744569d6055ad4f"},
+    {"amendments": []},
+    {"registration_commit": "9b3322ce59c2bcb37f8a4f76a755c142c12ae2a1"},
+])
+def test_verify_refuses_a_different_registration_or_amendment_record(study, capsys, change):
+    from scripts.eval.cross_review_study.core import sha256_bytes, write_json_file
+
+    study.prepare()
+    enrollment = {**load_json_file(study.enrollment), **change}
+    write_json_file(study.enrollment, enrollment)
+    digest = sha256_bytes(study.enrollment.read_bytes())
+    (study.out / "enrollment-v0.json.sha256").write_text(f"{digest}  enrollment-v0.json\n")
+    assert study.main("verify", "--enrollment", str(study.enrollment), "--private", str(study.private)) == 1
+    assert "different registration, amendment record or protocol digest" in capsys.readouterr().err
 
 
 def test_report_requires_terminal_entries(study, capsys):
@@ -408,10 +438,16 @@ def test_enrollment_records_capacity_frame_ledger_limitations_and_configuration(
     assert by_meter["a-calls"]["method"] == "remaining_calls" and by_meter["a-calls"]["usable_calls"] == 20
     assert by_meter["o-none"]["status"] == "capacity_unknown" and by_meter["o-none"]["method"] == "none"
     assert {e["reason"] for e in by_meter["o-none"]["excluded_intervals"]} == {"unknown_usage"}
-    assert calc["families"]["openai"]["unknown_binding"] is None  # measured and unknown together
+    # Amendment 1, Section 3: a measured and an unknown binding meter together make the
+    # family's binding capacity unknown; the measured limit still applies.
+    assert calc["families"]["openai"]["unknown_binding"] is True
+    assert calc["families"]["openai"]["measured"] is not None
+    assert calc["families"]["google"]["unknown_binding"] is False
     assert "inputs/capacity-calculation.json" in enrollment["private_inventory"]
     assert enrollment["capacity"]["google"]["measurement_availability"] == "measured"
     assert enrollment["capacity"]["openai"]["measurement_availability"] == "mixed"
+    assert enrollment["capacity"]["openai"]["binding_capacity_unknown"] is True
+    assert enrollment["capacity"]["google"]["unknown_capacity_restriction"] is False
     assert "method" in enrollment["capacity"]["google"]
     assert enrollment["limitations"] == list(commands.REGISTERED_LIMITATIONS)
     assert enrollment["family_config"]["openai"]["cli"] == "Codex"
@@ -578,16 +614,56 @@ def test_report_markdown_carries_the_secondary_tables(study):
                                 "interval_kind", "reason"}
 
 
-def test_served_model_alias_leaves_the_call_unclassified_and_halts(study, capsys):
+def test_served_model_variant_is_a_pin_mismatch_breach(study):
+    # Amendment 1, Section 3: a dated served name differs from the pin byte for byte, so it is
+    # a contradiction: pin_mismatch under the Section 12 failure table, not a refusal.
     study.prepare()
     set_plan(study.plan, {"anthropic": {"review": "dated_model"}})
-    assert study.run() == cli.EXIT_SPEC_GAP
-    assert "served-model field" in capsys.readouterr().err
+    assert study.run() == 0
     store = CallStore(study.private / "score")
     first = load_json_file(study.out / "schedule-v0.json")["review"][0][0]["call_id"]
-    assert store.started(first) and store.terminal(first) is None
-    assert (store.call_dir(first) / "spec-gap.json").exists()
-    assert study.run("--resume") == cli.EXIT_SPEC_GAP  # recovery will not classify it either
+    receipt = store.terminal(first)
+    assert (receipt["status"], receipt["class"]) == ("pin_mismatch", "integrity_breach")
+    assert receipt["effective_model"] == "claude-opus-5-5-20261201"
+    assert not (store.call_dir(first) / "spec-gap.json").exists()
+    # The breach invalidates the cohort and aborts the unstarted slots, so the report is
+    # also evidence starved, which takes exit 3 before INVALID's exit 2 (Section 12).
+    assert study.report() == 3
+    result = study.result()
+    assert result["invalid"] and result["evidence_starved"]
+    released = {c["call_id"]: c for c in load_jsonl_file(study.out / "calls-v0.jsonl")}
+    assert released[first]["status"] == "pin_mismatch"
+    assert {c["status"] for c in released.values()} >= {"aborted_after_invalid"}
+
+
+def test_capture_canary_with_a_served_model_variant_closes_the_lane(study):
+    set_plan(study.plan, {"google": {"review": "ok"}, "anthropic": {"review": "dated_model"}})
+    assert study.main("screen", "--repo", str(study.repo.path), "--pr-archive", str(study.archive),
+                      "--config", str(study.config), "--private", str(study.private)) == 0
+    assert study.main("preflight", "--config", str(study.config), "--private", str(study.private)) == 0
+    record = load_json_file(study.private / "preflight" / "capability-anthropic.json")
+    assert (record["lane"], record["reason"]) == ("closed", "capture:pin_mismatch")
+    assert record["canaries"]["capture"]["effective_model"] == "claude-opus-5-5-20261201"
+
+
+def test_released_votes_redact_identity_spans_and_keep_locked_decisions(study):
+    # Amendment 1, Section 11: the public judgments carry redacted evidence; labels,
+    # supported flags and combined states come from the original replies; the originals and
+    # spans stay private; released scores recompute from the public copy.
+    study.prepare()
+    set_plan(study.plan, {"google": {"judge": "key_leaky"}})
+    assert study.run() == 0
+    assert study.report() == 0
+    judgments = load_jsonl_file(study.out / "judgments-v0.jsonl")
+    assert {j["combined"] for j in judgments} == {"key"}
+    for row in judgments:
+        assert row["google"]["evidence"] == f"{row['at']} E1 per ~" and row["google"]["supported"] is True
+        assert "claude" not in json.dumps(row)
+    private = load_jsonl_file(study.private / "blinding" / "vote-redactions-v0.jsonl")
+    google = [r for r in private if r["judge"] == "google"]
+    assert len(google) == len(judgments) and all(r["original"].endswith(" E1 per claude") for r in google)
+    assert all(r["spans"][0]["pattern"] == "literal:claude" and not r["second_scan_match"] for r in google)
+    assert commands.released_primary(study.out) == study.result()["contrasts"][0]["estimate"]
 
 
 def test_exactly_half_retained_in_a_secondary_slice_is_not_starved(study):

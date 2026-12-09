@@ -41,7 +41,7 @@ from scripts.eval.cross_review_study.core import (
     write_jsonl_file,
 )
 from scripts.eval.cross_review_study.matcher import Matcher, expand_matcher, matcher_sha256, \
-    sha_inventory_readings
+    sha_inventory_for_units
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -96,18 +96,13 @@ class Frame:
     units: dict[int, Landing]  # source units by PR number
     excluded: dict[int, str]  # PR -> reason (duplicate, excluded_pr)
     by_sha: dict[str, Landing]
-    #: Source units that are duplicates only under a broader reading of "duplicate
-    #: PR numbers" (counting numbered merges or pre-window landings). Using one
-    #: refuses (Section 4.1 does not say which landings the count covers).
-    ambiguous: dict[int, str] = field(default_factory=dict)
-    #: Every in-window first-parent landing with a terminal PR number, merges included.
-    numbered_any: list[Landing] = field(default_factory=list)
-
-    def certain_units(self) -> list[Landing]:
-        return [l for pr, l in sorted(self.units.items()) if pr not in self.ambiguous]
 
 
 def enumerate_frame(repo: str, snapshot: str = SNAPSHOT) -> Frame:
+    """Section 4.1: "Count terminal PR numbers among in-window single-parent landings on the
+    specified first-parent history. Retain as source units only those landings whose number
+    occurs once in that count and is neither 2720 nor 2721." Merges and pre-window landings
+    are outside the count."""
     if not gitsrc.commit_exists(repo, snapshot):
         raise StudyError(f"snapshot {snapshot} is not a local commit", path=repo)
     shas = gitsrc.first_parent_shas(repo, snapshot)
@@ -115,14 +110,9 @@ def enumerate_frame(repo: str, snapshot: str = SNAPSHOT) -> Frame:
     window_epoch = int(WINDOW_START.timestamp())
     ordered = list(reversed(shas))
     in_window: list[Landing] = []
-    all_counts: dict[int, int] = {}
     for order, sha in enumerate(ordered):
         commit = commits[sha]
         if commit.committer_epoch < window_epoch:
-            subject = commit.message.split(b"\n", 1)[0].decode("utf-8", "replace")
-            pr = sources.terminal_pr(subject)
-            if pr is not None:
-                all_counts[pr] = all_counts.get(pr, 0) + 1
             continue
         try:
             message = commit.message.decode("utf-8")
@@ -132,19 +122,12 @@ def enumerate_frame(repo: str, snapshot: str = SNAPSHOT) -> Frame:
         landing = Landing(sha, commit.parents, sources.terminal_pr(subject), commit.committer_epoch,
                           message, order)
         in_window.append(landing)
-        if landing.pr is not None:
-            all_counts[landing.pr] = all_counts.get(landing.pr, 0) + 1
     numbered = [l for l in in_window if len(l.parents) == 1 and l.pr is not None]
-    numbered_any = [l for l in in_window if l.pr is not None]
     counts: dict[int, int] = {}
     for landing in numbered:
         counts[landing.pr] = counts.get(landing.pr, 0) + 1
-    any_counts: dict[int, int] = {}
-    for landing in numbered_any:
-        any_counts[landing.pr] = any_counts.get(landing.pr, 0) + 1
     units: dict[int, Landing] = {}
     excluded: dict[int, str] = {}
-    ambiguous: dict[int, str] = {}
     for landing in numbered:
         if counts[landing.pr] > 1:
             excluded[landing.pr] = "duplicate_pr_number"
@@ -152,20 +135,7 @@ def enumerate_frame(repo: str, snapshot: str = SNAPSHOT) -> Frame:
             excluded[landing.pr] = "excluded_pr"
         else:
             units[landing.pr] = landing
-            if any_counts[landing.pr] > 1:
-                ambiguous[landing.pr] = "also numbered on an in-window merge"
-            elif all_counts[landing.pr] > 1:
-                ambiguous[landing.pr] = "also numbered on a pre-window landing"
-    return Frame(snapshot, in_window, numbered, units, excluded,
-                 {l.sha: l for l in in_window}, ambiguous, numbered_any)
-
-
-def refuse_ambiguous_unit(frame: Frame, pr: int) -> None:
-    if pr in frame.ambiguous:
-        raise SpecGap("Section 4.1, Source unit: duplicate PR numbers",
-                      f"PR {pr} lands once as an in-window single-parent landing but is "
-                      f"{frame.ambiguous[pr]}; the text does not say whether such a number is a "
-                      "duplicate")
+    return Frame(snapshot, in_window, numbered, units, excluded, {l.sha: l for l in in_window})
 
 
 # ---------------------------------------------------------------------------
@@ -462,16 +432,46 @@ def map_fix(repo: str, frame: Frame, fix: Landing,
         if not deleted:
             continue
         result.denominator += len(deleted)
-        blamed = {b.final_line: b for b in gitsrc.blame(repo, parent, change.path)}
+        blamed: dict[int, list[gitsrc.BlameLine]] = {}
+        for entry in gitsrc.blame(repo, parent, change.path):
+            blamed.setdefault(entry.final_line, []).append(entry)
         for line in deleted:
-            info = blamed.get(line.old_no)
-            why = _map_line(repo, frame, fix, change.path, line, info, added_cache)
+            why, info = _lookup_deletion(repo, frame, fix, change.path, line,
+                                         blamed.get(line.old_no, []), added_cache)
             if isinstance(why, tuple):
                 result.mapped.setdefault(why, []).append(info.origin_line)
                 result.joins.setdefault(why, []).append((info.origin_line, line.old_no))
             else:
                 result.unmapped_reasons[why] = result.unmapped_reasons.get(why, 0) + 1
     return result
+
+
+def _lookup_deletion(repo, frame, fix, path, line, entries, added_cache):
+    """Section 4.4: "For each eligible deletion, look up its fix-parent path and old line
+    number in the blame output. Count the deletion once toward b for its blamed
+    introduction only when exactly one distinct origin tuple (landing SHA, path, original
+    line number) satisfies the preceding tests, including byte equality at that added
+    line. Equal bytes at any other line number have no bearing on the lookup. With zero or
+    multiple qualifying tuples, count the deletion only in the denominator."
+
+    ``entries`` are the blame records for the deletion's old line number. Returns
+    ((intro_pr, path), record) for a mapped deletion, else (reason, None).
+    """
+    if not entries:
+        return _map_line(repo, frame, fix, path, line, None, added_cache), None
+    qualifying: dict[tuple[str, str, int], tuple[tuple[int, str], gitsrc.BlameLine]] = {}
+    reasons = []
+    for info in entries:
+        why = _map_line(repo, frame, fix, path, line, info, added_cache)
+        if isinstance(why, tuple):
+            qualifying[(info.origin_sha, info.origin_path, info.origin_line)] = (why, info)
+        else:
+            reasons.append(why)
+    if len(qualifying) == 1:
+        return next(iter(qualifying.values()))
+    if qualifying:
+        return "multiple_qualifying_origins", None
+    return reasons[0], None
 
 
 def _map_line(repo, frame, fix, path, line, info, added_cache):
@@ -492,35 +492,7 @@ def _map_line(repo, frame, fix, path, line, info, added_cache):
         added_cache[key] = {l.new_no: l.content for h in hunks for l in h.lines if l.sign == "+"}
     if added_cache[key].get(info.origin_line) != info.content:
         return "no_matching_added_line"
-    _refuse_ambiguous_mapping(repo, origin, path, info, added_cache)
     return (origin.pr, path)
-
-
-def _refuse_ambiguous_mapping(repo, origin, path, info, cache) -> None:
-    """Section 4.4: "Exclude ambiguous mappings", a term the text does not define.
-
-    A mapping that meets the exact path, line-number and line-byte rules is
-    one-to-one by construction (blame gives each final line one origin line).
-    It can still be called ambiguous when the matched bytes occur on more than
-    one line of the introducing landing's version of the file: the bytes alone
-    then name several introducing lines, and blame's alignment picks one. The
-    text does not say whether the exact line number resolves that, so the
-    runner refuses rather than keep or exclude the mapping.
-    """
-    key = ("blob", origin.sha, path)
-    if key not in cache:
-        entry = gitsrc.tree_entry(repo, origin.sha, path)
-        data = gitsrc.read_blob(repo, entry.oid) if entry is not None else b""
-        counts: dict[bytes, int] = {}
-        for content in data.split(b"\n")[:-1] if data.endswith(b"\n") else data.split(b"\n"):
-            counts[content] = counts.get(content, 0) + 1
-        cache[key] = counts
-    if cache[key].get(info.content, 0) > 1:
-        raise SpecGap("Section 4.4, Nomination: ambiguous mappings",
-                      f"a deleted fixing line of {path!r} blames to line {info.origin_line} of PR "
-                      f"#{origin.pr}, whose version of the file holds those exact bytes on "
-                      f"{cache[key][info.content]} lines; the text excludes 'ambiguous mappings' "
-                      "without defining them")
 
 
 # ---------------------------------------------------------------------------
@@ -599,7 +571,6 @@ def screen_pair(repo: str, frame: Frame, archive: Archive, matcher: Matcher, int
         return PairResult(row, metadata=metadata)
 
     # Section 4.1: source unit
-    refuse_ambiguous_unit(frame, intro_pr)
     if intro_pr in frame.excluded:
         return fail("source_unit", frame.excluded[intro_pr])
     intro = frame.units.get(intro_pr)
@@ -795,28 +766,19 @@ def _hunk_lines(hunk: gitsrc.Hunk) -> list[bytes]:
     return [l.sign.encode() + l.content for l in hunk.lines]
 
 
-def _contains_token(hunk: gitsrc.Hunk, tokens: set[bytes]) -> bool:
-    """Token reading: a changed line carries the token as one of its own identifiers."""
-    changed = [l.content for l in hunk.lines if l.sign in "+-"]
-    return bool(sources.identifiers(changed) & tokens)
-
-
-def _contains_substring(hunk: gitsrc.Hunk, tokens: set[bytes]) -> bool:
-    """Substring reading: a changed line contains the token's exact bytes anywhere."""
-    changed = [l.content for l in hunk.lines if l.sign in "+-"]
-    return any(token in content for content in changed for token in tokens)
+def _hunk_tokens(hunk: gitsrc.Hunk) -> set[bytes]:
+    """Whole tokens on the added and removed lines of a hunk, without the diff sign."""
+    return sources.identifiers(l.content for l in hunk.lines if l.sign in "+-")
 
 
 def test_hunks(repo: str, intro: Landing, fix: Landing, path: str) -> list[mat.TestHunk]:
+    """Section 5: "Collect identifiers only from added and removed lines of the selected
+    introducing file. On those lines and on added and removed lines of each fixing-PR test
+    hunk, extract whole tokens using (?<![A-Za-z_0-9])[A-Za-z_][A-Za-z_0-9]{2,}(?![A-Za-z_0-9])
+    on line content without the diff sign. Include a hunk when its token set intersects the
+    introducing set by case-sensitive byte equality."""
     file_hunks = gitsrc.file_diff(repo, intro.parents[0], intro.sha, path, 0)
     file_tokens = sources.identifiers(l.content for h in file_hunks for l in h.lines if l.sign in "+-")
-    pr_tokens: set[bytes] = set()
-    for change in gitsrc.changed_files(repo, intro.parents[0], intro.sha):
-        try:
-            hunks = gitsrc.file_diff(repo, intro.parents[0], intro.sha, change.path, 0)
-        except StudyError:
-            continue
-        pr_tokens |= sources.identifiers(l.content for h in hunks for l in h.lines if l.sign in "+-")
     chosen: list[tuple[bytes, int, int, gitsrc.Hunk, str]] = []
     for change in gitsrc.changed_files(repo, fix.parents[0], fix.sha):
         clear, broad_only = _test_status(change.path)
@@ -829,21 +791,7 @@ def test_hunks(repo: str, intro: Landing, fix: Landing, path: str) -> list[mat.T
                 raise SpecGap("Section 5, Test excerpt", f"test file {change.path!r} is binary")
             continue
         for hunk in hunks:
-            in_file = _contains_token(hunk, file_tokens)
-            in_pr = _contains_token(hunk, pr_tokens)
-            if in_file != in_pr:
-                raise SpecGap("Section 5, Test excerpt: introducing lines",
-                              f"a test hunk of {change.path!r} matches identifiers from the whole "
-                              "introducing PR but not from the selected file (or the reverse); the "
-                              "text does not say which introducing lines supply identifiers")
-            if in_file != _contains_substring(hunk, file_tokens) or \
-                    in_pr != _contains_substring(hunk, pr_tokens):
-                raise SpecGap("Section 5, Test excerpt: exact token",
-                              f"a changed line of a test hunk of {change.path!r} contains an "
-                              "introducing identifier only inside a longer identifier; the text "
-                              "says 'containing an exact such token' without saying whether the "
-                              "token must stand alone")
-            if not in_file:
+            if not (_hunk_tokens(hunk) & file_tokens):
                 continue
             if broad_only:
                 raise SpecGap("Section 5, Test excerpt: test file predicates",
@@ -891,25 +839,18 @@ def fix_citations(repo: str, frame: Frame, archive: Archive, fix: Landing) -> se
     cited: set[int] = set()
     for text in texts:
         cited |= sources.local_citations(text, fix_pr=fix.pr, candidate_prs=candidates)
-    defect_texts = [fix.message] + ([row["body"]] if row is not None and row["body"] else [])
-    readings: dict[tuple[str, str], set[int]] = {}
-    for reading in ("last_standalone", "every_line", "every_line_folded"):
-        values = [v for text in defect_texts for v in sources.defect_in_readings(text)[reading]]
-        for case, extract in (("lowercase", sources.hex_prefixes), ("folded", sources.hex_prefixes_folded)):
-            prs = set()
-            for prefix in sorted({p for v in values for p in extract(v)}):
-                found = gitsrc.disambiguate(repo, prefix)
-                landing = frame.by_sha.get(found[0]) if len(found) == 1 else None
-                if landing is not None and landing.pr is not None and landing.pr != fix.pr:
-                    prs.add(landing.pr)
-            readings[(reading, case)] = prs
-    if len({frozenset(v) for v in readings.values()}) > 1:
-        detail = "; ".join(f"{r}/{c}: {sorted(v)}" for (r, c), v in sorted(readings.items()))
-        raise SpecGap("Section 4.5, Priority: Defect-in SHA prefix",
-                      f"fix PR {fix.pr}: the Defect-in readings (the pinned parser's last standalone "
-                      "value or every Defect-in line; lowercase or case-folded hex digits) cite "
-                      f"different introductions: {detail}")
-    cited |= readings[("last_standalone", "lowercase")]
+    # Section 4.5 SHA citations: every column-zero Defect-in line of each available fix
+    # title, body and landed message separately; each whole 7-40 hex run, lowercased, cites
+    # an introduction only when ``git rev-parse --disambiguate=<run>`` returns exactly one
+    # object ID equal to that earlier introducing landing's SHA.
+    sha_texts = ([row["title"], row["body"]] if row is not None else []) + [fix.message]
+    earlier = {l.sha: l.pr for l in frame.numbered if l.order < fix.order}
+    runs = sorted({run for text in sha_texts if text is not None
+                   for value in sources.defect_in_values(text) for run in sources.sha_runs(value)})
+    for run in runs:
+        found = gitsrc.disambiguate(repo, run)
+        if len(found) == 1 and found[0] in earlier:
+            cited.add(earlier[found[0]])
     cited.discard(fix.pr)
     return cited
 
@@ -997,12 +938,14 @@ def screen(*, repo: str, archive_dir: str, config: Mapping[str, Any], private: P
     frame_ids = [{"sha": l.sha, "parents": l.parents, "pr": l.pr, "committer_epoch": l.epoch}
                  for l in frame.in_window]
     window_rows = in_window_rows(archive, frame)
-    sha_inventory, sha_ambiguous = sha_inventory_readings(frame.certain_units(), frame.numbered_any)
+    # Section 12: "freeze the distinct full SHAs of the source units retained in Section 4.1
+    # and the immediate first parent of each such unit ... This set is the entire inventory
+    # for the pure-hex prefix test."
     matcher_doc = expand_matcher(
         author_emails=[e for r in window_rows for e in r["author_emails"]],
         author_logins=[x for r in window_rows for x in r["author_logins"]],
         host_ids=frozen_config["host_ids"],
-        sha_inventory=sha_inventory, sha_ambiguous=sha_ambiguous)
+        sha_inventory=sha_inventory_for_units(frame.units.values()))
     write_json_file(inputs / "screen-config.json", frozen_config)
     write_json_file(inputs / "frame-ids.json", {"snapshot": snapshot, "landings": frame_ids})
     write_json_file(inputs / "archive-digest.json", archive.digest)
@@ -1017,7 +960,6 @@ def screen(*, repo: str, archive_dir: str, config: Mapping[str, Any], private: P
     fixes = [l for l in frame.units.values() if sources.is_fix_subject(l.subject)]
     fixes.sort(key=lambda l: l.order)
     for fix in fixes:
-        refuse_ambiguous_unit(frame, fix.pr)
         mapping = map_fix(repo, frame, fix, added_cache)
         cited = fix_citations(repo, frame, archive, fix)
         blamed = {pr for (pr, _path) in mapping.mapped}

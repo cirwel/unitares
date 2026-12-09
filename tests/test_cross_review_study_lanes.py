@@ -257,14 +257,29 @@ def test_codex_mcp_listing_failure_and_agy_lock_timeout_are_runner_errors(env, m
     assert receipt["incident"] is not None
 
 
-def test_served_model_alias_refuses_and_unrelated_model_is_a_breach(env):
+@pytest.mark.parametrize("models, mismatch", [
+    # Amendment 1, Section 3: byte-for-byte UTF-8 equality with the pin; a case variant,
+    # alias, prefix or suffixed version is a contradiction (pin_mismatch).
+    (["claude-opus-5-5"], False),
+    (["claude-opus-5-5", "claude-opus-5-5"], False),
+    ([], False),
+    (["claude-opus-5-5-20261201"], True),
+    (["Claude-Opus-5-5"], True),
+    (["claude-opus-5"], True),
+    (["opus"], True),
+    (["claude-opus-5-5 "], True),
+    (["claude-opus-5-5", "claude-sonnet-9"], True),
+    (["claude-sonnet-9"], True),
+    (["claude-opus-5-5\ud800"], True),
+])
+def test_served_model_must_equal_the_pin_byte_for_byte(env, models, mismatch):
     base = lane(env, "anthropic")
     raw = lanes.RawResult(started=True, exit_code=0)
-    extracted = lanes.Extracted(b"{}", ["claude-opus-5-5-20261201"], [], {}, None, 0, 0, 0, [], 0)
-    with pytest.raises(lanes.SpecGap, match="served-model field"):
-        lanes.observe(base, raw, extracted, None)
-    extracted.effective_models = ["claude-sonnet-9"]
-    assert lanes.observe(base, raw, extracted, None).integrity == ["pin_mismatch"]
+    extracted = lanes.Extracted(b"{}", list(models), [], {}, None, 0, 0, 0, [], 0)
+    obs = lanes.observe(base, raw, extracted, None)
+    assert obs.integrity == (["pin_mismatch"] if mismatch else [])
+    if mismatch:
+        assert lanes.classify(obs) == ("pin_mismatch", "integrity_breach")
 
 
 def test_preserved_sandbox_capture_evidence_and_incident(env):

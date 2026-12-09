@@ -20,8 +20,39 @@ def protocol_text() -> str:
     return PROTOCOL.read_text(encoding="utf-8")
 
 
-def test_protocol_file_is_the_registered_bytes():
-    assert hashlib.sha256(PROTOCOL.read_bytes()).hexdigest() == core.PROTOCOL_SHA256
+def _git_show(commit: str) -> bytes:
+    import subprocess
+
+    return subprocess.run(["git", "-C", str(REPO), "show", f"{commit}:{core.PROTOCOL_RELPATH}"],
+                          capture_output=True, check=True).stdout
+
+
+def test_protocol_file_is_the_registered_text_as_amended():
+    # Section 1: the registration stays at its commit and file digest; the checkout holds the
+    # text in force, which the last recorded amendment commit left.
+    assert hashlib.sha256(PROTOCOL.read_bytes()).hexdigest() == core.PROTOCOL_IN_FORCE_SHA256
+    assert core.REGISTRATION_COMMIT == "663a1c5a553ccd9f0da1f667b934d052b918e816"
+    assert hashlib.sha256(_git_show(core.REGISTRATION_COMMIT)).hexdigest() == core.REGISTRATION_PROTOCOL_SHA256
+    assert core.REGISTRATION_PROTOCOL_SHA256.startswith("0d3e65af")
+    assert [a["commit"] for a in core.AMENDMENTS] == ["9b3322ce59c2bcb37f8a4f76a755c142c12ae2a1"]
+    assert core.PROTOCOL_IN_FORCE_SHA256 == core.AMENDMENTS[-1]["protocol_sha256"]
+    assert core.PROTOCOL_IN_FORCE_SHA256.startswith("71fee387")
+    for amendment in core.AMENDMENTS:
+        assert hashlib.sha256(_git_show(amendment["commit"])).hexdigest() == amendment["protocol_sha256"]
+    index = (REPO / "docs/proposals/registered/README.md").read_text(encoding="utf-8")
+    assert core.REGISTRATION_COMMIT[:8] in index and core.REGISTRATION_PROTOCOL_SHA256 in index
+
+
+def test_amendment_records_are_verbatim_from_the_amendment_log():
+    log = protocol_text().split("## 13. Amendment log\n", 1)[1]
+    entries = re.findall(r"^Amendment (\d+), ", log, re.M)
+    assert [int(n) for n in entries] == [a["amendment"] for a in core.AMENDMENTS]
+    for amendment in core.AMENDMENTS:
+        paragraph = next(p for p in log.strip().split("\n\n")
+                         if p.startswith(f"Amendment {amendment['amendment']}, "))
+        assert f"author {amendment['author']}. Reason: {amendment['reason']}. Approval: {amendment['approval']}" \
+            in paragraph
+        assert amendment["changed"] in log
 
 
 def test_templates_are_byte_equal_to_the_registered_fences():
