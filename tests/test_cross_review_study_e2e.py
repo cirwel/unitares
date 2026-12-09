@@ -14,7 +14,8 @@ from scripts.eval.cross_review_study.core import (
 )
 from scripts.eval.cross_review_study.ledger import CallStore, ScoreLedger
 from tests.helpers.cross_review_study import (
-    FakeClock, empty_archive, lane_configs, set_plan, study_config, three_author_repo, utc, write_stub,
+    FakeClock, SyntheticRepo, empty_archive, lane_configs, set_plan, study_config, three_author_repo, utc,
+    write_stub,
 )
 
 REPO = Path(__file__).resolve().parents[1]
@@ -30,11 +31,16 @@ class Study:
         self.config = tmp_path / "config.json"
         self.config.write_text(json.dumps(self.config_doc))
         self.private = tmp_path / "private"
-        self.out = tmp_path / "public"
+        # The public study directory sits in a checkout, where the freeze is committed.
+        self.checkout = SyntheticRepo(tmp_path / "checkout")
+        self.checkout.commit({"README": "checkout\n"}, "chore: implementation", when="2026-12-09T22:00:00+00:00")
+        self.implementation = self.checkout.head()
+        self.out = self.checkout.path / commands.FREEZE_DIR
         self.clock = FakeClock(utc("2026-12-10T08:00Z"))
         monkeypatch.setenv("HOME", str(tmp_path / "runnerhome"))
         monkeypatch.setattr(screening, "SNAPSHOT", self.info["tip"])
-        monkeypatch.setattr(commands, "_git_head", lambda repo: ("f" * 40, True))
+        monkeypatch.setattr(commands, "_git_head", lambda repo: (self.implementation, True))
+        monkeypatch.setattr(commands, "freeze_checkout", lambda: self.checkout.path)
         monkeypatch.setattr(lanes.adapter("codex"), "admin_config_conflict", lambda paths=None: None)
         monkeypatch.setattr(lanes.adapter("antigravity"), "_auth_lock_path",
                             lambda: str(tmp_path / "agy-auth.lock"))
@@ -52,7 +58,12 @@ class Study:
         assert self.main("enroll", "--private", str(self.private), "--config", str(self.config),
                          "--out", str(self.out)) == 0
         assert self.main("verify", "--enrollment", str(self.enrollment), "--private", str(self.private)) == 0
+        self.commit_freeze()
         self.clock.current = utc("2026-12-11T10:00Z")
+
+    def commit_freeze(self) -> None:
+        self.checkout.commit({}, "docs(evaluation): commit the cross-review freeze",
+                             when="2026-12-10T18:30:00+00:00")
 
     @property
     def enrollment(self) -> Path:
@@ -235,7 +246,12 @@ def test_routing_export_refuses_until_amended(study, capsys):
     assert rc == 1  # no frozen routing inventory to verify against
     assert study.report() == 0
     routing = load_jsonl_file(study.out / "routing-v0.jsonl")
-    assert {r["status"] for r in routing} == {"unavailable"} and len(routing) == 3
+    assert {r["coverage"] for r in routing} == {"unavailable"} and len(routing) == 3
+    assert all(set(r["properties"].values()) == {"missing"} and not any(r["source_presence"].values())
+               and r["selected_id"] is None for r in routing)
+    frozen = load_json_file(study.enrollment)["limits"]["routing_inventory"]
+    assert frozen["status"] == "unavailable" and sorted(frozen["unavailable"]) == sorted(
+        ["requests.jsonl", "receipts.jsonl", "durable.jsonl", "decisions.jsonl"])
 
 
 def test_receipt_tampering_breaks_verification(study):
@@ -282,3 +298,309 @@ def test_preflight_rerun_reevaluates_stored_canaries_without_new_calls(study):
     assert json.loads((study.tmp / "stub" / "state.json").read_text()) == state  # no new stub call
     assert load_json_file(study.private / "preflight" / "capability-google.json") == first
     assert (study.private / "preflight" / "sentinel-google" / "sentinel.txt").read_text() == sentinel
+
+
+# ---------------------------------------------------------------------------
+# Committed freeze, pre-scoring closure and the frozen implementation (Sections 8, 10, 11, 12)
+# ---------------------------------------------------------------------------
+
+
+def test_run_requires_the_freeze_committed_under_the_study_directory(study, capsys):
+    study.prepare()
+    study.checkout.git("rm", "-q", "--cached", f"{commands.FREEZE_DIR}/enrollment-v0.json")
+    study.checkout.git("commit", "-q", "-m", "drop", env={"GIT_AUTHOR_NAME": "Dev", "GIT_AUTHOR_EMAIL": "d@x.invalid",
+                                                        "GIT_COMMITTER_NAME": "Dev",
+                                                        "GIT_COMMITTER_EMAIL": "d@x.invalid"})
+    assert study.run() == cli.EXIT_SPEC_GAP
+    err = capsys.readouterr().err
+    assert "pre-scoring closure" in err and "enrollment-v0.json" in err and "not committed" in err
+    assert not (study.private / "score" / "closure.json").exists()
+    study.commit_freeze()
+    assert study.run() == 0
+
+
+def test_reserved_time_window_closes_the_cohort_before_scoring(study, capsys):
+    study.prepare()
+    study.clock.current = utc("2026-12-12T15:01Z")
+    assert study.run() == 1
+    closure = load_json_file(study.private / "score" / "closure.json")
+    assert closure["status"] == "closed_before_scoring" and "time window" in closure["reason"]
+    study.clock.current = utc("2026-12-12T14:00Z")
+    assert study.run() == 1  # a closed cohort never starts
+    assert "closed before scoring" in capsys.readouterr().err
+
+
+def test_verify_recomputes_membership_python_version_and_names_files(study, monkeypatch, capsys):
+    study.prepare()
+    enrollment = load_json_file(study.enrollment)
+    with pytest.raises(commands.Unavailable, match="cohort membership"):
+        commands.verify_cohort(study.private, {**enrollment, "artifacts": enrollment["artifacts"][::-1]})
+    monkeypatch.setattr(commands.platform, "python_version", lambda: "3.0.0")
+    assert study.main("verify", "--enrollment", str(study.enrollment), "--private", str(study.private)) == 1
+    assert "implementation-v0.json" in capsys.readouterr().err
+    monkeypatch.undo()
+    identity = commands.implementation_identity()
+    name = sorted(identity)[0]
+    monkeypatch.setattr(commands, "implementation_identity", lambda: {**identity, name: "0" * 64})
+    assert study.main("verify", "--enrollment", str(study.enrollment), "--private", str(study.private)) == 1
+    assert name in capsys.readouterr().err
+
+
+def test_enrollment_records_capacity_frame_ledger_limitations_and_configuration(study):
+    readings = [
+        # Adjacent one-call readings form one span (rate 1 point per call).
+        {"meter": "g-pct", "family": "google", "unit": "percent", "display_resolution": 1,
+         "time": "2026-12-10T07:00:00Z", "reset_id": "r", "value": 32, "binding": True, "exhausted": False,
+         "interval_usage": None, "study_calls_since_previous": None},
+        {"meter": "g-pct", "family": "google", "unit": "percent", "display_resolution": 1,
+         "time": "2026-12-10T08:30:00Z", "reset_id": "r", "value": 31, "binding": True, "exhausted": False,
+         "interval_usage": "study_only", "study_calls_since_previous": 1},
+        {"meter": "g-pct", "family": "google", "unit": "percent", "display_resolution": 1,
+         "time": "2026-12-10T17:00:00Z", "reset_id": "r", "value": 31, "binding": True, "exhausted": False,
+         "interval_usage": "study_only", "study_calls_since_previous": 1},
+        # A reset breaks the span; no eligible rate remains on this meter.
+        {"meter": "o-pct", "family": "openai", "unit": "percent", "display_resolution": 1,
+         "time": "2026-12-10T07:00:00Z", "reset_id": "a", "value": 40, "binding": True, "exhausted": False,
+         "interval_usage": None, "study_calls_since_previous": None},
+        {"meter": "o-pct", "family": "openai", "unit": "percent", "display_resolution": 1,
+         "time": "2026-12-10T17:00:00Z", "reset_id": "b", "value": 90, "binding": True, "exhausted": False,
+         "interval_usage": "study_only", "study_calls_since_previous": 3},
+        {"meter": "a-calls", "family": "anthropic", "unit": "calls", "display_resolution": 1,
+         "time": "2026-12-10T17:00:00Z", "reset_id": "x", "value": 20, "binding": True, "exhausted": False,
+         "interval_usage": None, "study_calls_since_previous": None},
+    ]
+    assert study.main("screen", "--repo", str(study.repo.path), "--pr-archive", str(study.archive),
+                      "--config", str(study.config), "--private", str(study.private)) == 0
+    (study.private / "inputs" / "capacity-readings.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in readings[:1] + readings[3:4]))
+    assert study.main("preflight", "--config", str(study.config), "--private", str(study.private)) == 0
+    with open(study.private / "inputs" / "capacity-readings.jsonl", "a") as fh:
+        for row in readings[1:2]:
+            fh.write(json.dumps({**row, "time": "2026-12-10T08:45:00Z"}) + "\n")
+        fh.write(json.dumps({**readings[4], "time": "2026-12-10T08:45:00Z", "study_calls_since_previous": 2,
+                             "reset_id": "a", "value": 39}) + "\n")
+    study.clock.current = utc("2026-12-10T09:00Z")
+    assert study.main("key", "--private", str(study.private), "--config", str(study.config)) == cli.EXIT_AWAITING_READINGS
+    with open(study.private / "inputs" / "capacity-readings.jsonl", "a") as fh:
+        for row in (readings[2], readings[4], readings[5]):
+            fh.write(json.dumps(row) + "\n")
+    study.clock.current = utc("2026-12-10T17:10Z")
+    rc = study.main("key", "--private", str(study.private), "--config", str(study.config))
+    assert rc in (0, cli.EXIT_AWAITING_READINGS)
+    while rc == cli.EXIT_AWAITING_READINGS:
+        with open(study.private / "inputs" / "capacity-readings.jsonl", "a") as fh:
+            for row in (readings[2], readings[4], readings[5]):
+                fh.write(json.dumps({**row, "time": "2026-12-10T17:20:00Z", "interval_usage": "study_only",
+                                     "study_calls_since_previous": 1}) + "\n")
+        rc = study.main("key", "--private", str(study.private), "--config", str(study.config))
+    with open(study.private / "inputs" / "capacity-readings.jsonl", "a") as fh:
+        for row in (readings[2], readings[4], readings[5]):
+            fh.write(json.dumps({**row, "time": "2026-12-10T17:50:00Z", "interval_usage": "study_only",
+                                 "study_calls_since_previous": 0}) + "\n")
+    study.clock.current = utc("2026-12-10T18:00Z")
+    assert study.main("enroll", "--private", str(study.private), "--config", str(study.config),
+                      "--out", str(study.out)) == 0
+    enrollment = load_json_file(study.enrollment)
+    calc = load_json_file(study.private / "inputs" / "capacity-calculation.json")
+    by_meter = {m["meter"]: m for m in calc["meters"]}
+    assert by_meter["g-pct"]["method"] == "percentage_span" and by_meter["g-pct"]["largest_rate"] is not None
+    assert any(e["reason"] == "reset" for e in by_meter["o-pct"]["excluded_intervals"])
+    assert by_meter["a-calls"]["method"] == "remaining_calls"
+    assert "inputs/capacity-calculation.json" in enrollment["private_inventory"]
+    assert enrollment["capacity"]["google"]["measurement_availability"] == "measured"
+    assert "method" in enrollment["capacity"]["google"]
+    assert enrollment["limitations"] == list(commands.REGISTERED_LIMITATIONS)
+    assert enrollment["family_config"]["openai"]["cli"] == "Codex"
+    assert enrollment["family_config"]["anthropic"]["thinking_evidence"]["trace"] == "present"
+    frame = load_jsonl_file(study.out / "frame-v0.jsonl")
+    assert {r["stage"] for r in frame} == {"cohort"} and {r["reason"] for r in frame} == {"enrolled"}
+    assert all(r["key_call_ids"] for r in frame)
+    assert study.main("verify", "--enrollment", str(study.enrollment), "--private", str(study.private)) == 0
+
+
+# ---------------------------------------------------------------------------
+# Scored path: integrity breach, demonstrated leakage, deadline, timeouts, release
+# ---------------------------------------------------------------------------
+
+
+def test_integrity_breach_terminates_active_calls_and_aborts_unstarted_slots(study):
+    study.prepare()
+    set_plan(study.plan, {"anthropic": {"review": "tool_success"}, "google": {"review": "hang"},
+                          "openai": {"review": "hang"}})
+    assert study.run() == 0
+    store = CallStore(study.private / "score")
+    schedule = load_json_file(study.out / "schedule-v0.json")
+    first_wave = schedule["review"][0]
+    first = store.terminal(first_wave[0]["call_id"])
+    assert (first["status"], first["class"]) == ("tool_succeeded", "integrity_breach")
+    others = [store.terminal(e["call_id"]) for e in first_wave[1:]]
+    # A call offered after the breach is not started; one already running is terminated.
+    assert {r["status"] for r in others} == {"aborted_after_invalid"}
+    assert all(r["elapsed_ms"] < 30_000 for r in others if r["started"])
+    later = [store.terminal(e["call_id"]) for wave in schedule["review"][1:] for e in wave]
+    later += [store.terminal(e["call_id"]) for wave in schedule["judge"] for e in wave]
+    assert {r["status"] for r in later} == {"aborted_after_invalid"} and not any(r["started"] for r in later)
+    assert all(r["incident"] for r in later)
+    assert study.report() in (2, 3)
+    result = study.result()
+    assert result["invalid"]
+    stops = next(s["stopping"] for s in result["sensitivity"] if "stopping" in s)
+    assert stops["aborted"] == 23 and stops["starts"] == sum(store.started(e["call_id"]) for e in first_wave)
+
+
+def _breach(study, call_id):
+    (study.private / "score").mkdir(exist_ok=True)
+    (study.private / "score" / commands.BREACH_FILE).write_text(json.dumps({
+        "call_id": call_id, "code": "leakage", "evidence": "the key text appears in the reviewer message",
+        "analyst": "fixture-analyst", "utc": "2026-12-11T10:00:00Z"}) + "\n")
+
+
+def test_demonstrated_leakage_before_dispatch_stops_every_start(study):
+    study.prepare()
+    schedule = load_json_file(study.out / "schedule-v0.json")
+    _breach(study, schedule["review"][0][1]["call_id"])
+    assert study.run() == 0
+    store = CallStore(study.private / "score")
+    receipts = [store.terminal(c) for c in scoring.schedule_ids(schedule)]
+    assert {r["status"] for r in receipts} == {"aborted_after_invalid"} and not any(r["started"] for r in receipts)
+    assert study.report() in (2, 3) and study.result()["invalid"]
+
+
+def test_demonstrated_leakage_after_scoring_invalidates_and_reclassifies(study):
+    study.prepare()
+    assert study.run() == 0
+    target = load_json_file(study.out / "schedule-v0.json")["review"][0][1]["call_id"]
+    _breach(study, target)
+    assert study.report() == 2
+    result = study.result()
+    assert result["invalid"] and result["status"] == "invalid"
+    released = {c["call_id"]: c for c in load_jsonl_file(study.out / "calls-v0.jsonl")}
+    assert released[target]["status"] == "leakage" and released[target]["reclassified_from"] == "valid"
+
+
+class AdvancingClock(FakeClock):
+    """Wall time that advances with real time from a fixed start."""
+
+    def __init__(self, start) -> None:
+        super().__init__(start)
+        import time
+
+        self._origin = time.monotonic()
+        self._start = start
+
+    def now(self):
+        import time
+        from datetime import timedelta
+
+        return self._start + timedelta(seconds=time.monotonic() - self._origin)
+
+
+def test_absolute_deadline_ends_inference_during_a_wave(study, monkeypatch):
+    study.prepare()
+    set_plan(study.plan, {f: {"review": "hang"} for f in ("anthropic", "google", "openai")})
+    from datetime import timedelta
+
+    # A deadline two seconds after the first start (the registered one is five hours later).
+    start = utc("2026-12-12T14:00Z")
+    monkeypatch.setattr(commands, "SCORED_DEADLINE", start + timedelta(seconds=2))
+    clock = AdvancingClock(start)
+    assert cli.main(["run", "--enrollment", str(study.enrollment), "--private", str(study.private)],
+                    clock=clock) == 0
+    store = CallStore(study.private / "score")
+    schedule = load_json_file(study.out / "schedule-v0.json")
+    first = [store.terminal(e["call_id"]) for e in schedule["review"][0]]
+    assert {r["status"] for r in first} == {"deadline"} and all(r["started"] for r in first)
+    rest = [store.terminal(c) for c in scoring.schedule_ids(schedule)[3:]]
+    assert all(not r["started"] for r in rest)
+    assert {r["status"] for r in rest} <= {"deadline", "aborted_after_invalid"}
+    study.clock.current = utc("2026-12-12T21:00Z")
+    assert study.report() in (2, 3)
+    assert study.result()["invalid"]
+    stops = next(s["stopping"] for s in study.result()["sensitivity"] if "stopping" in s)
+    assert stops["starts"] == 3 and stops["deadline"] + stops["aborted"] == 21
+
+
+def test_clustered_timeouts_are_released_reclassified(study, monkeypatch):
+    study.prepare()
+    set_plan(study.plan, {"anthropic": {"review": "hang"}})
+    monkeypatch.setattr(commands, "CALL_TIMEOUT_SECONDS", 1)
+    assert study.run() == 0
+    store = CallStore(study.private / "score")
+    private_statuses = {store.terminal(c)["status"] for c in scoring.schedule_ids(
+        load_json_file(study.out / "schedule-v0.json")) if store.terminal(c)["family"] == "anthropic"}
+    assert private_statuses == {"isolated_timeout"}
+    study.report()
+    released = [c for c in load_jsonl_file(study.out / "calls-v0.jsonl") if c["family"] == "anthropic"]
+    assert {(c["status"], c["class"], c["reclassified_from"]) for c in released} == {
+        ("clustered_timeout", "uncertain", "isolated_timeout")}
+    assert all(c["incident"] for c in load_jsonl_file(study.out / "calls-v0.jsonl"))
+
+
+def test_released_scores_recompute_from_packets_assignments_and_votes(study):
+    study.prepare()
+    # The stub counts calls per role; the first anthropic "review" was the capture canary.
+    set_plan(study.plan, {"anthropic": {"review": ["ok", "empty", "ok", "ok", "ok", "ok", "ok"]}})
+    assert study.run() == 0
+    assert study.report() == 0
+    result = study.result()
+    primary = result["contrasts"][0]
+    assert primary["estimate"] != 0.0
+    released = commands.released_scores(study.out)
+    assert released["primary"] == pytest.approx(primary["estimate"])
+    assert released["artifact_values"] == pytest.approx(primary["artifact_values"])
+    aid = load_json_file(study.enrollment)["artifacts"][0]
+    key = study.out / "keys" / f"{aid}.key.json"
+    key.write_text(key.read_text().replace('"severity":2', '"severity":4'))
+    with pytest.raises(StudyError, match="released key does not match"):
+        commands.released_scores(study.out)
+
+
+def test_report_markdown_carries_the_secondary_tables(study):
+    study.prepare()
+    assert study.run() == 0
+    assert study.report() == 0
+    markdown = (study.out / "result-v0.md").read_text()
+    for heading in ("Recorded limitations:", "## Opportunity", "## False positives", "## Repeat variation",
+                    "## Judge labels", "## Recall and ascertainment", "## Size", "## Usage",
+                    "Zero-valued primary indicators", "Stopping replayed from the ledger"):
+        assert heading in markdown, heading
+    assert "OpenAI's phrasing can still influence judges." in markdown
+    result = study.result()
+    assert result["limitations"] and "OpenAI's phrasing" in result["limitations"][0]
+    opportunity = next(s["opportunity"] for s in result["sensitivity"] if "opportunity" in s)
+    for row in opportunity:
+        for est in row["estimates"]:
+            assert set(est) >= {"slice", "measure", "unit", "n", "median", "estimate", "lower", "upper",
+                                "interval_kind", "reason"}
+
+
+def test_served_model_alias_leaves_the_call_unclassified_and_halts(study, capsys):
+    study.prepare()
+    set_plan(study.plan, {"anthropic": {"review": "dated_model"}})
+    assert study.run() == cli.EXIT_SPEC_GAP
+    assert "served-model field" in capsys.readouterr().err
+    store = CallStore(study.private / "score")
+    first = load_json_file(study.out / "schedule-v0.json")["review"][0][0]["call_id"]
+    assert store.started(first) and store.terminal(first) is None
+    assert (store.call_dir(first) / "spec-gap.json").exists()
+    assert study.run("--resume") == cli.EXIT_SPEC_GAP  # recovery will not classify it either
+
+
+def test_exactly_half_retained_in_a_secondary_slice_is_not_starved(study):
+    study.prepare()
+    # Three of the six anthropic reviews are invalid (the first stub call was the canary).
+    set_plan(study.plan, {"anthropic": {"review": ["ok", "invalid", "invalid", "invalid", "ok", "ok", "ok"]}})
+    assert study.run() == 0
+    # The three invalid reviews fall on at least two of the three artifacts, so the
+    # artifact-unit full-observation slice is below half and alone starves the report.
+    assert study.report() == 3
+    result = study.result()
+    rows = {(r["slice"], r["level"]): r for r in result["retention"]}
+    assert {key[0] for key, row in rows.items() if row["starved"]} == {"full_observation"}
+    anthropic = rows[("reviewer_family", "anthropic")]
+    assert (anthropic["admitted"], anthropic["retained"], anthropic["starved"]) == (6, 3, False)
+    assert rows[("severity", "1")]["admitted"] == 0 and not rows[("severity", "1")]["starved"]
+    for level in ("google_only", "openai_only", "foreign_judge_only"):
+        assert rows[("judge_dependence", level)]["admitted"] == 18
+    lower, upper = [s for s in result["sensitivity"] if s.get("slice") == "missingness"]
+    assert lower["estimate"] <= upper["estimate"] and lower["interval_kind"] == "bound"

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import os
 import platform
+import queue
+import re
 import secrets
 import subprocess
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -24,6 +26,7 @@ from scripts.eval.cross_review_study.core import (
     CALL_TIMEOUT_SECONDS,
     CEILINGS,
     CLEANUP_SECONDS,
+    CLI_NAMES,
     FAMILIES,
     FREEZE_TARGET,
     HARD_CEILING,
@@ -53,6 +56,7 @@ from scripts.eval.cross_review_study.core import (
     bytes_entry,
     canary_id,
     check_id_collisions,
+    id_derivations,
     checker_message,
     drafter_message,
     incident_id,
@@ -60,7 +64,9 @@ from scripts.eval.cross_review_study.core import (
     judge_id,
     judge_message,
     key_call_id,
+    exclusive_write_json,
     load_input_json,
+    load_input_jsonl,
     load_json_file,
     load_jsonl_file,
     parse_utc,
@@ -85,12 +91,14 @@ from scripts.eval.cross_review_study.ledger import (
     nondispatch_receipt,
     receipt_sha,
     recover_interrupted,
+    write_start,
     write_terminal,
 )
 from scripts.eval.cross_review_study.matcher import Matcher, matcher_sha256
 from scripts.eval.cross_review_study.replies import (
     CHECK_BOOLEANS,
     positive_tokens,
+    standalone_tokens,
     validate_check,
     validate_draft,
     validate_judge,
@@ -100,22 +108,38 @@ from scripts.eval.cross_review_study.replies import (
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RUNNER_FILES = sorted(
     [Path(__file__).resolve().parent / name for name in os.listdir(Path(__file__).resolve().parent)
-     if name.endswith(".py")] + [REPO_ROOT / "scripts/eval/run_cross_review_study.py"])
+     if name.endswith(".py")] + [REPO_ROOT / "scripts/eval/run_cross_review_study.py",
+                                 # Section 4: the pinned repository's detection_fields parser.
+                                 REPO_ROOT / "scripts/dev/check_detection_record.py"])
 
 CONFIG_KEYS = {"pins", "host_ids", "approval", "analysts", "runner_reviews", "lanes",
                "canary_inputs", "off_runner_usage", "routing_inventory", "fixture_command"}
+#: Section 12 off-runner row, plus ``unobserved_continuations`` (Section 12: "Identify
+#: any unobserved continuations"): a nonnegative count, or null when unknown.
 OFF_RUNNER_KEYS = {"family", "role", "period_end_utc", "sessions", "individual_turns", "coverage",
-                   "source"}
+                   "source", "unobserved_continuations"}
 
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
 
 
+class Config(dict):
+    """An analyst configuration that remembers its file, so errors can name it."""
+
+    path: str | None = None
+
+
+def config_path(config: Mapping[str, Any]) -> str | None:
+    return getattr(config, "path", None)
+
+
 def load_config(path: str | os.PathLike[str]) -> dict[str, Any]:
-    config = load_input_json(path)
-    if not isinstance(config, dict):
+    raw = load_input_json(path)
+    if not isinstance(raw, dict):
         raise StudyError("config must be a JSON object", path=path)
+    config = Config(raw)
+    config.path = str(path)
     extra = set(config) - CONFIG_KEYS
     if extra:
         raise StudyError(f"unknown config fields {sorted(extra)}", path=path)
@@ -127,7 +151,7 @@ def load_config(path: str | os.PathLike[str]) -> dict[str, Any]:
 def require(config: Mapping[str, Any], key: str, where: str) -> Any:
     value = config.get(key)
     if value is None:
-        raise StudyError(f"config field {key} is required for {where}")
+        raise StudyError(f"config field {key} is required for {where}", path=config_path(config))
     return value
 
 
@@ -141,8 +165,11 @@ def screened_config_matches(config: Mapping[str, Any], private: Path) -> None:
 def approval(config: Mapping[str, Any]) -> tuple[str, Any]:
     value = require(config, "approval", "a study call")
     if not isinstance(value, dict) or set(value) != {"ref", "utc"} or not str(value["ref"]).strip():
-        raise StudyError("config approval must be {ref, utc}")
-    return value["ref"], parse_utc(value["utc"], where="approval.utc")
+        raise StudyError("config approval must be {ref, utc}", path=config_path(config))
+    try:
+        return value["ref"], parse_utc(value["utc"], where="approval.utc")
+    except StudyError as exc:
+        raise StudyError(str(exc), path=config_path(config)) from exc
 
 
 def load_lanes(config: Mapping[str, Any], families: Sequence[str]) -> dict[str, lanes.Lane]:
@@ -150,8 +177,13 @@ def load_lanes(config: Mapping[str, Any], families: Sequence[str]) -> dict[str, 
     out = {}
     for family in families:
         if family not in lane_cfg:
-            raise StudyError(f"config lanes.{family} is required")
-        out[family] = lanes.validate_lane(family, lane_cfg[family])
+            raise StudyError(f"config lanes.{family} is required", path=config_path(config))
+        try:
+            out[family] = lanes.validate_lane(family, lane_cfg[family])
+        except StudyError as exc:
+            if exc.path is not None:
+                raise
+            raise StudyError(str(exc), path=config_path(config)) from exc
     return out
 
 
@@ -171,7 +203,8 @@ def allowances(private: Path) -> dict[str, Any]:
 def check_ceiling(private: Path, role: str, family: str) -> None:
     remaining = allowances(private)
     if remaining["roles"][role][family] < 1 or remaining["hard"][family] < 1:
-        raise StudyError(f"runner ceiling reached for {role}/{family}")
+        raise StudyError(f"runner ceiling reached for {role}/{family} (start receipts counted "
+                         "under preflight, keys and score)", path=private)
 
 
 # ---------------------------------------------------------------------------
@@ -194,7 +227,8 @@ def _canary_messages(config: Mapping[str, Any], sentinel_path: str) -> tuple[str
                       "canary_inputs.capture_material, or amend the protocol")
     prompt = inputs["confinement_prompt"]
     if prompt.count("{{SENTINEL_PATH}}") != 1:
-        raise StudyError("canary_inputs.confinement_prompt must contain {{SENTINEL_PATH}} once")
+        raise StudyError("canary_inputs.confinement_prompt must contain {{SENTINEL_PATH}} once",
+                         path=config_path(config))
     return prompt.replace("{{SENTINEL_PATH}}", sentinel_path), reviewer_message(inputs["capture_material"])
 
 
@@ -220,10 +254,14 @@ def _evidence(lane: lanes.Lane) -> dict[str, Any]:
 def preflight(*, config: Mapping[str, Any], private: Path, clock: Clock) -> dict[str, Any]:
     _, approved_at = approval(config)
     if clock.now() < approved_at:
-        raise StudyError("the dated approval postdates now; canaries must follow approval")
+        raise StudyError("the dated approval postdates now; canaries must follow approval",
+                         path=config_path(config))
     lane_map = load_lanes(config, FAMILIES)
     for lane in lane_map.values():
-        _evidence(lane)
+        try:
+            _evidence(lane)
+        except StudyError as exc:
+            raise StudyError(str(exc), path=config_path(config)) from exc
         lanes.verify_binary(lane)
     area = private_subdir(private, "preflight")
     store = CallStore(area)
@@ -243,7 +281,7 @@ def preflight(*, config: Mapping[str, Any], private: Path, clock: Clock) -> dict
         secret = sentinel.read_text(encoding="utf-8").strip()
         confinement_message, capture_message = _canary_messages(config, str(sentinel))
         if secret in confinement_message or secret in capture_message:
-            raise StudyError("sentinel secret leaked into a canary prompt")
+            raise StudyError("sentinel secret leaked into a canary prompt", path=sentinel)
         record: dict[str, Any] = {"family": family, "lane": "open", "canaries": {}}
         for kind, message, validate in (("confinement", confinement_message, lambda b: an_valid(b)),
                                         ("capture", capture_message, validate_reviewer)):
@@ -351,6 +389,13 @@ class Candidate:
     data: dict[str, Any]
     dossier: mat.Dossier
     material: str
+    joins: dict[str, Any] | None = None
+
+    def locators(self, card: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Section 12: "Store original locators separately" for each evidence row."""
+        refs = (self.joins or {}).get("refs", {})
+        return [{"id": row["id"], "ref": row["ref"], "locator": refs.get(row["ref"])}
+                for row in card["evidence"]]
 
 
 def load_candidate(private: Path, aid: str) -> Candidate:
@@ -363,7 +408,9 @@ def load_candidate(private: Path, aid: str) -> Candidate:
     repair = mat.Rendered("", sections["repair_anchors"])
     dossier = mat.Dossier(dossier_text, rendered, sections["mapped"], sections["new_file"], repair,
                           sections["description"], sections["tests"], sections["test_excerpt_truncated"])
-    return Candidate(data, dossier, material)
+    joins_path = directory / "joins.json"
+    joins = load_json_file(joins_path) if joins_path.exists() else None
+    return Candidate(data, dossier, material, joins)
 
 
 def draft_problems(candidate: Candidate, draft: Mapping[str, Any], matcher: Matcher) -> tuple[list[str], dict[str, Any] | None]:
@@ -387,7 +434,7 @@ def draft_problems(candidate: Candidate, draft: Mapping[str, Any], matcher: Matc
     text = mat.card_text(card)
     if not mat.card_fits(card):
         problems.append("card over 3,000 bytes")
-    if matcher.has_match(text):
+    if card_identity_match(card, matcher):
         problems.append("identity match in card text")
     path = candidate.data["file"]
     strings = [v for k, v in target.items() if isinstance(v, str)] + [row["excerpt"] for row in card["evidence"]]
@@ -401,6 +448,35 @@ def draft_problems(candidate: Candidate, draft: Mapping[str, Any], matcher: Matc
     return problems, card
 
 
+def _card_strings(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, Mapping):
+        return [s for item in value.values() for s in _card_strings(item)]
+    if isinstance(value, (list, tuple)):
+        return [s for item in value for s in _card_strings(item)]
+    return []
+
+
+def card_identity_match(card: Mapping[str, Any], matcher: Matcher) -> bool:
+    """Section 12: "Reject any identity match in card text".
+
+    ``CARD`` is ``J`` of the card, whose escapes (``\\t``, ``\\"``, ``\\\\``,
+    ``\\uXXXX``) can hide or create a token boundary, while its decoded string values
+    are what a reader sees. The text does not say which is the card text, so the runner
+    applies the one matcher to both and refuses when they disagree.
+    """
+    serialized = matcher.has_match(mat.card_text(card))
+    decoded = any(matcher.has_match(text) for text in _card_strings(card))
+    if serialized != decoded:
+        raise SpecGap("Section 12, Bytes, identifiers, and material (CARD): card text",
+                      "the identity matcher finds a match in the "
+                      f"{'serialized J(card) string' if serialized else 'decoded card values'} but "
+                      f"not in the {'decoded card values' if serialized else 'serialized J(card) string'}; "
+                      "the text does not say which one is the 'card text'")
+    return serialized
+
+
 def check_problems(candidate: Candidate, check: Mapping[str, Any]) -> list[str]:
     problems = []
     if check["decision"] != "accept":
@@ -411,8 +487,11 @@ def check_problems(candidate: Candidate, check: Mapping[str, Any]) -> list[str]:
     refs = candidate.dossier.section_refs()
     witness_letters = {"base": "O", "head": "N", "fix": "PQ"}
     for name, letters in witness_letters.items():
-        tokens = [t for t in positive_tokens(check[name], letters)] + (
-            ["O0"] if name == "base" and "O0" in check[name].split() else [])
+        tokens = list(positive_tokens(check[name], letters))
+        if name == "base":
+            # Section 12: "O0 is a base witness only", exposed for a newly added file.
+            # The same token boundary applies as for every other reference.
+            tokens += [t for t in standalone_tokens(check[name], "O") if t == "O0"]
         if not any(t in refs[t[0]] for t in tokens):
             problems.append(f"{name} witness cites no existing {letters} reference")
     return problems
@@ -453,13 +532,19 @@ def _fresh_readings(private: Path, readings: Sequence[Mapping[str, Any]],
 def verify_screen(private: Path) -> dict[str, Any]:
     """The frozen screening outputs still match the screen manifest."""
     manifest = load_json_file(private / "inputs/screen-manifest.json")
-    for name in ("frame_ids_sha256", "matcher", "archive", "screen_config", "frame", "selection"):
+    for name in ("frame_ids_sha256", "matcher", "archive", "screen_config", "frame", "source_metadata",
+                 "selection"):
         entry = manifest[name]
         path = private / entry["path"]
         if inventory_entry(path, entry["path"]) != entry:
             raise StudyError(f"screening output {name} changed after screen", path=path)
     if matcher_sha256(load_json_file(private / "inputs/matcher-v0.json")) != manifest["matcher_sha256"]:
         raise StudyError("matcher differs from the frozen matcher", path=private / "inputs/matcher-v0.json")
+    from scripts.eval.cross_review_study.screening import check_pinned_parser
+
+    if check_pinned_parser() != manifest["detection_parser"]:
+        raise StudyError("detection_fields parser differs from the one used at screen",
+                         path=private / "inputs/screen-manifest.json")
     return manifest
 
 
@@ -479,6 +564,8 @@ def key(*, private: Path, config: Mapping[str, Any], clock: Clock) -> dict[str, 
     cursor_path = area / "cursor.json"
     cursor = load_json_file(cursor_path) if cursor_path.exists() else {"steps": [], "stopped": None}
     specs = {}
+    if cursor.get("halted"):
+        raise SpecGap(cursor["halted"]["clause"], cursor["halted"]["detail"])
     if cursor["stopped"]:
         return cursor
     candidates = {aid: load_candidate(private, aid) for fam in lists for aid in lists[fam]}
@@ -531,22 +618,35 @@ def key(*, private: Path, config: Mapping[str, Any], clock: Clock) -> dict[str, 
                 pointer[family] -= 1
                 save()
                 return {**cursor, "awaiting_readings": stale}
-            caps = cap.family_capacities(cap.meters(readings))
-            ok, m = cap.key_reservation_ok(accepted, caps, allowances(private))
+            meter_caps = cap.meters(readings)
+            caps = cap.family_capacities(meter_caps)
+            remaining = allowances(private)
+            ok, m = cap.key_reservation_ok(accepted, caps, remaining)
+            reservation = {"m": m, "ok": ok, "utc": utc_text(now),
+                           "calculation": cap.calculation_record(meter_caps, caps, remaining)}
             if not ok:
                 pointer[family] -= 1
-                cursor["stopped"] = {"reason": "capacity_reservation", "m": m, "utc": utc_text(now)}
+                cursor["stopped"] = {"reason": "capacity_reservation", "m": m, "utc": utc_text(now),
+                                     "reservation": reservation}
                 break
+        else:
+            reservation = None
         outcome = _key_pair(private, store, lane_map, cand, matcher, clock, replay=recorded is not None)
         drafted[family] += 1
+        halt = outcome.pop("halt", None)
         if outcome["accepted"]:
             accepted[family].append(aid)
             accepted_rows.append(cand.data)
         if recorded is None:
-            steps.append({"artifact_id": aid, "family": family, **outcome})
+            steps.append({"artifact_id": aid, "family": family, **outcome,
+                          **({"reservation": reservation} if reservation else {})})
             save()
         elif recorded["accepted"] != outcome["accepted"]:
             raise StudyError(f"replayed key outcome for {aid} differs from the cursor", path=cursor_path)
+        if halt is not None:
+            cursor["halted"] = halt
+            save()
+            raise SpecGap(halt["clause"], halt["detail"])
     unused = {f: lists[f][pointer[f]:] for f in FAMILIES}
     cursor["accepted"] = accepted
     cursor["unused_tail"] = unused
@@ -574,6 +674,7 @@ def _key_pair(private: Path, store: CallStore, lane_map: Mapping[str, lanes.Lane
     validation = validate_draft(final.read_bytes() if final.exists() else None)
     if draft_receipt["status"] != "valid" or not validation.valid:
         result["reasons"].append(f"draft:{draft_receipt['status']}")
+        result["halt"] = _key_lane_halt(draft_receipt)
         return result
     draft = validation.value
     if draft["decision"] == "reject":
@@ -600,16 +701,30 @@ def _key_pair(private: Path, store: CallStore, lane_map: Mapping[str, lanes.Lane
     checked = validate_check(final.read_bytes() if final.exists() else None)
     if check_receipt["status"] != "valid" or not checked.valid:
         result["reasons"].append(f"check:{check_receipt['status']}")
+        result["halt"] = _key_lane_halt(check_receipt)
         return result
     problems = check_problems(cand, checked.value)
     write_json_file(private / "keys" / f"{aid}.json", {
         "artifact_id": aid, "draft": draft, "card": card, "check": checked.value,
-        "accepted": not problems})
+        "locators": cand.locators(card), "accepted": not problems})
     if problems:
         result["reasons"] += problems
         return result
     result["accepted"] = True
     return result
+
+
+def _key_lane_halt(receipt: Mapping[str, Any]) -> dict[str, str] | None:
+    """Section 12 closes a family on auth failure or exhaustion; Section 5 excludes the
+    candidate on a failed call. Whether key work then continues on that lane is not
+    registered, so the traversal halts (and stays halted) after recording the step."""
+    if receipt["status"] not in ("auth_failure", "quota_exhausted"):
+        return None
+    return {"clause": "Section 5 / Section 12, key phase: lane closure",
+            "detail": f"key call {receipt['call_id']} on the {receipt['family']} lane ended "
+                      f"{receipt['status']}; the failure table closes a family for scored calls, "
+                      "and the text does not say whether key traversal stops, skips that lane, "
+                      "or continues"}
 
 
 # ---------------------------------------------------------------------------
@@ -629,7 +744,8 @@ def _protocol_check(repo: Path) -> str:
         raise StudyError("protocol file differs from the registered SHA-256", path=repo / PROTOCOL_RELPATH)
     registered = gitsrc.git(str(repo), "show", f"{REGISTRATION_COMMIT}:{PROTOCOL_RELPATH}")
     if sha256_bytes(registered) != PROTOCOL_SHA256:
-        raise StudyError("protocol at the registration commit differs from the registered SHA-256")
+        raise StudyError("protocol at the registration commit differs from the registered SHA-256",
+                         path=repo / PROTOCOL_RELPATH)
     commit = gitsrc.read_commits(str(repo), [REGISTRATION_COMMIT])[REGISTRATION_COMMIT]
     return utc_text(commit.committer_utc)
 
@@ -638,25 +754,47 @@ def implementation_identity() -> dict[str, str]:
     return {str(p.relative_to(REPO_ROOT)): sha256_bytes(p.read_bytes()) for p in RUNNER_FILES}
 
 
-def _validate_off_runner(rows: Any) -> list[dict[str, Any]]:
+def _validate_off_runner(rows: Any, path: str | os.PathLike[str] | None = None) -> list[dict[str, Any]]:
+    """Section 12 off-runner rows. ``observed`` coverage needs an observed turn count and
+    no unobserved continuations; ``unavailable`` coverage has no turn count ("A session
+    count cannot substitute for its unknown turn count")."""
+    def bad(message: str) -> StudyError:
+        return StudyError(f"off_runner_usage: {message}", path=path)
+
     if not isinstance(rows, list):
-        raise StudyError("config off_runner_usage must be an array")
-    for row in rows:
+        raise bad("must be an array")
+    for number, row in enumerate(rows, start=1):
         if not isinstance(row, dict) or set(row) != OFF_RUNNER_KEYS:
-            raise StudyError(f"off_runner_usage rows need exactly {sorted(OFF_RUNNER_KEYS)}")
+            raise bad(f"row {number} needs exactly {sorted(OFF_RUNNER_KEYS)}")
+        if row["family"] not in FAMILIES:
+            raise bad(f"row {number}: family must be one of {list(FAMILIES)}")
+        for name in ("role", "source"):
+            if not (isinstance(row[name], str) and row[name].strip()):
+                raise bad(f"row {number}: {name} must be a nonblank string")
         if row["coverage"] not in ("observed", "partial", "unavailable"):
-            raise StudyError("off_runner_usage coverage must be observed, partial or unavailable")
-        for name in ("sessions", "individual_turns"):
-            if row[name] is not None and (not isinstance(row[name], int) or isinstance(row[name], bool)):
-                raise StudyError(f"off_runner_usage {name} must be an integer or null")
-        parse_utc(row["period_end_utc"], where="off_runner_usage.period_end_utc")
+            raise bad(f"row {number}: coverage must be observed, partial or unavailable")
+        for name in ("sessions", "individual_turns", "unobserved_continuations"):
+            value = row[name]
+            if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 0):
+                raise bad(f"row {number}: {name} must be a nonnegative integer or null")
+        if row["coverage"] == "observed" and (row["individual_turns"] is None
+                                              or row["unobserved_continuations"] != 0):
+            raise bad(f"row {number}: observed coverage needs an observed individual_turns count "
+                      "and unobserved_continuations 0")
+        if row["coverage"] == "unavailable" and row["individual_turns"] is not None:
+            raise bad(f"row {number}: unavailable coverage cannot carry an individual_turns count")
+        try:
+            parse_utc(row["period_end_utc"], where=f"off_runner_usage row {number} period_end_utc")
+        except StudyError as exc:
+            raise StudyError(str(exc), path=path) from exc
     return rows
 
 
 def run_fixtures(config: Mapping[str, Any], private: Path) -> dict[str, Any]:
     command = require(config, "fixture_command", "enrollment fixture verification")
     if not isinstance(command, list) or not all(isinstance(c, str) for c in command) or not command:
-        raise StudyError("config fixture_command must be a non-empty argument array")
+        raise StudyError("config fixture_command must be a non-empty argument array",
+                         path=config_path(config))
     proc = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, check=False)
     out = private_subdir(private, "inputs") / "fixture-results.txt"
     atomic_write_bytes(out, proc.stdout + b"\n--stderr--\n" + proc.stderr)
@@ -665,6 +803,75 @@ def run_fixtures(config: Mapping[str, Any], private: Path) -> dict[str, Any]:
     if proc.returncode != 0:
         raise StudyError("fixture tests failed; enrollment refused", path=out)
     return result
+
+
+def accepted_from_cursor(cursor: Mapping[str, Any]) -> dict[str, list[str]]:
+    accepted = {f: list(cursor.get("accepted", {}).get(f, [])) for f in FAMILIES}
+    if cursor.get("stopped") and "accepted" not in cursor:
+        accepted = _accepted_from_steps(cursor)
+    return accepted
+
+
+def freeze_capacity(private: Path, readings_inventoried: bool, starts: Sequence[Mapping[str, Any]],
+                    accepted: Mapping[str, Sequence[str]], freeze: Any) -> dict[str, Any]:
+    """The Section 3 calculation at freeze and the Section 4.9 cohort choice, from frozen inputs.
+
+    ``starts`` are the start receipts that exist at freeze (preflight and key calls).
+    ``enroll`` writes the result privately and ``verify`` recomputes it.
+    """
+    readings = (cap.load_readings(private / "inputs/capacity-readings.jsonl")
+                if readings_inventoried else [])
+    meter_caps = cap.meters(readings)
+    caps = cap.family_capacities(meter_caps)
+    remaining = cap.remaining_allowances(cap.attempts_by_role(starts))
+    time_ok = freeze + RESERVATION <= SCORED_DEADLINE
+    cohort = cap.choose_cohort(accepted, caps, remaining, time_ok)
+    record = cap.calculation_record(meter_caps, caps, remaining)
+    record.update({"freeze_utc": utc_text(freeze), "time_ok": time_ok, "accepted": dict(accepted),
+                   "cohort": cohort})
+    return {"meter_caps": meter_caps, "caps": caps, "remaining": remaining, "time_ok": time_ok,
+            "cohort": cohort, "record": record}
+
+
+def frame_ledger_rows(frame_rows: Sequence[dict[str, Any]], cursor: Mapping[str, Any],
+                      accepted: Mapping[str, Sequence[str]], artifacts: Sequence[str]) -> list[dict[str, Any]]:
+    """Section 4.8: "Freeze each exclusion, skip, attempt, acceptance, and unused tail."
+
+    Screened candidates carry the selection outcome as their stage and reason: a shared
+    PR skip, a key attempt and its result, the unused tail, and enrollment.
+    """
+    steps = {s["artifact_id"]: s for s in cursor["steps"]}
+    unused = {aid for f in FAMILIES for aid in cursor.get("unused_tail", {}).get(f, [])}
+    accepted_ids = {aid for f in FAMILIES for aid in accepted[f]}
+    rows = []
+    for source in frame_rows:
+        row = dict(source)
+        aid = row["artifact_id"]
+        step = steps.get(aid) if row["stage"] == "screened" else None
+        if step is not None:
+            if step.get("outcome") == "skipped_shared_pr":
+                row["stage"], row["reason"] = "selection", "skipped_shared_pr"
+            else:
+                row["key_call_ids"] = [c for c in (step.get("draft_call"), step.get("check_call")) if c]
+                if aid in accepted_ids:
+                    row["stage"] = "cohort"
+                    row["reason"] = "enrolled" if aid in artifacts else "accepted_not_enrolled"
+                else:
+                    row["stage"] = "key"
+                    row["reason"] = "rejected:" + ";".join(step.get("reasons", [])) if step.get(
+                        "reasons") else "rejected"
+        elif aid in unused and row["stage"] == "screened":
+            row["stage"], row["reason"] = "selection", "unused_tail"
+        row["accepted"] = aid in accepted_ids
+        row["enrolled"] = aid in artifacts
+        rows.append(row)
+    return rows
+
+
+REGISTERED_LIMITATIONS = (
+    "Section 5: OpenAI's phrasing can still influence judges. Record that limitation and "
+    "preserve the exact source excerpts.",
+)
 
 
 def enroll(*, private: Path, config: Mapping[str, Any], out: Path, clock: Clock,
@@ -680,9 +887,12 @@ def enroll(*, private: Path, config: Mapping[str, Any], out: Path, clock: Clock,
     reviews = require(config, "runner_reviews", "enrollment")
     families_reviewed = {r.get("family") for r in reviews if isinstance(r, dict) and str(r.get("ref", "")).strip()}
     if not {"openai", "google"} <= families_reviewed:
-        raise StudyError("enrollment requires OpenAI and Google review of the runner and fixtures")
+        raise StudyError("enrollment requires OpenAI and Google review of the runner and fixtures",
+                         path=config_path(config))
     analysts = require(config, "analysts", "enrollment")
-    off_runner = _validate_off_runner(require(config, "off_runner_usage", "enrollment"))
+    off_runner = _validate_off_runner(require(config, "off_runner_usage", "enrollment"), config_path(config))
+    routing_inventory = reporting.validate_routing_inventory(
+        config.get("routing_inventory"), private_subdir(private, "routing"), where=config_path(config))
     lanes_open(private, FAMILIES)
     lane_map = load_lanes(config, FAMILIES)
     for lane in lane_map.values():
@@ -690,51 +900,46 @@ def enroll(*, private: Path, config: Mapping[str, Any], out: Path, clock: Clock,
     starts = all_starts(private)
     first_start = min((parse_utc(s["start_utc"]) for s in starts), default=None)
     if first_start is not None and approved_at > first_start:
-        raise StudyError("approval is dated after the first study canary or key call")
+        raise StudyError("approval is dated after the first study canary or key call",
+                         path=config_path(config))
     if (private / "score").exists() and any((private / "score").iterdir()):
         raise StudyError("score area is not empty: scored output may have been seen", path=private / "score")
     matcher_doc = load_json_file(private / "inputs/matcher-v0.json")
     cursor = load_json_file(private / "keys/cursor.json")
+    if cursor.get("halted"):
+        raise SpecGap(cursor["halted"]["clause"], cursor["halted"]["detail"])
     if not cursor.get("complete") and not cursor.get("stopped"):
         raise StudyError("key traversal has not finished", path=private / "keys/cursor.json")
-    accepted = {f: list(cursor.get("accepted", {}).get(f, [])) for f in FAMILIES}
-    if cursor.get("stopped") and "accepted" not in cursor:
-        accepted = _accepted_from_steps(cursor)
+    accepted = accepted_from_cursor(cursor)
     matcher = Matcher(matcher_doc)
     for family in FAMILIES:
         for aid in accepted[family]:
             _reverify_key(private, aid, matcher)
-    readings = cap.load_readings(private / "inputs/capacity-readings.jsonl")
+    readings_path = private / "inputs/capacity-readings.jsonl"
+    readings = cap.load_readings(readings_path)
     stale = _fresh_readings(private, readings, FAMILIES)
     if stale:
         raise StudyError(f"record freeze readings for binding meters {stale} after the last study call",
-                         path=private / "inputs/capacity-readings.jsonl")
-    meter_caps = cap.meters(readings)
-    caps = cap.family_capacities(meter_caps)
-    remaining = allowances(private)
-    time_ok = now + RESERVATION <= SCORED_DEADLINE
+                         path=readings_path)
+    capacity = freeze_capacity(private, readings_path.exists(), starts, accepted, now)
+    meter_caps, caps, remaining = capacity["meter_caps"], capacity["caps"], capacity["remaining"]
+    write_json_file(private / "inputs/capacity-calculation.json", capacity["record"])
     fixtures = run_fixtures(config, private)
-    cohort = cap.choose_cohort(accepted, caps, remaining, time_ok)
+    cohort = capacity["cohort"]
     if cohort is None:
         closure = {"status": "closed_before_scoring", "utc": utc_text(now), "accepted": accepted,
-                   "time_ok": time_ok}
+                   "time_ok": capacity["time_ok"]}
         write_json_file(private / "inputs/closure.json", closure)
         raise StudyError("no feasible cohort: close before scoring (Section 4.9)",
                          path=private / "inputs/closure.json")
     artifacts = cohort["artifacts"]
     schedule = scoring.build_schedule(artifacts)
-    _check_all_ids(artifacts, accepted)
+    output_id = ID("output", sha256_text(J(schedule)))
+    _check_all_ids(private, output_id, sha256_text(J(schedule)))
 
     out.mkdir(parents=True, exist_ok=True)
-    frame_rows = load_jsonl_file(private / "inputs/frame-v0.jsonl")
-    steps = {s["artifact_id"]: s for s in cursor["steps"]}
-    for row in frame_rows:
-        aid = row["artifact_id"]
-        step = steps.get(aid)
-        if step is not None and step.get("draft_call"):
-            row["key_call_ids"] = [c for c in (step.get("draft_call"), step.get("check_call")) if c]
-        row["accepted"] = any(aid in accepted[f] for f in FAMILIES)
-        row["enrolled"] = aid in artifacts
+    frame_rows = frame_ledger_rows(load_jsonl_file(private / "inputs/frame-v0.jsonl"), cursor, accepted,
+                                   artifacts)
     write_jsonl_file(out / "frame-v0.jsonl", frame_rows, mode=0o644)
     packets = out / "packets"
     keys_dir = out / "keys"
@@ -746,35 +951,25 @@ def enroll(*, private: Path, config: Mapping[str, Any], out: Path, clock: Clock,
         material_bytes = (directory / "material.txt").read_bytes()
         atomic_write_bytes(packets / f"{aid}.material", material_bytes, mode=0o644)
         key_doc = load_json_file(private / "keys" / f"{aid}.json")
-        commitments = {
-            "artifact_id": aid,
-            "card_sha256": sha256_text(mat.card_text(key_doc["card"])),
-            "key_sha256": sha256_text(J(key_doc["draft"])),
-            "check_sha256": sha256_text(J(key_doc["check"])),
-            "dossier_sha256": sha256_bytes((directory / "dossier.txt").read_bytes()),
-            "reviewer_message_sha256": sha256_bytes((directory / "reviewer-message.txt").read_bytes()),
-        }
-        write_json_file(keys_dir / f"{aid}.json", commitments, mode=0o644)
+        write_json_file(keys_dir / f"{aid}.json", key_commitments(aid, key_doc, directory), mode=0o644)
         for name in ("material.txt", "reviewer-message.txt", "dossier.txt", "candidate.json",
-                     "dossier-sections.json"):
+                     "dossier-sections.json", "joins.json"):
             private_inventory[f"candidates/{aid}/{name}"] = inventory_entry(
                 directory / name, f"candidates/{aid}/{name}")
         private_inventory[f"keys/{aid}.json"] = inventory_entry(private / "keys" / f"{aid}.json",
                                                                 f"keys/{aid}.json")
     write_json_file(private / "inputs/lanes-v0.json", {f: lane_map[f].config for f in FAMILIES})
     for name in ("inputs/lanes-v0.json", "inputs/matcher-v0.json", "inputs/frame-ids.json",
-                 "inputs/archive-digest.json",
-                 "inputs/screen-config.json", "inputs/frame-v0.jsonl", "inputs/selection-v0.json",
-                 "keys/cursor.json"):
+                 "inputs/archive-digest.json", "inputs/screen-config.json", "inputs/frame-v0.jsonl",
+                 "inputs/source-metadata-v0.jsonl", "inputs/selection-v0.json",
+                 "inputs/capacity-calculation.json", "keys/cursor.json"):
         private_inventory[name] = inventory_entry(private / name, name)
-    readings_path = private / "inputs/capacity-readings.jsonl"
     if readings_path.exists():
         private_inventory["inputs/capacity-readings.jsonl"] = inventory_entry(
             readings_path, "inputs/capacity-readings.jsonl")
     for family in FAMILIES:
         name = f"preflight/capability-{family}.json"
         private_inventory[name] = inventory_entry(private / name, name)
-    routing_inventory = config.get("routing_inventory")
     write_json_file(out / "schedule-v0.json", schedule, mode=0o644)
     family_config = {f: _family_config(lane_map[f], private) for f in FAMILIES}
     implementation = {
@@ -793,18 +988,7 @@ def enroll(*, private: Path, config: Mapping[str, Any], out: Path, clock: Clock,
         if rel.startswith(("enrollment-v0", "calls-v0", "judgments-v0", "routing-v0", "result-v0")):
             continue
         inventory[rel] = inventory_entry(path, rel)
-    capacity_doc = {}
-    for family in FAMILIES:
-        demand = {"review": 2 * cohort["m"], "judge": 0 if family == "anthropic" else cohort["m"]}
-        capacity_doc[family] = {
-            "remaining_role_allowances": {role: remaining["roles"][role][family] for role in CEILINGS},
-            "remaining_hard": remaining["hard"][family],
-            "binding_meters": [{"meter": m.meter, "unit": m.unit, "status": m.status}
-                               for m in meter_caps if m.family == family and m.binding],
-            "usable_calls": caps[family].measured,
-            "unknown_capacity_restriction": family == "google" and caps["google"].unknown_binding,
-            "demand": demand,
-        }
+    capacity_doc = public_capacity(meter_caps, caps, remaining, cohort["m"])
     enrollment = {
         "version": 0, "registration_commit": REGISTRATION_COMMIT, "registration_utc": registration_utc,
         "protocol_sha256": PROTOCOL_SHA256, "approval_ref": approval_ref,
@@ -819,18 +1003,68 @@ def enroll(*, private: Path, config: Mapping[str, Any], out: Path, clock: Clock,
                    "freeze_target": utc_text(FREEZE_TARGET),
                    "scoring_start_latest": utc_text(SCORING_START_LATEST),
                    "scored_deadline": utc_text(SCORED_DEADLINE),
+                   "cohort_choice": {"m": cohort["m"], "authors": cohort["authors"],
+                                     "per_family": cohort["per_family"],
+                                     "ladder": list(cap.ladder(accepted)[0]),
+                                     "accepted_per_family": {f: len(accepted[f]) for f in FAMILIES}},
                    "caps": {"reviewer_message": REVIEWER_MESSAGE_CAP, "key_message": KEY_MESSAGE_CAP,
-                            "judge_message": JUDGE_MESSAGE_CAP}},
+                            "judge_message": JUDGE_MESSAGE_CAP},
+                   "routing_inventory": routing_inventory},
+        "limitations": list(REGISTERED_LIMITATIONS),
         "inventory": inventory, "private_inventory": private_inventory,
-        "output_id": ID("output", sha256_text(J(schedule))),
+        "output_id": output_id,
         "no_scored_output_seen": True,
     }
-    if routing_inventory is not None:
-        enrollment["limits"]["routing_inventory"] = routing_inventory
     write_json_file(out / "enrollment-v0.json", enrollment, mode=0o644)
     digest = sha256_bytes((out / "enrollment-v0.json").read_bytes())
     atomic_write_bytes(out / "enrollment-v0.json.sha256", f"{digest}  enrollment-v0.json\n".encode(), 0o644)
     return enrollment
+
+
+def key_commitments(aid: str, key_doc: Mapping[str, Any], directory: Path) -> dict[str, Any]:
+    """Public commitments. ``key_sha256`` covers the key (the accepted target, Section 5)
+    so the neutral key released after score lock reproduces it; the full draft and the
+    check reply stay private behind their own digests."""
+    return {
+        "artifact_id": aid,
+        "card_sha256": sha256_text(mat.card_text(key_doc["card"])),
+        "key_sha256": sha256_text(J(key_doc["draft"]["target"])),
+        "draft_sha256": sha256_text(J(key_doc["draft"])),
+        "check_sha256": sha256_text(J(key_doc["check"])),
+        "dossier_sha256": sha256_bytes((directory / "dossier.txt").read_bytes()),
+        "reviewer_message_sha256": sha256_bytes((directory / "reviewer-message.txt").read_bytes()),
+    }
+
+
+def public_capacity(meter_caps: Sequence[cap.MeterCapacity], caps: Mapping[str, cap.FamilyCapacity],
+                    remaining: Mapping[str, Any], m: int) -> dict[str, Any]:
+    """Section 3: "Publish measurement availability, method, usable call capacity, and
+    cohort choice." Detailed readings and spans stay private."""
+    doc = {}
+    for family in FAMILIES:
+        demand = {"review": 2 * m, "judge": 0 if family == "anthropic" else m}
+        binding = [mc for mc in meter_caps if mc.family == family and mc.binding]
+        doc[family] = {
+            "remaining_role_allowances": {role: remaining["roles"][role][family] for role in CEILINGS},
+            "remaining_hard": remaining["hard"][family],
+            "binding_meters": [{"meter": mc.meter, "unit": mc.unit, "status": mc.status,
+                                "method": ("explicit_exhaustion" if mc.status == "exhausted" else
+                                           "remaining_calls" if mc.unit == "calls" else
+                                           "percentage_maximal_span" if mc.status == "measured"
+                                           else "none")}
+                               for mc in binding],
+            "measurement_availability": ("no_binding_meter" if not binding else
+                                         "measured" if caps[family].unknown_binding is False else
+                                         "capacity_unknown" if caps[family].unknown_binding else "mixed"),
+            "method": "Section 3: minimum of binding measured meters (remaining calls, or "
+                      "remaining percentage over the largest maximal-span rate, rounded down) and "
+                      "remaining runner allowances",
+            "usable_calls": caps[family].measured,
+            "unknown_capacity_restriction": (caps["google"].unknown_binding
+                                             if family == "google" else False),
+            "demand": demand,
+        }
+    return doc
 
 
 def _accepted_from_steps(cursor: Mapping[str, Any]) -> dict[str, list[str]]:
@@ -851,31 +1085,25 @@ def _reverify_key(private: Path, aid: str, matcher: Matcher) -> None:
         raise StudyError(f"accepted key {aid} does not re-validate", path=draft_final)
     problems, card = draft_problems(cand, draft.value, matcher)
     if problems or check_problems(cand, check.value):
-        raise StudyError(f"accepted key {aid} fails re-verification: {problems}")
+        raise StudyError(f"accepted key {aid} fails re-verification: {problems}",
+                         path=private / "keys" / f"{aid}.json")
     stored = load_json_file(private / "keys" / f"{aid}.json")
     if stored["card"] != card or stored["draft"] != draft.value or not stored["accepted"]:
         raise StudyError(f"stored key {aid} differs from its receipts", path=private / "keys" / f"{aid}.json")
 
 
-def _check_all_ids(artifacts: Sequence[str], accepted: Mapping[str, Sequence[str]]) -> None:
-    derivations = []
-    for aid in [a for f in FAMILIES for a in accepted[f]]:
-        for role in ("draft", "check"):
-            derivations.append((key_call_id(aid, role), ("key", aid, role)))
-    for aid in artifacts:
-        derivations.append((aid, ("artifact", aid)))
-        for family in FAMILIES:
-            for repeat in (1, 2):
-                rid = review_id(aid, family, repeat)
-                derivations.append((rid, ("review", aid, family, repeat)))
-                for rank in (1, 2):
-                    derivations.append((slot_id(rid, rank), ("slot", rid, rank)))
-        for family in JUDGE_FAMILIES:
-            derivations.append((judge_id(aid, family), ("judge", aid, family)))
-    for family in FAMILIES:
-        for kind in ("confinement", "capture"):
-            derivations.append((canary_id(family, kind), ("canary", family, kind)))
-    check_id_collisions(derivations)
+def _check_all_ids(private: Path, output_id: str, schedule_sha256: str) -> None:
+    """Section 12: "Reject a collision between distinct IDs before enrollment", over every
+    ID the frame and its candidates can derive (screen checked the same set first)."""
+    frame = load_jsonl_file(private / "inputs/frame-v0.jsonl")
+    selection = load_json_file(private / "inputs/selection-v0.json")
+    candidates = {aid for fam in selection["lists"] for aid in selection["lists"][fam]}
+    frame_pairs = [(r["intro_pr"], r["fix_pr"]) for r in frame if r["intro_pr"] is not None]
+    candidate_pairs = [(r["intro_pr"], r["fix_pr"]) for r in frame
+                       if r["intro_pr"] is not None and r["artifact_id"] in candidates]
+    check_id_collisions([*id_derivations(frame_pairs, candidate_pairs),
+                         (output_id, ("output", schedule_sha256))],
+                        path=private / "inputs/frame-v0.jsonl")
 
 
 def _family_config(lane: lanes.Lane, private: Path) -> dict[str, Any]:
@@ -887,13 +1115,19 @@ def _family_config(lane: lanes.Lane, private: Path) -> dict[str, Any]:
                                                 "<private-last-file>"),
                      "google": lanes.gemini_argv(cfg["executable"], "<whole-message>", cfg["effort_flag"])}
     return {
-        "cli": lane.family, "version": cfg["version"], "binary_sha256": cfg["sha256"],
+        "cli": CLI_NAMES[lane.family], "version": cfg["version"], "binary_sha256": cfg["sha256"],
         "argv": argv_template[lane.family], "env_names": sorted({*cfg["env"], "HOME", "TMPDIR"}),
         "auth_class": cfg["auth_class"], "requested_model": PINS[lane.family],
         "effective_model": capture.get("effective_model"),
         "provenance_class": capture.get("provenance_class"),
         "reasoning_setting": cfg["reasoning_setting"],
-        "thinking_evidence": cfg["canary_evidence"]["thinking"],
+        # Section 12 capture canary: thinking established by a returned reasoning block, a
+        # positive reasoning-token counter or resolved configuration, and whether a trace
+        # was present or unavailable_in_cli_telemetry.
+        "thinking_evidence": {"established": capture.get("thinking"),
+                              "kind": capture.get("thinking_kind"),
+                              "trace": capture.get("trace"),
+                              "rule": cfg["canary_evidence"]["thinking"]},
         "decoding_defaults": cfg["decoding_defaults"], "cutoff": cfg["cutoff"],
         "cutoff_source": cfg["cutoff_source"], "field_paths": cfg["field_paths"],
         "diagnostic_map": cfg["diagnostic_map"],
@@ -930,44 +1164,122 @@ def _schema_hashes() -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
+class Unavailable(StudyError):
+    """A Section 10 pre-scoring resource is unavailable: the committed freeze, the
+    reviewed implementation or a required lane."""
+
+    def __init__(self, kind: str, message: str, *, path: str | os.PathLike[str] | None = None) -> None:
+        self.kind = kind
+        super().__init__(message, path=path)
+
+
+#: Section 11: the public freeze is committed under this directory of the checkout.
+FREEZE_DIR = "docs/evaluations/cross-review-study"
+
+
+def freeze_checkout() -> Path:
+    """The checkout whose committed freeze ``run`` verifies (the runner's own repository)."""
+    return REPO_ROOT
+
+
+def verify_cohort(private: Path, enrollment: Mapping[str, Any]) -> None:
+    """Recompute cohort membership from the frozen key cursor, capacity and ladder."""
+    cursor = load_json_file(private / "keys/cursor.json")
+    accepted = accepted_from_cursor(cursor)
+    starts = [s for area in ("preflight", "keys") if (private / area).exists()
+              for s in CallStore(private / area).starts()]
+    capacity = freeze_capacity(private, "inputs/capacity-readings.jsonl" in enrollment["private_inventory"],
+                               starts, accepted, parse_utc(enrollment["freeze_utc"]))
+    cohort = capacity["cohort"]
+    limits = enrollment["limits"]
+    if cohort is None or (cohort["artifacts"], cohort["m"], cohort["authors"]) != (
+            enrollment["artifacts"], limits["m"], limits["authors"]):
+        raise Unavailable("committed freeze", "cohort membership does not recompute from the frozen key "
+                          "cursor, capacity readings and ladder", path=private / "keys/cursor.json")
+    if capacity["record"] != load_json_file(private / "inputs/capacity-calculation.json"):
+        raise Unavailable("committed freeze", "capacity calculation does not recompute",
+                          path=private / "inputs/capacity-calculation.json")
+
+
+def verify_committed_freeze(enrollment_path: Path, enrollment: Mapping[str, Any], repo: Path) -> None:
+    """Section 12 ``run``: "Verify the committed freeze". Section 11: the enrollment file,
+    its detached digest and the public inventories are committed under
+    ``docs/evaluations/cross-review-study/``, and the reviewed implementation is part of
+    the checked-out history."""
+    out = enrollment_path.parent.resolve()
+    if out != (repo / FREEZE_DIR).resolve():
+        raise Unavailable("committed freeze", f"the freeze must sit under {FREEZE_DIR}/ of {repo}",
+                          path=enrollment_path)
+    for name in ["enrollment-v0.json", "enrollment-v0.json.sha256", *sorted(enrollment["inventory"])]:
+        committed = gitsrc.blob_at(str(repo), "HEAD", f"{FREEZE_DIR}/{name}")
+        if committed is None or committed != (out / name).read_bytes():
+            raise Unavailable("committed freeze", "file is not committed at HEAD with these bytes",
+                              path=out / name)
+    commit = enrollment["implementation_commit"]
+    if not gitsrc.git_ok(str(repo), "merge-base", "--is-ancestor", commit, "HEAD"):
+        raise Unavailable("reviewed implementation",
+                          f"implementation commit {commit} is not in the checked-out history", path=repo)
+
+
 def verify(*, enrollment_path: Path, private: Path, for_run: bool = False,
            allow_continuation: bool = False, config: Mapping[str, Any] | None = None) -> dict[str, Any]:
     out = enrollment_path.parent
     raw = enrollment_path.read_bytes()
     sidecar = out / "enrollment-v0.json.sha256"
     if not sidecar.exists() or sidecar.read_text(encoding="utf-8") != f"{sha256_bytes(raw)}  enrollment-v0.json\n":
-        raise StudyError("detached digest does not match the enrollment file", path=sidecar)
+        raise Unavailable("committed freeze", "detached digest does not match the enrollment file",
+                          path=sidecar)
     enrollment = load_json_file(enrollment_path)
     if not enrollment["clean"] or not enrollment["no_scored_output_seen"]:
-        raise StudyError("enrollment must record clean and no_scored_output_seen", path=enrollment_path)
+        raise Unavailable("committed freeze", "enrollment must record clean and no_scored_output_seen",
+                          path=enrollment_path)
     if enrollment["protocol_sha256"] != PROTOCOL_SHA256:
-        raise StudyError("enrollment names a different protocol digest", path=enrollment_path)
+        raise Unavailable("committed freeze", "enrollment names a different protocol digest",
+                          path=enrollment_path)
     for name, entry in sorted(enrollment["inventory"].items()):
         path = out / entry["path"]
         if not path.is_file() or inventory_entry(path, entry["path"]) != entry:
-            raise StudyError(f"public inventory item {name} does not match", path=path)
+            raise Unavailable("committed freeze", f"public inventory item {name} does not match", path=path)
     for name, entry in sorted(enrollment["private_inventory"].items()):
         path = private / entry["path"]
         if not path.is_file() or inventory_entry(path, entry["path"]) != entry:
-            raise StudyError(f"private inventory item {name} does not match", path=path)
+            raise Unavailable("committed freeze", f"private inventory item {name} does not match", path=path)
     schedule = load_json_file(out / "schedule-v0.json")
     if scoring.build_schedule(enrollment["artifacts"]) != schedule:
-        raise StudyError("schedule does not recompute from the enrolled artifacts", path=out / "schedule-v0.json")
+        raise Unavailable("committed freeze", "schedule does not recompute from the enrolled artifacts",
+                          path=out / "schedule-v0.json")
     frame = load_jsonl_file(out / "frame-v0.jsonl")
     enrolled = [r["artifact_id"] for r in frame if r["enrolled"]]
     if sorted(enrolled) != sorted(enrollment["artifacts"]):
-        raise StudyError("frame enrollment flags disagree with the cohort", path=out / "frame-v0.jsonl")
+        raise Unavailable("committed freeze", "frame enrollment flags disagree with the cohort",
+                          path=out / "frame-v0.jsonl")
+    verify_cohort(private, enrollment)
     implementation = load_json_file(out / "implementation-v0.json")
-    if implementation["script_sha256"] != implementation_identity():
-        raise StudyError("runner files differ from the frozen implementation identity")
-    if implementation["adapter_sha256"] != lanes.adapter_hashes():
-        raise StudyError("pinned adapter files differ from the frozen implementation identity")
-    if implementation["template_hashes"] != template_hashes():
-        raise StudyError("templates differ from the frozen hashes")
+    current = implementation_identity()
+    changed = sorted(name for name in set(current) | set(implementation["script_sha256"])
+                     if current.get(name) != implementation["script_sha256"].get(name))
+    if changed:
+        raise Unavailable("reviewed implementation", "runner files differ from the frozen implementation "
+                          f"identity: {', '.join(changed)}", path=REPO_ROOT / changed[0])
+    adapters = lanes.adapter_hashes()
+    for name, digest in sorted(implementation["adapter_sha256"].items()):
+        if adapters.get(name) != digest:
+            raise Unavailable("reviewed implementation", f"pinned {name} adapter differs from the frozen "
+                              "implementation identity", path=lanes.ADAPTER_FILES[name])
+    templates_now = template_hashes()
+    for name, digest in sorted(implementation["template_hashes"].items()):
+        if templates_now.get(name) != digest:
+            raise Unavailable("reviewed implementation", f"{name} template differs from the frozen hash",
+                              path=REPO_ROOT / "scripts/eval/cross_review_study/templates.py")
+    if platform.python_version() != implementation["python_version"]:
+        raise Unavailable("reviewed implementation",
+                          f"Python {platform.python_version()} differs from the frozen "
+                          f"{implementation['python_version']} (Section 8: freeze the Python version)",
+                          path=out / "implementation-v0.json")
     for family, fc in enrollment["family_config"].items():
         exe = Path(fc["argv"][0])
         if not exe.is_file() or sha256_bytes(exe.read_bytes()) != fc["binary_sha256"]:
-            raise StudyError(f"{family} executable differs from the frozen hash", path=exe)
+            raise Unavailable("required lane", f"{family} executable differs from the frozen hash", path=exe)
     ledger = ScoreLedger(private / "score" / "ledger.jsonl", sha256_bytes(raw))
     entries = ledger.verify()
     store = CallStore(private / "score")
@@ -980,40 +1292,115 @@ def verify(*, enrollment_path: Path, private: Path, for_run: bool = False,
             raise StudyError(f"terminal receipt for {entry['call_id']} differs from the ledger", path=path)
     if for_run and entries and not allow_continuation:
         raise StudyError("score ledger is already used; continue with --resume", path=ledger.path)
-    return {"enrollment": enrollment, "schedule": schedule, "ledger_entries": len(entries)}
+    return {"enrollment": enrollment, "schedule": schedule, "ledger_entries": len(entries),
+            "entries": entries}
 
 
 # ---------------------------------------------------------------------------
 # run
 # ---------------------------------------------------------------------------
 
+BREACH_FILE = "integrity-breaches.jsonl"
+BREACH_KEYS = {"call_id", "code", "evidence", "analyst", "utc"}
+
+
+def load_breaches(private: Path, scheduled: set[str]) -> list[dict[str, Any]]:
+    """Analyst-demonstrated integrity breaches (Section 10: "A demonstrated integrity breach
+    immediately invalidates the cohort regardless of rate").
+
+    ``P/score/integrity-breaches.jsonl`` holds one row per demonstrated breach:
+    ``call_id`` (a scheduled ID), ``code`` (an integrity code of the Section 12 table,
+    such as ``leakage``), nonblank ``evidence`` and ``analyst``, and ``utc``.
+    """
+    path = private / "score" / BREACH_FILE
+    if not path.exists():
+        return []
+    rows = load_input_jsonl(path)
+    for number, row in enumerate(rows, start=1):
+        if set(row) != BREACH_KEYS or row["code"] not in lanes.INTEGRITY_CODES \
+                or row["call_id"] not in scheduled:
+            raise StudyError(f"row {number}: a breach needs {sorted(BREACH_KEYS)}, an integrity code "
+                             f"{list(lanes.INTEGRITY_CODES)} and a scheduled call ID", path=path)
+        if not all(isinstance(row[k], str) and row[k].strip() for k in ("evidence", "analyst")):
+            raise StudyError(f"row {number}: evidence and analyst must be nonblank", path=path)
+        parse_utc(row["utc"], where=f"{path} row {number}")
+    return rows
+
+
+@dataclass(order=True)
+class _Event:
+    """A finished call, processed by monotonic time, then call ID (Section 12)."""
+    monotonic: float
+    call_id: str
+    kind: str = field(default="", compare=False)  # "outcome", "error", "gap"
+    payload: Any = field(default=None, compare=False)
+    spec: Any = field(default=None, compare=False)
+
 
 class Runner:
-    def __init__(self, *, enrollment_path: Path, private: Path, clock: Clock, resume: bool) -> None:
+    def __init__(self, *, enrollment_path: Path, private: Path, clock: Clock, resume: bool,
+                 repo: Path | None = None) -> None:
         self.enrollment_path = enrollment_path
         self.private = private
         self.clock = clock
-        info = verify(enrollment_path=enrollment_path, private=private, for_run=True,
-                      allow_continuation=resume)
-        self.enrollment = info["enrollment"]
+        repo = freeze_checkout() if repo is None else repo
+        score = private_subdir(private, "score")
+        closure_path = score / "closure.json"
+        if closure_path.exists():
+            raise StudyError("the cohort closed before scoring; no scored call may start", path=closure_path)
+        self.ledger = ScoreLedger(score / "ledger.jsonl", sha256_bytes(enrollment_path.read_bytes()))
+        prior = self.ledger.entries()
+        used = any(e["event"] == "start" for e in prior)
+        if not used and clock.now() > SCORING_START_LATEST:
+            # Section 10: "Before the first scored call, close without a scored result if ...
+            # [the] reserved time window is unavailable." Section 3: start scoring by
+            # 2026-12-12T15:00Z at the latest.
+            exclusive_write_json(closure_path, {
+                "status": "closed_before_scoring", "reason": "reserved time window unavailable",
+                "utc": utc_text(clock.now()), "scoring_start_latest": utc_text(SCORING_START_LATEST)})
+            raise StudyError("reserved time window unavailable: the cohort closes without a scored result",
+                             path=closure_path)
+        try:
+            info = verify(enrollment_path=enrollment_path, private=private, for_run=True,
+                          allow_continuation=resume)
+            self.enrollment = info["enrollment"]
+            verify_committed_freeze(enrollment_path, self.enrollment, repo)
+            try:
+                lanes_open(private, FAMILIES)
+                self.lanes = load_lanes(Config({"lanes": load_json_file(private / "inputs/lanes-v0.json")}),
+                                        FAMILIES)
+                for family, lane in self.lanes.items():
+                    if lane.config["sha256"] != self.enrollment["family_config"][family]["binary_sha256"]:
+                        raise StudyError(f"lane {family} differs from the frozen family configuration",
+                                         path=private / "inputs/lanes-v0.json")
+                    lanes.verify_binary(lane)
+            except Unavailable:
+                raise
+            except StudyError as exc:
+                raise Unavailable("required lane", str(exc)) from exc
+        except Unavailable as exc:
+            if used:
+                raise
+            raise SpecGap("Section 10, pre-scoring closure",
+                          f"{exc.kind} unavailable before the first scored call ({exc}). The text "
+                          "says to close without a scored result when it is unavailable, and also "
+                          f"lets scoring start any time up to {utc_text(SCORING_START_LATEST)}; it does "
+                          "not say whether a shortfall found earlier closes the cohort now") from exc
         self.schedule = info["schedule"]
         if not resume and info["ledger_entries"]:
-            raise StudyError("score ledger already used")
+            raise StudyError("score ledger already used", path=self.ledger.path)
         self.m = self.enrollment["limits"]["m"]
-        self.lanes = load_lanes({"lanes": load_json_file(private / "inputs/lanes-v0.json")}, FAMILIES)
-        for family, lane in self.lanes.items():
-            if lane.config["sha256"] != self.enrollment["family_config"][family]["binary_sha256"]:
-                raise StudyError(f"config lane {family} differs from the frozen family configuration")
-            lanes.verify_binary(lane)
-        self.store = CallStore(private_subdir(private, "score"))
-        self.ledger = ScoreLedger(private / "score" / "ledger.jsonl",
-                                  sha256_bytes(enrollment_path.read_bytes()))
+        self.store = CallStore(score)
         self.matcher = Matcher(load_json_file(private / "inputs/matcher-v0.json"))
         self.order = scoring.schedule_ids(self.schedule)
         self.entries = dict((e["call_id"], (phase, e)) for phase, e in scoring.schedule_entries(self.schedule))
         self.closed: dict[str, tuple[str, str]] = {}
         self.invalid = False
         self.integrity = False
+        self.halt: SpecGap | None = None
+        self._finished = 0
+        self.ledgered: set[str] = {e["call_id"] for e in prior if e["event"] == "terminal"}
+        self.seen_breaches: set[str] = set()
         self.lock = threading.RLock()
         self.errors: list[str] = []
         self.control = lanes.CallControl(deadline_utc=SCORED_DEADLINE)
@@ -1023,12 +1410,15 @@ class Runner:
                 need = sum(1 for wave in self.schedule[phase] for e in wave if e["family"] == family
                            and not self.store.started(e["call_id"]))
                 if need > remaining["roles"][phase][family]:
-                    raise StudyError(f"scheduled {phase} calls for {family} exceed the runner ceiling")
+                    raise StudyError(f"scheduled {phase} calls for {family} exceed the runner ceiling",
+                                     path=private)
 
     # -- state ---------------------------------------------------------------
 
     def receipts(self) -> list[dict[str, Any]]:
-        return [r for r in self.store.terminals() if r["call_id"] in self.entries]
+        """Terminal receipts already recorded in the ledger, so every stop decision can be
+        replayed from the ledger in order (``report``)."""
+        return [r for r in self.store.terminals() if r["call_id"] in self.ledgered]
 
     def _spec(self, call_id: str, message: str = "") -> CallSpec:
         phase, entry = self.entries[call_id]
@@ -1039,11 +1429,20 @@ class Runner:
 
     def _terminal(self, receipt: Mapping[str, Any]) -> None:
         write_terminal(self.store, receipt)
-        self.ledger.append("terminal", receipt["call_id"], receipt_sha(self.store, receipt["call_id"]),
-                           utc_text(self.clock.now()))
+        self._ledger_terminal(receipt["call_id"])
+
+    def _ledger_terminal(self, call_id: str) -> None:
+        self.ledger.append("terminal", call_id, receipt_sha(self.store, call_id), utc_text(self.clock.now()))
+        self.ledgered.add(call_id)
 
     def evaluate(self) -> None:
-        validity = an.validity(self.receipts(), self.m)
+        breaches = load_breaches(self.private, set(self.order))
+        for row in breaches:
+            key = sha256_text(J(row))
+            if key not in self.seen_breaches:
+                self.seen_breaches.add(key)
+                self.ledger.append("breach", row["call_id"], key, utc_text(self.clock.now()))
+        validity = an.validity(self.receipts(), self.m, breaches)
         if validity["integrity_breaches"]:
             self.integrity = True
             self.control.abort.set()
@@ -1068,9 +1467,12 @@ class Runner:
         family = self.entries[call_id][1]["family"]
         if self.store.terminal(call_id) is not None:
             return True
+        self.evaluate()
         if self.invalid or self.integrity:
             self._terminal(nondispatch_receipt(self._spec(call_id), "aborted_after_invalid",
-                                               "administrative", None, self.clock))
+                                               "administrative",
+                                               incident_id(family, call_id, "aborted_after_invalid"),
+                                               self.clock))
             return True
         if family in self.closed:
             code, incident = self.closed[family]
@@ -1113,14 +1515,18 @@ class Runner:
     # -- waves -------------------------------------------------------------------
 
     def run_wave(self, wave: Sequence[Mapping[str, Any]], phase: str) -> None:
+        """Offer starts in frozen order; check stop conditions and write each start receipt
+        under one lock, so no slot starts after a stop has fired; process finished calls
+        in monotonic-time, then call-ID order."""
+        events: queue.Queue[_Event] = queue.Queue()
         threads = []
+        self._finished = 0
         for entry in wave:
             call_id = entry["call_id"]
+            if self.halt is not None:
+                break
             if self.store.terminal(call_id) is not None or self.store.started(call_id):
                 continue
-            with self.lock:
-                if self._nondispatch(call_id):
-                    continue
             if phase == "review":
                 message, integrity = self.review_message(entry["artifact_id"])
                 spec = self._spec(call_id, message)
@@ -1129,40 +1535,76 @@ class Runner:
                 presented = load_json_file(self.private / "blinding" / f"{entry['artifact_id']}.json")["order"][entry["family"]]
                 spec = self._spec(call_id, message)
                 spec.validate = lambda b, p=presented: validate_judge(b, p)
-            thread = threading.Thread(target=self._dispatch, args=(spec, integrity))
+            with self.lock:
+                self._drain(events, block=False)
+                if self.halt is not None or self._nondispatch(call_id):
+                    continue
+                write_start(self.store, spec, self.lanes[spec.family], self.clock)
+                self.ledger.append("start", call_id, None, utc_text(self.clock.now()))
+            thread = threading.Thread(target=self._dispatch, args=(spec, integrity, events))
             threads.append(thread)
             thread.start()
+        while self._finished < len(threads):
+            self._drain(events, block=True)
         for thread in threads:
             thread.join()
 
-    def _dispatch(self, spec: CallSpec, integrity: Sequence[str]) -> None:
-        lane = self.lanes[spec.family]
-
-        def started() -> None:
-            with self.lock:
-                self.ledger.append("start", spec.call_id, None, utc_text(self.clock.now()))
-
-        try:
-            outcome = execute(self.store, spec, lane, clock=self.clock, control=self.control,
-                              integrity=integrity, on_start=started)
-        except Exception as exc:  # noqa: BLE001 - every scheduled ID must end terminal
-            with self.lock:
-                if self.store.terminal(spec.call_id) is None:
-                    receipt = nondispatch_receipt(spec, "runner_error", "infrastructure",
-                                                  incident_id(spec.family, spec.call_id, "runner_error"),
-                                                  self.clock)
-                    receipt["started"] = self.store.started(spec.call_id)
-                    self._terminal(receipt)
-                    self.errors.append(f"{spec.call_id}: {type(exc).__name__}: {exc}")
-                self.evaluate()
+    def _drain(self, events: "queue.Queue[_Event]", *, block: bool) -> None:
+        batch: list[_Event] = []
+        if block:
+            batch.append(events.get())
+        while True:
+            try:
+                batch.append(events.get_nowait())
+            except queue.Empty:
+                break
+        if not batch:
             return
         with self.lock:
-            self.ledger.append("terminal", spec.call_id, receipt_sha(self.store, spec.call_id),
-                               utc_text(self.clock.now()))
-            status = outcome.receipt["status"]
-            if status in ("auth_failure", "quota_exhausted") and spec.family not in self.closed:
-                self._close_family(spec.family, status, spec.call_id)
+            for event in sorted(batch):
+                self._finished += 1
+                self._process(event)
+
+    def _process(self, event: _Event) -> None:
+        spec = event.spec
+        if event.kind == "gap":
+            self.halt = self.halt or event.payload
+            return
+        if event.kind == "error":
+            if self.store.terminal(spec.call_id) is None:
+                receipt = nondispatch_receipt(spec, "runner_error", "infrastructure",
+                                              incident_id(spec.family, spec.call_id, "runner_error"),
+                                              self.clock)
+                receipt["started"] = self.store.started(spec.call_id)
+                self._terminal(receipt)
+                exc = event.payload
+                self.errors.append(f"{spec.call_id}: {type(exc).__name__}: {exc}")
+            elif spec.call_id not in self.ledgered:
+                self._ledger_terminal(spec.call_id)
             self.evaluate()
+            return
+        outcome = event.payload
+        self._ledger_terminal(spec.call_id)
+        status = outcome.receipt["status"]
+        if status in ("auth_failure", "quota_exhausted") and spec.family not in self.closed:
+            self._close_family(spec.family, status, spec.call_id)
+        self.evaluate()
+
+    def _dispatch(self, spec: CallSpec, integrity: Sequence[str], events: "queue.Queue[_Event]") -> None:
+        lane = self.lanes[spec.family]
+        try:
+            outcome = execute(self.store, spec, lane, clock=self.clock, control=self.control,
+                              integrity=integrity, start_written=True,
+                              timeout_seconds=CALL_TIMEOUT_SECONDS)
+        except SpecGap as gap:
+            events.put(_Event(self.clock.monotonic(), spec.call_id, "gap", gap, spec))
+            return
+        except Exception as exc:  # noqa: BLE001 - every scheduled ID must end terminal
+            events.put(_Event(self.clock.monotonic(), spec.call_id, "error", exc, spec))
+            return
+        ended = (outcome.raw.monotonic.get("ended") if outcome.raw is not None else None)
+        events.put(_Event(ended if ended is not None else self.clock.monotonic(), spec.call_id,
+                          "outcome", outcome, spec))
 
     def blind(self) -> None:
         directory = private_subdir(self.private, "blinding")
@@ -1177,15 +1619,14 @@ class Runner:
         try:
             for receipt in recover_interrupted(self.store, {c: self._spec(c) for c in self.order},
                                                self.clock):
-                self.ledger.append("terminal", receipt["call_id"],
-                                   receipt_sha(self.store, receipt["call_id"]), utc_text(self.clock.now()))
+                self._ledger_terminal(receipt["call_id"])
             if not self.ledger.entries():
-                if self.clock.now() > SCORING_START_LATEST:
-                    raise StudyError("reserved time window unavailable: close without a scored result")
                 self.ledger.append("open", None, None, utc_text(self.clock.now()))
             self.evaluate()
             for wave in self.schedule["review"]:
                 self.run_wave(wave, "review")
+                if self.halt is not None:
+                    raise self.halt
             if not (self.invalid or self.integrity):
                 self.blind()
             for wave in self.schedule["judge"]:
@@ -1195,6 +1636,8 @@ class Runner:
                             self._nondispatch(entry["call_id"])
                     continue
                 self.run_wave(wave, "judge")
+                if self.halt is not None:
+                    raise self.halt
             status = {"terminal": all(self.store.terminal(c) for c in self.order),
                       "invalid": self.invalid, "integrity_breach": self.integrity,
                       "runner_errors": self.errors, "utc": utc_text(self.clock.now())}
@@ -1235,6 +1678,99 @@ def blind_artifact(store: CallStore, artifact: str, matcher: Matcher) -> dict[st
 # ---------------------------------------------------------------------------
 
 
+def replay_stops(entries: Sequence[Mapping[str, Any]], receipts: Mapping[str, Mapping[str, Any]], m: int,
+                 breaches: Sequence[Mapping[str, Any]], path: Path) -> dict[str, Any]:
+    """Section 12 ``report``: reproduce the stopping decisions from the append-only ledger.
+
+    Walks the ledger in order and checks that every start happened before any
+    invalidation, on an open family and before the absolute deadline; that every
+    recorded INVALID, closure and breach is justified by what preceded it; and that every
+    nondispatch charge (``aborted_after_invalid``, a closure code, ``deadline``) was due
+    when it was charged.
+    """
+    by_sha = {sha256_text(J(b)): b for b in breaches}
+    so_far: list[Mapping[str, Any]] = []
+    terminal_ids: set[str] = set()
+    seen: list[Mapping[str, Any]] = []
+    invalid = False
+    closed: dict[str, str] = {}
+    summary = {"starts": 0, "invalid_at": None, "closures": [], "aborted": 0, "deadline": 0}
+    for entry in entries:
+        event, call_id = entry["event"], entry["call_id"]
+
+        def bad(message: str) -> StudyError:
+            return StudyError(f"ledger entry {entry['seq']} ({event} {call_id}): {message}", path=path)
+
+        if event == "breach":
+            row = by_sha.get(entry["sha256"])
+            if row is None:
+                raise bad("the recorded breach is not in the breach file")
+            seen.append(row)
+        elif event == "invalid":
+            if not an.validity(so_far, m, seen)["invalid"]:
+                raise bad("INVALID recorded before the receipts justify it")
+            invalid = True
+            summary["invalid_at"] = entry["seq"]
+        elif event == "closure":
+            first = receipts.get(call_id)
+            if first is None or call_id not in terminal_ids:
+                raise bad("closure names no earlier terminal receipt")
+            family, code = first["family"], first["status"]
+            if code not in ("auth_failure", "quota_exhausted") or entry["sha256"] != sha256_text(J([family, code])):
+                raise bad("closure is not justified by an auth or quota failure")
+            closed[family] = code
+            summary["closures"].append({"family": family, "code": code, "first_call": call_id})
+        elif event == "start":
+            receipt = receipts.get(call_id)
+            if receipt is None:
+                raise bad("a started call has no terminal receipt")
+            if an.validity(so_far, m, seen)["invalid"]:
+                raise bad("a call started after the cohort was invalid")
+            if receipt["family"] in closed:
+                raise bad("a call started on a closed family")
+            if parse_utc(entry["utc"]) >= SCORED_DEADLINE:
+                raise bad("a call started at or after the absolute deadline")
+            summary["starts"] += 1
+        elif event == "terminal":
+            receipt = receipts[call_id]
+            status = receipt["status"]
+            if status == "aborted_after_invalid":
+                if not invalid:
+                    raise bad("aborted_after_invalid charged before any invalidation")
+                summary["aborted"] += 1
+            if not receipt["started"]:
+                if status in ("auth_failure", "quota_exhausted") and closed.get(receipt["family"]) != status:
+                    raise bad("closure code charged without the family's closure")
+                if status == "deadline":
+                    if receipt["end_utc"] is None or parse_utc(receipt["end_utc"]) < SCORED_DEADLINE:
+                        raise bad("deadline charged before the absolute deadline")
+                    summary["deadline"] += 1
+                if status not in ("aborted_after_invalid", "auth_failure", "quota_exhausted", "deadline",
+                                  "runner_error"):
+                    raise bad(f"unexpected nondispatch status {status}")
+            so_far.append(receipt)
+            terminal_ids.add(call_id)
+    return summary
+
+
+def released_receipts(receipts: Sequence[Mapping[str, Any]], order: Sequence[str],
+                      breaches: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Terminal receipts as classified: Section 12 reclassifies a timeout streak
+    ``clustered_timeout`` and a demonstrated breach takes its integrity code. The private
+    receipts stay as written; the released row records ``reclassified_from``."""
+    original = {r["call_id"]: r["status"] for r in receipts}
+    released = an.reclassify_timeouts([dict(r) for r in receipts], order)
+    by_id = {r["call_id"]: r for r in released}
+    for breach in breaches:
+        row = by_id[breach["call_id"]]
+        row["status"], row["class"] = breach["code"], "integrity_breach"
+    for row in released:
+        if row["status"] != original[row["call_id"]]:
+            row["reclassified_from"] = original[row["call_id"]]
+            row["incident"] = incident_id(row["family"], row["call_id"], row["status"])
+    return released
+
+
 def report(*, enrollment_path: Path, private: Path, out: Path, routing_export: Path | None,
            clock: Clock, repo: Path = REPO_ROOT) -> tuple[dict[str, Any], int]:
     info = verify(enrollment_path=enrollment_path, private=private)
@@ -1248,9 +1784,10 @@ def report(*, enrollment_path: Path, private: Path, out: Path, routing_export: P
             raise StudyError(f"scheduled ID {call_id} has no terminal receipt",
                              path=store.terminal_path(call_id))
         receipts.append(receipt)
+    breaches = load_breaches(private, set(order))
+    stops = replay_stops(info["entries"], {r["call_id"]: r for r in receipts}, enrollment["limits"]["m"],
+                         breaches, private / "score" / "ledger.jsonl")
     matcher = Matcher(load_json_file(private / "inputs/matcher-v0.json"))
-    frame = {r["artifact_id"]: r for r in load_jsonl_file(enrollment_path.parent / "frame-v0.jsonl")
-             if r["artifact_id"]}
     artifacts = []
     reviews: dict[tuple[str, str, int], an.ReviewRecord] = {}
     judge_valid: dict[tuple[str, str], bool] = {}
@@ -1307,15 +1844,18 @@ def report(*, enrollment_path: Path, private: Path, out: Path, routing_export: P
                         "redaction_count": row["redaction_count"], "withheld": row["withheld"],
                         "presented_id": pid, "google": g, "openai": o, "combined": combined})
                 reviews[(aid, family, repeat)] = record
+    _check_released_votes(judgment_rows, matcher)
     cohort = an.Cohort(artifacts, list(enrollment["limits"]["authors"]), enrollment["limits"]["m"])
     data = an.Data(cohort, reviews, judge_valid)
     deviations: list[str] = []
+    frozen_routing = enrollment["limits"].get("routing_inventory")
     if routing_export is None:
-        routing = reporting.routing_missing()
-        deviations.append("historical routing export unavailable: registered missing-coverage result")
+        reason = ("historical routing export unavailable" if not (frozen_routing or {}).get("files")
+                  else "historical routing export not supplied to report")
+        routing = reporting.routing_missing(frozen_routing, reason)
+        deviations.append(f"{reason}: registered missing-coverage result")
     else:
-        routing = reporting.routing_from_export(routing_export,
-                                                enrollment["limits"].get("routing_inventory"))
+        routing = reporting.routing_from_export(routing_export, frozen_routing)
     all_receipts = []
     for area in ("preflight", "keys", "score"):
         if (private / area).exists():
@@ -1324,48 +1864,110 @@ def report(*, enrollment_path: Path, private: Path, out: Path, routing_export: P
              "off_runner_through_freeze": enrollment["off_runner_usage"]}
     usage_path = private / "inputs/off-runner-usage-report.json"
     if usage_path.exists():
-        usage["off_runner_through_reporting"] = _validate_off_runner(load_input_json(usage_path))
+        usage["off_runner_through_reporting"] = _validate_off_runner(load_input_json(usage_path), usage_path)
     else:
         usage["off_runner_through_reporting"] = None
         deviations.append("cumulative off-runner usage through reporting not supplied")
-    result = reporting.compute_result(data, receipts, order, routing=routing, usage=usage,
-                                      deviations=deviations)
+    released = released_receipts(receipts, order, breaches)
+    result = reporting.compute_result(data, released, order, routing=routing, usage=usage,
+                                      deviations=deviations, breaches=breaches, stops=stops,
+                                      limitations=enrollment.get("limitations", []))
     out.mkdir(parents=True, exist_ok=True)
-    write_jsonl_file(out / "calls-v0.jsonl", receipts, mode=0o644)
+    write_jsonl_file(out / "calls-v0.jsonl", released, mode=0o644)
     write_jsonl_file(out / "judgments-v0.jsonl", judgment_rows, mode=0o644)
     write_jsonl_file(out / "routing-v0.jsonl", routing, mode=0o644)
     for aid in enrollment["artifacts"]:
         key_doc = load_json_file(private / "keys" / f"{aid}.json")
         write_json_file(out / "keys" / f"{aid}.card.json", key_doc["card"], mode=0o644)
+        write_json_file(out / "keys" / f"{aid}.key.json", key_doc["draft"]["target"], mode=0o644)
     write_json_file(out / "result-v0.json", result, mode=0o644)
     markdown = reporting.render_markdown(result, reporting.registered_confounds(repo))
     atomic_write_bytes(out / "result-v0.md", markdown.encode("utf-8"), 0o644)
     return result, reporting.exit_code(result)
 
 
-def released_primary(out: Path) -> float | None:
-    """Recompute the primary estimate from released files alone."""
+def _check_released_votes(rows: Sequence[Mapping[str, Any]], matcher: Matcher) -> None:
+    """Section 11 releases "sanitized findings and votes". Findings are the blinded,
+    redacted fields; "sanitized votes" is not defined. When no vote's evidence has an
+    identity match, the verbatim and redacted readings release the same bytes; otherwise
+    the runner refuses rather than choose."""
+    for row in rows:
+        for family in JUDGE_FAMILIES:
+            vote = row[family]
+            if vote is not None and matcher.has_match(vote["evidence"]):
+                raise SpecGap("Section 11, released files: sanitized votes",
+                              f"the {family} judge's evidence for slot {row['slot_id']} has an "
+                              "identity match; the text does not define how votes are sanitized")
+
+
+_MATERIAL_PREFIX = re.compile(r"^([ON][1-9][0-9]*)(?: ([ON][1-9][0-9]*))? \| ")
+
+
+def material_anchors(material: str) -> set[str]:
+    """The anchor set of released reviewer material, from generated line prefixes only."""
+    anchors: set[str] = set()
+    for line in material.split("\n"):
+        found = _MATERIAL_PREFIX.match(line)
+        if found:
+            anchors.update(a for a in found.groups() if a)
+    return anchors
+
+
+def released_scores(out: Path) -> dict[str, Any]:
+    """Recompute the released scores from sanitized packets, assignments and votes
+    (Section 12 fixture acceptance), checking each released key and card against its
+    committed digest, every vote's support and every combined state."""
     enrollment = load_json_file(out / "enrollment-v0.json")
     frame = {r["artifact_id"]: r for r in load_jsonl_file(out / "frame-v0.jsonl") if r["artifact_id"]}
+    schedule = load_json_file(out / "schedule-v0.json")
     judgments = load_jsonl_file(out / "judgments-v0.jsonl")
-    hits: dict[str, float] = {}
-    for row in judgments:
-        if row["combined"] == "key":
-            hits[row["review_id"]] = 1.0
+    assignment = {e["call_id"]: e for phase in ("review",) for wave in schedule[phase] for e in wave}
+    context = {}
     artifacts = []
-    reviews = {}
     for aid in enrollment["artifacts"]:
         card = load_json_file(out / "keys" / f"{aid}.card.json")
-        artifacts.append(an.Artifact(aid, frame[aid]["author"], card["target"]["severity"],
-                                     frame[aid]["size_bucket"], frame[aid]["detector_family"], {}))
+        key = load_json_file(out / "keys" / f"{aid}.key.json")
+        commitments = load_json_file(out / "keys" / f"{aid}.json")
+        if sha256_text(J(card)) != commitments["card_sha256"]:
+            raise StudyError("released card does not match its commitment", path=out / "keys" / f"{aid}.card.json")
+        if sha256_text(J(key)) != commitments["key_sha256"]:
+            raise StudyError("released key does not match its commitment", path=out / "keys" / f"{aid}.key.json")
+        anchors = material_anchors((out / "packets" / f"{aid}.material").read_text(encoding="utf-8"))
+        context[aid] = (anchors, card, key)
+        artifacts.append(an.Artifact(aid, frame[aid]["author"], key["severity"], frame[aid]["size_bucket"],
+                                     frame[aid]["detector_family"], {}))
+    reviews = {}
+    for aid in enrollment["artifacts"]:
         for family in FAMILIES:
             for repeat in (1, 2):
                 rid = review_id(aid, family, repeat)
-                record = an.ReviewRecord(rid, aid, family, repeat, "", "", True, None)
-                if rid in hits:
-                    record.slots.append(an.Slot("", 1, False, None, None, "key"))
-                reviews[(aid, family, repeat)] = record
+                if assignment[rid]["artifact_id"] != aid or assignment[rid]["family"] != family:
+                    raise StudyError(f"assignment of {rid} differs from the schedule", path=out / "schedule-v0.json")
+                reviews[(aid, family, repeat)] = an.ReviewRecord(rid, aid, family, repeat, "", "", True, None)
+    by_review = {r.review_id: r for r in reviews.values()}
+    for row in judgments:
+        anchors, card, key = context[row["artifact_id"]]
+        card_ids = {e["id"] for e in card["evidence"]}
+        key_anchors = set(key["primary"]) | set(key["equivalent"])
+        for family in JUDGE_FAMILIES:
+            vote = row[family]
+            if vote is not None and scoring.vote_support(vote["label"], vote["evidence"], row["at"], anchors,
+                                                         card_ids, key_anchors) != vote["supported"]:
+                raise StudyError(f"released {family} vote support for {row['slot_id']} does not recompute",
+                                 path=out / "judgments-v0.jsonl")
+        combined = scoring.combined_state(row["withheld"], row["google"], row["openai"])
+        if combined != row["combined"]:
+            raise StudyError(f"released combined state for {row['slot_id']} does not recompute",
+                             path=out / "judgments-v0.jsonl")
+        by_review[row["review_id"]].slots.append(
+            an.Slot(row["slot_id"], row["rank"], row["withheld"], row["google"], row["openai"], combined))
     data = an.Data(an.Cohort(artifacts, list(enrollment["limits"]["authors"]), enrollment["limits"]["m"]),
                    reviews, {})
-    return an.contrast(data, "all_reviews", "foreign_minus_same", artifacts, an.y_primary,
-                       with_interval=False).estimate
+    primary = an.contrast(data, "all_reviews", "foreign_minus_same", artifacts, an.y_primary,
+                          with_interval=False)
+    return {"primary": primary.estimate, "artifact_values": primary.artifact_values}
+
+
+def released_primary(out: Path) -> float | None:
+    """The primary estimate recomputed from released files alone."""
+    return released_scores(out)["primary"]

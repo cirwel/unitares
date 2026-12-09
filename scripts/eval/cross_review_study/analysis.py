@@ -461,7 +461,11 @@ def evidence_starved(rows: Sequence[Mapping[str, Any]]) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def validity(receipts: Sequence[Mapping[str, Any]], m: int) -> dict[str, Any]:
+def validity(receipts: Sequence[Mapping[str, Any]], m: int,
+             breaches: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
+    """Section 10 rate tests over confirmed infrastructure losses, the sensitivity with
+    uncertain failures included, and integrity breaches: those classified on a receipt
+    and those an analyst demonstrated afterwards (``breaches``)."""
     def count(classes: Sequence[str], role: str | None = None) -> int:
         return sum(1 for r in receipts if r["class"] in classes and r["scheduled"]
                    and (role is None or r["role"] == role))
@@ -479,8 +483,10 @@ def validity(receipts: Sequence[Mapping[str, Any]], m: int) -> dict[str, Any]:
     primary = test(("infrastructure",))
     with_uncertain = test(("infrastructure", "uncertain"))
     integrity = [r["call_id"] for r in receipts if r["class"] == "integrity_breach"]
+    integrity += [b["call_id"] for b in breaches if b["call_id"] not in integrity]
     return {"denominators": {"all": 8 * m, "review": 6 * m, "judge": 2 * m},
             "primary": primary, "with_uncertain": with_uncertain, "integrity_breaches": integrity,
+            "demonstrated_breaches": [{"call_id": b["call_id"], "code": b["code"]} for b in breaches],
             "invalid": primary["rate_invalid"] or bool(integrity),
             "uncertain_would_invalidate": with_uncertain["rate_invalid"] and not primary["rate_invalid"]}
 

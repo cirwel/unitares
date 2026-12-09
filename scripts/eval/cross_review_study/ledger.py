@@ -19,6 +19,7 @@ from scripts.eval.cross_review_study import lanes
 from scripts.eval.cross_review_study.core import (
     Clock,
     J,
+    SpecGap,
     StudyError,
     bytes_entry,
     exclusive_write_json,
@@ -36,7 +37,6 @@ RECEIPT_KEYS = ("call_id", "artifact_id", "role", "family", "repeat", "scheduled
                 "start_utc", "end_utc", "elapsed_ms", "exit_code", "signal", "status", "class",
                 "incident", "input_sha256", "raw_inventory", "effective_model", "finish_reason",
                 "usage", "recognized", "finding_count")
-INCIDENT_CLASSES = ("infrastructure", "uncertain", "integrity_breach", "administrative")
 
 
 @dataclass
@@ -143,27 +143,52 @@ class CallOutcome:
     raw: lanes.RawResult | None
 
 
-def execute(store: CallStore, spec: CallSpec, lane: lanes.Lane, *, clock: Clock,
-            control: lanes.CallControl, integrity: Sequence[str] = (),
-            on_start: Callable[[], None] | None = None,
-            timeout_seconds: float | None = None) -> CallOutcome:
-    """Start receipt, process, extraction, validation, classification, terminal receipt."""
-    call_dir = store.call_dir(spec.call_id)
-    message_bytes = spec.message.encode("utf-8")
-    input_sha = sha256_bytes(message_bytes)
+def write_start(store: CallStore, spec: CallSpec, lane: lanes.Lane, clock: Clock) -> str:
+    """Write and flush the exclusive start receipt (before any process is created)."""
     start_utc = utc_text(clock.now())
     exclusive_write_json(store.start_path(spec.call_id), {
         "call_id": spec.call_id, "role": spec.role, "family": spec.family,
         "artifact_id": spec.artifact_id, "repeat": spec.repeat, "start_utc": start_utc,
-        "input_sha256": input_sha, "executable": lane.executable,
+        "input_sha256": sha256_bytes(spec.message.encode("utf-8")), "executable": lane.executable,
     })
-    if on_start is not None:
-        on_start()
+    return start_utc
+
+
+RAW_FILES = ("message.txt", "stdout.bin", "stderr.bin", "final.bin", "last-message.txt", "argv.json",
+             "env-names.json", "codex-probe.json")
+
+
+def raw_inventory(call_dir: Path) -> dict[str, Any]:
+    files = {}
+    for name in RAW_FILES:
+        path = call_dir / name
+        if path.exists():
+            files[name] = bytes_entry(name, path.read_bytes())
+    return files
+
+
+def execute(store: CallStore, spec: CallSpec, lane: lanes.Lane, *, clock: Clock,
+            control: lanes.CallControl, integrity: Sequence[str] = (),
+            on_start: Callable[[], None] | None = None,
+            timeout_seconds: float | None = None, start_written: bool = False) -> CallOutcome:
+    """Start receipt, process, extraction, validation, classification, terminal receipt.
+
+    With ``start_written`` the caller has already written the start receipt (the
+    scored runner does so under its stop-check lock).
+    """
+    call_dir = store.call_dir(spec.call_id)
+    message_bytes = spec.message.encode("utf-8")
+    input_sha = sha256_bytes(message_bytes)
+    if start_written:
+        start_utc = load_json_file(store.start_path(spec.call_id))["start_utc"]
+    else:
+        start_utc = write_start(store, spec, lane, clock)
+        if on_start is not None:
+            on_start()
     atomic_write_bytes(call_dir / "message.txt", message_bytes)
 
     def spawned(pid: int) -> None:
-        write_json_file(call_dir / "process.json", {"pid": pid, "pgid": pid,
-                                                    "executable": lane.executable})
+        write_json_file(call_dir / "process.json", lanes.spawn_record(pid, lane.executable))
 
     if integrity:
         raw = lanes.RawResult(started=False)
@@ -176,30 +201,35 @@ def execute(store: CallStore, spec: CallSpec, lane: lanes.Lane, *, clock: Clock,
     if raw.started and raw.runner_error is None and raw.capture_error is None:
         extracted = lanes.extract(lane, raw)
         validation = spec.validate(extracted.final)
-    obs = lanes.observe(lane, raw, extracted, validation, integrity=integrity)
-    status, klass = lanes.classify(obs)
     final = extracted.final if extracted is not None else None
-    files = {}
     if final is not None:
         atomic_write_bytes(call_dir / "final.bin", final)
-    for name in ("message.txt", "stdout.bin", "stderr.bin", "final.bin", "last-message.txt",
-                 "argv.json", "env-names.json"):
-        path = call_dir / name
-        if path.exists():
-            files[name] = bytes_entry(name, path.read_bytes())
-    write_json_file(call_dir / "capture.json", {
+    capture = {
         "sandbox_listing": raw.sandbox_listing, "runner_error": raw.runner_error,
         "capture_error": raw.capture_error, "timed_out": raw.timed_out, "deadline": raw.deadline,
-        "aborted": raw.aborted, "auth_abort": raw.auth_abort,
+        "aborted": raw.aborted, "auth_abort": raw.auth_abort, "monotonic": raw.monotonic,
+        "codex_probe": raw.codex_probe,
         "tool_attempts": None if extracted is None else extracted.tool_attempts,
         "tool_successes": None if extracted is None else extracted.tool_successes,
         "reasoning_blocks": None if extracted is None else extracted.reasoning_blocks,
         "diagnostics": [] if extracted is None else extracted.diagnostics,
+        "diagnostic_evidence": [] if extracted is None else extracted.diagnostic_evidence,
         "effective_models": [] if extracted is None else extracted.effective_models,
         "validation": None if validation is None else {"status": validation.status,
                                                         "detail": validation.detail},
-        "integrity": list(obs.integrity),
-    })
+    }
+    try:
+        obs = lanes.observe(lane, raw, extracted, validation, integrity=integrity)
+    except SpecGap as gap:
+        # The call cannot be classified without choosing a reading of the text. Keep its
+        # bytes, leave it without a terminal receipt, and mark it so no later recovery
+        # classifies it either.
+        write_json_file(call_dir / "capture.json", {**capture, "integrity": list(integrity)})
+        write_json_file(call_dir / "spec-gap.json", {"clause": gap.clause, "detail": gap.detail})
+        raise
+    status, klass = lanes.classify(obs)
+    write_json_file(call_dir / "capture.json", {**capture, "integrity": list(obs.integrity),
+                                                "classification": {"status": status, "class": klass}})
     value = validation.value if validation is not None and validation.valid else None
     models = [] if extracted is None else extracted.effective_models
     effective = models[-1] if models else None
@@ -207,11 +237,13 @@ def execute(store: CallStore, spec: CallSpec, lane: lanes.Lane, *, clock: Clock,
     if spec.role == "review" and value is not None:
         recognized = value["recognized"]
         finding_count = len(value["findings"])
-    incident = incident_id(spec.family, spec.call_id, status) if klass in INCIDENT_CLASSES else None
+    # Section 12: a shared closure takes a shared incident; "Otherwise use a separate
+    # incident per call."
+    incident = incident_id(spec.family, spec.call_id, status)
     receipt = terminal_receipt(
         spec, started=raw.started, start_utc=start_utc, end_utc=utc_text(clock.now()),
         elapsed_ms=raw.elapsed_ms, exit_code=raw.exit_code, signal=raw.signal, status=status,
-        klass=klass, incident=incident, input_sha256=input_sha, raw_inventory=files,
+        klass=klass, incident=incident, input_sha256=input_sha, raw_inventory=raw_inventory(call_dir),
         effective_model=effective,
         finish_reason=None if extracted is None else extracted.finish_reason,
         usage=empty_usage() if extracted is None else extracted.usage, recognized=recognized,
@@ -221,19 +253,38 @@ def execute(store: CallStore, spec: CallSpec, lane: lanes.Lane, *, clock: Clock,
 
 
 def recover_interrupted(store: CallStore, specs: Mapping[str, CallSpec], clock: Clock) -> list[dict[str, Any]]:
-    """Mark started IDs without a terminal receipt ``interrupted`` once their process is gone."""
+    """Mark started IDs without a terminal receipt ``interrupted`` once their process is gone.
+
+    Section 12: "after confirming its owned process has exited or been terminated".
+    A recorded owned group that still has a member is terminated and checked again.
+    When the runner stopped after preparing a sandbox but before recording the
+    spawned process, the process cannot be confirmed from the receipt alone, so the
+    runner refuses while that call's sandbox exists. Partial bytes are inventoried.
+    """
     recovered = []
     for start in store.starts():
         call_id = start["call_id"]
         if store.terminal(call_id) is not None:
             continue
-        process = store.call_dir(call_id) / "process.json"
+        call_dir = store.call_dir(call_id)
+        gap = call_dir / "spec-gap.json"
+        if gap.exists():
+            info = load_json_file(gap)
+            raise SpecGap(info["clause"], f"call {call_id} was left unclassified: {info['detail']}")
+        process = call_dir / "process.json"
+        spawn = call_dir / "spawn.json"
         if process.exists():
             info = load_json_file(process)
-            if lanes.process_alive(info["pgid"], info["executable"]):
-                lanes.terminate_group(info["pgid"])
-                if lanes.process_alive(info["pgid"], info["executable"]):
+            if lanes.owned_group_alive(info):
+                lanes.terminate_group(int(info["pgid"]))
+                if lanes.owned_group_alive(info):
                     raise StudyError(f"owned process for {call_id} is still running", path=process)
+        elif spawn.exists():
+            sandbox = Path(load_json_file(spawn)["sandbox"])
+            if sandbox.exists():
+                raise StudyError(f"cannot confirm that the process of {call_id} exited: the runner "
+                                 f"stopped before recording it; confirm no process runs in "
+                                 f"{sandbox}, then remove that directory", path=spawn)
         spec = specs.get(call_id)
         if spec is None:
             raise StudyError(f"started call {call_id} is not in the schedule", path=store.start_path(call_id))
@@ -241,7 +292,9 @@ def recover_interrupted(store: CallStore, specs: Mapping[str, CallSpec], clock: 
                                       incident_id(spec.family, call_id, "interrupted"), clock)
         receipt["started"] = True
         receipt["start_utc"] = start["start_utc"]
+        receipt["end_utc"] = None  # the actual end is unknown; recovery time is not it
         receipt["input_sha256"] = start["input_sha256"]
+        receipt["raw_inventory"] = raw_inventory(call_dir)
         write_terminal(store, receipt)
         recovered.append(receipt)
     return recovered

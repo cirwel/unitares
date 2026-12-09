@@ -47,6 +47,13 @@ def git(repo: str, *args: str, input_bytes: bytes | None = None, check: bool = T
     return proc.stdout
 
 
+def blob_at(repo: str, rev: str, path: str) -> bytes | None:
+    """The committed bytes of ``path`` at ``rev``, or None when it is not committed there."""
+    proc = subprocess.run(["git", "-C", repo, "cat-file", "blob", f"{rev}:{path}"], capture_output=True,
+                          env=git_env(), check=False)
+    return proc.stdout if proc.returncode == 0 else None
+
+
 def git_ok(repo: str, *args: str) -> bool:
     proc = subprocess.run(["git", "-C", repo, *args], capture_output=True, env=git_env(),
                           check=False)
@@ -56,6 +63,37 @@ def git_ok(repo: str, *args: str) -> bool:
 def git_version() -> str:
     proc = subprocess.run(["git", "--version"], capture_output=True, env=git_env(), check=True)
     return proc.stdout.decode("utf-8").strip()
+
+
+#: Repository configuration that would change the registered diff or blame
+#: computation even though user and system configuration are ignored: every
+#: ``blame.*`` key (for example ``blame.ignoreRevsFile``), every ``diff.*`` key
+#: (for example ``diff.indentHeuristic``, which ``git blame`` honours), the big
+#: file threshold (files above it diff as binary) and an attributes file.
+_ALTERING_CONFIG = re.compile(r"^(?:blame\.|diff\.|core\.bigfilethreshold$|core\.attributesfile$|"
+                              r"include\.|includeif\.)", re.IGNORECASE)
+
+
+def check_repo_config(repo: str) -> None:
+    """Refuse repository-local configuration that would alter the registered blame or diffs.
+
+    Section 4.4 fixes the diff settings and ``git blame --line-porcelain`` with no
+    whitespace ignoring or copy/move options. User and system configuration are
+    already excluded by ``git_env``; a repository's own configuration is still
+    read by Git, so the runner refuses rather than let it change blame origins.
+    """
+    out = git(repo, "config", "--list", "--show-scope", "-z", check=False)
+    fields = out.split(b"\0")
+    offending = []
+    # ``--show-scope -z`` emits ``scope NUL key LF value NUL`` per entry.
+    for scope_raw, entry in zip(fields[0::2], fields[1::2]):
+        scope = scope_raw.decode("utf-8", "replace")
+        key = entry.decode("utf-8", "replace").split("\n", 1)[0]
+        if scope != "system" and scope != "global" and _ALTERING_CONFIG.match(key):
+            offending.append(f"{scope}:{key}")
+    if offending:
+        raise StudyError("repository configuration would change the registered diff or blame "
+                         f"settings: {', '.join(sorted(offending))}", path=repo)
 
 
 # ---------------------------------------------------------------------------

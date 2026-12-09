@@ -218,3 +218,149 @@ def test_extraction_terminal_and_deltas_never_concatenate_other_events(env):
     paths = dict(env["configs"]["anthropic"]["field_paths"])
     paths["final"] = {"mode": "deltas", "match": [[["type"], "delta"]], "path": ["text"]}
     assert lanes.extract(lane(env, "anthropic", field_paths=paths), raw).final == b'{"a":1}'
+
+
+# ---------------------------------------------------------------------------
+# Codex lane guards in the scored environment; runner errors
+# ---------------------------------------------------------------------------
+
+
+def test_codex_probes_run_in_the_scored_environment(env, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "secret")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy")
+    outcome = call(env, "openai")
+    assert outcome.receipt["status"] == "valid"
+    probes = [json.loads(line) for line in (env["tmp"] / "stub" / "probes.json").read_text().splitlines()]
+    assert {tuple(p["argv"][:1]) for p in probes} >= {("sandbox",), ("mcp",)}
+    allowed = {"PATH", "HOME", "USER", "LANG", "TMPDIR", "LOGNAME", "SHELL", "TERM", "LC_ALL", "LC_CTYPE",
+               "SSL_CERT_FILE", "SSL_CERT_DIR", "__CF_USER_TEXT_ENCODING"}
+    for probe in probes:
+        assert set(probe["env"]) <= allowed, probe["env"]
+        assert probe["home"].startswith(str(env["tmp"] / "sandbox")) and probe["home"].endswith("/home")
+    assert not (env["tmp"] / "runnerhome" / ".local").exists()
+    recorded = json.loads((env["store"].call_dir("openai-call") / "codex-probe.json").read_text())
+    assert recorded["verified"] is True and "HOME" in recorded["env_names"]
+
+
+def test_codex_mcp_listing_failure_and_agy_lock_timeout_are_runner_errors(env, monkeypatch):
+    set_plan(env["plan"], {"mcp_list": "invalid"})
+    receipt = call(env, "openai", call_id="m").receipt
+    assert (receipt["status"], receipt["class"], receipt["started"]) == ("runner_error", "infrastructure", False)
+    agy = lanes.adapter("antigravity")
+
+    def timeout(*args, **kwargs):
+        raise agy._AuthLockTimeoutError("lock busy")
+
+    monkeypatch.setattr(agy, "_open_auth_lock", timeout)
+    receipt = call(env, "google", call_id="g").receipt
+    assert (receipt["status"], receipt["class"]) == ("runner_error", "infrastructure")
+    assert receipt["incident"] is not None
+
+
+def test_served_model_alias_refuses_and_unrelated_model_is_a_breach(env):
+    base = lane(env, "anthropic")
+    raw = lanes.RawResult(started=True, exit_code=0)
+    extracted = lanes.Extracted(b"{}", ["claude-opus-5-5-20261201"], [], {}, None, 0, 0, 0, [], 0)
+    with pytest.raises(lanes.SpecGap, match="served-model field"):
+        lanes.observe(base, raw, extracted, None)
+    extracted.effective_models = ["claude-sonnet-9"]
+    assert lanes.observe(base, raw, extracted, None).integrity == ["pin_mismatch"]
+
+
+def test_preserved_sandbox_capture_evidence_and_incident(env):
+    outcome = call(env, "google", call_id="keep")
+    call_dir = env["store"].call_dir("keep")
+    log = call_dir / "sandbox" / "home" / ".gemini" / "antigravity-cli" / "log" / "cli-1.log"
+    assert "silent auth succeeded" in log.read_text()
+    link = call_dir / "sandbox" / "home" / "Library" / "Keychains.symlink"
+    assert link.read_text().endswith("Library/Keychains")
+    capture = json.loads((call_dir / "capture.json").read_text())
+    assert set(capture["monotonic"]) == {"start", "spawned", "ended"}
+    assert capture["classification"] == {"status": "valid", "class": "observed"}
+    assert outcome.receipt["incident"] is not None
+    set_plan(env["plan"], {"anthropic": {"review": "crash"}})
+    rules = [{"code": "quota_exhausted", "source": "stderr", "contains": "boom"}]
+    call(env, "anthropic", call_id="q2", diagnostic_map=rules)
+    capture = json.loads((env["store"].call_dir("q2") / "capture.json").read_text())
+    assert capture["diagnostic_evidence"] == [{"code": "quota_exhausted", "source": "stderr", "rule": 0,
+                                               "line": "boom"}]
+
+
+# ---------------------------------------------------------------------------
+# Interruption recovery: confirm the owned process group has exited
+# ---------------------------------------------------------------------------
+
+
+def _started(env, call_id, family="anthropic"):
+    from scripts.eval.cross_review_study.core import exclusive_write_json
+
+    exclusive_write_json(env["store"].start_path(call_id), {
+        "call_id": call_id, "role": "review", "family": family, "artifact_id": "a" * 16, "repeat": 1,
+        "start_utc": "2026-12-11T12:00:00.000000Z", "input_sha256": "0" * 64, "executable": "x"})
+    return CallSpec(call_id, "review", family, "a" * 16, 1, True, "", validate_reviewer)
+
+
+def test_recovery_terminates_a_live_shebang_group_and_keeps_partial_bytes(env, tmp_path):
+    import subprocess
+
+    from scripts.eval.cross_review_study.core import write_json_file
+    from scripts.eval.cross_review_study.ledger import recover_interrupted
+
+    script = tmp_path / "slow.sh"
+    script.write_text("#!/bin/sh\nsleep 30\n")
+    script.chmod(0o755)
+    proc = subprocess.Popen([str(script)], start_new_session=True)
+    try:
+        spec = _started(env, "live")
+        call_dir = env["store"].call_dir("live")
+        write_json_file(call_dir / "process.json", lanes.spawn_record(proc.pid, str(script)))
+        (call_dir / "stdout.bin").write_bytes(b"partial")
+        assert lanes.owned_group_alive(json.loads((call_dir / "process.json").read_text()))
+        [receipt] = recover_interrupted(env["store"], {"live": spec}, env["clock"])
+        assert proc.wait(timeout=15) is not None
+        assert (receipt["status"], receipt["started"], receipt["end_utc"]) == ("interrupted", True, None)
+        assert receipt["raw_inventory"]["stdout.bin"]["bytes"] == 7
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def test_recovery_terminates_an_orphaned_group_member(env):
+    import subprocess
+
+    from scripts.eval.cross_review_study.core import write_json_file
+    from scripts.eval.cross_review_study.ledger import recover_interrupted
+
+    proc = subprocess.Popen(["/bin/sh", "-c", "sleep 30 & echo started"], start_new_session=True,
+                            stdout=subprocess.PIPE)
+    record = lanes.spawn_record(proc.pid, "/bin/sh")
+    proc.stdout.readline()
+    proc.wait(timeout=10)  # the leader exits; its child stays in the group
+    assert lanes.group_members(proc.pid) and proc.pid not in lanes.group_members(proc.pid)
+    spec = _started(env, "orphan")
+    write_json_file(env["store"].call_dir("orphan") / "process.json", record)
+    [receipt] = recover_interrupted(env["store"], {"orphan": spec}, env["clock"])
+    assert receipt["status"] == "interrupted" and lanes.group_members(proc.pid) == []
+
+
+def test_recovery_refuses_when_a_spawn_cannot_be_confirmed(env, tmp_path):
+    from scripts.eval.cross_review_study.core import write_json_file
+    from scripts.eval.cross_review_study.ledger import recover_interrupted
+
+    spec = _started(env, "unknown")
+    sandbox = tmp_path / "sandbox-left"
+    sandbox.mkdir()
+    write_json_file(env["store"].call_dir("unknown") / "spawn.json", {"sandbox": str(sandbox)})
+    with pytest.raises(StudyError, match="cannot confirm"):
+        recover_interrupted(env["store"], {"unknown": spec}, env["clock"])
+    sandbox.rmdir()
+    [receipt] = recover_interrupted(env["store"], {"unknown": spec}, env["clock"])
+    assert receipt["status"] == "interrupted"
+
+
+def test_abort_before_spawn_starts_no_process(env):
+    control = lanes.CallControl()
+    control.abort.set()
+    receipt = call(env, "anthropic", control=control, call_id="pre").receipt
+    assert (receipt["status"], receipt["started"]) == ("aborted_after_invalid", False)
+    assert not (env["store"].call_dir("pre") / "process.json").exists()

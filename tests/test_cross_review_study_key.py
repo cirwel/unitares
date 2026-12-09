@@ -173,3 +173,31 @@ def test_capacity_reservation_stops_key_work(tmp_path, monkeypatch):
     readings_file(env, [reading("google", "2099-01-01T00:00:00Z", 9)])
     assert env.key() == 0
     assert env.cursor()["stopped"]["reason"] == "capacity_reservation"
+
+
+def test_auth_failure_on_a_key_lane_halts_the_traversal(tmp_path, monkeypatch, capsys):
+    repo, pairs = pairs_repo(tmp_path / "repo", 3)
+    env = KeyEnv(tmp_path, monkeypatch, repo)
+    assert env.preflight() == 0
+    set_plan(env.plan, {"google": {"check": "auth_failure"}})
+    assert env.key() == cli.EXIT_SPEC_GAP
+    assert "key phase: lane closure" in capsys.readouterr().err
+    cursor = env.cursor()
+    assert len(cursor["steps"]) == 1 and cursor["steps"][0]["reasons"] == ["check:auth_failure"]
+    assert cursor["halted"]["clause"].startswith("Section 5 / Section 12")
+    state = json.loads((env.tmp / "stub" / "state.json").read_text())
+    assert env.key() == cli.EXIT_SPEC_GAP
+    assert json.loads((env.tmp / "stub" / "state.json").read_text()) == state  # no further key call
+
+
+def test_key_steps_record_the_reservation_calculation(tmp_path, monkeypatch):
+    repo, pairs = pairs_repo(tmp_path / "repo", 1)
+    env = KeyEnv(tmp_path, monkeypatch, repo)
+    assert env.preflight() == 0
+    assert env.key() == 0
+    step = env.cursor()["steps"][0]
+    assert step["reservation"]["ok"] and step["reservation"]["m"] == 3
+    assert "meters" in step["reservation"]["calculation"]
+    key_doc = load_json_file(env.private / "keys" / f"{step['artifact_id']}.json")
+    assert [loc["id"] for loc in key_doc["locators"]] == [row["id"] for row in key_doc["card"]["evidence"]]
+    assert all(loc["locator"] for loc in key_doc["locators"])

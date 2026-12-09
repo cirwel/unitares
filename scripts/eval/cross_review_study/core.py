@@ -258,14 +258,63 @@ def incident_id(family: str, first_affected_call_id: str, code: str) -> str:
     return ID("incident", family, first_affected_call_id, code)
 
 
-def check_id_collisions(derivations: Iterable[tuple[str, tuple[Any, ...]]]) -> None:
+def check_id_collisions(derivations: Iterable[tuple[str, tuple[Any, ...]]],
+                        path: str | os.PathLike[str] | None = None) -> None:
     """Section 12: reject a collision between distinct IDs before enrollment."""
     seen: dict[str, tuple[Any, ...]] = {}
     for value, origin in derivations:
         prior = seen.get(value)
         if prior is not None and prior != origin:
-            raise StudyError(f"ID collision {value}: {prior!r} and {origin!r}")
+            raise StudyError(f"ID collision {value}: {prior!r} and {origin!r}", path=path)
         seen[value] = origin
+
+
+#: Every terminal status code of the Section 12 failure table (incident IDs derive from them).
+RECEIPT_CODES = (
+    "leakage", "tool_succeeded", "pin_mismatch", "packet_mismatch", "integrity_failure",
+    "aborted_after_invalid", "auth_failure", "quota_exhausted", "provider_outage", "runner_error",
+    "capture_error", "interrupted", "deadline", "isolated_timeout", "clustered_timeout",
+    "model_refusal", "execution_unknown", "empty_final", "oversize_output", "schema_invalid",
+    "valid",
+)
+
+
+def id_derivations(frame_pairs: Iterable[tuple[int, int]],
+                   candidate_pairs: Iterable[tuple[int, int]]) -> list[tuple[str, tuple[Any, ...]]]:
+    """Every ID the study can derive: artifacts for all frame pairs; for every candidate
+    its key calls, reviews, slots and judges; the canaries; and the incident of every
+    such call under every code. Checked at screen, before any receipt directory is used,
+    and again at enrollment."""
+    out: list[tuple[str, tuple[Any, ...]]] = []
+    calls: list[tuple[str, str]] = []
+    for family in FAMILIES:
+        for kind in ("confinement", "capture"):
+            cid = canary_id(family, kind)
+            out.append((cid, ("canary", family, kind)))
+            calls.append((family, cid))
+    for intro, fix in frame_pairs:
+        out.append((artifact_id(intro, fix), ("artifact", int(intro), int(fix))))
+    for intro, fix in candidate_pairs:
+        aid = artifact_id(intro, fix)
+        for role, family in KEY_ROLE_FAMILY.items():
+            kid = key_call_id(aid, role)
+            out.append((kid, ("key", aid, role)))
+            calls.append((family, kid))
+        for family in FAMILIES:
+            for repeat in (1, 2):
+                rid = review_id(aid, family, repeat)
+                out.append((rid, ("review", aid, family, repeat)))
+                calls.append((family, rid))
+                for rank in (1, 2):
+                    out.append((slot_id(rid, rank), ("slot", rid, rank)))
+        for family in JUDGE_FAMILIES:
+            jid = judge_id(aid, family)
+            out.append((jid, ("judge", aid, family)))
+            calls.append((family, jid))
+    for family, cid in calls:
+        for code in RECEIPT_CODES:
+            out.append((incident_id(family, cid, code), ("incident", family, cid, code)))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -607,8 +656,15 @@ def is_int(value: Any) -> bool:
 
 
 def ensure_private_dir(path: str | os.PathLike[str], *, create: bool) -> Path:
-    """Section 12: P is new for this cohort and mode 0700."""
+    """Section 12: P is new for this cohort and mode 0700. Section 11: private material
+    lives "in access-controlled local storage outside the checkout", so P may not sit
+    inside a Git work tree (an ancestor holding ``.git``)."""
     target = Path(path)
+    resolved = Path(os.path.abspath(target)).resolve()
+    for ancestor in [resolved, *resolved.parents]:
+        if (ancestor / ".git").exists():
+            raise StudyError(f"private directory is inside the Git checkout {ancestor}; keep it "
+                             "outside any checkout", path=target)
     if create:
         if target.exists() and any(target.iterdir()):
             raise StudyError("private directory must be new for this cohort", path=target)

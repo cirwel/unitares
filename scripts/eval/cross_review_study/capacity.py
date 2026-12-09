@@ -63,8 +63,15 @@ def load_readings(path: Path) -> list[dict[str, Any]]:
         if not isinstance(row["binding"], bool) or not isinstance(row["exhausted"], bool):
             raise StudyError(f"{where}: binding and exhausted must be booleans", path=path)
         row["_time"] = parse_utc(row["time"], where=where)
-        _number(row["value"], where)
-        _number(row["display_resolution"], where)
+        try:
+            value = _number(row["value"], f"{where}: value")
+            resolution = _number(row["display_resolution"], f"{where}: display_resolution")
+        except StudyError as exc:
+            raise StudyError(str(exc), path=path) from exc
+        if value < 0:
+            raise StudyError(f"{where}: value must be nonnegative", path=path)
+        if resolution <= 0:
+            raise StudyError(f"{where}: display_resolution must be positive", path=path)
     return rows
 
 
@@ -111,7 +118,11 @@ def maximal_spans(readings: Sequence[Mapping[str, Any]]) -> tuple[list[Span], li
         elif reading["interval_usage"] != "study_only" or reading["study_calls_since_previous"] is None:
             reason = "unknown_usage"
         elif reading["display_resolution"] != prev["display_resolution"]:
-            reason = "resolution_change"
+            raise SpecGap("Section 3, Capacity calculation: display resolution",
+                          f"meter {reading['meter']} changes display resolution between "
+                          f"{prev['time']} and {reading['time']} inside known study-only usage; "
+                          "the text breaks a span only at a reset, non-study or unknown usage "
+                          "and does not say which resolution a span uses")
         if reason:
             excluded.append({"from": prev["time"], "to": reading["time"], "reason": reason})
             close()
@@ -186,21 +197,38 @@ def remaining_allowances(attempts: Mapping[str, Mapping[str, int]]) -> dict[str,
 class FamilyCapacity:
     family: str
     measured: int | None  # minimum over measured binding meters, None if none measured
-    unknown_binding: bool
+    #: True when every binding meter is capacity_unknown; False when every binding
+    #: meter is measured or exhausted; None when the text leaves it open (no binding
+    #: meter at all, or measured and unknown binding meters together).
+    unknown_binding: bool | None
     exhausted: bool
+    reason: str = ""
 
 
 def family_capacities(meter_caps: Sequence[MeterCapacity]) -> dict[str, FamilyCapacity]:
+    """Section 3: "Use the minimum across binding measured meters and remaining authorized
+    allowances. A meter without a usable call count or eligible percentage span is
+    capacity_unknown ... An unknown binding Google capacity additionally caps enrollment
+    at six artifacts."
+
+    The minimum is decided for every family (an unknown meter's upper bound is the
+    allowance, which ``demand_fits`` applies anyway). Whether the family's binding
+    capacity is "unknown" is decided only when its binding meters are all unknown or
+    all measured; the cap's use of the open cases refuses in ``cohort_fits``.
+    """
     out = {}
     for family in FAMILIES:
-        recorded = [m for m in meter_caps if m.family == family]
-        binding = [m for m in recorded if m.binding]
+        binding = [m for m in meter_caps if m.family == family and m.binding]
         measured = [m.usable_calls for m in binding if m.status in ("measured", "exhausted")]
-        # A family with no recorded reading has no usable call count: capacity_unknown.
-        out[family] = FamilyCapacity(
-            family, min(measured) if measured else None,
-            not recorded or any(m.status == "capacity_unknown" for m in binding),
-            any(m.status == "exhausted" for m in binding))
+        unknown = [m for m in binding if m.status == "capacity_unknown"]
+        if not binding:
+            state, reason = None, "no binding meter recorded"
+        elif unknown and measured:
+            state, reason = None, "measured and capacity_unknown binding meters together"
+        else:
+            state, reason = bool(unknown), "all binding meters unknown" if unknown else "measured"
+        out[family] = FamilyCapacity(family, min(measured) if measured else None, state,
+                                     any(m.status == "exhausted" for m in binding), reason)
     return out
 
 
@@ -221,9 +249,49 @@ def demand_fits(demand: Mapping[str, Mapping[str, int]], caps: Mapping[str, Fami
 
 
 def cohort_fits(m: int, caps: Mapping[str, FamilyCapacity], allowances: Mapping[str, Any]) -> bool:
-    if caps["google"].unknown_binding and m > GOOGLE_UNKNOWN_CAPACITY_CAP:
-        return False
+    google = caps["google"]
+    if m > GOOGLE_UNKNOWN_CAPACITY_CAP:
+        if google.unknown_binding is True:
+            return False
+        if google.unknown_binding is None and demand_fits(scored_demand(m), caps, allowances):
+            raise SpecGap("Section 3, Capacity calculation: unknown binding Google capacity",
+                          f"a cohort of {m} artifacts otherwise fits, but whether Google's binding "
+                          f"capacity is 'unknown' (six-artifact cap) is open: {google.reason}")
     return demand_fits(scored_demand(m), caps, allowances)
+
+
+def calculation_record(meter_caps: Sequence[MeterCapacity], caps: Mapping[str, FamilyCapacity],
+                       allowances: Mapping[str, Any]) -> dict[str, Any]:
+    """Section 3: "Record the span endpoints, call counts, excluded intervals and reasons,
+    rates, and calculation privately"."""
+    meters_out = []
+    for m in meter_caps:
+        spans = []
+        for span in m.spans:
+            first, last = span.readings[0], span.readings[-1]
+            spans.append({"start": {"time": first["time"], "value": first["value"]},
+                          "end": {"time": last["time"], "value": last["value"]},
+                          "readings": len(span.readings), "calls": span.calls,
+                          "display_resolution": first["display_resolution"],
+                          "rate": None if span.rate is None else str(span.rate),
+                          "eligible": span.rate is not None})
+        rates = [s.rate for s in m.spans if s.rate is not None]
+        meters_out.append({
+            "meter": m.meter, "family": m.family, "unit": m.unit, "binding": m.binding,
+            "status": m.status, "usable_calls": m.usable_calls, "spans": spans,
+            "excluded_intervals": list(m.excluded),
+            "largest_rate": None if not rates else str(max(rates)),
+            "method": ("explicit_exhaustion" if m.status == "exhausted" else
+                       "remaining_calls" if m.unit == "calls" else
+                       "percentage_span" if rates else "none"),
+        })
+    return {
+        "meters": meters_out,
+        "families": {f: {"measured": c.measured, "unknown_binding": c.unknown_binding,
+                         "unknown_binding_reason": c.reason, "exhausted": c.exhausted}
+                     for f, c in caps.items()},
+        "allowances": allowances,
+    }
 
 
 # ---------------------------------------------------------------------------

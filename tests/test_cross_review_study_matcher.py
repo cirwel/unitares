@@ -105,4 +105,16 @@ def test_matcher_document_freezes_digests():
                          sha_inventory=[LETTER_SHA])
     assert doc["metadata_sources"]["author_emails"] == ["a@x.example", "b@x.example"]
     assert set(doc["digests"]) == {"rule_text_sha256", "patterns_sha256", "metadata_sha256",
-                                   "sha_prefix_inventory_sha256"}
+                                   "sha_prefix_inventory_sha256", "sha_prefix_ambiguous_sha256"}
+
+
+def test_sha_prefix_that_only_an_excluded_landing_carries_refuses():
+    certain = "a" * 40
+    excluded = "b" * 39 + "1"
+    doc = expand_matcher(author_emails=[], author_logins=[], host_ids=[], sha_inventory=[certain],
+                         sha_ambiguous=[excluded])
+    matcher = Matcher(doc)
+    assert matcher.has_match("see aaaaaaa here")
+    assert not matcher.has_match("see ccccccc here")
+    with pytest.raises(SpecGap, match="SHA-prefix inventory"):
+        matcher.has_match("see bbbbbbb here")

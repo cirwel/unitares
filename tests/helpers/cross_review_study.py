@@ -171,11 +171,15 @@ def bump(key):
     return state[key]
 
 argv = sys.argv[1:]
+if argv[:1] == ["sandbox"] or argv[:2] == ["mcp", "list"]:
+    with open(os.path.join(os.path.dirname(PLAN), "probes.json"), "a") as fh:
+        fh.write(json.dumps({"argv": argv[:2], "env": sorted(os.environ),
+                             "home": os.environ.get("HOME"), "cwd": os.getcwd()}) + "\n")
 if argv[:1] == ["sandbox"]:
     cmd = argv[argv.index("--") + 1:]
     sys.exit(0 if cmd[0].endswith("true") else 1)
 if argv[:2] == ["mcp", "list"]:
-    print("[]")
+    print("not json" if plan().get("mcp_list") == "invalid" else "[]")
     sys.exit(0)
 
 if "--safe-mode" in argv:
@@ -297,8 +301,11 @@ if behaviour == "crash":
 
 final = answer()
 if family == "anthropic":
-    print(json.dumps({"type": "system", "subtype": "init", "model": "claude-opus-5-5", "tools": [],
+    model = "claude-opus-5-5-20261201" if behaviour == "dated_model" else "claude-opus-5-5"
+    print(json.dumps({"type": "system", "subtype": "init", "model": model, "tools": [],
                       "mcp_servers": [], "apiKeySource": "none", "permissionMode": "dontAsk"}))
+    if behaviour == "tool_success":
+        print(json.dumps({"type": "tool_use", "ok": True}))
     print(json.dumps({"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "considering"}]}}))
     print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": final,
                       "usage": {"input_tokens": 10, "output_tokens": 5}}))
@@ -437,7 +444,8 @@ def study_config(lanes: dict[str, Any], *, approval_utc: str = "2026-12-09T22:30
                           "capture_material": "FILE F.py\n@@\nO1 N1 |  a = 1\nN2 | +b = a"},
         "off_runner_usage": [{"family": "anthropic", "role": "implementation", "period_end_utc":
                               "2026-12-09T23:00:00Z", "sessions": 1, "individual_turns": None,
-                              "coverage": "partial", "source": "fixture"}],
+                              "coverage": "partial", "source": "fixture",
+                              "unobserved_continuations": None}],
         "routing_inventory": None,
         "fixture_command": [sys.executable, "-c", "pass"],
     }

@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from scripts.eval.cross_review_study import gitsrc, material as mat, sources
 from scripts.eval.cross_review_study.core import (
@@ -28,7 +28,9 @@ from scripts.eval.cross_review_study.core import (
     SpecGap,
     StudyError,
     artifact_id,
+    check_id_collisions,
     h_sort_key,
+    id_derivations,
     inventory_entry,
     load_input_json,
     load_input_jsonl,
@@ -39,7 +41,9 @@ from scripts.eval.cross_review_study.core import (
     write_jsonl_file,
 )
 from scripts.eval.cross_review_study.matcher import Matcher, expand_matcher, matcher_sha256, \
-    sha_inventory_for_frame
+    sha_inventory_readings
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 SUFFIXES = (".py", ".ex", ".exs", ".sh", ".js", ".jsx", ".ts", ".tsx")
 EXCLUDED_COMPONENTS = frozenset({
@@ -92,6 +96,15 @@ class Frame:
     units: dict[int, Landing]  # source units by PR number
     excluded: dict[int, str]  # PR -> reason (duplicate, excluded_pr)
     by_sha: dict[str, Landing]
+    #: Source units that are duplicates only under a broader reading of "duplicate
+    #: PR numbers" (counting numbered merges or pre-window landings). Using one
+    #: refuses (Section 4.1 does not say which landings the count covers).
+    ambiguous: dict[int, str] = field(default_factory=dict)
+    #: Every in-window first-parent landing with a terminal PR number, merges included.
+    numbered_any: list[Landing] = field(default_factory=list)
+
+    def certain_units(self) -> list[Landing]:
+        return [l for pr, l in sorted(self.units.items()) if pr not in self.ambiguous]
 
 
 def enumerate_frame(repo: str, snapshot: str = SNAPSHOT) -> Frame:
@@ -102,23 +115,36 @@ def enumerate_frame(repo: str, snapshot: str = SNAPSHOT) -> Frame:
     window_epoch = int(WINDOW_START.timestamp())
     ordered = list(reversed(shas))
     in_window: list[Landing] = []
+    all_counts: dict[int, int] = {}
     for order, sha in enumerate(ordered):
         commit = commits[sha]
         if commit.committer_epoch < window_epoch:
+            subject = commit.message.split(b"\n", 1)[0].decode("utf-8", "replace")
+            pr = sources.terminal_pr(subject)
+            if pr is not None:
+                all_counts[pr] = all_counts.get(pr, 0) + 1
             continue
         try:
             message = commit.message.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise StudyError(f"commit {sha} message is not UTF-8") from exc
         subject = message.split("\n", 1)[0]
-        in_window.append(Landing(sha, commit.parents, sources.terminal_pr(subject), commit.committer_epoch,
-                                 message, order))
+        landing = Landing(sha, commit.parents, sources.terminal_pr(subject), commit.committer_epoch,
+                          message, order)
+        in_window.append(landing)
+        if landing.pr is not None:
+            all_counts[landing.pr] = all_counts.get(landing.pr, 0) + 1
     numbered = [l for l in in_window if len(l.parents) == 1 and l.pr is not None]
+    numbered_any = [l for l in in_window if l.pr is not None]
     counts: dict[int, int] = {}
     for landing in numbered:
         counts[landing.pr] = counts.get(landing.pr, 0) + 1
+    any_counts: dict[int, int] = {}
+    for landing in numbered_any:
+        any_counts[landing.pr] = any_counts.get(landing.pr, 0) + 1
     units: dict[int, Landing] = {}
     excluded: dict[int, str] = {}
+    ambiguous: dict[int, str] = {}
     for landing in numbered:
         if counts[landing.pr] > 1:
             excluded[landing.pr] = "duplicate_pr_number"
@@ -126,8 +152,20 @@ def enumerate_frame(repo: str, snapshot: str = SNAPSHOT) -> Frame:
             excluded[landing.pr] = "excluded_pr"
         else:
             units[landing.pr] = landing
+            if any_counts[landing.pr] > 1:
+                ambiguous[landing.pr] = "also numbered on an in-window merge"
+            elif all_counts[landing.pr] > 1:
+                ambiguous[landing.pr] = "also numbered on a pre-window landing"
     return Frame(snapshot, in_window, numbered, units, excluded,
-                 {l.sha: l for l in in_window})
+                 {l.sha: l for l in in_window}, ambiguous, numbered_any)
+
+
+def refuse_ambiguous_unit(frame: Frame, pr: int) -> None:
+    if pr in frame.ambiguous:
+        raise SpecGap("Section 4.1, Source unit: duplicate PR numbers",
+                      f"PR {pr} lands once as an in-window single-parent landing but is "
+                      f"{frame.ambiguous[pr]}; the text does not say whether such a number is a "
+                      "duplicate")
 
 
 # ---------------------------------------------------------------------------
@@ -157,8 +195,10 @@ def _validate_row(row: Any, number: int, path: Path) -> dict[str, Any]:
             raise StudyError(f"row {number}: {name} must be a string", path=path)
         if kind is list and (not isinstance(value, list) or not all(isinstance(v, str) for v in value)):
             raise StudyError(f"row {number}: {name} must be an array of strings", path=path)
-    if not re.fullmatch(r"[0-9a-f]{40}", row["landing"]):
-        raise StudyError(f"row {number}: landing must be a full object ID", path=path)
+    for name in ("landing", "base_oid", "head_oid"):
+        value = row[name]
+        if value is not None and not re.fullmatch(r"[0-9a-f]{40}", value):
+            raise StudyError(f"row {number}: {name} must be a full native Git object ID", path=path)
     return row
 
 
@@ -404,6 +444,8 @@ class FixMapping:
     mapped: dict[tuple[int, str], list[int]] = field(default_factory=dict)
     eligible_paths: list[str] = field(default_factory=list)
     unmapped_reasons: dict[str, int] = field(default_factory=dict)
+    #: (intro_pr, path) -> [(intro new line, fix old line)]: the private line join.
+    joins: dict[tuple[int, str], list[tuple[int, int]]] = field(default_factory=dict)
 
 
 def map_fix(repo: str, frame: Frame, fix: Landing,
@@ -426,6 +468,7 @@ def map_fix(repo: str, frame: Frame, fix: Landing,
             why = _map_line(repo, frame, fix, change.path, line, info, added_cache)
             if isinstance(why, tuple):
                 result.mapped.setdefault(why, []).append(info.origin_line)
+                result.joins.setdefault(why, []).append((info.origin_line, line.old_no))
             else:
                 result.unmapped_reasons[why] = result.unmapped_reasons.get(why, 0) + 1
     return result
@@ -449,7 +492,35 @@ def _map_line(repo, frame, fix, path, line, info, added_cache):
         added_cache[key] = {l.new_no: l.content for h in hunks for l in h.lines if l.sign == "+"}
     if added_cache[key].get(info.origin_line) != info.content:
         return "no_matching_added_line"
+    _refuse_ambiguous_mapping(repo, origin, path, info, added_cache)
     return (origin.pr, path)
+
+
+def _refuse_ambiguous_mapping(repo, origin, path, info, cache) -> None:
+    """Section 4.4: "Exclude ambiguous mappings", a term the text does not define.
+
+    A mapping that meets the exact path, line-number and line-byte rules is
+    one-to-one by construction (blame gives each final line one origin line).
+    It can still be called ambiguous when the matched bytes occur on more than
+    one line of the introducing landing's version of the file: the bytes alone
+    then name several introducing lines, and blame's alignment picks one. The
+    text does not say whether the exact line number resolves that, so the
+    runner refuses rather than keep or exclude the mapping.
+    """
+    key = ("blob", origin.sha, path)
+    if key not in cache:
+        entry = gitsrc.tree_entry(repo, origin.sha, path)
+        data = gitsrc.read_blob(repo, entry.oid) if entry is not None else b""
+        counts: dict[bytes, int] = {}
+        for content in data.split(b"\n")[:-1] if data.endswith(b"\n") else data.split(b"\n"):
+            counts[content] = counts.get(content, 0) + 1
+        cache[key] = counts
+    if cache[key].get(info.content, 0) > 1:
+        raise SpecGap("Section 4.4, Nomination: ambiguous mappings",
+                      f"a deleted fixing line of {path!r} blames to line {info.origin_line} of PR "
+                      f"#{origin.pr}, whose version of the file holds those exact bytes on "
+                      f"{cache[key][info.content]} lines; the text excludes 'ambiguous mappings' "
+                      "without defining them")
 
 
 # ---------------------------------------------------------------------------
@@ -462,6 +533,8 @@ class PairResult:
     row: dict[str, Any]
     candidate: dict[str, Any] | None = None
     files: dict[str, bytes] = field(default_factory=dict)
+    #: Private source metadata: absent archive fields, detector evidence.
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 def _base_row(intro_pr: int | None, fix: Landing) -> dict[str, Any]:
@@ -478,34 +551,55 @@ def _base_row(intro_pr: int | None, fix: Landing) -> dict[str, Any]:
     }
 
 
-def _resolve_defect_prefixes(repo: str, values: Iterable[str]) -> set[str]:
-    resolved: set[str] = set()
-    for value in values:
-        for prefix in sources.hex_prefixes(value):
-            found = gitsrc.disambiguate(repo, prefix)
-            if len(found) == 1:
-                resolved.add(found[0])
-    return resolved
+ARCHIVE_NULLABLE = ("title", "body", "head_branch", "head_oid", "base_oid", "patch_locator")
+
+
+def absent_fields(row: Mapping[str, Any] | None, landing: Landing | None) -> list[str]:
+    """Section 4.2: record absent fields. Null archive fields, or the whole row."""
+    absent = ["archive_row"] if row is None else [name for name in ARCHIVE_NULLABLE if row[name] is None]
+    if landing is not None and not sources.message_body(landing.message).strip():
+        absent.append("landed_body")
+    return absent
+
+
+def source_metadata(archive: Archive, fix: Landing, intro_pr: int | None, frame: Frame) -> dict[str, Any]:
+    """The private record of a ledger row's sources (Section 4.2 and the historical detector)."""
+    fix_row = archive.rows.get(fix.pr)
+    detector = sources.detector_record(fix_pr_body=None if fix_row is None else fix_row["body"],
+                                       landed_message=fix.message)
+    intro = frame.units.get(intro_pr) if intro_pr is not None else None
+    return {
+        "fix_pr": fix.pr, "intro_pr": intro_pr,
+        "absent": {"fix": absent_fields(fix_row, fix),
+                   "intro": None if intro_pr is None else absent_fields(archive.rows.get(intro_pr), intro)},
+        "detector": detector,
+    }
 
 
 def screen_pair(repo: str, frame: Frame, archive: Archive, matcher: Matcher, intro_pr: int,
                 mapping: FixMapping, cited: bool) -> PairResult:
+    """Screen one nominated pair. The recorded stage and reason are those of the first
+    failed step in the registered numbering of Section 4: 1 source unit, 2 primary
+    metadata, 3 code filter (the selected file's introducing and fixing blobs), 5
+    priority, 6 author stratum, 7 packet (archive check, rendering, identity, caps and
+    the key dossier). Step 4 (nomination) produced the pair."""
     fix = mapping.fix
     row = _base_row(intro_pr, fix)
     row["denominator"] = mapping.denominator
     fix_row = archive.rows.get(fix.pr)
-    detector, basis = sources.detector_family(
-        fix_pr_body=None if fix_row is None else fix_row["body"], landed_message=fix.message)
-    row["detector_family"], row["detector_basis"] = detector, basis
+    metadata = source_metadata(archive, fix, intro_pr, frame)
+    detector = metadata["detector"]
+    row["detector_family"], row["detector_basis"] = detector["family"], detector["basis"]
     per_file = {path: sorted(lines) for (pr, path), lines in mapping.mapped.items() if pr == intro_pr}
     b = sum(len(v) for v in per_file.values())
     row["mapped"] = b
 
     def fail(stage: str, reason: str) -> PairResult:
         row["stage"], row["reason"] = stage, reason
-        return PairResult(row)
+        return PairResult(row, metadata=metadata)
 
     # Section 4.1: source unit
+    refuse_ambiguous_unit(frame, intro_pr)
     if intro_pr in frame.excluded:
         return fail("source_unit", frame.excluded[intro_pr])
     intro = frame.units.get(intro_pr)
@@ -515,20 +609,41 @@ def screen_pair(repo: str, frame: Frame, archive: Archive, matcher: Matcher, int
         return fail("source_unit", "intro_not_earlier")
     row["intro_oid"] = intro.sha
 
+    # Section 4.2: primary metadata
+    description = sources.fix_description(
+        archive_title=None if fix_row is None else fix_row["title"],
+        archive_body=None if fix_row is None else fix_row["body"],
+        has_row=fix_row is not None, landed_message=fix.message)
+    metadata["description_source"] = description.source
+    if not description.has_primary_evidence:
+        metadata["absent"]["fix"].append("fix_description")
+        return fail("primary_metadata", "no_primary_repair_evidence")
+
+    # Section 4.3: code filter on the file Section 4.7 selects (largest b, then
+    # ascending UTF-8 path bytes). Without a mapped line there is no such file and
+    # Section 4.5 (which needs b >= 1 for either tier) decides the pair.
+    path = None
+    intro_sides = fix_sides = None
+    if per_file:
+        path = sorted(per_file, key=lambda p: (-len(per_file[p]), p.encode("utf-8")))[0]
+        row["file"] = path
+        intro_change = change_for(repo, intro.parents[0], intro.sha, path)
+        fix_change = change_for(repo, fix.parents[0], fix.sha, path)
+        if intro_change is None or fix_change is None:
+            return fail("code_filter", "selected_file_change_missing")
+        intro_sides, why = code_filter(repo, intro_change, packet=True)
+        if intro_sides is None:
+            return fail("code_filter", f"intro:{why}")
+        fix_sides, why = code_filter(repo, fix_change, packet=False)
+        if fix_sides is None:
+            return fail("code_filter", f"fix:{why}")
+
     # Section 4.5: priority
     d = mapping.denominator
     tier = 1 if (b >= 1 and cited) else 2 if ((2 * b >= d and b >= 2) or (b == d == 1)) else None
     row["tier"] = tier
     if tier is None:
         return fail("priority", "no_tier")
-
-    # Section 4.2: primary metadata
-    description = sources.fix_description(
-        archive_title=None if fix_row is None else fix_row["title"],
-        archive_body=None if fix_row is None else fix_row["body"],
-        has_row=fix_row is not None, landed_message=fix.message)
-    if not description.has_primary_evidence:
-        return fail("primary_metadata", "no_primary_repair_evidence")
 
     # Section 4.6: author stratum
     intro_row = archive.rows.get(intro_pr)
@@ -541,27 +656,9 @@ def screen_pair(repo: str, frame: Frame, archive: Archive, matcher: Matcher, int
     if attribution.family is None:
         return fail("author_stratum", attribution.reason)
     row["author"] = attribution.family
+    assert path is not None and intro_sides is not None and fix_sides is not None
 
-    # Section 4.7: packet file
-    path = sorted(per_file, key=lambda p: (-len(per_file[p]), p.encode("utf-8")))[0]
-    row["file"] = path
-    intro_change = change_for(repo, intro.parents[0], intro.sha, path)
-    fix_change = change_for(repo, fix.parents[0], fix.sha, path)
-    if intro_change is None or fix_change is None:
-        return fail("packet", "selected_file_change_missing")
-    intro_sides, why = code_filter(repo, intro_change, packet=True)
-    if intro_sides is None:
-        return fail("code_filter", f"intro:{why}")
-    fix_sides, why = code_filter(repo, fix_change, packet=False)
-    if fix_sides is None:
-        return fail("code_filter", f"fix:{why}")
-    for data in (fix_sides.old, fix_sides.new):
-        if data and not data.endswith(b"\n"):
-            raise SpecGap("Section 4.3 / Section 5 REPAIR: final LF",
-                          f"a fix blob of {path!r} lacks a final LF; the text requires a final LF "
-                          "for blobs used in packets and does not say whether the dossier is one")
-
-    # Archive check, separately for the introducing and fixing PR
+    # Section 4.7: packet. The archive check, separately for the introducing and fixing PR.
     checks = {
         "intro": archive_check(repo, archive, intro_row, parent=intro.parents[0], landing=intro.sha,
                                path=path),
@@ -584,6 +681,11 @@ def screen_pair(repo: str, frame: Frame, archive: Archive, matcher: Matcher, int
     if mat.judge_message_bound_bytes(rendered.text, "") > JUDGE_MESSAGE_CAP:
         return fail("packet", "judge_message_over_cap")
 
+    for data in (fix_sides.old, fix_sides.new):
+        if data and not data.endswith(b"\n"):
+            raise SpecGap("Section 4.3 / Section 5 REPAIR: final LF",
+                          f"a fix blob of {path!r} lacks a final LF; the text requires a final LF "
+                          "for blobs used in packets and does not say whether the dossier is one")
     fix_hunks = gitsrc.file_diff(repo, fix.parents[0], fix.sha, path, CONTEXT_LINES)
     repair = mat.render_hunks(suffix, fix_hunks, "P", "Q")
     new_file = intro_sides.old is None
@@ -599,7 +701,7 @@ def screen_pair(repo: str, frame: Frame, archive: Archive, matcher: Matcher, int
         "artifact_id": row["artifact_id"], "intro_pr": intro_pr, "fix_pr": fix.pr,
         "author": attribution.family, "tier": tier, "size_bucket": bucket, "file": path,
         "suffix": suffix, "new_file": new_file, "mapped_lines": per_file[path],
-        "mapped_anchors": dossier.mapped, "detector_family": detector,
+        "mapped_anchors": dossier.mapped, "detector_family": detector["family"],
         "description_source": description.source,
         "test_excerpt_truncated": dossier.test_excerpt_truncated,
         "sizes": {
@@ -618,6 +720,8 @@ def screen_pair(repo: str, frame: Frame, archive: Archive, matcher: Matcher, int
         },
         "anchors": sorted(rendered.anchors),
     }
+    joins = source_joins(path, intro_sides, fix_sides, rendered, repair, new_file, description,
+                         fix.pr, dossier, mapping.joins.get((intro_pr, path), []))
     files = {
         "material.txt": rendered.text.encode("utf-8"),
         "reviewer-message.txt": review_bytes,
@@ -627,12 +731,47 @@ def screen_pair(repo: str, frame: Frame, archive: Archive, matcher: Matcher, int
             "repair_anchors": repair.anchors, "description": dossier.description,
             "tests": dossier.tests, "test_excerpt_truncated": dossier.test_excerpt_truncated,
         }) + "\n").encode("utf-8"),
+        "joins.json": (J(joins) + "\n").encode("utf-8"),
     }
     row["source_inventory"] = {
         name: {"path": f"candidates/{row['artifact_id']}/{name}", "bytes": len(data),
                "sha256": sha256_bytes(data)}
-        for name, data in sorted(files.items()) if name != "dossier-sections.json"}
-    return PairResult(row, candidate, files)
+        for name, data in sorted(files.items()) if name not in ("dossier-sections.json", "joins.json")}
+    return PairResult(row, candidate, files, metadata)
+
+
+def _side_join(prefix_letter: str, anchor: str, path: str, old_blob: str | None,
+               new_blob: str | None) -> dict[str, Any]:
+    old_letter = prefix_letter
+    side = "old" if anchor[0] == old_letter else "new"
+    return {"path": path, "side": side, "blob": old_blob if side == "old" else new_blob,
+            "line": int(anchor[1:])}
+
+
+def source_joins(path: str, intro_sides: FileSides, fix_sides: FileSides, rendered: mat.Rendered,
+                 repair: mat.Rendered, new_file: bool, description: sources.Description, fix_pr: int,
+                 dossier: mat.Dossier, line_joins: Sequence[tuple[int, int]]) -> dict[str, Any]:
+    """Section 12: source-blob, path, side and line joins for every dossier reference.
+
+    These original locators stay private; the reviewer material, dossier and card
+    carry only generated anchors.
+    """
+    refs: dict[str, Any] = {}
+    for anchor in rendered.anchors:
+        refs[anchor] = {"source": "intro", **_side_join("O", anchor, path, intro_sides.old_oid,
+                                                         intro_sides.new_oid)}
+    if new_file:
+        refs["O0"] = {"source": "intro", "path": path, "side": "old", "blob": None, "line": 0,
+                      "absent": True}
+    for anchor in repair.anchors:
+        refs[anchor] = {"source": "fix", **_side_join("P", anchor, path, fix_sides.old_oid,
+                                                       fix_sides.new_oid)}
+    for number, (field_name, line) in enumerate(description.locators, start=1):
+        refs[f"D{number}"] = {"source": field_name, "pr": fix_pr, "line": line}
+    for number, locator in enumerate(dossier.test_locators, start=1):
+        refs[f"T{number}"] = {"source": "fix_test", **locator}
+    return {"refs": refs,
+            "mapped_lines": [{"intro_new_line": a, "fix_old_line": b} for a, b in sorted(line_joins)]}
 
 
 # ---------------------------------------------------------------------------
@@ -657,8 +796,15 @@ def _hunk_lines(hunk: gitsrc.Hunk) -> list[bytes]:
 
 
 def _contains_token(hunk: gitsrc.Hunk, tokens: set[bytes]) -> bool:
+    """Token reading: a changed line carries the token as one of its own identifiers."""
     changed = [l.content for l in hunk.lines if l.sign in "+-"]
     return bool(sources.identifiers(changed) & tokens)
+
+
+def _contains_substring(hunk: gitsrc.Hunk, tokens: set[bytes]) -> bool:
+    """Substring reading: a changed line contains the token's exact bytes anywhere."""
+    changed = [l.content for l in hunk.lines if l.sign in "+-"]
+    return any(token in content for content in changed for token in tokens)
 
 
 def test_hunks(repo: str, intro: Landing, fix: Landing, path: str) -> list[mat.TestHunk]:
@@ -690,6 +836,13 @@ def test_hunks(repo: str, intro: Landing, fix: Landing, path: str) -> list[mat.T
                               f"a test hunk of {change.path!r} matches identifiers from the whole "
                               "introducing PR but not from the selected file (or the reverse); the "
                               "text does not say which introducing lines supply identifiers")
+            if in_file != _contains_substring(hunk, file_tokens) or \
+                    in_pr != _contains_substring(hunk, pr_tokens):
+                raise SpecGap("Section 5, Test excerpt: exact token",
+                              f"a changed line of a test hunk of {change.path!r} contains an "
+                              "introducing identifier only inside a longer identifier; the text "
+                              "says 'containing an exact such token' without saying whether the "
+                              "token must stand alone")
             if not in_file:
                 continue
             if broad_only:
@@ -698,10 +851,11 @@ def test_hunks(repo: str, intro: Landing, fix: Landing, path: str) -> list[mat.T
                               "exclusion lists (fixtures, snapshots, vendor, build, .min, ...); the "
                               "text does not say which predicates identify test files")
             chosen.append((change.path.encode("utf-8"), hunk.old_start, hunk.new_start, hunk,
-                           change.path))
+                           change))
     chosen.sort(key=lambda item: item[:3])
     result = []
-    for _, old_start, new_start, hunk, test_path in chosen:
+    for _, old_start, new_start, hunk, test_change in chosen:
+        test_path = test_change.path
         lines = []
         for line in hunk.lines:
             if not line.terminated:
@@ -714,7 +868,11 @@ def test_hunks(repo: str, intro: Landing, fix: Landing, path: str) -> list[mat.T
             if "\r" in text or "\0" in text:
                 raise SpecGap("Section 12 TESTS", f"test file {test_path!r} contains CR or NUL")
             lines.append(text)
-        result.append(mat.TestHunk(test_path, old_start, new_start, lines))
+        zero = gitsrc.ZERO_OID
+        result.append(mat.TestHunk(
+            test_path, old_start, new_start, lines, [(l.old_no, l.new_no) for l in hunk.lines],
+            None if test_change.old_oid == zero else test_change.old_oid,
+            None if test_change.new_oid == zero else test_change.new_oid))
     return result
 
 
@@ -733,13 +891,25 @@ def fix_citations(repo: str, frame: Frame, archive: Archive, fix: Landing) -> se
     cited: set[int] = set()
     for text in texts:
         cited |= sources.local_citations(text, fix_pr=fix.pr, candidate_prs=candidates)
-    defect_values = sources.defect_in_values(fix.message)
-    if row is not None:
-        defect_values += sources.defect_in_values(row["body"])
-    for sha in _resolve_defect_prefixes(repo, defect_values):
-        landing = frame.by_sha.get(sha)
-        if landing is not None and landing.pr is not None:
-            cited.add(landing.pr)
+    defect_texts = [fix.message] + ([row["body"]] if row is not None and row["body"] else [])
+    readings: dict[tuple[str, str], set[int]] = {}
+    for reading in ("last_standalone", "every_line", "every_line_folded"):
+        values = [v for text in defect_texts for v in sources.defect_in_readings(text)[reading]]
+        for case, extract in (("lowercase", sources.hex_prefixes), ("folded", sources.hex_prefixes_folded)):
+            prs = set()
+            for prefix in sorted({p for v in values for p in extract(v)}):
+                found = gitsrc.disambiguate(repo, prefix)
+                landing = frame.by_sha.get(found[0]) if len(found) == 1 else None
+                if landing is not None and landing.pr is not None and landing.pr != fix.pr:
+                    prs.add(landing.pr)
+            readings[(reading, case)] = prs
+    if len({frozenset(v) for v in readings.values()}) > 1:
+        detail = "; ".join(f"{r}/{c}: {sorted(v)}" for (r, c), v in sorted(readings.items()))
+        raise SpecGap("Section 4.5, Priority: Defect-in SHA prefix",
+                      f"fix PR {fix.pr}: the Defect-in readings (the pinned parser's last standalone "
+                      "value or every Defect-in line; lowercase or case-folded hex digits) cite "
+                      f"different introductions: {detail}")
+    cited |= readings[("last_standalone", "lowercase")]
     cited.discard(fix.pr)
     return cited
 
@@ -794,8 +964,32 @@ def screening_config(config: Mapping[str, Any]) -> dict[str, Any]:
     return {"pins": dict(pins), "host_ids": list(host_ids)}
 
 
+PINNED_PARSER_RELPATH = "scripts/dev/check_detection_record.py"
+#: The registered snapshot of the pinned repository (Section 4), independent of the
+#: snapshot a fixture screens.
+PINNED_SNAPSHOT = SNAPSHOT
+
+
+def check_pinned_parser(runner_repo: Path = REPO_ROOT) -> dict[str, Any]:
+    """Section 4: run "the pinned repository's ``detection_fields`` parser".
+
+    The runner imports the parser from its own checkout; it must be byte-identical
+    to the parser at the registered snapshot of the pinned repository.
+    """
+    path = runner_repo / PINNED_PARSER_RELPATH
+    current = path.read_bytes()
+    pinned = gitsrc.git(str(runner_repo), "show", f"{PINNED_SNAPSHOT}:{PINNED_PARSER_RELPATH}")
+    if current != pinned:
+        raise StudyError(f"detection_fields parser differs from the pinned copy at {PINNED_SNAPSHOT}",
+                         path=path)
+    return {"path": PINNED_PARSER_RELPATH, "snapshot": PINNED_SNAPSHOT, "bytes": len(current),
+            "sha256": sha256_bytes(current)}
+
+
 def screen(*, repo: str, archive_dir: str, config: Mapping[str, Any], private: Path,
            snapshot: str = SNAPSHOT) -> dict[str, Any]:
+    gitsrc.check_repo_config(repo)
+    parser = check_pinned_parser()
     frame = enumerate_frame(repo, snapshot)
     archive = load_archive(archive_dir, frame)
     frozen_config = screening_config(config)
@@ -803,11 +997,12 @@ def screen(*, repo: str, archive_dir: str, config: Mapping[str, Any], private: P
     frame_ids = [{"sha": l.sha, "parents": l.parents, "pr": l.pr, "committer_epoch": l.epoch}
                  for l in frame.in_window]
     window_rows = in_window_rows(archive, frame)
+    sha_inventory, sha_ambiguous = sha_inventory_readings(frame.certain_units(), frame.numbered_any)
     matcher_doc = expand_matcher(
         author_emails=[e for r in window_rows for e in r["author_emails"]],
         author_logins=[x for r in window_rows for x in r["author_logins"]],
         host_ids=frozen_config["host_ids"],
-        sha_inventory=sha_inventory_for_frame(frame.numbered))
+        sha_inventory=sha_inventory, sha_ambiguous=sha_ambiguous)
     write_json_file(inputs / "screen-config.json", frozen_config)
     write_json_file(inputs / "frame-ids.json", {"snapshot": snapshot, "landings": frame_ids})
     write_json_file(inputs / "archive-digest.json", archive.digest)
@@ -815,11 +1010,14 @@ def screen(*, repo: str, archive_dir: str, config: Mapping[str, Any], private: P
     matcher = Matcher(matcher_doc)
 
     ledger: list[dict[str, Any]] = []
+    metadata_rows: list[dict[str, Any]] = []
     candidates: list[dict[str, Any]] = []
-    added_cache: dict[tuple[str, str], dict[int, bytes]] = {}
+    pending: list[PairResult] = []
+    added_cache: dict[Any, Any] = {}
     fixes = [l for l in frame.units.values() if sources.is_fix_subject(l.subject)]
     fixes.sort(key=lambda l: l.order)
     for fix in fixes:
+        refuse_ambiguous_unit(frame, fix.pr)
         mapping = map_fix(repo, frame, fix, added_cache)
         cited = fix_citations(repo, frame, archive, fix)
         blamed = {pr for (pr, _path) in mapping.mapped}
@@ -827,32 +1025,36 @@ def screen(*, repo: str, archive_dir: str, config: Mapping[str, Any], private: P
         if not nominated:
             row = _base_row(None, fix)
             row["denominator"] = mapping.denominator
-            detector, basis = sources.detector_family(
-                fix_pr_body=None if archive.rows.get(fix.pr) is None else archive.rows[fix.pr]["body"],
-                landed_message=fix.message)
-            row["detector_family"], row["detector_basis"] = detector, basis
+            metadata = source_metadata(archive, fix, None, frame)
+            row["detector_family"] = metadata["detector"]["family"]
+            row["detector_basis"] = metadata["detector"]["basis"]
             row["stage"] = "nomination"
             row["reason"] = "insertion_only_repair" if mapping.denominator == 0 else "no_nomination"
             ledger.append(row)
+            metadata_rows.append(metadata)
             continue
         for intro_pr in nominated:
             result = screen_pair(repo, frame, archive, matcher, intro_pr, mapping, intro_pr in cited)
             ledger.append(result.row)
+            metadata_rows.append(result.metadata)
             if result.candidate is not None:
                 candidates.append(result.candidate)
-                directory = private_subdir(private, "candidates", result.candidate["artifact_id"])
-                for name, data in result.files.items():
-                    (directory / name).write_bytes(data)
-                write_json_file(directory / "candidate.json", result.candidate)
+                pending.append(result)
+    check_id_collisions(id_derivations(
+        [(r["intro_pr"], r["fix_pr"]) for r in ledger if r["intro_pr"] is not None],
+        [(c["intro_pr"], c["fix_pr"]) for c in candidates]), path=inputs)
+    for result in pending:
+        directory = private_subdir(private, "candidates", result.candidate["artifact_id"])
+        for name, data in result.files.items():
+            (directory / name).write_bytes(data)
+        write_json_file(directory / "candidate.json", result.candidate)
     lists = selection_lists(candidates)
     positions = {aid: rank for fam in lists for rank, aid in enumerate(lists[fam], start=1)}
     for row in ledger:
         if row["artifact_id"] in positions and row["stage"] == "screened":
             row["rank"] = positions[row["artifact_id"]]
-    ids = [c["artifact_id"] for c in candidates]
-    if len(set(ids)) != len(ids):
-        raise StudyError("artifact ID collision among candidates")
     write_jsonl_file(inputs / "frame-v0.jsonl", ledger)
+    write_jsonl_file(inputs / "source-metadata-v0.jsonl", metadata_rows)
     write_json_file(inputs / "selection-v0.json", {"order": list(VISIT_ORDER), "lists": lists})
     manifest = {
         "snapshot": snapshot,
@@ -862,7 +1064,10 @@ def screen(*, repo: str, archive_dir: str, config: Mapping[str, Any], private: P
         "archive": inventory_entry(inputs / "archive-digest.json", "inputs/archive-digest.json"),
         "screen_config": inventory_entry(inputs / "screen-config.json", "inputs/screen-config.json"),
         "frame": inventory_entry(inputs / "frame-v0.jsonl", "inputs/frame-v0.jsonl"),
+        "source_metadata": inventory_entry(inputs / "source-metadata-v0.jsonl",
+                                           "inputs/source-metadata-v0.jsonl"),
         "selection": inventory_entry(inputs / "selection-v0.json", "inputs/selection-v0.json"),
+        "detection_parser": parser,
         "counts": {"in_window": len(frame.in_window), "numbered": len(frame.numbered),
                    "source_units": len(frame.units), "fixes": len(fixes),
                    "ledger_rows": len(ledger), "candidates": len(candidates)},

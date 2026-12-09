@@ -175,3 +175,13 @@ def test_private_directory_must_be_new_and_0700(tmp_path):
     with pytest.raises(StudyError):
         core.ensure_private_dir(target, create=False)
     target.chmod(0o700)
+
+
+def test_receipt_codes_cover_the_failure_table_and_limitations_are_registered_text():
+    from scripts.eval.cross_review_study import commands, lanes
+    from scripts.eval.cross_review_study.core import PROTOCOL_RELPATH, RECEIPT_CODES
+
+    assert set(RECEIPT_CODES) == set(lanes.CLASS_OF)
+    text = (REPO / PROTOCOL_RELPATH).read_text(encoding="utf-8")
+    for item in commands.REGISTERED_LIMITATIONS:
+        assert item.split(": ", 1)[1] in text
