@@ -86,7 +86,7 @@ which axis you mean in cross-doc prose.
 | Sense | Question it answers | Canonical source |
 |---|---|---|
 | `fingerprint (transport)` | Which interactive driver is this, by ip:ua, for the weak sticky-resume pin? | `identity.md` — "a short-TTL Redis pin keyed on the transport fingerprint (`recent_onboard:<ip:ua>`)" |
-| `fingerprint (behavioral / lineage)` | Does this process-instance's EISV behavior match the lineage it claims? Only a reading that `assess_lineage` lets gate can answer: a schema-1 pair with a server-made signature on either side is reported and gates nothing, and schema-2 behavioral lineage is a measurement-only shadow. Caller-signed schema-1 pairs still gate. | `identity.md` — "behavior diverges from lineage fingerprint"; `src/trajectory_identity.py::assess_lineage`; R1 verify-lineage-claim |
+| `fingerprint (behavioral / lineage)` | Does this process-instance's EISV behavior match the lineage it claims? Only a reading that `assess_lineage` lets gate can answer: a schema-1 pair with a server-made signature on either side is reported and gates nothing, and schema-2 behavioral lineage is a measurement-only shadow until `V2_LINEAGE_GATES_ACTIVE` is set (off by default). Caller-signed schema-1 pairs still gate. | `identity.md` — "behavior diverges from lineage fingerprint"; `src/trajectory_identity.py::assess_lineage`; R1 verify-lineage-claim |
 | `fingerprint (finding-dedup)` | Is this CI/Watcher finding the same issue we already saw? (sha256 hash) | `CLAUDE.md` Watcher section — `--resolve <fingerprint>`; `docs/operations/ci-issue-surfacing.md` |
 
 The first two are identity machinery and live in the same document; the third is
@@ -464,9 +464,9 @@ These are decoupled in code: a `high-risk` tier can accompany `proceed`, and a
 lists words from multiple vocabularies, and the monitor variable
 `unitares_verdict` holds the *tier*. Bind the sense before quoting a verdict.
 
-The effect veto on governed spawns and writes reads the behavioral tier only
-under `enforce`. Under `observe`, a `high-risk` tier is returned with
-`verdict_advisory: true` and refuses nothing; status, identity tier, effect
+The effect veto on governed spawns and writes vetoes on the behavioral tier
+only under `enforce`. Under `observe` it still reads and returns the tier, and
+a `high-risk` tier comes back with `verdict_advisory: true` and refuses nothing; status, identity tier, effect
 binding and a non-`approve`/`guide` action still veto in both postures
 (`src/http_routes/effects.py::http_effect_veto`).
 

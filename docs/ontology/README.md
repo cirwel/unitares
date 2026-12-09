@@ -77,6 +77,7 @@ Dated notes in [`archive/`](archive/README.md). Archive placement does not rejec
 
 - [`archive/glossary-drift-audit-2026-06-20.md`](archive/glossary-drift-audit-2026-06-20.md) — the point-in-time vocabulary sweep that seeded [`glossary.md`](glossary.md); cited by the glossary's audit trail and the drift ledger
 - [`archive/glossary-drift-audit-2026-09-18.md`](archive/glossary-drift-audit-2026-09-18.md) — semantic re-sweep of the glossary (ODE coupling correction; V / coherence / drift / entropy homonyms); superseded by the 2026-11-01 audit
+- [`archive/glossary-drift-audit-2026-11-01.md`](archive/glossary-drift-audit-2026-11-01.md) — semantic sweep of the glossary (policy actuation, identity, evidence boundaries and core vocabulary); superseded by the 2026-12-09 audit
 - [`archive/s8a-tag-discipline-audit.md`](archive/s8a-tag-discipline-audit.md) — S8a Phase 1 tag-discipline audit (2026-04-23)
 - [`archive/frontier-brief-2026-09-24.md`](archive/frontier-brief-2026-09-24.md) — source check of an operator-supplied weekly frontier brief (Anthropic oversight metrics, OpenAI assessment principles, WorkWorlds, RoboHarm) mapped onto existing work; records the operator disposition that produced the outcome-binding assurance case
 - [`archive/frontier-brief-2026-10-05.md`](archive/frontier-brief-2026-10-05.md) — source check of the 2026-09-28 to 10-05 brief: configuration manifest as a join over existing write-context fields; the coordination ablation stopped on feasibility
