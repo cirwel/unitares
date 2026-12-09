@@ -29,10 +29,11 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "scripts" / "eval"))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-from cross_review_study import screening  # noqa: E402
-from cross_review_study.core import REPO_SLUG, SNAPSHOT  # noqa: E402
+from scripts.eval.cross_review_study import screening  # noqa: E402
+from scripts.eval.cross_review_study.core import REPO_SLUG, SNAPSHOT  # noqa: E402
 
 GH = ["unitares-github", "--read-only", "gh"]
 TRAILER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]*: \S")

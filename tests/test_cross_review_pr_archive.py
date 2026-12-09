@@ -23,6 +23,6 @@ def test_row_for_matches_the_section_12_field_set():
             "commits": {"nodes": [{"commit": {"message": "s\n\nModel: m", "authors": {"nodes": [
                 {"email": "e@example.com", "user": {"login": "someone"}}]}}}]}}
     row = archive.row_for(7, "c" * 40, node, "patches/7.diff")
-    from cross_review_study import screening
+    from scripts.eval.cross_review_study import screening
     assert set(row) == set(screening.ARCHIVE_FIELDS)
     assert row["commit_trailers"] == ["Model: m"] and row["author_emails"] == ["e@example.com"]
