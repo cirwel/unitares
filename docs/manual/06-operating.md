@@ -87,6 +87,75 @@ On a Docker install, `./scripts/unitares update --check` reports whether a newer
 
 These dumps are taken only when a release brings migrations. They are gzipped plain SQL, readable only by your account, and nothing prunes them, so clear old ones yourself. They are not a backup schedule; for one, run `pg_dump` on a timer yourself.
 
+## 6.8 Exporting the record for offline reading
+
+`unitares export` writes the record to files that someone can read without this server or its tooling. It reads PostgreSQL directly through `psql`, inside read-only transactions, so it works while the server is stopped and changes nothing in the database. It writes two standard shapes. Both are for legibility: neither adds a mechanism, and neither makes a claim about what the record shows.
+
+- **Audit chains in the shape of the IETF draft `draft-sharif-agent-audit-trail-11`** (posted 2026-11-21). This is an individual Internet-Draft. It is not a standard, no IETF working group has adopted it, and the IETF 127 session on agent audit (2026-11-17) did not charter a working group. The draft changes often, so the export pins revision 11. Its author has filed IPR disclosures against it; see the draft's [datatracker page](https://datatracker.ietf.org/doc/draft-sharif-agent-audit-trail/).
+- **OTLP/JSON traces under the OpenTelemetry GenAI semantic conventions v0.1.0** ([`open-telemetry/semantic-conventions-genai`](https://github.com/open-telemetry/semantic-conventions-genai), released 2026-11-21, built on core conventions v1.45.0). Their status is Development, so attribute names may still change.
+
+```bash
+./scripts/unitares export --agent <uuid> --out ./record-export
+./scripts/unitares export --all --since 2026-12-01 --until 2026-12-08 --out ./week-export
+./scripts/unitares export verify ./record-export
+```
+
+A Homebrew install runs the same commands as `unitares export`. Name one or more identities with `--agent` (repeatable), or export every identity with rows in a window with `--all --since` (and optionally `--until`). Times are UTC; a bare date means midnight UTC. A run with no scope, `--all` without `--since`, or an `--until` in the future is refused. The output directory must be new or empty; `--force` replaces a previous export's own files and leaves anything else alone.
+
+**Which database it reads.** A Homebrew install reads `DB_POSTGRES_URL` from its `native.env`. A Docker Compose install reads through its `postgres-age` container, since Compose does not publish PostgreSQL. A source install uses `DB_POSTGRES_URL`, then `GOVERNANCE_DATABASE_URL`, then the local default. `--dsn` and `--psql` override all of these. The password is passed to `psql` in its environment, not on its command line.
+
+**The bundle.**
+
+| Path | Contents |
+|---|---|
+| `aat/<agent-uuid>.jsonl` | One hash-chained session per identity (an identity is one process instance), one record per line in RFC 8785 (JCS) form |
+| `content.jsonl` | The scrubbed text the records only hash, keyed by `record_id` |
+| `otel/traces.jsonl`, `otel/logs.jsonl` | One OTLP `TracesData` or `LogsData` object per line |
+| `otel/collector-replay.yaml` | A sample OpenTelemetry Collector configuration that replays the two OTLP files |
+| `MANIFEST.json` | Exporter version, export time (UTC), scope, spec pins, per-file sha256 and line counts, row counts per source, the rows and event types not mapped, and the declared deviations |
+
+Files are created `0600` and directories `0700`. Treat a bundle with the same care as the database it came from.
+
+**What is read.** For each identity: its allowlisted identity and declared lineage columns; neutral check-ins (`core.checkpoints`); the findings it authored, with closure fields and supersession links; its outcome events with their `verification_source`; review sessions it asked for or resolved, and the review messages it wrote; and its tool usage (tool name, time, latency, success, error type). The export never selects credential columns (`api_key`, `api_key_hash`) or the identity metadata blob that holds session keys. It reads no EISV values: no `eisv_*` column, no outcome detail beyond the `prediction_id`, no paused-agent state. It therefore works with the estimator off. Tool arguments are not stored by UNITARES, so they are not exported. `trajectory_validated` and `cirs_resonance` outcomes are the server scoring its own estimate; they are left out unless `--include-self-referential-outcomes` is given, and labelled when included. Lease-plane rows in `audit.tool_usage` are substrate heartbeats, not tool calls; they are counted in the manifest and not mapped. `audit.events` rows are counted by event type and not mapped.
+
+**How rows map.**
+
+| Row | Audit record | OTLP |
+|---|---|---|
+| Identity | `lifecycle` / `session_start` genesis, phase `concurrent`, with the declared parent (lineage grants no authority) | INTERNAL `invoke_agent` root span |
+| Check-in | `tool_call` named by the recorded producer (`sync_state`) | none |
+| Finding the agent stored | `tool_call` `store_finding`; status, closure and supersession as an export-time snapshot | none |
+| Outcome event | `tool_call` `record_result` when the agent reported it, `outcome_event` when the server or an external channel recorded it | `gen_ai.evaluation.result` log record and root-span event (`unitares.outcome`) |
+| Review the agent asked for | `escalation`, reason `review_requested` (`review_triggered` when the system opened it), target `urn:unitares:dialectic:<id>` | `gen_ai.evaluation.result` (`unitares.review`) once the session ended |
+| Review message the agent wrote | `decision` `review_position` with `reasoning_hash` | none |
+| Review resolution naming the agent | `decision` `review_resolution` | none |
+| Tool usage | `tool_call`; outcome `failure` when the call failed | SERVER span `tools/call {tool}` |
+| End of the export | `lifecycle` / `session_end`, trigger `export`, with `session_hash` and `record_count` | none |
+
+The audit `outcome` field says whether the recorded action happened (`success`, or `failure` for a failed tool call). It never carries a work outcome: a failed test is a successful recording whose `unitares_outcome` says `test_failed`, with its `verification_source`. An outcome the agent reported about itself is a claim. UNITARES-specific fields sit in `action_detail` under `unitares_*` keys.
+
+**Declared deviations.** The genesis record of every chain and the manifest carry the full list. In short:
+
+- `record_id` and `session_id` are UUIDv4-shaped values derived from SHA-256 of the source row, not freshly generated, so re-exporting unchanged rows gives byte-identical chains. The export time is kept in `MANIFEST.json` only, for the same reason.
+- Records are reconstructed after the fact, so every record after the genesis has phase `post_execution`.
+- `trust_level` is `L0`, nothing is signed, `principal.authority_ref` is null (the principal is `urn:unitares:operator` unless `--principal-id` says otherwise), and `recording_mode` is declared `self` as the weaker evidentiary class. The server and the exporter wrote these records, and neither is an independent recorder in the draft's sense.
+- `agent_version` is `0.0.0` unless a valid SemVer harness version was recorded.
+- `parameters_hash` covers the stored fields for check-ins, findings and outcomes, and a fixed marker for tool usage, whose arguments are not stored.
+- Findings and review sessions change in place; their state fields are a snapshot at export time.
+- A windowed export leaves out rows outside the window, and the closing `session_end` marks the end of the export, not the end of the process.
+
+On the OTLP side, every span carries `org.cirwel.unitares.provenance = reconstructed_from_record`: UNITARES does not run the agent, so spans are derived from the record, not observed. Tool spans end at the stored usage time, which the server writes after the call returns, and start `latency_ms` earlier. `gen_ai.conversation.id` is never set, because a UNITARES session id is a governance binding, not a conversation. No `schemaUrl` is written, because the GenAI conventions have no published schema yet; the scope attributes record the convention versions instead.
+
+**Text and privacy.** The draft (Section 12.1) keeps raw input and output out of audit records, so the records carry hashes and metadata only. The text they hash (check-in excerpts, finding summaries and details, review messages, identity labels) goes to `content.jsonl`, keyed by `record_id`, after the same best-effort credential scrubbing applied to check-in excerpts. `unitares_content_sha256` in a record is the SHA-256 of the JCS form of that record's content entry; a review message or resolution carries the same value as its `reasoning_hash`, and a review request as its `context_hash`. `--no-content` leaves `content.jsonl` out; the hashes stay. The OTLP files carry no text unless `--otel-content` is given, which adds scrubbed review explanations to evaluation events. Session ids appear only as `csid:` digests.
+
+**Checking a bundle.** `./scripts/unitares export verify DIR` recomputes every chain (record links, hashes, genesis and close rules, required fields and vocabularies, `session_hash` and `record_count`), checks each file against the manifest's sha256 and line count, checks `content.jsonl` against the record hashes, and checks the OTLP encoding rules (hex ids, non-zero ids, string-encoded 64-bit integers, one signal per file). It exits 0 when everything checks out and 1 otherwise, naming the record where a chain breaks. It is a reading tool, not a gate. A passing check shows only that the files were not altered after export. It does not show that the database rows were complete or accurate, because the server's audit writes are best effort and nothing is signed.
+
+**Replaying the traces.** Each line of `otel/traces.jsonl` and `otel/logs.jsonl` is one complete OTLP/JSON request body. `otel/collector-replay.yaml` reads both files with the Collector's `otlp_json_file` receiver (alpha) and sends them to an OTLP endpoint you set. Which backend shows what:
+
+- **Jaeger and Grafana Tempo** take OTLP over gRPC (4317) or HTTP (4318). They store traces, not logs, so the evaluation results show up as events on each root span.
+- **Langfuse** takes OTLP over HTTP only and ingests traces, not logs.
+- **Arize Phoenix** takes OTLP over gRPC; its HTTP endpoint accepts protobuf only, so send it through the Collector. Phoenix converts `gen_ai.*` attributes to its own model at ingest using the names of an earlier convention release (v1.41.1), so some v0.1.0 attributes may not map.
+
 ---
 
 [← Reading the record](05-reading-the-signals.md) · [Manual index](README.md) · [Next: Troubleshooting →](07-troubleshooting.md)

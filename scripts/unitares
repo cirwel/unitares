@@ -1614,6 +1614,41 @@ cmd_update() {
     _report_health "Updated ${rollback_label} → $target."
 }
 
+cmd_export() {
+    # Offline, read-only export of the record (scripts/ops/export_record.py):
+    # AAT-shaped audit chains plus OTLP/JSON traces, read straight from
+    # PostgreSQL, so it works with the server stopped. `export verify DIR`
+    # checks a bundle and needs no database.
+    local root script arg shim rc
+    root="$(_repo_root)"
+    script="$root/scripts/ops/export_record.py"
+    case "${1:-}" in
+        verify|-h|--help) python3 "$script" "$@"; return $? ;;
+    esac
+    for arg in "$@"; do
+        case "$arg" in
+            --dsn|--dsn=*|--psql|--psql=*) python3 "$script" "$@"; return $? ;;
+        esac
+    done
+    if _is_homebrew_package; then
+        python3 "$script" --homebrew "$@"
+        return $?
+    fi
+    # A Compose stack does not publish PostgreSQL: read it through the same
+    # psql shim the migration path uses, unless a DSN was set for this shell.
+    if [ -z "${DB_POSTGRES_URL:-}${GOVERNANCE_DATABASE_URL:-}" ] \
+        && [ -f "$root/docker-compose.yml" ] && command -v docker >/dev/null 2>&1 \
+        && _compose ps --status running --services 2>/dev/null | grep -qx "postgres-age"; then
+        shim=$(mktemp -d) || return 1
+        _write_psql_shim "$shim"
+        python3 "$script" --psql "$shim/psql" --dsn "$(_migration_db_url)" "$@"
+        rc=$?
+        rm -rf "$shim"
+        return $rc
+    fi
+    python3 "$script" "$@"
+}
+
 cmd_tui() {
     # Live terminal view over `unitares status --json` (scripts/unitares_tui.py).
     local self dir
@@ -1676,6 +1711,12 @@ Commands:
   tools                             List available tools (GET /v1/tools)
   call <tool> [args_json]           Invoke any tool by name
   session                           Show local session/identity state
+  export --agent UUID --out DIR     Offline, read-only export of the record:
+  export --all --since T --out DIR  AAT-shaped audit chains (an Internet-Draft
+                                    shape, not a standard) and OTLP/JSON
+                                    traces. Reads PostgreSQL directly; works
+                                    with the server stopped
+  export verify DIR                 Recompute a bundle's chains and digests
   reset                             Clear local session
   diag                              Print config and server reachability
   help                              Show this message
@@ -1730,6 +1771,7 @@ case "${1:-help}" in
     tools|t)     shift; cmd_tools ;;
     call|c)      shift; cmd_call "$@" ;;
     session|s)   shift; cmd_session ;;
+    export)      shift; cmd_export "$@" ;;
     reset)       shift; cmd_reset ;;
     diag|d)      shift; cmd_diag ;;
     help|--help|-h|*) cmd_help ;;

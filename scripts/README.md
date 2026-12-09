@@ -74,6 +74,12 @@ The bulk of operational scripts live in `scripts/ops/`.
 | `backup_governance.sh` | Backup governance database (auto-starts container, retries, status JSON, optional macOS alert on failure) |
 | `check_governance_backup_health.sh` | Exit non-zero if backups are older than `MAX_AGE_SEC` (default 26h); for cron/monitoring |
 
+### Export
+
+| Script | Description |
+|--------|-------------|
+| `export_record.py` | Offline, read-only export of the record as AAT-shaped audit chains and OTLP/JSON traces, plus `verify`; run it as `unitares export` ([manual §6.8](../docs/manual/06-operating.md#68-exporting-the-record-for-offline-reading)) |
+
 ### Health & Monitoring
 
 | Script | Description |
