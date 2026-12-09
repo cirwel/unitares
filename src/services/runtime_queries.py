@@ -408,13 +408,22 @@ async def _no_assessor_metrics_data(agent_id: str, server) -> Dict[str, Any]:
         }
     except Exception:
         pass
+    # A failed read leaves the history unknown; only a read that succeeded
+    # and found nothing may say no checkpoint was recorded.
+    if last_checkpoint:
+        checkpoint_line = (
+            f"Latest checkpoint: seq {last_checkpoint['seq']} at {last_checkpoint['recorded_at']}."
+        )
+    elif read_error:
+        checkpoint_line = (
+            f"The latest checkpoint could not be read ({read_error}); "
+            "this does not mean none was recorded."
+        )
+    else:
+        checkpoint_line = "No checkpoint has been recorded yet."
     data["summary"] = (
         "This server runs without a check-in assessor, so there is no state "
-        "estimate, risk or verdict to report. "
-        + (
-            f"Latest checkpoint: seq {last_checkpoint['seq']} at {last_checkpoint['recorded_at']}."
-            if last_checkpoint else "No checkpoint has been recorded yet."
-        )
+        "estimate, risk or verdict to report. " + checkpoint_line
     )
     # The raw payload carries the gate as write_gate; check_working_state's
     # envelope lifts it into action_summary, as on the default server. Both
@@ -423,6 +432,8 @@ async def _no_assessor_metrics_data(agent_id: str, server) -> Dict[str, Any]:
         "Record work with sync_state and outcomes with record_result; "
         "writes_held says whether a lifecycle hold applies."
     )
+    if read_error:
+        data["next_action"] += " The checkpoint read failed; retry this read to see the latest checkpoint."
     return data
 
 

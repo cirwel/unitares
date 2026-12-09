@@ -407,7 +407,33 @@ async def test_metrics_read_before_any_checkpoint(no_assessor):
     data = await get_governance_metrics_data("agent-without-checkins", {}, server=server)
     assert data["assessor"] == "none"
     assert data["last_checkpoint"] is None
+    assert "last_checkpoint_error" not in data
     assert "No checkpoint has been recorded yet." in data["summary"]
+    assert "could not be read" not in data["summary"]
+    assert "retry" not in data["next_action"]
+    server.get_or_create_monitor.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_metrics_read_with_a_failed_checkpoint_read_does_not_claim_an_empty_history(
+    no_assessor,
+):
+    """A record that could not be read is unknown, not empty."""
+    from src.services.runtime_queries import get_governance_metrics_data
+
+    db = AsyncMock()
+    db.get_identity.return_value = SimpleNamespace(identity_id="identity-with-checkpoints")
+    db.list_identity_checkpoints.side_effect = TimeoutError()
+    server = SimpleNamespace(agent_metadata={}, get_or_create_monitor=MagicMock())
+    with patch("src.db.get_db", return_value=db):
+        data = await get_governance_metrics_data("agent-with-checkins", {}, server=server)
+    assert data["assessor"] == "none"
+    assert data["last_checkpoint"] is None
+    assert data["last_checkpoint_error"] == "TimeoutError"
+    assert "No checkpoint has been recorded" not in data["summary"]
+    assert "The latest checkpoint could not be read (TimeoutError)" in data["summary"]
+    assert "does not mean none was recorded" in data["summary"]
+    assert "retry this read" in data["next_action"]
     server.get_or_create_monitor.assert_not_called()
 
 
