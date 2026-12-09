@@ -1151,20 +1151,23 @@ _write_psql_shim() {
     # A psql on PATH that runs inside this checkout's postgres-age container, so
     # scripts/dev/apply_migrations.py (and the doctor parsers it imports) work
     # without a psql client on the host. `-f FILE` is streamed over stdin: the
-    # host path does not exist inside the container.
+    # host path does not exist inside the container. A PGPASSWORD in the
+    # environment is forwarded by name (`-e PGPASSWORD`), so its value reaches
+    # the container without appearing on any command line.
     local dir="$1" root
     root="$(_repo_root)"
     cat > "$dir/psql" <<SHIM
 #!/usr/bin/env bash
-args=(); input=""
+args=(); input=""; env_args=()
+[ -n "\${PGPASSWORD+set}" ] && env_args=(-e PGPASSWORD)
 while [ \$# -gt 0 ]; do
     if [ "\$1" = "-f" ] && [ \$# -ge 2 ]; then input="\$2"; args+=(-f -); shift 2
     else args+=("\$1"); shift; fi
 done
 if [ -n "\$input" ]; then
-    exec docker compose --project-directory "$root" exec -T postgres-age psql "\${args[@]}" < "\$input"
+    exec docker compose --project-directory "$root" exec -T \${env_args[@]+"\${env_args[@]}"} postgres-age psql "\${args[@]}" < "\$input"
 fi
-exec docker compose --project-directory "$root" exec -T postgres-age psql "\${args[@]}"
+exec docker compose --project-directory "$root" exec -T \${env_args[@]+"\${env_args[@]}"} postgres-age psql "\${args[@]}"
 SHIM
     chmod +x "$dir/psql"
 }
@@ -1172,12 +1175,15 @@ SHIM
 _migration_db_url() {
     # The stack's database as seen from inside its container, with every URI
     # component percent-encoded: a password with @ # / % must not re-split it.
+    # `_migration_db_url no-password` leaves the password out, for a caller
+    # that passes it in PGPASSWORD instead.
     USER_="$(_env_value POSTGRES_USER postgres)" PASS_="$(_env_value POSTGRES_PASSWORD postgres)" \
-    DB_="$(_env_value POSTGRES_DB governance)" python3 -c '
+    DB_="$(_env_value POSTGRES_DB governance)" WITH_PASS_="${1:-}" python3 -c '
 import os
 from urllib.parse import quote
 user, password, db = (quote(os.environ[k], safe="") for k in ("USER_", "PASS_", "DB_"))
-print("postgresql://" + user + ":" + password + "@localhost:5432/" + db)
+auth = user if os.environ["WITH_PASS_"] == "no-password" else user + ":" + password
+print("postgresql://" + auth + "@localhost:5432/" + db)
 '
 }
 
@@ -1636,12 +1642,15 @@ cmd_export() {
     fi
     # A Compose stack does not publish PostgreSQL: read it through the same
     # psql shim the migration path uses, unless a DSN was set for this shell.
+    # The password travels in PGPASSWORD (an assignment, not an argument),
+    # which the shim forwards into the container by name.
     if [ -z "${DB_POSTGRES_URL:-}${GOVERNANCE_DATABASE_URL:-}" ] \
         && [ -f "$root/docker-compose.yml" ] && command -v docker >/dev/null 2>&1 \
         && _compose ps --status running --services 2>/dev/null | grep -qx "postgres-age"; then
         shim=$(mktemp -d) || return 1
         _write_psql_shim "$shim"
-        python3 "$script" --psql "$shim/psql" --dsn "$(_migration_db_url)" "$@"
+        PGPASSWORD="$(_env_value POSTGRES_PASSWORD postgres)" \
+            python3 "$script" --psql "$shim/psql" --dsn "$(_migration_db_url no-password)" "$@"
         rc=$?
         rm -rf "$shim"
         return $rc

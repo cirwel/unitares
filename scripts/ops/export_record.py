@@ -962,16 +962,36 @@ class Psql:
 
 
 def _strip_password(dsn: str) -> Tuple[str, Optional[str]]:
+    """The DSN without its password, and the password, which goes in PGPASSWORD.
+
+    A postgresql:// URI's userinfo password and its password query parameter
+    are both taken out; the rest of the URI is kept as written. A DSN that
+    still names a password afterwards (a key=value string, or an sslpassword
+    parameter) is refused: psql's command line is readable by other local
+    users through the process list, so no password is put there.
+    """
+    password: Optional[str] = None
     parts = urlsplit(dsn)
-    if parts.scheme not in ("postgresql", "postgres") or parts.password is None:
-        return dsn, None
-    host = parts.hostname or ""
-    if ":" in host:
-        host = f"[{host}]"
-    netloc = (quote(unquote(parts.username or ""), safe="") + "@" if parts.username else "") + host
-    if parts.port:
-        netloc += f":{parts.port}"
-    return urlunsplit(parts._replace(netloc=netloc)), unquote(parts.password)
+    if parts.scheme in ("postgresql", "postgres"):
+        userinfo, at, hosts = parts.netloc.rpartition("@")
+        if at and ":" in userinfo:
+            user, _, secret = userinfo.partition(":")
+            parts = parts._replace(netloc=(user + "@" if user else "") + hosts)
+            password = unquote(secret)
+        kept = []
+        for segment in parts.query.split("&") if parts.query else []:
+            key, _, value = segment.partition("=")
+            if unquote(key) == "password":
+                password = unquote(value)
+            else:
+                kept.append(segment)
+        dsn = urlunsplit(parts._replace(query="&".join(kept)))
+    if re.search(r"password\s*=", dsn, re.IGNORECASE):
+        raise ExportError(
+            "the DSN names a password that psql would get on its command line; give it as a "
+            "postgresql:// URI, or put the password in PGPASSWORD or a ~/.pgpass file"
+        )
+    return dsn, password
 
 
 def _brew_prefix() -> Path:
@@ -1025,14 +1045,12 @@ def connect(args: argparse.Namespace) -> Tuple[Psql, str]:
         dsn, source = os.environ["GOVERNANCE_DATABASE_URL"], "GOVERNANCE_DATABASE_URL"
     else:
         dsn, source = DEFAULT_DSN, "default DSN"
-    if not args.psql:
-        # The password goes to psql's environment, not its argv. An explicit
-        # --psql may be a wrapper (the Compose shim) that does not forward the
-        # environment, so its DSN, password included, is passed on the command
-        # line as given (docs/manual/06-operating.md §6.8 says so).
-        dsn, password = _strip_password(dsn)
-        if password is not None:
-            env["PGPASSWORD"] = password
+    # The password goes to psql's environment, never its argv, for a wrapper
+    # named by --psql as well: the Compose shim in scripts/unitares forwards
+    # PGPASSWORD into the container by name.
+    dsn, password = _strip_password(dsn)
+    if password is not None:
+        env["PGPASSWORD"] = password
     psql = psql or shutil.which("psql") or "psql"
     return Psql(psql, dsn, env), source
 
@@ -2379,9 +2397,34 @@ def verify_chain(records: List[Any], rel: str, report: Report, raw_lines: Option
     return summary
 
 
-_HEX32 = re.compile(r"^[0-9a-fA-F]{32}$")
-_HEX16 = re.compile(r"^[0-9a-fA-F]{16}$")
-_DECIMAL = re.compile(r"^(0|[1-9]\d*)$")
+_HEX32 = re.compile(r"[0-9a-fA-F]{32}")
+_HEX16 = re.compile(r"[0-9a-fA-F]{16}")
+_DECIMAL = re.compile(r"0|[1-9][0-9]*")
+_SIGNED_DECIMAL = re.compile(r"-?[0-9]+")
+
+
+def _uint64(text: Any) -> Optional[int]:
+    """An OTLP fixed64 field (a *TimeUnixNano) as its value, or None when it is not one.
+
+    proto3 JSON writes 64-bit integers as decimal strings. The length is
+    checked before int(): a longer digit string is out of range anyway, and
+    one past Python's int-string conversion limit would raise.
+    """
+    if not (isinstance(text, str) and len(text) <= 20 and _DECIMAL.fullmatch(text)):
+        return None
+    value = int(text)
+    return value if value < 2 ** 64 else None
+
+
+def _int64(text: Any) -> Optional[int]:
+    """An OTLP intValue (a decimal string of a signed 64-bit integer) as its value, or None."""
+    if not (isinstance(text, str) and _SIGNED_DECIMAL.fullmatch(text)):
+        return None
+    digits = text.lstrip("-").lstrip("0")
+    if len(digits) > 19:
+        return None
+    value = int(text)
+    return value if -(2 ** 63) <= value < 2 ** 63 else None
 
 
 def _check_any_value(value: Any) -> Optional[str]:
@@ -2389,7 +2432,7 @@ def _check_any_value(value: Any) -> Optional[str]:
         return "attribute value must be one AnyValue field"
     (kind, inner), = value.items()
     if kind == "intValue":
-        return None if isinstance(inner, str) and re.match(r"^-?\d+$", inner) else "intValue must be a decimal string"
+        return None if _int64(inner) is not None else "intValue must be a decimal string of a signed 64-bit integer"
     if kind == "stringValue":
         return None if isinstance(inner, str) else "stringValue must be a string"
     if kind == "boolValue":
@@ -2483,19 +2526,19 @@ def verify_otlp(lines: List[bytes], rel: str, signal: str, report: Report,
                     trace_id = item.get("traceId", "")
                     span_id = item.get("spanId", "")
                     if signal == "traces" or trace_id:
-                        if not (isinstance(trace_id, str) and _HEX32.match(trace_id) and int(trace_id, 16)):
+                        if not (isinstance(trace_id, str) and _HEX32.fullmatch(trace_id) and int(trace_id, 16)):
                             report.error(rel, f"{where}: traceId must be 32 hex digits, not all zero", number)
                     if signal == "traces" or span_id:
-                        if not (isinstance(span_id, str) and _HEX16.match(span_id) and int(span_id, 16)):
+                        if not (isinstance(span_id, str) and _HEX16.fullmatch(span_id) and int(span_id, 16)):
                             report.error(rel, f"{where}: spanId must be 16 hex digits, not all zero", number)
                     if signal == "traces":
                         parent = item.get("parentSpanId", "")
-                        if parent and not (isinstance(parent, str) and _HEX16.match(parent)):
+                        if parent and not (isinstance(parent, str) and _HEX16.fullmatch(parent)):
                             report.error(rel, f"{where}: parentSpanId must be 16 hex digits or empty", number)
-                        start, end = item.get("startTimeUnixNano"), item.get("endTimeUnixNano")
-                        if not (isinstance(start, str) and _DECIMAL.match(start) and isinstance(end, str) and _DECIMAL.match(end)):
-                            report.error(rel, f"{where}: *TimeUnixNano must be decimal strings", number)
-                        elif int(end) < int(start):
+                        start, end = _uint64(item.get("startTimeUnixNano")), _uint64(item.get("endTimeUnixNano"))
+                        if start is None or end is None:
+                            report.error(rel, f"{where}: *TimeUnixNano must be decimal strings of unsigned 64-bit integers", number)
+                        elif end < start:
                             report.error(rel, f"{where}: endTimeUnixNano precedes startTimeUnixNano", number)
                         if not isinstance(item.get("kind"), int) or isinstance(item.get("kind"), bool):
                             report.error(rel, f"{where}: kind must be an integer enum", number)
@@ -2503,17 +2546,16 @@ def verify_otlp(lines: List[bytes], rel: str, signal: str, report: Report,
                         if not isinstance(status.get("code", 0), int):
                             report.error(rel, f"{where}: status.code must be an integer enum", number)
                         for event in _objects(item.get("events"), "events", where, rel, number, report):
-                            if not (isinstance(event.get("timeUnixNano"), str) and _DECIMAL.match(event["timeUnixNano"])):
-                                report.error(rel, f"{where}: event timeUnixNano must be a decimal string", number)
+                            if _uint64(event.get("timeUnixNano")) is None:
+                                report.error(rel, f"{where}: event timeUnixNano must be a decimal string of an unsigned 64-bit integer", number)
                             _check_attributes(event.get("attributes"), where + ".event", rel, number, report)
                             if collect is not None:
                                 collect.append((rel, number, "event", event, trace_id if isinstance(trace_id, str) else ""))
                         if collect is not None:
                             collect.append((rel, number, "span", item, trace_id if isinstance(trace_id, str) else ""))
                     else:
-                        when = item.get("timeUnixNano")
-                        if not (isinstance(when, str) and _DECIMAL.match(when)):
-                            report.error(rel, f"{where}: timeUnixNano must be a decimal string", number)
+                        if _uint64(item.get("timeUnixNano")) is None:
+                            report.error(rel, f"{where}: timeUnixNano must be a decimal string of an unsigned 64-bit integer", number)
                         if "severityNumber" in item and not isinstance(item["severityNumber"], int):
                             report.error(rel, f"{where}: severityNumber must be an integer enum", number)
                         if collect is not None:
@@ -2882,7 +2924,8 @@ def build_export_parser() -> argparse.ArgumentParser:
                         help=f"principal_id for every record (default {DEFAULT_PRINCIPAL_ID})")
     parser.add_argument("--deployment", metavar="NAME", help="optional org.cirwel.unitares.deployment resource attribute")
     parser.add_argument("--dsn", help="PostgreSQL URL (default: DB_POSTGRES_URL, GOVERNANCE_DATABASE_URL, or the local default)")
-    parser.add_argument("--psql", help="psql executable or wrapper (the DSN is then passed as given)")
+    parser.add_argument("--psql", help="psql executable or wrapper; it gets the DSN without its password, "
+                                       "and the password in PGPASSWORD")
     parser.add_argument("--homebrew", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--quiet", action="store_true", help="do not print progress")
     return parser

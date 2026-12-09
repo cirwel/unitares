@@ -14,6 +14,7 @@ import os
 import re
 import stat
 import struct
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -774,6 +775,51 @@ def test_otlp_verify_catches_encoding_errors():
         assert fragment in text, fragment
 
 
+HUGE = "1" * 5000          # past Python's int-string conversion limit (4300 digits)
+OVER = str(2 ** 64)        # one past the largest fixed64
+
+
+def test_verify_reports_oversize_and_out_of_range_otlp_integers(tmp_path, capsys):
+    out, _ = export(tmp_path)
+    lines = (out / "otel" / "traces.jsonl").read_text().splitlines()
+    body = json.loads(lines[0])
+    items = body["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    tool, root = items[0], items[-1]
+    tool["startTimeUnixNano"] = HUGE
+    tool["attributes"].append({"key": "x.huge", "value": {"intValue": "-" + HUGE}})
+    root["endTimeUnixNano"] = OVER
+    root.setdefault("events", []).append({"timeUnixNano": HUGE, "name": "e"})
+    root["attributes"].append({"key": "x.over", "value": {"intValue": str(2 ** 63)}})
+    lines[0] = json.dumps(body)
+    (out / "otel" / "traces.jsonl").write_text("\n".join(lines) + "\n")
+    logs = (out / "otel" / "logs.jsonl").read_text().splitlines()
+    body = json.loads(logs[0])
+    body["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["timeUnixNano"] = OVER
+    logs[0] = json.dumps(body)
+    (out / "otel" / "logs.jsonl").write_text("\n".join(logs) + "\n")
+    reseal_manifest(out)
+
+    assert er.main(["verify", str(out), "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    messages = [e["message"] for e in report["errors"]]
+    text = " | ".join(messages)
+    assert sum("*TimeUnixNano must be decimal strings of unsigned 64-bit integers" in m for m in messages) == 2, text
+    assert "event timeUnixNano must be a decimal string of an unsigned 64-bit integer" in text
+    assert any(e["file"] == "otel/logs.jsonl" and "timeUnixNano must be a decimal string of an unsigned 64-bit integer"
+               in e["message"] for e in report["errors"]), text
+    assert "x.huge: intValue must be a decimal string of a signed 64-bit integer" in text
+    assert "x.over: intValue must be a decimal string of a signed 64-bit integer" in text
+
+
+def test_otlp_integer_bounds():
+    assert er._uint64("0") == 0 and er._uint64(str(2 ** 64 - 1)) == 2 ** 64 - 1
+    for bad in (OVER, HUGE, "01", "-1", "1\n", "١", 7, None):
+        assert er._uint64(bad) is None, bad
+    assert er._int64(str(-(2 ** 63))) == -(2 ** 63) and er._int64("0007") == 7
+    for bad in (str(2 ** 63), str(-(2 ** 63) - 1), "-" + HUGE, "1.0", "١", 7):
+        assert er._int64(bad) is None, bad
+
+
 # --- the bundle --------------------------------------------------------------------------
 
 
@@ -913,9 +959,106 @@ def test_dsn_password_moves_to_the_environment(monkeypatch):
     assert db.dsn == "postgresql://u@localhost:5432/governance_test"
     assert db.env["PGPASSWORD"] == "p@ss"
     assert source == "--dsn"
+    # A wrapper named by --psql gets the password the same way, not on its argv.
     wrapped = er.build_export_parser().parse_args(["--agent", AGENT, "--out", "x", "--psql", "/tmp/shim/psql", "--dsn", "postgresql://u:p@localhost/g"])
     db, _ = er.connect(wrapped)
-    assert db.dsn == "postgresql://u:p@localhost/g" and db.psql == "/tmp/shim/psql"
+    assert db.dsn == "postgresql://u@localhost/g" and db.psql == "/tmp/shim/psql"
+    assert db.env["PGPASSWORD"] == "p"
+
+
+SECRET = "s3cr3t-Pw@x/y%z"
+
+
+@pytest.mark.parametrize("argv,env_dsn", [
+    (["--dsn", "postgresql://u:s3cr3t-Pw%40x%2Fy%25z@localhost:5432/g"], None),
+    (["--psql", "SHIM", "--dsn", "postgresql://u:s3cr3t-Pw%40x%2Fy%25z@localhost:5432/g"], None),
+    (["--psql", "SHIM", "--dsn", "postgresql://u@localhost:5432/g?sslmode=disable&password=s3cr3t-Pw%40x%2Fy%25z"], None),
+    (["--psql", "SHIM"], "postgresql://u:s3cr3t-Pw%40x%2Fy%25z@[::1]:5432/g"),
+    ([], "postgresql://u:s3cr3t-Pw%40x%2Fy%25z@h1:5432,h2:5433/g?target_session_attrs=any"),
+])
+def test_no_psql_argv_carries_the_password(tmp_path, monkeypatch, argv, env_dsn):
+    """The password reaches psql, or the wrapper named by --psql, in PGPASSWORD only."""
+    monkeypatch.delenv("PGPASSWORD", raising=False)
+    monkeypatch.delenv("GOVERNANCE_DATABASE_URL", raising=False)
+    if env_dsn:
+        monkeypatch.setenv("DB_POSTGRES_URL", env_dsn)
+    else:
+        monkeypatch.delenv("DB_POSTGRES_URL", raising=False)
+    argv = [str(tmp_path / "psql") if a == "SHIM" else a for a in argv]
+    spawned = []
+    real_popen = er.subprocess.Popen
+
+    def recording_popen(args, **kwargs):
+        spawned.append((list(args), dict(kwargs.get("env") or {})))
+        return real_popen([sys.executable, "-c", "import sys; sys.stdin.read()"], **kwargs)
+
+    monkeypatch.setattr(er.subprocess, "Popen", recording_popen)
+    db, _ = er.connect(er.build_export_parser().parse_args(["--agent", AGENT, "--out", "x", *argv]))
+    assert list(db.lines("SELECT 1;")) == []
+    assert spawned
+    for args, env in spawned:
+        assert not any(SECRET in a or "s3cr3t" in a for a in args), args
+        assert env["PGPASSWORD"] == SECRET
+
+
+@pytest.mark.parametrize("dsn", [
+    "host=localhost dbname=g password=s3cr3t",
+    "host=localhost dbname=g password = 's3 cr3t'",
+    "postgresql://u@localhost/g?sslpassword=s3cr3t",
+])
+def test_a_dsn_whose_password_would_reach_argv_is_refused(monkeypatch, dsn):
+    monkeypatch.delenv("PGPASSWORD", raising=False)
+    args = er.build_export_parser().parse_args(["--agent", AGENT, "--out", "x", "--dsn", dsn])
+    with pytest.raises(er.ExportError, match="PGPASSWORD"):
+        er.connect(args)
+
+
+def test_compose_export_keeps_the_password_off_every_command_line(tmp_path):
+    """`unitares export` on a running Compose stack, with fake docker and python3 on PATH.
+
+    Every docker call and every python3 call (the exporter and the CLI's own
+    helpers) is logged with its argv. The shim forwards its arguments to docker
+    unchanged, so docker's argv shows the shim's too. The password must reach
+    docker through its environment, named on the command line only as
+    `-e PGPASSWORD`.
+    """
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    argv_log, env_log = tmp_path / "argv.log", tmp_path / "env.log"
+    (bin_dir / "docker").write_text(
+        "#!/bin/sh\n"
+        f"printf 'docker %s\\n' \"$*\" >> '{argv_log}'\n"
+        "case \"$*\" in\n"
+        "  *'ps --status running --services'*) echo postgres-age; exit 0 ;;\n"
+        f"  *' exec '*) printf '%s\\n' \"${{PGPASSWORD-<unset>}}\" >> '{env_log}'; cat >/dev/null;"
+        " echo 'fake docker: no database' >&2; exit 1 ;;\n"
+        "esac\n"
+        "exit 0\n"
+    )
+    (bin_dir / "python3").write_text(
+        "#!/bin/sh\n"
+        f"printf 'python3 %s\\n' \"$*\" >> '{argv_log}'\n"
+        f"exec '{sys.executable}' \"$@\"\n"
+    )
+    for f in bin_dir.iterdir():
+        f.chmod(0o755)
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("PGPASSWORD", "DB_POSTGRES_URL", "GOVERNANCE_DATABASE_URL", "UNITARES_URL")}
+    env.update(PATH=f"{bin_dir}:{env['PATH']}", POSTGRES_USER="exporter", POSTGRES_DB="governance",
+               POSTGRES_PASSWORD=SECRET)
+    result = subprocess.run(
+        [str(REPO_ROOT / "scripts" / "unitares"), "export", "--agent", AGENT, "--out", str(tmp_path / "out")],
+        env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 1 and "fake docker: no database" in result.stderr, result.stderr
+    calls = argv_log.read_text()
+    exec_calls = [c for c in calls.splitlines() if " exec " in c]
+    assert exec_calls and any("export_record.py" in c for c in calls.splitlines())
+    assert "s3cr3t" not in calls and "s3cr3t" not in result.stdout + result.stderr
+    for call in exec_calls:
+        assert " exec -T -e PGPASSWORD postgres-age psql " in call, call
+        assert call.endswith(" -d postgresql://exporter@localhost:5432/governance"), call
+    assert env_log.read_text().splitlines() == [SECRET] * len(exec_calls)
 
 
 def test_homebrew_dsn_comes_from_native_env(tmp_path, monkeypatch):

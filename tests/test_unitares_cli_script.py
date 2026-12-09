@@ -1344,6 +1344,7 @@ def test_model_no_docker_needs_no_stack(tmp_path):
 def test_psql_shim_runs_inside_the_database_container(tmp_path):
     # Build the shim the way `update` does and check what it hands to docker.
     env, log = _fake_bin(tmp_path, launchd=False, compose=True)
+    env.pop("PGPASSWORD", None)   # a set PGPASSWORD adds `-e PGPASSWORD` (the export path)
     shim_dir = tmp_path / "shim"
     shim_dir.mkdir()
     script = f'''
