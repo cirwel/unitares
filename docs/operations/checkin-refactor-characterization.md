@@ -430,13 +430,18 @@ refusal and unconfirmed acceptance stop exactly as on the assessed path.
 It never prepares or runs an assessment: no behavioral-sensor reads, baseline
 preload, monitor creation or save, `core.agent_state` row, grounding, CIRS or
 drift effects, trajectory updates, automatic outcomes, enrichments or response
-formatter. Admission accounting that the assessed path does after assessment
-(`total_updates`, recent update history) is not advanced, so readers keyed on
-that count treat these agents as not yet checked in: loop detection still
-runs but has no recent history to judge, the `dashboard` tool lists only
-agents with assessed updates, the manual archive sweeps leave them alone, and
-`self_recovery(action='quick')` checks only the void flag, as it does for any
-uninitialized agent. When the caller
+formatter. After a fresh acceptance it advances the same check-in accounting
+the assessed path does after assessment: `last_update`, the recent update
+history, `total_updates` and `core.identities.last_activity_at`, persisted
+through `increment_update_count`. The history records `recorded` where the
+assessed path records a policy action; the decision-based loop rules count
+only pause and proceed decisions, so they pass over it, while the rapid-fire
+rules judge its timestamps. A loop pattern found at admission is advice under
+the required `observe` posture, and the receipt returns it in `warnings`.
+Readers that judge activity (dialectic reviewer selection, the stuck and
+silence checks, `list_agents`, the `dashboard` tool, the manual archive sweeps)
+therefore see these agents as checking in. A keyed replay stops at acceptance
+and counts nothing. When the caller
 states a confidence, a prediction id linked to the checkpoint is minted in the
 monitor-free registry, so `record_result` can bind an outcome to the check-in;
 that registry is process-local, as above.
@@ -459,14 +464,19 @@ complete package without an estimator history; its history-only form and the
 tools that only read or change estimator state (`simulate_update`,
 `get_thresholds`, `set_thresholds`, `config`, `cirs_protocol`,
 `get_trajectory_status`, `verify_trajectory_identity`, `outcome_correlation`,
-`calibration`, and `observe` with `agent`, `compare` or `similar`) answer
-`ASSESSOR_DISABLED`. `observe` with `anomalies` or `aggregate` stays
-available: it skips agents with no assessed update or reads stored state
-rows, so it reports nothing rather than seed values. `record_result` attaches no EISV
-snapshot and creates no monitor. The background tasks that grade or act on
+`calibration`, and `observe` with `agent`, `compare`, `similar` or
+`anomalies`) answer `ASSESSOR_DISABLED`; `anomalies` would analyze a seed
+monitor for every agent with check-ins. `observe` with `aggregate` stays
+available: it reads stored state rows, which this server never writes, so it
+reports nothing rather than seed values. `record_result` attaches no EISV
+snapshot and creates no monitor. `self_recovery` (`check`, `quick`, `review`)
+and `operator_resume_agent` create no monitor and report or record no risk,
+void or coherence: ownership and status decide, and the reflection or audit
+entry records `assessor: "none"` in place of a reading. Knowledge provenance
+records no monitor state. The background tasks that grade or act on
 assessor state (`auto_calibration` with its ground-truth collector,
 `class_promotion_sweeper`, `r2_lineage_eval_sweeper`, `stuck_agent_recovery`)
-do not start; the lineage sweeper would otherwise expire every declared lineage
+do not start, on the HTTP and the stdio server; the lineage sweeper would otherwise expire every declared lineage
 for lack of EISV trajectories. `calibration_delivery` keeps draining
 outcome-to-calibration work, which reads no estimator state.
 

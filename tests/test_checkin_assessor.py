@@ -54,6 +54,12 @@ def _assert_no_assessment(data):
     assert not found, f"assessment fields in a no-assessor reply: {sorted(found)}"
 
 
+def _assert_no_reading(data):
+    """As above, for a recovery reply whose `action` names what it did."""
+    found = (_ASSESSMENT_KEYS - {"action"}) & set(_keys(data))
+    assert not found, f"state readings in a no-assessor reply: {sorted(found)}"
+
+
 @pytest.fixture(autouse=True)
 def _restore_prediction_registries():
     """The neutral registries are process-global; leave them as found."""
@@ -263,6 +269,136 @@ async def test_check_working_state_reports_the_latest_checkpoint_not_a_state(
     assert set(lazy_mcp_server.monitors) == monitors_before
 
 
+@pytest.mark.legacy_identity_defaults
+@pytest.mark.asyncio
+async def test_check_working_state_points_at_the_gate_it_returns(
+    no_assessor, durable_checkpoint_backend,
+):
+    from src.mcp_handlers import dispatch_tool
+
+    first = json.loads((await dispatch_tool("process_agent_update", {"response_text": "one"}))[0].text)
+    envelope = json.loads((await dispatch_tool(
+        "check_working_state", {"agent_id": first["agent_id"]},
+    ))[0].text)
+    raw = json.loads((await dispatch_tool(
+        "get_governance_metrics", {"agent_id": first["agent_id"]},
+    ))[0].text)
+    # The envelope lifts the gate into action_summary, as on the default
+    # server; the raw payload keeps write_gate. Both carry writes_held, which
+    # next_action names.
+    assert envelope["action_summary"]["writes_held"] is False
+    assert raw["write_gate"]["writes_held"] is False
+    for data in (envelope, raw):
+        assert "writes_held says whether a lifecycle hold applies" in data["next_action"]
+        assert "write_gate says" not in data["next_action"]
+
+
+@pytest.mark.legacy_identity_defaults
+@pytest.mark.asyncio
+async def test_checkins_advance_activity_accounting_without_an_assessor(
+    no_assessor, durable_checkpoint_backend,
+):
+    """Readers that judge whether an agent is active see no-assessor check-ins."""
+    from src.checkin_assessor import CHECKIN_RECORDED
+    from src.mcp_handlers import dispatch_tool
+    from src.mcp_handlers.shared import lazy_mcp_server
+
+    counts = {}
+
+    async def increment(agent_id, extra_metadata=None):
+        counts[agent_id] = counts.get(agent_id, 0) + 1
+        return counts[agent_id]
+
+    durable_checkpoint_backend.increment_update_count.side_effect = increment
+
+    first = json.loads((await dispatch_tool("process_agent_update", {"response_text": "one"}))[0].text)
+    agent = first["agent_id"]
+    meta = lazy_mcp_server.agent_metadata[agent]
+    created_at = meta.created_at
+    for text in ("two", "three"):
+        reply = json.loads((await dispatch_tool(
+            "process_agent_update", {"agent_id": agent, "response_text": text},
+        ))[0].text)
+        assert reply["success"] is True and reply["assessor"] == "none"
+
+    # The same accounting the assessed path keeps after assessment, with a
+    # neutral history entry where it records a policy action.
+    assert meta.total_updates == 3 == counts[agent]
+    assert meta.recent_decisions == [CHECKIN_RECORDED] * 3
+    assert len(meta.recent_update_timestamps) == 3
+    assert meta.last_update == meta.recent_update_timestamps[-1] > created_at
+    assert meta.validate_consistency() == (True, [])
+    persisted = durable_checkpoint_backend.increment_update_count.await_args
+    assert persisted.args == (agent,)
+    assert persisted.kwargs["extra_metadata"] == {
+        "recent_update_timestamps": meta.recent_update_timestamps,
+        "recent_decisions": [CHECKIN_RECORDED] * 3,
+    }
+    # Still no estimator anywhere.
+    durable_checkpoint_backend.claim_checkpoint_assessment.assert_not_awaited()
+    assert agent not in lazy_mcp_server.monitors
+
+
+def test_the_neutral_history_entry_is_not_a_decision_the_loop_rules_count():
+    """Ten rapid no-assessor check-ins trip no decision-loop rule; the
+    timestamp rules still see them."""
+    from datetime import datetime, timedelta, timezone
+
+    from src.checkin_assessor import CHECKIN_RECORDED
+    from src.loop_rules import LoopWindow, evaluate_loop_rules
+
+    now = datetime.now(timezone.utc)
+    stamps = [(now - timedelta(seconds=30 - 3 * i)).isoformat() for i in range(10)]
+    window = dict(
+        timestamps=stamps, decisions=[CHECKIN_RECORDED] * 10, now=now,
+        in_recovery_grace=False, is_autonomous=False,
+    )
+    assert evaluate_loop_rules(LoopWindow(rapid_timestamps=[], skip_rapid=True, **window)) is None
+    burst = [(now - timedelta(milliseconds=100 * (3 - i))).isoformat() for i in range(3)]
+    reason = evaluate_loop_rules(LoopWindow(rapid_timestamps=burst, skip_rapid=False, **window))
+    assert reason and reason.startswith("Rapid-fire updates detected")
+
+
+@pytest.mark.asyncio
+async def test_loop_advice_from_admission_is_returned_with_the_receipt(no_assessor):
+    from datetime import datetime, timezone
+
+    ledger = _CheckpointLedger()
+    harness = _harness(ledger)
+    # A full history: admission keeps the newest 20, so the list does not grow.
+    harness.meta.loop_incidents = [
+        {"detected_at": "2026-12-01T00:00:00+00:00", "reason": "older", "advisory": True}
+        for _ in range(20)
+    ]
+
+    async def admit(agent_id, api_key, session_bound=False):
+        # What validate_update_admission_async records under observe.
+        harness.meta.loop_incidents.append({
+            "detected_at": datetime.now(timezone.utc).isoformat(),
+            "reason": "Rapid-fire updates detected (3+ updates within 0.5 seconds)",
+            "cooldown_seconds": 0, "advisory": True,
+        })
+        harness.meta.loop_incidents = harness.meta.loop_incidents[-20:]
+        return SimpleNamespace(agent_id=agent_id, posture="observe")
+
+    with patch("src.agent_loop_detection.validate_update_admission_async", AsyncMock(side_effect=admit)):
+        result = await _run(harness)
+    assert result["success"] is True and result["assessor"] == "none"
+    assert any(
+        w.startswith("Loop pattern noticed: Rapid-fire updates detected") and "nothing was refused" in w
+        for w in result["warnings"]
+    ), result
+    _assert_no_assessment(result)
+
+    # Admission that records nothing new returns no advice.
+    quiet = _harness(_CheckpointLedger(), key="work-unit-2")
+    quiet.meta.loop_incidents = [{"detected_at": "x", "reason": "older", "advisory": True}]
+    with patch("src.agent_loop_detection.validate_update_admission_async", _admission()):
+        calm = await _run(quiet)
+    assert calm["success"] is True
+    assert not any("Loop pattern noticed" in w for w in calm.get("warnings", []))
+
+
 @pytest.mark.asyncio
 async def test_metrics_read_before_any_checkpoint(no_assessor):
     from src.services.runtime_queries import get_governance_metrics_data
@@ -299,16 +435,30 @@ def _admission(posture="observe"):
     return AsyncMock(return_value=SimpleNamespace(agent_id="agent-real-spine", posture=posture))
 
 
+def _with_update_history(harness):
+    """Give the harness's metadata stand-in the update-history API it lacks."""
+    meta = harness.meta
+    meta.recent_update_timestamps, meta.recent_decisions = [], []
+
+    def add_recent_update(timestamp, decision):
+        meta.recent_update_timestamps.append(timestamp)
+        meta.recent_decisions.append(decision)
+
+    meta.add_recent_update = add_recent_update
+    harness.db.increment_update_count = AsyncMock(return_value=meta.total_updates + 1)
+    return harness
+
+
 @pytest.mark.asyncio
 async def test_keyed_retry_returns_the_original_receipt_without_repeating_anything(no_assessor):
     from src.monitor_prediction import get_agent_predictions
 
     ledger = _CheckpointLedger()
-    first = _harness(ledger)
+    first = _with_update_history(_harness(ledger))
     admission = _admission()
     with patch("src.agent_loop_detection.validate_update_admission_async", admission):
         accepted = await _run(first)
-        retry = _harness(ledger)
+        retry = _with_update_history(_harness(ledger))
         replay = await _run(retry)
 
     assert len(ledger.accepted) == 1
@@ -328,6 +478,11 @@ async def test_keyed_retry_returns_the_original_receipt_without_repeating_anythi
             if rec.get("checkpoint_id") == accepted["checkpoint"]["checkpoint_id"]] == [accepted["prediction_id"]]
     # Admission ran for both requests; the assessed effects ran for neither.
     assert admission.await_count == 2
+    # Only the fresh acceptance advances check-in accounting.
+    first.db.increment_update_count.assert_awaited_once()
+    assert first.meta.total_updates == 6 and len(first.meta.recent_decisions) == 1
+    retry.db.increment_update_count.assert_not_awaited()
+    assert retry.meta.total_updates == 5 and retry.meta.recent_decisions == []
     for harness in (first, retry):
         harness.assess.assert_not_awaited()
         harness.server.process_update_authenticated_async.assert_not_awaited()
@@ -468,6 +623,164 @@ async def test_export_carries_the_record_and_no_estimator_history(no_assessor, m
 
 
 # ---------------------------------------------------------------------------
+# Recovery and knowledge provenance: no monitor, no reading
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.legacy_identity_defaults
+@pytest.mark.asyncio
+async def test_self_recovery_check_reads_no_state_on_a_no_assessor_server(
+    no_assessor, durable_checkpoint_backend,
+):
+    from src.mcp_handlers import dispatch_tool
+    from src.mcp_handlers.shared import lazy_mcp_server
+
+    first = json.loads((await dispatch_tool("process_agent_update", {"response_text": "one"}))[0].text)
+    monitors_before = set(lazy_mcp_server.monitors)
+    data = json.loads((await dispatch_tool(
+        "self_recovery", {"action": "check", "agent_id": first["agent_id"]},
+    ))[0].text)
+
+    assert data["success"] is True, data
+    assert data["assessor"] == "none"
+    assert data["recovery_status"] == "not_needed" and data["eligible"] is False
+    assert data["blockers"] == []
+    _assert_no_assessment(data)
+    assert "risk_authority" not in data and "recovery_policy" not in data
+    # No advice to submit a check-in that would initialize a state estimate.
+    assert not any("sync_state" in line for line in data["recommendations"])
+    assert set(lazy_mcp_server.monitors) == monitors_before
+
+
+def _paused_recovery_server(agent_uuid):
+    from src.agent_metadata_model import AgentMetadata
+
+    now = "2026-12-09T12:00:00+00:00"
+    meta = AgentMetadata(
+        agent_id=agent_uuid, status="paused", created_at=now, last_update=now,
+        total_updates=4, paused_at=now,
+    )
+    server = SimpleNamespace(
+        agent_metadata={agent_uuid: meta}, monitors={},
+        get_or_create_monitor=MagicMock(side_effect=AssertionError("monitor created")),
+    )
+    return server, meta
+
+
+def _recovery_patches(module, server, agent_uuid, store):
+    from contextlib import ExitStack
+
+    stack = ExitStack()
+    stack.enter_context(patch(f"{module}.mcp_server", server))
+    stack.enter_context(patch(f"{module}.require_registered_agent", return_value=(agent_uuid, None)))
+    stack.enter_context(patch("src.mcp_handlers.knowledge.handlers.store_discovery_internal", store))
+    stack.enter_context(patch("src.agent_storage.update_agent", new_callable=AsyncMock))
+    stack.enter_context(patch("src.agent_storage.persist_runtime_state", new_callable=AsyncMock))
+    stack.enter_context(patch(
+        "src.mcp_handlers.lifecycle.helpers._invalidate_agent_cache", new_callable=AsyncMock,
+    ))
+    return stack
+
+
+@pytest.mark.asyncio
+async def test_quick_resume_on_a_no_assessor_server_reads_and_records_no_state(no_assessor):
+    module = "src.mcp_handlers.lifecycle.self_recovery"
+    from src.mcp_handlers.lifecycle.self_recovery import handle_quick_resume
+
+    agent_uuid = "agent-none-quick"
+    server, meta = _paused_recovery_server(agent_uuid)
+    store = AsyncMock()
+    with _recovery_patches(module, server, agent_uuid, store), patch(
+        f"{module}.verify_agent_ownership", return_value=True,
+    ):
+        data = json.loads((await handle_quick_resume({"_agent_uuid": agent_uuid}))[0].text)
+
+    assert data["recovered"] is True and data["assessor"] == "none", data
+    assert meta.status == "active"
+    _assert_no_assessment(data)
+    assert "recovery_policy" not in data
+    details = json.loads(store.await_args.kwargs["details"])
+    assert details["assessor"] == "none"
+    _assert_no_assessment(details)
+    server.get_or_create_monitor.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_reviewed_recovery_on_a_no_assessor_server_reads_and_records_no_state(no_assessor):
+    module = "src.mcp_handlers.lifecycle.operations"
+    from src.mcp_handlers.lifecycle.operations import handle_self_recovery_review
+
+    agent_uuid = "agent-none-review"
+    server, meta = _paused_recovery_server(agent_uuid)
+    store = AsyncMock()
+    with _recovery_patches(module, server, agent_uuid, store), patch(
+        "src.mcp_handlers.utils.verify_agent_ownership", return_value=True,
+    ):
+        data = json.loads((await handle_self_recovery_review({
+            "_agent_uuid": agent_uuid,
+            "reflection": "I repeated the same failing step instead of reading the error.",
+        }))[0].text)
+
+    assert data["action"] == "resumed" and data["assessor"] == "none", data
+    assert data["recovery_basis"] == "no_assessor"
+    assert meta.status == "active"
+    _assert_no_reading(data)
+    assert "recovery_policy" not in data
+    stored = store.await_args.kwargs
+    assert "Metrics at reflection" not in stored["details"]
+    assert "No assessor runs on this server" in stored["details"]
+    assert stored["tags"] == ["recovery", "self-reflection", "ephemeral", "no_assessor"]
+    server.get_or_create_monitor.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_operator_resume_on_a_no_assessor_server_reads_and_records_no_state(no_assessor):
+    module = "src.mcp_handlers.lifecycle.self_recovery"
+    from src.mcp_handlers.lifecycle.self_recovery import handle_operator_resume_agent
+
+    target = "agent-none-target"
+    server, meta = _paused_recovery_server(target)
+    server.agent_metadata["operator-agent"] = SimpleNamespace(status="active")
+    store = AsyncMock()
+    with _recovery_patches(module, server, "operator-agent", store), patch(
+        "src.mcp_handlers.identity.operator.is_operator_caller", return_value=True,
+    ):
+        data = json.loads((await handle_operator_resume_agent({
+            "_agent_uuid": "operator-agent", "target_agent_id": target, "reason": "stuck in a hold",
+        }))[0].text)
+
+    assert data["action"] == "operator_resume" and data["assessor"] == "none", data
+    assert meta.status == "active"
+    _assert_no_reading(data)
+    assert "target_metrics" not in data and "recovery_policy" not in data
+    details = json.loads(store.await_args.kwargs["details"])
+    assert details["assessor"] == "none" and "target_metrics" not in details
+    server.get_or_create_monitor.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_store_provenance_records_no_seed_state_on_a_no_assessor_server(no_assessor):
+    """A monitor some other read left in memory holds seed values, not a state."""
+    from src.agent_metadata_model import AgentMetadata
+    from src.governance_monitor import UNITARESMonitor
+    from src.mcp_handlers.knowledge import mutation_helpers
+
+    agent_uuid = "agent-none-provenance"
+    now = "2026-12-09T12:00:00+00:00"
+    meta = AgentMetadata(agent_id=agent_uuid, status="active", created_at=now, last_update=now)
+    server = SimpleNamespace(
+        agent_metadata={agent_uuid: meta},
+        monitors={agent_uuid: UNITARESMonitor(agent_uuid, load_state=False)},
+    )
+    with patch.object(mutation_helpers, "mcp_server", server):
+        provenance, _chain = await mutation_helpers._capture_store_provenance({}, agent_uuid)
+    state = provenance["agent_state"]
+    assert state["status"] == "active"
+    for key in ("energy", "entropy", "coherence", "regime", "void_active"):
+        assert key not in state, key
+
+
+# ---------------------------------------------------------------------------
 # Assessor-only tools
 # ---------------------------------------------------------------------------
 
@@ -499,11 +812,12 @@ async def test_assessor_only_tools_say_the_assessor_is_off(no_assessor, tool, ar
 
 
 def test_assessor_only_observe_actions_are_the_monitor_readers():
-    """observe's anomalies and aggregate stay available: they report nothing
-    rather than seed values on a server where no update is assessed."""
+    """observe's anomalies read monitors for every agent with check-ins, which
+    a no-assessor check-in counts; aggregate reads stored state rows, which
+    such a server never writes, so it reports nothing and stays available."""
     observe_actions = {action for tool, action in ASSESSOR_ONLY_CALLS.actions if tool == "observe"}
-    assert observe_actions == {"agent", "compare", "similar"}
-    assert not ASSESSOR_ONLY_CALLS.matches("observe", {"action": "anomalies"})
+    assert observe_actions == {"agent", "compare", "similar", "anomalies"}
+    assert ASSESSOR_ONLY_CALLS.matches("observe", {"action": "anomalies"})
     assert not ASSESSOR_ONLY_CALLS.matches("observe", {"action": "aggregate"})
     assert not ASSESSOR_ONLY_CALLS.matches("observe", {"action": "audit_events"})
 
@@ -608,3 +922,44 @@ def test_instructions_on_the_default_server_are_unchanged(monkeypatch):
         "a bounded excerpt of its report text is kept."
     ) in text
     assert "no assessor" not in text
+
+
+def test_stdio_server_starts_the_ground_truth_collector_only_with_an_assessor():
+    """The stdio entry point starts the collector itself, outside
+    start_all_background_tasks, so it carries its own assessor check."""
+    import ast
+    import inspect
+
+    import src.mcp_server_std as stdio
+
+    tree = ast.parse(inspect.getsource(stdio.main).lstrip())
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    names = {"auto_ground_truth_collector_task", "collect_ground_truth_automatically"}
+    uses = [
+        node for node in ast.walk(tree)
+        if (isinstance(node, ast.Name) and node.id in names)
+        or (isinstance(node, ast.alias) and node.name in names)
+    ]
+    assert {getattr(node, "id", getattr(node, "name", None)) for node in uses} == names
+    for node in uses:
+        while node in parents and not (
+            isinstance(node, ast.If) and "assessor_enabled" in ast.unparse(node.test)
+        ):
+            node = parents[node]
+        assert isinstance(node, ast.If), "collector reachable without the assessor check"
+
+
+@pytest.mark.parametrize("tool", [
+    "sync_state", "process_agent_update", "check_working_state",
+    "get_governance_metrics", "outcome_event",
+])
+def test_tool_descriptions_say_what_a_no_assessor_server_returns(tool):
+    """Descriptions are one text for every server, so each one that promises
+    a verdict, decision or EISV snapshot says what a no-assessor server does."""
+    from src.mcp_handlers.tool_stability import resolve_tool_alias
+    from src.tool_descriptions import TOOL_DESCRIPTIONS
+
+    _actual, alias = resolve_tool_alias(tool)
+    text = alias.migration_note if alias is not None else TOOL_DESCRIPTIONS[tool]
+    first_paragraph = text.split("\n\n", 1)[0]
+    assert "UNITARES_CHECKIN_ASSESSOR=none" in first_paragraph, tool

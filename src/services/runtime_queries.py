@@ -416,9 +416,12 @@ async def _no_assessor_metrics_data(agent_id: str, server) -> Dict[str, Any]:
             if last_checkpoint else "No checkpoint has been recorded yet."
         )
     )
+    # The raw payload carries the gate as write_gate; check_working_state's
+    # envelope lifts it into action_summary, as on the default server. Both
+    # carry writes_held.
     data["next_action"] = (
         "Record work with sync_state and outcomes with record_result; "
-        "write_gate says whether a lifecycle hold applies."
+        "writes_held says whether a lifecycle hold applies."
     )
     return data
 

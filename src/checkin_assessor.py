@@ -30,6 +30,12 @@ _ASSESSORS = (ASSESSOR_EISV, ASSESSOR_NONE)
 # server runs without an assessor.
 ASSESSOR_DISABLED_CODE = "ASSESSOR_DISABLED"
 
+# What a no-assessor check-in adds to the agent's recent update history
+# (recent_decisions), where an assessed check-in records its policy action.
+# The decision-based loop rules count only pause/reject and proceed-family
+# entries, so they pass over it; the timestamp rules still see the check-in.
+CHECKIN_RECORDED = "recorded"
+
 # Calls whose whole job is the estimator's state, thresholds or derived
 # telemetry. With no assessor they answer ASSESSOR_DISABLED instead of
 # creating a monitor and reporting its seed values. `config` is the router
@@ -37,10 +43,11 @@ ASSESSOR_DISABLED_CODE = "ASSESSOR_DISABLED"
 # health proxy the assessor's ground-truth collector feeds; export's
 # `history` action (its default) exports the estimator's history, while
 # `file` with complete_package=true keeps exporting the record. observe's
-# agent, compare and similar actions read and compare per-agent EISV state
-# from monitors; its anomalies and aggregate actions skip agents with no
-# assessed update or read stored state rows, so they report nothing here
-# rather than seed values, and stay available.
+# agent, compare, similar and anomalies actions read and compare per-agent
+# EISV state from monitors (anomalies are risk spikes and coherence drops);
+# a no-assessor check-in still counts toward total_updates, so anomalies would
+# analyze seed monitors. observe's aggregate action reads stored state rows,
+# which this server never writes, so it reports nothing and stays available.
 ASSESSOR_ONLY_CALLS = call_set(
     "assessor.only",
     tools={
@@ -59,6 +66,7 @@ ASSESSOR_ONLY_CALLS = call_set(
         ("observe", "agent"),
         ("observe", "compare"),
         ("observe", "similar"),
+        ("observe", "anomalies"),
     },
 )
 

@@ -1,0 +1,40 @@
+{
+  "schema": "unitares.skill_attestation.v1",
+  "skill": "unitares-governance",
+  "verified_at": "2026-12-09T18:28:22Z",
+  "verified_date": "2026-12-09",
+  "verifier": "Claude claude-opus-5-5 (re-checked the no-assessor claims against the sync_state and check_working_state descriptions, which gained a no-assessor clause, and against the governance-lifecycle no-assessor bullet, which gained a self_recovery line; claims unchanged)",
+  "source_digests": {
+    "unitares/docs/EISV_COMPUTATION.md": "04b4878f3fa5e900",
+    "unitares/skills/dialectic-reasoning/SKILL.md": "98e62fd1153e2fb9",
+    "unitares/skills/governance-fundamentals/SKILL.md": "92c8a48346c0597b",
+    "unitares/skills/governance-lifecycle/SKILL.md": "174b08354d1d82ef",
+    "unitares/skills/knowledge-graph/SKILL.md": "61deb1b4318a54b1",
+    "unitares/skills/unitares-dashboard/SKILL.md": "154d44d994cb00c0",
+    "unitares/src/agent_loop_detection.py": "c913e5c9071dad0a",
+    "unitares/src/coherence_provenance.py": "f41f8d84e58fa321",
+    "unitares/src/eisv/adapter.py": "8fb7c3a47b9271fa",
+    "unitares/src/identity/lineage_semantics.py": "a6613f2493f6b97c",
+    "unitares/src/mcp_handlers/core.py": "6ad593a5b24d0842",
+    "unitares/src/mcp_handlers/identity/handlers.py": "6b8e645fd66803c3",
+    "unitares/src/mcp_handlers/identity/session.py": "9a72c168de192d2b",
+    "unitares/src/mcp_handlers/introspection/tool_introspection.py": "f78d2b5d913701f5",
+    "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py": "2959ad717b64eee4",
+    "unitares/src/mcp_handlers/middleware/identity_step.py": "3b425bf199754c7e",
+    "unitares/src/mcp_handlers/schemas/identity.py": "c2e33cf58c810689",
+    "unitares/src/mcp_handlers/tool_stability.py": "c85aa23f2b40a0a6",
+    "unitares/src/monitor_metrics.py": "ea5e54b19fa1d903",
+    "unitares/src/schema_brief.py": "401bbce563c30439",
+    "unitares/src/tool_modes.py": "8aece85a97377355"
+  },
+  "skill_digest": "d9116cb1440f9edb",
+  "superseded_digests": {
+    "unitares/skills/governance-lifecycle/SKILL.md": [
+      "d83a5d446ca8346f"
+    ],
+    "unitares/src/mcp_handlers/tool_stability.py": [
+      "21d8e52e7609a8a5"
+    ]
+  }
+}
