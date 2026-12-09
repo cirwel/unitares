@@ -193,7 +193,8 @@ sync_state(
   assessor (the opt-in core profile) returns `assessor: "none"` and the
   checkpoint receipt, with no action, verdict or risk. There is nothing to
   branch on beyond `success` and `refused`; `check_working_state` reports the
-  latest checkpoint instead of a state.
+  latest checkpoint instead of a state. `self_recovery` there reads no risk or
+  stability state and reports none: ownership and status decide.
 
 ### Epistemic classes (`epistemic_class`)
 

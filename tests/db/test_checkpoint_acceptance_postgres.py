@@ -379,8 +379,14 @@ def _no_assessor_ctx(identity, *, key="core-key", text="Recorded with no assesso
     from src.mcp_handlers.updates.context import UpdateContext
     from src.services.checkpoint_service import capture_checkpoint_request
 
+    from src.agent_metadata_model import AgentMetadata
+
     agent = identity[0]
-    meta = SimpleNamespace(api_key="test-key", status="active", purpose=None)
+    created = datetime(2026, 12, 9, tzinfo=timezone.utc).isoformat()
+    meta = AgentMetadata(
+        agent_id=agent, status="active", created_at=created, last_update=created,
+        api_key="test-key",
+    )
     ctx = UpdateContext(
         arguments={"response_text": text, "confidence": 0.7, "idempotency_key": key},
         mcp_server=SimpleNamespace(agent_metadata={agent: meta}),
@@ -390,6 +396,25 @@ def _no_assessor_ctx(identity, *, key="core-key", text="Recorded with no assesso
     ctx.checkin_assessor = "none"
     capture_checkpoint_request(ctx)
     return ctx
+
+
+async def identity_accounting(identity_id):
+    """What the check-in accounting persists on core.identities."""
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        row = await conn.fetchrow(
+            "SELECT last_activity_at, (metadata->>'total_updates')::int AS total_updates, "
+            "metadata->'recent_decisions' AS recent_decisions "
+            "FROM core.identities WHERE identity_id=$1", identity_id,
+        )
+        recent = row["recent_decisions"]
+        return {
+            "last_activity_at": row["last_activity_at"],
+            "total_updates": row["total_updates"],
+            "recent_decisions": json.loads(recent) if isinstance(recent, str) else recent,
+        }
+    finally:
+        await conn.close()
 
 
 async def full_counts(identity_id):
@@ -445,6 +470,11 @@ async def test_no_assessor_checkin_commits_the_checkpoint_and_nothing_else(ident
     }
     registry = get_agent_predictions(identities[0][0])
     assert registry[reply["prediction_id"]]["checkpoint_id"] == reply["checkpoint"]["checkpoint_id"]
+    # The check-in accounting the assessed path keeps, with a neutral entry.
+    accounting = await identity_accounting(identities[0][1])
+    assert accounting["total_updates"] == 1 and accounting["recent_decisions"] == ["recorded"]
+    assert accounting["last_activity_at"] is not None
+    assert ctx.meta.total_updates == 1 and ctx.meta.recent_decisions == ["recorded"]
 
     # The keyed retry recovers the original receipt and records nothing new.
     retry = _no_assessor_ctx(identities[0])
@@ -463,12 +493,16 @@ async def test_no_assessor_checkin_commits_the_checkpoint_and_nothing_else(ident
         "checkpoints": 1, "events": 1, "deliveries": 0, "state_rows": 0,
     }
     assert no_assessor_storage.await_count == 2
+    assert await identity_accounting(identities[0][1]) == accounting
 
-    # A new occurrence chains after the first.
+    # A new occurrence chains after the first and counts once more.
     second = _no_assessor_ctx(identities[0], key="core-key-2", text="Second unit of work.")
     await execute_locked_checkpoint_only(second)
     assert second.checkpoint_receipt.seq == 2
     assert second.checkpoint_receipt.prev_checkpoint_id == reply["checkpoint"]["checkpoint_id"]
+    after = await identity_accounting(identities[0][1])
+    assert after["total_updates"] == 2
+    assert after["last_activity_at"] >= accounting["last_activity_at"]
 
 
 async def test_no_assessor_checkin_keeps_the_lifecycle_gate(identities, no_assessor_storage):

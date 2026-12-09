@@ -51,6 +51,7 @@ from .recovery_policy import (
     recovery_policy_context,
 )
 from src import agent_storage
+from src.checkin_assessor import assessor_enabled
 from src.logging_utils import get_logger
 from src.mcp_handlers.shared import lazy_mcp_server as mcp_server
 
@@ -81,6 +82,13 @@ NO_RISK_AUTHORITY_REASON = (
 NO_RISK_AUTHORITY_RESOLUTION = (
     "Submit one check-in (sync_state) to produce a measured risk, or request "
     "human review via leave_note(tags=['needs-human'])"
+)
+
+# A server with no assessor (UNITARES_CHECKIN_ASSESSOR=none) has no risk or
+# stability (void) reading, so recovery there neither creates a monitor nor reports one.
+NO_ASSESSOR_RECOVERY_NOTE = (
+    "This server runs without a check-in assessor (UNITARES_CHECKIN_ASSESSOR=none), "
+    "so no risk or stability reading gates recovery; ownership and status decide."
 )
 
 def validate_recovery_conditions(conditions: List[str]) -> tuple[bool, Optional[str]]:
@@ -270,7 +278,10 @@ async def handle_check_recovery_options(arguments: Dict[str, Any]) -> Sequence[T
         return [error]
     
     agent_uuid = resolve_agent_uuid(arguments, agent_id)
-    
+
+    if not assessor_enabled():
+        return _recovery_options_without_assessor(agent_uuid)
+
     # Get current metrics (coherence is compatibility-only diagnostic context;
     # risk and void supply recovery authority).
     try:
@@ -416,6 +427,128 @@ async def handle_check_recovery_options(arguments: Dict[str, Any]) -> Sequence[T
         "recommendations": recommendations,
     })
 
+def _recovery_options_without_assessor(agent_uuid: str) -> Sequence[TextContent]:
+    """self_recovery(action='check') on a server with no assessor.
+
+    No monitor is created and no reading is reported: there is no risk or
+    void reading to gate recovery, so status alone says whether recovery is
+    needed, and nothing blocks it.
+    """
+    meta = mcp_server.agent_metadata.get(agent_uuid)
+    status = getattr(meta, "status", None)
+    recovery_needed = (
+        True if status in ("paused", "waiting_input", "moderate")
+        else False if status == "active"
+        else None
+    )
+    if recovery_needed is False:
+        recovery_status = "not_needed"
+        recommendations = [
+            "Recovery is not needed; this identity is active.",
+            "Continue normal work; no recovery reflection is required.",
+        ]
+    elif recovery_needed is None:
+        recovery_status = "unknown"
+        recommendations = [
+            "Recovery need could not be determined from the current status.",
+            "Inspect check_working_state before attempting recovery.",
+        ]
+    else:
+        recovery_status = "eligible"
+        recommendations = [
+            "You're eligible for self-recovery",
+            "Call self_recovery(action='quick') to resume, or "
+            "self_recovery(action='review') with a genuine reflection",
+        ]
+    return success_response({
+        "eligible": recovery_needed is True,
+        "status": status if isinstance(status, str) else None,
+        "recovery_needed": recovery_needed,
+        "recovery_status": recovery_status,
+        "assessor": "none",
+        "blockers": [],
+        "note": NO_ASSESSOR_RECOVERY_NOTE,
+        "recommendations": recommendations,
+    })
+
+
+async def _quick_resume_reading(agent_uuid: str):
+    """quick_resume's EISV reading and strict checks (assessor on).
+
+    Returns ``(refusal, coherence, risk_score, void_active, policy)``;
+    ``refusal`` is the error to return, or None when the checks pass.
+    """
+    # Get current metrics (use safe_float for uninitialized agents)
+    try:
+        monitor = mcp_server.get_or_create_monitor(agent_uuid)
+        from src.agent_monitor_state import ensure_hydrated
+        await ensure_hydrated(monitor, agent_uuid)
+        metrics = monitor.get_metrics()
+
+        coherence = safe_float(monitor.state.coherence, 0.5)
+        risk_authority = read_risk_authority(metrics)
+        risk_score = risk_authority.risk
+        void_active = bool(monitor.state.void_active)
+        void_value = safe_float(monitor.state.V, 0.0)  # noqa: F841 - kept from the inline reading
+
+    except Exception as e:
+        return [error_response(f"Could not assess state: {e}")], None, None, None, None
+
+    # Strict safety checks for quick_resume (stricter than self-recovery review).
+    # Legacy coherence is C(V), directional ODE control feedback.  It remains
+    # in the audit payload but cannot authorize or deny recovery.
+    QUICK_RESUME_MAX_RISK = 0.40
+
+    # Uninitialized agents (0 check-ins) have default EISV values (~0.5) which
+    # aren't meaningful for safety — skip strict thresholds, only check void.
+    meta = mcp_server.agent_metadata.get(agent_uuid)
+    if meta and getattr(meta, 'total_updates', 0) == 0:
+        checks = {"no_void": not void_active}
+        authoritative_inputs = ("void_active", "status")
+        logger.info(
+            "[SELF_RECOVERY] Skipping strict thresholds for uninitialized agent"
+        )
+    else:
+        checks = {
+            "risk_low": risk_score is not None and risk_score <= QUICK_RESUME_MAX_RISK,
+            "risk_authority": not risk_authority.is_lost,
+            "no_void": not void_active,
+        }
+        authoritative_inputs = ("risk_score", "void_active", "status")
+    policy = recovery_policy_context(
+        coherence=coherence,
+        authoritative_inputs=authoritative_inputs,
+        coherence_source=metrics.get("coherence_source"),
+        coherence_role=metrics.get("coherence_role"),
+    )
+
+    if not all(checks.values()):
+        failed = [k for k, v in checks.items() if not v]
+        return [error_response(
+            f"State not safe enough for quick_resume. Failed: {failed}. "
+            f"Use self_recovery(action='review') instead (allows recovery with reflection).",
+            error_code="NOT_SAFE_FOR_QUICK_RESUME",
+            error_category="safety_error",
+            recovery={
+                "action": "Use self_recovery(action='review') with reflection",
+                "example": 'self_recovery(action="review", reflection="I was stuck because...")',
+                "related_tools": ["self_recovery"],
+            },
+            context={
+                "metrics": {
+                    "coherence": coherence,
+                    "risk_score": risk_score,
+                    "void_active": void_active,
+                },
+                "thresholds": {
+                    "max_risk": QUICK_RESUME_MAX_RISK,
+                },
+                "recovery_policy": policy,
+            }
+        )], coherence, risk_score, void_active, policy
+    return None, coherence, risk_score, void_active, policy
+
+
 @mcp_tool("quick_resume", timeout=10.0, register=False)
 async def handle_quick_resume(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """
@@ -476,75 +609,23 @@ async def handle_quick_resume(arguments: Dict[str, Any]) -> Sequence[TextContent
             )]
         meta_early.recovery_attempt_at = recovery_attempt_at
 
-    # Get current metrics (use safe_float for uninitialized agents)
-    try:
-        monitor = mcp_server.get_or_create_monitor(agent_uuid)
-        from src.agent_monitor_state import ensure_hydrated
-        await ensure_hydrated(monitor, agent_uuid)
-        metrics = monitor.get_metrics()
-
-        coherence = safe_float(monitor.state.coherence, 0.5)
-        risk_authority = read_risk_authority(metrics)
-        risk_score = risk_authority.risk
-        void_active = bool(monitor.state.void_active)
-        void_value = safe_float(monitor.state.V, 0.0)
-        
-    except Exception as e:
-        return [error_response(f"Could not assess state: {e}")]
-    
-    # Strict safety checks for quick_resume (stricter than self-recovery review).
-    # Legacy coherence is C(V), directional ODE control feedback.  It remains
-    # in the audit payload but cannot authorize or deny recovery.
-    QUICK_RESUME_MAX_RISK = 0.40
-
-    # Uninitialized agents (0 check-ins) have default EISV values (~0.5) which
-    # aren't meaningful for safety — skip strict thresholds, only check void.
-    meta = mcp_server.agent_metadata.get(agent_uuid)
-    if meta and getattr(meta, 'total_updates', 0) == 0:
-        checks = {"no_void": not void_active}
-        authoritative_inputs = ("void_active", "status")
-        logger.info(
-            "[SELF_RECOVERY] Skipping strict thresholds for uninitialized agent"
-        )
+    no_assessor = not assessor_enabled()
+    if no_assessor:
+        # No assessor: no monitor is created and no reading gates or
+        # describes the resume; ownership (above) and status (below) decide.
+        audit_metrics = {"assessor": "none"}
     else:
-        checks = {
-            "risk_low": risk_score is not None and risk_score <= QUICK_RESUME_MAX_RISK,
-            "risk_authority": not risk_authority.is_lost,
-            "no_void": not void_active,
-        }
-        authoritative_inputs = ("risk_score", "void_active", "status")
-    policy = recovery_policy_context(
-        coherence=coherence,
-        authoritative_inputs=authoritative_inputs,
-        coherence_source=metrics.get("coherence_source"),
-        coherence_role=metrics.get("coherence_role"),
-    )
-    
-    if not all(checks.values()):
-        failed = [k for k, v in checks.items() if not v]
-        return [error_response(
-            f"State not safe enough for quick_resume. Failed: {failed}. "
-            f"Use self_recovery(action='review') instead (allows recovery with reflection).",
-            error_code="NOT_SAFE_FOR_QUICK_RESUME",
-            error_category="safety_error",
-            recovery={
-                "action": "Use self_recovery(action='review') with reflection",
-                "example": 'self_recovery(action="review", reflection="I was stuck because...")',
-                "related_tools": ["self_recovery"],
+        refusal, coherence, risk_score, void_active, policy = await _quick_resume_reading(agent_uuid)
+        if refusal is not None:
+            return refusal
+        audit_metrics = {
+            "metrics": {
+                "coherence": coherence,
+                "risk_score": risk_score,
+                "void_active": void_active,
             },
-            context={
-                "metrics": {
-                    "coherence": coherence,
-                    "risk_score": risk_score,
-                    "void_active": void_active,
-                },
-                "thresholds": {
-                    "max_risk": QUICK_RESUME_MAX_RISK,
-                },
-                "recovery_policy": policy,
-            }
-        )]
-    
+        }
+
     # Check status
     meta = mcp_server.agent_metadata.get(agent_uuid)
     if not meta:
@@ -567,11 +648,7 @@ async def handle_quick_resume(arguments: Dict[str, Any]) -> Sequence[TextContent
             details=json.dumps({
                 "type": "quick_resume",
                 "reason": reason,
-                "metrics": {
-                    "coherence": coherence,
-                    "risk_score": risk_score,
-                    "void_active": void_active,
-                },
+                **audit_metrics,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }),
             tags=["recovery", "quick-resume", "audit"],
@@ -595,6 +672,17 @@ async def handle_quick_resume(arguments: Dict[str, Any]) -> Sequence[TextContent
     if persist_error:
         return persist_error
 
+    if no_assessor:
+        return success_response({
+            "success": True,
+            "recovered": True,
+            "method": "quick_resume",
+            "agent_id": agent_id,
+            "message": "Quick resume successful",
+            "previous_status": previous_status,
+            "assessor": "none",
+            "note": NO_ASSESSOR_RECOVERY_NOTE,
+        })
     return success_response({
         "success": True,
         "recovered": True,
@@ -613,6 +701,90 @@ async def handle_quick_resume(arguments: Dict[str, Any]) -> Sequence[TextContent
 # OPERATOR-ASSISTED RECOVERY
 # For Central Operator agent to recover stuck agents it doesn't own
 # ============================================================================
+
+async def _operator_resume_reading(target_agent_id: str, force: bool):
+    """operator_resume_agent's EISV reading and limits (assessor on).
+
+    Returns ``(refusal, target_metrics, recovery_policy, warnings)``;
+    ``refusal`` is the error to return, or None when the limits pass.
+    """
+    # Get target metrics (use safe_float for uninitialized agents)
+    try:
+        monitor = mcp_server.get_or_create_monitor(target_agent_id)
+        from src.agent_monitor_state import ensure_hydrated
+        await ensure_hydrated(monitor, target_agent_id)
+        metrics = monitor.get_metrics()
+
+        coherence = safe_float(monitor.state.coherence, 0.5)
+        risk_authority = read_risk_authority(metrics)
+        risk_score = risk_authority.risk
+        void_active = bool(monitor.state.void_active)
+        void_value = safe_float(monitor.state.V, 0.0)
+        
+    except Exception as e:
+        return [error_response(f"Could not get target metrics: {e}")], None, None, []
+    
+    # Hard limits - even operator can't override these
+    if void_active:
+        return [error_response(
+            f"Cannot resume {target_agent_id}: void is active. "
+            "This requires human intervention.",
+            error_code="VOID_ACTIVE",
+            error_category="safety_error",
+            context={"void_value": void_value},
+        )], None, None, []
+    
+    if risk_score is not None and risk_score > OPERATOR_RESUME_HARD_RISK_LIMIT:
+        return [error_response(
+            f"Cannot resume {target_agent_id}: risk ({risk_score:.2f}) exceeds hard limit "
+            f"({OPERATOR_RESUME_HARD_RISK_LIMIT:.2f}). "
+            "This requires human intervention.",
+            error_code="RISK_TOO_HIGH",
+            error_category="safety_error",
+        )], None, None, []
+    
+    # Soft limits - warn but allow if force=True.
+    # A missing reading is a soft limit rather than a hard one: an operator is
+    # a human in the loop, and this tool exists for exactly the stuck cases
+    # where the automated gates have already refused.  It still must not pass
+    # silently, so it blocks until the operator says force=True.
+    warnings = []
+    if not force:
+        if risk_authority.is_lost:
+            warnings.append(NO_RISK_AUTHORITY_REASON)
+        elif risk_score is not None and risk_score > 0.60:
+            warnings.append(f"Risk ({risk_score:.2f}) is elevated")
+        
+        if warnings:
+            return [error_response(
+                f"Soft safety checks failed for {target_agent_id}: {'; '.join(warnings)}. "
+                "Use force=True to override soft limits (hard limits still apply).",
+                error_code="SOFT_SAFETY_FAILED",
+                error_category="safety_error",
+                context={
+                    "coherence": coherence,
+                    "risk_score": risk_score,
+                    "warnings": warnings,
+                },
+                recovery={
+                    "action": "Add force=True to override soft limits",
+                    "example": f'operator_resume_agent(target_agent_id="{target_agent_id}", reason="...", force=True)',
+                }
+            )], None, None, warnings
+
+    target_metrics = {
+        "coherence": coherence,
+        "risk_score": risk_score,
+        "void_active": void_active,
+    }
+    policy = recovery_policy_context(
+        coherence=coherence,
+        authoritative_inputs=("risk_score", "void_active", "operator_authorization", "status"),
+        coherence_source=metrics.get("coherence_source"),
+        coherence_role=metrics.get("coherence_role"),
+    )
+    return None, target_metrics, policy, warnings
+
 
 @mcp_tool("operator_resume_agent", timeout=15.0)
 async def handle_operator_resume_agent(arguments: Dict[str, Any]) -> Sequence[TextContent]:
@@ -681,70 +853,20 @@ async def handle_operator_resume_agent(arguments: Dict[str, Any]) -> Sequence[Te
     if not target_meta:
         return [error_response(f"Target agent '{target_agent_id}' not found")]
     
-    # Get target metrics (use safe_float for uninitialized agents)
-    try:
-        monitor = mcp_server.get_or_create_monitor(target_agent_id)
-        from src.agent_monitor_state import ensure_hydrated
-        await ensure_hydrated(monitor, target_agent_id)
-        metrics = monitor.get_metrics()
+    no_assessor = not assessor_enabled()
+    if no_assessor:
+        # No assessor: no monitor is created and no reading limits or is
+        # recorded with the resume; the operator token and status decide.
+        target_reading = {"assessor": "none"}
+        warnings = []
+    else:
+        refusal, target_metrics, policy, warnings = await _operator_resume_reading(
+            target_agent_id, force,
+        )
+        if refusal is not None:
+            return refusal
+        target_reading = {"target_metrics": target_metrics}
 
-        coherence = safe_float(monitor.state.coherence, 0.5)
-        risk_authority = read_risk_authority(metrics)
-        risk_score = risk_authority.risk
-        void_active = bool(monitor.state.void_active)
-        void_value = safe_float(monitor.state.V, 0.0)
-        
-    except Exception as e:
-        return [error_response(f"Could not get target metrics: {e}")]
-    
-    # Hard limits - even operator can't override these
-    if void_active:
-        return [error_response(
-            f"Cannot resume {target_agent_id}: void is active. "
-            "This requires human intervention.",
-            error_code="VOID_ACTIVE",
-            error_category="safety_error",
-            context={"void_value": void_value},
-        )]
-    
-    if risk_score is not None and risk_score > OPERATOR_RESUME_HARD_RISK_LIMIT:
-        return [error_response(
-            f"Cannot resume {target_agent_id}: risk ({risk_score:.2f}) exceeds hard limit "
-            f"({OPERATOR_RESUME_HARD_RISK_LIMIT:.2f}). "
-            "This requires human intervention.",
-            error_code="RISK_TOO_HIGH",
-            error_category="safety_error",
-        )]
-    
-    # Soft limits - warn but allow if force=True.
-    # A missing reading is a soft limit rather than a hard one: an operator is
-    # a human in the loop, and this tool exists for exactly the stuck cases
-    # where the automated gates have already refused.  It still must not pass
-    # silently, so it blocks until the operator says force=True.
-    warnings = []
-    if not force:
-        if risk_authority.is_lost:
-            warnings.append(NO_RISK_AUTHORITY_REASON)
-        elif risk_score is not None and risk_score > 0.60:
-            warnings.append(f"Risk ({risk_score:.2f}) is elevated")
-        
-        if warnings:
-            return [error_response(
-                f"Soft safety checks failed for {target_agent_id}: {'; '.join(warnings)}. "
-                "Use force=True to override soft limits (hard limits still apply).",
-                error_code="SOFT_SAFETY_FAILED",
-                error_category="safety_error",
-                context={
-                    "coherence": coherence,
-                    "risk_score": risk_score,
-                    "warnings": warnings,
-                },
-                recovery={
-                    "action": "Add force=True to override soft limits",
-                    "example": f'operator_resume_agent(target_agent_id="{target_agent_id}", reason="...", force=True)',
-                }
-            )]
-    
     # Log to knowledge graph
     try:
         from ..knowledge.handlers import store_discovery_internal
@@ -757,11 +879,7 @@ async def handle_operator_resume_agent(arguments: Dict[str, Any]) -> Sequence[Te
                 "target_agent_id": target_agent_id,
                 "reason": reason,
                 "force": force,
-                "target_metrics": {
-                    "coherence": coherence,
-                    "risk_score": risk_score,
-                    "void_active": void_active,
-                },
+                **target_reading,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }),
             tags=["operator", "intervention", "recovery", "audit"],
@@ -796,16 +914,9 @@ async def handle_operator_resume_agent(arguments: Dict[str, Any]) -> Sequence[Te
         "previous_status": previous_status,
         "force_used": force,
         "warnings": warnings if force else [],
-        "target_metrics": {
-            "coherence": coherence,
-            "risk_score": risk_score,
-            "void_active": void_active,
-        },
-        "recovery_policy": recovery_policy_context(
-            coherence=coherence,
-            authoritative_inputs=("risk_score", "void_active", "operator_authorization", "status"),
-            coherence_source=metrics.get("coherence_source"),
-            coherence_role=metrics.get("coherence_role"),
+        **(
+            {"assessor": "none"} if no_assessor
+            else {"target_metrics": target_metrics, "recovery_policy": policy}
         ),
         "audit_note": "This intervention has been logged to the knowledge graph",
     })

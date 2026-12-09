@@ -1258,6 +1258,88 @@ async def _update_thread_identity(ctx: UpdateContext) -> None:
             logger.debug(f"Could not schedule thread identity persist: {e}")
 
 
+def _checkin_metadata(ctx: UpdateContext):
+    meta = getattr(ctx, "meta", None)
+    if meta is None:
+        meta = ctx.mcp_server.agent_metadata.get(ctx.agent_id)
+    return meta
+
+
+def _latest_loop_incident(ctx: UpdateContext):
+    try:
+        incidents = getattr(_checkin_metadata(ctx), "loop_incidents", None) or []
+        return incidents[-1] if incidents else None
+    except Exception:
+        return None
+
+
+def _disclose_loop_advice(ctx: UpdateContext, latest_before) -> None:
+    """Return a loop pattern admission recorded as advice on this check-in.
+
+    The assessed path returns it through its warnings enrichment, which does
+    not run here. Admission requires the observe posture on this path, so a
+    detected pattern is always advice: recorded, never refused. An incident
+    is new when the newest entry is not the one present before admission
+    (the list is capped, so its length need not grow).
+    """
+    try:
+        last = _latest_loop_incident(ctx)
+        if last is None or last is latest_before:
+            return
+        if isinstance(last, dict) and last.get("advisory"):
+            warning = (
+                f"Loop pattern noticed: {last.get('reason')}. Under the observe "
+                "posture this is advice; nothing was refused."
+            )
+            if warning not in ctx.warnings:
+                ctx.warnings.append(warning)
+    except Exception as exc:  # noqa: BLE001 - advice only; the checkpoint is committed
+        logger.debug("Loop advice disclosure skipped: %s", exc)
+
+
+async def _record_checkpoint_activity(ctx: UpdateContext) -> None:
+    """Advance check-in accounting after a no-assessor acceptance.
+
+    The assessed path does this after assessment
+    (``agent_loop_detection.execute_admitted_update_async``): ``last_update``,
+    the recent update history that loop detection reads, ``total_updates``
+    and ``core.identities.last_activity_at``. Readers that judge whether an
+    agent is active (reviewer selection, stuck and silence checks, list and
+    archive sweeps) read these. The history records ``CHECKIN_RECORDED``
+    where the assessed path records a policy action. The checkpoint is
+    already committed, so a failure here is logged, never returned.
+    """
+    from datetime import datetime, timezone
+
+    from src.checkin_assessor import CHECKIN_RECORDED
+
+    try:
+        meta = _checkin_metadata(ctx)
+        if meta is None:
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        meta.last_update = now
+        meta.add_recent_update(now, CHECKIN_RECORDED)
+        new_count = None
+        try:
+            from src.db import get_db
+
+            new_count = await get_db().increment_update_count(ctx.agent_id, extra_metadata={
+                "recent_update_timestamps": meta.recent_update_timestamps,
+                "recent_decisions": meta.recent_decisions,
+            })
+        except Exception as exc:  # noqa: BLE001 - mirrors the assessed path
+            logger.warning(
+                "Failed to record check-in activity for %s...: %s", ctx.agent_id[:8], exc,
+            )
+        if isinstance(new_count, int) and not isinstance(new_count, bool):
+            meta.total_updates = new_count
+        else:
+            meta.total_updates = int(getattr(meta, "total_updates", 0) or 0) + 1
+    except Exception as exc:  # noqa: BLE001 - the checkpoint is committed
+        logger.warning("Check-in accounting skipped for %s...: %s", ctx.agent_id[:8], exc)
+
+
 async def execute_locked_checkpoint_only(ctx: UpdateContext) -> Optional[Sequence[TextContent]]:
     """Admit and record a check-in when the server runs no assessor.
 
@@ -1266,9 +1348,12 @@ async def execute_locked_checkpoint_only(ctx: UpdateContext) -> Optional[Sequenc
     posture, archive gate, loop detection) as the assessed path, then
     commits the neutral checkpoint, its sequence and its outbox event in one
     transaction. It claims no assessment and creates, reads and saves no
-    EISV monitor, baseline or state row. When the caller states a confidence,
-    it mints a process-local prediction id linked to the checkpoint, so
-    record_result can bind an outcome to this check-in.
+    EISV monitor, baseline or state row. After acceptance it advances the
+    same check-in accounting the assessed path does (last_update, the recent
+    update history loop detection reads, total_updates and last_activity_at).
+    When the caller states a confidence, it mints a process-local prediction
+    id linked to the checkpoint, so record_result can bind an outcome to this
+    check-in.
     """
     early_exit = await _ensure_registered_agent(ctx)
     if early_exit:
@@ -1279,11 +1364,16 @@ async def execute_locked_checkpoint_only(ctx: UpdateContext) -> Optional[Sequenc
     from src.checkin_assessor import require_observe_posture
     from src.services.checkpoint_service import accept_checkpoint_only
 
+    latest_incident_before = _latest_loop_incident(ctx)
     admission = await validate_update_admission_async(
         ctx.agent_id, ctx.api_key, session_bound=True,
     )
     require_observe_posture(admission.posture)
     await accept_checkpoint_only(ctx)
+    # Only a fresh acceptance gets here: a keyed replay, conflict or refusal
+    # stopped in accept_checkpoint_only, so a retry is not counted twice.
+    await _record_checkpoint_activity(ctx)
+    _disclose_loop_advice(ctx, latest_incident_before)
 
     if ctx.recent_tool_results:
         # The assessed path scores these as Phase-5 evidence (when enabled);
