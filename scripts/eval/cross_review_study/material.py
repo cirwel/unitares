@@ -100,6 +100,10 @@ class TestHunk:
     old_start: int
     new_start: int
     lines: list[str]  # original diff lines, sign included
+    #: Per line: (old line number or None, new line number or None). Private join.
+    positions: list[tuple[int | None, int | None]] = field(default_factory=list)
+    old_blob: str | None = None
+    new_blob: str | None = None
 
 
 @dataclass
@@ -112,6 +116,8 @@ class Dossier:
     description: list[str]
     tests: list[str]  # T line texts in order (diff lines)
     test_excerpt_truncated: bool
+    #: Per T row: the test path, side, line numbers and blobs (private join).
+    test_locators: list[dict[str, Any]] = field(default_factory=list)
 
     def section_refs(self) -> dict[str, dict[str, str]]:
         """Resolvable references per section, each mapped to its excerpt text."""
@@ -148,9 +154,28 @@ def render_tests(hunks: Sequence[TestHunk]) -> tuple[list[str], str]:
     return rows, "\n".join(out)
 
 
+def test_locators(hunks: Sequence[TestHunk]) -> list[dict[str, Any]]:
+    """One private locator per T row, in the same global order as ``render_tests``."""
+    out: list[dict[str, Any]] = []
+    for hunk in hunks:
+        positions = hunk.positions or [(None, None)] * len(hunk.lines)
+        for line, (old_no, new_no) in zip(hunk.lines, positions):
+            side = "old" if line.startswith("-") else "new" if line.startswith("+") else "both"
+            out.append({"path": hunk.path, "side": side, "old_line": old_no, "new_line": new_no,
+                        "old_blob": hunk.old_blob, "new_blob": hunk.new_blob})
+    return out
+
+
 def assemble_dossier(material: str, mapped_text: str, repair: str, description_lines: Sequence[str],
                      tests_text: str) -> str:
-    """LF-joined sections, each headed by its literal word; empty bodies add no line."""
+    """LF-joined sections, each headed by its literal word; empty bodies add no line.
+
+    Only ``TESTS`` can be empty (``MATERIAL`` and ``REPAIR`` carry a ``FILE`` line,
+    ``MAPPED`` a JSON array, and an admitted case has a nonblank description line).
+    An empty ``TESTS`` is its header line alone: a header followed by an empty body
+    line would end ``DOSSIER`` with an LF, and Section 12 says "A block value has
+    no terminal LF".
+    """
     description = "\n".join(f"D{i} | {text}" for i, text in enumerate(description_lines, start=1))
     parts: list[str] = []
     for word, body in (("MATERIAL", material), ("MAPPED", mapped_text), ("REPAIR", repair),
@@ -193,7 +218,7 @@ def build_dossier(material: Rendered, mapped_new_lines: Sequence[int], new_file:
     rows, text = render_tests(chosen)
     dossier = assemble_dossier(material.text, mapped_text, repair.text, description_lines, text)
     return Dossier(dossier, material, mapped, new_file, repair, list(description_lines), rows,
-                   truncated)
+                   truncated, test_locators(chosen))
 
 
 # ---------------------------------------------------------------------------

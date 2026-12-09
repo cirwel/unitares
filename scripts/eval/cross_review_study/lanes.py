@@ -15,6 +15,7 @@ implementation identity.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import shutil
 import signal
@@ -35,6 +36,7 @@ from scripts.eval.cross_review_study.core import (
     PINS,
     PROJECT_MARKERS,
     Clock,
+    SpecGap,
     StudyError,
     sha256_bytes,
 )
@@ -252,6 +254,10 @@ class RawResult:
     stderr: bytes = b""
     last_message: bytes | None = None
     sandbox_listing: list[str] = field(default_factory=list)
+    #: Monotonic clock readings of this runner process: start, spawn and end.
+    monotonic: dict[str, float | None] = field(default_factory=dict)
+    #: Codex lane guards as evaluated in the scored environment.
+    codex_probe: dict[str, Any] | None = None
 
 
 @dataclass
@@ -266,6 +272,8 @@ class Extracted:
     reasoning_blocks: int
     diagnostics: list[str]
     unparsed_lines: int
+    #: The event or stderr line behind each diagnostic code (Section 12: persist the source event).
+    diagnostic_evidence: list[dict[str, Any]] = field(default_factory=list)
 
 
 def extract(lane: Lane, raw: RawResult) -> Extracted:
@@ -302,24 +310,41 @@ def extract(lane: Lane, raw: RawResult) -> Extracted:
                 successes += 1
     reasoning = values_at(events, paths["reasoning"])
     diagnostics: list[str] = []
+    evidence: list[dict[str, Any]] = []
     stderr_text = raw.stderr.decode("utf-8", "replace")
-    for rule in lane.config["diagnostic_map"]:
+
+    def stderr_line(marker: str) -> str:
+        return next((line for line in stderr_text.splitlines() if marker in line), marker)
+
+    for number, rule in enumerate(lane.config["diagnostic_map"]):
         if rule["source"] == "stderr":
             if rule["contains"] in stderr_text:
                 diagnostics.append(rule["code"])
+                evidence.append({"code": rule["code"], "source": "stderr", "rule": number,
+                                 "line": stderr_line(rule["contains"])})
         else:
-            for value in values_at(events, rule):
-                if "equals" in rule and value == rule["equals"]:
+            for index, event in enumerate(events):
+                if event not in matching([event], rule):
+                    continue
+                value = get_path(event, rule["path"])
+                if value is _MISSING:
+                    continue
+                if ("equals" in rule and value == rule["equals"]) or (
+                        "contains" in rule and isinstance(value, str) and rule["contains"] in value):
                     diagnostics.append(rule["code"])
-                elif "contains" in rule and isinstance(value, str) and rule["contains"] in value:
-                    diagnostics.append(rule["code"])
+                    evidence.append({"code": rule["code"], "source": "event", "rule": number,
+                                     "event_index": index, "event": event})
     if lane.family == "google":
         marks = adapter("antigravity").STDERR_AUTH_FAIL_MARKS
-        if raw.auth_abort or any(mark in stderr_text for mark in marks):
+        found = [mark for mark in marks if mark in stderr_text]
+        if raw.auth_abort or found:
             diagnostics.append("auth_failure")
+            evidence.append({"code": "auth_failure", "source": "stderr" if found else "silent_auth",
+                             "rule": "STDERR_AUTH_FAIL_MARKS",
+                             "line": stderr_line(found[0]) if found else "silent-auth inspection failed"})
     return Extracted(final, models, values_at(events, paths["completion"]), usage,
                      finish[-1] if finish else None, attempts, successes, len(reasoning),
-                     diagnostics, unparsed)
+                     diagnostics, unparsed, evidence)
 
 
 # ---------------------------------------------------------------------------
@@ -397,8 +422,18 @@ def observe(lane: Lane, raw: RawResult, extracted: Extracted | None,
         if extracted.tool_successes:
             obs.integrity.append("tool_succeeded")
         pin = PINS[lane.family]
-        if any(model != pin for model in extracted.effective_models):
+        for model in extracted.effective_models:
+            if model == pin:
+                continue
+            folded, pin_folded = model.casefold(), pin.casefold()
+            if folded == pin_folded or folded.startswith(pin_folded) or pin_folded.startswith(folded):
+                raise SpecGap("Section 3 / Section 12, served-model field",
+                              f"the {lane.family} lane reports served model {model!r} against pin "
+                              f"{pin!r}; the text calls a 'contradictory served-model field' a breach "
+                              "without saying whether a dated, aliased or case-variant name "
+                              "contradicts the pin")
             obs.integrity.append("pin_mismatch")
+            break
         completion = lane.config["field_paths"]["completion"]
         if completion is not None and extracted.completion:
             ok = completion.get("success_values", [])
@@ -492,17 +527,76 @@ def gemini_argv(exe: str, message: str, effort_flag: bool) -> list[str]:
     return argv
 
 
-def codex_lane_args(exe: str, workdir: str) -> list[str]:
+_CODEX_PROBE = r"""
+import importlib.util, json, sys
+path, exe, workdir = sys.argv[1:4]
+spec = importlib.util.spec_from_file_location("crs_probe_codex", path)
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+out = {"conflict": module.admin_config_conflict(), "verified": None, "args": None, "error": None}
+if out["conflict"] is None:
+    out["verified"] = bool(module.confinement_verified(exe))
+    if out["verified"]:
+        try:
+            out["args"] = module.lane_config_args(exe, workdir)
+        except Exception as exc:
+            out["error"] = f"{type(exc).__name__}: {exc}"
+sys.stdout.write(json.dumps(out))
+"""
+
+
+def codex_lane_args(exe: str, workdir: str, *, env: Mapping[str, str] | None = None,
+                    timeout: float = CALL_TIMEOUT_SECONDS) -> tuple[list[str], dict[str, Any]]:
+    """Section 12: ``admin_config_conflict()`` refusal, ``confinement_verified(cli)`` and the
+    pinned ``lane_config_args(cli,cwd)`` logic, in the environment of the scored call.
+
+    The administrator check first runs here, in the runner's own environment (machine
+    configuration). The pinned adapter code then runs in a child Python process given
+    exactly the scored call's environment (constructed from empty, the per-call clean
+    HOME and private TMPDIR), so ``codex sandbox`` and ``codex mcp list`` read the same
+    configuration as the scored process, inherit no provider keys or proxy settings,
+    and leave their probe files in the per-call home.
+    """
     codex = adapter("codex")
     conflict = codex.admin_config_conflict()
     if conflict:
         raise StudyError(f"administrator Codex configuration present: {conflict}")
-    if not codex.confinement_verified(exe):
+    if env is None:
+        raise StudyError("Codex lane guards need the scored call's environment")
+    proc = subprocess.Popen([sys.executable, "-I", "-c", _CODEX_PROBE, str(ADAPTER_FILES["codex"]),
+                             exe, workdir], cwd=workdir, env=dict(env), stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=max(1.0, timeout))
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.communicate()
+        raise StudyError("Codex lane guard probes exceeded the call limit")
+    if proc.returncode != 0:
+        raise StudyError(f"Codex lane guard probes failed: {err.decode('utf-8', 'replace')[-300:]}")
+    try:
+        result = json.loads(out.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise StudyError(f"Codex lane guard probes returned no result: {exc}") from exc
+    probe = {"env_names": sorted(env), "conflict": result.get("conflict"),
+             "verified": result.get("verified"), "error": result.get("error"),
+             "args": result.get("args")}
+    if result.get("conflict"):
+        raise StudyError(f"administrator Codex configuration present: {result['conflict']}")
+    if not result.get("verified"):
         raise StudyError("Codex confinement probe failed")
-    args = codex.lane_config_args(exe, workdir)
+    if result.get("error"):
+        raise StudyError(f"Codex lane configuration failed: {result['error']}")
+    args = result.get("args")
+    if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        raise StudyError("Codex lane configuration returned no argument list")
     if "--sandbox" in args:
         raise StudyError("legacy broad-read sandbox is ineligible")
-    return args
+    return args, probe
 
 
 # ---------------------------------------------------------------------------
@@ -537,13 +631,48 @@ def _kill_group(proc: subprocess.Popen, clock: Clock) -> None:
         pass
 
 
+def _preserve_sandbox(sandbox: Sandbox, target: Path) -> list[str]:
+    """Copy what the CLI left in its per-call home, work and temp directories.
+
+    Section 11: "Preserve the CLI's exposed reasoning artifacts locally". The copy
+    keeps regular files and records symbolic links (the credential-store link is
+    recorded, never followed). Other special files are listed and skipped.
+    """
+    skipped = []
+    for base, dirs, files in os.walk(sandbox.root, followlinks=False):
+        rel_base = os.path.relpath(base, sandbox.root)
+        os.makedirs(target / rel_base, mode=0o700, exist_ok=True)
+        for name in list(dirs) + files:
+            source = os.path.join(base, name)
+            dest = target / rel_base / name
+            if os.path.islink(source):
+                (target / rel_base / (name + ".symlink")).write_text(os.readlink(source), encoding="utf-8")
+                if name in dirs:
+                    dirs.remove(name)
+            elif name in files:
+                if os.path.isfile(source):
+                    shutil.copyfile(source, dest)
+                    os.chmod(dest, 0o600)
+                else:
+                    skipped.append(os.path.relpath(source, sandbox.root))
+    return skipped
+
+
 def run_process(lane: Lane, message: str, call_dir: Path, call_id: str, *, clock: Clock,
                 control: CallControl, on_spawn: Callable[[int], None] | None = None,
                 timeout_seconds: float = CALL_TIMEOUT_SECONDS) -> RawResult:
-    """Start the pinned executable directly, enforce the monotonic limit, capture bytes."""
+    """Start the pinned executable directly, enforce the monotonic limit, capture bytes.
+
+    Every failure of the runner itself before or while the process runs (sandbox,
+    probes, auth lock, spawn, bookkeeping) is a ``runner_error``; a started process
+    group is terminated before the receipt is written. A stop that arrives before
+    spawning (integrity abort, absolute deadline) starts no process.
+    """
     started_mono = clock.monotonic()
     raw = RawResult(started=False)
+    raw.monotonic = {"start": started_mono, "spawned": None, "ended": None}
     sandbox: Sandbox | None = None
+    proc: subprocess.Popen | None = None
     stdout_path = call_dir / "stdout.bin"
     stderr_path = call_dir / "stderr.bin"
     last_path = call_dir / "last-message.txt"
@@ -551,13 +680,17 @@ def run_process(lane: Lane, message: str, call_dir: Path, call_id: str, *, clock
     agy = adapter("antigravity") if lane.family == "google" else None
     try:
         sandbox = make_sandbox(lane, call_id)
+        (call_dir / "spawn.json").write_text(_json({"sandbox": str(sandbox.root)}), encoding="utf-8")
         env = lane_env(lane, sandbox)
         stdin_bytes: bytes | None = message.encode("utf-8")
         if lane.family == "anthropic":
             argv = claude_argv(lane.executable)
         elif lane.family == "openai":
-            argv = codex_argv(lane.executable, codex_lane_args(lane.executable, str(sandbox.work)),
-                              str(sandbox.work), str(last_path))
+            lane_args, raw.codex_probe = codex_lane_args(
+                lane.executable, str(sandbox.work), env=env,
+                timeout=timeout_seconds - (clock.monotonic() - started_mono))
+            (call_dir / "codex-probe.json").write_text(_json(raw.codex_probe), encoding="utf-8")
+            argv = codex_argv(lane.executable, lane_args, str(sandbox.work), str(last_path))
         else:
             argv = gemini_argv(lane.executable, message, lane.config["effort_flag"])
             stdin_bytes = None
@@ -567,12 +700,19 @@ def run_process(lane: Lane, message: str, call_dir: Path, call_id: str, *, clock
         if agy is not None:
             lock_fd, _ = agy._open_auth_lock(timeout_seconds)
             prior_offsets = agy._cli_log_offsets(str(sandbox.home))
+        if control.abort.is_set():
+            raw.aborted = True
+            return raw
+        if control.deadline_utc is not None and clock.now() >= control.deadline_utc:
+            raw.deadline = True
+            return raw
         with open(stdout_path, "wb") as out_fh, open(stderr_path, "wb") as err_fh:
             proc = subprocess.Popen(
                 argv, cwd=str(sandbox.work), env=env,
                 stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
                 stdout=out_fh, stderr=err_fh, start_new_session=True, close_fds=True)
         raw.started = True
+        raw.monotonic["spawned"] = clock.monotonic()
         if on_spawn is not None:
             on_spawn(proc.pid)
         writer = None
@@ -631,18 +771,20 @@ def run_process(lane: Lane, message: str, call_dir: Path, call_id: str, *, clock
             raw.signal = -code
         else:
             raw.exit_code = code
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-    except StudyError as exc:
-        raw.runner_error = str(exc)
-    except OSError as exc:
+    except Exception as exc:  # noqa: BLE001 - Section 12: a runner failure is runner_error
         raw.runner_error = f"{type(exc).__name__}: {exc}"
+        if proc is not None and proc.poll() is None:
+            _kill_group(proc, clock)
     finally:
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
         if agy is not None and lock_fd is not None:
             agy._release_auth_lock(lock_fd)
-        raw.elapsed_ms = int((clock.monotonic() - started_mono) * 1000)
+        raw.monotonic["ended"] = clock.monotonic()
+        raw.elapsed_ms = int((raw.monotonic["ended"] - started_mono) * 1000)
         try:
             raw.stdout = stdout_path.read_bytes() if stdout_path.exists() else b""
             raw.stderr = stderr_path.read_bytes() if stderr_path.exists() else b""
@@ -652,6 +794,12 @@ def run_process(lane: Lane, message: str, call_dir: Path, call_id: str, *, clock
             raw.capture_error = str(exc)
         if sandbox is not None:
             raw.sandbox_listing = sandbox.listing()
+            try:
+                skipped = _preserve_sandbox(sandbox, call_dir / "sandbox")
+                if skipped:
+                    raw.sandbox_listing += [f"skipped:{name}" for name in skipped]
+            except OSError as exc:
+                raw.capture_error = raw.capture_error or f"sandbox preservation failed: {exc}"
             sandbox.remove()
     return raw
 
@@ -662,22 +810,74 @@ def _json(value: Any) -> str:
     return J(value) + "\n"
 
 
-def process_alive(pgid: int, executable: str) -> bool:
-    """Whether the owned process group still runs the recorded executable."""
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
+def _ps(*args: str) -> str:
+    proc = subprocess.run(["ps", *args], capture_output=True, text=True, check=False,
+                          env={"PATH": "/bin:/usr/bin", "LC_ALL": "C"})
+    return proc.stdout
+
+
+def process_start_time(pid: int) -> str | None:
+    """The kernel's start time of ``pid`` (``ps -o lstart``), or None if it is gone."""
+    out = _ps("-o", "lstart=", "-p", str(pid)).strip()
+    return out or None
+
+
+def group_members(pgid: int) -> list[int]:
+    """Live (non-zombie) processes whose process group is ``pgid``."""
+    members = []
+    for line in _ps("-A", "-o", "pid=,pgid=,stat=").splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[1] == str(pgid) and not parts[2].startswith("Z"):
+            members.append(int(parts[0]))
+    return members
+
+
+def spawn_record(pid: int, executable: str) -> dict[str, Any]:
+    """What ``recover_interrupted`` needs to confirm an owned group: its ID and the
+    leader's start time (a reused ID has a different leader start time)."""
+    return {"pid": pid, "pgid": pid, "executable": executable, "leader_start": process_start_time(pid)}
+
+
+def owned_group_alive(info: Mapping[str, Any]) -> bool:
+    """Whether the owned process group recorded in ``info`` still has a live member.
+
+    The group was created by ``start_new_session``; its ID cannot be reused while
+    any member lives. If the leader is present, its start time must match the
+    recorded one (otherwise the ID now names another group and ours has exited).
+    A leader that exited while children remain leaves the group alive.
+    """
+    pgid = int(info["pgid"])
+    members = group_members(pgid)
+    if not members:
         return False
-    except PermissionError:
-        return False
-    proc = subprocess.run(["ps", "-o", "command=", "-p", str(pgid)], capture_output=True, text=True,
-                          check=False)
-    return proc.stdout.strip().startswith(executable)
+    if pgid in members and info.get("leader_start"):
+        started = process_start_time(pgid)
+        if started is not None and started != info["leader_start"]:
+            return False
+    return True
+
+
+def process_alive(pgid: int, executable: str | None = None) -> bool:
+    """Compatibility wrapper: any live member of the group counts."""
+    return bool(group_members(pgid))
 
 
 def terminate_group(pgid: int) -> None:
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(pgid, sig)
-        except OSError:
+    """SIGTERM the owned group, allow the cleanup period, then SIGKILL what remains."""
+    import time
+
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        return
+    end = time.monotonic() + CLEANUP_SECONDS
+    while time.monotonic() < end and group_members(pgid):
+        time.sleep(0.05)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        return
+    for _ in range(100):
+        if not group_members(pgid):
             return
+        time.sleep(0.05)

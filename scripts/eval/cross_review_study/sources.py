@@ -110,15 +110,48 @@ def local_citations(text: str, *, fix_pr: int, candidate_prs: set[int]) -> set[i
 
 
 def defect_in_values(text: str | None) -> list[str]:
+    """The pinned parser's reading: the last standalone ``Defect-in:`` value."""
     if not text:
         return []
     value = detection_fields(text).get("defect-in")
     return [value] if value else []
 
 
+_DEFECT_IN_EXACT = re.compile(r"^Defect-in:[ \t]*(.*?)[ \t]*$")
+_DEFECT_IN_FOLDED = re.compile(r"^Defect-in:[ \t]*(.*?)[ \t]*$", re.IGNORECASE)
+
+
+def defect_in_readings(text: str | None) -> dict[str, list[str]]:
+    """Section 4.5 accepts "a ``Defect-in:`` value" without saying which lines carry one.
+
+    The literal readings are the pinned parser's last standalone field (outside
+    fenced code and block quotes, key case folded), every column-zero
+    ``Defect-in:`` line, and every such line with the key case folded. The
+    caller refuses when they cite different introductions.
+    """
+    if not text:
+        return {"last_standalone": [], "every_line": [], "every_line_folded": []}
+    lines = text_lines(text)
+    return {
+        "last_standalone": defect_in_values(text),
+        "every_line": [m.group(1) for m in map(_DEFECT_IN_EXACT.match, lines) if m and m.group(1)],
+        "every_line_folded": [m.group(1) for m in map(_DEFECT_IN_FOLDED.match, lines)
+                              if m and m.group(1)],
+    }
+
+
+_HEX_RUN_FOLDED = re.compile(r"[0-9A-Fa-f]+")
+
+
 def hex_prefixes(value: str) -> list[str]:
-    """Hex runs of 7 to 40 digits inside a Defect-in value."""
+    """Lowercase hex runs of 7 to 40 digits inside a Defect-in value."""
     return [run for run in _HEX_RUN.findall(value) if 7 <= len(run) <= 40]
+
+
+def hex_prefixes_folded(value: str) -> list[str]:
+    """Hex runs of 7 to 40 digits with ASCII case folded (the "hex digits" reading
+    that admits ``A-F``). The caller refuses when this reading cites differently."""
+    return [run.lower() for run in _HEX_RUN_FOLDED.findall(value) if 7 <= len(run) <= 40]
 
 
 # ---------------------------------------------------------------------------
@@ -149,24 +182,84 @@ def model_family(value: str) -> str | None:
     return None
 
 
-def last_model_line(body: str | None) -> str | None:
+_MODEL_LINE_EXACT = re.compile(r"^Model:(.*)$")
+_COAUTHOR_LINE_EXACT = re.compile(r"^Co-authored-by:(.*)$")
+_FENCE_LINE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_TRAILER_LINE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*:")
+
+#: Section 4.6 says "the introducing PR body's last standalone ``Model:`` line" without
+#: defining "standalone" or the key's case. The literal readings: a column-zero line
+#: anywhere, or only outside fenced code and block quotes (the pinned detection
+#: parser's sense of standalone); the key exactly ``Model:`` or with case folded.
+BODY_MODEL_READINGS = ("anywhere_folded", "anywhere_exact", "outside_code_folded",
+                       "outside_code_exact")
+#: "corresponding declared model trailers in the landing ... commits": every
+#: column-zero line of the landing body, or only the final trailer paragraph.
+TRAILER_READINGS = ("body_lines", "trailer_block")
+
+
+def standalone_lines(text: str) -> list[str]:
+    """Lines outside fenced code and block quotes, as the pinned detection parser reads them."""
+    out = []
+    fence = ""
+    for line in text_lines(text):
+        run = _FENCE_LINE.match(line)
+        if run:
+            marker = run.group(1)
+            if not fence:
+                if not (marker[0] == "`" and "`" in run.group(2)):
+                    fence = marker
+                continue
+            if marker[0] == fence[0] and len(marker) >= len(fence) and not run.group(2).strip():
+                fence = ""
+            continue
+        if fence or line.lstrip().startswith(">"):
+            continue
+        out.append(line)
+    return out
+
+
+def trailer_block(message_body_text: str) -> list[str]:
+    """The final paragraph when every line is a ``Token: value`` trailer or a continuation."""
+    lines = text_lines(message_body_text)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    block: list[str] = []
+    for line in reversed(lines):
+        if not line.strip():
+            break
+        block.append(line)
+    block.reverse()
+    if not block or not all(_TRAILER_LINE.match(l) or l[:1] in (" ", "\t") for l in block):
+        return []
+    return block
+
+
+def last_model_line(body: str | None, reading: str = "anywhere_folded") -> str | None:
     if not body:
         return None
+    pattern = _MODEL_LINE if reading.endswith("_folded") else _MODEL_LINE_EXACT
+    lines = standalone_lines(body) if reading.startswith("outside_code") else text_lines(body)
     last = None
-    for line in text_lines(body):
-        match = _MODEL_LINE.match(line)
+    for line in lines:
+        match = pattern.match(line)
         if match:
             last = match.group(1).strip()
     return last
 
 
-def model_lines(message: str) -> list[str]:
-    return [m.group(1).strip() for line in text_lines(message_body(message))
+def _trailer_source(message: str, reading: str) -> list[str]:
+    body = message_body(message)
+    return trailer_block(body) if reading == "trailer_block" else text_lines(body)
+
+
+def model_lines(message: str, reading: str = "body_lines") -> list[str]:
+    return [m.group(1).strip() for line in _trailer_source(message, reading)
             for m in [_MODEL_LINE.match(line)] if m]
 
 
-def coauthor_lines(message: str) -> list[str]:
-    return [m.group(1).strip() for line in text_lines(message_body(message))
+def coauthor_lines(message: str, reading: str = "body_lines") -> list[str]:
+    return [m.group(1).strip() for line in _trailer_source(message, reading)
             for m in [_COAUTHOR_LINE.match(line)] if m]
 
 
@@ -208,18 +301,42 @@ def coauthor_families(values: Sequence[str]) -> tuple[set[str], set[str]]:
 
 def author_stratum(*, archived_body: str | None, subject: str, landing_message: str,
                    archive_trailers: Sequence[str], head_branch: str | None) -> Attribution:
-    """Section 4.6, refusing where two literal readings diverge.
+    """Section 4.6, refusing where the literal readings of the text diverge.
 
-    Declarations are the archived PR body's last standalone ``Model:`` line,
-    the landing subject's ``[model:...]`` tags, every column-zero ``Model:``
-    line of the landing body (the repository's squash body carries the PR's
-    ``Model:`` signature as a paragraph above the co-author trailers, see
-    docs/operations/github-workflow-conventions.md), and archived PR commit
-    ``Model:`` trailers.
+    The undefined terms ("standalone" ``Model:`` line, the ``Model:`` key's
+    case, "declared model trailers" and "model-naming ``Co-authored-by:``
+    trailers" of the landing) each have more than one literal reading (see
+    ``BODY_MODEL_READINGS`` and ``TRAILER_READINGS``). Every combination is
+    evaluated; when they give different strata or reasons the runner refuses.
+    The recorded basis is that of the first reading.
     """
+    results: list[tuple[tuple[str, str, str], Attribution]] = []
+    for body_reading in BODY_MODEL_READINGS:
+        for trailer_reading in TRAILER_READINGS:
+            for coauthor_reading in TRAILER_READINGS:
+                readings = (body_reading, trailer_reading, coauthor_reading)
+                results.append((readings, _author_stratum(
+                    archived_body=archived_body, subject=subject, landing_message=landing_message,
+                    archive_trailers=archive_trailers, head_branch=head_branch,
+                    body_reading=body_reading, trailer_reading=trailer_reading,
+                    coauthor_reading=coauthor_reading)))
+    outcomes = {(a.family, a.reason) for _, a in results}
+    if len(outcomes) > 1:
+        detail = "; ".join(f"{'/'.join(r)} -> {a.family or 'excluded'}:{a.reason}" for r, a in results)
+        raise SpecGap("Section 4.6, Author stratum: standalone Model: line and declared trailers",
+                      "the readings of 'last standalone Model: line' (anywhere or outside fenced "
+                      "code and quotes; key exact or case folded) and of the landing's declared and "
+                      "Co-authored-by trailers (any body line or the final trailer block) give "
+                      f"different strata: {detail}")
+    return results[0][1]
+
+
+def _author_stratum(*, archived_body: str | None, subject: str, landing_message: str,
+                    archive_trailers: Sequence[str], head_branch: str | None, body_reading: str,
+                    trailer_reading: str, coauthor_reading: str) -> Attribution:
     basis: list[str] = []
     declared: list[str] = []
-    pr_model = last_model_line(archived_body)
+    pr_model = last_model_line(archived_body, body_reading)
     if pr_model is not None:
         declared.append(pr_model)
         basis.append(f"pr_body_model:{pr_model}")
@@ -232,7 +349,7 @@ def author_stratum(*, archived_body: str | None, subject: str, landing_message: 
                          if t.lower().startswith("co-authored-by:")]
     for value in archive_models:
         basis.append(f"archive_trailer_model:{value}")
-    landing_models = model_lines(landing_message)
+    landing_models = model_lines(landing_message, trailer_reading)
     for value in landing_models:
         basis.append(f"landing_model:{value}")
     families, unmappable = _declaration_family_set(declared + landing_models + archive_models)
@@ -264,7 +381,7 @@ def author_stratum(*, archived_body: str | None, subject: str, landing_message: 
         else:
             basis.append(f"branch:{branch_family}")
 
-    coauthors = coauthor_lines(landing_message) + archive_coauthors
+    coauthors = coauthor_lines(landing_message, coauthor_reading) + archive_coauthors
     by_id, by_word = coauthor_families(coauthors)
     if by_word - {family} - by_id:
         raise SpecGap("Section 4.6, Author stratum: model-naming Co-authored-by trailers",
@@ -334,23 +451,39 @@ def map_detector_value(value: str) -> tuple[str, str]:
     return strip_family, "model_identifier"
 
 
-def detector_family(*, fix_pr_body: str | None, landed_message: str) -> tuple[str, str]:
-    present: list[tuple[str, str, str, str]] = []
+def detector_record(*, fix_pr_body: str | None, landed_message: str) -> dict:
+    """The historical detector with its private evidence (Section 4, "Historical detector").
+
+    Returns ``family``, the public ``basis`` and the private ``fields`` (source,
+    extracted ``Detected-by`` value, mapped family and reason) and
+    ``detection_record`` (each source's ``Detection-record`` value, preserved as
+    source metadata only and never mapped to a family).
+    """
+    fields: list[dict] = []
+    records: list[dict] = []
     for source, text in (("fix_pr_body", fix_pr_body), ("landed_message", landed_message)):
         if text is None:
             continue
-        value = detection_fields(text).get("detected-by")
+        parsed = detection_fields(text)
+        if parsed.get("detection-record") is not None:
+            records.append({"source": source, "value": parsed["detection-record"]})
+        value = parsed.get("detected-by")
         if value is None:
             continue
         family, reason = map_detector_value(value)
-        present.append((source, value, family, reason))
-    if not present:
-        return "unknown", "no_detected_by_field"
-    families = {item[2] for item in present}
-    basis = ";".join(f"{s}:{r}" for s, _, _, r in present)
-    if len(families) == 1 and "unknown" not in families:
-        return families.pop(), basis
-    return "unknown", basis
+        fields.append({"source": source, "detected_by": value, "family": family, "reason": reason})
+    if not fields:
+        return {"family": "unknown", "basis": "no_detected_by_field", "fields": [],
+                "detection_record": records}
+    families = {item["family"] for item in fields}
+    basis = ";".join(f"{f['source']}:{f['reason']}" for f in fields)
+    family = families.pop() if len(families) == 1 and "unknown" not in families else "unknown"
+    return {"family": family, "basis": basis, "fields": fields, "detection_record": records}
+
+
+def detector_family(*, fix_pr_body: str | None, landed_message: str) -> tuple[str, str]:
+    record = detector_record(fix_pr_body=fix_pr_body, landed_message=landed_message)
+    return record["family"], record["basis"]
 
 
 # ---------------------------------------------------------------------------
@@ -375,29 +508,94 @@ def _term_in(text: str) -> bool:
     return exact
 
 
+_LIST_ITEM = re.compile(r"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t]|$)")
+_THEMATIC_BREAK = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
+
+
+def _setext_content(line: str) -> bool:
+    """A line that can be the content of a setext heading: nonblank paragraph text."""
+    return (bool(line.strip()) and not _ATX.match(line) and not _FENCE.match(line)
+            and not re.match(r"^ {0,3}>", line) and not _LIST_ITEM.match(line)
+            and not _THEMATIC_BREAK.match(line)
+            and not line.startswith("    ") and not line.startswith("\t"))
+
+
+def _headings(lines: Sequence[str]) -> dict[int, tuple[int, str, int, bool]]:
+    """Heading start index -> (level, text, last line index, multi-line content).
+
+    ATX headings and setext headings (Markdown headings both), outside fenced
+    code. A setext heading's content is the paragraph above its ``=`` (level 1)
+    or ``-`` (level 2) underline; ``multi`` marks content of more than one line.
+    """
+    found: dict[int, tuple[int, str, int, bool]] = {}
+    fence = ""
+    in_fence = []
+    for line in lines:
+        run = _FENCE.match(line)
+        in_fence.append(bool(fence) or bool(run))
+        if run:
+            marker = run.group(1)
+            if not fence:
+                if not (marker[0] == "`" and "`" in run.group(2)):
+                    fence = marker
+            elif marker[0] == fence[0] and len(marker) >= len(fence) and not run.group(2).strip():
+                fence = ""
+    consumed: set[int] = set()
+    for index, line in enumerate(lines):
+        if in_fence[index] or index in consumed:
+            continue
+        atx = _ATX.match(line)
+        if atx:
+            found[index] = (len(atx.group(1)), atx.group(2) or "", index, False)
+            continue
+        underline = index + 1
+        if (_setext_content(line) and underline < len(lines) and not in_fence[underline]
+                and _SETEXT.match(lines[underline])):
+            start = index
+            while (start > 0 and not in_fence[start - 1] and start - 1 not in consumed
+                   and _setext_content(lines[start - 1]) and (start - 1) not in found):
+                start -= 1
+            level = 1 if lines[underline].strip().startswith("=") else 2
+            text = " ".join(l.strip() for l in lines[start:underline])
+            for k in list(found):
+                if start <= k < underline:
+                    del found[k]
+            found[start] = (level, text, underline, start != index)
+            consumed.add(underline)
+    return found
+
+
 def clean_description(text: str) -> list[str]:
+    return [line for _, line in clean_description_indexed(text)]
+
+
+def clean_description_indexed(text: str) -> list[tuple[int, str]]:
+    """Section 5 cleaning; each kept line with its 1-based line number in ``text``."""
     if "\r" in text:
         raise SpecGap("Section 5 / Section 12 DESCRIPTION", "the fix description contains CR; "
                       "line splitting of CR text is unspecified")
     lines = text_lines(text)
-    out: list[str] = []
+    headings = _headings(lines)
+    out: list[tuple[int, str]] = []
     skip_level: int | None = None
     fence = ""
     for index, line in enumerate(lines):
-        run = _FENCE.match(line)
-        heading = None if fence else _ATX.match(line)
-        if heading:
-            level = len(heading.group(1))
-            if skip_level is not None and level <= skip_level:
-                skip_level = None
-            if skip_level is None and _term_in(heading.group(2) or ""):
-                skip_level = level
-                continue
-        elif not fence and index + 1 < len(lines) and line.strip() and _SETEXT.match(lines[index + 1]) \
-                and not _FENCE.match(line):
-            if _term_in(line):
+        heading = headings.get(index)
+        if heading is not None:
+            level, heading_text, last, multi = heading
+            ends_skip = skip_level is not None and level <= skip_level
+            starts_skip = (skip_level is None or ends_skip) and _term_in(heading_text)
+            if multi and (ends_skip or starts_skip):
                 raise SpecGap("Section 5, Dossier: setext headings",
-                              f"line {line!r} may be a setext heading containing a stripping term")
+                              f"lines {index + 1}-{last + 1} form a setext heading whose content "
+                              "spans several lines; which lines a multi-line heading covers "
+                              "under 'Markdown headings' is not registered")
+            if ends_skip:
+                skip_level = None
+            if starts_skip:
+                skip_level = level
+        run = _FENCE.match(line)
+        in_fence = bool(fence) or bool(run)
         if run:
             marker = run.group(1)
             if not fence:
@@ -414,8 +612,12 @@ def clean_description(text: str) -> list[str]:
                           f"line {line!r} is an indented block quote; the text strips lines "
                           "beginning '>' and does not cover indentation")
         if line.lower().startswith(TRAILER_PREFIXES):
+            if in_fence:
+                raise SpecGap("Section 5, Dossier: standalone trailer lines",
+                              f"line {line!r} begins with an omitted trailer key inside fenced "
+                              "code; the text does not say whether a fenced line is 'standalone'")
             continue
-        out.append(line)
+        out.append((index + 1, line))
     return out
 
 
@@ -426,6 +628,22 @@ class Description:
     source: str  # "archived_pr" or "landed_description"
     lines: list[str]
     has_primary_evidence: bool
+    #: Per D line: (source field, 1-based line number in that field). Private join.
+    locators: list[tuple[str, int]] = field(default_factory=list)
+
+
+def _describe(title: str, body: str, source: str) -> Description:
+    names = (("archived_title", "archived_body") if source == "archived_pr"
+             else ("landed_subject", "landed_body"))
+    title_lines = clean_description_indexed(title)
+    body_lines = clean_description_indexed(body)
+    return Description(title, body, source, [l for _, l in title_lines + body_lines],
+                       any(line.strip() for _, line in body_lines),
+                       [(names[0], n) for n, _ in title_lines] + [(names[1], n) for n, _ in body_lines])
+
+
+def _blank(value: str) -> bool:
+    return value.strip(" \t\n\x0b\x0c\r") == ""
 
 
 def fix_description(*, archive_title: str | None, archive_body: str | None, has_row: bool,
@@ -434,16 +652,23 @@ def fix_description(*, archive_title: str | None, archive_body: str | None, has_
         raise SpecGap("Section 4.2, Primary metadata",
                       "the archived PR row has exactly one of title and body; the text does not "
                       "say whether the fallback to the landed description applies per field")
-    if has_row and archive_title is not None:
-        title, body, source = archive_title, archive_body or "", "archived_pr"
-    else:
-        title = landed_message.split("\n", 1)[0]
-        body = message_body(landed_message)
-        source = "landed_description"
-    title_lines = clean_description(title)
-    body_lines = clean_description(body)
-    return Description(title, body, source, title_lines + body_lines,
-                       any(line.strip() for line in body_lines))
+
+    def landed_description() -> Description:
+        return _describe(landed_message.split("\n", 1)[0], message_body(landed_message),
+                         "landed_description")
+
+    if not (has_row and archive_title is not None):
+        return landed_description()
+    archived = _describe(archive_title, archive_body or "", "archived_pr")
+    if not (_blank(archive_title) or _blank(archive_body or "")):
+        return archived
+    landed = landed_description()
+    if (archived.has_primary_evidence, archived.lines) != (landed.has_primary_evidence, landed.lines):
+        raise SpecGap("Section 4.2, Primary metadata: empty archived field",
+                      "the archived PR title or body is an empty or blank string; the text says "
+                      "to use them 'when present' without saying whether an empty string is "
+                      "present, and the archived and landed descriptions differ here")
+    return archived
 
 
 def identifiers(lines: Iterable[bytes]) -> set[bytes]:

@@ -14,12 +14,15 @@ from scripts.eval.cross_review_study import analysis as an
 from scripts.eval.cross_review_study.core import (
     FAMILIES,
     PROTOCOL_RELPATH,
+    ROUTING_WINDOW,
     SIZE_BUCKETS,
     SpecGap,
     StudyError,
+    utc_text,
 )
 
 ROUTING_HOSTS = ("claude:host-adapter", "codex:host-adapter", "antigravity:host-adapter")
+ROUTING_WINDOW_TEXT = tuple(utc_text(moment) for moment in ROUTING_WINDOW)
 _CONFOUNDS_START = "A reviewer who submits more findings"
 _CONFOUNDS_END = "Attrition is the first numerical result."
 
@@ -49,6 +52,8 @@ def matrices(data: an.Data) -> list[dict[str, Any]]:
                 values = [an.p_value(data, a.artifact_id, reviewer, value) for a in arts]
                 cell = an.summary(values)
                 cells.append({"author": author, "reviewer": reviewer, **cell,
+                              **scalar(f"matrix:{name}", f"p:{author}->{reviewer}", "artifact", values,
+                                       "no artifact of this author family"),
                               "available": bool(values)})
         out.append({"matrix": name, "unit": "artifact", "cells": cells})
     perf = []
@@ -58,9 +63,22 @@ def matrices(data: an.Data) -> list[dict[str, Any]]:
                     if (a.author == reviewer) == (status == "same")]
             values = [an.p_value(data, a.artifact_id, reviewer, an.y_primary) for a in arts]
             perf.append({"reviewer": reviewer, "authorship": status, **an.summary(values),
+                         **scalar("matrix:reviewer_same_vs_foreign", f"p:{reviewer}:{status}", "artifact",
+                                  values, f"no {status}-authored artifact"),
                          "available": bool(values)})
     out.append({"matrix": "reviewer_same_vs_foreign", "unit": "artifact", "cells": perf})
     return out
+
+
+def scalar(slice_name: str, measure: str, unit: str, values: Sequence[float],
+           empty_reason: str) -> dict[str, Any]:
+    """Section 12: "Each scalar estimate identifies slice,measure,unit,n,median,estimate,
+    lower,upper,interval_kind with null for an undefined quantity and a reason."
+    Section 8: "Every reported mean includes its unit count and median"."""
+    stats = an.summary(values)
+    return {"slice": slice_name, "measure": measure, "unit": unit, "n": stats["n"],
+            "median": stats["median"], "estimate": stats["mean"], "lower": None, "upper": None,
+            "interval_kind": "none", "reason": None if values else empty_reason}
 
 
 def opportunity_counts(data: an.Data) -> list[dict[str, Any]]:
@@ -69,10 +87,14 @@ def opportunity_counts(data: an.Data) -> list[dict[str, Any]]:
         reviews = [r for r in data.all_reviews() if r.family == family]
         valid = [r for r in reviews if r.valid]
         slots = sum(len(r.slots) for r in valid)
-        rows.append({"reviewer": family, "scheduled": len(reviews), "valid": len(valid),
-                     "occupied_slots": slots,
-                     "findings_per_scheduled": slots / len(reviews) if reviews else None,
-                     "findings_per_valid": slots / len(valid) if valid else None})
+        rows.append({
+            "reviewer": family, "scheduled": len(reviews), "valid": len(valid), "occupied_slots": slots,
+            "estimates": [
+                scalar("opportunity", f"findings_per_scheduled_review:{family}", "review",
+                       [float(len(r.slots)) if r.valid else 0.0 for r in reviews], "no scheduled review"),
+                scalar("opportunity", f"findings_per_valid_review:{family}", "review",
+                       [float(len(r.slots)) for r in valid], "no valid review"),
+            ]})
     return rows
 
 
@@ -101,21 +123,67 @@ def false_claims(data: an.Data) -> list[dict[str, Any]]:
                        and (arts[r.artifact_id].author == family) == (status == "same")]
             slots = [s for r in reviews if r.valid for s in r.slots]
             confirmed = sum(1 for s in slots if s.combined == "false_positive")
-            resolved = sum(1 for s in slots if s.combined in RESOLVED)
-            unresolved = len(slots) - resolved
+            resolved = [s for s in slots if s.combined in RESOLVED]
+            unresolved = len(slots) - len(resolved)
             new = sum(1 for s in slots if s.combined == "new")
             submitted = len(slots)
+            level = f"{family}:{status}"
+            bounds = {"slice": "false_positives", "measure": f"submitted_false_fraction_bounds:{level}",
+                      "unit": "slot", "n": submitted, "median": None, "estimate": None,
+                      "lower": confirmed / submitted if submitted else None,
+                      "upper": (confirmed + unresolved) / submitted if submitted else None,
+                      "interval_kind": "bound",
+                      "reason": "bounds, not a mean" if submitted else "no submitted slot"}
             rows.append({
                 "reviewer": family, "authorship": status, "assignments": len(reviews),
-                "submitted_slots": submitted, "resolved_slots": resolved,
-                "unresolved_slots": unresolved, "confirmed_false": confirmed,
-                "supported_new": new,
-                "per_assignment": confirmed / len(reviews) if reviews else None,
-                "per_submitted_slot": confirmed / submitted if submitted else None,
-                "per_resolved_slot": confirmed / resolved if resolved else None,
-                "submitted_bound_low": confirmed / submitted if submitted else None,
-                "submitted_bound_high": (confirmed + unresolved) / submitted if submitted else None,
-            })
+                "submitted_slots": submitted, "resolved_slots": len(resolved),
+                "unresolved_slots": unresolved, "confirmed_false": confirmed, "supported_new": new,
+                "estimates": [
+                    scalar("false_positives", f"confirmed_false_per_assignment:{level}", "review",
+                           [float(sum(1 for s in r.slots if s.combined == "false_positive")) if r.valid
+                            else 0.0 for r in reviews], "no assignment"),
+                    scalar("false_positives", f"confirmed_false_per_submitted_slot:{level}", "slot",
+                           [1.0 if s.combined == "false_positive" else 0.0 for s in slots],
+                           "no submitted slot"),
+                    scalar("false_positives", f"confirmed_false_per_resolved_slot:{level}", "slot",
+                           [1.0 if s.combined == "false_positive" else 0.0 for s in resolved],
+                           "no resolved slot"),
+                    bounds,
+                ]})
+    return rows
+
+
+def zero_causes(data: an.Data) -> list[dict[str, Any]]:
+    """Section 8: "A valid empty review, missing review, missing judge, and disputed match
+    can all yield 0. Report them separately." A zero-valued review can show more than
+    one cause, so the counts are flags, not a partition."""
+    rows = []
+    for family in FAMILIES:
+        zeros = [r for r in data.all_reviews() if r.family == family and an.y_primary(r) == 0.0]
+        counts = {"valid_empty": 0, "missing_review": 0, "missing_judge": 0, "disputed_match": 0,
+                  "withheld": 0, "unsupported": 0, "agreed_non_key": 0, "split_non_key": 0}
+        for review in zeros:
+            flags = set()
+            if not review.valid:
+                flags.add("missing_review")
+            elif not review.slots:
+                flags.add("valid_empty")
+            for slot in review.slots:
+                if slot.combined == "missing":
+                    flags.add("missing_judge")
+                elif slot.combined == "split":
+                    labels = {slot.google["label"], slot.openai["label"]}
+                    flags.add("disputed_match" if "key" in labels else "split_non_key")
+                elif slot.combined == "unclear_blinding":
+                    flags.add("withheld")
+                elif slot.combined == "unsupported":
+                    flags.add("unsupported")
+                else:
+                    flags.add("agreed_non_key")
+            for flag in flags:
+                counts[flag] += 1
+        rows.append({"reviewer": family, "zero_reviews": len(zeros), "causes": counts,
+                     "note": "causes are flags; a review can show several"})
     return rows
 
 
@@ -137,8 +205,14 @@ def repeat_pairs(data: an.Data) -> list[dict[str, Any]]:
             discordant = [1.0 if p["y1"] != p["y2"] else 0.0 for p in pairs]
             variance = [(p["y1"] - p["y2"]) ** 2 / 2 for p in pairs]
             summary.append({"reviewer": family, "scope": scope, "pairs": len(pairs),
-                            "discordant_fraction": an.summary(discordant),
-                            "within_pair_variance": an.summary(variance)})
+                            "discordant_fraction": {
+                                **an.summary(discordant),
+                                **scalar("repeat_variation", f"discordant_fraction:{family}:{scope}",
+                                         "artifact_reviewer_pair", discordant, "no pair")},
+                            "within_pair_variance": {
+                                **an.summary(variance),
+                                **scalar("repeat_variation", f"within_pair_variance:{family}:{scope}",
+                                         "artifact_reviewer_pair", variance, "no pair")}})
     return rows + [{"summary": s} for s in summary]
 
 
@@ -175,11 +249,14 @@ def recall_rows(data: an.Data) -> tuple[list[an.Estimate], list[dict[str, Any]]]
     notes = [{"recognition_absent": absent,
               "recognition_flagged_artifacts": len(data.cohort.artifacts) - len(clean)}]
     for x, y in combinations(FAMILIES, 2):
-        arts = [a for a in data.cohort.artifacts
-                if a.detector_family not in ("unknown", x, y) and a.author in (x, y)]
+        # Shown: every artifact whose frozen detector family is known and is neither
+        # reviewer's family (as retention row 9 admits). The reciprocal comparison uses the
+        # two corresponding author strata within that set.
+        eligible = [a for a in data.cohort.artifacts if a.detector_family not in ("unknown", x, y)]
+        arts = [a for a in eligible if a.author in (x, y)]
         shown = [{"artifact_id": a.artifact_id, "author": a.author,
                   x: an.p_value(data, a.artifact_id, x, an.y_primary),
-                  y: an.p_value(data, a.artifact_id, y, an.y_primary)} for a in arts]
+                  y: an.p_value(data, a.artifact_id, y, an.y_primary)} for a in eligible]
         missing = [f for f in (x, y) if not any(a.author == f for a in arts)]
 
         def diff(art: an.Artifact, x=x, y=y) -> float:
@@ -203,18 +280,80 @@ def size_table(data: an.Data) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-def routing_missing() -> list[dict[str, Any]]:
-    return [{"requested_host": host, "status": "unavailable", "numerators": None,
-             "denominators": None, "reason": "historical routing export unavailable"}
+ROUTING_FILES = ("requests.jsonl", "receipts.jsonl", "durable.jsonl", "decisions.jsonl")
+ROUTING_SOURCES = ("request", "receipt", "durable", "decision")
+#: Section 9: requested versus served host, declared versus backend-reported model and
+#: family, requester attribution, terminal state, decision text and rationale.
+ROUTING_PROPERTIES = ("served_host", "model", "family", "requester_attribution", "terminal_state",
+                      "decision_text", "rationale")
+ROUTING_INVENTORY_KEYS = {"export_utc", "coverage", "sources", "files", "unavailable"}
+
+
+def validate_routing_inventory(doc: Any, routing_dir: Path, *, where: str | None = None) -> dict[str, Any]:
+    """Section 9: "Record original read-only source locators, export time, coverage, and
+    digests before enrollment. Mark unavailable inputs explicitly."
+
+    ``doc`` is null (no export: every input unavailable) or an object with
+    ``export_utc``, ``coverage`` ``{from, to}``, ``sources`` (original locator per
+    available input), ``files`` (a nested inventory of the available inputs, each at
+    its registered name under ``P/routing``) and ``unavailable`` (the other names).
+    """
+    from scripts.eval.cross_review_study.core import parse_utc, verify_inventory
+
+    window = [ROUTING_WINDOW_TEXT[0], ROUTING_WINDOW_TEXT[1]]
+    if doc is None:
+        return {"status": "unavailable", "export_utc": None, "coverage": None, "sources": {},
+                "files": {}, "unavailable": list(ROUTING_FILES), "window": window}
+
+    def bad(message: str) -> StudyError:
+        return StudyError(f"routing_inventory: {message}", path=where)
+
+    if not isinstance(doc, dict) or set(doc) != ROUTING_INVENTORY_KEYS:
+        raise bad(f"fields must be exactly {sorted(ROUTING_INVENTORY_KEYS)}")
+    try:
+        parse_utc(doc["export_utc"], where="routing_inventory.export_utc")
+        coverage = doc["coverage"]
+        if not isinstance(coverage, dict) or set(coverage) != {"from", "to"}:
+            raise bad("coverage must be {from, to}")
+        parse_utc(coverage["from"], where="routing_inventory.coverage.from")
+        parse_utc(coverage["to"], where="routing_inventory.coverage.to")
+    except StudyError as exc:
+        if exc.path is None:
+            raise bad(str(exc)) from exc
+        raise
+    files, unavailable, sources = doc["files"], doc["unavailable"], doc["sources"]
+    if not isinstance(files, dict) or not isinstance(unavailable, list) or not isinstance(sources, dict):
+        raise bad("files and sources must be objects and unavailable an array")
+    if sorted([*files, *unavailable]) != sorted(ROUTING_FILES) or len(set(unavailable)) != len(unavailable):
+        raise bad(f"files and unavailable must partition {list(ROUTING_FILES)}")
+    if set(sources) != set(files) or not all(isinstance(v, str) and v.strip() for v in sources.values()):
+        raise bad("sources must give an original locator for every available input")
+    for name, entry in files.items():
+        if not isinstance(entry, dict) or set(entry) != {"path", "bytes", "sha256"} or entry["path"] != name:
+            raise bad(f"files.{name} must be {{path, bytes, sha256}} with path {name!r}")
+    verify_inventory(routing_dir, files)
+    return {"status": "available" if files else "unavailable", **doc, "window": window}
+
+
+def routing_missing(frozen: Mapping[str, Any] | None, reason: str) -> list[dict[str, Any]]:
+    """The registered missing-coverage result: no selected IDs, every property ``missing``
+    for lack of evidence, and unavailable denominators ("Without an independent roster,
+    request coverage and fidelity denominators are unavailable")."""
+    available = sorted((frozen or {}).get("files", {}))
+    return [{"requested_host": host, "selected_id": None,
+             "properties": {name: "missing" for name in ROUTING_PROPERTIES},
+             "source_presence": {source: False for source in ROUTING_SOURCES},
+             "coverage": "unavailable", "numerators": None, "denominators": None,
+             "frozen_inputs": available, "reason": reason}
             for host in ROUTING_HOSTS]
 
 
 def routing_from_export(directory: Path, frozen: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     from scripts.eval.cross_review_study.core import verify_inventory
 
-    if not frozen:
+    if not frozen or not frozen.get("files"):
         raise StudyError("no frozen routing inventory to verify the export against", path=directory)
-    verify_inventory(directory, frozen)
+    verify_inventory(directory, frozen["files"])
     raise SpecGap("Section 9, routing properties",
                   "the export's fields object has no registered names for requested host, served "
                   "host, model declaration and report, requester binding, terminal state, decision "
@@ -238,9 +377,11 @@ def attrition(receipts: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
 def compute_result(data: an.Data, receipts: list[dict[str, Any]], frozen_order: Sequence[str],
                    *, routing: list[dict[str, Any]], usage: dict[str, Any],
-                   deviations: list[str]) -> dict[str, Any]:
+                   deviations: list[str], breaches: Sequence[Mapping[str, Any]] = (),
+                   stops: Mapping[str, Any] | None = None,
+                   limitations: Sequence[str] = ()) -> dict[str, Any]:
     receipts = an.reclassify_timeouts([dict(r) for r in receipts], frozen_order)
-    validity = an.validity(receipts, data.cohort.m)
+    validity = an.validity(receipts, data.cohort.m, breaches)
     retention = an.retention_slices(data)
     starved = an.evidence_starved(retention)
     arts = data.cohort.artifacts
@@ -274,8 +415,10 @@ def compute_result(data: an.Data, receipts: list[dict[str, Any]], frozen_order: 
         "judge_agreement": judge_agreement(data),
         "sensitivity": [lower.row(), upper.row(), {"opportunity": opportunity_counts(data)},
                         {"severity_hits": severity_hits(data)}, {"recall": recall_notes},
-                        {"size": size_table(data)}, {"validity": validity}],
+                        {"size": size_table(data)}, {"validity": validity},
+                        {"zero_causes": zero_causes(data)}, {"stopping": stops}],
         "routing": routing, "usage": usage, "deviations": deviations,
+        "limitations": list(limitations),
     }
 
 
@@ -300,6 +443,20 @@ def _fmt(value: Any) -> str:
     return str(value)
 
 
+def _scalar_line(row: Mapping[str, Any]) -> str:
+    return (f"| {row['slice']} | {row['measure']} | {row['unit']} | {row['n']} | {_fmt(row['median'])} | "
+            f"{_fmt(row['estimate'])} | {_fmt(row['lower'])} | {_fmt(row['upper'])} | "
+            f"{row['interval_kind']} | {row.get('reason') or ''} |")
+
+
+_SCALAR_HEADER = ["| Slice | Measure | Unit | n | Median | Estimate | Lower | Upper | Interval | Reason |",
+                  "|---|---|---|---:|---:|---:|---:|---:|---|---|"]
+
+
+def _sensitivity(result: Mapping[str, Any], name: str) -> Any:
+    return next((s[name] for s in result["sensitivity"] if isinstance(s, dict) and name in s), None)
+
+
 def render_markdown(result: Mapping[str, Any], confounds: str) -> str:
     lines: list[str] = []
     if result["evidence_starved"]:
@@ -311,7 +468,10 @@ def render_markdown(result: Mapping[str, Any], confounds: str) -> str:
     lines += ["**UNREVIEWED**", "", "# Cross-vendor review study v0: raw report", "",
               "Mechanical output of `scripts/eval/run_cross_review_study.py report`. Times are UTC. "
               "No verdict is stated here; a verdict needs the operator's sign-off.", "",
-              "## Confounds", "", confounds, "", "## Attrition", "",
+              "## Confounds", "", confounds, ""]
+    if result.get("limitations"):
+        lines += ["Recorded limitations:", ""] + [f"- {item}" for item in result["limitations"]] + [""]
+    lines += ["## Attrition", "",
               "| Role | Family | Status | Class | Count |", "|---|---|---|---|---:|"]
     for row in result["attrition"]:
         lines.append(f"| {row['role']} | {row['family']} | {row['status']} | {row['class']} | {row['count']} |")
@@ -323,7 +483,7 @@ def render_markdown(result: Mapping[str, Any], confounds: str) -> str:
         lines.append(f"| {row['slice']} | {row['level']} | {row['unit']} | {row['starting_population']} | "
                      f"{row['membership_exclusions']} | {row['admitted']} | {row['retained']} | "
                      f"{'yes' if row['starved'] else 'no'} | {reasons} |")
-    validity = next(s["validity"] for s in result["sensitivity"] if isinstance(s, dict) and "validity" in s)
+    validity = _sensitivity(result, "validity")
     lines += ["", "## Validity", "",
               f"Denominators: all {validity['denominators']['all']}, review {validity['denominators']['review']}, "
               f"judge {validity['denominators']['judge']}.",
@@ -331,21 +491,46 @@ def render_markdown(result: Mapping[str, Any], confounds: str) -> str:
               f"(review {validity['primary']['infrastructure_review_slots']}, judge "
               f"{validity['primary']['infrastructure_judge_slots']} on "
               f"{validity['primary']['judge_artifacts_affected']} artifacts).",
-              f"Integrity breaches: {len(validity['integrity_breaches'])}.",
+              f"Integrity breaches: {len(validity['integrity_breaches'])} "
+              f"(demonstrated by an analyst: {len(validity.get('demonstrated_breaches', []))}).",
               f"INVALID: {'yes' if result['invalid'] else 'no'}. With uncertain failures included: "
               f"{'invalid' if validity['with_uncertain']['rate_invalid'] else 'not invalid'}.", ""]
+    stops = _sensitivity(result, "stopping")
+    if stops:
+        closures = ", ".join(c["family"] + ":" + c["code"] for c in stops["closures"]) or "none"
+        lines += [f"Stopping replayed from the ledger: {stops['starts']} starts, "
+                  f"{stops['aborted']} aborted_after_invalid, {stops['deadline']} deadline charges, "
+                  f"closures {closures}.", ""]
+    zero = _sensitivity(result, "zero_causes") or []
+    if zero:
+        lines += ["Zero-valued primary indicators by cause (flags, not exclusive):", "",
+                  "| Reviewer | Zero reviews | Valid empty | Missing review | Missing judge | Disputed match | "
+                  "Withheld | Unsupported | Agreed non-key | Split non-key |",
+                  "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+        for row in zero:
+            c = row["causes"]
+            lines.append(f"| {row['reviewer']} | {row['zero_reviews']} | {c['valid_empty']} | "
+                         f"{c['missing_review']} | {c['missing_judge']} | {c['disputed_match']} | "
+                         f"{c['withheld']} | {c['unsupported']} | {c['agreed_non_key']} | {c['split_non_key']} |")
+        lines.append("")
     lines += ["## Estimates", ""]
     if result["invalid"]:
         lines += ["The cohort is INVALID. The mechanical scores below are invalid.", ""]
     lines += ["| Slice | Measure | n | Median | Estimate | Lower | Upper | Interval | Direction | Note |",
               "|---|---|---:|---:|---:|---:|---:|---|---|---|"]
-    for row in result["contrasts"] + [s for s in result["sensitivity"] if "measure" in s]:
+    estimates = result["contrasts"] + [s for s in result["sensitivity"] if "measure" in s]
+    for row in estimates:
         lines.append(f"| {row['slice']} | {row['measure']} | {row['n']} | {_fmt(row['median'])} | "
                      f"{_fmt(row['estimate'])} | {_fmt(row['lower'])} | {_fmt(row['upper'])} | "
                      f"{row['interval_kind']} | {row['direction'] or 'n/a'} | {row['reason'] or ''} |")
     lines += ["", "Per-artifact paired differences (primary):", ""]
     for row in result["artifact_values"]:
         lines.append(f"- {row['artifact_id']}: {_fmt(row['difference'])}")
+    for row in estimates[1:]:
+        if row["interval_kind"] == "not_reliable" and row.get("artifact_values"):
+            lines += ["", f"Realized artifact values, {row['slice']} {row['measure']} "
+                          "(bootstrap interval not reliable; logical range -1 to 1):", ""]
+            lines += [f"- {k}: {_fmt(v)}" for k, v in sorted(row["artifact_values"].items())]
     lines += ["", "## Author-by-reviewer matrices", ""]
     for matrix in result["matrices"]:
         lines.append(f"### {matrix['matrix']}")
@@ -355,9 +540,90 @@ def render_markdown(result: Mapping[str, Any], confounds: str) -> str:
             lines.append(f"- {label}: mean {_fmt(cell['mean'])}, n {cell['n']}, median {_fmt(cell['median'])}"
                          + ("" if cell["available"] else " (unavailable)"))
         lines.append("")
-    lines += ["## Routing", ""]
+    lines += ["## Opportunity", ""] + _SCALAR_HEADER
+    for row in _sensitivity(result, "opportunity") or []:
+        lines += [_scalar_line(e) for e in row["estimates"]]
+    lines += ["", "## False positives", "",
+              "| Reviewer | Authorship | Assignments | Submitted | Resolved | Unresolved | Confirmed false | "
+              "Supported new |", "|---|---|---:|---:|---:|---:|---:|---:|"]
+    for row in result["false_claims"]:
+        lines.append(f"| {row['reviewer']} | {row['authorship']} | {row['assignments']} | "
+                     f"{row['submitted_slots']} | {row['resolved_slots']} | {row['unresolved_slots']} | "
+                     f"{row['confirmed_false']} | {row['supported_new']} |")
+    lines += [""] + _SCALAR_HEADER
+    for row in result["false_claims"]:
+        lines += [_scalar_line(e) for e in row["estimates"]]
+    lines += ["", "## Repeat variation", "",
+              "| Artifact | Reviewer | Y1 | Y2 | Findings 1 | Findings 2 | Fully observed |",
+              "|---|---|---:|---:|---:|---:|---|"]
+    summaries = []
+    for row in result["repeat_pairs"]:
+        if "summary" in row:
+            summaries.append(row["summary"])
+            continue
+        lines.append(f"| {row['artifact_id']} | {row['reviewer']} | {_fmt(row['y1'])} | {_fmt(row['y2'])} | "
+                     f"{_fmt(row['findings1'])} | {_fmt(row['findings2'])} | {row['fully_observed']} |")
+    lines += ["", "| Reviewer | Scope | Pairs | Discordant mean | Discordant median | Variance mean | "
+              "Variance median |", "|---|---|---:|---:|---:|---:|---:|"]
+    for row in summaries:
+        d, v = row["discordant_fraction"], row["within_pair_variance"]
+        lines.append(f"| {row['reviewer']} | {row['scope']} | {row['pairs']} | {_fmt(d['mean'])} | "
+                     f"{_fmt(d['median'])} | {_fmt(v['mean'])} | {_fmt(v['median'])} |")
+    lines += ["", "## Judge labels", "", "| Google | OpenAI | Count |", "|---|---|---:|"]
+    directions = []
+    for row in result["judge_agreement"]:
+        if "google" in row:
+            lines.append(f"| {row['google']} | {row['openai']} | {row['count']} |")
+        else:
+            directions.append(row)
+    if directions:
+        lines += ["", "Disagreement direction by reviewer family (google|openai):", ""]
+        lines += [f"- {d['reviewer']}: {d['disagreement']} x{d['count']}" for d in directions]
+    recall = _sensitivity(result, "recall") or []
+    lines += ["", "## Recall and ascertainment", ""]
+    for note in recall:
+        if "recognition_absent" in note:
+            lines.append(f"Absent recognition answers: {note['recognition_absent']}; artifacts dropped for a "
+                         f"yes or uncertain answer: {note['recognition_flagged_artifacts']}.")
+        else:
+            lines.append(f"- {note['pair']}: {len(note['artifacts'])} artifacts with a third-family detector; "
+                         f"missing directions: {', '.join(note['missing_directions']) or 'none'}")
+            for art in note["artifacts"]:
+                values = ", ".join(f"{k} {_fmt(v)}" for k, v in art.items() if k not in ("artifact_id", "author"))
+                lines.append(f"  - {art['artifact_id']} (author {art['author']}): {values}")
+    lines += ["", "## Size", "",
+              "| Artifact | Author | Bucket | Displayed +/- | Old lines | New lines | Old bytes | New bytes | "
+              "PR +/- |", "|---|---|---|---|---:|---:|---:|---:|---|"]
+    for row in _sensitivity(result, "size") or []:
+        lines.append(f"| {row['artifact_id']} | {row['author']} | {row['size_bucket']} | "
+                     f"{_fmt(row.get('displayed_additions'))}/{_fmt(row.get('displayed_deletions'))} | "
+                     f"{_fmt(row.get('old_lines'))} | {_fmt(row.get('new_lines'))} | {_fmt(row.get('old_bytes'))} | "
+                     f"{_fmt(row.get('new_bytes'))} | {_fmt(row.get('pr_additions'))}/{_fmt(row.get('pr_deletions'))} |")
+    lines += ["", "## Routing", ""]
     for row in result["routing"]:
-        lines.append(f"- {row['requested_host']}: {row['status']} ({row.get('reason', '')})")
+        lines.append(f"- {row['requested_host']}: {row.get('coverage', row.get('status', ''))} "
+                     f"({row.get('reason', '')})")
+    lines += ["", "## Usage", ""]
+    usage = result["usage"]
+    attempts = usage.get("runner_attempts", {})
+    lines += ["Runner attempts with a start receipt:", "", "| Role | Anthropic | OpenAI | Google |",
+              "|---|---:|---:|---:|"]
+    for role, counts in attempts.items():
+        lines.append(f"| {role} | {counts.get('anthropic', 0)} | {counts.get('openai', 0)} | "
+                     f"{counts.get('google', 0)} |")
+    for label, key in (("Off-runner sessions and turns through freeze", "off_runner_through_freeze"),
+                       ("Cumulative off-runner sessions and turns through reporting",
+                        "off_runner_through_reporting")):
+        rows = usage.get(key)
+        lines += ["", f"{label}:", ""]
+        if rows is None:
+            lines.append("- not supplied")
+            continue
+        for row in rows:
+            lines.append(f"- {row['family']} {row['role']} to {row['period_end_utc']}: sessions "
+                         f"{_fmt(row['sessions'])}, observed turns {_fmt(row['individual_turns'])}, "
+                         f"coverage {row['coverage']}, unobserved continuations "
+                         f"{_fmt(row.get('unobserved_continuations'))} ({row['source']})")
     if result["deviations"]:
         lines += ["", "## Deviations", ""] + [f"- {d}" for d in result["deviations"]]
     return "\n".join(lines) + "\n"
