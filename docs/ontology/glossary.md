@@ -1,10 +1,10 @@
 # UNITARES Glossary — Terms Keyed by the Question They Answer
 
 **Created:** June 20, 2026
-**Last refined:** November 28, 2026
+**Last refined:** December 9, 2026
 **Status:** Living document. Expect churn; the field is inventing terms and so are we.
 **Companion to:** [Product definition](../PRODUCT_DEFINITION.md), [identity](identity.md), [harness and substrate plurality](harness-substrate-plurality.md), [coordination kernel](beam-coordination-kernel.md)
-**Audit trail:** [June 20](archive/glossary-drift-audit-2026-06-20.md) (initial sweep); [September 18](archive/glossary-drift-audit-2026-09-18.md) (ODE coupling, metric homonyms and storage); [November 1](glossary-drift-audit-2026-11-01.md) (policy actuation, identity, evidence boundaries and core vocabulary)
+**Audit trail:** [June 20](archive/glossary-drift-audit-2026-06-20.md) (initial sweep); [September 18](archive/glossary-drift-audit-2026-09-18.md) (ODE coupling, metric homonyms and storage); [November 1](archive/glossary-drift-audit-2026-11-01.md) (policy actuation, identity, evidence boundaries and core vocabulary); [December 9](glossary-drift-audit-2026-12-09.md) (lineage gating, the check-in receipt, plain reply labels and the effect veto)
 
 UNITARES is a self-hosted, single-operator federation kernel for agent identity,
 claims and evidence, review, outcomes, and reconstruction. EISV is one
@@ -86,7 +86,7 @@ which axis you mean in cross-doc prose.
 | Sense | Question it answers | Canonical source |
 |---|---|---|
 | `fingerprint (transport)` | Which interactive driver is this, by ip:ua, for the weak sticky-resume pin? | `identity.md` — "a short-TTL Redis pin keyed on the transport fingerprint (`recent_onboard:<ip:ua>`)" |
-| `fingerprint (behavioral / lineage)` | Does this process-instance's EISV behavior match the lineage it claims? | `identity.md` — "behavior diverges from lineage fingerprint"; R1 verify-lineage-claim |
+| `fingerprint (behavioral / lineage)` | Does this process-instance's EISV behavior match the lineage it claims? Only a reading that `assess_lineage` lets gate can answer: a schema-1 pair with a server-made signature on either side is reported and gates nothing, and schema-2 behavioral lineage is a measurement-only shadow. Caller-signed schema-1 pairs still gate. | `identity.md` — "behavior diverges from lineage fingerprint"; `src/trajectory_identity.py::assess_lineage`; R1 verify-lineage-claim |
 | `fingerprint (finding-dedup)` | Is this CI/Watcher finding the same issue we already saw? (sha256 hash) | `CLAUDE.md` Watcher section — `--resolve <fingerprint>`; `docs/operations/ci-issue-surfacing.md` |
 
 The first two are identity machinery and live in the same document; the third is
@@ -254,7 +254,7 @@ unrelated word (null-and-void).
 | `coherence (ODE control feedback)` | What is the ODE's V-driven feedback term `C(V, Θ)`? The default compatibility producer for `metrics['coherence']` and `core.agent_state.coherence`. | `governance_core/coherence.py`; `src/coherence_provenance.py` source `legacy_tanh_v`, role `ode_control_feedback` |
 | `coherence (manifold)` | How structurally consistent is the (E, I, S) state? Applied only when `UNITARES_GROUNDING_APPLY` is enabled; shadow-computed by default. | `src/grounding/coherence.py::compute_coherence`; source `manifold`, role `eis_structural_measurement` |
 | `coherence (behavioral)` | How consistent is this agent's sequence of behavioral updates? | `src/coherence_provenance.py` source `behavioral_assessment`, role `behavioral_update_consistency` |
-| `coherence (trajectory identity)` | Is the current trajectory signature similar to the recent one, so this is the same subject as a moment ago? Tier 1 of two-tier identity verification (lineage is Tier 2). **Not** `metrics['coherence']`; it is one input to the weak-to-medium assurance upgrade, which takes the lower of the available coherence and lineage similarities (at least 0.7), so with no current signature lineage alone decides. | `src/trajectory_identity.py::verify_trajectory_identity` · `eisv-proprioception-contract.md` (names the collision itself) |
+| `coherence (trajectory identity)` | Is the current trajectory signature similar to the recent one, so this is the same subject as a moment ago? Tier 1 of two-tier identity verification (lineage is Tier 2). **Not** `metrics['coherence']`. A tier runs only when `assess_lineage` lets its pair gate; otherwise it is skipped and reports `reading`, never `similarity`, and when no tier runs verification reports `checked: false` rather than a pass. Only a `similarity` feeds the weak-to-medium assurance upgrade, which takes the lower of the tiers that ran (at least 0.7). | `src/trajectory_identity.py::verify_trajectory_identity` · `eisv-proprioception-contract.md` (names the collision itself) · `docs/analysis/trajectory-identity-replay-2026-11-29.md` (why server-made schema-1 lineage stopped gating) |
 
 The dangerous reading is the everyday one: "coherence" sounds like a health
 measure, and the deployed producer is a controller output. Earlier docstrings
@@ -325,6 +325,23 @@ The first sense is a *descriptive* stance (it reports standing already accrued),
 
 ---
 
+### receipt — signed resolution vs. checkpoint capture vs. check-in reply
+
+| Sense | Question it answers | Canonical source |
+|---|---|---|
+| `receipt (signed resolution)` | What dialectic resolution did the deployment persist, in a form an outside party can verify offline with its public key? (`drr.v1`, Ed25519; the `attestation (descriptive)` sense above) | `dialectic_receipt.py::mint_resolution_receipt` |
+| `receipt (checkpoint capture)` | Was this check-in captured, and as which durable checkpoint? (`checkpoint.acceptance.v1`: checkpoint identity, per-identity sequence, predecessor, recorded time and replay status; written before assessment, so it survives an assessment failure; `status="unconfirmed"` when the database acknowledgement was lost) | `src/checkpoints.py::CHECKPOINT_SCHEMA` · [`INTERFACE_CONTRACT.md`](../INTERFACE_CONTRACT.md) 2.4.0 |
+| `receipt (check-in reply)` | What did this `sync_state` call return in its smallest shape? (`sync_state.receipt.v1`: action, risk score and a compact checkpoint once, with reason, next step and caveat only when they apply; the default reply since interface contract 3.0.0; `response_mode="compact"` keeps the older digest) | `src/mcp_handlers/middleware/envelope_helpers.py::SYNC_RECEIPT_SCHEMA` · [`INTERFACE_CONTRACT.md`](../INTERFACE_CONTRACT.md) 3.0.0 |
+
+Only the first is verifiable by a third party. The other two are unsigned
+server records of a check-in: the capture receipt says the report was stored,
+not that it was assessed (`state_persistence` acknowledges that separately),
+and the reply receipt is a response shape. A replay under the same
+`idempotency_key` returns the prior capture receipt without assessing again,
+so it never carries current operational permission.
+
+---
+
 ### anchor — **four** distinct questions
 
 | Sense | Question it answers | Canonical source |
@@ -375,6 +392,14 @@ named recovery path; expiry attempts a durable resume rather than proving the
 original recommendation wrong. Explicit operator/security holds, identity,
 archive and coordination gates retain their own authority under `observe`.
 An automation's "paused" row is unrelated to these agent states.
+
+The check-in reply receipt (`receipt (check-in reply)` above) spells the same
+recommendation in plain words: `cirs_block` and `coherence_pause` both read
+`stability_pause`, `void_pause` reads `imbalance_pause`, and `basin_pause`
+reads `state_pause` (`src/mcp_handlers/middleware/envelope_helpers.py::_RECEIPT_SUB_ACTION_LABELS`;
+`compact`, `standard` and `full` replies keep the estimator names). One
+recommendation, two spellings; `stability_pause` alone does not say which of
+its two producers fired.
 
 ---
 
@@ -439,6 +464,12 @@ These are decoupled in code: a `high-risk` tier can accompany `proceed`, and a
 lists words from multiple vocabularies, and the monitor variable
 `unitares_verdict` holds the *tier*. Bind the sense before quoting a verdict.
 
+The effect veto on governed spawns and writes reads the behavioral tier only
+under `enforce`. Under `observe`, a `high-risk` tier is returned with
+`verdict_advisory: true` and refuses nothing; status, identity tier, effect
+binding and a non-`approve`/`guide` action still veto in both postures
+(`src/http_routes/effects.py::http_effect_veto`).
+
 ---
 
 ### confidence — forecast vs. derived estimate vs. estimator maturity
@@ -485,7 +516,7 @@ Neither margin is an attractor-basin position. Do not transfer a check-in's
 
 | Sense | Question it answers | Canonical source |
 |---|---|---|
-| `tier (trajectory trust)` | How much trajectory history backs this UUID? (0 unknown, 1 emerging, 2 established, 3 verified) | `src/trajectory_identity.py::compute_trust_tier` |
+| `tier (trajectory trust)` | How much trajectory history backs this UUID? (0 unknown, 1 emerging, 2 established, 3 verified) Lineage enters the tier conditions only as a gating `lineage_similarity`; an ungated reading is reported as `lineage_reading` and counts as unknown, which cannot newly reach tier 3 and does not demote a tier 3 already held. | `src/trajectory_identity.py::compute_trust_tier` |
 | `tier (identity assurance)` | How strongly is this identity claim bound right now? (weak / medium / strong) | `src/mcp_handlers/updates/phases.py::_compute_identity_assurance` |
 | `tier (outcome anchor)` | Is this outcome's provenance exogenous, soft self-attested, or excluded? | `src/grounding/outcome_anchors.py::AnchorTier` |
 | `tier (tool catalog)` | How prominent is this tool in the progressive tool listing? (essential / common / advanced) | `src/tool_meta.py::TIERS` |
@@ -741,7 +772,7 @@ order or authorize a change to the default observation posture.
 
 When a sweep finds a new collision, add it to the high-risk table here and log
 the sweep as a dated audit at `docs/ontology/glossary-drift-audit-YYYY-MM-DD.md`
-(alongside `glossary-drift-audit-2026-11-01.md` so the public-site build picks
+(alongside `glossary-drift-audit-2026-12-09.md` so the public-site build picks
 it up; superseded sweeps move to `archive/`). Keep
 this file keyed by *question answered*; if you find yourself writing a definition
 that leads with examples, you are seeding the next drift.
