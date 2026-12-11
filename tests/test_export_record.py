@@ -1662,3 +1662,80 @@ async def test_export_against_seeded_governance_test(live_postgres_backend, tmp_
         assert secret not in everything, secret
     records = chain_records(out, agent)
     assert [r["action_type"] for r in records] == ["lifecycle", "tool_call", "tool_call", "tool_call", "tool_call", "lifecycle"]
+
+
+# --- review findings on 5ee1c2c4: structured credentials, nested OTLP values --------
+
+
+def _finding_row(**overrides):
+    row = dict(next(r for kind, r in ROWS if kind == "finding"))
+    row.update(overrides)
+    return row
+
+
+def test_structured_credentials_are_redacted_by_key():
+    evidence = {
+        "password": "hunter2",
+        "db": {"api_key": "plain-value-without-shape", "host": "db.internal"},
+        "items": [{"Client_Secret": 12345}, {"note": "fine"}],
+        "credentials": {"user": "u", "pw": "p"},
+        "max_tokens": 200000,
+        "token": None,
+        "secret": False,
+        "observed": "ok",
+    }
+    content = er.map_finding(_finding_row(closure_evidence=evidence))["content"]["closure_evidence"]
+    text = json.dumps(content)
+    for leaked in ("hunter2", "plain-value-without-shape", "12345", '"pw"'):
+        assert leaked not in text
+    assert content["password"] == er.REDACTED
+    assert content["db"] == {"api_key": er.REDACTED, "host": "db.internal"}
+    assert content["items"] == [{"Client_Secret": er.REDACTED}, {"note": "fine"}]
+    assert content["credentials"] == er.REDACTED
+    # Names that only contain a secret word, and empty or boolean values, are kept.
+    assert content["max_tokens"] == 200000
+    assert content["token"] is None and content["secret"] is False
+    assert content["observed"] == "ok"
+
+
+def test_secret_key_rule_matches_the_text_scrubber():
+    for key in ("password", "db_password", "API-KEY", "access_key", "credential", "signing_key"):
+        assert er.is_secret_key(key), key
+        assert er.scrubber()(json.dumps({key: "zz-plain-value"})) != json.dumps({key: "zz-plain-value"}), key
+    for key in ("max_tokens", "token_count", "password_reset", "keys", 7):
+        assert not er.is_secret_key(key), key
+
+
+@pytest.mark.parametrize("value", [
+    {"bytesValue": "aGVsbG8="},
+    {"bytesValue": ""},
+    {"arrayValue": {}},
+    {"arrayValue": {"values": [{"stringValue": "a"}, {"intValue": "3"}]}},
+    {"kvlistValue": {"values": [{"key": "k", "value": {"boolValue": True}}]}},
+    {"arrayValue": {"values": [{"kvlistValue": {"values": [{"key": "n", "value": {"bytesValue": "AA=="}}]}}]}},
+])
+def test_nested_and_bytes_any_values_that_are_valid(value):
+    assert er._check_any_value(value) is None
+
+
+@pytest.mark.parametrize("value", [
+    {"bytesValue": {}},
+    {"bytesValue": "not base64!"},
+    {"bytesValue": "abc"},
+    {"arrayValue": []},
+    {"arrayValue": {"values": {}}},
+    {"arrayValue": {"values": [{"intValue": 3}]}},
+    {"arrayValue": {"values": [], "extra": 1}},
+    {"kvlistValue": {"values": [{"value": {"stringValue": "x"}}]}},
+    {"kvlistValue": {"values": [{"key": "k", "value": {"bytesValue": {}}}]}},
+    {"kvlistValue": {"values": [{"key": "k", "value": {"stringValue": "a"}}, {"key": "k", "value": {"stringValue": "b"}}]}},
+])
+def test_nested_and_bytes_any_values_that_are_malformed(value):
+    assert er._check_any_value(value)
+
+
+def test_any_value_nesting_is_bounded():
+    value = {"stringValue": "leaf"}
+    for _ in range(er._ANY_VALUE_MAX_DEPTH + 2):
+        value = {"arrayValue": {"values": [value]}}
+    assert "deeper" in er._check_any_value(value)

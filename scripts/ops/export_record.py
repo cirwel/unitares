@@ -508,6 +508,8 @@ def utc_now_text() -> str:
 # --- credential scrubbing -------------------------------------------------------
 
 _SCRUBBER: Optional[Callable[[str], str]] = None
+_SECRET_KEY: Optional["re.Pattern[str]"] = None
+REDACTED = "[REDACTED]"  # the scrubber's own placeholder (src/report_excerpt.py)
 
 
 def scrubber() -> Callable[[str], str]:
@@ -518,7 +520,7 @@ def scrubber() -> Callable[[str], str]:
     whether or not content.jsonl is written, so without the scrubber the
     export refuses rather than hash or write unscrubbed text.
     """
-    global _SCRUBBER
+    global _SCRUBBER, _SECRET_KEY
     if _SCRUBBER is None:
         problem = python_too_old()
         if problem:
@@ -530,6 +532,10 @@ def scrubber() -> Callable[[str], str]:
                 raise ImportError(str(path))
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
+            # The scrubber's own name rule, anchored at the end of a key, so a
+            # structured value is judged by the same words its text form is.
+            secret_key = re.compile(r"(?i)" + module._SECRET_NAME + r"\Z")
+            _SECRET_KEY = secret_key
             _SCRUBBER = module.scrub_credentials
         except Exception as exc:  # pragma: no cover - depends on install shape
             raise ExportError(
@@ -552,14 +558,33 @@ def python_too_old(version: Tuple[int, ...] = tuple(sys.version_info[:2])) -> Op
     )
 
 
+def is_secret_key(key: Any) -> bool:
+    """True for a mapping key whose name ends in a secret word (the scrubber's rule)."""
+    scrubber()
+    assert _SECRET_KEY is not None
+    return isinstance(key, str) and _SECRET_KEY.search(key) is not None
+
+
 def scrub_value(value: Any) -> Any:
-    """Scrub every string leaf of a JSON value."""
+    """Scrub every string leaf of a JSON value.
+
+    A leaf's text alone loses its key, so `{"password": "hunter2"}` would pass
+    the text scrubber untouched. A value under a key whose name ends in a
+    secret word (`password`, `api_key`, `token`, ...) is therefore replaced
+    whole, whatever its type, unless it is null, a boolean or empty.
+    """
     if isinstance(value, str):
         return scrubber()(value)
     if isinstance(value, list):
         return [scrub_value(item) for item in value]
     if isinstance(value, dict):
-        return {key: scrub_value(item) for key, item in value.items()}
+        out: Dict[Any, Any] = {}
+        for key, item in value.items():
+            if is_secret_key(key) and not (item is None or isinstance(item, bool) or item in ("", [], {})):
+                out[key] = REDACTED
+            else:
+                out[key] = scrub_value(item)
+        return out
     return value
 
 
@@ -2436,10 +2461,38 @@ def _int64(text: Any) -> Optional[int]:
     return value if -(2 ** 63) <= value < 2 ** 63 else None
 
 
-def _check_any_value(value: Any) -> Optional[str]:
+_ANY_VALUE_MAX_DEPTH = 32
+_BASE64 = re.compile(r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?")
+
+
+def _check_any_value(value: Any, depth: int = 0) -> Optional[str]:
+    if depth > _ANY_VALUE_MAX_DEPTH:
+        return f"AnyValue nested deeper than {_ANY_VALUE_MAX_DEPTH} levels"
     if not isinstance(value, dict) or len(value) != 1:
         return "attribute value must be one AnyValue field"
     (kind, inner), = value.items()
+    if kind == "bytesValue":
+        # OTLP/JSON carries bytes as standard base64 text.
+        return None if isinstance(inner, str) and _BASE64.fullmatch(inner) else "bytesValue must be a base64 string"
+    if kind in ("arrayValue", "kvlistValue"):
+        if not isinstance(inner, dict) or set(inner) - {"values"}:
+            return f"{kind} must be an object with only a 'values' list"
+        items = inner.get("values", [])
+        if not isinstance(items, list):
+            return f"{kind}.values must be a list"
+        seen = set()
+        for index, item in enumerate(items):
+            if kind == "kvlistValue":
+                if not isinstance(item, dict) or set(item) - {"key", "value"} or not isinstance(item.get("key"), str):
+                    return f"kvlistValue.values[{index}] must be a key/value pair with a string key"
+                if item["key"] in seen:
+                    return f"kvlistValue.values[{index}]: duplicate key {item['key']!r}"
+                seen.add(item["key"])
+                item = item.get("value")
+            problem = _check_any_value(item, depth + 1)
+            if problem:
+                return f"{kind}.values[{index}]: {problem}"
+        return None
     if kind == "intValue":
         return None if _int64(inner) is not None else "intValue must be a decimal string of a signed 64-bit integer"
     if kind == "stringValue":
@@ -2448,8 +2501,6 @@ def _check_any_value(value: Any) -> Optional[str]:
         return None if isinstance(inner, bool) else "boolValue must be a boolean"
     if kind == "doubleValue":
         return None if isinstance(inner, (int, float)) and not isinstance(inner, bool) else "doubleValue must be a number"
-    if kind in ("arrayValue", "kvlistValue", "bytesValue"):
-        return None
     return f"unknown AnyValue field {kind!r}"
 
 
