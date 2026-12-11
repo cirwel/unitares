@@ -437,6 +437,23 @@ async def test_metrics_read_with_a_failed_checkpoint_read_does_not_claim_an_empt
     server.get_or_create_monitor.assert_not_called()
 
 
+@pytest.mark.parametrize("error", [None, "TimeoutError"])
+def test_check_working_state_envelope_keeps_a_null_last_checkpoint(error):
+    """The envelope must not drop last_checkpoint when it is null (contract:
+    null before the first check-in and on a failed read)."""
+    from src.mcp_handlers.middleware.envelope_step import build_experience_envelope
+
+    payload = {
+        "success": True, "agent_uuid": "agent-x", "assessor": "none",
+        "last_checkpoint": None, "summary": "s", "next_action": "n",
+    }
+    if error:
+        payload["last_checkpoint_error"] = error
+    env = build_experience_envelope("check_working_state", "get_governance_metrics", payload)
+    assert "last_checkpoint" in env and env["last_checkpoint"] is None
+    assert env.get("last_checkpoint_error") == error
+
+
 @pytest.mark.legacy_identity_defaults
 @pytest.mark.asyncio
 async def test_default_path_reply_is_unchanged_at_the_new_seams(durable_checkpoint_backend, monkeypatch):

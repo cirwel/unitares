@@ -1118,6 +1118,10 @@ def build_experience_envelope(
             "purpose", "assessor", "last_checkpoint", "last_checkpoint_error",
             "summary", "next_action",
         ))
+        # _lift drops None, but the contract says last_checkpoint is null
+        # before the first check-in and on a failed read, so keep the key.
+        if "last_checkpoint" in source_payload:
+            envelope["last_checkpoint"] = source_payload["last_checkpoint"]
         write_gate = source_payload.get("write_gate")
         if isinstance(write_gate, dict) and "writes_held" in write_gate:
             envelope["action_summary"] = _lift(
