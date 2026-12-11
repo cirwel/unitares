@@ -31,6 +31,41 @@ def _disclose_normalized_parameters(result: Any, normalized: Dict[str, Any]) -> 
     return result
 
 
+def _assessor_disabled_refusal(
+    tool_name: str, arguments: Dict[str, Any]
+) -> Optional[Sequence[TextContent]]:
+    """ASSESSOR_DISABLED for an assessor-only call when UNITARES_CHECKIN_ASSESSOR=none.
+
+    ``tool_name`` may be the invoked name; the call set resolves aliases and
+    router actions. None on the default (eisv) server and for every other call.
+    """
+    from src.checkin_assessor import (
+        ASSESSOR_DISABLED_CODE,
+        ASSESSOR_ONLY_CALLS,
+        assessor_disabled_message,
+        assessor_enabled,
+    )
+
+    if not ASSESSOR_ONLY_CALLS.matches(tool_name, arguments) or assessor_enabled():
+        return None
+    from src.mcp_handlers.decorators import resolve_canonical_action_and_source
+    from src.mcp_handlers.utils import error_response
+
+    canonical_name, action, _source = resolve_canonical_action_and_source(tool_name, arguments)
+    label = (
+        canonical_name if canonical_name in ASSESSOR_ONLY_CALLS.tools
+        else f"{canonical_name}(action='{action}')"
+    )
+    return [error_response(
+        assessor_disabled_message(label),
+        error_code=ASSESSOR_DISABLED_CODE,
+        # A deployment setting, not a fault of the caller or the server.
+        error_category="state_error",
+        details={"assessor": "none", "tool": canonical_name},
+        arguments=arguments,
+    )]
+
+
 async def run_tool_dispatch_pipeline(
     *,
     name: str,
@@ -74,6 +109,13 @@ async def run_tool_dispatch_pipeline(
 
     if resolve_tool_alias(name)[0] not in TOOL_HANDLERS:
         return tool_not_found_error(name, list(TOOL_HANDLERS.keys()))
+
+    # On a server with no assessor, a tool that only reads or changes EISV
+    # state says so before any pre-step can bind an identity or the handler
+    # can create a monitor and report its seed values.
+    assessor_refusal = _assessor_disabled_refusal(name, arguments)
+    if assessor_refusal is not None:
+        return assessor_refusal
 
     try:
         from src.checkin_experiment import warm_experiment_ledger_async

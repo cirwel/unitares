@@ -8,6 +8,7 @@ These checks run on every change and need no Docker.
 
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,3 +64,83 @@ def test_the_matrix_measures_the_shipped_file():
     workflow = (ROOT / ".github/workflows/minimal-core-matrix.yml").read_text()
     assert "'docker-compose.core.yml'" in workflow  # path filter
     assert '"-f docker-compose.core.yml"' in workflow  # the minimal-core leg
+
+
+def _core_environment() -> dict:
+    """The governance-mcp environment with the core overlay applied."""
+    default = _services("docker-compose.yml")["governance-mcp"]["environment"]
+    overlay = _services("docker-compose.core.yml")["governance-mcp"]["environment"]
+    return {**default, **overlay}
+
+
+def test_core_profile_runs_no_check_in_assessor():
+    env = _core_environment()
+    assert env["UNITARES_CHECKIN_ASSESSOR"] == "none"
+    # The default stack keeps the EISV assessor: it never names the setting,
+    # so the server's default (eisv) applies.
+    default = _services("docker-compose.yml")["governance-mcp"]["environment"]
+    assert "UNITARES_CHECKIN_ASSESSOR" not in default
+    # No assessor needs the observe posture. The overlay does not force it
+    # (an enforce value in .env makes the server refuse to start, loudly);
+    # the default it inherits is observe.
+    assert "UNITARES_POLICY_ACTUATION" not in _services("docker-compose.core.yml")["governance-mcp"]["environment"]
+    assert env["UNITARES_POLICY_ACTUATION"] == "${UNITARES_POLICY_ACTUATION:-observe}"
+
+
+def test_core_profile_dialectic_uses_the_postgres_writer(monkeypatch):
+    """#3059 made the default stack resolve dialectic writes on BEAM and
+    enforce the lease plane's identity binding on them. The core profile has
+    no lease plane, so with those defaults every dialectic request refused
+    (identity_verification_unavailable). The overlay turns both off."""
+    from src.mcp_handlers.dialectic import beam_resolve_client as client
+
+    env = _core_environment()
+    assert env["UNITARES_DIALECTIC_BEAM_RESOLUTION"] == "0"
+    assert env["UNITARES_LEASE_IDENTITY_BINDING"] == "off"
+    assert env["LEASE_PLANE_BEARER_TOKEN"] == ""
+
+    # The values the server reads on the core profile: no BEAM attempt, and
+    # the PostgreSQL fallback is allowed (the default stack's enforce would
+    # raise here when the bearer is empty).
+    monkeypatch.setenv("UNITARES_DIALECTIC_BEAM_RESOLUTION", env["UNITARES_DIALECTIC_BEAM_RESOLUTION"])
+    monkeypatch.setenv("UNITARES_LEASE_IDENTITY_BINDING", env["UNITARES_LEASE_IDENTITY_BINDING"])
+    monkeypatch.setenv("UNITARES_LEASE_IDENTITY_BOUND_SURFACE_KINDS", "maintenance,dialectic_beam")
+    monkeypatch.setenv("LEASE_PLANE_BEARER_TOKEN", "")
+    assert client.beam_resolution_enabled() is False
+    assert client.dialectic_identity_enforced() is False
+    assert client._fallback_or_refuse("create_session") is None
+
+    # What the overlay corrects: the default stack's values with the lease
+    # plane's bearer blanked refuse instead of falling back.
+    monkeypatch.setenv("UNITARES_DIALECTIC_BEAM_RESOLUTION", "1")
+    monkeypatch.setenv("UNITARES_LEASE_IDENTITY_BINDING", "enforce")
+    with pytest.raises(client.BeamDialecticPolicyRefusal):
+        client._fallback_or_refuse("create_session")
+
+
+def test_core_profile_turns_on_no_dev_fleet_machinery():
+    """Residents, orchestrated review, governed spawn, route packs, dashboard
+    extensions and operator-gated writers stay at the default stack's off
+    values; the overlay sets none of them."""
+    env = _core_environment()
+    for name in (
+        "UNITARES_RESIDENTS", "UNITARES_ROUTE_PACKS", "UNITARES_ROUTE_PACKS_FILE",
+        "UNITARES_DASHBOARD_EXT_DIR", "UNITARES_OPERATOR_TOKENS",
+    ):
+        assert env[name] == "${%s:-}" % name, name
+    for name in (
+        "UNITARES_DIALECTIC_ORCHESTRATED_REVIEW", "UNITARES_DIALECTIC_GOVERNED_SPAWN",
+        "UNITARES_HOST_ADAPTER_ENABLED",
+    ):
+        assert name not in env, name
+    overlay = set(_services("docker-compose.core.yml")["governance-mcp"]["environment"])
+    assert overlay == {
+        "REDIS_ENABLED", "LEASE_PLANE_BEARER_TOKEN", "UNITARES_DIALECTIC_BEAM_RESOLUTION",
+        "UNITARES_LEASE_IDENTITY_BINDING", "UNITARES_CHECKIN_ASSESSOR",
+    }
+
+
+def test_the_matrix_probe_measures_the_core_record():
+    probe = (ROOT / "scripts/ci/minimal_core_probe.py").read_text()
+    assert '"core_record"' in probe
+    assert "core.checkpoints" in probe and "core.agent_state" in probe

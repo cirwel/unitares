@@ -58,6 +58,7 @@ additions merge cleanly. -->
 | `UNITARES_CALIBRATION_INSTRUMENT_ID` | `None (no reader fallback)` | read by delivery_target() | src/calibration_delivery.py |
 | `UNITARES_CALIBRATION_STATE` | `None (no reader fallback)` | — | src/calibration.py |
 | `UNITARES_CALL_MODEL_TIMEOUT` | `None (no reader fallback)` | Wall-clock budget for one call_model round-trip | src/mcp_handlers/support/model_inference.py |
+| `UNITARES_CHECKIN_ASSESSOR` | `'eisv'` | Return the operator-selected check-in assessor, ``eisv`` or ``none`` | src/checkin_assessor.py |
 | `UNITARES_CHECKIN_EXCERPT_CHARS` | `''` | Characters kept per check-in (UNITARES_CHECKIN_EXCERPT_CHARS) | src/report_excerpt.py |
 | `UNITARES_CHECKIN_EXPERIMENT_ID` | `DEFAULT_EXPERIMENT_ID` | Resolve ``UNITARES_CHECKIN_EXPERIMENT_ID`` and ``_VARIANTS`` safely. | src/checkin_experiment.py |
 | `UNITARES_CHECKIN_EXPERIMENT_STATE_FILE` | `None (no reader fallback)` | Return the durable assignment-ledger path, or ``None`` when disabled. | src/checkin_experiment.py |
@@ -212,7 +213,7 @@ additions merge cleanly. -->
 | `UNITARES_PER_AGENT_I_CALIBRATION` | `'1'` | Return True when per-agent tactical calibration in behavioral I is enabled | src/behavioral_sensor.py |
 | `UNITARES_PHASE5_EVIDENCE_WRITE` | `''` | Record recent tool results when Phase-5 evidence writes are enabled. | src/mcp_handlers/updates/phases.py |
 | `UNITARES_PHI_TELEMETRY_ONLY` | `'1'` | Whether Φ is demoted to telemetry (UNITARES_PHI_TELEMETRY_ONLY) | config/governance_config.py |
-| `UNITARES_POLICY_ACTUATION` | `'observe'` | Return the operator-owned policy actuation posture | src/agent_loop_detection.py, src/tool_modes.py |
+| `UNITARES_POLICY_ACTUATION` | `'observe'` | Return the operator-owned policy actuation posture | src/agent_loop_detection.py, src/checkin_assessor.py, src/tool_modes.py |
 | `UNITARES_PREFIX_BIND_FINGERPRINT` | varies: `'off'` (config/governance_config.py:1744); `PREFIX_BIND_FINGERPRINT_MODE` (config/governance_config.py:1753) | Runtime accessor — respects env changes set after module load | config/governance_config.py |
 | `UNITARES_PROCESS_DIR` | `None (no reader fallback)` | — | src/process_cleanup.py |
 | `UNITARES_PROCESS_UPDATE_RESPONSE_MODE` | varies: `None (no reader fallback)` (src/mcp_handlers/middleware/envelope_helpers.py, src/mcp_handlers/response_formatter.py); `'auto'` (src/mcp_handlers/updates/pipeline.py) | The mode a checkpoint-only reply is served in | src/mcp_handlers/middleware/envelope_helpers.py, src/mcp_handlers/response_formatter.py, src/mcp_handlers/updates/pipeline.py |

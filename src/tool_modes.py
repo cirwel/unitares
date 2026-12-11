@@ -161,6 +161,31 @@ def _actuation_posture_note() -> str:
     return _ACTUATION_POSTURE_NOTES.get(posture, "")
 
 
+_CHECKIN_SENTENCE = (
+    "sync_state records a check-in, raw recommendation, and effective action; "
+    "a bounded excerpt of its report text is kept."
+)
+# No longer than the default sentence: the default string sits 3 bytes under
+# the 1,400-byte budget (tests/test_tool_modes.py).
+_CHECKIN_SENTENCE_NO_ASSESSOR = (
+    "sync_state records a check-in and a bounded report excerpt; no assessor "
+    "runs here, so it returns no verdict or risk."
+)
+
+
+def _checkin_sentence() -> str:
+    """What a check-in returns on this server (UNITARES_CHECKIN_ASSESSOR).
+
+    An invalid value stops the server at startup, so it is not described.
+    """
+    from src.checkin_assessor import CheckinAssessorConfigError, assessor_enabled
+
+    try:
+        return _CHECKIN_SENTENCE if assessor_enabled() else _CHECKIN_SENTENCE_NO_ASSESSOR
+    except CheckinAssessorConfigError:
+        return _CHECKIN_SENTENCE
+
+
 def build_server_instructions(mode: str = None) -> str:
     """Registry-free orientation, safe during server initialization.
 
@@ -196,7 +221,7 @@ def build_server_instructions(mode: str = None) -> str:
 
 search_shared_memory works before start_session. Full replacement-link traversal requires the AGE backend.
 
-To write, bind once with start_session(force_new=true), then pass its client_session_id. Lineage is declared, never inferred from a shared thread. sync_state records a check-in, raw recommendation, and effective action; a bounded excerpt of its report text is kept. Inferred pauses are observational by default and do not block writes; only an operator-enabled actuator applies one.{_actuation_posture_note()} If paused, self_recovery(action='check') lists your options. Identity, archive, coordination, and existing-pause checks still apply. record_result grades a check-in against a real outcome; otherwise it is self-report. check_working_state reads without writing. Advertising a tool does not establish dependency readiness.
+To write, bind once with start_session(force_new=true), then pass its client_session_id. Lineage is declared, never inferred from a shared thread. {_checkin_sentence()} Inferred pauses are observational by default and do not block writes; only an operator-enabled actuator applies one.{_actuation_posture_note()} If paused, self_recovery(action='check') lists your options. Identity, archive, coordination, and existing-pause checks still apply. record_result grades a check-in against a real outcome; otherwise it is self-report. check_working_state reads without writing. Advertising a tool does not establish dependency readiness.
 
 {advertisement_guidance} Parameter descriptions are abridged; describe_tool has the full text."""
 

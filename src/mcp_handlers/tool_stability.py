@@ -181,7 +181,9 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
         old_name="sync_state", new_name="process_agent_update", reason="intuitive_alias",
         migration_note=(
             "Record a milestone check-in: save a checkpoint, preserve the raw "
-            "policy recommendation, and return the effective action. Inferred pauses are observational "
+            "policy recommendation, and return the effective action. A server run "
+            "with UNITARES_CHECKIN_ASSESSOR=none returns only the checkpoint receipt, "
+            "with assessor none and no recommendation or action. Inferred pauses are observational "
             "unless the operator enables actuation. A prediction_id — only when you pass "
             "confidence — to grade that check-in later with record_result. The "
             "first call auto-binds an identity, except under strict identity, "
@@ -202,7 +204,9 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
         old_name="check_working_state", new_name="get_governance_metrics", reason="intuitive_alias",
         migration_note=(
             "Read your current governance state and verdict without running "
-            "a cycle, writing, or minting an identity. Only proof sent with "
+            "a cycle, writing, or minting an identity; with "
+            "UNITARES_CHECKIN_ASSESSOR=none it reads identity, status, the "
+            "write gate and the latest checkpoint instead. Only proof sent with "
             "the call reads your state (start_session's client_session_id, "
             "an X-Session-ID header or a verified continuity_token), never an "
             "inferred binding; otherwise a self-read is unbound and "

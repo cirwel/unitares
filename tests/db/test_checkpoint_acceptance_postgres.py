@@ -366,3 +366,160 @@ async def test_ambiguous_or_failed_assessment_is_never_automatically_reclaimed(i
     replay = await Backend().claim_checkpoint_assessment(checkpoint_id=receipt.checkpoint_id, assessor="fixture")
     assert replay.status == (terminal or "started") and not replay.claimed
     assert replay.claim_token is None
+
+
+# ---------------------------------------------------------------------------
+# UNITARES_CHECKIN_ASSESSOR=none: the check-in's locked phase against PostgreSQL
+# ---------------------------------------------------------------------------
+
+
+def _no_assessor_ctx(identity, *, key="core-key", text="Recorded with no assessor."):
+    from types import SimpleNamespace
+
+    from src.mcp_handlers.updates.context import UpdateContext
+    from src.services.checkpoint_service import capture_checkpoint_request
+
+    from src.agent_metadata_model import AgentMetadata
+
+    agent = identity[0]
+    created = datetime(2026, 12, 9, tzinfo=timezone.utc).isoformat()
+    meta = AgentMetadata(
+        agent_id=agent, status="active", created_at=created, last_update=created,
+        api_key="test-key",
+    )
+    ctx = UpdateContext(
+        arguments={"response_text": text, "confidence": 0.7, "idempotency_key": key},
+        mcp_server=SimpleNamespace(agent_metadata={agent: meta}),
+        agent_id=agent, agent_uuid=agent, response_text=text, confidence=0.7,
+        identity_assurance={"tier": "strong"}, proof_origin="caller_asserted",
+    )
+    ctx.checkin_assessor = "none"
+    capture_checkpoint_request(ctx)
+    return ctx
+
+
+async def identity_accounting(identity_id):
+    """What the check-in accounting persists on core.identities."""
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        row = await conn.fetchrow(
+            "SELECT last_activity_at, (metadata->>'total_updates')::int AS total_updates, "
+            "metadata->'recent_decisions' AS recent_decisions "
+            "FROM core.identities WHERE identity_id=$1", identity_id,
+        )
+        recent = row["recent_decisions"]
+        return {
+            "last_activity_at": row["last_activity_at"],
+            "total_updates": row["total_updates"],
+            "recent_decisions": json.loads(recent) if isinstance(recent, str) else recent,
+        }
+    finally:
+        await conn.close()
+
+
+async def full_counts(identity_id):
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        return dict(await conn.fetchrow(
+            "SELECT (SELECT count(*) FROM core.checkpoints WHERE identity_id=$1) checkpoints, "
+            "(SELECT count(*) FROM core.checkpoint_outbox WHERE identity_id=$1) events, "
+            "(SELECT count(*) FROM assessment.checkpoint_deliveries d JOIN core.checkpoints c "
+            " USING (checkpoint_id) WHERE c.identity_id=$1) deliveries, "
+            "(SELECT count(*) FROM core.agent_state WHERE identity_id=$1) state_rows", identity_id,
+        ))
+    finally:
+        await conn.close()
+
+
+@pytest.fixture
+def no_assessor_storage(monkeypatch):
+    """Real PostgreSQL acceptance; admission and agent resolution are stubbed."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("UNITARES_CHECKIN_ASSESSOR", "none")
+    monkeypatch.setattr("src.db.get_db", lambda: Backend())
+    monkeypatch.setattr(
+        "src.mcp_handlers.updates.phases.agent_storage",
+        SimpleNamespace(get_agent=AsyncMock(return_value=SimpleNamespace(api_key="test-key"))),
+    )
+    admission = AsyncMock(return_value=SimpleNamespace(posture="observe"))
+    monkeypatch.setattr("src.agent_loop_detection.validate_update_admission_async", admission)
+    return admission
+
+
+async def test_no_assessor_checkin_commits_the_checkpoint_and_nothing_else(identities, no_assessor_storage):
+    from src.mcp_handlers.updates.phases import execute_locked_checkpoint_only
+    from src.monitor_prediction import get_agent_predictions
+    from src.services.checkpoint_service import (
+        CheckpointBoundaryStop,
+        checkpoint_boundary_response,
+        checkpoint_recorded_response,
+    )
+
+    ctx = _no_assessor_ctx(identities[0])
+    assert await execute_locked_checkpoint_only(ctx) is None
+    reply = json.loads(checkpoint_recorded_response(ctx)[0].text)
+    assert reply["success"] is True and reply["assessor"] == "none"
+    assert reply["checkpoint"]["seq"] == 1
+    assert reply["checkpoint"]["assessment"]["status"] == "not_requested"
+    for key in ("action", "decision", "verdict", "risk_score", "metrics", "margin"):
+        assert key not in reply
+    assert await full_counts(identities[0][1]) == {
+        "checkpoints": 1, "events": 1, "deliveries": 0, "state_rows": 0,
+    }
+    registry = get_agent_predictions(identities[0][0])
+    assert registry[reply["prediction_id"]]["checkpoint_id"] == reply["checkpoint"]["checkpoint_id"]
+    # The check-in accounting the assessed path keeps, with a neutral entry.
+    accounting = await identity_accounting(identities[0][1])
+    assert accounting["total_updates"] == 1 and accounting["recent_decisions"] == ["recorded"]
+    assert accounting["last_activity_at"] is not None
+    assert ctx.meta.total_updates == 1 and ctx.meta.recent_decisions == ["recorded"]
+
+    # The keyed retry recovers the original receipt and records nothing new.
+    retry = _no_assessor_ctx(identities[0])
+    with pytest.raises(CheckpointBoundaryStop) as stop:
+        await execute_locked_checkpoint_only(retry)
+    assert stop.value.replay is True
+    replay = json.loads(checkpoint_boundary_response(
+        retry, code=stop.value.code, message=str(stop.value), replay=True,
+    )[0].text)
+    assert replay["success"] is True and replay["assessor"] == "none"
+    assert replay["checkpoint"]["checkpoint_id"] == reply["checkpoint"]["checkpoint_id"]
+    assert replay["checkpoint"]["idempotent_replay"] is True
+    assert replay["checkpoint"]["assessment"]["status"] == "not_repeated"
+    assert retry.checkpoint_prediction_id is None
+    assert await full_counts(identities[0][1]) == {
+        "checkpoints": 1, "events": 1, "deliveries": 0, "state_rows": 0,
+    }
+    assert no_assessor_storage.await_count == 2
+    assert await identity_accounting(identities[0][1]) == accounting
+
+    # A new occurrence chains after the first and counts once more.
+    second = _no_assessor_ctx(identities[0], key="core-key-2", text="Second unit of work.")
+    await execute_locked_checkpoint_only(second)
+    assert second.checkpoint_receipt.seq == 2
+    assert second.checkpoint_receipt.prev_checkpoint_id == reply["checkpoint"]["checkpoint_id"]
+    after = await identity_accounting(identities[0][1])
+    assert after["total_updates"] == 2
+    assert after["last_activity_at"] >= accounting["last_activity_at"]
+
+
+async def test_no_assessor_checkin_keeps_the_lifecycle_gate(identities, no_assessor_storage):
+    from src.mcp_handlers.updates.phases import execute_locked_checkpoint_only
+    from src.services.checkpoint_service import CheckpointBoundaryStop
+
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        async with conn.transaction():
+            await conn.execute("UPDATE core.agents SET status='paused' WHERE id=$1", identities[0][0])
+            await conn.execute("UPDATE core.identities SET status='paused' WHERE identity_id=$1", identities[0][1])
+    finally:
+        await conn.close()
+    ctx = _no_assessor_ctx(identities[0])
+    with pytest.raises(CheckpointBoundaryStop) as stop:
+        await execute_locked_checkpoint_only(ctx)
+    assert stop.value.code == "CHECKPOINT_REFUSED"
+    assert await full_counts(identities[0][1]) == {
+        "checkpoints": 0, "events": 0, "deliveries": 0, "state_rows": 0,
+    }

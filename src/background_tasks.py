@@ -772,6 +772,25 @@ async def stop_all_background_tasks() -> None:
             )
 
 
+# Background tasks that read or act on EISV assessor state. A server with no
+# assessor (UNITARES_CHECKIN_ASSESSOR=none) does not start them:
+#   auto_calibration        grades the assessor's logged decisions
+#                           (auto_ground_truth) and spawns that collector
+#   class_promotion_sweeper promotes by the assessed-update count and
+#                           rebuckets class-conditional calibration
+#   r2_lineage_eval_sweeper scores declared lineage on EISV trajectories, and
+#                           would expire every declaration for lack of them
+#   stuck_agent_recovery    detects and auto-recovers on EISV margins
+# calibration_delivery stays on: it drains durable outcome-to-calibration
+# work that record_result creates and reads no EISV state.
+ASSESSOR_COUPLED_TASKS = frozenset({
+    "auto_calibration",
+    "class_promotion_sweeper",
+    "r2_lineage_eval_sweeper",
+    "stuck_agent_recovery",
+})
+
+
 def start_all_background_tasks(set_ready):
     """
     Start all background tasks. Call once during server initialization.
@@ -779,7 +798,17 @@ def start_all_background_tasks(set_ready):
     Args:
         set_ready: Callable that sets SERVER_READY = True
     """
-    _supervised_create_task(startup_auto_calibration(), name="auto_calibration")
+    from src.checkin_assessor import assessor_enabled
+
+    assessor_on = assessor_enabled()
+    if not assessor_on:
+        logger.info(
+            "[ASSESSOR] UNITARES_CHECKIN_ASSESSOR=none: not starting %s",
+            ", ".join(sorted(ASSESSOR_COUPLED_TASKS)),
+        )
+
+    if assessor_on:
+        _supervised_create_task(startup_auto_calibration(), name="auto_calibration")
     from src.calibration_delivery import calibration_delivery_task
     _supervised_create_task(calibration_delivery_task(), name="calibration_delivery")
     # KG lifecycle temporarily disabled — AGE graph queries deadlock in anyio context
@@ -790,15 +819,17 @@ def start_all_background_tasks(set_ready):
     # (UNITARES_KG_SYNTHESIS_SCHEDULE, see src/kg_synthesis_schedule.py).
     from src.kg_synthesis_schedule import kg_synthesis_background_task
     _supervised_create_task(kg_synthesis_background_task(), name="kg_synthesis")
-    _supervised_create_task(class_promotion_sweeper_task(), name="class_promotion_sweeper")
-    logger.info("[CLASS_PROMOTION] Started ephemeral → engaged_ephemeral sweep (every 30m)")
+    if assessor_on:
+        _supervised_create_task(class_promotion_sweeper_task(), name="class_promotion_sweeper")
+        logger.info("[CLASS_PROMOTION] Started ephemeral → engaged_ephemeral sweep (every 30m)")
     _supervised_create_task(principal_rollup_sweeper_task(), name="principal_rollup_sweeper")
     logger.info("[PRINCIPAL_ROLLUP] Started derived octopus rollup recompute (every 60s)")
-    _supervised_create_task(
-        lineage_eval_sweeper_task(),
-        name="r2_lineage_eval_sweeper",
-    )
-    logger.info("[R2_SWEEPER] Started lineage-eval sweep (every 30m, 6h re-eval guard)")
+    if assessor_on:
+        _supervised_create_task(
+            lineage_eval_sweeper_task(),
+            name="r2_lineage_eval_sweeper",
+        )
+        logger.info("[R2_SWEEPER] Started lineage-eval sweep (every 30m, 6h re-eval guard)")
     _supervised_create_task(periodic_partition_maintenance(), name="partition_maintenance")
     # Concurrent identity binding sweeper (#123): marks bindings stale once
     # they fall outside the live window so the diagnose view and v2
@@ -813,7 +844,8 @@ def start_all_background_tasks(set_ready):
     # periodic_orphan_cleanup removed 2026-04-19 — auto-sweep was hiding
     # onboarding bugs behind archival. Use the archive_orphan_agents MCP tool
     # manually (defaults to preview-only) if a sweep is actually wanted.
-    _supervised_create_task(stuck_agent_recovery_task(), name="stuck_agent_recovery")
+    if assessor_on:
+        _supervised_create_task(stuck_agent_recovery_task(), name="stuck_agent_recovery")
     _supervised_create_task(
         dialectic_auto_resolve_sweeper_task(), name="dialectic_auto_resolve_sweeper"
     )

@@ -745,6 +745,19 @@ that terminal record nor invents a waiver, ratification, or completed parity
 result. The new bounded authorization and its implementation review are
 separate records; the old rejection remains part of the design provenance.
 
+### 13.2 Bounded operator direction: zero-assessor check-ins on the core profile, 2026-12-09
+
+Operator direction, verbatim (KG `2026-12-09T06:46:06.205579+00:00`): "Cut the
+smallest installable core, with EISV off and without the dev-fleet machinery, and
+recruit one operator onto it." A 2026-11-03 prototype of the same switch stopped
+uncommitted after the operator asked whether EISV was doing real work; this answers
+that by scope. `UNITARES_CHECKIN_ASSESSOR` stays `eisv` on every existing deployment,
+the maintainer's included; only the opt-in core profile sets `none`. EISV maths,
+ownership, asynchronous consumers, historical readers and the registered cutoff
+`2026-10-15T13:45:00Z` are unchanged. Required: independent actual-diff review by
+two non-author model families, default-path regression, zero-assessor public-handler
+coverage and real database [tests](../../operations/checkin-refactor-characterization.md#zero-assessor-check-ins-on-the-core-profile-2026-12-09).
+
 ## 14. First implementation issue
 
 **Title:** Instrument-preservation harness for the check-in path: pin current

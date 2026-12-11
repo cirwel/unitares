@@ -2,6 +2,8 @@
 
 The ledger is independent of assessment. This adapter retains synchronous EISV
 execution and never repeats it when a key resolves to an existing checkpoint.
+With UNITARES_CHECKIN_ASSESSOR=none (src/checkin_assessor.py) acceptance runs
+the same transaction and claims no assessment.
 """
 
 from __future__ import annotations
@@ -88,6 +90,33 @@ class CheckpointBoundaryStop(ValueError):
 async def accept_before_assessment(ctx) -> None:
     """Called by the authenticated service after its existing admission gates."""
     from src.db import get_db
+
+    await _accept_checkpoint(ctx)
+    db = get_db()
+    ctx.checkpoint_assessment = await db.claim_checkpoint_assessment(
+        checkpoint_id=ctx.checkpoint_receipt.checkpoint_id, assessor=ASSESSOR,
+    )
+    if not ctx.checkpoint_assessment.claimed:
+        raise CheckpointBoundaryStop(
+            "CHECKPOINT_ASSESSMENT_NOT_CLAIMED",
+            "Checkpoint accepted; this request did not acquire assessment delivery. No assessment was repeated.",
+        )
+
+
+async def accept_checkpoint_only(ctx) -> None:
+    """Accept with no assessor (UNITARES_CHECKIN_ASSESSOR=none).
+
+    The same transaction as the assessed path (checkpoint, per-identity
+    sequence and outbox event) and the same replay, conflict and refusal
+    stops. No assessment delivery is claimed: zero assessors is a valid
+    outbox state (migration 081).
+    """
+    await _accept_checkpoint(ctx)
+
+
+async def _accept_checkpoint(ctx) -> None:
+    """Commit the neutral checkpoint after admission; stop on replay or refusal."""
+    from src.db import get_db
     from src.db.mixins.identity import CheckpointIdentityRefused
 
     db = get_db()
@@ -133,14 +162,6 @@ async def accept_before_assessment(ctx) -> None:
         )
     if isinstance(getattr(ctx, "agent_state", None), dict):
         ctx.agent_state["_checkpoint_id"] = ctx.checkpoint_receipt.checkpoint_id
-    ctx.checkpoint_assessment = await db.claim_checkpoint_assessment(
-        checkpoint_id=ctx.checkpoint_receipt.checkpoint_id, assessor=ASSESSOR,
-    )
-    if not ctx.checkpoint_assessment.claimed:
-        raise CheckpointBoundaryStop(
-            "CHECKPOINT_ASSESSMENT_NOT_CLAIMED",
-            "Checkpoint accepted; this request did not acquire assessment delivery. No assessment was repeated.",
-        )
 
 
 async def finish_checkpoint_assessment(ctx, *, failed: bool = False) -> None:
@@ -172,6 +193,15 @@ def checkpoint_response(ctx) -> dict | None:
             "acceptance_retry_idempotent": ctx.checkpoint_key is not None,
         }
     response = receipt.to_dict()
+    if getattr(ctx, "checkin_assessor", None) == "none":
+        # Describes this delivery on a server with no assessor, not how the
+        # checkpoint was handled when it was first accepted.
+        response["assessment"] = {
+            "assessor": "none",
+            "status": "not_repeated" if receipt.replayed else "not_requested",
+            "automatic_replay": False,
+        }
+        return response
     claim = getattr(ctx, "checkpoint_assessment", None)
     response["assessment"] = {
         "assessor": ASSESSOR,
@@ -191,6 +221,8 @@ def checkpoint_boundary_response(ctx, *, code: str, message: str, replay: bool =
         "success": replay, "agent_id": ctx.agent_id, "checkpoint": checkpoint_response(ctx),
         "assessment_repeated": False,
     }
+    if getattr(ctx, "checkin_assessor", None) == "none":
+        payload["assessor"] = "none"
     state_receipt = getattr(ctx, "state_persistence", None)
     if state_receipt is not None:
         payload["state_persistence"] = state_receipt.to_dict()
@@ -198,4 +230,32 @@ def checkpoint_boundary_response(ctx, *, code: str, message: str, replay: bool =
         payload["message"] = message
     else:
         payload.update(error_code=code, error=message)
+    return [TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))]
+
+
+def checkpoint_recorded_response(ctx):
+    """Fresh acceptance on a server with no assessor: the receipt and nothing else.
+
+    No verdict, risk, margin, E/I/S/V, coherence or policy action, because
+    none was computed. It never passes through the response formatter, whose
+    defaults would supply them.
+    """
+    payload = {
+        "success": True,
+        "agent_id": ctx.agent_id,
+        "assessor": "none",
+        "checkpoint": checkpoint_response(ctx),
+        "message": (
+            "Checkpoint recorded. This server runs without a check-in assessor, "
+            "so no verdict, risk or policy decision is supplied."
+        ),
+    }
+    prediction_id = getattr(ctx, "checkpoint_prediction_id", None)
+    if isinstance(prediction_id, str) and prediction_id:
+        payload["prediction_id"] = prediction_id
+    # This check-in's own notices (a dampened confidence, evidence items not
+    # recorded), as the assessed reply carries them.
+    warnings = [w for w in (getattr(ctx, "warnings", None) or ()) if isinstance(w, str) and w]
+    if warnings:
+        payload["warnings"] = warnings
     return [TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))]
