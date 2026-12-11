@@ -1386,7 +1386,7 @@ def test_verify_reports_a_field_of_the_wrong_type(tmp_path):
 
 @pytest.mark.parametrize("rel,body,message", [
     ("content.jsonl", b"[]\n", "line is not an object with a string record_id"),
-    ("content.jsonl", b'{"record_id": "x", "content": NaN}\n', "content is not canonicalizable"),
+    ("content.jsonl", b'{"record_id": "x", "content": NaN}\n', "line is not JSON"),  # NaN is not RFC 8259 JSON
     ("content.jsonl", b"[" * 200000 + b"\n", "line is not JSON"),
     ("otel/traces.jsonl", b'{"resourceSpans": ["x"]}\n', "each resourceSpans entry must be an object"),
     ("otel/traces.jsonl", b'{"resourceSpans": {"a": 1}}\n', "resourceSpans must be a list"),
@@ -1771,15 +1771,16 @@ def test_force_refuses_a_non_directory_subdirectory_before_removing_anything(tmp
 
 def test_verify_flags_a_record_id_reused_across_chains(tmp_path):
     second = dict(IDENTITY, agent_id=OTHER, identity_parent_agent_id=None, agent_label=None)
-    two = FixtureSource(identities=[IDENTITY, second], rows={AGENT: ROWS, OTHER: ROWS[:2]})
+    two = FixtureSource(identities=[IDENTITY, second], rows={AGENT: ROWS, OTHER: []})
     out, _ = export(tmp_path, source=two, scope=er.Scope([AGENT, OTHER], None, None))
-    reused = chain_records(out, AGENT)[0]["record_id"]
-    path = out / "aat" / f"{OTHER}.jsonl"
-    lines = path.read_text().splitlines()
-    first = json.loads(lines[0])
-    first["record_id"] = reused
-    lines[0] = json.dumps(first)
-    path.write_text("\n".join(lines) + "\n")
+    assert er.verify_bundle(out).errors == []          # distinct ids before tampering
+    reused = chain_records(out, AGENT)[1]["record_id"]
+    others = chain_records(out, OTHER)
+    others[1]["record_id"] = reused
+    others = reseal(others)
+    assert chain_errors(others) == []                   # each chain on its own is valid
+    (out / "aat" / f"{OTHER}.jsonl").write_bytes(b"".join(er.jcs(r) + b"\n" for r in others))
+    reseal_manifest(out)
     messages = [e["message"] for e in er.verify_bundle(out).errors]
     assert any(m.startswith("record_id also appears in aat/") for m in messages), messages
 
@@ -1795,9 +1796,68 @@ def test_anchored_patterns_refuse_a_trailing_newline(tmp_path):
         (er.UUID4_RE, uuid),
     ):
         assert pattern.match(good) and not pattern.match(good + "\n"), pattern.pattern
+    records = fresh_records(tmp_path)
+    records[1]["agent_version"] = "1.0.0\n"
+    assert "agent_version is not SemVer" in chain_errors(reseal(records))
+
+
+# --- review findings on e99bb5a8: truncation, timestamps, OTLP enums and numbers ---
+
+
+def test_truncation_never_replaces_the_content_digest_or_grows_a_field():
+    detail = {
+        "unitares_content_sha256": "a" * 64,
+        "unitares_source": {"table": "t", "id": "1"},
+        "unitares_short": "x",
+        "unitares_big": "y" * 70000,
+    }
+    record = {"record_id": "r", "action_detail": detail, "pad": "z" * 70000}
+    er._fit_record(record)
+    assert detail["unitares_content_sha256"] == "a" * 64
+    assert detail["unitares_source"] == {"table": "t", "id": "1"}
+    assert detail["unitares_short"] == "x"
+    assert detail["unitares_big"]["unitares_truncated"] is True
+    assert detail["unitares_truncated_fields"] == ["unitares_big"]
+
+
+@pytest.mark.parametrize("text", [
+    "2026-12-01T10:00:00Z\n", " 2026-12-01T10:00:00Z", "2026-12-01T10:00:00+99:99",
+    "2026-12-01T10:00:00+24:00", "2026-12-01T10:00:00-05:60",
+])
+def test_parse_ts_refuses_padding_and_out_of_range_offsets(text):
+    with pytest.raises(ValueError):
+        er.parse_ts(text)
+
+
+def test_parse_ts_still_accepts_valid_offsets():
+    assert er.parse_ts("2026-12-01T10:00:00+23:59") == er.parse_ts("2026-11-30T10:01:00Z")
+
+
+@pytest.mark.parametrize("value", [{"doubleValue": float("nan")}, {"doubleValue": float("inf")}])
+def test_non_finite_double_values_are_refused(value):
+    assert er._check_any_value(value)
+
+
+@pytest.mark.parametrize("raw", ["NaN", "Infinity", "-Infinity", '{"a": NaN}'])
+def test_strict_json_refuses_python_constants(raw):
+    with pytest.raises(ValueError):
+        er.strict_json(raw)
+
+
+@pytest.mark.parametrize("signal,mutate,message", [
+    ("traces", lambda body: body["resourceSpans"][0]["scopeSpans"][0]["spans"][0].__setitem__("status", {"code": True}),
+     "status.code must be an integer enum"),
+    ("logs", lambda body: body["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0].__setitem__("severityNumber", True),
+     "severityNumber must be an integer enum"),
+])
+def test_boolean_otlp_enums_are_refused(tmp_path, signal, mutate, message):
     out, _ = export(tmp_path)
-    records = chain_records(out)
-    records[0]["agent_version"] = "1.0.0\n"
-    report = er.Report()
-    er.verify_chain(records, "x", report)
-    assert report.errors
+    path = out / "otel" / f"{signal}.jsonl"
+    lines = path.read_text().splitlines()
+    body = json.loads(lines[0])
+    mutate(body)
+    lines[0] = json.dumps(body)
+    path.write_text("\n".join(lines) + "\n")
+    reseal_manifest(out)
+    messages = [e["message"] for e in er.verify_bundle(out).errors]
+    assert any(message in m for m in messages), messages

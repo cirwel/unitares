@@ -474,7 +474,7 @@ def parse_ts(text: Any) -> int:
     """An RFC 3339 timestamp as integer microseconds since the Unix epoch (UTC)."""
     if not isinstance(text, str):
         raise ValueError(f"not a timestamp: {text!r}")
-    m = TIMESTAMP_RE.match(text.strip())
+    m = TIMESTAMP_RE.match(text)
     if not m:
         raise ValueError(f"not an RFC 3339 timestamp: {text!r}")
     year, month, day, hour, minute, second, frac, offset = m.groups()
@@ -484,7 +484,10 @@ def parse_ts(text: Any) -> int:
     if offset not in ("Z", "z"):
         sign = 1 if offset[0] == "+" else -1
         digits = offset[1:].replace(":", "")
-        offset_seconds = sign * (int(digits[:2]) * 3600 + int(digits[2:4] or 0) * 60)
+        hours, minutes = int(digits[:2]), int(digits[2:4] or 0)
+        if hours > 23 or minutes > 59:
+            raise ValueError(f"not an RFC 3339 timestamp (offset out of range): {text!r}")
+        offset_seconds = sign * (hours * 3600 + minutes * 60)
     epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
     seconds = int((base - epoch).total_seconds()) - offset_seconds
     return seconds * 1_000_000 + micros
@@ -1482,6 +1485,11 @@ MAPPERS: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
 }
 
 
+# verify reads these as they are (the content digest is matched against
+# content.jsonl, the source names the table), so truncation must leave them.
+_NEVER_TRUNCATED = frozenset({"unitares_truncated_fields", "unitares_content_sha256", "unitares_source"})
+
+
 def _fit_record(record: Dict[str, Any]) -> bytes:
     """JCS bytes of a record, with unitares_* detail fields truncated past 64 KB."""
     data = jcs(record)
@@ -1490,11 +1498,14 @@ def _fit_record(record: Dict[str, Any]) -> bytes:
     detail = record["action_detail"]
     truncated: List[str] = []
     candidates = sorted(
-        (k for k in detail if k.startswith("unitares_") and k != "unitares_truncated_fields"),
+        (k for k in detail if k.startswith("unitares_") and k not in _NEVER_TRUNCATED),
         key=lambda k: -len(jcs(detail[k])),
     )
     for key in candidates:
         body = jcs(detail[key])
+        stub = {"unitares_truncated": True, "sha256": sha256_hex(body), "bytes": len(body)}
+        if len(jcs(stub)) >= len(body):
+            continue  # replacing it would not make the record smaller
         detail[key] = {"unitares_truncated": True, "sha256": sha256_hex(body), "bytes": len(body)}
         truncated.append(key)
         detail["unitares_truncated_fields"] = sorted(truncated)
@@ -2469,6 +2480,15 @@ _ANY_VALUE_MAX_DEPTH = 32
 _BASE64 = re.compile(r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?")
 
 
+def _no_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON (RFC 8259)")
+
+
+def strict_json(text: Any) -> Any:
+    """json.loads without Python's NaN/Infinity extensions, which RFC 8259 and OTLP/JSON decoders refuse."""
+    return json.loads(text, parse_constant=_no_constant)
+
+
 def _check_any_value(value: Any, depth: int = 0) -> Optional[str]:
     if depth > _ANY_VALUE_MAX_DEPTH:
         return f"AnyValue nested deeper than {_ANY_VALUE_MAX_DEPTH} levels"
@@ -2504,7 +2524,7 @@ def _check_any_value(value: Any, depth: int = 0) -> Optional[str]:
     if kind == "boolValue":
         return None if isinstance(inner, bool) else "boolValue must be a boolean"
     if kind == "doubleValue":
-        return None if isinstance(inner, (int, float)) and not isinstance(inner, bool) else "doubleValue must be a number"
+        return None if isinstance(inner, (int, float)) and not isinstance(inner, bool) and math.isfinite(inner) else "doubleValue must be a finite number"
     return f"unknown AnyValue field {kind!r}"
 
 
@@ -2569,7 +2589,7 @@ def verify_otlp(lines: List[bytes], rel: str, signal: str, report: Report,
         if len(raw) >= 1024 * 1024:
             report.error(rel, "line is 1 MiB or longer (the Collector replay default would split it)", number)
         try:
-            body = json.loads(raw)
+            body = strict_json(raw)
         except (ValueError, RecursionError):
             report.error(rel, "line is not JSON", number)
             continue
@@ -2607,7 +2627,7 @@ def verify_otlp(lines: List[bytes], rel: str, signal: str, report: Report,
                         if not isinstance(item.get("kind"), int) or isinstance(item.get("kind"), bool):
                             report.error(rel, f"{where}: kind must be an integer enum", number)
                         status = _sub_object(item.get("status"), "status", where, rel, number, report)
-                        if not isinstance(status.get("code", 0), int):
+                        if not isinstance(status.get("code", 0), int) or isinstance(status.get("code"), bool):
                             report.error(rel, f"{where}: status.code must be an integer enum", number)
                         for event in _objects(item.get("events"), "events", where, rel, number, report):
                             if _uint64(event.get("timeUnixNano")) is None:
@@ -2620,7 +2640,7 @@ def verify_otlp(lines: List[bytes], rel: str, signal: str, report: Report,
                     else:
                         if _uint64(item.get("timeUnixNano")) is None:
                             report.error(rel, f"{where}: timeUnixNano must be a decimal string of an unsigned 64-bit integer", number)
-                        if "severityNumber" in item and not isinstance(item["severityNumber"], int):
+                        if "severityNumber" in item and (not isinstance(item["severityNumber"], int) or isinstance(item["severityNumber"], bool)):
                             report.error(rel, f"{where}: severityNumber must be an integer enum", number)
                         if collect is not None:
                             collect.append((rel, number, "log", item, trace_id if isinstance(trace_id, str) else ""))
@@ -2786,7 +2806,7 @@ def verify_bundle(directory: Path) -> Report:
         return report
     try:
         manifest_bytes = _read_regular(directory / "MANIFEST.json")
-        manifest = json.loads(manifest_bytes)
+        manifest = strict_json(manifest_bytes)
     except (OSError, ValueError, RecursionError, ExportError) as exc:
         report.error("MANIFEST.json", f"cannot read the manifest: {exc}")
         return report
@@ -2840,7 +2860,7 @@ def verify_bundle(directory: Path) -> Report:
         records = []
         for number, line in enumerate(raw):
             try:
-                records.append(json.loads(line))
+                records.append(strict_json(line))
             except (ValueError, RecursionError):
                 report.error(rel, "line is not JSON", number)
                 records.append(None)
@@ -2884,7 +2904,7 @@ def verify_bundle(directory: Path) -> Report:
         seen_content: set = set()
         for number, line in enumerate(raw):
             try:
-                item = json.loads(line)
+                item = strict_json(line)
             except (ValueError, RecursionError):
                 report.error("content.jsonl", "line is not JSON", number)
                 continue
