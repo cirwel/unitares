@@ -1861,3 +1861,42 @@ def test_boolean_otlp_enums_are_refused(tmp_path, signal, mutate, message):
     reseal_manifest(out)
     messages = [e["message"] for e in er.verify_bundle(out).errors]
     assert any(message in m for m in messages), messages
+
+
+# --- review findings on c5089cc0: huge ints, '#' in a DSN, falsy ids, non-ASCII digits ---
+
+
+def test_a_huge_integer_double_value_is_accepted_without_raising():
+    assert er._check_any_value({"doubleValue": 10 ** 400}) is None
+
+
+def test_a_dsn_with_an_unencoded_hash_is_refused():
+    with pytest.raises(er.ExportError, match="%23"):
+        er._strip_password("postgresql://u:pa#ss@db.internal:5432/governance")
+
+
+@pytest.mark.parametrize("field,value", [
+    ("spanId", 0), ("spanId", False), ("spanId", {}), ("traceId", 0),
+    ("parentSpanId", 0), ("parentSpanId", False), ("parentSpanId", "0" * 16),
+])
+def test_falsy_or_all_zero_span_identifiers_are_refused(tmp_path, field, value):
+    out, _ = export(tmp_path)
+    path = out / "otel" / "traces.jsonl"
+    lines = path.read_text().splitlines()
+    body = json.loads(lines[0])
+    body["resourceSpans"][0]["scopeSpans"][0]["spans"][0][field] = value
+    lines[0] = json.dumps(body)
+    path.write_text("\n".join(lines) + "\n")
+    reseal_manifest(out)
+    messages = [e["message"] for e in er.verify_bundle(out).errors]
+    assert any(f"{field} must be" in m for m in messages), messages
+
+
+@pytest.mark.parametrize("text", ["٢٠٢٦-12-01T10:00:00Z", "2026-12-01T10:00:00+٠٥:00"])
+def test_timestamps_need_ascii_digits(text):
+    with pytest.raises(ValueError):
+        er.parse_ts(text)
+
+
+def test_semver_needs_ascii_digits():
+    assert er.SEMVER_RE.match("1.0.0") and not er.SEMVER_RE.match("١.0.0")

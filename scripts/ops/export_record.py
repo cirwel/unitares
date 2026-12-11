@@ -291,13 +291,15 @@ UUID_ANY_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-f
 SEMVER_RE = re.compile(
     r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
     r"(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?"
-    r"(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?\Z"
+    r"(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?\Z",
+    re.ASCII,
 )
 HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
 URI_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:\S+\Z")
 TIMESTAMP_RE = re.compile(
     r"^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?"
-    r"(Z|z|[+-]\d{2}(?::?\d{2})?)\Z"
+    r"(Z|z|[+-]\d{2}(?::?\d{2})?)\Z",
+    re.ASCII,
 )
 AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,199}\Z")
 IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,79}\Z")
@@ -1005,6 +1007,10 @@ def _strip_password(dsn: str) -> Tuple[str, Optional[str]]:
     )
     password: Optional[str] = None
     parts = urlsplit(dsn)
+    if parts.scheme in ("postgresql", "postgres") and "#" in dsn:
+        # urlsplit would cut the URI at '#', leaving the rest (perhaps part of
+        # the password) on psql's command line. libpq has no fragments either.
+        raise ExportError("the DSN contains '#'; percent-encode it as %23")
     if parts.scheme not in ("postgresql", "postgres"):
         if re.search(r"password\s*=", dsn, re.IGNORECASE):
             raise refusal
@@ -2524,7 +2530,7 @@ def _check_any_value(value: Any, depth: int = 0) -> Optional[str]:
     if kind == "boolValue":
         return None if isinstance(inner, bool) else "boolValue must be a boolean"
     if kind == "doubleValue":
-        return None if isinstance(inner, (int, float)) and not isinstance(inner, bool) and math.isfinite(inner) else "doubleValue must be a finite number"
+        return None if isinstance(inner, (int, float)) and not isinstance(inner, bool) and (isinstance(inner, int) or math.isfinite(inner)) else "doubleValue must be a finite number"
     return f"unknown AnyValue field {kind!r}"
 
 
@@ -2609,16 +2615,16 @@ def verify_otlp(lines: List[bytes], rel: str, signal: str, report: Report,
                     _check_attributes(item.get("attributes"), where, rel, number, report)
                     trace_id = item.get("traceId", "")
                     span_id = item.get("spanId", "")
-                    if signal == "traces" or trace_id:
+                    if signal == "traces" or trace_id != "":
                         if not (isinstance(trace_id, str) and _HEX32.fullmatch(trace_id) and int(trace_id, 16)):
                             report.error(rel, f"{where}: traceId must be 32 hex digits, not all zero", number)
-                    if signal == "traces" or span_id:
+                    if signal == "traces" or span_id != "":
                         if not (isinstance(span_id, str) and _HEX16.fullmatch(span_id) and int(span_id, 16)):
                             report.error(rel, f"{where}: spanId must be 16 hex digits, not all zero", number)
                     if signal == "traces":
                         parent = item.get("parentSpanId", "")
-                        if parent and not (isinstance(parent, str) and _HEX16.fullmatch(parent)):
-                            report.error(rel, f"{where}: parentSpanId must be 16 hex digits or empty", number)
+                        if parent != "" and not (isinstance(parent, str) and _HEX16.fullmatch(parent) and int(parent, 16)):
+                            report.error(rel, f"{where}: parentSpanId must be 16 hex digits, not all zero, or empty", number)
                         start, end = _uint64(item.get("startTimeUnixNano")), _uint64(item.get("endTimeUnixNano"))
                         if start is None or end is None:
                             report.error(rel, f"{where}: *TimeUnixNano must be decimal strings of unsigned 64-bit integers", number)
@@ -2984,7 +2990,7 @@ def print_report(report: Report, directory: Path, as_json: bool) -> None:
 def _utc_arg(text: str) -> str:
     """--since/--until as UTC RFC 3339. A bare date means midnight UTC."""
     value = text.strip()
-    if re.match(r"^\d{4}-\d{2}-\d{2}\Z", value):
+    if re.match(r"^\d{4}-\d{2}-\d{2}\Z", value, re.ASCII):
         value += "T00:00:00Z"
     try:
         return format_ts(parse_ts(value))
