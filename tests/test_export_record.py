@@ -1739,3 +1739,65 @@ def test_any_value_nesting_is_bounded():
     for _ in range(er._ANY_VALUE_MAX_DEPTH + 2):
         value = {"arrayValue": {"values": [value]}}
     assert "deeper" in er._check_any_value(value)
+
+
+# --- review findings on dd21cb16: symlinked subdirectories, --force order,
+# cross-chain record ids, trailing newlines ----------------------------------------
+
+
+def test_verify_refuses_a_symlinked_subdirectory(tmp_path):
+    out, _ = export(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    (out / "aat").rename(elsewhere)
+    (elsewhere / "unlisted.jsonl").write_text("{}\n")
+    (out / "aat").symlink_to(elsewhere, target_is_directory=True)
+    errors = er.verify_bundle(out).errors
+    assert [(e["file"], e["message"]) for e in errors] == [
+        ("aat", "is a symlink; a bundle's subdirectories must be real directories"),
+    ]
+
+
+def test_force_refuses_a_non_directory_subdirectory_before_removing_anything(tmp_path):
+    out, _ = export(tmp_path)
+    for path in sorted((out / "aat").iterdir()):
+        path.unlink()
+    (out / "aat").rmdir()
+    (out / "aat").write_text("a file where the chains go\n")
+    before = _tree(out)
+    with pytest.raises(er.ExportError, match="not a directory"):
+        export(tmp_path, force=True)
+    assert _tree(out) == before
+
+
+def test_verify_flags_a_record_id_reused_across_chains(tmp_path):
+    second = dict(IDENTITY, agent_id=OTHER, identity_parent_agent_id=None, agent_label=None)
+    two = FixtureSource(identities=[IDENTITY, second], rows={AGENT: ROWS, OTHER: ROWS[:2]})
+    out, _ = export(tmp_path, source=two, scope=er.Scope([AGENT, OTHER], None, None))
+    reused = chain_records(out, AGENT)[0]["record_id"]
+    path = out / "aat" / f"{OTHER}.jsonl"
+    lines = path.read_text().splitlines()
+    first = json.loads(lines[0])
+    first["record_id"] = reused
+    lines[0] = json.dumps(first)
+    path.write_text("\n".join(lines) + "\n")
+    messages = [e["message"] for e in er.verify_bundle(out).errors]
+    assert any(m.startswith("record_id also appears in aat/") for m in messages), messages
+
+
+def test_anchored_patterns_refuse_a_trailing_newline(tmp_path):
+    uuid = "6f1c2d4e-1111-4abc-8def-000000000001"
+    assert er.is_uuid(uuid) and not er.is_uuid(uuid + "\n")
+    assert er.agent_urn(uuid + "\n") != "urn:uuid:" + uuid + "\n"
+    assert er._bundle_path_ok(f"aat/{uuid}.jsonl") and not er._bundle_path_ok(f"aat/{uuid}.jsonl\n")
+    for pattern, good in (
+        (er.SEMVER_RE, "1.0.0"), (er.HEX64_RE, "a" * 64), (er.URI_RE, "urn:x:y"),
+        (er.AGENT_ID_RE, "agent-1"), (er.IDENTIFIER_RE, "store"), (er.LOW_CARDINALITY_NAME_RE, "claude"),
+        (er.UUID4_RE, uuid),
+    ):
+        assert pattern.match(good) and not pattern.match(good + "\n"), pattern.pattern
+    out, _ = export(tmp_path)
+    records = chain_records(out)
+    records[0]["agent_version"] = "1.0.0\n"
+    report = er.Report()
+    er.verify_chain(records, "x", report)
+    assert report.errors

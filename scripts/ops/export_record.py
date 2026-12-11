@@ -286,22 +286,22 @@ MANDATORY_FIELDS = (
     "prev_hash", "record_phase",
 )
 
-UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
-UUID_ANY_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z")
+UUID_ANY_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
 SEMVER_RE = re.compile(
     r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
     r"(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?"
-    r"(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$"
+    r"(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?\Z"
 )
-HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-URI_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:\S+$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
+URI_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:\S+\Z")
 TIMESTAMP_RE = re.compile(
     r"^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?"
-    r"(Z|z|[+-]\d{2}(?::?\d{2})?)$"
+    r"(Z|z|[+-]\d{2}(?::?\d{2})?)\Z"
 )
-AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,199}$")
-IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,79}$")
-LOW_CARDINALITY_NAME_RE = re.compile(r"^[a-z][a-z0-9._-]{0,39}$")
+AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,199}\Z")
+IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,79}\Z")
+LOW_CARDINALITY_NAME_RE = re.compile(r"^[a-z][a-z0-9._-]{0,39}\Z")
 
 
 class ExportError(RuntimeError):
@@ -2038,6 +2038,10 @@ def prepare_out_dir(out: Path, force: bool, planned: Iterable[str] = ()) -> None
             for sub in ("aat", "otel"):
                 if (out / sub).is_symlink():
                     raise ExportError(f"refusing a symlinked directory: {out / sub}")
+                # Checked here, before any removal: _private_dir would refuse
+                # it only after the previous export's files were gone.
+                if (out / sub).exists() and not (out / sub).is_dir():
+                    raise ExportError(f"not a directory: {out / sub}")
             previous = _previous_export_files(out)
             for target in previous:
                 if target.is_symlink():
@@ -2251,7 +2255,7 @@ def manifest_sha256(directory: Path) -> str:
 
 
 _CHAIN_PATH_RE = re.compile(
-    r"^aat/(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|agent-[0-9a-f]{24})\.jsonl$"
+    r"^aat/(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|agent-[0-9a-f]{24})\.jsonl\Z"
 )
 
 
@@ -2791,6 +2795,16 @@ def verify_bundle(directory: Path) -> Report:
     if not isinstance(files, dict):
         report.error("MANIFEST.json", "manifest has no files table")
         return report
+    # O_NOFOLLOW guards only the last path component, so a symlinked aat/ or
+    # otel/ would be read through, and its unlisted files never seen.
+    for sub in ("aat", "otel"):
+        folder = directory / sub
+        if folder.is_symlink():
+            report.error(sub, "is a symlink; a bundle's subdirectories must be real directories")
+            return report
+        if folder.exists() and not folder.is_dir():
+            report.error(sub, "is not a directory")
+            return report
     contents: Dict[str, bytes] = {}
     for rel, expect in sorted(files.items()):
         if not _bundle_path_ok(rel):
@@ -2814,7 +2828,7 @@ def verify_bundle(directory: Path) -> Report:
             report.error(rel, "line count does not match MANIFEST.json")
     for sub in ("aat", "otel"):
         folder = directory / sub
-        if folder.is_dir() and not folder.is_symlink():
+        if folder.is_dir():
             for path in sorted(folder.iterdir()):
                 rel = f"{sub}/{path.name}"
                 if rel not in files:
@@ -2832,9 +2846,14 @@ def verify_bundle(directory: Path) -> Report:
                 records.append(None)
         summary = verify_chain(records, rel, report, raw_lines=raw)
         report.checked[rel] = summary
-        for record in records:
+        for number, record in enumerate(records):
             if isinstance(record, dict) and isinstance(record.get("action_detail"), dict):
                 rid = str(record.get("record_id"))
+                if rid in records_by_id:
+                    # verify_chain sees one chain; a record_id reused across
+                    # chains would otherwise replace the earlier record here.
+                    report.error(rel, f"record_id also appears in {records_by_id[rid][0]}", number, rid)
+                    continue
                 record_hashes[rid] = record["action_detail"].get("unitares_content_sha256")
                 records_by_id[rid] = (rel, record)
     agents = manifest.get("agents")
@@ -2945,7 +2964,7 @@ def print_report(report: Report, directory: Path, as_json: bool) -> None:
 def _utc_arg(text: str) -> str:
     """--since/--until as UTC RFC 3339. A bare date means midnight UTC."""
     value = text.strip()
-    if re.match(r"^\d{4}-\d{2}-\d{2}$", value):
+    if re.match(r"^\d{4}-\d{2}-\d{2}\Z", value):
         value += "T00:00:00Z"
     try:
         return format_ts(parse_ts(value))

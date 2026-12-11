@@ -1625,7 +1625,7 @@ cmd_export() {
     # AAT-shaped audit chains plus OTLP/JSON traces, read straight from
     # PostgreSQL, so it works with the server stopped. `export verify DIR`
     # checks a bundle and needs no database.
-    local root script arg shim rc
+    local root script arg shim rc has_dsn="" has_psql=""
     root="$(_repo_root)"
     script="$root/scripts/ops/export_record.py"
     case "${1:-}" in
@@ -1633,11 +1633,22 @@ cmd_export() {
     esac
     for arg in "$@"; do
         case "$arg" in
-            --dsn|--dsn=*|--psql|--psql=*) python3 "$script" "$@"; return $? ;;
+            --dsn|--dsn=*) has_dsn=1 ;;
+            --psql|--psql=*) has_psql=1 ;;
         esac
     done
+    if [ -n "$has_dsn" ]; then
+        python3 "$script" "$@"
+        return $?
+    fi
+    # --psql alone only swaps the client: on Homebrew the DSN still comes from
+    # its native.env, which --homebrew reads (export_record.py connect()).
     if _is_homebrew_package; then
         python3 "$script" --homebrew "$@"
+        return $?
+    fi
+    if [ -n "$has_psql" ]; then
+        python3 "$script" "$@"
         return $?
     fi
     # A Compose stack does not publish PostgreSQL: read it through the same
