@@ -1333,10 +1333,12 @@ class TestDeleteAgent:
             assert "not found" in text.lower()
 
     @pytest.mark.asyncio
-    async def test_delete_operator_token_may_target_another_agent(self, server):
+    async def test_delete_operator_token_may_target_another_agent(self, server, tmp_path):
         """An operator token may delete another agent."""
         meta = make_agent_meta(status="active", tags=[])
         server.agent_metadata = {"aaaaaaaa-0000-4000-8000-000000000001": meta}
+        # backup_first defaults to true: keep the backup out of the checkout.
+        server.project_root = str(tmp_path)
 
         with patch_lifecycle_server(server, require_registered=("aaaaaaaa-0000-4000-8000-000000000001", None)):
             from src.mcp_handlers.lifecycle.handlers import handle_delete_agent
@@ -2701,48 +2703,70 @@ class TestDeleteAgentEdgeCases:
         return make_mock_server()
 
     @pytest.mark.asyncio
-    async def test_delete_with_backup(self, server):
-        """Lines 906-932: backup_first=True creates backup file before deletion."""
+    async def test_delete_with_backup(self, server, tmp_path):
+        """backup_first=True writes a backup file before deletion."""
         meta = make_agent_meta(status="active", tags=[])
         server.agent_metadata = {"aaaaaaaa-0000-4000-8000-000000000001": meta}
+        server.project_root = str(tmp_path)
 
         with patch_lifecycle_server(server, require_registered=("aaaaaaaa-0000-4000-8000-000000000001", None)), \
              patch_agent_storage() as mock_storage, \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True):
             mock_storage.delete_agent = AsyncMock()
-            # Mock the backup file writing
-            with patch("builtins.open", MagicMock()), \
-                 patch("pathlib.Path.mkdir", MagicMock()):
-                from src.mcp_handlers.lifecycle.handlers import handle_delete_agent
-                result = await handle_delete_agent({
-                    "agent_id": "aaaaaaaa-0000-4000-8000-000000000001", "confirm": True, "backup_first": True,
-                })
-                data = _parse(result)
-                assert data["success"] is True
-                assert data["archived"] is True
-                assert data["backup_path"] is not None
+            from src.mcp_handlers.lifecycle.handlers import handle_delete_agent
+            result = await handle_delete_agent({
+                "agent_id": "aaaaaaaa-0000-4000-8000-000000000001", "confirm": True, "backup_first": True,
+            })
+            data = _parse(result)
+            assert data["success"] is True
+            assert data["archived"] is True
+            assert data["backup_path"] is not None
+            backup = Path(data["backup_path"])
+            assert backup.parent == tmp_path / "data" / "archives"
+            assert json.loads(backup.read_text(encoding="utf-8"))["metadata"]["status"] == "active"
 
     @pytest.mark.asyncio
-    async def test_delete_backup_failure_continues(self, server):
-        """Lines 931-932: backup failure doesn't prevent deletion."""
+    async def test_delete_backup_failure_continues(self, server, tmp_path):
+        """A backup that cannot be written doesn't prevent deletion."""
         meta = make_agent_meta(status="active", tags=[])
         server.agent_metadata = {"aaaaaaaa-0000-4000-8000-000000000001": meta}
+        # data/ is a file, so the archive directory cannot be created.
+        (tmp_path / "data").write_text("not a directory", encoding="utf-8")
+        server.project_root = str(tmp_path)
 
         with patch_lifecycle_server(server, require_registered=("aaaaaaaa-0000-4000-8000-000000000001", None)), \
              patch_agent_storage() as mock_storage, \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True):
             mock_storage.delete_agent = AsyncMock()
-            # Make the backup writing fail
-            with patch("builtins.open", side_effect=OSError("disk full")), \
-                 patch("pathlib.Path.mkdir", MagicMock()):
-                from src.mcp_handlers.lifecycle.handlers import handle_delete_agent
-                result = await handle_delete_agent({
-                    "agent_id": "aaaaaaaa-0000-4000-8000-000000000001", "confirm": True, "backup_first": True,
-                })
-                data = _parse(result)
-                assert data["success"] is True
-                assert data["archived"] is False  # backup failed
-                assert data["backup_path"] is None
+            from src.mcp_handlers.lifecycle.handlers import handle_delete_agent
+            result = await handle_delete_agent({
+                "agent_id": "aaaaaaaa-0000-4000-8000-000000000001", "confirm": True, "backup_first": True,
+            })
+            data = _parse(result)
+            assert data["success"] is True
+            assert data["archived"] is False  # backup failed
+            assert data["backup_path"] is None
+
+    @pytest.mark.asyncio
+    async def test_delete_backup_write_failure_leaves_no_partial_file(self, server, tmp_path):
+        """A backup that fails mid-write is removed, so backup_path=None is accurate."""
+        meta = make_agent_meta(status="active", tags=[])
+        server.agent_metadata = {"aaaaaaaa-0000-4000-8000-000000000001": meta}
+        server.project_root = str(tmp_path)
+
+        with patch_lifecycle_server(server, require_registered=("aaaaaaaa-0000-4000-8000-000000000001", None)), \
+             patch_agent_storage() as mock_storage, \
+             patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
+             patch("json.dump", side_effect=OSError("disk full")):
+            mock_storage.delete_agent = AsyncMock()
+            from src.mcp_handlers.lifecycle.handlers import handle_delete_agent
+            result = await handle_delete_agent({
+                "agent_id": "aaaaaaaa-0000-4000-8000-000000000001", "confirm": True, "backup_first": True,
+            })
+            data = _parse(result)
+            assert data["success"] is True
+            assert data["backup_path"] is None
+            assert list((tmp_path / "data" / "archives").iterdir()) == []
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("raises", [True, False])
