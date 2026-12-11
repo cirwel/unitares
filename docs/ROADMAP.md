@@ -92,9 +92,12 @@ than a freeze: a change lands once its PR records the instrument-change time
   UNITARES found defects that same-family rounds had missed on three artifacts;
   that motivates the study and is not its result.
 
-- **Two exports, for legibility rather than capability:** an audit-trail export
-  in the shape of the IETF Agent Audit Trail draft, and standard trace emission
-  under the OpenTelemetry GenAI conventions (still in development upstream).
+- **Two exports, for legibility rather than capability (shipped):** an
+  audit-trail export in the shape of the IETF Agent Audit Trail draft (revision
+  11, an individual Internet-Draft), and OTLP/JSON traces under the
+  OpenTelemetry GenAI conventions (v0.1.0, still in development upstream), both
+  written offline by `unitares export`
+  ([manual §6.8](manual/06-operating.md#68-exporting-the-record-for-offline-reading)).
   Both let an evaluator read the record without this server's own tooling;
   neither adds a mechanism or an efficacy claim. Recorded as gaps by the
   2026-09 claims audit
