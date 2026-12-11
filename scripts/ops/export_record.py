@@ -2486,6 +2486,14 @@ _ANY_VALUE_MAX_DEPTH = 32
 _BASE64 = re.compile(r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?")
 
 
+def _finite_double(value: Any) -> bool:
+    """A JSON number that is a finite IEEE 754 double: an integer must fit too."""
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
 def _no_constant(name: str) -> Any:
     raise ValueError(f"{name} is not JSON (RFC 8259)")
 
@@ -2530,7 +2538,7 @@ def _check_any_value(value: Any, depth: int = 0) -> Optional[str]:
     if kind == "boolValue":
         return None if isinstance(inner, bool) else "boolValue must be a boolean"
     if kind == "doubleValue":
-        return None if isinstance(inner, (int, float)) and not isinstance(inner, bool) and (isinstance(inner, int) or math.isfinite(inner)) else "doubleValue must be a finite number"
+        return None if isinstance(inner, (int, float)) and not isinstance(inner, bool) and _finite_double(inner) else "doubleValue must be a finite number"
     return f"unknown AnyValue field {kind!r}"
 
 

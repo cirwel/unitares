@@ -1866,8 +1866,9 @@ def test_boolean_otlp_enums_are_refused(tmp_path, signal, mutate, message):
 # --- review findings on c5089cc0: huge ints, '#' in a DSN, falsy ids, non-ASCII digits ---
 
 
-def test_a_huge_integer_double_value_is_accepted_without_raising():
-    assert er._check_any_value({"doubleValue": 10 ** 400}) is None
+def test_an_out_of_range_integer_double_value_is_refused_without_raising():
+    assert er._check_any_value({"doubleValue": 10 ** 400}) == "doubleValue must be a finite number"
+    assert er._check_any_value({"doubleValue": 10 ** 300}) is None
 
 
 def test_a_dsn_with_an_unencoded_hash_is_refused():
