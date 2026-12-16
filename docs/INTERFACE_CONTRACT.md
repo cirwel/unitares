@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.1.0`
+**Current contract:** `unitares.interface-contract.v1`, version `4.0.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1563,3 +1563,66 @@ On `/mcp/`, a response names the arguments its tool's schema does not have.
 - **Compatibility:** additive. A call that sends only declared arguments gets an unchanged response. The notice is added after the response envelope, so an envelope's `_response_size` receipt does not count it.
 - **Schema digests:** no input schema changes, so no `input_schema_sha256` and not `surface_sha256` moves; the version records the output change.
 - **Client action:** none required. A client may treat a non-empty `unknown_parameters.names` as a sign that part of what it sent was not read.
+
+## 4.0.0 (2026-12-16)
+
+`sync_state`'s receipt is `sync_state.receipt.v2`: it records a check-in rather than grading it. A routine check-in's reply says what was saved and where to read the state estimate, with no action or risk score; what the estimate recommends comes back under `advice`. `process_agent_update` and every other `sync_state` mode are unchanged.
+
+This is a major negotiated interface release because a `sync_state` call that
+names no shape, or names `response_mode="receipt"`, gets a reply with
+different fields (#3460 step 4). Nothing is computed, persisted, assessed or
+enforced differently: the server still computes and stores the state estimate
+and its recommendation for every check-in, and the reply says so.
+
+- **Affected output:** the receipt (schema `sync_state.receipt.v2`) carries
+  `success`, `tool`, `schema`, `checkpoint` as `{checkpoint_id, seq, status}`,
+  and `recorded`, one line saying what was saved and that
+  `check_working_state` shows the latest estimate and `response_mode="full"`
+  this check-in's. `recorded` says "saved" only for an accepted checkpoint
+  with a confirmed state write; when the state write is not confirmed it says
+  so and `state_persistence` is present, as in v1. The receipt no longer
+  carries top-level `action`, `risk_score`, `sub_action`, `reason`,
+  `next_action`, `recovery_hint` or `verdict_caveat`.
+- **Advice:** when the estimate recommends something (an action other than
+  proceed, a `sub_action` other than approve, a review nudge, or a recovery
+  hint), the receipt carries `advice` with whichever of `action`,
+  `sub_action`, `reason`, `next_action`, `recovery_hint` and `caveat` apply,
+  in the plain vocabulary of 2.11.0. `action` and `sub_action` appear only for
+  a recommendation other than a plain approved proceed. `caveat` qualifies
+  the advice (provisional estimate, unassessed edges, or an estimate rather
+  than a validated judgment) and appears only with advice. No `advice` means
+  keep the standard check-in cadence. The risk score is not in the receipt;
+  `response_mode="compact"` and `"full"` and `check_working_state` keep it.
+  Enforced gates are unchanged: they refuse with their reason and recovery
+  path as before, not through `advice`.
+- **Unchanged:** `prediction_id`, `caller_model`, `warnings`,
+  `outcomes_in_e`, `reading_coverage`, `memory_suggestions`,
+  `knowledge_surfacing_degraded`/`knowledge_surfacing_note` and
+  `state_persistence` keep their v1 rules. A checkpoint-only reply (a keyed
+  replay, an unconfirmed acceptance or a failure) keeps its v1 fields and its
+  acknowledgement `next_action` under the v2 schema label; a replay is the
+  reply whose `checkpoint.idempotent_replay` is `true`, and it carries no
+  `recorded` and no `advice`. The `auto`, `compact`, `minimal`, `mirror`,
+  `standard` and `full` shapes are byte-for-byte unchanged, and so is
+  `process_agent_update` in every mode.
+- **Descriptions:** the `sync_state` tool description says the reply is a
+  record, adds advice only when the estimate recommends something, and that
+  `compact` carries the effective action and risk. The `response_mode`
+  parameter description says the same of `receipt`.
+- **Contract field:** the `sync_state` entry in
+  `federation.lifecycle.success_envelope.opt_in_omissions` names schema
+  `sync_state.receipt.v2`.
+- **Compatibility:** a client that reads `action` or `risk_score` from the
+  `sync_state` receipt reads `advice.action` (absent on a routine check-in,
+  which is an approved proceed) or passes `response_mode="compact"`. The
+  Python SDK reads both receipt versions by `schema` and still sends
+  `response_mode="compact"` by default; on a v2 receipt without `advice` its
+  `verdict` is `"proceed"`, the value `compact` reports for the same
+  check-in, and its `risk` is `None`. The governance plugin and the BEAM
+  clients call `process_agent_update` and are unaffected.
+- **Schema digests:** no `input_schema_sha256` and not `surface_sha256`
+  moves. The advertised `response_mode` brief is unchanged, and tool
+  descriptions are not part of the input schemas.
+- **Client action:** a client that branches on the receipt's top-level
+  `action` or `risk_score` reads `advice` instead, or passes
+  `response_mode="compact"`.

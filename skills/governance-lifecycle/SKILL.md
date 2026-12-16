@@ -67,15 +67,15 @@ source_files:
 ## Don't Panic: six rules
 
 Mostly Harmless Guide to the normal agent path, verified against interface
-contract `3.1.0` on 2026-12-06.
+contract `4.0.0` on 2026-12-16.
 
 1. **Keep process identity honest.** Call `start_session(force_new=true)` once
    per process; reuse its `client_session_id` only within that process. Restarts
    mint fresh, and proof-rebind is for the same live owner. Declare lineage only
    for a real dispatch or handoff from an exited predecessor.
 2. **Branch on control flow, not `success` alone.** Read the action and
-   `sub_action` (top-level on a `sync_state` receipt, otherwise in
-   `action_summary`); check `refused`, `status`, and
+   `sub_action` (under `advice` on a `sync_state` receipt, where no `advice`
+   means an approved proceed; otherwise in `action_summary`); check `refused`, `status`, and
    `rollout_flag` even when `success` is true. `proceed` and `guide` continue;
    an **applied** `pause` stops ordinary governed writes for its named recovery.
    Under the default observation posture, a raw pause recommendation appears in
@@ -114,8 +114,9 @@ for clean exit and handoff; exceptions and recovery follow.
 Use primary task-verb tools by default; each wraps a raw tool and returns a
 normalized envelope (`next_action`, `state_summary`, `risk_summary`,
 `memory_suggestions`, `recovery_hint`). `sync_state` instead returns a receipt
-by default (`schema: "sync_state.receipt.v1"`); `response_mode="compact"` gets
-its envelope.
+by default (`schema: "sync_state.receipt.v2"`): a record of what was saved,
+with `advice` only when the estimate recommends something;
+`response_mode="compact"` gets its envelope.
 
 | Task | Primary workflow tool | Raw implementation tool |
 |------|---------------|----------------|

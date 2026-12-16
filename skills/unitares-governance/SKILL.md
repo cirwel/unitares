@@ -157,12 +157,13 @@ it for explicit same-live-owner `identity(..., resume=true)` rebinds.
 Use `sync_state()` only at a meaningful milestone when you also hold a judgment
 the substrate cannot infer; completion or session exit alone does not call for
 one. Record that judgment and the relevant work. The reply is a receipt by
-default: read the top-level `action` and `risk_score`, then `reason`,
-`next_action` and `recovery_hint` when present (a routine proceed has no
-`next_action`: keep your cadence), and, when you asked for them with
-`include_memory_suggestions=true`, `memory_suggestions`. Pass
-`response_mode="compact"` for `action_summary` with the decision's evidence
-maturity. Pass
+default, a record rather than a grade: `recorded` says what was saved and
+where to read the state estimate, and `advice` (its `action`, `reason`,
+`next_action` or `recovery_hint`) appears only when the estimate recommends
+something; no `advice` means keep your cadence. Read `memory_suggestions` when
+you asked for them with `include_memory_suggestions=true`. Pass
+`response_mode="compact"` for `action_summary`, with the risk score and the
+decision's evidence maturity. Pass
 `confidence` only when it is a real forecast; if the response returns a
 `prediction_id`, thread that exact ID into `record_result(...)` when the outcome
 lands. Use raw `process_agent_update()` when you need the unwrapped handler

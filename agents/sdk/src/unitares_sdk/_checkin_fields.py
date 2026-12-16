@@ -17,10 +17,16 @@ parsers cannot drift apart again. Precedence is canonical first (a direct
 ``process_agent_update`` caller, or the ``raw_governance`` copy), then the
 envelope's ``state_summary`` lift, then the opt-in receipt's top-level fields.
 
-The receipt (``response_mode="receipt"``, schema ``sync_state.receipt.v1``,
-#3435) carries ``action``, ``sub_action``, ``risk_score``, ``reason`` and
-``next_action`` at the top level. They are read only under that schema, so no
-other shape's top-level keys are reinterpreted.
+The receipt (``response_mode="receipt"``, #3435) is read by its ``schema``,
+so no other shape's keys are reinterpreted. ``sync_state.receipt.v1``
+(interface contract 2.9.0 to 3.x) carries ``action``, ``sub_action``,
+``risk_score``, ``reason`` and ``next_action`` at the top level.
+``sync_state.receipt.v2`` (contract 4.0.0, #3460) records rather than grades:
+it carries ``action``, ``sub_action``, ``reason`` and ``next_action`` inside
+``advice`` only when the estimate recommends something, and no risk score.
+The server issues a v2 receipt without ``advice`` only for an approved
+proceed, so ``verdict`` resolves to ``"proceed"`` there by derivation, the
+same value the compact shape reports for that check-in.
 """
 
 from __future__ import annotations
@@ -29,7 +35,21 @@ from typing import Any
 
 from unitares_sdk.models import CheckinReplay, CheckinResult
 
-SYNC_RECEIPT_SCHEMA = "sync_state.receipt.v1"
+SYNC_RECEIPT_SCHEMA_V1 = "sync_state.receipt.v1"
+SYNC_RECEIPT_SCHEMA_V2 = "sync_state.receipt.v2"
+SYNC_RECEIPT_SCHEMA = SYNC_RECEIPT_SCHEMA_V2
+_RECEIPT_FIELDS = ("action", "sub_action", "risk_score", "reason")
+
+
+def _receipt_fields(raw: dict) -> dict | None:
+    """The receipt's action fields, flattened to the v1 top-level layout."""
+    schema = raw.get("schema")
+    if schema == SYNC_RECEIPT_SCHEMA_V1:
+        return {k: raw.get(k) for k in _RECEIPT_FIELDS}
+    if schema == SYNC_RECEIPT_SCHEMA_V2:
+        advice = _dict(raw.get("advice"))
+        return {k: advice.get(k) for k in _RECEIPT_FIELDS}
+    return None
 
 
 def _dict(value: Any) -> dict:
@@ -72,12 +92,16 @@ def resolve_checkin_fields(raw: dict) -> dict[str, Any]:
     gov_metrics = _dict(governance.get("metrics"))
     summary = _dict(raw.get("state_summary"))
     action_summary = _dict(raw.get("action_summary"))
-    # The opt-in receipt has no state_summary or action_summary: its verdict,
-    # reason and risk sit at the top level, so read them as those summaries.
-    if raw.get("schema") == SYNC_RECEIPT_SCHEMA:
-        receipt = {k: raw.get(k) for k in ("action", "sub_action", "risk_score", "reason")}
+    # The receipt has no state_summary or action_summary: its action and
+    # reason sit at the top level (v1) or under advice (v2), so read them as
+    # those summaries.
+    receipt = _receipt_fields(raw)
+    next_action = raw.get("next_action")
+    if receipt is not None:
         summary = {**receipt, **summary}
         action_summary = {**receipt, **action_summary}
+        if raw.get("schema") == SYNC_RECEIPT_SCHEMA_V2:
+            next_action = _dict(raw.get("advice")).get("next_action")
 
     verdict = _first(
         decision.get("action"),
@@ -98,7 +122,7 @@ def resolve_checkin_fields(raw: dict) -> dict[str, Any]:
     # dialectic session above it); a guide's is the server's reason. On any other
     # proceed, next_action is a generic "keep working" prompt, not guidance.
     if verdict == "pause":
-        envelope_guidance = _first(raw.get("next_action"), action_summary.get("reason"))
+        envelope_guidance = _first(next_action, action_summary.get("reason"))
     elif sub_action == "guide":
         envelope_guidance = action_summary.get("reason")
     else:

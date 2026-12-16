@@ -90,8 +90,10 @@ BASE_URL = "http://localhost:8767"
 
 @pytest.fixture(autouse=True)
 def _isolated_step3_env(monkeypatch):
-    monkeypatch.delenv("UNITARES_CHECKIN_EXPERIMENT_ID", raising=False)
-    monkeypatch.delenv("UNITARES_CHECKIN_EXPERIMENT_VARIANTS", raising=False)
+    # Step 4 made a single-arm stage the default; the step-3 wording machinery
+    # stays selectable by configuration, which is what these tests exercise.
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_ID", ce.STEP3_EXPERIMENT_ID)
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_VARIANTS", ce.STEP3_VARIANT_SPEC)
     monkeypatch.delenv("UNITARES_MCP_BEARER_TOKENS", raising=False)
     monkeypatch.setattr(tool_modes, "TOOL_MODE", "progressive")
     monkeypatch.setattr(
@@ -191,9 +193,9 @@ def test_variant_spec_supports_explicit_wording_and_rejects_unknown_wording(monk
         "ctrl_arm:30@baseline,treat_a:35@record_not_grade_wording,treat_b@record_not_grade_wording:35"
     )
     assert [(s.name, s.weight, s.wording, s.reply) for s in specs] == [
-        ("ctrl_arm", 30, "baseline", "receipt_v1"),
-        ("treat_a", 35, "record_not_grade_wording", "receipt_v1"),
-        ("treat_b", 35, "record_not_grade_wording", "receipt_v1"),
+        ("ctrl_arm", 30, "baseline", "receipt_v2"),
+        ("treat_a", 35, "record_not_grade_wording", "receipt_v2"),
+        ("treat_b", 35, "record_not_grade_wording", "receipt_v2"),
     ]
 
     for bad in (
@@ -208,7 +210,8 @@ def test_variant_spec_supports_explicit_wording_and_rejects_unknown_wording(monk
     monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_VARIANTS", "arm:50@unknown_wording")
     recovered = ce.resolve_experiment_config()
     assert recovered.enabled is True
-    assert [v.name for v in recovered.variants] == ["control", "record_not_grade_wording"]
+    # A malformed spec falls back to the default stage's arms (Step 4's one).
+    assert [v.name for v in recovered.variants] == ["default"]
 
 
 def test_step3_balance_and_stage_independence_from_step2():
@@ -535,7 +538,7 @@ async def test_stateless_onboard_without_wording_surface_is_honest_until_describ
             (await handle_list_tools({"lite": False, "client_session_id": ctrl_csid}))[0].text
         )
         by_name = {t["name"]: t["description"] for t in list_full["tools"]}
-        assert "to grade that check-in later" in by_name["sync_state"]
+        assert by_name["sync_state"].startswith("Record a milestone check-in:")
         await asyncio.sleep(0)
     finally:
         reset_session_context(ctx_ctrl)
@@ -1223,7 +1226,7 @@ async def test_sync_state_reply_and_sh1_metrics_are_byte_identical_across_contro
     # 100% identical reply payload AND untouched SH1 metrics across control and record_not_grade_wording!
     assert replies_by_arm["control"] == replies_by_arm["record_not_grade_wording"]
     if response_mode is None:
-        assert json.loads(replies_by_arm["control"])["schema"] == "sync_state.receipt.v1"
+        assert json.loads(replies_by_arm["control"])["schema"] == "sync_state.receipt.v2"
     assert persisted_sh1_by_arm["control"] == persisted_sh1_by_arm["record_not_grade_wording"] == base_sh1_result["metrics"]
 
     # Meanwhile audit.events accurately records the distinct wording arms!
@@ -1238,9 +1241,9 @@ async def test_sync_state_reply_and_sh1_metrics_are_byte_identical_across_contro
     assert ctrl_chk["variant"] == "control"
     assert ctrl_chk["wording_variant"] == "baseline"
     assert ctrl_chk["wording_delivered"] is True
-    assert ctrl_chk["reply_variant"] == "receipt_v1"
+    assert ctrl_chk["reply_variant"] == "receipt_v2"
 
     assert treat_chk["variant"] == "record_not_grade_wording"
     assert treat_chk["wording_variant"] == "record_not_grade_wording"
     assert treat_chk["wording_delivered"] is True
-    assert treat_chk["reply_variant"] == "receipt_v1"
+    assert treat_chk["reply_variant"] == "receipt_v2"

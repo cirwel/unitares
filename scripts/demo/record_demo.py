@@ -456,8 +456,13 @@ def run_record_demo(
         prediction_id = raw_pred.strip() if isinstance(raw_pred, str) and raw_pred.strip() else None
         action_summary = checkin_b.get("action_summary") if isinstance(checkin_b.get("action_summary"), dict) else {}
         verdict_confidence = action_summary.get("verdict_confidence")
-        if verdict_confidence is None and checkin_b.get("schema") == "sync_state.receipt.v1":
-            caveat = str(checkin_b.get("verdict_caveat") or "").lower()
+        receipt_schema = checkin_b.get("schema")
+        if verdict_confidence is None and receipt_schema in (
+            "sync_state.receipt.v1", "sync_state.receipt.v2"
+        ):
+            # v1 kept the caveat at the top level; v2 keeps it under advice.
+            advice = checkin_b.get("advice") if isinstance(checkin_b.get("advice"), dict) else {}
+            caveat = str(checkin_b.get("verdict_caveat") or advice.get("caveat") or "").lower()
             if "provisional" in caveat or "no verdict was drawn" in caveat:
                 verdict_confidence = "provisional"
 

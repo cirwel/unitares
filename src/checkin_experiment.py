@@ -69,15 +69,28 @@ STEP2_VARIANT_SPEC = "control:50,candidate:50"
 STEP3_EXPERIMENT_ID = "checkin-record-not-grade-3460-step3"
 STEP3_VARIANT_SPEC = "control:50,record_not_grade_wording:50"
 
-DEFAULT_EXPERIMENT_ID = STEP3_EXPERIMENT_ID
-DEFAULT_VARIANT_SPEC = STEP3_VARIANT_SPEC
+# Step 4 ships the v2 receipt to every session on design grounds and claims no
+# effect: in Step 2 about 24 eligible sessions a day were exposed and about one
+# a day made an agent-authored check-in, with no actionable recommendation in
+# either arm, so no between-arm comparison could reach a readout; and Step 3's
+# wording reached none of its eligible sessions, because clients list tools
+# once, unbound, before they bind. A single arm keeps the exposure, check-in
+# and forecast events flowing for descriptive counts.
+STEP4_EXPERIMENT_ID = "checkin-record-not-grade-3460-step4"
+STEP4_VARIANT_SPEC = "default:100"
+
+DEFAULT_EXPERIMENT_ID = STEP4_EXPERIMENT_ID
+DEFAULT_VARIANT_SPEC = STEP4_VARIANT_SPEC
 
 BASELINE_WORDING_VARIANT = "baseline"
 RECORD_NOT_GRADE_WORDING_VARIANT = "record_not_grade_wording"
-# Backwards-compatible aliases from Step 2; Step 3 keeps reply fixed on receipt_v1
-# across every arm ("wording first with the receipt fixed").
+# Backwards-compatible aliases from Step 2; Steps 2 and 3 served receipt_v1 to
+# every arm ("wording first with the receipt fixed").
 STEP2_WORDING_VARIANT = BASELINE_WORDING_VARIANT
 STEP2_REPLY_VARIANT = "receipt_v1"
+# The reply every arm is served since Step 4 (sync_state.receipt.v2). The
+# label records what the server returned, whichever stage is configured.
+SERVED_REPLY_VARIANT = "receipt_v2"
 
 VALID_WORDING_VARIANTS = frozenset(
     {
@@ -220,7 +233,7 @@ class CheckinVariantSpec:
     name: str
     weight: int = 50
     wording: str = STEP2_WORDING_VARIANT
-    reply: str = STEP2_REPLY_VARIANT
+    reply: str = SERVED_REPLY_VARIANT
 
 
 @dataclass(frozen=True)
@@ -342,9 +355,9 @@ def parse_variant_specs(raw: str) -> tuple[CheckinVariantSpec, ...]:
     Arms named ``record_not_grade_wording`` default to
     ``wording='record_not_grade_wording'``; ``control``, ``candidate`` (Step 2's
     A/A null arm), and other arm names default to ``wording='baseline'`` unless
-    an explicit ``@<wording>`` suffix is given. Every arm pins
-    ``reply='receipt_v1'`` in Steps 2 and 3 ("wording first with the receipt
-    fixed").
+    an explicit ``@<wording>`` suffix is given. Every arm is labelled with the
+    reply the server serves (``receipt_v2`` since Step 4; Steps 2 and 3 served
+    ``receipt_v1``), since no arm varies the reply.
     """
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("variant spec must be a non-empty comma-separated string")
@@ -403,7 +416,7 @@ def parse_variant_specs(raw: str) -> tuple[CheckinVariantSpec, ...]:
                 name=name,
                 weight=weight,
                 wording=wording,
-                reply=STEP2_REPLY_VARIANT,
+                reply=SERVED_REPLY_VARIANT,
             )
         )
     if not parsed:
@@ -1952,10 +1965,15 @@ def inspect_reply_advice_surfaced(
         return False, "unknown"
 
     schema = reply_payload.get("schema")
-    if schema == "sync_state.receipt.v1":
+    if schema in ("sync_state.receipt.v1", "sync_state.receipt.v2"):
         checkpoint = reply_payload.get("checkpoint")
         if isinstance(checkpoint, Mapping) and checkpoint.get("idempotent_replay") is True:
             return False, "receipt"
+        if schema == "sync_state.receipt.v2":
+            # v2 (#3460 step 4) carries every recommendation under advice and
+            # nothing graded at the top level.
+            advice = reply_payload.get("advice")
+            return isinstance(advice, Mapping) and bool(advice), "receipt"
         surfaced = any(
             (
                 reply_payload.get("action") not in (None, "proceed"),

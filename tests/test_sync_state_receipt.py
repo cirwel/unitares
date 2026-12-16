@@ -1,4 +1,9 @@
-"""sync_state(response_mode='receipt'): an opt-in reply sized for a routine check-in (#3435).
+"""sync_state(response_mode='receipt'): a reply sized for a routine check-in (#3435).
+
+Since interface contract 4.0.0 the receipt is ``sync_state.receipt.v2``
+(#3460 step 4): it records rather than grades. A routine check-in carries no
+action and no risk score, only what was saved and where the estimate can be
+read; what the estimate recommends comes back under ``advice``.
 
 The receipt is reply shaping only. The check-in, its assessment and every
 persisted record are the same in every mode; ``response_mode='full'`` still
@@ -27,6 +32,10 @@ from mcp.types import TextContent
 
 from src.checkpoints import CheckpointReceipt
 from src.mcp_handlers.middleware import DispatchContext
+from src.mcp_handlers.middleware.envelope_helpers import (
+    _RECEIPT_RECORDED,
+    _RECEIPT_RECORDED_STATE_UNCONFIRMED,
+)
 from src.mcp_handlers.middleware.envelope_step import (
     apply_experience_envelope,
     build_experience_envelope,
@@ -46,7 +55,7 @@ from src.state_persistence import (
 from tests.helpers import parse_result
 
 GOLDEN = Path(__file__).parent / "fixtures" / "sync_state_receipt" / "pre_receipt_digests.json"
-RECEIPT_SCHEMA = "sync_state.receipt.v1"
+RECEIPT_SCHEMA = "sync_state.receipt.v2"
 # The issue's target for a routine check-in, in characters of the reply.
 ROUTINE_RECEIPT_CHARS = 500
 
@@ -210,38 +219,40 @@ def test_existing_modes_are_byte_for_byte_unchanged():
 # --- routine receipt ---------------------------------------------------------
 
 
-def test_routine_proceed_receipt_is_small_and_has_exactly_the_receipt_keys():
+def test_routine_proceed_receipt_records_and_does_not_grade():
     env = _receipt(_with_receipts(_source()))
 
     assert set(env) == {
-        "success", "tool", "schema", "action", "risk_score", "checkpoint",
-        "prediction_id", "verdict_caveat",
+        "success", "tool", "schema", "checkpoint", "recorded", "prediction_id",
     }
     assert env["success"] is True
     assert env["tool"] == "sync_state"
     assert env["schema"] == RECEIPT_SCHEMA
-    assert env["action"] == "proceed"
-    assert env["risk_score"] == 0.27
     assert env["checkpoint"] == {
         "checkpoint_id": _CHECKPOINT, "seq": 7, "status": "accepted",
     }
     assert env["prediction_id"] == _PREDICTION
-    # The coherence edge is unassessed for every agent today, so a routine
-    # proceed still says the verdict covers measured edges only in plain words.
-    assert "unassessed: stability" in env["verdict_caveat"]
-    assert "coherence" not in env["verdict_caveat"]
-    # Routine cadence guidance is omitted; absence means keep the cadence.
-    assert "next_action" not in env
-    assert "reason" not in env
+    # The estimate is disclosed, with where to read it, rather than kept
+    # silently: the reply is a record of the check-in, not a grade of it.
+    assert env["recorded"] == _RECEIPT_RECORDED
+    assert "check_working_state" in env["recorded"]
+    assert "response_mode='full'" in env["recorded"]
+    # No grade, and no caveat on a verdict the reply does not show. No advice
+    # means keep the cadence.
+    for graded in (
+        "action", "risk_score", "sub_action", "reason", "verdict_caveat",
+        "advice", "next_action", "recovery_hint",
+    ):
+        assert graded not in env, graded
     # A durable write needs no persistence receipt in this shape.
     assert "state_persistence" not in env
     assert _chars(env) < ROUTINE_RECEIPT_CHARS, (_chars(env), env)
 
 
-def test_receipt_says_each_fact_once():
+def test_routine_receipt_carries_no_grade_and_no_internal_state():
     encoded = json.dumps(_receipt(_with_receipts(_source())))
-    assert encoded.count("proceed") == 1
-    assert encoded.count("0.27") == 1
+    assert "proceed" not in encoded
+    assert "0.27" not in encoded
     for omitted in (
         "state_summary", "action_summary", "risk_summary", "raw_governance",
         "raw_governance_hint", "legacy_diagnostics", "event_id", "margin",
@@ -250,11 +261,10 @@ def test_receipt_says_each_fact_once():
         assert omitted not in encoded, omitted
 
 
-def test_fully_measured_routine_proceed_has_no_caveat():
+def test_fully_measured_routine_proceed_has_the_same_record():
     env = _receipt(_with_receipts(_cases()["all_edges"]))
-    assert "verdict_caveat" not in env
     assert set(env) == {
-        "success", "tool", "schema", "action", "risk_score", "checkpoint", "prediction_id",
+        "success", "tool", "schema", "checkpoint", "recorded", "prediction_id",
     }
 
 
@@ -266,15 +276,22 @@ def test_prediction_id_only_when_minted():
 # --- non-routine receipts ----------------------------------------------------
 
 
-def test_pause_receipt_carries_reason_next_action_and_caveat():
+def test_pause_receipt_carries_its_advice_reason_next_action_and_caveat():
     env = _receipt(_with_receipts(_pause_source()))
 
-    assert env["action"] == "pause"
-    assert env["risk_score"] == 0.82
-    assert env["reason"] == "Risk crossed the pause threshold."
-    assert env["next_action"].startswith("Paused - stop this line of work")
-    assert env["verdict_caveat"]
-    assert env["sub_action"] == "reject"
+    advice = env["advice"]
+    assert advice["action"] == "pause"
+    assert advice["sub_action"] == "reject"
+    assert advice["reason"] == "Risk crossed the pause threshold."
+    assert advice["next_action"].startswith("Paused - stop this line of work")
+    assert advice["caveat"]
+    # The reason says why; the risk score stays on compact, full and
+    # check_working_state.
+    assert "risk_score" not in env and "risk_score" not in advice
+    assert "0.82" not in json.dumps(env)
+    assert env["recorded"] == _RECEIPT_RECORDED
+    for top_level in ("action", "sub_action", "reason", "next_action", "verdict_caveat"):
+        assert top_level not in env, top_level
     for omitted in ("state_summary", "action_summary", "raw_governance"):
         assert omitted not in env
 
@@ -284,16 +301,16 @@ def test_pause_without_unassessed_edges_still_carries_a_caveat():
     source["decision"]["unmeasurable_edges"] = []
     source["decision"]["margin_scope"] = "all_edges"
     env = _receipt(source)
-    assert env["verdict_caveat"]
-    assert "unassessed" not in env["verdict_caveat"]
+    assert env["advice"]["caveat"]
+    assert "unassessed" not in env["advice"]["caveat"]
 
 
-def test_guided_proceed_keeps_its_guidance():
+def test_guided_proceed_keeps_its_guidance_as_advice():
     env = _receipt(_cases()["guide"])
-    assert env["action"] == "proceed"
-    assert env["sub_action"] == "guide"
-    assert env["reason"] == "Drift rising - narrow scope."
-    assert env["verdict_caveat"]
+    assert env["advice"]["action"] == "proceed"
+    assert env["advice"]["sub_action"] == "guide"
+    assert env["advice"]["reason"] == "Drift rising - narrow scope."
+    assert env["advice"]["caveat"]
 
 
 def test_approved_proceed_above_the_recovery_ceiling_keeps_its_hint():
@@ -306,18 +323,28 @@ def test_approved_proceed_above_the_recovery_ceiling_keeps_its_hint():
     full = _envelope(_with_receipts(deepcopy(source)), "compact")
     assert full.get("recovery_hint")
     env = _receipt(_with_receipts(source))
-    assert env["action"] == "proceed" and "sub_action" not in env
-    assert env["recovery_hint"] == _clean_receipt_text(full["recovery_hint"])
-    assert "void" not in env["recovery_hint"].lower()
+    advice = env["advice"]
+    # The hint is the advice; an approved proceed adds no action to it.
+    assert "action" not in advice and "sub_action" not in advice
+    assert advice["recovery_hint"] == _clean_receipt_text(full["recovery_hint"])
+    assert "void" not in advice["recovery_hint"].lower()
+    assert "risk_score" not in env
 
 
-def test_provisional_proceed_keeps_the_provisional_disclosure():
+def test_provisional_routine_proceed_has_no_verdict_to_qualify():
     env = _receipt(_cases()["provisional"])
-    assert env["action"] == "proceed"
-    assert "provisional" in env["verdict_caveat"].lower()
-    assert "unassessed: stability" in env["verdict_caveat"]
-    assert "coherence" not in env["verdict_caveat"]
-    assert "ode_fallback" not in env["verdict_caveat"]
+    assert "advice" not in env
+    assert "provisional" not in json.dumps(env).lower()
+
+
+def test_provisional_advice_keeps_the_provisional_disclosure():
+    source = _cases()["provisional"]
+    source["decision"].update(sub_action="guide", reason="Drift rising - narrow scope.")
+    caveat = _receipt(source)["advice"]["caveat"]
+    assert "provisional" in caveat.lower()
+    assert "unassessed: stability" in caveat
+    assert "coherence" not in caveat
+    assert "ode_fallback" not in caveat
 
 
 def test_warnings_reach_the_receipt():
@@ -353,6 +380,8 @@ def test_unconfirmed_state_write_reports_its_persistence():
     env = _receipt(_with_receipts(source, state_id=None))
     assert env["state_persistence"]["status"] == "unconfirmed"
     assert STATE_PERSISTENCE_UNCONFIRMED_WARNING in env["warnings"]
+    # "Saved" is said only of what the reply can confirm.
+    assert env["recorded"] == _RECEIPT_RECORDED_STATE_UNCONFIRMED
 
 
 def test_review_nudge_is_a_next_action_on_a_receipt():
@@ -361,7 +390,8 @@ def test_review_nudge_is_a_next_action_on_a_receipt():
     env = build_experience_envelope(
         "sync_state", "process_agent_update", payload, {"response_mode": "receipt"}
     )
-    assert "request_review" in env["next_action"]
+    assert "request_review" in env["advice"]["next_action"]
+    assert "action" not in env["advice"]
 
 
 def test_receipt_routine_guidance_is_decided_by_type_not_text(monkeypatch):
@@ -377,7 +407,7 @@ def test_receipt_routine_guidance_is_decided_by_type_not_text(monkeypatch):
     # Premise: the patch replaced the cadence sentence outright.
     assert _envelope(_source(), "compact")["next_action"] == reworded
     env = _receipt(_source())
-    assert "next_action" not in env
+    assert "advice" not in env and "next_action" not in env
 
 
 def test_review_nudge_and_recovery_hint_both_reach_the_receipt():
@@ -399,10 +429,10 @@ def test_review_nudge_and_recovery_hint_both_reach_the_receipt():
 
     full = build("compact")
     assert full.get("recovery_hint") and "request_review" in full["next_action"]
-    env = build("receipt")
-    assert env["next_action"] == _clean_receipt_text(full["next_action"])
-    assert env["recovery_hint"] == _clean_receipt_text(full["recovery_hint"])
-    assert "void" not in env["recovery_hint"].lower()
+    advice = build("receipt")["advice"]
+    assert advice["next_action"] == _clean_receipt_text(full["next_action"])
+    assert advice["recovery_hint"] == _clean_receipt_text(full["recovery_hint"])
+    assert "void" not in advice["recovery_hint"].lower()
 
 
 def test_nudge_is_read_where_the_envelope_reads_it():
@@ -414,7 +444,7 @@ def test_nudge_is_read_where_the_envelope_reads_it():
     env = build_experience_envelope(
         "sync_state", "process_agent_update", wrapped, {"response_mode": "receipt"}
     )
-    assert "next_action" not in env
+    assert "advice" not in env and "next_action" not in env
 
 
 def test_receipt_size_hint_never_recommends_a_larger_mode():
@@ -497,7 +527,8 @@ async def test_accepted_check_in_through_the_alias_step(_no_later_notices):
     env = await _through_alias(raw)
     assert env["schema"] == RECEIPT_SCHEMA
     assert env["checkpoint"] == {"checkpoint_id": _CHECKPOINT, "seq": 7, "status": "accepted"}
-    assert "next_action" not in env
+    assert env["recorded"] == _RECEIPT_RECORDED
+    assert "advice" not in env and "next_action" not in env
     assert _chars(env) < ROUTINE_RECEIPT_CHARS, (_chars(env), env)
 
 
@@ -516,7 +547,9 @@ async def test_replay_receipt_flags_the_replay(_no_later_notices):
     }
     # A replay supplies no new assessment; its acknowledgement guidance stays.
     assert "no new assessment" in env["next_action"]
-    for forbidden in ("action", "risk_score", "prediction_id", "verdict_caveat"):
+    for forbidden in (
+        "action", "risk_score", "prediction_id", "verdict_caveat", "advice", "recorded",
+    ):
         assert forbidden not in env
 
 

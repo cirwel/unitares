@@ -832,12 +832,13 @@ class ProcessAgentUpdateParams(AgentIdentityMixin):
             "agent consumption. Compatibility aliases: 'lite' -> compact, "
             "'verbose' -> full, 'interpreted' -> standard. 'minimal' remains "
             "the legacy bare action/EISV shape. 'receipt' (sync_state's default "
-            "when nothing else chooses) returns a receipt-sized reply: action, risk_score, "
-            "checkpoint, caller_model, and prediction_id, reason, next_action "
-            "and verdict_caveat when they apply. An absent next_action in "
-            "'receipt' means keep the standard check-in cadence; 'full' "
-            "returns everything else. On process_agent_update 'receipt' "
-            "returns the compact payload."
+            "when nothing else chooses) returns a receipt-sized record: the "
+            "checkpoint, a recorded line saying where to read the state "
+            "estimate, caller_model, prediction_id when one was minted, and "
+            "advice (action, reason, next step) only when the estimate "
+            "recommends something. No advice means keep the standard check-in "
+            "cadence; 'full' returns everything else, risk included. On "
+            "process_agent_update 'receipt' returns the compact payload."
         ),
         json_schema_extra={
             "brief": (

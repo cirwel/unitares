@@ -112,7 +112,7 @@ def test_sync_client_reads_verdict_off_compact_envelope(shape: str):
 
 
 def _receipt_envelope(shape: str) -> dict:
-    """What an opt-in response_mode='receipt' caller receives (#3435)."""
+    """What a response_mode='receipt' caller receives (v2 since #3460 step 4)."""
     source = {
         "success": True,
         "status": "healthy",
@@ -128,17 +128,24 @@ def _receipt_envelope(shape: str) -> dict:
         formatted,
         {"response_mode": "receipt"},
     )
-    # Guard the premise: the receipt carries no summary for the old lift.
-    assert env["schema"] == "sync_state.receipt.v1"
+    # Guard the premise: the receipt carries no summary for the old lift, and
+    # it records rather than grades: no top-level action and no risk score.
+    assert env["schema"] == "sync_state.receipt.v2"
     assert "state_summary" not in env and "action_summary" not in env
-    assert env["action"] == _CANONICAL[shape]["decision"]["action"]
+    assert "action" not in env and "risk_score" not in env
+    if shape == "approve":
+        assert "advice" not in env
+    else:
+        assert env["advice"]["action"] == _CANONICAL[shape]["decision"]["action"]
     return env
 
 
 def _assert_receipt(result, shape: str) -> None:
     canonical = _CANONICAL[shape]
+    # A v2 receipt without advice exists only for an approved proceed, so the
+    # SDK derives "proceed" there, the value the compact shape reports.
     assert result.verdict == canonical["decision"]["action"]
-    assert result.risk == canonical["metrics"]["risk_score"]
+    assert result.risk is None
 
 
 @pytest.mark.parametrize("shape", sorted(_CANONICAL))
@@ -166,26 +173,26 @@ def test_receipt_pause_carries_its_recovery_step_as_guidance():
     """A pause receipt must not parse as proceed, and its next_action (the
     recovery route) is the guidance, as on the compact envelope."""
     env = _receipt_envelope("pause")
-    assert env.get("next_action")
+    assert env["advice"].get("next_action")
     client = SyncGovernanceClient(transport="rest")
     client.call_tool = lambda tool_name, arguments, **kwargs: env
 
     result = client.checkin("test work")
 
     assert result.verdict == "pause"
-    assert result.guidance == env["next_action"]
+    assert result.guidance == env["advice"]["next_action"]
 
 
 def test_receipt_guide_carries_the_servers_reason():
     env = _receipt_envelope("guide")
-    assert env["sub_action"] == "guide"
+    assert env["advice"]["sub_action"] == "guide"
     client = SyncGovernanceClient(transport="rest")
     client.call_tool = lambda tool_name, arguments, **kwargs: env
 
     result = client.checkin("test work")
 
     assert result.verdict == "proceed"
-    assert result.guidance == env["reason"]
+    assert result.guidance == env["advice"]["reason"]
 
 
 def test_receipt_plain_proceed_has_no_guidance():
@@ -194,6 +201,30 @@ def test_receipt_plain_proceed_has_no_guidance():
     client.call_tool = lambda tool_name, arguments, **kwargs: env
 
     assert client.checkin("test work").guidance is None
+
+
+def test_a_v1_receipt_from_an_older_server_still_parses():
+    """A server on contract 2.9.0 to 3.x returns sync_state.receipt.v1, with
+    the action, risk and reason at the top level."""
+    from unitares_sdk._checkin_fields import resolve_checkin_fields
+
+    v1 = {
+        "success": True, "tool": "sync_state", "schema": "sync_state.receipt.v1",
+        "action": "pause", "sub_action": "reject", "risk_score": 0.82,
+        "reason": "Risk crossed the pause threshold.",
+        "next_action": "Paused - stop this line of work.",
+    }
+    assert resolve_checkin_fields(v1) == {
+        "verdict": "pause", "guidance": "Paused - stop this line of work.",
+        "coherence": None, "risk": 0.82, "metrics": {},
+    }
+
+
+def test_v2_advice_is_read_only_under_the_v2_schema():
+    """An advice key on another shape is not reinterpreted."""
+    from unitares_sdk._checkin_fields import resolve_checkin_fields
+
+    assert resolve_checkin_fields({"advice": {"action": "pause"}})["verdict"] == "proceed"
 
 
 def test_top_level_action_is_read_only_under_the_receipt_schema():
