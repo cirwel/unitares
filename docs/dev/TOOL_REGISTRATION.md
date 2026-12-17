@@ -249,8 +249,9 @@ Add backward-compat aliases in `tool_stability.py`:
 - `requires_verdict`: the tool-level stakes escape hatch for a single-purpose
   tool. `"high"` wins outright: the resolver returns it before consulting
   `stakes_table.py`, so a tool declared high is high for every action. With the
-  default `"baseline"`, the per-action classification in `stakes_table.py`
-  decides, and it fails closed to `"high"` for an unknown tool or action.
+  default `"baseline"`, `stakes_table.py` decides: the exact (tool, action)
+  entry, else the tool-wide (tool, None) entry, else it fails closed to
+  `"high"`.
 - `known_actions`: the lowercase sub-action vocabulary that clamps the
   `tool_usage` telemetry action token (anything else is recorded as
   `action_unlisted`). `action_router` fills it from its `actions={}` map; a
