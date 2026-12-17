@@ -3293,6 +3293,25 @@ def test_unqueued_attention_replaces_old_blockers_without_adopting(tmp_path: Pat
         assert row["last_substantive_activity_at"] is None
 
 
+def test_unqueued_attention_clears_retargeted_and_operator_prs(tmp_path: Path) -> None:
+    obs_file = tmp_path / "obs.jsonl"
+    pulls = [
+        _pr(1, base="other"),
+        _pr(2, base="other", labels=("ready-when-validated",), draft=True, body="Delivery mode: manual"),
+        _pr(3, base="other", armed_min_ago=5),
+        _pr(4, labels=("operator-armed",)),
+        _pr(5, labels=(), draft=True, body="~~~text\nDelivery mode: manual\n~~~"),
+        _pr(6, labels=(), draft=True, body="```\nDelivery mode: manual\n```"),
+    ]
+    fresh = [{"event": "labeled", "label": {"name": "operator-armed"}, "created_at": _iso(2)}]
+    calls, out = _run(tmp_path, pulls, timelines={4: fresh}, PR_QUEUE_OBSERVATIONS_FILE=str(obs_file))
+    assert calls == []
+    assert "holding the slot for the operator" in out
+    tick, obs = _read_obs(obs_file)
+    assert set(tick["evaluated_prs"]) == set(range(1, 7))
+    assert [(r["pr_number"], r["reason_key"]) for r in obs] == [(2, "manual-draft")]
+
+
 def test_declared_draft_blockers_are_needs_owner_never_adoptable(tmp_path: Path) -> None:
     obs_file = tmp_path / "obs.jsonl"
     old_ts = _iso(24 * 60)

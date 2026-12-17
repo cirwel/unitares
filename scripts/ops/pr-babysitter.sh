@@ -264,6 +264,22 @@ mark_evaluated() {  # <pr>
   EVALUATED_PRS="$EVALUATED_PRS $1"
 }
 
+# Read handover markers and attribution from the same unquoted PR text.
+OBSERVATION_LINES='
+def plain_lines:
+    [(.body // "") | splits("\\r?\\n")] as $lines
+    | (reduce $lines[] as $l ({fence: "", out: []};
+        ([$l | capture("^ {0,3}(?<m>`{3,}|~{3,})(?<rest>.*)$")] | first) as $run
+        | if $run != null then
+            if .fence == "" then
+              (if ($run.m[0:1] == "`" and ($run.rest | contains("`"))) then . else .fence = $run.m end)
+            elif ($run.m[0:1] == .fence[0:1] and ($run.m | length) >= (.fence | length)
+                  and ($run.rest | test("^\\s*$"))) then .fence = ""
+            else . end
+          elif .fence != "" or ($l | test("^\\s*>")) then .
+          else .out += [$l] end) | .out);
+'
+
 # Emit one machine-readable observation line per skipped/blocked PR so fleet
 # consumers read the engine's exact classification instead of re-deriving it.
 # Failure here must never abort a queue tick.
@@ -312,18 +328,8 @@ record_observation() {  # <pr-json> <stage> <category> <reason-key> <detail> [la
     --argjson adoptable "$adoptable" \
     --argjson second_family_path "$second_family_json" \
     --argjson pr "$pr_json" \
-    '
-    [($pr.body // "") | splits("\\r?\\n")] as $lines
-    | (reduce $lines[] as $l ({fence: "", out: []};
-        ([$l | capture("^ {0,3}(?<m>`{3,}|~{3,})(?<rest>.*)$")] | first) as $run
-        | if $run != null then
-            if .fence == "" then
-              (if ($run.m[0:1] == "`" and ($run.rest | contains("`"))) then . else .fence = $run.m end)
-            elif ($run.m[0:1] == .fence[0:1] and ($run.m | length) >= (.fence | length)
-                  and ($run.rest | test("^\\s*$"))) then .fence = ""
-            else . end
-          elif .fence != "" or ($l | test("^\\s*>")) then .
-          else .out += [$l] end) | .out) as $plain
+    "$OBSERVATION_LINES"'
+    ($pr | plain_lines) as $plain
     | ([$plain[] | capture("^Model:[ \\t]*(?<v>[^\\r\\n]*?)[ \\t]*$"; "i") | .v] | last // "") as $model
     | ([$plain[] | capture("^UNITARES agent:[ \\t]*(?<v>[0-9A-Fa-f-]{36})[ \\t]*$"; "i") | .v | ascii_downcase]
        | last // "") as $uuid
@@ -1035,11 +1041,14 @@ if [ -n "$OBSERVATIONS_TMP" ]; then
       unapproved)
         record_observation "$pr" unqueued needs_owner "$reason" "awaiting owner validation and $LABEL" ;;
     esac
-  done < <(q -r --arg b "$BASE" --arg l "$LABEL" --arg r "$READY_LABEL" '
-    .[] | select(.autoMergeRequest == null and (labelled($r) | not)
-                  and (.isDraft or (labelled($l) | not)))
-    | (if .isCrossRepository != false then "clear"
-       elif .isDraft and any((.body // "") | split("\n")[]; rtrimstr("\r") == "Delivery mode: manual")
+  done < <(q -r --arg b "$BASE" --arg l "$LABEL" --arg r "$READY_LABEL" \
+      --arg arm "$OPERATOR_ARMED_LABEL" "$OBSERVATION_LINES"'
+    .[] | select(.baseRefName != $b or
+                 (.autoMergeRequest == null and (labelled($r) | not)
+                  and (.isDraft or (labelled($l) | not))))
+    | (if .isCrossRepository != false or labelled($arm) then "clear"
+       elif .isDraft and ((.body // "") | contains("Delivery mode: manual"))
+            and any(plain_lines[]; . == "Delivery mode: manual")
        then "manual-draft"
        elif .baseRefName != $b then "clear"
        elif .isDraft == false then "unapproved"
