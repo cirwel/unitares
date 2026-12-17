@@ -69,4 +69,4 @@ redis-cli PING
 - [OPERATOR_RUNBOOK.md](OPERATOR_RUNBOOK.md): startup, health, triage
 - [../dev/CANONICAL_SOURCES.md](../dev/CANONICAL_SOURCES.md): authority ordering
 
-**Last Updated:** 2026-08-16 (re-verified against current code: `DB_POSTGRES_URL`/`DB_AGE_GRAPH` resolve in `src/db/`, storage model and Redis posture unchanged; thin infrastructure reference since 2026-04-04)
+**Last Updated:** 2026-12-16 (re-verified against master `f4bb86ed5`: `DB_POSTGRES_URL`/`DB_AGE_GRAPH` and their defaults resolve in `src/db/postgres_backend.py`, the audit JSONL is rotated with PostgreSQL holding the durable copy, and Redis's degraded local-only mode is unchanged; thin infrastructure reference since 2026-04-04)
