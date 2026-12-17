@@ -1019,6 +1019,35 @@ else
 fi
 load_review_policy  # likewise for auth_path
 
+# The ledger carries unevaluated PRs forward when a slot is busy. Retire old
+# queue blockers even when a PR has lost its label or gone back to draft.
+# Only report owner work here. updatedAt is a conservative hint of quiet,
+# never evidence of abandonment, approval or the substantive adoption clock.
+if [ -n "$OBSERVATIONS_TMP" ]; then
+  while IFS=$'\t' read -r n reason pr; do
+    [ -n "$n" ] || continue
+    mark_evaluated "$n"
+    case "$reason" in
+      manual-draft)
+        record_observation "$pr" unqueued needs_owner "$reason" "manual delivery. Check the handover and outstanding reviews." ;;
+      quiet-draft)
+        record_observation "$pr" unqueued needs_owner "$reason" "draft unchanged for 48h or more. Verify ownership and review before resuming." ;;
+      unapproved)
+        record_observation "$pr" unqueued needs_owner "$reason" "awaiting owner validation and $LABEL" ;;
+    esac
+  done < <(q -r --arg b "$BASE" --arg l "$LABEL" --arg r "$READY_LABEL" '
+    .[] | select(.autoMergeRequest == null and (labelled($r) | not)
+                  and (.isDraft or (labelled($l) | not)))
+    | (if .isCrossRepository != false then "clear"
+       elif .isDraft and any((.body // "") | split("\n")[]; rtrimstr("\r") == "Delivery mode: manual")
+       then "manual-draft"
+       elif .baseRefName != $b then "clear"
+       elif .isDraft == false then "unapproved"
+       elif .isDraft and ((try (.updatedAt | fromdateiso8601) catch null) // now) <= now - 48*3600
+       then "quiet-draft" else "clear" end) as $reason
+    | "\(.number)\t\($reason)\t\(del(.statusCheckRollup) | tojson)"' <<<"$prs")
+fi
+
 # --- 0. declared readiness ------------------------------------------------------
 # Runs first, every tick, whoever holds the slot: promoting a draft arms
 # nothing. A promotion is three calls (ready, approval on, declaration off) and
