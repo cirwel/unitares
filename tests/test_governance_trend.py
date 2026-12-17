@@ -37,6 +37,59 @@ def test_trailing_week_is_a_weighted_mean_and_sums_counts():
     assert last["pause"]["value"] == 1
 
 
+def test_coverage_preserves_measured_zero_then_expires_it_without_losing_verdicts():
+    daily = [
+        _day(date(2026, 9, 20), risk_sum=0, risk_n=1),
+        dict(_day(date(2026, 9, 25), guide=2, pause=1), unscored=3),
+    ]
+    out = gt.rolling_series(daily, window_days=2, today=date(2026, 9, 27))
+    assert out["risk"] == [{"ts": "2026-09-26T00:00:00Z", "value": 0.0}]
+    assert out["risk_coverage"] == [
+        {"ts": "2026-09-26T00:00:00Z", "scored": 1, "unscored": 3},
+        {"ts": "2026-09-27T00:00:00Z", "scored": 0, "unscored": 3},
+    ]
+    assert out["guide"][-1]["value"] == 2
+    assert out["pause"][-1]["value"] == 1
+
+
+@pytest.mark.asyncio
+async def test_reporting_queries_distinguish_no_reading_from_zero():
+    asyncpg = pytest.importorskip("asyncpg")
+    from tests.test_db_utils import TEST_DB_URL, can_connect_to_test_db
+    from src.db.mixins.state import DAILY_GOVERNANCE_TREND_SQL, AGENT_STATE_SNAPSHOT_SCALAR_SQL
+
+    if not can_connect_to_test_db():
+        pytest.skip("governance_test database not available")
+
+    # Run both production queries against inline rows without changing any table.
+    rows = """(
+        SELECT now() AS recorded_at, risk_score, synthetic,
+               jsonb_build_object('action', action, 'eisv_telemetry', jsonb_build_object(
+                   'policy_evaluation', jsonb_build_object('inputs',
+                       jsonb_build_object('verdict_source', source)))) AS state_json
+        FROM (VALUES
+            (0::real, false, 'guide', 'insufficient_reading'),
+            (NULL, false, 'pause', NULL),
+            (0, false, 'approve', 'behavioral_assessment'),
+            (0, false, 'approve', NULL),
+            (0.75, false, 'approve', 'independent_verification_floor'),
+            (1, true, 'pause', 'behavioral_assessment')
+        ) AS sample(risk_score, synthetic, action, source)
+    ) AS fixture"""
+    daily = DAILY_GOVERNANCE_TREND_SQL.replace("core.agent_state", rows)
+    scalar = AGENT_STATE_SNAPSHOT_SCALAR_SQL["governance.risk.mean.7d"].replace("core.agent_state", rows)
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        async with conn.transaction(readonly=True):
+            row = await conn.fetchrow(daily, datetime(2000, 1, 1, tzinfo=timezone.utc))
+            assert (row["risk_n"], row["unscored"], row["risk_sum"]) == (3, 2, 0.75)
+            assert (row["guide"], row["pause"]) == (1, 1)
+            assert await conn.fetchval(scalar) == 0.25
+            assert await conn.fetchval(scalar + " AND state_json->>'action' = 'guide'") is None
+    finally:
+        await conn.close()
+
+
 def test_one_point_per_day_ending_today():
     s = gt.rolling_series([], window_days=14, today=date(2026, 9, 27))
     assert len(s["guide"]) == len(s["pause"]) == 14
@@ -73,6 +126,7 @@ async def test_query_reads_the_window_plus_its_first_trailing_week():
     assert "synthetic = false" in sql
     assert out["window_days"] == 30 and out["source"] == "core.agent_state"
     assert out["risk"][-1]["value"] == 0.25
+    assert out["risk_coverage"][-1] == {"ts": out["risk"][-1]["ts"], "scored": 2, "unscored": 0}
 
 
 # --- route --------------------------------------------------------------------
