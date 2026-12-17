@@ -29,12 +29,15 @@ finding writes):
   rather than the ack). A review ack carrying the review itself (verdict,
   recusal, facilitation request, or reviewer-host limit) keeps `raw_governance`
   with `response_shape: "full"` and `response_shape_reason`.
-- **`sync_state` receipt** (the default; `schema: "sync_state.receipt.v1"`):
-  top-level `action` and `risk_score`, the checkpoint as
-  `{checkpoint_id, seq, status}`, and `prediction_id` when one was minted. A
-  pause, guide or other non-routine action adds `sub_action`, `reason` and its
-  next step; a routine proceed has no `next_action`, which means keep your
-  cadence. Pass `response_mode="compact"` for the envelope below.
+- **`sync_state` receipt** (the default; `schema: "sync_state.receipt.v2"`):
+  a record, not a grade. It carries the checkpoint as
+  `{checkpoint_id, seq, status}`, `recorded` (what was saved, and that
+  `check_working_state` shows the latest estimate and `response_mode="full"`
+  this one), and `prediction_id` when one was minted. A pause, guide, review
+  nudge or recovery hint adds `advice` with `action`, `sub_action`, `reason`
+  and its next step as they apply; a routine proceed has no `advice`, which
+  means keep your cadence. No risk score: pass `response_mode="compact"` for
+  the envelope below, which keeps it.
 - **Clean `sync_state` proceed** (`response_mode="compact"`): `response_shape: "routine"` keeps
   `action_summary.action`, `reason`, `risk_score`, and `margin` with its scope,
   dropping repeated approve/safe/healthy values. Anything unusual (a guide,

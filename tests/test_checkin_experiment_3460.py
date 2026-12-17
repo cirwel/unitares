@@ -57,16 +57,26 @@ def _clean_experiment_state(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_default_step3_and_explicit_step2_config_variants(monkeypatch):
+def test_default_step4_and_explicit_earlier_stage_config_variants(monkeypatch):
+    # Step 4 ships one reply to everyone and keeps counting descriptively.
     cfg = ce.resolve_experiment_config()
     assert cfg.enabled is True
-    assert cfg.experiment_id == ce.DEFAULT_EXPERIMENT_ID == ce.STEP3_EXPERIMENT_ID
-    assert cfg.varies_wording is True
-    assert [v.name for v in cfg.variants] == ["control", "record_not_grade_wording"]
-    assert [v.weight for v in cfg.variants] == [50, 50]
-    assert [v.wording for v in cfg.variants] == ["baseline", "record_not_grade_wording"]
-    for arm in cfg.variants:
-        assert arm.reply == "receipt_v1"
+    assert cfg.experiment_id == ce.DEFAULT_EXPERIMENT_ID == ce.STEP4_EXPERIMENT_ID
+    assert cfg.varies_wording is False
+    assert [v.name for v in cfg.variants] == ["default"]
+    assert [v.weight for v in cfg.variants] == [100]
+    assert [v.wording for v in cfg.variants] == ["baseline"]
+    # The label records the reply the server serves, whatever the stage.
+    assert [v.reply for v in cfg.variants] == ["receipt_v2"]
+
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_ID", ce.STEP3_EXPERIMENT_ID)
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_VARIANTS", ce.STEP3_VARIANT_SPEC)
+    step3_cfg = ce.resolve_experiment_config()
+    assert step3_cfg.varies_wording is True
+    assert [v.name for v in step3_cfg.variants] == ["control", "record_not_grade_wording"]
+    assert [v.wording for v in step3_cfg.variants] == ["baseline", "record_not_grade_wording"]
+    for arm in step3_cfg.variants:
+        assert arm.reply == "receipt_v2"
 
     monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_ID", ce.STEP2_EXPERIMENT_ID)
     monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_VARIANTS", ce.STEP2_VARIANT_SPEC)
@@ -75,7 +85,7 @@ def test_default_step3_and_explicit_step2_config_variants(monkeypatch):
     assert [v.name for v in step2_cfg.variants] == ["control", "candidate"]
     for arm in step2_cfg.variants:
         assert arm.wording == "baseline"
-        assert arm.reply == "receipt_v1"
+        assert arm.reply == "receipt_v2"
 
 
 @pytest.mark.parametrize("disabled", ["", "0", "false", "OFF", "none", "disabled"])
@@ -94,7 +104,7 @@ def test_malformed_config_degrades_safely(monkeypatch):
     monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_VARIANTS", "dup:10,dup:20")
     fallback = ce.resolve_experiment_config()
     assert fallback.enabled is True
-    assert [v.name for v in fallback.variants] == ["control", "record_not_grade_wording"]
+    assert [v.name for v in fallback.variants] == ["default"]
 
 
 def test_deterministic_assignment_balance_and_stage_independence():
@@ -394,8 +404,8 @@ async def test_dispatch_sync_state_reply_is_byte_identical_and_stages_once(
     )
     assert res and len(res) == 1
     body = json.loads(res[0].text)
-    assert body["schema"] == "sync_state.receipt.v1"
-    assert body["sub_action"] == "guide"
+    assert body["schema"] == "sync_state.receipt.v2"
+    assert body["advice"]["sub_action"] == "guide"
 
     if exp_id == "off":
         assert emitted == []
@@ -486,12 +496,8 @@ def test_advice_surfacing_detects_omitted_advice_on_modified_receipt():
         "receipt",
     )
 
-    # Simulate a buggy reply variant that stripped sub_action, reason, and recovery_hint
-    stripped = {
-        k: v
-        for k, v in receipt.items()
-        if k not in {"sub_action", "reason", "recovery_hint", "next_action"}
-    }
+    # Simulate a buggy reply variant that dropped the advice it computed
+    stripped = {k: v for k, v in receipt.items() if k != "advice"}
     assert ce.inspect_reply_advice_surfaced(stripped, invoked_tool="sync_state") == (
         False,
         "receipt",

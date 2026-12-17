@@ -180,20 +180,23 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
     "sync_state": ToolAlias(
         old_name="sync_state", new_name="process_agent_update", reason="intuitive_alias",
         migration_note=(
-            "Record a milestone check-in: save a checkpoint, preserve the raw "
-            "policy recommendation, and return the effective action. Inferred pauses are observational "
-            "unless the operator enables actuation. A prediction_id — only when you pass "
-            "confidence — to grade that check-in later with record_result. The "
-            "first call auto-binds an identity, except under strict identity, "
-            "which refuses and points at start_session. Neither no-write path "
-            "is a parameter of this tool: to preview a check-in without "
-            "advancing state, call the separate simulate_update tool (it still "
-            "appends an audit event); to read the current verdict without "
-            "writing, call check_working_state. process_agent_update is the "
-            "canonical twin; "
-            "this name returns a receipt (a missing next_action means keep "
-            "your cadence); response_mode='compact' returns the digest "
-            "envelope, and 'full' adds the raw payload under raw_governance."
+            "Record a milestone check-in: save a checkpoint with an "
+            "observational state estimate, a record rather than a grade. The "
+            "reply is a receipt saying what was saved; it adds advice (action, "
+            "reason, next step) only when the estimate recommends something, "
+            "and no advice means keep your cadence. Inferred pauses are "
+            "observational unless the operator enables actuation. Pass "
+            "confidence only for a genuine forecast: it mints a prediction_id "
+            "that record_result closes with outcome evidence. The first call "
+            "auto-binds an identity, except under strict identity, which "
+            "refuses and points at start_session. Neither no-write path is a "
+            "parameter of this tool: to preview a check-in without advancing "
+            "state, call the separate simulate_update tool (it still appends "
+            "an audit event); to read the latest estimate without writing, "
+            "call check_working_state. process_agent_update is the canonical "
+            "twin; response_mode='compact' returns the digest envelope with "
+            "the effective action and risk, and 'full' adds the raw payload "
+            "under raw_governance."
         ),
         param_normalizer=_CHECKIN_COMPLEXITY_NORMALIZER,
         experience=True,

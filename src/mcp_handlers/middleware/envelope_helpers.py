@@ -277,12 +277,40 @@ def _checkpoint_receipt_only(payload: Dict[str, Any], receipt) -> bool:
     )
 
 
-SYNC_RECEIPT_SCHEMA = "sync_state.receipt.v1"
+SYNC_RECEIPT_SCHEMA = "sync_state.receipt.v2"
 # A receipt that outgrows this carries its own size receipt, so a regression is
 # visible in-band. The routine target is ~500 characters (#3435); this ceiling
 # leaves room for a pause's reason, next step and caveat.
 _SYNC_RECEIPT_BUDGET_BYTES = 1_500
-_RECEIPT_ESTIMATE_CAVEAT = "Verdict is an estimate, not a validated judgment."
+_RECEIPT_ESTIMATE_CAVEAT = "This advice comes from an estimate, not a validated judgment."
+# The v2 receipt records; it does not grade (#3460 step 4). Every fresh reply
+# says what was saved and where the estimate the server computed can be read,
+# so the estimate is disclosed rather than silently kept. "Saved" is said only
+# of a write the reply can confirm.
+_RECEIPT_RECORDED = (
+    "Checkpoint saved with an observational state estimate: "
+    "check_working_state shows the latest; response_mode='full' shows this one."
+)
+_RECEIPT_RECORDED_NO_CHECKPOINT = (
+    "Check-in recorded with an observational state estimate: "
+    "check_working_state shows the latest; response_mode='full' shows this one."
+)
+_RECEIPT_RECORDED_STATE_UNCONFIRMED = (
+    "Checkpoint saved; the state estimate write is not confirmed "
+    "(see state_persistence)."
+)
+_RECEIPT_RECORDED_NO_CHECKPOINT_STATE_UNCONFIRMED = (
+    "Check-in accepted; the state estimate write is not confirmed "
+    "(see state_persistence)."
+)
+# No state-write receipt reached the reply, so it can confirm only the
+# checkpoint (or the acceptance) and point at where an estimate would be.
+_RECEIPT_RECORDED_STATE_UNREPORTED = (
+    "Checkpoint saved: check_working_state shows the latest state estimate."
+)
+_RECEIPT_RECORDED_NO_CHECKPOINT_STATE_UNREPORTED = (
+    "Check-in accepted: check_working_state shows the latest state estimate."
+)
 
 
 def _receipt_requested(arguments: Optional[Dict[str, Any]], payload: Optional[Dict[str, Any]]) -> bool:
@@ -413,10 +441,10 @@ def _clean_receipt_text(text: str) -> str:
     return cleaned
 
 
-def _receipt_verdict_caveat(
+def _receipt_advice_caveat(
     provisional_caveat: Optional[str], edges: Any, actionable: bool
 ) -> Optional[str]:
-    """Keep a bare action and risk score from reading as more than an estimate."""
+    """Keep advice from reading as more than an estimate."""
     parts = []
     if provisional_caveat:
         parts.append(_clean_receipt_text(provisional_caveat))
@@ -427,11 +455,38 @@ def _receipt_verdict_caveat(
             _RECEIPT_EDGE_LABELS.get(str(edge), str(edge)) for edge in edges
         ]
         parts.append(
-            ("It" if parts else "Verdict")
+            ("It" if parts else "The estimate")
             + " covers measured edges only; unassessed: "
             + ", ".join(plain_edges) + "."
         )
     return " ".join(parts) or None
+
+
+def _receipt_recorded_line(
+    compact_checkpoint: Optional[Dict[str, Any]], state_write: Any
+) -> str:
+    """What this check-in saved, said only as far as the reply can confirm it.
+
+    A fresh reply reaches this projection only with an accepted checkpoint or
+    none (an unconfirmed acceptance or a replay takes the checkpoint-only
+    acknowledgement). ``state_write`` is the envelope's state-persistence
+    receipt: the estimate is called recorded only when it says ``recorded``.
+    """
+    saved = (compact_checkpoint or {}).get("status") == "accepted"
+    status = (project_state_persistence(state_write) or {}).get("status")
+    if status == "recorded":
+        return _RECEIPT_RECORDED if saved else _RECEIPT_RECORDED_NO_CHECKPOINT
+    if status == "unconfirmed":
+        return (
+            _RECEIPT_RECORDED_STATE_UNCONFIRMED
+            if saved
+            else _RECEIPT_RECORDED_NO_CHECKPOINT_STATE_UNCONFIRMED
+        )
+    return (
+        _RECEIPT_RECORDED_STATE_UNREPORTED
+        if saved
+        else _RECEIPT_RECORDED_NO_CHECKPOINT_STATE_UNREPORTED
+    )
 
 
 def _project_sync_receipt(
@@ -442,11 +497,17 @@ def _project_sync_receipt(
     stop_guidance: bool,
     review_nudged: bool = False,
 ) -> Dict[str, Any]:
-    """Project a built sync_state envelope to the opt-in receipt (#3435).
+    """Project a built sync_state envelope to the receipt (#3435, v2 #3460).
 
     Reply shaping only: every value here was computed by the envelope for the
     other shapes, and the check-in, its assessment and the persisted record do
     not depend on it. ``response_mode='full'`` returns the canonical payload.
+
+    The receipt records; it does not grade. A routine check-in (a plain
+    proceed, no recovery hint, no review nudge) carries no action and no risk
+    score, only what was saved and where to read the estimate. Anything the
+    estimate recommends comes back under ``advice``, with its reason; the risk
+    score stays on the compact and full shapes and on check_working_state.
 
     Whether next_action is emitted follows its guidance type, never its text:
     a stop (pause) step or a review nudge is emitted, and the routine cadence
@@ -459,29 +520,23 @@ def _project_sync_receipt(
     action = summary.get("action") or state.get("action")
     sub_action = summary.get("sub_action") or state.get("sub_action")
     guided = sub_action not in (None, "approve")
-    actionable = action != "proceed" or guided
+    actionable = (action is not None and action != "proceed") or guided
 
-    receipt: Dict[str, Any] = {
-        "success": envelope.get("success", True),
-        "tool": envelope.get("tool"),
-        "schema": SYNC_RECEIPT_SCHEMA,
-    }
-    if action is not None:
-        receipt["action"] = action
-    if guided:
-        receipt["sub_action"] = _RECEIPT_SUB_ACTION_LABELS.get(
-            str(sub_action), sub_action
-        )
-    risk = summary.get("risk_score", state.get("risk_score"))
-    if risk is not None:
-        receipt["risk_score"] = risk
-    if actionable and summary.get("reason"):
-        receipt["reason"] = _clean_receipt_text(str(summary["reason"]))
+    advice: Dict[str, Any] = {}
+    if actionable:
+        if action is not None:
+            advice["action"] = action
+        if guided:
+            advice["sub_action"] = _RECEIPT_SUB_ACTION_LABELS.get(
+                str(sub_action), sub_action
+            )
+        if summary.get("reason"):
+            advice["reason"] = _clean_receipt_text(str(summary["reason"]))
     # review_nudged is the envelope's own decision to append the review
     # nudge to next_action, so the receipt keeps exactly the step it built.
     if (stop_guidance or review_nudged) and envelope.get("next_action"):
         next_act = envelope["next_action"]
-        receipt["next_action"] = (
+        advice["next_action"] = (
             _clean_receipt_text(next_act) if isinstance(next_act, str) else next_act
         )
     # _recovery_hint speaks only when risk or state needs attention, so a
@@ -489,19 +544,34 @@ def _project_sync_receipt(
     # next_action already names the recovery route, so only there is it left out.
     if not stop_guidance and envelope.get("recovery_hint"):
         hint = envelope["recovery_hint"]
-        receipt["recovery_hint"] = (
+        advice["recovery_hint"] = (
             _clean_receipt_text(hint) if isinstance(hint, str) else hint
         )
+    if advice:
+        # An unassessed edge or a provisional estimate qualifies advice; with
+        # no advice there is no verdict in the reply for it to qualify.
+        caveat = _receipt_advice_caveat(
+            envelope.get("verdict_caveat"), state.get("unmeasurable_edges"), actionable
+        )
+        if caveat:
+            advice["caveat"] = caveat
+
+    receipt: Dict[str, Any] = {
+        "success": envelope.get("success", True),
+        "tool": envelope.get("tool"),
+        "schema": SYNC_RECEIPT_SCHEMA,
+    }
     compact_checkpoint = _receipt_checkpoint(checkpoint)
     if compact_checkpoint is not None:
         receipt["checkpoint"] = compact_checkpoint
+    persistence = _receipt_state_persistence(envelope.get("state_persistence"))
+    receipt["recorded"] = _receipt_recorded_line(
+        compact_checkpoint, envelope.get("state_persistence")
+    )
+    if advice:
+        receipt["advice"] = advice
     if envelope.get("prediction_id"):
         receipt["prediction_id"] = envelope["prediction_id"]
-    caveat = _receipt_verdict_caveat(
-        envelope.get("verdict_caveat"), state.get("unmeasurable_edges"), actionable
-    )
-    if caveat:
-        receipt["verdict_caveat"] = caveat
     # This check-in's own notices, which no later read returns. Each is
     # present only when it has something to say.
     for key in ("warnings", "outcomes_in_e", "reading_coverage"):
@@ -515,7 +585,6 @@ def _project_sync_receipt(
         receipt["knowledge_surfacing_degraded"] = True
         if envelope.get("knowledge_surfacing_note"):
             receipt["knowledge_surfacing_note"] = envelope["knowledge_surfacing_note"]
-    persistence = _receipt_state_persistence(envelope.get("state_persistence"))
     if persistence is not None:
         receipt["state_persistence"] = persistence
     return receipt

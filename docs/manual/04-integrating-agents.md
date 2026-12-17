@@ -181,15 +181,19 @@ aliases are exact: `lite=compact`, `verbose=full`, and `interpreted=standard`.
 `sync_state` returns a receipt unless the call, the agent's verbosity
 preference or the server-wide override chooses another shape; `response_mode="receipt"`
 asks for it explicitly, and `process_agent_update` keeps `auto`. The receipt is
-a receipt-sized reply (`schema: "sync_state.receipt.v1"`, about 500 characters
-on a routine check-in): `action` and `risk_score` once, the checkpoint as
-`{checkpoint_id, seq, status}`, a compact `caller_model`, `prediction_id` when
-one was minted, and `verdict_caveat` when an edge went unassessed or the
-verdict is provisional. A pause, guide or other non-routine action adds its
-`reason` and next step. A routine check-in carries no `next_action`, which
-means keep the standard cadence. It changes only the reply; `compact` returns
-the digest envelope with `state_summary` and `action_summary`, and `full`
-returns everything the receipt leaves out.
+a record of the check-in, not a grade of it (`schema: "sync_state.receipt.v2"`,
+under 500 characters on a routine check-in): the checkpoint as
+`{checkpoint_id, seq, status}`, `recorded` (what was saved, and that
+`check_working_state` shows the latest state estimate and `response_mode="full"`
+this check-in's), a compact `caller_model`, and `prediction_id` when one was
+minted. When the estimate recommends something (a pause, a guide, a review
+nudge or a recovery hint) the receipt adds `advice`, with the `action`,
+`sub_action`, `reason`, next step and `caveat` that apply. A routine check-in
+carries no `advice`, which means keep the standard cadence. The receipt carries
+no risk score. It changes only the reply: the server computes and stores the
+estimate either way, `compact` returns the digest envelope with
+`state_summary` and `action_summary` (the effective action and risk score), and
+`full` returns everything the receipt leaves out.
 
 A consolidated router (`knowledge`, `dialectic`, `observe`, `agent`, and the
 rest) advertises one flat schema covering every action it routes, because the
@@ -227,9 +231,10 @@ effect of governance check-in.
 ## 4.4 Handle the policy response
 
 ```python
-# The default receipt carries action, sub_action and reason at the top level;
-# the compact envelope carries them in action_summary.
-summary = result.get("action_summary") or result
+# The default receipt carries action, sub_action and reason under advice, and
+# no advice on a routine check-in (an approved proceed); the compact envelope
+# carries them in action_summary.
+summary = result.get("action_summary") or result.get("advice") or {}
 # Only response_mode="full" carries the policy blocks, under raw_governance.
 raw = result.get("raw_governance", {})
 recommendation = raw.get("policy_evaluation", {}).get("action")
@@ -237,15 +242,16 @@ if summary.get("action") == "pause":
     # A compatibility stop under the enforce posture. raw["enforcement"]
     # ["applied"] (full) or self_recovery(action="check") says whether a
     # lifecycle hold was committed. Read the reason and next_action.
-    handle_pause(summary.get("reason"), result.get("next_action"))
+    handle_pause(summary.get("reason"), summary.get("next_action") or result.get("next_action"))
 elif recommendation in {"pause", "reject"}:
     inspect_recommendation(result)  # observational default; no hold to recover
 elif summary.get("sub_action") == "guide":
     adjust(summary.get("reason"))  # advisory; work may continue
 ```
 
-The effective action (`action` on a receipt, `action_summary.action` in the
-compact envelope) is always `proceed` or `pause`. A guide verdict arrives
+The effective action (`advice.action` on a receipt, where no `advice` means
+`proceed`; `action_summary.action` in the compact envelope) is always `proceed`
+or `pause`. A guide verdict arrives
 as `proceed` with `sub_action: "guide"`, and a reject-severity decision as
 `pause` with `sub_action: "reject"` only when the compatibility actuator is in
 the explicit `enforce` posture. In the default `observe` posture, request
