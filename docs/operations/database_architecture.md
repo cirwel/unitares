@@ -13,7 +13,12 @@ The canonical Unitares database is whatever instance `DB_POSTGRES_URL` points to
 - Redis is the de-facto primary runtime session and identity store in the
   maintainer deployment. The server can boot without it only in degraded
   local-only mode; PostgreSQL remains the durable system of record.
-- `audit_log.jsonl` is a raw append-only audit artifact, not a second source of truth
+- `data/audit_log.jsonl` is the append-only local audit record. Each entry is
+  also written to PostgreSQL `audit.events` for indexed queries, but that write
+  is best-effort (fire-and-forget, a failure is logged and not retried), so an
+  event can exist only in the JSONL. Daily rotation moves entries older than 7
+  days into `data/audit_log_archive/`; keep that archive, since it may hold the
+  only copy of an event
 
 ## What Lives Where
 
@@ -69,4 +74,4 @@ redis-cli PING
 - [OPERATOR_RUNBOOK.md](OPERATOR_RUNBOOK.md): startup, health, triage
 - [../dev/CANONICAL_SOURCES.md](../dev/CANONICAL_SOURCES.md): authority ordering
 
-**Last Updated:** 2026-12-16 (re-verified against master `f4bb86ed5`: `DB_POSTGRES_URL`/`DB_AGE_GRAPH` and their defaults resolve in `src/db/postgres_backend.py`, the audit JSONL is rotated with PostgreSQL holding the durable copy, and Redis's degraded local-only mode is unchanged; thin infrastructure reference since 2026-04-04)
+**Last Updated:** 2026-12-16 (re-verified against master `f4bb86ed5`: `DB_POSTGRES_URL`/`DB_AGE_GRAPH` and their defaults resolve in `src/db/postgres_backend.py`, the audit JSONL is the local record with a best-effort PostgreSQL copy and a 7-day rotation into an archive (corrected here: the PostgreSQL write is not guaranteed), and Redis's degraded local-only mode is unchanged; thin infrastructure reference since 2026-04-04)
