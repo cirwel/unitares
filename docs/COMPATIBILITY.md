@@ -50,10 +50,10 @@ lead with **UNITARES server** and treat `governance-mcp` as package metadata.
   `scripts/diagnostics/reconcile_supersedes_edges.py --apply`). The server does
   not apply them when it starts: apply them before starting v5.0.0 against an
   existing database, with `scripts/unitares update` on Docker Compose or
-  `python3 scripts/dev/apply_migrations.py --apply` on an operator install. The
-  Vigil and
-  Chronicler residents no longer ship in this repository. `unitares-sdk` 0.7.0
-  is on PyPI; Python support is unchanged (server 3.14+, SDK 3.12+).
+  `python3 scripts/dev/apply_migrations.py --apply` on an operator install.
+  The Vigil and Chronicler residents no longer ship in this repository.
+  `unitares-sdk` 0.7.0 is on PyPI; Python support is unchanged (server 3.14+,
+  SDK 3.12+).
 - v4.1.0 moves the negotiated interface contract from 2.4.1 to 2.5.0 and adds
   two additive startup migrations: `082_oauth_connectors.sql` (dynamic OAuth
   connector registry) and `083_external_event_fingerprints.sql` (durable
