@@ -8,7 +8,7 @@ artifact in another.
 
 | Artifact | Current version | Role and compatibility |
 |---|---:|---|
-| UNITARES server | `v4.1.0` | Source version string. Master may carry further unreleased changes, collected as fragments in `docs/changelog.d/` until the next release. Source delivery alone does not establish artifact availability. |
+| UNITARES server | `v5.0.0` | Source version string. Master may carry further unreleased changes, collected as fragments in `docs/changelog.d/` until the next release. Source delivery alone does not establish artifact availability. |
 | Published server/container | `v4.1.0` | Verified release. The tag, its published release page, the server and lease-plane images for linux/amd64 and linux/arm64, their SPDX SBOMs, and provenance bound to the tag's source commit were verified before GHCR `latest` moved to this release in [Promote Release run 45273005053](https://github.com/cirwel/unitares/actions/runs/45273005053). What changed and how to upgrade: [release notes](https://github.com/cirwel/unitares/releases/tag/v4.1.0). |
 | `unitares-governance` plugin | `v0.4.34` | Carries the skills bundle for server `v4.1.0`, whose changelog entry names it as the bundle carrier (`plugin-bundle-recut: v0.4.34`). The plugin's [release notes](https://github.com/cirwel/unitares-governance-plugin/releases/tag/v0.4.34) record the mirrored commit and the file-by-file comparison. This is bundle parity, not a new end-to-end host test. The previously recorded host baseline is Claude Code 2.1.220+ and Codex CLI 0.146.0+. |
 | `unitares-sdk` | `0.6.2` | Published Python client for resident and custom integrations. `sdk-v0.6.2` is the newest SDK tag in server `v4.1.0`, and PyPI serves it. Install it with `pip install unitares-sdk==0.6.2`; use a server Git tag only when deliberately testing an unreleased SDK build. What changed: [changelog](CHANGELOG.md). |
@@ -35,6 +35,21 @@ lead with **UNITARES server** and treat `governance-mcp` as package metadata.
 
 ## Compatibility policy
 
+- v5.0.0 moves the negotiated interface contract from 2.5.0 to 3.1.0. The
+  major step is one changed default: a `sync_state` call that names no
+  `response_mode` (and has no agent verbosity preference or
+  `UNITARES_PROCESS_UPDATE_RESPONSE_MODE` override) now gets the receipt
+  (`sync_state.receipt.v1`), which may omit `next_action`. Pass
+  `response_mode="compact"` to keep the previous reply; `process_agent_update`
+  is unchanged, and `unitares-sdk` always names a mode. Consumers that gate on
+  the contract major must accept 3 (`unitares-resident` does from
+  `d52d4129`). Three additive startup migrations: `084` (lease principal issuer
+  and subject), `085` (knowledge notice actor and response-chain index) and
+  `086` (backfill AGE `SUPERSEDES` edges into SQL; a deployment with a
+  non-default `DB_AGE_GRAPH` runs
+  `scripts/diagnostics/reconcile_supersedes_edges.py --apply`). The Vigil and
+  Chronicler residents no longer ship in this repository. `unitares-sdk` 0.7.0
+  is on PyPI; Python support is unchanged (server 3.14+, SDK 3.12+).
 - v4.1.0 moves the negotiated interface contract from 2.4.1 to 2.5.0 and adds
   two additive startup migrations: `082_oauth_connectors.sql` (dynamic OAuth
   connector registry) and `083_external_event_fingerprints.sql` (durable
