@@ -43,11 +43,15 @@ lead with **UNITARES server** and treat `governance-mcp` as package metadata.
   `response_mode="compact"` to keep the previous reply; `process_agent_update`
   is unchanged, and `unitares-sdk` always names a mode. Consumers that gate on
   the contract major must accept 3 (`unitares-resident` does from
-  `d52d4129`). Three additive startup migrations: `084` (lease principal issuer
-  and subject), `085` (knowledge notice actor and response-chain index) and
-  `086` (backfill AGE `SUPERSEDES` edges into SQL; a deployment with a
-  non-default `DB_AGE_GRAPH` runs
-  `scripts/diagnostics/reconcile_supersedes_edges.py --apply`). The Vigil and
+  `d52d4129`). Three additive migrations: `084` (lease principal issuer and
+  subject), `085` (knowledge notice actor and response-chain index) and `086`
+  (backfill AGE `SUPERSEDES` edges into SQL; a deployment with a non-default
+  `DB_AGE_GRAPH` also runs
+  `scripts/diagnostics/reconcile_supersedes_edges.py --apply`). The server does
+  not apply them when it starts: apply them before starting v5.0.0 against an
+  existing database, with `scripts/unitares update` on Docker Compose or
+  `python3 scripts/dev/apply_migrations.py --apply` on an operator install. The
+  Vigil and
   Chronicler residents no longer ship in this repository. `unitares-sdk` 0.7.0
   is on PyPI; Python support is unchanged (server 3.14+, SDK 3.12+).
 - v4.1.0 moves the negotiated interface contract from 2.4.1 to 2.5.0 and adds
