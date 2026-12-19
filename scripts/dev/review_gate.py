@@ -93,15 +93,14 @@ import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field, replace as dc_replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
-
-_STDLIB_POPEN = subprocess.Popen
 
 MARKER = "unitares-review v1"
 STATUS_CONTEXT = "review"
@@ -110,6 +109,8 @@ DEFAULT_BASE = "origin/master"
 # One complete review gets thirty minutes; the round/provider caps bound spend.
 DEFAULT_BUDGET_S = 1800  # pipeline skill: clean codex completions ran 1-21 min
 PROVIDER_COOLDOWN_S = 3600
+ACCESS_COOLDOWN_S = 6 * 3600
+MAX_PROVIDER_RESET_S = 7 * 86400
 UNREVIEWED = 2  # infrastructure unavailable, distinct from actionable findings
 #: A review passed, but a security-sensitive diff still needs a second model
 #: family (review_policy.json). Not an outage: the next step is the author's.
@@ -799,6 +800,7 @@ class Record:
     from_key: str = ""
     # In-memory provenance from proven base-merge carry; never a marker field.
     original_key: str = ""
+    provider_outage: bool = False  # scheduling only, never review evidence
 
     def full(self) -> bool:
         return (self.scope == "full" and bool(self.head and self.base)
@@ -818,11 +820,12 @@ class Record:
 
 def render_marker(r: Record) -> str:
     model = f" model={r.model}" if r.model else ""
+    failure = " failure=provider" if r.provider_outage and r.verdict == "FAILED" else ""
     provenance = "".join(f" {name}={getattr(r, name)}" for name in
                          ("head", "base", "scope", "review_id", "from_head", "from_key")
                          if getattr(r, name))
     return (f"<!-- {MARKER} key={r.key} verdict={r.verdict} findings={r.findings} "
-            f"disposed={int(r.disposed)} reviewer={r.reviewer}{model}{provenance} -->")
+            f"disposed={int(r.disposed)} reviewer={r.reviewer}{model}{provenance}{failure} -->")
 
 
 def parse_record(body: str) -> Record | None:
@@ -838,6 +841,7 @@ def parse_record(body: str) -> Record | None:
             disposed=attrs.get("disposed") == "1",
             reviewer=attrs.get("reviewer", "unknown"),
             model=attrs.get("model", ""),
+            provider_outage=attrs.get("failure") == "provider" and attrs["verdict"] == "FAILED",
             **{name: attrs.get(name, "legacy" if name == "scope" else "")
                for name in ("head", "base", "scope", "review_id", "from_head", "from_key")},
         )
@@ -1893,6 +1897,7 @@ AGY_SILENT_AUTH_OK_MARK = "Print mode: silent auth succeeded"
 AGY_SILENT_AUTH_FAIL_MARK = "Print mode: silent auth failed"
 AGY_STDERR_AUTH_FAIL_MARKS = ("Authentication required", "AGY_HEADLESS_BROWSER_BLOCKED")
 AGY_SILENT_AUTH_FAILED_ERROR = "antigravity CLI is not signed in (silent keyring auth failed)"
+AGY_FALLBACK_HELD = "rejected model with default fallback on cooldown"
 
 
 def _agy_auth_lock_path() -> str:
@@ -2678,6 +2683,13 @@ def current_record(repo: str, pr: int, key: str, head: str,
     return latest_matching(comments, key, records)
 
 
+def native_request_state(comments: list[dict], marker: str) -> tuple[bool, bool]:
+    """Whether this head and key were requested, and whether the wait has expired."""
+    requests = [c for c in comments if trusted_review_comment(c) and marker in (c.get("body") or "")]
+    return bool(requests), bool(requests) and all(
+        time.time() - timestamp(c.get("created_at", "")) >= NATIVE_WAIT_S for c in requests)
+
+
 def join_native(args, repo: str, pr: int, key: str, head: str) -> Record | None:
     """Join cloud review; request it once for drafts missed by automatic review.
 
@@ -2706,13 +2718,11 @@ def join_native(args, repo: str, pr: int, key: str, head: str) -> Record | None:
         existing = latest_matching(comments, key, snapshot.records)
         if existing and existing.verdict != "FAILED":
             return existing
-        requests = [c for c in comments if trusted_review_comment(c)
-                    and request_marker in (c.get("body") or "")]
-        requested |= bool(requests)
+        sent, expired = native_request_state(comments, request_marker)
+        requested |= sent
         # A stuck activity row must not grant a new ten-minute wait on every
         # sweep. The request's age bounds this attempt even while it says running.
-        if requests and all(
-                time.time() - timestamp(c.get("created_at", "")) >= NATIVE_WAIT_S for c in requests):
+        if expired:
             break
         if not snapshot.running and not snapshot.completed and not requested and time.monotonic() - started >= 30:
             body = (f"@codex review\n\nReview the current draft diff at `{head}`. "
@@ -2759,11 +2769,15 @@ def has_reasoning(text: str) -> bool:
 
 def partial_review_text(text: str) -> str:
     """Surface a failed provider's JSON response without crediting completion."""
+    prefix, _, last = text.rstrip().rpartition("\n")
     try:
-        data = json.loads(text.strip().splitlines()[-1]) if text.strip() else None
-    except (ValueError, IndexError):
+        data = json.loads(last)
+    except ValueError:
         return text
-    return data["response"] if isinstance(data, dict) and isinstance(data.get("response"), str) else text
+    if isinstance(data, dict) and isinstance(data.get("response"), str):
+        # A final error envelope may follow findings streamed before the failure.
+        return "\n".join([*FINDING_TITLE_RE.findall(prefix), data["response"]])
+    return text
 
 
 def partial_finding_count(text: str) -> int:
@@ -2771,6 +2785,26 @@ def partial_finding_count(text: str) -> int:
     parsed = parse_verdict(text)
     return max(len(FINDING_TITLE_RE.findall(text)),
                parsed[1] if parsed and parsed[0] == "FINDINGS" else 0)
+
+
+def _partial_details(text: str, out_dir: Path) -> str:
+    """Recover finding prose from the answer channel only, never a CLI log."""
+    response = partial_review_text(text)
+    answer = out_dir / "last-message.txt"
+    try:
+        if answer.read_text(errors="replace").strip() != text.strip():
+            return ""  # diagnostic fallback, not the model's last message
+    except OSError:
+        if response == text:  # neither a separate answer nor an explicit response field
+            return ""
+    # A declared count may have no labelled titles. Keep the answer without
+    # the incomplete verdict. Without a verdict, keep explicit finding titles.
+    parsed = parse_verdict(response)
+    body = (response.rstrip().splitlines()[:-1] if parsed and parsed[0] == "FINDINGS"
+            else FINDING_TITLE_RE.findall(response))
+    return "\n".join(line for line in body if not (
+        re.match(r"^\s*(?:(?:API )?ERROR:|AGY_ERROR:|\[review_gate\])", line, re.I)
+        or _classify_diagnostic(line.strip())))
 
 
 def parse_verdict(text: str) -> tuple[str, int] | None:
@@ -2879,110 +2913,205 @@ def default_reviewer(branch: str) -> str | None:
 
 
 def provider_state_path(reviewer: str) -> Path:
-    common = Path(git("rev-parse", "--git-common-dir").strip()).resolve()
-    return common / "review-gate" / f"{reviewer}-availability.json"
+    """All checkouts using this user's CLI login share its availability."""
+    if reviewer not in KNOWN_PROVIDERS:
+        raise ValueError("unknown review provider")
+    state = Path(os.environ.get("XDG_STATE_HOME", ""))
+    if not state.is_absolute():
+        state = Path.home() / ".local" / "state"
+    return state / "unitares" / "review-gate" / f"{reviewer}-availability.json"
 
 
 def _retry_after(entry) -> float:
     try:
-        return float(entry.get("retry_after", 0)) if isinstance(entry, dict) else 0.0
-    except (ValueError, TypeError):
+        return float(entry["retry_after"]) if isinstance(entry, dict) and entry.get("reason") else 0.0
+    except (ValueError, TypeError, KeyError, OverflowError):
         return 0.0
 
 
-def provider_cooldown(reviewer: str) -> str | None:
+def _availability(path: Path, now: float) -> dict:
+    """Read active, bounded entries only. Never interpret malformed state as a permanent hold."""
     try:
-        state = json.loads(provider_state_path(reviewer).read_text())
-        if not isinstance(state, dict):
-            return None
-        now = time.time()
-        if _retry_after(state) > now and state.get("reason"):
-            return str(state["reason"])
-        if reviewer == "antigravity" and isinstance(state.get("models"), dict):
-            entry = state["models"].get(agy_model_name())
-            if _retry_after(entry) > now and entry.get("reason"):
-                return str(entry["reason"])
-    except (OSError, ValueError, KeyError, TypeError):
+        data = json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+
+    def active(entry):
+        return (now < _retry_after(entry) <= now + MAX_PROVIDER_RESET_S
+                and entry["reason"] in ("subscription", "authentication", "startup", "invalid_model", "quota")
+                and isinstance(entry.get("observed_at", 0), (float, int)))
+
+    models = data.pop("models", None)
+    state = data if active(data) else {}
+    if isinstance(models, dict):
+        live = {m: e for m, e in models.items() if active(e)}
+        if live:
+            state["models"] = live
+    return state
+
+
+def _provider_hold(reviewer: str) -> dict:
+    try:
+        state = _availability(provider_state_path(reviewer), time.time())
+    except OSError:
+        return {}
+    if reviewer == "antigravity" and not state.get("reason"):
+        return state.get("models", {}).get(agy_model_name(), {})
+    return state
+
+
+def provider_cooldown(reviewer: str) -> str | None:
+    return _provider_hold(reviewer).get("reason")
+
+
+def _update_availability(reviewer: str, entry: dict | None, started: float | None = None) -> bool:
+    """Serialize per-login updates. An older completion cannot clear a newer failure."""
+    path = provider_state_path(reviewer)
+    try:
+        if not entry and not path.exists():
+            return True
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with path.with_suffix(".lock").open("a") as lock:
+            if fcntl is not None:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            state = _availability(path, time.time())
+            models = state.pop("models", {})
+            model = agy_model_name() if reviewer == "antigravity" else ""
+            if entry:
+                scoped = model and entry["reason"] in {"quota", "invalid_model"}
+                prior = models.get(model, {}) if scoped else state
+                # Overlapping failures can report different reset times.
+                # Retain both the longest hold and the latest observation.
+                combined = max((entry, prior), key=_retry_after).copy()
+                combined["observed_at"] = max(entry["observed_at"], prior.get("observed_at", 0))
+                if scoped:
+                    models[model] = combined
+                else:
+                    state = combined
+            else:
+                if started is None or state.get("observed_at", 0) <= started:
+                    state = {}
+                if model and (started is None or models.get(model, {}).get("observed_at", 0) <= started):
+                    models.pop(model, None)
+            if models:
+                state["models"] = models
+            if not state:
+                path.unlink(missing_ok=True)
+            else:
+                with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+                    json.dump(state, f)
+                os.replace(f.name, path)
+        return True
+    except OSError:
+        print(f"[review] WARNING: cannot update {reviewer} cooldown; retaining diff retry limits",
+              file=sys.stderr)
+        return False
+
+
+def clear_provider_cooldown(reviewer: str, started: float | None = None) -> None:
+    _update_availability(reviewer, None, started)
+
+
+def _reset_delay(message: str, now: float, default: int = PROVIDER_COOLDOWN_S) -> float:
+    """Positive delay from a recognized CLI limit message, bounded to one week."""
+    delay = 0.0
+    try:
+        if m := re.search(r"\bresets? in ((?:\d{1,6}[dhms]\s*)+)(?!\w)", message, re.I):
+            units = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+            delay = sum(int(n) * units[u] for n, u in re.findall(r"(\d+)([dhms])", m[1].lower()))
+        elif m := re.search(r"\bretry-after:\s*(\d{1,6})\b", message, re.I):
+            delay = int(m[1])
+        elif m := re.search(r"\bresets (\d{1,2})(?::(\d{2}))?\s*([ap]m) \(([\w+/.-]+)\)", message, re.I):
+            # Claude gives the next occurrence in a named local time zone.
+            local = datetime.fromtimestamp(now, ZoneInfo(m[4]))
+            clock = datetime.strptime(f"{m[1]}:{m[2] or '00'}{m[3]}", "%I:%M%p")
+            reset = local.replace(hour=clock.hour, minute=clock.minute, second=0, microsecond=0)
+            if reset.timestamp() <= now:
+                reset += timedelta(days=1)
+            delay = reset.timestamp() - now
+        elif m := re.search(r"\btry again at ([a-z]{3} \d{1,2})(?:st|nd|rd|th)?, "
+                            r"(\d{4} \d{1,2}:\d{2} [ap]m)\b", message, re.I):
+            # Codex prints the local date and time without a timezone.
+            delay = datetime.strptime(f"{m[1]} {m[2]}", "%b %d %Y %I:%M %p").timestamp() - now
+    except (ValueError, KeyError, OSError, OverflowError):
         pass
+    return delay if 0 < delay <= MAX_PROVIDER_RESET_S else default
+
+
+def _provider_failure(reviewer: str, text: str, note: str) -> tuple[str, str] | None:
+    """Classify CLI failures only. Review prose and JSON responses are not diagnostics."""
+    if note.startswith(f"could not start {reviewer}:") and "checkout path" not in note:
+        return "startup", ""
+    if note == AGY_SILENT_AUTH_FAILED_ERROR:
+        return "authentication", ""
+    lines = text.strip().splitlines()
+    if not lines:
+        return None
+    message = lines[-1].strip()
+    if reviewer == "antigravity" and message.startswith(("{", "AGY_ERROR:")):
+        try:
+            data = json.loads(message.removeprefix("AGY_ERROR:").strip())
+        except ValueError:
+            return None
+        if not isinstance(data, dict) or data.get("status") not in ("ERROR", "RESOURCE_EXHAUSTED", "UNAUTHENTICATED"):
+            return None
+        status = data.get("status")
+        message = str(status if status in ("RESOURCE_EXHAUSTED", "UNAUTHENTICATED")
+                      else data.get("error") or "")
+    elif not re.fullmatch(r"exit -?[1-9]\d*|diagnostic only", note) or (
+            len(lines) > 1 and not (reviewer == "codex" and message.startswith("ERROR: "))):
+        return None
+    return _classify_diagnostic(message)
+
+
+def _classify_diagnostic(message: str) -> tuple[str, str] | None:
+    message = re.sub(r"^(?:API )?Error:\s*", "", message, flags=re.I).replace("’", "'")
+    if re.match(r"(?:Claude Code can't use your Claude subscription|(?:your )?subscription "
+                r"(?:has )?(?:expired|lapsed|is inactive)|payment (?:is )?(?:required|past due)|"
+                r"credit balance is too low|billing_error)\b", message, re.I):
+        return "subscription", message
+    if re.match(r"(?:not (?:logged|signed) in|authentication (?:failed|required)|"
+                r"unauthorized|unauthenticated|login required|authentication_error)(?=$|[.:!]| [·•])",
+                message, re.I):
+        return "authentication", message
+    if re.match(r"(?:(?:you've hit your )?(?:weekly|usage) limit|(?:individual )?quota|"
+                r"rate[ _]limit(?:ed|_error)?|resource_exhausted|429)"
+                r"(?: (?:reached|exceeded|exhausted)(?: for this model)?)?(?=$|[.:!]| [·•]| resets? )",
+                message, re.I):
+        return "quota", message
     return None
 
 
-_ORIG_PROVIDER_STATE_PATH = provider_state_path
-_ORIG_PROVIDER_COOLDOWN = provider_cooldown
-
-
-def clear_provider_cooldown(reviewer: str) -> None:
-    path = provider_state_path(reviewer)
-    if reviewer == "antigravity":
-        try:
-            state = json.loads(path.read_text())
-        except (OSError, ValueError, TypeError):
-            state = None
-        if isinstance(state, dict) and isinstance(state.get("models"), dict):
-            now = time.time()
-            models = {m: v for m, v in state["models"].items()
-                      if m != agy_model_name() and _retry_after(v) > now and v.get("reason")}
-            if models:
-                with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
-                    json.dump({"models": models}, f)
-                os.replace(f.name, path)
-                return
-    path.unlink(missing_ok=True)
-
-
 def remember_unavailable(reviewer: str, text: str, note: str, *,
-                         invalid_model: bool | None = None) -> None:
-    """Back off account/startup/retired-model failures across diffs and worktrees.
-
-    Only classified infrastructure errors impose an hour's cooldown. An
-    incomplete/model-generated answer isn't proof the provider is unavailable.
-    Antigravity enforces quota and model availability per model, so agy
-    ``quota`` and ``invalid_model`` failures cool down only the active model
-    while auth/startup failures cool down the provider.
-    """
-    message = (text + "\n" + note).lower()
-    reasons = {
-        "quota": ("weekly limit", "usage limit", "rate limit", "rate_limit", "quota",
-                  "resource_exhausted"),
-        "authentication": ("not logged in", "not signed in", "authentication failed",
-                           "authentication required", "unauthorized", "login required"),
-        "startup": ("could not start",),
-    }
-    reason = next((name for name, matches in reasons.items()
-                   if any(term in message for term in matches)), None)
-    active_model = agy_model_name() if reviewer == "antigravity" else ""
-    if reason is None and reviewer == "antigravity" and note != "exit 0":
+                         invalid_model: bool | None = None) -> bool:
+    """Exempt a failed attempt from the diff cap only when its backoff was saved."""
+    if reviewer == "antigravity" and note == AGY_FALLBACK_HELD:
+        # A rejected pin could not run its fallback. Don't spend three diff
+        # attempts rejecting the same pin while the fallback is unavailable.
+        with _agy_model("default"):
+            held = _provider_hold(reviewer)
+        until = _retry_after(held)
+        saved = until > time.time() and _update_availability(
+            reviewer, {"retry_after": until, "observed_at": time.time(), "reason": "invalid_model"})
+        return saved and held.get("reason") in {"subscription", "authentication", "quota"}
+    failure = _provider_failure(reviewer, text, note)
+    if not failure and reviewer == "antigravity" and note != "exit 0":
         detected = (_agy_invalid_model("", _agy_error_text(text)) is not None
-                    if invalid_model is None else bool(invalid_model))
-        if detected and (model_family(active_model) != "google" or active_model.lower() == "default"):
-            # Only non-Google agy pins cool down as invalid_model (a Google pin
-            # retries without --model on a full-budget run instead of locking out).
-            reason = "invalid_model"
-    if reason is None:
-        return
-    path = provider_state_path(reviewer)
-    path.parent.mkdir(parents=True, exist_ok=True)
+                    if invalid_model is None else invalid_model)
+        if detected and (model_family(agy_model_name()) != "google" or agy_model_name().lower() == "default"):
+            failure = "invalid_model", ""
+    if not failure:
+        return False
+    reason, message = failure
     now = time.time()
-    entry = {"retry_after": now + PROVIDER_COOLDOWN_S, "reason": reason}
-    try:
-        prior = json.loads(path.read_text())
-    except (OSError, ValueError, TypeError):
-        prior = {}
-    raw_models = prior.get("models") if isinstance(prior, dict) and isinstance(prior.get("models"), dict) else {}
-    models = {m: v for m, v in raw_models.items()
-              if _retry_after(v) > now and v.get("reason")}
-    if reviewer == "antigravity" and reason in ("quota", "invalid_model"):
-        models[active_model] = entry
-        payload: dict = {"models": models}
-        if _retry_after(prior) > now and prior.get("reason") not in (None, "quota", "invalid_model"):
-            payload.update(retry_after=prior["retry_after"], reason=prior["reason"])
-    else:
-        payload = {**entry, **({"models": models} if reviewer == "antigravity" and models else {})}
-    # Atomic per-provider file; concurrent reviews of other diffs cannot
-    # clobber another provider's cooldown or observe partially written JSON.
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
-        json.dump(payload, f)
-    os.replace(f.name, path)
+    default = ACCESS_COOLDOWN_S if reason in {"authentication", "subscription"} else PROVIDER_COOLDOWN_S
+    delay = _reset_delay(message, now, default)
+    saved = _update_availability(reviewer, {"retry_after": now + delay, "observed_at": now, "reason": reason})
+    # A broken installation or retired model may need operator repair.
+    # Back those off across checkouts, but keep the three-attempt stop.
+    return saved and reason in {"subscription", "authentication", "quota"}
 
 
 def _changed_blobs(base: str) -> list[tuple[str, str]]:
@@ -3143,7 +3272,7 @@ def _agy_error_text(text: str) -> str:
 def _agy_invalid_model(stdout: str, stderr: str) -> str | None:
     """Rejected model name when agy failed due to an unknown --model, else None.
     Never matches a SUCCESS response whose review text quotes an error string."""
-    data: Any = None
+    data = None
     if stdout.strip():
         try:
             data = json.loads(stdout.strip().splitlines()[-1])
@@ -3170,19 +3299,8 @@ def _effective_agy_model(out_dir: Path) -> str:
 
 def _agy_default_cooldown() -> str | None:
     """Active cooldown on agy's ``default`` fallback model."""
-    # Avoid invoking `git` through a mocked subprocess.Popen when a unit test
-    # has replaced Popen without isolating provider_state_path / provider_cooldown.
-    try:
-        if (
-            subprocess.Popen is not _STDLIB_POPEN
-            and provider_state_path is _ORIG_PROVIDER_STATE_PATH
-            and provider_cooldown is _ORIG_PROVIDER_COOLDOWN
-        ):
-            return None
-        with _agy_model("default"):
-            return provider_cooldown("antigravity")
-    except (OSError, ValueError, KeyError, TypeError, SystemExit):
-        return None
+    with _agy_model("default"):
+        return provider_cooldown("antigravity")
 
 
 def _agy_stall(stdout: str, stderr: str) -> tuple[str | None, str | None]:
@@ -3324,6 +3442,12 @@ def _under_project_config(path: str) -> bool:
                for m in (".git", ".agents"))
 
 
+def _private_output(path: Path):
+    """Replace any earlier run's file, including ones created under a looser umask."""
+    path.unlink(missing_ok=True)
+    return open(path, "x", opener=lambda name, flags: os.open(name, flags, 0o600))
+
+
 def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
                  materials: list[tuple[str, bytes]] | None = None,
                  codex_model: str = "gpt-6.1-sol", codex_effort: str = "medium") -> tuple[str, str]:
@@ -3331,7 +3455,7 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
 
     ``materials`` are written into antigravity's workspace (see
     antigravity_materials); the other reviewers read the checkout."""
-    last = (out_dir / "last-message.txt").resolve()
+    last = (out_dir / "last-message.txt").absolute()
     agy_model_file = (out_dir / "agy-model.txt").resolve()
     agy_invalid_file = (out_dir / "agy-invalid-model.txt").resolve()
     # A previous run's output must never stand in for this run's: a --fresh
@@ -3456,7 +3580,7 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
         # from stderr, so CLI diagnostics never read as the review or count
         # toward its reasoning (PR #2500, native Codex review). Codex writes its
         # answer to `last` itself (--output-last-message).
-        out = open(last, "w") if separate else fh
+        out = _private_output(last) if separate else fh
         lock_fd: int | None = None
         try:
             fh.flush()
@@ -3561,7 +3685,9 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
     stall: str | None = None
     fallback_marker: str | None = None
     try:
-        with open(log, "w") as fh:
+        if not separate:
+            _private_output(last).close()  # Codex writes its own last message
+        with _private_output(log) as fh:
             # The first launch gets exactly the budget, as before resumes existed.
             rc, failure = launch(cmd, fh, budget_s)
             if failure is None and isolated:
@@ -3576,6 +3702,7 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
                 ):
                     default_cool = _agy_default_cooldown()
                     if default_cool:
+                        failure = AGY_FALLBACK_HELD
                         fh.write(f"\n[review_gate] agy model {agy_chosen} rejected; "
                                  f"skipping default fallback ({default_cool} cooldown)\n")
                         fh.flush()
@@ -3630,18 +3757,26 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
             "denied": "no answer after a denied command",
             "bare": "verdict without reasoning",
         }[stall] + f" after {resumes.get(stall, 0)} resume(s)"
+    text = last.read_text(errors="replace") if last.exists() else ""
     if failure is not None:
         if failure.startswith("could not start"):
             note, _, detail = failure.partition("|")
             return detail, note
+        if partial_finding_count(text) or "SCOPE: FULL_REQUIRED" in partial_review_text(text):
+            return text, failure
         return active_log, failure
-    text = last.read_text(errors="replace") if last.exists() else ""
     if isolated:
         if _agy_invalid_model(text, active_log) is not None:
             agy_invalid_file.write_text("1\n")
-        text = _antigravity_text(text)
-    # An empty answer must surface the log, where auth/quota errors land.
-    text = text if text.strip() else active_log
+        # Only unwrap completed answers. A response may itself quote an error.
+        if rc == 0:
+            answer = _antigravity_text(text)
+            if not answer.strip() or parse_verdict(answer):
+                text = answer
+    # Stderr can contain diagnostics or an echoed prompt with a VERDICT.
+    # Never let it stand in for a completed review, even on zero exit.
+    if not text.strip() and active_log.strip():
+        return active_log, ("diagnostic only" if rc == 0 else f"exit {rc}")
     if resumed:
         # Reported beside the note, never in it: callers accept a review only
         # when the note is exactly "exit 0".
@@ -4420,6 +4555,7 @@ def cmd_review(args) -> int:
                                 print("[review] UNREVIEWED: native review pending; join it before starting another reviewer")
                                 return UNREVIEWED
                         try:
+                            args._prior_comments = comments
                             args.failed_providers = {p for p in KNOWN_PROVIDERS
                                                      if failed_runs(comments, key, p) >= SWEEP_MAX_FAILED}
                             # A small follow-up extends prior work instead of resetting it.
@@ -5083,7 +5219,7 @@ def review_out_dir(key: str, reviewer: str) -> Path:
 def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
     require_open(pr)
     out_dir = review_out_dir(key, reviewer)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     diff_path = (out_dir / "diff.txt").resolve()
     review_run_id = getattr(args, "_review_run_id", None) or uuid.uuid4().hex  # every actual invocation is a distinct review run
     reviewed_head_oid = git("rev-parse", "HEAD").strip()
@@ -5144,6 +5280,7 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
             prompt += f"\nRead {context_path} for the original review context and mandatory follow-up scope decision.\n"
     model = getattr(args, "codex_model", "gpt-6.1-sol")
     effort = getattr(args, "codex_effort", "medium")
+    started = time.time()
     if (model, effort) == ("gpt-6.1-sol", "medium"):
         text, note = run_reviewer(reviewer, prompt, out_dir, args.budget, materials)
     else:
@@ -5166,28 +5303,38 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
         parsed, note = None, "verdict without reasoning"
     eff_agy_raw = _effective_agy_model(out_dir) if reviewer == "antigravity" else ""
     eff_agy_model = marker_model(eff_agy_raw) if reviewer == "antigravity" else ""
+    with _private_output(out_dir / "review.txt") as result:
+        result.write(text if parsed else f"{note}\n\n{text}")
     if parsed is None:
-        if "follow-up scope not confirmed" not in note:
+        outage = False
+        if not scope_declined:
             if reviewer == "antigravity":
                 with _agy_model(eff_agy_raw):
-                    remember_unavailable(reviewer, text, note,
-                                         invalid_model=(out_dir / "agy-invalid-model.txt").exists())
+                    outage = remember_unavailable(reviewer, text, note,
+                                                  invalid_model=(out_dir / "agy-invalid-model.txt").exists())
             else:
-                remember_unavailable(reviewer, text, note)
+                outage = remember_unavailable(reviewer, text, note)
         partial = partial_finding_count(text)
-        if partial:
-            text = partial_review_text(text) + f"\n\nIncomplete provider attempt ({note}); no completed review coverage."
         rec = Record(key, "FINDINGS" if partial else "FAILED", partial, False, reviewer,
-                     model=eff_agy_model)
-        heading = (f"FINDINGS({partial}) (incomplete review: {note})" if partial else
-                   f"FAILED ({note}, no VERDICT line)" if note == "exit 0" else f"FAILED ({note})")
+                     model=eff_agy_model, provider_outage=bool(outage and not partial))
+        # Never send a CLI error, account detail or arbitrary exception to GitHub.
+        if partial:
+            heading = f"FINDINGS({partial}) (incomplete review)"
+            details = _partial_details(text, out_dir)
+            text = (details + "\n\nIncomplete attempt with no completed review coverage. "
+                    "Findings remain open. Full review required.").strip()
+        else:
+            detail = (note if note in {"verdict without reasoning", "full review required: follow-up scope not confirmed"}
+                      else "provider unavailable" if outage else "incomplete review")
+            heading = f"FAILED ({detail})"
+            text = "No review completed. Diagnostics retained locally."
     else:
         verdict, n = parsed
         if reviewer == "antigravity":
             with _agy_model(eff_agy_raw):
-                clear_provider_cooldown(reviewer)
+                clear_provider_cooldown(reviewer, started)
         else:
-            clear_provider_cooldown(reviewer)
+            clear_provider_cooldown(reviewer, started)
         rec = Record(key, verdict, n, False, reviewer, model=eff_agy_model)
         heading = "CLEAN" if verdict == "CLEAN" else f"FINDINGS({n})"
     stamp_record(rec, args.base, "fix" if followup else "full", text,
@@ -5205,7 +5352,11 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
     if grant_url:
         text = f"Additional review cycle authorized by the operator: {grant_url}\n\n" + text
     heading += f" · {minutes:.1f} min"
-    (out_dir / "review.txt").write_text(text)
+    if (rec.provider_outage and not authorization and not grant_url
+            and _already_reported(getattr(args, "_prior_comments", ()), rec)):
+        print(f"[review] UNREVIEWED: {reviewer} outage already reported for this diff. "
+              f"Cooldown renewed. Details in {out_dir / 'review.txt'}")
+        return UNREVIEWED
     pub_lock = _open_review_lock(f"pr-{pr}", blocking=True, timeout=POST_LOCK_TIMEOUT_S)
     pub_lock.__enter__()
     keep_pub = False
@@ -5227,7 +5378,7 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
     if parsed is not None:
         print(text.strip())  # the working agent needs the findings, not just a count
     else:
-        print(text.strip()[-2000:])  # expose quota/auth/startup failures to the author
+        print(f"[review] {heading}")
         print("[review] independent code reviews can also be recorded with: "
               "scripts/dev/review.sh record <file> --reviewer-name <who> --independent")
     state, desc = rec.status()
@@ -5411,6 +5562,35 @@ SWEEP_MAX_FAILED = 3  # a FAILED review is retried, but not forever
 SWEEP_HOLD_LABEL = "no-auto-review"
 
 
+def _outage_record(rec: Record, body: str) -> bool:
+    """Only affects retry accounting. Never turn a FAILED record into coverage."""
+    if rec.findings or rec.scope == "full-required" or partial_finding_count(body):
+        return False
+    if rec.provider_outage:
+        return True
+    # Older writers copied CLI output into a fixed comment layout. Recover
+    # already stranded diffs without taking host-wide cooldowns from comments.
+    lines = body.strip().splitlines()
+    if (len(lines) < 6 or not RECORD_RE.fullmatch(lines[0]) or lines[2] or lines[4]
+            or lines[3] != f"Diff key `{rec.key[:12]}` · reviewer `{rec.reviewer}`"):
+        return False
+    heading = re.fullmatch(r"### Review record — FAILED \((exit [1-9]\d*)\) · \d+\.\d min", lines[1])
+    if not heading:
+        return False
+    if lines[5] == "Review provider unavailable. No review completed.":
+        return True  # diagnostic removed from an earlier failure
+    return _provider_failure(rec.reviewer, "\n".join(lines[5:]), heading[1]) is not None
+
+
+def _already_reported(comments, rec: Record) -> bool:
+    """Record a continuing account outage once per diff, provider and model."""
+    for comment in reversed(comments):
+        if trusted_review_comment(comment) and (prior := comment_record(comment)):
+            if (prior.key, prior.reviewer, prior.model) == (rec.key, rec.reviewer, rec.model):
+                return prior.verdict == "FAILED" and _outage_record(prior, comment["body"])
+    return False
+
+
 def failed_runs(comments: list[dict], key: str, reviewer: str | None = None) -> int:
     agy_model = marker_model(agy_model_name()) if reviewer == "antigravity" else ""
     agy_google = model_family(agy_model) == "google" if agy_model else False
@@ -5422,7 +5602,8 @@ def failed_runs(comments: list[dict], key: str, reviewer: str | None = None) -> 
         n += bool(rec and rec.key == key and rec.verdict == "FAILED"
                   and (reviewer is None or rec.reviewer == reviewer)
                   and (not agy_model or not rec.model or rec.model == agy_model
-                       or (agy_google and rec.model.lower() == "default")))
+                       or (agy_google and rec.model.lower() == "default"))
+                  and not _outage_record(rec, c["body"]))
     return n
 
 
@@ -5737,15 +5918,23 @@ def cmd_sweep(args) -> int:
                         if rec is not None:
                             finish_record(repo, n, key, head, rec, comments)
             continue  # report findings/retry exhaustion rather than silently skipping
-        if native_activity_running(comments) or read_native(repo, n, key, head, comments).running or review_lock(f"pr-{n}").holder_alive():
+        if native_activity_running(comments) or review_lock(f"pr-{n}").holder_alive():
+            continue
+        snapshot = read_native(repo, n, key, head, comments)
+        if snapshot.running:
             continue
         if reviewer is None:
             usable = reviewer_candidates(p["headRefName"])
+            # A cooled local CLI can still request native Codex once. A spent
+            # request must not starve the next configured reviewer every tick.
+            request_marker = f"<!-- {NATIVE_REQUEST} head={head} key={key} -->"
             reviewer = next((provider for provider in choices
                              if provider in usable
                              and not _skips_author_family(provider, authored_by)
-                             and ((provider == "codex" and native_enabled())
-                                  or not provider_cooldown(provider))
+                             and (not provider_cooldown(provider)
+                                  or (provider == "codex" and native_enabled()
+                                      and not snapshot.unavailable_reason and not snapshot.completed
+                                      and not native_request_state(comments, request_marker)[1]))
                              and failed_runs(comments, key, provider) < SWEEP_MAX_FAILED), None)
         if reviewer is None:
             outside = " outside the author's family" if authored_by else ""
@@ -5768,8 +5957,8 @@ def cmd_sweep(args) -> int:
             command += ["--reviewer", reviewer, "--fresh"]
         if lane_model or getattr(args, "agy_model", None):
             command += ["--agy-model", lane_model or args.agy_model]
-        if lane_model:
-            # A lane the sweep chose is not an explicit retry: a cooldown or
+        if required_family:
+            # A provider the sweep chose is not an explicit retry: a cooldown or
             # retry exhaustion that lands after selection still stops it.
             command += ["--respect-provider-cooldown"]
         # The chosen provider is explicit even without a CLI flag. Preserve
