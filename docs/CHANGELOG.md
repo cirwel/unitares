@@ -178,6 +178,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <!-- changelog-coverage-exempt: #3551 no-user-effect -->
 <!-- changelog-coverage-exempt: #3552 no-user-effect -->
 <!-- changelog-coverage-exempt: #3553 no-user-effect -->
+<!-- changelog-coverage-exempt: #3555 no-user-effect -->
 
 ## [4.1.0] - 2026-11-22
 
