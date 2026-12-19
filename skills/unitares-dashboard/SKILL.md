@@ -26,7 +26,6 @@ source_files:
   - unitares/dashboard/tests/connectors.test.js
   - unitares/src/http_routes/connectors.py
   - unitares/src/oauth_connectors.py
-  - unitares/dashboard/package.json
   - unitares/dashboard/EXTENSIONS.md
   - unitares/dashboard/tests/risk-history.test.js
   - unitares/dashboard/tests/app-extensions.test.js
@@ -333,7 +332,10 @@ explicitly.
 
 ## Verify before claiming done
 
-The dashboard is buildless, so the gate is lint plus a cheap logic check:
+The dashboard is buildless, so the gate is lint plus a cheap logic check.
+The required `dashboard` CI job runs both commands below on every PR, which is
+why this skill does not cite `dashboard/package.json` as a source: that file
+changes with every dependency bump, and a renamed script would fail CI first.
 
 1. `cd dashboard && npm run lint` — must be 0 errors (warnings allowed).
 2. Headless logic drive: add a vitest case under `dashboard/tests/` and run
