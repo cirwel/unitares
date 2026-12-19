@@ -1501,6 +1501,37 @@ clear_refused_arms() {  # <pr>
   [ -f "$ARM_REFUSALS_FILE" ] || return 0
   awk -v n="$1" '$1 != n' "$ARM_REFUSALS_FILE" >"$ARM_REFUSALS_FILE.tmp" && mv "$ARM_REFUSALS_FILE.tmp" "$ARM_REFUSALS_FILE"
 }
+# A refusal is not always a check that is late or stuck: a required check may
+# never have started on the head at all. CodeQL default setup does not start
+# its analysis on a head Dependabot pushed itself, so branch protection waits
+# on `Analyze (...)` checks that will never come, and re-running a job cannot
+# help. From the PR_QUEUE_ARM_ABSENT_CHECK_NOTICE_TICKS-th refusal on a head
+# (default 3), the queue looks for required checks with no run and no status
+# on it and, if it finds any, says so on the PR. The required names are the
+# ones the fleet runner's pre-arm wrapper enforces, FLEET_QUEUE_REQUIRED_CHECKS
+# (a JSON array); when that is unset, empty or unreadable, or the head's
+# checks cannot be read, nothing is reported and the refusal reads as before.
+ARM_ABSENT_CHECK_NOTICE_TICKS="${PR_QUEUE_ARM_ABSENT_CHECK_NOTICE_TICKS:-3}"
+absent_required_checks() {  # <head-sha> -> required check names with no run or status on it, one per line
+  local required runs statuses
+  required=$(jq -ce 'if type == "array" and length > 0 and all(.[]; type == "string") then . else error("none") end' \
+    <<<"${FLEET_QUEUE_REQUIRED_CHECKS:-}" 2>/dev/null) || return 0
+  # --paginate without --jq prints one JSON object per page; jq reads the stream.
+  runs=$(gh api --paginate "repos/$REPO/commits/$1/check-runs?per_page=100" 2>/dev/null \
+    | jq -cs 'if length > 0 and all(.[]; (.check_runs | type) == "array")
+              then [.[].check_runs[].name] else error("unreadable") end' 2>/dev/null) || return 0
+  statuses=$(gh api --paginate "repos/$REPO/commits/$1/status?per_page=100" 2>/dev/null \
+    | jq -cs 'if length > 0 and all(.[]; (.statuses | type) == "array")
+              then [.[].statuses[].context] else error("unreadable") end' 2>/dev/null) || return 0
+  jq -rn --argjson req "$required" --argjson runs "$runs" --argjson statuses "$statuses" \
+    '($runs + $statuses) as $seen | $req[] | select(. as $c | any($seen[]; . == $c) | not)' 2>/dev/null || true
+}
+absent_checks_notice() {  # <names, one per line> -> what to tell the PR about them
+  local names
+  names=$(jq -Rrs 'split("\n") | map(select(length > 0) | "`\(.)`")
+                   | if length == 1 then "required check \(.[0])" else "required checks \(join(", "))" end' <<<"$1")
+  echo "$names never started on this head, so the queue cannot arm it. If Dependabot pushed this head itself, CodeQL default setup does not start its analysis; a push by the agents' GitHub App does (\`gh pr update-branch\` when the branch is behind its base, otherwise an empty commit). A push makes the approval stale, so remove and re-add \`$LABEL\` once checks pass."
+}
 armed_by_script() {  # <pr> <enabledAt>
   local at
   [ -f "$ARMS_FILE" ] && [ -n "$2" ] || return 1
@@ -2190,11 +2221,28 @@ while read -r labelled_at n head last_act; do
       exit 0
     fi
     refusals=$(refused_arms "$n" "$head")
+    absent=""
+    if [ "$refusals" -ge "$ARM_ABSENT_CHECK_NOTICE_TICKS" ]; then
+      absent=$(absent_required_checks "$head")
+      absent_list="${absent//$'\n'/, }"
+      [ -z "$absent" ] || log "#$n: required checks never started on ${head:0:8}: $absent_list"
+    fi
     if [ "$refusals" -ge "$ARM_REFUSAL_TICKS" ]; then
       log "#$n arm refused before reaching GitHub ($refusals times on ${head:0:8}); no longer holding the queue, trying the next PR"
-      notify "$n" arm-refused "$head" "not armed: the queue's pre-arm checks have refused this head $refusals times, so the PRs behind it are no longer held. The usual cause is a check that still reports pending or failed after its run has finished; re-running that job clears it. The queue tries this PR again on every tick."
-      record_observation "$pr" queued automation_broken arm-refused "not armed: pre-arm checks refused head ${head:0:8} ($refusals times)" "$last_act"
+      if [ -n "$absent" ]; then
+        notify "$n" arm-refused "$head" "not armed: the queue's pre-arm checks have refused this head $refusals times, so the PRs behind it are no longer held. The $(absent_checks_notice "$absent") The queue tries this PR again on every tick."
+        record_observation "$pr" queued needs_owner required-check-absent "not armed: required checks never started on head ${head:0:8} ($refusals refusals): $absent_list" "$last_act"
+      else
+        notify "$n" arm-refused "$head" "not armed: the queue's pre-arm checks have refused this head $refusals times, so the PRs behind it are no longer held. The usual cause is a check that still reports pending or failed after its run has finished; re-running that job clears it. The queue tries this PR again on every tick."
+        record_observation "$pr" queued automation_broken arm-refused "not armed: pre-arm checks refused head ${head:0:8} ($refusals times)" "$last_act"
+      fi
       continue
+    fi
+    if [ -n "$absent" ]; then
+      # Still holding the queue (a check may yet start), but say why now
+      # rather than after an hour. notify posts once per head.
+      notify "$n" required-check-absent "$head" "not armed: the $(absent_checks_notice "$absent")"
+      record_observation "$pr" queued needs_owner required-check-absent "not armed: required checks never started on head ${head:0:8}: $absent_list" "$last_act"
     fi
     log "#$n arm refused before reaching GitHub ($refusals of $ARM_REFUSAL_TICKS on ${head:0:8}); nothing else armed this tick"
   else
