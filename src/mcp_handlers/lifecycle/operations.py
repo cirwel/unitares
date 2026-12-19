@@ -10,6 +10,7 @@ from mcp.types import TextContent
 from datetime import datetime, timedelta, timezone
 
 from src import agent_storage
+from src.checkin_assessor import assessor_enabled
 from src.mcp_handlers.shared import lazy_mcp_server as mcp_server
 from ..utils import (
     require_registered_agent,
@@ -344,39 +345,50 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
         logger.warning(f"persist_runtime_state(recovery_attempt_at) failed: {e}")
     meta.recovery_attempt_at = recovery_ts
 
-    monitor = mcp_server.get_or_create_monitor(agent_uuid)
-    from src.agent_monitor_state import ensure_hydrated
-    await ensure_hydrated(monitor, agent_uuid)
-    metrics = monitor.get_metrics()
+    no_assessor = not assessor_enabled()
+    if no_assessor:
+        # A server with no assessor (UNITARES_CHECKIN_ASSESSOR=none) has no
+        # risk or void reading: no monitor is created, none gates the resume
+        # and none is recorded with the reflection.
+        risk_authority = None
+        risk_score = None
+        void_active = False
+        margin_info = None
+        policy = None
+    else:
+        monitor = mcp_server.get_or_create_monitor(agent_uuid)
+        from src.agent_monitor_state import ensure_hydrated
+        await ensure_hydrated(monitor, agent_uuid)
+        metrics = monitor.get_metrics()
 
-    coherence = safe_float(monitor.state.coherence, 0.5)
-    risk_authority = read_risk_authority(metrics)
-    risk_score = risk_authority.risk
-    void_active = bool(monitor.state.void_active)
-    void_value = safe_float(monitor.state.V, 0.0)
+        coherence = safe_float(monitor.state.coherence, 0.5)
+        risk_authority = read_risk_authority(metrics)
+        risk_score = risk_authority.risk
+        void_active = bool(monitor.state.void_active)
+        void_value = safe_float(monitor.state.V, 0.0)
+
+        # 5. Compute recovery-specific headroom. Legacy C(V) remains diagnostic
+        # context only; it is directional ODE feedback, not health evidence.
+        margin_info = compute_recovery_margin(
+            risk_score=risk_score,
+            void_active=void_active,
+            max_risk=0.65,
+        )
+        policy = recovery_policy_context(
+            coherence=coherence,
+            authoritative_inputs=(
+                "risk_score",
+                "void_active",
+                "reflection",
+                "proposed_conditions",
+                "status",
+                "persisted_cold_start_provenance",
+            ),
+            coherence_source=metrics.get("coherence_source"),
+            coherence_role=metrics.get("coherence_role"),
+        )
+        coherence_diagnostic = policy["diagnostic_inputs"]["coherence"]
     status = meta.status
-
-    # 5. Compute recovery-specific headroom. Legacy C(V) remains diagnostic
-    # context only; it is directional ODE feedback, not health evidence.
-    margin_info = compute_recovery_margin(
-        risk_score=risk_score,
-        void_active=void_active,
-        max_risk=0.65,
-    )
-    policy = recovery_policy_context(
-        coherence=coherence,
-        authoritative_inputs=(
-            "risk_score",
-            "void_active",
-            "reflection",
-            "proposed_conditions",
-            "status",
-            "persisted_cold_start_provenance",
-        ),
-        coherence_source=metrics.get("coherence_source"),
-        coherence_role=metrics.get("coherence_role"),
-    )
-    coherence_diagnostic = policy["diagnostic_inputs"]["coherence"]
 
     # 6. Safety validation
     # The published schema names this parameter `conditions`; older callers
@@ -416,11 +428,11 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
     # cannot author a state row, so gating it on a risk it never produced is a
     # trap it can never climb out of.  A LOST reading is the opposite case --
     # it did measure, and the pair is gone -- so that one fails closed.
-    baseline_risk_ok = risk_authority.is_unmeasured or (
+    baseline_risk_ok = no_assessor or risk_authority.is_unmeasured or (
         risk_score is not None and risk_score < 0.65
     )
     cold_start_recovery = None
-    recovery_basis = "standard_metrics"
+    recovery_basis = "no_assessor" if no_assessor else "standard_metrics"
     if (
         not baseline_risk_ok
         and GovernanceConfig.NON_AUTHORED_COLD_START_GUARD_ENABLED
@@ -465,6 +477,14 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
     # 25 of 110 archive candidates on 2026-10-04.
     reflection_logged = False
     try:
+        reading_line = (
+            "No assessor runs on this server; no state reading was taken."
+            if no_assessor
+            else f"Metrics at reflection: coherence={coherence:.3f} "
+            f"({coherence_diagnostic['source']}/{coherence_diagnostic['role']}, "
+            "diagnostic-only), "
+            f"risk={render_risk(risk_score)}, void={void_value:.3f}"
+        )
         from ..knowledge.handlers import store_discovery_internal
         await store_discovery_internal(
             agent_id=agent_uuid,
@@ -473,17 +493,14 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
             details=(
                 f"Reflection: {reflection}\n\nRoot cause: {root_cause}\n\n"
                 f"Proposed conditions: {proposed_conditions}\n\n"
-                f"Metrics at reflection: coherence={coherence:.3f} "
-                f"({coherence_diagnostic['source']}/{coherence_diagnostic['role']}, "
-                "diagnostic-only), "
-                f"risk={render_risk(risk_score)}, void={void_value:.3f}\n\n"
+                f"{reading_line}\n\n"
                 f"Recovery basis: {recovery_basis}"
             ),
             tags=[
                 "recovery",
                 "self-reflection",
                 "ephemeral",
-                margin_info.get('margin', 'unknown'),
+                *([margin_info.get('margin', 'unknown')] if margin_info is not None else []),
                 recovery_basis,
             ],
             severity="info" if all_safe else "warning",
@@ -532,7 +549,7 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
         clear_loop_detector_state(meta)
         meta.add_lifecycle_event("resumed", resume_reason)
 
-        return success_response({
+        resumed = {
             "success": True,
             "action": "resumed",
             "message": "Recovery successful. Agent resumed.",
@@ -540,18 +557,24 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
             "conditions": proposed_conditions,
             "recovery_basis": recovery_basis,
             "cold_start_recovery": cold_start_recovery,
-            "metrics": {
-                "coherence": coherence,
-                "coherence_source": coherence_diagnostic["source"],
-                "coherence_role": coherence_diagnostic["role"],
-                "coherence_authoritative": False,
-                "risk_score": risk_score,
-                "margin": margin_info.get('margin', 'unknown')
-            },
-            "margin": margin_info,
-            "recovery_policy": policy,
-            "guidance": "You've reflected and recovered. Consider your proposed conditions as you continue."
-        })
+        }
+        if no_assessor:
+            resumed["assessor"] = "none"
+        else:
+            resumed.update({
+                "metrics": {
+                    "coherence": coherence,
+                    "coherence_source": coherence_diagnostic["source"],
+                    "coherence_role": coherence_diagnostic["role"],
+                    "coherence_authoritative": False,
+                    "risk_score": risk_score,
+                    "margin": margin_info.get('margin', 'unknown')
+                },
+                "margin": margin_info,
+                "recovery_policy": policy,
+            })
+        resumed["guidance"] = "You've reflected and recovered. Consider your proposed conditions as you continue."
+        return success_response(resumed)
 
     else:
         # Not safe to resume - provide specific guidance

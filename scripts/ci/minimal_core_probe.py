@@ -203,6 +203,106 @@ def dialectic_flow(state: dict) -> dict:
     return {"ok": error is None, "error": error, "awaiting_facilitation": first(r, "awaiting_facilitation")}
 
 
+def compose_environment(compose: list[str]) -> dict:
+    """The governance-mcp environment Compose resolved for this configuration."""
+    out = subprocess.run([*compose, "config", "--format", "json"], capture_output=True, text=True, timeout=60)
+    try:
+        env = json.loads(out.stdout)["services"]["governance-mcp"].get("environment")
+    except (ValueError, KeyError, TypeError):
+        return {}
+    return env if isinstance(env, dict) else {}
+
+
+def pg_count(table: str) -> int | None:
+    out = subprocess.run([*PG, f"select count(*) from {table}"], capture_output=True, text=True, timeout=30)
+    try:
+        return int(out.stdout.strip()) if out.returncode == 0 else None
+    except ValueError:
+        return None
+
+
+def running_services(compose: list[str]) -> list[str]:
+    out = subprocess.run([*compose, "ps", "--status", "running", "--format", "{{.Service}}"],
+                         capture_output=True, text=True, timeout=60)
+    return sorted(set(out.stdout.split()))
+
+
+# Fields that carry an assessment. A receipt from a server with no assessor
+# has none of them.
+ASSESSMENT_FIELDS = ("action", "sub_action", "verdict", "risk_score", "margin", "E", "I", "S", "V", "coherence")
+RECORD_TABLES = ("core.checkpoints", "core.agent_state", "assessment.checkpoint_deliveries")
+CORE_SERVICES = ["governance-mcp", "postgres-age"]
+
+
+def core_record(compose: list[str]) -> dict:
+    """What a check-in writes and returns, and what an outcome and an export see.
+
+    The expectation follows the assessor Compose resolved for this
+    configuration (UNITARES_CHECKIN_ASSESSOR). With none: the receipt carries a
+    checkpoint and no assessment field, core.checkpoints grows by one while
+    core.agent_state and assessment.checkpoint_deliveries do not, and only
+    the server and PostgreSQL run. With the default eisv assessor: the
+    check-in also writes a state row and claims its assessment. In both,
+    record_result succeeds and the complete export contains the checkpoint.
+    """
+    env = compose_environment(compose)
+    assessor = str(env.get("UNITARES_CHECKIN_ASSESSOR") or "eisv").strip().lower()
+    _, csid, result = onboard("matrix-core-record")
+    if not csid:
+        return {"ok": False, "assessor": assessor, "error": failed(result) or "no client_session_id"}
+    before = {t: pg_count(t) for t in RECORD_TABLES}
+    receipt = call("sync_state", {"client_session_id": csid, "response_text": "matrix core record check-in",
+                                  "complexity": 0.3, "confidence": 0.7})
+    after = {t: pg_count(t) for t in RECORD_TABLES}
+    grew = {t: None if before[t] is None or after[t] is None else after[t] - before[t] for t in RECORD_TABLES}
+    checkpoint_id = first(receipt.get("checkpoint"), "checkpoint_id")
+    present = [k for k in ASSESSMENT_FIELDS if first(receipt, k) is not None]
+    prediction_id = first(receipt, "prediction_id")
+    outcome = call("record_result", {"client_session_id": csid, "outcome_type": "task_completed",
+                                     **({"prediction_id": prediction_id} if prediction_id else {})})
+    exported = call("export", {"action": "file", "client_session_id": csid, "complete_package": True,
+                               "filename": "matrix-core-record"})
+    export_has_checkpoint = None
+    path = first(exported, "file_path")
+    if path:
+        out = subprocess.run([*compose, "exec", "-T", "governance-mcp", "cat", path],
+                             capture_output=True, text=True, timeout=60)
+        try:
+            items = json.loads(out.stdout)["layers"]["record"]["checkpoints"]["items"]
+            export_has_checkpoint = any(item.get("checkpoint_id") == checkpoint_id for item in items)
+        except (ValueError, KeyError, TypeError):
+            export_has_checkpoint = False
+    services = running_services(compose)
+
+    problems = []
+    if failed(receipt) or not checkpoint_id:
+        problems.append("check-in: " + (failed(receipt) or "no checkpoint in the receipt"))
+    if grew["core.checkpoints"] != 1:
+        problems.append(f"core.checkpoints grew by {grew['core.checkpoints']}")
+    if assessor == "none":
+        if first(receipt, "assessor") != "none":
+            problems.append("receipt does not say assessor none")
+        if present:
+            problems.append(f"receipt carries {present}")
+        for table in ("core.agent_state", "assessment.checkpoint_deliveries"):
+            if grew[table] != 0:
+                problems.append(f"{table} grew by {grew[table]}")
+        if services != CORE_SERVICES:
+            problems.append(f"running services {services}")
+    elif not grew["core.agent_state"]:
+        problems.append(f"core.agent_state grew by {grew['core.agent_state']}")
+    if failed(outcome) or not first(outcome, "outcome_id"):
+        problems.append("record_result: " + (failed(outcome) or "no outcome_id"))
+    if not export_has_checkpoint:
+        problems.append("export: " + (failed(exported) or "checkpoint not in the complete package"))
+    return {
+        "ok": not problems, "error": "; ".join(problems) or None, "assessor": assessor,
+        "grew": grew, "assessment_fields": present, "prediction_id": bool(prediction_id),
+        "prediction_binding": first(outcome, "prediction_binding"),
+        "export_has_checkpoint": export_has_checkpoint, "running_services": services,
+    }
+
+
 def coordination_demo() -> dict:
     out = subprocess.run([sys.executable, "scripts/demo/coordination_demo.py"],
                          capture_output=True, text=True, timeout=180)
@@ -291,6 +391,7 @@ def run(config: str, out: Path, compose: list[str], up_rc: int) -> None:
         for name, fn in [("deep_health", deep_health),
                          ("identity", lambda: identity_flow(state)),
                          ("knowledge", lambda: knowledge_flow(state)),
+                         ("core_record", lambda: core_record(compose)),
                          ("lineage_graph", lambda: lineage_graph(state, compose)),
                          ("dialectic", lambda: dialectic_flow(state)),
                          ("coordination_demo", coordination_demo),
@@ -307,7 +408,8 @@ def run(config: str, out: Path, compose: list[str], up_rc: int) -> None:
     print(json.dumps(results, indent=2, sort_keys=True))
 
 
-COLUMNS = ["ready", "identity", "knowledge", "lineage_graph", "dialectic", "coordination_demo", "restart_resume"]
+COLUMNS = ["ready", "identity", "knowledge", "core_record", "lineage_graph", "dialectic", "coordination_demo",
+           "restart_resume"]
 
 
 def cell(r: dict | None) -> str:

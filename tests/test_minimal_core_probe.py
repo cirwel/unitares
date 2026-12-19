@@ -111,3 +111,89 @@ def test_restart_evidence_survives_a_later_exception(monkeypatch):
     results = {}
     probe.probe("restart_resume", results, lambda: probe.restart_resume(state, ["docker", "compose"]))
     assert results["restart_resume"]["ok"] is False and state["manual_restart"] is True
+
+
+_CHECKPOINT = "4f8a1b2c-0000-4000-8000-000000000001"
+
+
+def _core_record(monkeypatch, *, assessor, receipt, counts, services, export_items=None):
+    """Run core_record against canned responses; counts maps table -> (before, after)."""
+    reads = {table: list(pair) for table, pair in counts.items()}
+    env = {"UNITARES_CHECKIN_ASSESSOR": assessor} if assessor else {}
+    monkeypatch.setattr(probe, "compose_environment", lambda compose: env)
+    monkeypatch.setattr(probe, "onboard", lambda name: ("u", "c", {}))
+    monkeypatch.setattr(probe, "pg_count", lambda table: reads[table].pop(0))
+    monkeypatch.setattr(probe, "running_services", lambda compose: services)
+    responses = {
+        "sync_state": receipt,
+        "record_result": {"success": True, "outcome_id": "o1", "prediction_binding": "registry"},
+        "export": {"success": True, "file_path": "/app/data/exports/matrix-core-record_complete.json"},
+    }
+    calls = []
+
+    def call(tool, args):
+        calls.append((tool, args))
+        return responses[tool]
+
+    monkeypatch.setattr(probe, "call", call)
+    package = {"layers": {"record": {"checkpoints": {"items": export_items if export_items is not None
+                                                         else [{"checkpoint_id": _CHECKPOINT}]}}}}
+
+    class Out:
+        returncode, stdout, stderr = 0, json.dumps(package), ""
+
+    monkeypatch.setattr(probe.subprocess, "run", lambda *a, **k: Out())
+    return probe.core_record(["docker", "compose"]), calls
+
+
+_NONE_RECEIPT = {"success": True, "tool": "sync_state", "schema": "sync_state.receipt.v1", "assessor": "none",
+                 "checkpoint": {"checkpoint_id": _CHECKPOINT, "seq": 1, "status": "accepted"},
+                 "prediction_id": "p1"}
+_NONE_COUNTS = {"core.checkpoints": (3, 4), "core.agent_state": (0, 0), "assessment.checkpoint_deliveries": (0, 0)}
+
+
+def test_core_record_passes_a_no_assessor_server(monkeypatch):
+    result, calls = _core_record(monkeypatch, assessor="none", receipt=_NONE_RECEIPT, counts=_NONE_COUNTS,
+                                 services=["governance-mcp", "postgres-age"])
+    assert result["ok"] is True, result
+    assert result["assessor"] == "none" and result["assessment_fields"] == []
+    assert result["grew"] == {"core.checkpoints": 1, "core.agent_state": 0, "assessment.checkpoint_deliveries": 0}
+    # The outcome is bound to the check-in's prediction id.
+    assert ("record_result", {"client_session_id": "c", "outcome_type": "task_completed",
+                              "prediction_id": "p1"}) in calls
+
+
+def test_core_record_flags_an_assessment_on_a_no_assessor_server(monkeypatch):
+    receipt = {**_NONE_RECEIPT, "action": "proceed", "risk_score": 0.2}
+    counts = {**_NONE_COUNTS, "core.agent_state": (5, 6)}
+    result, _ = _core_record(monkeypatch, assessor="none", receipt=receipt, counts=counts,
+                             services=["governance-mcp", "postgres-age", "redis"], export_items=[])
+    assert result["ok"] is False
+    for expected in ("receipt carries ['action', 'risk_score']", "core.agent_state grew by 1",
+                     "running services", "checkpoint not in the complete package"):
+        assert expected in result["error"], expected
+
+
+def test_core_record_expects_a_state_row_with_the_default_assessor(monkeypatch):
+    receipt = {"success": True, "action": "proceed", "risk_score": 0.2,
+               "checkpoint": {"checkpoint_id": _CHECKPOINT, "seq": 1, "status": "accepted"}}
+    counts = {"core.checkpoints": (3, 4), "core.agent_state": (7, 8), "assessment.checkpoint_deliveries": (3, 4)}
+    result, _ = _core_record(monkeypatch, assessor=None, receipt=receipt, counts=counts,
+                             services=["governance-mcp", "lease-plane", "postgres-age", "redis"])
+    assert result["ok"] is True, result
+    assert result["assessor"] == "eisv"
+    counts["core.agent_state"] = (7, 7)
+    result, _ = _core_record(monkeypatch, assessor=None, receipt=receipt, counts=counts,
+                             services=["governance-mcp", "postgres-age"])
+    assert result["ok"] is False and "core.agent_state grew by 0" in result["error"]
+
+
+def test_summary_table_has_the_core_record_column(tmp_path):
+    (tmp_path / "minimal-core.json").write_text(json.dumps({
+        "config": "minimal-core", "compose_up_rc": 0, "ready": {"ok": True}, "identity": {"ok": True},
+        "knowledge": {"ok": True}, "core_record": {"ok": False, "error": "core.agent_state grew by 1"},
+    }))
+    table = probe.summarize(tmp_path)
+    assert "| core_record |" in table.splitlines()[0]
+    assert "| minimal-core | 0 | ✅ | ✅ | ✅ | ❌ |" in table
+    assert "minimal-core** core_record: core.agent_state grew by 1" in table

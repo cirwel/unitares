@@ -624,10 +624,11 @@ a setup step; the registry's Theme 6 says what each does. The generated
 
 ### A smaller stack: the core profile
 
-`docker-compose.core.yml` starts only the server and PostgreSQL: Redis and the
-lease plane do not run. It is opt-in, for trying the server out or for a
-machine that cannot spare the two extra services; the default stack stays
-`docker-compose.yml` alone.
+`docker-compose.core.yml` starts only the server and PostgreSQL, and runs
+check-ins with no assessor: Redis, the lease plane and the EISV estimator do
+not run. It is opt-in, for trying the server out or for a machine that cannot
+spare the extra services; the default stack stays `docker-compose.yml` alone,
+and the EISV assessor stays on there.
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.core.yml up -d --wait
@@ -640,20 +641,55 @@ update`, add this line to `.env` instead of passing `-f`:
 COMPOSE_FILE=docker-compose.yml:docker-compose.core.yml
 ```
 
-What works and what does not, as measured by the Minimal Core Matrix workflow,
-which runs this file on every change to it:
+The profile sets `UNITARES_CHECKIN_ASSESSOR=none` ([flag catalog](../FLAGS.md)).
+A check-in then records its checkpoint (identity, sequence and a bounded,
+credential-scrubbed report excerpt) and returns a receipt with no verdict,
+risk, margin, E/I/S/V or policy action, because none is computed. The server
+refuses to start with `none` under `UNITARES_POLICY_ACTUATION=enforce`. The
+profile also writes dialectic sessions directly to PostgreSQL, because the
+lease plane that verifies identity for the BEAM writer is not running.
+
+What works and what does not:
 
 | | Core profile |
 |---|---|
-| Onboard, check-in, knowledge store and search, dialectic requests | Work |
-| Identity resumption across a server restart, by a keyed `client_session_id` | Works: that binding is stored in PostgreSQL |
+| Onboard, identity resumption by a keyed `client_session_id` (stored in PostgreSQL, survives a restart), lineage declaration | Work |
+| Check-ins (`sync_state`) | Record a checkpoint; the receipt carries no assessment |
+| `record_result`, knowledge store and search, `request_review` and dialectic, `export(action='file', complete_package=true)` | Work. An outcome carries no EISV snapshot; the export carries checkpoints, findings and outcomes, with no estimator history |
+| `check_working_state` | Reports identity, lifecycle, the write gate and the latest checkpoint |
+| `self_recovery` | Works. It reads and reports no risk or stability reading, so ownership and status decide |
+| EISV-only tools (`simulate_update`, `get_thresholds`, `set_thresholds`, `config`, `cirs_protocol`, `get_trajectory_status`, `verify_trajectory_identity`, `outcome_correlation`, `calibration`, `observe` with `agent`, `compare`, `similar` or `anomalies`) and the history-only export | Answer `ASSESSOR_DISABLED` |
+| Prediction ids (minted when a check-in states a confidence) | Kept in process memory: one minted before a restart no longer binds an outcome after it |
 | Non-keyed session keys (`X-Session-ID`, `Mcp-Session-Id`, fingerprint pins), OAuth state, provider cooldowns | Kept in process memory, lost on restart |
 | Onboard pins (the continuity a client gets when it does not pass its `client_session_id`) | Not available: the pin has no fallback without Redis, so pass `client_session_id` |
-| Surface leases and agent messages (the lease plane) | Not available |
+| Surface leases, agent messages and coordination (the lease plane) | Not available |
+
+The Minimal Core Matrix workflow measures this table: it runs the profile on
+every change to `docker-compose.core.yml` or its probe, and its `core_record`
+column checks the check-in receipt, the `core.checkpoints` and
+`core.agent_state` counts, `record_result`, the complete export and the
+running services. These rows are measured by that workflow on the change that
+turned the assessor off; its earlier runs, before that change and before the
+dialectic writer setting above, do not describe this file.
+
+Residents, orchestrated review, governed spawn, the GitHub outcome observer,
+the Discord bridge, dashboard extensions and route packs are off in the
+default stack too, and the profile turns none of them on. On the client side,
+an agent using the governance plugin against this profile sets
+`UNITARES_FILE_LEASES_ENABLED=0` in the plugin's environment, since there is
+no lease plane, and needs none of the dev-fleet hooks; the plugin needs no
+code change.
+
+Not yet available: a Homebrew core profile (the formula depends on Redis and
+the lease plane, and its service script starts all four services), a profile
+without the AGE extension (the stock database init and the server's required
+extensions both expect it), and prediction ids that survive a restart.
 
 Use the default stack for a deployment that runs for long, serves several
-clients, or uses coordination. To move to it, remove the `COMPOSE_FILE` line
-and run `docker compose up -d --wait`; the database is the same.
+clients, uses coordination, or wants the EISV assessor. To move to it, remove
+the `COMPOSE_FILE` line and run `docker compose up -d --wait`; the database is
+the same. Check-ins recorded on the core profile keep their checkpoints and
+are not assessed later.
 
 ---
 

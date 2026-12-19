@@ -46,8 +46,8 @@ source_files:
 UNITARES is accountability infrastructure for long-running AI agents: a
 self-hosted, single-operator federation kernel for agent identity, claims and
 evidence, review, outcomes, and reconstruction. EISV runs synchronously on
-check-ins as digital proprioception (blending and smoothing observations); see
-the [computation contract](https://github.com/cirwel/unitares/blob/master/docs/EISV_COMPUTATION.md#role-runtime-and-evidence).
+check-ins as digital proprioception (blending and smoothing observations) unless
+the operator turns the assessor off (the core profile); see the [computation contract](https://github.com/cirwel/unitares/blob/master/docs/EISV_COMPUTATION.md#role-runtime-and-evidence).
 
 ## EISV State Vector
 

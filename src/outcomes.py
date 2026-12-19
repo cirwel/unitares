@@ -247,9 +247,16 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
     # monitor snapshot, which is read only when the monitor loads. Load it
     # before anything below reads the monitor, and only when a prediction_id
     # is supplied, so the prediction can bind with the agent's own state.
+    # A server with no assessor (UNITARES_CHECKIN_ASSESSOR=none) creates no
+    # monitor here and attaches no EISV snapshot; a prediction minted by its
+    # check-in lives in the neutral registry, which needs no monitor.
+    from src.checkin_assessor import assessor_enabled
+
+    no_assessor = not assessor_enabled()
     _loaded_monitors = getattr(mcp_server, "monitors", None)
     if (
-        arguments.get("prediction_id")
+        not no_assessor
+        and arguments.get("prediction_id")
         and isinstance(_loaded_monitors, dict)
         and agent_id not in _loaded_monitors
         and hasattr(mcp_server, "get_or_create_monitor")
@@ -279,7 +286,7 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
 
     # Fetch latest EISV snapshot for this agent (ODE state from DB)
     db = get_db()
-    eisv = await db.get_latest_eisv_by_agent_id(agent_id)
+    eisv = None if no_assessor else await db.get_latest_eisv_by_agent_id(agent_id)
 
     eisv_e = eisv["E"] if eisv else None
     eisv_i = eisv["I"] if eisv else None

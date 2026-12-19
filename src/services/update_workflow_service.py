@@ -7,6 +7,11 @@ from typing import Sequence
 
 from mcp.types import TextContent
 
+from src.checkin_assessor import (
+    ASSESSOR_NONE,
+    CheckinAssessorConfigError,
+    checkin_assessor,
+)
 from src.logging_utils import get_logger
 from src.services.update_response_service import (
     build_process_update_response_data,
@@ -17,11 +22,60 @@ from src.services.checkpoint_service import (
     CheckpointBoundaryStop,
     capture_checkpoint_request,
     checkpoint_boundary_response,
+    checkpoint_recorded_response,
     checkpoint_response,
     finish_checkpoint_assessment,
 )
 
 logger = get_logger(__name__)
+
+
+def _lock_timeout_response(ctx, error_response):
+    """The refusal a check-in gets when another live holder keeps the agent lock."""
+    return [error_response(
+        f"Failed to acquire lock for agent '{ctx.agent_id}' after automatic retries. "
+        f"Another live session or process holds this agent's lock and is still "
+        f"updating it; the lock is released when that holder finishes or exits. "
+        f"If this persists, try: 1) Wait a few seconds and retry, "
+        f"2) Check for other sessions acting as this agent, "
+        f"3) Restart your MCP client if it is the one stuck."
+        ,
+        error_code="LOCK_TIMEOUT",
+        error_category="system_error",
+        details={
+            "lock_error": True,
+            "agent_id": ctx.agent_id,
+        },
+        arguments=ctx.arguments,
+    )]
+
+
+async def _run_checkpoint_only_workflow(ctx, tick, error_response) -> Sequence[TextContent]:
+    """UNITARES_CHECKIN_ASSESSOR=none: admit, record the checkpoint, reply.
+
+    Identity resolution, onboarding/resume and input normalization already
+    ran in the caller. This runs authenticated admission and acceptance under
+    the same agent lock as the assessed path, then returns the receipt. It
+    never prepares, runs or persists an assessment: no behavioral-sensor
+    reads, no monitor, no state row, no grounding, no post-update effects, no
+    enrichment and no formatter. A replay or refusal raises
+    CheckpointBoundaryStop, which the caller answers as it does for EISV.
+    """
+    from src.mcp_handlers.updates.phases import execute_locked_checkpoint_only
+
+    try:
+        async with ctx.mcp_server.lock_manager.acquire_agent_lock_async(ctx.agent_id, timeout=5.0, max_retries=3):
+            tick("lock_acquire")
+            early_exit = await execute_locked_checkpoint_only(ctx)
+            tick("locked_checkpoint")
+            if early_exit:
+                return early_exit
+    except LockTimeoutError:
+        tick("lock_timeout")
+        return _lock_timeout_response(ctx, error_response)
+    result = checkpoint_recorded_response(ctx)
+    tick("serialize")
+    return result
 
 
 async def run_process_update_workflow(ctx, *, serializer=None) -> Sequence[TextContent]:
@@ -53,6 +107,9 @@ async def run_process_update_workflow(ctx, *, serializer=None) -> Sequence[TextC
         _t_phase = now
 
     try:
+        # Operator configuration, read once per check-in and never from the
+        # request. Server startup already refused an invalid value.
+        ctx.checkin_assessor = checkin_assessor()
         capture_checkpoint_request(ctx)
         early_exit = await resolve_identity_and_guards(ctx)
         _tick("resolve_identity")
@@ -68,6 +125,9 @@ async def run_process_update_workflow(ctx, *, serializer=None) -> Sequence[TextC
         _tick("transform")
         if early_exit:
             return early_exit
+
+        if ctx.checkin_assessor == ASSESSOR_NONE:
+            return await _run_checkpoint_only_workflow(ctx, _tick, error_response)
 
         await prepare_unlocked_inputs(ctx)
         _tick("prepare_unlocked")
@@ -94,22 +154,7 @@ async def run_process_update_workflow(ctx, *, serializer=None) -> Sequence[TextC
             # already removed any lock file no process held, and a held lock
             # (file or advisory) is released only when its holder finishes or
             # exits. Removing it would admit a second writer.
-            return [error_response(
-                f"Failed to acquire lock for agent '{ctx.agent_id}' after automatic retries. "
-                f"Another live session or process holds this agent's lock and is still "
-                f"updating it; the lock is released when that holder finishes or exits. "
-                f"If this persists, try: 1) Wait a few seconds and retry, "
-                f"2) Check for other sessions acting as this agent, "
-                f"3) Restart your MCP client if it is the one stuck."
-                ,
-                error_code="LOCK_TIMEOUT",
-                error_category="system_error",
-                details={
-                    "lock_error": True,
-                    "agent_id": ctx.agent_id,
-                },
-                arguments=ctx.arguments,
-            )]
+            return _lock_timeout_response(ctx, error_response)
 
         # --- Everything below runs OUTSIDE the lock ---
 
@@ -179,9 +224,27 @@ async def run_process_update_workflow(ctx, *, serializer=None) -> Sequence[TextC
         return checkpoint_boundary_response(
             ctx, code=exc.code, message=str(exc), replay=exc.replay,
         )
+    except CheckinAssessorConfigError as exc:
+        # Raised before acceptance: an invalid setting read after startup, or
+        # the no-assessor path meeting the enforce posture. Nothing was
+        # recorded, so the caller gets a configuration error, not a receipt.
+        return [error_response(
+            str(exc),
+            error_code="CHECKIN_ASSESSOR_CONFIG_ERROR",
+            error_category="system_error",
+            arguments=ctx.arguments,
+        )]
     except Exception:
         if getattr(ctx, "checkpoint_receipt", None) is None:
             raise
+        if getattr(ctx, "checkin_assessor", None) == ASSESSOR_NONE:
+            # Nothing ran after acceptance but the receipt projection; do not
+            # describe that as a failed assessment.
+            logger.exception("Receipt follow-up failed after checkpoint acceptance")
+            return checkpoint_boundary_response(
+                ctx, code="CHECKPOINT_FOLLOWUP_FAILED",
+                message="Checkpoint accepted, but its acknowledgement did not complete. Retrying the same key returns the receipt; no assessment runs on this server.",
+            )
         # The neutral record survives failed or partial downstream execution.
         # Do not turn record acceptance into a synthetic operational verdict.
         await finish_checkpoint_assessment(ctx, failed=True)

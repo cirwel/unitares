@@ -277,7 +277,19 @@ async def handle_get_system_history(arguments: Dict[str, Any]) -> Sequence[TextC
             return [error]  # Returns onboarding guidance if not registered
     
     format_type = arguments.get("format", "json")
-    
+
+    from src.checkin_assessor import assessor_enabled
+
+    if not assessor_enabled():
+        return [error_response(
+            "This server runs without a check-in assessor, so there is no EISV "
+            "history to export. export(action='file', complete_package=true) "
+            "exports the record: checkpoints, findings and outcomes.",
+            {"agent_id": agent_id, "assessor": "none"},
+            error_code="ASSESSOR_DISABLED",
+            error_category="state_error",
+        )]
+
     # Load monitor state from disk if not in memory (consistent with get_governance_metrics)
     monitor = mcp_server.get_or_create_monitor(agent_id)
     from src.agent_monitor_state import ensure_hydrated
@@ -348,12 +360,27 @@ async def handle_export_to_file(arguments: Dict[str, Any]) -> Sequence[TextConte
     # and only fails the history-only export.
     monitor = None
     monitor_error = None
-    try:
-        monitor = mcp_server.get_or_create_monitor(agent_id)
-        from src.agent_monitor_state import ensure_hydrated
-        await ensure_hydrated(monitor, agent_id)
-    except Exception as e:  # noqa: BLE001 — reported in the package
-        monitor_error = type(e).__name__
+    from src.checkin_assessor import assessor_enabled
+
+    no_assessor = not assessor_enabled()
+    if no_assessor:
+        # No assessor on this server: the record is exported without an
+        # estimator history, and no monitor is created to read one.
+        if not complete_package:
+            return [error_response(
+                "This server runs without a check-in assessor, so there is no "
+                "EISV history to export. Use complete_package=true for the record.",
+                {"agent_id": agent_id, "assessor": "none"},
+                error_code="ASSESSOR_DISABLED",
+                error_category="state_error",
+            )]
+    else:
+        try:
+            monitor = mcp_server.get_or_create_monitor(agent_id)
+            from src.agent_monitor_state import ensure_hydrated
+            await ensure_hydrated(monitor, agent_id)
+        except Exception as e:  # noqa: BLE001 — reported in the package
+            monitor_error = type(e).__name__
 
     if complete_package:
         # Export complete package: metadata + history + validation
@@ -385,7 +412,10 @@ async def handle_export_to_file(arguments: Dict[str, Any]) -> Sequence[TextConte
         # Check if state exists (non-blocking)
         import asyncio
         loop = asyncio.get_running_loop()
-        persisted_state = await loop.run_in_executor(None, mcp_server.load_monitor_state, agent_id)
+        persisted_state = (
+            None if no_assessor
+            else await loop.run_in_executor(None, mcp_server.load_monitor_state, agent_id)
+        )
         state_exists = monitor is not None and (
             len(monitor.state.V_history) > 0 or
             persisted_state is not None
@@ -420,6 +450,8 @@ async def handle_export_to_file(arguments: Dict[str, Any]) -> Sequence[TextConte
             },
             "validation": validation_checks
         }
+        if no_assessor:
+            package["assessor"] = "none"
         if record_error:
             package["record_error"] = record_error
         if monitor_error:
