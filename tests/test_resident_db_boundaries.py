@@ -270,8 +270,9 @@ class TestMetricsSnapshotIsolation:
     """Per-query savepoints keep one broken SQL query from blanking the snapshot."""
 
     @pytest.mark.asyncio
-    async def test_per_query_savepoint_isolates_single_broken_metric(self):
-        from src.fleet_metrics.snapshot import collect_snapshot_from_conn
+    @pytest.mark.parametrize("risk", [None, 0.0, 0.25])
+    async def test_per_query_savepoint_isolates_single_broken_metric(self, risk):
+        from src.fleet_metrics.snapshot import SNAPSHOT_SCALAR_QUERIES, collect_snapshot_from_conn
 
         class _FakeConn:
             @asynccontextmanager
@@ -284,6 +285,8 @@ class TestMetricsSnapshotIsolation:
             async def fetchval(self, sql: str):
                 if sql == "SELECT now()":
                     return datetime(2026, 11, 12, 12, 0, 0, tzinfo=timezone.utc)
+                if sql == SNAPSHOT_SCALAR_QUERIES["governance.risk.mean.7d"]:
+                    return risk
                 if "knowledge.discoveries" in sql:
                     raise RuntimeError("AGE graph temporary error")
                 return 7
@@ -295,6 +298,8 @@ class TestMetricsSnapshotIsolation:
                 ]
 
         snap = await collect_snapshot_from_conn(_FakeConn())
+        assert snap["metrics"]["governance.risk.mean.7d"] == risk
+        assert "governance.risk.mean.7d" not in snap["errors"]
         assert snap["metrics"]["kg.entries.count"] is None
         assert "kg.entries.count" in snap["errors"]
         assert snap["metrics"]["agents.active.7d"] == 7.0
