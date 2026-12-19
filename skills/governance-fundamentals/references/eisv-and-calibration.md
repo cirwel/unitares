@@ -121,7 +121,10 @@ posture*; it is not the live path.
   (0.85 / 1.00). The grade is not a score of your work; it is a statement about
   who checked. When a claim grades `claim_only`, the response's
   `corroboration_hint` names the reference keys the grader reads (they reach
-  `self_report_with_refs`, below the calibration floor).
+  `self_report_with_refs`, below the calibration floor). The response's
+  `calibration_admission` states the result: `queued` or `recorded` when the
+  outcome trains calibration, `not_admitted` with `calibration_admission_reasons`
+  when it does not.
 - **Idempotency and durable delivery**: while the binding ledger is retained,
   prediction-bound outcomes are database-idempotent per
   `(agent_id, prediction_id)`: an identical retry returns the first canonical

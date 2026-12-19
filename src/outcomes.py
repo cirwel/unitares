@@ -109,7 +109,11 @@ _HARD_EXOGENOUS_DETAIL_KEYS = (
 # Both this constant and the gate inside record_outcome must stay in
 # sync; the classifier below is driven from _HARD_EXOGENOUS_TYPE_TO_CHANNEL,
 # and the recording gate uses HARD_EXOGENOUS_TYPES directly.
-from src.calibration_delivery import HARD_EXOGENOUS_CHANNELS
+from src.calibration_delivery import (
+    HARD_EXOGENOUS_CHANNELS,
+    NOT_ADMITTED_NOT_QUEUED,
+    calibration_admission_refusals,
+)
 HARD_EXOGENOUS_TYPES = frozenset(HARD_EXOGENOUS_CHANNELS)
 
 _CONTROLLED_FIXTURE_FLAGS = frozenset(
@@ -657,13 +661,43 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
 
     # Record calibration from outcome event (never for self-declared synthetic
     # fixtures — they persist above but do not train the calibration channels).
+    # One admission rule for both paths (calibration_delivery), read off the
+    # canonical detail, so the reply below reports the gate's own decision.
+    admission_refusals = calibration_admission_refusals(detail)
+    admission_reasons = list(admission_refusals)
+    if prediction_id:
+        # Bound: the store reports whether the outbox holds a delivery row
+        # for this outcome, written in the first write's own transaction.
+        # A store that does not report it falls back to the same rule over
+        # the same stored detail.
+        queued = persistence.get("calibration_queued")
+        if queued is None:
+            queued = not admission_refusals
+        if queued:
+            calibration_admission_state = "queued"
+            admission_reasons = []
+        else:
+            calibration_admission_state = "not_admitted"
+            # A first write names the conditions that failed. A replay knows
+            # only that nothing was queued: today's rule may differ from the
+            # one that decided, so it attributes no reason.
+            admission_reasons = (
+                admission_refusals
+                if persistence_status == "created" and admission_refusals
+                else [NOT_ADMITTED_NOT_QUEUED]
+            )
+    elif admission_refusals:
+        calibration_admission_state = "not_admitted"
+    else:
+        # Admitted but not yet written; the block below decides.
+        calibration_admission_state = None
     if (
         not prediction_id  # Bound outcomes use the durable outbox, including replay.
         and persistence_status == "created"
-        and _confidence is not None
-        and evidence_weight >= _MIN_TACTICAL_EVIDENCE_WEIGHT
-        and not calibration_excluded
+        and not admission_refusals
     ):
+        # "recorded" only once every in-process write returns.
+        calibration_admission_state = "failed"
         try:
             from src.calibration import calibration_checker
             calibration_checker.record_prediction(
@@ -684,7 +718,11 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
                     signal_source=_HARD_EXOGENOUS_TYPE_TO_CHANNEL[outcome_type],
                     agent_id=agent_id,
                 )
+            calibration_admission_state = "recorded"
         except Exception as e_cal:
+            # Stays "failed": one of the writes above raised, possibly after
+            # another succeeded, so the reply says the write did not
+            # complete rather than that calibration did not change.
             logger.debug(f"Calibration from outcome_event skipped: {e_cal}")
 
         if eprocess_eligible:
@@ -757,6 +795,17 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
         # it (with the source of the confidence) at every recording surface.
         "calibration_excluded": calibration_excluded,
         "prediction_source": prediction_source,
+        # What calibration did with this outcome: "queued" (bound; written to
+        # the delivery outbox in the outcome's transaction, applied later),
+        # "recorded" (unbound; applied in-process), "not_admitted" (reasons
+        # in calibration_admission_reasons), or "failed" (admitted, but an
+        # in-process write raised, possibly after another one succeeded).
+        # calibration_excluded alone could not say this: a claim_only row is
+        # not excluded and is still not admitted.
+        "calibration_admission": calibration_admission_state or "not_admitted",
+        "calibration_admission_reasons": (
+            admission_reasons if calibration_admission_state else [NOT_ADMITTED_NOT_QUEUED]
+        ),
     }
     if prediction_id:
         response["idempotent_replay"] = persistence_status == "existing"
