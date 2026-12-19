@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `2.8.0`
+**Current contract:** `unitares.interface-contract.v1`, version `2.9.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1446,3 +1446,14 @@ self_recovery describes frozen risk and request_review; review accepts condition
 - **Compatibility:** purely additive. Callers omitting `supersedes` see unchanged `store_finding` behavior.
 - **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `store_finding` move (one added optional property); no other tool's digest moves.
 - **Client action:** none required for existing callers. Callers that previously routed supersession through `use_tool(tool_name='knowledge', arguments={'action': 'store', 'supersedes': ...})` may call `store_finding(..., supersedes=...)` directly.
+
+## 2.9.0 (2026-12-02)
+
+consult's model applies on the thorough lane when one CLI host is pinned by host_id (still refused with automatic routing or host_ids). The operator's hosts file may give each CLI host adapter a default model, which a thorough consult that names none passes to the CLI; without one the CLI runs its own default, as before. list_inference_hosts adds default_model; consult's diagnostics and record add model_source.
+
+- **Changed input rule:** `consult`'s `model` is now accepted with `effort='thorough'` when exactly one CLI host is pinned by `host_id`, and is passed to that CLI (`--model`, or `-m` for codex). With automatic routing or `host_ids` it is still refused with `INVALID_CONSULT_MODEL`, now with reason `model_needs_pinned_host`: failover could hand the name to a CLI that cannot run it, and a council sends one brief to different CLIs. A name outside the launch profiles' model pattern, or one that names another family than a single-family CLI serves (a `gpt-*` model on `claude:host-adapter`), is refused with reason `model_not_runnable_on_host`. `hf:router` keeps reason `model_outside_local_standard_lane`. A caller who names a model gets an attempt with it or a refusal, never another model.
+- **New operator setting:** a hosts-file entry for `claude:host-adapter`, `codex:host-adapter` or `antigravity:host-adapter` may set `model`. A thorough consult that names no model passes it to that CLI, resolved per attempt, so a failover hop gets the next host's default or none. Unset, the CLI runs its own default, as before. The entry's `family` follows the model's name; a `family` that contradicts the name fails the file closed, and `antigravity:host-adapter` (several families) needs `family` set when the name states none. That family drives the `consult.thorough` caller-family exclusion as before.
+- **New output:** `list_inference_hosts` entries gain `default_model` (null means the CLI's own default; always null for `ollama:local` and `hf:router`, which take `UNITARES_MODEL_ID`). `consult` full diagnostics and the consultation record gain `model_source` (`request` or `operator_default`) on thorough calls that passed a model; `model_requested` stays the literal name passed. A requested model's `family` is the one its name states; on `antigravity:host-adapter` a name that states none reports `unknown`.
+- **Compatibility:** additive. Calls that worked before behave the same; with no hosts-file `model`, every CLI runs its own default as before. A thorough call with `model` that was refused before may now run when it pins one host.
+- **Schema digests:** `surface_sha256` and the `input_schema_sha256` of `consult` move (the `model` field's description and brief). `list_inference_hosts` takes no new input, so its digest does not move.
+- **Client action:** none required. To choose a CLI model, pin `host_id` and pass `model`; operators may set per-host defaults in `UNITARES_INFERENCE_HOSTS_FILE`.
