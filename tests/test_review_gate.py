@@ -2284,7 +2284,7 @@ def test_subscription_outage_is_shared_private_and_resumes_on_the_same_diff(repo
     monkeypatch.setattr(rg, "run_reviewer", lambda *a: next(answers))
     monkeypatch.setattr(rg, "post_record", lambda pr, rec, heading, text: comments.append({
         "body": rg.render_body(rec, heading, text), "author_association": "OWNER"}))
-    args = SimpleNamespace(base="master", budget=30, reviewer=None)
+    args = SimpleNamespace(base="master", budget=30, reviewer=None, _prior_comments=comments)
     other = tmp_path / "other-repo"
     other.mkdir()
     for _ in range(4):
@@ -2306,8 +2306,67 @@ def test_subscription_outage_is_shared_private_and_resumes_on_the_same_diff(repo
     assert path.stat().st_mode & 0o077 == private.stat().st_mode & 0o077 == 0
     assert "example.invalid" not in path.read_text() + str(comments) + capsys.readouterr().out
     assert rg.review_with_fallback(args, 1, "k", "claude") == 0
-    assert len(comments) == 5 and rg.latest_matching(comments, "k").status()[0] == "success"
+    # Four failed probes produce only one outage notice and the final review.
+    assert len(comments) == 2 and rg.latest_matching(comments, "k").status()[0] == "success"
     assert not path.exists()
+
+
+@pytest.mark.parametrize("failure", ["startup", "invalid_model"])
+def test_broken_installations_and_retired_models_keep_retry_limit(repo, monkeypatch, failure):
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    monkeypatch.setenv("REVIEW_AGY_MODEL", "claude-retired")
+    provider = "claude" if failure == "startup" else "antigravity"
+    def run(provider, prompt, out, *args):
+        if failure == "startup":
+            return "private details", "could not start claude: PermissionError"
+        (out / "agy-invalid-model.txt").write_text("1")
+        return "private details", "exit 1"
+    comments = []
+    monkeypatch.setattr(rg, "run_reviewer", run)
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: comments.append({
+        "body": rg.render_body(*a), "author_association": "OWNER"}))
+    now = 100
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    args = SimpleNamespace(base="master", budget=30, reviewer=None, _prior_comments=comments)
+    for _ in range(rg.SWEEP_MAX_FAILED):
+        assert rg.review_with_fallback(args, 1, "k", provider) == rg.UNREVIEWED
+        assert rg.provider_cooldown(provider) == failure
+        now += rg.PROVIDER_COOLDOWN_S
+    assert rg.failed_runs(comments, "k", provider) == rg.SWEEP_MAX_FAILED
+    assert provider not in rg.second_family_candidates("b", set(), comments, "k")
+    assert "private details" not in str(comments)
+
+
+def test_outage_deduplication_requires_same_trusted_diff_provider_and_model():
+    rec = full_record("k", "FAILED", 0, False, "antigravity", model="gemini-a", provider_outage=True)
+    assert rg._already_reported([_comment(rec)], rec)
+    assert not rg._already_reported([_comment(rec, association="NONE")], rec)
+    for changes in ({"key": "other"}, {"reviewer": "claude"}, {"model": "gemini-b"}):
+        assert not rg._already_reported([_comment(rg.dc_replace(rec, **changes))], rec)
+    completed = rg.dc_replace(rec, verdict="CLEAN", provider_outage=False)
+    assert not rg._already_reported([_comment(rec), _comment(completed)], rec)
+
+
+@pytest.mark.parametrize("provider", ["claude", "antigravity"])
+def test_failed_review_keeps_unlabelled_findings_separate_from_diagnostics(repo, monkeypatch, provider):
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    findings = "1. a.py:3 loses the original value.\n2. b.py:10 updates twice.\nVERDICT: FINDINGS(2)"
+    def run(provider, prompt, out, *args):
+        msg = ("Claude Code can't use your Claude subscription, private details\n" + findings
+               if provider == "claude" else json.dumps({"status": "ERROR", "response": findings,
+                                                        "error": "Individual quota reached. private details"}))
+        (out / "last-message.txt").write_text(msg)
+        return msg, "exit 1"
+    monkeypatch.setattr(rg, "run_reviewer", run)
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(rg.render_body(*a)))
+    assert rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", provider) == 1
+    rec = rg.parse_record(posted[0])
+    assert rec.verdict == "FINDINGS" and rec.findings == 2 and rec.scope == "full-required"
+    assert "a.py:3 loses" in posted[0] and "b.py:10 updates" in posted[0]
+    assert "private details" not in posted[0] and "VERDICT:" not in posted[0]
 
 
 @pytest.mark.parametrize("duration,seconds", [
