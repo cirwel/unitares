@@ -2787,6 +2787,26 @@ def partial_finding_count(text: str) -> int:
                parsed[1] if parsed and parsed[0] == "FINDINGS" else 0)
 
 
+def _partial_details(text: str, out_dir: Path) -> str:
+    """Recover finding prose from the answer channel only, never a CLI log."""
+    response = partial_review_text(text)
+    answer = out_dir / "last-message.txt"
+    try:
+        if answer.read_text(errors="replace").strip() != text.strip():
+            return ""  # diagnostic fallback, not the model's last message
+    except OSError:
+        if response == text:  # neither a separate answer nor an explicit response field
+            return ""
+    # A declared count may have no labelled titles. Keep the answer without
+    # the incomplete verdict. Without a verdict, keep explicit finding titles.
+    parsed = parse_verdict(response)
+    body = (response.rstrip().splitlines()[:-1] if parsed and parsed[0] == "FINDINGS"
+            else FINDING_TITLE_RE.findall(response))
+    return "\n".join(line for line in body if not (
+        re.match(r"^\s*(?:(?:API )?ERROR:|AGY_ERROR:|\[review_gate\])", line, re.I)
+        or _classify_diagnostic(line.strip())))
+
+
 def parse_verdict(text: str) -> tuple[str, int] | None:
     # The verdict must be the LAST non-empty line: "VERDICT: CLEAN" followed
     # by "actually, one more thing…" is not a clean review.
@@ -3043,6 +3063,10 @@ def _provider_failure(reviewer: str, text: str, note: str) -> tuple[str, str] | 
     elif not re.fullmatch(r"exit -?[1-9]\d*|diagnostic only", note) or (
             len(lines) > 1 and not (reviewer == "codex" and message.startswith("ERROR: "))):
         return None
+    return _classify_diagnostic(message)
+
+
+def _classify_diagnostic(message: str) -> tuple[str, str] | None:
     message = re.sub(r"^(?:API )?Error:\s*", "", message, flags=re.I).replace("’", "'")
     if re.match(r"(?:Claude Code can't use your Claude subscription|(?:your )?subscription "
                 r"(?:has )?(?:expired|lapsed|is inactive)|payment (?:is )?(?:required|past due)|"
@@ -3067,9 +3091,11 @@ def remember_unavailable(reviewer: str, text: str, note: str, *,
         # A rejected pin could not run its fallback. Don't spend three diff
         # attempts rejecting the same pin while the fallback is unavailable.
         with _agy_model("default"):
-            until = _retry_after(_provider_hold(reviewer))
-        return until > time.time() and _update_availability(
+            held = _provider_hold(reviewer)
+        until = _retry_after(held)
+        saved = until > time.time() and _update_availability(
             reviewer, {"retry_after": until, "observed_at": time.time(), "reason": "invalid_model"})
+        return saved and held.get("reason") in {"subscription", "authentication", "quota"}
     failure = _provider_failure(reviewer, text, note)
     if not failure and reviewer == "antigravity" and note != "exit 0":
         detected = (_agy_invalid_model("", _agy_error_text(text)) is not None
@@ -3082,7 +3108,10 @@ def remember_unavailable(reviewer: str, text: str, note: str, *,
     now = time.time()
     default = ACCESS_COOLDOWN_S if reason in {"authentication", "subscription"} else PROVIDER_COOLDOWN_S
     delay = _reset_delay(message, now, default)
-    return _update_availability(reviewer, {"retry_after": now + delay, "observed_at": now, "reason": reason})
+    saved = _update_availability(reviewer, {"retry_after": now + delay, "observed_at": now, "reason": reason})
+    # A broken installation or retired model may need operator repair.
+    # Back those off across checkouts, but keep the three-attempt stop.
+    return saved and reason in {"subscription", "authentication", "quota"}
 
 
 def _changed_blobs(base: str) -> list[tuple[str, str]]:
@@ -4526,6 +4555,7 @@ def cmd_review(args) -> int:
                                 print("[review] UNREVIEWED: native review pending; join it before starting another reviewer")
                                 return UNREVIEWED
                         try:
+                            args._prior_comments = comments
                             args.failed_providers = {p for p in KNOWN_PROVIDERS
                                                      if failed_runs(comments, key, p) >= SWEEP_MAX_FAILED}
                             # A small follow-up extends prior work instead of resetting it.
@@ -5290,9 +5320,9 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
         # Never send a CLI error, account detail or arbitrary exception to GitHub.
         if partial:
             heading = f"FINDINGS({partial}) (incomplete review)"
-            titles = FINDING_TITLE_RE.findall(partial_review_text(text))
-            text = "\n".join([*titles, "Incomplete attempt with no completed review coverage. "
-                                        "Findings remain open. Full review required."])
+            details = _partial_details(text, out_dir)
+            text = (details + "\n\nIncomplete attempt with no completed review coverage. "
+                    "Findings remain open. Full review required.").strip()
         else:
             detail = (note if note in {"verdict without reasoning", "full review required: follow-up scope not confirmed"}
                       else "provider unavailable" if outage else "incomplete review")
@@ -5322,6 +5352,11 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
     if grant_url:
         text = f"Additional review cycle authorized by the operator: {grant_url}\n\n" + text
     heading += f" · {minutes:.1f} min"
+    if (rec.provider_outage and not authorization and not grant_url
+            and _already_reported(getattr(args, "_prior_comments", ()), rec)):
+        print(f"[review] UNREVIEWED: {reviewer} outage already reported for this diff. "
+              f"Cooldown renewed. Details in {out_dir / 'review.txt'}")
+        return UNREVIEWED
     pub_lock = _open_review_lock(f"pr-{pr}", blocking=True, timeout=POST_LOCK_TIMEOUT_S)
     pub_lock.__enter__()
     keep_pub = False
@@ -5545,6 +5580,15 @@ def _outage_record(rec: Record, body: str) -> bool:
     if lines[5] == "Review provider unavailable. No review completed.":
         return True  # diagnostic removed from an earlier failure
     return _provider_failure(rec.reviewer, "\n".join(lines[5:]), heading[1]) is not None
+
+
+def _already_reported(comments, rec: Record) -> bool:
+    """Record a continuing account outage once per diff, provider and model."""
+    for comment in reversed(comments):
+        if trusted_review_comment(comment) and (prior := comment_record(comment)):
+            if (prior.key, prior.reviewer, prior.model) == (rec.key, rec.reviewer, rec.model):
+                return prior.verdict == "FAILED" and _outage_record(prior, comment["body"])
+    return False
 
 
 def failed_runs(comments: list[dict], key: str, reviewer: str | None = None) -> int:

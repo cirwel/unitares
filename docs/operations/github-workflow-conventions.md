@@ -510,7 +510,7 @@ starting an automatic model review before its evidence has been recorded.
   unfinished work. Outside contributors' PRs get a human first. A lock in the
   git common dir keeps the sweep and an author's review from running on the
   same PR concurrently across heads/worktrees. The sweep stops after three
-  failed attempts per provider and diff. A [provider outage](#review-provider-availability)
+  failed attempts per provider and diff. A [quota or access outage](#review-provider-availability)
   with a saved cooldown leaves that budget intact. Unresolved findings and
   exhausted retries need author follow-up. Each invocation tries one provider.
 
@@ -755,13 +755,17 @@ next eligible sweep can retry the unchanged diff after the pause. Once access
 returns, an explicit `--reviewer PROVIDER` can retry earlier. A successful
 review clears that provider's applicable cooldown.
 
-The public record stays `FAILED` during an outage. The optional
+The public record stays `FAILED` during an outage. Continuing quota or access
+failures renew the pause without repeating the same notice on a diff for that
+provider and model. The optional
 `failure=provider` marker affects only the retry count. The sweep also
 recognizes older failures with the original CLI error format or the redacted
-provider-unavailable message. Malformed reviews still count toward the
-three-attempt limit. Incomplete findings remain open and require a full review.
-The review host keeps raw diagnostics in its private per-run files under
-`.review-cache`. The PR shows only a summary and any partial finding titles.
+provider-unavailable message. Startup errors, retired models and malformed
+reviews still count toward the three-attempt limit. Incomplete findings remain
+open and require a full review. The PR includes finding text from an
+interrupted answer with a declared count, or explicit finding titles when
+the answer lacks a verdict. The review host keeps raw diagnostics in private
+files under `.review-cache`.
 
 <a id="second-family-review"></a>
 **Second-family review for security-sensitive paths.** A diff that touches a
