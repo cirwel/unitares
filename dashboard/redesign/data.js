@@ -683,7 +683,8 @@
       return withFallback(async () => {
         const j = await authFetch("/v1/governance/trend?days=" + d);
         if (!j || !j.success || !Array.isArray(j.risk)) return null;
-        return { windowDays: j.window_days || d, risk: j.risk, pause: j.pause || [], guide: j.guide || [] };
+        return { windowDays: j.window_days || d, risk: j.risk, pause: j.pause || [], guide: j.guide || [],
+          riskCoverage: Array.isArray(j.risk_coverage) ? j.risk_coverage : [] };
       }, () => S().riskTrend || { windowDays: d, risk: [], pause: [], guide: [] });
     },
 

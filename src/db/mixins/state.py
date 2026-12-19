@@ -609,15 +609,28 @@ async def fetch_timeline_checkins(
     )
 
 
-DAILY_GOVERNANCE_TREND_SQL = """
-SELECT (recorded_at AT TIME ZONE 'UTC')::date AS day,
-       sum(risk_score)   AS risk_sum,
-       count(risk_score) AS risk_n,
-       count(*) FILTER (WHERE state_json->>'action' = 'guide') AS guide,
-       count(*) FILTER (WHERE state_json->>'action' IS NOT NULL
-                          AND state_json->>'action' NOT IN ('approve', 'guide')) AS pause
-FROM core.agent_state
-WHERE recorded_at >= $1 AND synthetic = false
+# The monitor emits safe/0 when evidence is insufficient. Only that explicit
+# placeholder is unscored. Keep measured zeros, legacy scores without a source,
+# and positive scores from independent verification. Never rewrite state.
+_REPORTABLE_RISK_SQL = """
+CASE WHEN risk_score = 0 AND
+          state_json #>> '{eisv_telemetry,policy_evaluation,inputs,verdict_source}' = 'insufficient_reading'
+     THEN NULL ELSE risk_score END
+"""
+
+DAILY_GOVERNANCE_TREND_SQL = f"""
+WITH readings AS MATERIALIZED (
+    SELECT (recorded_at AT TIME ZONE 'UTC')::date AS day,
+           {_REPORTABLE_RISK_SQL} AS risk,
+           state_json->>'action' AS action
+    FROM core.agent_state
+    WHERE recorded_at >= $1 AND synthetic = false
+)
+SELECT day, sum(risk) AS risk_sum, count(risk) AS risk_n,
+       count(*) - count(risk) AS unscored,
+       count(*) FILTER (WHERE action = 'guide') AS guide,
+       count(*) FILTER (WHERE action NOT IN ('approve', 'guide')) AS pause
+FROM readings
 GROUP BY 1
 ORDER BY 1
 """
@@ -1188,7 +1201,7 @@ AGENT_STATE_SNAPSHOT_SCALAR_SQL: Dict[str, str] = {
         "WHERE recorded_at > now() - interval '7 days' AND synthetic = false"
     ),
     "governance.risk.mean.7d": (
-        "SELECT avg(risk_score) FROM core.agent_state "
+        f"SELECT avg({_REPORTABLE_RISK_SQL}) FROM core.agent_state "
         "WHERE recorded_at > now() - interval '7 days' AND synthetic = false"
     ),
     "governance.guide.7d": (

@@ -90,9 +90,12 @@ Health; a "Latest check-in" panel (risk, plain operating status, check-in count
 and link to `#eisv`) and feed over every agent from
 `/v1/eisv/agents`; and the resident strip only when the deployment configures
 residents. Fleet Coherence left the row: its between-agent spread is ~0.008, so
-it could not move. Risk's trend reads `/v1/governance/trend` (computed from
-`core.agent_state`, capped at 60 days by retention), not a resident's metric scrape,
-and its picker lists recent agents. Totals over the server's in-memory rings
+it could not move. Risk reads `/v1/governance/trend` from `core.agent_state`
+for up to 60 days. Its picker lists recent agents. The fleet mean includes
+measured zeros and skips missing scores and zero placeholders tagged
+`insufficient_reading`. Use `risk_coverage` for the complete UTC day axis
+and scored/unscored counts. A window without scores has no mean. Leave a gap
+and show a dash for an unscored latest week. Totals over the server's in-memory rings
 (`/api/activity`, `/v1/eisv/agents`) carry a `coverage_start` and say when the
 hour is only partly covered. Adding a card back is the same decision.
 
@@ -164,12 +167,14 @@ tunnel sees the URL. Badge freshness in the view with
 
 ```js
 async riskTrend(days) {
+  const d = Number.isFinite(days) ? Math.max(7, Math.min(60, Math.round(days))) : 60;
   return withFallback(
     async () => { const j = await authFetch("/v1/governance/trend?days=" + d);
                   // A successful empty series is live ("no risk readings yet"),
                   // not an outage: only a failed or malformed response is null.
                   if (!j || !j.success || !Array.isArray(j.risk)) return null;
-                  return { windowDays: j.window_days, risk: j.risk, pause: j.pause, guide: j.guide }; },
+                  return { windowDays: j.window_days || d, risk: j.risk, pause: j.pause || [], guide: j.guide || [],
+                           riskCoverage: Array.isArray(j.risk_coverage) ? j.risk_coverage : [] }; },
     () => S().riskTrend || { windowDays: d, risk: [], pause: [], guide: [] },   // empty shape
   );
 }

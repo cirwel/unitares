@@ -1,12 +1,9 @@
 """Fleet risk and verdict-pressure trend, computed from core.agent_state.
 
-The dashboard's Risk section used to chart Chronicler's daily scrape of
-``governance.risk.mean.7d`` / ``governance.guide.7d`` / ``governance.pause.7d``.
-Chronicler is a reference resident, so an install without it had an empty Risk
-tab. This module computes the same three series straight from the table
-Chronicler's scrapers read (``agents/chronicler/scrapers.py``), with the same
-filters, so any install can draw them. Its windows are seven UTC calendar
-days per point rather than an exact ``now() - 7 days`` (see rolling_series).
+The Risk tab and the fleet snapshot share the eligibility rule for
+``governance.risk.mean.7d``. Each chart point covers seven UTC calendar days.
+The snapshot uses a trailing 168 hours. Coverage counts include check-ins
+without a score, which still contribute to guide and pause totals.
 
 The live table is not an archive: retention thins rows older than about ten
 weeks. The window is therefore capped at ``MAX_WINDOW_DAYS`` so that every
@@ -40,7 +37,7 @@ def rolling_series(
     """Turn per-day sums into seven-calendar-day series, one point per day.
 
     ``daily`` rows carry ``day`` (a UTC date), ``risk_sum``, ``risk_n``,
-    ``guide`` and ``pause``. Each point aggregates the seven UTC calendar days
+    ``unscored``, ``guide`` and ``pause``. Each point aggregates the seven UTC calendar days
     ending on its date. That differs from Chronicler's exact ``now() - 7 days``
     window in one place: the last point ends on ``today``, which is only
     partly elapsed, so it covers six full days plus today so far rather than
@@ -49,26 +46,29 @@ def rolling_series(
     """
     by_day = {row["day"]: row for row in daily}
     risk: list[dict[str, Any]] = []
+    coverage: list[dict[str, Any]] = []
     guide: list[dict[str, Any]] = []
     pause: list[dict[str, Any]] = []
     for offset in range(window_days - 1, -1, -1):
         end = today - timedelta(days=offset)
         r_sum = 0.0
-        r_n = g = p = 0
+        r_n = unscored = g = p = 0
         for back in range(TRAILING_DAYS):
             row = by_day.get(end - timedelta(days=back))
             if not row:
                 continue
             r_sum += float(row["risk_sum"] or 0.0)
             r_n += int(row["risk_n"] or 0)
+            unscored += int(row.get("unscored", 0))
             g += int(row["guide"] or 0)
             p += int(row["pause"] or 0)
         ts = f"{end.isoformat()}T00:00:00Z"
+        coverage.append({"ts": ts, "scored": r_n, "unscored": unscored})
         if r_n:
             risk.append({"ts": ts, "value": round(r_sum / r_n, 4)})
         guide.append({"ts": ts, "value": g})
         pause.append({"ts": ts, "value": p})
-    return {"risk": risk, "guide": guide, "pause": pause}
+    return {"risk": risk, "risk_coverage": coverage, "guide": guide, "pause": pause}
 
 
 async def query_governance_trend(conn, *, window_days: int, now: datetime | None = None) -> dict[str, Any]:
@@ -89,7 +89,10 @@ async def query_governance_trend(conn, *, window_days: int, now: datetime | None
         "note": (
             "Each point aggregates non-synthetic check-ins over the seven UTC "
             "calendar days ending on its date; the latest point includes the "
-            "current, partial day. Pause counts are verdicts produced, not "
+            "current, partial day. Risk excludes missing scores and zero placeholders "
+            "tagged insufficient_reading. Measured zeros count. Each risk_coverage "
+            "point counts scored and unscored check-ins, even in weeks with no mean. "
+            "Pause counts are verdicts produced, not "
             "interventions delivered. The window is capped at "
             f"{MAX_WINDOW_DAYS} days because retention thins older rows."
         ),

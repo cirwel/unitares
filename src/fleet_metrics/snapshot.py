@@ -79,7 +79,10 @@ async def collect_snapshot_from_conn(conn: Any) -> dict[str, Any]:
             try:
                 async with conn.transaction():
                     raw = await conn.fetchval(sql)
-                metrics[name] = float(raw or 0.0)
+                # A week without a risk reading has no mean. Preserve a real 0.
+                metrics[name] = (
+                    None if name == "governance.risk.mean.7d" and raw is None else float(raw or 0.0)
+                )
             except Exception as exc:
                 logger.warning("metrics snapshot query failed for %s: %s", name, exc)
                 metrics[name] = None
