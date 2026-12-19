@@ -91,6 +91,13 @@ if [ "$1" = "api" ]; then
         *) jq -c '.check_runs |= (group_by(.name) | map(max_by(.started_at // .completed_at // "")))' <<<"$runs" ;;
       esac
       exit 0 ;;
+    */commits/*/status*)
+      # A head's commit statuses (combined status); none unless a fixture says so.
+      sha=$(sed -E 's#.*commits/([^/]+)/status.*#\1#' <<<"$*")
+      echo "$sha" >> "$d/status_reads.log"
+      [ -f "$d/status_$sha.fail" ] && exit 1
+      cat "$d/status_$sha.json" 2>/dev/null || echo '{"state":"pending","statuses":[]}'
+      exit 0 ;;
     */commits/*)
       # A later read in the same tick may see master moved (base_moved).
       if [ -f "$d/base_moved" ] && [ -f "$d/base_read_once" ]; then cat "$d/base_moved"; else cat "$d/base_date"; fi
@@ -833,6 +840,149 @@ def test_without_the_refusal_exit_a_wrapper_refusal_is_an_ordinary_failed_arm(tm
     assert calls == [_arm(1)]
     assert "#1 arm failed" in out
     assert _arm_refusals(tmp_path) == []
+
+
+# A required check can be absent from a head altogether: CodeQL default setup
+# does not start `Analyze (...)` on a head Dependabot pushed itself. The fleet
+# runner passes the branch's required checks as FLEET_QUEUE_REQUIRED_CHECKS.
+REQUIRED = json.dumps(["test", "Analyze (actions)", "Analyze (python)", "license/cla"])
+GENERIC_REFUSAL = (
+    "not armed: the queue's pre-arm checks have refused this head 12 times, so the PRs behind it are no"
+    " longer held. The usual cause is a check that still reports pending or failed after its run has"
+    " finished; re-running that job clears it. The queue tries this PR again on every tick."
+)
+
+
+def _head_checks(tmp_path: Path, sha: str, runs: tuple[str, ...] = (), statuses: tuple[str, ...] = ()) -> None:
+    d = tmp_path / "gh"
+    d.mkdir(exist_ok=True)
+    (d / f"checkruns_{sha}.json").write_text(json.dumps(
+        {"check_runs": [{"name": r, "started_at": "2026-01-01T00:00:00Z"} for r in runs]}))
+    (d / f"status_{sha}.json").write_text(json.dumps(
+        {"state": "success", "statuses": [{"context": c, "state": "success"} for c in statuses]}))
+
+
+def _refused_tick(tmp_path: Path, seeded: int, **env: str) -> tuple[list[str], str]:
+    _seed_refusals(tmp_path, "1 sha1", seeded)
+    return _run(
+        tmp_path, [_pr(1), _pr(2)], timelines={1: _timeline(12), 2: _timeline(8)},
+        refuse=("pr merge 1",), PR_QUEUE_ARM_REFUSAL_EXIT="2", PR_QUEUE_NOTIFY="1", **env,
+    )
+
+
+def test_a_required_check_that_never_started_is_named_at_the_grace_tick(tmp_path: Path) -> None:
+    _head_checks(tmp_path, "sha1", runs=("test", "review"), statuses=("license/cla",))
+    obs_file = tmp_path / "obs.jsonl"
+    calls, out = _refused_tick(tmp_path, 2, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED,
+                          PR_QUEUE_OBSERVATIONS_FILE=str(obs_file))
+    notices = _notices(calls)
+    # Still holding the queue: #2 is not armed behind it.
+    assert calls == [_arm(1), *notices] and len(notices) == 1
+    assert "(3 of 12 on sha1)" in out
+    assert "<!-- pr-queue-notice required-check-absent sha1 -->" in notices[0]
+    assert "required checks `Analyze (actions)`, `Analyze (python)` never started on this head" in notices[0]
+    assert "`test`" not in notices[0] and "license/cla" not in notices[0]
+    assert "CodeQL default setup does not start its analysis" in notices[0]
+    assert "`gh pr update-branch`" in notices[0]
+    assert "remove and re-add `approved-to-merge` once checks pass" in notices[0]
+    _, obs = _read_obs(obs_file)
+    [o1] = [o for o in obs if o["pr_number"] == 1]
+    assert (o1["stage"], o1["category"], o1["reason_key"]) == ("queued", "needs_owner", "required-check-absent")
+    assert "Analyze (actions), Analyze (python)" in o1["detail"]
+
+    # notify posts once per reason and head: the next refusal adds nothing.
+    (tmp_path / "gh" / "comments_1.txt").write_text(
+        "<!-- pr-queue-notice required-check-absent sha1 -->\n**Merge queue:** not armed\n")
+    calls, out = _refused_tick(tmp_path, 3, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED)
+    assert calls == [_arm(1)]
+    assert "(4 of 12 on sha1)" in out
+
+
+def test_an_absent_check_is_not_looked_for_before_the_grace_tick(tmp_path: Path) -> None:
+    _head_checks(tmp_path, "sha1", runs=("test", "review"))
+    calls, out = _refused_tick(tmp_path, 1, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED)
+    assert calls == [_arm(1)]
+    assert "(2 of 12 on sha1)" in out
+    assert not (tmp_path / "gh" / "status_reads.log").exists()
+
+
+def test_the_grace_tick_is_configurable(tmp_path: Path) -> None:
+    _head_checks(tmp_path, "sha1", runs=("test", "review"))
+    calls, _ = _refused_tick(tmp_path, 0, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED,
+                        PR_QUEUE_ARM_ABSENT_CHECK_NOTICE_TICKS="1")
+    assert len(_notices(calls)) == 1 and "required-check-absent sha1" in _notices(calls)[0]
+
+
+def test_the_twelfth_refusal_names_the_absent_checks_instead_of_a_rerun(tmp_path: Path) -> None:
+    _head_checks(tmp_path, "sha1", runs=("test", "review"), statuses=("license/cla",))
+    obs_file = tmp_path / "obs.jsonl"
+    calls, out = _refused_tick(tmp_path, 11, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED,
+                          PR_QUEUE_OBSERVATIONS_FILE=str(obs_file))
+    notices = _notices(calls)
+    # The queue stops holding as before and arms the next PR.
+    assert calls == [_arm(1), *notices, _arm(2)] and len(notices) == 1
+    assert "(12 times on sha1); no longer holding the queue" in out
+    assert "<!-- pr-queue-notice arm-refused sha1 -->" in notices[0]
+    assert "refused this head 12 times, so the PRs behind it are no longer held." in notices[0]
+    assert "required checks `Analyze (actions)`, `Analyze (python)` never started on this head" in notices[0]
+    assert "re-running that job clears it" not in notices[0]
+    _, obs = _read_obs(obs_file)
+    [o1] = [o for o in obs if o["pr_number"] == 1]
+    assert (o1["category"], o1["reason_key"]) == ("needs_owner", "required-check-absent")
+
+
+def test_a_refusal_with_every_required_check_present_reads_as_before(tmp_path: Path) -> None:
+    _head_checks(tmp_path, "sha1", runs=("test", "review", "Analyze (actions)", "Analyze (python)"),
+                 statuses=("license/cla",))
+    calls, out = _refused_tick(tmp_path, 5, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED)
+    assert calls == [_arm(1)]
+    assert "(6 of 12 on sha1)" in out
+    assert (tmp_path / "gh" / "status_reads.log").exists()  # it looked, and found nothing absent
+    assert "never started" not in out
+
+    obs_file = tmp_path / "obs.jsonl"
+    calls, out = _refused_tick(tmp_path, 11, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED,
+                          PR_QUEUE_OBSERVATIONS_FILE=str(obs_file))
+    notices = _notices(calls)
+    assert calls == [_arm(1), *notices, _arm(2)] and len(notices) == 1
+    assert notices[0].endswith(f"<!-- pr-queue-notice arm-refused sha1 --> **Merge queue:** {GENERIC_REFUSAL}")
+    _, obs = _read_obs(obs_file)
+    [o1] = [o for o in obs if o["pr_number"] == 1]
+    assert (o1["category"], o1["reason_key"]) == ("automation_broken", "arm-refused")
+
+
+@pytest.mark.parametrize("required", [None, "", "[]", "not json"])
+def test_without_a_required_check_list_a_refusal_reads_as_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, required: str | None
+) -> None:
+    monkeypatch.delenv("FLEET_QUEUE_REQUIRED_CHECKS", raising=False)
+    env = {} if required is None else {"FLEET_QUEUE_REQUIRED_CHECKS": required}
+    _head_checks(tmp_path, "sha1", runs=("test", "review"))
+    calls, out = _refused_tick(tmp_path, 2, **env)
+    assert calls == [_arm(1)]
+    assert "(3 of 12 on sha1)" in out
+    assert not (tmp_path / "gh" / "status_reads.log").exists()
+
+    calls, out = _refused_tick(tmp_path, 11, **env)
+    notices = _notices(calls)
+    assert calls == [_arm(1), *notices, _arm(2)] and len(notices) == 1
+    assert notices[0].endswith(f"**Merge queue:** {GENERIC_REFUSAL}")
+
+
+@pytest.mark.parametrize("unreadable", ["checkruns", "status"])
+def test_unreadable_head_checks_post_no_absent_check_notice(tmp_path: Path, unreadable: str) -> None:
+    # No `review` entry, so the review-run read that shares the check-runs
+    # route is not made for this PR.
+    _head_checks(tmp_path, "sha1", runs=("test",))
+    (tmp_path / "gh" / f"{unreadable}_sha1.fail").write_text("")
+    _seed_refusals(tmp_path, "1 sha1", 2)
+    calls, out = _run(
+        tmp_path, [_pr(1, review=None), _pr(2, review=None)], timelines={1: _timeline(12), 2: _timeline(8)},
+        refuse=("pr merge 1",), PR_QUEUE_ARM_REFUSAL_EXIT="2", PR_QUEUE_NOTIFY="1",
+        PR_QUEUE_REQUIRED_CHECKS="", FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED,
+    )
+    assert calls == [_arm(1)]
+    assert "(3 of 12 on sha1)" in out
 
 
 # --- the slot -------------------------------------------------------------------
