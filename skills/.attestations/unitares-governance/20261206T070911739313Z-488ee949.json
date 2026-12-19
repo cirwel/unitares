@@ -1,0 +1,37 @@
+{
+  "schema": "unitares.skill_attestation.v1",
+  "skill": "unitares-governance",
+  "verified_at": "2026-12-06T07:09:11Z",
+  "verified_date": "2026-12-06",
+  "verifier": "Claude agent 86f6f702 (unitares unknown_parameters change: governance-lifecycle changed only its verified-against contract version line; this skill cites it as the place for onboarding, check-ins and recovery, which it still is)",
+  "source_digests": {
+    "unitares/docs/EISV_COMPUTATION.md": "95d7d8a248ee2c31",
+    "unitares/skills/dialectic-reasoning/SKILL.md": "98e62fd1153e2fb9",
+    "unitares/skills/governance-fundamentals/SKILL.md": "2f220d4c7a2470fd",
+    "unitares/skills/governance-lifecycle/SKILL.md": "aad74c602f67b7b2",
+    "unitares/skills/knowledge-graph/SKILL.md": "61deb1b4318a54b1",
+    "unitares/skills/unitares-dashboard/SKILL.md": "154d44d994cb00c0",
+    "unitares/src/agent_loop_detection.py": "c913e5c9071dad0a",
+    "unitares/src/coherence_provenance.py": "f41f8d84e58fa321",
+    "unitares/src/eisv/adapter.py": "8fb7c3a47b9271fa",
+    "unitares/src/identity/lineage_semantics.py": "a6613f2493f6b97c",
+    "unitares/src/mcp_handlers/core.py": "6ad593a5b24d0842",
+    "unitares/src/mcp_handlers/identity/handlers.py": "6b8e645fd66803c3",
+    "unitares/src/mcp_handlers/identity/session.py": "9a72c168de192d2b",
+    "unitares/src/mcp_handlers/introspection/tool_introspection.py": "dcf01002e8295e73",
+    "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py": "d41bbd0b0c002f61",
+    "unitares/src/mcp_handlers/middleware/identity_step.py": "3b425bf199754c7e",
+    "unitares/src/mcp_handlers/schemas/identity.py": "c2e33cf58c810689",
+    "unitares/src/mcp_handlers/tool_stability.py": "21d8e52e7609a8a5",
+    "unitares/src/monitor_metrics.py": "ea5e54b19fa1d903",
+    "unitares/src/schema_brief.py": "401bbce563c30439",
+    "unitares/src/tool_modes.py": "82d927e2972a1702"
+  },
+  "skill_digest": "58db2af76ba3ba87",
+  "superseded_digests": {
+    "unitares/skills/governance-lifecycle/SKILL.md": [
+      "422beb126d3e7162"
+    ]
+  }
+}

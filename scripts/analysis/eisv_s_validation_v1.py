@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Hermetic Step 0 / v1 validation harness for S-axis faithfulness and reliability.
 
-Implements the draft pre-registered protocol in
-``docs/proposals/active/eisv-s-validation-v1.md`` and its code-derived Step 0
-predictions in ``docs/proposals/active/eisv-s-prediction-v1.md``:
+Implements the registered protocol in
+``docs/proposals/registered/eisv-s-validation-v1.md`` and its code-derived Step 0
+predictions in ``docs/proposals/registered/eisv-s-prediction-v1.md``:
 
 * Explicit ``RK1`` reconstruction at ``d2b3fac3d498eee9e93c31b9cb59a8a074348449``
   by stripping all ``UNITARES_*`` / ``GOVERNANCE_*`` environment variables and

@@ -160,15 +160,15 @@ State flows via the `DispatchContext` dataclass.
 To reduce cognitive load, related tools are consolidated into single tools with an `action`
 parameter. Action counts drift as tools evolve — the authoritative list is the `actions={}`
 map each router passes in `src/mcp_handlers/consolidated.py` (and `TOOL_EDGE_INDEX.md`
-renders it). As of 2026-08-16:
+renders it). As of 2026-12-16:
 
 | Consolidated Tool | Actions | Example |
 |-------------------|---------|---------|
-| `knowledge` | 12 | `knowledge(action='search')` |
+| `knowledge` | 14 | `knowledge(action='search')` |
+| `dialectic` | 10 | `dialectic(action='list')` |
 | `observe` | 9 | `observe(action='anomalies')` |
 | `admin` | 9 | `admin(action='server_info')` |
-| `dialectic` | 8 | `dialectic(action='list')` |
-| `agent` | 6 | `agent(action='list')` |
+| `agent` | 7 | `agent(action='list')` |
 | `calibration` | 4 | `calibration(action='check')` |
 | `config` | 2 | `config(action='get')` |
 | `export` | 2 | `export(action='history')` |
@@ -231,18 +231,40 @@ Add backward-compat aliases in `tool_stability.py`:
 ```python
 @mcp_tool(
     name="tool_name",           # Tool name (defaults to function name without 'handle_')
-    timeout=30.0,               # Timeout in seconds
+    timeout=30.0,               # Timeout in seconds (None: a gateway delegates enforcement)
     description="...",          # Tool description (defaults to docstring)
     deprecated=False,           # Mark as deprecated
     hidden=False,               # Hide from list_tools (still callable)
     superseded_by="new_tool",   # What replaced this tool
-    register=True               # If False, NOT exposed to MCP clients
+    register=True,              # If False, NOT exposed to MCP clients
+    requires_identity="required",  # "required" | "pre_onboard" | "scoped" (#425)
+    requires_verdict="baseline",   # "baseline" | "high": tool-level stakes (#775)
+    known_actions=None,         # A non-router tool's bounded action vocabulary
 )
 ```
 
-`source_module` is also accepted but is not for hand-authored tools — only
-`action_router` passes it, to record the module that declared the router rather
-than `decorators.py`. See *Plugin tools vs. this repo's tools* below.
+- `requires_identity`: `"required"` (the default) needs a bound identity;
+  `"pre_onboard"` is for protocol-inspection and identity-lifecycle tools,
+  callable unbound; `"scoped"` is admin-token gated on a separate auth path.
+- `requires_verdict`: the tool-level stakes escape hatch for a single-purpose
+  tool. `"high"` wins outright: the resolver returns it before consulting
+  `stakes_table.py`, so a tool declared high is high for every action. With the
+  default `"baseline"`, `stakes_table.py` decides: the exact (tool, action)
+  entry, else the tool-wide (tool, None) entry, else it fails closed to
+  `"high"`.
+- `known_actions`: the lowercase sub-action vocabulary that clamps the
+  `tool_usage` telemetry action token (anything else is recorded as
+  `action_unlisted`). `action_router` fills it from its `actions={}` map; a
+  non-router tool with a bounded `action` literal (`self_recovery`) declares it
+  by hand. Not a gate.
+
+`pre_onboard_actions`, `default_action`, `reads_op_as_action` and
+`source_module` are also accepted but are not for hand-authored tools: only
+`action_router` passes them (the first two mirror its routing so the call-level
+identity resolver routes an action-less call as the router will;
+`reads_op_as_action` records that its generated handler reads `op` as a synonym
+for `action`; `source_module` records the module that declared the router
+rather than `decorators.py`). See *Plugin tools vs. this repo's tools* below.
 
 (`rate_limit_exempt` was removed 2026-06-12; rate limiting is handled uniformly
 by the middleware step.)
@@ -515,9 +537,9 @@ No usage count or byte budget authorizes retiring a capability.
 
 `dialectic` is included in `standard` (#2119), closing the concrete discovery gap where
 an agent could open a review with `request_review` and then was not offered
-its polling/progress actions. The router has **eight** advertised actions:
-`request`, `thesis`, `antithesis`, `synthesis`, `get`, `list`, `reassign`, and
-`quick`. This verifies advertised coverage; it does not prove a whole review
+its polling/progress actions. The router has **ten** advertised actions:
+`request`, `thesis`, `antithesis`, `synthesis`, `get`, `list`, `reassign`,
+`quick`, `consult` and `reconcile_effect`. This verifies advertised coverage; it does not prove a whole review
 will complete successfully under every identity/state condition.
 
 `scripts/diagnostics/hint_target_advertisement.py` produces a **static candidate
@@ -621,7 +643,7 @@ python3 scripts/diagnostics/hint_target_advertisement.py --mode lite
 
 ---
 
-**Last Updated:** 2026-08-16 (full re-verification against master: registration moved to `tool_registration.py`, Pydantic-built schemas, three-phase middleware package, tool-mode filter, `pre_onboard_actions`, current action counts; drift list in #1702)
+**Last Updated:** 2026-12-16 (re-verified against master `f4bb86ed5`: every cited path and symbol resolves, the dispatch steps match `src/mcp_handlers/middleware/__init__.py`; updated the router action counts (`knowledge` 14, `dialectic` 10, `agent` 7), the `dialectic` action list, and the `@mcp_tool` parameters `requires_identity`, `requires_verdict`, `known_actions` and the router-only ones; the dated measurement tables are left as dated records. Previous full re-verification 2026-08-16, drift list in #1702)
 
 
 ### Unified discovery (interface 1.6.0)

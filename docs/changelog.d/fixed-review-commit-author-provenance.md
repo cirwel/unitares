@@ -1,0 +1,1 @@
+- Sensitive PR review checks now exclude model families identified by commit attribution as well as PR signatures. This keeps a contributor's review from counting as independent coverage when their signature is missing from the PR body.

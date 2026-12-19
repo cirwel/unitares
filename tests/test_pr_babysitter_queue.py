@@ -3264,6 +3264,54 @@ def test_observations_emitted_with_author_and_substantive_adoption_clock(tmp_pat
     assert o2["second_family_path"] is None
 
 
+def test_unqueued_attention_replaces_old_blockers_without_adopting(tmp_path: Path) -> None:
+    obs_file = tmp_path / "obs.jsonl"
+    quiet = dict(_pr(1, draft=True, labels=(REQUESTED,), body="Model: claude-opus-5-5"),
+                 updatedAt=_iso(48 * 60))
+    del quiet["statusCheckRollup"]  # fleet omits checks on unqueued heads
+    pulls = [
+        quiet, _pr(2, labels=(), author="app/dependabot"),
+        dict(quiet, number=3, updatedAt=_iso(47 * 60)),
+        dict(quiet, number=4, updatedAt="bad"),
+        dict(quiet, number=5, isCrossRepository=True),
+        dict(quiet, number=6, baseRefName="other"),
+        _pr(7, draft=True, labels=()),
+        dict(quiet, number=9, baseRefName="other", body="Delivery mode: manual"),
+        dict(quiet, number=8, updatedAt=_iso(1), body="Fix\r\nDelivery mode: manual\r\n---"),
+    ]
+    calls, _ = _run(tmp_path, pulls, PR_QUEUE_OBSERVATIONS_FILE=str(obs_file))
+    tick, obs = _read_obs(obs_file)
+    assert calls == []
+    assert set(tick["evaluated_prs"]) == set(range(1, 10))
+    assert {r["pr_number"]: r["reason_key"] for r in obs} == {
+        1: "quiet-draft", 2: "unapproved", 8: "manual-draft", 9: "manual-draft",
+    }
+    assert obs[0]["author_family"] == "anthropic"
+    for row in obs:
+        assert row["category"] == "needs_owner" and row["stage"] == "unqueued"
+        assert row["adoptable_candidate"] is False
+        assert row["last_substantive_activity_at"] is None
+
+
+def test_unqueued_attention_clears_retargeted_and_operator_prs(tmp_path: Path) -> None:
+    obs_file = tmp_path / "obs.jsonl"
+    pulls = [
+        _pr(1, base="other"),
+        _pr(2, base="other", labels=("ready-when-validated",), draft=True, body="Delivery mode: manual"),
+        _pr(3, base="other", armed_min_ago=5),
+        _pr(4, labels=("operator-armed",)),
+        _pr(5, labels=(), draft=True, body="~~~text\nDelivery mode: manual\n~~~"),
+        _pr(6, labels=(), draft=True, body="```\nDelivery mode: manual\n```"),
+    ]
+    fresh = [{"event": "labeled", "label": {"name": "operator-armed"}, "created_at": _iso(2)}]
+    calls, out = _run(tmp_path, pulls, timelines={4: fresh}, PR_QUEUE_OBSERVATIONS_FILE=str(obs_file))
+    assert calls == []
+    assert "holding the slot for the operator" in out
+    tick, obs = _read_obs(obs_file)
+    assert set(tick["evaluated_prs"]) == set(range(1, 7))
+    assert [(r["pr_number"], r["reason_key"]) for r in obs] == [(2, "manual-draft")]
+
+
 def test_declared_draft_blockers_are_needs_owner_never_adoptable(tmp_path: Path) -> None:
     obs_file = tmp_path / "obs.jsonl"
     old_ts = _iso(24 * 60)
