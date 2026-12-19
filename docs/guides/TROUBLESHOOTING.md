@@ -4,7 +4,7 @@ Status: canonical symptom and recovery guide. The user-manual troubleshooting
 chapter points here instead of maintaining a second copy. Use this for failure
 diagnosis and operator recovery, not as the primary architecture reference.
 
-**Last Updated:** August 17, 2026
+**Last Updated:** 2026-12-16 (re-verified against master `f4bb86ed5`: commands, flags, parameters, `unitares update` messages, error codes and links resolve; the database symptom now quotes the bootstrap's current error text)
 
 ---
 
@@ -123,7 +123,8 @@ tail -f data/logs/mcp_server_error.log
 
 **Symptoms:**
 - PostgreSQL connection errors
-- Error: "Failed to initialize database"
+- Error: "Failed to initialize server dependencies" in the log, and the server
+  exits with "Server initialization failed: …" naming the database error
 
 **Solutions:**
 

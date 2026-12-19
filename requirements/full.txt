@@ -19,7 +19,7 @@ websockets>=12.0,<18.0
 webauthn>=2.8.0,<4.0.0
 
 # Ed25519 operator signatures for request-bound lease attestations and AICs.
-cryptography>=41.0.0,<51.0.0
+cryptography>=41.0.0,<52.0.0
 
 # OpenAI-compatible client for model inference. consult (call_model) and the
 # in-process dialectic reviewer reach local Ollama's /v1 endpoint through it, as

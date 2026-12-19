@@ -1,0 +1,1 @@
+- **listings:** the MCP registry description (`server.json`) now reads "Accountability infrastructure for long-running AI agents. Shared memory and review across agents.", and the `unitares-sdk` package summary says in plain words what the SDK is for. Both reach their registries with the next server and SDK releases.

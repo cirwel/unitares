@@ -76,7 +76,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
+import errno
 import fnmatch
 import hashlib
 import json
@@ -84,6 +84,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -94,6 +95,11 @@ import uuid
 from dataclasses import dataclass, field, replace as dc_replace
 from datetime import datetime
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 _STDLIB_POPEN = subprocess.Popen
 
@@ -1878,10 +1884,158 @@ REVIEWER_ENV_ALLOWLIST = AGY_ENV_ALLOWLIST + (
 )
 
 
+AGY_NO_BROWSER_BIN_NAME = "no-browser-bin"
+AGY_NO_BROWSER_SHIM = '#!/bin/sh\necho "AGY_HEADLESS_BROWSER_BLOCKED" >&2\nexit 1\n'
+AGY_HEADLESS_SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 22"
+AGY_AUTH_LOCK_TIMEOUT_S = 20.0
+AGY_AUTH_POLL_INTERVAL_S = 0.05
+AGY_SILENT_AUTH_OK_MARK = "Print mode: silent auth succeeded"
+AGY_SILENT_AUTH_FAIL_MARK = "Print mode: silent auth failed"
+AGY_STDERR_AUTH_FAIL_MARKS = ("Authentication required", "AGY_HEADLESS_BROWSER_BLOCKED")
+AGY_SILENT_AUTH_FAILED_ERROR = "antigravity CLI is not signed in (silent keyring auth failed)"
+
+
+def _agy_auth_lock_path() -> str:
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return f"/tmp/unitares-agy-keyring-auth-{uid}.lock"
+
+
+def _ensure_agy_no_browser_bin(root: str) -> str:
+    shim_dir = os.path.join(root, AGY_NO_BROWSER_BIN_NAME)
+    os.makedirs(shim_dir, mode=0o755, exist_ok=True)
+    for name in ("open", "xdg-open"):
+        shim = os.path.join(shim_dir, name)
+        with open(shim, "w", encoding="utf-8") as fh:
+            fh.write(AGY_NO_BROWSER_SHIM)
+        os.chmod(shim, 0o755)
+    return shim_dir
+
+
+class _AgyAuthLockTimeoutError(Exception):
+    """Raised when waiting for the shared agy keyring-auth lock exhausts the launch budget."""
+
+
+def _open_agy_auth_lock(timeout_s: float | None = None) -> tuple[int | None, float]:
+    if fcntl is None or not hasattr(os, "getuid"):
+        return None, 0.0
+    uid = os.getuid()
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(_agy_auth_lock_path(), flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid:
+            raise OSError("unsafe keyring auth lockfile ownership or mode")
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd, 0.0
+        except BlockingIOError:
+            pass
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+        started = time.monotonic()
+        limit = None if timeout_s is None else max(0.0, timeout_s)
+        while True:
+            elapsed = time.monotonic() - started
+            if limit is not None and elapsed >= limit:
+                raise _AgyAuthLockTimeoutError("timed out waiting for Antigravity keyring auth lock")
+            step = AGY_AUTH_POLL_INTERVAL_S if limit is None else min(AGY_AUTH_POLL_INTERVAL_S, limit - elapsed)
+            if step > 0:
+                time.sleep(step)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd, time.monotonic() - started
+            except BlockingIOError:
+                continue
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _release_agy_auth_lock(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _agy_log_offsets(home: str | None) -> dict[Path, int]:
+    if not home:
+        return {}
+    log_dir = Path(home, ".gemini", "antigravity-cli", "log")
+    if not log_dir.is_dir():
+        return {}
+    offsets: dict[Path, int] = {}
+    for entry in log_dir.glob("cli-*.log"):
+        try:
+            offsets[entry] = entry.stat().st_size
+        except OSError:
+            pass
+    return offsets
+
+
+def _inspect_agy_startup_auth(
+    home: str | None,
+    prior_offsets: dict[Path, int],
+    stderr_log: Path,
+    stderr_offset: int,
+) -> str | None:
+    """Return 'ok', 'failed', or None while agy startup auth is in progress."""
+    try:
+        if stderr_log.exists():
+            with open(stderr_log, "rb") as err_fh:
+                if stderr_offset:
+                    err_fh.seek(stderr_offset)
+                err_text = err_fh.read().decode("utf-8", "replace")
+            if any(mark in err_text for mark in AGY_STDERR_AUTH_FAIL_MARKS):
+                return "failed"
+    except OSError:
+        pass
+    if not home:
+        return None
+    log_dir = Path(home, ".gemini", "antigravity-cli", "log")
+    if not log_dir.is_dir():
+        return None
+    saw_ok = False
+    for entry in sorted(log_dir.glob("cli-*.log")):
+        start = prior_offsets.get(entry, 0)
+        try:
+            with open(entry, "rb") as fh:
+                if start:
+                    fh.seek(start)
+                text = fh.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        if AGY_SILENT_AUTH_FAIL_MARK in text:
+            return "failed"
+        if AGY_SILENT_AUTH_OK_MARK in text:
+            saw_ok = True
+    return "ok" if saw_ok else None
+
+
 def agy_env(home: str | None = None) -> dict[str, str]:
     env = {k: os.environ[k] for k in AGY_ENV_ALLOWLIST if k in os.environ}
     if home is not None:
         env["HOME"] = home
+        env["SSH_CONNECTION"] = AGY_HEADLESS_SSH_CONNECTION
+        shim_dir = os.path.join(os.path.dirname(home), AGY_NO_BROWSER_BIN_NAME)
+        if os.path.isdir(shim_dir):
+            base_path = env.get("PATH") or os.defpath
+            env["PATH"] = f"{shim_dir}{os.pathsep}{base_path}" if base_path else shim_dir
     return env
 
 
@@ -1892,9 +2046,11 @@ def agy_isolated_home(root: str) -> str:
     under the home directory, shell commands, tool calls) and MCP servers.
     Headless mode denies only what has no standing grant, so a PR diff could
     otherwise steer the reviewer into reading secrets into a PUBLIC review
-    comment. The keychain link keeps agy's subscription login. Same rule as
-    src/mcp_handlers/support/antigravity_cli_client.py.
+    comment. The keychain link keeps agy's subscription login, while a sibling
+    ``no-browser-bin`` directory in ``root`` blocks interactive browser tabs.
+    Same rule as src/mcp_handlers/support/antigravity_cli_client.py.
     """
+    _ensure_agy_no_browser_bin(root)
     home = os.path.join(root, "home")
     os.mkdir(home, 0o700)
     keychains = Path(os.path.expanduser("~"), "Library", "Keychains")
@@ -2185,7 +2341,8 @@ def key_review_coverage(
 
 
 _UNKNOWN_AUTHORS_GUIDANCE = (
-    "no classified Model signature or claude/codex/gemini branch prefix; "
+    "no classified Model signature or claude/codex/gemini branch prefix, "
+    "or commit provenance could not be read; "
     "if written by Anthropic, OpenAI, or Google, record its Model in the PR "
     "provenance signature; unattributable authorship cannot pass this check or a "
     "waiver"
@@ -2353,8 +2510,7 @@ def waiver_refusal(changed: list[str] | None, sensitive: list[str], families: se
     if not families:
         return "no family has passed this diff yet; a waiver replaces the second review, never the first"
     if not authors:
-        return ("the PR's author families are unknown (no provenance signature or branch prefix); "
-                "a waiver needs a passing family provably outside them")
+        return f"the PR's author families are unknown ({_UNKNOWN_AUTHORS_GUIDANCE})"
     if not set(families) - set(authors):
         return (f"no family outside the authors ({', '.join(sorted(authors))}) has passed this diff; "
                 "a waiver keeps one independent review, never a self-review")
@@ -2788,7 +2944,8 @@ def remember_unavailable(reviewer: str, text: str, note: str, *,
     reasons = {
         "quota": ("weekly limit", "usage limit", "rate limit", "rate_limit", "quota",
                   "resource_exhausted"),
-        "authentication": ("not logged in", "authentication failed", "unauthorized", "login required"),
+        "authentication": ("not logged in", "not signed in", "authentication failed",
+                           "authentication required", "unauthorized", "login required"),
         "startup": ("could not start",),
     }
     reason = next((name for name, matches in reasons.items()
@@ -3300,8 +3457,25 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
         # toward its reasoning (PR #2500, native Codex review). Codex writes its
         # answer to `last` itself (--output-last-message).
         out = open(last, "w") if separate else fh
+        lock_fd: int | None = None
         try:
+            fh.flush()
+            stderr_offset = log.stat().st_size if log.exists() else 0
+            lock_waited_s = 0.0
             # stdin=DEVNULL: codex blocks reading an open non-TTY stdin.
+            try:
+                if isolated:
+                    lock_fd, lock_waited_s = _open_agy_auth_lock(timeout)
+            except _AgyAuthLockTimeoutError:
+                return None, f"killed at the {budget_s}s budget"
+            except OSError as exc:
+                return None, f"could not start {reviewer}: {exc.__class__.__name__}|{exc}"
+            remaining_after_lock = (
+                max(0.0, timeout - lock_waited_s) if lock_waited_s > 0.0 else timeout
+            )
+            if isolated and lock_waited_s > 0.0 and remaining_after_lock <= 0.0:
+                return None, f"killed at the {budget_s}s budget"
+            prior_offsets = _agy_log_offsets(agy_home) if isolated else {}
             try:
                 proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out,
                                         stderr=fh if separate else subprocess.STDOUT,
@@ -3310,13 +3484,76 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
                                         start_new_session=True)
             except OSError as exc:  # reviewer CLI missing or not executable
                 return None, f"could not start {reviewer}: {exc.__class__.__name__}|{exc}"
+            poll_waited_s = 0.0
+            if isolated:
+                poll_fn = getattr(proc, "poll", None)
+                auth_failed = False
+                if callable(poll_fn):
+                    if poll_fn() is not None:
+                        if _inspect_agy_startup_auth(
+                                agy_home, prior_offsets, log, stderr_offset) == "failed":
+                            auth_failed = True
+                            try:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                            except OSError:
+                                pass
+                    else:
+                        started = time.monotonic()
+                        auth_cap = min(AGY_AUTH_LOCK_TIMEOUT_S, max(0.0, remaining_after_lock))
+                        while True:
+                            state = _inspect_agy_startup_auth(
+                                agy_home, prior_offsets, log, stderr_offset)
+                            if state == "failed":
+                                auth_failed = True
+                                try:
+                                    os.killpg(proc.pid, signal.SIGKILL)
+                                except OSError:
+                                    pass
+                                try:
+                                    proc.wait(timeout=5)
+                                except Exception:  # noqa: BLE001 - best-effort reap
+                                    pass
+                                break
+                            if state == "ok":
+                                poll_waited_s = time.monotonic() - started
+                                break
+                            if poll_fn() is not None:
+                                if _inspect_agy_startup_auth(
+                                        agy_home, prior_offsets, log, stderr_offset) == "failed":
+                                    auth_failed = True
+                                    try:
+                                        os.killpg(proc.pid, signal.SIGKILL)
+                                    except OSError:
+                                        pass
+                                poll_waited_s = time.monotonic() - started
+                                break
+                            elapsed = time.monotonic() - started
+                            if elapsed >= auth_cap:
+                                poll_waited_s = elapsed
+                                break
+                            time.sleep(min(AGY_AUTH_POLL_INTERVAL_S, auth_cap - elapsed))
+                            poll_waited_s = time.monotonic() - started
+                else:
+                    fh.flush()
+                    auth_failed = _inspect_agy_startup_auth(
+                        agy_home, prior_offsets, log, stderr_offset) == "failed"
+                fd, lock_fd = lock_fd, None
+                _release_agy_auth_lock(fd)
+                if auth_failed:
+                    fh.write(f"\n[review_gate] {AGY_SILENT_AUTH_FAILED_ERROR}\n")
+                    fh.flush()
+                    return None, AGY_SILENT_AUTH_FAILED_ERROR
+            total_waited_s = lock_waited_s + poll_waited_s
+            wait_timeout = max(0.0, timeout - total_waited_s) if total_waited_s > 0.0 else timeout
             try:
-                return proc.wait(timeout=timeout), None
+                return proc.wait(timeout=wait_timeout), None
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
                 return None, f"killed at the {budget_s}s budget"
         finally:
+            fd, lock_fd = lock_fd, None
+            _release_agy_auth_lock(fd)
             if out is not fh:
                 out.close()
 
@@ -3934,7 +4171,7 @@ def cmd_review(args) -> int:
                     req_fam = provider_family(reviewer)
                     req_sens = (sensitive_paths(changed, base_policy_paths(args.base))
                                 if changed is not None else ["(changed paths unreadable)"])
-                    req_auth = pr_authors_or_unknown(repo, pr)
+                    req_auth = pr_authors_or_unknown(repo, pr, bool(req_sens))
                     if not req_sens and not req_auth:
                         branch_fam = branch_author_family(branch)
                         if branch_fam:
@@ -5248,6 +5485,9 @@ def branch_author_family(branch: str) -> str | None:
 _SIGNATURE_MODEL = re.compile(r"^Model:[ \t]*(\S+)[ \t]*$", re.IGNORECASE)
 _SIGNATURE_AGENT = re.compile(r"^UNITARES agent:[ \t]*[0-9A-Fa-f-]{36}[ \t]*$", re.IGNORECASE)
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_COMMIT_SUBJECT_MODEL = re.compile(r"\[model:([^\s\[\]]+)\](?: \(#[0-9]+\))?$")
+_COAUTHOR_EMAIL = re.compile(r"<([^<>]+)>[ \t]*$")
+_COMMIT_AUTHOR_EMAIL_FAMILIES = {"noreply@anthropic.com": "anthropic"}
 
 
 def signature_author_families(body: str) -> set[str]:
@@ -5287,29 +5527,109 @@ def signature_author_families(body: str) -> set[str]:
     return families
 
 
-def pr_authors_or_unknown(repo: str, pr: int) -> set[str]:
-    """The author families of PR ``pr``, or an empty set when the PR cannot be
-    read; empty refuses every waiver (fails closed)."""
+_STACK_DEPENDENCY = re.compile(r"\bmerge after (?:([\w.-]+/[\w.-]+))?#([0-9]+)\b", re.I | re.ASCII)
+
+
+def landed_stack_commits(repo: str, number: str, base: str, head: str) -> list[str]:
+    """Common ancestors of a merged parent and this child that add nothing to today's base."""
+    try:
+        parent = gh_json("api", f"repos/{repo}/pulls/{number}")
+        if not isinstance(parent, dict) or parent.get("merged") is not True or not isinstance(parent.get("head"), dict):
+            return []
+        parent_head = parent["head"].get("sha")
+        landed = parent.get("merge_commit_sha")
+        if not all(isinstance(oid, str) and re.fullmatch(r"[0-9a-f]{40}", oid)
+                   for oid in (parent_head, landed)):
+            return []
+        if not _is_ancestor(landed, base) or _is_ancestor(parent_head, base):
+            return []
+        # The final parent tip may contain a fixup made after the child forked.
+        if not git("rev-parse", "--verify", f"{parent_head}^{{commit}}", check=False).strip():
+            git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", f"refs/pull/{number}/head")
+        if not _clean_auto_merge(landed, f"{landed}^1", parent_head):
+            return []
+        # A side merge can keep work the parent dropped before landing. Only
+        # trim a shared prefix on the child's own first-parent line.
+        inherited = set(git("merge-base", "--all", parent_head, head).splitlines())
+        child_line = git("rev-list", "--first-parent", f"{base}..{head}").splitlines()
+        # A later revert can make merging the child restore the parent's work.
+        return [oid for oid in child_line if oid in inherited and _clean_auto_merge(base, base, oid)]
+    except (SystemExit, GhUnavailable, ValueError):
+        # This proof is optional. Keep all contributors when it is unavailable.
+        return []
+
+
+def commit_author_families(base: str, head: str, *, repo: str, body: str) -> set[str]:
+    """Read attribution from PR commits after removing verified, landed stack parents."""
+    if git("rev-parse", "--is-shallow-repository").strip() == "true":
+        raise SystemExit("review_gate: a shallow clone cannot verify commit provenance")
+    parents = dict.fromkeys(number for owner_repo, number in _STACK_DEPENDENCY.findall(body)
+                            if not owner_repo or owner_repo.lower() == repo.lower())
+    excluded = []
+    if parents:
+        # Use the same snapshots for the ancestry proofs and the final log.
+        base = git("rev-parse", "--verify", f"{base}^{{commit}}").strip()
+        head = git("rev-parse", "--verify", f"{head}^{{commit}}").strip()
+        # Bound optional API lookups from the caller-controlled PR body. Every
+        # unverified parent retains its original contributor exclusions.
+        for number in list(parents)[:10]:
+            excluded.extend(landed_stack_commits(repo, number, base, head))
+    try:
+        log = git("-c", "trailer.separators=:", "log", "-z", "--encoding=UTF-8",
+                  "--format=%s%x00%ae%x00%(trailers:key=Co-authored-by,valueonly,unfold,separator=%x1e)",
+                  f"{base}..{head}", *(f"^{oid}" for oid in excluded), "--")
+    except UnicodeError as exc:
+        raise SystemExit("review_gate: Git commit provenance could not be decoded") from exc
+    fields = log.split("\0")
+    if fields[-1] or (len(fields) - 1) % 3:
+        raise SystemExit("review_gate: malformed Git commit provenance")
+    families = set()
+    for offset in range(0, len(fields) - 1, 3):
+        subject, author_email, coauthors = fields[offset:offset + 3]
+        if coauthors.startswith("%(trailers:"):
+            raise SystemExit("review_gate: Git commit trailer formatting is unavailable")
+        if match := _COMMIT_SUBJECT_MODEL.search(subject):
+            if family := reviewer_family(match[1]):
+                families.add(family)
+        addresses = [author_email]
+        for trailer in coauthors.split("\x1e"):
+            if match := _COAUTHOR_EMAIL.search(trailer):
+                addresses.append(match[1])
+        for address in addresses:
+            if family := _COMMIT_AUTHOR_EMAIL_FAMILIES.get(address.lower()):
+                families.add(family)
+    return families
+
+
+def pr_authors_or_unknown(repo: str, pr: int, require_complete: bool = True) -> set[str]:
+    """Return verified authors for sensitive checks, or known exclusions for ordinary review."""
+    opening = set()
     try:
         info = gh_json("api", f"repos/{repo}/pulls/{pr}")
-    except (SystemExit, Exception):  # noqa: BLE001 - unreadable means unknown
+        opening = pr_author_families(info)
+        base, head = info["base"]["ref"], info["head"]["sha"]
+        # CI uses the live target branch. The base SHA on the PR can predate
+        # commits that the target has since absorbed from the PR.
+        git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin",
+            f"+refs/heads/{base}:refs/remotes/origin/{base}", head)
+        commits = commit_author_families(f"origin/{base}", head, repo=repo, body=info.get("body") or "")
+    except (SystemExit, Exception):  # noqa: BLE001 - partial evidence cannot certify independence
+        print(f"[review] PR #{pr}: could not verify author families from current PR metadata or commits.",
+              file=sys.stderr)
+        return set() if require_complete else opening
+    if require_complete and not opening:
         return set()
-    return pr_author_families({"body": info.get("body") or "",
-                               "headRefName": (info.get("head") or {}).get("ref") or ""})
+    return opening | commits
 
 
 def pr_author_families(pr: dict) -> set[str]:
-    """The families that wrote a PR, which the sweep keeps out of its review.
-
-    Read from the provenance signature (the model, not the host that ran it:
-    Claude running in agy is Anthropic), falling back to the branch prefix only
-    when no signature names a family. Empty means unknown: any classified
-    reviewer may take it."""
+    """Opening authorship from PR signatures or, when unclassified, the branch prefix."""
     families = signature_author_families(pr.get("body") or "")
-    if families:
-        return families
-    prefix = branch_author_family(pr.get("headRefName") or "")
-    return {prefix} if prefix else set()
+    if not families:
+        branch = pr.get("headRefName") or (pr.get("head") or {}).get("ref") or ""
+        if family := branch_author_family(branch):
+            families.add(family)
+    return families
 
 
 def _skips_author_family(provider: str, authored_by: set[str]) -> bool:
@@ -5342,12 +5662,21 @@ def cmd_sweep(args) -> int:
         required_family = False
         lane_model = None
         n, head, base = p["number"], p["headRefOid"], p["baseRefName"]
-        authored_by = pr_author_families(p)
         git("fetch", "--quiet", "--no-tags", "origin",
             f"+refs/heads/{base}:refs/remotes/origin/{base}",
             f"+refs/pull/{n}/head:refs/review-gate/pr-{n}")
         if git("rev-parse", f"refs/review-gate/pr-{n}").strip() != head:
             continue  # pushed since the listing; next run
+        opening = pr_author_families(p)
+        try:
+            authored_by = opening | commit_author_families(f"origin/{base}", head, repo=repo, body=p.get("body") or "")
+        except SystemExit:
+            paths = changed_paths(f"origin/{base}", head)
+            if paths is None or sensitive_paths(paths, base_policy_paths(f"origin/{base}")):
+                print(f"[sweep] PR #{n}: commit provenance unavailable; skipping sensitive review")
+                continue
+            print(f"[sweep] PR #{n}: commit provenance unavailable; using PR authorship for ordinary review")
+            authored_by = opening
         key = diff_key(f"origin/{base}", head)
         # The same records CI decides with, so the sweep does not re-review a
         # PR whose review carried across a base merge.
@@ -5371,7 +5700,7 @@ def cmd_sweep(args) -> int:
             if sensitive:
                 native = read_native(repo, n, key, head, comments)
                 families = passing_families(comments, key, native.records)
-                if not authored_by:
+                if not opening:
                     print(f"[sweep] PR #{n}: authorship unknown on sensitive path; "
                           "skipping second-family dispatch until PR provenance identifies authors")
                 elif len(independent := independent_families(families, authored_by)) < 2:
@@ -5573,8 +5902,12 @@ def cmd_ci(args) -> int:
     sensitive = (sensitive_paths(changed, globs) if changed is not None
                  else ["(changed paths unreadable)"])
     families = passing_families(comments, key, snapshot.records)
-    authors = pr_author_families({"body": info.get("body") or "",
-                                  "headRefName": (info.get("head") or {}).get("ref") or ""})
+    authors = set()
+    if sensitive and (opening := pr_author_families(info)):
+        try:
+            authors = opening | commit_author_families(f"origin/{base_ref}", head, repo=repo, body=info.get("body") or "")
+        except SystemExit:
+            print(f"::warning::PR #{pr}: commit provenance unavailable; independent review cannot be verified.")
     held = second_family_check(conclusion, desc, sensitive, families, authors)
     if held[0] != conclusion:
         held = apply_waiver(

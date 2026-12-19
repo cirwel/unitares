@@ -1,14 +1,10 @@
-# S axis validation protocol (v1, draft)
+# S axis validation protocol (v1)
 
-**Status:** DRAFT, 2026-11-03; amended 2026-11-04, 2026-11-05, and 2026-12-04
-(Step 0 precollection setup). Nothing confirmatory has run, and no v1 response
-data have been collected or inspected. The operator must approve both the
-complete deciding standard in [§7](#7-deciding-standard-operator-slot) and the
-code-derived Step 0 predictions in
-[`eisv-s-prediction-v1.md`](eisv-s-prediction-v1.md) before registration or
-collection. Approval of this draft or its merge alone does not register the
-study. Once both are approved, this file moves to `docs/proposals/registered/`
-with the approvals cited; later changes require a dated amendment.
+**Status:** REGISTERED on 2026-12-05 (America/Denver), before confirmatory collection.
+The operator selected “Approve this standard and collect once” for §7 and the
+[corrected Step 0 predictions](eisv-s-prediction-v1.md). The decision is recorded
+in UNITARES KG `2026-12-06T05:45:33.424753+00:00`. Subsequent changes require a
+dated amendment. Posting an arm verdict requires the separate sign-off in §10.
 
 **Scope:** whether S, as computed, responds to known changes in its inputs with
 the predicted sign, size, timing and recovery. It also covers whether S stays
@@ -259,7 +255,7 @@ never re-derived after collection.
   Step 0 from the provisional `85–99` so `P5`'s `3,600 s` sliding velocity
   window completes decay before scoring), and matched retest windows `37–44` in
   the two `N1` continuations. No window is moved after seeing responses.
-- **Seeds:** proposed **n = 200 per condition per arm**. The v0 unpaired spread
+- **Seeds:** approved **n = 200 per condition per arm**. The v0 unpaired spread
   (SD about 0.045) gives a nominal paired-window SE of 0.045/√200 ≈ 0.0032,
   below δ/3 for δ = 0.01. The corresponding 90% interval has a half-width of
   about 0.0053 at a mean of zero. That calculation alone does not establish
@@ -270,29 +266,15 @@ never re-derived after collection.
 
 ## 7. Deciding standard (operator slot)
 
-> **Operator gate:** This deciding standard (`δ` and seed count `n`) and
-> [`eisv-s-prediction-v1.md`](eisv-s-prediction-v1.md) are **DRAFT** proposals
-> pending explicit operator approval. Neither merge nor implementation review
-> registers this protocol or authorizes confirmatory runs (`seed < 10,000`).
+Approved δ: 0.010
 
-These are proposed values (**not yet approved or registered**). The operator
-approves or edits both `δ` and seed count `n` (together with
-[`eisv-s-prediction-v1.md`](eisv-s-prediction-v1.md)) before registration or
-collection, and the approved values are fixed from then on (recorded at
-registration on standalone lines `Approved δ: <float>` and `Approved n: <int>`
-alongside `**Status:** REGISTERED`). Do not fill or treat this slot as ratified
-until the operator records explicit approval.
+Approved n: 200
 
-**δ, the equivalence margin, absolute in S units.** Proposed **0.01** as an
-*engineering resolution target*, pending operator choice. It is one-quarter of
-the smallest deployed response estimated in exploratory v0 (+0.040 at the 0.10
-overclaim), but about 42% of v0's regime-held estimate for that dose (+0.024).
-Those eight-seed estimates do not establish a smallest meaningful S difference,
-and no effect of ΔS = 0.01 on an agent or operator decision has been shown. The
-operator must either supply a consequence-based margin for a stated use case,
-or explicitly approve 0.01 as a narrower instrument-resolution target. The
-same selected margin applies to both arms. An engineering margin alone does
-not validate an operational decision threshold.
+The approved margin is the engineering resolution target in absolute S units.
+Both arms use it. It is one-quarter of the smallest deployed response estimated
+in exploratory v0 (+0.040 at the 0.10 overclaim), and about 42% of the
+regime-held estimate (+0.024). The eight-seed v0 study did not establish a
+consequence-based threshold for an operational decision.
 
 An arm is **FAITHFUL UNDER THESE SYNTHETIC INTERVENTIONS** only if every
 applicable criterion below is met, the procedure passes its mutant checks, and
@@ -542,5 +524,5 @@ to `0.45 / 0.35 / 0.20` (`−0.25 / −0.35 / −0.50` drops below `c_0 = 0.7000
 the mildest dose clears `δ = 0.01` in `onset 30–34`, selected the isolated
 `tool_call_velocity` harness hook for `P5`/`N4` (reconciling §11's `fixed calls
 per minute`), and updated §7's Arm (a) forecast rationale under §6 CRN to
-Criterion 5 Bland–Altman reliability. This protocol remains `DRAFT` pending
+Criterion 5 Bland–Altman reliability. At that time the protocol remained in draft pending
 operator approval of §7 and [`eisv-s-prediction-v1.md`](eisv-s-prediction-v1.md).
