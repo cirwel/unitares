@@ -1,5 +1,6 @@
 """Exercise source release refusal paths without signing or publishing anything."""
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -42,6 +43,12 @@ esac
 ''')
     git.chmod(0o755)
     gh.chmod(0o755)
+    if shutil.which('sha256sum') is None:
+        # The workflow runs on ubuntu, which ships GNU sha256sum; macOS has
+        # only shasum. Same output format, so the step runs as written here.
+        sha = bin_dir / 'sha256sum'
+        sha.write_text('#!/bin/bash\nexec shasum -a 256 "$@"\n')
+        sha.chmod(0o755)
     return {**os.environ, 'PATH': f'{bin_dir}:{os.environ["PATH"]}',
             'TAG': 'v3.7.0', 'GITHUB_REF': 'refs/tags/v3.7.0',
             'GITHUB_SHA': COMMIT, 'EXPECTED_COMMIT': COMMIT,
