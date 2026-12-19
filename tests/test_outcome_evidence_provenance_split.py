@@ -220,6 +220,56 @@ async def test_server_set_and_clamped_rows_land_in_their_own_buckets():
 
 
 @pytest.mark.asyncio
+async def test_verification_source_is_read_from_the_column_not_caller_detail():
+    """The split must say which producer a row came from. The column is
+    provenance; a verification_source key inside detail is caller text."""
+    rows = [
+        {**_row("ext", {"corroboration_grade": "externally_verified"}),
+         "verification_source": "external_signal"},
+        {**_row("tool", {"corroboration_grade": "tool_observed", "phase5_emitter": True}),
+         "verification_source": "agent_reported_tool_result"},
+        {**_row("spoof", {
+            "corroboration_grade": "tool_observed",
+            "phase5_emitter": True,
+            "verification_source": "external_signal",
+        }), "verification_source": "agent_reported_tool_result"},
+        _row("old", {"corroboration_grade": "claim_only"}),
+    ]
+
+    snapshot = await collect(_FakePool(rows), None)
+
+    assert snapshot["verification_source_census"] == {
+        "<not recorded>": 1,
+        "agent_reported_tool_result": 2,
+        "external_signal": 1,
+    }
+    assert snapshot["tool_observed_verification_source_census"] == {
+        "agent_reported_tool_result": 2,
+    }
+    assert "recorded verification_source" in render(snapshot)
+
+
+@pytest.mark.asyncio
+async def test_main_runs_against_a_synchronous_get_db(monkeypatch, capsys):
+    """get_db() returns the backend; it is not a coroutine. main() awaited it,
+    so every live run exited 1 with a TypeError before reading a row."""
+    import scripts.diagnostics.outcome_evidence_provenance_split as split
+
+    closed = []
+
+    async def _close():
+        closed.append(True)
+
+    monkeypatch.setattr(split, "get_db", lambda: _FakePool([]))
+    monkeypatch.setattr(split, "close_db", _close)
+    monkeypatch.setattr(split.sys, "argv", ["split", "--json"])
+
+    assert await split.main() == 0
+    assert '"rows_total": 0' in capsys.readouterr().out
+    assert closed == [True]
+
+
+@pytest.mark.asyncio
 async def test_report_states_what_the_numbers_do_not_establish():
     """The caveat is part of the output, not of the commit message. A number
     that travels without it is the thing the measurement rule forbids."""

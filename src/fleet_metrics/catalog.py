@@ -125,7 +125,7 @@ register(Metric(
 ))
 register(Metric(
     name="governance.risk.mean.7d",
-    description="Fleet-mean risk_score over the last 7 days (non-synthetic check-ins). Counterpart to coherence.",
+    description="Mean decision risk over the last 7 days. Excludes synthetic rows, missing scores and insufficient-reading placeholders. Null when no scores remain.",
     unit="risk",
 ))
 register(Metric(
