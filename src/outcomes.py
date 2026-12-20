@@ -251,9 +251,16 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
     # monitor snapshot, which is read only when the monitor loads. Load it
     # before anything below reads the monitor, and only when a prediction_id
     # is supplied, so the prediction can bind with the agent's own state.
+    # A server with no assessor (UNITARES_CHECKIN_ASSESSOR=none) creates no
+    # monitor here and attaches no EISV snapshot; a prediction minted by its
+    # check-in lives in the neutral registry, which needs no monitor.
+    from src.checkin_assessor import assessor_enabled
+
+    no_assessor = not assessor_enabled()
     _loaded_monitors = getattr(mcp_server, "monitors", None)
     if (
-        arguments.get("prediction_id")
+        not no_assessor
+        and arguments.get("prediction_id")
         and isinstance(_loaded_monitors, dict)
         and agent_id not in _loaded_monitors
         and hasattr(mcp_server, "get_or_create_monitor")
@@ -283,7 +290,7 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
 
     # Fetch latest EISV snapshot for this agent (ODE state from DB)
     db = get_db()
-    eisv = await db.get_latest_eisv_by_agent_id(agent_id)
+    eisv = None if no_assessor else await db.get_latest_eisv_by_agent_id(agent_id)
 
     eisv_e = eisv["E"] if eisv else None
     eisv_i = eisv["I"] if eisv else None
@@ -295,9 +302,12 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
     eisv_regime = eisv["regime"] if eisv else None
 
     # Embed behavioral EISV (observation-first, per-agent) alongside ODE snapshot
+    # With no assessor, a monitor left in memory (one loaded before the
+    # operator switched the assessor off) is not read: this outcome attaches
+    # no EISV, as the contract says.
     monitor = None
     try:
-        monitors = getattr(mcp_server, "monitors", None)
+        monitors = None if no_assessor else getattr(mcp_server, "monitors", None)
         if isinstance(monitors, dict):
             monitor = monitors.get(agent_id)
         if monitor:
@@ -381,7 +391,9 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
     prediction_source = None
     prediction_record = None
     prediction_binding: str = "no_binding"
-    _monitors = getattr(mcp_server, "monitors", None) or {}
+    # With no assessor the prediction lives in the neutral registry; a
+    # monitor left in memory is not consulted for it or for its TTL.
+    _monitors = {} if no_assessor else (getattr(mcp_server, "monitors", None) or {})
     _monitor_for_ttl = _monitors.get(agent_id) if isinstance(_monitors, dict) else None
     ttl_seconds = float(getattr(_monitor_for_ttl, "_prediction_ttl_seconds", 3600.0))
 
@@ -423,7 +435,9 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
             if prediction_binding == "no_binding":
                 prediction_binding = "argument_fallback"
 
-    if _confidence is None:
+    # Step 3 reads the monitor's last seen confidence, which a server with no
+    # assessor does not keep; it goes straight to the audit trail.
+    if _confidence is None and not no_assessor:
         try:
             _mon = mcp_server.monitors.get(agent_id)
             prev_confidence = getattr(_mon, "_prev_confidence", None) if _mon else None

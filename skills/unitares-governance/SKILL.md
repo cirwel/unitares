@@ -60,8 +60,10 @@ the check-in path.
 The current implementation invokes **EISV** synchronously for newly accepted
 check-ins. It maintains a time-smoothed state estimate that informs guidance
 and policy. Neutral acceptance survives assessment failure, and replaying a
-checkpoint receipt does not evaluate state again. See `governance-lifecycle`
-for acceptance and retry semantics.
+checkpoint receipt does not evaluate state again. An operator can run a server
+without it (`UNITARES_CHECKIN_ASSESSOR=none`, set only by the opt-in core
+profile): check-ins then record the checkpoint and return no estimate, verdict
+or risk. See `governance-lifecycle` for acceptance and retry semantics.
 
 - `E`: weighted complexity, outcome, and actor work-tool error observations
 - `I`: calibration, consistency, and continuity features

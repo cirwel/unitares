@@ -709,8 +709,9 @@ never the host that ran it. The gate identifies the opening author from the PR b
 provenance signatures: each `Model:` line directly followed by its
 `UNITARES agent:` line, outside code fences and quotes. Every signature
 counts, so a PR another family followed up excludes both. Claude running in
-agy is `anthropic`. An unclassified model (`unavailable`, a Hermes or local
-open model) names no family. Only when no signature names one does the sweep
+agy is `anthropic`. Gemma and GPT-OSS signatures identify Google and OpenAI
+authors respectively, even with local inference. An unclassified model such
+as `hermes-4-70b` or `unavailable` names no family. Only when no signature names one does the sweep
 fall back to the branch prefix, and only `codex/`, `claude/` and `gemini/`
 name a family: agy and Hermes run several, so `agy/`, `antigravity/` and
 `hermes/` name none. The sweep also excludes families identified by model
@@ -782,13 +783,23 @@ MCP authorization gate, lease and effect authorization, the strong-model host
 adapter and Antigravity client, the dialectic reviewer's backends, the
 review gate itself, and every file in the governance-sensitivity manifest;
 `_boundary` in the file says what is deliberately left off) needs a passing full review from **two different model families** before
-the `review` check goes green: OpenAI (Codex, native or local), Anthropic
-(Claude) or Google. An Antigravity review counts by the model it ran, which
-its record carries (`agy` can run Gemini, Claude or GPT-OSS models); a review
-recorded with `record` under a name containing `agy` or `antigravity` has no
-model and counts as none, so run Antigravity through `review.sh` instead. A recorded reviewer counts only when its name
-carries its family as a word (`gemini-council`, `gpt-5-reviewer`, `claude-…`);
-an unrecognised name such as `council` counts as none. A passing review is
+the `review` check goes green. The gate excludes every contributing author
+family. Native Codex and the Codex CLI count as OpenAI, Claude as Anthropic
+and Gemini as Google. For Antigravity, the recorded model determines
+the family. Hosted GPT-OSS through Antigravity counts as OpenAI. Gemma
+remains supplemental even through Antigravity.
+
+Run Antigravity through `review.sh` so the record includes its model.
+A manual `record` entry named `agy` or `antigravity` lacks that evidence.
+For other manual reviews, use a name identifying one family, such as
+`gemini-council`, `gpt-5-reviewer` or `claude-reviewer`. An unclassified
+name such as `council` earns no family credit. Manually named GPT-OSS
+reviews and reviews labeled local or Ollama are supplemental. Their
+findings still need a response. Supplemental reviews cannot fill a missing
+family slot, including through a follow-up. Model lineage still excludes authors.
+
+If a second independent family is unavailable, wait for coverage or an
+applicable per-PR operator waiver. A passing review is
 `CLEAN`, or `FINDINGS` with every disposition recorded; a fix-verification
 receipt is not a full review: it preserves only the families of its verified
 full-review sources, never adding the follow-up reviewer's family. Open findings still block as
@@ -867,10 +878,11 @@ choice to `agy`), including Claude models served by `agy` (such as
 Anthropic-family reviews). Antigravity quota and `invalid_model` cooldowns and
 per-diff retry counts are tracked per `agy` model rather than locking out all
 `agy` models when one hits its quota or is retired. If `agy` rejects a pinned
-Google-family model (such as `gemini-4-neon-high`) as unrecognized, `review_gate.py`
-retries once without `--model` (`default`, recorded as `model=default` so family
-provenance stays Google) instead of failing hard; non-Google `agy` models never
-fall back to `default` and instead cool down per model (`invalid_model`). Because
+model as unrecognized, only a model eligible for Google review credit
+(such as `gemini-4-neon-high`) gets one retry without `--model`. The gate
+records that Google review as `model=default`. Rejected supplemental models
+(including Gemma and Ollama entries) and non-Google models go on a
+per-model `invalid_model` cooldown with no fallback to `default`. Because
 cooldowns are per model, a missing family whose own provider is out can still be
 supplied through `agy` when configured in `AGY_FAMILY_MODELS` (`claude-opus-5-5-high`
 for Anthropic, `AGY_DEFAULT_MODEL` for Google; `gpt-oss-120b-medium` was removed
