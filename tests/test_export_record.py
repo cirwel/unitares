@@ -2063,3 +2063,34 @@ def test_an_unlistable_subdirectory_is_reported_not_raised(tmp_path, sub):
     finally:
         folder.chmod(0o700)
     assert any(e["file"] == sub and e["message"].startswith("cannot list the directory") for e in report.errors), report.errors
+
+
+def test_verify_flags_a_content_sidecar_a_no_content_manifest_does_not_list(tmp_path):
+    out, _ = export(tmp_path, scope=er.Scope([AGENT], None, None, content=False))
+    (out / "content.jsonl").write_text("{}\n")
+    assert [(e["file"], e["message"]) for e in er.verify_bundle(out).errors] == [
+        ("content.jsonl", "file is not listed in MANIFEST.json"),
+    ]
+    (out / "content.jsonl").unlink()
+    (out / "content.jsonl").symlink_to(tmp_path / "elsewhere.jsonl")
+    assert ("content.jsonl", "file is not listed in MANIFEST.json") in [
+        (e["file"], e["message"]) for e in er.verify_bundle(out).errors
+    ]
+
+
+def test_no_content_force_export_refuses_an_unowned_content_sidecar(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "content.jsonl").write_text("not from an export\n")
+    before = _tree(out)
+    with pytest.raises(er.ExportError, match="not listed in the previous export's MANIFEST.json"):
+        export(tmp_path, scope=er.Scope([AGENT], None, None, content=False), force=True)
+    assert _tree(out) == before
+
+
+def test_no_content_force_export_replaces_a_previous_content_bundle(tmp_path):
+    export(tmp_path)
+    out, manifest = export(tmp_path, scope=er.Scope([AGENT], None, None, content=False), force=True)
+    assert not (out / "content.jsonl").exists()
+    assert "content.jsonl" not in manifest["files"]
+    assert er.verify_bundle(out).errors == []

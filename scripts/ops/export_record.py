@@ -2103,7 +2103,9 @@ def export_bundle(source: Any, scope: Scope, out: Path, force: bool = False,
     identities = sorted(source.agents(), key=lambda r: r["agent_id"])
     if not identities:
         raise ExportError("no identity matches this scope; nothing to export")
-    planned = [name for name in _BUNDLE_FILES if scope.content or name != "content.jsonl"]
+    # content.jsonl is reserved even with --no-content: one this exporter did
+    # not write, left beside the bundle, would read as part of it.
+    planned = list(_BUNDLE_FILES)
     planned += [_agent_file(i["agent_id"]) for i in identities if _exportable_agent_id(i["agent_id"])]
     prepare_out_dir(out, force, planned)
     files: Dict[str, Dict[str, Any]] = {}
@@ -2892,6 +2894,13 @@ def verify_bundle(directory: Path) -> Report:
                 rel = f"{sub}/{name}"
                 if rel not in files:
                     report.error(rel, "file is not listed in MANIFEST.json")
+    # A bundle file name at the top level that the manifest does not list must
+    # not be on disk: a --no-content bundle has no content.jsonl.
+    for rel in _BUNDLE_FILES:
+        if "/" not in rel and rel != "MANIFEST.json" and rel not in files:
+            path = directory / rel
+            if path.exists() or path.is_symlink():
+                report.error(rel, "file is not listed in MANIFEST.json")
     record_hashes: Dict[str, Optional[str]] = {}
     records_by_id: Dict[str, Tuple[str, Dict[str, Any]]] = {}
     for rel in sorted(k for k in contents if k.startswith("aat/")):
