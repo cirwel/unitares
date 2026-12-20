@@ -55,9 +55,13 @@ jobs:
             echo
             echo '_Filed by `.github/workflows/server-release-sync.yml`._'
           } > "$body_file"
+          # The search is fuzzy: it also returns any open ci-finding issue that
+          # merely mentions this workflow. Only an issue carrying the exact marker
+          # is ours; without this filter the finding lands on (or closes) a
+          # different audit's issue.
           existing=$(gh issue list --label ci-finding --state open \
-            --search 'server-release-sync in:body' \
-            --json number --jq '.[0].number // empty')
+            --search 'server-release-sync in:body' --json number,body \
+            --jq "map(select(.body | contains(\"$marker\"))) | .[0].number // empty")
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --body-file "$body_file"
           else
@@ -70,9 +74,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          marker='<!-- finding-fingerprint: server-release-sync -->'
+          # The search is fuzzy: it also returns any open ci-finding issue that
+          # merely mentions this workflow. Only an issue carrying the exact marker
+          # is ours; without this filter the finding lands on (or closes) a
+          # different audit's issue.
           existing=$(gh issue list --label ci-finding --state open \
-            --search 'server-release-sync in:body' \
-            --json number --jq '.[0].number // empty')
+            --search 'server-release-sync in:body' --json number,body \
+            --jq "map(select(.body | contains(\"$marker\"))) | .[0].number // empty")
           if [ -n "$existing" ]; then
             gh issue close "$existing" --reason completed \
               --comment "The source version, release tags, release page, published version, and GHCR latest now agree."
