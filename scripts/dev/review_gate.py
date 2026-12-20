@@ -1843,9 +1843,9 @@ def agy_model_name(model: str | None = None) -> str:
 #: ran (record_family), so each lane supplies that family's coverage, not
 #: Google's. `gpt-oss-120b-medium` was removed from `agy models` on 2026-11-30
 #: alongside `gemini-4-argon-high`, leaving no OpenAI model in agy's catalog.
-#: A retired non-Google lane model fails and cools down per model
+#: A rejected non-Google or supplemental model cools down per model
 #: (`invalid_model` in `remember_unavailable`) instead of falling back to
-#: `default` (which is Gemini/Google); a retired Google pin retries once
+#: `default` (which is Gemini/Google); an eligible Google pin retries once
 #: without `--model` (`default`).
 AGY_FAMILY_MODELS = {
     "anthropic": "claude-opus-5-5-high",
@@ -2197,6 +2197,8 @@ def _review_credit(reviewer: str, model: str) -> str | None:
         return None
     # Preserve hosted GPT-OSS evidence from agy, which stamps the model.
     agy = bool(tokens & {"antigravity", "agy"})
+    if agy and not marker_model(model):
+        return None
     manual = tokens if agy else tokens | model_tokens
     if "gptoss" in manual or {"gpt", "oss"} <= manual:
         return None
@@ -2205,6 +2207,16 @@ def _review_credit(reviewer: str, model: str) -> str | None:
 
 def record_family(rec: Record) -> str | None:
     return _review_credit(rec.reviewer, rec.model)
+
+
+def _record_matches_reviewer(rec: Record, reviewer: str, family: str | None) -> bool:
+    """A supplemental caller can only join supplemental work by the same reviewer."""
+    return record_family(rec) == family and (family is not None or rec.reviewer == reviewer)
+
+
+def _agy_can_fallback(model: str) -> bool:
+    """Only a hosted Google reviewer already holds the default Gemini slot."""
+    return model.lower() != "default" and _review_credit("antigravity", model) == "google"
 
 
 def model_family(model: str) -> str | None:
@@ -3184,7 +3196,7 @@ def remember_unavailable(reviewer: str, text: str, note: str, *,
     if not failure and reviewer == "antigravity" and note != "exit 0":
         detected = (_agy_invalid_model("", _agy_error_text(text)) is not None
                     if invalid_model is None else invalid_model)
-        if detected and (model_family(agy_model_name()) != "google" or agy_model_name().lower() == "default"):
+        if detected and not _agy_can_fallback(agy_model_name()):
             failure = "invalid_model", ""
     if not failure:
         return False
@@ -3780,8 +3792,7 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
                 stdout_now = last.read_text(errors="replace") if last.exists() else ""
                 stderr_now = log.read_text(errors="replace")
                 if (
-                    agy_chosen.lower() != "default"
-                    and model_family(agy_chosen) == "google"
+                    _agy_can_fallback(agy_chosen)
                     and _agy_invalid_model(stdout_now, stderr_now)
                     and deadline - time.monotonic() >= AGY_RESUME_MIN_SECONDS
                 ):
@@ -4371,7 +4382,7 @@ def cmd_review(args) -> int:
                     lock_target = req_fam_inflight or reviewer
                     open_same_target = (
                         existing.verdict == "FINDINGS" and not existing.disposed
-                        and ((record_family(existing) == req_fam_inflight) if req_fam_inflight else (existing.reviewer == reviewer))
+                        and _record_matches_reviewer(existing, reviewer, req_fam_inflight)
                     )
                     if not open_same_target and any(
                         _lock_matches_reviewer(m, reviewer, lock_target)
@@ -4566,7 +4577,7 @@ def cmd_review(args) -> int:
                                 and (
                                     (joined_run_id and r.review_id == joined_run_id)
                                     or (
-                                        ((record_family(r) == family) if family else (r.reviewer == reviewer))
+                                        _record_matches_reviewer(r, reviewer, family)
                                         and (c.get("id"), c.get("body")) not in pre_join_sigs
                                     )
                                 )
@@ -4578,8 +4589,7 @@ def cmd_review(args) -> int:
                                     return True  # keep prior-commit anchor records for fix_coverage_valid
                                 if joined_run_id and r.review_id == joined_run_id:
                                     return True
-                                same_fam = (record_family(r) == family) if family else (r.reviewer == reviewer)
-                                if not same_fam:
+                                if not _record_matches_reviewer(r, reviewer, family):
                                     return False
                                 if r.verdict == "FINDINGS" and not r.disposed:
                                     return True
@@ -4597,7 +4607,7 @@ def cmd_review(args) -> int:
                             fam_native = [
                                 r for r in snap_recs
                                 if r.key != key or (
-                                    ((record_family(r) == family) if family else (r.reviewer == reviewer))
+                                    _record_matches_reviewer(r, reviewer, family)
                                     and (
                                         (r.verdict == "FINDINGS" and not r.disposed)
                                         or ((r.reviewer, r.head, r.key, r.verdict, r.findings) not in pre_join_native)
@@ -4618,7 +4628,8 @@ def cmd_review(args) -> int:
                                 overall = current_record(repo, pr, key, head, comments)
                                 if (overall and overall.verdict == "FINDINGS" and not overall.disposed
                                         and joined_rec.status()[0] == "success"
-                                        and overall.reviewer != joined_rec.reviewer):
+                                        and (overall.reviewer != joined_rec.reviewer
+                                             or record_family(overall) != record_family(joined_rec))):
                                     print(f"[review] joined {reviewer} review completed; "
                                           f"showing active {overall.reviewer} record on this diff")
                                     _, o_desc = overall.status()
@@ -5692,7 +5703,7 @@ def _already_reported(comments, rec: Record) -> bool:
 
 def failed_runs(comments: list[dict], key: str, reviewer: str | None = None) -> int:
     agy_model = marker_model(agy_model_name()) if reviewer == "antigravity" else ""
-    agy_google = model_family(agy_model) == "google" if agy_model else False
+    agy_google = _review_credit("antigravity", agy_model) == "google" if agy_model else False
     n = 0
     for c in comments:
         if not trusted_review_comment(c):

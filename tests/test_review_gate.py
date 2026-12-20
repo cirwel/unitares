@@ -4928,6 +4928,44 @@ def test_supplemental_agy_reuses_its_result_without_rerolling(repo, monkeypatch,
     assert rg.cmd_review(args) == expected
 
 
+@pytest.mark.parametrize("already_posted", [False, True])
+@pytest.mark.parametrize("verdict", ["CLEAN", "FAILED"])
+def test_supplemental_join_cannot_take_a_hosted_result(repo, monkeypatch, already_posted, verdict):
+    key = "k" * 64
+    monkeypatch.setenv("REVIEW_AGY_MODEL", "gemma4:latest")
+    monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", key, "claude/x"))
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"anthropic"})
+    hosted = [_comment(full_record(key, verdict, 0, False, "antigravity", model="gemini-4-neon-high"))]
+    reads = iter([hosted if already_posted else [], hosted])
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: next(reads, hosted))
+    # The supplemental peer exits without a result before we acquire its lock.
+    monkeypatch.setattr(rg, "active_family_locks", lambda pr: [{"family": None, "reviewer": "antigravity"}])
+    ran = []
+    monkeypatch.setattr(rg, "review_with_fallback", lambda *a: ran.append(rg.agy_model_name()) or 0)
+    args = SimpleNamespace(reviewer="antigravity", budget=30, fresh=False, base="master")
+    assert rg.cmd_review(args) == 0
+    assert ran == ["gemma4:latest"]
+
+
+@pytest.mark.parametrize("selected, other", [
+    ("gemma4:latest", "gemini-4-neon-high"), ("gemini-4-neon-high", "gemma4:latest"),
+])
+def test_joined_agy_clean_keeps_the_other_models_findings_open(repo, monkeypatch, selected, other):
+    key = "k" * 64
+    monkeypatch.setenv("REVIEW_AGY_MODEL", selected)
+    monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", key, "claude/x"))
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"anthropic"})
+    peer = {"reviewer": "antigravity", "family": rg._provider_credit("antigravity")}
+    monkeypatch.setattr(rg, "active_family_locks", lambda pr: [peer])
+    comments = [_comment(full_record(key, "FINDINGS", 1, False, "antigravity", model=other)),
+                _comment(full_record(key, "CLEAN", 0, False, "antigravity", model=selected))]
+    reads = iter([[], comments])
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: next(reads, comments))
+    monkeypatch.setattr(rg, "review_with_fallback", lambda *a: pytest.fail("duplicated a completed run"))
+    args = SimpleNamespace(reviewer="antigravity", budget=30, fresh=False, base="master")
+    assert rg.cmd_review(args) == 1
+
+
 def test_the_notice_offers_agy_running_the_missing_familys_model(monkeypatch, capsys):
     """Codex out (no openai provider left): agy running GPT-OSS still reads as openai."""
     monkeypatch.setitem(rg.AGY_FAMILY_MODELS, "openai", "gpt-oss-120b-medium")
@@ -5316,6 +5354,9 @@ def test_a_malformed_agy_model_is_never_written_into_a_marker(monkeypatch):
     assert rg.marker_model("gemini-3.1-pro-high") == "gemini-3.1-pro-high"
     assert rg.marker_model("x reviewer=codex") == ""
     assert rg.marker_model("a>b") == ""
+    with rg._agy_model("gemini extra"):
+        assert rg._provider_credit("antigravity") is None
+        assert not rg._agy_can_fallback(rg.agy_model_name())
     rec = full_record("k" * 64, "CLEAN", 0, False, "antigravity",
                     model=rg.marker_model("x reviewer=codex"))
     back = rg.parse_record(rg.render_marker(rec))
@@ -7854,14 +7895,15 @@ def test_agy_google_invalid_model_falls_back_to_default_and_records_default(monk
     assert rg.record_family(rec) == "google"
 
 
-def test_agy_non_google_invalid_model_never_falls_back_and_cools_down_only_that_model(monkeypatch, tmp_path):
-    monkeypatch.setenv("REVIEW_AGY_MODEL", "claude-opus-5-5-high")
+@pytest.mark.parametrize("pin", ["claude-opus-5-5-high", "gemma4:latest", "ollama:gemini"])
+def test_agy_non_google_invalid_model_never_falls_back_and_cools_down_only_that_model(monkeypatch, tmp_path, pin):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", pin)
     monkeypatch.setattr(rg, "provider_state_path", lambda r: tmp_path / f"{r}.json")
     invalid_json = json.dumps({
         "conversation_id": "",
         "status": "ERROR",
         "response": "",
-        "error": 'invalid model selection (--model "claude-opus-5-5-high" --effort ""): model claude-opus-5-5-high is not recognized as a known model',
+        "error": f'invalid model selection (--model "{pin}" --effort ""): model {pin} is not recognized as a known model',
     }) + "\n"
     calls = []
 
@@ -7873,7 +7915,7 @@ def test_agy_non_google_invalid_model_never_falls_back_and_cools_down_only_that_
     def popen(cmd, stdout=None, stderr=None, cwd=None, **kw):
         calls.append(cmd)
         stdout.write(invalid_json)
-        stderr.write('error: invalid model selection (--model "claude-opus-5-5-high")\n')
+        stderr.write(f'error: invalid model selection (--model "{pin}")\n')
         return Proc()
 
     monkeypatch.setattr(rg.subprocess, "Popen", popen)
@@ -7958,6 +8000,15 @@ def test_failed_runs_counts_default_fallback_failures_against_google_agy_only(mo
     assert rg.failed_runs(comments, "k", "antigravity") == 1
     with rg._agy_model("claude-opus-5-5-high"):
         assert rg.failed_runs(comments, "k", "antigravity") == 0
+    with rg._agy_model("gemma4:latest"):
+        assert rg.failed_runs(comments, "k", "antigravity") == 0
+
+
+def test_rejected_supplemental_pin_backs_off_even_without_time_for_fallback(monkeypatch):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", "gemma4:latest")
+    rg.remember_unavailable("antigravity", "", "exit 1", invalid_model=True)
+    assert rg.provider_cooldown("antigravity") == "invalid_model"
+    assert rg._agy_default_cooldown() is None
 
 
 def test_agy_fallback_quota_cools_down_default_and_skips_further_default_fallback(tmp_path, monkeypatch):
