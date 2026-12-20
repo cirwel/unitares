@@ -7,6 +7,7 @@ from src.outcome_corroboration import (
     enrich_detail_with_corroboration,
     tool_observation_triggers,
 )
+from src.outcome_corroboration import _mentions
 
 
 def test_agent_reported_task_completed_summary_only_is_claim_only():
@@ -626,3 +627,134 @@ def test_a_deployment_runtime_marker_is_operator_config(monkeypatch, setting,
         "agent_reported_tool_result", ceiling=NO_CEILING,
     )
     assert (result.grade == "substrate_observed") is grade_is_substrate
+
+
+# Source markers match as whole words. A substring test let short markers fire
+# inside ordinary words, so a caller's prose could earn a grade by accident:
+# "gh" in "high", "ci" in "decision", "git" in "digit". Found by the 2026-12-06
+# council's code-review seat (KG 2026-12-06T07:12:32.866535+00:00).
+
+@pytest.mark.parametrize("source", [
+    "high confidence",
+    "decision log",
+    "digit check",
+    "legitimate result",     # "git" must not fire inside "legitimate"
+    "ciência aplicada",      # a non-ASCII letter is part of the word, not a separator
+    "HIGH confidence",       # case does not open a boundary
+])
+def test_a_marker_inside_an_ordinary_word_earns_no_external_grade(source):
+    result = assess_outcome_corroboration(
+        "task_completed",
+        {"source": source, "verified": True, "summary": "done"},
+        "agent_reported_tool_result",
+        ceiling=NO_CEILING,
+    )
+    assert result.grade == "claim_only"
+
+
+@pytest.mark.parametrize("source", [
+    "github_actions",
+    "ci/cd pipeline",
+    "gh-actions",
+    "pytest -q",
+    "local-git",
+    "build_ci_job",          # underscores separate words inside a snake_case label
+    "nightly_gh_runner",
+])
+def test_a_marker_standing_as_its_own_word_still_counts(source):
+    result = assess_outcome_corroboration(
+        "task_completed",
+        {"source": source, "verified": True, "summary": "done"},
+        "agent_reported_tool_result",
+        ceiling=NO_CEILING,
+    )
+    assert result.grade == "externally_verified"
+
+
+@pytest.mark.parametrize("source, fires", [
+    ("toolresult", False),
+    ("tool_resultset", False),          # substring "tool_result" fired here
+    ("tool_result", True),
+    ("recent_tool_results", True),
+    ("post_tool_use hook", True),
+])
+def test_trusted_tool_source_trigger_needs_a_whole_marker(source, fires):
+    triggers = tool_observation_triggers({"source": source})
+    assert ("trusted_tool_source" in triggers) is fires
+
+
+def test_an_operator_substrate_marker_also_matches_as_a_word(monkeypatch):
+    monkeypatch.setenv("UNITARES_TRUSTED_SUBSTRATE_MARKERS", "eisv_rt")
+    inside = assess_outcome_corroboration(
+        "task_completed",
+        {"source": "meisv_rtx", "substrate_verified": True},
+        "agent_reported_tool_result", ceiling=NO_CEILING,
+    )
+    alone = assess_outcome_corroboration(
+        "task_completed",
+        {"source": "eisv_rt", "substrate_verified": True},
+        "agent_reported_tool_result", ceiling=NO_CEILING,
+    )
+    assert inside.grade == "claim_only"
+    assert alone.grade == "substrate_observed"
+
+
+def test_an_operator_marker_with_regex_metacharacters_is_matched_literally(monkeypatch):
+    monkeypatch.setenv("UNITARES_TRUSTED_SUBSTRATE_MARKERS", "rt.v1")
+    dot_as_wildcard = assess_outcome_corroboration(
+        "task_completed",
+        {"source": "rtxv1", "substrate_verified": True},
+        "agent_reported_tool_result", ceiling=NO_CEILING,
+    )
+    literal = assess_outcome_corroboration(
+        "task_completed",
+        {"source": "rt.v1", "substrate_verified": True},
+        "agent_reported_tool_result", ceiling=NO_CEILING,
+    )
+    assert dot_as_wildcard.grade == "claim_only"
+    assert literal.grade == "substrate_observed"
+
+
+@pytest.mark.parametrize("source, verified", [
+    ("digit check", False),
+    ("git check", True),
+])
+def test_verified_fields_follow_whole_word_markers(source, verified):
+    """_verified_fields_from_contexts filters nested contexts by the same
+    markers; a marker inside a word must not leak a verified field."""
+    result = assess_outcome_corroboration(
+        "task_completed",
+        {
+            "commit_sha": "abc123",
+            "evidence": [{"source": source, "verified": True, "commit_sha": "abc123"}],
+        },
+        "agent_reported_tool_result",
+        ceiling=NO_CEILING,
+    )
+    assert ("commit" in result.verified_fields) is verified
+
+
+@pytest.mark.parametrize("source, markers, expected", [
+    ("GIT", ["git"], True),          # case-insensitive
+    ("Xgit", ["git"], False),        # an uppercase letter is not a boundary
+    ("HIgh", ["gh"], False),
+    ("CI", ["ci"], True),
+    ("-", [""], False),              # an empty marker matches nothing
+    ("c\u00edrculo", ["ci"], False),     # precomposed accent
+    ("ci\u0301rculo", ["ci"], False),    # the same word with a combining accent
+    ("ci\u0301", ["ci"], False),         # composes to "c\u00ed" under NFC
+    ("ci\u0332x", ["ci"], False),        # no precomposed form: the mark joins the word
+    ("x\u0332ci", ["ci"], False),        # a mark before the match joins it too
+    ("ci\u0332x ci", ["ci"], True),      # a rejected match does not end the search
+    ("x\u0332foo_bar", ["bar", "foo_bar"], True),  # nor hide an overlapping marker
+    ("ci\u00adrcle", ["ci"], False),     # a soft hyphen is inside the word
+    ("c\u00edrculo", ["ci\u0301rculo"], True),   # a decomposed marker is normalized too
+    ("x\u0332a_a_a", ["a_a"], True),     # a rejected match resumes one character on
+    ("\ufeffci", ["ci"], True),          # a byte-order mark still separates words
+    ("\u200eci\u200f", ["ci"], True),    # so do bidi controls
+    ("ci\u200dx", ["ci"], False),        # a zero-width joiner is inside the word
+    ("\u200bci\u200b", ["ci"], True),    # a zero-width space separates words
+    ("x\u200dci", ["ci"], False),        # a joiner before the match joins it too
+])
+def test_mentions_directly(source, markers, expected):
+    assert _mentions(source, markers) is expected

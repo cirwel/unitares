@@ -47,6 +47,10 @@ WHAT A NUMBER HERE DOES NOT ESTABLISH
   distinguishes it. So the count is an upper bound on training events, and
   exact only as what it literally is — rows meeting the other three.
 
+- **``verification_source`` is read from the column.** Rows whose column is
+  NULL are counted as ``<not recorded>``; migration 039 backfilled the column
+  only where the detail carried the key.
+
 Usage:
     python3 scripts/diagnostics/outcome_evidence_provenance_split.py
     python3 scripts/diagnostics/outcome_evidence_provenance_split.py --since 2026-08-01T00:00:00Z
@@ -145,6 +149,28 @@ def _as_weight(raw: Any) -> float | None:
     return value if math.isfinite(value) else None
 
 
+#: Label for a row whose verification_source column is NULL. Migration 039
+#: backfilled the column from detail only where the key was present, so a
+#: NULL is "not recorded", not a fourth provenance.
+SOURCE_NOT_RECORDED = "<not recorded>"
+
+
+def _source_label(row: Any) -> str:
+    """The row's recorded verification_source column, or the not-recorded label.
+
+    Reads the column only. The caller's own ``detail`` may carry a
+    ``verification_source`` key too; that is caller-authored text and is
+    not provenance.
+    """
+    try:
+        value = row["verification_source"]
+    except (KeyError, IndexError):
+        value = None
+    if value is None or str(value).strip() == "":
+        return SOURCE_NOT_RECORDED
+    return str(value)
+
+
 def _bucket_for(triggers: set[str]) -> str:
     if not triggers:
         return BUCKET_NO_TRIGGER
@@ -175,7 +201,7 @@ async def collect(pool, since: Optional[datetime]) -> dict:
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             f"""
-            SELECT ts, agent_id, outcome_type, detail
+            SELECT ts, agent_id, outcome_type, detail, verification_source
             FROM audit.outcome_events
             {where}
             ORDER BY ts
@@ -190,11 +216,19 @@ async def collect(pool, since: Optional[datetime]) -> dict:
     buckets: dict[str, dict] = {name: _new_bucket_stat() for name in BUCKET_ORDER}
     trigger_census: Counter[str] = Counter()
     exclusion_census: Counter[str] = Counter()
+    # Recorded provenance (the column, not the caller's detail), for every row
+    # and for the 0.65 rows. Grades are a function of it -- the ceiling comes
+    # from verification_source -- so a split by grade alone cannot say which
+    # producer a row came from.
+    source_census: Counter[str] = Counter()
+    tool_observed_source_census: Counter[str] = Counter()
     first_ts = rows[0]["ts"] if rows else None
     last_ts = rows[-1]["ts"] if rows else None
 
     for row in rows:
         detail = _as_detail(row["detail"])
+        source = _source_label(row)
+        source_census[source] += 1
         grade = detail.get("corroboration_grade")
         if not grade:
             ungraded += 1
@@ -203,6 +237,7 @@ async def collect(pool, since: Optional[datetime]) -> dict:
         if grade != TOOL_OBSERVED:
             continue
 
+        tool_observed_source_census[source] += 1
         triggers = tool_observation_triggers(detail)
         trigger_census.update(triggers or {"<none>"})
         stat = buckets[_bucket_for(triggers)]
@@ -266,6 +301,10 @@ async def collect(pool, since: Optional[datetime]) -> dict:
         },
         "trigger_census": dict(sorted(trigger_census.items())),
         "calibration_exclusion_census": dict(sorted(exclusion_census.items())),
+        "verification_source_census": dict(sorted(source_census.items())),
+        "tool_observed_verification_source_census": dict(
+            sorted(tool_observed_source_census.items())
+        ),
         "server_set_triggers": sorted(SERVER_SET_TOOL_TRIGGERS),
     }
 
@@ -325,8 +364,16 @@ def render(snapshot: dict) -> str:
         for reason, count in snapshot["calibration_exclusion_census"].items():
             lines.append(f"  {reason:<26} {count:>6}")
     lines.append("")
+    lines.append("recorded verification_source (column, not caller detail)")
+    lines.append("  source                       all rows   0.65 rows")
+    tool_observed_sources = snapshot["tool_observed_verification_source_census"]
+    for source, count in snapshot["verification_source_census"].items():
+        lines.append(
+            f"  {source:<28} {count:>8} {tool_observed_sources.get(source, 0):>11}"
+        )
+    lines.append("")
     lines.append("This is telemetry. It authorizes no removal: see the module")
-    lines.append("docstring for the four things these numbers do not establish.")
+    lines.append("docstring for what these numbers do not establish.")
     return "\n".join(lines)
 
 
@@ -350,7 +397,11 @@ async def main() -> int:
             return 2
 
     try:
-        pool = await get_db()
+        # get_db() is synchronous: it returns the backend, whose acquire()
+        # opens the pool lazily. Awaiting it raised TypeError on every live
+        # run; the unit tests inject a fake pool into collect() and never
+        # reached this line.
+        pool = get_db()
         snapshot = await collect(pool, since)
     except Exception as exc:  # pragma: no cover - operator-facing path
         print(f"error: could not read audit.outcome_events: {exc}", file=sys.stderr)

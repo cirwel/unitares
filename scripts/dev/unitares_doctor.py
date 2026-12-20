@@ -2707,12 +2707,22 @@ def check_immortal_lease(db_url: str) -> CheckResult:
     genuinely stranded ``resident:/ship_sh_claude/adjudication-evidence`` and
     ``resident:/sentinel_cycle`` leases carry NULL, live steward carried a
     seconds-old timestamp.
+
+    ``remote_heartbeat`` holders are excluded outright: that path has no
+    plane-side renew timer, only a TTL row the client must heartbeat before
+    ``expires_at`` or the Reaper ends it (``reaped_remote_ttl``), so it cannot
+    produce this orphan. Their span grows past 35 minutes only while a live
+    client keeps renewing, and ``agent:/`` presence renews carry no substrate
+    observation, so without the exclusion every long-running agent presence
+    lease warned (2026-12-19: Sentinel's ``agent:/f92dcea8-…``, renewed by its
+    client every ~300 s, flagged on every doctor run).
     """
     name, mode = "immortal_lease", "operator"
     row = _psql_row(db_url, (
         "SELECT count(*), coalesce(string_agg(DISTINCT surface_id, ', '), '') "
         "FROM lease_plane.surface_leases "
         "WHERE released_at IS NULL AND expires_at > now() "
+        "AND holder_kind IS DISTINCT FROM 'remote_heartbeat' "
         "AND (expires_at - acquired_at) > interval '35 minutes' "
         "AND (substrate_state_observed_at IS NULL "
         "     OR substrate_state_observed_at < now() - interval '35 minutes')"
