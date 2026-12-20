@@ -7133,6 +7133,20 @@ def test_agy_failed_runs_are_counted_per_model(monkeypatch):
     assert rg.failed_runs(comments, k, "antigravity") == 0
 
 
+def test_fallback_checks_cooldown_of_requested_model_before_launch(monkeypatch):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", "gemini-a")
+    with rg._agy_model("gemini-b"):
+        assert rg.remember_unavailable("antigravity", "Quota reached.", "exit 3")
+    launched = []
+    monkeypatch.setattr(rg, "_review_locked", lambda *args: launched.append(rg.agy_model_name()) or 0)
+    args = SimpleNamespace(budget=30, reviewer="antigravity", agy_model="gemini-b", respect_provider_cooldown=True)
+    assert rg.review_with_fallback(args, 1, "k", "antigravity") == rg.UNREVIEWED
+    assert not launched and rg.agy_model_name() == "gemini-a"
+    args.agy_model = "gemini-c"
+    assert rg.review_with_fallback(args, 1, "k", "antigravity") == 0
+    assert launched == ["gemini-c"] and rg.agy_model_name() == "gemini-a"
+
+
 def test_agy_model_cli_flag_overrides_env_and_records_anthropic_family(repo, monkeypatch):
     monkeypatch.setenv("REVIEW_AGY_MODEL", "gemini-4-argon-high")
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")

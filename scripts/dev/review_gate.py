@@ -5195,12 +5195,12 @@ def capped_review(args, repo: str, pr: int, key: str, head: str, rounds: CodexRo
         return finish_record(repo, pr, key, head, rec, pr_comments(repo, pr))
 
 
-@_with_agy_model
 def _explicit_retry(args, provider: str) -> bool:
     return (getattr(args, "reviewer", None) == provider
             and not getattr(args, "respect_provider_cooldown", False))
 
 
+@_with_agy_model
 def review_with_fallback(args, pr: int, key: str, preferred: str) -> int:
     """One independent provider attempt within the wall-clock budget.
 
