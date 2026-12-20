@@ -1,0 +1,1 @@
+- Review sweeps now resume after provider outages without exhausting retries on the same diff. Checkouts share provider reset times, failed reviews keep CLI diagnostics local, and partial findings still block approval.
