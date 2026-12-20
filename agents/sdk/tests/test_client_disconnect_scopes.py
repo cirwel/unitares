@@ -26,21 +26,29 @@ class _Transport:
     """Stands in for streamable_http_client: one task group, one live child."""
 
     def __init__(self) -> None:
-        self.closed = 0
+        self.closed = 0  # task-group exits that completed in their own task
+        self.exit_errors: list[BaseException] = []
 
     @asynccontextmanager
     async def __call__(self, *args, **kwargs):
         to_client, client_reads = anyio.create_memory_object_stream(16)
         client_writes, from_client = anyio.create_memory_object_stream(16)
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(anyio.sleep_forever)  # like the transport's GET stream
-            try:
-                yield client_reads, client_writes, None
-            finally:
-                tg.cancel_scope.cancel()
-                for stream in (to_client, client_reads, client_writes, from_client):
-                    await stream.aclose()
-                self.closed += 1
+        try:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(anyio.sleep_forever)  # like the transport's GET stream
+                try:
+                    yield client_reads, client_writes, None
+                finally:
+                    tg.cancel_scope.cancel()
+                    for stream in (to_client, client_reads, client_writes, from_client):
+                        await stream.aclose()
+        except BaseException as exc:
+            # A caller's pending cancellation is re-raised at scope exit; any
+            # other error (such as an exit from the wrong task) is a failure.
+            self.exit_errors.append(exc)
+            if not isinstance(exc, asyncio.CancelledError):
+                raise
+        self.closed += 1
 
 
 async def _connect_like_open_session(client: GovernanceClient, transport: _Transport):
@@ -64,11 +72,17 @@ async def test_sequential_clients_in_one_task_are_not_cancelled():
         await asyncio.sleep(0)
         assert asyncio.current_task().cancelling() == 0
     assert transport.closed == 3
+    assert transport.exit_errors == []
 
 
 @pytest.mark.asyncio
 async def test_cancelled_disconnect_still_closes_everything_then_propagates():
-    """An outer timeout during cleanup must not strand a transport task group."""
+    """A cancel during cleanup must not strand the transport's task group.
+
+    The cancellation is delivered to the task that opened both task groups,
+    the way a caller's cycle timeout reaches it, so every exit stays in its
+    owning task.
+    """
     transport = _Transport()
     client = GovernanceClient()
     await _connect_like_open_session(client, transport)
@@ -81,9 +95,13 @@ async def test_cancelled_disconnect_still_closes_everything_then_propagates():
         await asyncio.sleep(10)  # cleanup still running when the timeout fires
 
     session_cm.__aexit__ = slow_session_exit  # type: ignore[method-assign]
-    with pytest.raises(TimeoutError):
-        await asyncio.wait_for(client.disconnect(), 0.05)
+    task = asyncio.current_task()
+    asyncio.get_running_loop().call_later(0.05, task.cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await client.disconnect()
+    task.uncancel()
 
     assert transport.closed == 1
+    assert all(isinstance(e, asyncio.CancelledError) for e in transport.exit_errors)
     assert client._cm_stack == [] and client._session is None
     await asyncio.sleep(0)  # the task stays usable afterwards
