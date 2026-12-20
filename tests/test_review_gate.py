@@ -2376,6 +2376,23 @@ def test_failed_review_keeps_unlabelled_findings_separate_from_diagnostics(repo,
     assert rec.verdict == "FINDINGS" and rec.findings == 2 and rec.scope == "full-required"
     assert "a.py:3 loses" in posted[0] and "b.py:10 updates" in posted[0]
     assert "private details" not in posted[0] and "VERDICT:" not in posted[0]
+    assert ("were withheld" in posted[0]) == (provider == "claude")
+
+
+def test_interrupted_review_warns_when_all_finding_text_looks_like_diagnostics(repo, monkeypatch):
+    answer = ("Error: the retry loop never exits (a.py:10)\n"
+              "Unauthorized: the admin handler skips the check\n"
+              "Quota: the counter never resets\nVERDICT: FINDINGS(3)")
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "run_reviewer", _interrupted_reviewer(answer, "exit 1"))
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(rg.render_body(*a)))
+    assert rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", "claude") == 1
+    rec = rg.parse_record(posted[0])
+    assert rec.verdict == "FINDINGS" and rec.findings == 3 and rec.scope == "full-required"
+    assert posted[0].count("were withheld") == 1 and ".review-cache" in posted[0]
+    assert all(line not in posted[0] for line in answer.splitlines())
+    assert (rg.review_out_dir("k", "claude") / "last-message.txt").read_text() == answer
 
 
 @pytest.mark.parametrize("status,prefix", [("ERROR", ""), ("RESOURCE_EXHAUSTED", ""),

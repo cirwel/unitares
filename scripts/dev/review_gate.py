@@ -2809,9 +2809,15 @@ def _partial_details(answer: str) -> str:
     parsed = parse_verdict(response)
     body = (response.rstrip().splitlines()[:-1] if parsed and parsed[0] == "FINDINGS"
             else FINDING_TITLE_RE.findall(response))
-    return "\n".join(line for line in body if not (
+    visible = [line for line in body if not (
         re.match(r"^\s*(?:(?:API )?ERROR:|AGY_ERROR:|\[review_gate\])", line, re.I)
-        or _classify_diagnostic(line.strip())))
+        or _classify_diagnostic(line.strip()))]
+    if len(visible) != len(body):
+        # A finding can start with "Error:" too. Flag the omission before
+        # any long answer can be truncated in the public comment.
+        visible.insert(0, "Lines resembling provider diagnostics were withheld. "
+                          "Check the review host's private `.review-cache` for the original answer.\n")
+    return "\n".join(visible)
 
 
 def parse_verdict(text: str) -> tuple[str, int] | None:

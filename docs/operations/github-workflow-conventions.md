@@ -766,8 +766,9 @@ provider-unavailable message. Startup errors, retired models and malformed
 reviews still count toward the three-attempt limit. Incomplete findings remain
 open and require a full review. The PR includes finding text from an
 interrupted answer with a declared count, or explicit finding titles when
-the answer lacks a verdict. The review host keeps raw diagnostics in private
-files under `.review-cache`.
+the answer lacks a verdict. If a finding line resembles a provider diagnostic,
+the comment flags the omission. Check the review host's private `.review-cache`
+for the original answer and raw diagnostics.
 
 <a id="second-family-review"></a>
 **Second-family review for security-sensitive paths.** A diff that touches a
