@@ -497,8 +497,9 @@ defmodule UnitaresLeasePlane.DialecticLivenessTest do
     end
 
     test "returns :gone on a stale/already-exited pid (:noproc) and unknown session" do
-      pid = spawn(fn -> :ok end)
-      ref = Process.monitor(pid)
+      # spawn_monitor is atomic: a separate spawn + Process.monitor lets the
+      # process exit first, and the DOWN then carries :noproc, not :normal.
+      {pid, ref} = spawn_monitor(fn -> :ok end)
       assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 1_000
 
       assert :gone == DialecticLiveness.snapshot_pid(pid)
