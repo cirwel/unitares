@@ -455,6 +455,14 @@ async def main():
     if _published_refusal:
         print(f"[FastMCP] ERROR: {_published_refusal}", file=sys.stderr, flush=True)
         raise SystemExit(1)
+    # UNITARES_CHECKIN_ASSESSOR: an unknown value, or `none` under the enforce
+    # posture, is refused here rather than on the first check-in.
+    from src.checkin_assessor import assessor_startup_refusal
+
+    _assessor_refusal = assessor_startup_refusal()
+    if _assessor_refusal:
+        print(f"[FastMCP] ERROR: {_assessor_refusal}", file=sys.stderr, flush=True)
+        raise SystemExit(1)
 
     from src.services.mcp_server_bootstrap import (
         ServerStartupError,
