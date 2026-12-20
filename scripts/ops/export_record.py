@@ -2725,6 +2725,7 @@ def cross_check_otlp(entries: List[Tuple[str, int, str, Dict[str, Any], str]],
     record and ended review its log record, and every chain its root span.
     """
     seen: Dict[str, set] = {"tool_span": set(), "log": set(), "root": set()}
+    untraced: set = set()
     for rel, line, kind, item, trace_id in entries:
         attrs = _attr_values(item.get("attributes"))
         rid = attrs.get("org.cirwel.unitares.aat.record_id")
@@ -2734,7 +2735,11 @@ def cross_check_otlp(entries: List[Tuple[str, int, str, Dict[str, Any], str]],
             continue
         chain_rel, record = records[rid]
         expected_trace = traces.get(chain_rel)
-        if expected_trace and trace_id.lower() != expected_trace.lower():
+        if expected_trace is None:
+            if chain_rel not in untraced:
+                untraced.add(chain_rel)
+                report.error(rel, f"{where}: MANIFEST.json gives no trace id for {chain_rel}, so its traceId cannot be checked", line)
+        elif trace_id.lower() != expected_trace.lower():
             report.error(rel, f"{where}: traceId is not the trace MANIFEST.json gives for {chain_rel}", line)
         detail = record.get("action_detail") if isinstance(record.get("action_detail"), dict) else {}
         if kind == "span":
@@ -2744,7 +2749,11 @@ def cross_check_otlp(entries: List[Tuple[str, int, str, Dict[str, Any], str]],
                     report.error(rel, f"{where}: a root span must name its chain's genesis record", line)
                 continue
             seen["tool_span"].add(rid)
-            if attrs.get("gen_ai.tool.name") != detail.get("tool_name"):
+            source = detail.get("unitares_source") if isinstance(detail.get("unitares_source"), dict) else {}
+            if source.get("table") != "audit.tool_usage":
+                report.error(rel, f"{where}: a span that is not a root span must name a tool-usage record", line)
+            tool_name = attrs.get("gen_ai.tool.name")
+            if not isinstance(tool_name, str) or tool_name != detail.get("tool_name"):
                 report.error(rel, f"{where}: gen_ai.tool.name differs from the record's tool_name", line)
             status = item.get("status") if isinstance(item.get("status"), dict) else {}
             if (status.get("code") == 2) != (record.get("outcome") == "failure"):
@@ -2764,7 +2773,8 @@ def cross_check_otlp(entries: List[Tuple[str, int, str, Dict[str, Any], str]],
                 report.error(rel, f"{where}: evaluation label differs from the record's outcome_type", line)
             if attrs.get("org.cirwel.unitares.verification_source") != (work.get("verification_source") or "unrecorded"):
                 report.error(rel, f"{where}: verification_source differs from the record's", line)
-            if attrs.get("org.cirwel.unitares.outcome.is_bad") != bool(work.get("is_bad")):
+            is_bad = attrs.get("org.cirwel.unitares.outcome.is_bad")
+            if not isinstance(is_bad, bool) or is_bad != bool(work.get("is_bad")):
                 report.error(rel, f"{where}: is_bad differs from the record's", line)
             if not _score_matches(attrs, work.get("score")):
                 report.error(rel, f"{where}: evaluation score.value differs from the record's score", line)
@@ -2804,12 +2814,22 @@ def cross_check_otlp(entries: List[Tuple[str, int, str, Dict[str, Any], str]],
     return {"items_checked": len(entries), "missing": sum(missing.values())}
 
 
+def _json_int(value: Any) -> bool:
+    """A JSON integer: Python's bool is an int subclass, and False == 0, True == 1."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _split_lines(data: bytes, rel: str, report: Report) -> List[bytes]:
     if data and not data.endswith(b"\n"):
         report.error(rel, "file does not end with a newline")
     if data.startswith(b"\xef\xbb\xbf"):
         report.error(rel, "file starts with a byte order mark")
-    return [line for line in data.split(b"\n") if line]
+    # Only the final newline ends the last line; any other empty line stays,
+    # so it is reported as not JSON and later indices match the file's lines.
+    lines = data.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()
+    return lines
 
 
 def verify_bundle(directory: Path) -> Report:
@@ -2856,9 +2876,9 @@ def verify_bundle(directory: Path) -> Report:
         contents[rel] = data
         if sha256_hex(data) != expect.get("sha256"):
             report.error(rel, "sha256 does not match MANIFEST.json")
-        if len(data) != expect.get("bytes"):
+        if not _json_int(expect.get("bytes")) or len(data) != expect.get("bytes"):
             report.error(rel, "byte count does not match MANIFEST.json")
-        if data.count(b"\n") != expect.get("lines"):
+        if not _json_int(expect.get("lines")) or data.count(b"\n") != expect.get("lines"):
             report.error(rel, "line count does not match MANIFEST.json")
     for sub in ("aat", "otel"):
         folder = directory / sub
@@ -2895,14 +2915,26 @@ def verify_bundle(directory: Path) -> Report:
         report.error("MANIFEST.json", "agents is not a list")
         agents = []
     traces: Dict[str, str] = {}
+    listed: set = set()
     for entry in agents:
         if not isinstance(entry, dict) or not isinstance(entry.get("file"), str):
             report.error("MANIFEST.json", "agents entry without a file")
             continue
-        if entry["file"] not in contents:
-            report.error(entry["file"][:120], "agent chain listed in MANIFEST.json is missing")
-        if isinstance(entry.get("trace_id"), str):
-            traces[entry["file"]] = entry["trace_id"]
+        chain_file = entry["file"]
+        if chain_file in listed:
+            report.error("MANIFEST.json", f"agents lists {chain_file[:120]!r} more than once")
+            continue
+        listed.add(chain_file)
+        if chain_file not in contents:
+            report.error(chain_file[:120], "agent chain listed in MANIFEST.json is missing")
+        trace_id = entry.get("trace_id")
+        if isinstance(trace_id, str) and _HEX32.fullmatch(trace_id) and int(trace_id, 16):
+            traces[chain_file] = trace_id
+        else:
+            report.error("MANIFEST.json", f"agents entry for {chain_file[:120]!r} has no trace_id of 32 hex digits, not all zero")
+    for rel in sorted(k for k in contents if k.startswith("aat/")):
+        if rel not in listed:
+            report.error(rel, "chain file has no agents entry in MANIFEST.json")
     # With content written, every record that carries unitares_content_sha256
     # has exactly one content.jsonl entry; --no-content writes no sidecar.
     scope = manifest.get("scope")
@@ -2955,6 +2987,24 @@ def verify_bundle(directory: Path) -> Report:
     return report
 
 
+def _printable(text: str) -> str:
+    """Text the output stream can encode.
+
+    Untrusted bundle strings reach the report, and strict JSON decodes a lone
+    surrogate escape such as \\ud800 to a str no encoding accepts. Escape
+    whatever the stream cannot encode instead of raising.
+    """
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        return text.encode(encoding, "backslashreplace").decode(encoding)
+    except LookupError:
+        return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _print(text: str) -> None:
+    print(_printable(text))
+
+
 def print_report(report: Report, directory: Path, as_json: bool) -> None:
     if as_json:
         print(json.dumps({
@@ -2962,12 +3012,12 @@ def print_report(report: Report, directory: Path, as_json: bool) -> None:
             "integrity_statement": INTEGRITY_STATEMENT,
         }, indent=2, sort_keys=True))
         return
-    print(f"Verifying {directory}")
+    _print(f"Verifying {directory}")
     for rel, summary in sorted(report.checked.items()):
         bits = ", ".join(f"{k}={v}" for k, v in sorted(summary.items()) if k != "tail")
-        print(f"  {rel}: {bits}")
+        _print(f"  {rel}: {bits}")
         if summary.get("tail"):
-            print(f"    tail: {summary['tail']}")
+            _print(f"    tail: {summary['tail']}")
     def where(item: Dict[str, Any]) -> str:
         if item["record_index"] is None:
             return ""
@@ -2975,21 +3025,21 @@ def print_report(report: Report, directory: Path, as_json: bool) -> None:
         return f" {unit} {item['record_index']}"
 
     for item in report.warnings:
-        print(f"  warning: {item['file']}{where(item)}: {item['message']}")
+        _print(f"  warning: {item['file']}{where(item)}: {item['message']}")
     for item in report.errors:
         rid = f" ({item['record_id']})" if item.get("record_id") else ""
-        print(f"  ERROR: {item['file']}{where(item)}{rid}: {item['message']}")
+        _print(f"  ERROR: {item['file']}{where(item)}{rid}: {item['message']}")
     if report.errors:
-        print(f"FAILED: {len(report.errors)} error(s).")
+        _print(f"FAILED: {len(report.errors)} error(s).")
     else:
-        print(
+        _print(
             "OK: the files match MANIFEST.json, every chain is internally consistent, "
             "and the OTLP files agree with the chains."
         )
         manifest = report.checked.get("MANIFEST.json", {}).get("sha256")
         if manifest:
-            print(f"MANIFEST.json sha256: {manifest} (compare it with the value kept at export time)")
-        print(INTEGRITY_STATEMENT)
+            _print(f"MANIFEST.json sha256: {manifest} (compare it with the value kept at export time)")
+        _print(INTEGRITY_STATEMENT)
 
 
 # --- CLI -------------------------------------------------------------------------

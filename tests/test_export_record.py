@@ -1901,3 +1901,136 @@ def test_timestamps_need_ascii_digits(text):
 
 def test_semver_needs_ascii_digits():
     assert er.SEMVER_RE.match("1.0.0") and not er.SEMVER_RE.match("١.0.0")
+
+
+# --- review findings on 68a98419 (antigravity, 2026-12-11) ---------------------------
+
+
+def _edit_otlp(out, rel, edit):
+    """Apply ``edit`` to every span (traces) or log record (logs), then reseal."""
+    top, scope_key, item_key = (
+        ("resourceSpans", "scopeSpans", "spans") if rel.endswith("traces.jsonl")
+        else ("resourceLogs", "scopeLogs", "logRecords")
+    )
+    path = out / rel
+    lines = []
+    for line in path.read_text().splitlines():
+        body = json.loads(line)
+        for resource in body[top]:
+            for scope in resource[scope_key]:
+                for item in scope[item_key]:
+                    edit(item)
+        lines.append(json.dumps(body))
+    path.write_text("\n".join(lines) + "\n")
+    reseal_manifest(out)
+
+
+def _set_attr(item, key, value):
+    item["attributes"] = [a for a in item["attributes"] if a["key"] != key]
+    if value is not None:
+        item["attributes"].append({"key": key, "value": value})
+
+
+def test_text_verify_reports_lone_surrogates_instead_of_raising(tmp_path, capsys):
+    out, _ = export(tmp_path)
+    path = out / "content.jsonl"
+    path.write_bytes(path.read_bytes() + b'{"record_id": "\\ud800", "content": {}}\n')
+    manifest = json.loads((out / "MANIFEST.json").read_text())
+    manifest["agents"].append({"file": "\ud800", "trace_id": "1" * 32})
+    (out / "MANIFEST.json").write_text(json.dumps(manifest))
+    reseal_manifest(out)
+    assert er.main(["verify", str(out)]) == 1
+    printed = capsys.readouterr().out
+    assert "\\ud800" in printed and "FAILED" in printed
+
+
+@pytest.mark.parametrize("edit,message", [
+    (lambda agents: agents.clear(), "chain file has no agents entry in MANIFEST.json"),
+    (lambda agents: agents[0].pop("trace_id"), "has no trace_id of 32 hex digits"),
+    (lambda agents: agents[0].update(trace_id=""), "has no trace_id of 32 hex digits"),
+    (lambda agents: agents[0].update(trace_id=None), "has no trace_id of 32 hex digits"),
+    (lambda agents: agents[0].update(trace_id="0" * 32), "has no trace_id of 32 hex digits"),
+    (lambda agents: agents.append(dict(agents[0])), "more than once"),
+])
+def test_a_manifest_without_a_usable_trace_id_fails_verify(tmp_path, edit, message):
+    out, _ = export(tmp_path)
+    manifest = json.loads((out / "MANIFEST.json").read_text())
+    edit(manifest["agents"])
+    (out / "MANIFEST.json").write_text(json.dumps(manifest))
+    messages = [e["message"] for e in er.verify_bundle(out).errors]
+    assert any(message in m for m in messages), messages
+
+
+def test_a_missing_trace_id_is_reported_by_the_cross_check_too(tmp_path):
+    out, _ = export(tmp_path)
+    manifest = json.loads((out / "MANIFEST.json").read_text())
+    manifest["agents"][0].pop("trace_id")
+    (out / "MANIFEST.json").write_text(json.dumps(manifest))
+    messages = [e["message"] for e in er.verify_bundle(out).errors]
+    assert sum("gives no trace id" in m for m in messages) == 1, messages
+
+
+def test_a_non_root_span_must_name_a_tool_usage_record(tmp_path):
+    out, _ = export(tmp_path)
+    close_id = chain_records(out)[-1]["record_id"]
+
+    def retarget(span):
+        if span["kind"] == 1:
+            return
+        _set_attr(span, "org.cirwel.unitares.aat.record_id", {"stringValue": close_id})
+        _set_attr(span, "gen_ai.tool.name", None)
+        span.pop("status", None)
+
+    _edit_otlp(out, "otel/traces.jsonl", retarget)
+    messages = [e["message"] for e in er.verify_bundle(out).errors]
+    assert any("must name a tool-usage record" in m for m in messages), messages
+
+
+def test_a_tool_span_without_a_tool_name_fails(tmp_path):
+    out, _ = export(tmp_path)
+    _edit_otlp(out, "otel/traces.jsonl",
+               lambda span: span["kind"] != 1 and _set_attr(span, "gen_ai.tool.name", None))
+    messages = [e["message"] for e in er.verify_bundle(out).errors]
+    assert any("gen_ai.tool.name differs" in m for m in messages), messages
+
+
+@pytest.mark.parametrize("field", ["bytes", "lines"])
+def test_manifest_counts_must_be_integers_not_booleans_or_floats(tmp_path, field):
+    out, _ = export(tmp_path)
+    manifest = json.loads((out / "MANIFEST.json").read_text())
+    for rel, entry in manifest["files"].items():
+        value = entry[field]
+        entry[field] = bool(value) if value in (0, 1) else float(value)
+    (out / "MANIFEST.json").write_text(json.dumps(manifest))
+    noun = "byte" if field == "bytes" else "line"
+    failing = {e["file"] for e in er.verify_bundle(out).errors
+               if e["message"] == f"{noun} count does not match MANIFEST.json"}
+    assert failing == set(manifest["files"]), failing
+
+
+def test_is_bad_must_be_a_boolean_not_a_number(tmp_path):
+    out, _ = export(tmp_path)
+    changed = []
+
+    def as_double(item):
+        for a in item.get("attributes", []):
+            if a["key"] == "org.cirwel.unitares.outcome.is_bad":
+                a["value"] = {"doubleValue": float(a["value"]["boolValue"])}
+                changed.append(a)
+
+    _edit_otlp(out, "otel/logs.jsonl", as_double)
+    assert changed
+    messages = [e["message"] for e in er.verify_bundle(out).errors]
+    assert any("is_bad differs from the record's" in m for m in messages), messages
+
+
+@pytest.mark.parametrize("rel", ["content.jsonl", "otel/logs.jsonl", "otel/traces.jsonl", f"aat/{AGENT}.jsonl"])
+def test_blank_lines_in_jsonl_are_reported(tmp_path, rel):
+    out, _ = export(tmp_path)
+    path = out / rel
+    data = path.read_bytes()
+    first_end = data.index(b"\n") + 1
+    path.write_bytes(data[:first_end] + b"\n" + data[first_end:])
+    reseal_manifest(out)
+    errors = [e for e in er.verify_bundle(out).errors if e["file"] == rel]
+    assert any(e["message"] == "line is not JSON" and e["record_index"] == 1 for e in errors), errors
