@@ -204,10 +204,25 @@ def _grade(detail: Mapping[str, Any]) -> tuple[str, float]:
     return assessment.grade, assessment.evidence_weight
 
 
-def _reports_failure(*details: Mapping[str, Any]) -> bool:
-    """A result failed if any detail sets ``is_bad`` or a nonzero integer
-    ``exit_code`` or ``returncode`` (the grader reads both as a tool
-    observation); ``ToolResultEvidence`` lets an agent omit ``is_bad``."""
+# Where the grader (src/outcome_corroboration.py) finds nested observations.
+_NESTED_EVIDENCE_KEYS = (
+    "provenance_context", "evidence", "evidence_items", "tool_results",
+    "commands", "tests", "command_results",
+)
+
+
+def _nested(value: Any) -> list[Mapping[str, Any]]:
+    if isinstance(value, Mapping):
+        return [value]
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, Mapping)]
+    return []
+
+
+def _reports_failure(*details: Mapping[str, Any], depth: int = 0) -> bool:
+    """A result failed if any detail, or any observation nested where the
+    grader looks, sets ``is_bad`` or a nonzero integer ``exit_code`` or
+    ``returncode``; ``ToolResultEvidence`` lets an agent omit ``is_bad``."""
     for detail in details:
         if detail.get("is_bad"):
             return True
@@ -215,6 +230,10 @@ def _reports_failure(*details: Mapping[str, Any]) -> bool:
             code = detail.get(field)
             if isinstance(code, int) and not isinstance(code, bool) and code != 0:
                 return True
+        if depth < 3:
+            for key in _NESTED_EVIDENCE_KEYS:
+                if _reports_failure(*_nested(detail.get(key)), depth=depth + 1):
+                    return True
     return False
 
 

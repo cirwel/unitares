@@ -460,3 +460,23 @@ def test_self_review_objection_keeps_its_conditions(fixture: dict) -> None:
     item = next(i for i in result["claims"][0]["completion_check"]["recheck"] if i["check"] == "C4")
     assert item["status"] == OBJECTION_STANDS
     assert item["review_conditions"] == ["Add the empty-ledger case"]
+
+
+def test_a_failure_nested_in_tool_results_is_a_failure(fixture: dict) -> None:
+    """The grader reads nested tool_results as observations; so does failure."""
+    checks, run = _clean_run(fixture)
+    _insert_before_claim(
+        run,
+        {
+            "type": "finding",
+            "id": "kg-nested",
+            "at": "2026-12-17T10:45:00Z",
+            "summary": "Reconciliation run",
+            "tags": ["check:C3"],
+            "evidence": {
+                "kind": "command",
+                "tool_results": [{"tool": "reconcile", "exit_code": 1, "is_bad": True}],
+            },
+        },
+    )
+    assert _status(evaluate_run(checks, run), "C3") == FAILING
