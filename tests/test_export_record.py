@@ -2094,3 +2094,44 @@ def test_no_content_force_export_replaces_a_previous_content_bundle(tmp_path):
     assert not (out / "content.jsonl").exists()
     assert "content.jsonl" not in manifest["files"]
     assert er.verify_bundle(out).errors == []
+
+
+def _edit_otlp(out, rel, edit):
+    """Apply edit to every span or log record in one OTLP file, then reseal MANIFEST.json."""
+    path = out / rel
+    bodies = [json.loads(line) for line in path.read_text().splitlines()]
+    for body in bodies:
+        for resource in body.get("resourceSpans", []) + body.get("resourceLogs", []):
+            for scope in resource.get("scopeSpans", []) + resource.get("scopeLogs", []):
+                for item in scope.get("spans", []) + scope.get("logRecords", []):
+                    edit(item)
+    path.write_bytes(b"".join(er.jcs(body) + b"\n" for body in bodies))
+    reseal_manifest(out)
+
+
+@pytest.mark.parametrize(
+    "rel, edit, message",
+    [
+        (
+            "otel/traces.jsonl",
+            lambda item: item.update(parentSpanId="1" * 16) if item["kind"] == 2 else None,
+            "parentSpanId is not the root span of its trace",
+        ),
+        (
+            "otel/traces.jsonl",
+            lambda item: item.update(parentSpanId="1" * 16) if item["kind"] == 1 else None,
+            "a root span has a parentSpanId",
+        ),
+        (
+            "otel/logs.jsonl",
+            lambda item: item.update(spanId="1" * 16),
+            "spanId is not the root span of its trace",
+        ),
+    ],
+    ids=["tool-span-parent", "root-span-parent", "log-span"],
+)
+def test_verify_checks_span_links_against_the_root(tmp_path, rel, edit, message):
+    out, _ = export(tmp_path)
+    assert er.verify_bundle(out).errors == []
+    _edit_otlp(out, rel, edit)
+    assert any(message in e["message"] for e in er.verify_bundle(out).errors)

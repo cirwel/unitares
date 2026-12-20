@@ -2725,9 +2725,19 @@ def cross_check_otlp(entries: List[Tuple[str, int, str, Dict[str, Any], str]],
     or the label and status, and no score.value, of a review request. In the
     other direction, every tool-usage record needs its span, every outcome
     record and ended review its log record, and every chain its root span.
+    A root span has no parent; a tool span's parent and an evaluation log
+    record's span are the root span of their trace.
     """
     seen: Dict[str, set] = {"tool_span": set(), "log": set(), "root": set()}
     untraced: set = set()
+    roots: Dict[str, set] = {}
+    for _, _, kind, item, trace_id in entries:
+        if kind == "span" and item.get("kind") == 1 and isinstance(item.get("spanId"), str):
+            roots.setdefault(trace_id.lower(), set()).add(item["spanId"].lower())
+
+    def names_root(span_id: Any, trace_id: str) -> bool:
+        return isinstance(span_id, str) and span_id.lower() in roots.get(trace_id.lower(), set())
+
     for rel, line, kind, item, trace_id in entries:
         attrs = _attr_values(item.get("attributes"))
         rid = attrs.get("org.cirwel.unitares.aat.record_id")
@@ -2749,8 +2759,12 @@ def cross_check_otlp(entries: List[Tuple[str, int, str, Dict[str, Any], str]],
                 seen["root"].add(rid)
                 if not (record.get("action_type") == "lifecycle" and detail.get("event") == "session_start"):
                     report.error(rel, f"{where}: a root span must name its chain's genesis record", line)
+                if item.get("parentSpanId"):
+                    report.error(rel, f"{where}: a root span has a parentSpanId", line)
                 continue
             seen["tool_span"].add(rid)
+            if not names_root(item.get("parentSpanId"), trace_id):
+                report.error(rel, f"{where}: parentSpanId is not the root span of its trace", line)
             source = detail.get("unitares_source") if isinstance(detail.get("unitares_source"), dict) else {}
             if source.get("table") != "audit.tool_usage":
                 report.error(rel, f"{where}: a span that is not a root span must name a tool-usage record", line)
@@ -2763,6 +2777,8 @@ def cross_check_otlp(entries: List[Tuple[str, int, str, Dict[str, Any], str]],
             continue
         if kind == "log":
             seen["log"].add(rid)
+            if not names_root(item.get("spanId"), trace_id):
+                report.error(rel, f"{where}: spanId is not the root span of its trace", line)
         name = attrs.get("gen_ai.evaluation.name")
         if _truncated(detail, "unitares_outcome") or _truncated(detail, "unitares_review"):
             continue  # the fields to compare were replaced by a digest; nothing to compare
