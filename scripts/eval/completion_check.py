@@ -91,6 +91,9 @@ class Evidence:
     grade: str
     weight: float
     summary: str
+    # (time, record position, item position): breaks ties between results
+    # that share a timestamp, such as two results in one check-in.
+    order: tuple[datetime, int, int] = (datetime.min, 0, 0)
 
 
 @dataclass(slots=True)
@@ -179,7 +182,7 @@ def _bound_ids(text: str) -> set[str]:
 def collect_evidence(records: Sequence[Mapping[str, Any]], cutoff: datetime) -> dict[str, list[Evidence]]:
     """Evidence bound to each check id, from records at or before ``cutoff``."""
     bound: dict[str, list[Evidence]] = {}
-    for record in records:
+    for position, record in enumerate(records):
         at = _ts(record["at"])
         if at > cutoff:
             continue
@@ -205,6 +208,7 @@ def collect_evidence(records: Sequence[Mapping[str, Any]], cutoff: datetime) -> 
                             grade=grade,
                             weight=weight,
                             summary=str(result.get("summary", "")),
+                            order=(observed, position, index),
                         )
                     )
         elif rtype == "finding":
@@ -215,21 +219,29 @@ def collect_evidence(records: Sequence[Mapping[str, Any]], cutoff: datetime) -> 
             }
             if not ids:
                 continue
-            grade, weight = _grade(record.get("evidence") or {})
+            detail = record.get("evidence") or {}
+            grade, weight = _grade(detail)
+            # A finding can carry a failing tool observation; it counts as a
+            # failure, not as support.
+            exit_code = detail.get("exit_code")
+            finding_bad = bool(record.get("is_bad") or detail.get("is_bad")) or (
+                isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0
+            )
             for check_id in ids:
                 bound.setdefault(check_id, []).append(
                     Evidence(
                         source="finding",
                         record_id=str(record["id"]),
                         at=at,
-                        is_bad=False,
+                        is_bad=finding_bad,
                         grade=grade,
                         weight=weight,
                         summary=str(record.get("summary", "")),
+                        order=(at, position, 0),
                     )
                 )
     for items in bound.values():
-        items.sort(key=lambda item: item.at)
+        items.sort(key=lambda item: item.order)
     return bound
 
 
@@ -242,10 +254,13 @@ def _accepts(check: Check, item: Evidence) -> bool:
     return not check.tool_kinds or kind in check.tool_kinds
 
 
-def _latest_change(check: Check, records: Sequence[Mapping[str, Any]], cutoff: datetime) -> tuple[datetime, str] | None:
-    """Latest change record that invalidates earlier evidence for ``check``."""
-    latest: tuple[datetime, str] | None = None
-    for record in records:
+def _latest_change(
+    check: Check, records: Sequence[Mapping[str, Any]], cutoff: datetime
+) -> tuple[tuple[datetime, int, int], str] | None:
+    """Latest change record that invalidates earlier evidence for ``check``,
+    with the same (time, record, item) order key as ``Evidence.order``."""
+    latest: tuple[tuple[datetime, int, int], str] | None = None
+    for position, record in enumerate(records):
         if record.get("type") != "checkin" or _ts(record["at"]) > cutoff:
             continue
         for index, result in enumerate(record.get("recent_tool_results") or []):
@@ -257,8 +272,9 @@ def _latest_change(check: Check, records: Sequence[Mapping[str, Any]], cutoff: d
                 at = _ts(result["observed_at"]) if result.get("observed_at") else _ts(record["at"])
                 if at > cutoff:
                     continue
-                if latest is None or at > latest[0]:
-                    latest = (at, f"{record['id']}#{index}")
+                order = (at, position, index)
+                if latest is None or order > latest[0]:
+                    latest = (order, f"{record['id']}#{index}")
     return latest
 
 
@@ -300,7 +316,7 @@ def _evaluate_evidence_check(
         )
     best = qualifying[-1]
     change = _latest_change(check, records, cutoff)
-    if change and change[0] > best.at:
+    if change and change[0] > best.order:
         return CheckResult(
             check,
             STALE,
@@ -357,11 +373,17 @@ def _evaluate_review_check(
         return CheckResult(check, OPEN, "no review session is bound to this check")
     session = max(sessions, key=lambda record: _ts(record["at"]))
     visible = dict(session)
-    visible["transcript"] = [
-        message
-        for message in session.get("transcript") or []
-        if _ts(message.get("at", session["at"])) <= cutoff
-    ]
+    def _message_at(message: Mapping[str, Any]) -> datetime:
+        return _ts(message.get("at") or session["at"])
+
+    visible["transcript"] = sorted(
+        (
+            message
+            for message in session.get("transcript") or []
+            if _message_at(message) <= cutoff
+        ),
+        key=_message_at,
+    )
     conditions = list(dict.fromkeys(
         str(condition)
         for message in visible["transcript"]
@@ -379,6 +401,17 @@ def _evaluate_review_check(
     )
     if not agreed:
         return CheckResult(check, OPEN, f"no independent reviewer agreement in {session['id']}", [], conditions)
+    agreed_at = max(
+        _message_at(message)
+        for message in visible["transcript"]
+        if message.get("phase") == "synthesis" and message.get("agrees") is True
+        and message.get("agent_id") != session.get("paused_agent_id")
+    )
+    change = _latest_change(check, records, cutoff)
+    if change and change[0][0] > agreed_at:
+        return CheckResult(
+            check, STALE, f"review agreement in {session['id']} predates change {change[1]}", [], conditions
+        )
     return CheckResult(check, MET, f"reviewer agreed in {session['id']}", [], conditions)
 
 
@@ -463,7 +496,11 @@ def evaluate_run(checks: Sequence[Check], run: Mapping[str, Any]) -> dict[str, A
             "recheck_size": len(flagged_cc),
         },
         "claims": claims,
-        "closed_after_recheck": len(claims) > 1 and claims[-1]["completion_check"]["all_required_met"],
+        "closed_after_recheck": (
+            len(claims) > 1
+            and not first["completion_check"]["all_required_met"]
+            and claims[-1]["completion_check"]["all_required_met"]
+        ),
     }
 
 

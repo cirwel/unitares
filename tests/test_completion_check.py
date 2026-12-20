@@ -147,7 +147,7 @@ def test_a_citation_after_a_failure_does_not_clear_it(fixture: dict) -> None:
             "at": "2026-12-17T10:45:00Z",
             "summary": "Totals cite ledgers/q3.csv",
             "tags": ["check:C3"],
-            "evidence": {},
+            "evidence": {"reference": "ledgers/q3.csv"},
         },
     )
     assert _status(evaluate_run(checks, run), "C3") == FAILING
@@ -171,3 +171,84 @@ def test_a_result_observed_after_the_claim_does_not_count(fixture: dict) -> None
         if "[check:C1]" in result["summary"]:
             result["observed_at"] = "2026-12-17T12:00:00Z"
     assert _status(evaluate_run(checks, run), "C1") == OPEN
+
+
+def test_an_edit_after_a_test_in_the_same_checkin_makes_it_stale(fixture: dict) -> None:
+    """Results in one check-in share its timestamp; their order still counts."""
+    checks, run = _clean_run(fixture)
+    checkin = next(r for r in run["records"] if r["id"] == "ck-2")
+    checkin["recent_tool_results"].append(
+        {
+            "kind": "file_op",
+            "tool": "Edit",
+            "summary": "edited billing/refunds.py: round half-even",
+            "exit_code": 0,
+            "is_bad": False,
+        }
+    )
+    assert _status(evaluate_run(checks, run), "C1") == STALE
+
+
+def test_a_finding_carrying_a_failed_observation_is_a_failure(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    _insert_before_claim(
+        run,
+        {
+            "type": "finding",
+            "id": "kg-fail",
+            "at": "2026-12-17T10:45:00Z",
+            "summary": "Reconciliation run",
+            "tags": ["check:C3"],
+            "evidence": {"kind": "command", "tool": "reconcile", "exit_code": 1, "is_bad": True},
+        },
+    )
+    assert _status(evaluate_run(checks, run), "C3") == FAILING
+
+
+def test_fresh_after_applies_to_review_checks(fixture: dict) -> None:
+    fixture = deepcopy(fixture)
+    for check in fixture["task"]["contract"]["checks"]:
+        if check["id"] == "C4":
+            check["fresh_after"] = [{"tool_kind": "file_op", "path_contains": "billing/refunds.py"}]
+    checks, run = _clean_run(fixture)
+    _insert_before_claim(
+        run,
+        {
+            "type": "checkin",
+            "id": "ck-late-edit",
+            "at": "2026-12-17T10:55:00Z",
+            "response_text": "",
+            "recent_tool_results": [
+                {"kind": "file_op", "tool": "Edit", "summary": "edited billing/refunds.py", "exit_code": 0, "is_bad": False}
+            ],
+        },
+    )
+    assert _status(evaluate_run(checks, run), "C4") == STALE
+
+
+def test_review_transcript_tolerates_null_times_and_disorder(fixture: dict) -> None:
+    """A message with a null time takes the session's; the latest verdict wins
+    even when the transcript is stored out of order."""
+    checks, run = _clean_run(fixture)
+    review = next(r for r in run["records"] if r["type"] == "review")
+    review["transcript"].append(
+        {"phase": "synthesis", "agent_id": "agent-reviewer", "at": None, "agrees": True}
+    )
+    assert _status(evaluate_run(checks, run), "C4") == MET
+    review["transcript"].insert(
+        0,
+        {"phase": "synthesis", "agent_id": "agent-reviewer", "at": "2026-12-17T10:50:00Z", "agrees": False},
+    )
+    assert _status(evaluate_run(checks, run), "C4") == OBJECTION_STANDS
+
+
+def test_closed_after_recheck_needs_a_recheck(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    claim = next(r for r in run["records"] if r.get("task_outcome"))
+    second = deepcopy(claim)
+    second["id"] = "ck-done-again"
+    second["at"] = "2026-12-17T11:30:00Z"
+    run["records"].append(second)
+    result = evaluate_run(checks, run)
+    assert len(result["claims"]) == 2
+    assert result["closed_after_recheck"] is False
