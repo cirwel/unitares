@@ -1199,6 +1199,9 @@ class CodexRounds:
     # Spending evidence only, also used to include unposted local reviews.
     runs: list[tuple[float, str, list[dict], str, str | None]] = field(default_factory=list)
     completed_ids: set[str] = field(default_factory=set)
+    # Eligible full attempts across revisions, including reviews with findings.
+    # Local spending never consumes a missing hosted family's first attempt.
+    attempted_families: set[str] = field(default_factory=set)
 
     def can_join(self, head: str, key: str, family: str | None) -> bool:
         return bool(self.cycles and self.cycles[-1].accepts(head, key, family))
@@ -1324,6 +1327,9 @@ def codex_rounds(comments: list[dict], reviews: list[dict], inline: list[dict],
         replies_only = posted and not findings and not (review.get("body") or "").strip()
         if not replies_only:
             seen(review["commit_id"], review.get("submitted_at", ""), findings)
+    # So far only native Codex artifacts have populated runs. Receipts below
+    # must independently qualify, even if named after a hosted reviewer.
+    attempted_families = {"openai"} if runs else set()
     # Local/external complete runs carry explicit provenance. Receipts and
     # dispositions do not spend rounds; native receipts share the native head
     # identity so the same run is not counted again as a comment.
@@ -1339,13 +1345,15 @@ def codex_rounds(comments: list[dict], reviews: list[dict], inline: list[dict],
             continue
         if rec.review_id:
             completed_ids.add(rec.review_id)
+        if family := record_family(rec):
+            attempted_families.add(family)
         if rec.reviewer == "codex-native":
             seen(rec.head, c.get("created_at", ""), [], rec.original_key or rec.key)
             continue
         identity = f"{rec.reviewer}:{rec.head}:{rec.base}:{rec.review_id or rec.key}"
         findings = findings_from_review_text(c.get("body", ""), rec.verdict, rec.findings or 0)
         runs.setdefault(identity, (timestamp(c.get("created_at", "")), rec.head, findings,
-                                   rec.original_key or rec.key, record_family(rec)))
+                                   rec.original_key or rec.key, _review_lineage(rec.reviewer, rec.model)))
     unknown_history |= bool(completed_without_evidence - runs.keys())
     answered_at = 0.0
     for c in comments:
@@ -1358,7 +1366,7 @@ def codex_rounds(comments: list[dict], reviews: list[dict], inline: list[dict],
     if not runs:
         return CodexRounds(unknown_history=unknown_history, completed_ids=completed_ids)
     counted = count_review_cycles(list(runs.values()), unknown_history, answered_at)
-    return dc_replace(counted, completed_ids=completed_ids)
+    return dc_replace(counted, completed_ids=completed_ids, attempted_families=attempted_families)
 
 
 # A finding's title leads with its label, after list or markup characters
@@ -1526,6 +1534,11 @@ def inflight_budget_rounds(rounds: CodexRounds, pr: int,
         )
         if exclude_family is not None and fam == exclude_family:
             continue
+        # A supplemental run reserves budget even when its hosted sibling
+        # is checking its own slot. Older locks used one family for both.
+        if "budget_family" in meta:
+            lineage = meta["budget_family"]
+            fam = lineage if lineage in _FAMILY_TOKENS else None
         m_head = str(meta.get("head") or "")
         m_key = str(meta.get("key") or "")
         if not m_head:
@@ -1830,9 +1843,9 @@ def agy_model_name(model: str | None = None) -> str:
 #: ran (record_family), so each lane supplies that family's coverage, not
 #: Google's. `gpt-oss-120b-medium` was removed from `agy models` on 2026-11-30
 #: alongside `gemini-4-argon-high`, leaving no OpenAI model in agy's catalog.
-#: A retired non-Google lane model fails and cools down per model
+#: A rejected non-Google or supplemental model cools down per model
 #: (`invalid_model` in `remember_unavailable`) instead of falling back to
-#: `default` (which is Gemini/Google); a retired Google pin retries once
+#: `default` (which is Gemini/Google); an eligible Google pin retries once
 #: without `--model` (`default`).
 AGY_FAMILY_MODELS = {
     "anthropic": "claude-opus-5-5-high",
@@ -2160,23 +2173,50 @@ def changed_paths(base: str, head: str) -> list[str] | None:
 
 
 _FAMILY_TOKENS = {
-    "openai": {"codex", "openai", "gpt", "chatgpt"},
+    "openai": {"codex", "openai", "gpt", "gptoss", "chatgpt"},
     "anthropic": {"claude", "anthropic", "opus", "sonnet", "haiku"},
     # gemma: Google's open model, what a free local verifier runs.
     "google": {"antigravity", "agy", "gemini", "gemma", "google"},
 }
 
 
+def _review_lineage(reviewer: str, model: str) -> str | None:
+    """Model family for cycle spending, including supplemental reviews."""
+    tokens = set(re.split(r"[^a-z]+", (reviewer or "").lower()))
+    return model_family(model) if tokens & {"antigravity", "agy"} else reviewer_family(reviewer)
+
+
+def _review_credit(reviewer: str, model: str) -> str | None:
+    """Family eligible for independent review credit. Keep review status and
+    author lineage (reviewer_family) separate from this decision."""
+    # Manual records have only a reviewer name. Local reviews and bare
+    # open-weight names remain supplemental, including as follow-up sources.
+    tokens = set(re.split(r"[^a-z]+", (reviewer or "").lower()))
+    model_tokens = set(re.split(r"[^a-z]+", (model or "").lower()))
+    if (tokens | model_tokens) & {"ollama", "local", "gemma"}:
+        return None
+    # Preserve hosted GPT-OSS evidence from agy, which stamps the model.
+    agy = bool(tokens & {"antigravity", "agy"})
+    if agy and not marker_model(model):
+        return None
+    manual = tokens if agy else tokens | model_tokens
+    if "gptoss" in manual or {"gpt", "oss"} <= manual:
+        return None
+    return _review_lineage(reviewer, model)
+
+
 def record_family(rec: Record) -> str | None:
-    """A record's model family. An Antigravity record counts by the model it
-    ran (a record without one predates model recording and counts as none);
-    everything else by its reviewer name."""
-    tokens = set(re.split(r"[^a-z]+", (rec.reviewer or "").lower()))
-    if tokens & {"antigravity", "agy"}:
-        # agy runs Gemini, Claude or GPT-OSS models: the model decides, and a
-        # record without it counts as none, whatever else the name says.
-        return model_family(rec.model)
-    return reviewer_family(rec.reviewer)
+    return _review_credit(rec.reviewer, rec.model)
+
+
+def _record_matches_reviewer(rec: Record, reviewer: str, family: str | None) -> bool:
+    """A supplemental caller can only join supplemental work by the same reviewer."""
+    return record_family(rec) == family and (family is not None or rec.reviewer == reviewer)
+
+
+def _agy_can_fallback(model: str) -> bool:
+    """Only a hosted Google reviewer already holds the default Gemini slot."""
+    return model.lower() != "default" and _review_credit("antigravity", model) == "google"
 
 
 def model_family(model: str) -> str | None:
@@ -2186,8 +2226,13 @@ def model_family(model: str) -> str | None:
 
 
 def provider_family(provider: str) -> str | None:
-    """A provider's family as it would run here now (agy by its configured model)."""
+    """Model lineage for author exclusion, including supplemental models."""
     return model_family(agy_model_name()) if provider == "antigravity" else reviewer_family(provider)
+
+
+def _provider_credit(provider: str) -> str | None:
+    """Use the same family for scheduling, joining and the published record."""
+    return _review_credit(provider, agy_model_name() if provider == "antigravity" else "")
 
 
 def reviewer_family(reviewer: str) -> str | None:
@@ -3133,7 +3178,7 @@ def _classify_diagnostic(message: str) -> tuple[str, str] | None:
         return "authentication", message
     if _CLAUDE_EPOCH_LIMIT.fullmatch(message):
         return "quota", message
-    if re.match(r"(?:you've hit your (?:(?:weekly|usage|session|5-hour) )?limit|"
+    if re.match(r"(?:you've hit your (?:(?:weekly|usage|session|5-hour|opus|sonnet|haiku|fable) )?limit|"
                 r"(?:claude (?:ai|opus|sonnet|haiku|fable) )?(?:weekly|usage) limit|(?:individual )?quota|"
                 r"rate[ _]limit(?:ed|_error)?|resource_exhausted|429)"
                 r"(?: (?:reached|exceeded|exhausted)(?: for this model)?)?(?=$|[.:!]| [·•∙]|,? resets? )",
@@ -3151,7 +3196,7 @@ def remember_unavailable(reviewer: str, text: str, note: str, *,
     if not failure and reviewer == "antigravity" and note != "exit 0":
         detected = (_agy_invalid_model("", _agy_error_text(text)) is not None
                     if invalid_model is None else invalid_model)
-        if detected and (model_family(agy_model_name()) != "google" or agy_model_name().lower() == "default"):
+        if detected and not _agy_can_fallback(agy_model_name()):
             failure = "invalid_model", ""
     if not failure:
         return False
@@ -3747,8 +3792,7 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
                 stdout_now = last.read_text(errors="replace") if last.exists() else ""
                 stderr_now = log.read_text(errors="replace")
                 if (
-                    agy_chosen.lower() != "default"
-                    and model_family(agy_chosen) == "google"
+                    _agy_can_fallback(agy_chosen)
                     and _agy_invalid_model(stdout_now, stderr_now)
                     and deadline - time.monotonic() >= AGY_RESUME_MIN_SECONDS
                 ):
@@ -4305,7 +4349,7 @@ def cmd_review(args) -> int:
                 native = native_enabled()
                 had_active_family_lock = bool(
                     reviewer and any(
-                        _lock_matches_reviewer(m, reviewer, provider_family(reviewer) or reviewer)
+                        _lock_matches_reviewer(m, reviewer, _provider_credit(reviewer) or reviewer)
                         for m in active_family_locks(pr)
                     )
                 )
@@ -4334,11 +4378,11 @@ def cmd_review(args) -> int:
                 # (while never hiding open findings on the same target).
                 if (existing and not joined_same_family and getattr(args, "reviewer", None) and reviewer
                         and not getattr(args, "respect_provider_cooldown", False)):
-                    req_fam_inflight = provider_family(reviewer)
+                    req_fam_inflight = _provider_credit(reviewer)
                     lock_target = req_fam_inflight or reviewer
                     open_same_target = (
                         existing.verdict == "FINDINGS" and not existing.disposed
-                        and ((record_family(existing) == req_fam_inflight) if req_fam_inflight else (existing.reviewer == reviewer))
+                        and _record_matches_reviewer(existing, reviewer, req_fam_inflight)
                     )
                     if not open_same_target and any(
                         _lock_matches_reviewer(m, reviewer, lock_target)
@@ -4355,7 +4399,7 @@ def cmd_review(args) -> int:
                 # findings active).
                 if (existing and not joined_same_family and existing.verdict != "FAILED"
                         and getattr(args, "reviewer", None) and reviewer):
-                    req_fam = provider_family(reviewer)
+                    req_fam = _provider_credit(reviewer)
                     req_sens = (sensitive_paths(changed, base_policy_paths(args.base))
                                 if changed is not None else ["(changed paths unreadable)"])
                     req_auth = pr_authors_or_unknown(repo, pr, bool(req_sens))
@@ -4489,7 +4533,8 @@ def cmd_review(args) -> int:
                         print("[review] available choices: " + ", ".join(reviewer_candidates(branch)))
                         return UNREVIEWED
                 else:
-                    family = provider_family(reviewer)
+                    family = _provider_credit(reviewer)
+                    budget_family = provider_family(reviewer)
                     lock_name = family or reviewer
                     candidate_exec = _open_review_lock(f"pr-{pr}-{lock_name}")
                     candidate_exec.__enter__()
@@ -4532,7 +4577,7 @@ def cmd_review(args) -> int:
                                 and (
                                     (joined_run_id and r.review_id == joined_run_id)
                                     or (
-                                        ((record_family(r) == family) if family else (r.reviewer == reviewer))
+                                        _record_matches_reviewer(r, reviewer, family)
                                         and (c.get("id"), c.get("body")) not in pre_join_sigs
                                     )
                                 )
@@ -4544,8 +4589,7 @@ def cmd_review(args) -> int:
                                     return True  # keep prior-commit anchor records for fix_coverage_valid
                                 if joined_run_id and r.review_id == joined_run_id:
                                     return True
-                                same_fam = (record_family(r) == family) if family else (r.reviewer == reviewer)
-                                if not same_fam:
+                                if not _record_matches_reviewer(r, reviewer, family):
                                     return False
                                 if r.verdict == "FINDINGS" and not r.disposed:
                                     return True
@@ -4563,7 +4607,7 @@ def cmd_review(args) -> int:
                             fam_native = [
                                 r for r in snap_recs
                                 if r.key != key or (
-                                    ((record_family(r) == family) if family else (r.reviewer == reviewer))
+                                    _record_matches_reviewer(r, reviewer, family)
                                     and (
                                         (r.verdict == "FINDINGS" and not r.disposed)
                                         or ((r.reviewer, r.head, r.key, r.verdict, r.findings) not in pre_join_native)
@@ -4584,7 +4628,8 @@ def cmd_review(args) -> int:
                                 overall = current_record(repo, pr, key, head, comments)
                                 if (overall and overall.verdict == "FINDINGS" and not overall.disposed
                                         and joined_rec.status()[0] == "success"
-                                        and overall.reviewer != joined_rec.reviewer):
+                                        and (overall.reviewer != joined_rec.reviewer
+                                             or record_family(overall) != record_family(joined_rec))):
                                     print(f"[review] joined {reviewer} review completed; "
                                           f"showing active {overall.reviewer} record on this diff")
                                     _, o_desc = overall.status()
@@ -4714,21 +4759,18 @@ def cmd_review(args) -> int:
                                     and m.get("family") in _FAMILY_TOKENS and m.get("family") != family
                                     and m.get("key") == key and m.get("head") == head
                                 } if sensitive else set()
-                                already_attempted = bool(
-                                    family and any(family in cycle.families for cycle in rounds.cycles)
-                                )
                                 missing_required_family = bool(
                                     sensitive and family and authors and family not in authors
                                     and families and len(independent_families(families | inflight_current, authors)) < 2
                                     and family not in independent
-                                    and not already_attempted
+                                    and family not in rounds.attempted_families
                                     and not waiver_reason_for(comments, key, changed, sensitive, families, args.base, head,
                                                               authors)
                                 )
-                                joining_cycle = rounds.can_join(head, key, family) or missing_required_family
+                                joining_cycle = rounds.can_join(head, key, budget_family) or missing_required_family
                                 if grant_id:
                                     if not cycle_grant(comments, grant_id, head, key, rounds,
-                                                       family, time.time()):
+                                                       budget_family, time.time()):
                                         print("[review] UNREVIEWED: cycle grant is missing, expired, consumed, untrusted, or for different work")
                                         return UNREVIEWED
                                     args.cycle_grant_url = f"https://github.com/{repo}/pull/{pr}#issuecomment-{grant_id}"
@@ -4770,6 +4812,7 @@ def cmd_review(args) -> int:
                                     candidate_exec.write_meta({
                                         "run_id": run_id,
                                         "head": head, "key": key, "family": family,
+                                        "budget_family": budget_family,
                                         "reviewer": reviewer, "scope": scope_kind,
                                         "started_at": time.time(), "pid": os.getpid(),
                                     })
@@ -4887,7 +4930,7 @@ def second_family_candidates(branch: str, families: set[str], comments: list[dic
     exhausted = set(failed) | {p for p in KNOWN_PROVIDERS
                                if failed_runs(comments, key, p) >= SWEEP_MAX_FAILED}
     return [p for p in reviewer_candidates(branch)
-            if provider_family(p) not in families and provider_family(p) is not None
+            if (family := _provider_credit(p)) and family not in families
             and p not in exhausted and not provider_cooldown(p)]
 
 
@@ -4901,7 +4944,7 @@ def agy_family_lanes(branch: str, families: set[str], authors: set[str],
     lanes = []
     for family in eligible_families(authors, families):
         model = AGY_FAMILY_MODELS.get(family)
-        if family in covered or not model or model_family(model) != family:
+        if family in covered or not model or _review_credit("antigravity", model) != family:
             continue
         with _agy_model(model):
             if (not provider_cooldown("antigravity")
@@ -4956,8 +4999,9 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
     # its own post): count its family from what is already known. A fix-verify
     # receipt is targeted rather than full coverage (see passing_families).
     passed_by = passed_by or getattr(args, "completed_by", None)
-    if passed_by and not passed_by.startswith("fix-verify:") and provider_family(passed_by):
-        families.add(provider_family(passed_by))
+    if passed_by and not passed_by.startswith("fix-verify:"):
+        if family := _provider_credit(passed_by):
+            families.add(family)
     if passed_family:
         # A record or disposition this command just posted, credited by its
         # own model-aware family (record_family), not by a provider name.
@@ -4986,7 +5030,7 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
         # A family whose own provider is out can still be read through agy
         # running that family's model.
         lanes = agy_family_lanes(getattr(args, "branch", "") or "", independent, authors,
-                                 comments, key, {provider_family(c) for c in candidates})
+                                 comments, key, {family for c in candidates if (family := _provider_credit(c))})
     finally:
         _AGY_MODEL_OVERRIDE = prev_agy
     excluded = sorted(set(families) & set(authors)) if authors else []
@@ -5632,9 +5676,17 @@ def _outage_record(rec: Record, body: str) -> bool:
     if (len(lines) < 6 or not RECORD_RE.fullmatch(lines[0]) or lines[2] or lines[4]
             or lines[3] != f"Diff key `{(rec.original_key or rec.key)[:12]}` · reviewer `{rec.reviewer}`"):
         return False
-    heading = re.fullmatch(r"### Review record — FAILED \((exit [1-9]\d*)\) · \d+\.\d min", lines[1])
+    heading = re.fullmatch(r"### Review record — FAILED \((exit [1-9]\d*)\)"
+                           r"(?: · follow-up from ([0-9a-f]{10}))? · \d+\.\d min", lines[1])
     if not heading:
         return False
+    # The old writer always printed the source of a targeted review. Require
+    # its matching marker before discounting a failed follow-up.
+    if rec.scope == "fix" or heading[2]:
+        if (rec.scope != "fix" or not re.fullmatch(r"[0-9a-f]{40}", rec.from_head)
+                or not re.fullmatch(r"[0-9a-f]{64}", rec.from_key)
+                or heading[2] != rec.from_head[:10]):
+            return False
     if lines[5] == "Review provider unavailable. No review completed.":
         return True  # diagnostic removed from an earlier failure
     return _provider_failure(rec.reviewer, "\n".join(lines[5:]), heading[1]) is not None
@@ -5651,7 +5703,7 @@ def _already_reported(comments, rec: Record) -> bool:
 
 def failed_runs(comments: list[dict], key: str, reviewer: str | None = None) -> int:
     agy_model = marker_model(agy_model_name()) if reviewer == "antigravity" else ""
-    agy_google = model_family(agy_model) == "google" if agy_model else False
+    agy_google = _review_credit("antigravity", agy_model) == "google" if agy_model else False
     n = 0
     for c in comments:
         if not trusted_review_comment(c):
@@ -5735,9 +5787,9 @@ def signature_author_families(body: str) -> set[str]:
     A signature is a `Model: <id>` line directly followed by its
     `UNITARES agent: <uuid>` line, outside code fences and block quotes, so a
     quoted commit or review cannot name the author. Every signature counts: a
-    PR a second agent followed up carries both, and both families wrote it. An
-    unclassified model (`unavailable`, a Hermes model, a local open model)
-    names no family."""
+    PR a second agent followed up carries both, and both families wrote it.
+    Local Gemma and GPT-OSS signatures still identify their authors' families.
+    An unclassified model such as `unavailable` or `hermes-4-70b` names none."""
     lines = (body or "").splitlines()
     families: set[str] = set()
     fence = ""  # the open fence's run of ` or ~, empty outside a fence

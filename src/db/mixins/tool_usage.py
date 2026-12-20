@@ -322,7 +322,21 @@ class ToolUsageMixin:
 
                 owns_claim = str(claim["claim_token"]) == str(claim_token)
                 if not owns_claim:
-                    return _result("existing", claim)
+                    result = _result("existing", claim)
+                    # A replay reports the first write's calibration answer.
+                    # Its delivery row, if any, was written in that
+                    # transaction, and cleanup removes a delivery only after
+                    # its binding, so the row is here for as long as a
+                    # replay can be. A concurrent replay's binding insert
+                    # waits on the owner's unique key, and under the default
+                    # READ COMMITTED this separate statement then sees the
+                    # owner's committed delivery row.
+                    result["calibration_queued"] = bool(await conn.fetchval(
+                        "SELECT EXISTS (SELECT 1 FROM audit.outcome_calibration_deliveries "
+                        "WHERE outcome_id = $1)",
+                        claim["canonical_outcome_id"],
+                    ))
+                    return result
 
                 await conn.fetchrow(
                     """
@@ -355,10 +369,14 @@ class ToolUsageMixin:
                     verification_source,
                 )
                 from src.calibration_delivery import enqueue_delivery
-                await enqueue_delivery(
+                queued = await enqueue_delivery(
                     conn, claim=claim, agent_id=agent_id, prediction_id=prediction_id,
                 )
-                return _result("created", claim)
+                result = _result("created", claim)
+                # What the outbox actually did in this transaction, so the
+                # reply reports the write rather than re-deriving it.
+                result["calibration_queued"] = bool(queued)
+                return result
 
         async with self.acquire() as conn:
             try:
