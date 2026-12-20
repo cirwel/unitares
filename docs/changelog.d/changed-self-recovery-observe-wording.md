@@ -1,1 +1,0 @@
-- Interface contract 2.6.2: self_recovery describes frozen risk and request_review; review accepts conditions or proposed_conditions; reflection prompt no longer presumes fault

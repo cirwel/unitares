@@ -1,1 +1,0 @@
-- **doctor:** `immortal_lease` no longer warns on `remote_heartbeat` leases. That path has no plane-side renew timer, and the Reaper ends the row when its client stops heartbeating, so it cannot produce the auto-renewed orphan the check hunts. Live `agent:/` presence leases, such as Sentinel's, renewed by their client every ~300 s, had warned on every run.
