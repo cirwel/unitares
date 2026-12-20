@@ -860,9 +860,9 @@ async def handle_operator_resume_agent(arguments: Dict[str, Any]) -> Sequence[Te
     
     no_assessor = not assessor_enabled()
     if no_assessor and target_meta.status not in _OPERATOR_RESUMABLE_STATUSES:
-        # With no assessor no reading limits the resume, so status does: an
-        # archived agent is reactivated through agent(action='update',
-        # status='active'), and a deleted one is not brought back.
+        # With no assessor no reading limits the resume, so status does. An
+        # archived agent comes back only through its own proof-carrying
+        # start_session(resume=true); a deleted one does not come back.
         return [error_response(
             f"Cannot operator-resume '{target_agent_id}' from status "
             f"'{target_meta.status}'. This resumes a paused, waiting or active agent.",

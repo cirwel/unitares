@@ -186,6 +186,13 @@ def test_core_record_expects_a_state_row_with_the_default_assessor(monkeypatch):
     result, _ = _core_record(monkeypatch, assessor=None, receipt=receipt, counts=counts,
                              services=["governance-mcp", "postgres-age"])
     assert result["ok"] is False and "core.agent_state grew by 0" in result["error"]
+    # The default check-in also claims its assessment.
+    counts["core.agent_state"] = (7, 8)
+    counts["assessment.checkpoint_deliveries"] = (3, 3)
+    result, _ = _core_record(monkeypatch, assessor=None, receipt=receipt, counts=counts,
+                             services=["governance-mcp", "postgres-age"])
+    assert result["ok"] is False
+    assert "assessment.checkpoint_deliveries grew by 0" in result["error"]
 
 
 def test_summary_table_has_the_core_record_column(tmp_path):

@@ -289,8 +289,10 @@ def core_record(compose: list[str]) -> dict:
                 problems.append(f"{table} grew by {grew[table]}")
         if services != CORE_SERVICES:
             problems.append(f"running services {services}")
-    elif not grew["core.agent_state"]:
-        problems.append(f"core.agent_state grew by {grew['core.agent_state']}")
+    else:
+        for table in ("core.agent_state", "assessment.checkpoint_deliveries"):
+            if not grew[table]:
+                problems.append(f"{table} grew by {grew[table]}")
     if failed(outcome) or not first(outcome, "outcome_id"):
         problems.append("record_result: " + (failed(outcome) or "no outcome_id"))
     if not export_has_checkpoint:
