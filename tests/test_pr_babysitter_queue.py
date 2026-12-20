@@ -87,7 +87,11 @@ if [ "$1" = "api" ]; then
         || echo '{"check_runs":[{"name":"review","completed_at":"2026-01-01T00:00:00Z","output":{"title":"clean (codex, antigravity)"}}]}')
       # Like GitHub, return only the newest run of each name unless asked for all.
       case "$*" in
-        *filter=all*) echo "$runs" ;;
+        *filter=all*)
+          echo "$runs"
+          if [[ "$*" != *check_name=review* && -f "$d/earlier_$sha.json" ]]; then
+            cat "$d/earlier_$sha.json"
+          fi ;;
         *) jq -c '.check_runs |= (group_by(.name) | map(max_by(.started_at // .completed_at // "")))' <<<"$runs" ;;
       esac
       exit 0 ;;
@@ -896,6 +900,80 @@ def test_a_required_check_that_never_started_is_named_at_the_grace_tick(tmp_path
     calls, out = _refused_tick(tmp_path, 3, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED)
     assert calls == [_arm(1)]
     assert "(4 of 12 on sha1)" in out
+
+
+def test_dependent_job_is_not_missing_while_a_shard_runs(tmp_path: Path) -> None:
+    required = json.dumps(["test (3.12)"])
+    _head_checks(tmp_path, "sha1")
+    runs = tmp_path / "gh" / "checkruns_sha1.json"
+    shard = {"name": "test shard (3.14, tests-l-r)", "status": "in_progress", "conclusion": None}
+    runs.write_text(json.dumps({"check_runs": [shard]}))
+    obs_file = tmp_path / "obs.jsonl"
+    calls, out = _refused_tick(tmp_path, 2, FLEET_QUEUE_REQUIRED_CHECKS=required,
+                               PR_QUEUE_OBSERVATIONS_FILE=str(obs_file))
+    assert calls == [_arm(1)] and "(3 of 12 on sha1)" in out
+    assert "never started" not in out
+    assert "required-check-absent" not in obs_file.read_text()
+
+    # The aggregate can appear on the same head as soon as the shard finishes.
+    done = dict(shard, status="completed", conclusion="success")
+    runs.write_text(json.dumps({"check_runs": [done, dict(done, name="test (3.12)")]}))
+    calls, _ = _refused_tick(tmp_path, 3, FLEET_QUEUE_REQUIRED_CHECKS=required)
+    assert calls == [_arm(1)]
+
+    # A stale progress flag with a terminal result must not hide a real omission.
+    runs.write_text(json.dumps({"check_runs": [dict(shard, conclusion="success")]}))
+    calls, _ = _refused_tick(tmp_path, 4, FLEET_QUEUE_REQUIRED_CHECKS=required)
+    notice, = _notices(calls)
+    assert "required-check-absent sha1" in notice and "test (3.12)" in notice
+    assert "prerequisite" in notice and "empty commit" not in notice
+
+
+def test_unreadable_history_does_not_claim_an_absence(tmp_path: Path) -> None:
+    _head_checks(tmp_path, "sha1", runs=("review",))
+    (tmp_path / "gh" / "earlier_sha1.json").write_text('{"incomplete": true}')
+    calls, out = _refused_tick(tmp_path, 2, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED)
+    assert calls == [_arm(1)]
+    assert "never started" not in out
+
+
+def test_previous_attempt_counts_as_evidence_that_a_job_started(tmp_path: Path) -> None:
+    # A rerun can list a finished shard before its aggregate has been recreated.
+    _head_checks(tmp_path, "sha1", runs=("review", "test shard (3.14, tests-l-r)"))
+    (tmp_path / "gh" / "earlier_sha1.json").write_text(json.dumps({"check_runs": [
+        {"name": "test (3.12)", "status": "completed", "conclusion": "failure"},
+    ]}))
+    calls, _ = _refused_tick(tmp_path, 2, FLEET_QUEUE_REQUIRED_CHECKS=json.dumps(["test (3.12)"]))
+    assert calls == [_arm(1)]
+    # A job absent from both attempts still gets the right notice.
+    required = json.dumps(["test (3.12)", "Analyze (python)"])
+    calls, _ = _refused_tick(tmp_path, 3, FLEET_QUEUE_REQUIRED_CHECKS=required)
+    notice, = _notices(calls)
+    assert "Analyze (python)" in notice and "test (3.12)" not in notice
+
+
+def test_pending_status_defers_missing_diagnosis_without_holding_the_queue_forever(tmp_path: Path) -> None:
+    _head_checks(tmp_path, "sha1", runs=("review",))
+    (tmp_path / "gh" / "status_sha1.json").write_text(json.dumps({
+        "statuses": [{"context": "build", "state": "pending"}],
+    }))
+    calls, out = _refused_tick(tmp_path, 11, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED)
+    notice, = _notices(calls)
+    assert calls == [_arm(1), notice, _arm(2)]
+    assert "arm-refused sha1" in notice and "never started" not in out
+    assert "empty commit" not in notice
+
+
+def test_queued_rollup_defers_the_absence_probe(tmp_path: Path) -> None:
+    _head_checks(tmp_path, "sha1")
+    _seed_refusals(tmp_path, "1 sha1", 2)
+    calls, out = _run(
+        tmp_path, [_pr(1, checks=[_check("shard", "", status="QUEUED")]), _pr(2)],
+        timelines={1: _timeline(12), 2: _timeline(8)}, refuse=("pr merge 1",),
+        PR_QUEUE_ARM_REFUSAL_EXIT="2", PR_QUEUE_NOTIFY="1", FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED,
+    )
+    assert calls == [_arm(1)] and "(3 of 12 on sha1)" in out
+    assert not (tmp_path / "gh" / "status_reads.log").exists()
 
 
 def test_an_absent_check_is_not_looked_for_before_the_grace_tick(tmp_path: Path) -> None:
