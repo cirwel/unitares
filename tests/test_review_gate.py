@@ -6701,7 +6701,14 @@ def test_supplemental_lineage_shares_budget_only(reviewer, model):
     rounds = rg.codex_rounds(comments, [], [])
     assert rounds.count == 1
     assert rounds.cycles[0].families == {"openai", "google"}
+    assert rounds.attempted_families == {"openai"}
     assert rg.passing_families(comments, "k") == {"openai"}
+
+
+@pytest.mark.parametrize("model, attempted", [("", {"openai"}), ("ollama:gpt-oss:20b", set())])
+def test_native_receipt_uses_the_same_eligibility_as_other_full_records(model, attempted):
+    receipt = _app_comment(full_record("k", "CLEAN", 0, False, "codex-native", model=model))
+    assert rg.codex_rounds([receipt], [], []).attempted_families == attempted
 
 
 def test_native_and_local_second_family_share_a_review_cycle():
@@ -7207,6 +7214,46 @@ def test_authorize_full_review_works_under_app_credentials_without_operator_acco
     assert ran
 
 
+@pytest.mark.parametrize("source", ["posted", "cached", "running"])
+@pytest.mark.parametrize("prior", ["none", "hosted", "native"])
+def test_supplemental_spending_does_not_use_the_missing_family_exception(repo, monkeypatch, source, prior):
+    head, base = _git(repo, "rev-parse", "HEAD"), _git(repo, "rev-parse", "master")
+    key = rg.diff_key(base, head)
+    comments = [_comment(full_record(k, "CLEAN", 0, False, "claude", head=h, base=base))
+                for k, h in [("old1", "1" * 40), ("old2", "2" * 40), (key, head)]]
+    if prior == "hosted":
+        comments.insert(0, _app_comment(full_record("old0", "FINDINGS", 1, False, "codex",
+                                                   head="3" * 40), text="[P2] Older finding"))
+    elif prior == "native":
+        comments.insert(0, _native_comment("3" * 40, when="2026-09-23T03:00:00Z"))
+    if source == "posted":
+        comments.append(_comment(full_record(key, "CLEAN", 0, False, "ollama:gpt-oss:20b", head=head, base=base)))
+    elif source == "cached":
+        run = repo / ".git/local-reviews/pr-1-local"
+        run.mkdir(parents=True)
+        (run / "manifest.json").write_text(json.dumps({
+            "pr": 1, "status": "CLEAN", "head": head, "base": base,
+            "architecture": "gptoss", "started_at": 100, "review_id": "local"}))
+    else:
+        monkeypatch.setattr(rg, "active_family_locks", lambda pr: [{
+            "key": key, "head": head, "scope": "full", "family": None,
+            "reviewer": "openai-local", "budget_family": "openai", "run_id": "local"}])
+    rounds = rg.codex_rounds(comments, [], [])
+    assert rg.passing_families(comments, key) == {"anthropic"}
+    monkeypatch.setattr(rg, "_resolve", lambda a: (1, "o/r", key, "gemini/x"))
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: comments)
+    monkeypatch.setattr(rg, "pr_rounds", lambda *a: rounds)
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: ["src/oauth_provider.py"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda *a: ["src/oauth_provider.py"])
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"google"})
+    ran = []
+    monkeypatch.setattr(rg, "review_with_fallback", lambda *a: ran.append(a[3]) or 0)
+    monkeypatch.setattr(rg, "second_family_pass", lambda *a: 0)
+    args = SimpleNamespace(base=base, budget=30, fresh=True, reviewer="codex", budget_hold_exit=True)
+    assert rg.cmd_review(args) == (0 if prior == "none" else rg.BUDGET_HELD)
+    assert ran == (["codex"] if prior == "none" else [])
+
+
 def test_missing_second_family_on_sensitive_path_is_not_blocked_by_round_cap(repo, reviewed_followup, monkeypatch):
     """When the first family passed via a scope=fix follow-up after 3 cycles,
     the second required family can still run on the current diff without a grant."""
@@ -7238,6 +7285,7 @@ def test_missing_second_family_on_sensitive_path_is_not_blocked_by_round_cap(rep
     # non-joining full cycle by anthropic does not get another free exemption.
     rounds_with_anthropic = rg.CodexRounds(
         4,
+        attempted_families={'openai', 'anthropic'},
         cycles=[
             rg.ReviewCycle('1' * 40, 'old1', {'openai'}),
             rg.ReviewCycle('2' * 40, 'old2', {'openai'}),

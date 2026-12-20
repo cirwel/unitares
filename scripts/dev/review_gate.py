@@ -1199,6 +1199,9 @@ class CodexRounds:
     # Spending evidence only, also used to include unposted local reviews.
     runs: list[tuple[float, str, list[dict], str, str | None]] = field(default_factory=list)
     completed_ids: set[str] = field(default_factory=set)
+    # Eligible full attempts across revisions, including reviews with findings.
+    # Local spending never consumes a missing hosted family's first attempt.
+    attempted_families: set[str] = field(default_factory=set)
 
     def can_join(self, head: str, key: str, family: str | None) -> bool:
         return bool(self.cycles and self.cycles[-1].accepts(head, key, family))
@@ -1324,6 +1327,9 @@ def codex_rounds(comments: list[dict], reviews: list[dict], inline: list[dict],
         replies_only = posted and not findings and not (review.get("body") or "").strip()
         if not replies_only:
             seen(review["commit_id"], review.get("submitted_at", ""), findings)
+    # So far only native Codex artifacts have populated runs. Receipts below
+    # must independently qualify, even if named after a hosted reviewer.
+    attempted_families = {"openai"} if runs else set()
     # Local/external complete runs carry explicit provenance. Receipts and
     # dispositions do not spend rounds; native receipts share the native head
     # identity so the same run is not counted again as a comment.
@@ -1339,6 +1345,8 @@ def codex_rounds(comments: list[dict], reviews: list[dict], inline: list[dict],
             continue
         if rec.review_id:
             completed_ids.add(rec.review_id)
+        if family := record_family(rec):
+            attempted_families.add(family)
         if rec.reviewer == "codex-native":
             seen(rec.head, c.get("created_at", ""), [], rec.original_key or rec.key)
             continue
@@ -1358,7 +1366,7 @@ def codex_rounds(comments: list[dict], reviews: list[dict], inline: list[dict],
     if not runs:
         return CodexRounds(unknown_history=unknown_history, completed_ids=completed_ids)
     counted = count_review_cycles(list(runs.values()), unknown_history, answered_at)
-    return dc_replace(counted, completed_ids=completed_ids)
+    return dc_replace(counted, completed_ids=completed_ids, attempted_families=attempted_families)
 
 
 # A finding's title leads with its label, after list or markup characters
@@ -4740,14 +4748,11 @@ def cmd_review(args) -> int:
                                     and m.get("family") in _FAMILY_TOKENS and m.get("family") != family
                                     and m.get("key") == key and m.get("head") == head
                                 } if sensitive else set()
-                                already_attempted = bool(
-                                    family and any(family in cycle.families for cycle in rounds.cycles)
-                                )
                                 missing_required_family = bool(
                                     sensitive and family and authors and family not in authors
                                     and families and len(independent_families(families | inflight_current, authors)) < 2
                                     and family not in independent
-                                    and not already_attempted
+                                    and family not in rounds.attempted_families
                                     and not waiver_reason_for(comments, key, changed, sensitive, families, args.base, head,
                                                               authors)
                                 )
