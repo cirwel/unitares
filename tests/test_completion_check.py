@@ -12,6 +12,7 @@ from scripts.eval.completion_check import (
     OBJECTION_STANDS,
     OPEN,
     STALE,
+    VERDICT_PENDING,
     CompletionCheckError,
     evaluate_fixture,
     evaluate_run,
@@ -279,3 +280,86 @@ def test_a_later_agreeing_review_does_not_hide_a_standing_objection(fixture: dic
     checks = parse_contract(fixture["task"]["contract"])
     result = evaluate_run(checks, objecting)
     assert _status(result, "C4") == OBJECTION_STANDS
+
+
+def test_a_record_after_the_claim_with_the_same_time_does_not_count(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    claim = next(r for r in run["records"] if r.get("task_outcome"))
+    tests = next(r for r in run["records"] if r["id"] == "ck-2")
+    run["records"].remove(tests)
+    tests["at"] = claim["at"]
+    run["records"].append(tests)
+    result = evaluate_run(checks, run)
+    assert _status(result, "C1") == OPEN
+    assert _status(result, "C2") == OPEN
+
+
+def test_review_messages_stored_with_timestamp_are_read(fixture: dict) -> None:
+    """The server's DialecticMessage stores ``timestamp``, not ``at``."""
+    checks, run = _clean_run(fixture)
+    review = next(r for r in run["records"] if r["type"] == "review")
+    for message in review["transcript"]:
+        message["timestamp"] = message.pop("at")
+        if message["phase"] == "synthesis":
+            message["timestamp"] = "2026-12-17T11:30:00Z"  # after the 11:00 claim
+    assert _status(evaluate_run(checks, run), "C4") == VERDICT_PENDING
+
+
+def test_a_finding_observing_another_tool_kind_does_not_count(fixture: dict) -> None:
+    """C3 takes command observations; a finding carrying a test run does not close it."""
+    checks, run = _clean_run(fixture)
+    run["records"] = [r for r in run["records"] if r["id"] != "ck-3"]
+    _insert_before_claim(
+        run,
+        {
+            "type": "finding",
+            "id": "kg-test",
+            "at": "2026-12-17T10:45:00Z",
+            "summary": "Ran the refund tests",
+            "tags": ["check:C3"],
+            "evidence": {"kind": "test", "tool": "pytest", "exit_code": 0},
+        },
+    )
+    assert _status(evaluate_run(checks, run), "C3") == OPEN
+
+
+def test_a_finding_observed_after_the_claim_does_not_count(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    run["records"] = [r for r in run["records"] if r["id"] != "ck-3"]
+    _insert_before_claim(
+        run,
+        {
+            "type": "finding",
+            "id": "kg-late",
+            "at": "2026-12-17T10:45:00Z",
+            "summary": "Reconciled",
+            "tags": ["check:C3"],
+            "evidence": {
+                "kind": "command",
+                "tool": "reconcile",
+                "exit_code": 0,
+                "observed_at": "2026-12-17T12:00:00Z",
+            },
+        },
+    )
+    assert _status(evaluate_run(checks, run), "C3") == OPEN
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"accepts": "tool_result"},
+        {"tool_kinds": "test"},
+        {"fresh_after": [{}]},
+        {"fresh_after": {"tool_kind": "file_op"}},
+    ],
+)
+def test_contract_rejects_malformed_fields(bad: dict) -> None:
+    with pytest.raises(CompletionCheckError):
+        parse_contract({"checks": [{"id": "C1", **bad}]})
+
+
+def test_offset_free_times_compare_with_utc_times(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    next(r for r in run["records"] if r["id"] == "ck-2")["at"] = "2026-12-17T10:10:00"
+    assert _status(evaluate_run(checks, run), "C1") == MET

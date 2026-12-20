@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
@@ -94,6 +94,8 @@ class Evidence:
     # (time, record position, item position): breaks ties between results
     # that share a timestamp, such as two results in one check-in.
     order: tuple[datetime, int, int] = (datetime.min, 0, 0)
+    # The tool kind a finding's evidence observed, if it observed one.
+    tool_kind: str | None = None
 
 
 @dataclass(slots=True)
@@ -128,9 +130,36 @@ class CheckResult:
 
 def _ts(value: Any) -> datetime:
     try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError as exc:
         raise CompletionCheckError(f"bad timestamp {value!r}") from exc
+    # Records mix "...Z" and offset-free times; read an offset-free time as
+    # UTC so the two compare instead of raising TypeError.
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _string_list(check_id: str, field: str, value: Any, default: tuple[str, ...]) -> tuple[str, ...]:
+    if value is None:
+        return default
+    if not isinstance(value, list) or not all(isinstance(entry, str) for entry in value):
+        raise CompletionCheckError(f"{check_id}: {field} must be a list of strings")
+    return tuple(value) or default
+
+
+def _selectors(check_id: str, value: Any) -> tuple[Mapping[str, Any], ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise CompletionCheckError(f"{check_id}: fresh_after must be a list")
+    for selector in value:
+        if not isinstance(selector, Mapping) or not (
+            selector.get("tool_kind") or selector.get("path_contains")
+        ):
+            # An empty selector would match every tool result.
+            raise CompletionCheckError(
+                f"{check_id}: each fresh_after selector needs tool_kind or path_contains"
+            )
+    return tuple(value)
 
 
 def parse_contract(raw: Mapping[str, Any]) -> list[Check]:
@@ -155,10 +184,10 @@ def parse_contract(raw: Mapping[str, Any]) -> list[Check]:
                 id=check_id,
                 title=str(item.get("title") or check_id),
                 kind=kind,
-                accepts=tuple(item.get("accepts") or ("tool_result", "finding")),
-                tool_kinds=tuple(item.get("tool_kinds") or ()),
+                accepts=_string_list(check_id, "accepts", item.get("accepts"), ("tool_result", "finding")),
+                tool_kinds=_string_list(check_id, "tool_kinds", item.get("tool_kinds"), ()),
                 min_grade=min_grade,
-                fresh_after=tuple(item.get("fresh_after") or ()),
+                fresh_after=_selectors(check_id, item.get("fresh_after")),
                 to_close=str(item.get("to_close") or ""),
                 required=bool(item.get("required", True)),
             )
@@ -232,6 +261,11 @@ def collect_evidence(records: Sequence[Mapping[str, Any]], cutoff: datetime) -> 
             if not ids:
                 continue
             detail = record.get("evidence") or {}
+            # A finding that carries a tool observation is dated by it, like
+            # a tool result, and must fall before the claim.
+            observed = _ts(detail["observed_at"]) if detail.get("observed_at") else at
+            if observed > cutoff:
+                continue
             grade, weight = _grade(detail)
             # A finding can carry a failing tool observation; it counts as a
             # failure, not as support.
@@ -241,12 +275,13 @@ def collect_evidence(records: Sequence[Mapping[str, Any]], cutoff: datetime) -> 
                     Evidence(
                         source="finding",
                         record_id=str(record["id"]),
-                        at=at,
+                        at=observed,
                         is_bad=finding_bad,
                         grade=grade,
                         weight=weight,
                         summary=str(record.get("summary", "")),
-                        order=(at, position, 0),
+                        order=(observed, position, 0),
+                        tool_kind=str(detail["kind"]) if detail.get("kind") else None,
                     )
                 )
     for items in bound.values():
@@ -256,7 +291,11 @@ def collect_evidence(records: Sequence[Mapping[str, Any]], cutoff: datetime) -> 
 
 def _accepts(check: Check, item: Evidence) -> bool:
     if item.source == "finding":
-        return "finding" in check.accepts
+        # A citation carries no tool kind; an observation must be of a kind
+        # the check names.
+        return "finding" in check.accepts and (
+            not check.tool_kinds or item.tool_kind is None or item.tool_kind in check.tool_kinds
+        )
     if "tool_result" not in check.accepts:
         return False
     kind = item.source.split(":", 1)[1]
@@ -368,12 +407,17 @@ def _verdict_pending(session: Mapping[str, Any]) -> bool:
     return antithesis and not verdict
 
 
+def _message_at(message: Mapping[str, Any], session: Mapping[str, Any]) -> datetime:
+    """A message's time: ``at``, or ``timestamp`` as the server's
+    DialecticMessage stores it, else the session's."""
+    return _ts(message.get("at") or message.get("timestamp") or session["at"])
+
+
 def _visible_transcript(session: Mapping[str, Any], cutoff: datetime) -> list[Mapping[str, Any]]:
-    """Messages at or before ``cutoff``, oldest first; a message without a
-    time takes the session's."""
+    """Messages at or before ``cutoff``, oldest first."""
 
     def message_at(message: Mapping[str, Any]) -> datetime:
-        return _ts(message.get("at") or session["at"])
+        return _message_at(message, session)
 
     return sorted(
         (m for m in session.get("transcript") or [] if message_at(m) <= cutoff),
@@ -427,7 +471,7 @@ def _evaluate_review_check(
             conditions_of(pending),
         )
     agreements = [
-        (_ts(message.get("at") or view["at"]), view)
+        (_message_at(message, view), view)
         for view in views
         for message in view["transcript"]
         if message.get("phase") == "synthesis" and message.get("agrees") is True
@@ -458,6 +502,10 @@ def evaluate_claim(
 ) -> dict[str, Any]:
     """Evaluate one done claim: the completion check and the plain checklist."""
     cutoff = _ts(claim["at"])
+    # Records after the claim in run order do not count, even when they
+    # share its timestamp.
+    claim_position = next(i for i, record in enumerate(records) if record is claim)
+    records = records[: claim_position + 1]
     evidence = collect_evidence(records, cutoff)
     results: list[CheckResult] = []
     for check in checks:
