@@ -2883,8 +2883,13 @@ def verify_bundle(directory: Path) -> Report:
     for sub in ("aat", "otel"):
         folder = directory / sub
         if folder.is_dir():
-            for path in sorted(folder.iterdir()):
-                rel = f"{sub}/{path.name}"
+            try:
+                names = sorted(path.name for path in folder.iterdir())
+            except OSError as exc:
+                report.error(sub, f"cannot list the directory: {exc}")
+                continue
+            for name in names:
+                rel = f"{sub}/{name}"
                 if rel not in files:
                     report.error(rel, "file is not listed in MANIFEST.json")
     record_hashes: Dict[str, Optional[str]] = {}
@@ -2921,6 +2926,9 @@ def verify_bundle(directory: Path) -> Report:
             report.error("MANIFEST.json", "agents entry without a file")
             continue
         chain_file = entry["file"]
+        if not _CHAIN_PATH_RE.match(chain_file):
+            report.error("MANIFEST.json", f"agents entry names {chain_file[:120]!r}, which is not a chain file")
+            continue
         if chain_file in listed:
             report.error("MANIFEST.json", f"agents lists {chain_file[:120]!r} more than once")
             continue

@@ -325,7 +325,13 @@ def test_json_columns_are_read_one_key_at_a_time():
     sql = all_sql()
     assert re.findall(r"\bdetail\b[^,)\s]*", sql) == ["detail->>'prediction_id'"] * 2
     assert set(re.findall(r"\bt\.payload\S*", sql)) == {"t.payload->>'action'"}
-    assert "resolution_json->'signature" not in sql
+    # Only these keys, each as text: a bare column or any other key (such as
+    # a signature) fails here whichever operator selects it.
+    assert set(re.findall(r"\b\w*\.?resolution_json\S*", sql)) == {
+        "s.resolution_json->>'action'",
+        "s.resolution_json->>'root_cause'",
+        "s.resolution_json->>'reasoning'",
+    }
     for statement in (er.identities_sql(ALL_PRESENT, [AGENT]), er.stream_sql(ALL_PRESENT, AGENT, 7, None, None, False)):
         assert "SET default_transaction_read_only = on" in statement
         assert "READ ONLY" in statement
@@ -2034,3 +2040,26 @@ def test_blank_lines_in_jsonl_are_reported(tmp_path, rel):
     reseal_manifest(out)
     errors = [e for e in er.verify_bundle(out).errors if e["file"] == rel]
     assert any(e["message"] == "line is not JSON" and e["record_index"] == 1 for e in errors), errors
+
+
+@pytest.mark.parametrize("rel", ["otel/traces.jsonl", "content.jsonl", "MANIFEST.json"])
+def test_an_agents_entry_must_name_a_chain_file(tmp_path, rel):
+    out, _ = export(tmp_path)
+    manifest = json.loads((out / "MANIFEST.json").read_text())
+    manifest["agents"].append({"file": rel, "trace_id": "1" * 32})
+    (out / "MANIFEST.json").write_text(json.dumps(manifest))
+    messages = [e["message"] for e in er.verify_bundle(out).errors]
+    assert f"agents entry names {rel!r}, which is not a chain file" in messages, messages
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0 directory")
+@pytest.mark.parametrize("sub", ["aat", "otel"])
+def test_an_unlistable_subdirectory_is_reported_not_raised(tmp_path, sub):
+    out, _ = export(tmp_path)
+    folder = out / sub
+    folder.chmod(0)
+    try:
+        report = er.verify_bundle(out)
+    finally:
+        folder.chmod(0o700)
+    assert any(e["file"] == sub and e["message"].startswith("cannot list the directory") for e in report.errors), report.errors
