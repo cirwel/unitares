@@ -44,9 +44,10 @@ def _assessor_disabled_refusal(
         ASSESSOR_ONLY_CALLS,
         assessor_disabled_message,
         assessor_enabled,
+        assessor_only_call,
     )
 
-    if not ASSESSOR_ONLY_CALLS.matches(tool_name, arguments) or assessor_enabled():
+    if not assessor_only_call(tool_name, arguments) or assessor_enabled():
         return None
     from src.mcp_handlers.decorators import resolve_canonical_action_and_source
     from src.mcp_handlers.utils import error_response
@@ -56,6 +57,9 @@ def _assessor_disabled_refusal(
         canonical_name if canonical_name in ASSESSOR_ONLY_CALLS.tools
         else f"{canonical_name}(action='{action}')"
     )
+    if not ASSESSOR_ONLY_CALLS.matches(tool_name, arguments):
+        # The history-only file export; the complete package stays available.
+        label += " without complete_package=true"
     return [error_response(
         assessor_disabled_message(label),
         error_code=ASSESSOR_DISABLED_CODE,

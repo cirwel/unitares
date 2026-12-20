@@ -278,6 +278,11 @@ async def handle_mark_response_complete(arguments: Dict[str, Any]) -> Sequence[T
 
     return success_response(response_data)
 
+# Statuses reviewed recovery may resume when no assessor gates it; the same
+# set quick recovery accepts (self_recovery.handle_quick_resume).
+_REVIEW_RECOVERABLE_STATUSES = ("waiting_input", "paused", "active", "moderate")
+
+
 @mcp_tool("self_recovery_review", timeout=15.0, register=False)  # Use self_recovery(action="review") instead
 async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """
@@ -333,6 +338,21 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
     if not meta:
         return agent_not_found_error(agent_id)
 
+    no_assessor = not assessor_enabled()
+    if no_assessor and meta.status not in _REVIEW_RECOVERABLE_STATUSES:
+        # With no assessor, no risk or void reading stands between a reviewed
+        # recovery and the resume, so status decides it (the contract's
+        # "ownership and status decide"): an archived or deleted agent is not
+        # brought back by its own reflection. Same set as quick recovery.
+        return [error_response(
+            f"Cannot recover from status '{meta.status}'. Reviewed recovery "
+            "resumes a paused, waiting or active agent only.",
+            error_code="INVALID_STATUS_TRANSITION",
+            error_category="state_error",
+            details={"agent_id": agent_id, "status": meta.status, "assessor": "none"},
+            recovery={"valid_statuses": list(_REVIEW_RECOVERABLE_STATUSES)},
+        )]
+
     # Mark recovery attempt before safety checks so loop detector grants a 120s
     # grace period even if this review attempt fails (agent not yet safe to resume).
     # Persist first — agent_loop_detection reads meta.recovery_attempt_at, and any
@@ -345,7 +365,6 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
         logger.warning(f"persist_runtime_state(recovery_attempt_at) failed: {e}")
     meta.recovery_attempt_at = recovery_ts
 
-    no_assessor = not assessor_enabled()
     if no_assessor:
         # A server with no assessor (UNITARES_CHECKIN_ASSESSOR=none) has no
         # risk or void reading: no monitor is created, none gates the resume

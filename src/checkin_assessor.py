@@ -17,7 +17,7 @@ read it without loading the estimator.
 from __future__ import annotations
 
 import os
-from typing import Optional
+from typing import Any, Mapping, Optional
 
 from src.tool_call_sets import call_set
 
@@ -69,6 +69,41 @@ ASSESSOR_ONLY_CALLS = call_set(
         ("observe", "anomalies"),
     },
 )
+
+
+# export(action='file') is assessor-only unless it asks for the complete
+# package: without complete_package=true it exports the estimator's history.
+# Kept apart from ASSESSOR_ONLY_CALLS because membership depends on an argument.
+HISTORY_FILE_EXPORT = call_set(
+    "assessor.history_file_export",
+    actions={("export", "file")},
+)
+
+
+def _requests_complete_package(arguments: Optional[Mapping[str, Any]]) -> Optional[bool]:
+    """The ``complete_package`` value as the export schema reads it.
+
+    None when the value is one the schema would reject, so the handler's own
+    validation answers it.
+    """
+    value = (arguments or {}).get("complete_package", False)
+    try:
+        from pydantic import TypeAdapter
+
+        return TypeAdapter(bool).validate_python(value)
+    except Exception:  # noqa: BLE001 - not a bool the schema accepts
+        return None
+
+
+def assessor_only_call(tool_name: str, arguments: Optional[Mapping[str, Any]] = None) -> bool:
+    """Whether a call needs the assessor: an ASSESSOR_ONLY_CALLS member, or the
+    history-only file export."""
+    if ASSESSOR_ONLY_CALLS.matches(tool_name, arguments):
+        return True
+    return (
+        HISTORY_FILE_EXPORT.matches(tool_name, arguments)
+        and _requests_complete_package(arguments) is False
+    )
 
 
 class CheckinAssessorConfigError(ValueError):

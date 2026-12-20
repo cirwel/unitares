@@ -298,9 +298,12 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
     eisv_regime = eisv["regime"] if eisv else None
 
     # Embed behavioral EISV (observation-first, per-agent) alongside ODE snapshot
+    # With no assessor, a monitor left in memory (one loaded before the
+    # operator switched the assessor off) is not read: this outcome attaches
+    # no EISV, as the contract says.
     monitor = None
     try:
-        monitors = getattr(mcp_server, "monitors", None)
+        monitors = None if no_assessor else getattr(mcp_server, "monitors", None)
         if isinstance(monitors, dict):
             monitor = monitors.get(agent_id)
         if monitor:
@@ -426,7 +429,9 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
             if prediction_binding == "no_binding":
                 prediction_binding = "argument_fallback"
 
-    if _confidence is None:
+    # Step 3 reads the monitor's last seen confidence, which a server with no
+    # assessor does not keep; it goes straight to the audit trail.
+    if _confidence is None and not no_assessor:
         try:
             _mon = mcp_server.monitors.get(agent_id)
             prev_confidence = getattr(_mon, "_prev_confidence", None) if _mon else None

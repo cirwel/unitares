@@ -216,6 +216,13 @@ async def test_sync_state_carries_the_receipt_and_no_assessment_in_every_mode(
     assert isinstance(data["prediction_id"], str)
     if mode in (None, "receipt"):
         assert data["schema"] == "sync_state.receipt.v1"
+        # The receipt keeps its checkpoint compact; the top-level assessor
+        # field is what says no assessment ran.
+        assert set(data["checkpoint"]) == {"checkpoint_id", "seq", "status"}
+    else:
+        assert data["checkpoint"]["assessment"] == {
+            "assessor": "none", "status": "not_requested", "automatic_replay": False,
+        }
     _assert_no_assessment(data)
     durable_checkpoint_backend.claim_checkpoint_assessment.assert_not_awaited()
 
@@ -634,6 +641,92 @@ async def test_record_result_binds_to_the_checkpoint_without_a_monitor(no_assess
 
 
 @pytest.mark.asyncio
+async def test_record_result_ignores_a_monitor_left_in_memory(no_assessor, monkeypatch):
+    """A monitor loaded before the operator switched the assessor off is not
+    read: no behavioral EISV is attached and its last confidence is not used."""
+    from src.outcomes import record_outcome
+
+    captured = {}
+
+    async def record_event(**kwargs):
+        captured.update(kwargs)
+        return "out-none-2"
+
+    fake_db = SimpleNamespace(
+        get_latest_eisv_by_agent_id=AsyncMock(return_value={"E": 0.7}),
+        get_latest_confidence_before=AsyncMock(return_value=None),
+        record_outcome_event=AsyncMock(side_effect=record_event),
+    )
+    stale = SimpleNamespace(
+        _behavioral_state=SimpleNamespace(E=0.7, I=0.8, S=0.2, V=0.0, confidence=0.9),
+        _prev_confidence=0.91,
+        get_primary_eisv=MagicMock(side_effect=AssertionError("monitor read")),
+    )
+    runtime = SimpleNamespace(
+        monitors={"agent-stale": stale}, get_or_create_monitor=MagicMock(),
+    )
+    monkeypatch.setattr("src.db.get_db", lambda: fake_db)
+    monkeypatch.setattr("src.outcomes._get_monitor_runtime", lambda: runtime)
+
+    await record_outcome({"agent_id": "agent-stale", "outcome_type": "task_completed"})
+
+    detail = captured["detail"]
+    assert "behavioral_eisv" not in detail
+    assert detail["snapshot_missing"] is True
+    assert detail.get("reported_confidence") is None
+    assert detail.get("prediction_binding") != "prev_confidence_fallback"
+    fake_db.get_latest_confidence_before.assert_awaited_once()
+    runtime.get_or_create_monitor.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", [
+    {"action": "file"},
+    {"action": "file", "complete_package": False},
+    {"action": "file", "complete_package": "false"},
+])
+async def test_history_only_file_export_is_refused_before_any_pre_step(no_assessor, arguments):
+    """Refused at dispatch, like the other assessor-only calls, so no pre-step
+    can bind or mint an identity first."""
+    from src.services.tool_dispatch_service import (
+        _assessor_disabled_refusal,
+        run_tool_dispatch_pipeline,
+    )
+
+    refusal = _assessor_disabled_refusal("export", arguments)
+    assert refusal is not None
+    data = json.loads(refusal[0].text)
+    assert data["error_code"] == "ASSESSOR_DISABLED"
+    assert "complete_package=true" in data["error"]
+
+    pre_step = AsyncMock(side_effect=AssertionError("pre-step ran"))
+    result = await run_tool_dispatch_pipeline(
+        name="export", arguments=dict(arguments), pre_steps=[pre_step], post_steps=[],
+    )
+    assert json.loads(result[0].text)["error_code"] == "ASSESSOR_DISABLED"
+    pre_step.assert_not_awaited()
+
+
+@pytest.mark.parametrize("arguments", [
+    {"action": "file", "complete_package": True},
+    {"action": "file", "complete_package": "true"},
+    # A value the schema rejects is left to the handler's own validation.
+    {"action": "file", "complete_package": "sometimes"},
+])
+def test_complete_package_file_export_is_not_refused_at_dispatch(no_assessor, arguments):
+    from src.services.tool_dispatch_service import _assessor_disabled_refusal
+
+    assert _assessor_disabled_refusal("export", arguments) is None
+
+
+def test_default_server_does_not_refuse_the_history_only_file_export(monkeypatch):
+    from src.services.tool_dispatch_service import _assessor_disabled_refusal
+
+    monkeypatch.delenv("UNITARES_CHECKIN_ASSESSOR", raising=False)
+    assert _assessor_disabled_refusal("export", {"action": "file"}) is None
+
+
+@pytest.mark.asyncio
 async def test_export_carries_the_record_and_no_estimator_history(no_assessor, monkeypatch, tmp_path):
     from src.mcp_handlers.introspection import export as export_module
 
@@ -773,6 +866,35 @@ async def test_reviewed_recovery_on_a_no_assessor_server_reads_and_records_no_st
     assert "Metrics at reflection" not in stored["details"]
     assert "No assessor runs on this server" in stored["details"]
     assert stored["tags"] == ["recovery", "self-reflection", "ephemeral", "no_assessor"]
+    server.get_or_create_monitor.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["archived", "deleted"])
+async def test_reviewed_recovery_does_not_resume_an_archived_or_deleted_agent(no_assessor, status):
+    """With no assessor no reading gates the resume, so status must."""
+    module = "src.mcp_handlers.lifecycle.operations"
+    from src.mcp_handlers.lifecycle.operations import handle_self_recovery_review
+
+    agent_uuid = f"agent-none-{status}"
+    server, meta = _paused_recovery_server(agent_uuid)
+    meta.status = status
+    store = AsyncMock()
+    with _recovery_patches(module, server, agent_uuid, store), patch(
+        "src.mcp_handlers.utils.verify_agent_ownership", return_value=True,
+    ):
+        from src.agent_storage import update_agent
+
+        data = json.loads((await handle_self_recovery_review({
+            "_agent_uuid": agent_uuid,
+            "reflection": "I repeated the same failing step instead of reading the error.",
+        }))[0].text)
+        update_agent.assert_not_awaited()
+
+    assert data["success"] is False
+    assert data["error_code"] == "INVALID_STATUS_TRANSITION"
+    assert meta.status == status
+    store.assert_not_awaited()
     server.get_or_create_monitor.assert_not_called()
 
 

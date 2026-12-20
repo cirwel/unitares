@@ -449,9 +449,12 @@ that registry is process-local, as above.
 A fresh acceptance replies `success`, `assessor: "none"`, the checkpoint
 receipt with `assessment: {"assessor": "none", "status": "not_requested",
 "automatic_replay": false}`, a fixed message, the prediction id when one was
-minted, and `warnings` when the confidence was dampened for weak identity or
+minted, and `warnings` when the confidence was dampened for weak identity,
 `recent_tool_results` were sent (they are not scored or recorded; an outcome
-goes through `record_result`). A keyed replay returns the original receipt with status
+goes through `record_result`), or admission noticed a loop pattern (advice
+under the observe posture). The `sync_state` receipt mode, that name's
+default, keeps its checkpoint to `checkpoint_id`, `seq` and `status` and drops
+`assessment`; its top-level `assessor: "none"` carries the same fact. A keyed replay returns the original receipt with status
 `not_repeated`; that describes this delivery, not how the checkpoint was first
 handled. A failure after acceptance returns `CHECKPOINT_FOLLOWUP_FAILED` with
 the receipt, never an assessment failure. No reply carries a verdict, risk,
