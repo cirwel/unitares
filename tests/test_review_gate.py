@@ -4836,6 +4836,38 @@ def test_the_notice_says_when_no_provider_is_eligible(monkeypatch, capsys):
     assert "no other provider is eligible now" in out.lower() and "record --independent" in out
 
 
+def test_supplemental_agy_default_leaves_the_hosted_lane_available(monkeypatch, capsys):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", "gemma4:latest")
+    _second_family_env(monkeypatch, changed=["src/oauth_provider.py"], families={"openai"},
+                       candidates=("antigravity",), authors=("anthropic",))
+    assert rg._skips_author_family("antigravity", {"google"})
+    assert rg.second_family_candidates("b", {"openai"}, [], "k") == []
+    args = SimpleNamespace(base="origin/master", branch="claude/x", budget=30)
+    assert rg.second_family_pass(args, "o/r", 1, "k", "h", 0) == rg.NEEDS_SECOND_FAMILY
+    assert "--agy-model " + rg.AGY_FAMILY_MODELS["google"] in capsys.readouterr().out
+    monkeypatch.setitem(rg.AGY_FAMILY_MODELS, "google", "gemma4:latest")
+    assert rg.agy_family_lanes("b", {"openai"}, {"anthropic"}, [], "k") == []
+
+
+@pytest.mark.parametrize("joining", [False, True])
+@pytest.mark.parametrize("verdict,expected", [("CLEAN", 0), ("FINDINGS", 1)])
+def test_supplemental_agy_reuses_its_result_without_rerolling(repo, monkeypatch, joining, verdict, expected):
+    key = "k" * 64
+    model = "gemma4:latest"
+    monkeypatch.setenv("REVIEW_AGY_MODEL", model)
+    monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", key, "claude/x"))
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"anthropic"})
+    rec = full_record(key, verdict, expected, False, "antigravity", model=model)
+    reads = iter([[], [_comment(rec)]] if joining else [[_comment(rec)]])
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: next(reads, [_comment(rec)]))
+    if joining:
+        # The peer finishes between the initial read and lock acquisition.
+        monkeypatch.setattr(rg, "active_family_locks", lambda pr: [{"family": None, "reviewer": "antigravity"}])
+    monkeypatch.setattr(rg, "review_with_fallback", lambda *a: pytest.fail("duplicated a supplemental review"))
+    args = SimpleNamespace(reviewer="antigravity", budget=30, fresh=False, base="master")
+    assert rg.cmd_review(args) == expected
+
+
 def test_the_notice_offers_agy_running_the_missing_familys_model(monkeypatch, capsys):
     """Codex out (no openai provider left): agy running GPT-OSS still reads as openai."""
     monkeypatch.setitem(rg.AGY_FAMILY_MODELS, "openai", "gpt-oss-120b-medium")
@@ -4872,8 +4904,13 @@ def test_agy_family_models_each_count_as_their_family():
         assert rg.model_family(model) == family
 
 
-def test_sweep_supplies_a_missing_family_through_agy_when_its_provider_is_out(monkeypatch, tmp_path):
-    monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
+@pytest.mark.parametrize("configured,covered,lane", [
+    ("", "google", "gpt-oss-120b-medium"),
+    ("gemma4:latest", "openai", rg.AGY_FAMILY_MODELS["google"]),
+])
+def test_sweep_supplies_a_missing_family_through_agy_when_its_provider_is_out(
+        monkeypatch, tmp_path, configured, covered, lane):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", configured)
     monkeypatch.setitem(rg.AGY_FAMILY_MODELS, "openai", "gpt-oss-120b-medium")
     pr = _pr(3)
     pr["headRefName"] = "claude/x"
@@ -4890,7 +4927,7 @@ def test_sweep_supplies_a_missing_family_through_agy_when_its_provider_is_out(mo
     monkeypatch.setattr(rg, "current_record", lambda *a: clean)
     monkeypatch.setattr(rg, "changed_paths", lambda *a: ["scripts/dev/review_gate.py"])
     monkeypatch.setattr(rg, "base_policy_paths", lambda base: ["scripts/dev/review_gate.py"])
-    monkeypatch.setattr(rg, "passing_families", lambda *a: {"google"})
+    monkeypatch.setattr(rg, "passing_families", lambda *a: {covered})
     monkeypatch.setattr(rg, "waiver_reason_for", lambda *a: None)
     monkeypatch.setattr(rg, "disabled_providers", lambda: {})
     monkeypatch.setattr(rg, "optional_cli_installed", lambda p: True)
@@ -4908,7 +4945,7 @@ def test_sweep_supplies_a_missing_family_through_agy_when_its_provider_is_out(mo
     cmd, kw = calls[0]
     assert kw["env"]["UNITARES_REVIEWER"] == "antigravity"
     # The sweep chose the lane, so a cooldown that lands after selection still stops it.
-    assert cmd[-6:] == ["--reviewer", "antigravity", "--fresh", "--agy-model", "gpt-oss-120b-medium",
+    assert cmd[-6:] == ["--reviewer", "antigravity", "--fresh", "--agy-model", lane,
                         "--respect-provider-cooldown"]
 
 

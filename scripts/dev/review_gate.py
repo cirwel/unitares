@@ -2195,8 +2195,13 @@ def model_family(model: str) -> str | None:
 
 
 def provider_family(provider: str) -> str | None:
-    """A provider's family as it would run here now (agy by its configured model)."""
+    """Model lineage for author exclusion, including supplemental models."""
     return model_family(agy_model_name()) if provider == "antigravity" else reviewer_family(provider)
+
+
+def _provider_credit(provider: str) -> str | None:
+    """Use the same family for scheduling, joining and the published record."""
+    return _review_credit(provider, agy_model_name() if provider == "antigravity" else "")
 
 
 def reviewer_family(reviewer: str) -> str | None:
@@ -4314,7 +4319,7 @@ def cmd_review(args) -> int:
                 native = native_enabled()
                 had_active_family_lock = bool(
                     reviewer and any(
-                        _lock_matches_reviewer(m, reviewer, provider_family(reviewer) or reviewer)
+                        _lock_matches_reviewer(m, reviewer, _provider_credit(reviewer) or reviewer)
                         for m in active_family_locks(pr)
                     )
                 )
@@ -4343,7 +4348,7 @@ def cmd_review(args) -> int:
                 # (while never hiding open findings on the same target).
                 if (existing and not joined_same_family and getattr(args, "reviewer", None) and reviewer
                         and not getattr(args, "respect_provider_cooldown", False)):
-                    req_fam_inflight = provider_family(reviewer)
+                    req_fam_inflight = _provider_credit(reviewer)
                     lock_target = req_fam_inflight or reviewer
                     open_same_target = (
                         existing.verdict == "FINDINGS" and not existing.disposed
@@ -4364,7 +4369,7 @@ def cmd_review(args) -> int:
                 # findings active).
                 if (existing and not joined_same_family and existing.verdict != "FAILED"
                         and getattr(args, "reviewer", None) and reviewer):
-                    req_fam = provider_family(reviewer)
+                    req_fam = _provider_credit(reviewer)
                     req_sens = (sensitive_paths(changed, base_policy_paths(args.base))
                                 if changed is not None else ["(changed paths unreadable)"])
                     req_auth = pr_authors_or_unknown(repo, pr, bool(req_sens))
@@ -4498,7 +4503,7 @@ def cmd_review(args) -> int:
                         print("[review] available choices: " + ", ".join(reviewer_candidates(branch)))
                         return UNREVIEWED
                 else:
-                    family = provider_family(reviewer)
+                    family = _provider_credit(reviewer)
                     lock_name = family or reviewer
                     candidate_exec = _open_review_lock(f"pr-{pr}-{lock_name}")
                     candidate_exec.__enter__()
@@ -4896,7 +4901,7 @@ def second_family_candidates(branch: str, families: set[str], comments: list[dic
     exhausted = set(failed) | {p for p in KNOWN_PROVIDERS
                                if failed_runs(comments, key, p) >= SWEEP_MAX_FAILED}
     return [p for p in reviewer_candidates(branch)
-            if provider_family(p) not in families and provider_family(p) is not None
+            if (family := _provider_credit(p)) and family not in families
             and p not in exhausted and not provider_cooldown(p)]
 
 
@@ -4910,7 +4915,7 @@ def agy_family_lanes(branch: str, families: set[str], authors: set[str],
     lanes = []
     for family in eligible_families(authors, families):
         model = AGY_FAMILY_MODELS.get(family)
-        if family in covered or not model or model_family(model) != family:
+        if family in covered or not model or _review_credit("antigravity", model) != family:
             continue
         with _agy_model(model):
             if (not provider_cooldown("antigravity")
@@ -4966,8 +4971,7 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
     # receipt is targeted rather than full coverage (see passing_families).
     passed_by = passed_by or getattr(args, "completed_by", None)
     if passed_by and not passed_by.startswith("fix-verify:"):
-        model = agy_model_name() if passed_by == "antigravity" else ""
-        if family := _review_credit(passed_by, model):
+        if family := _provider_credit(passed_by):
             families.add(family)
     if passed_family:
         # A record or disposition this command just posted, credited by its
@@ -4997,7 +5001,7 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
         # A family whose own provider is out can still be read through agy
         # running that family's model.
         lanes = agy_family_lanes(getattr(args, "branch", "") or "", independent, authors,
-                                 comments, key, {provider_family(c) for c in candidates})
+                                 comments, key, {family for c in candidates if (family := _provider_credit(c))})
     finally:
         _AGY_MODEL_OVERRIDE = prev_agy
     excluded = sorted(set(families) & set(authors)) if authors else []
@@ -5746,9 +5750,9 @@ def signature_author_families(body: str) -> set[str]:
     A signature is a `Model: <id>` line directly followed by its
     `UNITARES agent: <uuid>` line, outside code fences and block quotes, so a
     quoted commit or review cannot name the author. Every signature counts: a
-    PR a second agent followed up carries both, and both families wrote it. An
-    unclassified model (`unavailable`, a Hermes model, a local open model)
-    names no family."""
+    PR a second agent followed up carries both, and both families wrote it.
+    Local Gemma and GPT-OSS signatures still identify their authors' families.
+    An unclassified model such as `unavailable` or `hermes-4-70b` names none."""
     lines = (body or "").splitlines()
     families: set[str] = set()
     fence = ""  # the open fence's run of ` or ~, empty outside a fence
