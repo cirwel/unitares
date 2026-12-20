@@ -2792,7 +2792,10 @@ def _partial_details(text: str, out_dir: Path) -> str:
     response = partial_review_text(text)
     answer = out_dir / "last-message.txt"
     try:
-        if answer.read_text(errors="replace").strip() != text.strip():
+        raw = answer.read_text(errors="replace").strip()
+        # On a completed Antigravity answer, run_reviewer unwraps SUCCESS
+        # before the scope check. The private file still contains the envelope.
+        if raw != text.strip() and _antigravity_text(raw).strip() != text.strip():
             return ""  # diagnostic fallback, not the model's last message
     except OSError:
         if response == text:  # neither a separate answer nor an explicit response field
@@ -3057,9 +3060,13 @@ def _provider_failure(reviewer: str, text: str, note: str) -> tuple[str, str] | 
             return None
         if not isinstance(data, dict) or data.get("status") not in ("ERROR", "RESOURCE_EXHAUSTED", "UNAUTHENTICATED"):
             return None
-        status = data.get("status")
-        message = str(status if status in ("RESOURCE_EXHAUSTED", "UNAUTHENTICATED")
-                      else data.get("error") or "")
+        # The status identifies the failure. Only the error field can give
+        # its reset time, never the model's response or other envelope data.
+        message = data["error"] if isinstance(data.get("error"), str) else ""
+        if data["status"] == "RESOURCE_EXHAUSTED":
+            return "quota", message
+        if data["status"] == "UNAUTHENTICATED":
+            return "authentication", message
     elif not re.fullmatch(r"exit -?[1-9]\d*|diagnostic only", note) or (
             len(lines) > 1 and not (reviewer == "codex" and message.startswith("ERROR: "))):
         return None
@@ -3076,7 +3083,7 @@ def _classify_diagnostic(message: str) -> tuple[str, str] | None:
                 r"unauthorized|unauthenticated|login required|authentication_error)(?=$|[.:!]| [·•])",
                 message, re.I):
         return "authentication", message
-    if re.match(r"(?:(?:you've hit your )?(?:weekly|usage) limit|(?:individual )?quota|"
+    if re.match(r"(?:you've hit your limit|(?:you've hit your )?(?:weekly|usage) limit|(?:individual )?quota|"
                 r"rate[ _]limit(?:ed|_error)?|resource_exhausted|429)"
                 r"(?: (?:reached|exceeded|exhausted)(?: for this model)?)?(?=$|[.:!]| [·•]| resets? )",
                 message, re.I):
@@ -5572,7 +5579,7 @@ def _outage_record(rec: Record, body: str) -> bool:
     # already stranded diffs without taking host-wide cooldowns from comments.
     lines = body.strip().splitlines()
     if (len(lines) < 6 or not RECORD_RE.fullmatch(lines[0]) or lines[2] or lines[4]
-            or lines[3] != f"Diff key `{rec.key[:12]}` · reviewer `{rec.reviewer}`"):
+            or lines[3] != f"Diff key `{(rec.original_key or rec.key)[:12]}` · reviewer `{rec.reviewer}`"):
         return False
     heading = re.fullmatch(r"### Review record — FAILED \((exit [1-9]\d*)\) · \d+\.\d min", lines[1])
     if not heading:
@@ -5598,7 +5605,7 @@ def failed_runs(comments: list[dict], key: str, reviewer: str | None = None) -> 
     for c in comments:
         if not trusted_review_comment(c):
             continue
-        rec = parse_record(c.get("body", ""))
+        rec = comment_record(c)
         n += bool(rec and rec.key == key and rec.verdict == "FAILED"
                   and (reviewer is None or rec.reviewer == reviewer)
                   and (not agy_model or not rec.model or rec.model == agy_model
@@ -5925,8 +5932,8 @@ def cmd_sweep(args) -> int:
             continue
         if reviewer is None:
             usable = reviewer_candidates(p["headRefName"])
-            # A cooled local CLI can still request native Codex once. A spent
-            # request must not starve the next configured reviewer every tick.
+            # A cooled local CLI can still request native Codex once on a
+            # first pass. Follow-ups run locally and cannot use that route.
             request_marker = f"<!-- {NATIVE_REQUEST} head={head} key={key} -->"
             reviewer = next((provider for provider in choices
                              if provider in usable
@@ -5934,7 +5941,9 @@ def cmd_sweep(args) -> int:
                              and (not provider_cooldown(provider)
                                   or (provider == "codex" and native_enabled()
                                       and not snapshot.unavailable_reason and not snapshot.completed
-                                      and not native_request_state(comments, request_marker)[1]))
+                                      and not native_request_state(comments, request_marker)[1]
+                                      and not followup_candidate(f"origin/{base}", head, key,
+                                                                 comments, snapshot.records)))
                              and failed_runs(comments, key, provider) < SWEEP_MAX_FAILED), None)
         if reviewer is None:
             outside = " outside the author's family" if authored_by else ""

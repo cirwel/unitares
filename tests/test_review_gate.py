@@ -1389,6 +1389,7 @@ def test_sweep_uses_only_callers_ordered_choices(monkeypatch, tmp_path, choices,
 
 @pytest.mark.parametrize("state,expected", [
     ("expired", "claude"), ("unavailable", "claude"), ("completed", "claude"),
+    ("followup", "claude"),
     ("recent", "codex"), ("running", None), ("other-key", "codex"), ("untrusted", "codex"),
 ])
 def test_sweep_does_not_starve_next_reviewer_while_codex_cli_cools(monkeypatch, tmp_path, state, expected):
@@ -1398,7 +1399,8 @@ def test_sweep_does_not_starve_next_reviewer_while_codex_cli_cools(monkeypatch, 
                "body": f"<!-- {rg.NATIVE_REQUEST} head=h key={key} -->"}
     native = rg.NativeReview([], running=state == "running", completed=state == "completed",
                              unavailable_reason="outage" if state == "unavailable" else "")
-    comments = [] if state in ("unavailable", "completed", "running") else [comment]
+    comments = [] if state in ("unavailable", "completed", "running", "followup") else [comment]
+    monkeypatch.setattr(rg, "followup_candidate", lambda *a: object() if state == "followup" else None)
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *a: [_pr(3)])
     monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
@@ -2369,15 +2371,17 @@ def test_failed_review_keeps_unlabelled_findings_separate_from_diagnostics(repo,
     assert "private details" not in posted[0] and "VERDICT:" not in posted[0]
 
 
+@pytest.mark.parametrize("status,prefix", [("ERROR", ""), ("RESOURCE_EXHAUSTED", ""),
+                                          ("RESOURCE_EXHAUSTED", "AGY_ERROR: ")])
 @pytest.mark.parametrize("duration,seconds", [
     ("19h29m25s", 70165), ("2d 1h 5m", 176700), ("49s", 49),
     ("0s", 3600), ("123456d", 3600), ("eventually", 3600),
 ])
-def test_agy_reset_honored_only_for_affected_model(monkeypatch, duration, seconds):
+def test_agy_reset_honored_only_for_affected_model(monkeypatch, duration, seconds, status, prefix):
     now = 1000
     monkeypatch.setattr(rg.time, "time", lambda: now)
-    payload = json.dumps({"status": "ERROR", "response": "",
-                          "error": f"Individual quota reached. Resets in {duration}."})
+    payload = prefix + json.dumps({"status": status, "response": "Resets in 2s.",
+                                   "error": f"Individual quota reached. Resets in {duration}."})
     with rg._agy_model("gemini-a"):
         assert rg.remember_unavailable("antigravity", payload, "exit 3")
     with rg._agy_model("gemini-b"):
@@ -2387,6 +2391,13 @@ def test_agy_reset_honored_only_for_affected_model(monkeypatch, duration, second
         assert rg.provider_cooldown("antigravity") == "quota"
         now += 1
         assert rg.provider_cooldown("antigravity") is None
+
+
+def test_claude_limit_without_usage_qualifier_honors_local_reset(monkeypatch):
+    now = rg.datetime(2026, 12, 19, 12, 30, tzinfo=rg.ZoneInfo("America/Denver")).timestamp()
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    assert rg.remember_unavailable("claude", "You've hit your limit · resets 2pm (America/Denver)", "exit 1")
+    assert rg._provider_hold("claude")["retry_after"] == now + 5400
 
 
 def test_provider_clock_reset_formats():
@@ -2409,6 +2420,7 @@ def test_provider_clock_reset_formats():
     ("codex", "checkout path", "could not start codex: checkout path contains glob characters"),
     ("claude", "Authentication required only on this route.\nVERDICT: CLEAN", "exit 1"),
     ("claude", "You've hit your weekly limit", "exit 0"),
+    ("claude", "Limit reached for the number of retries in a.py.", "exit 1"),
     ("claude", "Reviewed subscription renewal.", "killed at the time budget"),
 ])
 def test_model_prose_is_not_evidence_of_an_outage(reviewer, output, note):
@@ -2450,16 +2462,23 @@ def test_stale_success_cannot_clear_a_newer_failure(monkeypatch):
         assert rg.provider_cooldown("antigravity") is None
 
 
-def test_unwritable_cache_keeps_the_diff_limit_and_sanitizes_errors(repo, monkeypatch, capsys):
+@pytest.mark.parametrize("output,note", [
+    ("private path", "could not start claude: private path"),
+    ("Claude Code can't use your Claude subscription, private path", "exit 1"),
+    ("You’ve hit your usage limit. private path", "exit 1"),
+])
+def test_unwritable_cache_keeps_the_diff_limit_and_sanitizes_errors(repo, monkeypatch, capsys, output, note):
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
-    monkeypatch.setattr(rg, "run_reviewer", lambda *a: ("private path", "could not start claude: private path"))
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a: (output, note))
     path = rg.provider_state_path("claude")
     path.parent.mkdir(parents=True)
     path.mkdir()
     posted = []
     monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(rg.render_body(*a)))
     assert rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", "claude") == rg.UNREVIEWED
-    assert "private path" not in posted[0] + capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert "cannot update claude cooldown" in captured.err
+    assert "private path" not in posted[0] + captured.out + captured.err
     comment = {"author_association": "OWNER", "body": posted[0]}
     assert rg.failed_runs([comment], "k", "claude") == 1
 
@@ -2495,6 +2514,11 @@ def test_recover_stranded_legacy_receipts_only_in_expected_format(provider, mess
     assert rg.failed_runs(outages + failures, "k", provider) == rg.SWEEP_MAX_FAILED
     assert rg.failed_runs([_comment(rec, text=message)], "k", provider) == 1
     assert rg.failed_runs([legacy("[P1] broken at a.py:1\n" + message)], "k", provider) == 1
+    carried, _ = rg.carry_records(outages + failures, "new", [("k", rec.head)])
+    assert rg.failed_runs(carried, "new", provider) == rg.SWEEP_MAX_FAILED
+    retry = rg.dc_replace(rec, key="new", provider_outage=True)
+    assert rg._already_reported(carried[:rg.SWEEP_MAX_FAILED], retry)
+    assert not rg._already_reported(carried, retry)
     assert rg.provider_cooldown(provider) is None
 
 
@@ -6027,6 +6051,24 @@ def test_declined_followup_cannot_report_provider_outage(repo, reviewed_followup
     monkeypatch.setattr(rg, 'post_record', lambda *a: None)
     args = SimpleNamespace(base=fix.base, budget=30, followup=fix, followup_reviews='Original review')
     assert rg._review_locked(args, 1, fix.key, 'codex') == rg.UNREVIEWED
+
+
+def test_declined_agy_followup_keeps_titles_from_unwrapped_answer(repo, reviewed_followup, monkeypatch):
+    _, fix = reviewed_followup
+    def run(provider, prompt, out, *args):
+        response = "[P1] Missing check in a.py:42\nSCOPE: FULL_REQUIRED\nVERDICT: CLEAN"
+        raw = json.dumps({"status": "SUCCESS", "response": response, "conversationId": "private details"})
+        (out / "last-message.txt").write_text(raw)
+        return rg._antigravity_text(raw), "exit 0"
+    monkeypatch.setattr(rg, "run_reviewer", run)
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(rg.render_body(*a)))
+    args = SimpleNamespace(base=fix.base, budget=30, followup=fix, followup_reviews="Original review")
+    assert rg._review_locked(args, 1, fix.key, "antigravity") == 1
+    rec = rg.parse_record(posted[0])
+    assert rec.verdict == "FINDINGS" and rec.findings == 1 and rec.scope == "full-required"
+    assert "[P1] Missing check in a.py:42" in posted[0] and "private details" not in posted[0]
 
 
 def test_repeated_followups_recheck_cumulative_delta(repo, reviewed_followup):
