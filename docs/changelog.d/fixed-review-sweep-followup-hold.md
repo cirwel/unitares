@@ -1,1 +1,0 @@
-- The automatic review sweep moves on when a targeted follow-up cannot start. A missing verifier, unavailable prior review, or delta too large to verify leaves the slot available for the next PR. Once a verifier has run, the sweep still stops after that attempt.

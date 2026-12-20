@@ -78,8 +78,11 @@ holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
    Open the release PR, obtain independent cross-family review on the release
    notes, version choice, and compatibility claims, and merge via the merge queue.
 5. **[Releasing agent] Tag the merged release commit immediately.**
-   Run `python3 scripts/ops/prepare_release.py --after-merge --sha <merged-sha>`
+   Run `unitares-github -- git fetch origin master`, then
+   `python3 scripts/ops/prepare_release.py --after-merge --sha <merged-sha>`
    to print the exact post-merge commands with the SHA and version filled in.
+   It also rebuilds `release-notes-X.Y.Z.md` from the merged commit's changelog,
+   so entries folded in while the release PR was under review are in the notes.
    Create and push the annotated tag on the merged release commit when signing is
    available:
    `git tag -s vX.Y.Z <merged-sha> -m "UNITARES vX.Y.Z" && unitares-github -- git push origin vX.Y.Z`.
@@ -88,6 +91,8 @@ holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
    host.
 6. **[Releasing agent] Publish the GitHub release page (triggers `Publish Container` and Zenodo).**
    Run `unitares-github -- gh release create vX.Y.Z --title "vX.Y.Z" --notes-file "$(git rev-parse --git-dir)/release-prep/release-notes-X.Y.Z.md"`.
+   If `unitares-github` refuses `gh release` as an unsupported command, stop
+   and report it to the operator; do not route the write another way.
    Publishing the release page automatically triggers `Publish Container`
    (`publish-container.yml`, `on: release: types: [published]`), which builds
    and attests `linux/amd64` and `linux/arm64` images for `ghcr.io/cirwel/unitares`,
