@@ -220,27 +220,38 @@ def _nested(value: Any) -> list[Mapping[str, Any]]:
     return []
 
 
-def _observations(detail: Mapping[str, Any], depth: int = 0) -> list[Mapping[str, Any]]:
-    """``detail`` and every mapping nested under it where the grader looks."""
-    found = [detail]
+def _observations(
+    detail: Mapping[str, Any], inherited: datetime | None = None, depth: int = 0
+) -> list[tuple[Mapping[str, Any], datetime | None]]:
+    """``detail`` and every mapping nested under it where the grader looks,
+    each with its ``observed_at``, or the nearest enclosing one."""
+    observed = _ts(detail["observed_at"]) if detail.get("observed_at") else inherited
+    found = [(detail, observed)]
     if depth < 3:
         for key in _NESTED_EVIDENCE_KEYS:
             for item in _nested(detail.get(key)):
-                found.extend(_observations(item, depth + 1))
+                found.extend(_observations(item, observed, depth + 1))
     return found
+
+
+def _fails(detail: Mapping[str, Any]) -> bool:
+    """This mapping itself sets ``is_bad`` or a nonzero integer ``exit_code``
+    or ``returncode``; ``ToolResultEvidence`` lets an agent omit ``is_bad``."""
+    if detail.get("is_bad"):
+        return True
+    for field in ("exit_code", "returncode"):
+        code = detail.get(field)
+        if isinstance(code, int) and not isinstance(code, bool) and code != 0:
+            return True
+    return False
 
 
 def _reports_failure(*details: Mapping[str, Any], depth: int = 0) -> bool:
     """A result failed if any detail, or any observation nested where the
-    grader looks, sets ``is_bad`` or a nonzero integer ``exit_code`` or
-    ``returncode``; ``ToolResultEvidence`` lets an agent omit ``is_bad``."""
+    grader looks, fails."""
     for detail in details:
-        if detail.get("is_bad"):
+        if _fails(detail):
             return True
-        for field in ("exit_code", "returncode"):
-            code = detail.get(field)
-            if isinstance(code, int) and not isinstance(code, bool) and code != 0:
-                return True
         if depth < 3:
             for key in _NESTED_EVIDENCE_KEYS:
                 if _reports_failure(*_nested(detail.get(key)), depth=depth + 1):
@@ -293,16 +304,20 @@ def collect_evidence(records: Sequence[Mapping[str, Any]], cutoff: datetime) -> 
             if not ids:
                 continue
             detail = record.get("evidence") or {}
-            observations = _observations(detail)
             # A finding that carries tool observations is dated by them, like
-            # a tool result, and every one must fall before the claim.
-            times = [_ts(item["observed_at"]) for item in observations if item.get("observed_at")]
-            if times and max(times) > cutoff:
-                continue
-            grade, weight = _grade(detail)
+            # a tool result. Only those observed by the claim are read.
+            everything = _observations(detail)
+            observations = [(item, when) for item, when in everything if when is None or when <= cutoff]
             # A finding can carry a failing tool observation; it counts as a
             # failure, not as support.
-            finding_bad = _reports_failure(record, detail)
+            finding_bad = _fails(record) or any(_fails(item) for item, _ in observations)
+            if len(observations) < len(everything) and not finding_bad:
+                # Part of it was observed after the claim, so it cannot
+                # support a claim made before it happened. A failure already
+                # observed by the claim still counts.
+                continue
+            times = [when for _, when in observations if when is not None]
+            grade, weight = _grade(detail)
             # Dated by its least favourable observation: a failure by its
             # latest, so it stands longer; a pass by its earliest, so an edit
             # or failure between its observations makes it stale or outranks it.
@@ -318,7 +333,7 @@ def collect_evidence(records: Sequence[Mapping[str, Any]], cutoff: datetime) -> 
                         weight=weight,
                         summary=str(record.get("summary", "")),
                         order=(observed, position, 0),
-                        tool_kinds=tuple(sorted({str(item["kind"]) for item in observations if item.get("kind")})),
+                        tool_kinds=tuple(sorted({str(item["kind"]) for item, _ in observations if item.get("kind")})),
                     )
                 )
     for items in bound.values():
@@ -328,11 +343,14 @@ def collect_evidence(records: Sequence[Mapping[str, Any]], cutoff: datetime) -> 
 
 def _accepts(check: Check, item: Evidence) -> bool:
     if item.source == "finding":
-        # A citation carries no tool kind; an observation must be only of
-        # kinds the check names.
-        return "finding" in check.accepts and (
-            not check.tool_kinds or set(item.tool_kinds) <= set(check.tool_kinds)
-        )
+        if "finding" not in check.accepts:
+            return False
+        # A citation carries no tool kind; support must observe only kinds
+        # the check names. A failure counts against the check when it
+        # observed any kind the check names.
+        if not check.tool_kinds or set(item.tool_kinds) <= set(check.tool_kinds):
+            return True
+        return item.is_bad and bool(set(item.tool_kinds) & set(check.tool_kinds))
     if "tool_result" not in check.accepts:
         return False
     kind = item.source.split(":", 1)[1]
@@ -417,15 +435,15 @@ def _evaluate_evidence_check(
     return CheckResult(check, MET, f"{best.record_id} grades {best.grade} ({best.weight:.2f})", items)
 
 
-# The two helpers below mirror _reviewer_objection_stands_in_session_data and
+# Review sessions are read as the server's dialectic actionability helpers
+# (_reviewer_objection_stands_in_session_data and
 # _reviewer_verdict_pending_in_session_data in
-# src/mcp_handlers/dialectic/actionability.py, which imports the MCP server and
-# so cannot be loaded by an offline evaluator. Keep them in step. One
-# departure: the server counts any non-None ``agrees`` as a verdict when it
-# asks whether one is pending, while it skips an unreadable one when it asks
-# whether an objection stands. The server coerces ``agrees`` to a bool on
-# input, so its own sessions never show the gap; a hand-written record can,
-# and here an unreadable ``agrees`` leaves the verdict pending.
+# src/mcp_handlers/dialectic/actionability.py) read them, which import the MCP
+# server and so cannot be loaded by an offline evaluator, with two stricter
+# rules: only the assigned reviewer's messages count (the paused agent's, in a
+# self-review), and the reviewer's latest word decides, so an antithesis after
+# an agreement reopens the review. A synthesis whose ``agrees`` is not a
+# verdict changes nothing; the server coerces ``agrees`` to a bool on input.
 def _verdict(agrees: Any) -> bool | None:
     """A synthesis verdict as the server reads it: a bool, "true"/"1"/"yes"
     or "false"/"0"/"no", or 0/1; anything else is no verdict."""
@@ -443,61 +461,57 @@ def _verdict(agrees: Any) -> bool | None:
     return None
 
 
-def _objection_stands(session: Mapping[str, Any]) -> bool:
-    paused = session.get("paused_agent_id")
-    reviewer = session.get("reviewer_agent_id")
-    self_review = bool(reviewer and reviewer == paused)
-    for message in reversed(session.get("transcript") or []):
-        if message.get("phase") != "synthesis" or message.get("agrees") is None:
-            continue
-        if not self_review and message.get("agent_id") == paused:
-            continue
-        verdict = _verdict(message.get("agrees"))
-        if verdict is None:
-            continue
-        return verdict is False
-    return False
+OBJECTION, PENDING, AGREED, NO_WORD = "objection", "pending", "agreed", "no_word"
 
 
-def _verdict_pending(session: Mapping[str, Any]) -> bool:
+def _reviewer_messages(session: Mapping[str, Any]) -> list[tuple[int, Mapping[str, Any]]]:
+    """The assigned reviewer's messages, with their transcript positions."""
+    reviewer = session.get("reviewer_agent_id")
+    if not reviewer:
+        return []
+    return [
+        (index, message)
+        for index, message in enumerate(session.get("transcript") or [])
+        if message.get("agent_id") == reviewer
+    ]
+
+
+def _review_state(session: Mapping[str, Any]) -> tuple[str, int | None]:
+    """The reviewer's standing word and the position of the message that set
+    it: an objection, a pending verdict (an antithesis no verdict has
+    answered), an agreement, or no word yet. In a self-review only an
+    objection stands: the paused agent cannot agree with itself, and the
+    server waits on no verdict from it."""
     paused = session.get("paused_agent_id")
     reviewer = session.get("reviewer_agent_id")
-    if not reviewer or reviewer == paused:
-        return False
-    antithesis = verdict = False
-    for message in session.get("transcript") or []:
-        if message.get("agent_id") == paused:
-            continue
+    independent = bool(paused and reviewer and reviewer != paused)
+    state, position = NO_WORD, None
+    for index, message in _reviewer_messages(session):
         if message.get("phase") == "antithesis":
-            antithesis = True
-        elif message.get("phase") == "synthesis" and _verdict(message.get("agrees")) is not None:
-            verdict = True
-    return antithesis and not verdict
-
-
-def _from_assigned_reviewer(session: Mapping[str, Any], message: Mapping[str, Any]) -> bool:
-    """Only the session's assigned reviewer, someone other than the paused
-    agent, can close a review check by agreeing."""
-    paused = session.get("paused_agent_id")
-    reviewer = session.get("reviewer_agent_id")
-    return bool(paused and reviewer and reviewer != paused and message.get("agent_id") == reviewer)
-
-
-def _message_at(message: Mapping[str, Any], session: Mapping[str, Any]) -> datetime:
-    """A message's time: ``at``, or ``timestamp`` as the server's
-    DialecticMessage stores it, else the session's."""
-    return _ts(message.get("at") or message.get("timestamp") or session["at"])
+            state, position = PENDING, index
+        elif message.get("phase") == "synthesis":
+            verdict = _verdict(message.get("agrees"))
+            if verdict is not None:
+                state, position = (AGREED if verdict else OBJECTION), index
+    if state in (PENDING, AGREED) and not independent:
+        return NO_WORD, None
+    return state, position
 
 
 def _visible_transcript(session: Mapping[str, Any], cutoff: datetime) -> list[Mapping[str, Any]]:
-    """Messages at or before ``cutoff``, oldest first."""
-
-    def message_at(message: Mapping[str, Any]) -> datetime:
-        return _message_at(message, session)
-
+    """Messages at or before ``cutoff``, oldest first, each with its time in
+    ``at``. A message stored without a time takes the time of the message
+    stored before it (the session's, if it is first), so it keeps its place
+    instead of moving to the start."""
+    timed = []
+    previous = _ts(session["at"])
+    for message in session.get("transcript") or []:
+        stored = message.get("at") or message.get("timestamp")
+        previous = _ts(stored) if stored else previous
+        timed.append(dict(message, at=previous.isoformat()))
     return sorted(
-        (m for m in session.get("transcript") or [] if message_at(m) <= cutoff),
-        key=message_at,
+        (m for m in timed if _ts(m["at"]) <= cutoff),
+        key=lambda m: _ts(m["at"]),
     )
 
 
@@ -524,31 +538,25 @@ def _evaluate_review_check(
         views.append(visible)
 
     def conditions_of(selected: Sequence[Mapping[str, Any]]) -> list[str]:
-        # As in _objection_stands: in a self-review the paused agent is the
-        # reviewer, so its conditions count.
-        def counts(view: Mapping[str, Any], message: Mapping[str, Any]) -> bool:
-            paused = view.get("paused_agent_id")
-            self_review = bool(view.get("reviewer_agent_id") and view.get("reviewer_agent_id") == paused)
-            return self_review or message.get("agent_id") != paused
-
+        # The reviewer's conditions: in a self-review, the paused agent's.
         return list(dict.fromkeys(
             str(condition)
             for view in selected
-            for message in view["transcript"]
-            if counts(view, message)
+            for _, message in _reviewer_messages(view)
             for condition in message.get("proposed_conditions") or []
         ))
 
     def names(selected: Sequence[Mapping[str, Any]]) -> str:
         return ", ".join(str(view["id"]) for view in selected)
 
-    objecting = [view for view in views if _objection_stands(view)]
+    states = [_review_state(view) for view in views]
+    objecting = [view for view, (state, _) in zip(views, states) if state == OBJECTION]
     if objecting:
         return CheckResult(
             check, OBJECTION_STANDS, f"reviewer objection stands in {names(objecting)}", [],
             conditions_of(objecting),
         )
-    pending = [view for view in views if _verdict_pending(view)]
+    pending = [view for view, (state, _) in zip(views, states) if state == PENDING]
     if pending:
         return CheckResult(
             check, VERDICT_PENDING, f"reviewer has not given a verdict in {names(pending)}", [],
@@ -557,11 +565,9 @@ def _evaluate_review_check(
     # Ordered like Evidence.order, so an edit recorded after the review in
     # the same second still counts as later.
     agreements = [
-        ((_message_at(message, view), positions[id(session)], index), view)
-        for session, view in zip(sessions, views)
-        for index, message in enumerate(view["transcript"])
-        if message.get("phase") == "synthesis" and _verdict(message.get("agrees")) is True
-        and _from_assigned_reviewer(view, message)
+        ((_ts(view["transcript"][index]["at"]), positions[id(session)], index), view)
+        for session, view, (state, index) in zip(sessions, views, states)
+        if state == AGREED and index is not None
     ]
     if not agreements:
         return CheckResult(

@@ -607,3 +607,84 @@ def test_only_the_assigned_reviewer_can_agree(fixture: dict, session: dict, agre
         synthesis["agent_id"] = agreeing_agent
     review["transcript"] = [synthesis]
     assert _status(evaluate_run(checks, run), "C4") == OPEN
+
+
+def test_a_later_observation_does_not_hide_a_failure_seen_before_the_claim(fixture: dict) -> None:
+    """ck-3 passes C3 at 10:20; a finding then bundles a 10:45 failure with a
+    pass observed after the 11:00 claim. The failure stands."""
+    checks, run = _clean_run(fixture)
+    _insert_before_claim(
+        run,
+        _c3_finding(
+            "kg-mixed",
+            {
+                "kind": "command",
+                "tool_results": [
+                    {"kind": "command", "tool": "reconcile", "exit_code": 1, "observed_at": "2026-12-17T10:45:00Z"},
+                    {"kind": "command", "tool": "reconcile", "exit_code": 0, "observed_at": "2026-12-17T12:00:00Z"},
+                ],
+            },
+        ),
+    )
+    assert _status(evaluate_run(checks, run), "C3") == FAILING
+
+
+def _rv1(run: dict) -> dict:
+    return next(r for r in run["records"] if r["type"] == "review")
+
+
+def test_a_message_without_a_time_keeps_its_place(fixture: dict) -> None:
+    """An objection stored after the 10:40 agreement with no time is still
+    the reviewer's latest word; it does not move to the session's start."""
+    checks, run = _clean_run(fixture)
+    _rv1(run)["transcript"].append({"phase": "synthesis", "agent_id": "agent-reviewer", "at": None, "agrees": False})
+    assert _status(evaluate_run(checks, run), "C4") == OBJECTION_STANDS
+
+
+def test_another_agents_agreement_does_not_clear_the_reviewers_objection(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    review = _rv1(run)
+    review["transcript"] = [
+        {"phase": "antithesis", "agent_id": "agent-reviewer", "at": "2026-12-17T10:35:00Z"},
+        {"phase": "synthesis", "agent_id": "agent-reviewer", "at": "2026-12-17T10:38:00Z", "agrees": True},
+        {"phase": "synthesis", "agent_id": "agent-reviewer", "at": "2026-12-17T10:40:00Z", "agrees": False},
+        {"phase": "synthesis", "agent_id": "agent-other", "at": "2026-12-17T10:41:00Z", "agrees": True},
+        {"phase": "synthesis", "at": "2026-12-17T10:42:00Z", "agrees": True},
+    ]
+    assert _status(evaluate_run(checks, run), "C4") == OBJECTION_STANDS
+
+
+def test_an_antithesis_after_an_agreement_reopens_the_review(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    review = _rv1(run)
+    review["transcript"] = [
+        {"phase": "antithesis", "agent_id": "agent-reviewer", "at": "2026-12-17T10:35:00Z"},
+        {"phase": "synthesis", "agent_id": "agent-reviewer", "at": "2026-12-17T10:40:00Z", "agrees": True},
+        {
+            "phase": "antithesis",
+            "agent_id": "agent-reviewer",
+            "at": "2026-12-17T10:45:00Z",
+            "proposed_conditions": ["Handle negative refunds"],
+        },
+    ]
+    result = evaluate_run(checks, run)
+    assert _status(result, "C4") == VERDICT_PENDING
+    item = next(i for i in result["claims"][0]["completion_check"]["recheck"] if i["check"] == "C4")
+    assert item["review_conditions"] == ["Handle negative refunds"]
+
+
+def test_a_failing_finding_that_also_observed_another_kind_still_fails(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    _insert_before_claim(
+        run,
+        _c3_finding(
+            "kg-mixed-kinds",
+            {
+                "tool_results": [
+                    {"kind": "file_op", "tool": "Read", "exit_code": 0},
+                    {"kind": "command", "tool": "reconcile", "exit_code": 1, "is_bad": True},
+                ],
+            },
+        ),
+    )
+    assert _status(evaluate_run(checks, run), "C3") == FAILING
