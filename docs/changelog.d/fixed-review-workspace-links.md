@@ -1,1 +1,1 @@
-- **PR reviews** now show temporary workspace links as text, preserving file references and line anchors while keeping the runner’s temporary directory out of the published Markdown.
+- **PR reviews** now shorten local paths and file URLs for Antigravity’s temporary review directory before publishing Markdown. File references and line anchors remain available as text.

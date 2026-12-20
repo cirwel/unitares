@@ -3881,33 +3881,36 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
     return text, ("exit 0" if rc == 0 else f"exit {rc}")
 
 
-# Antigravity cites our TemporaryDirectory via file: URLs. The workspace
-# disappears after review. Keep line references without creating dead links.
-_REVIEW_WORKSPACE_URL = re.compile(
-    r"\b(?i:file://(?:localhost)?)/(?:[^/\s?#<>\[\]()]+/)*?"
-    r"review-agy-[a-z0-9_]{8}/workspace/(?:files/)?"
+# Antigravity's temporary directory holds workspace/{files/...,diff.patch}
+# and a separate HOME. Match local file URLs and standalone absolute paths,
+# leaving remote URLs and relative paths in reviewed material alone.
+_REVIEW_TEMP_PREFIX = re.compile(
+    r"(?:(?i:\bfile://(?:localhost)?)|(?<!\S)|(?<=[`'\"=(<\[]))"
+    r"/(?:[^/\s?#<>\[\]()`]+/)*?review-agy-[a-z0-9_]{8}(?![\w-])"
+    r"(?:/workspace(?:/files)?(?=/))?"
 )
 _REVIEW_WORKSPACE_LINK = re.compile(
-    r"(?P<quote>`?)\[([^\[\]\r\n]*)\]\("
-    rf"{_REVIEW_WORKSPACE_URL.pattern}([^()\s`<>]+)\)(?P=quote)"
+    rf"\[([^\[\]\r\n`]*)\]\({_REVIEW_TEMP_PREFIX.pattern}/([^()\s`<>]+)\)"
 )
 
 
 def _public_review_text(text: str) -> str:
+    # Plain references also work inside existing Markdown code spans.
     def reference(match: re.Match[str]) -> str:
-        quote, label, path = match.groups()
+        label, path = match.groups()
+        label = _REVIEW_TEMP_PREFIX.sub(".", label)
         name = path.partition("#")[0].rsplit("/", 1)[-1]
-        if label in ("", name, path):
-            return f"`{path}`"
-        if quote:
-            return f"`{label} ({path})`"
-        return f"{label} (`{path}`)"
+        if label in ("", name, path, f"./{path}"):
+            return f"./{path}"
+        return f"{label} (./{path})"
 
     text = _REVIEW_WORKSPACE_LINK.sub(reference, text)
-    # Nested labels, parentheses or a title can defeat the simple link
-    # pattern. Separate ]( before shortening those URLs and bare references.
-    text = re.sub(r"\]\((?=\s*<?" + _REVIEW_WORKSPACE_URL.pattern + ")", "] (", text)
-    return _REVIEW_WORKSPACE_URL.sub("./", text)
+    # Neutralize complex Markdown links, reference definitions and HTML
+    # destinations before a relative path could make a file URL clickable.
+    text = re.sub(r"\]([(:])(?=\s*<?" + _REVIEW_TEMP_PREFIX.pattern + ")", r"] \1", text)
+    text = re.sub(r"""(?i:\b(?:href|src))(?=\s*=\s*["']?\s*""" + _REVIEW_TEMP_PREFIX.pattern + ")",
+                  "data-review-path", text)
+    return _REVIEW_TEMP_PREFIX.sub(".", text)
 
 
 def render_body(rec: Record, heading: str, text: str) -> str:

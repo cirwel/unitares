@@ -3004,7 +3004,7 @@ def test_published_review_uses_relative_workspace_references(monkeypatch):
     rg.post_record(1, rec, "FINDINGS", evidence)
     assert posted == [rg.render_body(rec, "FINDINGS", evidence)] == [rec.text]
     assert posted[0].splitlines()[0] == rg.render_marker(rec)
-    assert posted[0].endswith("[P2] check (`src/my%20file.py#L12-L17`) in diff (`diff.patch#L3`)\n"
+    assert posted[0].endswith("[P2] check (./src/my%20file.py#L12-L17) in diff (./diff.patch#L3)\n"
                               "VERDICT: FINDINGS\n")
     assert rg.parse_record(posted[0]).review_id == "r1"
 
@@ -3012,13 +3012,35 @@ def test_published_review_uses_relative_workspace_references(monkeypatch):
 def test_workspace_file_labels_do_not_become_broken_links():
     root = "file:///tmp/review-agy-abcdefgh/workspace/"
     evidence = f"[tool.py]({root}files/src/tool.py#L8), [diff.patch]({root}diff.patch), [details](https://example.org)"
-    assert rg._public_review_text(evidence) == "`src/tool.py#L8`, `diff.patch`, [details](https://example.org)"
+    assert rg._public_review_text(evidence) == "./src/tool.py#L8, ./diff.patch, [details](https://example.org)"
 
 
 def test_workspace_links_quoted_as_code_keep_one_code_span():
     root = "file:///tmp/review-agy-abcdefgh/workspace/"
-    text = f"**`[x.py]({root}files/app/x.py)`** and `[source]({root}files/app/x.py#L8)`"
-    assert rg._public_review_text(text) == "**`app/x.py`** and `source (app/x.py#L8)`"
+    text = f"**`[x.py]({root}files/app/x.py)`** and `see [source]({root}files/app/x.py#L8) here`"
+    assert rg._public_review_text(text) == "**`./app/x.py`** and `see source (./app/x.py#L8) here`"
+    assert rg._public_review_text(f"``[`x.py`]({root}files/app/x.py)``") == "``[`x.py`] (./app/x.py)``"
+
+
+def test_review_workspace_reference_definitions_and_html_stay_inert():
+    url = "file:///tmp/review-agy-abcdefgh/workspace/files/a.py#L8"
+    text = (f"See [a][1].\n\n[1]: <{url}>\n[2]: {url}\n"
+            f'<a HREF = "{url}">a</a> <img src={url}> <a href="https://example.org">more</a>')
+    assert rg._public_review_text(text) == (
+        "See [a][1].\n\n[1] : <./a.py#L8>\n[2] : ./a.py#L8\n"
+        '<a data-review-path = "./a.py#L8">a</a> <img data-review-path=./a.py#L8> '
+        '<a href="https://example.org">more</a>')
+
+
+def test_review_workspace_plain_paths_labels_and_sibling_directories():
+    root = "/tmp/review-agy-abcdefgh"
+    path = f"{root}/workspace/files/src/tool.py"
+    text = (f"`{path}:8`, [{path}](file://{path}#L8), [diff]({root}/workspace/diff.patch), "
+            f"{root}/home/config, [tool](file://{root}/no-browser-bin/tool), file://{root}")
+    result = rg._public_review_text(text)
+    assert result == ("`./src/tool.py:8`, ./src/tool.py (./src/tool.py#L8), diff (./diff.patch), "
+                      "./home/config, ./no-browser-bin/tool, .")
+    assert rg._public_review_text(result) == result
 
 
 def test_workspace_link_with_unusual_markdown_stays_inert():
@@ -3037,7 +3059,8 @@ def test_review_workspace_links_are_shortened_before_truncation(monkeypatch):
 
 def test_review_workspace_rewrite_leaves_unrelated_evidence_intact():
     rec = full_record("k", "CLEAN", 0, False, "antigravity")
-    evidence = ("[local](file:///tmp/project/workspace/files/a) [example](file:///tmp/review-agy-abcdefgh/b) "
+    evidence = ("[local](file:///tmp/project/workspace/files/a) [example](file:///tmp/review-agy-abcdefgh-extra/b) "
+                "/tmp/review-agy-abcd/workspace/files/a and src/review-agy-abcdefgh/workspace/files/b "
                 "[web](https://example.org/review-agy-abcdefgh/workspace/files/a) "
                 "[remote](file://example.org/tmp/review-agy-abcdefgh/workspace/files/a)")
     assert rg.render_body(rec, "CLEAN", evidence).endswith(evidence + "\n")
