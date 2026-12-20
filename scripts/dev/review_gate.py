@@ -3158,7 +3158,7 @@ def _classify_diagnostic(message: str) -> tuple[str, str] | None:
         return "authentication", message
     if _CLAUDE_EPOCH_LIMIT.fullmatch(message):
         return "quota", message
-    if re.match(r"(?:you've hit your (?:(?:weekly|usage|session|5-hour) )?limit|"
+    if re.match(r"(?:you've hit your (?:(?:weekly|usage|session|5-hour|opus|sonnet|haiku|fable) )?limit|"
                 r"(?:claude (?:ai|opus|sonnet|haiku|fable) )?(?:weekly|usage) limit|(?:individual )?quota|"
                 r"rate[ _]limit(?:ed|_error)?|resource_exhausted|429)"
                 r"(?: (?:reached|exceeded|exhausted)(?: for this model)?)?(?=$|[.:!]| [·•∙]|,? resets? )",
@@ -5660,9 +5660,17 @@ def _outage_record(rec: Record, body: str) -> bool:
     if (len(lines) < 6 or not RECORD_RE.fullmatch(lines[0]) or lines[2] or lines[4]
             or lines[3] != f"Diff key `{(rec.original_key or rec.key)[:12]}` · reviewer `{rec.reviewer}`"):
         return False
-    heading = re.fullmatch(r"### Review record — FAILED \((exit [1-9]\d*)\) · \d+\.\d min", lines[1])
+    heading = re.fullmatch(r"### Review record — FAILED \((exit [1-9]\d*)\)"
+                           r"(?: · follow-up from ([0-9a-f]{10}))? · \d+\.\d min", lines[1])
     if not heading:
         return False
+    # The old writer always printed the source of a targeted review. Require
+    # its matching marker before discounting a failed follow-up.
+    if rec.scope == "fix" or heading[2]:
+        if (rec.scope != "fix" or not re.fullmatch(r"[0-9a-f]{40}", rec.from_head)
+                or not re.fullmatch(r"[0-9a-f]{64}", rec.from_key)
+                or heading[2] != rec.from_head[:10]):
+            return False
     if lines[5] == "Review provider unavailable. No review completed.":
         return True  # diagnostic removed from an earlier failure
     return _provider_failure(rec.reviewer, "\n".join(lines[5:]), heading[1]) is not None

@@ -2429,6 +2429,8 @@ def test_claude_limit_without_usage_qualifier_honors_local_reset(monkeypatch):
     ("Claude AI usage limit reached|1234567890", 3600),
     ("Claude AI usage limit reached|9999999999", 3600),
     ("Claude Opus weekly limit reached ∙ resets 1am (America/Denver)", 9000),
+    ("You've hit your Fable limit · resets Jan 2 at 4pm (America/Denver)", 149400),
+    ("You’ve hit your Sonnet limit · resets 1am (America/Denver)", 9000),
     ("You've hit your weekly limit · resets Jan 2 at 4pm (America/Denver)", 149400),
     ("You’ve hit your weekly limit · resets Jan 2, 4pm (America/Denver)", 149400),
     ("You've hit your weekly limit · resets Jan 15 at 4pm (America/Denver)", 3600),
@@ -2474,6 +2476,8 @@ def test_provider_clock_reset_formats():
     ("claude", "Limit reached for the number of retries in a.py.", "exit 1"),
     ("claude", "The Claude AI usage limit reached|1751385600 message is handled.", "exit 1"),
     ("claude", "Claude Opus weekly limit check fails at a.py:12", "exit 1"),
+    ("claude", "You've hit your Fable limit in the retry loop at a.py:12.", "exit 1"),
+    ("claude", "You've hit your compile limit · resets 1am (America/Denver)", "exit 1"),
     ("claude", "Claude AI usage limit reached|1751385600", "exit 0"),
     ("claude", "Reviewed subscription renewal.", "killed at the time budget"),
 ])
@@ -2555,6 +2559,7 @@ def test_outages_never_hide_incomplete_findings(repo, monkeypatch):
 @pytest.mark.parametrize("provider,message", [
     ("claude", "Review provider unavailable. No review completed.\n\nEdit attribution for diagnostic redaction only"),
     ("claude", "Claude Code can't use your Claude subscription, see example.invalid"),
+    ("claude", "You've hit your Fable limit · resets Jan 2 at 4pm (America/Denver)"),
     ("claude", "Claude AI usage limit reached|1751385600"),
     ("codex", "previous log\nERROR: You’ve hit your usage limit."),
     ("antigravity", '{"status":"ERROR","response":"","error":"Individual quota reached."}'),
@@ -2575,6 +2580,61 @@ def test_recover_stranded_legacy_receipts_only_in_expected_format(provider, mess
     assert rg._already_reported(carried[:rg.SWEEP_MAX_FAILED], retry)
     assert not rg._already_reported(carried, retry)
     assert rg.provider_cooldown(provider) is None
+
+
+@pytest.mark.parametrize("provider,message", [
+    ("claude", "You've hit your Fable limit · resets Jan 2 at 4pm (America/Denver)"),
+    ("claude", "Claude AI usage limit reached|1751385600"),
+    ("codex", "previous log\nERROR: You’ve hit your usage limit."),
+    ("antigravity", '{"status":"ERROR","response":"","error":"Individual quota reached."}'),
+    ("claude", "Review provider unavailable. No review completed.\n\nEdit attribution for diagnostic redaction only"),
+])
+def test_legacy_followup_outage_retries_without_granting_coverage(provider, message):
+    rec = full_record("k", "FAILED", 0, False, provider, scope="fix",
+                      from_head="c" * 40, from_key="d" * 64)
+    heading = f"FAILED (exit 1) · follow-up from {rec.from_head[:10]} · 0.2 min"
+    comment = _app_comment(rec)
+    comment["body"] = rg.render_body(rec, heading, message)
+    carried, _ = rg.carry_records([comment], "new", [("k", rec.head)])
+    for key, records in (("k", [comment]), ("new", carried)):
+        assert rg.failed_runs(records * rg.SWEEP_MAX_FAILED, key, provider) == 0
+        assert rg._already_reported(records, rg.dc_replace(rec, key=key, provider_outage=True))
+        assert rg.passing_families(records, key) == set()
+        assert rg.latest_matching(records, key).verdict == "FAILED"
+    assert rg.provider_cooldown(provider) is None
+
+
+@pytest.mark.parametrize("fields,heading,message", [
+    ({"scope": "full"}, "exit 1", "quota"),
+    ({"scope": "full-required"}, "exit 1", "quota"),
+    ({"from_head": "b" * 40}, "exit 1", "quota"),
+    ({"from_head": "c" * 10}, "exit 1", "quota"),
+    ({"from_key": ""}, "exit 1", "quota"),
+    ({"from_key": "z" * 64}, "exit 1", "quota"),
+    ({}, "exit 0", "quota"),
+    ({}, "exit 1", "unexpected output"),
+    ({}, "exit 1", "[P1] Missing guard\nERROR: Quota reached."),
+])
+def test_legacy_followup_fails_closed_on_invalid_evidence(fields, heading, message):
+    rec = rg.dc_replace(full_record("k", "FAILED", 0, False, "codex", scope="fix",
+                                    from_head="c" * 40, from_key="d" * 64), **fields)
+    title = f"FAILED ({heading}) · follow-up from cccccccccc · 0.2 min"
+    comment = _comment(rec)
+    comment["body"] = rg.render_body(rec, title, message)
+    assert rg.failed_runs([comment], "k") == 1
+    assert not rg._already_reported([comment], rec)
+
+
+@pytest.mark.parametrize("suffix", [
+    "", " · follow-up from ccccccccc", " · follow-up from ccccccccccc",
+    " · follow-up from cccccccccc · other",
+])
+def test_legacy_followup_needs_the_exact_source_in_its_heading(suffix):
+    rec = full_record("k", "FAILED", 0, False, "claude", scope="fix",
+                      from_head="c" * 40, from_key="d" * 64)
+    title = f"FAILED (exit 1){suffix} · 0.2 min"
+    body = rg.render_body(rec, title, "Review provider unavailable. No review completed.")
+    assert not rg._outage_record(rec, body)
 
 
 def test_provider_cooldown_expires(repo, monkeypatch):
