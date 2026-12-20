@@ -223,7 +223,7 @@ class TestValidationVisibility:
 
 
 class TestCalibrationAdmission:
-    """3.1.0: the reply says what calibration did with the row, beside the
+    """3.2.0: the reply says what calibration did with the row, beside the
     #1790 exclusion warning."""
 
     def test_admission_state_and_reasons_are_forwarded(self, client):

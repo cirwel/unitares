@@ -140,7 +140,9 @@ describes the assessment-row acknowledgement:
   or `failed` (admitted, but the write did not complete). A refusal lists every
   reason in `calibration_admission_reasons`: `no_confidence`,
   `calibration_excluded`, `below_evidence_floor`, or `not_queued`. A replay
-  reports what the first write did. Read it rather than inferring admission from
+  reports whether the first write queued a delivery; a replay of a refusal
+  reads `not_queued` only, since the first reply named the conditions. Read it
+  rather than inferring admission from
   `calibration_excluded: false`; a `claim_only` row is not excluded and still
   does not train calibration.
 - When `UNITARES_REVIEW_NUDGE` is enabled, a warmed session may receive a

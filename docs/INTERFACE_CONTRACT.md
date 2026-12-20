@@ -1577,11 +1577,15 @@ record_result and the harness outcome reply say what calibration did with the ou
   write raised (possibly after another succeeded, so "did not complete", not
   "did not change"). Reasons list every failing condition, in order:
   `no_confidence`, `calibration_excluded`, `below_evidence_floor` (an
-  `evidence_weight` under the `tool_observed` weight, 0.65); `not_queued` names a
-  bound outcome the outbox did not queue although no condition failed. A queued
-  outcome carries no reasons. A replay of a bound outcome reports whether the
-  first write left a delivery row (`audit.outcome_calibration_deliveries`, kept
-  for as long as the binding that makes a replay possible). The `record_result` envelope lifts
+  `evidence_weight` under the `tool_observed` weight, 0.65); `not_queued` means
+  no calibration write was made and this reply attributes no reason: a bound
+  outcome the outbox did not queue although no condition failed, or a replay
+  whose first write queued nothing. A queued outcome carries no reasons. A
+  replay of a bound outcome reports whether the first write left a delivery row
+  (`audit.outcome_calibration_deliveries`, kept for as long as the binding that
+  makes a replay possible); a replay of a refused outcome reads `not_admitted`
+  with `not_queued` only, because the rule may have changed since the first
+  write, whose reply named the conditions. The `record_result` envelope lifts
   both into `state_summary` (reasons only when non-empty) and words
   `next_action` by state; a refused row that is not `calibration_excluded` now
   reads "Outcome recorded, but not admitted to calibration (...)" instead of
