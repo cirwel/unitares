@@ -3881,43 +3881,52 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
     return text, ("exit 0" if rc == 0 else f"exit {rc}")
 
 
-# Antigravity's temporary directory holds workspace/{files/...,diff.patch}
-# and a separate HOME. Match local file URLs and standalone absolute paths,
-# leaving remote URLs and relative paths in reviewed material alone.
-_REVIEW_TEMP_PREFIX = re.compile(
-    r"(?:(?i:\bfile://(?:localhost)?)|(?<!\S)|(?<=[`'\"=(<\[]))"
-    r"/(?:[^/\s?#<>\[\]()`]+/)*?review-agy-[a-z0-9_]{8}(?![\w-])"
-    r"(?:/workspace(?:/files)?(?=/))?"
-)
-_REVIEW_WORKSPACE_LINK = re.compile(
-    rf"\[([^\[\]\r\n`]*)\]\({_REVIEW_TEMP_PREFIX.pattern}/([^()\s`<>]+)\)"
-)
-
-
 def _public_review_text(text: str) -> str:
-    # Plain references also work inside existing Markdown code spans.
-    def reference(match: re.Match[str]) -> str:
-        label, path = match.groups()
-        label = _REVIEW_TEMP_PREFIX.sub(".", label)
-        name = path.partition("#")[0].rsplit("/", 1)[-1]
-        if label in ("", name, path, f"./{path}"):
-            return f"./{path}"
-        return f"{label} (./{path})"
+    """Shorten review paths from this host or common Linux/macOS temp roots."""
+    if "review-agy-" not in text:
+        return text
+    # Match the temp parent literally (including spaces or URI escaping).
+    # Scanning backward through arbitrary path components can eat adjacent
+    # JSON fields, HTML attributes or entries in a colon-separated PATH.
+    temp = tempfile.gettempdir()
+    dirs = {temp, os.path.realpath(temp)}
+    dirs.update(urllib.parse.quote(d) for d in tuple(dirs))
+    parents = [re.escape(d.rstrip("/")) for d in sorted(dirs)]
+    parents.append(r"/(?:private/)?(?:tmp|var/tmp|var/folders/[\w-]+/[\w-]+/T)")
+    root = (
+        r"(?:(?i:\bfile:(?://(?:localhost)?)?)|(?<![\w/.\]-]))"
+        rf"(?:{'|'.join(parents)})/review-agy-[a-z0-9_]{{8}}(?![\w-]|\.\w)"
+        r"(?:/workspace/files(?=/))?"
+    )
 
-    text = _REVIEW_WORKSPACE_LINK.sub(reference, text)
-    # Neutralize complex Markdown links, reference definitions and HTML
-    # destinations before a relative path could make a file URL clickable.
-    text = re.sub(r"\]([(:])(?=\s*<?" + _REVIEW_TEMP_PREFIX.pattern + ")", r"] \1", text)
-    text = re.sub(r"""(?i:\b(?:href|src))(?=\s*=\s*["']?\s*""" + _REVIEW_TEMP_PREFIX.pattern + ")",
+    def shorten(value: str) -> str:
+        # Only staged files map to the repository. Keep workspace/diff.patch
+        # and the isolated home relative to the temporary directory.
+        return re.sub(root, lambda m: "." if m[0].endswith("/workspace/files") else "…", value)
+
+    def reference(match: re.Match[str]) -> str:
+        label, dest = map(shorten, match.groups())
+        name = dest.partition("#")[0].rsplit("/", 1)[-1]
+        return dest if label in ("", name, dest, dest.partition("/")[2]) else f"{label} ({dest})"
+
+    # Disable HTML destinations first, even inside Markdown link labels.
+    # Use plain text to preserve any surrounding Markdown code spans.
+    text = re.sub(r"""(?i:\b(?:href|src))(?=\s*=\s*["']?\s*""" + root + ")",
                   "data-review-path", text)
-    return _REVIEW_TEMP_PREFIX.sub(".", text)
+    text = re.sub(rf"\[([^\[\]\r\n`]*)\]\(({root}/[^()\s`<>]+)\)", reference, text)
+    # Split complex links and reference definitions before making paths relative.
+    text = re.sub(r"\]([(:])(?=\s*(?:<\s*)?" + root + ")", r"] \1", text)
+    return shorten(text)
 
 
 def render_body(rec: Record, heading: str, text: str) -> str:
     """The exact comment body a record is posted as (and `--emit` prints)."""
     body = f"{render_marker(rec)}\n### Review record — {heading}\n\n"
     body += f"Diff key `{rec.key[:12]}` · reviewer `{rec.reviewer}`\n\n"
-    text = _public_review_text(text)
+    public = _public_review_text(text)
+    if public != text:
+        body += "*Local paths shortened. `./` marks reviewed files and `…/` marks the temporary review directory.*\n\n"
+        text = public
     if len(text) > COMMENT_LIMIT:
         text = text[:COMMENT_LIMIT] + "\n\n… (truncated; full text in the local .review-cache)"
     body += text.strip() + "\n"

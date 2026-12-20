@@ -3004,7 +3004,8 @@ def test_published_review_uses_relative_workspace_references(monkeypatch):
     rg.post_record(1, rec, "FINDINGS", evidence)
     assert posted == [rg.render_body(rec, "FINDINGS", evidence)] == [rec.text]
     assert posted[0].splitlines()[0] == rg.render_marker(rec)
-    assert posted[0].endswith("[P2] check (./src/my%20file.py#L12-L17) in diff (./diff.patch#L3)\n"
+    assert "Local paths shortened" in posted[0]
+    assert posted[0].endswith("[P2] check (./src/my%20file.py#L12-L17) in diff (…/workspace/diff.patch#L3)\n"
                               "VERDICT: FINDINGS\n")
     assert rg.parse_record(posted[0]).review_id == "r1"
 
@@ -3012,7 +3013,7 @@ def test_published_review_uses_relative_workspace_references(monkeypatch):
 def test_workspace_file_labels_do_not_become_broken_links():
     root = "file:///tmp/review-agy-abcdefgh/workspace/"
     evidence = f"[tool.py]({root}files/src/tool.py#L8), [diff.patch]({root}diff.patch), [details](https://example.org)"
-    assert rg._public_review_text(evidence) == "./src/tool.py#L8, ./diff.patch, [details](https://example.org)"
+    assert rg._public_review_text(evidence) == "./src/tool.py#L8, …/workspace/diff.patch, [details](https://example.org)"
 
 
 def test_workspace_links_quoted_as_code_keep_one_code_span():
@@ -3038,8 +3039,8 @@ def test_review_workspace_plain_paths_labels_and_sibling_directories():
     text = (f"`{path}:8`, [{path}](file://{path}#L8), [diff]({root}/workspace/diff.patch), "
             f"{root}/home/config, [tool](file://{root}/no-browser-bin/tool), file://{root}")
     result = rg._public_review_text(text)
-    assert result == ("`./src/tool.py:8`, ./src/tool.py (./src/tool.py#L8), diff (./diff.patch), "
-                      "./home/config, ./no-browser-bin/tool, .")
+    assert result == ("`./src/tool.py:8`, ./src/tool.py (./src/tool.py#L8), diff (…/workspace/diff.patch), "
+                      "…/home/config, …/no-browser-bin/tool, …")
     assert rg._public_review_text(result) == result
 
 
@@ -3052,9 +3053,28 @@ def test_workspace_link_with_unusual_markdown_stays_inert():
 def test_review_workspace_links_are_shortened_before_truncation(monkeypatch):
     rec = full_record("k", "CLEAN", 0, False, "claude")
     monkeypatch.setattr(rg, "COMMENT_LIMIT", 30)
+    monkeypatch.setattr(rg.tempfile, "gettempdir", lambda: "/other root")
     for prefix in ("file:///tmp/", "file://localhost/other%20root/"):
         ref = f"{prefix}review-agy-abcdefgh/workspace/files/x.py#L1"
         assert rg.render_body(rec, "CLEAN", ref + "\nVERDICT: CLEAN").endswith("./x.py#L1\nVERDICT: CLEAN\n")
+
+
+def test_review_workspace_matches_exact_temp_parent_and_preserves_neighbors(monkeypatch):
+    monkeypatch.setattr(rg.tempfile, "gettempdir", lambda: "/build/Team One")
+    for prefix in ("/tmp", "file:/tmp", "/build/Team One", "file:///build/Team%20One"):
+        path = f"{prefix}/review-agy-abcdefgh/workspace/files/x.py"
+        for template in ('{{"a":"/etc/foo","b":"{}"}}', 'PATH=/usr/bin:{}:/bin', '"/safe","{}"',
+                         '<a href="/safe"title="{}">x</a>', '**{}**', 'at:{}', '{{{}}}'):
+            assert rg._public_review_text(template.format(path)) == template.format("./x.py")
+
+
+def test_review_workspace_nested_html_and_reference_spacing():
+    path = "/tmp/review-agy-abcdefgh/workspace/files/x.py"
+    text = (f'[<img src="file://{path}">](file://{path}) [label](< {path}>)\n'
+            f'[1]:{path}\n[2]: < file://{path}>')
+    assert rg._public_review_text(text) == (
+        '<img data-review-path="./x.py"> (./x.py) [label] (< ./x.py>)\n'
+        '[1] :./x.py\n[2] : < ./x.py>')
 
 
 def test_review_workspace_rewrite_leaves_unrelated_evidence_intact():
@@ -3063,7 +3083,9 @@ def test_review_workspace_rewrite_leaves_unrelated_evidence_intact():
                 "/tmp/review-agy-abcd/workspace/files/a and src/review-agy-abcdefgh/workspace/files/b "
                 "[web](https://example.org/review-agy-abcdefgh/workspace/files/a) "
                 "[remote](file://example.org/tmp/review-agy-abcdefgh/workspace/files/a)")
-    assert rg.render_body(rec, "CLEAN", evidence).endswith(evidence + "\n")
+    rendered = rg.render_body(rec, "CLEAN", evidence)
+    assert "Local paths shortened" not in rendered
+    assert rendered.endswith(evidence + "\n")
 
 
 def test_native_receipt_write_racing_a_push_cannot_complete_an_old_diff(monkeypatch):
