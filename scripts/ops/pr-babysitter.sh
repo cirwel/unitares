@@ -382,11 +382,19 @@ act() {
 # an agent adopting it) sees what to do. A hidden marker dedupes; a new push
 # (a new head) gets a fresh notice. PR_QUEUE_NOTIFY=0 turns it off.
 NOTIFY="${PR_QUEUE_NOTIFY:-1}"
-notify() {  # <pr> <reason-key> <head-sha> <message>
+notify() {  # <pr> <reason-key> <head-sha> <message> [additional-reason]
   [ "$NOTIFY" = "1" ] || return 0
-  local marker="<!-- pr-queue-notice $2 ${3:0:12} -->" bodies
+  local marker="" reason tag bodies
   bodies=$(gh api --paginate "repos/$REPO/issues/$1/comments" --jq '.[].body' 2>/dev/null) || return 0
-  grep -qF -- "$marker" <<<"$bodies" && return 0
+  # The queue can move on before a missing check can be diagnosed. Record
+  # both reasons in one comment when possible, or just the new one later.
+  for reason in "$2" "${5:-}"; do
+    [ -n "$reason" ] || continue
+    tag="<!-- pr-queue-notice $reason ${3:0:12} -->"
+    grep -qF -- "$tag" <<<"$bodies" && continue
+    marker="${marker:+$marker }$tag"
+  done
+  [ -n "$marker" ] || return 0
   act gh pr comment "$1" -R "$REPO" --body "$marker
 **Merge queue:** $4" >/dev/null || log "#$1 notice could not be posted"
 }
@@ -1542,7 +1550,8 @@ absent_checks_notice() {  # <names, one per line> -> what to tell the PR about t
   local names
   names=$(jq -Rrs 'split("\n") | map(select(length > 0) | "`\(.)`")
                    | if length == 1 then "required check \(.[0])" else "required checks \(join(", "))" end' <<<"$1")
-  if ! grep -q '^Analyze (' <<<"$1"; then
+  # Only an all-Analyze list warrants the CodeQL-specific remedy.
+  if grep -qv '^Analyze (' <<<"$1"; then
     echo "queue found no run or status for $names on this head. Check the workflow trigger and prerequisite jobs."
     return 0
   fi
@@ -2247,10 +2256,10 @@ while read -r labelled_at n head last_act; do
     if [ "$refusals" -ge "$ARM_REFUSAL_TICKS" ]; then
       log "#$n arm refused before reaching GitHub ($refusals times on ${head:0:8}); no longer holding the queue, trying the next PR"
       if [ -n "$absent" ]; then
-        notify "$n" arm-refused "$head" "not armed: the queue's pre-arm checks have refused this head $refusals times, so the PRs behind it are no longer held. The $(absent_checks_notice "$absent") The queue tries this PR again on every tick."
+        notify "$n" arm-refused "$head" "not armed: the queue's pre-arm checks have refused this head $refusals times, so the PRs behind it are no longer held. The $(absent_checks_notice "$absent") The queue tries this PR again on every tick." required-check-absent
         record_observation "$pr" queued needs_owner required-check-absent "not armed: required checks never started on head ${head:0:8} ($refusals refusals): $absent_list" "$last_act"
       else
-        notify "$n" arm-refused "$head" "not armed: the queue's pre-arm checks have refused this head $refusals times, so the PRs behind it are no longer held. The usual cause is a check that still reports pending or failed after its run has finished; re-running that job clears it. The queue tries this PR again on every tick."
+        notify "$n" arm-refused "$head" "not armed: the queue's pre-arm checks have refused this head $refusals times, so the PRs behind it are no longer held. Let running checks finish. If a finished job still appears pending or failed, inspect its result before retrying it. The queue tries this PR again on every tick."
         record_observation "$pr" queued automation_broken arm-refused "not armed: pre-arm checks refused head ${head:0:8} ($refusals times)" "$last_act"
       fi
       continue

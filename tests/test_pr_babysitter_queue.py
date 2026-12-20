@@ -852,8 +852,8 @@ def test_without_the_refusal_exit_a_wrapper_refusal_is_an_ordinary_failed_arm(tm
 REQUIRED = json.dumps(["test", "Analyze (actions)", "Analyze (python)", "license/cla"])
 GENERIC_REFUSAL = (
     "not armed: the queue's pre-arm checks have refused this head 12 times, so the PRs behind it are no"
-    " longer held. The usual cause is a check that still reports pending or failed after its run has"
-    " finished; re-running that job clears it. The queue tries this PR again on every tick."
+    " longer held. Let running checks finish. If a finished job still appears pending or failed,"
+    " inspect its result before retrying it. The queue tries this PR again on every tick."
 )
 
 
@@ -900,6 +900,12 @@ def test_a_required_check_that_never_started_is_named_at_the_grace_tick(tmp_path
     calls, out = _refused_tick(tmp_path, 3, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED)
     assert calls == [_arm(1)]
     assert "(4 of 12 on sha1)" in out
+
+    # A notice during the grace period must not suppress the later handoff.
+    calls, _ = _refused_tick(tmp_path, 11, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED)
+    handoff, = _notices(calls)
+    assert "arm-refused sha1" in handoff and "required-check-absent sha1" not in handoff
+    assert calls == [_arm(1), handoff, _arm(2)]
 
 
 def test_dependent_job_is_not_missing_while_a_shard_runs(tmp_path: Path) -> None:
@@ -961,7 +967,32 @@ def test_pending_status_defers_missing_diagnosis_without_holding_the_queue_forev
     notice, = _notices(calls)
     assert calls == [_arm(1), notice, _arm(2)]
     assert "arm-refused sha1" in notice and "never started" not in out
+    assert "Let running checks finish" in notice and "re-running that job clears it" not in notice
     assert "empty commit" not in notice
+
+    # Once the shard finishes, a genuine omission needs its own notice,
+    # even if the owner has already been told the queue moved on.
+    comments = tmp_path / "gh" / "comments_1.txt"
+    comments.write_text(notice)
+    _head_checks(tmp_path, "sha1", runs=("review", "Analyze (python)", "Analyze (actions)"),
+                 statuses=("build", "license/cla"))
+    calls, _ = _refused_tick(tmp_path, 12, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED)
+    missing, = _notices(calls)
+    assert calls == [_arm(1), missing, _arm(2)]
+    assert "required-check-absent sha1" in missing and "arm-refused sha1" not in missing
+    assert "required check `test`" in missing and "prerequisite" in missing
+    comments.write_text(notice + "\n" + missing)
+    calls, _ = _refused_tick(tmp_path, 13, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED)
+    assert calls == [_arm(1), _arm(2)]
+
+
+def test_mixed_missing_checks_do_not_prescribe_an_empty_commit(tmp_path: Path) -> None:
+    _head_checks(tmp_path, "sha1", runs=("review",))
+    required = json.dumps(["Analyze (python)", "test (3.12)"])
+    calls, _ = _refused_tick(tmp_path, 2, FLEET_QUEUE_REQUIRED_CHECKS=required)
+    notice, = _notices(calls)
+    assert "`Analyze (python)`" in notice and "`test (3.12)`" in notice
+    assert "prerequisite" in notice and "empty commit" not in notice
 
 
 def test_queued_rollup_defers_the_absence_probe(tmp_path: Path) -> None:
@@ -1001,12 +1032,16 @@ def test_the_twelfth_refusal_names_the_absent_checks_instead_of_a_rerun(tmp_path
     assert calls == [_arm(1), *notices, _arm(2)] and len(notices) == 1
     assert "(12 times on sha1); no longer holding the queue" in out
     assert "<!-- pr-queue-notice arm-refused sha1 -->" in notices[0]
+    assert "<!-- pr-queue-notice required-check-absent sha1 -->" in notices[0]
     assert "refused this head 12 times, so the PRs behind it are no longer held." in notices[0]
     assert "required checks `Analyze (actions)`, `Analyze (python)` never started on this head" in notices[0]
     assert "re-running that job clears it" not in notices[0]
     _, obs = _read_obs(obs_file)
     [o1] = [o for o in obs if o["pr_number"] == 1]
     assert (o1["category"], o1["reason_key"]) == ("needs_owner", "required-check-absent")
+    (tmp_path / "gh" / "comments_1.txt").write_text(notices[0])
+    calls, _ = _refused_tick(tmp_path, 12, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED)
+    assert calls == [_arm(1), _arm(2)]
 
 
 def test_a_refusal_with_every_required_check_present_reads_as_before(tmp_path: Path) -> None:
