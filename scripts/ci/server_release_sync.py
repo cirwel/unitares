@@ -38,6 +38,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY = "cirwel/unitares"
 SERVER_TAG = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
 RELEASE_BY_TAG = f"https://api.github.com/repos/{REPOSITORY}/releases/tags/{{tag}}"
+RELEASE_LATEST = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
 GHCR_TOKEN = f"https://ghcr.io/token?scope=repository:{REPOSITORY}:pull&service=ghcr.io"
 GHCR_MANIFEST = f"https://ghcr.io/v2/{REPOSITORY}/manifests/{{ref}}"
 # RELEASE_PROCESS.md step 5 tags the merged release commit immediately. A
@@ -141,6 +142,29 @@ def released_versions(versions: set[str]) -> set[str]:
     return released
 
 
+def latest_release_tag() -> str | None:
+    """Tag of the release GitHub badges "Latest"; None when there is none.
+
+    Visitors read this badge on the repository page, so it must follow the
+    verified PUBLISHED_VERSION (it once sat on v3.6.0 for two releases).
+    """
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "unitares-server-release-sync/1",
+    }
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(RELEASE_LATEST, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=30, context=_ssl_context()) as response:
+            return json.load(response).get("tag_name")
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+        return None
+
+
 def image_digests(refs: list[str]) -> dict[str, str | None]:
     """Anonymous GHCR digest per ref; ``None`` when the ref does not exist."""
     context = _ssl_context()
@@ -177,6 +201,8 @@ def assess(
     source_age: timedelta | None = None,
     source_age_read: bool = False,
     source_commit: str | None = None,
+    latest_release: str | None = None,
+    latest_release_read: bool = False,
 ) -> dict[str, Any]:
     """Return every disagreement; never collapse an unread surface to clean.
 
@@ -320,6 +346,24 @@ def assess(
                 }
             )
 
+    # The repository page's "Latest" badge. A newer release still awaiting
+    # promotion may hold it; that lag is already reported above.
+    if latest_release_read and published in released:
+        expected = f"v{published}"
+        pending = newest is not None and _key(newest) > _key(published) and latest_release == f"v{newest}"
+        if latest_release != expected and not pending:
+            next_cmd = f"unitares-github -- gh release edit {expected} --latest"
+            issues.append(
+                {
+                    "code": "github_latest_not_published_version",
+                    "detail": (
+                        f"GitHub marks {latest_release or 'no release'} as Latest, but "
+                        f"PUBLISHED_VERSION is {published} (next: `{next_cmd}`)"
+                    ),
+                    "next_command": next_cmd,
+                }
+            )
+
     # Every tag, not only the newest: a maintenance tag left unmerged must stay
     # visible after a newer mainline tag exists.
     for version in sorted(tagged - on_head, key=_key):
@@ -360,6 +404,7 @@ def collect(root: Path = REPO_ROOT) -> dict[str, Any]:
     try:
         released = released_versions({published, *newest})
         digests = image_digests(sorted(refs))
+        latest_release = latest_release_tag()
     except (OSError, KeyError, ValueError, json.JSONDecodeError) as exc:
         return {
             "status": "indeterminate",
@@ -385,6 +430,8 @@ def collect(root: Path = REPO_ROOT) -> dict[str, Any]:
         source_age=source_age,
         source_age_read=True,
         source_commit=source_commit,
+        latest_release=latest_release,
+        latest_release_read=True,
     )
 
 

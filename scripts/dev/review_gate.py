@@ -76,7 +76,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
+import errno
 import fnmatch
 import hashlib
 import json
@@ -84,6 +84,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -92,10 +93,14 @@ import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field, replace as dc_replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
-_STDLIB_POPEN = subprocess.Popen
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 MARKER = "unitares-review v1"
 STATUS_CONTEXT = "review"
@@ -104,6 +109,8 @@ DEFAULT_BASE = "origin/master"
 # One complete review gets thirty minutes; the round/provider caps bound spend.
 DEFAULT_BUDGET_S = 1800  # pipeline skill: clean codex completions ran 1-21 min
 PROVIDER_COOLDOWN_S = 3600
+ACCESS_COOLDOWN_S = 6 * 3600
+MAX_PROVIDER_RESET_S = 7 * 86400
 UNREVIEWED = 2  # infrastructure unavailable, distinct from actionable findings
 #: A review passed, but a security-sensitive diff still needs a second model
 #: family (review_policy.json). Not an outage: the next step is the author's.
@@ -793,6 +800,7 @@ class Record:
     from_key: str = ""
     # In-memory provenance from proven base-merge carry; never a marker field.
     original_key: str = ""
+    provider_outage: bool = False  # scheduling only, never review evidence
 
     def full(self) -> bool:
         return (self.scope == "full" and bool(self.head and self.base)
@@ -812,11 +820,12 @@ class Record:
 
 def render_marker(r: Record) -> str:
     model = f" model={r.model}" if r.model else ""
+    failure = " failure=provider" if r.provider_outage and r.verdict == "FAILED" else ""
     provenance = "".join(f" {name}={getattr(r, name)}" for name in
                          ("head", "base", "scope", "review_id", "from_head", "from_key")
                          if getattr(r, name))
     return (f"<!-- {MARKER} key={r.key} verdict={r.verdict} findings={r.findings} "
-            f"disposed={int(r.disposed)} reviewer={r.reviewer}{model}{provenance} -->")
+            f"disposed={int(r.disposed)} reviewer={r.reviewer}{model}{provenance}{failure} -->")
 
 
 def parse_record(body: str) -> Record | None:
@@ -832,6 +841,7 @@ def parse_record(body: str) -> Record | None:
             disposed=attrs.get("disposed") == "1",
             reviewer=attrs.get("reviewer", "unknown"),
             model=attrs.get("model", ""),
+            provider_outage=attrs.get("failure") == "provider" and attrs["verdict"] == "FAILED",
             **{name: attrs.get(name, "legacy" if name == "scope" else "")
                for name in ("head", "base", "scope", "review_id", "from_head", "from_key")},
         )
@@ -1809,7 +1819,9 @@ def agy_model_name(model: str | None = None) -> str:
     """The model an agy review runs: explicit model, --agy-model, REVIEW_AGY_MODEL,
     else the default; "default" means agy's own default, which is a Gemini model."""
     chosen = model if model is not None else (_AGY_MODEL_OVERRIDE or os.environ.get("REVIEW_AGY_MODEL", ""))
-    return chosen.strip() or AGY_DEFAULT_MODEL
+    chosen = chosen.strip() or AGY_DEFAULT_MODEL
+    # All spellings that omit --model must share the same fallback hold.
+    return "default" if chosen.lower() == "default" else chosen
 
 
 #: An Antigravity model for each family, used when a family is still missing on
@@ -1878,10 +1890,159 @@ REVIEWER_ENV_ALLOWLIST = AGY_ENV_ALLOWLIST + (
 )
 
 
+AGY_NO_BROWSER_BIN_NAME = "no-browser-bin"
+AGY_NO_BROWSER_SHIM = '#!/bin/sh\necho "AGY_HEADLESS_BROWSER_BLOCKED" >&2\nexit 1\n'
+AGY_HEADLESS_SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 22"
+AGY_AUTH_LOCK_TIMEOUT_S = 20.0
+AGY_AUTH_POLL_INTERVAL_S = 0.05
+AGY_SILENT_AUTH_OK_MARK = "Print mode: silent auth succeeded"
+AGY_SILENT_AUTH_FAIL_MARK = "Print mode: silent auth failed"
+AGY_STDERR_AUTH_FAIL_MARKS = ("Authentication required", "AGY_HEADLESS_BROWSER_BLOCKED")
+AGY_SILENT_AUTH_FAILED_ERROR = "antigravity CLI is not signed in (silent keyring auth failed)"
+AGY_FALLBACK_HELD = "rejected model with default fallback on cooldown"
+
+
+def _agy_auth_lock_path() -> str:
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return f"/tmp/unitares-agy-keyring-auth-{uid}.lock"
+
+
+def _ensure_agy_no_browser_bin(root: str) -> str:
+    shim_dir = os.path.join(root, AGY_NO_BROWSER_BIN_NAME)
+    os.makedirs(shim_dir, mode=0o755, exist_ok=True)
+    for name in ("open", "xdg-open"):
+        shim = os.path.join(shim_dir, name)
+        with open(shim, "w", encoding="utf-8") as fh:
+            fh.write(AGY_NO_BROWSER_SHIM)
+        os.chmod(shim, 0o755)
+    return shim_dir
+
+
+class _AgyAuthLockTimeoutError(Exception):
+    """Raised when waiting for the shared agy keyring-auth lock exhausts the launch budget."""
+
+
+def _open_agy_auth_lock(timeout_s: float | None = None) -> tuple[int | None, float]:
+    if fcntl is None or not hasattr(os, "getuid"):
+        return None, 0.0
+    uid = os.getuid()
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(_agy_auth_lock_path(), flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid:
+            raise OSError("unsafe keyring auth lockfile ownership or mode")
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd, 0.0
+        except BlockingIOError:
+            pass
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+        started = time.monotonic()
+        limit = None if timeout_s is None else max(0.0, timeout_s)
+        while True:
+            elapsed = time.monotonic() - started
+            if limit is not None and elapsed >= limit:
+                raise _AgyAuthLockTimeoutError("timed out waiting for Antigravity keyring auth lock")
+            step = AGY_AUTH_POLL_INTERVAL_S if limit is None else min(AGY_AUTH_POLL_INTERVAL_S, limit - elapsed)
+            if step > 0:
+                time.sleep(step)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd, time.monotonic() - started
+            except BlockingIOError:
+                continue
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _release_agy_auth_lock(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _agy_log_offsets(home: str | None) -> dict[Path, int]:
+    if not home:
+        return {}
+    log_dir = Path(home, ".gemini", "antigravity-cli", "log")
+    if not log_dir.is_dir():
+        return {}
+    offsets: dict[Path, int] = {}
+    for entry in log_dir.glob("cli-*.log"):
+        try:
+            offsets[entry] = entry.stat().st_size
+        except OSError:
+            pass
+    return offsets
+
+
+def _inspect_agy_startup_auth(
+    home: str | None,
+    prior_offsets: dict[Path, int],
+    stderr_log: Path,
+    stderr_offset: int,
+) -> str | None:
+    """Return 'ok', 'failed', or None while agy startup auth is in progress."""
+    try:
+        if stderr_log.exists():
+            with open(stderr_log, "rb") as err_fh:
+                if stderr_offset:
+                    err_fh.seek(stderr_offset)
+                err_text = err_fh.read().decode("utf-8", "replace")
+            if any(mark in err_text for mark in AGY_STDERR_AUTH_FAIL_MARKS):
+                return "failed"
+    except OSError:
+        pass
+    if not home:
+        return None
+    log_dir = Path(home, ".gemini", "antigravity-cli", "log")
+    if not log_dir.is_dir():
+        return None
+    saw_ok = False
+    for entry in sorted(log_dir.glob("cli-*.log")):
+        start = prior_offsets.get(entry, 0)
+        try:
+            with open(entry, "rb") as fh:
+                if start:
+                    fh.seek(start)
+                text = fh.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        if AGY_SILENT_AUTH_FAIL_MARK in text:
+            return "failed"
+        if AGY_SILENT_AUTH_OK_MARK in text:
+            saw_ok = True
+    return "ok" if saw_ok else None
+
+
 def agy_env(home: str | None = None) -> dict[str, str]:
     env = {k: os.environ[k] for k in AGY_ENV_ALLOWLIST if k in os.environ}
     if home is not None:
         env["HOME"] = home
+        env["SSH_CONNECTION"] = AGY_HEADLESS_SSH_CONNECTION
+        shim_dir = os.path.join(os.path.dirname(home), AGY_NO_BROWSER_BIN_NAME)
+        if os.path.isdir(shim_dir):
+            base_path = env.get("PATH") or os.defpath
+            env["PATH"] = f"{shim_dir}{os.pathsep}{base_path}" if base_path else shim_dir
     return env
 
 
@@ -1892,9 +2053,11 @@ def agy_isolated_home(root: str) -> str:
     under the home directory, shell commands, tool calls) and MCP servers.
     Headless mode denies only what has no standing grant, so a PR diff could
     otherwise steer the reviewer into reading secrets into a PUBLIC review
-    comment. The keychain link keeps agy's subscription login. Same rule as
-    src/mcp_handlers/support/antigravity_cli_client.py.
+    comment. The keychain link keeps agy's subscription login, while a sibling
+    ``no-browser-bin`` directory in ``root`` blocks interactive browser tabs.
+    Same rule as src/mcp_handlers/support/antigravity_cli_client.py.
     """
+    _ensure_agy_no_browser_bin(root)
     home = os.path.join(root, "home")
     os.mkdir(home, 0o700)
     keychains = Path(os.path.expanduser("~"), "Library", "Keychains")
@@ -2185,7 +2348,8 @@ def key_review_coverage(
 
 
 _UNKNOWN_AUTHORS_GUIDANCE = (
-    "no classified Model signature or claude/codex/gemini branch prefix; "
+    "no classified Model signature or claude/codex/gemini branch prefix, "
+    "or commit provenance could not be read; "
     "if written by Anthropic, OpenAI, or Google, record its Model in the PR "
     "provenance signature; unattributable authorship cannot pass this check or a "
     "waiver"
@@ -2353,8 +2517,7 @@ def waiver_refusal(changed: list[str] | None, sensitive: list[str], families: se
     if not families:
         return "no family has passed this diff yet; a waiver replaces the second review, never the first"
     if not authors:
-        return ("the PR's author families are unknown (no provenance signature or branch prefix); "
-                "a waiver needs a passing family provably outside them")
+        return f"the PR's author families are unknown ({_UNKNOWN_AUTHORS_GUIDANCE})"
     if not set(families) - set(authors):
         return (f"no family outside the authors ({', '.join(sorted(authors))}) has passed this diff; "
                 "a waiver keeps one independent review, never a self-review")
@@ -2522,6 +2685,13 @@ def current_record(repo: str, pr: int, key: str, head: str,
     return latest_matching(comments, key, records)
 
 
+def native_request_state(comments: list[dict], marker: str) -> tuple[bool, bool]:
+    """Whether this head and key were requested, and whether the wait has expired."""
+    requests = [c for c in comments if trusted_review_comment(c) and marker in (c.get("body") or "")]
+    return bool(requests), bool(requests) and all(
+        time.time() - timestamp(c.get("created_at", "")) >= NATIVE_WAIT_S for c in requests)
+
+
 def join_native(args, repo: str, pr: int, key: str, head: str) -> Record | None:
     """Join cloud review; request it once for drafts missed by automatic review.
 
@@ -2550,13 +2720,11 @@ def join_native(args, repo: str, pr: int, key: str, head: str) -> Record | None:
         existing = latest_matching(comments, key, snapshot.records)
         if existing and existing.verdict != "FAILED":
             return existing
-        requests = [c for c in comments if trusted_review_comment(c)
-                    and request_marker in (c.get("body") or "")]
-        requested |= bool(requests)
+        sent, expired = native_request_state(comments, request_marker)
+        requested |= sent
         # A stuck activity row must not grant a new ten-minute wait on every
         # sweep. The request's age bounds this attempt even while it says running.
-        if requests and all(
-                time.time() - timestamp(c.get("created_at", "")) >= NATIVE_WAIT_S for c in requests):
+        if expired:
             break
         if not snapshot.running and not snapshot.completed and not requested and time.monotonic() - started >= 30:
             body = (f"@codex review\n\nReview the current draft diff at `{head}`. "
@@ -2603,11 +2771,15 @@ def has_reasoning(text: str) -> bool:
 
 def partial_review_text(text: str) -> str:
     """Surface a failed provider's JSON response without crediting completion."""
+    prefix, _, last = text.rstrip().rpartition("\n")
     try:
-        data = json.loads(text.strip().splitlines()[-1]) if text.strip() else None
-    except (ValueError, IndexError):
+        data = json.loads(last)
+    except ValueError:
         return text
-    return data["response"] if isinstance(data, dict) and isinstance(data.get("response"), str) else text
+    if isinstance(data, dict) and isinstance(data.get("response"), str):
+        # A final error envelope may follow findings streamed before the failure.
+        return "\n".join([*FINDING_TITLE_RE.findall(prefix), data["response"]])
+    return text
 
 
 def partial_finding_count(text: str) -> int:
@@ -2615,6 +2787,39 @@ def partial_finding_count(text: str) -> int:
     parsed = parse_verdict(text)
     return max(len(FINDING_TITLE_RE.findall(text)),
                parsed[1] if parsed and parsed[0] == "FINDINGS" else 0)
+
+
+def _review_answer(text: str, note: str, out_dir: Path) -> str:
+    """Diagnostics can explain failure but cannot provide findings or decide scope."""
+    if note == "exit 0":
+        return text  # run_reviewer only returns exit 0 for the answer channel
+    if note == "diagnostic only":
+        return ""
+    # On failure text can be the CLI log. Read the separate answer channel,
+    # which run_reviewer resets on every launch, even for a failed startup.
+    try:
+        return (out_dir / "last-message.txt").read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+def _partial_details(answer: str) -> str:
+    """Keep only the finding prose from an interrupted answer."""
+    response = partial_review_text(answer)
+    # A declared count may have no labelled titles. Keep the answer without
+    # the incomplete verdict. Without a verdict, keep explicit finding titles.
+    parsed = parse_verdict(response)
+    body = (response.rstrip().splitlines()[:-1] if parsed and parsed[0] == "FINDINGS"
+            else FINDING_TITLE_RE.findall(response))
+    visible = [line for line in body if not (
+        re.match(r"^\s*(?:(?:API )?ERROR:|AGY_ERROR:|\[review_gate\])", line, re.I)
+        or _classify_diagnostic(line.strip()))]
+    if len(visible) != len(body):
+        # A finding can start with "Error:" too. Flag the omission before
+        # any long answer can be truncated in the public comment.
+        visible.insert(0, "Lines resembling provider diagnostics were withheld. "
+                          "Check the review host's private `.review-cache` for the original answer.\n")
+    return "\n".join(visible)
 
 
 def parse_verdict(text: str) -> tuple[str, int] | None:
@@ -2723,109 +2928,241 @@ def default_reviewer(branch: str) -> str | None:
 
 
 def provider_state_path(reviewer: str) -> Path:
-    common = Path(git("rev-parse", "--git-common-dir").strip()).resolve()
-    return common / "review-gate" / f"{reviewer}-availability.json"
+    """All checkouts using this user's CLI login share its availability."""
+    if reviewer not in KNOWN_PROVIDERS:
+        raise ValueError("unknown review provider")
+    state = Path(os.environ.get("XDG_STATE_HOME", ""))
+    if not state.is_absolute():
+        state = Path.home() / ".local" / "state"
+    return state / "unitares" / "review-gate" / f"{reviewer}-availability.json"
 
 
 def _retry_after(entry) -> float:
     try:
-        return float(entry.get("retry_after", 0)) if isinstance(entry, dict) else 0.0
-    except (ValueError, TypeError):
+        return float(entry["retry_after"]) if isinstance(entry, dict) and entry.get("reason") else 0.0
+    except (ValueError, TypeError, KeyError, OverflowError):
         return 0.0
 
 
-def provider_cooldown(reviewer: str) -> str | None:
+def _availability(path: Path, now: float) -> dict:
+    """Read active, bounded entries only. Never interpret malformed state as a permanent hold."""
     try:
-        state = json.loads(provider_state_path(reviewer).read_text())
-        if not isinstance(state, dict):
-            return None
-        now = time.time()
-        if _retry_after(state) > now and state.get("reason"):
-            return str(state["reason"])
-        if reviewer == "antigravity" and isinstance(state.get("models"), dict):
-            entry = state["models"].get(agy_model_name())
-            if _retry_after(entry) > now and entry.get("reason"):
-                return str(entry["reason"])
-    except (OSError, ValueError, KeyError, TypeError):
+        data = json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+
+    def active(entry):
+        return (now < _retry_after(entry) <= now + MAX_PROVIDER_RESET_S
+                and entry["reason"] in ("subscription", "authentication", "startup", "invalid_model", "quota")
+                and isinstance(entry.get("observed_at", 0), (float, int)))
+
+    models = data.pop("models", None)
+    state = data if active(data) else {}
+    if isinstance(models, dict):
+        live = {m: e for m, e in models.items() if active(e)}
+        # A rejected Google pin waits only while its default fallback does.
+        # Keep the link on that hold, separate from the pin's own quota.
+        default = live.get("default", {})
+        pins = default.pop("rejected_pins", None)
+        if isinstance(pins, dict):
+            default["rejected_pins"] = {m: t for m, t in pins.items() if isinstance(t, (float, int))}
+        if live:
+            state["models"] = live
+    return state
+
+
+def _provider_hold(reviewer: str) -> dict:
+    try:
+        state = _availability(provider_state_path(reviewer), time.time())
+    except OSError:
+        return {}
+    if reviewer == "antigravity" and not state.get("reason"):
+        models = state.get("models", {})
+        model = agy_model_name()
+        default = models.get("default", {})
+        if model not in models and model in default.get("rejected_pins", {}):
+            return dict(default, reason="invalid_model")
+        return models.get(model, {})
+    return state
+
+
+def provider_cooldown(reviewer: str) -> str | None:
+    return _provider_hold(reviewer).get("reason")
+
+
+def _update_availability(reviewer: str, entry: dict | None, started: float | None = None,
+                         *, rejected_pin: str = "") -> bool:
+    """Serialize per-login updates. An older completion cannot clear a newer failure."""
+    path = provider_state_path(reviewer)
+    try:
+        if not entry and not rejected_pin and not path.exists():
+            return True
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with path.with_suffix(".lock").open("a") as lock:
+            if fcntl is not None:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            state = _availability(path, time.time())
+            models = state.pop("models", {})
+            model = agy_model_name() if reviewer == "antigravity" else ""
+            if rejected_pin:
+                # Recheck under the lock. A concurrent recovery must win,
+                # and account-wide holds already apply to every model.
+                if state:
+                    return state["reason"] in {"subscription", "authentication"}
+                default = models.get("default", {})
+                if default.get("reason") != "quota":
+                    return False
+                default.setdefault("rejected_pins", {})[rejected_pin] = time.time()
+            elif entry:
+                scoped = model and entry["reason"] in {"quota", "invalid_model"}
+                prior = models.get(model, {}) if scoped else state
+                # Overlapping failures can report different reset times.
+                # Retain both the longest hold and the latest observation.
+                combined = max((entry, prior), key=_retry_after).copy()
+                combined["observed_at"] = max(entry["observed_at"], prior.get("observed_at", 0))
+                if "rejected_pins" in prior:
+                    combined["rejected_pins"] = prior["rejected_pins"]
+                if scoped:
+                    models[model] = combined
+                else:
+                    state = combined
+            else:
+                if started is None or state.get("observed_at", 0) <= started:
+                    state = {}
+                if model and (started is None or models.get(model, {}).get("observed_at", 0) <= started):
+                    models.pop(model, None)
+                pins = models.get("default", {}).get("rejected_pins", {})
+                if started is None or pins.get(model, 0) <= started:
+                    pins.pop(model, None)
+            if models:
+                state["models"] = models
+            if not state:
+                path.unlink(missing_ok=True)
+            else:
+                with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+                    json.dump(state, f)
+                os.replace(f.name, path)
+        return True
+    except OSError:
+        print(f"[review] WARNING: cannot update {reviewer} cooldown; retaining diff retry limits",
+              file=sys.stderr)
+        return False
+
+
+def clear_provider_cooldown(reviewer: str, started: float | None = None) -> None:
+    _update_availability(reviewer, None, started)
+
+
+_CLAUDE_EPOCH_LIMIT = re.compile(r"Claude AI usage limit reached\|([0-9]{10})", re.I)
+
+
+def _reset_delay(message: str, now: float, default: int = PROVIDER_COOLDOWN_S) -> float:
+    """Positive delay from a recognized CLI limit message, bounded to one week."""
+    delay = 0.0
+    try:
+        if m := re.search(r"\bresets? in ((?:\d{1,6}[dhms]\s*)+)(?!\w)", message, re.I):
+            units = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+            delay = sum(int(n) * units[u] for n, u in re.findall(r"(\d+)([dhms])", m[1].lower()))
+        elif m := re.search(r"\bretry-after:\s*(\d{1,6})\b", message, re.I):
+            delay = int(m[1])
+        elif m := _CLAUDE_EPOCH_LIMIT.fullmatch(message):
+            delay = int(m[1]) - now
+        elif m := re.search(r"\bresets (?:([a-z]{3} \d{1,2})(?:,| at) )?"
+                            r"(\d{1,2})(?::(\d{2}))?\s*([ap]m)(?: \(([\w+/.-]+)\)|(?=[.!]?$))",
+                            message, re.I):
+            # Claude can omit the date or time zone. A dated weekly reset
+            # can cross New Year. Clock-only limits use the next occurrence.
+            local = datetime.fromtimestamp(now, ZoneInfo(m[5]) if m[5] else None)
+            day = m[1] or local.strftime("%b %d")
+            clock = f"{m[2]}:{m[3] or '00'}{m[4]}"
+            reset = datetime.strptime(f"{day} {local.year} {clock}", "%b %d %Y %I:%M%p")
+            reset = reset.replace(tzinfo=local.tzinfo)
+            if reset.timestamp() <= now:
+                reset = reset.replace(year=local.year + 1) if m[1] else reset + timedelta(days=1)
+            delay = reset.timestamp() - now
+        elif m := re.search(r"\btry again at ([a-z]{3} \d{1,2})(?:st|nd|rd|th)?, "
+                            r"(\d{4} \d{1,2}:\d{2} [ap]m)\b", message, re.I):
+            # Codex prints the local date and time without a timezone.
+            delay = datetime.strptime(f"{m[1]} {m[2]}", "%b %d %Y %I:%M %p").timestamp() - now
+    except (ValueError, KeyError, OSError, OverflowError):
         pass
+    return delay if 0 < delay <= MAX_PROVIDER_RESET_S else default
+
+
+def _provider_failure(reviewer: str, text: str, note: str) -> tuple[str, str] | None:
+    """Classify CLI failures only. Review prose and JSON responses are not diagnostics."""
+    if note.startswith(f"could not start {reviewer}:") and "checkout path" not in note:
+        return "startup", ""
+    if note == AGY_SILENT_AUTH_FAILED_ERROR:
+        return "authentication", ""
+    lines = text.strip().splitlines()
+    if not lines:
+        return None
+    message = lines[-1].strip()
+    if reviewer == "antigravity" and message.startswith(("{", "AGY_ERROR:")):
+        try:
+            data = json.loads(message.removeprefix("AGY_ERROR:").strip())
+        except ValueError:
+            return None
+        if not isinstance(data, dict) or data.get("status") not in ("ERROR", "RESOURCE_EXHAUSTED", "UNAUTHENTICATED"):
+            return None
+        # The status identifies the failure. Only the error field can give
+        # its reset time, never the model's response or other envelope data.
+        message = data["error"] if isinstance(data.get("error"), str) else ""
+        if data["status"] == "RESOURCE_EXHAUSTED":
+            return "quota", message
+        if data["status"] == "UNAUTHENTICATED":
+            return "authentication", message
+    elif not re.fullmatch(r"exit -?[1-9]\d*|diagnostic only", note) or (
+            len(lines) > 1 and not (reviewer == "codex" and message.startswith("ERROR: "))):
+        return None
+    return _classify_diagnostic(message)
+
+
+def _classify_diagnostic(message: str) -> tuple[str, str] | None:
+    message = re.sub(r"^(?:API )?Error:\s*", "", message, flags=re.I).replace("’", "'")
+    if re.match(r"(?:Claude Code can't use your Claude subscription|(?:your )?subscription "
+                r"(?:has )?(?:expired|lapsed|is inactive)|payment (?:is )?(?:required|past due)|"
+                r"credit balance is too low|billing_error)\b", message, re.I):
+        return "subscription", message
+    if re.match(r"(?:not (?:logged|signed) in|authentication (?:failed|required)|"
+                r"unauthorized|unauthenticated|login required|authentication_error)(?=$|[.:!]| [·•])",
+                message, re.I):
+        return "authentication", message
+    if _CLAUDE_EPOCH_LIMIT.fullmatch(message):
+        return "quota", message
+    if re.match(r"(?:you've hit your (?:(?:weekly|usage|session|5-hour) )?limit|"
+                r"(?:claude (?:ai|opus|sonnet|haiku|fable) )?(?:weekly|usage) limit|(?:individual )?quota|"
+                r"rate[ _]limit(?:ed|_error)?|resource_exhausted|429)"
+                r"(?: (?:reached|exceeded|exhausted)(?: for this model)?)?(?=$|[.:!]| [·•∙]|,? resets? )",
+                message, re.I):
+        return "quota", message
     return None
 
 
-_ORIG_PROVIDER_STATE_PATH = provider_state_path
-_ORIG_PROVIDER_COOLDOWN = provider_cooldown
-
-
-def clear_provider_cooldown(reviewer: str) -> None:
-    path = provider_state_path(reviewer)
-    if reviewer == "antigravity":
-        try:
-            state = json.loads(path.read_text())
-        except (OSError, ValueError, TypeError):
-            state = None
-        if isinstance(state, dict) and isinstance(state.get("models"), dict):
-            now = time.time()
-            models = {m: v for m, v in state["models"].items()
-                      if m != agy_model_name() and _retry_after(v) > now and v.get("reason")}
-            if models:
-                with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
-                    json.dump({"models": models}, f)
-                os.replace(f.name, path)
-                return
-    path.unlink(missing_ok=True)
-
-
 def remember_unavailable(reviewer: str, text: str, note: str, *,
-                         invalid_model: bool | None = None) -> None:
-    """Back off account/startup/retired-model failures across diffs and worktrees.
-
-    Only classified infrastructure errors impose an hour's cooldown. An
-    incomplete/model-generated answer isn't proof the provider is unavailable.
-    Antigravity enforces quota and model availability per model, so agy
-    ``quota`` and ``invalid_model`` failures cool down only the active model
-    while auth/startup failures cool down the provider.
-    """
-    message = (text + "\n" + note).lower()
-    reasons = {
-        "quota": ("weekly limit", "usage limit", "rate limit", "rate_limit", "quota",
-                  "resource_exhausted"),
-        "authentication": ("not logged in", "authentication failed", "unauthorized", "login required"),
-        "startup": ("could not start",),
-    }
-    reason = next((name for name, matches in reasons.items()
-                   if any(term in message for term in matches)), None)
-    active_model = agy_model_name() if reviewer == "antigravity" else ""
-    if reason is None and reviewer == "antigravity" and note != "exit 0":
+                         invalid_model: bool | None = None) -> bool:
+    """Exempt a failed attempt from the diff cap only when its backoff was saved."""
+    if reviewer == "antigravity" and note == AGY_FALLBACK_HELD:
+        return _update_availability(reviewer, None, rejected_pin=agy_model_name())
+    failure = _provider_failure(reviewer, text, note)
+    if not failure and reviewer == "antigravity" and note != "exit 0":
         detected = (_agy_invalid_model("", _agy_error_text(text)) is not None
-                    if invalid_model is None else bool(invalid_model))
-        if detected and (model_family(active_model) != "google" or active_model.lower() == "default"):
-            # Only non-Google agy pins cool down as invalid_model (a Google pin
-            # retries without --model on a full-budget run instead of locking out).
-            reason = "invalid_model"
-    if reason is None:
-        return
-    path = provider_state_path(reviewer)
-    path.parent.mkdir(parents=True, exist_ok=True)
+                    if invalid_model is None else invalid_model)
+        if detected and (model_family(agy_model_name()) != "google" or agy_model_name().lower() == "default"):
+            failure = "invalid_model", ""
+    if not failure:
+        return False
+    reason, message = failure
     now = time.time()
-    entry = {"retry_after": now + PROVIDER_COOLDOWN_S, "reason": reason}
-    try:
-        prior = json.loads(path.read_text())
-    except (OSError, ValueError, TypeError):
-        prior = {}
-    raw_models = prior.get("models") if isinstance(prior, dict) and isinstance(prior.get("models"), dict) else {}
-    models = {m: v for m, v in raw_models.items()
-              if _retry_after(v) > now and v.get("reason")}
-    if reviewer == "antigravity" and reason in ("quota", "invalid_model"):
-        models[active_model] = entry
-        payload: dict = {"models": models}
-        if _retry_after(prior) > now and prior.get("reason") not in (None, "quota", "invalid_model"):
-            payload.update(retry_after=prior["retry_after"], reason=prior["reason"])
-    else:
-        payload = {**entry, **({"models": models} if reviewer == "antigravity" and models else {})}
-    # Atomic per-provider file; concurrent reviews of other diffs cannot
-    # clobber another provider's cooldown or observe partially written JSON.
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
-        json.dump(payload, f)
-    os.replace(f.name, path)
+    default = ACCESS_COOLDOWN_S if reason in {"authentication", "subscription"} else PROVIDER_COOLDOWN_S
+    delay = _reset_delay(message, now, default)
+    saved = _update_availability(reviewer, {"retry_after": now + delay, "observed_at": now, "reason": reason})
+    # A broken installation or retired model may need operator repair.
+    # Back those off across checkouts, but keep the three-attempt stop.
+    return saved and reason in {"subscription", "authentication", "quota"}
 
 
 def _changed_blobs(base: str) -> list[tuple[str, str]]:
@@ -2986,7 +3323,7 @@ def _agy_error_text(text: str) -> str:
 def _agy_invalid_model(stdout: str, stderr: str) -> str | None:
     """Rejected model name when agy failed due to an unknown --model, else None.
     Never matches a SUCCESS response whose review text quotes an error string."""
-    data: Any = None
+    data = None
     if stdout.strip():
         try:
             data = json.loads(stdout.strip().splitlines()[-1])
@@ -3013,19 +3350,8 @@ def _effective_agy_model(out_dir: Path) -> str:
 
 def _agy_default_cooldown() -> str | None:
     """Active cooldown on agy's ``default`` fallback model."""
-    # Avoid invoking `git` through a mocked subprocess.Popen when a unit test
-    # has replaced Popen without isolating provider_state_path / provider_cooldown.
-    try:
-        if (
-            subprocess.Popen is not _STDLIB_POPEN
-            and provider_state_path is _ORIG_PROVIDER_STATE_PATH
-            and provider_cooldown is _ORIG_PROVIDER_COOLDOWN
-        ):
-            return None
-        with _agy_model("default"):
-            return provider_cooldown("antigravity")
-    except (OSError, ValueError, KeyError, TypeError, SystemExit):
-        return None
+    with _agy_model("default"):
+        return provider_cooldown("antigravity")
 
 
 def _agy_stall(stdout: str, stderr: str) -> tuple[str | None, str | None]:
@@ -3167,14 +3493,21 @@ def _under_project_config(path: str) -> bool:
                for m in (".git", ".agents"))
 
 
+def _private_output(path: Path):
+    """Replace any earlier run's file, including ones created under a looser umask."""
+    path.unlink(missing_ok=True)
+    return open(path, "x", opener=lambda name, flags: os.open(name, flags, 0o600))
+
+
 def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
                  materials: list[tuple[str, bytes]] | None = None,
-                 codex_model: str = "gpt-6.1-sol", codex_effort: str = "medium") -> tuple[str, str]:
+                 codex_model: str = "gpt-6.1-sol", codex_effort: str = "medium",
+                 *, retry_agy_default: bool = False) -> tuple[str, str]:
     """Return (final text, status note). Never raises on reviewer failure.
 
     ``materials`` are written into antigravity's workspace (see
     antigravity_materials); the other reviewers read the checkout."""
-    last = (out_dir / "last-message.txt").resolve()
+    last = (out_dir / "last-message.txt").absolute()
     agy_model_file = (out_dir / "agy-model.txt").resolve()
     agy_invalid_file = (out_dir / "agy-invalid-model.txt").resolve()
     # A previous run's output must never stand in for this run's: a --fresh
@@ -3299,9 +3632,26 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
         # from stderr, so CLI diagnostics never read as the review or count
         # toward its reasoning (PR #2500, native Codex review). Codex writes its
         # answer to `last` itself (--output-last-message).
-        out = open(last, "w") if separate else fh
+        out = _private_output(last) if separate else fh
+        lock_fd: int | None = None
         try:
+            fh.flush()
+            stderr_offset = log.stat().st_size if log.exists() else 0
+            lock_waited_s = 0.0
             # stdin=DEVNULL: codex blocks reading an open non-TTY stdin.
+            try:
+                if isolated:
+                    lock_fd, lock_waited_s = _open_agy_auth_lock(timeout)
+            except _AgyAuthLockTimeoutError:
+                return None, f"killed at the {budget_s}s budget"
+            except OSError as exc:
+                return None, f"could not start {reviewer}: {exc.__class__.__name__}|{exc}"
+            remaining_after_lock = (
+                max(0.0, timeout - lock_waited_s) if lock_waited_s > 0.0 else timeout
+            )
+            if isolated and lock_waited_s > 0.0 and remaining_after_lock <= 0.0:
+                return None, f"killed at the {budget_s}s budget"
+            prior_offsets = _agy_log_offsets(agy_home) if isolated else {}
             try:
                 proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out,
                                         stderr=fh if separate else subprocess.STDOUT,
@@ -3310,13 +3660,76 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
                                         start_new_session=True)
             except OSError as exc:  # reviewer CLI missing or not executable
                 return None, f"could not start {reviewer}: {exc.__class__.__name__}|{exc}"
+            poll_waited_s = 0.0
+            if isolated:
+                poll_fn = getattr(proc, "poll", None)
+                auth_failed = False
+                if callable(poll_fn):
+                    if poll_fn() is not None:
+                        if _inspect_agy_startup_auth(
+                                agy_home, prior_offsets, log, stderr_offset) == "failed":
+                            auth_failed = True
+                            try:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                            except OSError:
+                                pass
+                    else:
+                        started = time.monotonic()
+                        auth_cap = min(AGY_AUTH_LOCK_TIMEOUT_S, max(0.0, remaining_after_lock))
+                        while True:
+                            state = _inspect_agy_startup_auth(
+                                agy_home, prior_offsets, log, stderr_offset)
+                            if state == "failed":
+                                auth_failed = True
+                                try:
+                                    os.killpg(proc.pid, signal.SIGKILL)
+                                except OSError:
+                                    pass
+                                try:
+                                    proc.wait(timeout=5)
+                                except Exception:  # noqa: BLE001 - best-effort reap
+                                    pass
+                                break
+                            if state == "ok":
+                                poll_waited_s = time.monotonic() - started
+                                break
+                            if poll_fn() is not None:
+                                if _inspect_agy_startup_auth(
+                                        agy_home, prior_offsets, log, stderr_offset) == "failed":
+                                    auth_failed = True
+                                    try:
+                                        os.killpg(proc.pid, signal.SIGKILL)
+                                    except OSError:
+                                        pass
+                                poll_waited_s = time.monotonic() - started
+                                break
+                            elapsed = time.monotonic() - started
+                            if elapsed >= auth_cap:
+                                poll_waited_s = elapsed
+                                break
+                            time.sleep(min(AGY_AUTH_POLL_INTERVAL_S, auth_cap - elapsed))
+                            poll_waited_s = time.monotonic() - started
+                else:
+                    fh.flush()
+                    auth_failed = _inspect_agy_startup_auth(
+                        agy_home, prior_offsets, log, stderr_offset) == "failed"
+                fd, lock_fd = lock_fd, None
+                _release_agy_auth_lock(fd)
+                if auth_failed:
+                    fh.write(f"\n[review_gate] {AGY_SILENT_AUTH_FAILED_ERROR}\n")
+                    fh.flush()
+                    return None, AGY_SILENT_AUTH_FAILED_ERROR
+            total_waited_s = lock_waited_s + poll_waited_s
+            wait_timeout = max(0.0, timeout - total_waited_s) if total_waited_s > 0.0 else timeout
             try:
-                return proc.wait(timeout=timeout), None
+                return proc.wait(timeout=wait_timeout), None
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
                 return None, f"killed at the {budget_s}s budget"
         finally:
+            fd, lock_fd = lock_fd, None
+            _release_agy_auth_lock(fd)
             if out is not fh:
                 out.close()
 
@@ -3324,7 +3737,9 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
     stall: str | None = None
     fallback_marker: str | None = None
     try:
-        with open(log, "w") as fh:
+        if not separate:
+            _private_output(last).close()  # Codex writes its own last message
+        with _private_output(log) as fh:
             # The first launch gets exactly the budget, as before resumes existed.
             rc, failure = launch(cmd, fh, budget_s)
             if failure is None and isolated:
@@ -3337,8 +3752,9 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
                     and _agy_invalid_model(stdout_now, stderr_now)
                     and deadline - time.monotonic() >= AGY_RESUME_MIN_SECONDS
                 ):
-                    default_cool = _agy_default_cooldown()
+                    default_cool = None if retry_agy_default else _agy_default_cooldown()
                     if default_cool:
+                        failure = AGY_FALLBACK_HELD
                         fh.write(f"\n[review_gate] agy model {agy_chosen} rejected; "
                                  f"skipping default fallback ({default_cool} cooldown)\n")
                         fh.flush()
@@ -3393,18 +3809,26 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
             "denied": "no answer after a denied command",
             "bare": "verdict without reasoning",
         }[stall] + f" after {resumes.get(stall, 0)} resume(s)"
+    text = last.read_text(errors="replace") if last.exists() else ""
     if failure is not None:
         if failure.startswith("could not start"):
             note, _, detail = failure.partition("|")
             return detail, note
+        if partial_finding_count(text) or "SCOPE: FULL_REQUIRED" in partial_review_text(text):
+            return text, failure
         return active_log, failure
-    text = last.read_text(errors="replace") if last.exists() else ""
     if isolated:
         if _agy_invalid_model(text, active_log) is not None:
             agy_invalid_file.write_text("1\n")
-        text = _antigravity_text(text)
-    # An empty answer must surface the log, where auth/quota errors land.
-    text = text if text.strip() else active_log
+        # Only unwrap completed answers. A response may itself quote an error.
+        if rc == 0:
+            answer = _antigravity_text(text)
+            if not answer.strip() or parse_verdict(answer):
+                text = answer
+    # Stderr can contain diagnostics or an echoed prompt with a VERDICT.
+    # Never let it stand in for a completed review, even on zero exit.
+    if not text.strip() and active_log.strip():
+        return active_log, ("diagnostic only" if rc == 0 else f"exit {rc}")
     if resumed:
         # Reported beside the note, never in it: callers accept a review only
         # when the note is exactly "exit 0".
@@ -3934,7 +4358,7 @@ def cmd_review(args) -> int:
                     req_fam = provider_family(reviewer)
                     req_sens = (sensitive_paths(changed, base_policy_paths(args.base))
                                 if changed is not None else ["(changed paths unreadable)"])
-                    req_auth = pr_authors_or_unknown(repo, pr)
+                    req_auth = pr_authors_or_unknown(repo, pr, bool(req_sens))
                     if not req_sens and not req_auth:
                         branch_fam = branch_author_family(branch)
                         if branch_fam:
@@ -4183,6 +4607,7 @@ def cmd_review(args) -> int:
                                 print("[review] UNREVIEWED: native review pending; join it before starting another reviewer")
                                 return UNREVIEWED
                         try:
+                            args._prior_comments = comments
                             args.failed_providers = {p for p in KNOWN_PROVIDERS
                                                      if failed_runs(comments, key, p) >= SWEEP_MAX_FAILED}
                             # A small follow-up extends prior work instead of resetting it.
@@ -4770,6 +5195,11 @@ def capped_review(args, repo: str, pr: int, key: str, head: str, rounds: CodexRo
         return finish_record(repo, pr, key, head, rec, pr_comments(repo, pr))
 
 
+def _explicit_retry(args, provider: str) -> bool:
+    return (getattr(args, "reviewer", None) == provider
+            and not getattr(args, "respect_provider_cooldown", False))
+
+
 @_with_agy_model
 def review_with_fallback(args, pr: int, key: str, preferred: str) -> int:
     """One independent provider attempt within the wall-clock budget.
@@ -4781,19 +5211,17 @@ def review_with_fallback(args, pr: int, key: str, preferred: str) -> int:
     deadline = time.monotonic() + args.budget
     available = []
     disabled = disabled_providers()
-    retry_override = not getattr(args, "respect_provider_cooldown", False)
     for provider in providers:
         if provider in disabled:
             print(f"[review] skipping {provider}: disabled repo-wide "
                   f"({disabled[provider]}); see {PROVIDERS_FILE.name}")
             continue
-        if (provider in getattr(args, "failed_providers", set())
-                and not (getattr(args, "reviewer", None) == provider and retry_override)):
+        if provider in getattr(args, "failed_providers", set()) and not _explicit_retry(args, provider):
             print(f"[review] {provider} exhausted retries for this diff; "
                   f"use review.sh --reviewer {provider} without --respect-provider-cooldown to explicitly retry")
             continue
         reason = provider_cooldown(provider)
-        if reason and not (getattr(args, "reviewer", None) == provider and retry_override):
+        if reason and not _explicit_retry(args, provider):
             print(f"[review] skipping {provider}: {reason} cooldown; "
                   f"use --reviewer {provider} to retry after restoring access")
         else:
@@ -4846,7 +5274,7 @@ def review_out_dir(key: str, reviewer: str) -> Path:
 def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
     require_open(pr)
     out_dir = review_out_dir(key, reviewer)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     diff_path = (out_dir / "diff.txt").resolve()
     review_run_id = getattr(args, "_review_run_id", None) or uuid.uuid4().hex  # every actual invocation is a distinct review run
     reviewed_head_oid = git("rev-parse", "HEAD").strip()
@@ -4907,16 +5335,20 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
             prompt += f"\nRead {context_path} for the original review context and mandatory follow-up scope decision.\n"
     model = getattr(args, "codex_model", "gpt-6.1-sol")
     effort = getattr(args, "codex_effort", "medium")
-    if (model, effort) == ("gpt-6.1-sol", "medium"):
+    started = time.time()
+    if reviewer == "antigravity" and _explicit_retry(args, reviewer):
+        text, note = run_reviewer(reviewer, prompt, out_dir, args.budget, materials, retry_agy_default=True)
+    elif (model, effort) == ("gpt-6.1-sol", "medium"):
         text, note = run_reviewer(reviewer, prompt, out_dir, args.budget, materials)
     else:
         text, note = run_reviewer(reviewer, prompt, out_dir, args.budget, materials, model, effort)
     minutes = (time.monotonic() - t0) / 60
     # Failed attempts never establish completed coverage. Preserve concrete
     # findings and explicit scope requests even in partial provider JSON.
-    scopes = re.findall(r"(?m)^SCOPE: (\w+)\s*$", partial_review_text(text))
+    answer = _review_answer(text, note, out_dir)
+    scopes = re.findall(r"(?m)^SCOPE: (\w+)\s*$", partial_review_text(answer))
     explicit_refusal = bool(followup and scopes and scopes != ["FOLLOWUP"])
-    parsed = parse_verdict(text) if note == "exit 0" else None
+    parsed = parse_verdict(answer) if note == "exit 0" else None
     scope_declined = explicit_refusal or bool(followup and parsed is not None and scopes != ["FOLLOWUP"])
     if scope_declined:
         # A scope refusal cannot discard concrete findings the reviewer found.
@@ -4929,28 +5361,38 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
         parsed, note = None, "verdict without reasoning"
     eff_agy_raw = _effective_agy_model(out_dir) if reviewer == "antigravity" else ""
     eff_agy_model = marker_model(eff_agy_raw) if reviewer == "antigravity" else ""
+    with _private_output(out_dir / "review.txt") as result:
+        result.write(text if parsed else f"{note}\n\n{text}")
     if parsed is None:
-        if "follow-up scope not confirmed" not in note:
+        outage = False
+        if not scope_declined:
             if reviewer == "antigravity":
                 with _agy_model(eff_agy_raw):
-                    remember_unavailable(reviewer, text, note,
-                                         invalid_model=(out_dir / "agy-invalid-model.txt").exists())
+                    outage = remember_unavailable(reviewer, text, note,
+                                                  invalid_model=(out_dir / "agy-invalid-model.txt").exists())
             else:
-                remember_unavailable(reviewer, text, note)
-        partial = partial_finding_count(text)
-        if partial:
-            text = partial_review_text(text) + f"\n\nIncomplete provider attempt ({note}); no completed review coverage."
+                outage = remember_unavailable(reviewer, text, note)
+        partial = partial_finding_count(answer)
         rec = Record(key, "FINDINGS" if partial else "FAILED", partial, False, reviewer,
-                     model=eff_agy_model)
-        heading = (f"FINDINGS({partial}) (incomplete review: {note})" if partial else
-                   f"FAILED ({note}, no VERDICT line)" if note == "exit 0" else f"FAILED ({note})")
+                     model=eff_agy_model, provider_outage=bool(outage and not partial))
+        # Never send a CLI error, account detail or arbitrary exception to GitHub.
+        if partial:
+            heading = f"FINDINGS({partial}) (incomplete review)"
+            details = _partial_details(answer)
+            text = (details + "\n\nIncomplete attempt with no completed review coverage. "
+                    "Findings remain open. Full review required.").strip()
+        else:
+            detail = (note if note in {"verdict without reasoning", "full review required: follow-up scope not confirmed"}
+                      else "provider unavailable" if outage else "incomplete review")
+            heading = f"FAILED ({detail})"
+            text = "No review completed. Diagnostics retained locally."
     else:
         verdict, n = parsed
         if reviewer == "antigravity":
             with _agy_model(eff_agy_raw):
-                clear_provider_cooldown(reviewer)
+                clear_provider_cooldown(reviewer, started)
         else:
-            clear_provider_cooldown(reviewer)
+            clear_provider_cooldown(reviewer, started)
         rec = Record(key, verdict, n, False, reviewer, model=eff_agy_model)
         heading = "CLEAN" if verdict == "CLEAN" else f"FINDINGS({n})"
     stamp_record(rec, args.base, "fix" if followup else "full", text,
@@ -4968,7 +5410,11 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
     if grant_url:
         text = f"Additional review cycle authorized by the operator: {grant_url}\n\n" + text
     heading += f" · {minutes:.1f} min"
-    (out_dir / "review.txt").write_text(text)
+    if (rec.provider_outage and not authorization and not grant_url
+            and _already_reported(getattr(args, "_prior_comments", ()), rec)):
+        print(f"[review] UNREVIEWED: {reviewer} outage already reported for this diff. "
+              f"Cooldown renewed. Details in {out_dir / 'review.txt'}")
+        return UNREVIEWED
     pub_lock = _open_review_lock(f"pr-{pr}", blocking=True, timeout=POST_LOCK_TIMEOUT_S)
     pub_lock.__enter__()
     keep_pub = False
@@ -4990,7 +5436,7 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
     if parsed is not None:
         print(text.strip())  # the working agent needs the findings, not just a count
     else:
-        print(text.strip()[-2000:])  # expose quota/auth/startup failures to the author
+        print(f"[review] {heading}")
         print("[review] independent code reviews can also be recorded with: "
               "scripts/dev/review.sh record <file> --reviewer-name <who> --independent")
     state, desc = rec.status()
@@ -5174,6 +5620,35 @@ SWEEP_MAX_FAILED = 3  # a FAILED review is retried, but not forever
 SWEEP_HOLD_LABEL = "no-auto-review"
 
 
+def _outage_record(rec: Record, body: str) -> bool:
+    """Only affects retry accounting. Never turn a FAILED record into coverage."""
+    if rec.findings or rec.scope == "full-required" or partial_finding_count(body):
+        return False
+    if rec.provider_outage:
+        return True
+    # Older writers copied CLI output into a fixed comment layout. Recover
+    # already stranded diffs without taking host-wide cooldowns from comments.
+    lines = body.strip().splitlines()
+    if (len(lines) < 6 or not RECORD_RE.fullmatch(lines[0]) or lines[2] or lines[4]
+            or lines[3] != f"Diff key `{(rec.original_key or rec.key)[:12]}` · reviewer `{rec.reviewer}`"):
+        return False
+    heading = re.fullmatch(r"### Review record — FAILED \((exit [1-9]\d*)\) · \d+\.\d min", lines[1])
+    if not heading:
+        return False
+    if lines[5] == "Review provider unavailable. No review completed.":
+        return True  # diagnostic removed from an earlier failure
+    return _provider_failure(rec.reviewer, "\n".join(lines[5:]), heading[1]) is not None
+
+
+def _already_reported(comments, rec: Record) -> bool:
+    """Record a continuing account outage once per diff, provider and model."""
+    for comment in reversed(comments):
+        if trusted_review_comment(comment) and (prior := comment_record(comment)):
+            if (prior.key, prior.reviewer, prior.model) == (rec.key, rec.reviewer, rec.model):
+                return prior.verdict == "FAILED" and _outage_record(prior, comment["body"])
+    return False
+
+
 def failed_runs(comments: list[dict], key: str, reviewer: str | None = None) -> int:
     agy_model = marker_model(agy_model_name()) if reviewer == "antigravity" else ""
     agy_google = model_family(agy_model) == "google" if agy_model else False
@@ -5181,11 +5656,12 @@ def failed_runs(comments: list[dict], key: str, reviewer: str | None = None) -> 
     for c in comments:
         if not trusted_review_comment(c):
             continue
-        rec = parse_record(c.get("body", ""))
+        rec = comment_record(c)
         n += bool(rec and rec.key == key and rec.verdict == "FAILED"
                   and (reviewer is None or rec.reviewer == reviewer)
                   and (not agy_model or not rec.model or rec.model == agy_model
-                       or (agy_google and rec.model.lower() == "default")))
+                       or (agy_google and rec.model.lower() == "default"))
+                  and not _outage_record(rec, c["body"]))
     return n
 
 
@@ -5248,6 +5724,9 @@ def branch_author_family(branch: str) -> str | None:
 _SIGNATURE_MODEL = re.compile(r"^Model:[ \t]*(\S+)[ \t]*$", re.IGNORECASE)
 _SIGNATURE_AGENT = re.compile(r"^UNITARES agent:[ \t]*[0-9A-Fa-f-]{36}[ \t]*$", re.IGNORECASE)
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_COMMIT_SUBJECT_MODEL = re.compile(r"\[model:([^\s\[\]]+)\](?: \(#[0-9]+\))?$")
+_COAUTHOR_EMAIL = re.compile(r"<([^<>]+)>[ \t]*$")
+_COMMIT_AUTHOR_EMAIL_FAMILIES = {"noreply@anthropic.com": "anthropic"}
 
 
 def signature_author_families(body: str) -> set[str]:
@@ -5287,29 +5766,109 @@ def signature_author_families(body: str) -> set[str]:
     return families
 
 
-def pr_authors_or_unknown(repo: str, pr: int) -> set[str]:
-    """The author families of PR ``pr``, or an empty set when the PR cannot be
-    read; empty refuses every waiver (fails closed)."""
+_STACK_DEPENDENCY = re.compile(r"\bmerge after (?:([\w.-]+/[\w.-]+))?#([0-9]+)\b", re.I | re.ASCII)
+
+
+def landed_stack_commits(repo: str, number: str, base: str, head: str) -> list[str]:
+    """Common ancestors of a merged parent and this child that add nothing to today's base."""
+    try:
+        parent = gh_json("api", f"repos/{repo}/pulls/{number}")
+        if not isinstance(parent, dict) or parent.get("merged") is not True or not isinstance(parent.get("head"), dict):
+            return []
+        parent_head = parent["head"].get("sha")
+        landed = parent.get("merge_commit_sha")
+        if not all(isinstance(oid, str) and re.fullmatch(r"[0-9a-f]{40}", oid)
+                   for oid in (parent_head, landed)):
+            return []
+        if not _is_ancestor(landed, base) or _is_ancestor(parent_head, base):
+            return []
+        # The final parent tip may contain a fixup made after the child forked.
+        if not git("rev-parse", "--verify", f"{parent_head}^{{commit}}", check=False).strip():
+            git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", f"refs/pull/{number}/head")
+        if not _clean_auto_merge(landed, f"{landed}^1", parent_head):
+            return []
+        # A side merge can keep work the parent dropped before landing. Only
+        # trim a shared prefix on the child's own first-parent line.
+        inherited = set(git("merge-base", "--all", parent_head, head).splitlines())
+        child_line = git("rev-list", "--first-parent", f"{base}..{head}").splitlines()
+        # A later revert can make merging the child restore the parent's work.
+        return [oid for oid in child_line if oid in inherited and _clean_auto_merge(base, base, oid)]
+    except (SystemExit, GhUnavailable, ValueError):
+        # This proof is optional. Keep all contributors when it is unavailable.
+        return []
+
+
+def commit_author_families(base: str, head: str, *, repo: str, body: str) -> set[str]:
+    """Read attribution from PR commits after removing verified, landed stack parents."""
+    if git("rev-parse", "--is-shallow-repository").strip() == "true":
+        raise SystemExit("review_gate: a shallow clone cannot verify commit provenance")
+    parents = dict.fromkeys(number for owner_repo, number in _STACK_DEPENDENCY.findall(body)
+                            if not owner_repo or owner_repo.lower() == repo.lower())
+    excluded = []
+    if parents:
+        # Use the same snapshots for the ancestry proofs and the final log.
+        base = git("rev-parse", "--verify", f"{base}^{{commit}}").strip()
+        head = git("rev-parse", "--verify", f"{head}^{{commit}}").strip()
+        # Bound optional API lookups from the caller-controlled PR body. Every
+        # unverified parent retains its original contributor exclusions.
+        for number in list(parents)[:10]:
+            excluded.extend(landed_stack_commits(repo, number, base, head))
+    try:
+        log = git("-c", "trailer.separators=:", "log", "-z", "--encoding=UTF-8",
+                  "--format=%s%x00%ae%x00%(trailers:key=Co-authored-by,valueonly,unfold,separator=%x1e)",
+                  f"{base}..{head}", *(f"^{oid}" for oid in excluded), "--")
+    except UnicodeError as exc:
+        raise SystemExit("review_gate: Git commit provenance could not be decoded") from exc
+    fields = log.split("\0")
+    if fields[-1] or (len(fields) - 1) % 3:
+        raise SystemExit("review_gate: malformed Git commit provenance")
+    families = set()
+    for offset in range(0, len(fields) - 1, 3):
+        subject, author_email, coauthors = fields[offset:offset + 3]
+        if coauthors.startswith("%(trailers:"):
+            raise SystemExit("review_gate: Git commit trailer formatting is unavailable")
+        if match := _COMMIT_SUBJECT_MODEL.search(subject):
+            if family := reviewer_family(match[1]):
+                families.add(family)
+        addresses = [author_email]
+        for trailer in coauthors.split("\x1e"):
+            if match := _COAUTHOR_EMAIL.search(trailer):
+                addresses.append(match[1])
+        for address in addresses:
+            if family := _COMMIT_AUTHOR_EMAIL_FAMILIES.get(address.lower()):
+                families.add(family)
+    return families
+
+
+def pr_authors_or_unknown(repo: str, pr: int, require_complete: bool = True) -> set[str]:
+    """Return verified authors for sensitive checks, or known exclusions for ordinary review."""
+    opening = set()
     try:
         info = gh_json("api", f"repos/{repo}/pulls/{pr}")
-    except (SystemExit, Exception):  # noqa: BLE001 - unreadable means unknown
+        opening = pr_author_families(info)
+        base, head = info["base"]["ref"], info["head"]["sha"]
+        # CI uses the live target branch. The base SHA on the PR can predate
+        # commits that the target has since absorbed from the PR.
+        git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin",
+            f"+refs/heads/{base}:refs/remotes/origin/{base}", head)
+        commits = commit_author_families(f"origin/{base}", head, repo=repo, body=info.get("body") or "")
+    except (SystemExit, Exception):  # noqa: BLE001 - partial evidence cannot certify independence
+        print(f"[review] PR #{pr}: could not verify author families from current PR metadata or commits.",
+              file=sys.stderr)
+        return set() if require_complete else opening
+    if require_complete and not opening:
         return set()
-    return pr_author_families({"body": info.get("body") or "",
-                               "headRefName": (info.get("head") or {}).get("ref") or ""})
+    return opening | commits
 
 
 def pr_author_families(pr: dict) -> set[str]:
-    """The families that wrote a PR, which the sweep keeps out of its review.
-
-    Read from the provenance signature (the model, not the host that ran it:
-    Claude running in agy is Anthropic), falling back to the branch prefix only
-    when no signature names a family. Empty means unknown: any classified
-    reviewer may take it."""
+    """Opening authorship from PR signatures or, when unclassified, the branch prefix."""
     families = signature_author_families(pr.get("body") or "")
-    if families:
-        return families
-    prefix = branch_author_family(pr.get("headRefName") or "")
-    return {prefix} if prefix else set()
+    if not families:
+        branch = pr.get("headRefName") or (pr.get("head") or {}).get("ref") or ""
+        if family := branch_author_family(branch):
+            families.add(family)
+    return families
 
 
 def _skips_author_family(provider: str, authored_by: set[str]) -> bool:
@@ -5342,12 +5901,21 @@ def cmd_sweep(args) -> int:
         required_family = False
         lane_model = None
         n, head, base = p["number"], p["headRefOid"], p["baseRefName"]
-        authored_by = pr_author_families(p)
         git("fetch", "--quiet", "--no-tags", "origin",
             f"+refs/heads/{base}:refs/remotes/origin/{base}",
             f"+refs/pull/{n}/head:refs/review-gate/pr-{n}")
         if git("rev-parse", f"refs/review-gate/pr-{n}").strip() != head:
             continue  # pushed since the listing; next run
+        opening = pr_author_families(p)
+        try:
+            authored_by = opening | commit_author_families(f"origin/{base}", head, repo=repo, body=p.get("body") or "")
+        except SystemExit:
+            paths = changed_paths(f"origin/{base}", head)
+            if paths is None or sensitive_paths(paths, base_policy_paths(f"origin/{base}")):
+                print(f"[sweep] PR #{n}: commit provenance unavailable; skipping sensitive review")
+                continue
+            print(f"[sweep] PR #{n}: commit provenance unavailable; using PR authorship for ordinary review")
+            authored_by = opening
         key = diff_key(f"origin/{base}", head)
         # The same records CI decides with, so the sweep does not re-review a
         # PR whose review carried across a base merge.
@@ -5371,7 +5939,7 @@ def cmd_sweep(args) -> int:
             if sensitive:
                 native = read_native(repo, n, key, head, comments)
                 families = passing_families(comments, key, native.records)
-                if not authored_by:
+                if not opening:
                     print(f"[sweep] PR #{n}: authorship unknown on sensitive path; "
                           "skipping second-family dispatch until PR provenance identifies authors")
                 elif len(independent := independent_families(families, authored_by)) < 2:
@@ -5408,15 +5976,25 @@ def cmd_sweep(args) -> int:
                         if rec is not None:
                             finish_record(repo, n, key, head, rec, comments)
             continue  # report findings/retry exhaustion rather than silently skipping
-        if native_activity_running(comments) or read_native(repo, n, key, head, comments).running or review_lock(f"pr-{n}").holder_alive():
+        if native_activity_running(comments) or review_lock(f"pr-{n}").holder_alive():
+            continue
+        snapshot = read_native(repo, n, key, head, comments)
+        if snapshot.running:
             continue
         if reviewer is None:
             usable = reviewer_candidates(p["headRefName"])
+            # A cooled local CLI can still request native Codex once on a
+            # first pass. Follow-ups run locally and cannot use that route.
+            request_marker = f"<!-- {NATIVE_REQUEST} head={head} key={key} -->"
             reviewer = next((provider for provider in choices
                              if provider in usable
                              and not _skips_author_family(provider, authored_by)
-                             and ((provider == "codex" and native_enabled())
-                                  or not provider_cooldown(provider))
+                             and (not provider_cooldown(provider)
+                                  or (provider == "codex" and native_enabled()
+                                      and not snapshot.unavailable_reason and not snapshot.completed
+                                      and not native_request_state(comments, request_marker)[1]
+                                      and not followup_candidate(f"origin/{base}", head, key,
+                                                                 comments, snapshot.records)))
                              and failed_runs(comments, key, provider) < SWEEP_MAX_FAILED), None)
         if reviewer is None:
             outside = " outside the author's family" if authored_by else ""
@@ -5439,8 +6017,8 @@ def cmd_sweep(args) -> int:
             command += ["--reviewer", reviewer, "--fresh"]
         if lane_model or getattr(args, "agy_model", None):
             command += ["--agy-model", lane_model or args.agy_model]
-        if lane_model:
-            # A lane the sweep chose is not an explicit retry: a cooldown or
+        if required_family:
+            # A provider the sweep chose is not an explicit retry: a cooldown or
             # retry exhaustion that lands after selection still stops it.
             command += ["--respect-provider-cooldown"]
         # The chosen provider is explicit even without a CLI flag. Preserve
@@ -5573,8 +6151,12 @@ def cmd_ci(args) -> int:
     sensitive = (sensitive_paths(changed, globs) if changed is not None
                  else ["(changed paths unreadable)"])
     families = passing_families(comments, key, snapshot.records)
-    authors = pr_author_families({"body": info.get("body") or "",
-                                  "headRefName": (info.get("head") or {}).get("ref") or ""})
+    authors = set()
+    if sensitive and (opening := pr_author_families(info)):
+        try:
+            authors = opening | commit_author_families(f"origin/{base_ref}", head, repo=repo, body=info.get("body") or "")
+        except SystemExit:
+            print(f"::warning::PR #{pr}: commit provenance unavailable; independent review cannot be verified.")
     held = second_family_check(conclusion, desc, sensitive, families, authors)
     if held[0] != conclusion:
         held = apply_waiver(

@@ -64,8 +64,9 @@ def full_record(*args, **kwargs):
 
 
 @pytest.fixture(autouse=True)
-def no_cloud_reads(monkeypatch):
+def no_cloud_reads(monkeypatch, tmp_path):
     """Unit commands must not contact GitHub; native fixtures opt in explicitly."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.delenv("UNITARES_REVIEWER", raising=False)
     monkeypatch.setattr(rg, "_CARRY_BASES", {})
     monkeypatch.setattr(rg, "read_native", lambda *args: rg.NativeReview([]))
@@ -108,6 +109,10 @@ def _not_a_sensitive_diff(monkeypatch):
     does). Tests about sensitivity set changed_paths themselves; tests of the
     reader call _REAL_CHANGED_PATHS."""
     monkeypatch.setattr(rg, "changed_paths", lambda *a: [])
+
+
+def _mock_git_head_without_commit_attribution(*args, **kwargs):
+    return "" if args[0] == "-c" else "h"
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -1363,7 +1368,7 @@ def test_unconfigured_sweep_does_not_touch_github_or_launch_a_model(monkeypatch,
 def test_sweep_uses_only_callers_ordered_choices(monkeypatch, tmp_path, choices, disabled, cooldown, native, expected):
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *a: [_pr(3)])
-    monkeypatch.setattr(rg, "git", lambda *a, **k: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
     monkeypatch.setattr(rg, "current_record", lambda *a: None)
@@ -1380,6 +1385,38 @@ def test_sweep_uses_only_callers_ordered_choices(monkeypatch, tmp_path, choices,
         assert "--reviewer" not in calls[0][0]  # preserves the optional first-pass native route
     else:
         assert not calls
+
+
+@pytest.mark.parametrize("state,expected", [
+    ("expired", "claude"), ("unavailable", "claude"), ("completed", "claude"),
+    ("followup", "claude"),
+    ("recent", "codex"), ("running", None), ("other-key", "codex"), ("untrusted", "codex"),
+])
+def test_sweep_does_not_starve_next_reviewer_while_codex_cli_cools(monkeypatch, tmp_path, state, expected):
+    key = "old" if state == "other-key" else "k"
+    comment = {"author_association": "NONE" if state == "untrusted" else "OWNER",
+               "created_at": rg.datetime.now().isoformat() if state == "recent" else "2026-01-01T00:00:00Z",
+               "body": f"<!-- {rg.NATIVE_REQUEST} head=h key={key} -->"}
+    native = rg.NativeReview([], running=state == "running", completed=state == "completed",
+                             unavailable_reason="outage" if state == "unavailable" else "")
+    comments = [] if state in ("unavailable", "completed", "running", "followup") else [comment]
+    monkeypatch.setattr(rg, "followup_candidate", lambda *a: object() if state == "followup" else None)
+    monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
+    monkeypatch.setattr(rg, "open_prs", lambda *a: [_pr(3)])
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: comments)
+    monkeypatch.setattr(rg, "read_native", lambda *a: native)
+    monkeypatch.setattr(rg, "native_enabled", lambda: True)
+    monkeypatch.setattr(rg, "review_lock", lambda *a: SimpleNamespace(holder_alive=lambda: False))
+    rg.remember_unavailable("codex", "ERROR: You’ve hit your usage limit.", "exit 1")
+    calls = []
+    monkeypatch.setattr(rg.subprocess, "run", lambda cmd, **kw: calls.append(kw["env"]["UNITARES_REVIEWER"])
+                        or SimpleNamespace(returncode=0))
+    args = SimpleNamespace(reviewer=["codex", "claude"], quiet_minutes=0, dry_run=False,
+                           worktree=str(tmp_path / "wt"))
+    assert rg.cmd_sweep(args) == 0
+    assert calls == ([expected] if expected else [])
 
 
 @pytest.mark.parametrize("branch,family", [
@@ -1400,7 +1437,7 @@ def test_branch_author_family_reads_only_the_author_prefix(branch, family):
     assert rg.branch_author_family(branch) == family
 
 
-def _author_sweep(monkeypatch, tmp_path, branch, choices, agy_model=None, body=""):
+def _author_sweep(monkeypatch, tmp_path, branch, choices, agy_model=None, body="", commit_log=""):
     if agy_model is None:
         monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)  # agy's default model is Gemini
     else:
@@ -1410,7 +1447,7 @@ def _author_sweep(monkeypatch, tmp_path, branch, choices, agy_model=None, body="
     pr["body"] = body
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *a: [pr])
-    monkeypatch.setattr(rg, "git", lambda *a, **k: "h")
+    monkeypatch.setattr(rg, "git", lambda *a, **k: commit_log if a[0] == "-c" else "h")
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
     monkeypatch.setattr(rg, "current_record", lambda *a: None)
@@ -1503,10 +1540,164 @@ def test_pr_author_families_reads_the_signature_before_the_prefix(branch, body, 
     assert rg.pr_author_families({"headRefName": branch, "body": body}) == families
 
 
+def test_commit_author_families_reads_only_attribution_on_the_pr(repo):
+    _git(repo, "checkout", "-q", "master")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "Base fix [model:gpt-6-astra] (#1)")
+    _git(repo, "checkout", "-q", "feature")
+    _git(repo, "merge", "-q", "--no-edit", "master")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "Document trailer usage", "-m",
+         "Co-Authored-By: Example <noreply@anthropic.com.example.invalid>")
+    assert rg.commit_author_families("master", "HEAD", repo="o/r", body="") == set()
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "Fix fixture", "-m",
+         "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "Follow-up [model:gemini-4-carbon-high] (#2)")
+    assert rg.commit_author_families("master", "HEAD", repo="o/r", body="") == {"anthropic", "google"}
+
+
+def _squash_stack(repo, monkeypatch, *, parent_fixup=False):
+    (repo / "parent.txt").write_text("parent change\n")
+    _git(repo, "add", "parent.txt")
+    _git(repo, "commit", "-qm", "Parent change", "-m", "Co-Authored-By: Claude <noreply@anthropic.com>")
+    parent_head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-qb", "child")
+    (repo / "b.txt").write_text("child change\n")
+    _git(repo, "commit", "-qam", "Child change [model:gpt-6-astra]")
+    child_head = _git(repo, "rev-parse", "HEAD")
+
+    if parent_fixup:
+        _git(repo, "checkout", "-q", "feature")
+        (repo / "fixup.txt").write_text("later parent edit\n")
+        _git(repo, "add", "fixup.txt")
+        _git(repo, "commit", "-qm", "Fix independent parent file")
+        parent_head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "master")
+    (repo / "upstream.txt").write_text("concurrent base change\n")
+    _git(repo, "add", "upstream.txt")
+    _git(repo, "commit", "-qm", "Unrelated upstream change")
+    before_squash = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "merge", "--squash", "feature")
+    _git(repo, "commit", "-qm", "Squash parent (#12)")
+    squash = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "child")
+
+    parent = {"merged": True, "merge_commit_sha": squash, "head": {"sha": parent_head}}
+    reads = []
+
+    def read_parent(*args):
+        reads.append(args)
+        return parent
+
+    monkeypatch.setattr(rg, "gh_json", read_parent)
+
+    return SimpleNamespace(parent=parent, reads=reads, parent_head=parent_head, child_head=child_head,
+                           before_squash=before_squash, squash=squash)
+
+
+def _stack_authors(body="Merge after #12", base="master", head="HEAD"):
+    return rg.commit_author_families(base, head, repo="o/r", body=body)
+
+
+@pytest.mark.parametrize("parent_fixup", [False, True])
+def test_squash_merged_stack_parent_excludes_only_inherited_commits(repo, monkeypatch, parent_fixup):
+    stack = _squash_stack(repo, monkeypatch, parent_fixup=parent_fixup)
+    assert _stack_authors(body="Merge after external/repo#12") == {"anthropic", "openai"}
+    assert stack.reads == []
+    assert _stack_authors(body="Merge after O/R#12 and merge after #12") == {"openai"}
+    assert stack.reads == [("api", "repos/o/r/pulls/12")]
+    _git(repo, "merge", "-q", "--no-edit", "master")
+    assert _stack_authors() == {"openai"}
+
+
+def test_squash_merged_stack_fetches_missing_parent_fixup(repo, tmp_path, monkeypatch):
+    stack = _squash_stack(repo, monkeypatch, parent_fixup=True)
+    _git(repo, "update-ref", "refs/pull/12/head", stack.parent_head)
+    clone = tmp_path / "ci"
+    _git(repo, "clone", "-q", "--no-local", "--single-branch", "-b", "child", str(repo), str(clone))
+    _git(clone, "fetch", "-q", "origin", "+refs/heads/master:refs/remotes/origin/master")
+    monkeypatch.chdir(clone)
+    assert rg.git("rev-parse", "--verify", f"{stack.parent_head}^{{commit}}", check=False) == ""
+    assert _stack_authors(base="origin/master") == {"openai"}
+
+
+def test_squash_merged_stack_preserves_authors_when_parent_cannot_be_verified(repo, monkeypatch):
+    stack = _squash_stack(repo, monkeypatch)
+    both = {"anthropic", "openai"}
+    assert _stack_authors(base=stack.before_squash) == both
+    stack.parent["merged"] = False
+    assert _stack_authors() == both
+    stack.parent["merged"] = True
+    stack.parent["head"]["sha"] = stack.child_head  # this work is absent from the published squash
+    assert _stack_authors() == both
+
+    def unreadable(*args):
+        raise SystemExit("parent metadata unavailable")
+
+    monkeypatch.setattr(rg, "gh_json", unreadable)
+    assert _stack_authors() == both
+
+
+def test_squash_merged_stack_keeps_side_merge_contributors(repo, monkeypatch):
+    stack = _squash_stack(repo, monkeypatch)
+    _git(repo, "checkout", "-qb", "side-merge", stack.before_squash)
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "Separate change [model:gpt-6-astra]")
+    _git(repo, "merge", "-q", "--no-edit", "feature")
+    assert _stack_authors() == {"anthropic", "openai"}
+
+
+def test_squash_merged_stack_keeps_contributors_after_target_reverts(repo, monkeypatch):
+    stack = _squash_stack(repo, monkeypatch)
+    _git(repo, "checkout", "-q", "master")
+    (repo / "after.txt").write_text("unrelated change after landing\n")
+    _git(repo, "add", "after.txt")
+    _git(repo, "commit", "-qm", "Advance target after squash")
+    assert _stack_authors(head=stack.child_head) == {"openai"}
+    _git(repo, "revert", "--no-edit", stack.squash)
+    assert _stack_authors(head=stack.child_head) == {"anthropic", "openai"}
+
+
+def test_local_authors_follow_live_base_and_fetch_missing_head(repo, tmp_path, monkeypatch):
+    original_base = _git(repo, "rev-parse", "master")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "Shared change [model:gpt-6-astra]")
+    shared = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "PR change", "-m",
+         "Co-Authored-By: Claude <noreply@anthropic.com>")
+    head = _git(repo, "rev-parse", "HEAD")
+    checkout = tmp_path / "review"
+    _git(repo, "clone", "-q", "--no-local", "--single-branch", "-b", "master", str(repo), str(checkout))
+    monkeypatch.chdir(checkout)
+    info = {"body": _signed("gemini-4-carbon-high"), "base": {"ref": "master", "sha": original_base},
+            "head": {"ref": "topic/fix", "sha": head}}
+    monkeypatch.setattr(rg, "gh_json", lambda *args: info)
+
+    assert rg.pr_authors_or_unknown("o/r", 1) == {"google", "openai", "anthropic"}
+    _git(repo, "branch", "-f", "master", shared)
+    assert rg.pr_authors_or_unknown("o/r", 1) == {"google", "anthropic"}
+
+    info["body"] = ""
+    assert rg.pr_authors_or_unknown("o/r", 1, require_complete=False) == {"anthropic"}
+    assert rg.pr_authors_or_unknown("o/r", 1) == set()
+
+
 def test_sweep_routes_a_claude_pr_from_agy_away_from_claude(monkeypatch, tmp_path):
     calls = _author_sweep(monkeypatch, tmp_path, "agy/x", ["claude", "codex", "antigravity"],
                           body=_signed("claude-opus-5-5"))
     assert len(calls) == 1 and calls[0][1]["env"]["UNITARES_REVIEWER"] == "codex"
+
+
+@pytest.mark.parametrize("branch,body", [("topic/fix", ""), ("gemini/fix", _signed("gemini-4-carbon-high"))])
+def test_sweep_excludes_a_commit_coauthor(monkeypatch, tmp_path, branch, body):
+    calls = _author_sweep(monkeypatch, tmp_path, branch, ["claude", "codex", "antigravity"], body=body,
+                          commit_log="Fix fixture\0t@example.invalid\0Claude <noreply@anthropic.com>\0")
+    assert len(calls) == 1 and calls[0][1]["env"]["UNITARES_REVIEWER"] == "codex"
+
+
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_sweep_holds_only_sensitive_review_if_commit_provenance_is_unreadable(monkeypatch, tmp_path, sensitive):
+    monkeypatch.setattr(rg, "changed_paths", lambda *args: ["a.txt"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda *args: ["a.txt"] if sensitive else [])
+    calls = _author_sweep(monkeypatch, tmp_path, "gemini/fix", ["claude"],
+                          body=_signed("gemini-4-carbon-high"), commit_log="incomplete provenance")
+    assert len(calls) == (0 if sensitive else 1)
 
 
 def test_sweep_excludes_every_family_that_signed(monkeypatch, tmp_path):
@@ -1886,7 +2077,7 @@ def test_review_returns_findings_text_to_the_working_agent(tmp_path, monkeypatch
     assert records[0][1].verdict == "FINDINGS"
 
 
-def test_failed_reviewer_exposes_cause_and_an_alternative(tmp_path, monkeypatch, capsys):
+def test_failed_reviewer_keeps_diagnostics_local_and_offers_an_alternative(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(rg, "diff_key", lambda *args: "k")
     monkeypatch.setattr(rg, "diff_text", lambda *args: "diff")
@@ -1896,7 +2087,9 @@ def test_failed_reviewer_exposes_cause_and_an_alternative(tmp_path, monkeypatch,
     monkeypatch.setattr(rg, "post_record", lambda *args: records.append(args))
     assert rg._review_locked(SimpleNamespace(base="master", budget=10), 1, "k", "claude") == rg.UNREVIEWED
     output = capsys.readouterr().out
-    assert "Weekly limit reached" in output and "record <file>" in output
+    assert "Weekly limit reached" not in output and "record <file>" in output
+    assert "provider unavailable" in output
+    assert "Weekly limit reached" in (rg.review_out_dir("k", "claude") / "review.txt").read_text()
     assert records[0][1].verdict == "FAILED"
 
 
@@ -1907,7 +2100,7 @@ def test_sweep_dry_run_reports_draft_without_launching_or_claiming_empty(monkeyp
         assert repo == "owner/repo"
         return [_pr(3, draft=True)]
     monkeypatch.setattr(rg, "open_prs", listing)
-    monkeypatch.setattr(rg, "git", lambda *args, **kwargs: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "diff_key", lambda *args: "k")
     monkeypatch.setattr(rg, "pr_comments", lambda *args: [])
     monkeypatch.setattr(rg, "review_lock", lambda *args: SimpleNamespace(holder_alive=lambda: False))
@@ -1926,7 +2119,7 @@ def test_sweep_reads_a_prs_records_as_ci_does(monkeypatch):
     monkeypatch.setattr(rg, "changed_paths", lambda *a: [])
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *args: [_pr(3, draft=True)])
-    monkeypatch.setattr(rg, "git", lambda *args, **kwargs: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "diff_key", lambda *args: "k")
     monkeypatch.setattr(rg, "base_merge_equivalents", lambda base, head: [("old", "c0ffee")])
     monkeypatch.setattr(rg, "api_pages", lambda *a: [])
@@ -1943,7 +2136,7 @@ def test_local_commands_read_a_prs_records_as_ci_does(monkeypatch):
     monkeypatch.setattr(rg, "current_pr", lambda: {
         "number": 5, "headRefOid": "h", "headRefName": "b", "baseRefName": "master",
         "state": "OPEN"})
-    monkeypatch.setattr(rg, "git", lambda *args, **kwargs: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "diff_key", lambda *args: "k")
     monkeypatch.setattr(rg, "repo_slug", lambda: "o/r")
     monkeypatch.setattr(rg, "base_merge_equivalents", lambda base, head: [("old", "c0ffee")])
@@ -2017,11 +2210,18 @@ def test_findings_stop_fallback(repo, monkeypatch):
     assert calls == ["claude"]
 
 
+def _interrupted_reviewer(answer, note):
+    def run(reviewer, prompt, out, *args):
+        (out / "last-message.txt").write_text(answer)
+        return answer, note
+    return run
+
+
 @pytest.mark.parametrize("output", ["[P1] Unsafe access path found before failure",
     "Unsafe access path found before failure.\nVERDICT: FINDINGS(1)"])
 def test_partial_findings_during_provider_failure_are_not_an_advisory_outage(repo, monkeypatch, output):
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
-    monkeypatch.setattr(rg, "run_reviewer", lambda *a: (output, "exit 1"))
+    monkeypatch.setattr(rg, "run_reviewer", _interrupted_reviewer(output, "exit 1"))
     records = []
     monkeypatch.setattr(rg, "post_record", lambda *a: records.append(a[1]))
     args = SimpleNamespace(base="master", budget=30, reviewer="codex")
@@ -2081,6 +2281,300 @@ def test_explicit_provider_retry_recovers_and_clears_cooldown(repo, monkeypatch)
     args = SimpleNamespace(base="master", budget=30, reviewer="codex")
     assert rg.review_with_fallback(args, 1, "k", "codex") == 0
     assert calls == ["codex"] and rg.provider_cooldown("codex") is None
+
+
+def test_subscription_outage_is_shared_private_and_resumes_on_the_same_diff(repo, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    clock = [1000]
+    monkeypatch.setattr(rg.time, "time", lambda: clock[0])
+    diagnostic = "Claude Code can't use your Claude subscription, please visit example.invalid/private"
+    answers = iter([(diagnostic, "exit 1")] * 4 + [("Reviewed the callers.\nVERDICT: CLEAN", "exit 0")])
+    comments = []
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a: next(answers))
+    monkeypatch.setattr(rg, "post_record", lambda pr, rec, heading, text: comments.append({
+        "body": rg.render_body(rec, heading, text), "author_association": "OWNER"}))
+    args = SimpleNamespace(base="master", budget=30, reviewer=None, _prior_comments=comments)
+    other = tmp_path / "other-repo"
+    other.mkdir()
+    for _ in range(4):
+        assert rg.review_with_fallback(args, 1, "k", "claude") == rg.UNREVIEWED
+        assert rg.parse_record(comments[-1]["body"]).verdict == "FAILED"
+        assert rg.failed_runs(comments, "k", "claude") == 0
+        assert rg.latest_matching(comments, "k").status()[0] == "pending"
+        assert not rg.passing_families(comments, "k")
+        with monkeypatch.context() as mp:
+            mp.chdir(other)
+            clock[0] += rg.ACCESS_COOLDOWN_S - 1
+            assert rg.provider_cooldown("claude") == "subscription"
+            assert rg.review_with_fallback(args, 2, "other", "claude") == rg.UNREVIEWED
+            assert rg.provider_cooldown("codex") is None
+        clock[0] += 1
+    path = rg.provider_state_path("claude")
+    private = rg.review_out_dir("k", "claude") / "review.txt"
+    assert diagnostic in private.read_text()
+    assert path.stat().st_mode & 0o077 == private.stat().st_mode & 0o077 == 0
+    assert "example.invalid" not in path.read_text() + str(comments) + capsys.readouterr().out
+    assert rg.review_with_fallback(args, 1, "k", "claude") == 0
+    # Four failed probes produce only one outage notice and the final review.
+    assert len(comments) == 2 and rg.latest_matching(comments, "k").status()[0] == "success"
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("failure", ["startup", "invalid_model"])
+def test_broken_installations_and_retired_models_keep_retry_limit(repo, monkeypatch, failure):
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    monkeypatch.setenv("REVIEW_AGY_MODEL", "claude-retired")
+    provider = "claude" if failure == "startup" else "antigravity"
+    def run(provider, prompt, out, *args):
+        if failure == "startup":
+            return "private details", "could not start claude: PermissionError"
+        (out / "agy-invalid-model.txt").write_text("1")
+        return "private details", "exit 1"
+    comments = []
+    monkeypatch.setattr(rg, "run_reviewer", run)
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: comments.append({
+        "body": rg.render_body(*a), "author_association": "OWNER"}))
+    now = 100
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    args = SimpleNamespace(base="master", budget=30, reviewer=None, _prior_comments=comments)
+    for _ in range(rg.SWEEP_MAX_FAILED):
+        assert rg.review_with_fallback(args, 1, "k", provider) == rg.UNREVIEWED
+        assert rg.provider_cooldown(provider) == failure
+        now += rg.PROVIDER_COOLDOWN_S
+    assert rg.failed_runs(comments, "k", provider) == rg.SWEEP_MAX_FAILED
+    assert provider not in rg.second_family_candidates("b", set(), comments, "k")
+    assert "private details" not in str(comments)
+
+
+def test_outage_deduplication_requires_same_trusted_diff_provider_and_model():
+    rec = full_record("k", "FAILED", 0, False, "antigravity", model="gemini-a", provider_outage=True)
+    assert rg._already_reported([_comment(rec)], rec)
+    assert not rg._already_reported([_comment(rec, association="NONE")], rec)
+    for changes in ({"key": "other"}, {"reviewer": "claude"}, {"model": "gemini-b"}):
+        assert not rg._already_reported([_comment(rg.dc_replace(rec, **changes))], rec)
+    completed = rg.dc_replace(rec, verdict="CLEAN", provider_outage=False)
+    assert not rg._already_reported([_comment(rec), _comment(completed)], rec)
+
+
+@pytest.mark.parametrize("provider", ["claude", "antigravity"])
+def test_failed_review_keeps_unlabelled_findings_separate_from_diagnostics(repo, monkeypatch, provider):
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    findings = "1. a.py:3 loses the original value.\n2. b.py:10 updates twice.\nVERDICT: FINDINGS(2)"
+    def run(provider, prompt, out, *args):
+        msg = ("Claude Code can't use your Claude subscription, private details\n" + findings
+               if provider == "claude" else json.dumps({"status": "ERROR", "response": findings,
+                                                        "error": "Individual quota reached. private details"}))
+        (out / "last-message.txt").write_text(msg)
+        return msg, "exit 1"
+    monkeypatch.setattr(rg, "run_reviewer", run)
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(rg.render_body(*a)))
+    assert rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", provider) == 1
+    rec = rg.parse_record(posted[0])
+    assert rec.verdict == "FINDINGS" and rec.findings == 2 and rec.scope == "full-required"
+    assert "a.py:3 loses" in posted[0] and "b.py:10 updates" in posted[0]
+    assert "private details" not in posted[0] and "VERDICT:" not in posted[0]
+    assert ("were withheld" in posted[0]) == (provider == "claude")
+
+
+def test_interrupted_review_warns_when_all_finding_text_looks_like_diagnostics(repo, monkeypatch):
+    answer = ("Error: the retry loop never exits (a.py:10)\n"
+              "Unauthorized: the admin handler skips the check\n"
+              "Quota: the counter never resets\nVERDICT: FINDINGS(3)")
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "run_reviewer", _interrupted_reviewer(answer, "exit 1"))
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(rg.render_body(*a)))
+    assert rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", "claude") == 1
+    rec = rg.parse_record(posted[0])
+    assert rec.verdict == "FINDINGS" and rec.findings == 3 and rec.scope == "full-required"
+    assert posted[0].count("were withheld") == 1 and ".review-cache" in posted[0]
+    assert all(line not in posted[0] for line in answer.splitlines())
+    assert (rg.review_out_dir("k", "claude") / "last-message.txt").read_text() == answer
+
+
+@pytest.mark.parametrize("status,prefix", [("ERROR", ""), ("RESOURCE_EXHAUSTED", ""),
+                                          ("RESOURCE_EXHAUSTED", "AGY_ERROR: ")])
+@pytest.mark.parametrize("duration,seconds", [
+    ("19h29m25s", 70165), ("2d 1h 5m", 176700), ("49s", 49),
+    ("0s", 3600), ("123456d", 3600), ("eventually", 3600),
+])
+def test_agy_reset_honored_only_for_affected_model(monkeypatch, duration, seconds, status, prefix):
+    now = 1000
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    payload = prefix + json.dumps({"status": status, "response": "Resets in 2s.",
+                                   "error": f"Individual quota reached. Resets in {duration}."})
+    with rg._agy_model("gemini-a"):
+        assert rg.remember_unavailable("antigravity", payload, "exit 3")
+    with rg._agy_model("gemini-b"):
+        assert rg.provider_cooldown("antigravity") is None
+    with rg._agy_model("gemini-a"):
+        now += seconds - 1
+        assert rg.provider_cooldown("antigravity") == "quota"
+        now += 1
+        assert rg.provider_cooldown("antigravity") is None
+
+
+def test_claude_limit_without_usage_qualifier_honors_local_reset(monkeypatch):
+    now = rg.datetime(2026, 12, 19, 12, 30, tzinfo=rg.ZoneInfo("America/Denver")).timestamp()
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    assert rg.remember_unavailable("claude", "You've hit your limit · resets 2pm (America/Denver)", "exit 1")
+    assert rg._provider_hold("claude")["retry_after"] == now + 5400
+
+
+@pytest.mark.parametrize("message,seconds", [
+    ("Claude AI usage limit reached|{epoch}", 7200),
+    ("Claude AI usage limit reached|1234567890", 3600),
+    ("Claude AI usage limit reached|9999999999", 3600),
+    ("Claude Opus weekly limit reached ∙ resets 1am (America/Denver)", 9000),
+    ("You've hit your weekly limit · resets Jan 2 at 4pm (America/Denver)", 149400),
+    ("You’ve hit your weekly limit · resets Jan 2, 4pm (America/Denver)", 149400),
+    ("You've hit your weekly limit · resets Jan 15 at 4pm (America/Denver)", 3600),
+    ("You've hit your weekly limit · resets Feb 31 at 4pm (America/Denver)", 3600),
+    ("You've hit your session limit · resets 11pm (America/Denver)", 1800),
+])
+def test_claude_legacy_and_weekly_resets(monkeypatch, message, seconds):
+    now = rg.datetime(2026, 12, 31, 22, 30, tzinfo=rg.ZoneInfo("America/Denver")).timestamp()
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    output = message.format(epoch=int(now + 7200))
+    assert rg.remember_unavailable("claude", output, "exit 1")
+    assert rg.provider_cooldown("claude") == "quota"
+    assert rg._provider_hold("claude")["retry_after"] == now + seconds
+
+
+def test_claude_five_hour_reset_uses_local_clock_when_zone_omitted(monkeypatch):
+    now = rg.datetime(2026, 12, 19, 19, 30).timestamp()
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    assert rg.remember_unavailable("claude", "You've hit your 5-hour limit · resets 8:50pm", "exit 1")
+    assert rg._provider_hold("claude")["retry_after"] == now + 4800
+
+
+def test_provider_clock_reset_formats():
+    local = rg.datetime(2026, 12, 19, 22, 30).timestamp()
+    assert rg._reset_delay("try again at Dec 20th, 2026 2:30 AM.", local) == 4 * 3600
+    denver = rg.datetime(2026, 12, 19, 22, 30, tzinfo=rg.ZoneInfo("America/Denver")).timestamp()
+    assert rg._reset_delay("resets 2pm (America/Denver)", denver) == 15.5 * 3600
+    assert rg._reset_delay("resets 11:15pm (America/Denver)", denver) == 2700
+    assert rg._reset_delay("resets 3pm (Unknown/Zone)", local) == rg.PROVIDER_COOLDOWN_S
+    assert rg._reset_delay("Retry-After: 125", local) == 125
+    assert rg._reset_delay("try again at Dec 11th, 2026 2:30 AM.", local) == rg.PROVIDER_COOLDOWN_S
+
+
+@pytest.mark.parametrize("reviewer,output,note", [
+    ("antigravity", '{"status":"SUCCESS","response":"Individual quota reached."}', "exit 1"),
+    ("antigravity", '{"status":"ERROR","error":"EOF","response":"weekly limit"}', "exit 1"),
+    ("codex", "Checked the rate limit and quota handler", "exit 1"),
+    ("codex", "Rate limit code is misleading, see a.py:3.", "exit 1"),
+    ("claude", "Authentication required only on this route.", "exit 1"),
+    ("codex", "checkout path", "could not start codex: checkout path contains glob characters"),
+    ("claude", "Authentication required only on this route.\nVERDICT: CLEAN", "exit 1"),
+    ("claude", "You've hit your weekly limit", "exit 0"),
+    ("claude", "Limit reached for the number of retries in a.py.", "exit 1"),
+    ("claude", "The Claude AI usage limit reached|1751385600 message is handled.", "exit 1"),
+    ("claude", "Claude Opus weekly limit check fails at a.py:12", "exit 1"),
+    ("claude", "Claude AI usage limit reached|1751385600", "exit 0"),
+    ("claude", "Reviewed subscription renewal.", "killed at the time budget"),
+])
+def test_model_prose_is_not_evidence_of_an_outage(reviewer, output, note):
+    assert not rg.remember_unavailable(reviewer, output, note)
+    assert rg.provider_cooldown(reviewer) is None
+
+
+def test_missing_family_resumes_after_reset_without_approving_outages(monkeypatch):
+    monkeypatch.setattr(rg, "reviewer_candidates", lambda branch: ["antigravity"])
+    now = 1000
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    with rg._agy_model("gemini-test"):
+        comments = [_comment(full_record("k", "CLEAN", 0, False, "claude"))]
+        failure = full_record("k", "FAILED", 0, False, "antigravity", model="gemini-test", provider_outage=True)
+        comments += [_comment(failure)] * rg.SWEEP_MAX_FAILED
+        rg.remember_unavailable("antigravity", "Individual quota reached. Resets in 3h.", "exit 3")
+        families = rg.passing_families(comments, "k")
+        assert families == {"anthropic"}
+        assert rg.second_family_candidates("b", families, comments, "k") == []
+        now += 3 * 3600
+        assert rg.second_family_candidates("b", families, comments, "k") == ["antigravity"]
+        assert rg.second_family_check("success", "clean", ["scripts/dev/review_gate.py"],
+                                      rg.passing_families(comments, "k"), {"openai"})[0] == "action_required"
+        comments.append(_comment(full_record("k", "CLEAN", 0, False, "antigravity", model="gemini-test")))
+        assert rg.second_family_check("success", "clean", ["scripts/dev/review_gate.py"],
+                                      rg.passing_families(comments, "k"), {"openai"})[0] == "success"
+
+
+def test_stale_success_cannot_clear_a_newer_failure(monkeypatch):
+    monkeypatch.setattr(rg.time, "time", lambda: 50)
+    with rg._agy_model("gemini-a"):
+        rg.remember_unavailable("antigravity", "Individual quota reached. Resets in 5h.", "exit 1")
+        monkeypatch.setattr(rg.time, "time", lambda: 200)
+        rg.remember_unavailable("antigravity", "quota", "exit 1")
+        rg.clear_provider_cooldown("antigravity", 100)
+        monkeypatch.setattr(rg.time, "time", lambda: 200 + 4 * 3600)
+        assert rg.provider_cooldown("antigravity") == "quota"
+        rg.clear_provider_cooldown("antigravity", 300)
+        assert rg.provider_cooldown("antigravity") is None
+
+
+@pytest.mark.parametrize("output,note", [
+    ("private path", "could not start claude: private path"),
+    ("Claude Code can't use your Claude subscription, private path", "exit 1"),
+    ("You’ve hit your usage limit. private path", "exit 1"),
+])
+def test_unwritable_cache_keeps_the_diff_limit_and_sanitizes_errors(repo, monkeypatch, capsys, output, note):
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a: (output, note))
+    path = rg.provider_state_path("claude")
+    path.parent.mkdir(parents=True)
+    path.mkdir()
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(rg.render_body(*a)))
+    assert rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", "claude") == rg.UNREVIEWED
+    captured = capsys.readouterr()
+    assert "cannot update claude cooldown" in captured.err
+    assert "private path" not in posted[0] + captured.out + captured.err
+    comment = {"author_association": "OWNER", "body": posted[0]}
+    assert rg.failed_runs([comment], "k", "claude") == 1
+
+
+def test_outages_never_hide_incomplete_findings(repo, monkeypatch):
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    payload = json.dumps({"status": "ERROR", "error": "Individual quota reached. Private details.",
+                          "response": "[P1] Race at a.py:3\nMore context."})
+    monkeypatch.setattr(rg, "run_reviewer", _interrupted_reviewer(payload, "exit 3"))
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(rg.render_body(*a)))
+    assert rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", "antigravity") == 1
+    rec = rg.parse_record(posted[0])
+    assert rec.verdict == "FINDINGS" and rec.scope == "full-required" and not rec.provider_outage
+    assert "[P1] Race at a.py:3" in posted[0] and "Private details" not in posted[0]
+    assert rg.provider_cooldown("antigravity") == "quota"
+
+
+@pytest.mark.parametrize("provider,message", [
+    ("claude", "Review provider unavailable. No review completed.\n\nEdit attribution for diagnostic redaction only"),
+    ("claude", "Claude Code can't use your Claude subscription, see example.invalid"),
+    ("claude", "Claude AI usage limit reached|1751385600"),
+    ("codex", "previous log\nERROR: You’ve hit your usage limit."),
+    ("antigravity", '{"status":"ERROR","response":"","error":"Individual quota reached."}'),
+])
+def test_recover_stranded_legacy_receipts_only_in_expected_format(provider, message):
+    rec = full_record("k", "FAILED", 0, False, provider)
+    def legacy(text):
+        return {"author_association": "OWNER", "body": rg.render_body(rec, "FAILED (exit 1) · 0.1 min", text)}
+    outages = [legacy(message)] * rg.SWEEP_MAX_FAILED
+    failures = [legacy("unexpected output")] * rg.SWEEP_MAX_FAILED
+    assert rg.failed_runs(outages, "k", provider) == 0
+    assert rg.failed_runs(outages + failures, "k", provider) == rg.SWEEP_MAX_FAILED
+    assert rg.failed_runs([_comment(rec, text=message)], "k", provider) == 1
+    assert rg.failed_runs([legacy("[P1] broken at a.py:1\n" + message)], "k", provider) == 1
+    carried, _ = rg.carry_records(outages + failures, "new", [("k", rec.head)])
+    assert rg.failed_runs(carried, "new", provider) == rg.SWEEP_MAX_FAILED
+    retry = rg.dc_replace(rec, key="new", provider_outage=True)
+    assert rg._already_reported(carried[:rg.SWEEP_MAX_FAILED], retry)
+    assert not rg._already_reported(carried, retry)
+    assert rg.provider_cooldown(provider) is None
 
 
 def test_provider_cooldown_expires(repo, monkeypatch):
@@ -2455,7 +2949,7 @@ def test_sweep_records_native_clean_without_starting_another_review(repo, monkey
     monkeypatch.setattr(rg, "changed_paths", lambda *a: [])  # not a sensitive diff
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *args: [_pr(3, draft=True)])
-    monkeypatch.setattr(rg, "git", lambda *args, **kwargs: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "diff_key", lambda *args: "k")
     monkeypatch.setattr(rg, "pr_comments", lambda *args: [])
     clean = full_record("k", "CLEAN", 0, False, "codex-native", "url", "clean evidence")
@@ -3947,6 +4441,73 @@ def test_record_refuses_a_bare_verdict(monkeypatch, tmp_path):
 
 
 
+@pytest.mark.parametrize("diagnostic", ["VERDICT: CLEAN", "VERDICT: FINDINGS(2)", "[P1] From the prompt",
+                                        '{"status":"ERROR","response":"[P2] From a transcript"}'])
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_diagnostic_log_alone_cannot_publish_a_verdict_or_account_details(repo, monkeypatch, capsys,
+                                                                        diagnostic, exit_code):
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "diff_text", lambda *a: "diff")
+    monkeypatch.setattr(rg, "git", lambda *a: "abcd")
+    secret = "account details visible only to the host"
+    def popen(cmd, stdout=None, stderr=None, **kw):
+        stderr.write(f"{secret}\n{diagnostic}\n")
+        return SimpleNamespace(wait=lambda **kw: exit_code)
+    monkeypatch.setattr(rg.subprocess, "Popen", popen)
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(rg.render_body(*a)))
+    assert rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", "claude") == rg.UNREVIEWED
+    assert rg.parse_record(posted[0]).verdict == "FAILED"
+    assert secret not in posted[0] + capsys.readouterr().out
+    out = rg.review_out_dir("k", "claude")
+    assert secret in (out / "reviewer.log").read_text()
+    for name in ("reviewer.log", "last-message.txt", "review.txt"):
+        assert (out / name).stat().st_mode & 0o077 == 0
+
+
+def test_codex_log_cannot_decline_followup_or_invent_findings_before_quota(repo, reviewed_followup, monkeypatch):
+    _, fix = reviewed_followup
+    original = rg.run_reviewer
+    def popen(cmd, stdout=None, stderr=None, **kw):
+        assert stderr == rg.subprocess.STDOUT
+        stdout.write("[P1] Quoted from prior review\nSCOPE: FULL_REQUIRED\nERROR: You’ve hit your usage limit.\n")
+        return SimpleNamespace(wait=lambda **kw: 1)
+
+    def run(*args):
+        # Keep Git real when computing the follow-up. Only fake the CLI.
+        with monkeypatch.context() as launch:
+            launch.setattr(rg.subprocess, "Popen", popen)
+            return original(*args)
+
+    monkeypatch.setattr(rg, "run_reviewer", run)
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(rg.render_body(*a)))
+    args = SimpleNamespace(base=fix.base, budget=30, followup=fix, followup_reviews="Prior review")
+    assert rg._review_locked(args, 1, fix.key, "codex") == rg.UNREVIEWED
+    rec = rg.parse_record(posted[0])
+    assert rec.verdict == "FAILED" and rec.scope == "fix" and rec.provider_outage
+    assert rg.provider_cooldown("codex") == "quota"
+    assert rg.failed_runs([{"author_association": "OWNER", "body": posted[0]}], fix.key) == 0
+    assert "Quoted from prior review" not in posted[0]
+
+
+def test_incomplete_agy_success_cannot_report_quota_through_quoted_error(monkeypatch, tmp_path):
+    payload = json.dumps({"status": "SUCCESS", "response": 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED"}'})
+    _fake_agy(monkeypatch, [payload])
+    text, note = rg.run_reviewer("antigravity", "PROMPT", tmp_path, 30)
+    assert not rg.remember_unavailable("antigravity", text, note)
+    assert rg.provider_cooldown("antigravity") is None
+
+
+def test_lost_agy_connection_preserves_streamed_findings(monkeypatch, tmp_path):
+    payload = json.dumps({"status": "ERROR", "response": "[P2] Unchecked result at a.py:3",
+                          "error": "Exceeded output token limit"})
+    _fake_agy(monkeypatch, [payload])
+    text, note = rg.run_reviewer("antigravity", "PROMPT", tmp_path, 30)
+    assert note.startswith("output limit not recovered")
+    assert rg.partial_finding_count(text) == 1
+
+
 def test_claude_diagnostics_never_count_as_review_reasoning(monkeypatch, tmp_path):
     """PR #2500 (native Codex, P2): claude's stderr was merged into the text,
     so 120+ characters of CLI warnings could carry a bare verdict past the floor."""
@@ -4317,7 +4878,7 @@ def test_sweep_supplies_a_missing_family_through_agy_when_its_provider_is_out(mo
     pr["labels"] = [{"name": "review-requested"}]
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *a: [pr])
-    monkeypatch.setattr(rg, "git", lambda *a, **k: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     monkeypatch.setattr(rg, "base_merge_equivalents", lambda *a: [])
     monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
@@ -4367,7 +4928,7 @@ def test_sweep_moves_on_only_when_a_review_could_not_start(monkeypatch, tmp_path
         prs.append(pr)
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *a: prs)
-    monkeypatch.setattr(rg, "git", lambda *a, **k: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     monkeypatch.setattr(rg, "base_merge_equivalents", lambda *a: [])
     monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
@@ -4474,7 +5035,7 @@ def test_the_codex_receipt_posts_even_when_another_family_is_clean(monkeypatch):
 def test_the_sweep_does_not_report_a_left_to_author_pr_as_a_failure(monkeypatch, tmp_path):
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *args: [_pr(3, draft=True)])
-    monkeypatch.setattr(rg, "git", lambda *args, **kwargs: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "diff_key", lambda *args: "k")
     monkeypatch.setattr(rg, "pr_comments", lambda *args: [])
     monkeypatch.setattr(rg, "current_record", lambda *args: None)
@@ -4591,7 +5152,7 @@ def test_cmd_review_exits_3_on_a_sensitive_diff_with_one_family(monkeypatch, cap
     second_family_pass wrapper in cmd_review fails a test."""
     monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", "k", "claude/x"))
     monkeypatch.setattr(rg, "native_enabled", lambda: False)
-    monkeypatch.setattr(rg, "git", lambda *a, **k: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     clean = full_record("k", "CLEAN", 0, False, "claude", "url", "reviewed: the gate and its tests")
     comments = [_comment(clean)]
     monkeypatch.setattr(rg, "pr_comments", lambda *a: comments)
@@ -4627,7 +5188,7 @@ def test_a_malformed_agy_model_is_never_written_into_a_marker(monkeypatch):
 
 def _sensitive_manual(monkeypatch, comments, authors=("anthropic",)):
     monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", "k", "claude/x"))
-    monkeypatch.setattr(rg, "git", lambda *a, **k: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "pr_comments", lambda *a: comments)
     monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview([]))
     monkeypatch.setattr(rg, "post_record", lambda *a: None)
@@ -4801,7 +5362,8 @@ def test_local_review_accepts_the_same_waiver_ci_does(monkeypatch, capsys):
     comments = [_comment(_full_clean(key)), _waiver(key)]
     monkeypatch.setattr(rg, "pr_comments", lambda *a: comments)
     monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview([]))
-    monkeypatch.setattr(rg, "gh_json", lambda *a: {"body": _SIGNED_BODY, "head": {"ref": "b"}})
+    monkeypatch.setattr(rg, "gh_json", lambda *a: {"body": _SIGNED_BODY, "head": {"ref": "b", "sha": "h"}, "base": {"ref": "master", "sha": "base"}})
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     args = SimpleNamespace(base="origin/master", branch="b")
     assert rg.second_family_pass(args, "o/r", 1, key, "h", 0) == 0
     assert "waived by the operator" in capsys.readouterr().out
@@ -4815,7 +5377,8 @@ def test_the_workflow_wakes_on_a_waiver_comment():
 
 
 def test_a_multiline_reason_is_posted_as_one_line_that_ci_accepts(monkeypatch):
-    monkeypatch.setattr(rg, "gh_json", lambda *a: {"type": "User", "body": _SIGNED_BODY, "head": {"ref": "b"}})
+    monkeypatch.setattr(rg, "gh_json", lambda *a: {"type": "User", "body": _SIGNED_BODY,
+                                                    "head": {"ref": "b", "sha": "h"}, "base": {"ref": "master", "sha": "base"}})
     posted = []
     monkeypatch.setattr(rg, "_resolve", lambda a: (1, "o/r", "c" * 64, "b"))
     monkeypatch.setattr(rg, "git", lambda *a, **k: "HEAD" if "rev-parse" in a else "")
@@ -4956,7 +5519,7 @@ def test_requested_sweep_continues_required_family_without_bypassing_findings(
     pr["labels"] = [{"name": "review-requested"}] if requested else []
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *a: [pr])
-    monkeypatch.setattr(rg, "git", lambda *a, **k: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
     monkeypatch.setattr(rg, "current_record", lambda *a: full_record("k", verdict, 1, False, "codex"))
@@ -4983,7 +5546,7 @@ def test_requested_sweep_continues_required_family_without_bypassing_findings(
     else:
         assert waiver_calls == []
     if expected:
-        assert calls[0][-3:] == ["--reviewer", "antigravity", "--fresh"]
+        assert calls[0][-4:] == ["--reviewer", "antigravity", "--fresh", "--respect-provider-cooldown"]
 
 
 def test_required_family_skips_the_authors_family(monkeypatch, tmp_path):
@@ -4994,7 +5557,7 @@ def test_required_family_skips_the_authors_family(monkeypatch, tmp_path):
     pr["labels"] = [{"name": "review-requested"}]
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *a: [pr])
-    monkeypatch.setattr(rg, "git", lambda *a, **k: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
     monkeypatch.setattr(rg, "current_record", lambda *a: full_record("k", "CLEAN", 1, False, "codex"))
@@ -5010,7 +5573,7 @@ def test_required_family_skips_the_authors_family(monkeypatch, tmp_path):
     monkeypatch.setattr(rg.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or SimpleNamespace(returncode=0))
     assert rg.cmd_sweep(SimpleNamespace(reviewer=["claude", "codex", "antigravity"], quiet_minutes=0,
                                         dry_run=False, worktree=str(tmp_path / "wt"))) == 0
-    assert len(calls) == 1 and calls[0][-3:] == ["--reviewer", "antigravity", "--fresh"]
+    assert len(calls) == 1 and calls[0][-4:] == ["--reviewer", "antigravity", "--fresh", "--respect-provider-cooldown"]
 
 
 def test_shared_request_never_claims_a_completed_review_or_clears_findings():
@@ -5575,6 +6138,24 @@ def test_declined_followup_cannot_report_provider_outage(repo, reviewed_followup
     assert rg._review_locked(args, 1, fix.key, 'codex') == rg.UNREVIEWED
 
 
+def test_declined_agy_followup_keeps_titles_from_unwrapped_answer(repo, reviewed_followup, monkeypatch):
+    _, fix = reviewed_followup
+    def run(provider, prompt, out, *args):
+        response = "[P1] Missing check in a.py:42\nSCOPE: FULL_REQUIRED\nVERDICT: CLEAN"
+        raw = json.dumps({"status": "SUCCESS", "response": response, "conversationId": "private details"})
+        (out / "last-message.txt").write_text(raw)
+        return rg._antigravity_text(raw), "exit 0"
+    monkeypatch.setattr(rg, "run_reviewer", run)
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(rg.render_body(*a)))
+    args = SimpleNamespace(base=fix.base, budget=30, followup=fix, followup_reviews="Original review")
+    assert rg._review_locked(args, 1, fix.key, "antigravity") == 1
+    rec = rg.parse_record(posted[0])
+    assert rec.verdict == "FINDINGS" and rec.findings == 1 and rec.scope == "full-required"
+    assert "[P1] Missing check in a.py:42" in posted[0] and "private details" not in posted[0]
+
+
 def test_repeated_followups_recheck_cumulative_delta(repo, reviewed_followup):
     comments, fix = reviewed_followup
     comments.append(_comment(fix))
@@ -5595,7 +6176,7 @@ def test_cli_and_ci_accept_same_sensitive_followup(repo, reviewed_followup, monk
     real_git = rg.git
     monkeypatch.setattr(rg, 'git', lambda *a, **kw: '' if a[0] == 'fetch' else real_git(*a, **kw))
     monkeypatch.setattr(rg, 'gh_json', lambda *a: {'state': 'open', 'head': {'sha': fix.head, 'ref': 'gemini/x'},
-                                                'base': {'ref': 'master'}})
+                                                'base': {'ref': 'master', 'sha': fix.base}})
     monkeypatch.setattr(rg, 'pr_comments', lambda *a: comments)
     monkeypatch.setattr(rg, 'changed_paths', lambda *a: ['a.txt', 'README.md'])
     monkeypatch.setattr(rg, 'base_policy_paths', lambda *a: ['a.txt'])
@@ -6379,7 +6960,7 @@ def test_disposed_partial_findings_recover_through_explicit_full_review(repo, mo
 def test_interrupted_followup_scope_refusal_is_persisted_not_an_outage(repo, reviewed_followup, monkeypatch, output):
     _, fix = reviewed_followup
     posted = []
-    monkeypatch.setattr(rg, 'run_reviewer', lambda *a: (output, 'killed at the time budget'))
+    monkeypatch.setattr(rg, 'run_reviewer', _interrupted_reviewer(output, 'killed at the time budget'))
     monkeypatch.setattr(rg, 'post_record', lambda pr, rec, *a: posted.append(rec))
     args = SimpleNamespace(base=fix.base, budget=30, followup=fix, followup_reviews='Prior context')
     assert rg._review_locked(args, 1, fix.key, 'codex') == rg.UNREVIEWED
@@ -6447,7 +7028,7 @@ def test_failed_agy_json_findings_are_visible_without_completed_coverage(repo, m
                           'error': 'The stream was interrupted'})
     assert rg.partial_finding_count(payload) == 1
     monkeypatch.setattr(rg, 'diff_key', lambda *a: 'k')
-    monkeypatch.setattr(rg, 'run_reviewer', lambda *a: (payload, exit_note))
+    monkeypatch.setattr(rg, 'run_reviewer', _interrupted_reviewer(payload, exit_note))
     posted = []
     monkeypatch.setattr(rg, 'post_record', lambda pr, rec, heading, text: posted.append((rec, text)))
     args = SimpleNamespace(base='master', budget=30)
@@ -6552,13 +7133,27 @@ def test_agy_failed_runs_are_counted_per_model(monkeypatch):
     assert rg.failed_runs(comments, k, "antigravity") == 0
 
 
+def test_fallback_checks_cooldown_of_requested_model_before_launch(monkeypatch):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", "gemini-a")
+    with rg._agy_model("gemini-b"):
+        assert rg.remember_unavailable("antigravity", "Quota reached.", "exit 3")
+    launched = []
+    monkeypatch.setattr(rg, "_review_locked", lambda *args: launched.append(rg.agy_model_name()) or 0)
+    args = SimpleNamespace(budget=30, reviewer="antigravity", agy_model="gemini-b", respect_provider_cooldown=True)
+    assert rg.review_with_fallback(args, 1, "k", "antigravity") == rg.UNREVIEWED
+    assert not launched and rg.agy_model_name() == "gemini-a"
+    args.agy_model = "gemini-c"
+    assert rg.review_with_fallback(args, 1, "k", "antigravity") == 0
+    assert launched == ["gemini-c"] and rg.agy_model_name() == "gemini-a"
+
+
 def test_agy_model_cli_flag_overrides_env_and_records_anthropic_family(repo, monkeypatch):
     monkeypatch.setenv("REVIEW_AGY_MODEL", "gemini-4-argon-high")
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     monkeypatch.setattr(rg, "require_open", lambda pr: None)
     seen_models, records = [], []
 
-    def fake_run(reviewer, prompt, out_dir, budget, materials=None):
+    def fake_run(reviewer, prompt, out_dir, budget, materials=None, *, retry_agy_default=False):
         seen_models.append((rg.agy_model_name(), rg.provider_family("antigravity")))
         return "Examined all changed lines and verified callers.\nVERDICT: CLEAN", "exit 0"
 
@@ -6688,7 +7283,7 @@ def test_the_held_message_names_the_facts_and_the_route_but_no_command():
 def test_waive_records_the_allowance_and_authors_and_refuses_an_allowance_below_the_change(monkeypatch):
     key = "c" * 64
     monkeypatch.setattr(rg, "gh_json", lambda *a: {"type": "User", "body": _SIGNED_BODY.replace(
-        "claude-opus-5-5", "gpt-6"), "head": {"ref": "b"}})
+        "claude-opus-5-5", "gpt-6"), "head": {"ref": "b", "sha": "h"}, "base": {"ref": "master", "sha": "base"}})
     posted = []
     monkeypatch.setattr(rg, "_resolve", lambda a: (1, "o/r", key, "b"))
     monkeypatch.setattr(rg, "git", lambda *a, **k: "HEAD" if "rev-parse" in a else "")
@@ -6802,12 +7397,12 @@ def test_apply_waiver_reports_only_independent_reviewed_families():
 
 
 def test_ci_fails_closed_on_unsigned_pr_and_excludes_author_family_reviews(monkeypatch):
-    def run_ci(body, comments, branch="topic/fix"):
+    def run_ci(body, comments, branch="topic/fix", commit_log=""):
         monkeypatch.setattr(rg, "gh_json", lambda *a: {
             "state": "open", "head": {"sha": "h", "ref": branch},
             "base": {"ref": "master"}, "body": body,
         })
-        monkeypatch.setattr(rg, "git", lambda *a, **k: "")
+        monkeypatch.setattr(rg, "git", lambda *a, **k: commit_log if a[:3] == ("-c", "trailer.separators=:", "log") else "")
         monkeypatch.setattr(rg, "changed_paths", lambda *a: _PATHS)
         monkeypatch.setattr(rg, "base_policy_paths", lambda base: _PATHS)
         monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
@@ -6829,6 +7424,18 @@ def test_ci_fails_closed_on_unsigned_pr_and_excludes_author_family_reviews(monke
     assert res_self[3] == "action_required"
     assert "excluded author family: anthropic" in res_self[4]
     assert "eligible to review: google" in res_self[4]
+
+    gemini = _signed("gemini-4-carbon-high")
+    assert run_ci(gemini, both)[3] == "success"
+    claude_coauthor = "Fix fixture\0t@example.invalid\0Claude Opus 5.5 <noreply@anthropic.com>\0"
+    unsigned = run_ci("", both, commit_log=claude_coauthor)
+    assert unsigned[3] == "action_required" and "authors: unknown" in unsigned[4]
+    with_commit_author = run_ci(gemini, both, commit_log=claude_coauthor)
+    assert with_commit_author[3] == "action_required"
+    assert "have: openai; authors: anthropic, google" in with_commit_author[4]
+
+    unreadable = run_ci(gemini, both, commit_log="incomplete provenance")
+    assert unreadable[3] == "action_required" and "authors: unknown" in unreadable[4]
 
     independent_two = [
         _comment(full_record("k", "CLEAN", 0, False, "codex")),
@@ -6865,7 +7472,7 @@ def test_second_family_pass_excludes_authors_and_unknown_authorship(monkeypatch,
 def test_cmd_review_round_cap_exemption_uses_independent_families(monkeypatch):
     monkeypatch.setattr(rg, "_resolve", lambda a: (1, "o/r", "k", "claude/x"))
     monkeypatch.setattr(rg, "native_enabled", lambda: False)
-    monkeypatch.setattr(rg, "git", lambda *a, **k: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
     monkeypatch.setattr(rg, "changed_paths", lambda *a: _PATHS)
     monkeypatch.setattr(rg, "base_policy_paths", lambda base: _PATHS)
@@ -6920,7 +7527,7 @@ def test_cmd_sweep_keeps_dispatching_when_only_one_independent_family_passed(mon
     pr["labels"] = [{"name": "review-requested"}]
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *a: [pr])
-    monkeypatch.setattr(rg, "git", lambda *a, **k: "h")
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
     monkeypatch.setattr(rg, "current_record", lambda *a: full_record("k", "CLEAN", 1, False, "codex"))
@@ -6937,7 +7544,7 @@ def test_cmd_sweep_keeps_dispatching_when_only_one_independent_family_passed(mon
     monkeypatch.setattr(rg.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or SimpleNamespace(returncode=0))
     assert rg.cmd_sweep(SimpleNamespace(reviewer=["claude", "codex", "antigravity"], quiet_minutes=0,
                                         dry_run=False, worktree=str(tmp_path / "wt"))) == 0
-    assert len(calls) == 1 and calls[0][-3:] == ["--reviewer", "antigravity", "--fresh"]
+    assert len(calls) == 1 and calls[0][-4:] == ["--reviewer", "antigravity", "--fresh", "--respect-provider-cooldown"]
 
     # Unknown authorship on sensitive PRs must NOT dispatch endlessly in sweep (matches cmd_review/CI),
     # even when passing_families currently has 1 passing family.
@@ -7179,9 +7786,86 @@ def test_agy_fallback_quota_cools_down_default_and_skips_further_default_fallbac
     out2 = tmp_path / "run2"
     out2.mkdir()
     calls2 = _fake_agy(monkeypatch, [("", invalid_err)])
-    text2, _ = rg.run_reviewer("antigravity", "PROMPT", out2, 30)
+    text2, note2 = rg.run_reviewer("antigravity", "PROMPT", out2, 30)
     assert len(calls2) == 1
     assert "skipping default fallback (quota cooldown)" in text2
+    assert rg.remember_unavailable("antigravity", text2, note2)
+    pin = rg._provider_hold("antigravity")
+    assert pin["reason"] == "invalid_model"
+    with rg._agy_model("default"):
+        assert pin["retry_after"] == rg._provider_hold("antigravity")["retry_after"]
+        rg.clear_provider_cooldown("antigravity")
+    assert rg.provider_cooldown("antigravity") is None
+
+
+@pytest.mark.parametrize("error", ["Individual quota reached. Resets in 5d.", "Authentication required."])
+def test_explicit_agy_retry_can_recover_default_after_pin_rejection(tmp_path, monkeypatch, error):
+    monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "diff_text", lambda *a: "diff --git a/x b/x\n+x\n")
+    monkeypatch.setattr(rg, "git", lambda *a: "abcd")
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    records = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, rec, *a: records.append(rec))
+    with rg._agy_model("default"):
+        assert rg.remember_unavailable("antigravity", error, "exit 3")
+    assert rg.remember_unavailable("antigravity", "", rg.AGY_FALLBACK_HELD)
+    invalid = 'error: invalid model selection (--model "gemini-4-neon-high" --effort "")\n'
+    complete = json.dumps({"status": "SUCCESS", "response": "Checked the changed lines and callers.\nVERDICT: CLEAN"})
+    calls = _fake_agy(monkeypatch, [("", invalid), complete])
+    args = SimpleNamespace(base="master", budget=30, reviewer="antigravity", respect_provider_cooldown=True)
+    assert rg.review_with_fallback(args, 1, "k", "antigravity") == rg.UNREVIEWED
+    assert not calls
+    args.respect_provider_cooldown = False
+    assert rg.review_with_fallback(args, 1, "k", "antigravity") == 0
+    assert len(calls) == 2 and "--model" not in calls[1]["cmd"]
+    assert records[0].model == "default" and records[0].verdict == "CLEAN"
+    assert rg.provider_cooldown("antigravity") is None
+    with rg._agy_model("default"):
+        assert rg.provider_cooldown("antigravity") is None
+
+
+def test_releasing_default_preserves_independent_model_limits(monkeypatch):
+    now = 1000
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    with rg._agy_model("default"):
+        assert rg.remember_unavailable("antigravity", "Quota reached. Resets in 7d.", "exit 3")
+    for pin in ("gemini-a", "gemini-b"):
+        with rg._agy_model(pin):
+            assert rg.remember_unavailable("antigravity", "", rg.AGY_FALLBACK_HELD)
+    now += 10
+    with rg._agy_model("gemini-b"):
+        assert rg.remember_unavailable("antigravity", "Quota reached. Resets in 1h.", "exit 3")
+    with rg._agy_model("default"):
+        rg.clear_provider_cooldown("antigravity", 900)
+    with rg._agy_model("gemini-a"):
+        assert rg.provider_cooldown("antigravity") == "invalid_model"
+    with rg._agy_model("default"):
+        rg.clear_provider_cooldown("antigravity", now)
+    with rg._agy_model("gemini-a"):
+        assert rg.provider_cooldown("antigravity") is None
+    with rg._agy_model("gemini-b"):
+        assert rg.provider_cooldown("antigravity") == "quota"
+
+
+def test_recovered_pin_can_run_while_default_quota_is_still_held(monkeypatch):
+    now = 1000
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    with rg._agy_model("DEFAULT"):
+        assert rg.remember_unavailable("antigravity", "Quota reached.", "exit 3")
+    with rg._agy_model("gemini-a"):
+        assert rg.remember_unavailable("antigravity", "", rg.AGY_FALLBACK_HELD)
+    now += 10
+    with rg._agy_model("default"):
+        assert rg.remember_unavailable("antigravity", "Quota reached. Resets in 2h.", "exit 3")
+    with rg._agy_model("gemini-a"):
+        rg.clear_provider_cooldown("antigravity", 900)
+        assert rg._provider_hold("antigravity")["retry_after"] == now + 7200
+        rg.clear_provider_cooldown("antigravity", now)
+        assert rg.provider_cooldown("antigravity") is None
+    with rg._agy_model("default"):
+        assert rg.provider_cooldown("antigravity") == "quota"
 
 
 def test_agy_low_budget_invalid_google_pin_does_not_cool_down(monkeypatch, tmp_path):

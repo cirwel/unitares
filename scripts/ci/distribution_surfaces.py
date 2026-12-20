@@ -70,6 +70,7 @@ PROBE_FIELDS: dict[str, tuple[str, ...]] = {
     "manifest-versions": ("repo", "files"),
     "repo-description": ("repos",),
     "http-ok": ("url",),
+    "page-contains": ("url", "needles"),
     "manual": ("last_verified", "max_age_days"),
     "covered": (),
     "github-workflow": ("repo", "workflow", "branch"),
@@ -128,6 +129,8 @@ class Net(Protocol):
 
     def http_status(self, url: str) -> int | None: ...
 
+    def http_text(self, url: str) -> str | None: ...
+
 
 class LiveNet:
     """``gh api`` for GitHub, urllib for everything else. None means not-run."""
@@ -184,6 +187,29 @@ class LiveNet:
                 return response.status
         except urllib.error.HTTPError as exc:
             return exc.code
+        except (urllib.error.URLError, TimeoutError, OSError):
+            return None
+
+    def http_text(self, url: str) -> str | None:
+        """Body of a 2xx response; None when the page could not be read."""
+        if shutil.which("curl"):
+            try:
+                proc = subprocess.run(
+                    ["curl", "-s", "-f", "-L", "--max-time", "20",
+                     "-A", "unitares-distribution-surfaces/1", url],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return None
+            return proc.stdout if proc.returncode == 0 else None
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "unitares-distribution-surfaces/1"}
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                return response.read().decode("utf-8", errors="replace")
         except (urllib.error.URLError, TimeoutError, OSError):
             return None
 
@@ -435,6 +461,37 @@ def probe_http_ok(sid: str, probe: dict, net: Net, _root: Path) -> list[Result]:
     return [_http_result(sid, probe["url"], net)]
 
 
+def probe_page_contains(
+    sid: str, probe: dict, net: Net, root: Path, today: dt.date | None = None
+) -> list[Result]:
+    """Read a public page: every `needle` must appear and no retired phrase in
+    `absent` may. Fields the page cannot show (a cached version, platform copy
+    behind a login) keep an optional `last_verified` / `max_age_days` deadline."""
+    url = probe["url"]
+    results: list[Result] = []
+    reached = _http_result(sid, url, net)
+    if reached.status == "DRIFT":
+        results.append(reached)
+    else:
+        text = net.http_text(url)
+        if text is None:
+            results.append(Result("SKIP", sid, f"could not read {url}"))
+        else:
+            folded = text.casefold()
+            missing = [n for n in probe["needles"] if n.casefold() not in folded]
+            retired = [n for n in probe.get("absent", []) if n.casefold() in folded]
+            if missing:
+                results.append(Result("DRIFT", sid, f"{url} no longer mentions {', '.join(repr(n) for n in missing)}"))
+            if retired:
+                results.append(Result("DRIFT", sid, f"{url} still shows retired wording {', '.join(repr(n) for n in retired)}"))
+            if not missing and not retired:
+                results.append(Result("OK", sid, f"{url} mentions every needle and no retired wording"))
+    if "last_verified" in probe and "max_age_days" in probe:
+        manual = {k: v for k, v in probe.items() if k != "url"}
+        results.extend(probe_manual(sid, manual, net, root, today=today))
+    return results
+
+
 def probe_manual(
     sid: str, probe: dict, net: Net, _root: Path, today: dt.date | None = None
 ) -> list[Result]:
@@ -494,6 +551,7 @@ PROBES = {
     "manifest-versions": probe_manifest_versions,
     "repo-description": probe_repo_description,
     "http-ok": probe_http_ok,
+    "page-contains": probe_page_contains,
     "manual": probe_manual,
     "github-workflow": probe_github_workflow,
 }
@@ -554,7 +612,13 @@ def offline_errors(registry: dict, root: Path = REPO_ROOT) -> list[str]:
             errors.append(f"{sid}: content_checked_by must be a list")
         if ptype == "covered" and not surface.get("covered_by"):
             errors.append(f"{sid}: probe 'covered' needs a covered_by list")
-        if ptype == "manual" and "last_verified" in probe:
+        if ptype == "page-contains" and (
+            not isinstance(probe.get("needles"), list) or not probe.get("needles")
+        ):
+            errors.append(f"{sid}: probe page-contains needs a non-empty needles list")
+        if ptype == "page-contains" and not isinstance(probe.get("absent", []), list):
+            errors.append(f"{sid}: probe page-contains absent must be a list")
+        if ptype in ("manual", "page-contains") and "last_verified" in probe:
             try:
                 dt.date.fromisoformat(probe["last_verified"])
             except ValueError:
@@ -652,7 +716,9 @@ def make_report(registry: dict, results: list[Result], errors: list[str], deploy
             continue
         observed = [r for r in results if r.surface == surface["id"]]
         states = {r.status for r in observed}
-        state = next((s for s in ("DRIFT", "SKIP", "PENDING", "OK") if s in states), "SKIP")
+        # A report-only surface (INFO, e.g. printed descriptions) was read; it
+        # is not unverified, so it must not read as UNKNOWN.
+        state = next((s for s in ("DRIFT", "SKIP", "PENDING", "OK", "INFO") if s in states), "SKIP")
         rows.append({
             "id": surface["id"], "title": surface["title"],
             "status": "UNKNOWN" if state == "SKIP" else state,

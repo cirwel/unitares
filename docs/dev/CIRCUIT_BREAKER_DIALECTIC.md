@@ -2,7 +2,7 @@
 
 Status: specialized recovery reference. Use for circuit-breaker and dialectic recovery semantics, not as the general architecture overview.
 
-**Last Updated:** 2026-08-16 (full re-verification against master; drift list in #1702)
+**Last Updated:** 2026-12-16 (re-verified against master `f4bb86ed5`: phases and resolution actions, the ten `dialectic` actions, `register=False` delegates, auto-recovery reviewer modes, recovery thresholds 0.40 and 0.65, flag defaults, reviewer timeout and storage tables all match the code; no change needed. Previous full re-verification 2026-08-16, drift list in #1702)
 
 This system uses a **circuit breaker** to pause agents on risk signals and configured compatibility backstops. One historical backstop is named `coherence`, but its default producer is directional ODE control feedback; crossing it is a policy event, not proof of poor health or fragmented work. Recovery is handled via a **dialectic protocol** that provides a safe path to resume.
 

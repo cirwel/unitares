@@ -213,6 +213,18 @@ veto by removing the label.
   did not author, somebody else is on your branch: keep your work on a local
   `backup/*` branch, build on the remote head, and ask who it is. Never
   force-push over it (see *Git Rules*).
+
+  Keep every contributor's provenance signature in the PR body. The gate
+  also excludes families identified by model markers or recognized agent
+  addresses in commits unique to the PR, including Git co-author trailers.
+  On a stack, keep the `merge after #N` declaration in the child PR after
+  its parent lands. The gate looks up the merged parent in the same repository
+  and verifies its published merge on the target. It excludes inherited
+  commits along the child's first-parent history when merging that shared
+  prefix into the current target would leave its tree unchanged. If the target reverted the parent or
+  the gate cannot verify the merge, those contributors stay in the author set.
+  The PR signature or classified branch prefix still identifies the opening
+  author's family.
 - <a id="adoption"></a>**A stuck queued PR may be adopted.** When a PR carrying
   `approved-to-merge` has been stuck for 12 hours (conflicting, a required check
   failing or unreviewed, or its approval stale) with no activity on the PR at
@@ -497,18 +509,10 @@ starting an automatic model review before its evidence has been recorded.
   excluded by default. `no-auto-review` holds automatic review of intentionally
   unfinished work. Outside contributors' PRs get a human first. A lock in the
   git common dir keeps the sweep and an author's review from running on the
-  same PR concurrently across heads/worktrees. Failed runs retry at most three
-  times per provider per diff; unresolved findings and exhausted retries are
-  reported as author follow-up in the sweep log, never silently treated as
-  clean.
-
-Quota, authentication, and startup failures put that provider on a one-hour
-cooldown shared across worktrees. One provider is attempted per invocation;
-there is no automatic paid cascade. Temporary provider disables may name a
-`retry_after` UTC expiry; organization access disables remain until restored.
-`--reviewer codex` or `--reviewer claude` explicitly retries after access is
-restored. Findings stop routing: another model cannot erase an inconvenient
-review. Separate output directories preserve each attempt.
+  same PR concurrently across heads/worktrees. The sweep stops after three
+  failed attempts per provider and diff. A [quota or access outage](#review-provider-availability)
+  with a saved cooldown leaves that budget intact. Unresolved findings and
+  exhausted retries need author follow-up. Each invocation tries one provider.
 
 Native Codex is an optional route for a caller who selects Codex and enables GitHub
 code review. On the reference deployment's UNITARES repo, native requests are owned by
@@ -701,7 +705,7 @@ also skips providers from the families that wrote the PR, judging agy by the
 model it is configured to run, so a PR is read by another family than the one
 that wrote it (operator direction 2026-10-23, restated by family 2026-10-30).
 A family is the lab behind the base model (`anthropic`, `openai`, `google`),
-never the host that ran it. The author's families come from the PR body's
+never the host that ran it. The gate identifies the opening author from the PR body's
 provenance signatures: each `Model:` line directly followed by its
 `UNITARES agent:` line, outside code fences and quotes. Every signature
 counts, so a PR another family followed up excludes both. Claude running in
@@ -709,16 +713,23 @@ agy is `anthropic`. An unclassified model (`unavailable`, a Hermes or local
 open model) names no family. Only when no signature names one does the sweep
 fall back to the branch prefix, and only `codex/`, `claude/` and `gemini/`
 name a family: agy and Hermes run several, so `agy/`, `antigravity/` and
-`hermes/` name none. A list of all three providers, for example
+`hermes/` name none. The sweep also excludes families identified by model
+markers and recognized author or co-author addresses in commits unique to
+the PR, accounting for verified squash-merged stack parents as described
+above. Those exclusions apply even on an unsigned PR. When commit history
+is unreadable, ordinary reviews use the PR signatures or branch fallback.
+The sweep skips sensitive PRs while commit history is unreadable. The gate
+also needs a known opening author to count independent reviews or accept a waiver.
+
+A list of all three providers, for example
 `--reviewer claude --reviewer codex --reviewer antigravity` with agy on
 Gemini, sends an OpenAI PR to Claude and then agy, a Google PR to Claude and
 then Codex, and an Anthropic PR to Codex and then agy. A PR with no known
 author family is reviewed in the configured order. When only the author's
 family is configured, the sweep starts nothing and says so. A
-local Codex CLI cooldown does not prevent its separately enabled native route
-(though if a selected Codex native request has expired or is unavailable while
-the local CLI is cooling down, that PR can consume subsequent sweep ticks
-without moving to the next configured provider). `UNITARES_REVIEWER` supplies a
+local Codex CLI cooldown leaves its separately enabled native route available.
+If a native request has expired or the route is unavailable, the sweep can
+choose the next eligible provider while the CLI cools down. `UNITARES_REVIEWER` supplies a
 single choice when no flags are given; with neither, the sweep reports the
 missing configuration and starts nothing. Candidate lists printed by the runner
 are alphabetical for display (`PROVIDER_ORDER`), and `default_reviewer` returns
@@ -729,11 +740,37 @@ only the environment choice or `None`.
 `scripts/dev/review_providers.json` is the one repo-wide switch for reviewers
 that are down. A provider listed under `disabled` is skipped by
 local attempts, configured sweep choices, and (for Codex) native
-review, in every checkout, so an outage no longer costs each session a failed
-attempt per hour of cooldown. Agents without local tooling read the same file
+review, in every checkout. Agents without local tooling read the same file
 before posting `@codex review`. Explicit `--reviewer` does not retry a disabled
 provider. Restore access before removing durable entries; temporary quota
 entries expire at their recorded `retry_after` UTC time.
+
+Checkouts on the same host share the user's CLI cooldowns under
+`$XDG_STATE_HOME/unitares/review-gate` (default `~/.local/state/unitares/review-gate`).
+Quota errors use the provider's reset time when recognized and within a week.
+For Claude this includes Unix timestamps, daily clock times and dated weekly
+resets. A clock without a time zone uses the review host's local time.
+Unknown reset times, startup failures and retired models pause for an hour.
+Sign-in and subscription failures pause for six hours. Antigravity model
+limits apply to that model, while lost access pauses all its models. The
+next eligible sweep can retry the unchanged diff after the pause. Once access
+returns, an explicit `--reviewer PROVIDER` can retry earlier, including the
+default Gemini fallback for a rejected Google model. A successful review
+clears the applicable cooldown. Pins waiting for that fallback resume when
+it recovers, while other models retain their own quota limits.
+
+The public record stays `FAILED` during an outage. Continuing quota or access
+failures renew the pause without repeating the same notice on a diff for that
+provider and model. The optional
+`failure=provider` marker affects only the retry count. The sweep also
+recognizes older failures with the original CLI error format or the redacted
+provider-unavailable message. Startup errors, retired models and malformed
+reviews still count toward the three-attempt limit. Incomplete findings remain
+open and require a full review. The PR includes finding text from an
+interrupted answer with a declared count, or explicit finding titles when
+the answer lacks a verdict. If a finding line resembles a provider diagnostic,
+the comment flags the omission. Check the review host's private `.review-cache`
+for the original answer and raw diagnostics.
 
 <a id="second-family-review"></a>
 **Second-family review for security-sensitive paths.** A diff that touches a
@@ -760,13 +797,14 @@ the changed paths cannot be read, it requires the second family.
 path (a help string, a renamed symbol), the operator can run
 `review.sh waive --reason "<why>" --operator-approved`. It is bounded:
 
-- **One independent review stays.** A family that is *not* one of the PR's
-  author families (read from its provenance signatures, or its branch prefix)
-  must already have passed this exact diff. A self-review does not count, and
-  a PR whose authorship cannot be read cannot be waived at all.
-- **It is tied to the diff and the authorship.** Any push that changes the
-  diff voids it, and so does an edit to the PR body that changes the author
-  families recorded in the waiver.
+- **One independent review stays.** At least one family outside the PR's
+  opening and contributing author families must have passed this exact diff.
+  The gate must identify the opening author from the signed PR body or branch
+  prefix and read attribution from commits unique to the PR.
+- **It is tied to the diff and the authorship.** A waiver expires when the diff
+  or the recorded set of author families changes. Editing the PR signature,
+  amending commit attribution, or advancing the target branch can change that
+  set even when the diff stays the same.
 - **Size.** The gate counts the changed lines on the sensitive paths from git
   and refuses past 20 (`waiver.max_changed_lines` in the policy file, read from
   the base ref). For a larger change the operator can raise the cap for that
@@ -1040,11 +1078,40 @@ once after validation (unless an external removal or veto occurred).
 This convention exists because a lot of work happens concurrently. Two
 guards keep concurrent sessions from clobbering each other:
 
-- **Single-writer surfaces** (migrations, identity/onboarding, `plan.md`, hot
-  RFC docs, large test consolidations): before touching one, check for an
-  in-flight PR and branch from its head instead of starting a parallel
-  attempt. The authoritative list lives under *"Before Starting Work on a
-  Single-Writer Surface"* in the `AGENTS.md` / `CLAUDE.md` shared contract.
+- <a id="single-writer-surfaces"></a>**Single-writer surfaces:** before
+  touching one, check for an in-flight PR (`gh pr list -R CIRWEL/unitares
+  --search "in:title,body <surface-keyword>" --state open`, and
+  `CIRWEL/unitares-governance-plugin` when cross-repo), claim it with
+  `git surface claim`, and branch from or comment on any open PR instead of
+  starting a parallel attempt. This is the authoritative list:
+  - **Migrations:** `db/postgres/migrations/`
+    (`tests/test_migration_registry_versions.py`).
+  - **Identity / onboarding**, coupled across `unitares` and
+    `unitares-governance-plugin`: docs (`docs/ontology/identity.md`,
+    `commands/governance-start.md`, `skills/governance-lifecycle/SKILL.md`,
+    and the shared contract's *Strict Identity, Simple Contract* section) and
+    code (`src/mcp_handlers/identity/`,
+    `src/mcp_handlers/middleware/identity_step.py`,
+    `src/mcp_handlers/support/agent_auth.py`,
+    `src/mcp_handlers/schemas/identity.py`).
+  - **`docs/ontology/plan.md`:** a historical ledger locator
+    (`plan-2026-06-14.md`); do not append rows. Use `docs/ROADMAP.md` and
+    issues.
+  - **Hot RFCs:** `docs/proposals/active/plexus-scope.md`,
+    `docs/proposals/active/surface-lease-plane-v0.md`,
+    `docs/proposals/active/surface-lease-plane-phase-a-plan.md`,
+    `docs/proposals/active/beam-footprint-roadmap-v0.md`,
+    `docs/ontology/beam-coordination-kernel.md`.
+  - **Large test consolidations:** open a draft PR or issue before deleting
+    more than ~200 lines of tests.
+  - **Product prose:** `README.md`, `docs/PRODUCT_DEFINITION.md`,
+    `docs/ROADMAP.md` (`check_doc_drift.py` and `check_doc_health.py` pin
+    phrasing; do not open competing rewrites from shared audits).
+  - **Plugin skill mirror** (`unitares-governance-plugin/skills/`): never
+    hand-sync. `.github/workflows/plugin-skill-sync.yml` and
+    `scripts/dev/open-plugin-skill-sync-pr.sh` own `auto/plugin-skill-sync`
+    (`SKILLS_MANIFEST.sha256`); if a manual sync is unavoidable, title it
+    `chore(skills): sync mirror …` so automation yields.
 - **Correcting an architecture fact in prose**: the same PR greps
   reader-facing docs (README, `docs/` outside `proposals/`, `skills/`,
   `AGENTS.md`/`CLAUDE.md`) for the old claim and updates every copy, and adds

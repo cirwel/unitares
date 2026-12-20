@@ -68,6 +68,7 @@ from .validation_helpers import (
     _degenerate_write_response,
     _write_bound_refusal,
     _oversized_tags,
+    _invalid_operator_decision_tag,
     _oversized_metadata,  # noqa: F401
     _invalid_enum_response,
     _coerce_pagination_int,
@@ -495,6 +496,18 @@ def _parse_single_store_request(
     oversized_tags = _oversized_tags(arguments.get("tags"), "Nothing was stored.")
     if oversized_tags:
         raise _StoreResponseError(_write_bound_refusal(*oversized_tags))
+
+    raw_details = arguments.get("details") or arguments.get("content") or ""
+    stored_details = (
+        raw_details[:MAX_DETAILS_LEN]
+        if isinstance(raw_details, str)
+        else raw_details
+    )
+    invalid_operator_tag = _invalid_operator_decision_tag(
+        arguments.get("tags"), stored_details, summary, "Nothing was stored."
+    )
+    if invalid_operator_tag:
+        raise _StoreResponseError(_write_bound_refusal(*invalid_operator_tag))
 
     return _KnowledgeStoreRequest(
         arguments=arguments,
@@ -1621,6 +1634,13 @@ async def handle_knowledge_note(
     oversized_tags = _oversized_tags(arguments.get("tags"), "Nothing was stored.")
     if oversized_tags:
         return [_write_bound_refusal(*oversized_tags)]
+
+    _, note_details = _split_note_text(_truncate_note_text(str(note_text)))
+    invalid_operator_tag = _invalid_operator_decision_tag(
+        arguments.get("tags"), note_details, note_text, "Nothing was stored."
+    )
+    if invalid_operator_tag:
+        return [_write_bound_refusal(*invalid_operator_tag)]
 
     request = _KnowledgeNoteRequest(
         arguments=arguments,
