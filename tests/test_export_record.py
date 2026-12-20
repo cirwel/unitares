@@ -2096,19 +2096,6 @@ def test_no_content_force_export_replaces_a_previous_content_bundle(tmp_path):
     assert er.verify_bundle(out).errors == []
 
 
-def _edit_otlp(out, rel, edit):
-    """Apply edit to every span or log record in one OTLP file, then reseal MANIFEST.json."""
-    path = out / rel
-    bodies = [json.loads(line) for line in path.read_text().splitlines()]
-    for body in bodies:
-        for resource in body.get("resourceSpans", []) + body.get("resourceLogs", []):
-            for scope in resource.get("scopeSpans", []) + resource.get("scopeLogs", []):
-                for item in scope.get("spans", []) + scope.get("logRecords", []):
-                    edit(item)
-    path.write_bytes(b"".join(er.jcs(body) + b"\n" for body in bodies))
-    reseal_manifest(out)
-
-
 @pytest.mark.parametrize(
     "rel, edit, message",
     [
