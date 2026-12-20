@@ -878,10 +878,11 @@ choice to `agy`), including Claude models served by `agy` (such as
 Anthropic-family reviews). Antigravity quota and `invalid_model` cooldowns and
 per-diff retry counts are tracked per `agy` model rather than locking out all
 `agy` models when one hits its quota or is retired. If `agy` rejects a pinned
-Google-family model (such as `gemini-4-neon-high`) as unrecognized, `review_gate.py`
-retries once without `--model` (`default`, recorded as `model=default` so family
-provenance stays Google) instead of failing hard; non-Google `agy` models never
-fall back to `default` and instead cool down per model (`invalid_model`). Because
+model as unrecognized, only a model eligible for Google review credit
+(such as `gemini-4-neon-high`) gets one retry without `--model`. The gate
+records that Google review as `model=default`. Rejected supplemental models
+(including Gemma and Ollama entries) and non-Google models go on a
+per-model `invalid_model` cooldown with no fallback to `default`. Because
 cooldowns are per model, a missing family whose own provider is out can still be
 supplied through `agy` when configured in `AGY_FAMILY_MODELS` (`claude-opus-5-5-high`
 for Anthropic, `AGY_DEFAULT_MODEL` for Google; `gpt-oss-120b-medium` was removed
