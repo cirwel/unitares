@@ -362,12 +362,14 @@ def _evaluate_evidence_check(
         )
     if not qualifying:
         best = max(items, key=lambda item: _RANK[item.grade])
-        return CheckResult(
-            check,
-            CITED_ONLY,
-            f"evidence grades {best.grade} ({best.weight:.2f}); this check needs {check.min_grade}",
-            items,
-        )
+        if _RANK[best.grade] >= _RANK[check.min_grade]:
+            why = (
+                f"evidence {best.record_id} is a finding naming no tool kind; this check "
+                f"needs a {'/'.join(check.tool_kinds)} observation"
+            )
+        else:
+            why = f"evidence grades {best.grade} ({best.weight:.2f}); this check needs {check.min_grade}"
+        return CheckResult(check, CITED_ONLY, why, items)
     best = qualifying[-1]
     change = _latest_change(check, records, cutoff)
     if change and change[0] > best.order:
@@ -384,6 +386,23 @@ def _evaluate_evidence_check(
 # _reviewer_verdict_pending_in_session_data in
 # src/mcp_handlers/dialectic/actionability.py, which imports the MCP server and
 # so cannot be loaded by an offline evaluator. Keep them in step.
+def _verdict(agrees: Any) -> bool | None:
+    """A synthesis verdict as the server reads it: a bool, "true"/"1"/"yes"
+    or "false"/"0"/"no", or 0/1; anything else is no verdict."""
+    if isinstance(agrees, bool):
+        return agrees
+    if isinstance(agrees, str):
+        token = agrees.strip().lower()
+        if token in {"true", "1", "yes"}:
+            return True
+        if token in {"false", "0", "no"}:
+            return False
+        return None
+    if isinstance(agrees, (int, float)) and agrees in (0, 1):
+        return bool(agrees)
+    return None
+
+
 def _objection_stands(session: Mapping[str, Any]) -> bool:
     paused = session.get("paused_agent_id")
     reviewer = session.get("reviewer_agent_id")
@@ -393,7 +412,10 @@ def _objection_stands(session: Mapping[str, Any]) -> bool:
             continue
         if not self_review and message.get("agent_id") == paused:
             continue
-        return message.get("agrees") is False
+        verdict = _verdict(message.get("agrees"))
+        if verdict is None:
+            continue
+        return verdict is False
     return False
 
 
@@ -490,7 +512,7 @@ def _evaluate_review_check(
         ((_message_at(message, view), positions[id(session)], index), view)
         for session, view in zip(sessions, views)
         for index, message in enumerate(view["transcript"])
-        if message.get("phase") == "synthesis" and message.get("agrees") is True
+        if message.get("phase") == "synthesis" and _verdict(message.get("agrees")) is True
         and message.get("agent_id") != view.get("paused_agent_id")
     ]
     if not agreements:

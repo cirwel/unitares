@@ -426,7 +426,21 @@ def test_a_finding_without_a_tool_kind_is_only_a_citation_for_a_kinded_check(fix
             "evidence": {"tool": "reconcile", "exit_code": 0},
         },
     )
-    assert _status(evaluate_run(checks, run), "C3") == CITED_ONLY
+    result = evaluate_run(checks, run)
+    assert _status(result, "C3") == CITED_ONLY
+    why = next(c["why"] for c in result["claims"][0]["checks"] if c["check"] == "C3")
+    assert "naming no tool kind" in why
+
+
+@pytest.mark.parametrize("objection", ["false", 0, "no"])
+def test_an_objection_in_another_spelling_still_stands(fixture: dict, objection) -> None:
+    """The server reads "false", 0 and "no" as an objection; so does the evaluator."""
+    checks, run = _clean_run(fixture)
+    review = next(r for r in run["records"] if r["type"] == "review")
+    review["transcript"].append(
+        {"phase": "synthesis", "agent_id": "agent-reviewer", "at": "2026-12-17T10:50:00Z", "agrees": objection}
+    )
+    assert _status(evaluate_run(checks, run), "C4") == OBJECTION_STANDS
 
 
 def test_self_review_objection_keeps_its_conditions(fixture: dict) -> None:
