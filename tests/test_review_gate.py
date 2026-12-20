@@ -7139,7 +7139,7 @@ def test_agy_model_cli_flag_overrides_env_and_records_anthropic_family(repo, mon
     monkeypatch.setattr(rg, "require_open", lambda pr: None)
     seen_models, records = [], []
 
-    def fake_run(reviewer, prompt, out_dir, budget, materials=None):
+    def fake_run(reviewer, prompt, out_dir, budget, materials=None, *, retry_agy_default=False):
         seen_models.append((rg.agy_model_name(), rg.provider_family("antigravity")))
         return "Examined all changed lines and verified callers.\nVERDICT: CLEAN", "exit 0"
 
@@ -7780,6 +7780,78 @@ def test_agy_fallback_quota_cools_down_default_and_skips_further_default_fallbac
     assert pin["reason"] == "invalid_model"
     with rg._agy_model("default"):
         assert pin["retry_after"] == rg._provider_hold("antigravity")["retry_after"]
+        rg.clear_provider_cooldown("antigravity")
+    assert rg.provider_cooldown("antigravity") is None
+
+
+@pytest.mark.parametrize("error", ["Individual quota reached. Resets in 5d.", "Authentication required."])
+def test_explicit_agy_retry_can_recover_default_after_pin_rejection(tmp_path, monkeypatch, error):
+    monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "diff_text", lambda *a: "diff --git a/x b/x\n+x\n")
+    monkeypatch.setattr(rg, "git", lambda *a: "abcd")
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    records = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, rec, *a: records.append(rec))
+    with rg._agy_model("default"):
+        assert rg.remember_unavailable("antigravity", error, "exit 3")
+    assert rg.remember_unavailable("antigravity", "", rg.AGY_FALLBACK_HELD)
+    invalid = 'error: invalid model selection (--model "gemini-4-neon-high" --effort "")\n'
+    complete = json.dumps({"status": "SUCCESS", "response": "Checked the changed lines and callers.\nVERDICT: CLEAN"})
+    calls = _fake_agy(monkeypatch, [("", invalid), complete])
+    args = SimpleNamespace(base="master", budget=30, reviewer="antigravity", respect_provider_cooldown=True)
+    assert rg.review_with_fallback(args, 1, "k", "antigravity") == rg.UNREVIEWED
+    assert not calls
+    args.respect_provider_cooldown = False
+    assert rg.review_with_fallback(args, 1, "k", "antigravity") == 0
+    assert len(calls) == 2 and "--model" not in calls[1]["cmd"]
+    assert records[0].model == "default" and records[0].verdict == "CLEAN"
+    assert rg.provider_cooldown("antigravity") is None
+    with rg._agy_model("default"):
+        assert rg.provider_cooldown("antigravity") is None
+
+
+def test_releasing_default_preserves_independent_model_limits(monkeypatch):
+    now = 1000
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    with rg._agy_model("default"):
+        assert rg.remember_unavailable("antigravity", "Quota reached. Resets in 7d.", "exit 3")
+    for pin in ("gemini-a", "gemini-b"):
+        with rg._agy_model(pin):
+            assert rg.remember_unavailable("antigravity", "", rg.AGY_FALLBACK_HELD)
+    now += 10
+    with rg._agy_model("gemini-b"):
+        assert rg.remember_unavailable("antigravity", "Quota reached. Resets in 1h.", "exit 3")
+    with rg._agy_model("default"):
+        rg.clear_provider_cooldown("antigravity", 900)
+    with rg._agy_model("gemini-a"):
+        assert rg.provider_cooldown("antigravity") == "invalid_model"
+    with rg._agy_model("default"):
+        rg.clear_provider_cooldown("antigravity", now)
+    with rg._agy_model("gemini-a"):
+        assert rg.provider_cooldown("antigravity") is None
+    with rg._agy_model("gemini-b"):
+        assert rg.provider_cooldown("antigravity") == "quota"
+
+
+def test_recovered_pin_can_run_while_default_quota_is_still_held(monkeypatch):
+    now = 1000
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    with rg._agy_model("DEFAULT"):
+        assert rg.remember_unavailable("antigravity", "Quota reached.", "exit 3")
+    with rg._agy_model("gemini-a"):
+        assert rg.remember_unavailable("antigravity", "", rg.AGY_FALLBACK_HELD)
+    now += 10
+    with rg._agy_model("default"):
+        assert rg.remember_unavailable("antigravity", "Quota reached. Resets in 2h.", "exit 3")
+    with rg._agy_model("gemini-a"):
+        rg.clear_provider_cooldown("antigravity", 900)
+        assert rg._provider_hold("antigravity")["retry_after"] == now + 7200
+        rg.clear_provider_cooldown("antigravity", now)
+        assert rg.provider_cooldown("antigravity") is None
+    with rg._agy_model("default"):
+        assert rg.provider_cooldown("antigravity") == "quota"
 
 
 def test_agy_low_budget_invalid_google_pin_does_not_cool_down(monkeypatch, tmp_path):

@@ -754,8 +754,10 @@ Unknown reset times, startup failures and retired models pause for an hour.
 Sign-in and subscription failures pause for six hours. Antigravity model
 limits apply to that model, while lost access pauses all its models. The
 next eligible sweep can retry the unchanged diff after the pause. Once access
-returns, an explicit `--reviewer PROVIDER` can retry earlier. A successful
-review clears that provider's applicable cooldown.
+returns, an explicit `--reviewer PROVIDER` can retry earlier, including the
+default Gemini fallback for a rejected Google model. A successful review
+clears the applicable cooldown. Pins waiting for that fallback resume when
+it recovers, while other models retain their own quota limits.
 
 The public record stays `FAILED` during an outage. Continuing quota or access
 failures renew the pause without repeating the same notice on a diff for that
