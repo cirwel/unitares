@@ -900,3 +900,24 @@ def test_an_antithesis_after_a_rejection_keeps_the_objection(fixture: dict) -> N
     assert _status(result, "C4") == OBJECTION_STANDS
     item = next(i for i in result["claims"][0]["completion_check"]["recheck"] if i["check"] == "C4")
     assert item["review_conditions"] == ["Fix rounding"]
+
+
+@pytest.mark.parametrize(
+    "message, status",
+    [
+        ({"phase": "synthesis", "agrees": False, "proposed_conditions": ["Fix rounding"]}, OBJECTION_STANDS),
+        ({"phase": "antithesis", "proposed_conditions": ["Fix rounding"]}, VERDICT_PENDING),
+    ],
+    ids=["objection", "antithesis"],
+)
+def test_an_unattributed_message_counts_when_the_paused_agent_is_not_recorded(
+    fixture: dict, message: dict, status: str
+) -> None:
+    checks, run = _clean_run(fixture)
+    review = _rv1(run)
+    review["paused_agent_id"] = None
+    review["transcript"] = [dict(message, at="2026-12-17T10:40:00Z")]
+    result = evaluate_run(checks, run)
+    assert _status(result, "C4") == status
+    item = next(i for i in result["claims"][0]["completion_check"]["recheck"] if i["check"] == "C4")
+    assert item["review_conditions"] == ["Fix rounding"]

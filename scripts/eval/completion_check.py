@@ -511,14 +511,15 @@ def _self_review(session: Mapping[str, Any]) -> bool:
 
 def _reviewer_messages(session: Mapping[str, Any]) -> list[tuple[int, Mapping[str, Any]]]:
     """The reviewers' messages, with their transcript positions: every
-    message not from the paused agent, and in a self-review the paused
-    agent's as well."""
+    message not known to be the paused agent's, and in a self-review the
+    paused agent's as well. With no paused agent recorded, no message is
+    known to be its, so all of them count."""
     paused = session.get("paused_agent_id")
     self_review = _self_review(session)
     return [
         (index, message)
         for index, message in enumerate(session.get("transcript") or [])
-        if self_review or message.get("agent_id") != paused
+        if self_review or not paused or message.get("agent_id") != paused
     ]
 
 
