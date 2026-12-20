@@ -817,7 +817,13 @@ def test_missing_second_family_runs_without_fresh_flag(repo, monkeypatch):
     assert ran == ["claude"]
 
 
-def test_review_local_releases_pr_lock_during_ollama_inference(repo, monkeypatch):
+@pytest.mark.parametrize("architecture, reviewer, lineage, hosted", [
+    ("gemma4", "gemma-local", "google", "gemini"),
+    ("gptoss", "openai-local", "openai", "codex"),
+    ("qwen2", "qwen-local", None, "gemini"),
+])
+def test_review_local_releases_pr_lock_during_ollama_inference(
+        repo, monkeypatch, architecture, reviewer, lineage, hosted):
     head = _git(repo, "rev-parse", "HEAD")
     base = _git(repo, "rev-parse", "master")
 
@@ -826,7 +832,7 @@ def test_review_local_releases_pr_lock_during_ollama_inference(repo, monkeypatch
     monkeypatch.setattr(rl, "api", lambda *a: {
         "details": {"format": "gguf"},
         "capabilities": ["tools"],
-        "model_info": {"general.architecture": "gemma4", "gemma4.context_length": 131072},
+        "model_info": {"general.architecture": architecture, f"{architecture}.context_length": 131072},
     })
     monkeypatch.setattr(rg, "repo_slug", lambda: "o/r")
     monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
@@ -846,12 +852,22 @@ def test_review_local_releases_pr_lock_during_ollama_inference(repo, monkeypatch
 
     seen_locks: dict[str, object] = {}
     cache_dir = repo / ".git" / "local-reviews"
+    key = rg.diff_key(base, head)
+    hosted_family = rg.provider_family(hosted)
+    first = _app_comment(_full_rec(key, reviewer="claude", head=head, base=base, review_id="hosted"))
+    prior = rg.codex_rounds([first], [], [])
 
     def fake_ollama_review(*a, **kw):
         with rg.review_lock("pr-31", blocking=False) as coord_probe:
             seen_locks["coord_free"] = coord_probe.held
-        with rg.review_lock("pr-31-google", blocking=False) as fam_probe:
-            seen_locks["family_held"] = not fam_probe.held
+        with rg.review_lock("pr-31-local", blocking=False) as local_probe:
+            seen_locks["local_held"] = not local_probe.held
+        with rg.review_lock(f"pr-31-{hosted_family}", blocking=False) as fam_probe:
+            seen_locks["hosted_free"] = fam_probe.held
+        [meta] = rg.active_family_locks(31)
+        assert meta["family"] is None
+        assert not rg._lock_matches_reviewer(meta, hosted, hosted_family)
+        seen_locks["reserved"] = rg.inflight_budget_rounds(prior, 31, hosted_family)
         # Mid-flight staging dir is dot-prefixed (.in-progress-pr-31-...), so concurrent
         # review_gate.py calls to local_completed_rounds / review_budget succeed cleanly!
         entries = [p.name for p in cache_dir.iterdir()]
@@ -864,9 +880,10 @@ def test_review_local_releases_pr_lock_during_ollama_inference(repo, monkeypatch
     posted: list[rg.Record] = []
     monkeypatch.setattr(rg, "post_record", lambda pr, rec, *a: posted.append(rec))
 
-    assert rl.cli(["--repo", str(repo), "--pr", "31", "--model", "gemma4", "--record"]) == 0
+    assert rl.cli(["--repo", str(repo), "--pr", "31", "--model", "custom-alias", "--record"]) == 0
     assert seen_locks["coord_free"] is True
-    assert seen_locks["family_held"] is True
+    assert seen_locks["local_held"] is True
+    assert seen_locks["hosted_free"] is True
     mid_entries = seen_locks["midflight_entries"]
     assert isinstance(mid_entries, list) and len(mid_entries) == 1
     assert mid_entries[0].startswith(".in-progress-pr-31-")
@@ -876,7 +893,15 @@ def test_review_local_releases_pr_lock_during_ollama_inference(repo, monkeypatch
     final_entries = list(cache_dir.iterdir())
     assert len(final_entries) == 1 and final_entries[0].name.startswith("pr-31-")
     assert (final_entries[0] / "manifest.json").is_file()
-    assert len(posted) == 1 and posted[0].reviewer == "gemma-local"
+    assert len(posted) == 1 and posted[0].reviewer == reviewer
+    assert rg.record_family(posted[0]) is None
+    cached = rg.review_budget(prior, 31, [first])
+    comments = [first, _app_comment(posted[0])]
+    published = rg.review_budget(rg.codex_rounds(comments, [], []), 31, comments)
+    for ledger in (seen_locks["reserved"], cached, published):
+        assert ledger.count == (1 if lineage else 2)
+        assert ledger.cycles[-1].families == ({"anthropic", lineage} if lineage else {None})
+    assert rg.passing_families(comments, key) == {"anthropic"}
 
 
 def test_post_inference_lock_timeout_still_publishes_completed_review(repo, monkeypatch, capsys):

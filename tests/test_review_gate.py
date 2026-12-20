@@ -5195,6 +5195,7 @@ def test_agy_named_records_and_two_family_names():
     ("ollama:gemma4:latest", "google"), ("Gemma4", "google"),
     ("OLLAMA:openai/gpt-oss:20b", "openai"), ("gpt-oss-20b", "openai"),
     ("local-gpt_oss", "openai"), ("ollama:gemini", "google"),
+    ("ollama:gptoss", "openai"),
 ])
 def test_local_full_reviews_are_supplemental(reviewer, lineage):
     # Authorship still excludes the lab. A hosted reviewer from that lab
@@ -6627,6 +6628,20 @@ def test_changed_work_or_unknown_family_cannot_share_a_cycle(change):
         between = [_comment(full_record('other', 'CLEAN', 0, False, 'codex', head='c' * 40))]
     rounds = rg.codex_rounds([_comment(a), *between, _app_comment(b)], [], [])
     assert rounds.count == (3 if between else 2)
+
+
+@pytest.mark.parametrize("reviewer, model", [
+    ("gemma-local", "custom-alias"),
+    ("antigravity", "gemma4"),
+    ("ollama:gemma4:latest", ""),
+])
+def test_supplemental_lineage_shares_budget_only(reviewer, model):
+    comments = [_comment(full_record("k", "CLEAN", 0, False, who, model=name))
+                for who, name in [("codex", ""), (reviewer, model)]]
+    rounds = rg.codex_rounds(comments, [], [])
+    assert rounds.count == 1
+    assert rounds.cycles[0].families == {"openai", "google"}
+    assert rg.passing_families(comments, "k") == {"openai"}
 
 
 def test_native_and_local_second_family_share_a_review_cycle():

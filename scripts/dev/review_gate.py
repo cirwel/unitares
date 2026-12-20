@@ -1345,7 +1345,7 @@ def codex_rounds(comments: list[dict], reviews: list[dict], inline: list[dict],
         identity = f"{rec.reviewer}:{rec.head}:{rec.base}:{rec.review_id or rec.key}"
         findings = findings_from_review_text(c.get("body", ""), rec.verdict, rec.findings or 0)
         runs.setdefault(identity, (timestamp(c.get("created_at", "")), rec.head, findings,
-                                   rec.original_key or rec.key, record_family(rec)))
+                                   rec.original_key or rec.key, _review_lineage(rec.reviewer, rec.model)))
     unknown_history |= bool(completed_without_evidence - runs.keys())
     answered_at = 0.0
     for c in comments:
@@ -1526,6 +1526,11 @@ def inflight_budget_rounds(rounds: CodexRounds, pr: int,
         )
         if exclude_family is not None and fam == exclude_family:
             continue
+        # A supplemental run reserves budget even when its hosted sibling
+        # is checking its own slot. Older locks used one family for both.
+        if "budget_family" in meta:
+            lineage = meta["budget_family"]
+            fam = lineage if lineage in _FAMILY_TOKENS else None
         m_head = str(meta.get("head") or "")
         m_key = str(meta.get("key") or "")
         if not m_head:
@@ -2160,11 +2165,17 @@ def changed_paths(base: str, head: str) -> list[str] | None:
 
 
 _FAMILY_TOKENS = {
-    "openai": {"codex", "openai", "gpt", "chatgpt"},
+    "openai": {"codex", "openai", "gpt", "gptoss", "chatgpt"},
     "anthropic": {"claude", "anthropic", "opus", "sonnet", "haiku"},
     # gemma: Google's open model, what a free local verifier runs.
     "google": {"antigravity", "agy", "gemini", "gemma", "google"},
 }
+
+
+def _review_lineage(reviewer: str, model: str) -> str | None:
+    """Model family for cycle spending, including supplemental reviews."""
+    tokens = set(re.split(r"[^a-z]+", (reviewer or "").lower()))
+    return model_family(model) if tokens & {"antigravity", "agy"} else reviewer_family(reviewer)
 
 
 def _review_credit(reviewer: str, model: str) -> str | None:
@@ -2181,7 +2192,7 @@ def _review_credit(reviewer: str, model: str) -> str | None:
     manual = tokens if agy else tokens | model_tokens
     if "gptoss" in manual or {"gpt", "oss"} <= manual:
         return None
-    return model_family(model) if agy else reviewer_family(reviewer)
+    return _review_lineage(reviewer, model)
 
 
 def record_family(rec: Record) -> str | None:
@@ -4504,6 +4515,7 @@ def cmd_review(args) -> int:
                         return UNREVIEWED
                 else:
                     family = _provider_credit(reviewer)
+                    budget_family = provider_family(reviewer)
                     lock_name = family or reviewer
                     candidate_exec = _open_review_lock(f"pr-{pr}-{lock_name}")
                     candidate_exec.__enter__()
@@ -4739,10 +4751,10 @@ def cmd_review(args) -> int:
                                     and not waiver_reason_for(comments, key, changed, sensitive, families, args.base, head,
                                                               authors)
                                 )
-                                joining_cycle = rounds.can_join(head, key, family) or missing_required_family
+                                joining_cycle = rounds.can_join(head, key, budget_family) or missing_required_family
                                 if grant_id:
                                     if not cycle_grant(comments, grant_id, head, key, rounds,
-                                                       family, time.time()):
+                                                       budget_family, time.time()):
                                         print("[review] UNREVIEWED: cycle grant is missing, expired, consumed, untrusted, or for different work")
                                         return UNREVIEWED
                                     args.cycle_grant_url = f"https://github.com/{repo}/pull/{pr}#issuecomment-{grant_id}"
@@ -4784,6 +4796,7 @@ def cmd_review(args) -> int:
                                     candidate_exec.write_meta({
                                         "run_id": run_id,
                                         "head": head, "key": key, "family": family,
+                                        "budget_family": budget_family,
                                         "reviewer": reviewer, "scope": scope_kind,
                                         "started_at": time.time(), "pid": os.getpid(),
                                     })
