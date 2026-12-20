@@ -409,22 +409,31 @@ class GovernanceClient:
         self._advertised_tools = names
 
     async def disconnect(self) -> None:
-        """Close MCP transport.
+        """Close MCP transport, in this task, and leave this task usable.
 
-        Cleanup is shielded from cancellation: when the caller's outer cycle
-        timeout cancels connect() mid-handshake, the unwind of the anyio task
-        group inside streamable_http_client MUST still complete in THIS task —
-        otherwise its post_writer leaks and later crashes at GC with "exit
-        cancel scope in a different task" (the sentinel crash, KG
-        2026-04-19T00:51:46). A bare ``except Exception`` does not catch the
-        CancelledError that would otherwise interrupt an unshielded __aexit__
-        await partway through, so each unwind step runs inside a shielded
-        scope and the CancelledError is left to propagate afterwards.
+        connect() entered the transport's and the session's anyio task groups
+        in this task, so their cancel scopes must exit here and in reverse
+        order. Each ``__aexit__`` therefore runs directly, with no scope of its
+        own around it: a ``CancelScope(shield=True)`` wrapper put a newer scope
+        on top of the one being exited, anyio left that exit's cancellation
+        pending on this task, and the next client in the task died with
+        ``CancelledError`` on its first await (every second cycle of
+        ``run_forever``; 2026-12-20). The wrapper never stopped a caller's
+        timeout either, since anyio shields do not block ``Task.cancel()``.
+
+        Every step still runs when the caller cancels mid-cleanup: a
+        cancellation is held until the stack is unwound and then re-raised.
+        A step that is skipped leaves the transport's task group to be
+        unwound at GC on another task: "exit cancel scope in a different
+        task" (the sentinel crash, KG 2026-04-19T00:51:46). anyio's
+        ``TaskGroup.__aexit__`` already shields its own wait for children.
         """
+        cancelled: BaseException | None = None
         for cm in reversed(self._cm_stack):
             try:
-                with anyio.CancelScope(shield=True):
-                    await cm.__aexit__(None, None, None)
+                await cm.__aexit__(None, None, None)
+            except asyncio.CancelledError as e:
+                cancelled = cancelled or e
             except Exception:
                 pass
         self._cm_stack.clear()
@@ -432,11 +441,14 @@ class GovernanceClient:
         self._advertised_tools.clear()
         if self._http_client:
             try:
-                with anyio.CancelScope(shield=True):
-                    await self._http_client.aclose()
+                await self._http_client.aclose()
+            except asyncio.CancelledError as e:
+                cancelled = cancelled or e
             except Exception:
                 pass
             self._http_client = None
+        if cancelled is not None:
+            raise cancelled
 
     async def __aenter__(self) -> GovernanceClient:
         await self.connect()
