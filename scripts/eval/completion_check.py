@@ -523,51 +523,61 @@ def _reviewer_messages(session: Mapping[str, Any]) -> list[tuple[int, Mapping[st
 
 
 def _review_state(session: Mapping[str, Any]) -> tuple[str, int | None]:
-    """The reviewers' standing word and the position of the message that set
-    it: an objection, a pending verdict (an antithesis no verdict has
-    answered), an agreement, or no word yet.
+    """The session's standing word, and for an agreement the position of the
+    message that gave it. Three questions, asked in this order:
 
-    Only an assigned reviewer owes a verdict, and none is owed in a
-    self-review, so only then does an antithesis leave one pending. An
-    agreement closes the check only when it is the assigned reviewer's and
-    the reviewer is not the paused agent; any other agreement still
-    withdraws an earlier objection, as on the server, but leaves no word."""
+    - An objection stands when the reviewers' latest verdict is a rejection,
+      as on the server: a later antithesis does not withdraw it, and a later
+      agreement from any reviewer does.
+    - A verdict is pending when an assigned reviewer, someone other than the
+      paused agent, owes one: an antithesis came after that reviewer's last
+      verdict, or the reviewer has given none since it. Another agent's
+      agreement does not answer it.
+    - The check is agreed when that reviewer's latest verdict agrees and the
+      paused agent is recorded, so the agreement is known to be independent.
+    """
     paused = session.get("paused_agent_id")
     reviewer = session.get("reviewer_agent_id")
     owes_verdict = bool(reviewer) and not _self_review(session)
-    state, position = NO_WORD, None
+    latest_verdict: bool | None = None
+    assigned_verdict: tuple[int, bool] | None = None
+    last_antithesis: int | None = None
     for index, message in _reviewer_messages(session):
         if message.get("phase") == "antithesis":
-            if owes_verdict:
-                state, position = PENDING, index
+            last_antithesis = index
         elif message.get("phase") == "synthesis":
             verdict = _verdict(message.get("agrees"))
             if verdict is None:
                 continue
-            if not verdict:
-                state, position = OBJECTION, index
-            elif paused and owes_verdict and message.get("agent_id") == reviewer:
-                state, position = AGREED, index
-            else:
-                state, position = NO_WORD, None
-    return state, position
+            latest_verdict = verdict
+            if message.get("agent_id") == reviewer:
+                assigned_verdict = (index, verdict)
+    if latest_verdict is False:
+        return OBJECTION, None
+    if owes_verdict and last_antithesis is not None and (
+        assigned_verdict is None or assigned_verdict[0] < last_antithesis
+    ):
+        return PENDING, None
+    if owes_verdict and paused and assigned_verdict is not None and assigned_verdict[1]:
+        return AGREED, assigned_verdict[0]
+    return NO_WORD, None
 
 
 def _visible_transcript(session: Mapping[str, Any], cutoff: datetime) -> list[Mapping[str, Any]]:
-    """Messages at or before ``cutoff``, oldest first, each with its time in
-    ``at``. A message stored without a time takes the time of the message
-    stored before it (the session's, if it is first), so it keeps its place
-    instead of moving to the start."""
-    timed = []
+    """Messages at or before ``cutoff``, in stored order, each with its time
+    in ``at``. The server appends messages and reads its verdicts in that
+    order, so a time out of step with its neighbours does not reorder them;
+    times only decide what the claim could see. A message stored without a
+    time takes the time of the message stored before it (the session's, if
+    it is first)."""
+    visible = []
     previous = _ts(session["at"])
     for message in session.get("transcript") or []:
         stored = message.get("at") or message.get("timestamp")
         previous = _ts(stored) if stored else previous
-        timed.append(dict(message, at=previous.isoformat()))
-    return sorted(
-        (m for m in timed if _ts(m["at"]) <= cutoff),
-        key=lambda m: _ts(m["at"]),
-    )
+        if previous <= cutoff:
+            visible.append(dict(message, at=previous.isoformat()))
+    return visible
 
 
 def _evaluate_review_check(

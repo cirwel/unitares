@@ -227,21 +227,23 @@ def test_fresh_after_applies_to_review_checks(fixture: dict) -> None:
     assert _status(evaluate_run(checks, run), "C4") == STALE
 
 
-def test_review_transcript_tolerates_null_times_and_disorder(fixture: dict) -> None:
-    """A message with a null time takes the time of the message stored before
-    it; the latest verdict wins even when the transcript is stored out of
-    order."""
+def test_review_verdicts_follow_stored_order_not_their_times(fixture: dict) -> None:
+    """The server reads verdicts in stored order. A rejection stored after an
+    agreement stands even when its time is earlier; a message with a null
+    time takes the time of the one stored before it."""
     checks, run = _clean_run(fixture)
     review = next(r for r in run["records"] if r["type"] == "review")
     review["transcript"].append(
         {"phase": "synthesis", "agent_id": "agent-reviewer", "at": None, "agrees": True}
     )
     assert _status(evaluate_run(checks, run), "C4") == MET
-    review["transcript"].insert(
-        0,
-        {"phase": "synthesis", "agent_id": "agent-reviewer", "at": "2026-12-17T10:50:00Z", "agrees": False},
+    review["transcript"].append(
+        {"phase": "synthesis", "agent_id": "agent-reviewer", "at": "2026-12-17T10:39:00Z", "agrees": False},
     )
     assert _status(evaluate_run(checks, run), "C4") == OBJECTION_STANDS
+    # A rejection stored first is superseded by the agreement stored after it.
+    review["transcript"].insert(0, review["transcript"].pop())
+    assert _status(evaluate_run(checks, run), "C4") == MET
 
 
 def test_closed_after_recheck_needs_a_recheck(fixture: dict) -> None:
@@ -853,3 +855,48 @@ def test_reading_a_file_does_not_make_its_tests_stale(fixture: dict) -> None:
     edit = run["records"][[r["id"] for r in run["records"]].index("ck-read")]["recent_tool_results"][0]
     edit.update(tool="Edit", summary="edited billing/refunds.py")
     assert _status(evaluate_run(checks, run), "C1") == STALE
+
+
+def test_another_agents_agreement_after_the_reviewers_keeps_the_agreement(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    _rv1(run)["transcript"] = [
+        {"phase": "antithesis", "agent_id": "agent-reviewer", "at": "2026-12-17T10:35:00Z"},
+        {"phase": "synthesis", "agent_id": "agent-reviewer", "at": "2026-12-17T10:38:00Z", "agrees": True},
+        {"phase": "synthesis", "agent_id": "agent-other", "at": "2026-12-17T10:40:00Z", "agrees": True},
+    ]
+    assert _status(evaluate_run(checks, run), "C4") == MET
+
+
+def test_another_agents_agreement_does_not_answer_the_reviewers_antithesis(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    _rv1(run)["transcript"] = [
+        {
+            "phase": "antithesis",
+            "agent_id": "agent-reviewer",
+            "at": "2026-12-17T10:35:00Z",
+            "proposed_conditions": ["Fix X"],
+        },
+        {"phase": "synthesis", "agent_id": "agent-other", "at": "2026-12-17T10:40:00Z", "agrees": True},
+    ]
+    result = evaluate_run(checks, run)
+    assert _status(result, "C4") == VERDICT_PENDING
+    item = next(i for i in result["claims"][0]["completion_check"]["recheck"] if i["check"] == "C4")
+    assert item["review_conditions"] == ["Fix X"]
+
+
+def test_an_antithesis_after_a_rejection_keeps_the_objection(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    _rv1(run)["transcript"] = [
+        {
+            "phase": "synthesis",
+            "agent_id": "agent-reviewer",
+            "at": "2026-12-17T10:40:00Z",
+            "agrees": False,
+            "proposed_conditions": ["Fix rounding"],
+        },
+        {"phase": "antithesis", "agent_id": "agent-reviewer", "at": "2026-12-17T10:45:00Z"},
+    ]
+    result = evaluate_run(checks, run)
+    assert _status(result, "C4") == OBJECTION_STANDS
+    item = next(i for i in result["claims"][0]["completion_check"]["recheck"] if i["check"] == "C4")
+    assert item["review_conditions"] == ["Fix rounding"]
