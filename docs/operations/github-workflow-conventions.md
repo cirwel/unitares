@@ -709,8 +709,9 @@ never the host that ran it. The gate identifies the opening author from the PR b
 provenance signatures: each `Model:` line directly followed by its
 `UNITARES agent:` line, outside code fences and quotes. Every signature
 counts, so a PR another family followed up excludes both. Claude running in
-agy is `anthropic`. An unclassified model (`unavailable`, a Hermes or local
-open model) names no family. Only when no signature names one does the sweep
+agy is `anthropic`. Gemma and GPT-OSS signatures identify Google and OpenAI
+authors respectively, even with local inference. An unclassified model such
+as `hermes-4-70b` or `unavailable` names no family. Only when no signature names one does the sweep
 fall back to the branch prefix, and only `codex/`, `claude/` and `gemini/`
 name a family: agy and Hermes run several, so `agy/`, `antigravity/` and
 `hermes/` name none. The sweep also excludes families identified by model
@@ -779,13 +780,18 @@ MCP authorization gate, lease and effect authorization, the strong-model host
 adapter and Antigravity client, the dialectic reviewer's backends, the
 review gate itself, and every file in the governance-sensitivity manifest;
 `_boundary` in the file says what is deliberately left off) needs a passing full review from **two different model families** before
-the `review` check goes green: OpenAI (Codex, native or local), Anthropic
-(Claude) or Google. An Antigravity review counts by the model it ran, which
+the `review` check goes green. Eligible families are OpenAI (native Codex or
+the Codex CLI), Anthropic (Claude) and Google. An Antigravity review counts by the model it ran, which
 its record carries (`agy` can run Gemini, Claude or GPT-OSS models); a review
 recorded with `record` under a name containing `agy` or `antigravity` has no
 model and counts as none, so run Antigravity through `review.sh` instead. A recorded reviewer counts only when its name
 carries its family as a word (`gemini-council`, `gpt-5-reviewer`, `claude-…`);
-an unrecognised name such as `council` counts as none. A passing review is
+an unrecognised name such as `council` counts as none. Reviews labeled local
+or Ollama and manually named Gemma or GPT-OSS reviews are supplemental.
+Their findings still need a response. They cannot fill a missing family
+slot, including through a follow-up. Model lineage still excludes authors.
+If a second independent family is unavailable, wait for coverage or an
+applicable per-PR operator waiver. A passing review is
 `CLEAN`, or `FINDINGS` with every disposition recorded; a fix-verification
 receipt is not a full review: it preserves only the families of its verified
 full-review sources, never adding the follow-up reviewer's family. Open findings still block as

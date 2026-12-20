@@ -4601,7 +4601,8 @@ def test_a_sensitive_diff_needs_two_families_before_the_check_passes():
                                   set(), {"openai"}) == ("action_required", "findings")
 
 
-def test_ci_holds_a_single_family_pass_on_a_sensitive_diff(monkeypatch, capsys):
+@pytest.mark.parametrize("local", [None, "ollama:gpt-oss:20b"])
+def test_ci_holds_a_single_family_pass_on_a_sensitive_diff(monkeypatch, capsys, local):
     monkeypatch.setattr(rg, "gh_json", lambda *a: {"state": "open", "head": {"sha": "h", "ref": "b"},
                                                     "base": {"ref": "master"}, "body": _SIGNED_BODY})
     monkeypatch.setattr(rg, "git", lambda *a, **k: "")
@@ -4609,6 +4610,8 @@ def test_ci_holds_a_single_family_pass_on_a_sensitive_diff(monkeypatch, capsys):
     monkeypatch.setattr(rg, "base_policy_paths", lambda base: ["src/oauth_provider.py"])
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     comments = [_comment(full_record("k", "CLEAN", 0, False, "antigravity", model="gemini-3.1-pro-high"))]
+    if local:
+        comments.append(_comment(full_record("k", "CLEAN", 0, False, local)))
     monkeypatch.setattr(rg, "pr_comments", lambda *a: comments)
     monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview([]))
     posted = []
@@ -4977,6 +4980,8 @@ def test_a_just_passed_fix_verification_does_not_complete_two_families(monkeypat
     assert rg.second_family_pass(args, "o/r", 1, "k", "h", 0,
                                  passed_by="fix-verify:codex") == rg.NEEDS_SECOND_FAMILY
     assert "have: google)" in capsys.readouterr().out
+    assert rg.second_family_pass(args, "o/r", 1, "k", "h", 0,
+                                 passed_by="ollama:gpt-oss:20b") == rg.NEEDS_SECOND_FAMILY
     # ...whereas a real full review by that family completes the rule.
     assert rg.second_family_pass(args, "o/r", 1, "k", "h", 0, passed_by="codex") == 0
 
@@ -5090,6 +5095,8 @@ def test_an_antigravity_review_counts_by_the_model_it_ran():
     assert fam("gemini-3.1-pro-high") == {"google"}
     assert fam("claude-sonnet-4-6") == {"anthropic"}
     assert fam("gpt-oss-120b-medium") == {"openai"}
+    assert fam("ollama:gpt-oss:20b") == set()
+    assert fam("gemma4:latest") == set()
     assert fam("default") == {"google"}
     assert fam("") == set()  # a record without its model counts as none
     rec = rg.parse_record(rg.render_marker(
@@ -5144,7 +5151,38 @@ def test_agy_named_records_and_two_family_names():
     assert rg.record_family(rec("agy")) is None
     assert rg.record_family(rec("antigravity-review", "claude-sonnet-4-6")) == "anthropic"
     assert rg.reviewer_family("claude-then-gpt") is None
-    assert rg.reviewer_family("ollama:gemma4:latest") == "google"  # a free local family
+    assert rg.reviewer_family("ollama:gemma4:latest") == "google"  # lineage for author exclusion
+
+
+@pytest.mark.parametrize("reviewer, lineage", [
+    ("ollama:gemma4:latest", "google"), ("Gemma4", "google"),
+    ("OLLAMA:openai/gpt-oss:20b", "openai"), ("gpt-oss-20b", "openai"),
+    ("local-gpt_oss", "openai"), ("ollama:gemini", "google"),
+])
+def test_local_full_reviews_are_supplemental(reviewer, lineage):
+    # Authorship still excludes the lab. A hosted reviewer from that lab
+    # remains available when the independent reviewer ran locally.
+    assert rg.reviewer_family(reviewer) == lineage
+    comments = [_comment(full_record("k", "CLEAN", 0, False, reviewer))]
+    assert rg.latest_matching(comments, "k").status()[0] == "success"
+    assert rg.passing_families(comments, "k") == set()
+    assert rg.key_review_coverage(comments, "k", sensitive=True) == (set(), set(), {reviewer})
+
+    comments.append(_comment(full_record("k", "FINDINGS", 1, False, reviewer)))
+    assert rg.latest_matching(comments, "k").status()[0] == "pending"
+    assert rg.key_review_coverage(comments, "k", sensitive=True) == (set(), set(), {reviewer})
+    comments.append(_comment(full_record("k", "FINDINGS", 1, True, reviewer), text="1. fixed in abc"))
+    assert rg.latest_matching(comments, "k").status()[0] == "success"
+    assert rg.passing_families(comments, "k") == set()
+
+
+def test_followup_cannot_turn_a_local_source_into_a_second_family(reviewed_followup):
+    comments, fix = reviewed_followup
+    comments[0] = _comment(full_record(fix.from_key, "CLEAN", 0, False, "ollama:gpt-oss:20b",
+                                       head=fix.from_head, base=fix.base))
+    comments.append(_comment(fix))
+    assert rg.passing_families(comments, fix.key) == {"anthropic"}
+    assert rg.key_review_coverage(comments, fix.key, sensitive=True)[0] == {"anthropic"}
 
 
 def test_cmd_review_exits_3_on_a_sensitive_diff_with_one_family(monkeypatch, capsys):
@@ -5210,13 +5248,16 @@ def test_record_on_a_sensitive_diff_reports_the_missing_family(monkeypatch, tmp_
     assert "have: anthropic" in capsys.readouterr().out  # counted before it is readable
 
 
-def test_record_completing_the_second_family_exits_0(monkeypatch, tmp_path):
+@pytest.mark.parametrize("reviewer, result", [
+    ("gemini-council", 0), ("ollama:gemma4:latest", rg.NEEDS_SECOND_FAMILY),
+])
+def test_record_completing_the_second_family_exits_0(monkeypatch, tmp_path, reviewer, result):
     _sensitive_manual(monkeypatch, comments=[_comment(full_record("k", "CLEAN", 0, False, "codex"))])
     review = tmp_path / "review.txt"
     review.write_text("Examined the OAuth token exchange end to end.\nVERDICT: CLEAN\n")
     args = SimpleNamespace(independent=True, emit=False, file=str(review),
-                           reviewer_name="gemini-council", base="origin/master")
-    assert rg.cmd_record(args) == 0
+                           reviewer_name=reviewer, base="origin/master")
+    assert rg.cmd_record(args) == result
 
 
 def test_dispose_on_a_sensitive_diff_reports_the_missing_family(monkeypatch, tmp_path, capsys):

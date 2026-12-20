@@ -2167,16 +2167,25 @@ _FAMILY_TOKENS = {
 }
 
 
+def _review_credit(reviewer: str, model: str) -> str | None:
+    """Family eligible for independent review credit. Keep review status and
+    author lineage (reviewer_family) separate from this decision."""
+    # Manual records have only a reviewer name. Local reviews and bare
+    # open-weight names remain supplemental, including as follow-up sources.
+    tokens = set(re.split(r"[^a-z]+", (reviewer or "").lower()))
+    model_tokens = set(re.split(r"[^a-z]+", (model or "").lower()))
+    if (tokens | model_tokens) & {"ollama", "local", "gemma"}:
+        return None
+    # Preserve hosted GPT-OSS evidence from agy, which stamps the model.
+    agy = bool(tokens & {"antigravity", "agy"})
+    manual = tokens if agy else tokens | model_tokens
+    if "gptoss" in manual or {"gpt", "oss"} <= manual:
+        return None
+    return model_family(model) if agy else reviewer_family(reviewer)
+
+
 def record_family(rec: Record) -> str | None:
-    """A record's model family. An Antigravity record counts by the model it
-    ran (a record without one predates model recording and counts as none);
-    everything else by its reviewer name."""
-    tokens = set(re.split(r"[^a-z]+", (rec.reviewer or "").lower()))
-    if tokens & {"antigravity", "agy"}:
-        # agy runs Gemini, Claude or GPT-OSS models: the model decides, and a
-        # record without it counts as none, whatever else the name says.
-        return model_family(rec.model)
-    return reviewer_family(rec.reviewer)
+    return _review_credit(rec.reviewer, rec.model)
 
 
 def model_family(model: str) -> str | None:
@@ -4956,8 +4965,10 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
     # its own post): count its family from what is already known. A fix-verify
     # receipt is targeted rather than full coverage (see passing_families).
     passed_by = passed_by or getattr(args, "completed_by", None)
-    if passed_by and not passed_by.startswith("fix-verify:") and provider_family(passed_by):
-        families.add(provider_family(passed_by))
+    if passed_by and not passed_by.startswith("fix-verify:"):
+        model = agy_model_name() if passed_by == "antigravity" else ""
+        if family := _review_credit(passed_by, model):
+            families.add(family)
     if passed_family:
         # A record or disposition this command just posted, credited by its
         # own model-aware family (record_family), not by a provider name.

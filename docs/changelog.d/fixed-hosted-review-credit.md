@@ -1,0 +1,1 @@
+- **Review gate** keeps local model reviews supplemental on sensitive changes. Their findings remain actionable, and the gate waits for two independent eligible families or an applicable operator waiver.
