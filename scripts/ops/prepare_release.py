@@ -723,7 +723,7 @@ def format_after_merge(version: str, sha: str, notes_file: Path | None = None) -
         f"# Post-Merge Release Sequence for {tag} (merged commit: {sha})\n\n"
         f"## 1. Releasing Agent — Create and push the release tag\n"
         f"```bash\n"
-        f"git fetch origin master\n"
+        f"unitares-github -- git fetch origin master\n"
         f'git tag -s {tag} {sha} -m "UNITARES {tag}"\n'
         f"unitares-github -- git push origin {tag}\n"
         f"```\n\n"
@@ -830,7 +830,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         if known.returncode != 0:
             print(
-                f"prepare_release: {sha} is not in this clone; run `git fetch origin master` first",
+                f"prepare_release: {sha} is not in this clone; run `unitares-github -- git fetch origin master` first",
                 file=sys.stderr,
             )
             return 1

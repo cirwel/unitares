@@ -348,4 +348,4 @@ def test_after_merge_takes_the_version_from_the_merged_commit_and_refuses_unknow
     missing = "0" * 40
     rc = prepare_release.main(["--root", str(repo), "--after-merge", "--sha", missing, "--output-dir", str(out)])
     assert rc == 1
-    assert "git fetch origin master" in capsys.readouterr().err
+    assert "unitares-github -- git fetch origin master" in capsys.readouterr().err
