@@ -3015,6 +3015,12 @@ def test_workspace_file_labels_do_not_become_broken_links():
     assert rg._public_review_text(evidence) == "`src/tool.py#L8`, `diff.patch`, [details](https://example.org)"
 
 
+def test_workspace_links_quoted_as_code_keep_one_code_span():
+    root = "file:///tmp/review-agy-abcdefgh/workspace/"
+    text = f"**`[x.py]({root}files/app/x.py)`** and `[source]({root}files/app/x.py#L8)`"
+    assert rg._public_review_text(text) == "**`app/x.py`** and `source (app/x.py#L8)`"
+
+
 def test_workspace_link_with_unusual_markdown_stays_inert():
     root = "file:///tmp/review-agy-abcdefgh/workspace/files/"
     text = f"[source]({root}x(1).py#L5) and [see [also]](<{root}y.py>)"

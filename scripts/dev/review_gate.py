@@ -3888,16 +3888,19 @@ _REVIEW_WORKSPACE_URL = re.compile(
     r"review-agy-[a-z0-9_]{8}/workspace/(?:files/)?"
 )
 _REVIEW_WORKSPACE_LINK = re.compile(
-    rf"\[([^\[\]\r\n]*)\]\({_REVIEW_WORKSPACE_URL.pattern}([^()\s`<>]+)\)"
+    r"(?P<quote>`?)\[([^\[\]\r\n]*)\]\("
+    rf"{_REVIEW_WORKSPACE_URL.pattern}([^()\s`<>]+)\)(?P=quote)"
 )
 
 
 def _public_review_text(text: str) -> str:
     def reference(match: re.Match[str]) -> str:
-        label, path = match.groups()
+        quote, label, path = match.groups()
         name = path.partition("#")[0].rsplit("/", 1)[-1]
         if label in ("", name, path):
             return f"`{path}`"
+        if quote:
+            return f"`{label} ({path})`"
         return f"{label} (`{path}`)"
 
     text = _REVIEW_WORKSPACE_LINK.sub(reference, text)
