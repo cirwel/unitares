@@ -752,10 +752,12 @@ def test_default_followup_slims_prompt_while_fresh_and_full_force_full_scope(rep
 
     # 2) --fresh forces a full review pass (consistent with github-workflow-conventions.md:598)!
     captured_contexts.clear()
-    monkeypatch.setattr(rg, "run_reviewer", lambda reviewer, prompt, out_dir, *a: (
+    def full_review(reviewer, prompt, out_dir, *args, retry_agy_default=False):
+        assert retry_agy_default == (reviewer == "antigravity")
         captured_contexts.append("full" if not (out_dir / "prior-review.txt").exists() else "followup")
-        or ("Full review via --fresh.\nVERDICT: CLEAN", "exit 0")
-    ))
+        return "Full review via an explicit request.\nVERDICT: CLEAN", "exit 0"
+
+    monkeypatch.setattr(rg, "run_reviewer", full_review)
     rc_fresh = rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=True, full=False, reviewer="claude"))
     assert rc_fresh == 0
     assert posted[-1].scope == "full"

@@ -88,6 +88,49 @@ def test_answer_on_the_first_turn(tmp_path):
     assert argv[argv.index("--model") + 1] == "gemini-x"
 
 
+RETIRED = {"stdout": {"status": "ERROR", "error": (
+    'invalid model selection (--model "gemini-4-neon-high" --effort ""): '
+    "model gemini-4-neon-high is not recognized as a known model")}, "exit": 1}
+
+
+def test_no_caller_model_asks_for_the_pinned_default(tmp_path):
+    script, log = _fake_agy(tmp_path, [ANSWERED])
+    code, _ = _run(script)
+
+    assert code == 0
+    (call,) = _calls(log)
+    assert call["argv"][call["argv"].index("--model") + 1] == client.DEFAULT_MODEL
+    assert client.DEFAULT_MODEL == "gemini-4-neon-high"
+
+
+def test_a_retired_default_retries_once_on_agys_own_default(tmp_path):
+    script, log = _fake_agy(tmp_path, [RETIRED, ANSWERED])
+    code, result = _run(script)
+
+    assert code == 0 and result["response"] == ANSWER
+    first, second = _calls(log)
+    assert "--model" in first["argv"] and "--model" not in second["argv"]
+    assert second["argv"][1].startswith(client.PROMPT_GUARD)  # the request, not a resume
+    assert "--conversation" not in second["argv"]
+
+
+def test_a_retired_default_falls_back_only_once(tmp_path):
+    script, log = _fake_agy(tmp_path, [RETIRED, RETIRED])
+    code, result = _run(script)
+
+    assert code == 1 and "not recognized" in result["error"]
+    assert len(_calls(log)) == 2
+
+
+def test_a_model_the_caller_named_is_never_swapped(tmp_path):
+    script, log = _fake_agy(tmp_path, [RETIRED, ANSWERED])
+    code, result = _run(script, HA_MODEL="gemini-x")
+
+    assert code == 1 and "not recognized" in result["error"]
+    (call,) = _calls(log)
+    assert call["argv"][call["argv"].index("--model") + 1] == "gemini-x"
+
+
 def test_runs_in_an_empty_workspace_outside_any_repo_and_cleans_it_up(tmp_path):
     script, log = _fake_agy(tmp_path, [ANSWERED])
     _run(script)
