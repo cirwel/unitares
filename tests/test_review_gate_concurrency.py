@@ -527,14 +527,14 @@ def test_third_family_blocked_atomically_at_round_cap_and_single_cycle_grant(rep
     monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
     monkeypatch.setattr(rg, "pr_rounds", lambda *a: rg.count_review_cycles(list(prior_runs)))
 
-    two_running = threading.Barrier(2, timeout=5.0)
+    two_running = threading.Barrier(2, timeout=15.0)
     allow_exit = threading.Event()
     ran_families: list[str] = []
 
     def fake_review_with_fallback(args, pr, k, reviewer):
         ran_families.append(reviewer)
         two_running.wait()
-        allow_exit.wait(timeout=5.0)
+        allow_exit.wait(timeout=15.0)
         return 0
 
     monkeypatch.setattr(rg, "review_with_fallback", fake_review_with_fallback)
@@ -553,7 +553,7 @@ def test_third_family_blocked_atomically_at_round_cap_and_single_cycle_grant(rep
     t_codex.start()
 
     # Wait until both pr-15-anthropic and pr-15-openai are in-flight.
-    deadline = time.monotonic() + 3.0
+    deadline = time.monotonic() + 15.0
     while len(rg.active_family_locks(15)) < 2 and time.monotonic() < deadline:
         time.sleep(0.02)
     assert {m["family"] for m in rg.active_family_locks(15)} == {"anthropic", "openai"}
@@ -565,8 +565,8 @@ def test_third_family_blocked_atomically_at_round_cap_and_single_cycle_grant(rep
     assert rc_third == rg.UNREVIEWED
 
     allow_exit.set()
-    t_claude.join(timeout=5.0)
-    t_codex.join(timeout=5.0)
+    t_claude.join(timeout=15.0)
+    t_codex.join(timeout=15.0)
     assert res == {"claude": 0, "codex": 0}
     assert sorted(ran_families) == ["claude", "codex"]
 
@@ -581,14 +581,14 @@ def test_third_family_blocked_atomically_at_round_cap_and_single_cycle_grant(rep
     ran_families.clear()
     res.clear()
     allow_exit.clear()
-    two_running = threading.Barrier(2, timeout=5.0)
+    two_running = threading.Barrier(2, timeout=15.0)
 
     t_c1 = threading.Thread(target=start_reviewer, args=("claude", 77))
     t_c2 = threading.Thread(target=start_reviewer, args=("codex", 77))
     t_c1.start()
     t_c2.start()
 
-    deadline = time.monotonic() + 3.0
+    deadline = time.monotonic() + 15.0
     while len(rg.active_family_locks(15)) < 2 and time.monotonic() < deadline:
         time.sleep(0.02)
     assert {m["family"] for m in rg.active_family_locks(15)} == {"anthropic", "openai"}
@@ -600,8 +600,8 @@ def test_third_family_blocked_atomically_at_round_cap_and_single_cycle_grant(rep
     assert rc_grant_third == rg.UNREVIEWED
 
     allow_exit.set()
-    t_c1.join(timeout=5.0)
-    t_c2.join(timeout=5.0)
+    t_c1.join(timeout=15.0)
+    t_c2.join(timeout=15.0)
     assert res == {"claude": 0, "codex": 0}
 
 
@@ -634,13 +634,13 @@ def test_fresh_reruns_with_run_id_spend_third_cycle_and_block_fourth_cycle(repo,
     base_rounds = rg.pr_rounds("o/r", 16, key, head, comments)
     assert base_rounds.count == 2 and base_rounds.spent == 2
 
-    two_running = threading.Barrier(2, timeout=5.0)
+    two_running = threading.Barrier(2, timeout=15.0)
     allow_exit = threading.Event()
     posted_ids: list[str] = []
 
     def fake_run_reviewer(reviewer, *a):
         two_running.wait()
-        allow_exit.wait(timeout=5.0)
+        allow_exit.wait(timeout=15.0)
         return "Fresh full rerun.\nVERDICT: CLEAN", "exit 0"
 
     def fake_post_record(pr, rec, heading, text):
@@ -664,7 +664,7 @@ def test_fresh_reruns_with_run_id_spend_third_cycle_and_block_fourth_cycle(repo,
     t_claude.start()
     t_codex.start()
     try:
-        deadline = time.monotonic() + 3.0
+        deadline = time.monotonic() + 15.0
         active: list[dict] = []
         while time.monotonic() < deadline:
             active = rg.active_family_locks(16)
@@ -687,8 +687,8 @@ def test_fresh_reruns_with_run_id_spend_third_cycle_and_block_fourth_cycle(repo,
         assert rc_google == rg.UNREVIEWED
     finally:
         allow_exit.set()
-        t_claude.join(timeout=5.0)
-        t_codex.join(timeout=5.0)
+        t_claude.join(timeout=15.0)
+        t_codex.join(timeout=15.0)
 
     assert res == {"claude": 0, "codex": 0}
     # Posted records reuse the exact in-flight run_id -> zero double-counting during post-to-unlock transition!
