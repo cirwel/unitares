@@ -124,9 +124,10 @@ def _mock_db(*, queued=None):
     return db
 
 
-async def _record(args_extra, *, db=None, checker=None):
+async def _record(args_extra, *, db=None, checker=None, tracker=None):
     db = db or _mock_db()
     checker = checker or MagicMock()
+    tracker = tracker or MagicMock()
     args = {
         "agent_id": "agent-1",
         "outcome_type": "task_completed",
@@ -137,7 +138,7 @@ async def _record(args_extra, *, db=None, checker=None):
     with (
         patch("src.db.get_db", return_value=db),
         patch("src.calibration.calibration_checker", checker),
-        patch("src.sequential_calibration.sequential_calibration_tracker", MagicMock()),
+        patch("src.sequential_calibration.sequential_calibration_tracker", tracker),
     ):
         return await record_outcome(args), checker
 
@@ -205,6 +206,29 @@ async def test_a_raising_calibration_write_is_reported_failed():
         },
         checker=checker,
     )
+    assert response["calibration_admission"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_a_raising_sequential_calibration_write_is_reported_failed():
+    """A hard-exogenous outcome with a confidence also feeds the sequential
+    tracker. The checker writes succeed, the tracker raises: the write did not
+    complete, so the state is "failed", not "recorded"."""
+    tracker = MagicMock()
+    tracker.record_exogenous_tactical_outcome.side_effect = RuntimeError(
+        "sequential sink down"
+    )
+    response, checker = await _record(
+        {
+            "confidence": 0.8,
+            "outcome_type": "test_passed",
+            "detail": {"kind": "test", "tool": "pytest", "exit_code": 0},
+        },
+        tracker=tracker,
+    )
+    checker.record_prediction.assert_called_once()
+    checker.record_tactical_decision.assert_called_once()
+    tracker.record_exogenous_tactical_outcome.assert_called_once()
     assert response["calibration_admission"] == "failed"
 
 

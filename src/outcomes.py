@@ -755,6 +755,10 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
                     prediction_id=prediction_id,
                 )
             except Exception as e_seq:
+                # The sequential tracker is an in-process calibration write
+                # too: if it raises, the write did not complete, whatever the
+                # writes above did.
+                calibration_admission_state = "failed"
                 logger.debug(f"Sequential calibration tracking skipped: {e_seq}")
 
     # P2 (#604 dogfood 2026-06-24): record_result/outcome_event returned the full
