@@ -257,7 +257,8 @@ def main(argv=None) -> int:
     parser.add_argument('--pr', type=int, required=True)
     parser.add_argument('--repo', type=Path, default=Path.cwd())
     parser.add_argument('--model', help='Explicit installed Ollama model')
-    parser.add_argument('--second-family', action='store_true', help='Use Gemma / Google full reviewer')
+    parser.add_argument('--second-family', action='store_true',
+                        help='Use the supplemental reviewer configured by review.localSecondModel')
     parser.add_argument('--context', type=int, help='Default: 131072 on this 128 GiB host')
     parser.add_argument('--budget', type=int, default=1800, help='Total seconds, including generation')
     parser.add_argument('--record', action='store_true', help='Post a canonical full-review record')
@@ -293,8 +294,12 @@ def main(argv=None) -> int:
             raise ValueError('PR must be open')
         head, base = info['headRefOid'], info['baseRefOid']
         gate = gate_module()
-        family = gate.model_family(architecture)
-        family_lock_key = f'pr-{args.pr}-{family or "local"}'
+        # Architecture determines spending. Supplemental work always has its
+        # own execution slot, so hosted reviewers cannot join a local run.
+        budget_family = gate.model_family(architecture)
+        reviewer = ('gemma-local' if architecture.startswith('gemma') else
+                    'qwen-local' if architecture.startswith('qwen') else
+                    f'{budget_family}-local' if budget_family else 'ollama-local')
         command('git', 'fetch', '--quiet', 'origin', head, base, cwd=repo)
         review_id = uuid.uuid4().hex
         old = Path.cwd()
@@ -307,7 +312,7 @@ def main(argv=None) -> int:
             with pr_ctx as pr_lock:
                 if not pr_lock.held:
                     raise ValueError('Another review of this PR is running; join it before starting a local review')
-                exec_lock = locks.enter_context(gate.review_lock(family_lock_key))
+                exec_lock = locks.enter_context(gate.review_lock(f'pr-{args.pr}-local'))
                 if not exec_lock.held:
                     raise ValueError('Another review of this PR is running; join it before starting a local review')
                 key = gate.diff_key(base, head)
@@ -317,15 +322,15 @@ def main(argv=None) -> int:
                 rounds = gate.review_budget(rounds, args.pr, comments)
                 if hasattr(gate, 'inflight_budget_rounds'):
                     try:
-                        rounds = gate.inflight_budget_rounds(rounds, args.pr, family, comments)
+                        rounds = gate.inflight_budget_rounds(rounds, args.pr, None, comments)
                     except TypeError:
-                        rounds = gate.inflight_budget_rounds(rounds, args.pr, family)
+                        rounds = gate.inflight_budget_rounds(rounds, args.pr, None)
                 grant_url = ''
                 if args.review_cycle_grant:
-                    if not gate.cycle_grant(comments, args.review_cycle_grant, head, key, rounds, family, time.time()):
+                    if not gate.cycle_grant(comments, args.review_cycle_grant, head, key, rounds, budget_family, time.time()):
                         raise ValueError('Cycle grant is missing, expired, consumed, untrusted, or for different work')
                     grant_url = f'https://github.com/{slug}/pull/{args.pr}#issuecomment-{args.review_cycle_grant}'
-                joining = rounds.can_join(head, key, family)
+                joining = rounds.can_join(head, key, budget_family)
                 if hasattr(rounds, 'exhausted'):
                     # The gate's own rule: cycles that found a serious problem do
                     # not spend the cap (operator 2026-10-15), with a backstop.
@@ -342,8 +347,8 @@ def main(argv=None) -> int:
                 if hasattr(exec_lock, 'write_meta'):
                     exec_lock.write_meta({
                         'run_id': review_id,
-                        'head': head, 'key': key, 'family': family,
-                        'reviewer': f'{architecture}-local', 'scope': 'full',
+                        'head': head, 'key': key, 'family': None,
+                        'budget_family': budget_family, 'reviewer': reviewer, 'scope': 'full',
                         'started_at': time.time(), 'pid': os.getpid(),
                     })
         finally:
@@ -400,8 +405,6 @@ def main(argv=None) -> int:
                             )
                         assert_current(info, pr_info(repo, args.pr))
                         key = gate.diff_key(base, head)
-                        reviewer = ('gemma-local' if architecture.startswith('gemma') else
-                                    'qwen-local' if architecture.startswith('qwen') else 'ollama-local')
                         record = gate.Record(key, parsed[0], parsed[1], False, reviewer, model=model,
                                              head=head, base=base, scope='full', review_id=manifest['review_id'])
                         evidence = f'Model `{model}` · immutable head `{head}` · base `{base}`\n\n' + text

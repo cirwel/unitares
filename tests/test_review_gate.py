@@ -4661,7 +4661,8 @@ def test_a_sensitive_diff_needs_two_families_before_the_check_passes():
                                   set(), {"openai"}) == ("action_required", "findings")
 
 
-def test_ci_holds_a_single_family_pass_on_a_sensitive_diff(monkeypatch, capsys):
+@pytest.mark.parametrize("local", [None, "ollama:gpt-oss:20b"])
+def test_ci_holds_a_single_family_pass_on_a_sensitive_diff(monkeypatch, capsys, local):
     monkeypatch.setattr(rg, "gh_json", lambda *a: {"state": "open", "head": {"sha": "h", "ref": "b"},
                                                     "base": {"ref": "master"}, "body": _SIGNED_BODY})
     monkeypatch.setattr(rg, "git", lambda *a, **k: "")
@@ -4669,6 +4670,8 @@ def test_ci_holds_a_single_family_pass_on_a_sensitive_diff(monkeypatch, capsys):
     monkeypatch.setattr(rg, "base_policy_paths", lambda base: ["src/oauth_provider.py"])
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     comments = [_comment(full_record("k", "CLEAN", 0, False, "antigravity", model="gemini-3.1-pro-high"))]
+    if local:
+        comments.append(_comment(full_record("k", "CLEAN", 0, False, local)))
     monkeypatch.setattr(rg, "pr_comments", lambda *a: comments)
     monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview([]))
     posted = []
@@ -4893,6 +4896,76 @@ def test_the_notice_says_when_no_provider_is_eligible(monkeypatch, capsys):
     assert "no other provider is eligible now" in out.lower() and "record --independent" in out
 
 
+def test_supplemental_agy_default_leaves_the_hosted_lane_available(monkeypatch, capsys):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", "gemma4:latest")
+    _second_family_env(monkeypatch, changed=["src/oauth_provider.py"], families={"openai"},
+                       candidates=("antigravity",), authors=("anthropic",))
+    assert rg._skips_author_family("antigravity", {"google"})
+    assert rg.second_family_candidates("b", {"openai"}, [], "k") == []
+    args = SimpleNamespace(base="origin/master", branch="claude/x", budget=30)
+    assert rg.second_family_pass(args, "o/r", 1, "k", "h", 0) == rg.NEEDS_SECOND_FAMILY
+    assert "--agy-model " + rg.AGY_FAMILY_MODELS["google"] in capsys.readouterr().out
+    monkeypatch.setitem(rg.AGY_FAMILY_MODELS, "google", "gemma4:latest")
+    assert rg.agy_family_lanes("b", {"openai"}, {"anthropic"}, [], "k") == []
+
+
+@pytest.mark.parametrize("joining", [False, True])
+@pytest.mark.parametrize("verdict,expected", [("CLEAN", 0), ("FINDINGS", 1)])
+def test_supplemental_agy_reuses_its_result_without_rerolling(repo, monkeypatch, joining, verdict, expected):
+    key = "k" * 64
+    model = "gemma4:latest"
+    monkeypatch.setenv("REVIEW_AGY_MODEL", model)
+    monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", key, "claude/x"))
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"anthropic"})
+    rec = full_record(key, verdict, expected, False, "antigravity", model=model)
+    reads = iter([[], [_comment(rec)]] if joining else [[_comment(rec)]])
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: next(reads, [_comment(rec)]))
+    if joining:
+        # The peer finishes between the initial read and lock acquisition.
+        monkeypatch.setattr(rg, "active_family_locks", lambda pr: [{"family": None, "reviewer": "antigravity"}])
+    monkeypatch.setattr(rg, "review_with_fallback", lambda *a: pytest.fail("duplicated a supplemental review"))
+    args = SimpleNamespace(reviewer="antigravity", budget=30, fresh=False, base="master")
+    assert rg.cmd_review(args) == expected
+
+
+@pytest.mark.parametrize("already_posted", [False, True])
+@pytest.mark.parametrize("verdict", ["CLEAN", "FAILED"])
+def test_supplemental_join_cannot_take_a_hosted_result(repo, monkeypatch, already_posted, verdict):
+    key = "k" * 64
+    monkeypatch.setenv("REVIEW_AGY_MODEL", "gemma4:latest")
+    monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", key, "claude/x"))
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"anthropic"})
+    hosted = [_comment(full_record(key, verdict, 0, False, "antigravity", model="gemini-4-neon-high"))]
+    reads = iter([hosted if already_posted else [], hosted])
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: next(reads, hosted))
+    # The supplemental peer exits without a result before we acquire its lock.
+    monkeypatch.setattr(rg, "active_family_locks", lambda pr: [{"family": None, "reviewer": "antigravity"}])
+    ran = []
+    monkeypatch.setattr(rg, "review_with_fallback", lambda *a: ran.append(rg.agy_model_name()) or 0)
+    args = SimpleNamespace(reviewer="antigravity", budget=30, fresh=False, base="master")
+    assert rg.cmd_review(args) == 0
+    assert ran == ["gemma4:latest"]
+
+
+@pytest.mark.parametrize("selected, other", [
+    ("gemma4:latest", "gemini-4-neon-high"), ("gemini-4-neon-high", "gemma4:latest"),
+])
+def test_joined_agy_clean_keeps_the_other_models_findings_open(repo, monkeypatch, selected, other):
+    key = "k" * 64
+    monkeypatch.setenv("REVIEW_AGY_MODEL", selected)
+    monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", key, "claude/x"))
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"anthropic"})
+    peer = {"reviewer": "antigravity", "family": rg._provider_credit("antigravity")}
+    monkeypatch.setattr(rg, "active_family_locks", lambda pr: [peer])
+    comments = [_comment(full_record(key, "FINDINGS", 1, False, "antigravity", model=other)),
+                _comment(full_record(key, "CLEAN", 0, False, "antigravity", model=selected))]
+    reads = iter([[], comments])
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: next(reads, comments))
+    monkeypatch.setattr(rg, "review_with_fallback", lambda *a: pytest.fail("duplicated a completed run"))
+    args = SimpleNamespace(reviewer="antigravity", budget=30, fresh=False, base="master")
+    assert rg.cmd_review(args) == 1
+
+
 def test_the_notice_offers_agy_running_the_missing_familys_model(monkeypatch, capsys):
     """Codex out (no openai provider left): agy running GPT-OSS still reads as openai."""
     monkeypatch.setitem(rg.AGY_FAMILY_MODELS, "openai", "gpt-oss-120b-medium")
@@ -4929,8 +5002,13 @@ def test_agy_family_models_each_count_as_their_family():
         assert rg.model_family(model) == family
 
 
-def test_sweep_supplies_a_missing_family_through_agy_when_its_provider_is_out(monkeypatch, tmp_path):
-    monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
+@pytest.mark.parametrize("configured,covered,lane", [
+    ("", "google", "gpt-oss-120b-medium"),
+    ("gemma4:latest", "openai", rg.AGY_FAMILY_MODELS["google"]),
+])
+def test_sweep_supplies_a_missing_family_through_agy_when_its_provider_is_out(
+        monkeypatch, tmp_path, configured, covered, lane):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", configured)
     monkeypatch.setitem(rg.AGY_FAMILY_MODELS, "openai", "gpt-oss-120b-medium")
     pr = _pr(3)
     pr["headRefName"] = "claude/x"
@@ -4947,7 +5025,7 @@ def test_sweep_supplies_a_missing_family_through_agy_when_its_provider_is_out(mo
     monkeypatch.setattr(rg, "current_record", lambda *a: clean)
     monkeypatch.setattr(rg, "changed_paths", lambda *a: ["scripts/dev/review_gate.py"])
     monkeypatch.setattr(rg, "base_policy_paths", lambda base: ["scripts/dev/review_gate.py"])
-    monkeypatch.setattr(rg, "passing_families", lambda *a: {"google"})
+    monkeypatch.setattr(rg, "passing_families", lambda *a: {covered})
     monkeypatch.setattr(rg, "waiver_reason_for", lambda *a: None)
     monkeypatch.setattr(rg, "disabled_providers", lambda: {})
     monkeypatch.setattr(rg, "optional_cli_installed", lambda p: True)
@@ -4965,7 +5043,7 @@ def test_sweep_supplies_a_missing_family_through_agy_when_its_provider_is_out(mo
     cmd, kw = calls[0]
     assert kw["env"]["UNITARES_REVIEWER"] == "antigravity"
     # The sweep chose the lane, so a cooldown that lands after selection still stops it.
-    assert cmd[-6:] == ["--reviewer", "antigravity", "--fresh", "--agy-model", "gpt-oss-120b-medium",
+    assert cmd[-6:] == ["--reviewer", "antigravity", "--fresh", "--agy-model", lane,
                         "--respect-provider-cooldown"]
 
 
@@ -5037,6 +5115,8 @@ def test_a_just_passed_fix_verification_does_not_complete_two_families(monkeypat
     assert rg.second_family_pass(args, "o/r", 1, "k", "h", 0,
                                  passed_by="fix-verify:codex") == rg.NEEDS_SECOND_FAMILY
     assert "have: google)" in capsys.readouterr().out
+    assert rg.second_family_pass(args, "o/r", 1, "k", "h", 0,
+                                 passed_by="ollama:gpt-oss:20b") == rg.NEEDS_SECOND_FAMILY
     # ...whereas a real full review by that family completes the rule.
     assert rg.second_family_pass(args, "o/r", 1, "k", "h", 0, passed_by="codex") == 0
 
@@ -5150,6 +5230,8 @@ def test_an_antigravity_review_counts_by_the_model_it_ran():
     assert fam("gemini-3.1-pro-high") == {"google"}
     assert fam("claude-sonnet-4-6") == {"anthropic"}
     assert fam("gpt-oss-120b-medium") == {"openai"}
+    assert fam("ollama:gpt-oss:20b") == set()
+    assert fam("gemma4:latest") == set()
     assert fam("default") == {"google"}
     assert fam("") == set()  # a record without its model counts as none
     rec = rg.parse_record(rg.render_marker(
@@ -5204,7 +5286,39 @@ def test_agy_named_records_and_two_family_names():
     assert rg.record_family(rec("agy")) is None
     assert rg.record_family(rec("antigravity-review", "claude-sonnet-4-6")) == "anthropic"
     assert rg.reviewer_family("claude-then-gpt") is None
-    assert rg.reviewer_family("ollama:gemma4:latest") == "google"  # a free local family
+    assert rg.reviewer_family("ollama:gemma4:latest") == "google"  # lineage for author exclusion
+
+
+@pytest.mark.parametrize("reviewer, lineage", [
+    ("ollama:gemma4:latest", "google"), ("Gemma4", "google"),
+    ("OLLAMA:openai/gpt-oss:20b", "openai"), ("gpt-oss-20b", "openai"),
+    ("local-gpt_oss", "openai"), ("ollama:gemini", "google"),
+    ("ollama:gptoss", "openai"),
+])
+def test_local_full_reviews_are_supplemental(reviewer, lineage):
+    # Authorship still excludes the lab. A hosted reviewer from that lab
+    # remains available when the independent reviewer ran locally.
+    assert rg.reviewer_family(reviewer) == lineage
+    comments = [_comment(full_record("k", "CLEAN", 0, False, reviewer))]
+    assert rg.latest_matching(comments, "k").status()[0] == "success"
+    assert rg.passing_families(comments, "k") == set()
+    assert rg.key_review_coverage(comments, "k", sensitive=True) == (set(), set(), {reviewer})
+
+    comments.append(_comment(full_record("k", "FINDINGS", 1, False, reviewer)))
+    assert rg.latest_matching(comments, "k").status()[0] == "pending"
+    assert rg.key_review_coverage(comments, "k", sensitive=True) == (set(), set(), {reviewer})
+    comments.append(_comment(full_record("k", "FINDINGS", 1, True, reviewer), text="1. fixed in abc"))
+    assert rg.latest_matching(comments, "k").status()[0] == "success"
+    assert rg.passing_families(comments, "k") == set()
+
+
+def test_followup_cannot_turn_a_local_source_into_a_second_family(reviewed_followup):
+    comments, fix = reviewed_followup
+    comments[0] = _comment(full_record(fix.from_key, "CLEAN", 0, False, "ollama:gpt-oss:20b",
+                                       head=fix.from_head, base=fix.base))
+    comments.append(_comment(fix))
+    assert rg.passing_families(comments, fix.key) == {"anthropic"}
+    assert rg.key_review_coverage(comments, fix.key, sensitive=True)[0] == {"anthropic"}
 
 
 def test_cmd_review_exits_3_on_a_sensitive_diff_with_one_family(monkeypatch, capsys):
@@ -5240,6 +5354,9 @@ def test_a_malformed_agy_model_is_never_written_into_a_marker(monkeypatch):
     assert rg.marker_model("gemini-3.1-pro-high") == "gemini-3.1-pro-high"
     assert rg.marker_model("x reviewer=codex") == ""
     assert rg.marker_model("a>b") == ""
+    with rg._agy_model("gemini extra"):
+        assert rg._provider_credit("antigravity") is None
+        assert not rg._agy_can_fallback(rg.agy_model_name())
     rec = full_record("k" * 64, "CLEAN", 0, False, "antigravity",
                     model=rg.marker_model("x reviewer=codex"))
     back = rg.parse_record(rg.render_marker(rec))
@@ -5270,13 +5387,16 @@ def test_record_on_a_sensitive_diff_reports_the_missing_family(monkeypatch, tmp_
     assert "have: anthropic" in capsys.readouterr().out  # counted before it is readable
 
 
-def test_record_completing_the_second_family_exits_0(monkeypatch, tmp_path):
+@pytest.mark.parametrize("reviewer, result", [
+    ("gemini-council", 0), ("ollama:gemma4:latest", rg.NEEDS_SECOND_FAMILY),
+])
+def test_record_completing_the_second_family_exits_0(monkeypatch, tmp_path, reviewer, result):
     _sensitive_manual(monkeypatch, comments=[_comment(full_record("k", "CLEAN", 0, False, "codex"))])
     review = tmp_path / "review.txt"
     review.write_text("Examined the OAuth token exchange end to end.\nVERDICT: CLEAN\n")
     args = SimpleNamespace(independent=True, emit=False, file=str(review),
-                           reviewer_name="gemini-council", base="origin/master")
-    assert rg.cmd_record(args) == 0
+                           reviewer_name=reviewer, base="origin/master")
+    assert rg.cmd_record(args) == result
 
 
 def test_dispose_on_a_sensitive_diff_reports_the_missing_family(monkeypatch, tmp_path, capsys):
@@ -6611,6 +6731,27 @@ def test_changed_work_or_unknown_family_cannot_share_a_cycle(change):
     assert rounds.count == (3 if between else 2)
 
 
+@pytest.mark.parametrize("reviewer, model", [
+    ("gemma-local", "custom-alias"),
+    ("antigravity", "gemma4"),
+    ("ollama:gemma4:latest", ""),
+])
+def test_supplemental_lineage_shares_budget_only(reviewer, model):
+    comments = [_comment(full_record("k", "CLEAN", 0, False, who, model=name))
+                for who, name in [("codex", ""), (reviewer, model)]]
+    rounds = rg.codex_rounds(comments, [], [])
+    assert rounds.count == 1
+    assert rounds.cycles[0].families == {"openai", "google"}
+    assert rounds.attempted_families == {"openai"}
+    assert rg.passing_families(comments, "k") == {"openai"}
+
+
+@pytest.mark.parametrize("model, attempted", [("", {"openai"}), ("ollama:gpt-oss:20b", set())])
+def test_native_receipt_uses_the_same_eligibility_as_other_full_records(model, attempted):
+    receipt = _app_comment(full_record("k", "CLEAN", 0, False, "codex-native", model=model))
+    assert rg.codex_rounds([receipt], [], []).attempted_families == attempted
+
+
 def test_native_and_local_second_family_share_a_review_cycle():
     head = 'a' * 40
     reviews, inline = _rounds((1, head, '2026-10-14T03:00:00Z', ['P2']))
@@ -7114,6 +7255,46 @@ def test_authorize_full_review_works_under_app_credentials_without_operator_acco
     assert ran
 
 
+@pytest.mark.parametrize("source", ["posted", "cached", "running"])
+@pytest.mark.parametrize("prior", ["none", "hosted", "native"])
+def test_supplemental_spending_does_not_use_the_missing_family_exception(repo, monkeypatch, source, prior):
+    head, base = _git(repo, "rev-parse", "HEAD"), _git(repo, "rev-parse", "master")
+    key = rg.diff_key(base, head)
+    comments = [_comment(full_record(k, "CLEAN", 0, False, "claude", head=h, base=base))
+                for k, h in [("old1", "1" * 40), ("old2", "2" * 40), (key, head)]]
+    if prior == "hosted":
+        comments.insert(0, _app_comment(full_record("old0", "FINDINGS", 1, False, "codex",
+                                                   head="3" * 40), text="[P2] Older finding"))
+    elif prior == "native":
+        comments.insert(0, _native_comment("3" * 40, when="2026-09-23T03:00:00Z"))
+    if source == "posted":
+        comments.append(_comment(full_record(key, "CLEAN", 0, False, "ollama:gpt-oss:20b", head=head, base=base)))
+    elif source == "cached":
+        run = repo / ".git/local-reviews/pr-1-local"
+        run.mkdir(parents=True)
+        (run / "manifest.json").write_text(json.dumps({
+            "pr": 1, "status": "CLEAN", "head": head, "base": base,
+            "architecture": "gptoss", "started_at": 100, "review_id": "local"}))
+    else:
+        monkeypatch.setattr(rg, "active_family_locks", lambda pr: [{
+            "key": key, "head": head, "scope": "full", "family": None,
+            "reviewer": "openai-local", "budget_family": "openai", "run_id": "local"}])
+    rounds = rg.codex_rounds(comments, [], [])
+    assert rg.passing_families(comments, key) == {"anthropic"}
+    monkeypatch.setattr(rg, "_resolve", lambda a: (1, "o/r", key, "gemini/x"))
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: comments)
+    monkeypatch.setattr(rg, "pr_rounds", lambda *a: rounds)
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: ["src/oauth_provider.py"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda *a: ["src/oauth_provider.py"])
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"google"})
+    ran = []
+    monkeypatch.setattr(rg, "review_with_fallback", lambda *a: ran.append(a[3]) or 0)
+    monkeypatch.setattr(rg, "second_family_pass", lambda *a: 0)
+    args = SimpleNamespace(base=base, budget=30, fresh=True, reviewer="codex", budget_hold_exit=True)
+    assert rg.cmd_review(args) == (0 if prior == "none" else rg.BUDGET_HELD)
+    assert ran == (["codex"] if prior == "none" else [])
+
+
 def test_missing_second_family_on_sensitive_path_is_not_blocked_by_round_cap(repo, reviewed_followup, monkeypatch):
     """When the first family passed via a scope=fix follow-up after 3 cycles,
     the second required family can still run on the current diff without a grant."""
@@ -7145,6 +7326,7 @@ def test_missing_second_family_on_sensitive_path_is_not_blocked_by_round_cap(rep
     # non-joining full cycle by anthropic does not get another free exemption.
     rounds_with_anthropic = rg.CodexRounds(
         4,
+        attempted_families={'openai', 'anthropic'},
         cycles=[
             rg.ReviewCycle('1' * 40, 'old1', {'openai'}),
             rg.ReviewCycle('2' * 40, 'old2', {'openai'}),
@@ -7713,14 +7895,15 @@ def test_agy_google_invalid_model_falls_back_to_default_and_records_default(monk
     assert rg.record_family(rec) == "google"
 
 
-def test_agy_non_google_invalid_model_never_falls_back_and_cools_down_only_that_model(monkeypatch, tmp_path):
-    monkeypatch.setenv("REVIEW_AGY_MODEL", "claude-opus-5-5-high")
+@pytest.mark.parametrize("pin", ["claude-opus-5-5-high", "gemma4:latest", "ollama:gemini"])
+def test_agy_non_google_invalid_model_never_falls_back_and_cools_down_only_that_model(monkeypatch, tmp_path, pin):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", pin)
     monkeypatch.setattr(rg, "provider_state_path", lambda r: tmp_path / f"{r}.json")
     invalid_json = json.dumps({
         "conversation_id": "",
         "status": "ERROR",
         "response": "",
-        "error": 'invalid model selection (--model "claude-opus-5-5-high" --effort ""): model claude-opus-5-5-high is not recognized as a known model',
+        "error": f'invalid model selection (--model "{pin}" --effort ""): model {pin} is not recognized as a known model',
     }) + "\n"
     calls = []
 
@@ -7732,7 +7915,7 @@ def test_agy_non_google_invalid_model_never_falls_back_and_cools_down_only_that_
     def popen(cmd, stdout=None, stderr=None, cwd=None, **kw):
         calls.append(cmd)
         stdout.write(invalid_json)
-        stderr.write('error: invalid model selection (--model "claude-opus-5-5-high")\n')
+        stderr.write(f'error: invalid model selection (--model "{pin}")\n')
         return Proc()
 
     monkeypatch.setattr(rg.subprocess, "Popen", popen)
@@ -7817,6 +8000,15 @@ def test_failed_runs_counts_default_fallback_failures_against_google_agy_only(mo
     assert rg.failed_runs(comments, "k", "antigravity") == 1
     with rg._agy_model("claude-opus-5-5-high"):
         assert rg.failed_runs(comments, "k", "antigravity") == 0
+    with rg._agy_model("gemma4:latest"):
+        assert rg.failed_runs(comments, "k", "antigravity") == 0
+
+
+def test_rejected_supplemental_pin_backs_off_even_without_time_for_fallback(monkeypatch):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", "gemma4:latest")
+    rg.remember_unavailable("antigravity", "", "exit 1", invalid_model=True)
+    assert rg.provider_cooldown("antigravity") == "invalid_model"
+    assert rg._agy_default_cooldown() is None
 
 
 def test_agy_fallback_quota_cools_down_default_and_skips_further_default_fallback(tmp_path, monkeypatch):
