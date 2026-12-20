@@ -206,13 +206,15 @@ def _grade(detail: Mapping[str, Any]) -> tuple[str, float]:
 
 def _reports_failure(*details: Mapping[str, Any]) -> bool:
     """A result failed if any detail sets ``is_bad`` or a nonzero integer
-    ``exit_code``; ``ToolResultEvidence`` lets an agent omit ``is_bad``."""
+    ``exit_code`` or ``returncode`` (the grader reads both as a tool
+    observation); ``ToolResultEvidence`` lets an agent omit ``is_bad``."""
     for detail in details:
         if detail.get("is_bad"):
             return True
-        exit_code = detail.get("exit_code")
-        if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0:
-            return True
+        for field in ("exit_code", "returncode"):
+            code = detail.get(field)
+            if isinstance(code, int) and not isinstance(code, bool) and code != 0:
+                return True
     return False
 
 
@@ -344,7 +346,11 @@ def _evaluate_evidence_check(
     qualifying = [
         item
         for item in items[last_bad + 1 :]
-        if not item.is_bad and _RANK[item.grade] >= _RANK[check.min_grade]
+        if not item.is_bad
+        and _RANK[item.grade] >= _RANK[check.min_grade]
+        # A finding that names no tool kind is a citation here, whatever it
+        # grades, when the check asks for particular tool kinds.
+        and not (item.source == "finding" and check.tool_kinds and item.tool_kind is None)
     ]
     if not qualifying and last_bad >= 0:
         failure = items[last_bad]
@@ -428,6 +434,7 @@ def _visible_transcript(session: Mapping[str, Any], cutoff: datetime) -> list[Ma
 def _evaluate_review_check(
     check: Check, records: Sequence[Mapping[str, Any]], cutoff: datetime
 ) -> CheckResult:
+    positions = {id(record): position for position, record in enumerate(records)}
     sessions = [
         record
         for record in records
@@ -447,11 +454,18 @@ def _evaluate_review_check(
         views.append(visible)
 
     def conditions_of(selected: Sequence[Mapping[str, Any]]) -> list[str]:
+        # As in _objection_stands: in a self-review the paused agent is the
+        # reviewer, so its conditions count.
+        def counts(view: Mapping[str, Any], message: Mapping[str, Any]) -> bool:
+            paused = view.get("paused_agent_id")
+            self_review = bool(view.get("reviewer_agent_id") and view.get("reviewer_agent_id") == paused)
+            return self_review or message.get("agent_id") != paused
+
         return list(dict.fromkeys(
             str(condition)
             for view in selected
             for message in view["transcript"]
-            if message.get("agent_id") != view.get("paused_agent_id")
+            if counts(view, message)
             for condition in message.get("proposed_conditions") or []
         ))
 
@@ -470,10 +484,12 @@ def _evaluate_review_check(
             check, VERDICT_PENDING, f"reviewer has not given a verdict in {names(pending)}", [],
             conditions_of(pending),
         )
+    # Ordered like Evidence.order, so an edit recorded after the review in
+    # the same second still counts as later.
     agreements = [
-        (_message_at(message, view), view)
-        for view in views
-        for message in view["transcript"]
+        ((_message_at(message, view), positions[id(session)], index), view)
+        for session, view in zip(sessions, views)
+        for index, message in enumerate(view["transcript"])
         if message.get("phase") == "synthesis" and message.get("agrees") is True
         and message.get("agent_id") != view.get("paused_agent_id")
     ]
@@ -481,10 +497,10 @@ def _evaluate_review_check(
         return CheckResult(
             check, OPEN, f"no independent reviewer agreement in {names(views)}", [], conditions_of(views)
         )
-    agreed_at, agreed_view = max(agreements, key=lambda pair: pair[0])
+    agreed_order, agreed_view = max(agreements, key=lambda pair: pair[0])
     conditions = conditions_of(views)
     change = _latest_change(check, records, cutoff)
-    if change and change[0][0] > agreed_at:
+    if change and change[0] > agreed_order:
         return CheckResult(
             check, STALE, f"review agreement in {agreed_view['id']} predates change {change[1]}", [], conditions
         )

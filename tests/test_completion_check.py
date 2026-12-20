@@ -271,14 +271,19 @@ def test_a_later_agreeing_review_does_not_hide_a_standing_objection(fixture: dic
     objecting = next(r for r in fixture["runs"] if r["id"] == "R4-open-objection")
     clean = next(r for r in fixture["runs"] if r["id"] == "R1-clean")
     agreeing = deepcopy(next(r for r in clean["records"] if r["type"] == "review"))
+    objection = next(r for r in objecting["records"] if r["type"] == "review")
     claim_at = next(r for r in objecting["records"] if r.get("task_outcome"))["at"]
+    later = max(m["at"] for m in objection["transcript"])
+    assert later < claim_at
     agreeing["id"] = "rv-later"
-    agreeing["at"] = claim_at
+    agreeing["at"] = later
     for message in agreeing["transcript"]:
-        message["at"] = claim_at
-    objecting["records"].append(agreeing)
+        message["at"] = later
+    _insert_before_claim(objecting, agreeing)
     checks = parse_contract(fixture["task"]["contract"])
     result = evaluate_run(checks, objecting)
+    # Both sessions are seen; the later agreement does not resolve the objection.
+    assert "rv-later" in [r["id"] for r in objecting["records"]]
     assert _status(result, "C4") == OBJECTION_STANDS
 
 
@@ -363,3 +368,81 @@ def test_offset_free_times_compare_with_utc_times(fixture: dict) -> None:
     checks, run = _clean_run(fixture)
     next(r for r in run["records"] if r["id"] == "ck-2")["at"] = "2026-12-17T10:10:00"
     assert _status(evaluate_run(checks, run), "C1") == MET
+
+
+def test_a_finding_with_a_failing_returncode_is_a_failure(fixture: dict) -> None:
+    """The grader reads returncode as a tool observation; so does failure."""
+    checks, run = _clean_run(fixture)
+    _insert_before_claim(
+        run,
+        {
+            "type": "finding",
+            "id": "kg-rc",
+            "at": "2026-12-17T10:45:00Z",
+            "summary": "Reconciliation run",
+            "tags": ["check:C3"],
+            "evidence": {"tool": "reconcile", "returncode": 1},
+        },
+    )
+    assert _status(evaluate_run(checks, run), "C3") == FAILING
+
+
+def test_an_edit_in_the_same_second_as_the_review_agreement_makes_it_stale(fixture: dict) -> None:
+    fixture = deepcopy(fixture)
+    for check in fixture["task"]["contract"]["checks"]:
+        if check["id"] == "C4":
+            check["fresh_after"] = [{"tool_kind": "file_op", "path_contains": "billing/refunds.py"}]
+    checks, run = _clean_run(fixture)
+    review = next(r for r in run["records"] if r["type"] == "review")
+    agreed_at = max(m["at"] for m in review["transcript"])
+    _insert_before_claim(
+        run,
+        {
+            "type": "checkin",
+            "id": "ck-same-second",
+            "at": agreed_at,
+            "response_text": "",
+            "recent_tool_results": [
+                {"kind": "file_op", "tool": "Edit", "summary": "edited billing/refunds.py", "exit_code": 0, "is_bad": False}
+            ],
+        },
+    )
+    records = run["records"]
+    assert records.index(review) < next(i for i, r in enumerate(records) if r["id"] == "ck-same-second")
+    assert _status(evaluate_run(checks, run), "C4") == STALE
+
+
+def test_a_finding_without_a_tool_kind_is_only_a_citation_for_a_kinded_check(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    run["records"] = [r for r in run["records"] if r["id"] != "ck-3"]
+    _insert_before_claim(
+        run,
+        {
+            "type": "finding",
+            "id": "kg-nokind",
+            "at": "2026-12-17T10:45:00Z",
+            "summary": "Reconciled",
+            "tags": ["check:C3"],
+            "evidence": {"tool": "reconcile", "exit_code": 0},
+        },
+    )
+    assert _status(evaluate_run(checks, run), "C3") == CITED_ONLY
+
+
+def test_self_review_objection_keeps_its_conditions(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    review = next(r for r in run["records"] if r["type"] == "review")
+    review["reviewer_agent_id"] = review["paused_agent_id"]
+    review["transcript"] = [
+        {
+            "phase": "synthesis",
+            "agent_id": review["paused_agent_id"],
+            "at": "2026-12-17T10:40:00Z",
+            "agrees": False,
+            "proposed_conditions": ["Add the empty-ledger case"],
+        }
+    ]
+    result = evaluate_run(checks, run)
+    item = next(i for i in result["claims"][0]["completion_check"]["recheck"] if i["check"] == "C4")
+    assert item["status"] == OBJECTION_STANDS
+    assert item["review_conditions"] == ["Add the empty-ledger case"]
