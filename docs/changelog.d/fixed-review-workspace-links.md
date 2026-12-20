@@ -1,0 +1,1 @@
+- **PR reviews** now shorten paths and file URLs for Antigravity’s temporary directory, including examples quoted by other reviewers. The published text explains the abbreviations and keeps file names and line anchors.
