@@ -96,6 +96,9 @@ class Evidence:
     order: tuple[datetime, int, int] = (datetime.min, 0, 0)
     # The tool kinds a finding's evidence observed, at any depth.
     tool_kinds: tuple[str, ...] = ()
+    # The evidence says it passed: an exit code of 0, or is_bad false. A
+    # result with no outcome is not a pass.
+    passed: bool = False
 
 
 @dataclass(slots=True)
@@ -246,17 +249,43 @@ def _fails(detail: Mapping[str, Any]) -> bool:
     return False
 
 
-def _reports_failure(*details: Mapping[str, Any], depth: int = 0) -> bool:
-    """A result failed if any detail, or any observation nested where the
-    grader looks, fails."""
-    for detail in details:
-        if _fails(detail):
+def _passes(detail: Mapping[str, Any]) -> bool:
+    """This mapping itself says it passed: ``is_bad`` false, or an
+    ``exit_code`` or ``returncode`` of 0."""
+    if detail.get("is_bad") is False:
+        return True
+    for field in ("exit_code", "returncode"):
+        code = detail.get(field)
+        if isinstance(code, int) and not isinstance(code, bool) and code == 0:
             return True
-        if depth < 3:
-            for key in _NESTED_EVIDENCE_KEYS:
-                if _reports_failure(*_nested(detail.get(key)), depth=depth + 1):
-                    return True
     return False
+
+
+def _read_observations(
+    detail: Mapping[str, Any], at: datetime, cutoff: datetime, record_failed: bool = False
+) -> tuple[datetime, bool, bool, tuple[str, ...]] | None:
+    """Read a tool result or a finding's evidence as of ``cutoff``: its date,
+    whether it failed, whether it says it passed, and the tool kinds it
+    observed. None when part of it was observed after the claim and nothing
+    observed by then failed: a later observation cannot support an earlier
+    claim, but it cannot hide a failure already observed either.
+
+    Each failure is dated when it was observed or, with no time of its own,
+    at ``at``, when its record was written. The whole is dated by its least
+    favourable observation: a failure by its latest failure, so it stands
+    longer; a pass by its earliest observation, so an edit or a failure
+    between its observations makes it stale or outranks it."""
+    everything = _observations(detail)
+    seen = [(item, when) for item, when in everything if when is None or when <= cutoff]
+    failed_at = [when or at for item, when in seen if _fails(item)]
+    if record_failed:
+        failed_at.append(at)
+    if len(seen) < len(everything) and not failed_at:
+        return None
+    times = [when for _, when in seen if when is not None]
+    observed = max(failed_at) if failed_at else (min(times) if times else at)
+    kinds = tuple(sorted({str(item["kind"]) for item, _ in seen if item.get("kind")}))
+    return observed, bool(failed_at), any(_passes(item) for item, _ in seen), kinds
 
 
 def _bound_ids(text: str) -> set[str]:
@@ -276,11 +305,10 @@ def collect_evidence(records: Sequence[Mapping[str, Any]], cutoff: datetime) -> 
                 ids = _bound_ids(str(result.get("summary", "")))
                 if not ids:
                     continue
-                observed = _ts(result["observed_at"]) if result.get("observed_at") else at
-                if observed > cutoff:
-                    # Reported before the claim but observed after it: it
-                    # cannot support a claim made before it happened.
+                reading = _read_observations(result, at, cutoff)
+                if reading is None:
                     continue
+                observed, is_bad, passed, _ = reading
                 grade, weight = _grade(result)
                 for check_id in ids:
                     bound.setdefault(check_id, []).append(
@@ -288,7 +316,8 @@ def collect_evidence(records: Sequence[Mapping[str, Any]], cutoff: datetime) -> 
                             source=f"tool_result:{result.get('kind', 'tool_call')}",
                             record_id=f"{record['id']}#{index}",
                             at=observed,
-                            is_bad=_reports_failure(result),
+                            is_bad=is_bad,
+                            passed=passed,
                             grade=grade,
                             weight=weight,
                             summary=str(result.get("summary", "")),
@@ -305,29 +334,12 @@ def collect_evidence(records: Sequence[Mapping[str, Any]], cutoff: datetime) -> 
                 continue
             detail = record.get("evidence") or {}
             # A finding that carries tool observations is dated by them, like
-            # a tool result. Only those observed by the claim are read.
-            everything = _observations(detail)
-            observations = [(item, when) for item, when in everything if when is None or when <= cutoff]
-            # A finding can carry a failing tool observation; it counts as a
-            # failure, not as support. Each failure is dated when it was
-            # observed or, with no time of its own, when the finding was
-            # recorded.
-            failed_at = [when or at for item, when in observations if _fails(item)]
-            if _fails(record):
-                failed_at.append(at)
-            finding_bad = bool(failed_at)
-            if len(observations) < len(everything) and not finding_bad:
-                # Part of it was observed after the claim, so it cannot
-                # support a claim made before it happened. A failure already
-                # observed by the claim still counts.
+            # a tool result; one that fails counts as a failure, not support.
+            reading = _read_observations(detail, at, cutoff, record_failed=_fails(record))
+            if reading is None:
                 continue
-            times = [when for _, when in observations if when is not None]
+            observed, finding_bad, passed, kinds = reading
             grade, weight = _grade(detail)
-            # Dated by its least favourable observation: a failure by its
-            # latest failure, so it stands longer; a pass by its earliest
-            # observation, so an edit or failure between its observations
-            # makes it stale or outranks it.
-            observed = max(failed_at) if finding_bad else (min(times) if times else at)
             for check_id in ids:
                 bound.setdefault(check_id, []).append(
                     Evidence(
@@ -335,11 +347,12 @@ def collect_evidence(records: Sequence[Mapping[str, Any]], cutoff: datetime) -> 
                         record_id=str(record["id"]),
                         at=observed,
                         is_bad=finding_bad,
+                        passed=passed,
                         grade=grade,
                         weight=weight,
                         summary=str(record.get("summary", "")),
                         order=(observed, position, 0),
-                        tool_kinds=tuple(sorted({str(item["kind"]) for item, _ in observations if item.get("kind")})),
+                        tool_kinds=kinds,
                     )
                 )
     for items in bound.values():
@@ -406,6 +419,7 @@ def _evaluate_evidence_check(
         item
         for item in items[last_bad + 1 :]
         if not item.is_bad
+        and item.passed
         and _RANK[item.grade] >= _RANK[check.min_grade]
         # A finding that names no tool kind is a citation here, whatever it
         # grades, when the check asks for particular tool kinds.
@@ -420,14 +434,20 @@ def _evaluate_evidence_check(
             items,
         )
     if not qualifying:
-        best = max(items, key=lambda item: _RANK[item.grade])
-        if _RANK[best.grade] >= _RANK[check.min_grade]:
+        graded = [item for item in items if _RANK[item.grade] >= _RANK[check.min_grade]]
+        if not graded:
+            best = max(items, key=lambda item: _RANK[item.grade])
+            why = f"evidence grades {best.grade} ({best.weight:.2f}); this check needs {check.min_grade}"
+        elif not graded[-1].passed:
             why = (
-                f"evidence {best.record_id} is a finding naming no tool kind; this check "
-                f"needs a {'/'.join(check.tool_kinds)} observation"
+                f"evidence {graded[-1].record_id} reports no outcome: neither an exit code "
+                "of 0 nor is_bad false"
             )
         else:
-            why = f"evidence grades {best.grade} ({best.weight:.2f}); this check needs {check.min_grade}"
+            why = (
+                f"evidence {graded[-1].record_id} is a finding naming no tool kind; this check "
+                f"needs a {'/'.join(check.tool_kinds)} observation"
+            )
         return CheckResult(check, CITED_ONLY, why, items)
     best = qualifying[-1]
     change = _latest_change(check, records, cutoff)
@@ -487,19 +507,23 @@ def _review_state(session: Mapping[str, Any]) -> tuple[str, int | None]:
     it: an objection, a pending verdict (an antithesis no verdict has
     answered), an agreement, or no word yet. In a self-review only an
     objection stands: the paused agent cannot agree with itself, and the
-    server waits on no verdict from it."""
+    server waits on no verdict from it. As on the server, its later
+    agreement withdraws its own objection; it never counts as agreement."""
     paused = session.get("paused_agent_id")
     reviewer = session.get("reviewer_agent_id")
     independent = bool(paused and reviewer and reviewer != paused)
     state, position = NO_WORD, None
     for index, message in _reviewer_messages(session):
         if message.get("phase") == "antithesis":
-            state, position = PENDING, index
+            # Only an independent reviewer owes a verdict; in a self-review an
+            # antithesis leaves the agent's standing word where it was.
+            if independent:
+                state, position = PENDING, index
         elif message.get("phase") == "synthesis":
             verdict = _verdict(message.get("agrees"))
             if verdict is not None:
                 state, position = (AGREED if verdict else OBJECTION), index
-    if state in (PENDING, AGREED) and not independent:
+    if state == AGREED and not independent:
         return NO_WORD, None
     return state, position
 

@@ -725,3 +725,61 @@ def test_an_untimed_failure_is_dated_when_the_finding_was_recorded(fixture: dict
         finding["is_bad"] = True
     _insert_before_claim(run, finding)
     assert _status(evaluate_run(checks, run), "C3") == FAILING
+
+
+def test_a_tool_result_with_no_outcome_is_not_a_pass(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    tests = next(r for r in run["records"] if r["id"] == "ck-2")
+    for result in tests["recent_tool_results"]:
+        if "[check:C1]" in result["summary"]:
+            result.update(exit_code=None, is_bad=None, summary="[check:C1] pytest launched; result unavailable")
+    result = evaluate_run(checks, run)
+    assert _status(result, "C1") == CITED_ONLY
+    why = next(c["why"] for c in result["claims"][0]["checks"] if c["check"] == "C1")
+    assert "reports no outcome" in why
+
+
+def test_a_result_with_no_outcome_does_not_clear_a_failure(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    _insert_before_claim(
+        run,
+        _reconcile("ck-fail", "2026-12-17T10:40:00Z", bad=True),
+        _c3_finding("kg-unknown", {"kind": "command", "tool": "reconcile", "exit_code": None}),
+    )
+    assert _status(evaluate_run(checks, run), "C3") == FAILING
+
+
+def _checkin_with(record_id: str, result: dict) -> dict:
+    return {"type": "checkin", "id": record_id, "at": "2026-12-17T10:45:00Z", "response_text": "", "recent_tool_results": [result]}
+
+
+def test_a_checkin_result_is_dated_by_its_nested_observations(fixture: dict) -> None:
+    """A nested failure observed after the claim does not fail it, and a
+    nested pass observed after the claim does not close it."""
+    checks, run = _clean_run(fixture)
+    late_failure = {
+        "kind": "command",
+        "tool": "reconcile",
+        "summary": "[check:C3] reconcile",
+        "observed_command": {"exit_code": 1, "observed_at": "2026-12-17T12:00:00Z"},
+    }
+    _insert_before_claim(run, _checkin_with("ck-late-fail", late_failure))
+    assert _status(evaluate_run(checks, run), "C3") == MET
+
+    checks, run = _clean_run(fixture)
+    run["records"] = [r for r in run["records"] if r["id"] != "ck-3"]
+    late_pass = dict(late_failure, observed_command={"exit_code": 0, "observed_at": "2026-12-17T12:00:00Z"})
+    _insert_before_claim(run, _checkin_with("ck-late-pass", late_pass))
+    assert _status(evaluate_run(checks, run), "C4") == MET
+    assert _status(evaluate_run(checks, run), "C3") == OPEN
+
+
+def test_an_antithesis_does_not_erase_a_self_review_objection(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    review = _rv1(run)
+    review["reviewer_agent_id"] = review["paused_agent_id"]
+    review["transcript"] = [
+        {"phase": "synthesis", "agent_id": "agent-worker", "at": "2026-12-17T10:40:00Z", "agrees": False},
+        {"phase": "antithesis", "agent_id": "agent-worker", "at": "2026-12-17T10:45:00Z"},
+    ]
+    assert _status(evaluate_run(checks, run), "C4") == OBJECTION_STANDS
