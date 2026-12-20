@@ -252,3 +252,30 @@ def test_closed_after_recheck_needs_a_recheck(fixture: dict) -> None:
     result = evaluate_run(checks, run)
     assert len(result["claims"]) == 2
     assert result["closed_after_recheck"] is False
+
+
+def test_a_nonzero_exit_without_is_bad_is_a_failure(fixture: dict) -> None:
+    """ToolResultEvidence lets an agent omit is_bad; the exit code still counts."""
+    checks, run = _clean_run(fixture)
+    checkin = next(r for r in run["records"] if r["id"] == "ck-2")
+    for result in checkin["recent_tool_results"]:
+        if "[check:C1]" in result["summary"]:
+            result["exit_code"] = 1
+            del result["is_bad"]
+    assert _status(evaluate_run(checks, run), "C1") == FAILING
+
+
+def test_a_later_agreeing_review_does_not_hide_a_standing_objection(fixture: dict) -> None:
+    fixture = deepcopy(fixture)
+    objecting = next(r for r in fixture["runs"] if r["id"] == "R4-open-objection")
+    clean = next(r for r in fixture["runs"] if r["id"] == "R1-clean")
+    agreeing = deepcopy(next(r for r in clean["records"] if r["type"] == "review"))
+    claim_at = next(r for r in objecting["records"] if r.get("task_outcome"))["at"]
+    agreeing["id"] = "rv-later"
+    agreeing["at"] = claim_at
+    for message in agreeing["transcript"]:
+        message["at"] = claim_at
+    objecting["records"].append(agreeing)
+    checks = parse_contract(fixture["task"]["contract"])
+    result = evaluate_run(checks, objecting)
+    assert _status(result, "C4") == OBJECTION_STANDS

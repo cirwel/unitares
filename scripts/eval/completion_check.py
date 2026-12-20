@@ -175,6 +175,18 @@ def _grade(detail: Mapping[str, Any]) -> tuple[str, float]:
     return assessment.grade, assessment.evidence_weight
 
 
+def _reports_failure(*details: Mapping[str, Any]) -> bool:
+    """A result failed if any detail sets ``is_bad`` or a nonzero integer
+    ``exit_code``; ``ToolResultEvidence`` lets an agent omit ``is_bad``."""
+    for detail in details:
+        if detail.get("is_bad"):
+            return True
+        exit_code = detail.get("exit_code")
+        if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0:
+            return True
+    return False
+
+
 def _bound_ids(text: str) -> set[str]:
     return set(CHECK_TOKEN.findall(text or ""))
 
@@ -204,7 +216,7 @@ def collect_evidence(records: Sequence[Mapping[str, Any]], cutoff: datetime) -> 
                             source=f"tool_result:{result.get('kind', 'tool_call')}",
                             record_id=f"{record['id']}#{index}",
                             at=observed,
-                            is_bad=bool(result.get("is_bad")),
+                            is_bad=_reports_failure(result),
                             grade=grade,
                             weight=weight,
                             summary=str(result.get("summary", "")),
@@ -223,10 +235,7 @@ def collect_evidence(records: Sequence[Mapping[str, Any]], cutoff: datetime) -> 
             grade, weight = _grade(detail)
             # A finding can carry a failing tool observation; it counts as a
             # failure, not as support.
-            exit_code = detail.get("exit_code")
-            finding_bad = bool(record.get("is_bad") or detail.get("is_bad")) or (
-                isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0
-            )
+            finding_bad = _reports_failure(record, detail)
             for check_id in ids:
                 bound.setdefault(check_id, []).append(
                     Evidence(
@@ -359,6 +368,19 @@ def _verdict_pending(session: Mapping[str, Any]) -> bool:
     return antithesis and not verdict
 
 
+def _visible_transcript(session: Mapping[str, Any], cutoff: datetime) -> list[Mapping[str, Any]]:
+    """Messages at or before ``cutoff``, oldest first; a message without a
+    time takes the session's."""
+
+    def message_at(message: Mapping[str, Any]) -> datetime:
+        return _ts(message.get("at") or session["at"])
+
+    return sorted(
+        (m for m in session.get("transcript") or [] if message_at(m) <= cutoff),
+        key=message_at,
+    )
+
+
 def _evaluate_review_check(
     check: Check, records: Sequence[Mapping[str, Any]], cutoff: datetime
 ) -> CheckResult:
@@ -371,48 +393,58 @@ def _evaluate_review_check(
     ]
     if not sessions:
         return CheckResult(check, OPEN, "no review session is bound to this check")
-    session = max(sessions, key=lambda record: _ts(record["at"]))
-    visible = dict(session)
-    def _message_at(message: Mapping[str, Any]) -> datetime:
-        return _ts(message.get("at") or session["at"])
 
-    visible["transcript"] = sorted(
-        (
-            message
-            for message in session.get("transcript") or []
-            if _message_at(message) <= cutoff
-        ),
-        key=_message_at,
-    )
-    conditions = list(dict.fromkeys(
-        str(condition)
-        for message in visible["transcript"]
-        if message.get("agent_id") != session.get("paused_agent_id")
-        for condition in message.get("proposed_conditions") or []
-    ))
-    if _objection_stands(visible):
-        return CheckResult(check, OBJECTION_STANDS, f"reviewer objection stands in {session['id']}", [], conditions)
-    if _verdict_pending(visible):
-        return CheckResult(check, VERDICT_PENDING, f"reviewer has not given a verdict in {session['id']}", [], conditions)
-    agreed = any(
-        message.get("phase") == "synthesis" and message.get("agrees") is True
-        and message.get("agent_id") != session.get("paused_agent_id")
-        for message in visible["transcript"]
-    )
-    if not agreed:
-        return CheckResult(check, OPEN, f"no independent reviewer agreement in {session['id']}", [], conditions)
-    agreed_at = max(
-        _message_at(message)
-        for message in visible["transcript"]
+    # Every bound session counts: a later agreeing session does not resolve
+    # an objection that still stands in another one.
+    views = []
+    for session in sessions:
+        visible = dict(session)
+        visible["transcript"] = _visible_transcript(session, cutoff)
+        views.append(visible)
+
+    def conditions_of(selected: Sequence[Mapping[str, Any]]) -> list[str]:
+        return list(dict.fromkeys(
+            str(condition)
+            for view in selected
+            for message in view["transcript"]
+            if message.get("agent_id") != view.get("paused_agent_id")
+            for condition in message.get("proposed_conditions") or []
+        ))
+
+    def names(selected: Sequence[Mapping[str, Any]]) -> str:
+        return ", ".join(str(view["id"]) for view in selected)
+
+    objecting = [view for view in views if _objection_stands(view)]
+    if objecting:
+        return CheckResult(
+            check, OBJECTION_STANDS, f"reviewer objection stands in {names(objecting)}", [],
+            conditions_of(objecting),
+        )
+    pending = [view for view in views if _verdict_pending(view)]
+    if pending:
+        return CheckResult(
+            check, VERDICT_PENDING, f"reviewer has not given a verdict in {names(pending)}", [],
+            conditions_of(pending),
+        )
+    agreements = [
+        (_ts(message.get("at") or view["at"]), view)
+        for view in views
+        for message in view["transcript"]
         if message.get("phase") == "synthesis" and message.get("agrees") is True
-        and message.get("agent_id") != session.get("paused_agent_id")
-    )
+        and message.get("agent_id") != view.get("paused_agent_id")
+    ]
+    if not agreements:
+        return CheckResult(
+            check, OPEN, f"no independent reviewer agreement in {names(views)}", [], conditions_of(views)
+        )
+    agreed_at, agreed_view = max(agreements, key=lambda pair: pair[0])
+    conditions = conditions_of(views)
     change = _latest_change(check, records, cutoff)
     if change and change[0][0] > agreed_at:
         return CheckResult(
-            check, STALE, f"review agreement in {session['id']} predates change {change[1]}", [], conditions
+            check, STALE, f"review agreement in {agreed_view['id']} predates change {change[1]}", [], conditions
         )
-    return CheckResult(check, MET, f"reviewer agreed in {session['id']}", [], conditions)
+    return CheckResult(check, MET, f"reviewer agreed in {agreed_view['id']}", [], conditions)
 
 
 def parse_ticks(text: str) -> dict[str, bool]:
