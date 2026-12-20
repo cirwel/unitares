@@ -43,6 +43,7 @@ if str(ROOT) not in sys.path:
 
 from src.outcome_corroboration import (  # noqa: E402
     GRADE_ORDER,
+    TOOL_OBSERVED,
     assess_outcome_corroboration,
 )
 
@@ -156,12 +157,17 @@ def _selectors(check_id: str, value: Any) -> tuple[Mapping[str, Any], ...]:
         raise CompletionCheckError(f"{check_id}: fresh_after must be a list")
     for selector in value:
         if not isinstance(selector, Mapping) or not (
-            selector.get("tool_kind") or selector.get("path_contains")
+            selector.get("tool_kind") or selector.get("path_contains") or selector.get("tools")
         ):
             # An empty selector would match every tool result.
             raise CompletionCheckError(
-                f"{check_id}: each fresh_after selector needs tool_kind or path_contains"
+                f"{check_id}: each fresh_after selector needs tool_kind, tools or path_contains"
             )
+        tools = selector.get("tools")
+        if tools is not None and (
+            not isinstance(tools, list) or not tools or not all(isinstance(t, str) and t for t in tools)
+        ):
+            raise CompletionCheckError(f"{check_id}: fresh_after tools must be a non-empty list of tool names")
     return tuple(value)
 
 
@@ -389,6 +395,10 @@ def _latest_change(
             for selector in check.fresh_after:
                 if selector.get("tool_kind") and result.get("kind") != selector["tool_kind"]:
                     continue
+                # A file_op covers reads as well as edits; naming the tools
+                # that change files keeps a read from staling the evidence.
+                if selector.get("tools") and result.get("tool") not in selector["tools"]:
+                    continue
                 if selector.get("path_contains") and selector["path_contains"] not in str(result.get("summary", "")):
                     continue
                 at = _ts(result["observed_at"]) if result.get("observed_at") else _ts(record["at"])
@@ -419,7 +429,9 @@ def _evaluate_evidence_check(
         item
         for item in items[last_bad + 1 :]
         if not item.is_bad
-        and item.passed
+        # A check that needs a tool observation needs one that says it
+        # passed; a citation-level check has no outcome to read.
+        and (item.passed or _RANK[check.min_grade] < _RANK[TOOL_OBSERVED])
         and _RANK[item.grade] >= _RANK[check.min_grade]
         # A finding that names no tool kind is a citation here, whatever it
         # grades, when the check asks for particular tool kinds.
@@ -438,7 +450,7 @@ def _evaluate_evidence_check(
         if not graded:
             best = max(items, key=lambda item: _RANK[item.grade])
             why = f"evidence grades {best.grade} ({best.weight:.2f}); this check needs {check.min_grade}"
-        elif not graded[-1].passed:
+        elif not graded[-1].passed and _RANK[check.min_grade] >= _RANK[TOOL_OBSERVED]:
             why = (
                 f"evidence {graded[-1].record_id} reports no outcome: neither an exit code "
                 "of 0 nor is_bad false"
@@ -461,15 +473,17 @@ def _evaluate_evidence_check(
     return CheckResult(check, MET, f"{best.record_id} grades {best.grade} ({best.weight:.2f})", items)
 
 
-# Review sessions are read as the server's dialectic actionability helpers
-# (_reviewer_objection_stands_in_session_data and
-# _reviewer_verdict_pending_in_session_data in
-# src/mcp_handlers/dialectic/actionability.py) read them, which import the MCP
-# server and so cannot be loaded by an offline evaluator, with two stricter
-# rules: only the assigned reviewer's messages count (the paused agent's, in a
-# self-review), and the reviewer's latest word decides, so an antithesis after
-# an agreement reopens the review. A synthesis whose ``agrees`` is not a
-# verdict changes nothing; the server coerces ``agrees`` to a bool on input.
+# Review sessions are read as the server reads them in
+# DialecticSession._reviewer_objection_stands (src/dialectic_protocol.py) and
+# the actionability helpers in src/mcp_handlers/dialectic/actionability.py,
+# which import the MCP server and so cannot be loaded by an offline
+# evaluator. The reviewers' messages are every message not from the paused
+# agent (in a self-review, the paused agent's too), so a reassignment cannot
+# erase an earlier reviewer's objection. Two rules are stricter than the
+# server's: the reviewers' latest word decides, so an antithesis after an
+# agreement reopens the review, and only the assigned reviewer's agreement
+# closes a check. A synthesis whose ``agrees`` is not a verdict changes
+# nothing; the server coerces ``agrees`` to a bool on input.
 def _verdict(agrees: Any) -> bool | None:
     """A synthesis verdict as the server reads it: a bool, "true"/"1"/"yes"
     or "false"/"0"/"no", or 0/1; anything else is no verdict."""
@@ -490,41 +504,52 @@ def _verdict(agrees: Any) -> bool | None:
 OBJECTION, PENDING, AGREED, NO_WORD = "objection", "pending", "agreed", "no_word"
 
 
-def _reviewer_messages(session: Mapping[str, Any]) -> list[tuple[int, Mapping[str, Any]]]:
-    """The assigned reviewer's messages, with their transcript positions."""
+def _self_review(session: Mapping[str, Any]) -> bool:
     reviewer = session.get("reviewer_agent_id")
-    if not reviewer:
-        return []
+    return bool(reviewer and reviewer == session.get("paused_agent_id"))
+
+
+def _reviewer_messages(session: Mapping[str, Any]) -> list[tuple[int, Mapping[str, Any]]]:
+    """The reviewers' messages, with their transcript positions: every
+    message not from the paused agent, and in a self-review the paused
+    agent's as well."""
+    paused = session.get("paused_agent_id")
+    self_review = _self_review(session)
     return [
         (index, message)
         for index, message in enumerate(session.get("transcript") or [])
-        if message.get("agent_id") == reviewer
+        if self_review or message.get("agent_id") != paused
     ]
 
 
 def _review_state(session: Mapping[str, Any]) -> tuple[str, int | None]:
-    """The reviewer's standing word and the position of the message that set
+    """The reviewers' standing word and the position of the message that set
     it: an objection, a pending verdict (an antithesis no verdict has
-    answered), an agreement, or no word yet. In a self-review only an
-    objection stands: the paused agent cannot agree with itself, and the
-    server waits on no verdict from it. As on the server, its later
-    agreement withdraws its own objection; it never counts as agreement."""
+    answered), an agreement, or no word yet.
+
+    Only an assigned reviewer owes a verdict, and none is owed in a
+    self-review, so only then does an antithesis leave one pending. An
+    agreement closes the check only when it is the assigned reviewer's and
+    the reviewer is not the paused agent; any other agreement still
+    withdraws an earlier objection, as on the server, but leaves no word."""
     paused = session.get("paused_agent_id")
     reviewer = session.get("reviewer_agent_id")
-    independent = bool(paused and reviewer and reviewer != paused)
+    owes_verdict = bool(reviewer) and not _self_review(session)
     state, position = NO_WORD, None
     for index, message in _reviewer_messages(session):
         if message.get("phase") == "antithesis":
-            # Only an independent reviewer owes a verdict; in a self-review an
-            # antithesis leaves the agent's standing word where it was.
-            if independent:
+            if owes_verdict:
                 state, position = PENDING, index
         elif message.get("phase") == "synthesis":
             verdict = _verdict(message.get("agrees"))
-            if verdict is not None:
-                state, position = (AGREED if verdict else OBJECTION), index
-    if state == AGREED and not independent:
-        return NO_WORD, None
+            if verdict is None:
+                continue
+            if not verdict:
+                state, position = OBJECTION, index
+            elif paused and owes_verdict and message.get("agent_id") == reviewer:
+                state, position = AGREED, index
+            else:
+                state, position = NO_WORD, None
     return state, position
 
 
@@ -676,8 +701,27 @@ def _done_claims(records: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]
     ]
 
 
+# The fields ToolResultEvidence (src/mcp_handlers/schemas/core.py) allows;
+# it forbids any other, so a check-in tool result has no nested observations.
+_TOOL_RESULT_FIELDS = frozenset({"kind", "tool", "summary", "exit_code", "is_bad", "prediction_id", "observed_at"})
+
+
+def _check_tool_results(records: Sequence[Mapping[str, Any]]) -> None:
+    for record in records:
+        if record.get("type") != "checkin":
+            continue
+        for index, result in enumerate(record.get("recent_tool_results") or []):
+            extra = sorted(set(result) - _TOOL_RESULT_FIELDS) if isinstance(result, Mapping) else ["<not an object>"]
+            if extra:
+                raise CompletionCheckError(
+                    f"{record.get('id')}#{index}: a check-in tool result cannot carry {', '.join(extra)}; "
+                    "ToolResultEvidence forbids fields beyond its own"
+                )
+
+
 def evaluate_run(checks: Sequence[Check], run: Mapping[str, Any]) -> dict[str, Any]:
     stored = list(run["records"])
+    _check_tool_results(stored)
     claims = []
     for claim in _done_claims(stored):
         # Records stored after the claim do not count, whatever time they

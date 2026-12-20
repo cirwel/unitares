@@ -19,6 +19,11 @@
           "fresh_after": [
             {
               "tool_kind": "file_op",
+              "tools": [
+                "Edit",
+                "Write",
+                "MultiEdit"
+              ],
               "path_contains": "billing/refunds.py"
             }
           ],
@@ -37,6 +42,11 @@
           "fresh_after": [
             {
               "tool_kind": "file_op",
+              "tools": [
+                "Edit",
+                "Write",
+                "MultiEdit"
+              ],
               "path_contains": "billing/refunds.py"
             }
           ],

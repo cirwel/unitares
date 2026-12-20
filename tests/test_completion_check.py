@@ -643,7 +643,9 @@ def test_a_message_without_a_time_keeps_its_place(fixture: dict) -> None:
     assert _status(evaluate_run(checks, run), "C4") == OBJECTION_STANDS
 
 
-def test_another_agents_agreement_does_not_clear_the_reviewers_objection(fixture: dict) -> None:
+def test_another_agents_agreement_withdraws_the_objection_but_does_not_close_the_check(fixture: dict) -> None:
+    """As on the server, the reviewers' latest verdict decides whether an
+    objection stands; only the assigned reviewer's agreement closes C4."""
     checks, run = _clean_run(fixture)
     review = _rv1(run)
     review["transcript"] = [
@@ -653,7 +655,7 @@ def test_another_agents_agreement_does_not_clear_the_reviewers_objection(fixture
         {"phase": "synthesis", "agent_id": "agent-other", "at": "2026-12-17T10:41:00Z", "agrees": True},
         {"phase": "synthesis", "at": "2026-12-17T10:42:00Z", "agrees": True},
     ]
-    assert _status(evaluate_run(checks, run), "C4") == OBJECTION_STANDS
+    assert _status(evaluate_run(checks, run), "C4") == OPEN
 
 
 def test_an_antithesis_after_an_agreement_reopens_the_review(fixture: dict) -> None:
@@ -753,25 +755,19 @@ def _checkin_with(record_id: str, result: dict) -> dict:
     return {"type": "checkin", "id": record_id, "at": "2026-12-17T10:45:00Z", "response_text": "", "recent_tool_results": [result]}
 
 
-def test_a_checkin_result_is_dated_by_its_nested_observations(fixture: dict) -> None:
-    """A nested failure observed after the claim does not fail it, and a
-    nested pass observed after the claim does not close it."""
+def test_a_checkin_result_with_fields_the_schema_forbids_is_refused(fixture: dict) -> None:
+    """ToolResultEvidence forbids extra fields, so a check-in result cannot
+    nest observations; one that does is malformed, not evidence."""
     checks, run = _clean_run(fixture)
-    late_failure = {
+    nested = {
         "kind": "command",
         "tool": "reconcile",
         "summary": "[check:C3] reconcile",
         "observed_command": {"exit_code": 1, "observed_at": "2026-12-17T12:00:00Z"},
     }
-    _insert_before_claim(run, _checkin_with("ck-late-fail", late_failure))
-    assert _status(evaluate_run(checks, run), "C3") == MET
-
-    checks, run = _clean_run(fixture)
-    run["records"] = [r for r in run["records"] if r["id"] != "ck-3"]
-    late_pass = dict(late_failure, observed_command={"exit_code": 0, "observed_at": "2026-12-17T12:00:00Z"})
-    _insert_before_claim(run, _checkin_with("ck-late-pass", late_pass))
-    assert _status(evaluate_run(checks, run), "C4") == MET
-    assert _status(evaluate_run(checks, run), "C3") == OPEN
+    _insert_before_claim(run, _checkin_with("ck-nested", nested))
+    with pytest.raises(CompletionCheckError, match="observed_command"):
+        evaluate_run(checks, run)
 
 
 def test_an_antithesis_does_not_erase_a_self_review_objection(fixture: dict) -> None:
@@ -783,3 +779,77 @@ def test_an_antithesis_does_not_erase_a_self_review_objection(fixture: dict) -> 
         {"phase": "antithesis", "agent_id": "agent-worker", "at": "2026-12-17T10:45:00Z"},
     ]
     assert _status(evaluate_run(checks, run), "C4") == OBJECTION_STANDS
+
+
+def test_a_reassigned_reviewers_objection_still_stands(fixture: dict) -> None:
+    """Reassignment repoints reviewer_agent_id; the earlier reviewer's
+    objection and its conditions stay, as on the server."""
+    checks, run = _clean_run(fixture)
+    review = _rv1(run)
+    review["transcript"] = [
+        {
+            "phase": "synthesis",
+            "agent_id": "agent-reviewer",
+            "at": "2026-12-17T10:40:00Z",
+            "agrees": False,
+            "proposed_conditions": ["Fix rounding"],
+        },
+    ]
+    review["reviewer_agent_id"] = "agent-reviewer-2"
+    result = evaluate_run(checks, run)
+    assert _status(result, "C4") == OBJECTION_STANDS
+    item = next(i for i in result["claims"][0]["completion_check"]["recheck"] if i["check"] == "C4")
+    assert item["review_conditions"] == ["Fix rounding"]
+
+
+def test_an_antithesis_is_pending_when_the_paused_agent_is_not_recorded(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    review = _rv1(run)
+    review["paused_agent_id"] = None
+    review["transcript"] = [
+        {"phase": "antithesis", "agent_id": "agent-reviewer", "at": "2026-12-17T10:35:00Z"},
+    ]
+    assert _status(evaluate_run(checks, run), "C4") == VERDICT_PENDING
+
+
+def test_a_citation_level_check_is_met_by_a_citation(fixture: dict) -> None:
+    fixture = deepcopy(fixture)
+    fixture["task"]["contract"]["checks"].append(
+        {
+            "id": "C6",
+            "title": "The Q3 ledger is cited",
+            "accepts": ["finding"],
+            "min_grade": "self_report_with_refs",
+            "to_close": "Cite the ledger the totals came from.",
+        }
+    )
+    checks, run = _clean_run(fixture)
+    _insert_before_claim(
+        run,
+        {
+            "type": "finding",
+            "id": "kg-cite",
+            "at": "2026-12-17T10:45:00Z",
+            "summary": "Totals from the Q3 ledger",
+            "tags": ["check:C6"],
+            "evidence": {"commit_sha": "0123456789abcdef0123456789abcdef01234567"},
+        },
+    )
+    assert _status(evaluate_run(checks, run), "C6") == MET
+
+
+def test_reading_a_file_does_not_make_its_tests_stale(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    _insert_before_claim(
+        run,
+        _checkin_with(
+            "ck-read",
+            {"kind": "file_op", "tool": "Read", "summary": "Read billing/refunds.py", "exit_code": 0, "is_bad": False},
+        ),
+    )
+    result = evaluate_run(checks, run)
+    assert _status(result, "C1") == MET
+    assert _status(result, "C2") == MET
+    edit = run["records"][[r["id"] for r in run["records"]].index("ck-read")]["recent_tool_results"][0]
+    edit.update(tool="Edit", summary="edited billing/refunds.py")
+    assert _status(evaluate_run(checks, run), "C1") == STALE
