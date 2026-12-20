@@ -264,6 +264,22 @@ mark_evaluated() {  # <pr>
   EVALUATED_PRS="$EVALUATED_PRS $1"
 }
 
+# Read handover markers and attribution from the same unquoted PR text.
+OBSERVATION_LINES='
+def plain_lines:
+    [(.body // "") | splits("\\r?\\n")] as $lines
+    | (reduce $lines[] as $l ({fence: "", out: []};
+        ([$l | capture("^ {0,3}(?<m>`{3,}|~{3,})(?<rest>.*)$")] | first) as $run
+        | if $run != null then
+            if .fence == "" then
+              (if ($run.m[0:1] == "`" and ($run.rest | contains("`"))) then . else .fence = $run.m end)
+            elif ($run.m[0:1] == .fence[0:1] and ($run.m | length) >= (.fence | length)
+                  and ($run.rest | test("^\\s*$"))) then .fence = ""
+            else . end
+          elif .fence != "" or ($l | test("^\\s*>")) then .
+          else .out += [$l] end) | .out);
+'
+
 # Emit one machine-readable observation line per skipped/blocked PR so fleet
 # consumers read the engine's exact classification instead of re-deriving it.
 # Failure here must never abort a queue tick.
@@ -312,18 +328,8 @@ record_observation() {  # <pr-json> <stage> <category> <reason-key> <detail> [la
     --argjson adoptable "$adoptable" \
     --argjson second_family_path "$second_family_json" \
     --argjson pr "$pr_json" \
-    '
-    [($pr.body // "") | splits("\\r?\\n")] as $lines
-    | (reduce $lines[] as $l ({fence: "", out: []};
-        ([$l | capture("^ {0,3}(?<m>`{3,}|~{3,})(?<rest>.*)$")] | first) as $run
-        | if $run != null then
-            if .fence == "" then
-              (if ($run.m[0:1] == "`" and ($run.rest | contains("`"))) then . else .fence = $run.m end)
-            elif ($run.m[0:1] == .fence[0:1] and ($run.m | length) >= (.fence | length)
-                  and ($run.rest | test("^\\s*$"))) then .fence = ""
-            else . end
-          elif .fence != "" or ($l | test("^\\s*>")) then .
-          else .out += [$l] end) | .out) as $plain
+    "$OBSERVATION_LINES"'
+    ($pr | plain_lines) as $plain
     | ([$plain[] | capture("^Model:[ \\t]*(?<v>[^\\r\\n]*?)[ \\t]*$"; "i") | .v] | last // "") as $model
     | ([$plain[] | capture("^UNITARES agent:[ \\t]*(?<v>[0-9A-Fa-f-]{36})[ \\t]*$"; "i") | .v | ascii_downcase]
        | last // "") as $uuid
@@ -1019,6 +1025,38 @@ else
 fi
 load_review_policy  # likewise for auth_path
 
+# The ledger carries unevaluated PRs forward when a slot is busy. Retire old
+# queue blockers even when a PR has lost its label or gone back to draft.
+# Only report owner work here. updatedAt is a conservative hint of quiet,
+# never evidence of abandonment, approval or the substantive adoption clock.
+if [ -n "$OBSERVATIONS_TMP" ]; then
+  while IFS=$'\t' read -r n reason pr; do
+    [ -n "$n" ] || continue
+    mark_evaluated "$n"
+    case "$reason" in
+      manual-draft)
+        record_observation "$pr" unqueued needs_owner "$reason" "manual delivery. Check the handover and outstanding reviews." ;;
+      quiet-draft)
+        record_observation "$pr" unqueued needs_owner "$reason" "draft unchanged for 48h or more. Verify ownership and review before resuming." ;;
+      unapproved)
+        record_observation "$pr" unqueued needs_owner "$reason" "awaiting owner validation and $LABEL" ;;
+    esac
+  done < <(q -r --arg b "$BASE" --arg l "$LABEL" --arg r "$READY_LABEL" \
+      --arg arm "$OPERATOR_ARMED_LABEL" "$OBSERVATION_LINES"'
+    .[] | select(.baseRefName != $b or
+                 (.autoMergeRequest == null and (labelled($r) | not)
+                  and (.isDraft or (labelled($l) | not))))
+    | (if .isCrossRepository != false or labelled($arm) then "clear"
+       elif .isDraft and ((.body // "") | contains("Delivery mode: manual"))
+            and any(plain_lines[]; . == "Delivery mode: manual")
+       then "manual-draft"
+       elif .baseRefName != $b then "clear"
+       elif .isDraft == false then "unapproved"
+       elif .isDraft and ((try (.updatedAt | fromdateiso8601) catch null) // now) <= now - 48*3600
+       then "quiet-draft" else "clear" end) as $reason
+    | "\(.number)\t\($reason)\t\(del(.statusCheckRollup) | tojson)"' <<<"$prs")
+fi
+
 # --- 0. declared readiness ------------------------------------------------------
 # Runs first, every tick, whoever holds the slot: promoting a draft arms
 # nothing. A promotion is three calls (ready, approval on, declaration off) and
@@ -1462,6 +1500,37 @@ clear_refused_arms() {  # <pr>
   [ "$DRY_RUN" = "1" ] && return 0
   [ -f "$ARM_REFUSALS_FILE" ] || return 0
   awk -v n="$1" '$1 != n' "$ARM_REFUSALS_FILE" >"$ARM_REFUSALS_FILE.tmp" && mv "$ARM_REFUSALS_FILE.tmp" "$ARM_REFUSALS_FILE"
+}
+# A refusal is not always a check that is late or stuck: a required check may
+# never have started on the head at all. CodeQL default setup does not start
+# its analysis on a head Dependabot pushed itself, so branch protection waits
+# on `Analyze (...)` checks that will never come, and re-running a job cannot
+# help. From the PR_QUEUE_ARM_ABSENT_CHECK_NOTICE_TICKS-th refusal on a head
+# (default 3), the queue looks for required checks with no run and no status
+# on it and, if it finds any, says so on the PR. The required names are the
+# ones the fleet runner's pre-arm wrapper enforces, FLEET_QUEUE_REQUIRED_CHECKS
+# (a JSON array); when that is unset, empty or unreadable, or the head's
+# checks cannot be read, nothing is reported and the refusal reads as before.
+ARM_ABSENT_CHECK_NOTICE_TICKS="${PR_QUEUE_ARM_ABSENT_CHECK_NOTICE_TICKS:-3}"
+absent_required_checks() {  # <head-sha> -> required check names with no run or status on it, one per line
+  local required runs statuses
+  required=$(jq -ce 'if type == "array" and length > 0 and all(.[]; type == "string") then . else error("none") end' \
+    <<<"${FLEET_QUEUE_REQUIRED_CHECKS:-}" 2>/dev/null) || return 0
+  # --paginate without --jq prints one JSON object per page; jq reads the stream.
+  runs=$(gh api --paginate "repos/$REPO/commits/$1/check-runs?per_page=100" 2>/dev/null \
+    | jq -cs 'if length > 0 and all(.[]; (.check_runs | type) == "array")
+              then [.[].check_runs[].name] else error("unreadable") end' 2>/dev/null) || return 0
+  statuses=$(gh api --paginate "repos/$REPO/commits/$1/status?per_page=100" 2>/dev/null \
+    | jq -cs 'if length > 0 and all(.[]; (.statuses | type) == "array")
+              then [.[].statuses[].context] else error("unreadable") end' 2>/dev/null) || return 0
+  jq -rn --argjson req "$required" --argjson runs "$runs" --argjson statuses "$statuses" \
+    '($runs + $statuses) as $seen | $req[] | select(. as $c | any($seen[]; . == $c) | not)' 2>/dev/null || true
+}
+absent_checks_notice() {  # <names, one per line> -> what to tell the PR about them
+  local names
+  names=$(jq -Rrs 'split("\n") | map(select(length > 0) | "`\(.)`")
+                   | if length == 1 then "required check \(.[0])" else "required checks \(join(", "))" end' <<<"$1")
+  echo "$names never started on this head, so the queue cannot arm it. If Dependabot pushed this head itself, CodeQL default setup does not start its analysis; a push by the agents' GitHub App does (\`gh pr update-branch\` when the branch is behind its base, otherwise an empty commit). A push makes the approval stale, so remove and re-add \`$LABEL\` once checks pass."
 }
 armed_by_script() {  # <pr> <enabledAt>
   local at
@@ -2152,11 +2221,28 @@ while read -r labelled_at n head last_act; do
       exit 0
     fi
     refusals=$(refused_arms "$n" "$head")
+    absent=""
+    if [ "$refusals" -ge "$ARM_ABSENT_CHECK_NOTICE_TICKS" ]; then
+      absent=$(absent_required_checks "$head")
+      absent_list="${absent//$'\n'/, }"
+      [ -z "$absent" ] || log "#$n: required checks never started on ${head:0:8}: $absent_list"
+    fi
     if [ "$refusals" -ge "$ARM_REFUSAL_TICKS" ]; then
       log "#$n arm refused before reaching GitHub ($refusals times on ${head:0:8}); no longer holding the queue, trying the next PR"
-      notify "$n" arm-refused "$head" "not armed: the queue's pre-arm checks have refused this head $refusals times, so the PRs behind it are no longer held. The usual cause is a check that still reports pending or failed after its run has finished; re-running that job clears it. The queue tries this PR again on every tick."
-      record_observation "$pr" queued automation_broken arm-refused "not armed: pre-arm checks refused head ${head:0:8} ($refusals times)" "$last_act"
+      if [ -n "$absent" ]; then
+        notify "$n" arm-refused "$head" "not armed: the queue's pre-arm checks have refused this head $refusals times, so the PRs behind it are no longer held. The $(absent_checks_notice "$absent") The queue tries this PR again on every tick."
+        record_observation "$pr" queued needs_owner required-check-absent "not armed: required checks never started on head ${head:0:8} ($refusals refusals): $absent_list" "$last_act"
+      else
+        notify "$n" arm-refused "$head" "not armed: the queue's pre-arm checks have refused this head $refusals times, so the PRs behind it are no longer held. The usual cause is a check that still reports pending or failed after its run has finished; re-running that job clears it. The queue tries this PR again on every tick."
+        record_observation "$pr" queued automation_broken arm-refused "not armed: pre-arm checks refused head ${head:0:8} ($refusals times)" "$last_act"
+      fi
       continue
+    fi
+    if [ -n "$absent" ]; then
+      # Still holding the queue (a check may yet start), but say why now
+      # rather than after an hour. notify posts once per head.
+      notify "$n" required-check-absent "$head" "not armed: the $(absent_checks_notice "$absent")"
+      record_observation "$pr" queued needs_owner required-check-absent "not armed: required checks never started on head ${head:0:8}: $absent_list" "$last_act"
     fi
     log "#$n arm refused before reaching GitHub ($refusals of $ARM_REFUSAL_TICKS on ${head:0:8}); nothing else armed this tick"
   else

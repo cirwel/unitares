@@ -47,6 +47,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import selectors
 import signal
 import stat
@@ -111,6 +112,16 @@ DEFAULT_TIMEOUT_S = 240.0
 
 #: Flags every agy launch carries, first turn and resumes alike.
 AGY_FLAGS = ("--mode", "plan", "--sandbox", "--output-format", "json")
+
+#: The model asked for when the caller names none (no HA_MODEL): Gemini 4 Neon
+#: (High), the operator's pick of 2026-12-19 for consult and reviews alike, so
+#: it matches AGY_DEFAULT_MODEL in scripts/dev/review_gate.py. Without it agy
+#: chose its own unnamed default. A caller's HA_MODEL always wins.
+DEFAULT_MODEL = "gemini-4-neon-high"
+#: agy's refusal of a --model it does not know, as when Google retires one
+#: (gemini-4-argon-high, 2026-11-30). Same wording the review gate matches.
+INVALID_MODEL_RE = re.compile(
+    r"invalid model selection|is not recognized as a known model", re.I)
 
 #: Sibling shim directory inside the isolated root that blocks consumerOAuth
 #: from launching interactive browser tabs on macOS (`open`) or Linux (`xdg-open`).
@@ -680,8 +691,9 @@ def run(environ: dict[str, str], stream: Any = sys.stdout) -> int:
     except ValueError:
         budget = DEFAULT_TIMEOUT_S
     deadline = time.monotonic() + max(1.0, budget)
-    model = environ.get("HA_MODEL", "").strip()
-    flags = [*AGY_FLAGS, *(["--model", model] if model else [])]
+    requested = environ.get("HA_MODEL", "").strip()
+    flags = [*AGY_FLAGS, "--model", requested or DEFAULT_MODEL]
+    fell_back = False
     resumes: dict[str, int] = {}
     usage: dict[str, Any] = {}
 
@@ -721,6 +733,15 @@ def run(environ: dict[str, str], stream: Any = sys.stdout) -> int:
                 }, stream)
             data = parse_output(out)
             add_usage(usage, data.get("usage"))
+            if (not requested and not fell_back and data.get("status") != "SUCCESS"
+                    and INVALID_MODEL_RE.search(f"{data.get('error') or ''}\n{err}")):
+                # A retired default must not take the lane down: ask once more
+                # without --model (agy's own default, a Gemini model), as the
+                # review gate does. A model the caller named is never swapped.
+                fell_back = True
+                flags = list(AGY_FLAGS)
+                cmd = [cli, "-p", prompt, *flags]
+                continue
             kind = stall(data, err)
             cid = data.get("conversation_id")
             cid = cid if isinstance(cid, str) and cid else None

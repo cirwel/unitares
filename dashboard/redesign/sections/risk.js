@@ -108,11 +108,20 @@
   }
 
   // ── panel 1: fleet mean risk ────────────────────────────────────────────
+  // Coverage has every UTC day. The risk series omits weeks with no score.
+  // Preserve gaps and never reuse an older mean for the latest week.
+  function trendDays() {
+    const points = TREND?.risk || [];
+    if (!TREND?.riskCoverage?.length) return points;
+    const means = new Map(points.map((p) => [p.ts, p.value]));
+    return TREND.riskCoverage.map((day) => ({ ...day, value: means.get(day.ts) ?? null }));
+  }
+
   function buildTrend() {
     if (trendChart) { trendChart.destroy(); trendChart = null; }
     const canvas = $("#risk-trend");
-    const pts = (TREND && TREND.risk) || [];
-    if (!canvas || !window.Chart || !pts.length) return;
+    const pts = trendDays();
+    if (!canvas || !window.Chart || !pts.some((p) => p.value != null)) return;
     const accent = cssVar("--accent") || "#d97757";
     trendChart = new window.Chart(canvas.getContext("2d"), {
       type: "line",
@@ -238,8 +247,11 @@
   }
 
   function statCards() {
-    const pts = (TREND && TREND.risk) || [];
+    const pts = trendDays();
     const latest = pts.length ? pts[pts.length - 1] : null;
+    const coverage = latest?.scored != null
+      ? latest.scored + " scored · " + latest.unscored + " unscored"
+      : latest ? "7 UTC days to " + fmtDay(latest.ts) + " (today partial)" : "no check-ins in window";
     const pausePts = (TREND && TREND.pause) || [];
     const latestPause = pausePts.length ? pausePts[pausePts.length - 1] : null;
     const withRisk = AGENTS.filter((r) => typeof r.risk === "number");
@@ -250,8 +262,8 @@
       `<div class="card"${title ? ` title="${esc(title)}"` : ""}><h3>${esc(label)}</h3><div class="num">${value}</div><div class="sub">${esc(sub)}</div></div>`;
     return [
       card("Fleet mean risk", num(latest ? latest.value : null),
-        latest ? "7 UTC days to " + fmtDay(latest.ts) + " (today partial)" : "no check-ins in window",
-        "Fleet-mean risk_score over non-synthetic check-ins in the seven UTC calendar days ending on the date shown; the latest point includes today so far. Same filters as governance.risk.mean.7d, which uses an exact now − 7 days window instead."),
+        coverage,
+        "Mean over seven UTC days including today so far. Measured zeros count. Missing scores and insufficient readings are unscored."),
       card("Pause verdicts", latestPause ? String(latestPause.value) : "—",
         "produced in the last 7 UTC days — not deliveries",
         "A produced pause is not a delivered enforcement action; gap-suppression downgrades at >150s check-in gaps."),
@@ -363,13 +375,14 @@
   }
 
   function paintTrend() {
-    const pts = (TREND && TREND.risk) || [];
+    const pts = trendDays();
     const meta = $("#risk-trend-meta"), empty = $("#risk-trend-empty");
     const canvas = $("#risk-trend");
+    const hasRisk = pts.some((p) => p.value != null);
     if (meta) meta.textContent = pts.length
       ? pts.length + " day" + (pts.length === 1 ? "" : "s") + " · " + fmtDay(pts[0].ts) + " → " + fmtDay(pts[pts.length - 1].ts)
       : "no data";
-    if (!pts.length) {
+    if (!hasRisk) {
       if (canvas) canvas.style.display = "none";
       if (empty) { empty.style.display = ""; empty.textContent = "No check-ins with a risk reading in the last " + windowDays + " days."; }
       if (trendChart) { trendChart.destroy(); trendChart = null; }
