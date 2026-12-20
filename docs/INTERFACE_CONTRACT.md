@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.2.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.3.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1564,7 +1564,51 @@ On `/mcp/`, a response names the arguments its tool's schema does not have.
 - **Schema digests:** no input schema changes, so no `input_schema_sha256` and not `surface_sha256` moves; the version records the output change.
 - **Client action:** none required. A client may treat a non-empty `unknown_parameters.names` as a sign that part of what it sent was not read.
 
-## 3.2.0 (2026-12-09)
+## 3.2.0 (2026-12-06)
+
+record_result and the harness outcome reply say what calibration did with the outcome: calibration_admission is queued, recorded, not_admitted or failed, with calibration_admission_reasons for a refusal.
+
+- **New output:** `outcome_event` (and so `record_result`) returns
+  `calibration_admission` and `calibration_admission_reasons`. The state is
+  `queued` when a prediction-bound outcome wrote a calibration delivery row in
+  its own transaction (applied later by the delivery worker), `recorded` when an
+  unbound outcome was applied in process, `not_admitted` when it was refused, and
+  `failed` when an unbound outcome was admitted but an in-process calibration
+  write raised (possibly after another succeeded, so "did not complete", not
+  "did not change"). Reasons list every failing condition, in order:
+  `no_confidence`, `calibration_excluded`, `below_evidence_floor` (an
+  `evidence_weight` under the `tool_observed` weight, 0.65); `not_queued` means
+  no calibration write was made and this reply attributes no reason: a bound
+  outcome the outbox did not queue although no condition failed, or a replay
+  whose first write queued nothing. A queued outcome carries no reasons. A
+  replay of a bound outcome reports whether the first write left a delivery row
+  (`audit.outcome_calibration_deliveries`, kept for as long as the binding that
+  makes a replay possible); a replay of a refused outcome reads `not_admitted`
+  with `not_queued` only, because the rule may have changed since the first
+  write, whose reply named the conditions. The `record_result` envelope lifts
+  both into `state_summary` (reasons only when non-empty) and words
+  `next_action` by state; a refused row that is not `calibration_excluded` now
+  reads "Outcome recorded, but not admitted to calibration (...)" instead of
+  "Outcome recorded - continue". An excluded row keeps its existing message and
+  names any other reason after it.
+  `POST /v1/harness/outcome` returns both fields on success.
+- **One rule:** `calibration_admission_refusals` in
+  `src/calibration_delivery.py` now decides admission for both the unbound
+  recorder and the bound outbox; its three conditions are the ones both gates
+  already applied. The only decision that moves: a NaN `evidence_weight`, which
+  the bound gate's `< 0.65` admitted and the unbound gate's `>= 0.65` refused,
+  is refused on both. Graded weights come from fixed grade constants, so no
+  stored outcome has one. `enqueue_delivery` returns whether it wrote a row.
+- **Compatibility:** additive. `calibration_excluded` keeps its value and
+  meaning. A client that matched the `record_result` `next_action` text sees new
+  wording for queued, recorded, failed and refused outcomes; one that reads no
+  `calibration_admission` (an older server) gets the previous text.
+- **Schema digests:** none move. No input schema or description changes.
+- **Client action:** none required. A client that wants to know whether an
+  outcome trained calibration reads `calibration_admission` instead of inferring
+  it from `calibration_excluded`.
+
+## 3.3.0 (2026-12-20)
 
 Operators may run check-ins with no assessor (UNITARES_CHECKIN_ASSESSOR=none, which only the opt-in core Compose profile sets): sync_state returns the checkpoint receipt with assessor none and no verdict, risk or policy action, check_working_state reports identity and the latest checkpoint, and assessor-only tools answer ASSESSOR_DISABLED; the default eisv assessor and every existing reply are unchanged.
 

@@ -167,8 +167,8 @@ provenance.
   causal debt, not independent confidence evidence. Omitted confidence does not
   mint a tactical prediction.
 
-When `record_result` returns `claim_only`, `corroboration_hint`, or
-`PREDICTION_REUSE_CONFLICT`, or when inspecting calibration ledger delivery and
+When `record_result` returns `claim_only`, `corroboration_hint`,
+`calibration_admission: not_admitted`, or `PREDICTION_REUSE_CONFLICT`, or when inspecting calibration ledger delivery and
 simulation rules, read `references/eisv-and-calibration.md`
 (remote MCP: `skills(name="governance-fundamentals", reference="eisv-and-calibration.md")`).
 
