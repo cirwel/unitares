@@ -599,8 +599,11 @@ def _default_ghcr_status_fetcher(pkg: str, tag: str) -> int:
         if exc.code in (401, 403):
             return exc.code
         return exc.code
-    except OSError:
-        return 503
+    except OSError as exc:
+        # No HTTP response at all (DNS, TLS, timeout). Report it as such rather than
+        # as an HTTP status, which reads like a GHCR answer about the package.
+        print(f"[ghcr] {pkg}: no response: {exc}", file=sys.stderr)
+        return 0
 
     manifest_url = f"https://ghcr.io/v2/{GHCR_OWNER}/{pkg}/manifests/{tag}"
     headers = {
@@ -620,8 +623,11 @@ def _default_ghcr_status_fetcher(pkg: str, tag: str) -> int:
             return resp.status
     except urllib.error.HTTPError as exc:
         return exc.code
-    except OSError:
-        return 503
+    except OSError as exc:
+        # No HTTP response at all (DNS, TLS, timeout). Report it as such rather than
+        # as an HTTP status, which reads like a GHCR answer about the package.
+        print(f"[ghcr] {pkg}: no response: {exc}", file=sys.stderr)
+        return 0
 
 
 def check_ghcr_visibility(
@@ -654,6 +660,13 @@ def check_ghcr_visibility(
             detail = (
                 f"{image_ref} was not found (HTTP 404). Wait for `Publish Container` "
                 f"to finish building `{tag}`, or check if the package is private at: {settings_url}"
+            )
+        elif code == 0:
+            state = "unreachable"
+            all_public = False
+            detail = (
+                f"{image_ref} got no HTTP response (network or TLS failure, such as a Python "
+                "without CA certificates); this says nothing about the package's visibility."
             )
         else:
             state = "error"

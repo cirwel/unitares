@@ -302,3 +302,10 @@ def test_refresh_release_notes_reads_the_merged_commit(tmp_path: Path):
     assert "`INTERFACE_CONTRACT_VERSION`: `3.1.0`" in notes
     assert "Return to `v1.0.0`" in notes
     assert not prepare_release.refresh_release_notes(repo, "9.9.9", sha, notes_file)
+
+
+def test_ghcr_check_does_not_report_a_local_failure_as_an_http_status():
+    ok, results = prepare_release.check_ghcr_visibility("5.0.0", status_fetcher=lambda pkg, tag: 0)
+    assert not ok
+    assert {r["state"] for r in results} == {"unreachable"}
+    assert all("HTTP 0" not in r["detail"] and "no HTTP response" in r["detail"] for r in results)
