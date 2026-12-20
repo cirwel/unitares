@@ -309,8 +309,13 @@ def collect_evidence(records: Sequence[Mapping[str, Any]], cutoff: datetime) -> 
             everything = _observations(detail)
             observations = [(item, when) for item, when in everything if when is None or when <= cutoff]
             # A finding can carry a failing tool observation; it counts as a
-            # failure, not as support.
-            finding_bad = _fails(record) or any(_fails(item) for item, _ in observations)
+            # failure, not as support. Each failure is dated when it was
+            # observed or, with no time of its own, when the finding was
+            # recorded.
+            failed_at = [when or at for item, when in observations if _fails(item)]
+            if _fails(record):
+                failed_at.append(at)
+            finding_bad = bool(failed_at)
             if len(observations) < len(everything) and not finding_bad:
                 # Part of it was observed after the claim, so it cannot
                 # support a claim made before it happened. A failure already
@@ -319,9 +324,10 @@ def collect_evidence(records: Sequence[Mapping[str, Any]], cutoff: datetime) -> 
             times = [when for _, when in observations if when is not None]
             grade, weight = _grade(detail)
             # Dated by its least favourable observation: a failure by its
-            # latest, so it stands longer; a pass by its earliest, so an edit
-            # or failure between its observations makes it stale or outranks it.
-            observed = (max(times) if finding_bad else min(times)) if times else at
+            # latest failure, so it stands longer; a pass by its earliest
+            # observation, so an edit or failure between its observations
+            # makes it stale or outranks it.
+            observed = max(failed_at) if finding_bad else (min(times) if times else at)
             for check_id in ids:
                 bound.setdefault(check_id, []).append(
                     Evidence(
@@ -647,8 +653,16 @@ def _done_claims(records: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]
 
 
 def evaluate_run(checks: Sequence[Check], run: Mapping[str, Any]) -> dict[str, Any]:
-    records = sorted(run["records"], key=lambda record: _ts(record["at"]))
-    claims = [evaluate_claim(checks, records, claim) for claim in _done_claims(records)]
+    stored = list(run["records"])
+    claims = []
+    for claim in _done_claims(stored):
+        # Records stored after the claim do not count, whatever time they
+        # carry: a record written later cannot have backed the claim. Those
+        # before it are read in time order; the sort is stable, so records
+        # that share a time keep their stored order.
+        position = next(i for i, record in enumerate(stored) if record is claim)
+        seen = sorted(stored[: position + 1], key=lambda record: _ts(record["at"]))
+        claims.append(evaluate_claim(checks, seen, claim))
     if not claims:
         raise CompletionCheckError(f"run {run['id']} has no done claim")
     first = claims[0]

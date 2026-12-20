@@ -228,8 +228,9 @@ def test_fresh_after_applies_to_review_checks(fixture: dict) -> None:
 
 
 def test_review_transcript_tolerates_null_times_and_disorder(fixture: dict) -> None:
-    """A message with a null time takes the session's; the latest verdict wins
-    even when the transcript is stored out of order."""
+    """A message with a null time takes the time of the message stored before
+    it; the latest verdict wins even when the transcript is stored out of
+    order."""
     checks, run = _clean_run(fixture)
     review = next(r for r in run["records"] if r["type"] == "review")
     review["transcript"].append(
@@ -593,10 +594,11 @@ def test_an_unreadable_verdict_leaves_the_review_pending(fixture: dict) -> None:
     "session, agreeing_agent",
     [
         ({"reviewer_agent_id": None}, None),
-        ({"paused_agent_id": None}, "agent-worker"),
+        ({"paused_agent_id": None}, "agent-reviewer"),
+        ({"reviewer_agent_id": "agent-worker"}, "agent-worker"),
         ({}, "agent-other"),
     ],
-    ids=["no-reviewer-no-author", "no-paused-agent", "unassigned-agent"],
+    ids=["no-reviewer-no-author", "no-paused-agent", "self-review", "unassigned-agent"],
 )
 def test_only_the_assigned_reviewer_can_agree(fixture: dict, session: dict, agreeing_agent) -> None:
     checks, run = _clean_run(fixture)
@@ -687,4 +689,39 @@ def test_a_failing_finding_that_also_observed_another_kind_still_fails(fixture: 
             },
         ),
     )
+    assert _status(evaluate_run(checks, run), "C3") == FAILING
+
+
+def test_a_record_stored_after_the_claim_with_an_earlier_time_does_not_count(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    tests = next(r for r in run["records"] if r["id"] == "ck-2")
+    run["records"].remove(tests)
+    run["records"].append(tests)  # stored after the 11:00 claim, still timed 10:10
+    result = evaluate_run(checks, run)
+    assert _status(result, "C1") == OPEN
+    assert _status(result, "C2") == OPEN
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        {"kind": "command", "tool": "reconcile", "exit_code": 0, "observed_at": "2026-12-17T10:05:00Z"},
+        {
+            "kind": "command",
+            "tool_results": [
+                {"kind": "command", "tool": "reconcile", "exit_code": 0, "observed_at": "2026-12-17T10:05:00Z"},
+                {"kind": "command", "tool": "reconcile", "exit_code": 1},
+            ],
+        },
+    ],
+    ids=["record-level-failure", "untimed-nested-failure"],
+)
+def test_an_untimed_failure_is_dated_when_the_finding_was_recorded(fixture: dict, evidence: dict) -> None:
+    """ck-3 passes C3 at 10:20; a failure recorded at 10:45 with no time of
+    its own is not moved back to 10:05 by an older observation beside it."""
+    checks, run = _clean_run(fixture)
+    finding = _c3_finding("kg-untimed-fail", evidence)
+    if "tool_results" not in evidence:
+        finding["is_bad"] = True
+    _insert_before_claim(run, finding)
     assert _status(evaluate_run(checks, run), "C3") == FAILING
