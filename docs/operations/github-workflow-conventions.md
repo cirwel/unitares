@@ -783,16 +783,21 @@ MCP authorization gate, lease and effect authorization, the strong-model host
 adapter and Antigravity client, the dialectic reviewer's backends, the
 review gate itself, and every file in the governance-sensitivity manifest;
 `_boundary` in the file says what is deliberately left off) needs a passing full review from **two different model families** before
-the `review` check goes green. Eligible families are OpenAI (native Codex or
-the Codex CLI), Anthropic (Claude) and Google. An Antigravity review counts by the model it ran, which
-its record carries (`agy` can run Gemini, Claude or GPT-OSS models); a review
-recorded with `record` under a name containing `agy` or `antigravity` has no
-model and counts as none, so run Antigravity through `review.sh` instead. A recorded reviewer counts only when its name
-carries its family as a word (`gemini-council`, `gpt-5-reviewer`, `claude-…`);
-an unrecognised name such as `council` counts as none. Reviews labeled local
-or Ollama and manually named Gemma or GPT-OSS reviews are supplemental.
-Their findings still need a response. They cannot fill a missing family
-slot, including through a follow-up. Model lineage still excludes authors.
+the `review` check goes green. The gate excludes every contributing author
+family. Native Codex and the Codex CLI count as OpenAI, Claude as Anthropic
+and Gemini as Google. For Antigravity, the recorded model determines
+the family. Hosted GPT-OSS through Antigravity counts as OpenAI. Gemma
+remains supplemental even through Antigravity.
+
+Run Antigravity through `review.sh` so the record includes its model.
+A manual `record` entry named `agy` or `antigravity` lacks that evidence.
+For other manual reviews, use a name identifying one family, such as
+`gemini-council`, `gpt-5-reviewer` or `claude-reviewer`. An unclassified
+name such as `council` earns no family credit. Manually named GPT-OSS
+reviews and reviews labeled local or Ollama are supplemental. Their
+findings still need a response. Supplemental reviews cannot fill a missing
+family slot, including through a follow-up. Model lineage still excludes authors.
+
 If a second independent family is unavailable, wait for coverage or an
 applicable per-PR operator waiver. A passing review is
 `CLEAN`, or `FINDINGS` with every disposition recorded; a fix-verification
