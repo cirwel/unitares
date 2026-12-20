@@ -221,7 +221,11 @@ OTEL_NOTES = (
 
 SELF_REFERENTIAL_OUTCOMES = ("trajectory_validated", "cirs_resonance")
 AGENT_REPORTED = "agent_reported_tool_result"
-REVIEW_TERMINAL_STATUSES = ("resolved", "failed", "escalated")
+# The statuses after which a review session has ended, as the server's
+# classifier (src/dialectic_outcomes.py TERMINAL_STATUSES) reads them. An
+# escalated session is still open: it waits on the operator. timeout and
+# abandoned cannot be stored today and are kept as the classifier keeps them.
+REVIEW_TERMINAL_STATUSES = ("resolved", "failed", "timeout", "abandoned")
 ARGUMENTS_NOT_STORED_MARKER = b"unitares.tool_arguments_not_stored.v1"
 RECORD_SOFT_LIMIT = 64 * 1024
 RECORD_HARD_LIMIT = 256 * 1024
