@@ -3904,17 +3904,11 @@ def _public_review_text(text: str) -> str:
         # and the isolated home relative to the temporary directory.
         return re.sub(root, lambda m: "." if m[0].endswith("/workspace/files") else "…", value)
 
-    def reference(match: re.Match[str]) -> str:
-        label, dest = map(shorten, match.groups())
-        name = dest.partition("#")[0].rsplit("/", 1)[-1]
-        return dest if label in ("", name, dest, dest.partition("/")[2]) else f"{label} ({dest})"
-
-    # Disable HTML destinations first, even inside Markdown link labels.
-    # Use plain text to preserve any surrounding Markdown code spans.
+    # Preserve all label text, including the brackets in [P1] and ![P0 Badge]
+    # that determine eligibility for a targeted follow-up. Only separate the
+    # link delimiters and disable HTML destinations before shortening paths.
     text = re.sub(r"""(?i:\b(?:href|src))(?=\s*=\s*["']?\s*""" + root + ")",
                   "data-review-path", text)
-    text = re.sub(rf"\[([^\[\]\r\n`]*)\]\(({root}/[^()\s`<>]+)\)", reference, text)
-    # Split complex links and reference definitions before making paths relative.
     text = re.sub(r"\]([(:])(?=\s*(?:<\s*)?" + root + ")", r"] \1", text)
     return shorten(text)
 

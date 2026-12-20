@@ -3005,21 +3005,36 @@ def test_published_review_uses_relative_workspace_references(monkeypatch):
     assert posted == [rg.render_body(rec, "FINDINGS", evidence)] == [rec.text]
     assert posted[0].splitlines()[0] == rg.render_marker(rec)
     assert "Local paths shortened" in posted[0]
-    assert posted[0].endswith("[P2] check (./src/my%20file.py#L12-L17) in diff (…/workspace/diff.patch#L3)\n"
+    assert posted[0].endswith("[P2] [check] (./src/my%20file.py#L12-L17) in [diff] (…/workspace/diff.patch#L3)\n"
                               "VERDICT: FINDINGS\n")
     assert rg.parse_record(posted[0]).review_id == "r1"
+
+
+@pytest.mark.parametrize("badge", ["[P0]", "[P1]", "![P0 Badge]", "![P1 Badge]"])
+def test_review_workspace_severity_link_still_blocks_targeted_followup(reviewed_followup, badge):
+    comments, fix = reviewed_followup
+    rec = full_record(fix.from_key, "FINDINGS", 2, False, "claude", head=fix.from_head, base=fix.base)
+    text = (f"{badge}(file:///tmp/review-agy-abcdefgh/workspace/files/a.txt#L1) blocker\n"
+            "[P2] minor, related to [P3] cleanup")
+    body = rg.render_body(rec, "FINDINGS(2)", text)
+    comments[1] = dict(_comment(rec), body=body)
+    assert rg.SEVERITY_LABEL_RE.findall(body) == [badge, "[P2]", "[P3]"]
+    assert rg.SEVERE_BADGE_RE.search(body)
+    assert not rg.fix_coverage_valid(fix, comments)
+    assert rg.followup_candidate(fix.base, fix.head, fix.key, comments) is None
 
 
 def test_workspace_file_labels_do_not_become_broken_links():
     root = "file:///tmp/review-agy-abcdefgh/workspace/"
     evidence = f"[tool.py]({root}files/src/tool.py#L8), [diff.patch]({root}diff.patch), [details](https://example.org)"
-    assert rg._public_review_text(evidence) == "./src/tool.py#L8, …/workspace/diff.patch, [details](https://example.org)"
+    assert rg._public_review_text(evidence) == (
+        "[tool.py] (./src/tool.py#L8), [diff.patch] (…/workspace/diff.patch), [details](https://example.org)")
 
 
 def test_workspace_links_quoted_as_code_keep_one_code_span():
     root = "file:///tmp/review-agy-abcdefgh/workspace/"
     text = f"**`[x.py]({root}files/app/x.py)`** and `see [source]({root}files/app/x.py#L8) here`"
-    assert rg._public_review_text(text) == "**`./app/x.py`** and `see source (./app/x.py#L8) here`"
+    assert rg._public_review_text(text) == "**`[x.py] (./app/x.py)`** and `see [source] (./app/x.py#L8) here`"
     assert rg._public_review_text(f"``[`x.py`]({root}files/app/x.py)``") == "``[`x.py`] (./app/x.py)``"
 
 
@@ -3039,8 +3054,8 @@ def test_review_workspace_plain_paths_labels_and_sibling_directories():
     text = (f"`{path}:8`, [{path}](file://{path}#L8), [diff]({root}/workspace/diff.patch), "
             f"{root}/home/config, [tool](file://{root}/no-browser-bin/tool), file://{root}")
     result = rg._public_review_text(text)
-    assert result == ("`./src/tool.py:8`, ./src/tool.py (./src/tool.py#L8), diff (…/workspace/diff.patch), "
-                      "…/home/config, …/no-browser-bin/tool, …")
+    assert result == ("`./src/tool.py:8`, [./src/tool.py] (./src/tool.py#L8), [diff] (…/workspace/diff.patch), "
+                      "…/home/config, [tool] (…/no-browser-bin/tool), …")
     assert rg._public_review_text(result) == result
 
 
@@ -3073,7 +3088,7 @@ def test_review_workspace_nested_html_and_reference_spacing():
     text = (f'[<img src="file://{path}">](file://{path}) [label](< {path}>)\n'
             f'[1]:{path}\n[2]: < file://{path}>')
     assert rg._public_review_text(text) == (
-        '<img data-review-path="./x.py"> (./x.py) [label] (< ./x.py>)\n'
+        '[<img data-review-path="./x.py">] (./x.py) [label] (< ./x.py>)\n'
         '[1] :./x.py\n[2] : < ./x.py>')
 
 
