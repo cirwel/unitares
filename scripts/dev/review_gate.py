@@ -2787,19 +2787,23 @@ def partial_finding_count(text: str) -> int:
                parsed[1] if parsed and parsed[0] == "FINDINGS" else 0)
 
 
-def _partial_details(text: str, out_dir: Path) -> str:
-    """Recover finding prose from the answer channel only, never a CLI log."""
-    response = partial_review_text(text)
-    answer = out_dir / "last-message.txt"
+def _review_answer(text: str, note: str, out_dir: Path) -> str:
+    """Diagnostics can explain failure but cannot provide findings or decide scope."""
+    if note == "exit 0":
+        return text  # run_reviewer only returns exit 0 for the answer channel
+    if note == "diagnostic only":
+        return ""
+    # On failure text can be the CLI log. Read the separate answer channel,
+    # which run_reviewer resets on every launch, even for a failed startup.
     try:
-        raw = answer.read_text(errors="replace").strip()
-        # On a completed Antigravity answer, run_reviewer unwraps SUCCESS
-        # before the scope check. The private file still contains the envelope.
-        if raw != text.strip() and _antigravity_text(raw).strip() != text.strip():
-            return ""  # diagnostic fallback, not the model's last message
+        return (out_dir / "last-message.txt").read_text(errors="replace")
     except OSError:
-        if response == text:  # neither a separate answer nor an explicit response field
-            return ""
+        return ""
+
+
+def _partial_details(answer: str) -> str:
+    """Keep only the finding prose from an interrupted answer."""
+    response = partial_review_text(answer)
     # A declared count may have no labelled titles. Keep the answer without
     # the incomplete verdict. Without a verdict, keep explicit finding titles.
     parsed = parse_verdict(response)
@@ -5308,9 +5312,10 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
     minutes = (time.monotonic() - t0) / 60
     # Failed attempts never establish completed coverage. Preserve concrete
     # findings and explicit scope requests even in partial provider JSON.
-    scopes = re.findall(r"(?m)^SCOPE: (\w+)\s*$", partial_review_text(text))
+    answer = _review_answer(text, note, out_dir)
+    scopes = re.findall(r"(?m)^SCOPE: (\w+)\s*$", partial_review_text(answer))
     explicit_refusal = bool(followup and scopes and scopes != ["FOLLOWUP"])
-    parsed = parse_verdict(text) if note == "exit 0" else None
+    parsed = parse_verdict(answer) if note == "exit 0" else None
     scope_declined = explicit_refusal or bool(followup and parsed is not None and scopes != ["FOLLOWUP"])
     if scope_declined:
         # A scope refusal cannot discard concrete findings the reviewer found.
@@ -5334,13 +5339,13 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
                                                   invalid_model=(out_dir / "agy-invalid-model.txt").exists())
             else:
                 outage = remember_unavailable(reviewer, text, note)
-        partial = partial_finding_count(text)
+        partial = partial_finding_count(answer)
         rec = Record(key, "FINDINGS" if partial else "FAILED", partial, False, reviewer,
                      model=eff_agy_model, provider_outage=bool(outage and not partial))
         # Never send a CLI error, account detail or arbitrary exception to GitHub.
         if partial:
             heading = f"FINDINGS({partial}) (incomplete review)"
-            details = _partial_details(text, out_dir)
+            details = _partial_details(answer)
             text = (details + "\n\nIncomplete attempt with no completed review coverage. "
                     "Findings remain open. Full review required.").strip()
         else:

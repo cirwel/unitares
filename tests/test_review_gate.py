@@ -2210,11 +2210,18 @@ def test_findings_stop_fallback(repo, monkeypatch):
     assert calls == ["claude"]
 
 
+def _interrupted_reviewer(answer, note):
+    def run(reviewer, prompt, out, *args):
+        (out / "last-message.txt").write_text(answer)
+        return answer, note
+    return run
+
+
 @pytest.mark.parametrize("output", ["[P1] Unsafe access path found before failure",
     "Unsafe access path found before failure.\nVERDICT: FINDINGS(1)"])
 def test_partial_findings_during_provider_failure_are_not_an_advisory_outage(repo, monkeypatch, output):
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
-    monkeypatch.setattr(rg, "run_reviewer", lambda *a: (output, "exit 1"))
+    monkeypatch.setattr(rg, "run_reviewer", _interrupted_reviewer(output, "exit 1"))
     records = []
     monkeypatch.setattr(rg, "post_record", lambda *a: records.append(a[1]))
     args = SimpleNamespace(base="master", budget=30, reviewer="codex")
@@ -2517,7 +2524,7 @@ def test_outages_never_hide_incomplete_findings(repo, monkeypatch):
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     payload = json.dumps({"status": "ERROR", "error": "Individual quota reached. Private details.",
                           "response": "[P1] Race at a.py:3\nMore context."})
-    monkeypatch.setattr(rg, "run_reviewer", lambda *a: (payload, "exit 3"))
+    monkeypatch.setattr(rg, "run_reviewer", _interrupted_reviewer(payload, "exit 3"))
     monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
     posted = []
     monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(rg.render_body(*a)))
@@ -4417,14 +4424,18 @@ def test_record_refuses_a_bare_verdict(monkeypatch, tmp_path):
 
 
 
-def test_diagnostic_log_alone_cannot_publish_a_verdict_or_account_details(repo, monkeypatch, capsys):
+@pytest.mark.parametrize("diagnostic", ["VERDICT: CLEAN", "VERDICT: FINDINGS(2)", "[P1] From the prompt",
+                                        '{"status":"ERROR","response":"[P2] From a transcript"}'])
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_diagnostic_log_alone_cannot_publish_a_verdict_or_account_details(repo, monkeypatch, capsys,
+                                                                        diagnostic, exit_code):
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     monkeypatch.setattr(rg, "diff_text", lambda *a: "diff")
     monkeypatch.setattr(rg, "git", lambda *a: "abcd")
     secret = "account details visible only to the host"
     def popen(cmd, stdout=None, stderr=None, **kw):
-        stderr.write(f"{secret}\nVERDICT: CLEAN\n")
-        return SimpleNamespace(wait=lambda **kw: 0)
+        stderr.write(f"{secret}\n{diagnostic}\n")
+        return SimpleNamespace(wait=lambda **kw: exit_code)
     monkeypatch.setattr(rg.subprocess, "Popen", popen)
     posted = []
     monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(rg.render_body(*a)))
@@ -4435,6 +4446,32 @@ def test_diagnostic_log_alone_cannot_publish_a_verdict_or_account_details(repo, 
     assert secret in (out / "reviewer.log").read_text()
     for name in ("reviewer.log", "last-message.txt", "review.txt"):
         assert (out / name).stat().st_mode & 0o077 == 0
+
+
+def test_codex_log_cannot_decline_followup_or_invent_findings_before_quota(repo, reviewed_followup, monkeypatch):
+    _, fix = reviewed_followup
+    original = rg.run_reviewer
+    def popen(cmd, stdout=None, stderr=None, **kw):
+        assert stderr == rg.subprocess.STDOUT
+        stdout.write("[P1] Quoted from prior review\nSCOPE: FULL_REQUIRED\nERROR: You’ve hit your usage limit.\n")
+        return SimpleNamespace(wait=lambda **kw: 1)
+
+    def run(*args):
+        # Keep Git real when computing the follow-up. Only fake the CLI.
+        with monkeypatch.context() as launch:
+            launch.setattr(rg.subprocess, "Popen", popen)
+            return original(*args)
+
+    monkeypatch.setattr(rg, "run_reviewer", run)
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(rg.render_body(*a)))
+    args = SimpleNamespace(base=fix.base, budget=30, followup=fix, followup_reviews="Prior review")
+    assert rg._review_locked(args, 1, fix.key, "codex") == rg.UNREVIEWED
+    rec = rg.parse_record(posted[0])
+    assert rec.verdict == "FAILED" and rec.scope == "fix" and rec.provider_outage
+    assert rg.provider_cooldown("codex") == "quota"
+    assert rg.failed_runs([{"author_association": "OWNER", "body": posted[0]}], fix.key) == 0
+    assert "Quoted from prior review" not in posted[0]
 
 
 def test_incomplete_agy_success_cannot_report_quota_through_quoted_error(monkeypatch, tmp_path):
@@ -6906,7 +6943,7 @@ def test_disposed_partial_findings_recover_through_explicit_full_review(repo, mo
 def test_interrupted_followup_scope_refusal_is_persisted_not_an_outage(repo, reviewed_followup, monkeypatch, output):
     _, fix = reviewed_followup
     posted = []
-    monkeypatch.setattr(rg, 'run_reviewer', lambda *a: (output, 'killed at the time budget'))
+    monkeypatch.setattr(rg, 'run_reviewer', _interrupted_reviewer(output, 'killed at the time budget'))
     monkeypatch.setattr(rg, 'post_record', lambda pr, rec, *a: posted.append(rec))
     args = SimpleNamespace(base=fix.base, budget=30, followup=fix, followup_reviews='Prior context')
     assert rg._review_locked(args, 1, fix.key, 'codex') == rg.UNREVIEWED
@@ -6974,7 +7011,7 @@ def test_failed_agy_json_findings_are_visible_without_completed_coverage(repo, m
                           'error': 'The stream was interrupted'})
     assert rg.partial_finding_count(payload) == 1
     monkeypatch.setattr(rg, 'diff_key', lambda *a: 'k')
-    monkeypatch.setattr(rg, 'run_reviewer', lambda *a: (payload, exit_note))
+    monkeypatch.setattr(rg, 'run_reviewer', _interrupted_reviewer(payload, exit_note))
     posted = []
     monkeypatch.setattr(rg, 'post_record', lambda pr, rec, heading, text: posted.append((rec, text)))
     args = SimpleNamespace(base='master', budget=30)
