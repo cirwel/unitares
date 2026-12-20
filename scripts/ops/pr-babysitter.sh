@@ -1513,23 +1513,39 @@ clear_refused_arms() {  # <pr>
 # checks cannot be read, nothing is reported and the refusal reads as before.
 ARM_ABSENT_CHECK_NOTICE_TICKS="${PR_QUEUE_ARM_ABSENT_CHECK_NOTICE_TICKS:-3}"
 absent_required_checks() {  # <head-sha> -> required check names with no run or status on it, one per line
-  local required runs statuses
+  local required runs statuses missing history
   required=$(jq -ce 'if type == "array" and length > 0 and all(.[]; type == "string") then . else error("none") end' \
     <<<"${FLEET_QUEUE_REQUIRED_CHECKS:-}" 2>/dev/null) || return 0
   # --paginate without --jq prints one JSON object per page; jq reads the stream.
+  # A dependent job can be absent until its prerequisites finish. Defer
+  # this diagnosis if a new run started since the PR snapshot. A stale
+  # in_progress label with a terminal conclusion is already settled.
   runs=$(gh api --paginate "repos/$REPO/commits/$1/check-runs?per_page=100" 2>/dev/null \
     | jq -cs 'if length > 0 and all(.[]; (.check_runs | type) == "array")
-              then [.[].check_runs[].name] else error("unreadable") end' 2>/dev/null) || return 0
+                 and all(.[].check_runs[]; (.status // "completed") == "completed" or (.conclusion // "") != "")
+              then [.[].check_runs[].name] else error("unsettled or unreadable") end' 2>/dev/null) || return 0
   statuses=$(gh api --paginate "repos/$REPO/commits/$1/status?per_page=100" 2>/dev/null \
     | jq -cs 'if length > 0 and all(.[]; (.statuses | type) == "array")
-              then [.[].statuses[].context] else error("unreadable") end' 2>/dev/null) || return 0
-  jq -rn --argjson req "$required" --argjson runs "$runs" --argjson statuses "$statuses" \
-    '($runs + $statuses) as $seen | $req[] | select(. as $c | any($seen[]; . == $c) | not)' 2>/dev/null || true
+                 and all(.[].statuses[]; .state != "pending" and .state != "expected")
+              then [.[].statuses[].context] else error("unsettled or unreadable") end' 2>/dev/null) || return 0
+  missing=$(jq -cen --argjson req "$required" --argjson runs "$runs" --argjson statuses "$statuses" \
+    '$req - ($runs + $statuses) | select(length > 0)' 2>/dev/null) || return 0
+  # The latest attempt can omit a job that ran earlier on this same head.
+  # Read history only for apparent omissions. Previous results establish
+  # presence only, never success or the state of a current run.
+  history=$(gh api --paginate "repos/$REPO/commits/$1/check-runs?filter=all&per_page=100" 2>/dev/null \
+    | jq -cs 'if length > 0 and all(.[]; (.check_runs | type) == "array")
+              then [.[].check_runs[].name] | unique else error("unreadable") end' 2>/dev/null) || return 0
+  jq -rn --argjson missing "$missing" --argjson history "$history" '($missing - $history)[]' 2>/dev/null || true
 }
 absent_checks_notice() {  # <names, one per line> -> what to tell the PR about them
   local names
   names=$(jq -Rrs 'split("\n") | map(select(length > 0) | "`\(.)`")
                    | if length == 1 then "required check \(.[0])" else "required checks \(join(", "))" end' <<<"$1")
+  if ! grep -q '^Analyze (' <<<"$1"; then
+    echo "queue found no run or status for $names on this head. Check the workflow trigger and prerequisite jobs."
+    return 0
+  fi
   echo "$names never started on this head, so the queue cannot arm it. If Dependabot pushed this head itself, CodeQL default setup does not start its analysis; a push by the agents' GitHub App does (\`gh pr update-branch\` when the branch is behind its base, otherwise an empty commit). A push makes the approval stale, so remove and re-add \`$LABEL\` once checks pass."
 }
 armed_by_script() {  # <pr> <enabledAt>
@@ -2222,7 +2238,8 @@ while read -r labelled_at n head last_act; do
     fi
     refusals=$(refused_arms "$n" "$head")
     absent=""
-    if [ "$refusals" -ge "$ARM_ABSENT_CHECK_NOTICE_TICKS" ]; then
+    if [ "$refusals" -ge "$ARM_ABSENT_CHECK_NOTICE_TICKS" ] \
+       && [ "$(q 'pending | map(select((.conclusion // "") == "")) | length' <<<"$pr")" -eq 0 ]; then
       absent=$(absent_required_checks "$head")
       absent_list="${absent//$'\n'/, }"
       [ -z "$absent" ] || log "#$n: required checks never started on ${head:0:8}: $absent_list"

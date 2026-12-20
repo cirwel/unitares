@@ -1,0 +1,1 @@
+- **Merge queue** waits for running checks to settle before reporting a missing job. A delayed test result no longer triggers advice to push an empty commit for CodeQL.
