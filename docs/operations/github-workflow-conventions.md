@@ -748,8 +748,9 @@ entries expire at their recorded `retry_after` UTC time.
 Checkouts on the same host share the user's CLI cooldowns under
 `$XDG_STATE_HOME/unitares/review-gate` (default `~/.local/state/unitares/review-gate`).
 Quota errors use the provider's reset time when recognized and within a week.
-For Claude this includes Unix timestamps, daily clock times and dated weekly
-resets. A clock without a time zone uses the review host's local time.
+For Claude this includes Unix timestamps, daily clock times, dated weekly
+resets and limits naming a specific Claude model. A clock without a time
+zone uses the review host's local time.
 Unknown reset times, startup failures and retired models pause for an hour.
 Sign-in and subscription failures pause for six hours. Antigravity model
 limits apply to that model, while lost access pauses all its models. The
@@ -764,7 +765,9 @@ failures renew the pause without repeating the same notice on a diff for that
 provider and model. The optional
 `failure=provider` marker affects only the retry count. The sweep also
 recognizes older failures with the original CLI error format or the redacted
-provider-unavailable message. Startup errors, retired models and malformed
+provider-unavailable message. For a historical follow-up, the heading must
+match the source commit in the fix record and the source diff key must be
+well formed. Startup errors, retired models and malformed
 reviews still count toward the three-attempt limit. Incomplete findings remain
 open and require a full review. The PR includes finding text from an
 interrupted answer with a declared count, or explicit finding titles when
