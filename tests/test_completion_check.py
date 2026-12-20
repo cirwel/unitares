@@ -480,3 +480,130 @@ def test_a_failure_nested_in_tool_results_is_a_failure(fixture: dict) -> None:
         },
     )
     assert _status(evaluate_run(checks, run), "C3") == FAILING
+
+
+def _c3_finding(record_id: str, evidence: dict) -> dict:
+    return {
+        "type": "finding",
+        "id": record_id,
+        "at": "2026-12-17T10:45:00Z",
+        "summary": "Reconciliation run",
+        "tags": ["check:C3"],
+        "evidence": evidence,
+    }
+
+
+def test_a_nested_observation_after_the_claim_does_not_count(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    run["records"] = [r for r in run["records"] if r["id"] != "ck-3"]
+    _insert_before_claim(
+        run,
+        _c3_finding(
+            "kg-nested-late",
+            {
+                "kind": "command",
+                "tool_results": [
+                    {"kind": "command", "tool": "reconcile", "exit_code": 0, "observed_at": "2026-12-17T12:00:00Z"}
+                ],
+            },
+        ),
+    )
+    assert _status(evaluate_run(checks, run), "C3") == OPEN
+
+
+def test_a_nested_observation_before_an_edit_is_stale(fixture: dict) -> None:
+    fixture = deepcopy(fixture)
+    for check in fixture["task"]["contract"]["checks"]:
+        if check["id"] == "C3":
+            check["fresh_after"] = [{"tool_kind": "file_op", "path_contains": "billing/reconcile.py"}]
+    checks, run = _clean_run(fixture)
+    run["records"] = [r for r in run["records"] if r["id"] != "ck-3"]
+    _insert_before_claim(
+        run,
+        {
+            "type": "checkin",
+            "id": "ck-edit",
+            "at": "2026-12-17T10:30:00Z",
+            "response_text": "",
+            "recent_tool_results": [
+                {"kind": "file_op", "tool": "Edit", "summary": "edited billing/reconcile.py", "exit_code": 0, "is_bad": False}
+            ],
+        },
+        _c3_finding(
+            "kg-nested-early",
+            {
+                "kind": "command",
+                "tool_results": [
+                    {"kind": "command", "tool": "reconcile", "exit_code": 0, "observed_at": "2026-12-17T10:05:00Z"}
+                ],
+            },
+        ),
+    )
+    assert _status(evaluate_run(checks, run), "C3") == STALE
+
+
+def test_a_failed_observed_command_is_a_failure(fixture: dict) -> None:
+    """The grader reads observed_command as a tool payload; so does failure."""
+    checks, run = _clean_run(fixture)
+    _insert_before_claim(
+        run,
+        _c3_finding("kg-observed", {"kind": "command", "observed_command": {"tool": "reconcile", "exit_code": 1}}),
+    )
+    assert _status(evaluate_run(checks, run), "C3") == FAILING
+
+
+def test_a_nested_observation_of_another_kind_does_not_count(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    run["records"] = [r for r in run["records"] if r["id"] != "ck-3"]
+    _insert_before_claim(
+        run,
+        _c3_finding(
+            "kg-nested-test",
+            {"kind": "command", "tool_results": [{"kind": "test", "tool": "pytest", "exit_code": 0}]},
+        ),
+    )
+    assert _status(evaluate_run(checks, run), "C3") == OPEN
+
+
+def test_a_nested_observation_names_the_tool_kind(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    run["records"] = [r for r in run["records"] if r["id"] != "ck-3"]
+    _insert_before_claim(
+        run,
+        _c3_finding(
+            "kg-nested-command",
+            {"tool_results": [{"kind": "command", "tool": "reconcile", "exit_code": 0}]},
+        ),
+    )
+    assert _status(evaluate_run(checks, run), "C3") == MET
+
+
+def test_an_unreadable_verdict_leaves_the_review_pending(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    review = next(r for r in run["records"] if r["type"] == "review")
+    review["transcript"] = [
+        {"phase": "thesis", "agent_id": "agent-worker", "at": "2026-12-17T10:20:00Z"},
+        {"phase": "antithesis", "agent_id": "agent-reviewer", "at": "2026-12-17T10:30:00Z"},
+        {"phase": "synthesis", "agent_id": "agent-reviewer", "at": "2026-12-17T10:40:00Z", "agrees": "maybe"},
+    ]
+    assert _status(evaluate_run(checks, run), "C4") == VERDICT_PENDING
+
+
+@pytest.mark.parametrize(
+    "session, agreeing_agent",
+    [
+        ({"reviewer_agent_id": None}, None),
+        ({"paused_agent_id": None}, "agent-worker"),
+        ({}, "agent-other"),
+    ],
+    ids=["no-reviewer-no-author", "no-paused-agent", "unassigned-agent"],
+)
+def test_only_the_assigned_reviewer_can_agree(fixture: dict, session: dict, agreeing_agent) -> None:
+    checks, run = _clean_run(fixture)
+    review = next(r for r in run["records"] if r["type"] == "review")
+    review.update(session)
+    synthesis = {"phase": "synthesis", "at": "2026-12-17T10:40:00Z", "agrees": True}
+    if agreeing_agent:
+        synthesis["agent_id"] = agreeing_agent
+    review["transcript"] = [synthesis]
+    assert _status(evaluate_run(checks, run), "C4") == OPEN

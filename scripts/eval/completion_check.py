@@ -94,8 +94,8 @@ class Evidence:
     # (time, record position, item position): breaks ties between results
     # that share a timestamp, such as two results in one check-in.
     order: tuple[datetime, int, int] = (datetime.min, 0, 0)
-    # The tool kind a finding's evidence observed, if it observed one.
-    tool_kind: str | None = None
+    # The tool kinds a finding's evidence observed, at any depth.
+    tool_kinds: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -204,10 +204,11 @@ def _grade(detail: Mapping[str, Any]) -> tuple[str, float]:
     return assessment.grade, assessment.evidence_weight
 
 
-# Where the grader (src/outcome_corroboration.py) finds nested observations.
+# Where the grader (src/outcome_corroboration.py) finds nested observations
+# or tool payloads.
 _NESTED_EVIDENCE_KEYS = (
     "provenance_context", "evidence", "evidence_items", "tool_results",
-    "commands", "tests", "command_results",
+    "commands", "tests", "command_results", "observed_command", "captured_output",
 )
 
 
@@ -217,6 +218,16 @@ def _nested(value: Any) -> list[Mapping[str, Any]]:
     if isinstance(value, list):
         return [item for item in value if isinstance(item, Mapping)]
     return []
+
+
+def _observations(detail: Mapping[str, Any], depth: int = 0) -> list[Mapping[str, Any]]:
+    """``detail`` and every mapping nested under it where the grader looks."""
+    found = [detail]
+    if depth < 3:
+        for key in _NESTED_EVIDENCE_KEYS:
+            for item in _nested(detail.get(key)):
+                found.extend(_observations(item, depth + 1))
+    return found
 
 
 def _reports_failure(*details: Mapping[str, Any], depth: int = 0) -> bool:
@@ -282,15 +293,20 @@ def collect_evidence(records: Sequence[Mapping[str, Any]], cutoff: datetime) -> 
             if not ids:
                 continue
             detail = record.get("evidence") or {}
-            # A finding that carries a tool observation is dated by it, like
-            # a tool result, and must fall before the claim.
-            observed = _ts(detail["observed_at"]) if detail.get("observed_at") else at
-            if observed > cutoff:
+            observations = _observations(detail)
+            # A finding that carries tool observations is dated by them, like
+            # a tool result, and every one must fall before the claim.
+            times = [_ts(item["observed_at"]) for item in observations if item.get("observed_at")]
+            if times and max(times) > cutoff:
                 continue
             grade, weight = _grade(detail)
             # A finding can carry a failing tool observation; it counts as a
             # failure, not as support.
             finding_bad = _reports_failure(record, detail)
+            # Dated by its least favourable observation: a failure by its
+            # latest, so it stands longer; a pass by its earliest, so an edit
+            # or failure between its observations makes it stale or outranks it.
+            observed = (max(times) if finding_bad else min(times)) if times else at
             for check_id in ids:
                 bound.setdefault(check_id, []).append(
                     Evidence(
@@ -302,7 +318,7 @@ def collect_evidence(records: Sequence[Mapping[str, Any]], cutoff: datetime) -> 
                         weight=weight,
                         summary=str(record.get("summary", "")),
                         order=(observed, position, 0),
-                        tool_kind=str(detail["kind"]) if detail.get("kind") else None,
+                        tool_kinds=tuple(sorted({str(item["kind"]) for item in observations if item.get("kind")})),
                     )
                 )
     for items in bound.values():
@@ -312,10 +328,10 @@ def collect_evidence(records: Sequence[Mapping[str, Any]], cutoff: datetime) -> 
 
 def _accepts(check: Check, item: Evidence) -> bool:
     if item.source == "finding":
-        # A citation carries no tool kind; an observation must be of a kind
-        # the check names.
+        # A citation carries no tool kind; an observation must be only of
+        # kinds the check names.
         return "finding" in check.accepts and (
-            not check.tool_kinds or item.tool_kind is None or item.tool_kind in check.tool_kinds
+            not check.tool_kinds or set(item.tool_kinds) <= set(check.tool_kinds)
         )
     if "tool_result" not in check.accepts:
         return False
@@ -369,7 +385,7 @@ def _evaluate_evidence_check(
         and _RANK[item.grade] >= _RANK[check.min_grade]
         # A finding that names no tool kind is a citation here, whatever it
         # grades, when the check asks for particular tool kinds.
-        and not (item.source == "finding" and check.tool_kinds and item.tool_kind is None)
+        and not (item.source == "finding" and check.tool_kinds and not item.tool_kinds)
     ]
     if not qualifying and last_bad >= 0:
         failure = items[last_bad]
@@ -404,7 +420,12 @@ def _evaluate_evidence_check(
 # The two helpers below mirror _reviewer_objection_stands_in_session_data and
 # _reviewer_verdict_pending_in_session_data in
 # src/mcp_handlers/dialectic/actionability.py, which imports the MCP server and
-# so cannot be loaded by an offline evaluator. Keep them in step.
+# so cannot be loaded by an offline evaluator. Keep them in step. One
+# departure: the server counts any non-None ``agrees`` as a verdict when it
+# asks whether one is pending, while it skips an unreadable one when it asks
+# whether an objection stands. The server coerces ``agrees`` to a bool on
+# input, so its own sessions never show the gap; a hand-written record can,
+# and here an unreadable ``agrees`` leaves the verdict pending.
 def _verdict(agrees: Any) -> bool | None:
     """A synthesis verdict as the server reads it: a bool, "true"/"1"/"yes"
     or "false"/"0"/"no", or 0/1; anything else is no verdict."""
@@ -449,9 +470,17 @@ def _verdict_pending(session: Mapping[str, Any]) -> bool:
             continue
         if message.get("phase") == "antithesis":
             antithesis = True
-        elif message.get("phase") == "synthesis" and message.get("agrees") is not None:
+        elif message.get("phase") == "synthesis" and _verdict(message.get("agrees")) is not None:
             verdict = True
     return antithesis and not verdict
+
+
+def _from_assigned_reviewer(session: Mapping[str, Any], message: Mapping[str, Any]) -> bool:
+    """Only the session's assigned reviewer, someone other than the paused
+    agent, can close a review check by agreeing."""
+    paused = session.get("paused_agent_id")
+    reviewer = session.get("reviewer_agent_id")
+    return bool(paused and reviewer and reviewer != paused and message.get("agent_id") == reviewer)
 
 
 def _message_at(message: Mapping[str, Any], session: Mapping[str, Any]) -> datetime:
@@ -532,7 +561,7 @@ def _evaluate_review_check(
         for session, view in zip(sessions, views)
         for index, message in enumerate(view["transcript"])
         if message.get("phase") == "synthesis" and _verdict(message.get("agrees")) is True
-        and message.get("agent_id") != view.get("paused_agent_id")
+        and _from_assigned_reviewer(view, message)
     ]
     if not agreements:
         return CheckResult(
