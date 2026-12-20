@@ -382,11 +382,19 @@ act() {
 # an agent adopting it) sees what to do. A hidden marker dedupes; a new push
 # (a new head) gets a fresh notice. PR_QUEUE_NOTIFY=0 turns it off.
 NOTIFY="${PR_QUEUE_NOTIFY:-1}"
-notify() {  # <pr> <reason-key> <head-sha> <message>
+notify() {  # <pr> <reason-key> <head-sha> <message> [additional-reason]
   [ "$NOTIFY" = "1" ] || return 0
-  local marker="<!-- pr-queue-notice $2 ${3:0:12} -->" bodies
+  local marker="" reason tag bodies
   bodies=$(gh api --paginate "repos/$REPO/issues/$1/comments" --jq '.[].body' 2>/dev/null) || return 0
-  grep -qF -- "$marker" <<<"$bodies" && return 0
+  # The queue can move on before a missing check can be diagnosed. Record
+  # both reasons in one comment when possible, or just the new one later.
+  for reason in "$2" "${5:-}"; do
+    [ -n "$reason" ] || continue
+    tag="<!-- pr-queue-notice $reason ${3:0:12} -->"
+    grep -qF -- "$tag" <<<"$bodies" && continue
+    marker="${marker:+$marker }$tag"
+  done
+  [ -n "$marker" ] || return 0
   act gh pr comment "$1" -R "$REPO" --body "$marker
 **Merge queue:** $4" >/dev/null || log "#$1 notice could not be posted"
 }
@@ -1513,23 +1521,40 @@ clear_refused_arms() {  # <pr>
 # checks cannot be read, nothing is reported and the refusal reads as before.
 ARM_ABSENT_CHECK_NOTICE_TICKS="${PR_QUEUE_ARM_ABSENT_CHECK_NOTICE_TICKS:-3}"
 absent_required_checks() {  # <head-sha> -> required check names with no run or status on it, one per line
-  local required runs statuses
+  local required runs statuses missing history
   required=$(jq -ce 'if type == "array" and length > 0 and all(.[]; type == "string") then . else error("none") end' \
     <<<"${FLEET_QUEUE_REQUIRED_CHECKS:-}" 2>/dev/null) || return 0
   # --paginate without --jq prints one JSON object per page; jq reads the stream.
+  # A dependent job can be absent until its prerequisites finish. Defer
+  # this diagnosis if a new run started since the PR snapshot. A stale
+  # in_progress label with a terminal conclusion is already settled.
   runs=$(gh api --paginate "repos/$REPO/commits/$1/check-runs?per_page=100" 2>/dev/null \
     | jq -cs 'if length > 0 and all(.[]; (.check_runs | type) == "array")
-              then [.[].check_runs[].name] else error("unreadable") end' 2>/dev/null) || return 0
+                 and all(.[].check_runs[]; (.status // "completed") == "completed" or (.conclusion // "") != "")
+              then [.[].check_runs[].name] else error("unsettled or unreadable") end' 2>/dev/null) || return 0
   statuses=$(gh api --paginate "repos/$REPO/commits/$1/status?per_page=100" 2>/dev/null \
     | jq -cs 'if length > 0 and all(.[]; (.statuses | type) == "array")
-              then [.[].statuses[].context] else error("unreadable") end' 2>/dev/null) || return 0
-  jq -rn --argjson req "$required" --argjson runs "$runs" --argjson statuses "$statuses" \
-    '($runs + $statuses) as $seen | $req[] | select(. as $c | any($seen[]; . == $c) | not)' 2>/dev/null || true
+                 and all(.[].statuses[]; .state != "pending" and .state != "expected")
+              then [.[].statuses[].context] else error("unsettled or unreadable") end' 2>/dev/null) || return 0
+  missing=$(jq -cen --argjson req "$required" --argjson runs "$runs" --argjson statuses "$statuses" \
+    '$req - ($runs + $statuses) | select(length > 0)' 2>/dev/null) || return 0
+  # The latest attempt can omit a job that ran earlier on this same head.
+  # Read history only for apparent omissions. Previous results establish
+  # presence only, never success or the state of a current run.
+  history=$(gh api --paginate "repos/$REPO/commits/$1/check-runs?filter=all&per_page=100" 2>/dev/null \
+    | jq -cs 'if length > 0 and all(.[]; (.check_runs | type) == "array")
+              then [.[].check_runs[].name] | unique else error("unreadable") end' 2>/dev/null) || return 0
+  jq -rn --argjson missing "$missing" --argjson history "$history" '($missing - $history)[]' 2>/dev/null || true
 }
 absent_checks_notice() {  # <names, one per line> -> what to tell the PR about them
   local names
   names=$(jq -Rrs 'split("\n") | map(select(length > 0) | "`\(.)`")
                    | if length == 1 then "required check \(.[0])" else "required checks \(join(", "))" end' <<<"$1")
+  # Only an all-Analyze list warrants the CodeQL-specific remedy.
+  if grep -qv '^Analyze (' <<<"$1"; then
+    echo "queue found no run or status for $names on this head. Check the workflow trigger and prerequisite jobs."
+    return 0
+  fi
   echo "$names never started on this head, so the queue cannot arm it. If Dependabot pushed this head itself, CodeQL default setup does not start its analysis; a push by the agents' GitHub App does (\`gh pr update-branch\` when the branch is behind its base, otherwise an empty commit). A push makes the approval stale, so remove and re-add \`$LABEL\` once checks pass."
 }
 armed_by_script() {  # <pr> <enabledAt>
@@ -2222,7 +2247,8 @@ while read -r labelled_at n head last_act; do
     fi
     refusals=$(refused_arms "$n" "$head")
     absent=""
-    if [ "$refusals" -ge "$ARM_ABSENT_CHECK_NOTICE_TICKS" ]; then
+    if [ "$refusals" -ge "$ARM_ABSENT_CHECK_NOTICE_TICKS" ] \
+       && [ "$(q 'pending | map(select((.conclusion // "") == "")) | length' <<<"$pr")" -eq 0 ]; then
       absent=$(absent_required_checks "$head")
       absent_list="${absent//$'\n'/, }"
       [ -z "$absent" ] || log "#$n: required checks never started on ${head:0:8}: $absent_list"
@@ -2230,10 +2256,10 @@ while read -r labelled_at n head last_act; do
     if [ "$refusals" -ge "$ARM_REFUSAL_TICKS" ]; then
       log "#$n arm refused before reaching GitHub ($refusals times on ${head:0:8}); no longer holding the queue, trying the next PR"
       if [ -n "$absent" ]; then
-        notify "$n" arm-refused "$head" "not armed: the queue's pre-arm checks have refused this head $refusals times, so the PRs behind it are no longer held. The $(absent_checks_notice "$absent") The queue tries this PR again on every tick."
+        notify "$n" arm-refused "$head" "not armed: the queue's pre-arm checks have refused this head $refusals times, so the PRs behind it are no longer held. The $(absent_checks_notice "$absent") The queue tries this PR again on every tick." required-check-absent
         record_observation "$pr" queued needs_owner required-check-absent "not armed: required checks never started on head ${head:0:8} ($refusals refusals): $absent_list" "$last_act"
       else
-        notify "$n" arm-refused "$head" "not armed: the queue's pre-arm checks have refused this head $refusals times, so the PRs behind it are no longer held. The usual cause is a check that still reports pending or failed after its run has finished; re-running that job clears it. The queue tries this PR again on every tick."
+        notify "$n" arm-refused "$head" "not armed: the queue's pre-arm checks have refused this head $refusals times, so the PRs behind it are no longer held. Let running checks finish. If a finished job still appears pending or failed, inspect its result before retrying it. The queue tries this PR again on every tick."
         record_observation "$pr" queued automation_broken arm-refused "not armed: pre-arm checks refused head ${head:0:8} ($refusals times)" "$last_act"
       fi
       continue
