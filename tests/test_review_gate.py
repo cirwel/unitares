@@ -2994,6 +2994,49 @@ def test_published_review_evidence_cannot_dispatch_incidental_bot_commands(monke
     assert rg.parse_record(posted[0]).verdict == "CLEAN"
 
 
+def test_published_review_uses_relative_workspace_references(monkeypatch):
+    posted = []
+    monkeypatch.setattr(rg, "post_comment", lambda pr, body: posted.append(body))
+    rec = full_record("k", "FINDINGS", 1, False, "antigravity", review_id="r1")
+    root = "file:///private/var/folders/xy/abc_12/T/review-agy-t2rw5sl_/workspace/"
+    evidence = (f"[P2] [check]({root}files/src/my%20file.py#L12-L17) in [diff]({root}diff.patch#L3)\n"
+                "VERDICT: FINDINGS")
+    rg.post_record(1, rec, "FINDINGS", evidence)
+    assert posted == [rg.render_body(rec, "FINDINGS", evidence)] == [rec.text]
+    assert posted[0].splitlines()[0] == rg.render_marker(rec)
+    assert posted[0].endswith("[P2] check (`src/my%20file.py#L12-L17`) in diff (`diff.patch#L3`)\n"
+                              "VERDICT: FINDINGS\n")
+    assert rg.parse_record(posted[0]).review_id == "r1"
+
+
+def test_workspace_file_labels_do_not_become_broken_links():
+    root = "file:///tmp/review-agy-abcdefgh/workspace/"
+    evidence = f"[tool.py]({root}files/src/tool.py#L8), [diff.patch]({root}diff.patch), [details](https://example.org)"
+    assert rg._public_review_text(evidence) == "`src/tool.py#L8`, `diff.patch`, [details](https://example.org)"
+
+
+def test_workspace_link_with_unusual_markdown_stays_inert():
+    root = "file:///tmp/review-agy-abcdefgh/workspace/files/"
+    text = f"[source]({root}x(1).py#L5) and [see [also]](<{root}y.py>)"
+    assert rg._public_review_text(text) == "[source] (./x(1).py#L5) and [see [also]] (<./y.py>)"
+
+
+def test_review_workspace_links_are_shortened_before_truncation(monkeypatch):
+    rec = full_record("k", "CLEAN", 0, False, "claude")
+    monkeypatch.setattr(rg, "COMMENT_LIMIT", 30)
+    for prefix in ("file:///tmp/", "file://localhost/other%20root/"):
+        ref = f"{prefix}review-agy-abcdefgh/workspace/files/x.py#L1"
+        assert rg.render_body(rec, "CLEAN", ref + "\nVERDICT: CLEAN").endswith("./x.py#L1\nVERDICT: CLEAN\n")
+
+
+def test_review_workspace_rewrite_leaves_unrelated_evidence_intact():
+    rec = full_record("k", "CLEAN", 0, False, "antigravity")
+    evidence = ("[local](file:///tmp/project/workspace/files/a) [example](file:///tmp/review-agy-abcdefgh/b) "
+                "[web](https://example.org/review-agy-abcdefgh/workspace/files/a) "
+                "[remote](file://example.org/tmp/review-agy-abcdefgh/workspace/files/a)")
+    assert rg.render_body(rec, "CLEAN", evidence).endswith(evidence + "\n")
+
+
 def test_native_receipt_write_racing_a_push_cannot_complete_an_old_diff(monkeypatch):
     posted = []
     clean = full_record("k", "CLEAN", 0, False, "codex-native", "url", "clean evidence")

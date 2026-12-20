@@ -1,0 +1,1 @@
+- **PR reviews** now show temporary workspace links as text, preserving file references and line anchors while keeping the runner’s temporary directory out of the published Markdown.

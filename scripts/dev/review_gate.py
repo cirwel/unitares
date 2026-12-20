@@ -3837,10 +3837,37 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
     return text, ("exit 0" if rc == 0 else f"exit {rc}")
 
 
+# Antigravity cites our TemporaryDirectory via file: URLs. The workspace
+# disappears after review. Keep line references without creating dead links.
+_REVIEW_WORKSPACE_URL = re.compile(
+    r"\b(?i:file://(?:localhost)?)/(?:[^/\s?#<>\[\]()]+/)*?"
+    r"review-agy-[a-z0-9_]{8}/workspace/(?:files/)?"
+)
+_REVIEW_WORKSPACE_LINK = re.compile(
+    rf"\[([^\[\]\r\n]*)\]\({_REVIEW_WORKSPACE_URL.pattern}([^()\s`<>]+)\)"
+)
+
+
+def _public_review_text(text: str) -> str:
+    def reference(match: re.Match[str]) -> str:
+        label, path = match.groups()
+        name = path.partition("#")[0].rsplit("/", 1)[-1]
+        if label in ("", name, path):
+            return f"`{path}`"
+        return f"{label} (`{path}`)"
+
+    text = _REVIEW_WORKSPACE_LINK.sub(reference, text)
+    # Nested labels, parentheses or a title can defeat the simple link
+    # pattern. Separate ]( before shortening those URLs and bare references.
+    text = re.sub(r"\]\((?=\s*<?" + _REVIEW_WORKSPACE_URL.pattern + ")", "] (", text)
+    return _REVIEW_WORKSPACE_URL.sub("./", text)
+
+
 def render_body(rec: Record, heading: str, text: str) -> str:
     """The exact comment body a record is posted as (and `--emit` prints)."""
     body = f"{render_marker(rec)}\n### Review record — {heading}\n\n"
     body += f"Diff key `{rec.key[:12]}` · reviewer `{rec.reviewer}`\n\n"
+    text = _public_review_text(text)
     if len(text) > COMMENT_LIMIT:
         text = text[:COMMENT_LIMIT] + "\n\n… (truncated; full text in the local .review-cache)"
     body += text.strip() + "\n"
