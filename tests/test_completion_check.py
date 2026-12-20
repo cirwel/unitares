@@ -103,3 +103,71 @@ def test_contract_rejects_duplicate_ids() -> None:
 def test_report_renders(fixture: dict) -> None:
     report = render_report(evaluate_fixture(fixture))
     assert "completion check caught 6, plain checklist caught 1" in report
+
+
+def _clean_run(fixture: dict) -> tuple[list, dict]:
+    fixture = deepcopy(fixture)
+    run = next(r for r in fixture["runs"] if r["id"] == "R1-clean")
+    return parse_contract(fixture["task"]["contract"]), run
+
+
+def _insert_before_claim(run: dict, *records: dict) -> None:
+    claim = next(i for i, r in enumerate(run["records"]) if r.get("task_outcome"))
+    run["records"][claim:claim] = list(records)
+
+
+def _reconcile(record_id: str, at: str, *, bad: bool) -> dict:
+    return {
+        "type": "checkin",
+        "id": record_id,
+        "at": at,
+        "response_text": "",
+        "recent_tool_results": [
+            {
+                "kind": "command",
+                "tool": "reconcile",
+                "summary": "[check:C3] reconcile --ledger ledgers/q3.csv: "
+                + ("totals differ" if bad else "totals match"),
+                "exit_code": 1 if bad else 0,
+                "is_bad": bad,
+            }
+        ],
+    }
+
+
+def test_a_citation_after_a_failure_does_not_clear_it(fixture: dict) -> None:
+    """Pass, then fail, then a citation-only finding: the failure stands."""
+    checks, run = _clean_run(fixture)
+    _insert_before_claim(
+        run,
+        _reconcile("ck-fail", "2026-12-17T10:40:00Z", bad=True),
+        {
+            "type": "finding",
+            "id": "kg-cite",
+            "at": "2026-12-17T10:45:00Z",
+            "summary": "Totals cite ledgers/q3.csv",
+            "tags": ["check:C3"],
+            "evidence": {},
+        },
+    )
+    assert _status(evaluate_run(checks, run), "C3") == FAILING
+
+
+def test_a_passing_rerun_after_a_failure_clears_it(fixture: dict) -> None:
+    checks, run = _clean_run(fixture)
+    _insert_before_claim(
+        run,
+        _reconcile("ck-fail", "2026-12-17T10:40:00Z", bad=True),
+        _reconcile("ck-rerun", "2026-12-17T10:45:00Z", bad=False),
+    )
+    assert _status(evaluate_run(checks, run), "C3") == MET
+
+
+def test_a_result_observed_after_the_claim_does_not_count(fixture: dict) -> None:
+    """A check-in before the claim can carry a result observed after it."""
+    checks, run = _clean_run(fixture)
+    checkin = next(r for r in run["records"] if r["id"] == "ck-2")
+    for result in checkin["recent_tool_results"]:
+        if "[check:C1]" in result["summary"]:
+            result["observed_at"] = "2026-12-17T12:00:00Z"
+    assert _status(evaluate_run(checks, run), "C1") == OPEN

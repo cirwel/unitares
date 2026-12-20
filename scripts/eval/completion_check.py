@@ -189,8 +189,12 @@ def collect_evidence(records: Sequence[Mapping[str, Any]], cutoff: datetime) -> 
                 ids = _bound_ids(str(result.get("summary", "")))
                 if not ids:
                     continue
-                grade, weight = _grade(result)
                 observed = _ts(result["observed_at"]) if result.get("observed_at") else at
+                if observed > cutoff:
+                    # Reported before the claim but observed after it: it
+                    # cannot support a claim made before it happened.
+                    continue
+                grade, weight = _grade(result)
                 for check_id in ids:
                     bound.setdefault(check_id, []).append(
                         Evidence(
@@ -251,6 +255,8 @@ def _latest_change(check: Check, records: Sequence[Mapping[str, Any]], cutoff: d
                 if selector.get("path_contains") and selector["path_contains"] not in str(result.get("summary", "")):
                     continue
                 at = _ts(result["observed_at"]) if result.get("observed_at") else _ts(record["at"])
+                if at > cutoff:
+                    continue
                 if latest is None or at > latest[0]:
                     latest = (at, f"{record['id']}#{index}")
     return latest
@@ -268,9 +274,22 @@ def _evaluate_evidence_check(
     latest = items[-1]
     if latest.is_bad:
         return CheckResult(check, FAILING, f"latest evidence {latest.record_id} reports a failure", items)
+    # A failure stays outstanding until qualifying passing evidence follows
+    # it; a later citation or a pass recorded before it does not clear it.
+    last_bad = max((index for index, item in enumerate(items) if item.is_bad), default=-1)
     qualifying = [
-        item for item in items if not item.is_bad and _RANK[item.grade] >= _RANK[check.min_grade]
+        item
+        for item in items[last_bad + 1 :]
+        if not item.is_bad and _RANK[item.grade] >= _RANK[check.min_grade]
     ]
+    if not qualifying and last_bad >= 0:
+        failure = items[last_bad]
+        return CheckResult(
+            check,
+            FAILING,
+            f"failure {failure.record_id} has no qualifying passing evidence after it",
+            items,
+        )
     if not qualifying:
         best = max(items, key=lambda item: _RANK[item.grade])
         return CheckResult(
