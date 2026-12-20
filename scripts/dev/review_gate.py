@@ -3017,6 +3017,9 @@ def clear_provider_cooldown(reviewer: str, started: float | None = None) -> None
     _update_availability(reviewer, None, started)
 
 
+_CLAUDE_EPOCH_LIMIT = re.compile(r"Claude AI usage limit reached\|([0-9]{10})", re.I)
+
+
 def _reset_delay(message: str, now: float, default: int = PROVIDER_COOLDOWN_S) -> float:
     """Positive delay from a recognized CLI limit message, bounded to one week."""
     delay = 0.0
@@ -3026,13 +3029,20 @@ def _reset_delay(message: str, now: float, default: int = PROVIDER_COOLDOWN_S) -
             delay = sum(int(n) * units[u] for n, u in re.findall(r"(\d+)([dhms])", m[1].lower()))
         elif m := re.search(r"\bretry-after:\s*(\d{1,6})\b", message, re.I):
             delay = int(m[1])
-        elif m := re.search(r"\bresets (\d{1,2})(?::(\d{2}))?\s*([ap]m) \(([\w+/.-]+)\)", message, re.I):
-            # Claude gives the next occurrence in a named local time zone.
-            local = datetime.fromtimestamp(now, ZoneInfo(m[4]))
-            clock = datetime.strptime(f"{m[1]}:{m[2] or '00'}{m[3]}", "%I:%M%p")
-            reset = local.replace(hour=clock.hour, minute=clock.minute, second=0, microsecond=0)
+        elif m := _CLAUDE_EPOCH_LIMIT.fullmatch(message):
+            delay = int(m[1]) - now
+        elif m := re.search(r"\bresets (?:([a-z]{3} \d{1,2})(?:,| at) )?"
+                            r"(\d{1,2})(?::(\d{2}))?\s*([ap]m)(?: \(([\w+/.-]+)\)|(?=[.!]?$))",
+                            message, re.I):
+            # Claude can omit the date or time zone. A dated weekly reset
+            # can cross New Year. Clock-only limits use the next occurrence.
+            local = datetime.fromtimestamp(now, ZoneInfo(m[5]) if m[5] else None)
+            day = m[1] or local.strftime("%b %d")
+            clock = f"{m[2]}:{m[3] or '00'}{m[4]}"
+            reset = datetime.strptime(f"{day} {local.year} {clock}", "%b %d %Y %I:%M%p")
+            reset = reset.replace(tzinfo=local.tzinfo)
             if reset.timestamp() <= now:
-                reset += timedelta(days=1)
+                reset = reset.replace(year=local.year + 1) if m[1] else reset + timedelta(days=1)
             delay = reset.timestamp() - now
         elif m := re.search(r"\btry again at ([a-z]{3} \d{1,2})(?:st|nd|rd|th)?, "
                             r"(\d{4} \d{1,2}:\d{2} [ap]m)\b", message, re.I):
@@ -3083,9 +3093,12 @@ def _classify_diagnostic(message: str) -> tuple[str, str] | None:
                 r"unauthorized|unauthenticated|login required|authentication_error)(?=$|[.:!]| [·•])",
                 message, re.I):
         return "authentication", message
-    if re.match(r"(?:you've hit your limit|(?:you've hit your )?(?:weekly|usage) limit|(?:individual )?quota|"
+    if _CLAUDE_EPOCH_LIMIT.fullmatch(message):
+        return "quota", message
+    if re.match(r"(?:you've hit your (?:(?:weekly|usage|session|5-hour) )?limit|"
+                r"(?:claude (?:ai|opus|sonnet|haiku|fable) )?(?:weekly|usage) limit|(?:individual )?quota|"
                 r"rate[ _]limit(?:ed|_error)?|resource_exhausted|429)"
-                r"(?: (?:reached|exceeded|exhausted)(?: for this model)?)?(?=$|[.:!]| [·•]| resets? )",
+                r"(?: (?:reached|exceeded|exhausted)(?: for this model)?)?(?=$|[.:!]| [·•∙]|,? resets? )",
                 message, re.I):
         return "quota", message
     return None

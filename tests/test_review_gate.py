@@ -2400,6 +2400,33 @@ def test_claude_limit_without_usage_qualifier_honors_local_reset(monkeypatch):
     assert rg._provider_hold("claude")["retry_after"] == now + 5400
 
 
+@pytest.mark.parametrize("message,seconds", [
+    ("Claude AI usage limit reached|{epoch}", 7200),
+    ("Claude AI usage limit reached|1234567890", 3600),
+    ("Claude AI usage limit reached|9999999999", 3600),
+    ("Claude Opus weekly limit reached ∙ resets 1am (America/Denver)", 9000),
+    ("You've hit your weekly limit · resets Jan 2 at 4pm (America/Denver)", 149400),
+    ("You’ve hit your weekly limit · resets Jan 2, 4pm (America/Denver)", 149400),
+    ("You've hit your weekly limit · resets Jan 15 at 4pm (America/Denver)", 3600),
+    ("You've hit your weekly limit · resets Feb 31 at 4pm (America/Denver)", 3600),
+    ("You've hit your session limit · resets 11pm (America/Denver)", 1800),
+])
+def test_claude_legacy_and_weekly_resets(monkeypatch, message, seconds):
+    now = rg.datetime(2026, 12, 31, 22, 30, tzinfo=rg.ZoneInfo("America/Denver")).timestamp()
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    output = message.format(epoch=int(now + 7200))
+    assert rg.remember_unavailable("claude", output, "exit 1")
+    assert rg.provider_cooldown("claude") == "quota"
+    assert rg._provider_hold("claude")["retry_after"] == now + seconds
+
+
+def test_claude_five_hour_reset_uses_local_clock_when_zone_omitted(monkeypatch):
+    now = rg.datetime(2026, 12, 19, 19, 30).timestamp()
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    assert rg.remember_unavailable("claude", "You've hit your 5-hour limit · resets 8:50pm", "exit 1")
+    assert rg._provider_hold("claude")["retry_after"] == now + 4800
+
+
 def test_provider_clock_reset_formats():
     local = rg.datetime(2026, 12, 19, 22, 30).timestamp()
     assert rg._reset_delay("try again at Dec 20th, 2026 2:30 AM.", local) == 4 * 3600
@@ -2421,6 +2448,9 @@ def test_provider_clock_reset_formats():
     ("claude", "Authentication required only on this route.\nVERDICT: CLEAN", "exit 1"),
     ("claude", "You've hit your weekly limit", "exit 0"),
     ("claude", "Limit reached for the number of retries in a.py.", "exit 1"),
+    ("claude", "The Claude AI usage limit reached|1751385600 message is handled.", "exit 1"),
+    ("claude", "Claude Opus weekly limit check fails at a.py:12", "exit 1"),
+    ("claude", "Claude AI usage limit reached|1751385600", "exit 0"),
     ("claude", "Reviewed subscription renewal.", "killed at the time budget"),
 ])
 def test_model_prose_is_not_evidence_of_an_outage(reviewer, output, note):
@@ -2501,6 +2531,7 @@ def test_outages_never_hide_incomplete_findings(repo, monkeypatch):
 @pytest.mark.parametrize("provider,message", [
     ("claude", "Review provider unavailable. No review completed.\n\nEdit attribution for diagnostic redaction only"),
     ("claude", "Claude Code can't use your Claude subscription, see example.invalid"),
+    ("claude", "Claude AI usage limit reached|1751385600"),
     ("codex", "previous log\nERROR: You’ve hit your usage limit."),
     ("antigravity", '{"status":"ERROR","response":"","error":"Individual quota reached."}'),
 ])

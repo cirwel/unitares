@@ -748,6 +748,8 @@ entries expire at their recorded `retry_after` UTC time.
 Checkouts on the same host share the user's CLI cooldowns under
 `$XDG_STATE_HOME/unitares/review-gate` (default `~/.local/state/unitares/review-gate`).
 Quota errors use the provider's reset time when recognized and within a week.
+For Claude this includes Unix timestamps, daily clock times and dated weekly
+resets. A clock without a time zone uses the review host's local time.
 Unknown reset times, startup failures and retired models pause for an hour.
 Sign-in and subscription failures pause for six hours. Antigravity model
 limits apply to that model, while lost access pauses all its models. The
