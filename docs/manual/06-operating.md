@@ -126,7 +126,7 @@ Files are created `0600` and directories `0700`. Treat a bundle with the same ca
 | Check-in | `tool_call` named by the recorded producer (`sync_state`) | none |
 | Finding the agent stored | `tool_call` `store_finding`; status, closure and supersession as an export-time snapshot | none |
 | Outcome event | `tool_call` `record_result` when the agent reported it, `outcome_event` when the server or an external channel recorded it | `gen_ai.evaluation.result` log record and root-span event (`unitares.outcome`) |
-| Review the agent asked for | `escalation`, reason `review_requested` (`review_triggered` when the system opened it), target `urn:unitares:dialectic:<id>` | `gen_ai.evaluation.result` (`unitares.review`) once the session ended |
+| Review the agent asked for | `escalation`, reason `review_requested` (`review_triggered` when the system opened it), target `urn:unitares:dialectic:<id>` | `gen_ai.evaluation.result` (`unitares.review`) once the session ended (resolved or failed; an escalated session is still open) |
 | Review message the agent wrote | `decision` `review_position` with `reasoning_hash` | none |
 | Tool usage | `tool_call`; outcome `failure` when the call failed | SERVER span `tools/call {tool}` |
 | End of the export | `lifecycle` / `session_end`, trigger `export`, with `session_hash` and `record_count` | none |

@@ -2150,3 +2150,16 @@ def test_verify_checks_span_links_against_the_root(tmp_path, rel, edit, message)
 )
 def test_strip_password_keeps_an_empty_authority(dsn, kept, password):
     assert er._strip_password(dsn) == (kept, password)
+
+
+def test_review_terminal_statuses_follow_the_server_classifier():
+    from src.dialectic_outcomes import TERMINAL_STATUSES
+
+    assert set(er.REVIEW_TERMINAL_STATUSES) == set(TERMINAL_STATUSES)
+
+
+def test_an_escalated_review_is_still_open():
+    row = dict(ROWS[6][1], status="escalated", phase="antithesis", resolution_action=None)
+    mapped = er.map_review_request(row)
+    assert "resolution_recorded_by" not in mapped["detail"]["unitares_review"]
+    assert "evaluation" not in mapped["otel"]
