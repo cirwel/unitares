@@ -90,10 +90,8 @@ holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
    host.
 6. **[Releasing agent] Publish the GitHub release page (triggers `Publish Container` and Zenodo).**
    Run `unitares-github -- gh release create vX.Y.Z --title "vX.Y.Z" --notes-file "$(git rev-parse --git-dir)/release-prep/release-notes-X.Y.Z.md"`.
-   If `unitares-github` refuses `gh release` as an unsupported command, POST
-   the same notes as `{tag_name, name, body}` JSON with
-   `unitares-github -- gh api -X POST repos/cirwel/unitares/releases --input <file>`,
-   appending the `Model:` / `UNITARES agent:` footer to the body by hand.
+   If `unitares-github` refuses `gh release` as an unsupported command, stop
+   and report it to the operator; do not route the write another way.
    Publishing the release page automatically triggers `Publish Container`
    (`publish-container.yml`, `on: release: types: [published]`), which builds
    and attests `linux/amd64` and `linux/arm64` images for `ghcr.io/cirwel/unitares`,
