@@ -15,7 +15,8 @@ Modes:
   2. Post-merge command card (`--after-merge`):
        python3 scripts/ops/prepare_release.py --after-merge [--sha <sha>] [--version <X.Y.Z>]
      Prints copy-paste commands for the operator and releasing agent with the
-     merged release commit SHA and version filled in.
+     merged release commit SHA and version filled in, after rebuilding the
+     release notes from that commit's changelog entry.
 
   3. Anonymous GHCR visibility check (`--check-ghcr`):
        python3 scripts/ops/prepare_release.py --check-ghcr [--version <X.Y.Z>]
@@ -262,12 +263,12 @@ def check_quickstart_gate(repo_root: Path, prev_tag: str | None) -> tuple[bool, 
     return bool(commits), commits
 
 
-def detect_migrations_since(repo_root: Path, prev_tag: str | None) -> list[str]:
-    """List migration files added or modified since `prev_tag`."""
+def detect_migrations_since(repo_root: Path, prev_tag: str | None, head: str = "HEAD") -> list[str]:
+    """List migration files added or modified between `prev_tag` and `head`."""
     if not prev_tag:
         return []
     proc = subprocess.run(
-        ["git", "diff", "--name-only", f"{prev_tag}..HEAD", "--", "db/postgres/migrations/"],
+        ["git", "diff", "--name-only", f"{prev_tag}..{head}", "--", "db/postgres/migrations/"],
         cwd=repo_root,
         capture_output=True,
         text=True,
@@ -276,20 +277,29 @@ def detect_migrations_since(repo_root: Path, prev_tag: str | None) -> list[str]:
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
-def read_component_versions(repo_root: Path) -> dict[str, str]:
-    interface_file = repo_root / "src" / "interface_contract.py"
-    interface_version = "unknown"
-    if interface_file.exists():
-        m = INTERFACE_VERSION_RE.search(interface_file.read_text(encoding="utf-8"))
-        if m:
-            interface_version = m.group(1)
+def _read_tracked(repo_root: Path, rel: str, rev: str | None) -> str:
+    """Return `rel` from the working tree, or from commit `rev` when given ("" if absent)."""
+    if rev is None:
+        path = repo_root / rel
+        return path.read_text(encoding="utf-8") if path.exists() else ""
+    proc = subprocess.run(
+        ["git", "show", f"{rev}:{rel}"], cwd=repo_root, capture_output=True, text=True, check=False
+    )
+    return proc.stdout if proc.returncode == 0 else ""
 
-    sdk_file = repo_root / "agents" / "sdk" / "pyproject.toml"
+
+def read_component_versions(repo_root: Path, rev: str | None = None) -> dict[str, str]:
+    interface_version = "unknown"
+    m = INTERFACE_VERSION_RE.search(_read_tracked(repo_root, "src/interface_contract.py", rev))
+    if m:
+        interface_version = m.group(1)
+
     sdk_version = "unknown"
-    if sdk_file.exists():
-        m = re.search(r'^version\s*=\s*"([^"]+)"', sdk_file.read_text(encoding="utf-8"), re.M)
-        if m:
-            sdk_version = m.group(1)
+    m = re.search(
+        r'^version\s*=\s*"([^"]+)"', _read_tracked(repo_root, "agents/sdk/pyproject.toml", rev), re.M
+    )
+    if m:
+        sdk_version = m.group(1)
 
     return {
         "interface_contract": interface_version,
@@ -304,15 +314,22 @@ def build_release_notes(
     components: dict[str, str],
     migrations: list[str],
 ) -> str:
+    # The server reads core.schema_migrations but never applies a migration itself.
     migration_text = (
-        "\n".join(f"- `{m}` (applies automatically on startup)" for m in migrations)
+        "The server does not apply these when it starts. Apply them before starting "
+        f"v{version} against an existing database: `scripts/unitares update` on Docker "
+        "Compose, or `python3 scripts/dev/apply_migrations.py --apply` on an operator install.\n\n"
+        + "\n".join(f"- `{m}`" for m in migrations)
         if migrations
         else "None."
     )
+    # Coverage exemptions and bundle-recut markers are gate inputs, not release notes.
+    section = re.sub(r"^<!--.*-->[ \t]*\n?", "", changelog_section, flags=re.M)
+    section = re.sub(r"\n{3,}", "\n\n", section).strip()
     prev_display = prev_tag or "previous release tag"
     return (
         f"# v{version}\n\n"
-        f"{changelog_section or '_See docs/CHANGELOG.md._'}\n\n"
+        f"{section or '_See docs/CHANGELOG.md._'}\n\n"
         f"## Compatibility\n"
         f"- `INTERFACE_CONTRACT_VERSION`: `{components['interface_contract']}`\n"
         f"- `unitares-sdk`: `{components['sdk']}`\n\n"
@@ -657,6 +674,25 @@ def check_ghcr_visibility(
     return all_public, results
 
 
+def refresh_release_notes(repo_root: Path, version: str, sha: str, notes_file: Path) -> bool:
+    """Rebuild the notes from the merged commit, so entries folded in during review are included."""
+    section = extract_changelog_section(_read_tracked(repo_root, "docs/CHANGELOG.md", sha), version)
+    if not section:
+        return False
+    proc = subprocess.run(
+        ["git", "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*.[0-9]*.[0-9]*", f"{sha}^"],
+        cwd=repo_root, capture_output=True, text=True, check=False,
+    )
+    prev_tag = proc.stdout.strip() or None
+    components = read_component_versions(repo_root, rev=sha)
+    migrations = detect_migrations_since(repo_root, prev_tag, head=sha)
+    notes_file.parent.mkdir(parents=True, exist_ok=True)
+    notes_file.write_text(
+        build_release_notes(version, prev_tag, section, components, migrations), encoding="utf-8"
+    )
+    return True
+
+
 def format_after_merge(version: str, sha: str, notes_file: Path | None = None) -> str:
     clean_version = version.lstrip("v")
     tag = f"v{clean_version}"
@@ -774,6 +810,9 @@ def main(argv: list[str] | None = None) -> int:
         sha = args.sha or resolve_head_sha(repo_root)
         out_dir = (args.output_dir or default_output_dir(repo_root)).resolve()
         notes_file = out_dir / f"release-notes-{version}.md"
+        if not refresh_release_notes(repo_root, version, sha, notes_file):
+            print(f"prepare_release: {sha} has no `## [{version}]` changelog entry", file=sys.stderr)
+            return 1
         print(format_after_merge(version, sha, notes_file=notes_file))
         return 0
 

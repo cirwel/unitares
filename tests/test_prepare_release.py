@@ -252,3 +252,53 @@ def test_release_sync_issues_include_next_commands():
     by_code = {i["code"]: i for i in sdk_report["issues"]}
     assert "sdk-v0.6.1" in by_code["declared_tag_missing"]["next_command"]
     assert "sdk-v0.6.1" in by_code["declared_registry_mismatch"]["detail"]
+
+
+def test_release_notes_drop_gate_comments_and_do_not_claim_startup_migrations():
+    section = (
+        "<!-- plugin-bundle-recut: v0.4.70 -->\n\n### Fixed\n- **y:** fix (#2).\n\n"
+        "<!-- changelog-coverage-exempt: #3 no-user-effect -->\n"
+    )
+    notes = prepare_release.build_release_notes(
+        "1.0.1", "v1.0.0", section, {"interface_contract": "3.1.0", "sdk": "0.7.0"},
+        ["db/postgres/migrations/084_x.sql"],
+    )
+    assert "<!--" not in notes
+    assert "# v1.0.1\n\n### Fixed\n- **y:** fix (#2).\n\n## Compatibility" in notes
+    assert "automatically" not in notes
+    assert "does not apply these when it starts" in notes
+    assert "- `db/postgres/migrations/084_x.sql`\n" in notes
+
+
+def test_refresh_release_notes_reads_the_merged_commit(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "master")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "docs").mkdir()
+    (repo / "docs" / "CHANGELOG.md").write_text("# Changelog\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+    _git(repo, "tag", "-a", "v1.0.0", "-m", "v1.0.0")
+    (repo / "docs" / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## [1.0.1] - 2026-12-19\n\n### Fixed\n- **late:** folded during review (#9).\n",
+        encoding="utf-8",
+    )
+    (repo / "src").mkdir()
+    (repo / "src" / "interface_contract.py").write_text(
+        'INTERFACE_CONTRACT_VERSION = "3.1.0"\n', encoding="utf-8"
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "release")
+    sha = _git(repo, "rev-parse", "HEAD")
+    # The working tree moves on after the merge; the notes must still come from `sha`.
+    (repo / "docs" / "CHANGELOG.md").write_text("# Changelog\n", encoding="utf-8")
+
+    notes_file = tmp_path / "out" / "release-notes-1.0.1.md"
+    assert prepare_release.refresh_release_notes(repo, "1.0.1", sha, notes_file)
+    notes = notes_file.read_text(encoding="utf-8")
+    assert "- **late:** folded during review (#9)." in notes
+    assert "`INTERFACE_CONTRACT_VERSION`: `3.1.0`" in notes
+    assert "Return to `v1.0.0`" in notes
+    assert not prepare_release.refresh_release_notes(repo, "9.9.9", sha, notes_file)
