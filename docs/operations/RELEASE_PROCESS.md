@@ -78,7 +78,8 @@ holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
    Open the release PR, obtain independent cross-family review on the release
    notes, version choice, and compatibility claims, and merge via the merge queue.
 5. **[Releasing agent] Tag the merged release commit immediately.**
-   Run `python3 scripts/ops/prepare_release.py --after-merge --sha <merged-sha>`
+   Run `git fetch origin master`, then
+   `python3 scripts/ops/prepare_release.py --after-merge --sha <merged-sha>`
    to print the exact post-merge commands with the SHA and version filled in.
    It also rebuilds `release-notes-X.Y.Z.md` from the merged commit's changelog,
    so entries folded in while the release PR was under review are in the notes.

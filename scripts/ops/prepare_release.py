@@ -824,8 +824,21 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if ok else 1
 
     if args.after_merge:
-        version = (args.version or read_current_version(repo_root)).lstrip("v")
         sha = args.sha or resolve_head_sha(repo_root)
+        known = subprocess.run(
+            ["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=repo_root, capture_output=True, check=False
+        )
+        if known.returncode != 0:
+            print(
+                f"prepare_release: {sha} is not in this clone; run `git fetch origin master` first",
+                file=sys.stderr,
+            )
+            return 1
+        # The release is whatever the merged commit says, not the working tree.
+        version = (args.version or _read_tracked(repo_root, "VERSION", sha).strip()).lstrip("v")
+        if not version:
+            print(f"prepare_release: {sha} has no VERSION file; pass --version", file=sys.stderr)
+            return 1
         out_dir = (args.output_dir or default_output_dir(repo_root)).resolve()
         notes_file = out_dir / f"release-notes-{version}.md"
         if not refresh_release_notes(repo_root, version, sha, notes_file):

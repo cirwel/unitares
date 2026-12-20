@@ -309,3 +309,43 @@ def test_ghcr_check_does_not_report_a_local_failure_as_an_http_status():
     assert not ok
     assert {r["state"] for r in results} == {"unreachable"}
     assert all("HTTP 0" not in r["detail"] and "no HTTP response" in r["detail"] for r in results)
+
+
+def test_after_merge_takes_the_version_from_the_merged_commit_and_refuses_unknown_shas(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    repo = tmp_path / "repo"
+    (repo / "docs").mkdir(parents=True)
+    _git(repo, "init", "-q", "-b", "master")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+    (repo / "docs" / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## [1.0.0] - 2026-01-01\n\n### Fixed\n- **old:** first (#1).\n", encoding="utf-8"
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+    _git(repo, "tag", "-a", "v1.0.0", "-m", "v1.0.0")
+    (repo / "VERSION").write_text("1.0.1\n", encoding="utf-8")
+    (repo / "docs" / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## [1.0.1] - 2026-12-19\n\n### Fixed\n- **new:** second (#2).\n\n"
+        "## [1.0.0] - 2026-01-01\n\n### Fixed\n- **old:** first (#1).\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "release")
+    sha = _git(repo, "rev-parse", "HEAD")
+    # A checkout still on the pre-release VERSION must not produce 1.0.0 notes for sha.
+    (repo / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+    out = tmp_path / "out"
+
+    rc = prepare_release.main(["--root", str(repo), "--after-merge", "--sha", sha, "--output-dir", str(out)])
+    assert rc == 0
+    assert "git tag -s v1.0.1" in capsys.readouterr().out
+    assert "- **new:** second (#2)." in (out / "release-notes-1.0.1.md").read_text(encoding="utf-8")
+    assert not (out / "release-notes-1.0.0.md").exists()
+
+    missing = "0" * 40
+    rc = prepare_release.main(["--root", str(repo), "--after-merge", "--sha", missing, "--output-dir", str(out)])
+    assert rc == 1
+    assert "git fetch origin master" in capsys.readouterr().err
