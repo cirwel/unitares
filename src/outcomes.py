@@ -387,7 +387,9 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
     prediction_source = None
     prediction_record = None
     prediction_binding: str = "no_binding"
-    _monitors = getattr(mcp_server, "monitors", None) or {}
+    # With no assessor the prediction lives in the neutral registry; a
+    # monitor left in memory is not consulted for it or for its TTL.
+    _monitors = {} if no_assessor else (getattr(mcp_server, "monitors", None) or {})
     _monitor_for_ttl = _monitors.get(agent_id) if isinstance(_monitors, dict) else None
     ttl_seconds = float(getattr(_monitor_for_ttl, "_prediction_ttl_seconds", 3600.0))
 

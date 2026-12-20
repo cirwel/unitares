@@ -11,6 +11,7 @@ from src.checkin_assessor import (
     ASSESSOR_NONE,
     CheckinAssessorConfigError,
     checkin_assessor,
+    require_observe_posture,
 )
 from src.logging_utils import get_logger
 from src.services.update_response_service import (
@@ -110,6 +111,19 @@ async def run_process_update_workflow(ctx, *, serializer=None) -> Sequence[TextC
         # Operator configuration, read once per check-in and never from the
         # request. Server startup already refused an invalid value.
         ctx.checkin_assessor = checkin_assessor()
+        if ctx.checkin_assessor == ASSESSOR_NONE:
+            # Startup refuses none under enforce; a posture changed since is
+            # refused here, before identity resolution, registration or
+            # admission can write anything. An invalid posture is left to
+            # admission, which reports it as before.
+            from src.agent_loop_detection import policy_actuation_posture
+
+            try:
+                posture = policy_actuation_posture()
+            except ValueError:
+                posture = None
+            if posture is not None:
+                require_observe_posture(posture)
         capture_checkpoint_request(ctx)
         early_exit = await resolve_identity_and_guards(ctx)
         _tick("resolve_identity")

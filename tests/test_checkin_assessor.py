@@ -557,6 +557,28 @@ async def test_enforce_posture_is_refused_before_acceptance(no_assessor):
 
 
 @pytest.mark.asyncio
+async def test_enforce_set_after_startup_is_refused_before_identity_or_admission(
+    no_assessor, monkeypatch,
+):
+    """Nothing runs that could write: not identity resolution, not
+    registration, not admission."""
+    monkeypatch.setenv("UNITARES_POLICY_ACTUATION", "enforce")
+    ledger = _CheckpointLedger()
+    harness = _harness(ledger)
+    resolve = AsyncMock(side_effect=AssertionError("identity resolution ran"))
+    admission = AsyncMock(side_effect=AssertionError("admission ran"))
+    with patch(
+        "src.mcp_handlers.updates.phases.resolve_identity_and_guards", resolve,
+    ), patch("src.agent_loop_detection.validate_update_admission_async", admission):
+        result = await _run(harness)
+    assert result["success"] is False
+    assert result["error_code"] == "CHECKIN_ASSESSOR_CONFIG_ERROR"
+    resolve.assert_not_awaited()
+    admission.assert_not_awaited()
+    assert ledger.accepted == []
+
+
+@pytest.mark.asyncio
 async def test_an_invalid_setting_refuses_the_check_in_before_anything_is_recorded(monkeypatch):
     monkeypatch.setenv("UNITARES_CHECKIN_ASSESSOR", "off")
     ledger = _CheckpointLedger()
@@ -677,6 +699,49 @@ async def test_record_result_ignores_a_monitor_left_in_memory(no_assessor, monke
     assert detail.get("prediction_binding") != "prev_confidence_fallback"
     fake_db.get_latest_confidence_before.assert_awaited_once()
     runtime.get_or_create_monitor.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_prediction_binding_ignores_a_monitor_left_in_memory(no_assessor, monkeypatch):
+    """The check-in's prediction is in the neutral registry; a stale monitor's
+    predictions and TTL are not consulted."""
+    from src.monitor_prediction import register_agent_prediction
+    from src.outcomes import record_outcome
+
+    agent_id = "agent-stale-prediction"
+    prediction_id = register_agent_prediction(agent_id, 0.7, checkpoint_id="ckpt-none-3")
+    captured = {}
+
+    async def record_bound(**kwargs):
+        captured.update(kwargs)
+        return {
+            "status": "created", "outcome_id": "out-none-3",
+            "outcome_type": kwargs["outcome_type"], "outcome_score": kwargs["outcome_score"],
+            "is_bad": kwargs["is_bad"], "detail": kwargs["detail"],
+            "eisv_snapshot": kwargs.get("eisv_snapshot"),
+        }
+
+    fake_db = SimpleNamespace(
+        get_latest_eisv_by_agent_id=AsyncMock(return_value=None),
+        record_bound_outcome_event=AsyncMock(side_effect=record_bound),
+    )
+    stale = SimpleNamespace(
+        _open_predictions={},
+        _prediction_ttl_seconds=0.0,
+        lookup_prediction=MagicMock(side_effect=AssertionError("monitor read")),
+    )
+    runtime = SimpleNamespace(
+        monitors={agent_id: stale}, get_or_create_monitor=MagicMock(),
+    )
+    monkeypatch.setattr("src.db.get_db", lambda: fake_db)
+    monkeypatch.setattr("src.outcomes._get_monitor_runtime", lambda: runtime)
+
+    await record_outcome({
+        "agent_id": agent_id, "outcome_type": "task_completed", "prediction_id": prediction_id,
+    })
+    assert captured["detail"]["prediction_binding"] == "registry"
+    assert captured["detail"]["checkpoint_id"] == "ckpt-none-3"
+    stale.lookup_prediction.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -888,6 +953,34 @@ async def test_reviewed_recovery_does_not_resume_an_archived_or_deleted_agent(no
         data = json.loads((await handle_self_recovery_review({
             "_agent_uuid": agent_uuid,
             "reflection": "I repeated the same failing step instead of reading the error.",
+        }))[0].text)
+        update_agent.assert_not_awaited()
+
+    assert data["success"] is False
+    assert data["error_code"] == "INVALID_STATUS_TRANSITION"
+    assert meta.status == status
+    store.assert_not_awaited()
+    server.get_or_create_monitor.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["archived", "deleted"])
+async def test_operator_resume_does_not_resume_an_archived_or_deleted_agent(no_assessor, status):
+    module = "src.mcp_handlers.lifecycle.self_recovery"
+    from src.mcp_handlers.lifecycle.self_recovery import handle_operator_resume_agent
+
+    target = f"agent-none-op-{status}"
+    server, meta = _paused_recovery_server(target)
+    meta.status = status
+    server.agent_metadata["operator-agent"] = SimpleNamespace(status="active")
+    store = AsyncMock()
+    with _recovery_patches(module, server, "operator-agent", store), patch(
+        "src.mcp_handlers.identity.operator.is_operator_caller", return_value=True,
+    ):
+        from src.agent_storage import update_agent
+
+        data = json.loads((await handle_operator_resume_agent({
+            "_agent_uuid": "operator-agent", "target_agent_id": target, "reason": "bring it back",
         }))[0].text)
         update_agent.assert_not_awaited()
 

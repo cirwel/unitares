@@ -786,6 +786,11 @@ async def _operator_resume_reading(target_agent_id: str, force: bool):
     return None, target_metrics, policy, warnings
 
 
+# Statuses operator resume accepts when no assessor gates it; the same set
+# quick and reviewed recovery accept.
+_OPERATOR_RESUMABLE_STATUSES = ("waiting_input", "paused", "active", "moderate")
+
+
 @mcp_tool("operator_resume_agent", timeout=15.0)
 async def handle_operator_resume_agent(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """
@@ -854,6 +859,22 @@ async def handle_operator_resume_agent(arguments: Dict[str, Any]) -> Sequence[Te
         return [error_response(f"Target agent '{target_agent_id}' not found")]
     
     no_assessor = not assessor_enabled()
+    if no_assessor and target_meta.status not in _OPERATOR_RESUMABLE_STATUSES:
+        # With no assessor no reading limits the resume, so status does: an
+        # archived agent is reactivated through agent(action='update',
+        # status='active'), and a deleted one is not brought back.
+        return [error_response(
+            f"Cannot operator-resume '{target_agent_id}' from status "
+            f"'{target_meta.status}'. This resumes a paused, waiting or active agent.",
+            error_code="INVALID_STATUS_TRANSITION",
+            error_category="state_error",
+            details={
+                "target_agent_id": target_agent_id,
+                "status": target_meta.status,
+                "assessor": "none",
+            },
+            recovery={"valid_statuses": list(_OPERATOR_RESUMABLE_STATUSES)},
+        )]
     if no_assessor:
         # No assessor: no monitor is created and no reading limits or is
         # recorded with the resume; the operator token and status decide.
