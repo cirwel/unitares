@@ -252,3 +252,100 @@ def test_release_sync_issues_include_next_commands():
     by_code = {i["code"]: i for i in sdk_report["issues"]}
     assert "sdk-v0.6.1" in by_code["declared_tag_missing"]["next_command"]
     assert "sdk-v0.6.1" in by_code["declared_registry_mismatch"]["detail"]
+
+
+def test_release_notes_drop_gate_comments_and_do_not_claim_startup_migrations():
+    section = (
+        "<!-- plugin-bundle-recut: v0.4.70 -->\n\n### Fixed\n- **y:** fix (#2).\n\n"
+        "<!-- changelog-coverage-exempt: #3 no-user-effect -->\n"
+    )
+    notes = prepare_release.build_release_notes(
+        "1.0.1", "v1.0.0", section, {"interface_contract": "3.1.0", "sdk": "0.7.0"},
+        ["db/postgres/migrations/084_x.sql"],
+    )
+    assert "<!--" not in notes
+    assert "# v1.0.1\n\n### Fixed\n- **y:** fix (#2).\n\n## Compatibility" in notes
+    assert "automatically" not in notes
+    assert "does not apply these when it starts" in notes
+    assert "- `db/postgres/migrations/084_x.sql`\n" in notes
+
+
+def test_refresh_release_notes_reads_the_merged_commit(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "master")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "docs").mkdir()
+    (repo / "docs" / "CHANGELOG.md").write_text("# Changelog\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+    _git(repo, "tag", "-a", "v1.0.0", "-m", "v1.0.0")
+    (repo / "docs" / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## [1.0.1] - 2026-12-19\n\n### Fixed\n- **late:** folded during review (#9).\n",
+        encoding="utf-8",
+    )
+    (repo / "src").mkdir()
+    (repo / "src" / "interface_contract.py").write_text(
+        'INTERFACE_CONTRACT_VERSION = "3.1.0"\n', encoding="utf-8"
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "release")
+    sha = _git(repo, "rev-parse", "HEAD")
+    # The working tree moves on after the merge; the notes must still come from `sha`.
+    (repo / "docs" / "CHANGELOG.md").write_text("# Changelog\n", encoding="utf-8")
+
+    notes_file = tmp_path / "out" / "release-notes-1.0.1.md"
+    assert prepare_release.refresh_release_notes(repo, "1.0.1", sha, notes_file)
+    notes = notes_file.read_text(encoding="utf-8")
+    assert "- **late:** folded during review (#9)." in notes
+    assert "`INTERFACE_CONTRACT_VERSION`: `3.1.0`" in notes
+    assert "Return to `v1.0.0`" in notes
+    assert not prepare_release.refresh_release_notes(repo, "9.9.9", sha, notes_file)
+
+
+def test_ghcr_check_does_not_report_a_local_failure_as_an_http_status():
+    ok, results = prepare_release.check_ghcr_visibility("5.0.0", status_fetcher=lambda pkg, tag: 0)
+    assert not ok
+    assert {r["state"] for r in results} == {"unreachable"}
+    assert all("HTTP 0" not in r["detail"] and "no HTTP response" in r["detail"] for r in results)
+
+
+def test_after_merge_takes_the_version_from_the_merged_commit_and_refuses_unknown_shas(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    repo = tmp_path / "repo"
+    (repo / "docs").mkdir(parents=True)
+    _git(repo, "init", "-q", "-b", "master")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+    (repo / "docs" / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## [1.0.0] - 2026-01-01\n\n### Fixed\n- **old:** first (#1).\n", encoding="utf-8"
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+    _git(repo, "tag", "-a", "v1.0.0", "-m", "v1.0.0")
+    (repo / "VERSION").write_text("1.0.1\n", encoding="utf-8")
+    (repo / "docs" / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## [1.0.1] - 2026-12-19\n\n### Fixed\n- **new:** second (#2).\n\n"
+        "## [1.0.0] - 2026-01-01\n\n### Fixed\n- **old:** first (#1).\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "release")
+    sha = _git(repo, "rev-parse", "HEAD")
+    # A checkout still on the pre-release VERSION must not produce 1.0.0 notes for sha.
+    (repo / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+    out = tmp_path / "out"
+
+    rc = prepare_release.main(["--root", str(repo), "--after-merge", "--sha", sha, "--output-dir", str(out)])
+    assert rc == 0
+    assert "git tag -s v1.0.1" in capsys.readouterr().out
+    assert "- **new:** second (#2)." in (out / "release-notes-1.0.1.md").read_text(encoding="utf-8")
+    assert not (out / "release-notes-1.0.0.md").exists()
+
+    missing = "0" * 40
+    rc = prepare_release.main(["--root", str(repo), "--after-merge", "--sha", missing, "--output-dir", str(out)])
+    assert rc == 1
+    assert "unitares-github -- git fetch origin master" in capsys.readouterr().err
