@@ -72,6 +72,17 @@ def durable_checkpoint_backend(_isolate_db_backend):
         claims[checkpoint_id] = claim
         return claim
 
+    async def list_identity_checkpoints(identity_id, *, limit):
+        rows = sorted(
+            (r for r in receipts.values() if r.identity_id == identity_id),
+            key=lambda r: r.seq, reverse=True,
+        )
+        return [{
+            "checkpoint_id": r.checkpoint_id, "seq": r.seq,
+            "prev_checkpoint_id": r.prev_checkpoint_id, "recorded_at": r.recorded_at,
+            "report_excerpt": None, "provenance": {},
+        } for r in rows[:limit]]
+
     async def finish_assessment(*, checkpoint_id, assessor, claim_token, status):
         claim = claims[checkpoint_id]
         assert (assessor, claim_token) == (claim.assessor, claim.claim_token)
@@ -86,4 +97,5 @@ def durable_checkpoint_backend(_isolate_db_backend):
     db.accept_checkpoint.side_effect = accept_checkpoint
     db.claim_checkpoint_assessment.side_effect = claim_assessment
     db.finish_checkpoint_assessment.side_effect = finish_assessment
+    db.list_identity_checkpoints.side_effect = list_identity_checkpoints
     return db

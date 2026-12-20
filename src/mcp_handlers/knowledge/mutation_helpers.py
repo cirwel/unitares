@@ -41,6 +41,7 @@ from src.mcp_handlers.knowledge.limits import (
     SUMMARY_TRUNCATION_MARKER,
 )
 from src.logging_utils import get_logger
+from src.checkin_assessor import assessor_enabled
 from src.coherence_provenance import (
     BEHAVIORAL_UPDATE_CONSISTENCY_ROLE,
     coherence_role_for_source,
@@ -1020,7 +1021,10 @@ async def _capture_store_provenance(arguments: Dict[str, Any], agent_id: str) ->
         if agent_id in mcp_server.agent_metadata:
             meta = mcp_server.agent_metadata[agent_id]
             monitor_state = {}
-            if agent_id in mcp_server.monitors:
+            # A server with no assessor (UNITARES_CHECKIN_ASSESSOR=none)
+            # computes no state, so a monitor some other read left in memory
+            # holds seed values; provenance records none of them.
+            if agent_id in mcp_server.monitors and assessor_enabled():
                 monitor = mcp_server.monitors[agent_id]
                 state = monitor.state
                 monitor_metrics = {}
