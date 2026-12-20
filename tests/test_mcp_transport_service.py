@@ -446,14 +446,6 @@ def test_runtime_installs_the_basic_auth_shim_for_a_static_client(
         assert order.index(OAuthAttemptLogger) > order.index(StaticClientBasicAuthShim)
 
 
-def _free_port() -> int:
-    import socket
-
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 async def _get(port: int) -> bytes:
     import asyncio
 
@@ -466,11 +458,12 @@ async def _get(port: int) -> bytes:
 
 
 @pytest.mark.asyncio
-async def test_runtime_serves_both_listeners_stamps_only_public_and_stops_together(monkeypatch):
+async def test_runtime_serves_both_listeners_stamps_only_public_and_stops_together(monkeypatch, request):
     """End to end over real sockets: the stamp that carries the OAuth gate is
     present on the public listener and absent on the main one, and stopping
     the main server stops the public one without it owning signals."""
     import asyncio
+    from functools import partial
 
     import uvicorn
 
@@ -499,10 +492,15 @@ async def test_runtime_serves_both_listeners_stamps_only_public_and_stops_togeth
 
             return _cm()
 
-    main_port = _free_port()
     main = uvicorn.Server(
-        uvicorn.Config(app, host="127.0.0.1", port=main_port, lifespan="off", log_level="warning")
+        uvicorn.Config(app, host="127.0.0.1", port=0, lifespan="off", log_level="warning")
     )
+    # Keep the main listener's port reserved while binding the public one.
+    listener = main.config.bind_socket()
+    request.addfinalizer(listener.close)
+    listener.listen()
+    main_port = listener.getsockname()[1]
+    monkeypatch.setattr(main, "serve", partial(main.serve, sockets=[listener]))
     sock = bind_public_socket(0, main_port=main_port)
     public = _follower_server_class()(
         main,
@@ -663,7 +661,8 @@ def test_follower_exit_tracks_the_leader_without_being_told():
 
 
 _SIGTERM_CHILD = r'''
-import asyncio, sys
+import asyncio
+from functools import partial
 import uvicorn
 from src.services.mcp_transport_service import (
     McpTransportRuntime, _follower_server_class, _leader_server_class,
@@ -684,11 +683,13 @@ class SM:
         return cm()
 
 async def main():
-    main_port = int(sys.argv[1])
-    sock = bind_public_socket(0, main_port=main_port)
     leader = _leader_server_class()(uvicorn.Config(
-        app, host="127.0.0.1", port=main_port, lifespan="off", log_level="warning",
+        app, host="127.0.0.1", port=0, lifespan="off", log_level="warning",
         timeout_graceful_shutdown=10))
+    listener = leader.config.bind_socket()
+    listener.listen()
+    leader.serve = partial(leader.serve, sockets=[listener])
+    sock = bind_public_socket(0, main_port=listener.getsockname()[1])
     follower = _follower_server_class()(leader, uvicorn.Config(
         mark_public_listener(app), lifespan="off", log_level="warning",
         timeout_graceful_shutdown=10))
@@ -717,7 +718,7 @@ def test_sigterm_lets_an_in_flight_public_request_finish(tmp_path):
     env = {**os.environ, "PYTHONPATH": repo}
     env.pop("UNITARES_UDS_SOCKET", None)
     child = subprocess.Popen(
-        [sys.executable, str(script), str(_free_port())],
+        [sys.executable, str(script)],
         cwd=repo, env=env, stdout=subprocess.PIPE, text=True,
     )
     try:

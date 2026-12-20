@@ -527,48 +527,49 @@ def test_third_family_blocked_atomically_at_round_cap_and_single_cycle_grant(rep
     monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
     monkeypatch.setattr(rg, "pr_rounds", lambda *a: rg.count_review_cycles(list(prior_runs)))
 
-    two_running = threading.Barrier(2, timeout=15.0)
-    allow_exit = threading.Event()
-    ran_families: list[str] = []
+    def check_concurrent_pair(grant_id: int | None = None):
+        # A family lock exists before its reservation metadata is published.
+        # Join both reviewers at inference before inspecting those locks.
+        running = threading.Barrier(3, timeout=15.0)
+        allow_exit = threading.Event()
+        ran_families: list[str] = []
+        res: dict[str, int] = {}
 
-    def fake_review_with_fallback(args, pr, k, reviewer):
-        ran_families.append(reviewer)
-        two_running.wait()
-        allow_exit.wait(timeout=15.0)
-        return 0
+        def fake_review_with_fallback(args, pr, k, reviewer):
+            ran_families.append(reviewer)
+            running.wait()
+            assert allow_exit.wait(timeout=15.0)
+            return 0
 
-    monkeypatch.setattr(rg, "review_with_fallback", fake_review_with_fallback)
+        monkeypatch.setattr(rg, "review_with_fallback", fake_review_with_fallback)
 
-    res: dict[str, int] = {}
+        def start_reviewer(provider: str):
+            res[provider] = rg.cmd_review(
+                SimpleNamespace(base="master", budget=10, fresh=True, full=True,
+                                reviewer=provider, review_cycle_grant=grant_id)
+            )
 
-    def start_reviewer(provider: str, grant_id: int | None = None):
-        res[provider] = rg.cmd_review(
-            SimpleNamespace(base="master", budget=10, fresh=True, full=True,
-                            reviewer=provider, review_cycle_grant=grant_id)
-        )
+        workers = [threading.Thread(target=start_reviewer, args=(name,)) for name in ("claude", "codex")]
+        for worker in workers:
+            worker.start()
+        try:
+            running.wait()
+            active = rg.active_family_locks(15)
+            assert {m["family"] for m in active} == {"anthropic", "openai"}
+            assert all(m.get("run_id") for m in active)
+            rc_third = rg.cmd_review(
+                SimpleNamespace(base="master", budget=10, fresh=True, full=True,
+                                reviewer="antigravity", review_cycle_grant=grant_id)
+            )
+            assert rc_third == rg.UNREVIEWED
+        finally:
+            allow_exit.set()
+            for worker in workers:
+                worker.join(timeout=15.0)
+        assert res == {"claude": 0, "codex": 0}
+        assert sorted(ran_families) == ["claude", "codex"]
 
-    t_claude = threading.Thread(target=start_reviewer, args=("claude",))
-    t_codex = threading.Thread(target=start_reviewer, args=("codex",))
-    t_claude.start()
-    t_codex.start()
-
-    # Wait until both pr-15-anthropic and pr-15-openai are in-flight.
-    deadline = time.monotonic() + 15.0
-    while len(rg.active_family_locks(15)) < 2 and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert {m["family"] for m in rg.active_family_locks(15)} == {"anthropic", "openai"}
-
-    # 3rd family (antigravity -> google) arriving concurrently at ROUND_CAP (3) is blocked!
-    rc_third = rg.cmd_review(
-        SimpleNamespace(base="master", budget=10, fresh=True, full=True, reviewer="antigravity")
-    )
-    assert rc_third == rg.UNREVIEWED
-
-    allow_exit.set()
-    t_claude.join(timeout=15.0)
-    t_codex.join(timeout=15.0)
-    assert res == {"claude": 0, "codex": 0}
-    assert sorted(ran_families) == ["claude", "codex"]
+    check_concurrent_pair()
 
     # Case 2: 3 prior unproductive cycles + a single --review-cycle-grant (after=3):
     # allows 2 concurrent families in Cycle 4, blocks 3rd family!
@@ -578,31 +579,7 @@ def test_third_family_blocked_atomically_at_round_cap_and_single_cycle_grant(rep
     monkeypatch.setattr(rg, "pr_rounds", lambda *a: rg.count_review_cycles(list(prior_three)))
     monkeypatch.setattr(rg, "timestamp", lambda *a: now - 10)
 
-    ran_families.clear()
-    res.clear()
-    allow_exit.clear()
-    two_running = threading.Barrier(2, timeout=15.0)
-
-    t_c1 = threading.Thread(target=start_reviewer, args=("claude", 77))
-    t_c2 = threading.Thread(target=start_reviewer, args=("codex", 77))
-    t_c1.start()
-    t_c2.start()
-
-    deadline = time.monotonic() + 15.0
-    while len(rg.active_family_locks(15)) < 2 and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert {m["family"] for m in rg.active_family_locks(15)} == {"anthropic", "openai"}
-
-    rc_grant_third = rg.cmd_review(
-        SimpleNamespace(base="master", budget=10, fresh=True, full=True,
-                        reviewer="antigravity", review_cycle_grant=77)
-    )
-    assert rc_grant_third == rg.UNREVIEWED
-
-    allow_exit.set()
-    t_c1.join(timeout=15.0)
-    t_c2.join(timeout=15.0)
-    assert res == {"claude": 0, "codex": 0}
+    check_concurrent_pair(77)
 
 
 def test_fresh_reruns_with_run_id_spend_third_cycle_and_block_fourth_cycle(repo, monkeypatch):
