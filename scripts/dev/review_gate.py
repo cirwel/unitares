@@ -3919,7 +3919,8 @@ def render_body(rec: Record, heading: str, text: str) -> str:
     body += f"Diff key `{rec.key[:12]}` · reviewer `{rec.reviewer}`\n\n"
     public = _public_review_text(text)
     if public != text:
-        body += "*Local paths shortened. `./` marks reviewed files and `…/` marks the temporary review directory.*\n\n"
+        body += ("*Local paths shortened, including in quotes. `…/` stands for the temporary root "
+                 "and `./` for its `workspace/files/` directory.*\n\n")
         text = public
     if len(text) > COMMENT_LIMIT:
         text = text[:COMMENT_LIMIT] + "\n\n… (truncated; full text in the local .review-cache)"

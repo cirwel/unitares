@@ -3024,6 +3024,15 @@ def test_review_workspace_severity_link_still_blocks_targeted_followup(reviewed_
     assert rg.followup_candidate(fix.base, fix.head, fix.key, comments) is None
 
 
+def test_copied_workspace_examples_explain_shorthand_without_claiming_a_repo_file():
+    rec = full_record("k", "CLEAN", 0, False, "claude")
+    example = "file:///tmp/review-agy-abcdefgh/workspace/files/AGENTS.md.review-copy"
+    body = rg.render_body(rec, "CLEAN", f"Example from the test: `{example}`")
+    assert "including in quotes" in body and "`workspace/files/`" in body
+    assert "marks reviewed files" not in body
+    assert body.endswith("Example from the test: `./AGENTS.md.review-copy`\n")
+
+
 def test_workspace_file_labels_do_not_become_broken_links():
     root = "file:///tmp/review-agy-abcdefgh/workspace/"
     evidence = f"[tool.py]({root}files/src/tool.py#L8), [diff.patch]({root}diff.patch), [details](https://example.org)"

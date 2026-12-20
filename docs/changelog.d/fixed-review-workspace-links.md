@@ -1,1 +1,1 @@
-- **PR reviews** now shorten local paths and file URLs for Antigravity’s temporary review directory before publishing Markdown. File references and line anchors remain available as text.
+- **PR reviews** now shorten paths and file URLs for Antigravity’s temporary directory, including examples quoted by other reviewers. The published text explains the abbreviations and keeps file names and line anchors.
