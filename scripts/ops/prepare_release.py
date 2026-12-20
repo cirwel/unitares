@@ -324,8 +324,13 @@ def build_release_notes(
         else "None."
     )
     # Coverage exemptions and bundle-recut markers are gate inputs, not release notes.
-    section = re.sub(r"^<!--.*-->[ \t]*\n?", "", changelog_section, flags=re.M)
-    section = re.sub(r"\n{3,}", "\n\n", section).strip()
+    # They are single whole lines, so drop whole lines rather than parse HTML.
+    kept = [
+        line
+        for line in changelog_section.splitlines()
+        if not (line.strip().startswith("<!--") and line.strip().endswith("-->"))
+    ]
+    section = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
     prev_display = prev_tag or "previous release tag"
     return (
         f"# v{version}\n\n"
