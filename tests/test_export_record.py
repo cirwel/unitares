@@ -2135,3 +2135,18 @@ def test_verify_checks_span_links_against_the_root(tmp_path, rel, edit, message)
     assert er.verify_bundle(out).errors == []
     _edit_otlp(out, rel, edit)
     assert any(message in e["message"] for e in er.verify_bundle(out).errors)
+
+
+@pytest.mark.parametrize(
+    "dsn, kept, password",
+    [
+        ("postgresql:///governance", "postgresql:///governance", None),
+        ("postgresql:///governance?host=/var/run/postgresql", "postgresql:///governance?host=/var/run/postgresql", None),
+        ("postgresql:///governance?host=/tmp&password=secret", "postgresql:///governance?host=/tmp", "secret"),
+        ("postgresql://?service=unitares", "postgresql://?service=unitares", None),
+        ("postgresql://:secret@/governance", "postgresql:///governance", "secret"),
+        ("postgres://u:p%40ss@db.internal:5432/governance?sslmode=require", "postgres://u@db.internal:5432/governance?sslmode=require", "p@ss"),
+    ],
+)
+def test_strip_password_keeps_an_empty_authority(dsn, kept, password):
+    assert er._strip_password(dsn) == (kept, password)

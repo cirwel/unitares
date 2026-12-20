@@ -76,7 +76,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
-from urllib.parse import quote, unquote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -1030,7 +1030,11 @@ def _strip_password(dsn: str) -> Tuple[str, Optional[str]]:
             raise refusal
         else:
             kept.append(segment)
-    return urlunsplit(parts._replace(query="&".join(kept))), password
+    # Rebuilt by hand: urlunsplit drops the '//' of a URI with an empty
+    # authority (postgresql:///governance), which libpq then reads as a
+    # database name. A '#' was refused above, so there is no fragment.
+    query = "&".join(kept)
+    return f"{parts.scheme}://{parts.netloc}{parts.path}" + (f"?{query}" if query else ""), password
 
 
 def _brew_prefix() -> Path:
