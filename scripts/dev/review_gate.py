@@ -3881,10 +3881,47 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
     return text, ("exit 0" if rc == 0 else f"exit {rc}")
 
 
+def _public_review_text(text: str) -> str:
+    """Shorten review paths from this host or common Linux/macOS temp roots."""
+    if "review-agy-" not in text:
+        return text
+    # Match the temp parent literally (including spaces or URI escaping).
+    # Scanning backward through arbitrary path components can eat adjacent
+    # JSON fields, HTML attributes or entries in a colon-separated PATH.
+    temp = tempfile.gettempdir()
+    dirs = {temp, os.path.realpath(temp)}
+    dirs.update(urllib.parse.quote(d) for d in tuple(dirs))
+    parents = [re.escape(d.rstrip("/")) for d in sorted(dirs)]
+    parents.append(r"/(?:private/)?(?:tmp|var/tmp|var/folders/[\w-]+/[\w-]+/T)")
+    root = (
+        r"(?:(?i:\bfile:(?://(?:localhost)?)?)|(?<![\w/.\]-]))"
+        rf"(?:{'|'.join(parents)})/review-agy-[a-z0-9_]{{8}}(?![\w-]|\.\w)"
+        r"(?:/workspace/files(?=/))?"
+    )
+
+    def shorten(value: str) -> str:
+        # Only staged files map to the repository. Keep workspace/diff.patch
+        # and the isolated home relative to the temporary directory.
+        return re.sub(root, lambda m: "." if m[0].endswith("/workspace/files") else "…", value)
+
+    # Preserve all label text, including the brackets in [P1] and ![P0 Badge]
+    # that determine eligibility for a targeted follow-up. Only separate the
+    # link delimiters and disable HTML destinations before shortening paths.
+    text = re.sub(r"""(?i:\b(?:href|src))(?=\s*=\s*["']?\s*""" + root + ")",
+                  "data-review-path", text)
+    text = re.sub(r"\]([(:])(?=\s*(?:<\s*)?" + root + ")", r"] \1", text)
+    return shorten(text)
+
+
 def render_body(rec: Record, heading: str, text: str) -> str:
     """The exact comment body a record is posted as (and `--emit` prints)."""
     body = f"{render_marker(rec)}\n### Review record — {heading}\n\n"
     body += f"Diff key `{rec.key[:12]}` · reviewer `{rec.reviewer}`\n\n"
+    public = _public_review_text(text)
+    if public != text:
+        body += ("*Local paths shortened, including in quotes. `…/` stands for the temporary root "
+                 "and `./` for its `workspace/files/` directory.*\n\n")
+        text = public
     if len(text) > COMMENT_LIMIT:
         text = text[:COMMENT_LIMIT] + "\n\n… (truncated; full text in the local .review-cache)"
     body += text.strip() + "\n"
