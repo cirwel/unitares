@@ -838,9 +838,10 @@ def test_starting_the_server_by_hand_as_root_is_refused_too(monkeypatch, tmp_pat
 
 
 def test_it_says_which_version_it_is(capsys):
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as ended:
         local_install.cli_main(["--version"])
-    assert capsys.readouterr().out.startswith("unitares ")
+    assert ended.value.code == 0
+    assert capsys.readouterr().out == f"unitares {(REPO / 'VERSION').read_text().strip()}\n"
 
 
 def test_windows_is_told_what_to_do(monkeypatch, capsys):

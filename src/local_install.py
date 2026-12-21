@@ -812,12 +812,10 @@ def _stop(home: Path) -> int:
 
 
 def _installed_version() -> str:
-    from importlib.metadata import PackageNotFoundError, version
+    """The version the server will report: a checkout's VERSION, else the package's own."""
+    from src.versioning import load_version_from_file
 
-    try:
-        return version("unitares")
-    except PackageNotFoundError:  # A checkout that was never installed.
-        return (PACKAGE_ROOT / "VERSION").read_text(encoding="utf-8").strip() if (PACKAGE_ROOT / "VERSION").exists() else "unknown"
+    return load_version_from_file(PACKAGE_ROOT)
 
 
 def cli_main(argv: list[str] | None = None) -> int:
