@@ -151,7 +151,10 @@ exclude = ["dashboard.tests*", "dashboard.node_modules*"]
 [tool.setuptools.package-data]
 src = ["*.json", "*.yaml"]
 config = ["eisv_instrument_eras.json"]
-"*" = ["*.sql", "*.html", "*.js", "*.css", "*.svg", "*.md", "*.json", "*.woff2", "*.png"]
+"*" = ["*.sql", "*.html", "*.js", "*.css", "*.svg", "*.md", "*.json", "*.woff2", "*.png", "LICENSE*"]
+# Version numbers put dots in these directory names, and package discovery skips
+# a directory whose name has one.
+"dashboard.redesign.vendor" = ["**/*"]
 
 [tool.pytest.ini_options]
 python_files = ["test_*.py", "*_test.py"]

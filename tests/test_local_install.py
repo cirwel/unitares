@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -166,8 +167,21 @@ def test_a_named_port_is_used_or_refused_never_swapped(tmp_path, monkeypatch, an
             local_install.running_port(tmp_path)
 
 
+def test_a_listener_on_every_address_is_not_taken_over(monkeypatch):
+    """`docker run -p` and `python -m http.server` listen on 0.0.0.0."""
+    with socket.socket() as listener:
+        listener.bind(("0.0.0.0", 0))
+        listener.listen()
+        taken = listener.getsockname()[1]
+        monkeypatch.setenv("UNITARES_LOCAL_PORT", str(taken))
+        with pytest.raises(local_install.LocalInstallError, match=f"port {taken} is in use"):
+            local_install._choose_port()
+        monkeypatch.delenv("UNITARES_LOCAL_PORT")
+        monkeypatch.setattr(local_install, "DEFAULT_PORT", taken)
+        assert local_install._choose_port() != taken
+
+
 def test_a_stranger_that_stalls_or_hangs_up_is_just_not_unitares():
-    import socket
 
     for reply in (b"HTTP/1.1 503 Busy\r\nContent-Length: 50\r\n\r\nhalf", b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n", b"no"):
         for hang_up in (True, False):
@@ -371,10 +385,13 @@ def test_a_refused_agent_is_told_and_leaves_no_process_behind(tmp_path):
         server.server_close()
 
 
-def test_a_failed_start_is_reported_quickly_to_every_waiting_agent(tmp_path):
+def test_a_failed_start_is_reported_quickly_to_every_waiting_agent(request):
     pytest.importorskip("pixeltable_pgserver")
-    home = tmp_path / ("long" * 20)  # Too long for the database's socket.
-    home.mkdir()
+    # Few enough characters, too many bytes for the database's socket.
+    home = Path(tempfile.gettempdir()) / f"uni{os.getpid()}" / ("\u6587" * 25)
+    assert len(str(home)) < 90
+    home.mkdir(parents=True)
+    request.addfinalizer(lambda: shutil.rmtree(home.parent, ignore_errors=True))
     command, env = _command(home, 1)
     begin = time.monotonic()
     agents = [
@@ -383,7 +400,7 @@ def test_a_failed_start_is_reported_quickly_to_every_waiting_agent(tmp_path):
     ]
     for agent in agents:
         _, errors = agent.communicate(timeout=60)
-        assert agent.returncode == 1 and "is too long" in errors
+        assert agent.returncode == 1 and "is too long; set UNITARES_LOCAL_HOME" in errors
     assert time.monotonic() - begin < 45
 
 
@@ -479,7 +496,12 @@ def test_database_is_created_once_updated_with_a_backup_and_never_replaced(priva
     # A step that changed after it ran: later steps assume what really ran.
     recorded = "SELECT count(*) FROM core.schema_migrations WHERE version >= 3 AND checksum IS NULL;"
     assert local_install._psql(private_database, recorded) == "0"
-    with open(root / "migrations" / f"{newest + 1:03d}_example.sql", "a") as step:
+    # Interrupted after a step ran and before its checksum was recorded.
+    example = root / "migrations" / f"{newest + 1:03d}_example.sql"
+    ran = local_install._checksum(example)
+    local_install._psql(private_database, f"UPDATE core.schema_migrations SET checksum = NULL WHERE version = {newest + 1};")
+    (short_home / "migrating.json").write_text(json.dumps({"version": newest + 1, "checksum": ran}))
+    with open(example, "a") as step:
         step.write("-- edited later\n")
     with pytest.raises(local_install.LocalInstallError, match=f"{newest + 1:03d}_example.sql"):
         local_install.prepare_database(private_database, root, short_home)
@@ -500,10 +522,12 @@ async def test_two_agents_share_one_server_from_nothing(short_home):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
-    with __import__("socket").socket() as probe:
+    with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     command, env = _command(short_home, port)
+    # Settings for the person's own databases must not reach the private one.
+    env |= {"PGPORT": "1", "PGSSLMODE": "require", "PGHOST": "db.invalid", "PGUSER": "someone"}
     params = StdioServerParameters(command=command[0], args=command[1:], env=env, cwd=str(REPO))
 
     async def call(session, name, arguments):

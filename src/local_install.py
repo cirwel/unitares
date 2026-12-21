@@ -64,6 +64,11 @@ _CREATE_ABSENT_EXTENSION = re.compile(
 )
 
 
+# Tells the server process that the person chose UNITARES_LOCAL_HOME; it is
+# always set there, so that both processes use the same directory.
+_HOME_WAS_SET = "_UNITARES_LOCAL_HOME_CHOSEN"
+
+
 class LocalInstallError(RuntimeError):
     """Something the person running the command can read and act on."""
 
@@ -238,6 +243,36 @@ def _record_checksums(server: Any, applied: list[tuple[int, Path]], *, database:
     ), database=database, label="recording migrations")
 
 
+def _apply_migration(server: Any, version: int, path: Path, home: Path) -> None:
+    """Run one migration and record its checksum, even across a crash.
+
+    A migration commits by itself, so its checksum is written down first. If
+    this is interrupted in between, _finish_recording completes the record with
+    what really ran, not with whatever the file says by then.
+    """
+    note = home / "migrating.json"
+    partial = note.with_suffix(".tmp")
+    partial.write_text(json.dumps({"version": version, "checksum": _checksum(path)}), encoding="utf-8")
+    partial.replace(note)
+    _psql(server, _bundled_sql(path), label=path.name)
+    _record_checksums(server, [(version, path)])
+    note.unlink(missing_ok=True)
+
+
+def _finish_recording(server: Any, home: Path) -> None:
+    note = home / "migrating.json"
+    if not note.is_file():
+        return
+    ran = json.loads(note.read_text(encoding="utf-8"))
+    version, checksum = int(ran["version"]), str(ran["checksum"])
+    if re.fullmatch(r"[0-9a-f]{64}", checksum):
+        _psql(server, (
+            f"UPDATE core.schema_migrations SET checksum = '{checksum}' "
+            f"WHERE version = {version} AND checksum IS NULL;"
+        ), label="recording migrations")
+    note.unlink()
+
+
 def prepare_database(server: Any, sql_root: Path, home: Path) -> None:
     """Create the schema on first use; apply new migrations after an update.
 
@@ -251,6 +286,7 @@ def prepare_database(server: Any, sql_root: Path, home: Path) -> None:
                 f"the database in {home} is not one this command created. Nothing was changed; "
                 "move that directory aside to start fresh"
             )
+        _finish_recording(server, home)
         recorded = dict(
             line.split("|", 1)
             for line in _psql(server, "SELECT version, coalesce(checksum, '') FROM core.schema_migrations;").splitlines()
@@ -267,8 +303,7 @@ def prepare_database(server: Any, sql_root: Path, home: Path) -> None:
         if pending:
             _dump(server, home / f"before-update-{time.strftime('%Y%m%dT%H%M%S')}.dump")
             for version, path in pending:
-                _psql(server, _bundled_sql(path), label=path.name)
-                _record_checksums(server, [(version, path)])
+                _apply_migration(server, version, path, home)
         return
 
     # Built under another name and renamed last, so a first start that was
@@ -330,6 +365,12 @@ def _choose_port() -> int:
     wanted = _wanted_port()
     # Without a request, a stranger on the usual port moves this server to any free one.
     for candidate in (wanted,) if wanted else (DEFAULT_PORT, 0):
+        # On macOS a bind to 127.0.0.1 succeeds beside a listener on every address,
+        # and would take over its local traffic. So ask whether anyone answers.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as caller:
+            caller.settimeout(1)
+            if candidate and caller.connect_ex(("127.0.0.1", candidate)) == 0:
+                continue
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             with contextlib.suppress(OSError):
@@ -407,15 +448,19 @@ def serve() -> int:
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
         (home / "server.json").unlink(missing_ok=True)
+        # PGPORT, PGSSLMODE and the like are for the person's own databases.
+        for name in [name for name in os.environ if name.startswith("PG")]:
+            del os.environ[name]
         import pixeltable_pgserver
 
         home.chmod(0o700)
         program = install_program(home)
         pgdata = home / "database"
-        if len(str(pgdata)) > 80:
+        if len(os.fsencode(pgdata)) > 80:
             # A longer path does not fit a socket address, and the package would
             # then put the socket in a shared temporary directory.
-            raise LocalInstallError(f"the path {pgdata} is too long; set XDG_DATA_HOME to a shorter one")
+            setting = "UNITARES_LOCAL_HOME" if _HOME_WAS_SET in os.environ else "XDG_DATA_HOME"
+            raise LocalInstallError(f"the path {pgdata} is too long; set {setting} to a shorter one")
         if stopping:
             return 0
         database = pixeltable_pgserver.get_server(pgdata)
@@ -454,10 +499,13 @@ def _log_tail(home: Path, lines: int = 6) -> str:
 
 def _spawn(home: Path) -> subprocess.Popen[bytes]:
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    env = {**os.environ, "UNITARES_LOCAL_HOME": str(home)}
+    if os.environ.get("UNITARES_LOCAL_HOME", "").strip():
+        env[_HOME_WAS_SET] = "1"
     with open(home / "server.log", "ab") as log:
         return subprocess.Popen(
             [sys.executable, "-m", "src.local_install", "serve"],
-            cwd=PACKAGE_ROOT, env={**os.environ, "UNITARES_LOCAL_HOME": str(home)},
+            cwd=PACKAGE_ROOT, env=env,
             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
         )
 
