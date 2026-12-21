@@ -1152,3 +1152,21 @@ def test_unknown_assessor_value_refuses_to_start(tmp_path, monkeypatch, capsys):
         with pytest.raises(ValueError, match="must be 'eisv' or 'none'"):
             TrialStore(db_path, assessor=value)
     assert not db_path.exists()
+
+
+@pytest.mark.parametrize(("argv", "trial_file", "platform", "whole"), [
+    ([], "", "darwin", True), ([], "", "linux", True),
+    ([], "/x/mine.sqlite3", "linux", False), ([], "", "win32", False), (["--db", "/x/mine.sqlite3"], "", "linux", False),
+])
+def test_the_bare_command_now_starts_the_whole_server(monkeypatch, argv, trial_file, platform, whole):
+    ran = []
+
+    async def trial(db):
+        ran.append("trial")
+
+    monkeypatch.setattr("src.local_install.cli_main", lambda argv: ran.append("whole") or 0)
+    monkeypatch.setattr("src.trial_mcp.serve_stdio", trial)
+    monkeypatch.setattr("src.trial_mcp.sys.platform", platform)
+    monkeypatch.setenv("UNITARES_TRIAL_DB", trial_file)
+    assert cli_main(argv) == 0
+    assert ran == ["whole" if whole else "trial"]

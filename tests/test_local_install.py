@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import urllib.error
 import urllib.request
 import uuid
@@ -525,8 +526,6 @@ def test_a_failed_start_is_reported_quickly_to_every_waiting_agent(request):
 @pytest.mark.parametrize("moment", ["install_program", "prepare_database", "_choose_port"])
 def test_a_stop_during_startup_is_never_lost(tmp_path, monkeypatch, moment):
     """Whichever step the signal lands in, serve() ends and leaves nothing running."""
-    import types
-
     events: list[str] = []
 
     class Database:
@@ -573,8 +572,6 @@ def test_a_stop_during_startup_is_never_lost(tmp_path, monkeypatch, moment):
 
 def test_a_server_never_outlives_its_database(tmp_path, monkeypatch):
     """The disk fills after the server starts and before it is on record."""
-    import types
-
     events: list[str] = []
 
     class Child:
@@ -671,8 +668,6 @@ def test_database_is_created_once_updated_with_a_backup_and_never_replaced(priva
 
 
 def test_a_crash_of_the_database_is_explained(short_home):
-    import types
-
     (short_home / "log").write_text("LOG:  ready\nLOG:  server process (PID 9) was terminated by signal 4: Illegal instruction\n")
     server = types.SimpleNamespace(pgdata=short_home, get_uri=lambda name: "postgresql://127.0.0.1:1/x?connect_timeout=1")
     pytest.importorskip("pixeltable_pgserver")
@@ -807,3 +802,27 @@ async def test_two_agents_share_one_server_from_nothing(short_home):
     finally:
         stopped = subprocess.run([*command, "stop"], env=env, cwd=REPO, text=True, capture_output=True)
     assert "Your data is kept" in stopped.stdout, stopped.stdout + stopped.stderr
+
+
+@pytest.mark.parametrize(("uid", "container", "people", "refused"), [
+    (0, False, ["ana"], True), (0, False, [], False), (0, True, ["ana"], False), (1000, False, ["ana"], False),
+])
+def test_root_is_refused_only_where_it_would_expose_something(monkeypatch, tmp_path, uid, container, people, refused):
+    accounts = [("root", 0), ("nobody", 65534), ("pgserver", 1001), *((name, 1000) for name in people)]
+    monkeypatch.setattr(local_install.os, "geteuid", lambda: uid)
+    monkeypatch.setattr(local_install, "_in_a_container", lambda: container)
+    monkeypatch.setattr(local_install.pwd, "getpwall", lambda: [
+        types.SimpleNamespace(pw_name=name, pw_uid=number) for name, number in accounts
+    ])
+    monkeypatch.setattr(local_install.subprocess, "Popen", lambda *args, **kwargs: "started")
+    if refused:
+        with pytest.raises(local_install.LocalInstallError, match="ordinary user"):
+            local_install._spawn(tmp_path)
+    else:
+        assert local_install._spawn(tmp_path) == "started"
+
+
+def test_windows_is_told_what_to_do(monkeypatch, capsys):
+    monkeypatch.setattr(local_install, "fcntl", None)
+    assert local_install.cli_main([]) == 1
+    assert "WSL" in capsys.readouterr().err

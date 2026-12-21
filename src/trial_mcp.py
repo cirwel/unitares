@@ -2013,6 +2013,13 @@ async def serve_stdio(db_path: str | Path | None = None) -> None:
 def cli_main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint (`unitares-trial` / `python -m src.trial_mcp`)."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # The bare command is what agents were set up with. It now runs the whole
+    # server, which brings the findings in the trial's file across. A file named
+    # on purpose keeps the trial, and so does Windows, where only it runs.
+    if not raw_argv and not os.getenv("UNITARES_TRIAL_DB", "").strip() and sys.platform != "win32":
+        from src.local_install import cli_main as whole_server
+
+        return whole_server([])
     # Allow `unitares-trial --db path` without typing the `serve` subcommand,
     # while keeping `unitares-trial --help` / `-h` showing all subcommands.
     if not raw_argv or (raw_argv[0].startswith("-") and raw_argv[0] not in {"-h", "--help"}):
