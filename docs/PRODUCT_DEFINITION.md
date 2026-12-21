@@ -14,7 +14,7 @@ Nothing in UNITARES replicates state across independent servers.
 
 The operator is whoever administers a deployment, one person or a team holding
 its operator credentials, so "single-operator" means one administrative root,
-not one user (`UNITARES_OPERATOR_TOKENS` accepts several). Accountability between
+not one user. `UNITARES_OPERATOR_TOKENS` accepts several credentials. Accountability between
 organizations that do not share that root is the cross-operator track in
 [Evidence and limits](EVIDENCE_AND_LIMITS.md#local-control-and-cross-operator-trust).
 
