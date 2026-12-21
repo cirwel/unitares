@@ -323,7 +323,7 @@ async def test_what_is_missing_is_described_without_a_service_this_server_does_n
     assert outcome.failure is not None and "switched off" in outcome.failure.message
     assert "UNITARES_HOST_ADAPTER_ENABLED" in outcome.failure.recovery["action"]
     monkeypatch.delenv("UNITARES_HOST_ADAPTER_DIRECT")
-    assert "orchestrator" in told()
+    assert "does not run the agent orchestrator extension" in told() and "flag, CLI or orchestrator" in told()
 
 
 def test_a_cli_is_available_only_with_some_way_to_run_it(direct, monkeypatch):

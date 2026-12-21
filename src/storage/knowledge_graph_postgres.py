@@ -632,7 +632,12 @@ def findings_import_sql(findings: list[dict], links: list[dict], *, source: str)
             SELECT f.id, f.agent_id, f.type, f.summary, f.details,
                    ARRAY(SELECT jsonb_array_elements_text(f.tags)),
                    f.severity, f.status, f.closure_class, f.created_at, f.updated_at, f.resolved_at,
-                   jsonb_build_object('source', {literal([{"source": source}])} -> 0 ->> 'source')
+                   -- The server stamps its own time on every update, so the source's time
+                   -- and the time of the copy are kept apart from it.
+                   jsonb_build_object(
+                       'source', {literal([{"source": source}])} -> 0 ->> 'source',
+                       'source_updated_at', to_jsonb(f.updated_at), 'imported_at', to_jsonb(now())
+                   )
             FROM jsonb_to_recordset({literal(findings)}) AS f(
                 id text, agent_id text, type text, summary text, details text, tags jsonb, severity text,
                 status text, closure_class text, created_at timestamptz, updated_at timestamptz,
@@ -641,10 +646,17 @@ def findings_import_sql(findings: list[dict], links: list[dict], *, source: str)
             ON CONFLICT (id) DO UPDATE SET
                 summary = EXCLUDED.summary, details = EXCLUDED.details, tags = EXCLUDED.tags,
                 severity = EXCLUDED.severity, status = EXCLUDED.status,
-                closure_class = EXCLUDED.closure_class, updated_at = EXCLUDED.updated_at,
-                resolved_at = EXCLUDED.resolved_at
+                closure_class = EXCLUDED.closure_class, resolved_at = EXCLUDED.resolved_at,
+                provenance = knowledge.discoveries.provenance || EXCLUDED.provenance
             WHERE knowledge.discoveries.provenance ->> 'source' = EXCLUDED.provenance ->> 'source'
-              AND knowledge.discoveries.updated_at < EXCLUDED.updated_at
+              -- Edited at the source since the last copy...
+              AND (EXCLUDED.provenance ->> 'source_updated_at')::timestamptz > coalesce(
+                  (knowledge.discoveries.provenance ->> 'source_updated_at')::timestamptz,
+                  knowledge.discoveries.updated_at)
+              -- ...and not here.
+              AND knowledge.discoveries.updated_at <= coalesce(
+                  (knowledge.discoveries.provenance ->> 'imported_at')::timestamptz,
+                  knowledge.discoveries.updated_at)
             RETURNING xmax = 0 AS new
         )
         SELECT count(*) FILTER (WHERE new) FROM added;
