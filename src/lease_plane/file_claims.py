@@ -313,7 +313,7 @@ def _listening_socket(port: int) -> socket.socket | None:
 
 
 @contextlib.asynccontextmanager
-async def answering() -> AsyncIterator[None]:
+async def answering(*, main_port: int | None = None) -> AsyncIterator[None]:
     """Answer the plugin while the main server runs, on a private database only.
 
     Never raises for its own trouble: without claims an edit goes ahead.
@@ -327,7 +327,8 @@ async def answering() -> AsyncIterator[None]:
         return
     try:
         port = int(os.getenv("UNITARES_LEASE_PLANE_HTTP_PORT", "").strip() or DEFAULT_PORT)
-        sock = _listening_socket(port) if 0 < port < 65536 else None
+        # The main server binds after this; taking its port would stop it starting.
+        sock = _listening_socket(port) if 0 < port < 65536 and port != main_port else None
     except (ValueError, OSError):
         sock = None
     if sock is None:

@@ -688,8 +688,14 @@ def test_trial_findings_come_across_once_with_their_history(private_database, sh
     local_install._psql(private_database, f"UPDATE knowledge.discoveries SET status = 'open', closure_class = NULL, "
                                           f"resolved_at = NULL, updated_at = now() "
                                           f"WHERE id = '{new['discovery_id']}';")
+    # ...even when the trial edits it once more afterwards.
+    store._conn.execute("UPDATE trial_discoveries SET details = 'later', updated_at = ? WHERE id = ?",
+                        (datetime.now(timezone.utc).isoformat(), new["discovery_id"]))
+    store._conn.commit()
+    before = store._conn.execute("SELECT * FROM trial_discoveries ORDER BY id").fetchall()
     assert local_install.bring_trial_findings(private_database, trial) == 0
     assert local_install._psql(private_database, f"SELECT status FROM knowledge.discoveries WHERE id = '{new['discovery_id']}';") == "open"
+    assert local_install._psql(private_database, noted) == "and a note"
 
     rows = json.loads(local_install._psql(private_database, """
         SELECT json_agg(json_build_object('id', id, 'summary', summary, 'who', agent_id, 'details', details, 'tags', tags, 'status', status,

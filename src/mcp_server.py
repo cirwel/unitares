@@ -547,7 +547,7 @@ async def main():
             )
         from src.lease_plane.file_claims import answering
 
-        async with answering():
+        async with answering(main_port=args.port):
             await runtime.serve()
     except ImportError:
         print(

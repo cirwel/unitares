@@ -257,6 +257,15 @@ async def test_a_server_that_stops_at_once_leaves_the_port_free(monkeypatch):
         again.bind(("127.0.0.1", port))
 
 
+async def test_the_main_servers_port_is_never_taken(monkeypatch):
+    port = _free_port()
+    monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", "1")
+    monkeypatch.setenv("UNITARES_LEASE_PLANE_HTTP_PORT", str(port))
+    async with file_claims.answering(main_port=port):
+        with socket.socket() as main:
+            main.bind(("127.0.0.1", port))
+
+
 @pytest.mark.parametrize("address", ["127.0.0.1", "0.0.0.0"])
 async def test_a_port_that_something_else_has_is_left_alone(monkeypatch, address):
     monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", "1")
