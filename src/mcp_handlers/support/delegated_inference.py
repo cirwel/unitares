@@ -547,7 +547,8 @@ async def run_delegated_inference(
                         else ""
                     )
                     if possibly_running
-                    else "Check the host adapter configuration and orchestrator logs"
+                    else "Check that the CLI is signed in, and the host adapter "
+                    "configuration and logs"
                 ),
                 "related_tools": ["describe_inference_host", "health_check"],
             },
@@ -617,7 +618,7 @@ async def run_delegated_inference(
     return InferenceOutcome(
         response=response_text,
         inference=inference,
-        routed_via="agent_orchestrator",
+        routed_via=str(adapter_provenance.get("via") or HOST_ADAPTER_EXTENSION),
         task_type=request.task_type,
         model_used=inference["model_used"],
         models_used=tuple(models_used),

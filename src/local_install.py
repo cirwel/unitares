@@ -408,6 +408,9 @@ def server_environment(db_url: str) -> dict[str, str]:
         "UNITARES_CHECKIN_ASSESSOR": "none",
         "UNITARES_DIALECTIC_BEAM_RESOLUTION": "0",
         "UNITARES_LEASE_IDENTITY_BINDING": "off",
+        # consult may ask the Claude, Codex and Antigravity CLIs already signed
+        # in here, when a call allows an outside model.
+        "UNITARES_HOST_ADAPTER_ENABLED": "1",
     }.items():
         env.setdefault(name, value)
     env.update({
@@ -416,6 +419,7 @@ def server_environment(db_url: str) -> dict[str, str]:
         "REDIS_ENABLED": "0",
         "UNITARES_KNOWLEDGE_BACKEND": "postgres",
         "UNITARES_EMBEDDED_DATABASE": "1",
+        "UNITARES_HOST_ADAPTER_DIRECT": "1",
     })
     for name in ("UNITARES_TRIAL_MODE", "UNITARES_PROXY_URL", "UNITARES_STDIO_PROXY_HTTP_URL", "PYTHONPATH"):
         env.pop(name, None)

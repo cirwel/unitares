@@ -28,6 +28,7 @@ from src.mcp_handlers.context import (
 
 from ..decorators import mcp_tool
 from ..utils import error_response, require_argument, success_response
+from . import direct_runner
 from .coerce import coerce_bool
 from ..schemas.core import council_host_ids
 from .delegated_inference import (
@@ -123,6 +124,19 @@ _STANDARD_HOST_ROUTES = {
     "hf:router": ("huggingface", "hf:router", "hf", "external_cloud"),
 }
 _SELECTABLE_HOST_ROUTES = {**_STANDARD_HOST_ROUTES, **_THOROUGH_HOST_ROUTES}
+
+
+def _expected_route(host_id: str) -> tuple[str, str, str, str]:
+    """The one route an answer from this host may arrive by on this server.
+
+    The CLI hosts run in the agent orchestrator, or in this server when it has
+    none (direct_runner). Which one is the server's setting, never the answer's.
+    """
+    route = _SELECTABLE_HOST_ROUTES[host_id]
+    if host_id in _THOROUGH_HOST_ROUTES and direct_runner.runs_directly():
+        return (direct_runner.ROUTE, *route[1:])
+    return route
+
 
 @dataclass(frozen=True, slots=True)
 class ThoroughPlan:
@@ -920,7 +934,7 @@ def _delivery_postcondition_error(
         inference.get("provider_kind"),
         inference.get("privacy_class"),
     )
-    if selected_host_id is not None and actual != _SELECTABLE_HOST_ROUTES[selected_host_id]:
+    if selected_host_id is not None and actual != _expected_route(selected_host_id):
         return (
             "CONSULT_ROUTE_POSTCONDITION_FAILED",
             "inference resolved outside the explicitly selected host route",
@@ -946,7 +960,9 @@ def _delivery_postcondition_error(
             "CONSULT_ROUTE_POSTCONDITION_FAILED",
             "standard inference resolved outside the approved local-first routes",
         )
-    thorough_external = _THOROUGH_HOST_ROUTES.get(thorough_host_id)
+    thorough_external = (
+        _expected_route(thorough_host_id) if thorough_host_id in _THOROUGH_HOST_ROUTES else None
+    )
     if delivery_policy == "thorough_external" and actual != thorough_external:
         return (
             "CONSULT_ROUTE_POSTCONDITION_FAILED",
