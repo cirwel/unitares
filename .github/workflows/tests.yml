@@ -699,7 +699,7 @@ jobs:
                         found = json.loads((await s.call_tool("search_shared_memory", {"query": "Trial smoke"})).content[0].text)
                         assert found["count"] == 1
                         chk = json.loads((await s.call_tool("sync_state", {"complexity": 0.4, "confidence": 0.8})).content[0].text)
-                        assert chk["posture"] == "observe" and chk["prediction_id"]
+                        assert chk["assessor"] == "none" and "risk_score" not in chk and chk["prediction_id"]
                         res = json.loads((await s.call_tool("record_result", {"outcome_type": "test_passed", "prediction_id": chk["prediction_id"]})).content[0].text)
                         assert res["success"] is True and res["prediction_bound"] is True
                 subprocess.run(["unitares-trial", "export-bundle", str(bundle), "--db", str(db)], check=True)
