@@ -122,6 +122,7 @@ additions merge cleanly. -->
 | `UNITARES_ENABLE_RELATED_EXPANSION` | varies: `None (no reader fallback)` (src/retrieval.py:77); `False` (src/retrieval.py:78) | True when related-finding expansion should run | src/retrieval.py |
 | `UNITARES_ENABLE_RERANKER` | `False` | True when the reranker should run | src/reranker.py |
 | `UNITARES_EXTERNAL_TRUSTED_GITHUB_APPS` | `''` | Comma-separated APP_ID:BOT_ACTOR_ID or BOT_ACTOR_ID allowlist for external PR authors. | src/http_routes/external_events.py |
+| `UNITARES_FILE_LEASES_ENABLED` | `'1'` | Answer the plugin while the main server runs, on a private database only | src/lease_plane/file_claims.py |
 | `UNITARES_FINDINGS_AGENT_TOKEN` | `''` | Optional per-agent findings-scoped bearer for POST /api/findings; falls back to HTTP/MCP env tokens when unset. | agents/common/findings.py |
 | `UNITARES_FINDINGS_URL` | `'http://localhost:8767/api/findings'` | — | agents/common/findings.py |
 | `UNITARES_FIRST_RUN` | `None (no reader fallback)` | Identity resolution: UUID lookup | agents/sdk/src/unitares_sdk/agent.py |
@@ -171,6 +172,7 @@ additions merge cleanly. -->
 | `UNITARES_LEASE_IDENTITY_BINDING` | `None (no reader fallback)` | Whether identity is enforced for the BEAM-routed dialectic controls. | src/mcp_handlers/dialectic/beam_resolve_client.py |
 | `UNITARES_LEASE_IDENTITY_BOUND_SURFACE_KINDS` | `None (no reader fallback)` | Whether identity is enforced for the BEAM-routed dialectic controls. | src/mcp_handlers/dialectic/beam_resolve_client.py |
 | `UNITARES_LEASE_INSECURE_GOVERNANCE_HOSTS` | `''` | Resolve a governance URL without sending credentials over remote HTTP. | agents/sdk/src/unitares_sdk/lease_plane/client.py |
+| `UNITARES_LEASE_PLANE_HTTP_PORT` | `''` | Answer the plugin while the main server runs, on a private database only | src/lease_plane/file_claims.py |
 | `UNITARES_LEASE_PLANE_UNIX_SOCKET` | `''` | Build a lease-plane client lazily | agents/sdk/src/unitares_sdk/_substrate.py, agents/sdk/src/unitares_sdk/lease_plane/advisory.py, agents/sdk/src/unitares_sdk/lease_plane/client.py |
 | `UNITARES_LEASE_PLANE_URL` | `'http://127.0.0.1:8788'` | read by _lease_plane_url() | src/mcp_handlers/dialectic/governed_spawn.py |
 | `UNITARES_LEGACY_SESSION_IDS` | `'refuse'` | How presented legacy agent-{uuid12} ids are treated: refuse, log or accept. | src/mcp_handlers/identity/stable_session.py |
