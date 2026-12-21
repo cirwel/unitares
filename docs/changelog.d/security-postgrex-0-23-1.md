@@ -1,0 +1,1 @@
+- **BEAM services:** the lease plane, the agent orchestrator and the Sentinel lock Postgrex 0.23.1. Hex retired 0.23.0 for a security issue in SCRAM authentication; the lock change is the whole fix, and no code or configuration changes. Redeploy the services to pick it up.
