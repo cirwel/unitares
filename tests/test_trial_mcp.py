@@ -34,6 +34,12 @@ from src.trial_mcp import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _no_ambient_assessor(monkeypatch):
+    """A developer's own opt-in must not change what these tests call the default."""
+    monkeypatch.delenv("UNITARES_CHECKIN_ASSESSOR", raising=False)
+
+
 def test_enum_parity_with_full_stack():
     assert VALID_DISCOVERY_TYPES == validation_helpers.VALID_DISCOVERY_TYPES
     assert VALID_SEVERITIES == validation_helpers.VALID_SEVERITIES
@@ -1021,7 +1027,6 @@ def _state_row(store, checkpoint_id):
 
 
 def test_default_check_in_is_a_record_with_no_estimate(monkeypatch):
-    monkeypatch.delenv("UNITARES_CHECKIN_ASSESSOR", raising=False)
     store = TrialStore(":memory:")
     try:
         import src.trial_mcp as trial
@@ -1143,4 +1148,7 @@ def test_unknown_assessor_value_refuses_to_start(tmp_path, monkeypatch, capsys):
     db_path = tmp_path / "never.sqlite3"
     assert cli_main(["serve", "--db", str(db_path)]) == 2
     assert "must be 'eisv' or 'none'" in capsys.readouterr().err
+    for value in ("off", "EISV"):
+        with pytest.raises(ValueError, match="must be 'eisv' or 'none'"):
+            TrialStore(db_path, assessor=value)
     assert not db_path.exists()

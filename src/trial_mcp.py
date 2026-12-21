@@ -423,6 +423,8 @@ class TrialStore:
 
     def __init__(self, db_path: str | Path | None = None, *, assessor: str | None = None) -> None:
         self.assessor = trial_assessor() if assessor is None else assessor
+        if self.assessor not in (ASSESSOR_EISV, ASSESSOR_NONE):
+            raise ValueError(f"assessor must be 'eisv' or 'none'; got {assessor!r}")
         raw = default_db_path() if db_path is None else db_path
         self.is_memory = str(raw) == ":memory:"
         self.db_path = Path(":memory:") if self.is_memory else Path(raw).expanduser()
