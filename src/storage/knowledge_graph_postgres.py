@@ -6,6 +6,8 @@ This provides unified storage with the main database and better FTS than AGE.
 """
 
 from datetime import datetime
+import json
+import secrets
 from typing import Any, Dict, List, Optional
 from src.knowledge_graph import (
     DiscoveryNode,
@@ -594,3 +596,48 @@ class KnowledgeGraphPostgres:
             closure_class=d.get('closure_class'),
             closure_evidence=closure_evidence_from_stored(d.get('closure_evidence')),
         )
+
+
+def findings_import_sql(findings: list[dict], links: list[dict], *, source: str) -> str:
+    """SQL that copies findings kept elsewhere into this store and prints how many were new.
+
+    Each keeps its id, author, dates, status and correction links, and one that
+    is already here is left as it is. For src/local_install.py, which runs it
+    before the server and its connection pool exist.
+    """
+
+    def literal(rows: list[dict]) -> str:
+        # PostgreSQL text cannot hold a NUL. The random tag cannot occur in it.
+        tag = f"$f{secrets.token_hex(8)}$"
+        return f"{tag}{json.dumps(rows, ensure_ascii=False).replace(chr(92) + 'u0000', '')}{tag}::jsonb"
+
+    return f"""
+        BEGIN;
+        WITH added AS (
+            INSERT INTO knowledge.discoveries (
+                id, agent_id, type, summary, details, tags, severity, status, closure_class,
+                created_at, updated_at, resolved_at, provenance
+            )
+            SELECT f.id, f.agent_id, f.type, f.summary, f.details,
+                   ARRAY(SELECT jsonb_array_elements_text(f.tags)),
+                   f.severity, f.status, f.closure_class, f.created_at, f.updated_at, f.resolved_at,
+                   jsonb_build_object('source', {literal([{"source": source}])} -> 0 ->> 'source')
+            FROM jsonb_to_recordset({literal(findings)}) AS f(
+                id text, agent_id text, type text, summary text, details text, tags jsonb, severity text,
+                status text, closure_class text, created_at timestamptz, updated_at timestamptz,
+                resolved_at timestamptz
+            )
+            ON CONFLICT (id) DO NOTHING
+            RETURNING 1
+        )
+        SELECT count(*) FROM added;
+        INSERT INTO knowledge.discovery_edges (
+            src_id, dst_id, edge_type, response_type, weight, created_by, created_at
+        )
+        SELECT l.src_id, l.dst_id, 'supersedes', 'supersedes', 1.0, newer.agent_id, l.created_at
+        FROM jsonb_to_recordset({literal(links)}) AS l(src_id text, dst_id text, created_at timestamptz)
+        JOIN knowledge.discoveries newer ON newer.id = l.src_id
+        JOIN knowledge.discoveries older ON older.id = l.dst_id
+        ON CONFLICT (src_id, dst_id, edge_type) DO NOTHING;
+        COMMIT;
+    """

@@ -491,6 +491,7 @@ def test_a_stop_during_startup_is_never_lost(tmp_path, monkeypatch, moment):
     monkeypatch.setattr(local_install.signal, "signal", lambda number, handler: handlers.__setitem__(number, handler))
     monkeypatch.setattr(local_install.subprocess, "Popen", Child)
     monkeypatch.setattr(local_install, "server_home", lambda: Path("/tmp") / f"uni-stop-{os.getpid()}")
+    monkeypatch.setattr(local_install, "trial_database", lambda: tmp_path / "no-trial.sqlite3")
     steps = {"install_program": tmp_path, "prepare_database": None, "_choose_port": 9}
     for name, result in steps.items():
         def step(*args, _name=name, _result=result):
@@ -537,6 +538,7 @@ def test_a_server_never_outlives_its_database(tmp_path, monkeypatch):
     monkeypatch.setattr(local_install, "server_home", lambda: home)
     monkeypatch.setattr(local_install, "install_program", lambda home: tmp_path)
     monkeypatch.setattr(local_install, "prepare_database", lambda *args: None)
+    monkeypatch.setattr(local_install, "trial_database", lambda: tmp_path / "no-trial.sqlite3")
     monkeypatch.setattr(local_install, "_choose_port", lambda: 9)
     monkeypatch.setattr(local_install.json, "dumps", full_disk)
     try:
@@ -612,6 +614,46 @@ def test_a_crash_of_the_database_is_explained(short_home):
     pytest.importorskip("pixeltable_pgserver")
     with pytest.raises(local_install.LocalInstallError, match="terminated by signal 4"):
         local_install._psql(server, "SELECT 1;")
+def test_trial_findings_come_across_once_with_their_history(private_database, short_home):
+    from src.trial_mcp import TrialSessionState, TrialStore
+
+    trial = short_home / "trial.sqlite3"
+    assert local_install.bring_trial_findings(private_database, trial) == 0  # Never used the trial.
+    store = TrialStore(trial)
+    agent = TrialSessionState()
+    tricky = """It's a "port" clash; $$ :name \\echo ✓\n\\q"""
+    old = store.store_finding(agent, {"summary": "Login test is flaky", "details": tricky, "tags": ["ci", "login"]})
+    new = store.store_finding(agent, {
+        "summary": "Login test shares a port", "discovery_type": "bug_found", "severity": "high",
+        "supersedes": old["discovery_id"],
+    })
+    done = store.store_finding(agent, {"summary": "Docs typo"})
+    store.update_finding(agent, {
+        "discovery_id": done["discovery_id"], "status": "resolved", "closure_class": "fix_verified",
+    })
+    before = store._conn.execute("SELECT * FROM trial_discoveries ORDER BY id").fetchall()
+
+    local_install.prepare_database(private_database, SQL, short_home)
+    # The trial may still be open in an agent while this runs.
+    assert local_install.bring_trial_findings(private_database, trial) == 3
+    assert local_install.bring_trial_findings(private_database, trial) == 0
+
+    rows = json.loads(local_install._psql(private_database, """
+        SELECT json_agg(json_build_object('id', id, 'who', agent_id, 'details', details, 'tags', tags, 'status', status,
+               'severity', severity, 'closure', closure_class, 'at', created_at) ORDER BY id) FROM knowledge.discoveries;
+    """))
+    by_id = {row["id"]: row for row in rows}
+    assert set(by_id) == {old["discovery_id"], new["discovery_id"], done["discovery_id"]}
+    assert by_id[old["discovery_id"]]["details"] == tricky
+    assert sorted(by_id[old["discovery_id"]]["tags"]) == ["ci", "login"]
+    assert by_id[old["discovery_id"]]["status"] == "superseded"
+    assert by_id[new["discovery_id"]]["severity"] == "high"
+    assert by_id[done["discovery_id"]]["closure"] == "fix_verified"
+    assert {row["who"] for row in rows} == {before[0]["agent_uuid"]}
+    link = local_install._psql(private_database, "SELECT src_id || '>' || dst_id FROM knowledge.discovery_edges;")
+    assert link == f"{new['discovery_id']}>{old['discovery_id']}"
+    assert [tuple(r) for r in store._conn.execute("SELECT * FROM trial_discoveries ORDER BY id")] == [tuple(r) for r in before]
+    store.close()
 
 
 def test_an_unfamiliar_database_is_left_alone(private_database, short_home):
