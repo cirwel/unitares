@@ -486,6 +486,15 @@ def serve() -> int:
             code = child.wait()
             return 0 if stopping else code
         finally:
+            # Normally the server has ended by now. If something here failed
+            # instead, it must not outlive its database and this lock.
+            if child is not None and child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
             (home / "server.json").unlink(missing_ok=True)
             database.cleanup()
 
@@ -583,7 +592,10 @@ async def _join(port: int) -> None:
                 if isinstance(message, Exception):
                     failure.append(str(message) or type(message).__name__)
                     break
-                await to_agent.send(message)
+                try:
+                    await to_agent.send(message)
+                except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+                    break  # The agent is gone; nobody is left to tell.
             else:
                 failure.append("the server closed the connection")
             tasks.cancel_scope.cancel()

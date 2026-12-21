@@ -257,6 +257,31 @@ def test_a_server_that_fails_to_start_is_not_retried_forever(monkeypatch, tmp_pa
         _scripted(monkeypatch, tmp_path, [NOBODY, NOBODY], [1])
 
 
+def test_an_agent_that_hangs_up_mid_reply_ends_quietly(answering_server):
+    """Several replies are on their way when the agent's end closes."""
+    port = answering_server(READY)
+    home = Path(tempfile.mkdtemp(prefix="uni", dir="/tmp"))
+    try:
+        command, env = _command(home, port)
+        for _ in range(3):  # Which write meets the closed pipe varies.
+            agent = subprocess.Popen(
+                command, env=env, cwd=REPO, text=True,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            agent.stdout.close()
+            for number in range(1, 9):
+                request = json.loads(_initialize()) | {"id": number}
+                try:
+                    agent.stdin.write(json.dumps(request) + "\n")
+                    agent.stdin.flush()
+                except BrokenPipeError:
+                    break
+            _, errors = agent.communicate(timeout=20)
+            assert agent.returncode == 0 and "Traceback" not in errors, errors[-1500:]
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def test_an_agent_that_goes_away_mid_reply_is_not_a_crash(monkeypatch):
     def leaves(*args):
         raise BaseExceptionGroup("tasks", [ExceptionGroup("writer", [BrokenPipeError()])])
@@ -433,7 +458,7 @@ def test_a_stop_during_startup_is_never_lost(tmp_path, monkeypatch, moment):
         def terminate(self):
             self.ended = True
 
-        def wait(self):
+        def wait(self, timeout=None):
             assert self.ended, "would wait forever for a server nobody stopped"
             return 0
 
@@ -455,6 +480,47 @@ def test_a_stop_during_startup_is_never_lost(tmp_path, monkeypatch, moment):
         assert local_install._server_pid(local_install.server_home()) is None
     finally:
         shutil.rmtree(local_install.server_home(), ignore_errors=True)
+
+
+def test_a_server_never_outlives_its_database(tmp_path, monkeypatch):
+    """The disk fills after the server starts and before it is on record."""
+    import types
+
+    events: list[str] = []
+
+    class Child:
+        def __init__(self, *args, **kwargs):
+            self.ended = False
+
+        def poll(self):
+            return 0 if self.ended else None
+
+        def terminate(self):
+            self.ended = True
+            events.append("server stopped")
+
+        def wait(self, timeout=None):
+            return 0
+
+    def full_disk(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    home = Path("/tmp") / f"uni-full-{os.getpid()}"
+    database = types.SimpleNamespace(get_uri=lambda name: name, cleanup=lambda: events.append("database stopped"))
+    monkeypatch.setitem(sys.modules, "pixeltable_pgserver", types.SimpleNamespace(get_server=lambda path: database))
+    monkeypatch.setattr(local_install.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(local_install.subprocess, "Popen", Child)
+    monkeypatch.setattr(local_install, "server_home", lambda: home)
+    monkeypatch.setattr(local_install, "install_program", lambda home: tmp_path)
+    monkeypatch.setattr(local_install, "prepare_database", lambda *args: None)
+    monkeypatch.setattr(local_install, "_choose_port", lambda: 9)
+    monkeypatch.setattr(local_install.json, "dumps", full_disk)
+    try:
+        with pytest.raises(OSError, match="No space left"):
+            local_install.serve()
+        assert events == ["server stopped", "database stopped"]
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
 
 
 # --- with the real private database -------------------------------------------
