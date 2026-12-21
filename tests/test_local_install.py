@@ -306,12 +306,19 @@ def test_a_stranger_on_the_usual_port_moves_the_server_to_a_free_one(monkeypatch
     assert local_install._choose_port() not in (stranger, 0)
 
 
-def test_every_extension_the_schema_asks_for_is_either_carried_or_skipped():
-    """A migration that needs a new extension must fail here, not on a user's machine."""
-    asked = re.compile(r'^[ \t]*CREATE EXTENSION[^;]*?"?([a-z_-]+)"?\s*(?:WITH[^;]*)?;', re.IGNORECASE | re.MULTILINE)
-    files = [p for p in SQL.rglob("*.sql") if p.name != "init-extensions.sql"]
-    left = {name for path in files for name in asked.findall(local_install._bundled_sql(path))}
-    assert left == {"vector"}
+def test_the_private_database_needs_no_extension():
+    """A migration that needs one must fail here, not on a user's machine.
+
+    pgvector is in the package but crashes the database on x86 Linux without
+    AVX-512, so its types and indexes may not reach the private database either.
+    """
+    skipped = {"init-extensions.sql", "graph_schema.sql", "embeddings_schema.sql", "embeddings_bge_m3_schema.sql"}
+    for path in SQL.rglob("*.sql"):
+        if path.name in skipped:
+            continue
+        sql = "\n".join(line.split("--")[0] for line in local_install._bundled_sql(path).splitlines())
+        found = re.findall(r"CREATE EXTENSION|\bvector\(|\bhnsw\b|\bivfflat\b|vector_\w+_ops|::vector\b|<=>", sql, re.IGNORECASE)
+        assert not found, f"{path.name}: {found}"
 
 
 def test_the_server_is_tied_to_its_own_database_and_keeps_the_persons_settings(monkeypatch):
@@ -330,7 +337,7 @@ def test_only_the_embedded_database_is_excused_from_the_full_extension_set(monke
     monkeypatch.delenv("UNITARES_EMBEDDED_DATABASE", raising=False)
     assert postgres_backend.required_extensions() == postgres_backend.REQUIRED_EXTENSIONS
     monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", "1")
-    assert postgres_backend.required_extensions() == ("vector",)
+    assert postgres_backend.required_extensions() == ()
 
 
 def test_an_update_replaces_the_program_and_keeps_the_data(tmp_path):
@@ -550,6 +557,7 @@ def test_database_is_created_once_updated_with_a_backup_and_never_replaced(priva
     local_install.prepare_database(private_database, root, short_home)
     applied = local_install._psql(private_database, "SELECT max(version) FROM core.schema_migrations;")
     assert int(applied) == newest
+    assert local_install._psql(private_database, "SELECT string_agg(extname, ',') FROM pg_extension;") == "plpgsql"
     local_install._psql(private_database, "CREATE TABLE public.mine AS SELECT 42 AS answer;")
 
     local_install.prepare_database(private_database, root, short_home)
@@ -577,6 +585,16 @@ def test_database_is_created_once_updated_with_a_backup_and_never_replaced(priva
     with pytest.raises(local_install.LocalInstallError, match=f"{newest + 1:03d}_example.sql"):
         local_install.prepare_database(private_database, root, short_home)
     assert len(list(short_home.glob("before-update-*.dump"))) == 1
+
+
+def test_a_crash_of_the_database_is_explained(short_home):
+    import types
+
+    (short_home / "log").write_text("LOG:  ready\nLOG:  server process (PID 9) was terminated by signal 4: Illegal instruction\n")
+    server = types.SimpleNamespace(pgdata=short_home, get_uri=lambda name: "postgresql://127.0.0.1:1/x?connect_timeout=1")
+    pytest.importorskip("pixeltable_pgserver")
+    with pytest.raises(local_install.LocalInstallError, match="terminated by signal 4"):
+        local_install._psql(server, "SELECT 1;")
 
 
 def test_an_unfamiliar_database_is_left_alone(private_database, short_home):

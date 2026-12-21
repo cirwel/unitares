@@ -53,14 +53,17 @@ _PROGRAM_TREES = ("src", "config", "governance_core", "db/postgres", "dashboard"
 _PROGRAM_FILES = ("VERSION",)
 _IGNORED = shutil.ignore_patterns("__pycache__", "*.pyc", "node_modules", "tests")
 
-# Extensions the private PostgreSQL does not carry. pg_trgm and uuid-ossp have no
-# user in the schema. pgcrypto is called by two API-key functions nothing uses on
-# this route. age backs graph traversal, which the postgres knowledge backend
-# does without.
-_ABSENT_EXTENSIONS = ("age", "pgcrypto", "pg_trgm", "uuid-ossp")
-_CREATE_ABSENT_EXTENSION = re.compile(
-    r'^[ \t]*CREATE EXTENSION IF NOT EXISTS[ \t]+"?(?:' + "|".join(_ABSENT_EXTENSIONS) + r')"?[^;]*;',
-    re.IGNORECASE | re.MULTILINE,
+# The private PostgreSQL uses no extension, so it runs wherever PostgreSQL does.
+# It carries none of these but pgvector, and its x86 Linux build of pgvector
+# needs AVX-512: on a processor without it, the database crashes.
+#   pg_trgm, uuid-ossp  nothing in the schema uses them
+#   pgcrypto            only two API-key functions, which nothing here calls
+#   age                 graph traversal; the postgres knowledge backend has none
+#   vector              semantic search, which also needs an embedding model
+_CREATE_EXTENSION = re.compile(r"^[ \t]*CREATE EXTENSION\b[^;]*;", re.IGNORECASE | re.MULTILINE)
+_VECTOR_COLUMN = re.compile(r"\bvector\(\d+\)", re.IGNORECASE)
+_VECTOR_INDEX = re.compile(
+    r"^[ \t]*CREATE INDEX\b[^;]*\bUSING\s+(?:hnsw|ivfflat)\b[^;]*;", re.IGNORECASE | re.MULTILINE
 )
 
 
@@ -205,6 +208,16 @@ def _postgres_tool(name: str) -> str:
     return str(Path(pixeltable_pgserver.__file__).parent / "pginstall" / "bin" / name)
 
 
+def _why_it_stopped(server: Any) -> str:
+    """What the database logged if it crashed; psql only sees the line go dead."""
+    try:
+        log = (Path(server.pgdata) / "log").read_text(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError):
+        return ""
+    telling = [line for line in log.splitlines()[-200:] if re.search(r"terminated by|PANIC|FATAL|could not load", line)]
+    return "\nThe database's log says:\n" + "\n".join(telling[-4:]) if telling else ""
+
+
 def _psql(server: Any, sql: str, *, database: str = DATABASE, label: str = "") -> str:
     result = subprocess.run(
         [_postgres_tool("psql"), "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", server.get_uri(database)],
@@ -212,15 +225,19 @@ def _psql(server: Any, sql: str, *, database: str = DATABASE, label: str = "") -
     )
     if result.returncode != 0:
         errors = [line for line in result.stderr.splitlines() if "ERROR" in line] or [result.stderr.strip()]
-        raise LocalInstallError(f"database step failed{f' ({label})' if label else ''}: {errors[0][:300]}")
+        raise LocalInstallError(
+            f"database step failed{f' ({label})' if label else ''}: {errors[0][:300]}{_why_it_stopped(server)}"
+        )
     return result.stdout.strip()
 
 
 def _bundled_sql(path: Path) -> str:
+    sql = _CREATE_EXTENSION.sub("-- not in the private database", path.read_text(encoding="utf-8"))
+    sql = _VECTOR_INDEX.sub("-- not in the private database", sql)
+    # The table stays, so that the schema keeps its shape; nothing fills it here.
+    sql = _VECTOR_COLUMN.sub("real[]", sql)
     # Function bodies that name an absent extension are stored, not checked.
-    return "SET check_function_bodies = off;\n" + _CREATE_ABSENT_EXTENSION.sub(
-        "-- not in the private database", path.read_text(encoding="utf-8")
-    )
+    return "SET check_function_bodies = off;\n" + sql
 
 
 def _numbered(migrations: Path) -> list[tuple[int, Path]]:
@@ -312,9 +329,9 @@ def prepare_database(server: Any, sql_root: Path, home: Path) -> None:
     building = f"{DATABASE}_building"
     _psql(server, f'DROP DATABASE IF EXISTS "{building}";', database="postgres")
     _psql(server, f'CREATE DATABASE "{building}";', database="postgres")
-    steps = [sql_root / name for name in (
-        "schema.sql", "knowledge_schema.sql", "embeddings_schema.sql", "embeddings_bge_m3_schema.sql",
-    )]
+    # Without embeddings_schema.sql and embeddings_bge_m3_schema.sql: semantic
+    # search only, and all pgvector.
+    steps = [sql_root / name for name in ("schema.sql", "knowledge_schema.sql")]
     steps += [path for version, path in migrations if 3 <= version <= 30]
     steps.append(sql_root / "partitions.sql")
     steps += [path for version, path in migrations if version >= 31]
