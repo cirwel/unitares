@@ -32,6 +32,7 @@ import re
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -363,6 +364,42 @@ def _dump(server: Any, target: Path) -> None:
         raise LocalInstallError(f"could not back up the database before updating: {result.stderr.strip()[:300]}")
 
 
+def trial_database() -> Path:
+    from src.trial_mcp import default_db_path
+
+    return default_db_path()
+
+
+def bring_trial_findings(server: Any, trial: Path) -> int:
+    """Copy findings from `unitares-trial` that this database does not have yet.
+
+    Each keeps its id, author, dates, status and correction links. The trial's
+    file is only read. Its check-ins and results stay there: they belong to
+    sessions this server never had.
+    """
+    if not trial.is_file():
+        return 0
+    with contextlib.closing(sqlite3.connect(trial, timeout=5)) as source:
+        source.row_factory = sqlite3.Row
+        source.execute("PRAGMA query_only = ON")
+        findings = [
+            {**dict(row), "tags": json.loads(row["tags"] or "[]")}
+            for row in source.execute(
+                "SELECT id, agent_uuid AS agent_id, type, summary, details, tags_json AS tags, severity, "
+                "status, closure_class, created_at, updated_at, resolved_at FROM trial_discoveries"
+            )
+        ]
+        links = [dict(row) for row in source.execute(
+            "SELECT replacement_id AS src_id, target_id AS dst_id, created_at FROM trial_supersedes"
+        )]
+    if not findings:
+        return 0
+
+    from src.storage.knowledge_graph_postgres import findings_import_sql
+
+    return int(_psql(server, findings_import_sql(findings, links, source="unitares-trial"), label="trial findings"))
+
+
 def server_environment(db_url: str) -> dict[str, str]:
     """The server's settings. Values the person set themselves win, except the
     ones that tie this server to its own database."""
@@ -371,6 +408,9 @@ def server_environment(db_url: str) -> dict[str, str]:
         "UNITARES_CHECKIN_ASSESSOR": "none",
         "UNITARES_DIALECTIC_BEAM_RESOLUTION": "0",
         "UNITARES_LEASE_IDENTITY_BINDING": "off",
+        # consult may ask the Claude, Codex and Antigravity CLIs already signed
+        # in here, when a call allows an outside model.
+        "UNITARES_HOST_ADAPTER_ENABLED": "1",
     }.items():
         env.setdefault(name, value)
     env.update({
@@ -379,6 +419,7 @@ def server_environment(db_url: str) -> dict[str, str]:
         "REDIS_ENABLED": "0",
         "UNITARES_KNOWLEDGE_BACKEND": "postgres",
         "UNITARES_EMBEDDED_DATABASE": "1",
+        "UNITARES_HOST_ADAPTER_DIRECT": "1",
     })
     for name in ("UNITARES_TRIAL_MODE", "UNITARES_PROXY_URL", "UNITARES_STDIO_PROXY_HTTP_URL", "PYTHONPATH"):
         env.pop(name, None)
@@ -493,6 +534,13 @@ def serve() -> int:
                 # A stop that arrives during this waits for it: half a migration
                 # is worse than a slow stop.
                 prepare_database(database, program / "db" / "postgres", home)
+                try:
+                    brought = bring_trial_findings(database, trial_database())
+                    if brought:
+                        print(f"unitares: brought {brought} finding(s) over from the trial", flush=True)
+                except (LocalInstallError, sqlite3.Error, ValueError) as exc:
+                    # They are still in the trial's file; the next start tries again.
+                    print(f"unitares: could not bring the trial's findings over: {exc}", file=sys.stderr, flush=True)
             if stopping:
                 return 0
             port = _choose_port()

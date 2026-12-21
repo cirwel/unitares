@@ -43,7 +43,7 @@ source_files:
 
 Shared institutional memory across all agents, backed by PostgreSQL (canonical
 rows) with Apache AGE (graph edges under `UNITARES_KNOWLEDGE_BACKEND=age`,
-required by the server either way; native installs default to `postgres`
+required by the server either way except under the `unitares` command; native installs default to `postgres`
 full-text search). Discoveries persist across sessions for every agent.
 
 ## Search Before Creating

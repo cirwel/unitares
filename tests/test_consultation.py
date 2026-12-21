@@ -1246,6 +1246,7 @@ async def test_consultation_record_keeps_envelope_never_text(monkeypatch, audit_
     assert record["route"]["host_id"] == "ollama:local"
     assert record["route"]["model_used"] == "test-model"
     assert "warnings" not in record["route"]
+    assert record["route"]["routed_via"] == "ollama"
     assert record["hashes"]["scheme"] == "hmac-sha256"
     assert record["hashes"]["brief"] == _verify(key, _BRIEF_SENTINEL)
     assert record["hashes"]["advice"] == _verify(key, parsed["advice"])

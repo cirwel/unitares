@@ -738,7 +738,29 @@ jobs:
         print(f"{len(guides)} agent guide references OK")
         PY
         unitares status
-        unitares stop
+
+    # Pinned like the one in docker-quickstart.yml, so that a plugin merge cannot
+    # turn this job red on an unrelated PR.
+    - name: Check out the governance plugin at a pinned commit
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        repository: cirwel/unitares-governance-plugin
+        ref: b82f137b32fc6892aacb21ba285b0d025f895d0d
+        path: _plugin
+        persist-credentials: false
+
+    - name: The plugin's file claims against that server
+      env:
+        UNITARES_LOCAL_HOME: /tmp/uni/server
+        LEASE_PLANE_BASE_URL: http://127.0.0.1:8788
+        # The proof makes claims required, and a required claim names its bearer
+        # and transport instead of relying on the loopback default.
+        LEASE_PLANE_BEARER_TOKEN: unitares-local-lease-plane
+        UNITARES_ALLOW_INSECURE_LOOPBACK_LEASE_HTTP: "1"
+        UNITARES_SECRETS_ENV: /dev/null
+      run: |
+        python scripts/ci/plugin_file_lease_proof.py --plugin-dir _plugin --work-dir "$RUNNER_TEMP/lease-proof"
+        cd /tmp && unitares stop
 
   sdk-package:
     # Be our own consumer.

@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import asyncio
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import socket
@@ -14,6 +13,12 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
+import uuid
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -385,10 +390,32 @@ def test_an_incomplete_install_says_what_is_missing(tmp_path):
         local_install.install_program(tmp_path / "home", tmp_path)
 
 
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def _claim(port: str, holder: int) -> int:
+    """Ask for a file as the coding-agent plugin does; return the HTTP status."""
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/v1/lease/acquire", method="POST",
+        headers={"Authorization": "Bearer unitares-local-lease-plane", "Content-Type": "application/json"},
+        data=json.dumps({"surface_id": "file:///srv/login.py", "holder_agent_uuid": str(uuid.UUID(int=holder)),
+                         "holder_class": "process_instance", "holder_kind": "remote_heartbeat", "ttl_s": 30}).encode(),
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as reply:
+            return reply.status
+    except urllib.error.HTTPError as exc:
+        return exc.code
+
+
 def _command(home: Path, port: int) -> tuple[list[str], dict[str, str]]:
     env = {
         "PATH": os.environ["PATH"], "HOME": str(home),
         "UNITARES_LOCAL_HOME": str(home / "s"), "UNITARES_LOCAL_PORT": str(port),
+        "UNITARES_LEASE_PLANE_HTTP_PORT": str(_free_port()),  # Not this machine's own.
     }
     return [sys.executable, "-m", "src.local_install"], env
 
@@ -491,6 +518,7 @@ def test_a_stop_during_startup_is_never_lost(tmp_path, monkeypatch, moment):
     monkeypatch.setattr(local_install.signal, "signal", lambda number, handler: handlers.__setitem__(number, handler))
     monkeypatch.setattr(local_install.subprocess, "Popen", Child)
     monkeypatch.setattr(local_install, "server_home", lambda: Path("/tmp") / f"uni-stop-{os.getpid()}")
+    monkeypatch.setattr(local_install, "trial_database", lambda: tmp_path / "no-trial.sqlite3")
     steps = {"install_program": tmp_path, "prepare_database": None, "_choose_port": 9}
     for name, result in steps.items():
         def step(*args, _name=name, _result=result):
@@ -537,6 +565,7 @@ def test_a_server_never_outlives_its_database(tmp_path, monkeypatch):
     monkeypatch.setattr(local_install, "server_home", lambda: home)
     monkeypatch.setattr(local_install, "install_program", lambda home: tmp_path)
     monkeypatch.setattr(local_install, "prepare_database", lambda *args: None)
+    monkeypatch.setattr(local_install, "trial_database", lambda: tmp_path / "no-trial.sqlite3")
     monkeypatch.setattr(local_install, "_choose_port", lambda: 9)
     monkeypatch.setattr(local_install.json, "dumps", full_disk)
     try:
@@ -612,6 +641,79 @@ def test_a_crash_of_the_database_is_explained(short_home):
     pytest.importorskip("pixeltable_pgserver")
     with pytest.raises(local_install.LocalInstallError, match="terminated by signal 4"):
         local_install._psql(server, "SELECT 1;")
+def test_trial_findings_come_across_once_with_their_history(private_database, short_home):
+    from src.trial_mcp import TrialSessionState, TrialStore
+
+    trial = short_home / "trial.sqlite3"
+    assert local_install.bring_trial_findings(private_database, trial) == 0  # Never used the trial.
+    store = TrialStore(trial)
+    agent = TrialSessionState()
+    tricky = """It's a "port" clash; $$ :name \\echo ✓\n\\q and a written \\u0000" too"""
+    old = store.store_finding(agent, {"summary": "Login test is flaky", "details": tricky, "tags": ["ci", "login"]})
+    new = store.store_finding(agent, {
+        "summary": "Login test shares a port", "discovery_type": "bug_found", "severity": "high",
+        "supersedes": old["discovery_id"],
+    })
+    done = store.store_finding(agent, {"summary": "Docs typo"})
+    store.update_finding(agent, {
+        "discovery_id": done["discovery_id"], "status": "resolved", "closure_class": "fix_verified",
+    })
+    # A real NUL, which PostgreSQL cannot store, goes; the written one above stays.
+    store._conn.execute("UPDATE trial_discoveries SET summary = 'Docs' || char(0) || ' typo' WHERE id = ?", (done["discovery_id"],))
+    store._conn.commit()
+    before = store._conn.execute("SELECT * FROM trial_discoveries ORDER BY id").fetchall()
+
+    local_install.prepare_database(private_database, SQL, short_home)
+    # The trial may still be open in an agent while this runs.
+    assert local_install.bring_trial_findings(private_database, trial) == 3
+    assert local_install.bring_trial_findings(private_database, trial) == 0
+    # A trial session still running resolves one later; the next start brings that over too.
+    edited = datetime.now(timezone.utc)
+    store._conn.execute("UPDATE trial_discoveries SET status = 'resolved', closure_class = 'fix_verified', "
+                        "updated_at = ? WHERE id = ?", (edited.isoformat(), new["discovery_id"]))
+    store._conn.commit()
+    before = store._conn.execute("SELECT * FROM trial_discoveries ORDER BY id").fetchall()
+    assert local_install.bring_trial_findings(private_database, trial) == 0
+    resolved = "SELECT status || ' ' || closure_class FROM knowledge.discoveries WHERE id = '{}';"
+    assert local_install._psql(private_database, resolved.format(new["discovery_id"])) == "resolved fix_verified"
+    # An edit timed before the server stamped that copy, as one made while it ran would be, still counts.
+    store._conn.execute("UPDATE trial_discoveries SET details = 'and a note', updated_at = ? WHERE id = ?",
+                        ((edited + timedelta(microseconds=1)).isoformat(), new["discovery_id"]))
+    store._conn.commit()
+    before = store._conn.execute("SELECT * FROM trial_discoveries ORDER BY id").fetchall()
+    assert local_install.bring_trial_findings(private_database, trial) == 0
+    noted = f"SELECT details FROM knowledge.discoveries WHERE id = '{new['discovery_id']}';"
+    assert local_install._psql(private_database, noted) == "and a note"
+    # A change made on the server after the trial's last edit is kept.
+    local_install._psql(private_database, f"UPDATE knowledge.discoveries SET status = 'open', closure_class = NULL, "
+                                          f"resolved_at = NULL, updated_at = now() "
+                                          f"WHERE id = '{new['discovery_id']}';")
+    # ...even when the trial edits it once more afterwards.
+    store._conn.execute("UPDATE trial_discoveries SET details = 'later', updated_at = ? WHERE id = ?",
+                        (datetime.now(timezone.utc).isoformat(), new["discovery_id"]))
+    store._conn.commit()
+    before = store._conn.execute("SELECT * FROM trial_discoveries ORDER BY id").fetchall()
+    assert local_install.bring_trial_findings(private_database, trial) == 0
+    assert local_install._psql(private_database, f"SELECT status FROM knowledge.discoveries WHERE id = '{new['discovery_id']}';") == "open"
+    assert local_install._psql(private_database, noted) == "and a note"
+
+    rows = json.loads(local_install._psql(private_database, """
+        SELECT json_agg(json_build_object('id', id, 'summary', summary, 'who', agent_id, 'details', details, 'tags', tags, 'status', status,
+               'severity', severity, 'closure', closure_class, 'at', created_at) ORDER BY id) FROM knowledge.discoveries;
+    """))
+    by_id = {row["id"]: row for row in rows}
+    assert set(by_id) == {old["discovery_id"], new["discovery_id"], done["discovery_id"]}
+    assert by_id[old["discovery_id"]]["details"] == tricky
+    assert sorted(by_id[old["discovery_id"]]["tags"]) == ["ci", "login"]
+    assert by_id[old["discovery_id"]]["status"] == "superseded"
+    assert by_id[new["discovery_id"]]["severity"] == "high"
+    assert by_id[done["discovery_id"]]["closure"] == "fix_verified"
+    assert by_id[done["discovery_id"]]["summary"] == "Docs typo"
+    assert {row["who"] for row in rows} == {before[0]["agent_uuid"]}
+    link = local_install._psql(private_database, "SELECT src_id || '>' || dst_id FROM knowledge.discovery_edges;")
+    assert link == f"{new['discovery_id']}>{old['discovery_id']}"
+    assert [tuple(r) for r in store._conn.execute("SELECT * FROM trial_discoveries ORDER BY id")] == [tuple(r) for r in before]
+    store.close()
 
 
 def test_an_unfamiliar_database_is_left_alone(private_database, short_home):
@@ -628,10 +730,7 @@ async def test_two_agents_share_one_server_from_nothing(short_home):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    command, env = _command(short_home, port)
+    command, env = _command(short_home, port := _free_port())
     # Settings for the person's own databases must not reach the private one.
     env |= {"PGPORT": "1", "PGSSLMODE": "require", "PGHOST": "db.invalid", "PGUSER": "someone"}
     params = StdioServerParameters(command=command[0], args=command[1:], env=env, cwd=str(REPO))
@@ -652,6 +751,8 @@ async def test_two_agents_share_one_server_from_nothing(short_home):
                 assert saved["success"] is True
                 found = await call(second, "search_shared_memory", {"query": "login test port"})
                 assert "shares a port" in json.dumps(found)
+                claims = env["UNITARES_LEASE_PLANE_HTTP_PORT"]
+                assert [await asyncio.to_thread(_claim, claims, holder) for holder in (1, 2, 1)] == [200, 409, 200]
         leaving = subprocess.Popen(
             command, env=env, cwd=REPO, text=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

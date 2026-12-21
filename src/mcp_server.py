@@ -545,7 +545,10 @@ async def main():
                 "Bind it to loopback or set UNITARES_MCP_BEARER_TOKENS if that is not intended.",
                 file=sys.stderr, flush=True,
             )
-        await runtime.serve()
+        from src.lease_plane.file_claims import answering
+
+        async with answering(main_port=args.port):
+            await runtime.serve()
     except ImportError:
         print(
             "Error: uvicorn not installed. Install with: pip install uvicorn",
