@@ -29,8 +29,15 @@ from src.trial_mcp import (
     VALID_SEVERITIES,
     build_trial_server,
     cli_main,
+    trial_instructions,
     trial_tool_definitions,
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_assessor(monkeypatch):
+    """A developer's own opt-in must not change what these tests call the default."""
+    monkeypatch.delenv("UNITARES_CHECKIN_ASSESSOR", raising=False)
 
 
 def test_enum_parity_with_full_stack():
@@ -58,7 +65,9 @@ def test_tools_list_schema_budget_and_instructions():
     assert len(serialized) < 5000, f"trial tools/list schema too large: {len(serialized)} B"
     assert TRIAL_INSTRUCTIONS.startswith("UNITARES (trial mode):")
     assert "SQLite" in TRIAL_INSTRUCTIONS
-    assert "posture='observe'" in TRIAL_INSTRUCTIONS
+    assert "nothing is scored" in TRIAL_INSTRUCTIONS
+    assert "EISV" not in TRIAL_INSTRUCTIONS
+    assert "posture='observe'" in trial_instructions("eisv")
     assert "export-bundle" in TRIAL_INSTRUCTIONS
 
 
@@ -81,7 +90,7 @@ assert u1["success"] is True
 q = store.search_shared_memory({"query": "Subprocess"})
 assert q["count"] == 1
 st = store.sync_state(sess, {"complexity": 0.4, "confidence": 0.9})
-assert st["posture"] == "observe" and st["prediction_id"]
+assert st["assessor"] == "none" and st["prediction_id"]
 res = store.record_result(sess, {"outcome_type": "test_passed", "prediction_id": st["prediction_id"]})
 assert res["prediction_bound"] is True
 store.close()
@@ -129,7 +138,8 @@ async def test_mcp_server_std_trial_flag_and_env_stdio_roundtrip(tmp_path):
             ).content[0].text
             assert len(chk_txt.encode("utf-8")) < 320
             chk = json.loads(chk_txt)
-            assert chk["posture"] == "observe" and chk["action"] == "proceed"
+            assert chk["assessor"] == "none"
+            assert not {"risk_score", "advisory_verdict", "action", "posture"} & chk.keys()
 
             rec_txt = (
                 await s.call_tool(
@@ -356,7 +366,7 @@ async def test_concurrent_real_file_writes_serialize_without_busy(tmp_path):
 
 
 def test_ode_inputs_dt_clamp_core_reset_and_prediction_pairing():
-    store = TrialStore(":memory:")
+    store = TrialStore(":memory:", assessor="eisv")
     try:
         s1 = TrialSessionState()
         s2 = TrialSessionState()
@@ -724,7 +734,7 @@ def test_concurrent_first_writes_bind_single_implicit_identity(tmp_path):
         store.close()
 
 
-def test_sync_state_persists_context_and_v1_schema_migrates_to_v2(tmp_path):
+def test_sync_state_persists_context_and_v1_schema_migrates_to_current(tmp_path):
     db_path = tmp_path / "v1_upgrade.sqlite3"
     conn = sqlite3.connect(db_path)
     conn.executescript(
@@ -785,8 +795,8 @@ def test_sync_state_persists_context_and_v1_schema_migrates_to_v2(tmp_path):
 
     store = TrialStore(db_path)
     try:
-        assert SCHEMA_VERSION == 2
-        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert SCHEMA_VERSION == 3
+        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 3
         session = TrialSessionState()
         bad_rt = store.sync_state(session, {"response_text": 123})
         assert bad_rt["success"] is False
@@ -1003,3 +1013,142 @@ def test_unicode_search_update_response_mode_and_bundle_closure_guard(tmp_path, 
             reopened.close()
     finally:
         store.close()
+
+
+_ESTIMATE_KEYS = {
+    "posture", "action", "advisory_verdict", "risk_score", "eisv", "ode_control_feedback", "estimator",
+}
+
+
+def _state_row(store, checkpoint_id):
+    return store._conn.execute(
+        "SELECT * FROM trial_states WHERE checkpoint_id = ?", (checkpoint_id,)
+    ).fetchone()
+
+
+def test_default_check_in_is_a_record_with_no_estimate(monkeypatch):
+    store = TrialStore(":memory:")
+    try:
+        import src.trial_mcp as trial
+
+        def _fail(*args, **kwargs):
+            raise AssertionError("the default trial must not run the estimator")
+
+        monkeypatch.setattr(trial.gc, "step_state", _fail)
+        session = TrialSessionState()
+        res = store.sync_state(
+            session, {"response_text": "Parser fixed", "confidence": 0.8, "response_mode": "full"}
+        )
+        assert res["success"] is True and res["assessor"] == "none" and res["seq"] == 1
+        assert not _ESTIMATE_KEYS & res.keys()
+
+        row = _state_row(store, res["checkpoint_id"])
+        assert row["response_text"] == "Parser fixed"
+        for column in ("E", "I", "S", "V", "coherence", "phi", "risk_score", "advisory_verdict", "core_version"):
+            assert row[column] is None, column
+
+        # The record still pairs a forecast with what happened.
+        outcome = store.record_result(
+            session, {"outcome_type": "test_passed", "prediction_id": res["prediction_id"]}
+        )
+        assert outcome["prediction_bound"] is True
+        assert outcome["paired_checkpoint_id"] == res["checkpoint_id"]
+    finally:
+        store.close()
+
+
+def test_eisv_opt_in_passes_over_unassessed_check_ins(tmp_path, monkeypatch):
+    db_path = tmp_path / "mixed.sqlite3"
+    session = TrialSessionState()
+
+    monkeypatch.setenv("UNITARES_CHECKIN_ASSESSOR", " EISV ")
+    store = TrialStore(db_path)
+    first = store.sync_state(session, {"complexity": 0.8, "response_mode": "full"})
+    store.close()
+    assert "assessor" not in first
+    assert _ESTIMATE_KEYS <= first.keys()
+
+    monkeypatch.setenv("UNITARES_CHECKIN_ASSESSOR", "none")
+    store = TrialStore(db_path)
+    second = store.sync_state(session, {"complexity": 0.8})
+    store.close()
+    assert second["assessor"] == "none" and second["seq"] == 2
+
+    monkeypatch.setenv("UNITARES_CHECKIN_ASSESSOR", "eisv")
+    store = TrialStore(db_path)
+    try:
+        old_iso = (datetime.now(timezone.utc) - timedelta(hours=5)).isoformat()
+        store._conn.execute(
+            "UPDATE trial_states SET created_at = ? WHERE checkpoint_id = ?", (old_iso, first["checkpoint_id"])
+        )
+        third = store.sync_state(session, {"complexity": 0.5, "response_mode": "full"})
+        assert third["seq"] == 3
+
+        import governance_core as gc
+
+        expected = gc.step_state(
+            gc.State(**first["eisv"]), gc.DEFAULT_THETA, [0.0, 0.0, 0.05],
+            dt=1.0, params=gc.DEFAULT_PARAMS, complexity=0.5,
+        )
+        assert third["eisv"]["E"] == pytest.approx(expected.E, abs=1e-6)
+        assert third["eisv"]["V"] == pytest.approx(expected.V, abs=1e-6)
+    finally:
+        store.close()
+
+
+def test_v2_database_upgrades_in_place_and_keeps_scored_rows_and_links(tmp_path):
+    db_path = tmp_path / "v2.sqlite3"
+    session = TrialSessionState()
+    store = TrialStore(db_path, assessor="eisv")
+    scored = store.sync_state(session, {"complexity": 0.4, "confidence": 0.7, "response_text": "before"})
+    outcome = store.record_result(
+        session, {"outcome_type": "test_passed", "prediction_id": scored["prediction_id"]}
+    )
+    before = dict(_state_row(store, scored["checkpoint_id"]))
+    store.close()
+
+    # Put the table back the way v2 declared it.
+    conn = sqlite3.connect(db_path)
+    ddl = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'trial_states'").fetchone()[0]
+    v2 = ddl.replace('"trial_states"', "trial_states")
+    for column in ("E REAL", "I REAL", "S REAL", "V REAL", "coherence REAL", "phi REAL",
+                   "risk_score REAL", "advisory_verdict TEXT", "core_version TEXT"):
+        assert f" {column}," in v2
+        v2 = v2.replace(f" {column},", f" {column} NOT NULL,")
+    conn.executescript(
+        "PRAGMA foreign_keys=OFF; CREATE TABLE keep AS SELECT * FROM trial_states; DROP TABLE trial_states;"
+        + v2 + "; INSERT INTO trial_states SELECT * FROM keep; DROP TABLE keep; PRAGMA user_version = 2;"
+    )
+    conn.commit()
+    conn.close()
+
+    for _ in range(2):  # The second open finds nothing left to upgrade.
+        store = TrialStore(db_path, assessor="none")
+        try:
+            assert store._conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+            assert store._conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+            assert store._conn.execute("PRAGMA foreign_key_check").fetchall() == []
+            assert dict(_state_row(store, scored["checkpoint_id"])) == before
+            paired = store._conn.execute(
+                "SELECT paired_checkpoint_id FROM trial_outcomes WHERE outcome_id = ?", (outcome["outcome_id"],)
+            ).fetchone()[0]
+            assert paired == scored["checkpoint_id"]
+            assert store.sync_state(session, {})["assessor"] == "none"
+            with pytest.raises(sqlite3.IntegrityError):
+                store._conn.execute(
+                    "INSERT INTO trial_predictions VALUES ('p', 'no-such-checkpoint', ?, 0.5, 'now', NULL)",
+                    (scored["agent_uuid"],),
+                )
+        finally:
+            store.close()
+
+
+def test_unknown_assessor_value_refuses_to_start(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("UNITARES_CHECKIN_ASSESSOR", "off")
+    db_path = tmp_path / "never.sqlite3"
+    assert cli_main(["serve", "--db", str(db_path)]) == 2
+    assert "must be 'eisv' or 'none'" in capsys.readouterr().err
+    for value in ("off", "EISV"):
+        with pytest.raises(ValueError, match="must be 'eisv' or 'none'"):
+            TrialStore(db_path, assessor=value)
+    assert not db_path.exists()
