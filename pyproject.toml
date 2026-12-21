@@ -153,7 +153,7 @@ exclude = ["dashboard.tests*", "dashboard.node_modules*"]
 [tool.setuptools.package-data]
 src = ["*.json", "*.yaml"]
 config = ["eisv_instrument_eras.json"]
-"*" = ["*.sql", "*.html", "*.js", "*.css", "*.svg", "*.md", "*.json", "*.woff2", "*.png", "VERSION"]
+"*" = ["*.sql", "*.html", "*.js", "*.css", "*.svg", "*.md", "*.json", "*.woff2", "*.png"]
 
 [tool.pytest.ini_options]
 python_files = ["test_*.py", "*_test.py"]

@@ -110,12 +110,25 @@ async def test_probe_isolates_import_failure():
     The deep-health snapshot's whole purpose is operator visibility — we
     shouldn't lose it because of a bad-state probe."""
     import sys
-    with patch.dict(sys.modules, {"src.lease_plane": None}):
+    with patch.dict("os.environ", {"LEASE_PLANE_BEARER_TOKEN": "test-token"}, clear=False), \
+         patch.dict(sys.modules, {"src.lease_plane": None}):
         loop = asyncio.get_running_loop()
         result = await _probe()(loop)
 
     assert result["status"] == "error"
     assert "error" in result
+
+
+@pytest.mark.asyncio
+async def test_probe_does_not_need_the_client_when_leases_are_not_set_up():
+    """The `unitares` command installs no lease client. A part that was never
+    set up is "unavailable", not an error in this server."""
+    import sys
+    with patch.dict("os.environ", {"LEASE_PLANE_BEARER_TOKEN": ""}, clear=False), \
+         patch.dict(sys.modules, {"src.lease_plane": None}):
+        result = await _probe()(asyncio.get_running_loop())
+
+    assert result["status"] == "unavailable"
 
 
 @pytest.mark.asyncio

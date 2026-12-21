@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 import pytest
 
@@ -63,20 +64,60 @@ def test_joins_a_server_that_is_already_running_however_it_was_installed(tmp_pat
     assert local_install.running_port(tmp_path) == port
 
 
-def test_something_else_on_the_port_is_not_mistaken_for_unitares(tmp_path, monkeypatch, answering_server):
-    monkeypatch.setattr(local_install, "DEFAULT_PORT", answering_server({"status": "ok"}))
+@pytest.mark.parametrize("body", [{"status": "ok"}, {"status": "ok", "version": "1.0"}, ["ok"], "ok"])
+def test_something_else_on_the_port_is_not_mistaken_for_unitares(tmp_path, monkeypatch, answering_server, body):
+    monkeypatch.setattr(local_install, "DEFAULT_PORT", answering_server(body))
     assert local_install.running_port(tmp_path) is None
+
+
+def test_a_ready_server_is_recognised_by_what_http_health_really_returns(tmp_path, answering_server):
+    """The keys the check relies on must stay in the server's own reply."""
+    source = (REPO / "src" / "http_routes").rglob("*.py")
+    text = "\n".join(path.read_text(encoding="utf-8") for path in [*source, REPO / "src" / "http_api.py"])
+    for key in ("onboarding", "transports", "version"):
+        assert f'"{key}"' in text
+    port = answering_server({"status": "ok", "version": "5.0.0", "onboarding": {}, "transports": {}})
+    (tmp_path / "server.json").write_text(json.dumps({"port": port}))
+    assert local_install._ready(port) is True
+
+
+def test_a_relative_home_means_the_callers_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("UNITARES_LOCAL_HOME", "mine")
+    assert local_install.server_home() == tmp_path.resolve() / "mine"
+    monkeypatch.delenv("UNITARES_LOCAL_HOME")
+    monkeypatch.setenv("XDG_DATA_HOME", "data")
+    assert local_install.server_home() == tmp_path.resolve() / "data" / "unitares" / "server"
+
+
+def test_stop_never_signals_a_process_a_crashed_server_left_on_record(tmp_path, monkeypatch, capsys):
+    """After a crash the old pid may belong to anything."""
+    (tmp_path / "server.lock").write_text(str(os.getpid()))
+    (tmp_path / "server.json").write_text(json.dumps({"port": 1, "pid": os.getpid()}))
+    monkeypatch.setattr(local_install.os, "kill", lambda *a: pytest.fail("signalled a stranger"))
+    assert local_install._stop(tmp_path) == 1
+    assert "nothing to stop" in capsys.readouterr().out
+
+
+def test_the_lock_names_its_holder_only_while_it_is_held(tmp_path):
+    with local_install._only_server(tmp_path) as mine:
+        assert mine is True
+        assert local_install._server_pid(tmp_path) == os.getpid()
+        with local_install._only_server(tmp_path) as second:
+            assert second is False
+        assert local_install._server_pid(tmp_path) == os.getpid()
+    assert local_install._server_pid(tmp_path) is None
 
 
 def test_a_warming_up_server_is_found_but_not_ready(tmp_path, answering_server):
     port = answering_server({"status": "warming_up", "server_version": "5.0.0"}, status=503)
-    (tmp_path / "server.json").write_text(json.dumps({"port": port, "pid": 1}))
+    (tmp_path / "server.json").write_text(json.dumps({"port": port}))
     assert local_install.running_port(tmp_path) == port
     assert local_install._ready(port) is False
 
 
 def test_a_stale_record_is_ignored(tmp_path):
-    (tmp_path / "server.json").write_text(json.dumps({"port": 1, "pid": 1}))
+    (tmp_path / "server.json").write_text(json.dumps({"port": 1}))
     assert local_install.running_port(tmp_path) is None
 
 
@@ -130,6 +171,78 @@ def test_an_incomplete_install_says_what_is_missing(tmp_path):
         local_install.install_program(tmp_path / "home", tmp_path)
 
 
+def _command(home: Path, port: int) -> tuple[list[str], dict[str, str]]:
+    env = {
+        "PATH": os.environ["PATH"], "HOME": str(home),
+        "UNITARES_LOCAL_HOME": str(home / "s"), "UNITARES_LOCAL_PORT": str(port),
+    }
+    return [sys.executable, "-m", "src.local_install"], env
+
+
+def _initialize() -> str:
+    return json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"},
+    }}) + "\n"
+
+
+def test_a_refused_agent_is_told_and_leaves_no_process_behind(tmp_path):
+    class Refuses(BaseHTTPRequestHandler):
+        def _send(self, status: int, body: dict) -> None:
+            payload = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_GET(self):  # noqa: N802
+            self._send(200, {"status": "ok", "version": "5.0.0", "onboarding": {}, "transports": {}})
+
+        def do_POST(self):  # noqa: N802
+            self._send(401, {"error": "invalid_token"})
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Refuses)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        command, env = _command(tmp_path, server.server_port)
+        (tmp_path / "s").mkdir()
+        (tmp_path / "s" / "server.json").write_text(json.dumps({"port": server.server_port}))
+        agent = subprocess.Popen(
+            command, env=env, cwd=REPO, text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        agent.stdin.write(_initialize())
+        agent.stdin.flush()
+        answer = json.loads(agent.stdout.readline())
+        assert answer["id"] == 1 and "error" in answer
+        # The agent closes. A client that does not kill its servers must not
+        # collect one process per session.
+        agent.stdin.close()
+        agent.wait(timeout=10)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_failed_start_is_reported_quickly_to_every_waiting_agent(tmp_path):
+    pytest.importorskip("pixeltable_pgserver")
+    home = tmp_path / ("long" * 20)  # Too long for the database's socket.
+    home.mkdir()
+    command, env = _command(home, 1)
+    begin = time.monotonic()
+    agents = [
+        subprocess.Popen(command, env=env, cwd=REPO, text=True, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        for _ in range(2)
+    ]
+    for agent in agents:
+        _, errors = agent.communicate(timeout=60)
+        assert agent.returncode == 1 and "is too long" in errors
+    assert time.monotonic() - begin < 45
+
+
 # --- with the real private database -------------------------------------------
 
 
@@ -171,6 +284,15 @@ def test_database_is_created_once_updated_with_a_backup_and_never_replaced(priva
     assert local_install._psql(private_database, "SELECT answer FROM public.mine;") == "42"
     assert len(list(short_home.glob("before-update-*.dump"))) == 1
 
+    # A step that changed after it ran: later steps assume what really ran.
+    recorded = "SELECT count(*) FROM core.schema_migrations WHERE version >= 3 AND checksum IS NULL;"
+    assert local_install._psql(private_database, recorded) == "0"
+    with open(root / "migrations" / f"{newest + 1:03d}_example.sql", "a") as step:
+        step.write("-- edited later\n")
+    with pytest.raises(local_install.LocalInstallError, match=f"{newest + 1:03d}_example.sql"):
+        local_install.prepare_database(private_database, root, short_home)
+    assert len(list(short_home.glob("before-update-*.dump"))) == 1
+
 
 def test_an_unfamiliar_database_is_left_alone(private_database, short_home):
     local_install._psql(private_database, 'CREATE DATABASE "unitares";', database="postgres")
@@ -189,11 +311,7 @@ async def test_two_agents_share_one_server_from_nothing(short_home):
     with __import__("socket").socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    env = {
-        "PATH": os.environ["PATH"], "HOME": str(short_home),
-        "UNITARES_LOCAL_HOME": str(short_home / "s"), "UNITARES_LOCAL_PORT": str(port),
-    }
-    command = [sys.executable, "-m", "src.local_install"]
+    command, env = _command(short_home, port)
     params = StdioServerParameters(command=command[0], args=command[1:], env=env, cwd=str(REPO))
 
     async def call(session, name, arguments):
@@ -212,6 +330,15 @@ async def test_two_agents_share_one_server_from_nothing(short_home):
                 assert saved["success"] is True
                 found = await call(second, "search_shared_memory", {"query": "login test port"})
                 assert "shares a port" in json.dumps(found)
+        leaving = subprocess.Popen(
+            command, env=env, cwd=REPO, text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        leaving.stdin.write(_initialize())
+        leaving.stdin.flush()
+        assert "result" in json.loads(leaving.stdout.readline())
+        leaving.stdin.close()
+        assert leaving.wait(timeout=10) == 0
         status = subprocess.run([*command, "status"], env=env, cwd=REPO, text=True, capture_output=True)
         assert status.returncode == 0 and f":{port}/dashboard" in status.stdout
     finally:

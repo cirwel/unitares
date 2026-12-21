@@ -713,7 +713,7 @@ def main() -> int:
             continue
         for path in sorted(root.rglob("*.py")):
             rel_path = path.relative_to(REPO_ROOT)
-            if "tests" in rel_path.parts or path.name.startswith("test_"):
+            if {"tests", "node_modules"} & set(rel_path.parts) or path.name.startswith("test_"):
                 continue  # Synthetic fixtures are not shipped runtime defaults.
             rel = rel_path.as_posix()
             scanned += 1
