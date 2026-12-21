@@ -91,8 +91,8 @@ veto by removing the label.
   `UNITARES agent: <uuid>`. Outside `cirwel` repositories (external upstream
   issues, PRs, comments, and reviews), insert `Provenance: UNITARES
   (https://github.com/cirwel/unitares)` between `Model:` and `UNITARES agent:`,
-  matching the shared global contract and the README upstream-contributions
-  search query. GitHub keeps PR labels after merge, but labels are
+  matching the shared global contract and the search query under
+  [Contributions to other projects](../PRODUCT_DEFINITION.md#contributions-to-other-projects). GitHub keeps PR labels after merge, but labels are
   not part of the landed Git object. When the final `Model:` value is a compact
   identifier, the merge queue appends `[model:<identifier>]` before the final
   `(#N)` in the squash subject. This keeps the exact self-reported model visible

@@ -31,6 +31,7 @@ UNITARES is a server you run yourself. Your agents write to it and read from it,
 - **Claims and evidence.** Agents save what they found and the evidence for it. When a finding turns out wrong, it links forward to its correction, so later sessions find the right one.
 - **Edit leases.** Before editing a file, a cooperating agent can check whether another session has claimed it.
 - **Governed review.** Objections and open conditions stay attached to the work across restarts.
+- **Second opinions.** Before committing to a plan, an agent can ask a different model what is wrong with it. [More below](#ask-another-model).
 - **Outcome grounding.** Test, build, and task results are recorded against the work they belong to.
 - **Identity and lineage.** Each write is tied to the agent process that made it, and a successor can say whose work it continues.
 - **Reconstruction.** A new session can look up what earlier sessions found, what is still open, and how things turned out.
@@ -44,6 +45,16 @@ It speaks MCP, the standard way AI tools connect to outside services, and plain 
   <img src="docs/assets/dashboard-preview-light.png" alt="UNITARES dashboard showing active agents, check-ins, reviews, findings, and system health (synthetic example data)">
 </picture>
 
+## Ask another model
+
+A different model may catch what yours missed. With `consult`, whichever agent you are using can put a plan, a diff or an assumption in front of another model and get its critique back in the same session.
+
+- **Ask one, or two or three at once.** Codex can check Claude's design, or Claude can check Codex's. Each model answers separately and nothing blends the answers, so you see where they disagree.
+- **Private by default.** Questions go to a model you run yourself unless the agent explicitly allows an outside one.
+- **Uses what you already have.** A local model, or your existing Claude, Codex and Antigravity plans (calls count toward their limits).
+
+**[See a real answer, and how to turn it on →](docs/guides/CONSULT.md)** A local model works with any server install; asking Claude, Codex or Antigravity needs a source install and one extra service.
+
 ## Install
 
 **Try it.** One command, nothing else to run. With [uv](https://docs.astral.sh/uv/getting-started/installation/) installed (it fetches the right Python for you), add it to your agent:
@@ -52,7 +63,7 @@ It speaks MCP, the standard way AI tools connect to outside services, and plain 
 - Codex: `codex mcp add unitares-trial -- uvx --from git+https://github.com/cirwel/unitares unitares-trial`
 - Any other MCP client: use `uvx --from git+https://github.com/cirwel/unitares unitares-trial` as a local (stdio) server command.
 
-This runs the current development version and keeps its data in one file, `~/.local/share/unitares/trial.sqlite3` (`--db PATH` changes it). It covers findings, check-ins and outcomes; reviews, edit leases and the dashboard come with the install below. The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows what agents send and get back.
+This runs the current development version and keeps its data in one file, `~/.local/share/unitares/trial.sqlite3` (`--db PATH` changes it). It covers findings, check-ins and outcomes; asking another model, reviews, edit leases and the dashboard come with the install below. The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows what agents send and get back.
 
 **Install it.** The server, with Docker (needs Git, `curl`, and Docker Compose):
 
@@ -82,32 +93,17 @@ Agents can read the [lifecycle skill](skills/governance-lifecycle/SKILL.md) to l
 - **Advisory by default.** UNITARES records and recommends. Your agents keep their own models, tools, and loops.
 - **Early project.** It is under active development by an independent researcher. Expect rough edges, and please [open an issue](https://github.com/cirwel/unitares/issues) when something is unclear.
 
-## How it fits together
-
-UNITARES is self-hosted. Its single-operator federation kernel connects independent runtimes to one operator-controlled server over MCP or HTTP, where they share a durable record while keeping their own models, tools, and loops. They interoperate with each other over their own transports or A2A; UNITARES is the record behind them, not the transport between them.
-
-The record holds claims and evidence, review, outcomes, and reconstruction for later sessions, each bound to the process that recorded it.
-
-When an agent checks in at a milestone, an instrument called EISV summarizes its recent behavior and returns feedback and a policy recommendation, advisory by default with opt-in hold enforcement ([computation contract](docs/EISV_COMPUTATION.md#role-runtime-and-evidence)). The project calls this **Digital proprioception**: it gives an agent runtime [proprioception](docs/ontology/eisv-proprioception-contract.md), a reading of its own state. Storage is PostgreSQL and Redis.
-
 ## Learn more
 
 | Goal | Read |
 |---|---|
-| Understand the product | [Product definition](docs/PRODUCT_DEFINITION.md) · [Architecture](docs/UNIFIED_ARCHITECTURE.md) · [Scope and threat model](docs/SCOPE_AND_THREAT_MODEL.md) |
+| Understand the product | [Product definition](docs/PRODUCT_DEFINITION.md) · [How it fits together](docs/PRODUCT_DEFINITION.md#how-it-fits-together) · [Architecture](docs/UNIFIED_ARCHITECTURE.md) · [Scope and threat model](docs/SCOPE_AND_THREAT_MODEL.md) |
 | Run a deployment | [Operator manual](docs/manual/README.md) |
 | See it without installing | [Recorded example](https://cirwel.github.io/unitares/demo.html) |
+| See how check-ins are scored | [EISV](docs/EISV_COMPUTATION.md#role-runtime-and-evidence) · [What it does and does not measure](docs/ontology/eisv-proprioception-contract.md) |
 | Check the evidence | [Evidence and limits](docs/EVIDENCE_AND_LIMITS.md) · [Reviewer Guide](docs/REVIEWER_GUIDE.md) · [Paper](https://doi.org/10.5281/zenodo.19647159) · [Public dataset](https://huggingface.co/datasets/hikewa/unitares-eisv-trajectories) |
-| Contribute | [Contributing](.github/CONTRIBUTING.md) · [Development guide](AGENTS.md) |
+| Contribute | [Contributing](.github/CONTRIBUTING.md) · [Development guide](AGENTS.md) · [Contributions to other projects](docs/PRODUCT_DEFINITION.md#contributions-to-other-projects) |
 | Everything else | [Documentation index](docs/README.md) |
-
-## Upstream contributions
-
-Contributions to other projects:
-
-- A [Tenstorrent bug report](https://github.com/tenstorrent/tt-metal/issues/57988) that led to a tensor-slicing [fix with regression tests](https://github.com/tenstorrent/tt-metal/pull/64384), now merged.
-- A [merged Hermes plugin patch](https://github.com/soyelmismo/hermes-antigravity-subscription/pull/13) for reusing an Antigravity login on macOS.
-- Everything filed from the `cirwel` account and marked `Provenance: UNITARES`: [issues](https://github.com/search?q=is%3Apublic+author%3Acirwel+-user%3Acirwel+%22Provenance%3A+UNITARES%22+in%3Abody&type=issues) · [pull requests](https://github.com/search?q=is%3Apublic+author%3Acirwel+-user%3Acirwel+%22Provenance%3A+UNITARES%22+in%3Abody&type=pullrequests).
 
 ## Citation and license
 

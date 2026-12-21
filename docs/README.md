@@ -66,6 +66,7 @@ Operating guidance for individual subsystems lives next to the code as Skills, n
 User- and integrator-facing how-tos. Thin by design — most architecture lives in `UNIFIED_ARCHITECTURE.md` and the repo README.
 
 - [`AGENT_SESSION_WALKTHROUGH.md`](guides/AGENT_SESSION_WALKTHROUGH.md) — one task across two processes, every call with the server's captured response: search, start, check in, grade, exit cleanly, hand off
+- [`CONSULT.md`](guides/CONSULT.md) — ask another model for advice: a real answer, the calls, and how to connect a local model or Claude, Codex and Antigravity
 - [`CODEX_START.md`](guides/CODEX_START.md) — human-facing Codex quickstart for direct repository work
 - [`INDEPENDENT_OPERATOR_COHORT.md`](guides/INDEPENDENT_OPERATOR_COHORT.md) — participant-facing invitation and onboarding outline for the registered independent-operator usability study
 - [`START_HERE.md`](guides/START_HERE.md) — compatibility redirect to the current audience paths

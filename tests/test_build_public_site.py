@@ -16,16 +16,18 @@ def test_build_separates_product_landing_from_glossary(tmp_path):
     server_version = (PROJECT_ROOT / "PUBLISHED_VERSION").read_text(encoding="utf-8").strip()
     landing_text = " ".join(landing.split())
 
-    # The landing copies the README's tagline and definition verbatim; cirwel.org
-    # pins the same strings against the README (its claims register), so one
+    # The landing copies the README's tagline and the product page's definition
+    # verbatim; cirwel.org pins the same strings (its claims register), so one
     # sentence stays one sentence across every surface.
     assert "Accountability infrastructure for long-running AI agents" in landing_text
-    readme_text = " ".join((PROJECT_ROOT / "README.md").read_text(encoding="utf-8").split())
+    product_text = " ".join(
+        (PROJECT_ROOT / "docs" / "PRODUCT_DEFINITION.md").read_text(encoding="utf-8").split()
+    )
     definition = (
         "Its single-operator federation kernel connects independent runtimes to one "
         "operator-controlled server over MCP or HTTP"
     )
-    assert definition in readme_text
+    assert definition in product_text
     assert definition in landing_text
     # The landing states what runs and links the ledger; the scope wording
     # lives in the ledger, where a reviewer reads it beside the data.
