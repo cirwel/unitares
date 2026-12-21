@@ -346,12 +346,49 @@ def test_the_server_is_tied_to_its_own_database_and_keeps_the_persons_settings(m
     monkeypatch.setenv("DB_POSTGRES_URL", "postgresql://elsewhere/governance")
     monkeypatch.setenv("REDIS_ENABLED", "1")
     monkeypatch.setenv("UNITARES_CHECKIN_ASSESSOR", "eisv")
-    env = local_install.server_environment("postgresql:///unitares?host=/tmp/x")
+    from_file = {"UNITARES_CHECKIN_ASSESSOR": "none"}
+    env = local_install.server_environment("postgresql:///unitares?host=/tmp/x", from_file)
     assert env["DB_POSTGRES_URL"] == "postgresql:///unitares?host=/tmp/x"
     assert env["REDIS_ENABLED"] == "0"
     assert env["UNITARES_CHECKIN_ASSESSOR"] == "eisv"
     monkeypatch.delenv("UNITARES_CHECKIN_ASSESSOR")
-    assert local_install.server_environment("x")["UNITARES_CHECKIN_ASSESSOR"] == "none"
+    assert local_install.server_environment("x", from_file)["UNITARES_CHECKIN_ASSESSOR"] == "none"
+
+
+def test_the_settings_file_explains_itself_and_starts_with_the_defaults(tmp_path):
+    chosen = local_install.read_settings(tmp_path)
+    assert chosen == {
+        "UNITARES_FILE_LEASES_ENABLED": "1", "UNITARES_HOST_ADAPTER_ENABLED": "1", "UNITARES_CHECKIN_ASSESSOR": "none",
+    }
+    text = local_install.settings_file(tmp_path).read_text(encoding="utf-8")
+    assert "unitares stop" in text
+    # Everything in it is a comment or one of the switches, each explained just above.
+    lines = text.splitlines()
+    switches = [number for number, line in enumerate(lines) if line and not line.startswith("#")]
+    assert [lines[number].split(" = ")[0] for number in switches] == list(local_install._SWITCHES)
+    assert all(lines[number - 1].startswith("# ") for number in switches)
+    assert local_install.read_settings(tmp_path) == chosen  # What it wrote, it can read.
+
+
+def test_a_changed_setting_counts_and_the_file_stays_the_persons(tmp_path):
+    path = local_install.settings_file(tmp_path)
+    path.write_text("# mine\ncheck_in_scores = true\nfile_claims = false\n", encoding="utf-8")
+    chosen = local_install.read_settings(tmp_path)
+    assert (chosen["UNITARES_CHECKIN_ASSESSOR"], chosen["UNITARES_FILE_LEASES_ENABLED"]) == ("eisv", "0")
+    assert chosen["UNITARES_HOST_ADAPTER_ENABLED"] == "1"  # Not in the file: as shipped.
+    assert path.read_text(encoding="utf-8") == "# mine\ncheck_in_scores = true\nfile_claims = false\n"
+
+
+@pytest.mark.parametrize(("text", "says"), [
+    ("file_claim = false", "no setting 'file_claim'; the settings are file_claims, other_models"),
+    ("file_claims = 0", "file_claims must be true or false"),
+    ("file_claims = off", "cannot read"),
+])
+def test_a_mistake_in_the_settings_is_named_instead_of_ignored(tmp_path, text, says):
+    local_install.settings_file(tmp_path).write_text(text, encoding="utf-8")
+    with pytest.raises(local_install.LocalInstallError, match=says) as caught:
+        local_install.read_settings(tmp_path)
+    assert "settings.toml" in str(caught.value)
 
 
 def test_only_the_embedded_database_is_excused_from_the_full_extension_set(monkeypatch):
