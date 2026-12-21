@@ -7,7 +7,9 @@
 
 ### Accountability infrastructure for long-running AI agents.
 
-**A shared record, advisory edit leases, and lasting review notes for your AI coding agents, so each session can see what the others found and are working on.**
+One shared record for your AI coding agents: what each one found, what is still open, and which files are taken.
+
+**[Try it in one command](#try-it)** · **[See a recorded example](https://cirwel.github.io/unitares/demo.html)** · **[Install the server](#install)**
 
 [![Tests](https://github.com/cirwel/unitares/actions/workflows/tests.yml/badge.svg)](https://github.com/cirwel/unitares/actions/workflows/tests.yml)
 [![Python](https://img.shields.io/badge/python-3.14+-5C544A?style=flat-square&labelColor=1A1612)](https://www.python.org/downloads/)
@@ -28,22 +30,42 @@ AI coding agents such as Claude Code, Codex, Gemini CLI, and Hermes each keep th
 
 UNITARES is a server you run yourself. Your agents write to it and read from it, whichever tool or model they use.
 
-- **Claims and evidence.** Agents save what they found and the evidence for it. When a finding turns out wrong, it links forward to its correction, so later sessions find the right one.
-- **Edit leases.** Before editing a file, a cooperating agent can check whether another session has claimed it.
-- **Governed review.** Objections and open conditions stay attached to the work across restarts.
-- **Second opinions.** Before committing to a plan, an agent can ask a different model what is wrong with it. [More below](#ask-another-model).
-- **Outcome grounding.** Test, build, and task results are recorded against the work they belong to.
-- **Identity and lineage.** Each write is tied to the agent process that made it, and a successor can say whose work it continues.
-- **Reconstruction.** A new session can look up what earlier sessions found, what is still open, and how things turned out.
+- **Shared findings.** Agents save what they found and the evidence for it. When a finding turns out wrong, it links forward to its correction, so later sessions find the right one.
+- **File claims.** Before editing a file, a cooperating agent can check whether another session has claimed it.
+- **Reviews that last.** Objections and open conditions stay attached to the work across restarts.
+- **Second opinions.** Before committing to a plan, an agent can [ask a different model](#ask-another-model) what is wrong with it.
+- **Results on record.** Test, build and task results are stored with the work they belong to, under the agent process that reported them.
 
-It speaks MCP, the standard way AI tools connect to outside services, and plain HTTP.
-
-**[See it in a recorded example →](https://cirwel.github.io/unitares/demo.html)** (no install needed)
+A new session can look up what earlier ones found, what is still open, and how things turned out. UNITARES speaks MCP, the standard way AI tools connect to outside services, and plain HTTP.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dashboard-preview-dark.png">
-  <img src="docs/assets/dashboard-preview-light.png" alt="UNITARES dashboard showing active agents, check-ins, reviews, findings, and system health (synthetic example data)">
+  <img src="docs/assets/dashboard-preview-light.png" alt="The UNITARES dashboard listing findings from several agents, each marked open or resolved, with who found it and when (made-up example data)">
 </picture>
+
+## Try it
+
+One command, nothing else to run. You need [uv](https://docs.astral.sh/uv/getting-started/installation/), which fetches the right Python for you.
+
+Claude Code:
+
+```bash
+claude mcp add unitares-trial -- uvx --from git+https://github.com/cirwel/unitares unitares-trial
+```
+
+Codex:
+
+```bash
+codex mcp add unitares-trial -- uvx --from git+https://github.com/cirwel/unitares unitares-trial
+```
+
+Any other MCP client, as a local (stdio) server command:
+
+```bash
+uvx --from git+https://github.com/cirwel/unitares unitares-trial
+```
+
+The trial runs the current development version. It covers findings, check-ins and results, and keeps them in one file on your machine, `~/.local/share/unitares/trial.sqlite3`. Reviews, file claims, asking another model and the dashboard come with the [server](#install). The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows what agents send and get back.
 
 ## Ask another model
 
@@ -57,23 +79,16 @@ A different model may catch what yours missed. With `consult`, whichever agent y
 
 ## Install
 
-**Try it.** One command, nothing else to run. With [uv](https://docs.astral.sh/uv/getting-started/installation/) installed (it fetches the right Python for you), add it to your agent:
-
-- Claude Code: `claude mcp add unitares-trial -- uvx --from git+https://github.com/cirwel/unitares unitares-trial`
-- Codex: `codex mcp add unitares-trial -- uvx --from git+https://github.com/cirwel/unitares unitares-trial`
-- Any other MCP client: use `uvx --from git+https://github.com/cirwel/unitares unitares-trial` as a local (stdio) server command.
-
-This runs the current development version and keeps its data in one file, `~/.local/share/unitares/trial.sqlite3` (`--db PATH` changes it). It covers findings, check-ins and outcomes; asking another model, reviews, edit leases and the dashboard come with the install below. The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows what agents send and get back.
-
-**Install it.** The server, with Docker (needs Git, `curl`, and Docker Compose):
+The full server runs in Docker. You need Git, `curl` and Docker Compose.
 
 ```bash
-v=$(curl -fsSL https://raw.githubusercontent.com/cirwel/unitares/master/PUBLISHED_VERSION) && git clone --branch "v$v" --depth 1 https://github.com/cirwel/unitares.git && cd unitares && docker compose up -d --wait
+v=$(curl -fsSL https://raw.githubusercontent.com/cirwel/unitares/master/PUBLISHED_VERSION) &&
+git clone --branch "v$v" --depth 1 https://github.com/cirwel/unitares.git &&
+cd unitares &&
+docker compose up -d --wait
 ```
 
-Then point your agent at `http://localhost:8767/mcp/` and open the dashboard at `http://localhost:8767/dashboard`. Homebrew, custom ports, updates, and the parts you can switch on or off are in the [install guide](docs/manual/02-install.md).
-
-To switch to another checkout later, run `docker compose down` without `-v` so your data stays, or use the [managed launcher](docs/manual/02-install.md#managed-checkout-alternative), `scripts/install/launch.sh`.
+Then point your agent at `http://localhost:8767/mcp/` and open the dashboard at `http://localhost:8767/dashboard`. The [install guide](docs/manual/02-install.md) covers Homebrew, custom ports, updates, and the parts you can switch on or off.
 
 ## Connect your agent
 
@@ -88,7 +103,7 @@ Agents can read the [lifecycle skill](skills/governance-lifecycle/SKILL.md) to l
 
 ## Good to know
 
-- **You own it.** UNITARES runs on your machine or server and keeps an operator-owned record. The operator is whoever administers a deployment, one person or a team holding its operator credentials, so "single-operator" means one administrative root, not one user.
+- **You own it.** UNITARES runs on your own machine or server, and you keep the record.
 - **It complements your tools.** It works alongside Git, issue trackers, handoff notes, evals, and guardrails.
 - **Advisory by default.** UNITARES records and recommends. Your agents keep their own models, tools, and loops.
 - **Early project.** It is under active development by an independent researcher. Expect rough edges, and please [open an issue](https://github.com/cirwel/unitares/issues) when something is unclear.

@@ -14,15 +14,30 @@ NORMALIZED_EVIDENCE = " ".join(EVIDENCE.split())
 
 def test_readme_leads_with_the_product_and_earned_capabilities() -> None:
     assert "Accountability infrastructure for long-running AI agents" in README
+    does = README.split("## What UNITARES does\n", 1)[1].split("\n## ", 1)[0]
     for capability in (
-        "Identity and lineage",
-        "Claims and evidence",
-        "Governed review",
-        "Outcome grounding",
+        "Shared findings",
+        "File claims",
+        "Reviews that last",
         "Second opinions",
-        "Reconstruction",
+        "Results on record",
     ):
-        assert capability in README
+        assert f"**{capability}.**" in does
+    # The names say what an agent can do; the product page keeps the terms.
+    for term in ("claims and evidence", "outcomes", "reconstruction"):
+        assert term in PRODUCT_DEFINITION
+
+
+def test_readme_commands_are_copyable_and_come_before_the_server_install() -> None:
+    try_it = README.split("## Try it\n", 1)[1].split("\n## ", 1)[0]
+    blocks = [part.split("```", 1)[0].strip() for part in try_it.split("```bash\n")[1:]]
+    trial = "uvx --from git+https://github.com/cirwel/unitares unitares-trial"
+    assert blocks == [
+        f"claude mcp add unitares-trial -- {trial}",
+        f"codex mcp add unitares-trial -- {trial}",
+        trial,
+    ]
+    assert README.index("## Try it\n") < README.index("## Install\n")
 
 
 def test_definition_and_instrument_live_on_the_product_page() -> None:
