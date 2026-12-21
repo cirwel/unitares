@@ -131,7 +131,10 @@ holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
    through the merge queue. Merging `publish/vX.Y.Z` updates `PUBLISHED_VERSION`
    on `master`, which automatically triggers `publish-mcp-registry.yml` to
    publish `io.github.cirwel/unitares` to the MCP Registry
-   (`registry.modelcontextprotocol.io`). Finish with `git closeout --strict`.
+   (`registry.modelcontextprotocol.io`), and `publish-server-pypi.yml` to build
+   the tag and publish it to PyPI as `unitares`, which is what `uvx unitares`
+   runs. Check that `uvx --refresh unitares status` runs the new version. Finish
+   with `git closeout --strict`.
 
 ## Why the guards exist
 

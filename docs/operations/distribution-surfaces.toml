@@ -167,6 +167,17 @@ covered_by = [".github/workflows/publish-sdk.yml", ".github/workflows/sdk-releas
 probe = { type = "covered" }
 
 [[surface]]
+id = "pypi-unitares"
+kind = "package"
+title = "PyPI unitares (the server and its command)"
+where = "https://pypi.org/project/unitares/"
+source = "PUBLISHED_VERSION, built from that release's tag"
+paths = ["PUBLISHED_VERSION"]
+refresh = "Merge the promoted release's pin PR; publish-server-pypi.yml uploads."
+covered_by = [".github/workflows/publish-server-pypi.yml"]
+probe = { type = "covered" }
+
+[[surface]]
 id = "mcp-registry"
 kind = "hosted-listing"
 title = "Official MCP Registry entry io.github.cirwel/unitares"
@@ -293,6 +304,6 @@ checked = "2026-10-06"
 note = "no listing found by URL probe or site search"
 
 [[not_listed]]
-where = "PyPI server package / npm"
+where = "npm"
 checked = "2026-10-06"
-note = "`unitares` and `governance-mcp` are 404 on PyPI; nothing on npm. Only unitares-sdk ships."
+note = "Nothing of ours is on npm."
