@@ -54,7 +54,7 @@ only surface and not the agent runtime itself.
 ## Chapters
 
 1. **[Overview & concepts](01-overview.md)** — what it is, where it fits, the record's vocabulary (identity, findings, review, outcomes), the policy action, and the EISV instrument.
-2. **[Installation](02-install.md)** — Apple Silicon Homebrew preview, Docker quickstart (default, full, and core profiles), and the bare-metal (Postgres + AGE + pgvector) playbook.
+2. **[Installation](02-install.md)** — Apple Silicon Homebrew preview, Docker quickstart and the parts you can switch on or off, and the bare-metal (Postgres + AGE + pgvector) playbook.
 3. **[Running the server](03-running-the-server.md)** — entry point, ports, transports, the dashboard, environment configuration, and exposing beyond loopback.
 4. **[Integrating agents](04-integrating-agents.md)** — the check-in loop, identity rules, primary tools, policy-action handling, and links to the complete client references.
 5. **[Reading the record](05-reading-the-signals.md)** — findings and shared memory, outcomes and their trust boundary, the policy action and recovery, then the EISV instrument and how *not* to trust its numbers blindly.
