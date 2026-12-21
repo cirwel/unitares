@@ -622,36 +622,61 @@ Two related flags are on by default and need nothing: `UNITARES_PHI_TELEMETRY_ON
 a setup step; the registry's Theme 6 says what each does. The generated
 [flag catalog](../FLAGS.md) lists every variable the server reads.
 
-### A smaller stack: the core profile
+<a id="a-smaller-stack-the-core-profile"></a>
 
-`docker-compose.core.yml` starts only the server and PostgreSQL, and runs
-check-ins with no assessor: Redis, the lease plane and the EISV estimator do
-not run. It is opt-in, for trying the server out or for a machine that cannot
-spare the extra services; the default stack stays `docker-compose.yml` alone,
-and the EISV assessor stays on there.
+### Running with fewer parts
+
+Short on resources, or only trying the server out? You can run it without
+Redis, leases and EISV. It is the same server and the same database, with those
+parts switched off:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.core.yml up -d --wait
 ```
 
-To keep later commands on the core profile, including `./scripts/unitares
-update`, add this line to `.env` instead of passing `-f`:
+On a `master` checkout, add `--build`. Without it Compose uses the last
+published image, which can predate the settings in this file. Releases up to and
+including v5.0.0 switch off Redis and leases only: EISV stays on there, and
+review requests are refused.
+
+You give up three things:
+
+- **Leases and agent messages.** Agents cannot claim a file or message each
+  other through the server.
+- **EISV.** A check-in is recorded and returns a receipt, with no score, verdict
+  or recommendation.
+- **Some continuity.** An agent that passes its `client_session_id` keeps its
+  identity across a restart. One that does not starts over.
+
+Identity, findings and search, reviews, outcomes and the complete export work.
+
+To keep later commands on this setup, including `./scripts/unitares update`,
+add this line to `.env` instead of passing `-f`:
 
 ```bash
 COMPOSE_FILE=docker-compose.yml:docker-compose.core.yml
 ```
 
-The profile sets `UNITARES_CHECKIN_ASSESSOR=none` ([flag catalog](../FLAGS.md)).
-A check-in then records its checkpoint (identity, sequence and a bounded,
-credential-scrubbed report excerpt) and returns a receipt with no verdict,
-risk, margin, E/I/S/V or policy action, because none is computed. The server
-refuses to start with `none` under `UNITARES_POLICY_ACTUATION=enforce`. The
-profile also writes dialectic sessions directly to PostgreSQL, because the
-lease plane that verifies identity for the BEAM writer is not running.
+If your `.env` already has that line, updating past v5.0.0 switches EISV off:
+check-ins stop returning scores, and the EISV history you have stays in the
+database but stops growing.
 
-What works and what does not:
+To switch everything back on, remove the `COMPOSE_FILE` line and run
+`docker compose up -d --wait`; the database is the same. Do that for a
+deployment that runs for long, serves several clients or uses leases. Check-ins
+recorded with EISV off keep their checkpoints and are not assessed later.
 
-| | Core profile |
+#### Reference
+
+Other documents call this setup the core profile, after the file name. It sets
+`UNITARES_CHECKIN_ASSESSOR=none` ([flag catalog](../FLAGS.md)). A check-in then
+records its checkpoint (identity, sequence and a bounded, credential-scrubbed
+report excerpt) and computes no verdict, risk, margin, E/I/S/V or policy action.
+The server refuses to start with `none` under `UNITARES_POLICY_ACTUATION=enforce`.
+Dialectic sessions are written directly to PostgreSQL, because the lease plane
+that verifies identity for the BEAM writer is not running.
+
+| | With fewer parts |
 |---|---|
 | Onboard, identity resumption by a keyed `client_session_id` (stored in PostgreSQL, survives a restart), lineage declaration | Work |
 | Check-ins (`sync_state`) | Record a checkpoint; the receipt carries no assessment |
@@ -663,33 +688,25 @@ What works and what does not:
 | Non-keyed session keys (`X-Session-ID`, `Mcp-Session-Id`, fingerprint pins), OAuth state, provider cooldowns | Kept in process memory, lost on restart |
 | Onboard pins (the continuity a client gets when it does not pass its `client_session_id`) | Not available: the pin has no fallback without Redis, so pass `client_session_id` |
 | Surface leases, agent messages and coordination (the lease plane) | Not available |
+| Background tasks that read EISV state (automatic calibration, class promotion, lineage scoring, stuck-agent recovery) | Do not start |
 
-The Minimal Core Matrix workflow measures this table: it runs the profile on
-every change to `docker-compose.core.yml` or its probe, and its `core_record`
-column checks the check-in receipt, the `core.checkpoints` and
-`core.agent_state` counts, `record_result`, the complete export and the
-running services. These rows are measured by that workflow on the change that
-turned the assessor off; its earlier runs, before that change and before the
-dialectic writer setting above, do not describe this file.
+The Minimal Core Matrix workflow runs this setup on every change to
+`docker-compose.core.yml` or its probe. It checks the check-in receipt and
+stored rows, `record_result`, dialectic, a restart, the complete export and the
+running services.
 
 Residents, orchestrated review, governed spawn, the GitHub outcome observer,
 the Discord bridge, dashboard extensions and route packs are off in the
-default stack too, and the profile turns none of them on. On the client side,
-an agent using the governance plugin against this profile sets
+default stack too, and this setup turns none of them on. On the client side,
+an agent using the governance plugin against it sets
 `UNITARES_FILE_LEASES_ENABLED=0` in the plugin's environment, since there is
 no lease plane, and needs none of the dev-fleet hooks; the plugin needs no
 code change.
 
-Not yet available: a Homebrew core profile (the formula depends on Redis and
-the lease plane, and its service script starts all four services), a profile
+Not yet available: the same choice under Homebrew (the formula depends on Redis
+and the lease plane, and its service script starts all four services), a setup
 without the AGE extension (the stock database init and the server's required
 extensions both expect it), and prediction ids that survive a restart.
-
-Use the default stack for a deployment that runs for long, serves several
-clients, uses coordination, or wants the EISV assessor. To move to it, remove
-the `COMPOSE_FILE` line and run `docker compose up -d --wait`; the database is
-the same. Check-ins recorded on the core profile keep their checkpoints and
-are not assessed later.
 
 ---
 
