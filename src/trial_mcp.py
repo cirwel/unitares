@@ -4,6 +4,9 @@ Provides a minimal 6-tool local experience over MCP stdio using only base
 package dependencies (`mcp`, `governance_core`, `src.knowledge_graph` tag/status
 helpers, `src.portable_bundle`) and Python's stdlib ``sqlite3``. Intentionally
 isolated from `src.db`, `src.cache`, `asyncpg`, `redis`, and `src.mcp_handlers`.
+
+A check-in is a record by default: the trial scores nothing. Setting
+``UNITARES_CHECKIN_ASSESSOR=eisv`` adds the advisory EISV estimate to each one.
 """
 
 from __future__ import annotations
@@ -30,6 +33,13 @@ from mcp.server.stdio import stdio_server
 from mcp.types import Resource, TextContent, Tool
 
 import governance_core as gc
+from src.checkin_assessor import (
+    ASSESSOR_EISV,
+    ASSESSOR_NONE,
+    CHECKIN_ASSESSOR_ENV,
+    CheckinAssessorConfigError,
+    checkin_assessor,
+)
 from src.knowledge_graph import (
     CLOSURE_CLASS_ADMITTING_STATUSES,
     VALID_DISCOVERY_STATUSES,
@@ -40,7 +50,7 @@ from src.portable_bundle import canonical_json, create_bundle, validate_bundle
 from src.versioning import load_version_from_file
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 PREDICTION_TTL_SECONDS = 3600.0
 MAX_SUMMARY_LEN = 1000
 MAX_DETAILS_LEN = 98304
@@ -62,16 +72,44 @@ _CORE_BUNDLE_KEYS = frozenset({
     "superseded_by",
 })
 
-TRIAL_INSTRUCTIONS = (
+_INSTRUCTIONS_HEAD = (
     "UNITARES (trial mode): local single-machine SQLite record with 6 core tools. "
     "Search prior findings (`search_shared_memory`), record discoveries or supersede stale ones "
     "(`store_finding`), resolve or annotate findings (`update_finding`), bind sessions (`start_session`), "
-    "and pair advisory EISV check-ins (`sync_state`) with real outcomes (`record_result`). "
+    "record a check-in at a milestone (`sync_state`), and record what happened (`record_result`). "
     "Responses return bare results by default (pass response_mode='full' for detail). "
-    "Trial check-ins step governance_core locally (posture='observe', advisory only — never pause/block), "
-    "and multi-host edit leases or multi-model consult/request_review require the full stack. "
+)
+_INSTRUCTIONS_TAIL = (
+    "Multi-host edit leases and multi-model consult/request_review require the full stack. "
     "Export findings anytime via `unitares-trial export-bundle <dir>`."
 )
+TRIAL_INSTRUCTIONS = (
+    _INSTRUCTIONS_HEAD
+    + "A check-in is a record: nothing is scored, paused or blocked. "
+    + _INSTRUCTIONS_TAIL
+)
+TRIAL_INSTRUCTIONS_EISV = (
+    _INSTRUCTIONS_HEAD
+    + "Each check-in also returns an advisory EISV estimate (posture='observe': it never pauses or blocks). "
+    + _INSTRUCTIONS_TAIL
+)
+
+
+def trial_assessor() -> str:
+    """The trial's check-in assessor: ``none`` unless the operator names one.
+
+    Same variable and values as the server (``src.checkin_assessor``), other
+    default: the server falls back to ``eisv``, the trial to ``none``. An
+    unknown value raises CheckinAssessorConfigError in both.
+    """
+    if not os.getenv(CHECKIN_ASSESSOR_ENV, "").strip():
+        return ASSESSOR_NONE
+    return checkin_assessor()
+
+
+def trial_instructions(assessor: str) -> str:
+    return TRIAL_INSTRUCTIONS_EISV if assessor == ASSESSOR_EISV else TRIAL_INSTRUCTIONS
+
 
 VALID_DISCOVERY_TYPES = frozenset({
     "architectural_decision",
@@ -176,6 +214,20 @@ def _mode_is_full(arguments: dict[str, Any]) -> bool:
 
 
 @dataclass(frozen=True)
+class _TrialEstimate:
+    """One check-in's advisory EISV estimate, as stored and returned."""
+
+    E: float
+    I: float  # noqa: E741
+    S: float
+    V: float
+    phi: float
+    control_feedback: float
+    risk_score: float
+    advisory_verdict: str
+
+
+@dataclass(frozen=True)
 class _TrialToolSpec:
     name: str
     description: str
@@ -229,6 +281,33 @@ class TrialSessionState:
             self.was_implicit = implicit
 
 
+# The estimate columns are null on a check-in recorded without an assessor.
+_TRIAL_STATES_DDL = """
+    CREATE TABLE IF NOT EXISTS {table} (
+        checkpoint_id TEXT PRIMARY KEY,
+        agent_uuid TEXT NOT NULL REFERENCES trial_identities(agent_uuid),
+        seq INTEGER NOT NULL,
+        E REAL,
+        I REAL,
+        S REAL,
+        V REAL,
+        coherence REAL,
+        phi REAL,
+        risk_score REAL,
+        advisory_verdict TEXT,
+        complexity REAL NOT NULL,
+        task_type TEXT NOT NULL DEFAULT 'mixed',
+        response_text TEXT,
+        core_version TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE (agent_uuid, seq)
+    )
+    """
+_TRIAL_STATES_COLUMNS = (
+    "checkpoint_id, agent_uuid, seq, E, I, S, V, coherence, phi, risk_score, "
+    "advisory_verdict, complexity, task_type, response_text, core_version, created_at"
+)
+
 _CORE_SCHEMA_STATEMENTS = (
     """
     CREATE TABLE IF NOT EXISTS trial_identities (
@@ -280,27 +359,7 @@ _CORE_SCHEMA_STATEMENTS = (
         PRIMARY KEY (target_id, replacement_id)
     )
     """,
-    """
-    CREATE TABLE IF NOT EXISTS trial_states (
-        checkpoint_id TEXT PRIMARY KEY,
-        agent_uuid TEXT NOT NULL REFERENCES trial_identities(agent_uuid),
-        seq INTEGER NOT NULL,
-        E REAL NOT NULL,
-        I REAL NOT NULL,
-        S REAL NOT NULL,
-        V REAL NOT NULL,
-        coherence REAL NOT NULL,
-        phi REAL NOT NULL,
-        risk_score REAL NOT NULL,
-        advisory_verdict TEXT NOT NULL,
-        complexity REAL NOT NULL,
-        task_type TEXT NOT NULL DEFAULT 'mixed',
-        response_text TEXT,
-        core_version TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        UNIQUE (agent_uuid, seq)
-    )
-    """,
+    _TRIAL_STATES_DDL.format(table="trial_states"),
     """
     CREATE TABLE IF NOT EXISTS trial_predictions (
         prediction_id TEXT PRIMARY KEY,
@@ -362,7 +421,8 @@ _FTS_SCHEMA_STATEMENTS = (
 class TrialStore:
     """Thread-safe, lock-serialized single-file (or :memory:) SQLite store."""
 
-    def __init__(self, db_path: str | Path | None = None) -> None:
+    def __init__(self, db_path: str | Path | None = None, *, assessor: str | None = None) -> None:
+        self.assessor = trial_assessor() if assessor is None else assessor
         raw = default_db_path() if db_path is None else db_path
         self.is_memory = str(raw) == ":memory:"
         self.db_path = Path(":memory:") if self.is_memory else Path(raw).expanduser()
@@ -416,7 +476,9 @@ class TrialStore:
                     os.umask(old_umask)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout=5000")
-            conn.execute("PRAGMA foreign_keys=ON")
+            # Off for the upgrade below: rebuilding trial_states drops a table
+            # others reference, and this pragma is ignored inside a transaction.
+            conn.execute("PRAGMA foreign_keys=OFF")
 
             user_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
             if user_ver > SCHEMA_VERSION:
@@ -445,6 +507,7 @@ class TrialStore:
                     conn.execute("ALTER TABLE trial_states ADD COLUMN task_type TEXT NOT NULL DEFAULT 'mixed'")
                 if "response_text" not in state_cols:
                     conn.execute("ALTER TABLE trial_states ADD COLUMN response_text TEXT")
+                self._allow_unassessed_states(conn)
                 fts_existed = (
                     conn.execute(
                         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trial_discoveries_fts'"
@@ -467,9 +530,32 @@ class TrialStore:
                     conn.execute("ROLLBACK")
                 conn.close()
                 raise
+            conn.execute("PRAGMA foreign_keys=ON")
 
             self._chmod_sidecars()
             return conn
+
+    @staticmethod
+    def _allow_unassessed_states(conn: sqlite3.Connection) -> None:
+        """Drop NOT NULL from the estimate columns of a pre-v3 trial_states.
+
+        SQLite cannot alter a column constraint, so the table is copied and
+        swapped. Runs inside the caller's transaction with foreign keys off.
+        """
+        not_null = {
+            str(r["name"]) for r in conn.execute("PRAGMA table_info(trial_states)").fetchall() if r["notnull"]
+        }
+        if "E" not in not_null:
+            return
+        conn.execute(_TRIAL_STATES_DDL.format(table="trial_states_v3"))
+        conn.execute(
+            f"INSERT INTO trial_states_v3 ({_TRIAL_STATES_COLUMNS}) "
+            f"SELECT {_TRIAL_STATES_COLUMNS} FROM trial_states"
+        )
+        conn.execute("DROP TABLE trial_states")
+        conn.execute("ALTER TABLE trial_states_v3 RENAME TO trial_states")
+        if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise RuntimeError("trial database upgrade would break a reference between records; nothing was changed")
 
     def close(self) -> None:
         with self._lock:
@@ -1195,80 +1281,37 @@ class TrialStore:
                     self._conn.execute("ROLLBACK")
                     return {"success": False, "error": err or "Session resolution failed"}
 
-                prev_row = self._conn.execute(
-                    """
-                    SELECT seq, E, I, S, V, core_version, created_at
-                    FROM trial_states
-                    WHERE agent_uuid = ?
-                    ORDER BY seq DESC
-                    LIMIT 1
-                    """,
-                    (agent_uuid,),
-                ).fetchone()
-
-                if prev_row is not None and str(prev_row["core_version"]) == gc.__version__:
-                    prev_state = gc.State(
-                        E=float(prev_row["E"]),
-                        I=float(prev_row["I"]),
-                        S=float(prev_row["S"]),
-                        V=float(prev_row["V"]),
-                    )
-                    prev_seq = int(prev_row["seq"])
-                    try:
-                        prev_ts = datetime.fromisoformat(str(prev_row["created_at"]))
-                        elapsed_s = max(0.0, (now_dt - prev_ts).total_seconds())
-                    except ValueError:
-                        elapsed_s = 15.0
-                    # Match GovernanceConfig (DT=0.1, DT_EXPECTED_INTERVAL=15.0, DT_MAX=1.0).
-                    dt = max(0.1, min(elapsed_s * (0.1 / 15.0), 1.0))
-                else:
-                    prev_state = gc.DEFAULT_STATE
-                    prev_seq = int(prev_row["seq"]) if prev_row is not None else 0
-                    dt = 0.1
-
-                delta_eta = [0.0, 0.0, complexity * 0.1]
-                next_state = gc.step_state(
-                    prev_state,
-                    gc.DEFAULT_THETA,
-                    delta_eta,
-                    dt=dt,
-                    params=gc.DEFAULT_PARAMS,
-                    complexity=complexity,
-                )
-                phi = float(gc.phi_objective(next_state, delta_eta))
-                ctrl_feedback = float(gc.coherence(next_state.V, gc.DEFAULT_THETA, gc.DEFAULT_PARAMS))
-                nums = (next_state.E, next_state.I, next_state.S, next_state.V, phi, ctrl_feedback)
-                if not all(math.isfinite(x) for x in nums):
-                    self._conn.execute("ROLLBACK")
-                    return {"success": False, "error": "Non-finite EISV state computed"}
-
-                advisory_verdict = str(gc.verdict_from_phi(phi))
-                risk_score = round(min(max(0.5 - phi, 0.0), 1.0), 4)
-                seq = prev_seq + 1
+                last_seq = self._conn.execute(
+                    "SELECT MAX(seq) FROM trial_states WHERE agent_uuid = ?", (agent_uuid,)
+                ).fetchone()[0]
+                seq = int(last_seq or 0) + 1
+                estimate: _TrialEstimate | None = None
+                if self.assessor == ASSESSOR_EISV:
+                    estimate = self._estimate_in_tx(agent_uuid, complexity, now_dt)
+                    if estimate is None:
+                        self._conn.execute("ROLLBACK")
+                        return {"success": False, "error": "Non-finite EISV state computed"}
                 checkpoint_id = str(uuid.uuid4())
 
                 self._conn.execute(
-                    """
-                    INSERT INTO trial_states
-                        (checkpoint_id, agent_uuid, seq, E, I, S, V, coherence, phi, risk_score, advisory_verdict, complexity, task_type, response_text, core_version, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
+                    f"INSERT INTO trial_states ({_TRIAL_STATES_COLUMNS}) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         checkpoint_id,
                         agent_uuid,
                         seq,
-                        float(next_state.E),
-                        float(next_state.I),
-                        float(next_state.S),
-                        float(next_state.V),
-                        ctrl_feedback,
-                        phi,
-                        risk_score,
-                        advisory_verdict,
+                        estimate.E if estimate else None,
+                        estimate.I if estimate else None,
+                        estimate.S if estimate else None,
+                        estimate.V if estimate else None,
+                        estimate.control_feedback if estimate else None,
+                        estimate.phi if estimate else None,
+                        estimate.risk_score if estimate else None,
+                        estimate.advisory_verdict if estimate else None,
                         complexity,
                         task_type,
                         response_text,
-                        gc.__version__,
+                        gc.__version__ if estimate else None,
                         now_iso,
                     ),
                 )
@@ -1292,16 +1335,17 @@ class TrialStore:
                 self._rollback_quietly()
                 raise
 
-        out: dict[str, Any] = {
-            "success": True,
-            "posture": "observe",
-            "action": "proceed",
-            "advisory_verdict": advisory_verdict,
-            "risk_score": risk_score,
-            "checkpoint_id": checkpoint_id,
-            "seq": seq,
-            "agent_uuid": agent_uuid,
-        }
+        out: dict[str, Any] = {"success": True}
+        if estimate is None:
+            out["assessor"] = ASSESSOR_NONE
+        else:
+            out["posture"] = "observe"
+            out["action"] = "proceed"
+            out["advisory_verdict"] = estimate.advisory_verdict
+            out["risk_score"] = estimate.risk_score
+        out["checkpoint_id"] = checkpoint_id
+        out["seq"] = seq
+        out["agent_uuid"] = agent_uuid
         if first_implicit:
             out["implicit_session"] = True
             out["client_session_id"] = csid
@@ -1309,15 +1353,78 @@ class TrialStore:
             out["prediction_id"] = prediction_id
         if full:
             out["task_type"] = task_type
-            out["eisv"] = {
-                "E": round(float(next_state.E), 6),
-                "I": round(float(next_state.I), 6),
-                "S": round(float(next_state.S), 6),
-                "V": round(float(next_state.V), 6),
-            }
-            out["ode_control_feedback"] = round(ctrl_feedback, 6)
-            out["estimator"] = "ode_trial_advisory"
+            if estimate is not None:
+                out["eisv"] = {
+                    "E": round(estimate.E, 6),
+                    "I": round(estimate.I, 6),
+                    "S": round(estimate.S, 6),
+                    "V": round(estimate.V, 6),
+                }
+                out["ode_control_feedback"] = round(estimate.control_feedback, 6)
+                out["estimator"] = "ode_trial_advisory"
         return out
+
+    def _estimate_in_tx(
+        self, agent_uuid: str, complexity: float, now_dt: datetime
+    ) -> "_TrialEstimate | None":
+        """Step the EISV estimate from this agent's last scored check-in.
+
+        None when the result is not finite. Check-ins recorded without an
+        assessor carry no estimate and are passed over.
+        """
+        prev_row = self._conn.execute(
+            """
+            SELECT E, I, S, V, core_version, created_at
+            FROM trial_states
+            WHERE agent_uuid = ? AND E IS NOT NULL
+            ORDER BY seq DESC
+            LIMIT 1
+            """,
+            (agent_uuid,),
+        ).fetchone()
+
+        if prev_row is not None and str(prev_row["core_version"]) == gc.__version__:
+            prev_state = gc.State(
+                E=float(prev_row["E"]),
+                I=float(prev_row["I"]),
+                S=float(prev_row["S"]),
+                V=float(prev_row["V"]),
+            )
+            try:
+                prev_ts = datetime.fromisoformat(str(prev_row["created_at"]))
+                elapsed_s = max(0.0, (now_dt - prev_ts).total_seconds())
+            except ValueError:
+                elapsed_s = 15.0
+            # Match GovernanceConfig (DT=0.1, DT_EXPECTED_INTERVAL=15.0, DT_MAX=1.0).
+            dt = max(0.1, min(elapsed_s * (0.1 / 15.0), 1.0))
+        else:
+            prev_state = gc.DEFAULT_STATE
+            dt = 0.1
+
+        delta_eta = [0.0, 0.0, complexity * 0.1]
+        next_state = gc.step_state(
+            prev_state,
+            gc.DEFAULT_THETA,
+            delta_eta,
+            dt=dt,
+            params=gc.DEFAULT_PARAMS,
+            complexity=complexity,
+        )
+        phi = float(gc.phi_objective(next_state, delta_eta))
+        control_feedback = float(gc.coherence(next_state.V, gc.DEFAULT_THETA, gc.DEFAULT_PARAMS))
+        nums = (next_state.E, next_state.I, next_state.S, next_state.V, phi, control_feedback)
+        if not all(math.isfinite(x) for x in nums):
+            return None
+        return _TrialEstimate(
+            E=float(next_state.E),
+            I=float(next_state.I),
+            S=float(next_state.S),
+            V=float(next_state.V),
+            phi=phi,
+            control_feedback=control_feedback,
+            risk_score=round(min(max(0.5 - phi, 0.0), 1.0), 4),
+            advisory_verdict=str(gc.verdict_from_phi(phi)),
+        )
 
     def record_result(self, session_state: TrialSessionState, arguments: dict[str, Any]) -> dict[str, Any]:
         raw_type = arguments.get("outcome_type")
@@ -1775,7 +1882,7 @@ async def _tool_update_finding(
 
 @_register_trial_tool(
     name="sync_state",
-    description="Record an advisory EISV check-in; pass confidence to mint a prediction_id.",
+    description="Record a check-in at a milestone; pass confidence to mint a prediction_id.",
     writes_session=True,
     input_schema={
         "type": "object",
@@ -1846,6 +1953,7 @@ def trial_tool_definitions() -> list[Tool]:
 def build_trial_server(store: TrialStore) -> tuple[Any, TrialSessionState]:
     """Construct the low-level MCP Server and per-connection session state."""
     session = TrialSessionState()
+    instructions = trial_instructions(store.assessor)
     handlers = {spec.name: spec for spec in _TRIAL_SPECS}
 
     async def list_tools() -> list[Tool]:
@@ -1871,7 +1979,7 @@ def build_trial_server(store: TrialStore) -> tuple[Any, TrialSessionState]:
 
     async def read_resource(uri: Any) -> str:
         if str(uri) == "unitares://trial":
-            return f"# UNITARES Trial Mode\n\n{TRIAL_INSTRUCTIONS}\n"
+            return f"# UNITARES Trial Mode\n\n{instructions}\n"
         raise ValueError(f"Unknown resource: {uri}")
 
     server = make_lowlevel_server(
@@ -1880,7 +1988,7 @@ def build_trial_server(store: TrialStore) -> tuple[Any, TrialSessionState]:
         call_tool=call_tool,
         list_resources=list_resources,
         read_resource=read_resource,
-        instructions=TRIAL_INSTRUCTIONS,
+        instructions=instructions,
         version=_trial_version(),
     )
     return server, session
@@ -1926,6 +2034,11 @@ def cli_main(argv: Sequence[str] | None = None) -> int:
     imp_p.add_argument("--db", default=None, help="SQLite DB file path.")
 
     args = parser.parse_args(raw_argv)
+    try:
+        trial_assessor()
+    except CheckinAssessorConfigError as exc:
+        print(f"unitares-trial: {exc}", file=sys.stderr)
+        return 2
     if args.command == "serve":
         try:
             asyncio.run(serve_stdio(args.db))
