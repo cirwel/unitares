@@ -26,7 +26,7 @@ from unitares_sdk.errors import (
     IdentityDriftError,
     VerdictError,
 )
-from unitares_sdk.models import CheckinReplay, CheckinResult
+from unitares_sdk.models import CheckinRecorded, CheckinReplay, CheckinResult
 from unitares_sdk.utils import (
     load_json_state,
     notify,
@@ -613,8 +613,8 @@ class GovernanceAgent:
                 except Exception as e:
                     logger.warning("%s: failed to leave note: %r", self.name, e)
 
-        if isinstance(checkin_result, CheckinReplay):
-            return  # The original checkpoint was acknowledged without a new cycle assessment.
+        if isinstance(checkin_result, (CheckinReplay, CheckinRecorded)):
+            return  # Acknowledged without an assessment: there is no verdict to act on.
 
         # Pause-recovery hook: retry once if the subclass recovered.
         if checkin_result.verdict == "pause":
@@ -634,7 +634,7 @@ class GovernanceAgent:
                     ),
                 )
                 self._last_checkin_time = time.monotonic()
-                if not isinstance(retry_result, CheckinReplay):
+                if not isinstance(retry_result, (CheckinReplay, CheckinRecorded)):
                     checkin_result = retry_result
 
         # State-tracking hook: runs on the FINAL checkin_result (post-retry).
