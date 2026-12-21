@@ -113,6 +113,7 @@ additions merge cleanly. -->
 | `UNITARES_DOCTOR_ANCHOR` | `str(Path.home() / '.unitares' / 'anchors' / 'doctor.json')` | — | agents/common/findings.py |
 | `UNITARES_DROP_CONTINUITY_E_BLEND` | `'1'` | Return True when ``continuity_E_input`` is dropped from behavioral E | src/behavioral_sensor.py |
 | `UNITARES_DROP_UNIQUE_TOOLS_I_BLEND` | `'1'` | Return True when ``unique_tools_ratio`` is dropped from behavioral I | src/behavioral_sensor.py |
+| `UNITARES_EMBEDDED_DATABASE` | `''` | True when src/local_install.py started this server on its own database | src/db/postgres_backend.py |
 | `UNITARES_EMBEDDING_DEVICE` | `''` | read by _load_model() | src/embeddings.py |
 | `UNITARES_EMBEDDING_MODEL` | varies: `'minilm'` (src/embeddings.py:49); `''` (src/embeddings.py:266) | Return the normalized `UNITARES_EMBEDDING_MODEL` value | src/embeddings.py |
 | `UNITARES_ENABLE_AUTO_AGENT_ARCHIVAL` | `''` | Return whether automated agent archival may mutate lifecycle state | src/agent_lifecycle.py |
@@ -173,11 +174,13 @@ additions merge cleanly. -->
 | `UNITARES_LEASE_PLANE_URL` | `'http://127.0.0.1:8788'` | read by _lease_plane_url() | src/mcp_handlers/dialectic/governed_spawn.py |
 | `UNITARES_LEGACY_SESSION_IDS` | `'refuse'` | How presented legacy agent-{uuid12} ids are treated: refuse, log or accept. | src/mcp_handlers/identity/stable_session.py |
 | `UNITARES_LINEAGE_TRANSITIVE_ARCHIVAL` | `None (no reader fallback)` | Whether transitive succession-reachability DRIVES archival (vs shadow) | src/mcp_handlers/lifecycle/stuck.py |
+| `UNITARES_LOCAL_HOME` | `''` | read by server_home() | src/local_install.py |
+| `UNITARES_LOCAL_PORT` | `''` | The one port to use, when the person names it. | src/local_install.py |
 | `UNITARES_LOCK_DIR` | `None (no reader fallback)` | — | src/state_locking.py |
 | `UNITARES_MCP_ALLOWED_HOSTS` | `[] (via split_csv_env)` | Build TransportSecuritySettings for FastMCP | src/mcp_listen_config.py |
 | `UNITARES_MCP_ALLOWED_ORIGINS` | `[] (via split_csv_env)` | Build TransportSecuritySettings for FastMCP | src/mcp_listen_config.py |
 | `UNITARES_MCP_ALLOW_NULL_ORIGIN` | `True` | Build TransportSecuritySettings for FastMCP | src/mcp_listen_config.py |
-| `UNITARES_MCP_BEARER_TOKEN` | varies: `None (no reader fallback)` (src/dialectic_reviewer_config.py, src/gateway/client.py, src/mcp_compat.py, src/mcp_handlers/dialectic/orchestrator_dispatch.py, src/mcp_server_std.py, agents/sdk/src/unitares_sdk/client.py, agents/sdk/src/unitares_sdk/sync_client.py); `''` (agents/common/http_client.py) | (fixed settings, secret bindings) for the reviewer's launch profile | src/dialectic_reviewer_config.py, src/gateway/client.py (+6 more) |
+| `UNITARES_MCP_BEARER_TOKEN` | varies: `None (no reader fallback)` (src/dialectic_reviewer_config.py, src/gateway/client.py, src/mcp_compat.py, src/mcp_handlers/dialectic/orchestrator_dispatch.py, src/mcp_server_std.py, agents/sdk/src/unitares_sdk/client.py, agents/sdk/src/unitares_sdk/sync_client.py); `''` (src/local_install.py, agents/common/http_client.py) | (fixed settings, secret bindings) for the reviewer's launch profile | src/dialectic_reviewer_config.py, src/gateway/client.py (+7 more) |
 | `UNITARES_MCP_BEARER_TOKENS` | `[] (via split_csv_env)` | Allowlist of bearer tokens accepted on the ``/mcp`` endpoint | src/mcp_listen_config.py |
 | `UNITARES_MCP_DNS_REBIND_PROTECTION` | `''` | Whether Host/Origin validation is enforced on the MCP transports | src/mcp_listen_config.py |
 | `UNITARES_MCP_HOST` | `''` | Return the default socket bind address | src/mcp_listen_config.py |
@@ -240,7 +243,7 @@ additions merge cleanly. -->
 | `UNITARES_SESSION_FINGERPRINT_CHECK` | varies: `'log'` (config/governance_config.py:1696); `SESSION_FINGERPRINT_CHECK_MODE` (config/governance_config.py:1707) | Runtime accessor — respects env changes set after module load | config/governance_config.py |
 | `UNITARES_SESSION_MIRROR_APPLY` | `''` | Whether the resolver READS the PostgreSQL session mirror as a source of truth (UNITARES_SESSION_MIRROR_APPLY) | config/governance_config.py |
 | `UNITARES_SESSION_MIRROR_SHADOW` | `''` | Whether to dual-write session/identity bindings into the PostgreSQL mirror tables (core.session_bindings, core.onboard_pins) alongside the R | config/governance_config.py |
-| `UNITARES_STDIO_PROXY_HTTP_BEARER_TOKEN` | `None (no reader fallback)` | — | src/mcp_server_std.py |
+| `UNITARES_STDIO_PROXY_HTTP_BEARER_TOKEN` | varies: `''` (src/local_install.py); `None (no reader fallback)` (src/mcp_server_std.py) | For joining a server that asks for a token, as the stdio bridge does. | src/local_install.py, src/mcp_server_std.py |
 | `UNITARES_STDIO_PROXY_HTTP_URL` | `None (no reader fallback)` | — | src/mcp_server_std.py |
 | `UNITARES_STDIO_PROXY_SSE_URL` | `None (no reader fallback)` | — | src/mcp_server_std.py |
 | `UNITARES_STDIO_PROXY_STRICT` | `'1'` | — | src/mcp_server_std.py |

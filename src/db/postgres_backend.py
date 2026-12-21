@@ -68,6 +68,19 @@ COMMAND_TIMEOUT_SECONDS = 30
 REQUIRED_EXTENSIONS = ("age", "vector", "pgcrypto", "pg_trgm")
 
 
+def embedded_database() -> bool:
+    """True when src/local_install.py started this server on its own database.
+
+    That PostgreSQL uses no extensions. The launcher selects the postgres
+    knowledge backend, which needs no AGE graph and has no semantic search.
+    """
+    return os.environ.get("UNITARES_EMBEDDED_DATABASE", "") == "1"
+
+
+def required_extensions() -> tuple[str, ...]:
+    return () if embedded_database() else REQUIRED_EXTENSIONS
+
+
 def _hash_db_url(db_url: str) -> str:
     """Short non-reversible tag for the connection target. Hashes the full
     URL — including any embedded credentials — so the emitted payload never
@@ -600,6 +613,8 @@ class PostgresBackend(
                     "See db/postgres/README.md."
                 )
 
+            if embedded_database():
+                return
             try:
                 await self._prepare_age_connection(conn)
             except Exception as e:
@@ -611,13 +626,13 @@ class PostgresBackend(
         try:
             rows = await conn.fetch(
                 "SELECT extname FROM pg_extension WHERE extname = ANY($1::text[])",
-                list(REQUIRED_EXTENSIONS),
+                list(required_extensions()),
             )
             installed = {r["extname"] for r in rows}
         except Exception as e:
             logger.warning(f"Could not read pg_extension: {e}")
             return None
-        return [ext for ext in REQUIRED_EXTENSIONS if ext not in installed]
+        return [ext for ext in required_extensions() if ext not in installed]
 
     async def close(self) -> None:
         """Close connection pool.

@@ -1,0 +1,671 @@
+"""The `unitares` command: one install, its own database (src/local_install.py)."""
+
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+import pytest
+
+from src import local_install
+from src.db import postgres_backend
+
+REPO = Path(__file__).resolve().parents[1]
+SQL = REPO / "db" / "postgres"
+
+
+@pytest.fixture
+def answering_server():
+    """A throwaway HTTP server whose /health body the test chooses."""
+    servers = []
+
+    def start(body: object, status: int = 200) -> int:
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                payload = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        servers.append(server)
+        return server.server_port
+
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.fixture(autouse=True)
+def _no_real_server(monkeypatch):
+    """Never find, join or start a server this machine is really running."""
+    monkeypatch.setattr(local_install, "DEFAULT_PORT", 1)
+    monkeypatch.delenv("UNITARES_LOCAL_PORT", raising=False)
+
+
+def test_joins_a_server_that_is_already_running_however_it_was_installed(tmp_path, monkeypatch, answering_server):
+    port = answering_server({"status": "ok", "server_version": "5.0.0"})
+    monkeypatch.setattr(local_install, "DEFAULT_PORT", port)
+    assert local_install.running_port(tmp_path) == port
+
+
+@pytest.mark.parametrize("body", [{"status": "ok"}, {"status": "ok", "version": "1.0"}, ["ok"], "ok"])
+def test_something_else_on_the_port_is_not_mistaken_for_unitares(tmp_path, monkeypatch, answering_server, body):
+    monkeypatch.setattr(local_install, "DEFAULT_PORT", answering_server(body))
+    assert local_install.running_port(tmp_path) is None
+
+
+def test_an_empty_port_setting_means_unset_and_a_wrong_one_says_so(tmp_path, monkeypatch, answering_server):
+    port = answering_server(READY)
+    monkeypatch.setattr(local_install, "DEFAULT_PORT", port)
+    monkeypatch.setenv("UNITARES_LOCAL_PORT", "")
+    assert local_install.running_port(tmp_path) == port
+    monkeypatch.setenv("UNITARES_LOCAL_PORT", "eighty")
+    with pytest.raises(local_install.LocalInstallError, match="must be a port number"):
+        local_install.running_port(tmp_path)
+
+
+def test_status_does_not_claim_a_server_installed_another_way(tmp_path, monkeypatch, capsys, answering_server):
+    port = answering_server(READY)
+    monkeypatch.setattr(local_install, "DEFAULT_PORT", port)
+    (tmp_path / "server.json").write_text(json.dumps({"port": port}))  # Left by a crash.
+    assert local_install._show_status(tmp_path) == 0
+    assert "Installed another way" in capsys.readouterr().out
+    with local_install._only_server(tmp_path):
+        assert local_install._show_status(tmp_path) == 0
+    assert f"Your data: {tmp_path}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", ["UNITARES_MCP_BEARER_TOKEN", "UNITARES_STDIO_PROXY_HTTP_BEARER_TOKEN"])
+def test_a_token_for_an_existing_server_is_sent(monkeypatch, name):
+    for other in ("UNITARES_MCP_BEARER_TOKEN", "UNITARES_STDIO_PROXY_HTTP_BEARER_TOKEN"):
+        monkeypatch.delenv(other, raising=False)
+    assert local_install._authorization() == {}
+    monkeypatch.setenv(name, "abc")
+    assert local_install._authorization() == {"Authorization": "Bearer abc"}
+
+
+def test_a_relative_home_means_the_callers_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("UNITARES_LOCAL_HOME", "mine")
+    assert local_install.server_home() == tmp_path.resolve() / "mine"
+    monkeypatch.delenv("UNITARES_LOCAL_HOME")
+    monkeypatch.setenv("XDG_DATA_HOME", "data")
+    assert local_install.server_home() == tmp_path.resolve() / "data" / "unitares" / "server"
+
+
+def test_stop_never_signals_a_process_a_crashed_server_left_on_record(tmp_path, monkeypatch, capsys):
+    """After a crash the old pid may belong to anything."""
+    (tmp_path / "server.lock").write_text(str(os.getpid()))
+    (tmp_path / "server.json").write_text(json.dumps({"port": 1, "pid": os.getpid()}))
+    monkeypatch.setattr(local_install.os, "kill", lambda *a: pytest.fail("signalled a stranger"))
+    assert local_install._stop(tmp_path) == 1
+    assert "nothing to stop" in capsys.readouterr().out
+
+
+def test_the_lock_names_its_holder_only_while_it_is_held(tmp_path):
+    with local_install._only_server(tmp_path) as mine:
+        assert mine is True
+        assert local_install._server_pid(tmp_path) == os.getpid()
+        with local_install._only_server(tmp_path) as second:
+            assert second is False
+        assert local_install._server_pid(tmp_path) == os.getpid()
+    assert local_install._server_pid(tmp_path) is None
+
+
+READY = {"status": "ok", "version": "5.0.0", "onboarding": {}, "transports": {}}
+
+
+def test_a_warming_up_server_is_found_but_not_ready(tmp_path, answering_server):
+    port = answering_server({"status": "warming_up", "server_version": "5.0.0"}, status=503)
+    (tmp_path / "server.json").write_text(json.dumps({"port": port}))
+    with local_install._only_server(tmp_path):
+        assert local_install.running_port(tmp_path) == port
+    assert local_install._ready(port) is False
+
+
+def test_a_stale_record_is_ignored(tmp_path, answering_server):
+    (tmp_path / "server.json").write_text(json.dumps({"port": answering_server(READY)}))
+    assert local_install.running_port(tmp_path) is None  # Nobody holds the lock.
+
+
+def test_a_named_port_joins_the_server_there_instead_of_starting_a_second_store(
+    tmp_path, monkeypatch, answering_server
+):
+    port = answering_server(READY)
+    monkeypatch.setenv("UNITARES_LOCAL_PORT", str(port))
+    assert local_install.running_port(tmp_path) == port
+
+
+def test_a_named_port_is_used_or_refused_never_swapped(tmp_path, monkeypatch, answering_server):
+    stranger = answering_server({"status": "ok"})
+    monkeypatch.setenv("UNITARES_LOCAL_PORT", str(stranger))
+    assert local_install.running_port(tmp_path) is None
+    with pytest.raises(local_install.LocalInstallError, match=f"port {stranger} is in use"):
+        local_install._choose_port()
+
+    own = answering_server(READY)
+    (tmp_path / "server.json").write_text(json.dumps({"port": own}))
+    with local_install._only_server(tmp_path):
+        with pytest.raises(local_install.LocalInstallError, match=f"already running on port {own}, not {stranger}"):
+            local_install.running_port(tmp_path)
+
+
+def test_a_listener_on_every_address_is_not_taken_over(monkeypatch):
+    """`docker run -p` and `python -m http.server` listen on 0.0.0.0."""
+    with socket.socket() as listener:
+        listener.bind(("0.0.0.0", 0))
+        listener.listen()
+        taken = listener.getsockname()[1]
+        monkeypatch.setenv("UNITARES_LOCAL_PORT", str(taken))
+        with pytest.raises(local_install.LocalInstallError, match=f"port {taken} is in use"):
+            local_install._choose_port()
+        monkeypatch.delenv("UNITARES_LOCAL_PORT")
+        monkeypatch.setattr(local_install, "DEFAULT_PORT", taken)
+        assert local_install._choose_port() != taken
+
+
+def test_a_stranger_that_stalls_or_hangs_up_is_just_not_unitares():
+
+    for reply in (b"HTTP/1.1 503 Busy\r\nContent-Length: 50\r\n\r\nhalf", b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n", b"no"):
+        for hang_up in (True, False):
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+                held = []
+
+                def answer(listener=listener, held=held, reply=reply, hang_up=hang_up):
+                    connection, _ = listener.accept()
+                    connection.recv(4096)
+                    connection.sendall(reply)
+                    connection.close() if hang_up else held.append(connection)
+
+                thread = threading.Thread(target=answer, daemon=True)
+                thread.start()
+                assert local_install._health(listener.getsockname()[1], timeout=0.3) is None
+                thread.join(timeout=5)
+                for connection in held:
+                    connection.close()
+
+
+class _Started:
+    """A `serve` process this agent started, with the exit it will have."""
+
+    def __init__(self, returncode):
+        self.returncode = returncode
+
+    def poll(self):
+        return self.returncode
+
+
+def _scripted(monkeypatch, tmp_path, passes, exits):
+    """Run ensure_running against a scripted world: one (port, ready, lock held) per pass."""
+    world = iter(passes)
+    now: dict = {}
+
+    def running_port(home):
+        now["port"], now["ready"], now["held"] = next(world)
+        return now["port"]
+
+    spawned = []
+    monkeypatch.setattr(local_install, "server_home", lambda: tmp_path)
+    monkeypatch.setattr(local_install, "running_port", running_port)
+    monkeypatch.setattr(local_install, "_ready", lambda port: now["ready"])
+    monkeypatch.setattr(local_install, "_server_pid", lambda home: 1 if now["held"] else None)
+    monkeypatch.setattr(local_install, "_spawn", lambda home: spawned.append(_Started(exits[len(spawned)])) or spawned[-1])
+    monkeypatch.setattr(local_install.time, "sleep", lambda seconds: None)
+    return local_install.ensure_running(), len(spawned)
+
+
+NOBODY, STOPPING, WARMING, UP = (None, False, False), (None, False, True), (7, False, True), (7, True, True)
+
+
+@pytest.mark.parametrize(("passes", "exits", "starts"), [
+    ([UP], [], 0),
+    ([WARMING, WARMING, UP], [], 0),
+    ([NOBODY, STOPPING, WARMING, UP], [None], 1),
+    # The one this agent was waiting for crashed: start another.
+    ([WARMING, NOBODY, WARMING, UP], [None], 1),
+    # An old server is still closing: wait for it, then start.
+    ([STOPPING, STOPPING, NOBODY, WARMING, UP], [None], 1),
+    # Ours met a closing server's lock and left; try again once it is gone.
+    ([NOBODY, STOPPING, NOBODY, WARMING, UP], [0, None], 2),
+])
+def test_an_agent_ends_up_on_a_ready_server(monkeypatch, tmp_path, passes, exits, starts):
+    assert _scripted(monkeypatch, tmp_path, passes, exits) == (7, starts)
+
+
+def test_a_server_that_fails_to_start_is_not_retried_forever(monkeypatch, tmp_path):
+    (tmp_path / "server.log").write_text("the reason\n")
+    with pytest.raises(local_install.LocalInstallError, match="the reason"):
+        _scripted(monkeypatch, tmp_path, [NOBODY, NOBODY], [1])
+
+
+def test_an_agent_that_hangs_up_mid_reply_ends_quietly(answering_server):
+    """Several replies are on their way when the agent's end closes."""
+    port = answering_server(READY)
+    home = Path(tempfile.mkdtemp(prefix="uni", dir="/tmp"))
+    try:
+        command, env = _command(home, port)
+        for _ in range(3):  # Which write meets the closed pipe varies.
+            agent = subprocess.Popen(
+                command, env=env, cwd=REPO, text=True,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            agent.stdout.close()
+            for number in range(1, 9):
+                request = json.loads(_initialize()) | {"id": number}
+                try:
+                    agent.stdin.write(json.dumps(request) + "\n")
+                    agent.stdin.flush()
+                except BrokenPipeError:
+                    break
+            _, errors = agent.communicate(timeout=20)
+            assert agent.returncode == 0 and "Traceback" not in errors, errors[-1500:]
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def test_an_agent_that_goes_away_mid_reply_is_not_a_crash(monkeypatch):
+    def leaves(*args):
+        raise BaseExceptionGroup("tasks", [ExceptionGroup("writer", [BrokenPipeError()])])
+
+    def breaks(*args):
+        raise BaseExceptionGroup("tasks", [BrokenPipeError(), RuntimeError("bug")])
+
+    import anyio
+
+    monkeypatch.setattr(local_install, "ensure_running", lambda: 7)
+    monkeypatch.setattr(sys, "stdin", open(os.devnull))
+    monkeypatch.setattr(anyio, "run", leaves)
+    assert local_install.cli_main([]) == 0
+    monkeypatch.setattr(anyio, "run", breaks)
+    with pytest.raises(BaseExceptionGroup):
+        local_install.cli_main([])
+
+
+def test_a_stranger_on_the_usual_port_moves_the_server_to_a_free_one(monkeypatch, answering_server):
+    stranger = answering_server({"status": "ok"})
+    monkeypatch.setattr(local_install, "DEFAULT_PORT", stranger)
+    assert local_install._choose_port() not in (stranger, 0)
+
+
+def _needs(path: Path) -> list[str]:
+    """What a schema file would still ask of the private database's extensions."""
+    sql = "\n".join(line.split("--")[0] for line in local_install._bundled_sql(path).splitlines())
+    return re.findall(
+        r"CREATE EXTENSION[^;]*|\bvector\(|\bhnsw\b|\bivfflat\b|vector_\w+_ops|::vector\b|<=>", sql, re.IGNORECASE
+    )
+
+
+@pytest.mark.parametrize("sql", [
+    "CREATE EXTENSION IF NOT EXISTS fuzzystrmatch;",
+    "CREATE EXTENSION unaccent;",
+    'CREATE EXTENSION IF NOT EXISTS "vector_extra";',
+    "SELECT embedding <=> '[1]'::vector;",
+])
+def test_the_extension_check_notices_a_new_need(tmp_path, sql):
+    (tmp_path / "new.sql").write_text(sql)
+    assert _needs(tmp_path / "new.sql")
+
+
+def test_the_private_database_needs_no_extension():
+    """A migration that needs one must fail here, not on a user's machine.
+
+    pgvector is in the package but crashes the database on x86 Linux without
+    AVX-512, so its types and indexes may not reach the private database either.
+    """
+    skipped = {"init-extensions.sql", "graph_schema.sql", "embeddings_schema.sql", "embeddings_bge_m3_schema.sql"}
+    for path in SQL.rglob("*.sql"):
+        if path.name in skipped:
+            continue
+        assert not _needs(path), f"{path.name}: {_needs(path)}"
+
+
+def test_the_server_is_tied_to_its_own_database_and_keeps_the_persons_settings(monkeypatch):
+    monkeypatch.setenv("DB_POSTGRES_URL", "postgresql://elsewhere/governance")
+    monkeypatch.setenv("REDIS_ENABLED", "1")
+    monkeypatch.setenv("UNITARES_CHECKIN_ASSESSOR", "eisv")
+    env = local_install.server_environment("postgresql:///unitares?host=/tmp/x")
+    assert env["DB_POSTGRES_URL"] == "postgresql:///unitares?host=/tmp/x"
+    assert env["REDIS_ENABLED"] == "0"
+    assert env["UNITARES_CHECKIN_ASSESSOR"] == "eisv"
+    monkeypatch.delenv("UNITARES_CHECKIN_ASSESSOR")
+    assert local_install.server_environment("x")["UNITARES_CHECKIN_ASSESSOR"] == "none"
+
+
+def test_only_the_embedded_database_is_excused_from_the_full_extension_set(monkeypatch):
+    monkeypatch.delenv("UNITARES_EMBEDDED_DATABASE", raising=False)
+    assert postgres_backend.required_extensions() == postgres_backend.REQUIRED_EXTENSIONS
+    monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", "1")
+    assert postgres_backend.required_extensions() == ()
+
+
+def test_an_update_replaces_the_program_and_keeps_the_data(tmp_path):
+    root = tmp_path / "package"
+    for tree in local_install._PROGRAM_TREES:
+        (root / tree).mkdir(parents=True)
+        (root / tree / "file.txt").write_text("one")
+    home = tmp_path / "home"
+    first = local_install.install_program(home, root)
+    (first / "data" / "kept.txt").write_text("mine")
+    assert local_install.install_program(home, root) == first
+
+    (root / "src" / "file.txt").write_text("two")
+    second = local_install.install_program(home, root)
+    assert second != first and not first.exists()
+    assert (second / "src" / "file.txt").read_text() == "two"
+    assert (second / "data" / "kept.txt").read_text() == "mine"
+
+    moved = home.rename(tmp_path / "moved")
+    again = local_install.install_program(moved, root)
+    assert (again / "data" / "kept.txt").read_text() == "mine"
+    assert (again / "data").resolve() == (moved / "data").resolve()
+
+
+def test_an_incomplete_install_says_what_is_missing(tmp_path):
+    (tmp_path / "src").mkdir()
+    with pytest.raises(local_install.LocalInstallError, match="db/postgres"):
+        local_install.install_program(tmp_path / "home", tmp_path)
+
+
+def _command(home: Path, port: int) -> tuple[list[str], dict[str, str]]:
+    env = {
+        "PATH": os.environ["PATH"], "HOME": str(home),
+        "UNITARES_LOCAL_HOME": str(home / "s"), "UNITARES_LOCAL_PORT": str(port),
+    }
+    return [sys.executable, "-m", "src.local_install"], env
+
+
+def _initialize() -> str:
+    return json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"},
+    }}) + "\n"
+
+
+def test_a_refused_agent_is_told_and_leaves_no_process_behind(tmp_path):
+    class Refuses(BaseHTTPRequestHandler):
+        def _send(self, status: int, body: dict) -> None:
+            payload = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_GET(self):  # noqa: N802
+            self._send(200, {"status": "ok", "version": "5.0.0", "onboarding": {}, "transports": {}})
+
+        def do_POST(self):  # noqa: N802
+            self._send(401, {"error": "invalid_token"})
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Refuses)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        command, env = _command(tmp_path, server.server_port)
+        agent = subprocess.Popen(
+            command, env=env, cwd=REPO, text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        agent.stdin.write(_initialize())
+        agent.stdin.flush()
+        answer = json.loads(agent.stdout.readline())
+        assert answer["id"] == 1 and "error" in answer
+        # The agent closes. A client that does not kill its servers must not
+        # collect one process per session.
+        agent.stdin.close()
+        agent.wait(timeout=10)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_failed_start_is_reported_quickly_to_every_waiting_agent(request):
+    pytest.importorskip("pixeltable_pgserver")
+    # Few enough characters, too many bytes for the database's socket.
+    home = Path(tempfile.gettempdir()) / f"uni{os.getpid()}" / ("\u6587" * 25)
+    assert len(str(home)) < 90
+    home.mkdir(parents=True)
+    request.addfinalizer(lambda: shutil.rmtree(home.parent, ignore_errors=True))
+    command, env = _command(home, 1)
+    begin = time.monotonic()
+    agents = [
+        subprocess.Popen(command, env=env, cwd=REPO, text=True, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        for _ in range(2)
+    ]
+    for agent in agents:
+        _, errors = agent.communicate(timeout=60)
+        assert agent.returncode == 1 and "is too long; set UNITARES_LOCAL_HOME" in errors
+    assert time.monotonic() - begin < 45
+
+
+@pytest.mark.parametrize("moment", ["install_program", "prepare_database", "_choose_port"])
+def test_a_stop_during_startup_is_never_lost(tmp_path, monkeypatch, moment):
+    """Whichever step the signal lands in, serve() ends and leaves nothing running."""
+    import types
+
+    events: list[str] = []
+
+    class Database:
+        def get_uri(self, name):
+            return name
+
+        def cleanup(self):
+            events.append("database stopped")
+
+    class Child:
+        def __init__(self, *args, **kwargs):
+            self.ended = False
+
+        def poll(self):
+            return 0 if self.ended else None
+
+        def terminate(self):
+            self.ended = True
+
+        def wait(self, timeout=None):
+            assert self.ended, "would wait forever for a server nobody stopped"
+            return 0
+
+    handlers = {}
+    monkeypatch.setitem(sys.modules, "pixeltable_pgserver", types.SimpleNamespace(get_server=lambda path: Database()))
+    monkeypatch.setattr(local_install.signal, "signal", lambda number, handler: handlers.__setitem__(number, handler))
+    monkeypatch.setattr(local_install.subprocess, "Popen", Child)
+    monkeypatch.setattr(local_install, "server_home", lambda: Path("/tmp") / f"uni-stop-{os.getpid()}")
+    steps = {"install_program": tmp_path, "prepare_database": None, "_choose_port": 9}
+    for name, result in steps.items():
+        def step(*args, _name=name, _result=result):
+            if _name == moment:
+                handlers[local_install.signal.SIGTERM]()
+            return _result
+        monkeypatch.setattr(local_install, name, step)
+    try:
+        assert local_install.serve() == 0
+        assert events == ([] if moment == "install_program" else ["database stopped"])
+        assert local_install._server_pid(local_install.server_home()) is None
+    finally:
+        shutil.rmtree(local_install.server_home(), ignore_errors=True)
+
+
+def test_a_server_never_outlives_its_database(tmp_path, monkeypatch):
+    """The disk fills after the server starts and before it is on record."""
+    import types
+
+    events: list[str] = []
+
+    class Child:
+        def __init__(self, *args, **kwargs):
+            self.ended = False
+
+        def poll(self):
+            return 0 if self.ended else None
+
+        def terminate(self):
+            self.ended = True
+            events.append("server stopped")
+
+        def wait(self, timeout=None):
+            return 0
+
+    def full_disk(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    home = Path("/tmp") / f"uni-full-{os.getpid()}"
+    database = types.SimpleNamespace(get_uri=lambda name: name, cleanup=lambda: events.append("database stopped"))
+    monkeypatch.setitem(sys.modules, "pixeltable_pgserver", types.SimpleNamespace(get_server=lambda path: database))
+    monkeypatch.setattr(local_install.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(local_install.subprocess, "Popen", Child)
+    monkeypatch.setattr(local_install, "server_home", lambda: home)
+    monkeypatch.setattr(local_install, "install_program", lambda home: tmp_path)
+    monkeypatch.setattr(local_install, "prepare_database", lambda *args: None)
+    monkeypatch.setattr(local_install, "_choose_port", lambda: 9)
+    monkeypatch.setattr(local_install.json, "dumps", full_disk)
+    try:
+        with pytest.raises(OSError, match="No space left"):
+            local_install.serve()
+        assert events == ["server stopped", "database stopped"]
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+# --- with the real private database -------------------------------------------
+
+
+@pytest.fixture
+def short_home():
+    """A path short enough for a socket address; pytest's tmp_path is not."""
+    path = Path(tempfile.mkdtemp(prefix="uni", dir="/tmp"))
+    yield path
+    shutil.rmtree(path, ignore_errors=True)
+
+
+@pytest.fixture
+def private_database(short_home):
+    pgserver = pytest.importorskip("pixeltable_pgserver")
+    server = pgserver.get_server(short_home / "database")
+    yield server
+    server.cleanup()
+
+
+def test_database_is_created_once_updated_with_a_backup_and_never_replaced(private_database, short_home):
+    root = short_home / "sql"
+    shutil.copytree(SQL, root)
+    newest = max(version for version, _ in local_install._numbered(root / "migrations"))
+
+    local_install.prepare_database(private_database, root, short_home)
+    applied = local_install._psql(private_database, "SELECT max(version) FROM core.schema_migrations;")
+    assert int(applied) == newest
+    assert local_install._psql(private_database, "SELECT string_agg(extname, ',') FROM pg_extension;") == "plpgsql"
+    local_install._psql(private_database, "CREATE TABLE public.mine AS SELECT 42 AS answer;")
+
+    local_install.prepare_database(private_database, root, short_home)
+    assert not list(short_home.glob("before-update-*.dump"))
+
+    (root / "migrations" / f"{newest + 1:03d}_example.sql").write_text(
+        "CREATE TABLE public.added_later (id int);\n"
+        f"INSERT INTO core.schema_migrations (version, name) VALUES ({newest + 1}, 'example');\n"
+    )
+    local_install.prepare_database(private_database, root, short_home)
+    assert local_install._psql(private_database, "SELECT to_regclass('public.added_later') IS NOT NULL;") == "t"
+    assert local_install._psql(private_database, "SELECT answer FROM public.mine;") == "42"
+    assert len(list(short_home.glob("before-update-*.dump"))) == 1
+
+    # A step that changed after it ran: later steps assume what really ran.
+    recorded = "SELECT count(*) FROM core.schema_migrations WHERE version >= 3 AND checksum IS NULL;"
+    assert local_install._psql(private_database, recorded) == "0"
+    # Interrupted after a step ran and before its checksum was recorded.
+    example = root / "migrations" / f"{newest + 1:03d}_example.sql"
+    ran = local_install._checksum(example)
+    local_install._psql(private_database, f"UPDATE core.schema_migrations SET checksum = NULL WHERE version = {newest + 1};")
+    (short_home / "migrating.json").write_text(json.dumps({"version": newest + 1, "checksum": ran}))
+    with open(example, "a") as step:
+        step.write("-- edited later\n")
+    with pytest.raises(local_install.LocalInstallError, match=f"{newest + 1:03d}_example.sql"):
+        local_install.prepare_database(private_database, root, short_home)
+    assert len(list(short_home.glob("before-update-*.dump"))) == 1
+
+
+def test_a_crash_of_the_database_is_explained(short_home):
+    import types
+
+    (short_home / "log").write_text("LOG:  ready\nLOG:  server process (PID 9) was terminated by signal 4: Illegal instruction\n")
+    server = types.SimpleNamespace(pgdata=short_home, get_uri=lambda name: "postgresql://127.0.0.1:1/x?connect_timeout=1")
+    pytest.importorskip("pixeltable_pgserver")
+    with pytest.raises(local_install.LocalInstallError, match="terminated by signal 4"):
+        local_install._psql(server, "SELECT 1;")
+
+
+def test_an_unfamiliar_database_is_left_alone(private_database, short_home):
+    local_install._psql(private_database, 'CREATE DATABASE "unitares";', database="postgres")
+    local_install._psql(private_database, "CREATE TABLE public.theirs AS SELECT 1 AS x;")
+    with pytest.raises(local_install.LocalInstallError, match="Nothing was changed"):
+        local_install.prepare_database(private_database, SQL, short_home)
+    assert local_install._psql(private_database, "SELECT x FROM public.theirs;") == "1"
+
+
+@pytest.mark.asyncio
+async def test_two_agents_share_one_server_from_nothing(short_home):
+    pytest.importorskip("pixeltable_pgserver")
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    command, env = _command(short_home, port)
+    # Settings for the person's own databases must not reach the private one.
+    env |= {"PGPORT": "1", "PGSSLMODE": "require", "PGHOST": "db.invalid", "PGUSER": "someone"}
+    params = StdioServerParameters(command=command[0], args=command[1:], env=env, cwd=str(REPO))
+
+    async def call(session, name, arguments):
+        return json.loads((await session.call_tool(name, arguments)).content[0].text)
+
+    try:
+        async with stdio_client(params) as (r1, w1), ClientSession(r1, w1) as first:
+            await first.initialize()
+            async with stdio_client(params) as (r2, w2), ClientSession(r2, w2) as second:
+                await second.initialize()
+                session_id = (await call(first, "start_session", {"force_new": True}))["client_session_id"]
+                saved = await call(first, "store_finding", {
+                    "summary": "The login test shares a port", "discovery_type": "bug_found",
+                    "client_session_id": session_id,
+                })
+                assert saved["success"] is True
+                found = await call(second, "search_shared_memory", {"query": "login test port"})
+                assert "shares a port" in json.dumps(found)
+        leaving = subprocess.Popen(
+            command, env=env, cwd=REPO, text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        leaving.stdin.write(_initialize())
+        leaving.stdin.flush()
+        assert "result" in json.loads(leaving.stdout.readline())
+        leaving.stdin.close()
+        assert leaving.wait(timeout=10) == 0
+        status = subprocess.run([*command, "status"], env=env, cwd=REPO, text=True, capture_output=True)
+        assert status.returncode == 0 and f":{port}/dashboard" in status.stdout
+        assert "Your data:" in status.stdout
+        # What tells UNITARES from a stranger on the port is in the real reply.
+        assert {"version", "onboarding", "transports"} <= local_install._health(port).keys()
+    finally:
+        stopped = subprocess.run([*command, "stop"], env=env, cwd=REPO, text=True, capture_output=True)
+    assert "Your data is kept" in stopped.stdout, stopped.stdout + stopped.stderr

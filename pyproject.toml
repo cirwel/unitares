@@ -41,10 +41,9 @@ dependencies = [
     # was previously a separate private compiled wheel (CIRWEL/unitares-core);
     # folded back in 2026-04-24 once IP-protection rationale dissolved.
     # The unitares-core repo remains as an archived historical reference at v2.3.0.
-]
-
-[project.optional-dependencies]
-full = [
+    #
+    # The server's own requirements. They are not an extra, because the
+    # `unitares` command runs the whole server from a plain install.
     "uvicorn>=0.35.0,<1.0.0",
     "starlette>=1.0.0,<2.0.0",
     "websockets>=12.0,<18.0",
@@ -58,18 +57,23 @@ full = [
     # PYTHON_DOTENV_DISABLED keeps pytest and bootstrap acceptance hermetic.
     "python-dotenv>=1.2.0,<2.0.0",
     # Ed25519 signing/verification for the Agent Identity Credential (AIC)
-    # attestation primitive (src/identity/agent_identity_credential.py). The
-    # module guards the import, so the core install does not require it.
+    # attestation primitive (src/identity/agent_identity_credential.py).
     "cryptography>=41.0.0,<52.0.0",
-    # Passkey ceremonies for the browser dashboard. Imported lazily so the
-    # core (non-HTTP) install remains minimal.
+    # Passkey ceremonies for the browser dashboard.
     "webauthn>=2.8.0,<4.0.0",
     # OpenAI-compatible client for consult and the in-process dialectic
     # reviewer; it reaches local Ollama's /v1 endpoint by default, and a paid
     # provider is only ever an operator opt-in. Both modules guard the import.
     # Floor 1.55.3: earlier releases pass `proxies=` to httpx 0.28's Client.
     "openai>=1.55.3,<4.0.0",
+    # The private PostgreSQL the `unitares` command runs on.
+    "pixeltable-pgserver>=0.7.2,<1.0.0",
 ]
+
+[project.optional-dependencies]
+# Everything `full` named is a plain dependency now. The name stays so that
+# `pip install ".[full]"` keeps working.
+full = []
 # Semantic search for the knowledge graph. Separate from `full` because
 # sentence-transformers requires torch, whose Linux wheel metadata pulls
 # cuda-toolkit, cudnn, nccl, nvshmem and triton unconditionally — no GPU check,
@@ -106,6 +110,7 @@ Issues = "https://github.com/cirwel/unitares/issues"
 Changelog = "https://github.com/cirwel/unitares/blob/master/docs/CHANGELOG.md"
 
 [project.scripts]
+unitares = "src.local_install:cli_main"
 unitares-trial = "src.trial_mcp:cli_main"
 
 # The repository intentionally has a Python package literally named `src`.
@@ -136,11 +141,20 @@ unitares-trial = "src.trial_mcp:cli_main"
 # metadata exists so the tree is a coherent, testable package.
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["src", "src.*", "governance_core", "governance_core.*", "config", "config.*"]
+include = [
+    "src", "src.*", "governance_core", "governance_core.*", "config", "config.*",
+    # Read by the server at run time; src/local_install.py copies them beside it.
+    "db.postgres", "db.postgres.*", "dashboard", "dashboard.*", "skills", "skills.*",
+]
+exclude = ["dashboard.tests*", "dashboard.node_modules*"]
 
 [tool.setuptools.package-data]
 src = ["*.json", "*.yaml"]
 config = ["eisv_instrument_eras.json"]
+"*" = ["*.sql", "*.html", "*.js", "*.css", "*.svg", "*.md", "*.json", "*.woff2", "*.png", "LICENSE*"]
+# Version numbers put dots in these directory names, and package discovery skips
+# a directory whose name has one.
+"dashboard.redesign.vendor" = ["**/*"]
 
 [tool.pytest.ini_options]
 python_files = ["test_*.py", "*_test.py"]

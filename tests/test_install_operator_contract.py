@@ -32,9 +32,11 @@ def test_shared_contract_http_setup_has_runnable_dependency_contract() -> None:
         assert install in setup
         assert start in setup
 
-    full = tomllib.loads(_read("pyproject.toml"))["project"][
-        "optional-dependencies"
-    ]["full"]
+    project = tomllib.loads(_read("pyproject.toml"))["project"]
+    # The `.[full]` command above must keep working; what it named is installed
+    # by default now, because the `unitares` command runs the whole server.
+    assert "full" in project["optional-dependencies"]
+    full = project["dependencies"]
     assert "uvicorn>=0.35.0,<1.0.0" in full
     assert any(requirement.startswith("starlette") for requirement in full)
     assert "webauthn>=2.8.0,<4.0.0" in full
@@ -66,8 +68,8 @@ def _installed_names(relative: str) -> set[str]:
 
 
 def test_full_extra_and_requirements_full_agree_on_what_is_installed() -> None:
-    """pyproject's `full` extra and requirements/full.txt are hand-maintained
-    separately, and nothing compared them as sets.
+    """What a plain install (and `.[full]`) carries and requirements/full.txt are
+    hand-maintained separately, and nothing compared them as sets.
 
     That is how sentence-transformers came to sit in both while the container
     excluded it, and it is how a later edit to one file could silently miss the
@@ -79,15 +81,17 @@ def test_full_extra_and_requirements_full_agree_on_what_is_installed() -> None:
     carries the `dev` extra plus fakeredis, which is in no extra at all — so
     this asserts only that nothing in `full` is missing from it.
     """
-    extras = tomllib.loads(_read("pyproject.toml"))["project"][
-        "optional-dependencies"
-    ]
-    full = {_requirement_name(requirement) for requirement in extras["full"]}
-    installed = _installed_names("requirements/full.txt")
+    project = tomllib.loads(_read("pyproject.toml"))["project"]
+    declared = project["dependencies"] + project["optional-dependencies"]["full"]
+    full = {_requirement_name(requirement) for requirement in declared}
+    assert "uvicorn" in full  # The server's requirements are really in the set.
+    # full.txt starts with `-r core.txt`.
+    assert "\n-r core.txt\n" in _read("requirements/full.txt")
+    installed = _installed_names("requirements/full.txt") | _installed_names("requirements/core.txt")
 
     missing = sorted(full - installed)
     assert not missing, (
-        f"in pyproject's `full` extra but not installed by "
+        f"installed by pyproject but not by "
         f"requirements/full.txt: {missing}"
     )
 
@@ -100,9 +104,8 @@ def test_optional_extras_are_not_installed_by_default() -> None:
     162 MB without). The extra only means something if the default install
     paths leave it out, so assert that rather than trusting the comment.
     """
-    extras = tomllib.loads(_read("pyproject.toml"))["project"][
-        "optional-dependencies"
-    ]
+    project = tomllib.loads(_read("pyproject.toml"))["project"]
+    extras = project["optional-dependencies"]
     optional = {_requirement_name(r) for r in extras["embeddings"]}
 
     for requirements_file in ("requirements/full.txt", "requirements/docker.txt"):
@@ -112,10 +115,10 @@ def test_optional_extras_are_not_installed_by_default() -> None:
             f"extra exists to keep off the default path"
         )
 
-    full = {_requirement_name(r) for r in extras["full"]}
-    assert not (optional & full), (
-        "the `embeddings` extra duplicates a package already in `full`, so "
-        "`.[full]` would install it regardless"
+    default = {_requirement_name(r) for r in project["dependencies"] + extras["full"]}
+    assert not (optional & default), (
+        "the `embeddings` extra duplicates a package every install already "
+        "gets, so leaving it out would change nothing"
     )
 
 

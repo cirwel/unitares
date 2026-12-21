@@ -710,6 +710,36 @@ jobs:
         print("trial wheel smoke OK")
         PY
 
+    - name: The unitares command from the installed wheel (own database, no repo)
+      env:
+        UNITARES_LOCAL_HOME: /tmp/uni/server
+      run: |
+        cd /tmp
+        python - <<'PY'
+        import re, urllib.parse, urllib.request
+        from src import local_install
+
+        port = local_install.ensure_running()
+        page = f"http://127.0.0.1:{port}/dashboard"
+        with urllib.request.urlopen(page) as reply:
+            base, html = reply.geturl(), reply.read().decode()
+        base = urllib.parse.urljoin(base, (re.findall(r'<base href="([^"]+)"', html) or [""])[0])
+        wanted = re.findall(r'<(?:script|link)[^>]+(?:src|href)="([^"]+\.(?:js|css)(?:\?[^"]*)?)"', html)
+        assert len(wanted) > 5, wanted
+        for name in wanted:
+            url = urllib.parse.urljoin(base, name)
+            if not url.startswith(f"http://127.0.0.1:{port}/"):
+                continue
+            with urllib.request.urlopen(url) as reply:  # Raises on anything but success.
+                assert len(reply.read()) > 100, url
+        print(f"dashboard and its {len(wanted)} files OK")
+        guides = list((local_install.server_home() / "app").glob("*/skills/*/references/*.md"))
+        assert len(guides) > 5, guides
+        print(f"{len(guides)} agent guide references OK")
+        PY
+        unitares status
+        unitares stop
+
   sdk-package:
     # Be our own consumer.
     #
