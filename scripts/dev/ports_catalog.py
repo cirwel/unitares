@@ -68,7 +68,8 @@ PORTS = [
     },
     {
         "port": 8788,
-        "service": "Surface lease plane + governed-effect plane (BEAM)",
+        "service": "Surface lease plane + governed-effect plane (BEAM); "
+        "file claims only, from the MCP server, under the `unitares` command",
         "host": "governance host",
         "source": "`LEASE_PLANE_BASE_URL` default — `src/services/runtime_queries.py`",
         "verify": "src/services/runtime_queries.py",
