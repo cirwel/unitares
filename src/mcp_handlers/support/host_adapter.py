@@ -313,14 +313,27 @@ HOST_ADAPTER_EXTENSION_NOTE = (
 )
 
 
+_DIRECT_NOTE = (
+    "This server runs the Codex, Claude and Antigravity adapters itself, through "
+    "the command-line tools signed in on its machine. They serve "
+    "delegate_inference and consult(effort='thorough'). "
+    "UNITARES_HOST_ADAPTER_ENABLED turns them on (1) or off (0)."
+)
+
+
+def host_adapter_note() -> str:
+    """What the strong hosts are and how to turn them on, for this server."""
+    return _DIRECT_NOTE if direct_runner.runs_directly() else HOST_ADAPTER_EXTENSION_NOTE
+
+
 def host_adapter_ids() -> tuple[str, ...]:
-    """The host ids the orchestrator extension serves."""
+    """The host ids the orchestrator extension, or this server directly, serves."""
     return tuple(_HOST_COMMANDS)
 
 
 def host_adapter_lane_configured() -> bool:
-    """Whether this server is set up to use the orchestrator extension at all:
-    the opt-in flag AND the orchestrator bearer. Per-host readiness (CLI on
+    """Whether this server is set up to run host adapters at all: the opt-in flag
+    AND either the orchestrator bearer or the direct route. Per-host readiness (CLI on
     PATH, cooldown, operator switch-off) is ``host_adapter_available``."""
     return host_adapter_enabled() and _can_run_commands()
 
@@ -375,7 +388,8 @@ def _orchestrator_url() -> str:
 
 def host_adapter_available(host_id: str) -> bool:
     """A host adapter is available only when: opt-in flag on, its CLI resolves,
-    a bearer token for the orchestrator is configured, and the provider is not
+    there is a way to run it (a bearer token for the orchestrator, or the direct
+    route), and the provider is not
     in a cooldown after a quota or auth failure (host_availability). Orchestrator
     reachability is checked at call time (fail-safe), not here, to keep this
     cheap for the registry."""

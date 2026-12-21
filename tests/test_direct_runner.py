@@ -6,9 +6,9 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 import time
-import types
 
 import pytest
 
@@ -92,12 +92,48 @@ async def test_a_stopped_cli_takes_a_helper_that_left_its_group(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_number_that_the_system_gave_to_someone_else_is_not_signalled(monkeypatch):
+@pytest.mark.parametrize(("command", "timeout_s"), [
+    ("exit 3", 10), ("trap 'exit 0' TERM; while :; do sleep 0.05; done", 0.5),
+])
+async def test_its_number_is_still_its_own_whenever_something_is_signalled(monkeypatch, command, timeout_s):
+    """Once a command is reaped, the system may give its number to anyone."""
     signalled = []
-    monkeypatch.setattr(direct_runner.os, "killpg", lambda pid, number: signalled.append(pid))
-    ended = types.SimpleNamespace(pid=os.getpid(), returncode=0)  # In use, though the command is over.
-    await direct_runner._end(ended)
-    assert signalled == []
+
+    def killpg(pid, number, real=os.killpg):
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)  # Raises if it was reaped.
+        signalled.append(number)
+        real(pid, number)
+
+    monkeypatch.setattr(direct_runner.os, "killpg", killpg)
+    ended = await direct_runner.run(_shell(command), timeout_s=timeout_s)
+    assert ended["exit_status"] == (3 if command == "exit 3" else None)
+    assert signalled[-1] == signal.SIGKILL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flood", ["yes", "cat /dev/zero"])
+async def test_a_cli_that_floods_its_output_is_stopped_in_time(monkeypatch, flood):
+    monkeypatch.setattr(direct_runner, "_REAP_GRACE_S", 0.3)
+    monkeypatch.setattr(direct_runner, "MAX_LINE_BYTES", 1_000_000)
+    begin = time.monotonic()
+    ended = await direct_runner.run(_shell(f"trap '' TERM; {flood}"), timeout_s=1)
+    assert ended["timed_out"] or "over 1000000 bytes" in ended["error"]
+    assert time.monotonic() - begin < 4
+
+
+@pytest.mark.asyncio
+async def test_a_helper_that_holds_the_output_open_does_not_delay_the_answer():
+    begin = time.monotonic()
+    ended = await direct_runner.run(_shell("sleep 60 & echo $!; echo answer"), timeout_s=20)
+    assert (ended["exit_status"], ended["output"][1]) == (0, "answer")
+    assert time.monotonic() - begin < 5
+    assert await _gone(int(ended["output"][0]))
+
+
+@pytest.mark.asyncio
+async def test_text_a_command_cannot_carry_is_refused_before_anything_starts():
+    ended = await direct_runner.run(_shell("echo $P", P="a\x00b"), timeout_s=5)
+    assert ended["started"] is False and "null" in ended["error"]
 
 
 @pytest.mark.asyncio
@@ -120,6 +156,26 @@ async def test_a_cancelled_call_stops_its_cli(tmp_path):
     with pytest.raises(asyncio.CancelledError):
         await call
     assert await _gone(int(note.read_text()))
+
+
+@pytest.mark.asyncio
+async def test_however_often_a_call_is_cancelled_it_returns_only_when_its_cli_is_over(monkeypatch, tmp_path):
+    monkeypatch.setattr(direct_runner, "_REAP_GRACE_S", 0.6)
+    monkeypatch.setattr(direct_runner, "_slots", None)
+    note = tmp_path / "pid"
+    call = asyncio.create_task(direct_runner.run(
+        _shell(f"trap '' TERM; echo $$ > '{note}'; while :; do sleep 0.05; done"), timeout_s=30,
+    ))
+    while not (note.exists() and note.read_text().strip()):
+        await asyncio.sleep(0.02)
+    for _ in range(3):
+        call.cancel()
+        await asyncio.sleep(0.05)
+        assert not call.done() and direct_runner._slot()._value == direct_runner.MAX_AT_ONCE - 1
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    assert not _alive(int(note.read_text()))
+    assert direct_runner._slot()._value == direct_runner.MAX_AT_ONCE
 
 
 @pytest.mark.asyncio
@@ -199,6 +255,23 @@ async def test_a_deadline_that_has_passed_lets_another_host_be_tried(direct):
         "claude:host-adapter", "?", timeout_s=20, deadline=time.monotonic() - 1,
     )
     assert result["ok"] is False and result["dispatch_phase"] == "preflight"
+
+
+@pytest.mark.asyncio
+async def test_what_is_missing_is_described_without_a_service_this_server_does_not_use(direct, monkeypatch):
+    from src.mcp_handlers.support.delegated_inference import DelegatedInferenceRequest, run_delegated_inference
+    from src.mcp_handlers.support.inference_registry import inference_extensions
+
+    def told() -> str:
+        return json.dumps([inference_extensions(), consultation._thorough_not_configured_recovery()])
+
+    assert "UNITARES_HOST_ADAPTER_ENABLED" in told() and "orchestrator" not in told().replace("agent_orchestrator", "")
+    monkeypatch.setenv("UNITARES_HOST_ADAPTER_ENABLED", "0")
+    outcome = await run_delegated_inference(DelegatedInferenceRequest("?", "requester", "claude:host-adapter"))
+    assert outcome.failure is not None and "switched off" in outcome.failure.message
+    assert "UNITARES_HOST_ADAPTER_ENABLED" in outcome.failure.recovery["action"]
+    monkeypatch.delenv("UNITARES_HOST_ADAPTER_DIRECT")
+    assert "orchestrator" in told()
 
 
 def test_a_cli_is_available_only_with_some_way_to_run_it(direct, monkeypatch):

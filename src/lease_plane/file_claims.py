@@ -298,7 +298,7 @@ def _listening_socket(port: int) -> socket.socket | None:
     # would take over its local traffic. So ask first whether anyone answers.
     with socket.socket() as caller:
         caller.settimeout(1)
-        if port and caller.connect_ex(("127.0.0.1", port)) == 0:
+        if caller.connect_ex(("127.0.0.1", port)) == 0:
             return None
     sock = socket.socket()
     try:
@@ -327,11 +327,11 @@ async def answering() -> AsyncIterator[None]:
         return
     try:
         port = int(os.getenv("UNITARES_LEASE_PLANE_HTTP_PORT", "").strip() or DEFAULT_PORT)
-        sock = _listening_socket(port)
-    except (ValueError, OverflowError):
-        port, sock = -1, None
+        sock = _listening_socket(port) if 0 < port < 65536 else None
+    except ValueError:
+        sock = None
     if sock is None:
-        logger.warning("file claims are off: port %s is taken or not a port", port)
+        logger.warning("file claims are off: their port is taken, or UNITARES_LEASE_PLANE_HTTP_PORT is not a port")
         yield
         return
 

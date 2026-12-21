@@ -219,14 +219,17 @@ async def test_it_answers_while_the_server_runs_and_stops_with_it(monkeypatch):
     {"UNITARES_FILE_LEASES_ENABLED": "0"},
     {"UNITARES_LEASE_PLANE_HTTP_PORT": "not a port"},
     {"UNITARES_LEASE_PLANE_HTTP_PORT": "99999"},
+    {"UNITARES_LEASE_PLANE_HTTP_PORT": "0"},
 ])
 async def test_it_stays_silent_when_it_is_not_wanted(monkeypatch, settings):
     port = _free_port()
     for name, value in {"UNITARES_EMBEDDED_DATABASE": "1", "UNITARES_LEASE_PLANE_HTTP_PORT": str(port), **settings}.items():
         monkeypatch.setenv(name, value)
+    tasks = {task.get_name() for task in asyncio.all_tasks()}
     async with file_claims.answering():
         await asyncio.sleep(0.05)
         assert await _health(port) is None
+        assert {task.get_name() for task in asyncio.all_tasks()} == tasks  # Nor on any other port.
 
 
 @pytest.mark.parametrize("address", ["127.0.0.1", "0.0.0.0"])

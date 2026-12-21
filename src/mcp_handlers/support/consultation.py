@@ -1099,11 +1099,17 @@ def _success(
     return ConsultationOutcome(data=data, provenance=recorded)
 
 
-_THOROUGH_NOT_CONFIGURED_RECOVERY = (
-    "This server does not run the agent orchestrator extension that serves "
-    "effort='thorough'. Use effort='standard', or pass allow_degraded=true to "
-    "accept a standard local answer."
-)
+def _thorough_not_configured_recovery() -> str:
+    missing = (
+        "Outside models are switched off on this server "
+        "(UNITARES_HOST_ADAPTER_ENABLED=0), and they serve "
+        if direct_runner.runs_directly() else
+        "This server does not run the agent orchestrator extension that serves "
+    )
+    return missing + (
+        "effort='thorough'. Use effort='standard', or pass allow_degraded=true to "
+        "accept a standard local answer."
+    )
 
 
 def _recovery_for_upstream(
@@ -1119,7 +1125,7 @@ def _recovery_for_upstream(
             "host was requested."
         )
     if failure.details.get("reason") == "extension_not_configured":
-        return _THOROUGH_NOT_CONFIGURED_RECOVERY
+        return _thorough_not_configured_recovery()
     if failure.possibly_running:
         return (
             "The thorough execution may still be running; reconcile the execution "
@@ -1260,7 +1266,7 @@ async def run_consultation(request: ConsultRequest) -> ConsultationOutcome:
                     "Choose privacy='cloud_allowed', or permit a standard local "
                     "result with allow_degraded=true."
                     if host_adapter_lane_configured()
-                    else _THOROUGH_NOT_CONFIGURED_RECOVERY
+                    else _thorough_not_configured_recovery()
                 ),
                 delivery=None,
                 failure_details={"reason": "thorough_route_requires_external_processing"},
@@ -1323,7 +1329,7 @@ async def run_consultation(request: ConsultRequest) -> ConsultationOutcome:
                 code=reason_code,
                 category="system_error",
                 recovery_action=(
-                    _THOROUGH_NOT_CONFIGURED_RECOVERY if not_configured else
+                    _thorough_not_configured_recovery() if not_configured else
                     "Pass host_id from list_inference_hosts, or configure "
                     "consult.thorough.prefer in UNITARES_INFERENCE_HOSTS_FILE. "
                     "Without a preference, exactly one enabled and available peer "

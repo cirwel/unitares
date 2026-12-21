@@ -54,10 +54,10 @@ from src.local_inference_env import (
 from . import host_availability
 from .host_adapter import (
     HOST_ADAPTER_EXTENSION,
-    HOST_ADAPTER_EXTENSION_NOTE,
     host_adapter_available,
     host_adapter_ids,
     host_adapter_lane_configured,
+    host_adapter_note,
 )
 
 
@@ -446,7 +446,7 @@ def inference_extensions() -> dict[str, Any]:
             "configured": host_adapter_lane_configured(),
             "host_ids": list(host_adapter_ids()),
             "serves": ["delegate_inference", "consult(effort='thorough')"],
-            "note": HOST_ADAPTER_EXTENSION_NOTE,
+            "note": host_adapter_note(),
         },
     }
 
