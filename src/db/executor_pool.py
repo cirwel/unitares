@@ -134,7 +134,20 @@ async def _await_on_loop(
         except RuntimeError:
             coro.close()
             raise ConnectionError("Database executor loop is not running") from None
-    return await asyncio.wrap_future(future)
+    try:
+        return await asyncio.wrap_future(future)
+    except asyncio.CancelledError:
+        # A forced close() cancels the work on the executor loop, and
+        # wrap_future raises that here as CancelledError although nobody
+        # cancelled this task. A background loop takes it for a shutdown and
+        # exits for good, so report the lost operation instead. A shutdown, an
+        # asyncio.timeout and an anyio scope all cancel the task itself.
+        task = asyncio.current_task()
+        if task is None or task.cancelling():
+            raise
+        raise ConnectionError(
+            "Database operation cancelled: its connection pool was closed"
+        ) from None
 
 
 class _Transaction:
