@@ -937,12 +937,6 @@ async def _probe_lease_plane_boundary(loop) -> Dict[str, Any]:
     import os
 
     try:
-        from src.lease_plane import (
-            HealthOk,
-            LeasePlaneClient,
-            LeasePlaneClientConfig,
-        )
-
         base_url = os.getenv("LEASE_PLANE_BASE_URL", "http://127.0.0.1:8788")
         bearer = os.getenv("LEASE_PLANE_BEARER_TOKEN", "") or ""
 
@@ -958,6 +952,14 @@ async def _probe_lease_plane_boundary(loop) -> Dict[str, Any]:
                 "url": base_url,
                 "reason": "LEASE_PLANE_BEARER_TOKEN not configured",
             }
+
+        # After the check above: the client comes from the SDK, which a server
+        # without file claims need not have installed.
+        from src.lease_plane import (
+            HealthOk,
+            LeasePlaneClient,
+            LeasePlaneClientConfig,
+        )
 
         config = LeasePlaneClientConfig(
             base_url=base_url,
