@@ -46,21 +46,21 @@ It speaks MCP, the standard way AI tools connect to outside services, and plain 
 
 ## Install
 
-**Quick trial, one command, no separate database server.** With [uv](https://docs.astral.sh/uv/getting-started/installation/) installed (it fetches the right Python for you), add the trial server to your agent:
+**Try it.** One command, nothing else to run. With [uv](https://docs.astral.sh/uv/getting-started/installation/) installed (it fetches the right Python for you), add it to your agent:
 
 - Claude Code: `claude mcp add unitares-trial -- uvx --from git+https://github.com/cirwel/unitares unitares-trial`
 - Codex: `codex mcp add unitares-trial -- uvx --from git+https://github.com/cirwel/unitares unitares-trial`
 - Any other MCP client: use `uvx --from git+https://github.com/cirwel/unitares unitares-trial` as a local (stdio) server command.
 
-The trial runs the current development version and keeps its data in `~/.local/share/unitares/trial.sqlite3` (`--db PATH` changes it). From a clone, `pip install . && unitares-trial` starts the same server. The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows what agents send and get back.
+This runs the current development version and keeps its data in one file, `~/.local/share/unitares/trial.sqlite3` (`--db PATH` changes it). It covers findings, check-ins and outcomes; reviews, edit leases and the dashboard come with the install below. The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows what agents send and get back.
 
-**Full server with Docker** (needs Git, `curl`, and Docker Compose):
+**Install it.** The server, with Docker (needs Git, `curl`, and Docker Compose):
 
 ```bash
 v=$(curl -fsSL https://raw.githubusercontent.com/cirwel/unitares/master/PUBLISHED_VERSION) && git clone --branch "v$v" --depth 1 https://github.com/cirwel/unitares.git && cd unitares && docker compose up -d --wait
 ```
 
-Then point your agent at `http://localhost:8767/mcp/` and open the dashboard at `http://localhost:8767/dashboard`. Homebrew, smaller or larger setups, custom ports, and updates are in the [install guide](docs/manual/02-install.md).
+Then point your agent at `http://localhost:8767/mcp/` and open the dashboard at `http://localhost:8767/dashboard`. Homebrew, custom ports, updates, and the parts you can switch on or off are in the [install guide](docs/manual/02-install.md).
 
 To switch to another checkout later, run `docker compose down` without `-v` so your data stays, or use the [managed launcher](docs/manual/02-install.md#managed-checkout-alternative), `scripts/install/launch.sh`.
 
