@@ -71,14 +71,14 @@ REQUIRED_EXTENSIONS = ("age", "vector", "pgcrypto", "pg_trgm")
 def embedded_database() -> bool:
     """True when src/local_install.py started this server on its own database.
 
-    That PostgreSQL carries pgvector and none of the other extensions. The
-    launcher selects the postgres knowledge backend, which needs no AGE graph.
+    That PostgreSQL uses no extensions. The launcher selects the postgres
+    knowledge backend, which needs no AGE graph and has no semantic search.
     """
     return os.environ.get("UNITARES_EMBEDDED_DATABASE", "") == "1"
 
 
 def required_extensions() -> tuple[str, ...]:
-    return ("vector",) if embedded_database() else REQUIRED_EXTENSIONS
+    return () if embedded_database() else REQUIRED_EXTENSIONS
 
 
 def _hash_db_url(db_url: str) -> str:
