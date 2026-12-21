@@ -167,7 +167,12 @@ PUBLIC_POSITIONING_CHECKS: dict[str, list[tuple[str, tuple[str, ...]]]] = {
         SINGLE_OPERATOR_SCOPE,
         (
             "what single-operator means",
-            ('so "single-operator" means one administrative root, not one user',),
+            (
+                # Whole and verbatim: cirwel.org prints it and checks it here.
+                "The operator is whoever administers a deployment, one person or a team "
+                "holding its operator credentials, so \"single-operator\" means one "
+                "administrative root, not one user.",
+            ),
         ),
         (
             "public definition",
