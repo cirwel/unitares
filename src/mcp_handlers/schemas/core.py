@@ -1533,14 +1533,20 @@ class ConsultParams(AgentIdentityMixin):
         min_length=1,
         max_length=200,
         description=(
-            "Standard lane only: the local model to use, one of the models "
+            "Standard lane: the local model to use, one of the models "
             "list_inference_hosts reports for ollama:local. A model the endpoint "
             "does not list is refused (MODEL_NOT_SERVED). Naming one routes the "
             "call to the configured endpoint (no Hugging Face fallback); privacy "
             "still applies. Omitted: the operator's UNITARES_MODEL_ID, else the "
-            "sole served model at an explicitly configured UNITARES_MODEL_BASE_URL."
+            "sole served model at an explicitly configured UNITARES_MODEL_BASE_URL. "
+            "Thorough lane: only with one CLI host pinned by host_id (refused with "
+            "automatic routing or host_ids); passed to that CLI, and a name that "
+            "states another family than the CLI serves is refused. Omitted: the "
+            "host's default_model from list_inference_hosts, else the CLI's own."
         ),
-        json_schema_extra={"brief": "Standard lane: a model ollama:local lists."},
+        json_schema_extra={
+            "brief": "Standard: a model ollama:local lists. Thorough: needs host_id.",
+        },
     )
     purpose: Literal["answer", "critique", "summarize", "generate"] = Field(
         "answer",

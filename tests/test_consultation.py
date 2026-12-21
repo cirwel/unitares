@@ -3064,3 +3064,203 @@ def test_failover_attempt_budget_boundaries(monkeypatch, remaining_s, expected_p
 
     assert peer == expected_peer
     assert [item["host_id"] for item in passed] == expected_skips
+
+
+# --- thorough-lane model: per-call on a pinned host, operator default per host ---
+
+
+def _hosts_file(monkeypatch, tmp_path, hosts, prefer=None):
+    from src import inference_config
+
+    body = {"version": 1, "hosts": hosts, "jobs": {"consult.thorough": {
+        "prefer": prefer or ["claude:host-adapter", "codex:host-adapter", "antigravity:host-adapter"],
+    }}}
+    path = tmp_path / "model-hosts.json"
+    path.write_text(json.dumps(body))
+    path.chmod(0o600)
+    monkeypatch.setenv(inference_config.HOSTS_FILE_ENV, str(path))
+    inference_config._cache.update(key=None, result=None)
+
+
+def _echoing_host(monkeypatch, results=None):
+    """A delegated service that records each request and, like the real one,
+    reports the model it was given as model_requested."""
+    calls = []
+
+    async def fake(request):
+        calls.append((request.host_id, request.model))
+        if results is not None and request.host_id in results:
+            outcome = results[request.host_id]
+            if not outcome.ok:
+                return outcome
+        outcome = _completed(
+            route="agent_orchestrator", host_id=request.host_id,
+            privacy_class="operator_authorized_external",
+        )
+        outcome.inference["model_requested"] = request.model
+        return outcome
+
+    monkeypatch.setattr(co, "run_delegated_inference", fake)
+    monkeypatch.setattr(co, "host_adapter_available", lambda h: True)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_a_pinned_cli_host_runs_the_model_the_caller_names(monkeypatch, audit_sinks):
+    calls = _echoing_host(monkeypatch)
+
+    parsed = _payload(await co.handle_consult({
+        "brief": "q", "host_id": "codex:host-adapter", "privacy": "cloud_allowed",
+        "model": "gpt-6-terra", "response_mode": "full",
+    }))
+
+    assert parsed["success"] is True, parsed
+    assert calls == [("codex:host-adapter", "gpt-6-terra")]
+    assert parsed["diagnostics"]["model_requested"] == "gpt-6-terra"
+    assert parsed["diagnostics"]["model_source"] == "request"
+    assert parsed["family"] == "openai"
+    _, pg = await audit_sinks()
+    assert pg[0]["details"]["route"]["model_source"] == "request"
+
+
+@pytest.mark.asyncio
+async def test_without_a_model_or_a_default_the_cli_runs_its_own(monkeypatch):
+    calls = _echoing_host(monkeypatch)
+
+    parsed = _payload(await co.handle_consult({
+        "brief": "q", "host_id": "codex:host-adapter", "privacy": "cloud_allowed",
+        "response_mode": "full",
+    }))
+
+    assert parsed["success"] is True, parsed
+    assert calls == [("codex:host-adapter", None)]
+    assert "model_source" not in parsed["diagnostics"]
+    assert "model_requested" not in parsed["diagnostics"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra,reason", [
+    ({"effort": "thorough", "privacy": "cloud_allowed"}, "model_needs_pinned_host"),
+    ({"host_ids": ["codex:host-adapter", "antigravity:host-adapter"], "privacy": "cloud_allowed"},
+     "model_needs_pinned_host"),
+    ({"host_id": "hf:router", "privacy": "cloud_allowed"}, "model_outside_local_standard_lane"),
+    ({"host_id": "claude:host-adapter", "privacy": "cloud_allowed"}, "model_not_runnable_on_host"),
+])
+async def test_a_model_the_route_cannot_honour_is_refused_before_any_host(monkeypatch, extra, reason):
+    calls = _echoing_host(monkeypatch)
+    standard = AsyncMock(return_value=_completed())
+    monkeypatch.setattr(co, "run_model_inference", standard)
+
+    parsed = _payload(await co.handle_consult({"brief": "x", "model": "gpt-6-terra", **extra}))
+
+    assert parsed["success"] is False
+    assert parsed["error_code"] == "INVALID_CONSULT_MODEL"
+    assert reason in json.dumps(parsed)
+    assert calls == []
+    standard.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_model_that_could_read_as_a_cli_option_is_refused(monkeypatch):
+    calls = _echoing_host(monkeypatch)
+
+    parsed = _payload(await co.handle_consult({
+        "brief": "x", "host_id": "codex:host-adapter", "privacy": "cloud_allowed",
+        "model": "--dangerously-bypass",
+    }))
+
+    assert parsed["error_code"] == "INVALID_CONSULT_MODEL"
+    assert "model_not_runnable_on_host" in json.dumps(parsed)
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_operator_defaults_apply_per_hop_and_never_carry_over(monkeypatch, tmp_path):
+    """Failover resolves the next host's default afresh: a host without one
+    gets no model, never the previous host's."""
+    _hosts_file(monkeypatch, tmp_path, {
+        "codex:host-adapter": {"model": "gpt-6-terra"},
+    }, prefer=["codex:host-adapter", "antigravity:host-adapter"])
+    calls = _echoing_host(monkeypatch, results={"codex:host-adapter": _quota_failure()})
+    monkeypatch.setattr(co, "get_session_signals",
+                        lambda: SessionSignals(reported_harness_type="claude-code"))
+
+    parsed = _payload(await co.handle_consult({
+        "brief": "q", "effort": "thorough", "privacy": "cloud_allowed", "response_mode": "full",
+    }))
+
+    assert parsed["success"] is True, parsed
+    assert calls == [("codex:host-adapter", "gpt-6-terra"), ("antigravity:host-adapter", None)]
+    assert "model_source" not in parsed["diagnostics"]
+
+
+@pytest.mark.asyncio
+async def test_an_operator_default_is_used_and_reported(monkeypatch, tmp_path):
+    _hosts_file(monkeypatch, tmp_path, {
+        "antigravity:host-adapter": {"model": "claude-sonnet-5-5"},
+    })
+    calls = _echoing_host(monkeypatch)
+
+    parsed = _payload(await co.handle_consult({
+        "brief": "q", "host_id": "antigravity:host-adapter", "privacy": "cloud_allowed",
+        "response_mode": "full",
+    }))
+
+    assert parsed["success"] is True, parsed
+    assert calls == [("antigravity:host-adapter", "claude-sonnet-5-5")]
+    assert parsed["diagnostics"]["model_source"] == "operator_default"
+    # The file resolved agy's family from the model it serves by default.
+    assert parsed["family"] == "anthropic"
+
+
+@pytest.mark.asyncio
+async def test_an_anthropic_default_on_agy_is_excluded_for_a_claude_caller(monkeypatch, tmp_path):
+    """One family rule drives routing too: agy serving a Claude model by
+    default is the caller's own family, so automatic routing passes it."""
+    _hosts_file(monkeypatch, tmp_path, {
+        "antigravity:host-adapter": {"model": "claude-sonnet-5-5"},
+    }, prefer=["antigravity:host-adapter", "codex:host-adapter"])
+    calls = _echoing_host(monkeypatch)
+    monkeypatch.setattr(co, "get_session_signals",
+                        lambda: SessionSignals(reported_harness_type="claude-code"))
+
+    parsed = _payload(await co.handle_consult({
+        "brief": "q", "effort": "thorough", "privacy": "cloud_allowed",
+    }))
+
+    assert parsed["success"] is True, parsed
+    assert calls == [("codex:host-adapter", None)]
+    assert parsed["skipped"][0]["reason"] == "excluded_family"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model,family", [
+    ("claude-opus-5-5", "anthropic"),
+    ("gemini-4-argon", "google"),
+    ("gpt-oss-120b", "openai"),
+    ("house-alias", "unknown"),
+])
+async def test_a_requested_model_on_agy_reports_the_family_its_name_states(monkeypatch, model, family):
+    _echoing_host(monkeypatch)
+
+    parsed = _payload(await co.handle_consult({
+        "brief": "q", "host_id": "antigravity:host-adapter", "privacy": "cloud_allowed",
+        "model": model,
+    }))
+
+    assert parsed["success"] is True, parsed
+    assert parsed["family"] == family
+
+
+@pytest.mark.asyncio
+async def test_council_members_use_each_hosts_default(monkeypatch, tmp_path):
+    _hosts_file(monkeypatch, tmp_path, {"codex:host-adapter": {"model": "gpt-6-terra"}})
+    calls = _echoing_host(monkeypatch)
+
+    parsed = _payload(await co.handle_consult({
+        "brief": "q", "host_ids": ["codex:host-adapter", "antigravity:host-adapter"],
+        "privacy": "cloud_allowed",
+    }))
+
+    assert parsed["success"] is True, parsed
+    assert sorted(calls) == [("antigravity:host-adapter", None), ("codex:host-adapter", "gpt-6-terra")]

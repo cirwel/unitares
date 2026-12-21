@@ -229,8 +229,10 @@ class ConsultRequest:
     allow_degraded: bool = False
     response_mode: str = "compact"
     host_id: str | None = None
-    # The local model the caller chose (standard lane only); None uses the
-    # operator's default or the endpoint's only served model.
+    # The model the caller chose. Standard lane: a local model; None uses the
+    # operator's default or the endpoint's only served model. Thorough lane
+    # (one pinned CLI host only): passed to the CLI; None uses the host's
+    # default from the hosts file, else the CLI's own.
     model: str | None = None
     # Explicitly pinned, or selected from the deployment policy.
     thorough_host_id: str | None = None
@@ -858,6 +860,7 @@ async def _run_thorough(
         prompt=prompt,
         requesting_agent_uuid=request.requester_uuid,
         host_id=request.thorough_host_id,
+        model=_thorough_model(request),
         task_type=_THOROUGH_TASK_TYPES[request.purpose],
         timeout_s=_thorough_attempt_timeout_s(request.thorough_host_id),
     ))
@@ -999,6 +1002,7 @@ def _success(
         brief_hash=brief_hash,
         constructed_prompt_hash=prompt_hash,
     )
+    _annotate_thorough_model(request, provenance)
     if outcome.inference.get("accountability_class") != "tool_evidence":
         return dataclasses.replace(_failed(
             request,
@@ -1483,6 +1487,7 @@ _RECORD_ROUTE_FIELDS = (
     "model_reporting_status",
     "model_reroutes",
     "family",
+    "model_source",
 )
 _IDENTIFIER_SHAPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}")
 # Codes and categories are snake_case constants (upstream failure codes are
@@ -1696,6 +1701,83 @@ def _pinned_host_refusal(
     return None
 
 
+def _model_refusal(request: ConsultRequest) -> tuple[str, str, str] | None:
+    """Why a caller-named model cannot apply to this call, or None.
+
+    On the standard lane a model picks a local model (checked against the
+    served list later). On the thorough lane it needs exactly one pinned CLI
+    host: automatic routing could fail over to a CLI that cannot run it, and a
+    council sends one brief to several different CLIs. A caller who names a
+    model gets an attempt with it or a refusal, never another model silently.
+    """
+    model = request.model
+    assert model is not None
+    if request.effort == "standard":
+        if request.host_id == "hf:router":
+            return (
+                "model chooses a local model on the standard lane; hf:router takes none",
+                "Omit model for hf:router, or pin host_id='ollama:local'.",
+                "model_outside_local_standard_lane",
+            )
+        return None
+    host_id = request.host_id
+    if request.council_id is not None or host_id not in _THOROUGH_HOST_ROUTES:
+        return (
+            "model on the thorough lane needs one pinned host: automatic routing "
+            "and councils use each host's default model",
+            "Pin one CLI host with host_id to choose its model, or omit model to "
+            "use each host's default.",
+            "model_needs_pinned_host",
+        )
+    problem = inference_config.model_name_problem(host_id, model)
+    if problem is not None:
+        return (
+            f"model {problem}",
+            f"Name a model {host_id} can run, or omit model for its default.",
+            "model_not_runnable_on_host",
+        )
+    return None
+
+
+def _thorough_model(request: ConsultRequest) -> str | None:
+    """The model the thorough attempt on ``request.thorough_host_id`` passes:
+    the caller's, else that host's operator default, else None (the CLI's own).
+
+    Read per attempt, so a failover hop gets the next host's default (or
+    none), never the previous host's.
+    """
+    if request.model is not None:
+        return request.model
+    if request.thorough_host_id is None:
+        return None
+    return inference_config.default_model(
+        request.thorough_host_id, inference_config.load().config,
+    )
+
+
+def _annotate_thorough_model(request: ConsultRequest, provenance: dict[str, Any]) -> None:
+    """Say where a thorough call's model came from, and the family it states.
+
+    ``model_requested`` is what was passed to the CLI. A caller's model
+    reports the family its name states; on a multi-family host a name that
+    states none is ``unknown``, since the host's usual family does not
+    describe it. An operator default reports the host's family, which the
+    hosts file resolved from that model when it loaded.
+    """
+    host_id = provenance.get("host_id")
+    if host_id not in _THOROUGH_HOST_ROUTES or not provenance.get("model_requested"):
+        return
+    if request.model is None:
+        provenance["model_source"] = "operator_default"
+        return
+    provenance["model_source"] = "request"
+    named = inference_config.model_family(request.model)
+    if named is not None:
+        provenance["family"] = named
+    elif host_id in inference_config.MULTI_FAMILY_BUILTINS:
+        provenance["family"] = "unknown"
+
+
 def _argument_refusal(request: ConsultRequest) -> ConsultationOutcome | None:
     """The refusal for an invalid call, decided before routing, or None.
 
@@ -1753,20 +1835,18 @@ def _argument_refusal(request: ConsultRequest) -> ConsultationOutcome | None:
             category="validation_error",
             recovery_action="Use compact or full.",
         )
-    if request.model is not None and (
-        request.effort != "standard" or request.host_id == "hf:router"
-    ):
-        return _failed(
-            request,
-            message="model chooses a local model and applies to the standard local lane only",
-            code="INVALID_CONSULT_MODEL",
-            category="validation_error",
-            recovery_action=(
-                "Omit model for thorough, council or hf:router calls; use it with "
-                "effort='standard' (optionally host_id='ollama:local')."
-            ),
-            failure_details={"reason": "model_outside_local_standard_lane"},
-        )
+    if request.model is not None:
+        model_refusal = _model_refusal(request)
+        if model_refusal is not None:
+            message, recovery_action, reason = model_refusal
+            return _failed(
+                request,
+                message=message,
+                code="INVALID_CONSULT_MODEL",
+                category="validation_error",
+                recovery_action=recovery_action,
+                failure_details={"reason": reason},
+            )
     if request.host_id is not None and request.host_id not in _SELECTABLE_HOST_ROUTES:
         return _failed(
             request,
