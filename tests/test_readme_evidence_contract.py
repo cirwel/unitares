@@ -7,6 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 README = (ROOT / "README.md").read_text()
+PRODUCT_DEFINITION = (ROOT / "docs" / "PRODUCT_DEFINITION.md").read_text()
 EVIDENCE = (ROOT / "docs" / "EVIDENCE_AND_LIMITS.md").read_text()
 NORMALIZED_EVIDENCE = " ".join(EVIDENCE.split())
 
@@ -18,10 +19,23 @@ def test_readme_leads_with_the_product_and_earned_capabilities() -> None:
         "Claims and evidence",
         "Governed review",
         "Outcome grounding",
-        "Digital proprioception",
+        "Second opinions",
         "Reconstruction",
     ):
         assert capability in README
+
+
+def test_definition_and_instrument_live_on_the_product_page() -> None:
+    assert "docs/PRODUCT_DEFINITION.md#how-it-fits-together" in README
+    assert "## How it fits together" in PRODUCT_DEFINITION
+    assert "Digital proprioception" in PRODUCT_DEFINITION
+
+
+def test_readme_says_what_asking_another_model_needs() -> None:
+    """The strongest form of consult is off in the default install; say so."""
+    section = README.split("## Ask another model\n", 1)[1].split("\n## ", 1)[0]
+    assert "docs/guides/CONSULT.md" in section
+    assert "source install and one extra service" in section
 
 
 def test_readme_links_to_evidence_instead_of_repeating_the_ledger() -> None:

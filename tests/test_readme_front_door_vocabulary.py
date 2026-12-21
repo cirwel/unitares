@@ -1,6 +1,6 @@
 """Regression guard keeping private UNITARES vocabulary off front-door docs.
 
-Root README front-door sections (everything above `## How it fits together`),
+Root README front-door sections (everything above `## Learn more`),
 the standalone PyPI package page (`agents/sdk/README.md`), and `docs/public-site/`
 must not require readers to know internal UNITARES instrument terminology
 before understanding what the project or package does.
@@ -33,12 +33,12 @@ def _find_private_vocab_hits(text: str) -> list[tuple[int, str, str]]:
 
 def test_root_readme_front_door_has_zero_private_vocabulary() -> None:
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-    marker = "## How it fits together"
+    marker = "## Learn more"
     assert marker in readme, f"Expected section {marker!r} in README.md"
     front_door, _ = readme.split(marker, 1)
     hits = _find_private_vocab_hits(front_door)
     assert hits == [], (
-        "Root README front door (above '## How it fits together') leaked "
+        "Root README front door (above '## Learn more') leaked "
         f"private vocabulary: {hits}"
     )
 

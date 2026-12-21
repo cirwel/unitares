@@ -18,9 +18,17 @@ accepts several). It does not mean one user. Accountability between
 organizations that do not share that root is the cross-operator track in
 [Evidence and limits](EVIDENCE_AND_LIMITS.md#local-control-and-cross-operator-trust).
 
-## Three core workflows
+## How it fits together
 
-UNITARES exposes three day-to-day workflows that operate directly without
+UNITARES is self-hosted. Its single-operator federation kernel connects independent runtimes to one operator-controlled server over MCP or HTTP, where they share a durable record while keeping their own models, tools, and loops. They interoperate with each other over their own transports or A2A; UNITARES is the record behind them, not the transport between them.
+
+The record holds claims and evidence, review, outcomes, and reconstruction for later sessions, each bound to the process that recorded it.
+
+When an agent checks in at a milestone, an instrument called EISV summarizes its recent behavior and returns feedback and a policy recommendation, advisory by default with opt-in hold enforcement ([computation contract](EISV_COMPUTATION.md#role-runtime-and-evidence)). The project calls this **Digital proprioception**: it gives an agent runtime [proprioception](ontology/eisv-proprioception-contract.md), a reading of its own state. Storage is PostgreSQL and Redis.
+
+## Core workflows
+
+UNITARES exposes these day-to-day workflows, which operate directly without
 requiring a check-in loop:
 
 1. **Coordinate concurrent edits.** The lease plane tracks claimed surfaces,
@@ -33,6 +41,10 @@ requiring a check-in loop:
 3. **Preserve independent review and grounded outcomes.** Structured review
    keeps objections and unresolved conditions attached across restarts, and
    `record_result` stores observed test, build, or task outcomes alongside them.
+4. **Ask another model.** `consult` puts a plan, diff, or assumption in front of
+   a different model, or two or three at once, and returns each answer
+   separately. It is advice, logged apart from governed review, and needs a
+   model to be [configured](guides/CONSULT.md#turn-it-on).
 
 The shared record answers five questions:
 
@@ -144,3 +156,9 @@ evaluation results and registered read conditions, the
 [scope and threat model](SCOPE_AND_THREAT_MODEL.md) covers agents concealing or
 gaming signals, and the [Reviewer Guide](REVIEWER_GUIDE.md) exercises the
 workflow.
+
+## Contributions to other projects
+
+- A [Tenstorrent bug report](https://github.com/tenstorrent/tt-metal/issues/57988) that led to a tensor-slicing [fix with regression tests](https://github.com/tenstorrent/tt-metal/pull/64384), now merged.
+- A [merged Hermes plugin patch](https://github.com/soyelmismo/hermes-antigravity-subscription/pull/13) for reusing an Antigravity login on macOS.
+- Everything filed from the `cirwel` account and marked `Provenance: UNITARES`: [issues](https://github.com/search?q=is%3Apublic+author%3Acirwel+-user%3Acirwel+%22Provenance%3A+UNITARES%22+in%3Abody&type=issues) · [pull requests](https://github.com/search?q=is%3Apublic+author%3Acirwel+-user%3Acirwel+%22Provenance%3A+UNITARES%22+in%3Abody&type=pullrequests).

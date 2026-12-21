@@ -258,8 +258,10 @@ the review time budget, or when its synthesis does not approve.
 This model is the only one a default install uses. The stronger CLI lane
 (`consult(effort='thorough')` and `delegate_inference`, reported under
 `extensions.agent_orchestrator` by `list_inference_hosts`) requires the separate
-BEAM agent orchestrator service, which no Compose service starts by default (see
-[§2.4](#24-quickstart-defaults-and-a-full-setup)).
+BEAM agent orchestrator service, which no Compose service starts (see
+[§2.4](#24-quickstart-defaults-and-a-full-setup)). It also needs the command-line
+tools on the server's own machine, so it runs from a source install, not the
+Docker image; the steps are in [Ask another model](../guides/CONSULT.md#turn-it-on).
 
 The model is reached through one OpenAI-compatible endpoint, named by two
 settings:
