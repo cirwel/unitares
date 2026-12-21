@@ -807,8 +807,13 @@ async def test_two_agents_share_one_server_from_nothing(short_home):
 @pytest.mark.parametrize(("uid", "container", "people", "refused"), [
     (0, False, ["ana"], True), (0, False, [], False), (0, True, ["ana"], False), (1000, False, ["ana"], False),
 ])
-def test_root_is_refused_only_where_it_would_expose_something(monkeypatch, tmp_path, uid, container, people, refused):
-    accounts = [("root", 0), ("nobody", 65534), ("pgserver", 1001), *((name, 1000) for name in people)]
+@pytest.mark.parametrize(("platform", "first"), [("darwin", 501), ("linux", 1000)])
+def test_root_is_refused_only_where_it_would_expose_something(
+    monkeypatch, tmp_path, uid, container, people, refused, platform, first,
+):
+    monkeypatch.setattr(local_install, "_FIRST_PERSON_UID", first)
+    service = ("_spotlight", 89) if platform == "darwin" else ("systemd-network", 998)
+    accounts = [("root", 0), ("nobody", 65534), ("pgserver", 1001), service, *((name, first) for name in people)]
     monkeypatch.setattr(local_install.os, "geteuid", lambda: uid)
     monkeypatch.setattr(local_install, "_in_a_container", lambda: container)
     monkeypatch.setattr(local_install.pwd, "getpwall", lambda: [
@@ -820,6 +825,22 @@ def test_root_is_refused_only_where_it_would_expose_something(monkeypatch, tmp_p
             local_install._spawn(tmp_path)
     else:
         assert local_install._spawn(tmp_path) == "started"
+
+
+def test_starting_the_server_by_hand_as_root_is_refused_too(monkeypatch, tmp_path):
+    monkeypatch.setenv("UNITARES_LOCAL_HOME", str(tmp_path))
+    monkeypatch.setattr(local_install.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(local_install, "_in_a_container", lambda: False)
+    monkeypatch.setattr(local_install.pwd, "getpwall", lambda: [types.SimpleNamespace(pw_name="ana", pw_uid=1000)])
+    monkeypatch.setattr(local_install, "_FIRST_PERSON_UID", 1000)
+    with pytest.raises(local_install.LocalInstallError, match="ordinary user"):
+        local_install.serve()
+
+
+def test_it_says_which_version_it_is(capsys):
+    with pytest.raises(SystemExit):
+        local_install.cli_main(["--version"])
+    assert capsys.readouterr().out.startswith("unitares ")
 
 
 def test_windows_is_told_what_to_do(monkeypatch, capsys):

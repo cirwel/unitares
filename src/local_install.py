@@ -555,6 +555,7 @@ def _server_pid(home: Path) -> int | None:
 
 def serve() -> int:
     """Run the database and the server until told to stop."""
+    _refuse_root_where_others_have_accounts()  # Also for `unitares serve` typed by hand.
     home = server_home()
     # The short wait outlasts a moment's look at the lock by _server_pid.
     with _only_server(home, wait=1.0) as mine:
@@ -643,13 +644,20 @@ def _in_a_container() -> bool:
     return any(os.path.exists(mark) for mark in ("/.dockerenv", "/run/.containerenv"))
 
 
+# Where people's accounts start: macOS gives them 501 and up, Linux 1000 and up.
+_FIRST_PERSON_UID = 501 if sys.platform == "darwin" else 1000
+
+
 def _refuse_root_where_others_have_accounts() -> None:
     """PostgreSQL will not run as root, so for root its package runs it as a new
     user, and opens every folder on the way there, /root included, to all users.
     That harms nobody in a container or where root is the only person."""
     if os.geteuid() != 0 or _in_a_container():
         return
-    people = [entry.pw_name for entry in pwd.getpwall() if 1000 <= entry.pw_uid < 60000 and entry.pw_name != "pgserver"]
+    people = [
+        entry.pw_name for entry in pwd.getpwall()
+        if _FIRST_PERSON_UID <= entry.pw_uid < 60000 and entry.pw_name not in ("pgserver", "nobody")
+    ]
     if people:
         raise LocalInstallError(
             "start it as an ordinary user, not as root: its database cannot run as root, "
@@ -663,6 +671,9 @@ def _spawn(home: Path) -> subprocess.Popen[bytes]:
     env = {**os.environ, "UNITARES_LOCAL_HOME": str(home)}
     if os.environ.get("UNITARES_LOCAL_HOME", "").strip():
         env[_HOME_WAS_SET] = "1"
+    # In an installed package `src` is found only from here. Named on the path,
+    # since PYTHONSAFEPATH keeps the working directory off it.
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(PACKAGE_ROOT), os.environ.get("PYTHONPATH", ""))))
     with open(home / "server.log", "ab") as log:
         return subprocess.Popen(
             [sys.executable, "-m", "src.local_install", "serve"],
@@ -800,12 +811,22 @@ def _stop(home: Path) -> int:
     return 1
 
 
+def _installed_version() -> str:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("unitares")
+    except PackageNotFoundError:  # A checkout that was never installed.
+        return (PACKAGE_ROOT / "VERSION").read_text(encoding="utf-8").strip() if (PACKAGE_ROOT / "VERSION").exists() else "unknown"
+
+
 def cli_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="unitares",
         description="Run UNITARES, or connect an agent to it. With no command it does whichever is needed.",
     )
     parser.add_argument("command", nargs="?", choices=("status", "stop", "serve"), help=argparse.SUPPRESS)
+    parser.add_argument("--version", action="version", version=f"unitares {_installed_version()}")
     args = parser.parse_args(argv)
     try:
         if fcntl is None:

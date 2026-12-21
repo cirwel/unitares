@@ -31,8 +31,10 @@ stated, what is actually true, and the evidence a future release note needs.
 | `unitares-governance` | Installable Claude Code/Codex plugin name. |
 
 The server distribution was renamed when it became installable from PyPI. An
-existing editable install keeps working; reinstalling it adds `unitares`, and
-`pip uninstall governance-mcp` removes the old entry.
+existing editable install keeps working. To move it to the new name, run
+`pip uninstall governance-mcp` first and reinstall afterwards: both names install
+the `unitares` and `unitares-trial` commands, so uninstalling the old one second
+would remove them.
 
 ## Compatibility policy
 
