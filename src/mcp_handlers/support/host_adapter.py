@@ -1081,24 +1081,33 @@ async def invoke_host_adapter(
             ),
         }
     if direct_runner.runs_directly():
-        return await _run_direct(
-            host_id, family,
-            _raw_spawn_spec(
+        provenance = {
+            "transport": "host_adapter",
+            "host_id": host_id,
+            "model_family": family,
+            "cost_class": "subscription_backed",
+            "via": direct_runner.ROUTE,
+            "launch_profile": None,
+            "model_requested": model,
+            "model_selection_source": "caller" if model else "cli_default",
+        }
+        try:
+            spec = _raw_spawn_spec(
                 host_id, shell_cmd, cli_path, prompt,
                 timeout_s=timeout_s, sandbox=sandbox, cd=cd, model=model,
-            ),
-            timeout_s=timeout_s, deadline=deadline,
-            provenance={
-                "transport": "host_adapter",
-                "host_id": host_id,
-                "model_family": family,
-                "cost_class": "subscription_backed",
-                "via": direct_runner.ROUTE,
-                "launch_profile": None,
-                "model_requested": model,
-                "model_selection_source": "caller" if model else "cli_default",
-            },
-        )
+            )
+        except Exception as exc:  # noqa: BLE001 - "never raises"; nothing was started
+            return {"ok": False, "host_id": host_id, "dispatch_phase": "preflight",
+                    "error": f"could not prepare the CLI: {type(exc).__name__}", "provenance": provenance}
+        try:
+            return await _run_direct(
+                host_id, family, spec, timeout_s=timeout_s, deadline=deadline, provenance=provenance,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the runner has stopped the command by now
+            return {"ok": False, "host_id": host_id, "dispatch_phase": "terminal",
+                    "error": f"the CLI run failed: {type(exc).__name__}", "provenance": provenance}
 
     bearer = os.environ.get("AGENT_ORCHESTRATOR_BEARER_TOKEN")
     if not bearer:

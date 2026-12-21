@@ -352,12 +352,13 @@ def _static_hosts() -> list[InferenceHost]:
             accepts_host_id_from=["delegate_inference", "consult"],
             notes=(
                 "Agent-callable through consult or delegate_inference. Subscription-backed "
-                "Codex served ASYNC via the agent-orchestrator, not the sync "
+                "Codex served ASYNC via the agent-orchestrator (or, under the `unitares` "
+                "command, by this server itself), not the sync "
                 "call_model path. Requires "
                 "UNITARES_HOST_ADAPTER_ENABLED=1, a codex CLI (PATH, "
                 "~/.local/bin/codex, or UNITARES_CODEX_CLI) authenticated "
                 "against the operator's ChatGPT subscription, and "
-                "AGENT_ORCHESTRATOR_BEARER_TOKEN. The model-aware app-server "
+                "AGENT_ORCHESTRATOR_BEARER_TOKEN where the orchestrator runs it. The model-aware app-server "
                 "transport reports the selected/effective model, provider, "
                 "service tier, per-turn usage, and explicit reroutes. Set "
                 "UNITARES_CODEX_APP_SERVER_INSTRUMENTATION=0 to use the older "
@@ -387,11 +388,12 @@ def _static_hosts() -> list[InferenceHost]:
             notes=(
                 "Agent-callable through consult or delegate_inference. Subscription-backed "
                 "Claude (`claude -p`) runs with safe mode, no tools, and no "
-                "session persistence via the agent-orchestrator; it is not on "
+                "session persistence via the agent-orchestrator (or, under the "
+                "`unitares` command, by this server itself); it is not on "
                 "the synchronous call_model path. Requires "
                 "UNITARES_HOST_ADAPTER_ENABLED=1, an authenticated Claude CLI "
                 "(PATH, ~/.local/bin/claude, or UNITARES_CLAUDE_CLI), and "
-                "AGENT_ORCHESTRATOR_BEARER_TOKEN. Exact provider-reported model "
+                "AGENT_ORCHESTRATOR_BEARER_TOKEN where the orchestrator runs it. Exact provider-reported model "
                 "IDs, usage, cost, hashes, and latency are returned as evidence."
             ),
         ),
@@ -415,12 +417,13 @@ def _static_hosts() -> list[InferenceHost]:
                 "Agent-callable through consult or delegate_inference. Subscription-backed "
                 "Antigravity (`agy -p`, Google) runs in plan mode and its "
                 "sandbox, from an empty temporary workspace with an "
-                "allowlisted environment, via the agent-orchestrator. A turn "
+                "allowlisted environment, via the agent-orchestrator (or, under the "
+                "`unitares` command, by this server itself). A turn "
                 "that stalls on a denied command is resumed up to twice, and "
                 "one cut off at the output limit once. Requires "
                 "UNITARES_HOST_ADAPTER_ENABLED=1, an authenticated agy CLI "
                 "(PATH, ~/.local/bin/agy, or UNITARES_ANTIGRAVITY_CLI), and "
-                "AGENT_ORCHESTRATOR_BEARER_TOKEN. The CLI reports usage but no "
+                "AGENT_ORCHESTRATOR_BEARER_TOKEN where the orchestrator runs it. The CLI reports usage but no "
                 "exact model identifier."
             ),
         ),

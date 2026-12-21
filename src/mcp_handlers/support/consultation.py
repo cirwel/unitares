@@ -205,7 +205,8 @@ def _availability_skip(host_id: str) -> dict[str, str]:
     cooling = host_availability.cooldown(host_id)
     if cooling is not None:
         return _skip(host_id, "cooldown", "provider cooling down after a quota or auth failure")
-    return _skip(host_id, "unconfigured", "not available on this server (flag, CLI or orchestrator)")
+    missing = "flag or signed-in CLI" if direct_runner.runs_directly() else "flag, CLI or orchestrator"
+    return _skip(host_id, "unconfigured", f"not available on this server ({missing})")
 
 _SAFE_PROVENANCE_FIELDS = (
     "host_id",

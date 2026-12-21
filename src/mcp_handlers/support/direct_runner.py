@@ -45,7 +45,9 @@ _slots_loop: asyncio.AbstractEventLoop | None = None
 
 
 def runs_directly() -> bool:
-    return os.environ.get("UNITARES_HOST_ADAPTER_DIRECT", "").strip() == "1"
+    # os.waitid is in every Python the server supports; on another one, nothing
+    # here runs, rather than a command that could not be stopped safely.
+    return os.environ.get("UNITARES_HOST_ADAPTER_DIRECT", "").strip() == "1" and hasattr(os, "waitid")
 
 
 def child_environment(extra: Mapping[str, str]) -> dict[str, str]:
@@ -86,7 +88,10 @@ def _signal_all(pid: int, others: list[Any], number: int) -> None:
 def _has_ended(pid: int) -> bool:
     """Whether the command has ended. It is not reaped here, so its number stays
     its own and signalling its group cannot reach anything else."""
-    return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    try:
+        return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:  # Reaped already, which only process.wait() does.
+        return True
 
 
 def _stop(process: subprocess.Popen[bytes]) -> None:
@@ -100,7 +105,8 @@ def _stop(process: subprocess.Popen[bytes]) -> None:
             time.sleep(_TICK_S)
         others += _descendants(process.pid)
     _signal_all(process.pid, others, signal.SIGKILL)
-    process.stdout.close()
+    with contextlib.suppress(OSError):
+        process.stdout.close()
     # Killed, so this is short; bounded for one stuck in the kernel.
     with contextlib.suppress(subprocess.TimeoutExpired):
         process.wait(timeout=_REAP_GRACE_S)
@@ -126,6 +132,8 @@ def _collect(process: subprocess.Popen[bytes], lines: deque[str], deadline: floa
                     first, *rest = chunk.split(b"\n")
                     pending += first
                     for piece in rest:
+                        if len(pending) > MAX_LINE_BYTES:
+                            break
                         keep(bytes(pending))
                         pending[:] = piece
                     if len(pending) > MAX_LINE_BYTES:
@@ -157,6 +165,8 @@ def _run_here(spec: Mapping[str, Any], deadline: float, cancelled: threading.Eve
     lines: deque[str] = deque(maxlen=MAX_OUTPUT_LINES)
     try:
         how = _collect(process, lines, deadline, cancelled)
+    except OSError as exc:
+        how = f"could not read the CLI's output: {exc}"
     finally:
         _stop(process)
     return result | {

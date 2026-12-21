@@ -232,6 +232,31 @@ async def test_it_stays_silent_when_it_is_not_wanted(monkeypatch, settings):
         assert {task.get_name() for task in asyncio.all_tasks()} == tasks  # Nor on any other port.
 
 
+async def test_a_listener_that_cannot_be_set_up_leaves_the_server_running_and_the_port_free(monkeypatch):
+    port = _free_port()
+    monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", "1")
+    monkeypatch.setenv("UNITARES_LEASE_PLANE_HTTP_PORT", str(port))
+
+    def broken(bearer):
+        raise RuntimeError("no app")
+
+    monkeypatch.setattr(file_claims, "build_app", broken)
+    async with file_claims.answering():
+        pass
+    with socket.socket() as again:
+        again.bind(("127.0.0.1", port))
+
+
+async def test_a_server_that_stops_at_once_leaves_the_port_free(monkeypatch):
+    port = _free_port()
+    monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", "1")
+    monkeypatch.setenv("UNITARES_LEASE_PLANE_HTTP_PORT", str(port))
+    async with file_claims.answering():
+        pass
+    with socket.socket() as again:
+        again.bind(("127.0.0.1", port))
+
+
 @pytest.mark.parametrize("address", ["127.0.0.1", "0.0.0.0"])
 async def test_a_port_that_something_else_has_is_left_alone(monkeypatch, address):
     monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", "1")

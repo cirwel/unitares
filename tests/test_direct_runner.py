@@ -131,6 +131,50 @@ async def test_a_helper_that_holds_the_output_open_does_not_delay_the_answer():
 
 
 @pytest.mark.asyncio
+async def test_a_line_over_the_limit_is_refused_even_when_it_ends_within_one_read(monkeypatch):
+    monkeypatch.setattr(direct_runner, "MAX_LINE_BYTES", 1000)
+    ended = await direct_runner.run(_shell("head -c 5000 /dev/zero | tr '\\0' x; echo; echo after"), timeout_s=10)
+    assert "over 1000 bytes" in ended["error"] and ended["output"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_failure_while_reading_is_reported_and_the_cli_still_stopped(monkeypatch, tmp_path):
+    note = tmp_path / "pid"
+
+    def broken(*args):
+        raise OSError(24, "Too many open files")
+
+    monkeypatch.setattr(direct_runner.selectors, "DefaultSelector", broken)
+    ended = await direct_runner.run(_shell(f"echo $$ > '{note}'; exec sleep 60"), timeout_s=10)
+    assert ended["started"] is True and "Too many open files" in ended["error"]
+    assert await _gone(int(note.read_text()))
+
+
+@pytest.mark.asyncio
+async def test_the_adapter_never_raises_on_the_direct_route(direct, monkeypatch):
+    direct("echo never")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("unexpected")
+
+    real = host_adapter._raw_spawn_spec
+    monkeypatch.setattr(host_adapter, "_raw_spawn_spec", boom)
+    result = await host_adapter.invoke_host_adapter("claude:host-adapter", "?", timeout_s=20)
+    assert (result["ok"], result["dispatch_phase"]) == (False, "preflight")
+    monkeypatch.setattr(host_adapter, "_raw_spawn_spec", real)
+    monkeypatch.setattr(host_adapter.direct_runner, "run", boom)
+    result = await host_adapter.invoke_host_adapter("claude:host-adapter", "?", timeout_s=20)
+    assert (result["ok"], result["dispatch_phase"]) == (False, "terminal")
+
+
+def test_without_a_way_to_watch_a_command_safely_nothing_runs_here(monkeypatch):
+    monkeypatch.setenv("UNITARES_HOST_ADAPTER_DIRECT", "1")
+    assert direct_runner.runs_directly()
+    monkeypatch.delattr(direct_runner.os, "waitid")
+    assert not direct_runner.runs_directly()
+
+
+@pytest.mark.asyncio
 async def test_text_a_command_cannot_carry_is_refused_before_anything_starts():
     ended = await direct_runner.run(_shell("echo $P", P="a\x00b"), timeout_s=5)
     assert ended["started"] is False and "null" in ended["error"]
@@ -262,10 +306,16 @@ async def test_what_is_missing_is_described_without_a_service_this_server_does_n
     from src.mcp_handlers.support.delegated_inference import DelegatedInferenceRequest, run_delegated_inference
     from src.mcp_handlers.support.inference_registry import inference_extensions
 
-    def told() -> str:
-        return json.dumps([inference_extensions(), consultation._thorough_not_configured_recovery()])
+    from src.mcp_handlers.support.inference_registry import list_inference_hosts
 
-    assert "UNITARES_HOST_ADAPTER_ENABLED" in told() and "orchestrator" not in told().replace("agent_orchestrator", "")
+    def told() -> str:
+        notes = [str(host) for host in list_inference_hosts(include_unconfigured=True) if "host-adapter" in host["host_id"]]
+        assert len(notes) == 3
+        return json.dumps([inference_extensions(), consultation._thorough_not_configured_recovery(), notes,
+                           consultation._availability_skip("claude:host-adapter")])
+
+    assert "UNITARES_HOST_ADAPTER_ENABLED" in told() and "by this server itself" in told()
+    assert "flag, CLI or orchestrator" not in told()
     monkeypatch.setenv("UNITARES_HOST_ADAPTER_ENABLED", "0")
     outcome = await run_delegated_inference(DelegatedInferenceRequest("?", "requester", "claude:host-adapter"))
     assert outcome.failure is not None and "switched off" in outcome.failure.message

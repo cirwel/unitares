@@ -328,25 +328,31 @@ async def answering() -> AsyncIterator[None]:
     try:
         port = int(os.getenv("UNITARES_LEASE_PLANE_HTTP_PORT", "").strip() or DEFAULT_PORT)
         sock = _listening_socket(port) if 0 < port < 65536 else None
-    except ValueError:
+    except (ValueError, OSError):
         sock = None
     if sock is None:
         logger.warning("file claims are off: their port is taken, or UNITARES_LEASE_PLANE_HTTP_PORT is not a port")
         yield
         return
 
-    import uvicorn
+    try:
+        import uvicorn
 
-    class Beside(uvicorn.Server):
-        def capture_signals(self) -> Any:
-            return contextlib.nullcontext()  # They are the main server's.
+        class Beside(uvicorn.Server):
+            def capture_signals(self) -> Any:
+                return contextlib.nullcontext()  # They are the main server's.
 
-    server = Beside(uvicorn.Config(
-        build_app(os.getenv("LEASE_PLANE_BEARER_TOKEN", "").strip() or DEFAULT_BEARER),
-        # log_config=None: configuring again would undo the main server's redaction.
-        lifespan="off", ws="none", log_config=None, timeout_keep_alive=5, timeout_graceful_shutdown=5,
-    ))
-    task = asyncio.create_task(server.serve(sockets=[sock]), name="unitares-file-claims")
+        server = Beside(uvicorn.Config(
+            build_app(os.getenv("LEASE_PLANE_BEARER_TOKEN", "").strip() or DEFAULT_BEARER),
+            # log_config=None: configuring again would undo the main server's redaction.
+            lifespan="off", ws="none", log_config=None, timeout_keep_alive=5, timeout_graceful_shutdown=5,
+        ))
+        task = asyncio.create_task(server.serve(sockets=[sock]), name="unitares-file-claims")
+    except Exception:
+        sock.close()
+        logger.exception("file claims are off: the listener could not be set up")
+        yield
+        return
     logger.info("file claims: answering the coding-agent plugin on 127.0.0.1:%d", port)
     try:
         yield
@@ -356,3 +362,5 @@ async def answering() -> AsyncIterator[None]:
             await task
         except (SystemExit, Exception):
             logger.exception("file claims: the listener failed")
+        # A server told to stop before it had started leaves its socket open.
+        sock.close()
