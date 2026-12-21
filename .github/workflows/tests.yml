@@ -733,6 +733,9 @@ jobs:
             with urllib.request.urlopen(url) as reply:  # Raises on anything but success.
                 assert len(reply.read()) > 100, url
         print(f"dashboard and its {len(wanted)} files OK")
+        guides = list((local_install.server_home() / "app").glob("*/skills/*/references/*.md"))
+        assert len(guides) > 5, guides
+        print(f"{len(guides)} agent guide references OK")
         PY
         unitares status
         unitares stop

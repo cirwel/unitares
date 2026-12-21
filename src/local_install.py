@@ -190,7 +190,8 @@ def install_program(home: Path, root: Path = PACKAGE_ROOT) -> Path:
         for name in _PROGRAM_FILES:
             if (root / name).is_file():
                 shutil.copy2(root / name, partial / name)
-        (partial / "data").symlink_to(data, target_is_directory=True)
+        # Relative, so that the whole home can be moved or restored elsewhere.
+        (partial / "data").symlink_to(Path("..", "..", "data"), target_is_directory=True)
         partial.rename(target)
     for old in apps.iterdir():
         if old != target:
@@ -454,13 +455,13 @@ def serve() -> int:
         import pixeltable_pgserver
 
         home.chmod(0o700)
-        program = install_program(home)
         pgdata = home / "database"
         if len(os.fsencode(pgdata)) > 80:
             # A longer path does not fit a socket address, and the package would
             # then put the socket in a shared temporary directory.
             setting = "UNITARES_LOCAL_HOME" if _HOME_WAS_SET in os.environ else "XDG_DATA_HOME"
             raise LocalInstallError(f"the path {pgdata} is too long; set {setting} to a shorter one")
+        program = install_program(home)
         if stopping:
             return 0
         database = pixeltable_pgserver.get_server(pgdata)

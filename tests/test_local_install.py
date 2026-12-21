@@ -324,6 +324,11 @@ def test_an_update_replaces_the_program_and_keeps_the_data(tmp_path):
     assert (second / "src" / "file.txt").read_text() == "two"
     assert (second / "data" / "kept.txt").read_text() == "mine"
 
+    moved = home.rename(tmp_path / "moved")
+    again = local_install.install_program(moved, root)
+    assert (again / "data" / "kept.txt").read_text() == "mine"
+    assert (again / "data").resolve() == (moved / "data").resolve()
+
 
 def test_an_incomplete_install_says_what_is_missing(tmp_path):
     (tmp_path / "src").mkdir()
