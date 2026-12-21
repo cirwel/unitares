@@ -1,1 +1,0 @@
-- **`unitares` command:** findings saved with `unitares-trial` come across by themselves the first time the server starts, with their ids, authors, dates, status and correction links. The trial's file is only read, and its check-ins and results stay there.
