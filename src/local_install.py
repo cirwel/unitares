@@ -60,7 +60,13 @@ _IGNORED = shutil.ignore_patterns("__pycache__", "*.pyc", "node_modules", "tests
 #   pgcrypto            only two API-key functions, which nothing here calls
 #   age                 graph traversal; the postgres knowledge backend has none
 #   vector              semantic search, which also needs an embedding model
-_CREATE_EXTENSION = re.compile(r"^[ \t]*CREATE EXTENSION\b[^;]*;", re.IGNORECASE | re.MULTILINE)
+# Named, not matched as a class: a migration that asks for another one must fail
+# until someone has checked what needs it.
+_DONE_WITHOUT = ("age", "pgcrypto", "pg_trgm", "uuid-ossp", "vector")
+_CREATE_EXTENSION = re.compile(
+    r"^[ \t]*CREATE EXTENSION\s+(?:IF NOT EXISTS\s+)?\"?(?:" + "|".join(_DONE_WITHOUT) + r")\"?(?=[\s;])[^;]*;",
+    re.IGNORECASE | re.MULTILINE,
+)
 _VECTOR_COLUMN = re.compile(r"\bvector\(\d+\)", re.IGNORECASE)
 _VECTOR_INDEX = re.compile(
     r"^[ \t]*CREATE INDEX\b[^;]*\bUSING\s+(?:hnsw|ivfflat)\b[^;]*;", re.IGNORECASE | re.MULTILINE

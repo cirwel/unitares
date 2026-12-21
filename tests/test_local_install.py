@@ -306,6 +306,25 @@ def test_a_stranger_on_the_usual_port_moves_the_server_to_a_free_one(monkeypatch
     assert local_install._choose_port() not in (stranger, 0)
 
 
+def _needs(path: Path) -> list[str]:
+    """What a schema file would still ask of the private database's extensions."""
+    sql = "\n".join(line.split("--")[0] for line in local_install._bundled_sql(path).splitlines())
+    return re.findall(
+        r"CREATE EXTENSION[^;]*|\bvector\(|\bhnsw\b|\bivfflat\b|vector_\w+_ops|::vector\b|<=>", sql, re.IGNORECASE
+    )
+
+
+@pytest.mark.parametrize("sql", [
+    "CREATE EXTENSION IF NOT EXISTS fuzzystrmatch;",
+    "CREATE EXTENSION unaccent;",
+    'CREATE EXTENSION IF NOT EXISTS "vector_extra";',
+    "SELECT embedding <=> '[1]'::vector;",
+])
+def test_the_extension_check_notices_a_new_need(tmp_path, sql):
+    (tmp_path / "new.sql").write_text(sql)
+    assert _needs(tmp_path / "new.sql")
+
+
 def test_the_private_database_needs_no_extension():
     """A migration that needs one must fail here, not on a user's machine.
 
@@ -316,9 +335,7 @@ def test_the_private_database_needs_no_extension():
     for path in SQL.rglob("*.sql"):
         if path.name in skipped:
             continue
-        sql = "\n".join(line.split("--")[0] for line in local_install._bundled_sql(path).splitlines())
-        found = re.findall(r"CREATE EXTENSION|\bvector\(|\bhnsw\b|\bivfflat\b|vector_\w+_ops|::vector\b|<=>", sql, re.IGNORECASE)
-        assert not found, f"{path.name}: {found}"
+        assert not _needs(path), f"{path.name}: {_needs(path)}"
 
 
 def test_the_server_is_tied_to_its_own_database_and_keeps_the_persons_settings(monkeypatch):
