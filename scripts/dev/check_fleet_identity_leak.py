@@ -75,7 +75,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # pure-Python core every deployment imports. It passes, but it was not being
 # checked. agents/sdk/src ships separately as the unitares-sdk PyPI package.
 DEFAULT_PATHS = ("src", "governance_core", "config", "agents/sdk/src",
-                 "agents/common", "agents/dialectic_reviewer")
+                 "agents/common", "agents/dialectic_reviewer",
+                 # Shipped beside the server for the `unitares` command.
+                 "db", "dashboard", "skills")
 
 # The operator fleet identities that must not appear in shipped source. This
 # list is the guard's own configuration — it is the single sanctioned mention.
