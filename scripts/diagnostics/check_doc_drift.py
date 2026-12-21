@@ -157,24 +157,18 @@ CANONICAL_TAGLINE: tuple[str, tuple[str, ...]] = (
 # in the linked product, capability, and evidence documents rather than being
 # repeated beside every earned claim on the landing page.
 PUBLIC_POSITIONING_CHECKS: dict[str, list[tuple[str, tuple[str, ...]]]] = {
-    # The README says what the product does in plain words. The category noun and
-    # the definition that carries it are on docs/PRODUCT_DEFINITION.md, which the
-    # README links to.
-    "README.md": [
-        SINGLE_OPERATOR_SCOPE,
-        CANONICAL_TAGLINE,
-        ("claims and evidence", ("claims and evidence",)),
-        ("review", ("review",)),
-        ("outcomes", ("outcomes",)),
-        ("reconstruction", ("reconstruction",)),
-        (
-            "operator ownership",
-            ("operator-owned accountability layer", "operator-owned record"),
-        ),
-    ],
+    # The README says what the product does in plain words. The category noun, its
+    # scope and the definition that carries them are on docs/PRODUCT_DEFINITION.md,
+    # which the README links to; tests/test_readme_evidence_contract.py holds the
+    # README's own capability list.
+    "README.md": [CANONICAL_TAGLINE],
     "docs/PRODUCT_DEFINITION.md": [
         PRODUCT_CATEGORY,
         SINGLE_OPERATOR_SCOPE,
+        (
+            "what single-operator means",
+            ('so "single-operator" means one administrative root, not one user',),
+        ),
         (
             "public definition",
             (

@@ -145,11 +145,16 @@ def test_tier_one_install_is_release_pinned_and_single_command() -> None:
     assert pin in manual
     install = readme.split("## Install\n", 1)[1].split("\n## ", 1)[0]
     assert install.count("```bash") == 1
-    assert install.count(lookup) == 1
+    # One command over several lines: `&&` ends each line, so a failed step still
+    # stops the rest and Compose never runs in the wrong directory.
+    command = install.split("```bash\n", 1)[1].split("```", 1)[0].strip()
+    assert " ".join(command.split()).count(lookup) == 1
+    assert all(line.endswith("&&") for line in command.splitlines()[:-1])
     assert re.search(r"--branch v\d", readme) is None
     assert "docker compose up -d --wait" in install
-    assert "docker compose down" in install
-    assert "scripts/install/launch.sh" in install
+    assert "docs/manual/02-install.md" in install
+    assert "`docker compose down` without `-v`" in manual
+    assert "scripts/install/launch.sh" in manual
     assert "make demo" not in readme
     assert "make coordination-demo" not in readme
 

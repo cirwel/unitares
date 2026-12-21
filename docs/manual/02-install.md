@@ -337,6 +337,8 @@ Compose names the project after the checkout directory (`unitares`) and keeps
 state in named volumes under that project name, so upgrades and fresh clones
 reuse existing data:
 
+- To switch to another checkout, run `docker compose down` without `-v` in the
+  old one, so your data stays.
 - For a clean install (deleting stack data), run `docker compose down -v` in the
   old checkout first.
 - For a side-by-side install, set `COMPOSE_PROJECT_NAME` in the new checkout's
