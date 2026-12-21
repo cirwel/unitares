@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -666,6 +667,20 @@ def test_trial_findings_come_across_once_with_their_history(private_database, sh
     # The trial may still be open in an agent while this runs.
     assert local_install.bring_trial_findings(private_database, trial) == 3
     assert local_install.bring_trial_findings(private_database, trial) == 0
+    # A trial session still running resolves one later; the next start brings that over too.
+    store._conn.execute("UPDATE trial_discoveries SET status = 'resolved', closure_class = 'fix_verified', "
+                        "updated_at = ? WHERE id = ?", (datetime.now(timezone.utc).isoformat(), new["discovery_id"]))
+    store._conn.commit()
+    before = store._conn.execute("SELECT * FROM trial_discoveries ORDER BY id").fetchall()
+    assert local_install.bring_trial_findings(private_database, trial) == 0
+    resolved = "SELECT status || ' ' || closure_class FROM knowledge.discoveries WHERE id = '{}';"
+    assert local_install._psql(private_database, resolved.format(new["discovery_id"])) == "resolved fix_verified"
+    # A change made on the server after the trial's last edit is kept.
+    local_install._psql(private_database, f"UPDATE knowledge.discoveries SET status = 'open', closure_class = NULL, "
+                                          f"resolved_at = NULL, updated_at = now() "
+                                          f"WHERE id = '{new['discovery_id']}';")
+    assert local_install.bring_trial_findings(private_database, trial) == 0
+    assert local_install._psql(private_database, f"SELECT status FROM knowledge.discoveries WHERE id = '{new['discovery_id']}';") == "open"
 
     rows = json.loads(local_install._psql(private_database, """
         SELECT json_agg(json_build_object('id', id, 'summary', summary, 'who', agent_id, 'details', details, 'tags', tags, 'status', status,

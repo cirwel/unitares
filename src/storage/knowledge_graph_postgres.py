@@ -601,9 +601,10 @@ class KnowledgeGraphPostgres:
 def findings_import_sql(findings: list[dict], links: list[dict], *, source: str) -> str:
     """SQL that copies findings kept elsewhere into this store and prints how many were new.
 
-    Each keeps its id, author, dates, status and correction links, and one that
-    is already here is left as it is. For src/local_install.py, which runs it
-    before the server and its connection pool exist.
+    Each keeps its id, author, dates, status and correction links. One copied
+    before takes the newer edits made where it came from, unless it was changed
+    here later. For src/local_install.py, which runs it before the server and
+    its connection pool exist.
     """
 
     def storable(value: Any) -> Any:
@@ -637,10 +638,16 @@ def findings_import_sql(findings: list[dict], links: list[dict], *, source: str)
                 status text, closure_class text, created_at timestamptz, updated_at timestamptz,
                 resolved_at timestamptz
             )
-            ON CONFLICT (id) DO NOTHING
-            RETURNING 1
+            ON CONFLICT (id) DO UPDATE SET
+                summary = EXCLUDED.summary, details = EXCLUDED.details, tags = EXCLUDED.tags,
+                severity = EXCLUDED.severity, status = EXCLUDED.status,
+                closure_class = EXCLUDED.closure_class, updated_at = EXCLUDED.updated_at,
+                resolved_at = EXCLUDED.resolved_at
+            WHERE knowledge.discoveries.provenance ->> 'source' = EXCLUDED.provenance ->> 'source'
+              AND knowledge.discoveries.updated_at < EXCLUDED.updated_at
+            RETURNING xmax = 0 AS new
         )
-        SELECT count(*) FROM added;
+        SELECT count(*) FILTER (WHERE new) FROM added;
         INSERT INTO knowledge.discovery_edges (
             src_id, dst_id, edge_type, response_type, weight, created_by, created_at
         )

@@ -142,6 +142,8 @@ async def test_a_failure_while_reading_is_reported_and_the_cli_still_stopped(mon
     note = tmp_path / "pid"
 
     def broken(*args):
+        while not (note.exists() and note.read_text().strip()):  # Fail once it is running.
+            time.sleep(0.01)
         raise OSError(24, "Too many open files")
 
     monkeypatch.setattr(direct_runner.selectors, "DefaultSelector", broken)
