@@ -175,7 +175,7 @@ additions merge cleanly. -->
 | `UNITARES_LEGACY_SESSION_IDS` | `'refuse'` | How presented legacy agent-{uuid12} ids are treated: refuse, log or accept. | src/mcp_handlers/identity/stable_session.py |
 | `UNITARES_LINEAGE_TRANSITIVE_ARCHIVAL` | `None (no reader fallback)` | Whether transitive succession-reachability DRIVES archival (vs shadow) | src/mcp_handlers/lifecycle/stuck.py |
 | `UNITARES_LOCAL_HOME` | `''` | read by server_home() | src/local_install.py |
-| `UNITARES_LOCAL_PORT` | `''` | A port the person asked for; then no other server is joined. | src/local_install.py |
+| `UNITARES_LOCAL_PORT` | `''` | The one port to use, when the person names it. | src/local_install.py |
 | `UNITARES_LOCK_DIR` | `None (no reader fallback)` | — | src/state_locking.py |
 | `UNITARES_MCP_ALLOWED_HOSTS` | `[] (via split_csv_env)` | Build TransportSecuritySettings for FastMCP | src/mcp_listen_config.py |
 | `UNITARES_MCP_ALLOWED_ORIGINS` | `[] (via split_csv_env)` | Build TransportSecuritySettings for FastMCP | src/mcp_listen_config.py |

@@ -71,7 +71,7 @@ def test_something_else_on_the_port_is_not_mistaken_for_unitares(tmp_path, monke
 
 
 def test_an_empty_port_setting_means_unset_and_a_wrong_one_says_so(tmp_path, monkeypatch, answering_server):
-    port = answering_server({"status": "ok", "version": "5.0.0", "onboarding": {}, "transports": {}})
+    port = answering_server(READY)
     monkeypatch.setattr(local_install, "DEFAULT_PORT", port)
     monkeypatch.setenv("UNITARES_LOCAL_PORT", "")
     assert local_install.running_port(tmp_path) == port
@@ -81,7 +81,8 @@ def test_an_empty_port_setting_means_unset_and_a_wrong_one_says_so(tmp_path, mon
 
 
 def test_status_does_not_claim_a_server_installed_another_way(tmp_path, monkeypatch, capsys, answering_server):
-    port = answering_server({"status": "ok", "version": "5.0.0", "onboarding": {}, "transports": {}})
+    port = answering_server(READY)
+    monkeypatch.setattr(local_install, "DEFAULT_PORT", port)
     (tmp_path / "server.json").write_text(json.dumps({"port": port}))  # Left by a crash.
     assert local_install._show_status(tmp_path) == 0
     assert "Installed another way" in capsys.readouterr().out
@@ -127,16 +128,143 @@ def test_the_lock_names_its_holder_only_while_it_is_held(tmp_path):
     assert local_install._server_pid(tmp_path) is None
 
 
+READY = {"status": "ok", "version": "5.0.0", "onboarding": {}, "transports": {}}
+
+
 def test_a_warming_up_server_is_found_but_not_ready(tmp_path, answering_server):
     port = answering_server({"status": "warming_up", "server_version": "5.0.0"}, status=503)
     (tmp_path / "server.json").write_text(json.dumps({"port": port}))
-    assert local_install.running_port(tmp_path) == port
+    with local_install._only_server(tmp_path):
+        assert local_install.running_port(tmp_path) == port
     assert local_install._ready(port) is False
 
 
-def test_a_stale_record_is_ignored(tmp_path):
-    (tmp_path / "server.json").write_text(json.dumps({"port": 1}))
+def test_a_stale_record_is_ignored(tmp_path, answering_server):
+    (tmp_path / "server.json").write_text(json.dumps({"port": answering_server(READY)}))
+    assert local_install.running_port(tmp_path) is None  # Nobody holds the lock.
+
+
+def test_a_named_port_joins_the_server_there_instead_of_starting_a_second_store(
+    tmp_path, monkeypatch, answering_server
+):
+    port = answering_server(READY)
+    monkeypatch.setenv("UNITARES_LOCAL_PORT", str(port))
+    assert local_install.running_port(tmp_path) == port
+
+
+def test_a_named_port_is_used_or_refused_never_swapped(tmp_path, monkeypatch, answering_server):
+    stranger = answering_server({"status": "ok"})
+    monkeypatch.setenv("UNITARES_LOCAL_PORT", str(stranger))
     assert local_install.running_port(tmp_path) is None
+    with pytest.raises(local_install.LocalInstallError, match=f"port {stranger} is in use"):
+        local_install._choose_port()
+
+    own = answering_server(READY)
+    (tmp_path / "server.json").write_text(json.dumps({"port": own}))
+    with local_install._only_server(tmp_path):
+        with pytest.raises(local_install.LocalInstallError, match=f"already running on port {own}, not {stranger}"):
+            local_install.running_port(tmp_path)
+
+
+def test_a_stranger_that_stalls_or_hangs_up_is_just_not_unitares():
+    import socket
+
+    for reply in (b"HTTP/1.1 503 Busy\r\nContent-Length: 50\r\n\r\nhalf", b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n", b"no"):
+        for hang_up in (True, False):
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+                held = []
+
+                def answer(listener=listener, held=held, reply=reply, hang_up=hang_up):
+                    connection, _ = listener.accept()
+                    connection.recv(4096)
+                    connection.sendall(reply)
+                    connection.close() if hang_up else held.append(connection)
+
+                thread = threading.Thread(target=answer, daemon=True)
+                thread.start()
+                assert local_install._health(listener.getsockname()[1], timeout=0.3) is None
+                thread.join(timeout=5)
+                for connection in held:
+                    connection.close()
+
+
+class _Started:
+    """A `serve` process this agent started, with the exit it will have."""
+
+    def __init__(self, returncode):
+        self.returncode = returncode
+
+    def poll(self):
+        return self.returncode
+
+
+def _scripted(monkeypatch, tmp_path, passes, exits):
+    """Run ensure_running against a scripted world: one (port, ready, lock held) per pass."""
+    world = iter(passes)
+    now: dict = {}
+
+    def running_port(home):
+        now["port"], now["ready"], now["held"] = next(world)
+        return now["port"]
+
+    spawned = []
+    monkeypatch.setattr(local_install, "server_home", lambda: tmp_path)
+    monkeypatch.setattr(local_install, "running_port", running_port)
+    monkeypatch.setattr(local_install, "_ready", lambda port: now["ready"])
+    monkeypatch.setattr(local_install, "_server_pid", lambda home: 1 if now["held"] else None)
+    monkeypatch.setattr(local_install, "_spawn", lambda home: spawned.append(_Started(exits[len(spawned)])) or spawned[-1])
+    monkeypatch.setattr(local_install.time, "sleep", lambda seconds: None)
+    return local_install.ensure_running(), len(spawned)
+
+
+NOBODY, STOPPING, WARMING, UP = (None, False, False), (None, False, True), (7, False, True), (7, True, True)
+
+
+@pytest.mark.parametrize(("passes", "exits", "starts"), [
+    ([UP], [], 0),
+    ([WARMING, WARMING, UP], [], 0),
+    ([NOBODY, STOPPING, WARMING, UP], [None], 1),
+    # The one this agent was waiting for crashed: start another.
+    ([WARMING, NOBODY, WARMING, UP], [None], 1),
+    # An old server is still closing: wait for it, then start.
+    ([STOPPING, STOPPING, NOBODY, WARMING, UP], [None], 1),
+    # Ours met a closing server's lock and left; try again once it is gone.
+    ([NOBODY, STOPPING, NOBODY, WARMING, UP], [0, None], 2),
+])
+def test_an_agent_ends_up_on_a_ready_server(monkeypatch, tmp_path, passes, exits, starts):
+    assert _scripted(monkeypatch, tmp_path, passes, exits) == (7, starts)
+
+
+def test_a_server_that_fails_to_start_is_not_retried_forever(monkeypatch, tmp_path):
+    (tmp_path / "server.log").write_text("the reason\n")
+    with pytest.raises(local_install.LocalInstallError, match="the reason"):
+        _scripted(monkeypatch, tmp_path, [NOBODY, NOBODY], [1])
+
+
+def test_an_agent_that_goes_away_mid_reply_is_not_a_crash(monkeypatch):
+    def leaves(*args):
+        raise BaseExceptionGroup("tasks", [ExceptionGroup("writer", [BrokenPipeError()])])
+
+    def breaks(*args):
+        raise BaseExceptionGroup("tasks", [BrokenPipeError(), RuntimeError("bug")])
+
+    import anyio
+
+    monkeypatch.setattr(local_install, "ensure_running", lambda: 7)
+    monkeypatch.setattr(sys, "stdin", open(os.devnull))
+    monkeypatch.setattr(anyio, "run", leaves)
+    assert local_install.cli_main([]) == 0
+    monkeypatch.setattr(anyio, "run", breaks)
+    with pytest.raises(BaseExceptionGroup):
+        local_install.cli_main([])
+
+
+def test_a_stranger_on_the_usual_port_moves_the_server_to_a_free_one(monkeypatch, answering_server):
+    stranger = answering_server({"status": "ok"})
+    monkeypatch.setattr(local_install, "DEFAULT_PORT", stranger)
+    assert local_install._choose_port() not in (stranger, 0)
 
 
 def test_every_extension_the_schema_asks_for_is_either_carried_or_skipped():
@@ -226,8 +354,6 @@ def test_a_refused_agent_is_told_and_leaves_no_process_behind(tmp_path):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         command, env = _command(tmp_path, server.server_port)
-        (tmp_path / "s").mkdir()
-        (tmp_path / "s" / "server.json").write_text(json.dumps({"port": server.server_port}))
         agent = subprocess.Popen(
             command, env=env, cwd=REPO, text=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

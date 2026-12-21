@@ -24,6 +24,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -82,11 +83,13 @@ def server_home() -> Path:
 def _health(port: int, timeout: float = 1.0) -> dict[str, Any] | None:
     """The /health answer of a UNITARES server on this port, or None."""
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=timeout) as reply:
+        try:
+            reply = urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            reply = exc  # A starting server answers 503 with the same kind of body.
+        with reply:
             body = reply.read(65536)
-    except urllib.error.HTTPError as exc:
-        body = exc.read(65536)
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
         return None
     try:
         data = json.loads(body)
@@ -113,7 +116,7 @@ def _record(home: Path) -> dict[str, Any]:
 
 
 def _wanted_port() -> int | None:
-    """A port the person asked for; then no other server is joined."""
+    """The one port to use, when the person names it."""
     text = os.environ.get("UNITARES_LOCAL_PORT", "").strip()
     if not text:
         return None
@@ -122,14 +125,31 @@ def _wanted_port() -> int | None:
     return int(text)
 
 
-def running_port(home: Path) -> int | None:
-    """Port of the server to join: this install's, else one already on 8767."""
+def _own_port(home: Path) -> int | None:
+    """Port of the server this install is running, or None."""
     port = _record(home).get("port")
-    if isinstance(port, int) and _health(port) is not None:
+    if isinstance(port, int) and _server_pid(home) is not None and _health(port) is not None:
         return port
-    if not _wanted_port() and _health(DEFAULT_PORT) is not None:
-        return DEFAULT_PORT
     return None
+
+
+def running_port(home: Path) -> int | None:
+    """Port of the server to join: this install's, else one already answering.
+
+    There is one store per machine unless the person asks otherwise, so a server
+    installed another way is joined rather than started beside.
+    """
+    own = _own_port(home)
+    wanted = _wanted_port()
+    if own is not None:
+        if wanted not in (None, own):
+            raise LocalInstallError(
+                f"UNITARES is already running on port {own}, not {wanted}. Run `unitares stop` first, "
+                "or unset UNITARES_LOCAL_PORT to join it"
+            )
+        return own
+    port = wanted or DEFAULT_PORT
+    return port if _health(port) is not None else None
 
 
 # --- starting the server ------------------------------------------------------
@@ -307,14 +327,15 @@ def server_environment(db_url: str) -> dict[str, str]:
 
 
 def _choose_port() -> int:
-    wanted = _wanted_port() or DEFAULT_PORT
-    for candidate in (wanted, 0):
+    wanted = _wanted_port()
+    # Without a request, a stranger on the usual port moves this server to any free one.
+    for candidate in (wanted,) if wanted else (DEFAULT_PORT, 0):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             with contextlib.suppress(OSError):
                 probe.bind(("127.0.0.1", candidate))
                 return int(probe.getsockname()[1])
-    raise LocalInstallError("no free port on this machine")
+    raise LocalInstallError(f"port {wanted} is in use by something else" if wanted else "no free port on this machine")
 
 
 @contextlib.contextmanager
@@ -431,27 +452,39 @@ def _log_tail(home: Path, lines: int = 6) -> str:
     return "\n".join(text.splitlines()[-lines:])
 
 
+def _spawn(home: Path) -> subprocess.Popen[bytes]:
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with open(home / "server.log", "ab") as log:
+        return subprocess.Popen(
+            [sys.executable, "-m", "src.local_install", "serve"],
+            cwd=PACKAGE_ROOT, env={**os.environ, "UNITARES_LOCAL_HOME": str(home)},
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+        )
+
+
 def ensure_running() -> int:
-    """Port of a server that is ready to answer, starting one if there is none."""
+    """Port of a server that is ready to answer, starting one if there is none.
+
+    Several agents can be here at once, and a server can be starting, stopping
+    or crashing meanwhile. So each pass asks the same questions afresh: is one
+    ready, does anyone hold the lock, and did the server this agent started fail?
+    """
     home = server_home()
-    port = running_port(home)
     started: subprocess.Popen[bytes] | None = None
-    if port is None:
-        home.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with open(home / "server.log", "ab") as log:
-            started = subprocess.Popen(
-                [sys.executable, "-m", "src.local_install", "serve"],
-                cwd=PACKAGE_ROOT, env={**os.environ, "UNITARES_LOCAL_HOME": str(home)},
-                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
-            )
     deadline = time.monotonic() + START_TIMEOUT_S
     while time.monotonic() < deadline:
         port = running_port(home)
-        if port is not None and _ready(port):
-            return port
-        # 0 can mean another agent's server got there first, so ask the lock.
-        if started is not None and started.poll() is not None and _server_pid(home) is None:
-            raise LocalInstallError(f"the server did not start. Last lines of {home / 'server.log'}:\n{_log_tail(home)}")
+        if port is not None:
+            if _ready(port):
+                return port
+        elif started is None or started.poll() is not None:
+            if started is not None and started.returncode != 0:
+                raise LocalInstallError(
+                    f"the server did not start. Last lines of {home / 'server.log'}:\n{_log_tail(home)}"
+                )
+            # A held lock is a server on its way up or down; wait for it.
+            if _server_pid(home) is None:
+                started = _spawn(home)
         time.sleep(0.2)
     raise LocalInstallError(f"the server was not ready after {START_TIMEOUT_S:.0f}s; see {home / 'server.log'}")
 
@@ -487,9 +520,14 @@ async def _join(port: int) -> None:
         async def agent_to_server() -> None:
             async for message in from_agent:
                 # An unreadable line from the agent has no request to answer.
-                if not isinstance(message, Exception):
+                if isinstance(message, Exception):
+                    continue
+                try:
                     await to_server.send(message)
-            tasks.cancel_scope.cancel()  # The agent is done.
+                except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+                    failure.append("the server closed the connection")
+                    break
+            tasks.cancel_scope.cancel()  # The agent is done, or the server is.
 
         async def server_to_agent() -> None:
             async for message in from_server:
@@ -526,8 +564,7 @@ def _show_status(home: Path) -> int:
         print("UNITARES is not running. An agent starts it when it connects, or run: unitares")
         return 1
     print(f"UNITARES is running.\n  Dashboard: http://127.0.0.1:{port}/dashboard")
-    mine = _server_pid(home) is not None and _record(home).get("port") == port
-    print(f"  Your data: {home}" if mine else "  Installed another way (Docker, Homebrew or source).")
+    print(f"  Your data: {home}" if _own_port(home) == port else "  Installed another way (Docker, Homebrew or source).")
     return 0
 
 
@@ -573,6 +610,11 @@ def cli_main(argv: list[str] | None = None) -> int:
         print(f"unitares: {exc}", file=sys.stderr)
         return 1
     except (BrokenPipeError, KeyboardInterrupt):
+        return 0
+    except BaseExceptionGroup as group:
+        # The agent went away while a reply was being written to it.
+        if group.split((BrokenPipeError, KeyboardInterrupt))[1] is not None:
+            raise
         return 0
 
 
