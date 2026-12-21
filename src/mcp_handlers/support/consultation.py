@@ -1015,6 +1015,8 @@ def _success(
         brief_hash=brief_hash,
         constructed_prompt_hash=prompt_hash,
     )
+    # For the durable record; a full reply already shows it as diagnostics.route.
+    recorded = {**provenance, "routed_via": outcome.routed_via}
     if outcome.inference.get("accountability_class") != "tool_evidence":
         return dataclasses.replace(_failed(
             request,
@@ -1027,7 +1029,7 @@ def _success(
             ),
             failure_details={"reason": "non_advisory_accountability_class"},
             degradation=degradation,
-        ), provenance=provenance)
+        ), provenance=recorded)
     postcondition_error = _delivery_postcondition_error(
         outcome,
         delivery_policy,
@@ -1050,7 +1052,7 @@ def _success(
             ),
             failure_details={"reason": reason},
             degradation=degradation,
-        ), provenance=provenance)
+        ), provenance=recorded)
     if not isinstance(outcome.response, str) or not outcome.response.strip():
         return dataclasses.replace(_failed(
             request,
@@ -1060,7 +1062,7 @@ def _success(
             recovery_action="Retry once; if this persists, inspect the inference service logs.",
             failure_details={"reason": "empty_advisory_response"},
             degradation=degradation,
-        ), provenance=provenance)
+        ), provenance=recorded)
 
     data = _base_data(request)
     privacy_class = provenance.get("privacy_class", "unknown")
@@ -1094,7 +1096,7 @@ def _success(
             "route": outcome.routed_via,
             **provenance,
         }
-    return ConsultationOutcome(data=data, provenance=provenance)
+    return ConsultationOutcome(data=data, provenance=recorded)
 
 
 _THOROUGH_NOT_CONFIGURED_RECOVERY = (
@@ -1485,6 +1487,7 @@ _RECORD_ROUTE_FIELDS = (
     "host_id",
     "provider_kind",
     "transport",
+    "routed_via",
     "model_used",
     "models_used",
     "model_requested",

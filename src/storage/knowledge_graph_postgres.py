@@ -606,10 +606,20 @@ def findings_import_sql(findings: list[dict], links: list[dict], *, source: str)
     before the server and its connection pool exist.
     """
 
+    def storable(value: Any) -> Any:
+        """PostgreSQL text cannot hold a NUL. Taken out of the text itself: in the
+        JSON, someone's literal backslash-u0000 looks almost the same."""
+        if isinstance(value, str):
+            return value.replace("\x00", "")
+        if isinstance(value, list):
+            return [storable(item) for item in value]
+        if isinstance(value, dict):
+            return {name: storable(item) for name, item in value.items()}
+        return value
+
     def literal(rows: list[dict]) -> str:
-        # PostgreSQL text cannot hold a NUL. The random tag cannot occur in it.
-        tag = f"$f{secrets.token_hex(8)}$"
-        return f"{tag}{json.dumps(rows, ensure_ascii=False).replace(chr(92) + 'u0000', '')}{tag}::jsonb"
+        tag = f"$f{secrets.token_hex(8)}$"  # Random, so it cannot occur in the text.
+        return f"{tag}{json.dumps(storable(rows), ensure_ascii=False)}{tag}::jsonb"
 
     return f"""
         BEGIN;

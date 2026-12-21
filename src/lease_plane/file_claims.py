@@ -148,7 +148,7 @@ async def keep(conn: Any, lease_id: str) -> bool:
             f"""
             UPDATE lease_plane.surface_leases
             SET expires_at = now() + make_interval(secs => original_ttl_s), last_heartbeat_at = now()
-            WHERE lease_id = $1::text::uuid AND released_at IS NULL
+            WHERE lease_id = $1::text::uuid AND released_at IS NULL AND expires_at >= now()
             RETURNING {_COLUMNS}
             """,
             lease_id,
@@ -159,13 +159,13 @@ async def keep(conn: Any, lease_id: str) -> bool:
 
 
 async def release(conn: Any, lease_id: str) -> bool:
-    """End a claim. False when it had ended already."""
+    """End a claim. False when it had ended already, by its time running out too."""
     async with conn.transaction():
         row = await conn.fetchrow(
             f"""
             UPDATE lease_plane.surface_leases
             SET released_at = now(), release_reason = 'normal'
-            WHERE lease_id = $1::text::uuid AND released_at IS NULL
+            WHERE lease_id = $1::text::uuid AND released_at IS NULL AND expires_at >= now()
             RETURNING {_COLUMNS}
             """,
             lease_id,

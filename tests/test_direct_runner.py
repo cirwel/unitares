@@ -6,7 +6,9 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import sys
 import time
+import types
 
 import pytest
 
@@ -78,6 +80,34 @@ async def test_a_helper_left_behind_by_a_finished_cli_is_stopped():
     ended = await direct_runner.run(_shell("sleep 60 >/dev/null 2>&1 & echo $!"), timeout_s=10)
     assert ended["exit_status"] == 0
     assert await _gone(int(ended["output"][0]))
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_cli_takes_a_helper_that_left_its_group(monkeypatch):
+    monkeypatch.setattr(direct_runner, "_REAP_GRACE_S", 0.3)
+    detach = "import os,time; os.setsid(); print(os.getpid(), flush=True); time.sleep(60)"
+    ended = await direct_runner.run(_shell(f"'{sys.executable}' -c '{detach}' & wait"), timeout_s=2)
+    assert ended["timed_out"] is True
+    assert await _gone(int(ended["output"][0]))
+
+
+@pytest.mark.asyncio
+async def test_a_number_that_the_system_gave_to_someone_else_is_not_signalled(monkeypatch):
+    signalled = []
+    monkeypatch.setattr(direct_runner.os, "killpg", lambda pid, number: signalled.append(pid))
+    ended = types.SimpleNamespace(pid=os.getpid(), returncode=0)  # In use, though the command is over.
+    await direct_runner._end(ended)
+    assert signalled == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget", [0, -1])
+async def test_with_no_time_left_nothing_is_started(tmp_path, budget):
+    note = tmp_path / "ran"
+    ended = await direct_runner.run(_shell(f"touch '{note}'"), timeout_s=budget)
+    assert ended == {"started": False, "timed_out": True, "exit_status": None, "output": []}
+    await asyncio.sleep(0.2)
+    assert not note.exists()
 
 
 @pytest.mark.asyncio
@@ -160,6 +190,15 @@ async def test_a_failing_and_a_silent_cli_are_reported_as_over_not_as_running(di
     result = await host_adapter.invoke_host_adapter("claude:host-adapter", "?", timeout_s=1)
     assert result["ok"] is False and result["dispatch_phase"] == "terminal"
     assert "no answer within 1s" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_deadline_that_has_passed_lets_another_host_be_tried(direct):
+    direct("echo never")
+    result = await host_adapter.invoke_host_adapter(
+        "claude:host-adapter", "?", timeout_s=20, deadline=time.monotonic() - 1,
+    )
+    assert result["ok"] is False and result["dispatch_phase"] == "preflight"
 
 
 def test_a_cli_is_available_only_with_some_way_to_run_it(direct, monkeypatch):

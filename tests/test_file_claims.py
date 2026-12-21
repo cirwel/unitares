@@ -111,6 +111,10 @@ async def test_an_edit_that_never_let_go_stops_blocking_when_its_time_is_up(plug
     lease = (await plugin.post("/v1/lease/acquire", json=_request(FIRST))).json()["lease"]
     await pool.execute("UPDATE lease_plane.surface_leases SET expires_at = now() - interval '1 second'")
     assert (await plugin.get("/v1/lease/status", params={"surface_id": FILE})).json()["lease"] is None
+    # Over is over, also before someone else takes the file.
+    for request in ("heartbeat", "release"):
+        assert (await plugin.post(f"/v1/lease/{request}", json={"lease_id": lease["lease_id"]})).status_code == 404
+    assert (await plugin.get("/v1/lease/status", params={"surface_id": FILE})).json()["lease"] is None
     taken = await plugin.post("/v1/lease/acquire", json=_request(SECOND))
     assert taken.status_code == 200 and taken.json()["idempotent"] is False
     # The first edit comes back late: it must not touch the second one's claim.
@@ -233,6 +237,8 @@ async def test_a_port_that_something_else_has_is_left_alone(monkeypatch, address
         other.listen()
         monkeypatch.setenv("UNITARES_LEASE_PLANE_HTTP_PORT", str(other.getsockname()[1]))
         async with file_claims.answering():
-            with socket.create_connection(("127.0.0.1", other.getsockname()[1]), timeout=2):
-                other.settimeout(2)
-                other.accept()[0].close()  # The caller reached the other program.
+            other.settimeout(2)
+            with socket.create_connection(("127.0.0.1", other.getsockname()[1]), timeout=2) as caller:
+                # The look at whether the port is free may be waiting there as well.
+                reached = [other.accept()[1] for _ in range(2)]
+                assert caller.getsockname() in reached

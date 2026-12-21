@@ -647,7 +647,7 @@ def test_trial_findings_come_across_once_with_their_history(private_database, sh
     assert local_install.bring_trial_findings(private_database, trial) == 0  # Never used the trial.
     store = TrialStore(trial)
     agent = TrialSessionState()
-    tricky = """It's a "port" clash; $$ :name \\echo ✓\n\\q"""
+    tricky = """It's a "port" clash; $$ :name \\echo ✓\n\\q and a written \\u0000" too"""
     old = store.store_finding(agent, {"summary": "Login test is flaky", "details": tricky, "tags": ["ci", "login"]})
     new = store.store_finding(agent, {
         "summary": "Login test shares a port", "discovery_type": "bug_found", "severity": "high",
@@ -657,6 +657,9 @@ def test_trial_findings_come_across_once_with_their_history(private_database, sh
     store.update_finding(agent, {
         "discovery_id": done["discovery_id"], "status": "resolved", "closure_class": "fix_verified",
     })
+    # A real NUL, which PostgreSQL cannot store, goes; the written one above stays.
+    store._conn.execute("UPDATE trial_discoveries SET summary = 'Docs' || char(0) || ' typo' WHERE id = ?", (done["discovery_id"],))
+    store._conn.commit()
     before = store._conn.execute("SELECT * FROM trial_discoveries ORDER BY id").fetchall()
 
     local_install.prepare_database(private_database, SQL, short_home)
@@ -665,7 +668,7 @@ def test_trial_findings_come_across_once_with_their_history(private_database, sh
     assert local_install.bring_trial_findings(private_database, trial) == 0
 
     rows = json.loads(local_install._psql(private_database, """
-        SELECT json_agg(json_build_object('id', id, 'who', agent_id, 'details', details, 'tags', tags, 'status', status,
+        SELECT json_agg(json_build_object('id', id, 'summary', summary, 'who', agent_id, 'details', details, 'tags', tags, 'status', status,
                'severity', severity, 'closure', closure_class, 'at', created_at) ORDER BY id) FROM knowledge.discoveries;
     """))
     by_id = {row["id"]: row for row in rows}
@@ -675,6 +678,7 @@ def test_trial_findings_come_across_once_with_their_history(private_database, sh
     assert by_id[old["discovery_id"]]["status"] == "superseded"
     assert by_id[new["discovery_id"]]["severity"] == "high"
     assert by_id[done["discovery_id"]]["closure"] == "fix_verified"
+    assert by_id[done["discovery_id"]]["summary"] == "Docs typo"
     assert {row["who"] for row in rows} == {before[0]["agent_uuid"]}
     link = local_install._psql(private_database, "SELECT src_id || '>' || dst_id FROM knowledge.discovery_edges;")
     assert link == f"{new['discovery_id']}>{old['discovery_id']}"

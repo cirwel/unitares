@@ -4,8 +4,10 @@
 environment and a deadline. Normally the orchestrator service runs it. The
 ``unitares`` command (src/local_install.py) has no second service, so it sets
 ``UNITARES_HOST_ADAPTER_DIRECT=1`` and the spec runs here instead, under the
-same terms: no stdin, a hard deadline, bounded output, and nothing it started
-left behind.
+same terms: no stdin, a hard deadline, bounded output. A command that is stopped
+takes everything it started with it. One that ends by itself takes what is left
+in its process group; a helper that moved to a session of its own, as a CLI's
+updater does, can no longer be traced to it and is left alone.
 """
 
 from __future__ import annotations
@@ -67,6 +69,18 @@ def _descendants(pid: int) -> list[Any]:
         return []
 
 
+def _belongs_to_another(pid: int) -> bool:
+    """Whether the number of a command that has ended is in use again. The system
+    does not reuse it while anything is left in the command's process group."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
 def _signal_all(pid: int, others: list[Any], number: int) -> None:
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(pid, number)
@@ -77,7 +91,11 @@ def _signal_all(pid: int, others: list[Any], number: int) -> None:
 
 
 async def _end(process: asyncio.subprocess.Process) -> None:
-    """Stop the command and everything it started."""
+    """Leave nothing running that can be traced to the command (see the top)."""
+    if process.returncode is not None:
+        if not _belongs_to_another(process.pid):
+            _signal_all(process.pid, [], signal.SIGKILL)
+        return
     others = _descendants(process.pid)
     _signal_all(process.pid, others, signal.SIGTERM)
     with contextlib.suppress(asyncio.TimeoutError):
@@ -90,7 +108,7 @@ async def run(spec: Mapping[str, Any], *, timeout_s: float) -> dict[str, Any]:
     """Run one spec. Returns ``started``, ``timed_out``, ``exit_status`` and ``output`` lines.
 
     ``started`` is False only when no process was created, so a caller may
-    safely try another host. Raises only what cancels the caller, after the
+    safely try another host. No time left counts as not started. Raises only what cancels the caller, after the
     command has been stopped.
     """
     deadline = asyncio.get_running_loop().time() + timeout_s
@@ -99,6 +117,9 @@ async def run(spec: Mapping[str, Any], *, timeout_s: float) -> dict[str, Any]:
     except asyncio.TimeoutError:
         return {"started": False, "timed_out": True, "exit_status": None, "output": []}
     try:
+        # A free slot is taken without waiting, even when no time is left.
+        if asyncio.get_running_loop().time() >= deadline:
+            return {"started": False, "timed_out": True, "exit_status": None, "output": []}
         try:
             process = await asyncio.create_subprocess_exec(
                 spec["cmd"], *spec["args"],
@@ -131,7 +152,7 @@ async def run(spec: Mapping[str, Any], *, timeout_s: float) -> dict[str, Any]:
         except RuntimeError as exc:
             error = str(exc)
         finally:
-            # Also on success and cancellation: a CLI may leave helpers behind.
+            # Also on success and cancellation: a command may leave helpers in its group.
             await asyncio.shield(_end(process))
         return {
             "started": True, "timed_out": timed_out,

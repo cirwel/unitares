@@ -931,7 +931,7 @@ async def _run_direct(
             "host_id": host_id,
             "dispatch_phase": "preflight",
             "error": (
-                "call deadline reached while other consultations were running"
+                "call deadline reached before the CLI could be started"
                 if ended["timed_out"] else f"could not start the CLI: {ended.get('error')}"
             ),
             "provenance": provenance,
