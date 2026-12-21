@@ -174,7 +174,7 @@ where = "https://pypi.org/project/unitares/"
 source = "PUBLISHED_VERSION, built from that release's tag"
 paths = ["PUBLISHED_VERSION"]
 refresh = "Merge the promoted release's pin PR; publish-server-pypi.yml uploads."
-covered_by = [".github/workflows/publish-server-pypi.yml"]
+covered_by = [".github/workflows/publish-server-pypi.yml", ".github/workflows/server-release-sync.yml", "scripts/ci/server_release_sync.py"]
 probe = { type = "covered" }
 
 [[surface]]

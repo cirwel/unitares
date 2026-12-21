@@ -623,13 +623,14 @@ jobs:
       run: |
         cd /tmp
         python - <<'PY'
-        from importlib.metadata import files
+        from importlib.metadata import files, packages_distributions
         from importlib.util import find_spec
 
         # The two commands are the only files outside the package's own folders.
         names = {path.parts[0] for path in files("unitares")} - {".."}
         assert all(name == "unitares" or name.startswith("unitares-") for name in names), names
         assert not any(find_spec(name) for name in ("src", "config", "db", "dashboard", "skills", "governance_core"))
+        assert [name for name, owners in packages_distributions().items() if "unitares" in owners] == ["unitares"]
         PY
         PYTHONPATH="$SERVER_ROOT" python - <<'PY'
         from importlib.metadata import version

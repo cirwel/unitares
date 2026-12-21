@@ -401,3 +401,32 @@ def test_latest_release_tag_reads_the_badge_and_maps_404_to_none(monkeypatch):
 
     monkeypatch.setattr(server_release_sync.urllib.request, "urlopen", missing)
     assert server_release_sync.latest_release_tag() is None
+
+
+@pytest.mark.parametrize(("published", "on_pypi", "missing"), [
+    ("5.1.0", set(), True),
+    ("5.1.0", {"5.1.0"}, False),
+    ("5.2.0", {"5.1.0"}, True),
+    ("5.0.0", set(), False),  # Before the server was on PyPI at all.
+    ("5.1.0", None, False),  # Not read: other checks report that.
+])
+def test_a_published_release_missing_from_pypi_is_visible(published, on_pypi, missing):
+    report = assess(
+        source=published, published=published, tagged={published}, on_head={published}, released={published},
+        digests={"latest": B, f"v{published}": B}, on_pypi=on_pypi,
+    )
+    assert ("published_pypi_missing" in {issue["code"] for issue in report["issues"]}) is missing
+
+
+def test_pypi_versions_reads_the_project_and_maps_404_to_none_yet(monkeypatch):
+    def published(request, timeout, context):
+        return _Response(json.dumps({"releases": {"5.1.0": [], "5.2.0": []}}).encode())
+
+    monkeypatch.setattr(server_release_sync.urllib.request, "urlopen", published)
+    assert server_release_sync.pypi_versions() == {"5.1.0", "5.2.0"}
+
+    def absent(request, timeout, context):
+        raise _http_error(request.full_url, 404)
+
+    monkeypatch.setattr(server_release_sync.urllib.request, "urlopen", absent)
+    assert server_release_sync.pypi_versions() == set()

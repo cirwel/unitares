@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 
 from setuptools import setup
+from setuptools.command.bdist_wheel import bdist_wheel
 from setuptools.command.build_py import build_py
 
 SERVER_TREES = ("src", "config", "governance_core", "db", "dashboard", "skills")
@@ -26,4 +27,12 @@ class build_under_one_name(build_py):
             (built / name).rename(inside / name)
 
 
-setup(cmdclass={"build_py": build_under_one_name})
+class wheel_under_one_name(bdist_wheel):
+    """The metadata names what the wheel installs: only ``unitares``."""
+
+    def egg2dist(self, egginfo_path: str, distinfo_path: str) -> None:
+        super().egg2dist(egginfo_path, distinfo_path)
+        (Path(distinfo_path) / "top_level.txt").write_text("unitares\n", encoding="utf-8")
+
+
+setup(cmdclass={"build_py": build_under_one_name, "bdist_wheel": wheel_under_one_name})
