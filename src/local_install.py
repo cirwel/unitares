@@ -10,7 +10,7 @@ One command does everything a person needs:
 ``unitares status`` and ``unitares stop`` are the only other commands.
 
 Everything lives in one directory (``$XDG_DATA_HOME/unitares/server``): the
-database, the server's own data and its log. The database is a private
+database, the settings, the server's own data and its log. The database is a private
 PostgreSQL from the ``pixeltable-pgserver`` package. It listens on a socket
 inside that directory and on no network port.
 
@@ -36,7 +36,8 @@ import sqlite3
 import subprocess
 import sys
 import time
-from typing import Any, Iterator
+import tomllib
+from typing import Any, Iterator, NamedTuple
 import urllib.error
 import urllib.request
 
@@ -400,17 +401,71 @@ def bring_trial_findings(server: Any, trial: Path) -> int:
     return int(_psql(server, findings_import_sql(findings, links, source="unitares-trial"), label="trial findings"))
 
 
-def server_environment(db_url: str) -> dict[str, str]:
-    """The server's settings. Values the person set themselves win, except the
-    ones that tie this server to its own database."""
+class _Switch(NamedTuple):
+    """One part of the server that the settings file turns on or off."""
+
+    default: bool
+    meaning: str
+    variable: str
+    on: str
+    off: str
+
+
+# Agents share one server, so what is on cannot depend on the environment of the
+# agent that happened to start it. Names in people's files: do not rename them.
+_SWITCHES = {
+    "file_claims": _Switch(
+        True, "Stop two agents editing the same file at once. Their UNITARES plugin asks before each edit.",
+        "UNITARES_FILE_LEASES_ENABLED", "1", "0",
+    ),
+    "other_models": _Switch(
+        True, "Let `consult` ask Claude, Codex or Antigravity through the apps signed in here.\n"
+        "# A question goes to one only when the agent asking allows an outside model.",
+        "UNITARES_HOST_ADAPTER_ENABLED", "1", "0",
+    ),
+    "check_in_scores": _Switch(
+        False, "Score each agent's check-ins over time (EISV).",
+        "UNITARES_CHECKIN_ASSESSOR", "eisv", "none",
+    ),
+}
+
+
+def settings_file(home: Path) -> Path:
+    return home / "settings.toml"
+
+
+def read_settings(home: Path) -> dict[str, str]:
+    """The person's switches as environment settings; writes the file if there is none."""
+    path = settings_file(home)
+    if not path.exists():
+        lines = ["# UNITARES settings. A change counts from the next start: run `unitares stop`,",
+                 "# and the next agent that connects starts it again."]
+        for name, switch in _SWITCHES.items():
+            lines += ["", f"# {switch.meaning}", f"{name} = {str(switch.default).lower()}"]
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        chosen = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:  # A TOML or text error is a ValueError.
+        raise LocalInstallError(f"cannot read {path}: {exc}") from exc
+    for name, value in chosen.items():
+        if name not in _SWITCHES:
+            raise LocalInstallError(f"{path}: there is no setting {name!r}; the settings are {', '.join(_SWITCHES)}")
+        if not isinstance(value, bool):
+            raise LocalInstallError(f"{path}: {name} must be true or false")
+    return {
+        switch.variable: switch.on if chosen.get(name, switch.default) else switch.off
+        for name, switch in _SWITCHES.items()
+    }
+
+
+def server_environment(db_url: str, settings: dict[str, str]) -> dict[str, str]:
+    """The server's environment. Values the person set there themselves win over
+    the settings file, except the ones that tie this server to its own database."""
     env = dict(os.environ)
     for name, value in {
-        "UNITARES_CHECKIN_ASSESSOR": "none",
+        **settings,
         "UNITARES_DIALECTIC_BEAM_RESOLUTION": "0",
         "UNITARES_LEASE_IDENTITY_BINDING": "off",
-        # consult may ask the Claude, Codex and Antigravity CLIs already signed
-        # in here, when a call allows an outside model.
-        "UNITARES_HOST_ADAPTER_ENABLED": "1",
     }.items():
         env.setdefault(name, value)
     env.update({
@@ -525,6 +580,7 @@ def serve() -> int:
             # then put the socket in a shared temporary directory.
             setting = "UNITARES_LOCAL_HOME" if _HOME_WAS_SET in os.environ else "XDG_DATA_HOME"
             raise LocalInstallError(f"the path {pgdata} is too long; set {setting} to a shorter one")
+        settings = read_settings(home)  # Before anything is started for a file that cannot be read.
         program = install_program(home)
         if stopping:
             return 0
@@ -546,7 +602,7 @@ def serve() -> int:
             port = _choose_port()
             child = subprocess.Popen(
                 [sys.executable, str(program / "src" / "mcp_server.py"), "--host", "127.0.0.1", "--port", str(port)],
-                cwd=program, env=server_environment(database.get_uri(DATABASE)),
+                cwd=program, env=server_environment(database.get_uri(DATABASE), settings),
             )
             if stopping:  # It arrived before there was a child to pass it to.
                 child.terminate()
@@ -696,7 +752,10 @@ def _show_status(home: Path) -> int:
         print("UNITARES is not running. An agent starts it when it connects, or run: unitares")
         return 1
     print(f"UNITARES is running.\n  Dashboard: http://127.0.0.1:{port}/dashboard")
-    print(f"  Your data: {home}" if _own_port(home) == port else "  Installed another way (Docker, Homebrew or source).")
+    if _own_port(home) == port:
+        print(f"  Your data: {home}\n  Settings:  {settings_file(home)}")
+    else:
+        print("  Installed another way (Docker, Homebrew or source).")
     return 0
 
 

@@ -362,9 +362,10 @@ def test_consult_refuses_an_answer_by_the_route_this_server_does_not_use(monkeyp
         assert check(wrong, **selected)[0] == "CONSULT_ROUTE_POSTCONDITION_FAILED"
 
 
-def test_the_unitares_command_turns_it_on_and_a_person_can_turn_it_off(monkeypatch):
+def test_the_unitares_command_turns_it_on_and_a_person_can_turn_it_off(monkeypatch, tmp_path):
     monkeypatch.delenv("UNITARES_HOST_ADAPTER_ENABLED", raising=False)
-    env = local_install.server_environment("db")
+    env = local_install.server_environment("db", local_install.read_settings(tmp_path))
     assert env["UNITARES_HOST_ADAPTER_DIRECT"] == "1" and env["UNITARES_HOST_ADAPTER_ENABLED"] == "1"
-    monkeypatch.setenv("UNITARES_HOST_ADAPTER_ENABLED", "0")
-    assert local_install.server_environment("db")["UNITARES_HOST_ADAPTER_ENABLED"] == "0"
+    local_install.settings_file(tmp_path).write_text("other_models = false")
+    env = local_install.server_environment("db", local_install.read_settings(tmp_path))
+    assert env["UNITARES_HOST_ADAPTER_ENABLED"] == "0"
