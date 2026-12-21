@@ -317,7 +317,8 @@ _DIRECT_NOTE = (
     "This server runs the Codex, Claude and Antigravity adapters itself, through "
     "the command-line tools signed in on its machine. They serve "
     "delegate_inference and consult(effort='thorough'). "
-    "UNITARES_HOST_ADAPTER_ENABLED turns them on (1) or off (0)."
+    "other_models in its settings.toml turns them on or off; "
+    "UNITARES_HOST_ADAPTER_ENABLED (1 or 0) wins over the file."
 )
 
 

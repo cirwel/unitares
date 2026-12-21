@@ -233,7 +233,7 @@ class AuditFinding:
 # reach. A ``ModuleNotFoundError`` naming anything else is a dependency that is
 # not installed on this machine, not a hole in the tree.
 _REPO_PACKAGES = frozenset(
-    {"src", "governance_core", "config", "agents", "scripts", "tests"}
+    {"src", "governance_core", "config", "agents", "scripts", "tests", "unitares"}
 )
 
 

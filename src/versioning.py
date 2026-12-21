@@ -33,7 +33,7 @@ def load_version_from_file(project_root: Path) -> str:
         same_root = False
     if same_root:
         try:
-            return distribution_version("governance-mcp")
+            return distribution_version("unitares")
         except PackageNotFoundError:
             pass
     return DEFAULT_VERSION_FALLBACK

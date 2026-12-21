@@ -77,7 +77,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PATHS = ("src", "governance_core", "config", "agents/sdk/src",
                  "agents/common", "agents/dialectic_reviewer",
                  # Shipped beside the server for the `unitares` command.
-                 "db", "dashboard", "skills")
+                 "db", "dashboard", "skills", "unitares")
 
 # The operator fleet identities that must not appear in shipped source. This
 # list is the guard's own configuration — it is the single sanctioned mention.
