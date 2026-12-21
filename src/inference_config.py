@@ -62,6 +62,67 @@ BUILTIN_DEFAULT_FAMILY: Mapping[str, str] = {
     "antigravity:host-adapter": "google",
 }
 _BUILTIN_FIELDS = {"enabled", "family"}
+# The CLI host adapters may also name a default model, passed to the CLI as
+# --model (-m for codex) when a call names none. Without one the CLI runs its
+# own default. ollama:local and hf:router take their model from the
+# environment (UNITARES_MODEL_ID), not from this file.
+HOST_ADAPTER_BUILTINS: tuple[str, ...] = (
+    "claude:host-adapter", "codex:host-adapter", "antigravity:host-adapter",
+)
+_HOST_ADAPTER_FIELDS = _BUILTIN_FIELDS | {"model"}
+# Hosts whose CLI serves more than one family (agy runs Gemini, Claude and
+# GPT-OSS models). A model name the classifier does not recognise says nothing
+# about its family there, so the operator must state it.
+MULTI_FAMILY_BUILTINS: frozenset[str] = frozenset({"antigravity:host-adapter"})
+# The launch profiles' HA_MODEL pattern (scripts/ops/orchestrator-profiles.py;
+# proposal 2.5): no leading '-', so a model can never read as a CLI option.
+MODEL_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,127}")
+# Model-name prefixes that name a family, matched at the start of the name or
+# after one leading "vendor/" segment, and never followed by another letter
+# ("claude-opus-5-5", "anthropic/claude-x", "gpt-6-astra", "o3-mini",
+# "gemini-4-argon"; not "claudette").
+_MODEL_FAMILY_PREFIXES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("anthropic", re.compile(r"^(?:claude|anthropic)(?![a-z])")),
+    ("openai", re.compile(r"^(?:gpt|chatgpt|codex|openai|o[1-9])(?![a-z])")),
+    ("google", re.compile(r"^(?:gemini|gemma|google)(?![a-z])")),
+)
+
+
+def model_family(model: str | None) -> str | None:
+    """The family a model name states, or None when the name does not say.
+
+    A name, not proof: it decides which family a result reports and which
+    caller a host serves, never authority.
+    """
+    text = (model or "").strip().lower()
+    if not text:
+        return None
+    candidates = [text]
+    if "/" in text:
+        candidates.append(text.split("/", 1)[1])
+    for candidate in candidates:
+        for family, pattern in _MODEL_FAMILY_PREFIXES:
+            if pattern.match(candidate):
+                return family
+    return None
+
+
+def model_name_problem(host_id: str, model: str) -> str | None:
+    """Why ``model`` cannot run on host adapter ``host_id``, or None.
+
+    The shape is the launch profiles' pattern. A single-family host refuses a
+    model whose name states another family (the claude CLI cannot run a GPT
+    model).
+    """
+    if not MODEL_NAME_PATTERN.fullmatch(model):
+        return ("must be a model name: letters, digits and . _ : / [ ] -, "
+                "starting with a letter or digit, at most 128 characters")
+    named = model_family(model)
+    if host_id not in MULTI_FAMILY_BUILTINS and named is not None:
+        serves = BUILTIN_DEFAULT_FAMILY[host_id]
+        if named != serves:
+            return f"names a {named} model; {host_id} serves only {serves} models"
+    return None
 _COMMON_DECLARED = {"kind", "model", "family", "egress_class", "may_approve", "enabled", "timeout_s"}
 _KIND_FIELDS: Mapping[str, set[str]] = {
     "openai_http": _COMMON_DECLARED | {"base_url", "api_key_env"},
@@ -222,18 +283,59 @@ def _check_url(url: Any, where: str) -> None:
         raise InferenceConfigError(where, "must not carry credentials; use api_key_env")
 
 
+def _default_model_family(host_id: str, body: Mapping[str, Any], where: str) -> str:
+    """Check a host adapter's default model and return the host's family.
+
+    One rule with per-call models: the family is the one the model's name
+    states. A stated ``family`` that contradicts the name is refused, and on a
+    multi-family host a name that states none needs ``family`` set, since the
+    host's usual family says nothing about an opaque alias.
+    """
+    model = body["model"]
+    if not isinstance(model, str) or not model.strip():
+        raise InferenceConfigError(f"{where}.model", "must be a model name, or omitted for the CLI's default")
+    problem = model_name_problem(host_id, model)
+    if problem is not None:
+        raise InferenceConfigError(f"{where}.model", problem)
+    named = model_family(model)
+    declared = body.get("family")
+    if named is not None and declared is not None and declared != named:
+        raise InferenceConfigError(
+            f"{where}.family", f"is {declared}, but model {model!r} names a {named} model")
+    if named is None and declared is None and host_id in MULTI_FAMILY_BUILTINS:
+        raise InferenceConfigError(
+            f"{where}.family",
+            f"required: {host_id} serves several families and {model!r} does not name one")
+    return declared or named or BUILTIN_DEFAULT_FAMILY[host_id]
+
+
+def default_model(host_id: str, config: "InferenceConfig | None") -> str | None:
+    """The operator's default model for a host adapter, or None for the CLI's own."""
+    entry = config.hosts.get(host_id) if config is not None else None
+    model = entry.settings.get("model") if entry is not None and entry.kind == "builtin" else None
+    return model if isinstance(model, str) and model else None
+
+
 def _parse_host(host_id: str, raw: Any) -> HostEntry:
     where = f"hosts.{host_id}"
     body = _require_mapping(raw, where)
     if host_id in BUILTIN_DEFAULT_FAMILY:
-        _unknown_fields(body, _BUILTIN_FIELDS, where)
+        _unknown_fields(
+            body,
+            _HOST_ADAPTER_FIELDS if host_id in HOST_ADAPTER_BUILTINS else _BUILTIN_FIELDS,
+            where,
+        )
         family = body.get("family", BUILTIN_DEFAULT_FAMILY[host_id])
         if not is_family(family):
             raise InferenceConfigError(f"{where}.family", f"unknown family {family!r}")
         enabled = body.get("enabled", True)
         if not isinstance(enabled, bool):
             raise InferenceConfigError(f"{where}.enabled", "must be true or false")
-        return HostEntry(host_id, "builtin", family, enabled=enabled)
+        settings: dict[str, Any] = {}
+        if "model" in body:
+            family = _default_model_family(host_id, body, where)
+            settings["model"] = body["model"]
+        return HostEntry(host_id, "builtin", family, enabled=enabled, settings=settings)
     if not _DECLARED_ID.match(host_id):
         raise InferenceConfigError(
             where, "a declared host id must look like external:<operator>/<name>")
@@ -403,7 +505,8 @@ def describe(result: LoadResult) -> list[str]:
     for host in config.hosts.values():
         extra = f", egress {host.egress_class}" if host.egress_class else ""
         state = "" if host.enabled else ", disabled"
-        lines.append(f"host {host.host_id}: {host.kind}, family {host.family}{extra}{state}")
+        model = f", model {host.settings['model']}" if host.kind == "builtin" and host.settings.get("model") else ""
+        lines.append(f"host {host.host_id}: {host.kind}, family {host.family}{model}{extra}{state}")
     for job in config.jobs.values():
         lines.append(f"job {job.name} ({job.mode}): {' -> '.join(job.prefer)}")
     if not config.jobs:

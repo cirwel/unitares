@@ -256,3 +256,64 @@ def test_valid_base_urls_load(url):
     text = ("version: 1\nhosts:\n  external:acme/x: { kind: openai_http, model: m, family: openai,"
             f" egress_class: agent_work, base_url: '{url}' }}\n")
     assert "external:acme/x" in ic.parse_text(text).hosts
+
+
+# --- default model for the CLI host adapters ---
+
+
+@pytest.mark.parametrize("model,family", [
+    ("claude-opus-5-5", "anthropic"),
+    ("anthropic/claude-x", "anthropic"),
+    ("gpt-6-astra", "openai"),
+    ("o3-mini", "openai"),
+    ("gemini-4-argon", "google"),
+    ("gemma4:latest", "google"),
+    ("claudette", None),
+    ("opus", None),
+    ("", None),
+])
+def test_model_family_reads_only_anchored_vendor_prefixes(model, family):
+    assert ic.model_family(model) == family
+
+
+def test_a_host_adapter_may_name_a_default_model():
+    cfg = ic.parse_text(
+        "version: 1\nhosts:\n  codex:host-adapter: { model: gpt-6-terra }\n"
+        "  antigravity:host-adapter: { model: claude-sonnet-5-5 }\n"
+        "  claude:host-adapter: { model: opus }\n")
+    assert ic.default_model("codex:host-adapter", cfg) == "gpt-6-terra"
+    assert cfg.hosts["codex:host-adapter"].family == "openai"
+    # agy's family follows the model it serves by default.
+    assert cfg.hosts["antigravity:host-adapter"].family == "anthropic"
+    # A bare alias on a single-family CLI keeps that CLI's family.
+    assert cfg.hosts["claude:host-adapter"].family == "anthropic"
+    assert ic.default_model("ollama:local", cfg) is None
+    assert any("model gpt-6-terra" in line for line in ic.describe(ic.LoadResult("loaded", cfg)))
+
+
+def test_without_a_model_the_default_is_the_clis_own():
+    assert ic.default_model("codex:host-adapter", ic.default_config()) is None
+
+
+@pytest.mark.parametrize("text,where,needle", [
+    ("version: 1\nhosts:\n  ollama:local: { model: qwen3 }\n", "hosts.ollama:local", "unknown field"),
+    ("version: 1\nhosts:\n  codex:host-adapter: { model: '-x' }\n", "hosts.codex:host-adapter.model", "model name"),
+    ("version: 1\nhosts:\n  codex:host-adapter: { model: '' }\n", "hosts.codex:host-adapter.model", "model name"),
+    ("version: 1\nhosts:\n  claude:host-adapter: { model: gpt-6-terra }\n",
+     "hosts.claude:host-adapter.model", "serves only anthropic"),
+    ("version: 1\nhosts:\n  antigravity:host-adapter: { model: claude-opus-5-5, family: google }\n",
+     "hosts.antigravity:host-adapter.family", "names a anthropic model"),
+    ("version: 1\nhosts:\n  antigravity:host-adapter: { model: house-alias }\n",
+     "hosts.antigravity:host-adapter.family", "serves several families"),
+])
+def test_a_default_model_that_cannot_run_fails_the_file_closed(text, where, needle):
+    with pytest.raises(ic.InferenceConfigError) as exc:
+        ic.parse_text(text)
+    assert exc.value.where == where, str(exc.value)
+    assert needle in exc.value.problem
+
+
+def test_an_opaque_agy_default_with_a_stated_family_loads():
+    cfg = ic.parse_text(
+        "version: 1\nhosts:\n  antigravity:host-adapter: { model: house-alias, family: google }\n")
+    assert cfg.hosts["antigravity:host-adapter"].family == "google"
