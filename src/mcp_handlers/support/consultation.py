@@ -1102,8 +1102,8 @@ def _success(
 
 def _thorough_not_configured_recovery() -> str:
     missing = (
-        "Outside models are switched off on this server "
-        "(UNITARES_HOST_ADAPTER_ENABLED=0), and they serve "
+        "Outside models are switched off on this server (other_models in its "
+        "settings.toml, or UNITARES_HOST_ADAPTER_ENABLED=0), and they serve "
         if direct_runner.runs_directly() else
         "This server does not run the agent orchestrator extension that serves "
     )

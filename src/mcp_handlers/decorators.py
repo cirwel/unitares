@@ -106,7 +106,7 @@ _ROUTER_ACTION_HANDLERS: Dict[str, Dict[str, Callable]] = {}
 # the two name exactly the same top-level packages. ``config`` joined the wheel
 # in #1745 and was missing here until 2026-09-12, which would have classified a
 # tool declared under it as a plugin's and exempted it from the TOOL_ORDER guard.
-_FIRST_PARTY_ROOTS = ("src", "governance_core", "config", "db", "dashboard", "skills")
+_FIRST_PARTY_ROOTS = ("src", "governance_core", "config", "db", "dashboard", "skills", "unitares")
 
 
 def _is_first_party_module(module: str) -> bool:

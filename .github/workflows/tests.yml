@@ -590,8 +590,9 @@ jobs:
 
   server-package:
     # Build the non-editable distribution and keep the checkout off sys.path.
-    # Setuptools otherwise treats `src/` as a layout root, flattens the literal
-    # `src` package, and silently drops the top-level governance_core package.
+    # The wheel installs the one name `unitares`, with the server's own packages
+    # inside it (setup.py). Steps that import those packages directly put that
+    # folder on the path themselves; the commands must find it on their own.
     #
     # This job existed before 2026-08-19 but only imported `src`, `governance_core`
     # and `src.versioning` — none of which import `config`. So it passed green
@@ -615,12 +616,23 @@ jobs:
       run: |
         python -m pip install --upgrade pip build
         python -m build
-        pip install dist/governance_mcp-*.whl -c constraints.txt
+        pip install dist/unitares-*.whl -c constraints.txt
+        cd /tmp && echo "SERVER_ROOT=$(python -c 'from unitares.cli import server_root; print(server_root())')" >> "$GITHUB_ENV"
 
     - name: Verify installed package layout and metadata
       run: |
         cd /tmp
         python - <<'PY'
+        from importlib.metadata import files, packages_distributions
+        from importlib.util import find_spec
+
+        # The two commands are the only files outside the package's own folders.
+        names = {path.parts[0] for path in files("unitares")} - {".."}
+        assert all(name == "unitares" or name.startswith("unitares-") for name in names), names
+        assert not any(find_spec(name) for name in ("src", "config", "db", "dashboard", "skills", "governance_core"))
+        assert [name for name, owners in packages_distributions().items() if "unitares" in owners] == ["unitares"]
+        PY
+        PYTHONPATH="$SERVER_ROOT" python - <<'PY'
         from importlib.metadata import version
         from importlib.resources import files
         from pathlib import Path
@@ -632,7 +644,7 @@ jobs:
         import src.eisv.validation as canonical_validation
         from src.versioning import load_version_from_file
 
-        installed_version = version("governance-mcp")
+        installed_version = version("unitares")
         assert installed_version != "0.0.0"
         assert legacy_formatting is canonical_formatting
         assert legacy_validation is canonical_validation
@@ -651,7 +663,7 @@ jobs:
     - name: Standalone import smoke (no repo on path)
       run: |
         cd /tmp
-        python - <<'PY'
+        PYTHONPATH="$SERVER_ROOT" python - <<'PY'
         # Every import here except src.monitor_result (whose `config` imports are
         # function-local) is module-level and reaches `config`, which is the
         # regression this guards. Kept to the CORE dependency set on purpose:
@@ -715,7 +727,7 @@ jobs:
         UNITARES_LOCAL_HOME: /tmp/uni/server
       run: |
         cd /tmp
-        python - <<'PY'
+        PYTHONPATH="$SERVER_ROOT" python - <<'PY'
         import re, urllib.parse, urllib.request
         from src import local_install
 

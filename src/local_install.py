@@ -10,7 +10,7 @@ One command does everything a person needs:
 ``unitares status`` and ``unitares stop`` are the only other commands.
 
 Everything lives in one directory (``$XDG_DATA_HOME/unitares/server``): the
-database, the server's own data and its log. The database is a private
+database, the settings, the server's own data and its log. The database is a private
 PostgreSQL from the ``pixeltable-pgserver`` package. It listens on a socket
 inside that directory and on no network port.
 
@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
 import hashlib
 import http.client
 import json
@@ -36,9 +35,16 @@ import sqlite3
 import subprocess
 import sys
 import time
-from typing import Any, Iterator
+import tomllib
+from typing import Any, Iterator, NamedTuple
 import urllib.error
 import urllib.request
+
+try:
+    import fcntl
+    import pwd
+except ImportError:  # Windows: cli_main says so.
+    fcntl = pwd = None  # type: ignore[assignment]
 
 DEFAULT_PORT = 8767
 DATABASE = "unitares"
@@ -400,17 +406,71 @@ def bring_trial_findings(server: Any, trial: Path) -> int:
     return int(_psql(server, findings_import_sql(findings, links, source="unitares-trial"), label="trial findings"))
 
 
-def server_environment(db_url: str) -> dict[str, str]:
-    """The server's settings. Values the person set themselves win, except the
-    ones that tie this server to its own database."""
+class _Switch(NamedTuple):
+    """One part of the server that the settings file turns on or off."""
+
+    default: bool
+    meaning: str
+    variable: str
+    on: str
+    off: str
+
+
+# Agents share one server, so what is on cannot depend on the environment of the
+# agent that happened to start it. Names in people's files: do not rename them.
+_SWITCHES = {
+    "file_claims": _Switch(
+        True, "Stop two agents editing the same file at once. Their UNITARES plugin asks before each edit.",
+        "UNITARES_FILE_LEASES_ENABLED", "1", "0",
+    ),
+    "other_models": _Switch(
+        True, "Let `consult` ask Claude, Codex or Antigravity through the apps signed in here.\n"
+        "# A question goes to one only when the agent asking allows an outside model.",
+        "UNITARES_HOST_ADAPTER_ENABLED", "1", "0",
+    ),
+    "check_in_scores": _Switch(
+        False, "Score each agent's check-ins over time (EISV).",
+        "UNITARES_CHECKIN_ASSESSOR", "eisv", "none",
+    ),
+}
+
+
+def settings_file(home: Path) -> Path:
+    return home / "settings.toml"
+
+
+def read_settings(home: Path) -> dict[str, str]:
+    """The person's switches as environment settings; writes the file if there is none."""
+    path = settings_file(home)
+    if not path.exists():
+        lines = ["# UNITARES settings. A change counts from the next start: run `unitares stop`,",
+                 "# and the next agent that connects starts it again."]
+        for name, switch in _SWITCHES.items():
+            lines += ["", f"# {switch.meaning}", f"{name} = {str(switch.default).lower()}"]
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        chosen = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:  # A TOML or text error is a ValueError.
+        raise LocalInstallError(f"cannot read {path}: {exc}") from exc
+    for name, value in chosen.items():
+        if name not in _SWITCHES:
+            raise LocalInstallError(f"{path}: there is no setting {name!r}; the settings are {', '.join(_SWITCHES)}")
+        if not isinstance(value, bool):
+            raise LocalInstallError(f"{path}: {name} must be true or false")
+    return {
+        switch.variable: switch.on if chosen.get(name, switch.default) else switch.off
+        for name, switch in _SWITCHES.items()
+    }
+
+
+def server_environment(db_url: str, settings: dict[str, str]) -> dict[str, str]:
+    """The server's environment. Values the person set there themselves win over
+    the settings file, except the ones that tie this server to its own database."""
     env = dict(os.environ)
     for name, value in {
-        "UNITARES_CHECKIN_ASSESSOR": "none",
+        **settings,
         "UNITARES_DIALECTIC_BEAM_RESOLUTION": "0",
         "UNITARES_LEASE_IDENTITY_BINDING": "off",
-        # consult may ask the Claude, Codex and Antigravity CLIs already signed
-        # in here, when a call allows an outside model.
-        "UNITARES_HOST_ADAPTER_ENABLED": "1",
     }.items():
         env.setdefault(name, value)
     env.update({
@@ -495,6 +555,7 @@ def _server_pid(home: Path) -> int | None:
 
 def serve() -> int:
     """Run the database and the server until told to stop."""
+    _refuse_root_where_others_have_accounts()  # Also for `unitares serve` typed by hand.
     home = server_home()
     # The short wait outlasts a moment's look at the lock by _server_pid.
     with _only_server(home, wait=1.0) as mine:
@@ -525,6 +586,7 @@ def serve() -> int:
             # then put the socket in a shared temporary directory.
             setting = "UNITARES_LOCAL_HOME" if _HOME_WAS_SET in os.environ else "XDG_DATA_HOME"
             raise LocalInstallError(f"the path {pgdata} is too long; set {setting} to a shorter one")
+        settings = read_settings(home)  # Before anything is started for a file that cannot be read.
         program = install_program(home)
         if stopping:
             return 0
@@ -546,7 +608,7 @@ def serve() -> int:
             port = _choose_port()
             child = subprocess.Popen(
                 [sys.executable, str(program / "src" / "mcp_server.py"), "--host", "127.0.0.1", "--port", str(port)],
-                cwd=program, env=server_environment(database.get_uri(DATABASE)),
+                cwd=program, env=server_environment(database.get_uri(DATABASE), settings),
             )
             if stopping:  # It arrived before there was a child to pass it to.
                 child.terminate()
@@ -578,11 +640,40 @@ def _log_tail(home: Path, lines: int = 6) -> str:
     return "\n".join(text.splitlines()[-lines:])
 
 
+def _in_a_container() -> bool:
+    return any(os.path.exists(mark) for mark in ("/.dockerenv", "/run/.containerenv"))
+
+
+# Where people's accounts start: macOS gives them 501 and up, Linux 1000 and up.
+_FIRST_PERSON_UID = 501 if sys.platform == "darwin" else 1000
+
+
+def _refuse_root_where_others_have_accounts() -> None:
+    """PostgreSQL will not run as root, so for root its package runs it as a new
+    user, and opens every folder on the way there, /root included, to all users.
+    That harms nobody in a container or where root is the only person."""
+    if os.geteuid() != 0 or _in_a_container():
+        return
+    people = [
+        entry.pw_name for entry in pwd.getpwall()
+        if _FIRST_PERSON_UID <= entry.pw_uid < 60000 and entry.pw_name not in ("pgserver", "nobody")
+    ]
+    if people:
+        raise LocalInstallError(
+            "start it as an ordinary user, not as root: its database cannot run as root, "
+            "and working around that would let every user on this machine look into root's folders"
+        )
+
+
 def _spawn(home: Path) -> subprocess.Popen[bytes]:
+    _refuse_root_where_others_have_accounts()
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
     env = {**os.environ, "UNITARES_LOCAL_HOME": str(home)}
     if os.environ.get("UNITARES_LOCAL_HOME", "").strip():
         env[_HOME_WAS_SET] = "1"
+    # In an installed package `src` is found only from here. Named on the path,
+    # since PYTHONSAFEPATH keeps the working directory off it.
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(PACKAGE_ROOT), os.environ.get("PYTHONPATH", ""))))
     with open(home / "server.log", "ab") as log:
         return subprocess.Popen(
             [sys.executable, "-m", "src.local_install", "serve"],
@@ -696,7 +787,10 @@ def _show_status(home: Path) -> int:
         print("UNITARES is not running. An agent starts it when it connects, or run: unitares")
         return 1
     print(f"UNITARES is running.\n  Dashboard: http://127.0.0.1:{port}/dashboard")
-    print(f"  Your data: {home}" if _own_port(home) == port else "  Installed another way (Docker, Homebrew or source).")
+    if _own_port(home) == port:
+        print(f"  Your data: {home}\n  Settings:  {settings_file(home)}")
+    else:
+        print("  Installed another way (Docker, Homebrew or source).")
     return 0
 
 
@@ -717,14 +811,24 @@ def _stop(home: Path) -> int:
     return 1
 
 
+def _installed_version() -> str:
+    """The version the server will report: a checkout's VERSION, else the package's own."""
+    from src.versioning import load_version_from_file
+
+    return load_version_from_file(PACKAGE_ROOT)
+
+
 def cli_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="unitares",
         description="Run UNITARES, or connect an agent to it. With no command it does whichever is needed.",
     )
     parser.add_argument("command", nargs="?", choices=("status", "stop", "serve"), help=argparse.SUPPRESS)
+    parser.add_argument("--version", action="version", version=f"unitares {_installed_version()}")
     args = parser.parse_args(argv)
     try:
+        if fcntl is None:
+            raise LocalInstallError("Windows is not supported yet; run it inside WSL, or use the Docker install")
         if args.command == "serve":
             return serve()
         if args.command == "status":

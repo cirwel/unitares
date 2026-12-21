@@ -25,13 +25,16 @@ stated, what is actually true, and the evidence a future release note needs.
 | Name | Meaning |
 |---|---|
 | UNITARES | Project and server product name. |
-| `governance-mcp` | Historical Python distribution name for the server checkout; it is not currently published on PyPI. |
+| `unitares` | Python distribution of the server and its command (`uvx unitares`). It is a command, not a library: only `unitares` is importable, and its contents are not an API. |
+| `governance-mcp` | The same distribution's name before it was published. It was never on PyPI. |
 | `unitares-sdk` / `unitares_sdk` | Python distribution and import package for client and resident integrations. |
 | `unitares-governance` | Installable Claude Code/Codex plugin name. |
 
-Changing the historical server distribution name would break existing editable
-installs and automation for little immediate user value. New public prose should
-lead with **UNITARES server** and treat `governance-mcp` as package metadata.
+The server distribution was renamed when it became installable from PyPI. An
+existing editable install keeps working. To move it to the new name, run
+`pip uninstall governance-mcp` first and reinstall afterwards: both names install
+the `unitares` and `unitares-trial` commands, so uninstalling the old one second
+would remove them.
 
 ## Compatibility policy
 

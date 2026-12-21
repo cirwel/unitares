@@ -1,0 +1,120 @@
+name: Publish Server to PyPI
+
+# Publishes the server as `unitares`, which is what `uvx unitares` runs.
+#
+# It follows PUBLISHED_VERSION, like publish-mcp-registry.yml: that file moves
+# only when a promoted release's pin PR merges, so nothing reaches PyPI before
+# the release was verified and approved. The package is built from the release
+# tag, not from master. A version PyPI already holds is skipped, because PyPI
+# never accepts the same version twice.
+#
+# Auth is PyPI Trusted Publishing (OIDC), with no stored token. One-time setup on
+# pypi.org: Publishing -> add a GitHub publisher (project: unitares, owner:
+# cirwel, repo: unitares, workflow: publish-server-pypi.yml, environment: pypi).
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - PUBLISHED_VERSION
+  workflow_dispatch:
+
+concurrency:
+  group: publish-server-pypi
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # A manual dispatch can name any ref; the version may come only from master.
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.release.outputs.skip }}
+    steps:
+      - name: Check out master for the published version
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Decide which release, and whether PyPI has it
+        id: release
+        run: |
+          set -euo pipefail
+          version=$(tr -d '[:space:]' < PUBLISHED_VERSION)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a release version: $version" >&2; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          status=$(curl -s -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/unitares/$version/json")
+          case "$status" in
+            200) echo "skip=true" >> "$GITHUB_OUTPUT"; echo "PyPI already has unitares $version." ;;
+            404) echo "skip=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "PyPI answered $status" >&2; exit 1 ;;
+          esac
+
+      - name: Check out the release tag
+        if: steps.release.outputs.skip != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/v${{ steps.release.outputs.version }}
+          path: release
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        if: steps.release.outputs.skip != 'true'
+        with:
+          python-version: '3.14'
+
+      - name: Build, and check what would be published
+        if: steps.release.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          python -m pip install -q build twine
+          python -m build release
+          ls release/dist
+          test -f "release/dist/unitares-$VERSION-py3-none-any.whl"
+          test -f "release/dist/unitares-$VERSION.tar.gz"
+          twine check --strict release/dist/*
+
+      - name: Run it the way a newcomer would
+        if: steps.release.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          python -m venv /tmp/new && /tmp/new/bin/pip install -q "$PWD/release/dist/unitares-$VERSION-py3-none-any.whl"
+          cd /tmp
+          /tmp/new/bin/unitares < /dev/null
+          /tmp/new/bin/unitares status
+          curl -fsS http://127.0.0.1:8767/health | jq -e --arg v "$VERSION" '.version == $v'
+          /tmp/new/bin/unitares stop
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.release.outputs.skip != 'true'
+        with:
+          name: unitares-dist
+          path: release/dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    # On its own, so that no build or test code runs where the OIDC token is.
+    needs: build
+    if: needs.build.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unitares-dist
+          path: dist
+
+      - name: Publish to PyPI (trusted publishing)
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          packages-dir: dist

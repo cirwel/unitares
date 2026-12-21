@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import urllib.error
 import urllib.request
 import uuid
@@ -347,12 +348,49 @@ def test_the_server_is_tied_to_its_own_database_and_keeps_the_persons_settings(m
     monkeypatch.setenv("DB_POSTGRES_URL", "postgresql://elsewhere/governance")
     monkeypatch.setenv("REDIS_ENABLED", "1")
     monkeypatch.setenv("UNITARES_CHECKIN_ASSESSOR", "eisv")
-    env = local_install.server_environment("postgresql:///unitares?host=/tmp/x")
+    from_file = {"UNITARES_CHECKIN_ASSESSOR": "none"}
+    env = local_install.server_environment("postgresql:///unitares?host=/tmp/x", from_file)
     assert env["DB_POSTGRES_URL"] == "postgresql:///unitares?host=/tmp/x"
     assert env["REDIS_ENABLED"] == "0"
     assert env["UNITARES_CHECKIN_ASSESSOR"] == "eisv"
     monkeypatch.delenv("UNITARES_CHECKIN_ASSESSOR")
-    assert local_install.server_environment("x")["UNITARES_CHECKIN_ASSESSOR"] == "none"
+    assert local_install.server_environment("x", from_file)["UNITARES_CHECKIN_ASSESSOR"] == "none"
+
+
+def test_the_settings_file_explains_itself_and_starts_with_the_defaults(tmp_path):
+    chosen = local_install.read_settings(tmp_path)
+    assert chosen == {
+        "UNITARES_FILE_LEASES_ENABLED": "1", "UNITARES_HOST_ADAPTER_ENABLED": "1", "UNITARES_CHECKIN_ASSESSOR": "none",
+    }
+    text = local_install.settings_file(tmp_path).read_text(encoding="utf-8")
+    assert "unitares stop" in text
+    # Everything in it is a comment or one of the switches, each explained just above.
+    lines = text.splitlines()
+    switches = [number for number, line in enumerate(lines) if line and not line.startswith("#")]
+    assert [lines[number].split(" = ")[0] for number in switches] == list(local_install._SWITCHES)
+    assert all(lines[number - 1].startswith("# ") for number in switches)
+    assert local_install.read_settings(tmp_path) == chosen  # What it wrote, it can read.
+
+
+def test_a_changed_setting_counts_and_the_file_stays_the_persons(tmp_path):
+    path = local_install.settings_file(tmp_path)
+    path.write_text("# mine\ncheck_in_scores = true\nfile_claims = false\n", encoding="utf-8")
+    chosen = local_install.read_settings(tmp_path)
+    assert (chosen["UNITARES_CHECKIN_ASSESSOR"], chosen["UNITARES_FILE_LEASES_ENABLED"]) == ("eisv", "0")
+    assert chosen["UNITARES_HOST_ADAPTER_ENABLED"] == "1"  # Not in the file: as shipped.
+    assert path.read_text(encoding="utf-8") == "# mine\ncheck_in_scores = true\nfile_claims = false\n"
+
+
+@pytest.mark.parametrize(("text", "says"), [
+    ("file_claim = false", "no setting 'file_claim'; the settings are file_claims, other_models"),
+    ("file_claims = 0", "file_claims must be true or false"),
+    ("file_claims = off", "cannot read"),
+])
+def test_a_mistake_in_the_settings_is_named_instead_of_ignored(tmp_path, text, says):
+    local_install.settings_file(tmp_path).write_text(text, encoding="utf-8")
+    with pytest.raises(local_install.LocalInstallError, match=says) as caught:
+        local_install.read_settings(tmp_path)
+    assert "settings.toml" in str(caught.value)
 
 
 def test_only_the_embedded_database_is_excused_from_the_full_extension_set(monkeypatch):
@@ -488,8 +526,6 @@ def test_a_failed_start_is_reported_quickly_to_every_waiting_agent(request):
 @pytest.mark.parametrize("moment", ["install_program", "prepare_database", "_choose_port"])
 def test_a_stop_during_startup_is_never_lost(tmp_path, monkeypatch, moment):
     """Whichever step the signal lands in, serve() ends and leaves nothing running."""
-    import types
-
     events: list[str] = []
 
     class Database:
@@ -536,8 +572,6 @@ def test_a_stop_during_startup_is_never_lost(tmp_path, monkeypatch, moment):
 
 def test_a_server_never_outlives_its_database(tmp_path, monkeypatch):
     """The disk fills after the server starts and before it is on record."""
-    import types
-
     events: list[str] = []
 
     class Child:
@@ -634,8 +668,6 @@ def test_database_is_created_once_updated_with_a_backup_and_never_replaced(priva
 
 
 def test_a_crash_of_the_database_is_explained(short_home):
-    import types
-
     (short_home / "log").write_text("LOG:  ready\nLOG:  server process (PID 9) was terminated by signal 4: Illegal instruction\n")
     server = types.SimpleNamespace(pgdata=short_home, get_uri=lambda name: "postgresql://127.0.0.1:1/x?connect_timeout=1")
     pytest.importorskip("pixeltable_pgserver")
@@ -770,3 +802,49 @@ async def test_two_agents_share_one_server_from_nothing(short_home):
     finally:
         stopped = subprocess.run([*command, "stop"], env=env, cwd=REPO, text=True, capture_output=True)
     assert "Your data is kept" in stopped.stdout, stopped.stdout + stopped.stderr
+
+
+@pytest.mark.parametrize(("uid", "container", "people", "refused"), [
+    (0, False, ["ana"], True), (0, False, [], False), (0, True, ["ana"], False), (1000, False, ["ana"], False),
+])
+@pytest.mark.parametrize(("platform", "first"), [("darwin", 501), ("linux", 1000)])
+def test_root_is_refused_only_where_it_would_expose_something(
+    monkeypatch, tmp_path, uid, container, people, refused, platform, first,
+):
+    monkeypatch.setattr(local_install, "_FIRST_PERSON_UID", first)
+    service = ("_spotlight", 89) if platform == "darwin" else ("systemd-network", 998)
+    accounts = [("root", 0), ("nobody", 65534), ("pgserver", 1001), service, *((name, first) for name in people)]
+    monkeypatch.setattr(local_install.os, "geteuid", lambda: uid)
+    monkeypatch.setattr(local_install, "_in_a_container", lambda: container)
+    monkeypatch.setattr(local_install.pwd, "getpwall", lambda: [
+        types.SimpleNamespace(pw_name=name, pw_uid=number) for name, number in accounts
+    ])
+    monkeypatch.setattr(local_install.subprocess, "Popen", lambda *args, **kwargs: "started")
+    if refused:
+        with pytest.raises(local_install.LocalInstallError, match="ordinary user"):
+            local_install._spawn(tmp_path)
+    else:
+        assert local_install._spawn(tmp_path) == "started"
+
+
+def test_starting_the_server_by_hand_as_root_is_refused_too(monkeypatch, tmp_path):
+    monkeypatch.setenv("UNITARES_LOCAL_HOME", str(tmp_path))
+    monkeypatch.setattr(local_install.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(local_install, "_in_a_container", lambda: False)
+    monkeypatch.setattr(local_install.pwd, "getpwall", lambda: [types.SimpleNamespace(pw_name="ana", pw_uid=1000)])
+    monkeypatch.setattr(local_install, "_FIRST_PERSON_UID", 1000)
+    with pytest.raises(local_install.LocalInstallError, match="ordinary user"):
+        local_install.serve()
+
+
+def test_it_says_which_version_it_is(capsys):
+    with pytest.raises(SystemExit) as ended:
+        local_install.cli_main(["--version"])
+    assert ended.value.code == 0
+    assert capsys.readouterr().out == f"unitares {(REPO / 'VERSION').read_text().strip()}\n"
+
+
+def test_windows_is_told_what_to_do(monkeypatch, capsys):
+    monkeypatch.setattr(local_install, "fcntl", None)
+    assert local_install.cli_main([]) == 1
+    assert "WSL" in capsys.readouterr().err
