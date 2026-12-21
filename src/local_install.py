@@ -112,12 +112,22 @@ def _record(home: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _wanted_port() -> int | None:
+    """A port the person asked for; then no other server is joined."""
+    text = os.environ.get("UNITARES_LOCAL_PORT", "").strip()
+    if not text:
+        return None
+    if not text.isdigit() or not 0 < int(text) < 65536:
+        raise LocalInstallError(f"UNITARES_LOCAL_PORT must be a port number; got {text!r}")
+    return int(text)
+
+
 def running_port(home: Path) -> int | None:
     """Port of the server to join: this install's, else one already on 8767."""
     port = _record(home).get("port")
     if isinstance(port, int) and _health(port) is not None:
         return port
-    if "UNITARES_LOCAL_PORT" not in os.environ and _health(DEFAULT_PORT) is not None:
+    if not _wanted_port() and _health(DEFAULT_PORT) is not None:
         return DEFAULT_PORT
     return None
 
@@ -297,7 +307,7 @@ def server_environment(db_url: str) -> dict[str, str]:
 
 
 def _choose_port() -> int:
-    wanted = int(os.environ.get("UNITARES_LOCAL_PORT", "") or DEFAULT_PORT)
+    wanted = _wanted_port() or DEFAULT_PORT
     for candidate in (wanted, 0):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -385,22 +395,29 @@ def serve() -> int:
             # A longer path does not fit a socket address, and the package would
             # then put the socket in a shared temporary directory.
             raise LocalInstallError(f"the path {pgdata} is too long; set XDG_DATA_HOME to a shorter one")
+        if stopping:
+            return 0
         database = pixeltable_pgserver.get_server(pgdata)
         try:
-            prepare_database(database, program / "db" / "postgres", home)
-            port = _choose_port()
             if not stopping:
-                child = subprocess.Popen(
-                    [sys.executable, str(program / "src" / "mcp_server.py"), "--host", "127.0.0.1", "--port", str(port)],
-                    cwd=program, env=server_environment(database.get_uri(DATABASE)),
-                )
-                record = home / "server.json"
-                partial = record.with_suffix(".tmp")
-                partial.write_text(json.dumps({"port": port}), encoding="utf-8")
-                partial.replace(record)
-                code = child.wait()
-                return 0 if stopping else code
-            return 0
+                # A stop that arrives during this waits for it: half a migration
+                # is worse than a slow stop.
+                prepare_database(database, program / "db" / "postgres", home)
+            if stopping:
+                return 0
+            port = _choose_port()
+            child = subprocess.Popen(
+                [sys.executable, str(program / "src" / "mcp_server.py"), "--host", "127.0.0.1", "--port", str(port)],
+                cwd=program, env=server_environment(database.get_uri(DATABASE)),
+            )
+            if stopping:  # It arrived before there was a child to pass it to.
+                child.terminate()
+            record = home / "server.json"
+            partial = record.with_suffix(".tmp")
+            partial.write_text(json.dumps({"port": port}), encoding="utf-8")
+            partial.replace(record)
+            code = child.wait()
+            return 0 if stopping else code
         finally:
             (home / "server.json").unlink(missing_ok=True)
             database.cleanup()
@@ -444,7 +461,10 @@ def ensure_running() -> int:
 
 def _authorization() -> dict[str, str]:
     """For joining a server that asks for a token, as the stdio bridge does."""
-    token = os.environ.get("UNITARES_MCP_BEARER_TOKEN", "").strip()
+    token = (
+        os.environ.get("UNITARES_MCP_BEARER_TOKEN", "").strip()
+        or os.environ.get("UNITARES_STDIO_PROXY_HTTP_BEARER_TOKEN", "").strip()
+    )
     return {"Authorization": f"Bearer {token}"} if token else {}
 
 
@@ -506,7 +526,8 @@ def _show_status(home: Path) -> int:
         print("UNITARES is not running. An agent starts it when it connects, or run: unitares")
         return 1
     print(f"UNITARES is running.\n  Dashboard: http://127.0.0.1:{port}/dashboard")
-    print(f"  Your data: {home}" if _record(home).get("port") == port else "  Installed another way (Docker, Homebrew or source).")
+    mine = _server_pid(home) is not None and _record(home).get("port") == port
+    print(f"  Your data: {home}" if mine else "  Installed another way (Docker, Homebrew or source).")
     return 0
 
 

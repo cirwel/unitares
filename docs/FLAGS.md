@@ -175,7 +175,7 @@ additions merge cleanly. -->
 | `UNITARES_LEGACY_SESSION_IDS` | `'refuse'` | How presented legacy agent-{uuid12} ids are treated: refuse, log or accept. | src/mcp_handlers/identity/stable_session.py |
 | `UNITARES_LINEAGE_TRANSITIVE_ARCHIVAL` | `None (no reader fallback)` | Whether transitive succession-reachability DRIVES archival (vs shadow) | src/mcp_handlers/lifecycle/stuck.py |
 | `UNITARES_LOCAL_HOME` | `''` | read by server_home() | src/local_install.py |
-| `UNITARES_LOCAL_PORT` | `''` | read by _choose_port() | src/local_install.py |
+| `UNITARES_LOCAL_PORT` | `''` | A port the person asked for; then no other server is joined. | src/local_install.py |
 | `UNITARES_LOCK_DIR` | `None (no reader fallback)` | — | src/state_locking.py |
 | `UNITARES_MCP_ALLOWED_HOSTS` | `[] (via split_csv_env)` | Build TransportSecuritySettings for FastMCP | src/mcp_listen_config.py |
 | `UNITARES_MCP_ALLOWED_ORIGINS` | `[] (via split_csv_env)` | Build TransportSecuritySettings for FastMCP | src/mcp_listen_config.py |
@@ -243,7 +243,7 @@ additions merge cleanly. -->
 | `UNITARES_SESSION_FINGERPRINT_CHECK` | varies: `'log'` (config/governance_config.py:1696); `SESSION_FINGERPRINT_CHECK_MODE` (config/governance_config.py:1707) | Runtime accessor — respects env changes set after module load | config/governance_config.py |
 | `UNITARES_SESSION_MIRROR_APPLY` | `''` | Whether the resolver READS the PostgreSQL session mirror as a source of truth (UNITARES_SESSION_MIRROR_APPLY) | config/governance_config.py |
 | `UNITARES_SESSION_MIRROR_SHADOW` | `''` | Whether to dual-write session/identity bindings into the PostgreSQL mirror tables (core.session_bindings, core.onboard_pins) alongside the R | config/governance_config.py |
-| `UNITARES_STDIO_PROXY_HTTP_BEARER_TOKEN` | `None (no reader fallback)` | — | src/mcp_server_std.py |
+| `UNITARES_STDIO_PROXY_HTTP_BEARER_TOKEN` | varies: `''` (src/local_install.py); `None (no reader fallback)` (src/mcp_server_std.py) | For joining a server that asks for a token, as the stdio bridge does. | src/local_install.py, src/mcp_server_std.py |
 | `UNITARES_STDIO_PROXY_HTTP_URL` | `None (no reader fallback)` | — | src/mcp_server_std.py |
 | `UNITARES_STDIO_PROXY_SSE_URL` | `None (no reader fallback)` | — | src/mcp_server_std.py |
 | `UNITARES_STDIO_PROXY_STRICT` | `'1'` | — | src/mcp_server_std.py |

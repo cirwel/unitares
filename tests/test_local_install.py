@@ -70,15 +70,33 @@ def test_something_else_on_the_port_is_not_mistaken_for_unitares(tmp_path, monke
     assert local_install.running_port(tmp_path) is None
 
 
-def test_a_ready_server_is_recognised_by_what_http_health_really_returns(tmp_path, answering_server):
-    """The keys the check relies on must stay in the server's own reply."""
-    source = (REPO / "src" / "http_routes").rglob("*.py")
-    text = "\n".join(path.read_text(encoding="utf-8") for path in [*source, REPO / "src" / "http_api.py"])
-    for key in ("onboarding", "transports", "version"):
-        assert f'"{key}"' in text
+def test_an_empty_port_setting_means_unset_and_a_wrong_one_says_so(tmp_path, monkeypatch, answering_server):
     port = answering_server({"status": "ok", "version": "5.0.0", "onboarding": {}, "transports": {}})
-    (tmp_path / "server.json").write_text(json.dumps({"port": port}))
-    assert local_install._ready(port) is True
+    monkeypatch.setattr(local_install, "DEFAULT_PORT", port)
+    monkeypatch.setenv("UNITARES_LOCAL_PORT", "")
+    assert local_install.running_port(tmp_path) == port
+    monkeypatch.setenv("UNITARES_LOCAL_PORT", "eighty")
+    with pytest.raises(local_install.LocalInstallError, match="must be a port number"):
+        local_install.running_port(tmp_path)
+
+
+def test_status_does_not_claim_a_server_installed_another_way(tmp_path, monkeypatch, capsys, answering_server):
+    port = answering_server({"status": "ok", "version": "5.0.0", "onboarding": {}, "transports": {}})
+    (tmp_path / "server.json").write_text(json.dumps({"port": port}))  # Left by a crash.
+    assert local_install._show_status(tmp_path) == 0
+    assert "Installed another way" in capsys.readouterr().out
+    with local_install._only_server(tmp_path):
+        assert local_install._show_status(tmp_path) == 0
+    assert f"Your data: {tmp_path}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", ["UNITARES_MCP_BEARER_TOKEN", "UNITARES_STDIO_PROXY_HTTP_BEARER_TOKEN"])
+def test_a_token_for_an_existing_server_is_sent(monkeypatch, name):
+    for other in ("UNITARES_MCP_BEARER_TOKEN", "UNITARES_STDIO_PROXY_HTTP_BEARER_TOKEN"):
+        monkeypatch.delenv(other, raising=False)
+    assert local_install._authorization() == {}
+    monkeypatch.setenv(name, "abc")
+    assert local_install._authorization() == {"Authorization": "Bearer abc"}
 
 
 def test_a_relative_home_means_the_callers_directory(tmp_path, monkeypatch):
@@ -243,6 +261,54 @@ def test_a_failed_start_is_reported_quickly_to_every_waiting_agent(tmp_path):
     assert time.monotonic() - begin < 45
 
 
+@pytest.mark.parametrize("moment", ["install_program", "prepare_database", "_choose_port"])
+def test_a_stop_during_startup_is_never_lost(tmp_path, monkeypatch, moment):
+    """Whichever step the signal lands in, serve() ends and leaves nothing running."""
+    import types
+
+    events: list[str] = []
+
+    class Database:
+        def get_uri(self, name):
+            return name
+
+        def cleanup(self):
+            events.append("database stopped")
+
+    class Child:
+        def __init__(self, *args, **kwargs):
+            self.ended = False
+
+        def poll(self):
+            return 0 if self.ended else None
+
+        def terminate(self):
+            self.ended = True
+
+        def wait(self):
+            assert self.ended, "would wait forever for a server nobody stopped"
+            return 0
+
+    handlers = {}
+    monkeypatch.setitem(sys.modules, "pixeltable_pgserver", types.SimpleNamespace(get_server=lambda path: Database()))
+    monkeypatch.setattr(local_install.signal, "signal", lambda number, handler: handlers.__setitem__(number, handler))
+    monkeypatch.setattr(local_install.subprocess, "Popen", Child)
+    monkeypatch.setattr(local_install, "server_home", lambda: Path("/tmp") / f"uni-stop-{os.getpid()}")
+    steps = {"install_program": tmp_path, "prepare_database": None, "_choose_port": 9}
+    for name, result in steps.items():
+        def step(*args, _name=name, _result=result):
+            if _name == moment:
+                handlers[local_install.signal.SIGTERM]()
+            return _result
+        monkeypatch.setattr(local_install, name, step)
+    try:
+        assert local_install.serve() == 0
+        assert events == ([] if moment == "install_program" else ["database stopped"])
+        assert local_install._server_pid(local_install.server_home()) is None
+    finally:
+        shutil.rmtree(local_install.server_home(), ignore_errors=True)
+
+
 # --- with the real private database -------------------------------------------
 
 
@@ -341,6 +407,9 @@ async def test_two_agents_share_one_server_from_nothing(short_home):
         assert leaving.wait(timeout=10) == 0
         status = subprocess.run([*command, "status"], env=env, cwd=REPO, text=True, capture_output=True)
         assert status.returncode == 0 and f":{port}/dashboard" in status.stdout
+        assert "Your data:" in status.stdout
+        # What tells UNITARES from a stranger on the port is in the real reply.
+        assert {"version", "onboarding", "transports"} <= local_install._health(port).keys()
     finally:
         stopped = subprocess.run([*command, "stop"], env=env, cwd=REPO, text=True, capture_output=True)
     assert "Your data is kept" in stopped.stdout, stopped.stdout + stopped.stderr
