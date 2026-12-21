@@ -141,6 +141,7 @@ additions merge cleanly. -->
 | `UNITARES_HARNESS_ONBOARDING` | `''` | Whether a harness may ask this server for an identity: ``welcome`` or ``agent_only``; unset, ``welcome`` on loopback and ``agent_only`` beyo | src/identity/harness_onboarding.py |
 | `UNITARES_HEALTH_PROBE_INTERVAL_SECONDS` | `None (no reader fallback)` | Periodically run the deep health check and cache the result | src/background_tasks.py |
 | `UNITARES_HOLD_UNREAD_AXES` | `'1'` | Return True when an axis with no supplied base term is held, not filled | src/behavioral_sensor.py |
+| `UNITARES_HOST_ADAPTER_DIRECT` | `''` | read by runs_directly() | src/mcp_handlers/support/direct_runner.py |
 | `UNITARES_HOST_ADAPTER_DISABLED_HOSTS` | `''` | Hosts the operator switched off individually | src/mcp_handlers/support/host_adapter.py |
 | `UNITARES_HOST_ADAPTER_ENABLED` | `''` | Opt-in flag | src/mcp_handlers/support/host_adapter.py |
 | `UNITARES_HTTP_AGENT_TOKENS` | `''` | The allowlist, read at call time | src/http_agent_tokens.py |
