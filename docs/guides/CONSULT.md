@@ -65,14 +65,25 @@ What to expect:
 
 ### A local model (any install)
 
-With Ollama or another OpenAI-compatible server running, from your checkout:
+Start Ollama, or another OpenAI-compatible server, and give it a model. Then
+tell UNITARES which model to use:
 
-```bash
-./scripts/unitares model
-```
+- **Docker install:** from your checkout, run
 
-It lists the models it finds and saves your choice. Details and other servers
-are in [Choose a model](../manual/02-install.md#choose-a-model-optional).
+  ```bash
+  ./scripts/unitares model
+  ```
+
+  It lists the models it finds, saves your choice to `.env`, rebuilds the
+  server and checks that the server can reach the model.
+- **Source install:** run `./scripts/unitares model --no-docker`. It prints two
+  settings, `UNITARES_MODEL_BASE_URL` and `UNITARES_MODEL_ID`. Set them in the
+  server's environment and restart it.
+- **Homebrew install:** put the same two settings in
+  `$(brew --prefix)/etc/unitares/native.env` and restart the server.
+
+Other servers, and which addresses count as local, are in
+[Choose a model](../manual/02-install.md#choose-a-model-optional).
 
 ### Claude, Codex and Antigravity (source install)
 
