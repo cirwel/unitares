@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
 import hashlib
 import http.client
 import json
@@ -40,6 +39,12 @@ import tomllib
 from typing import Any, Iterator, NamedTuple
 import urllib.error
 import urllib.request
+
+try:
+    import fcntl
+    import pwd
+except ImportError:  # Windows: cli_main says so.
+    fcntl = pwd = None  # type: ignore[assignment]
 
 DEFAULT_PORT = 8767
 DATABASE = "unitares"
@@ -634,7 +639,26 @@ def _log_tail(home: Path, lines: int = 6) -> str:
     return "\n".join(text.splitlines()[-lines:])
 
 
+def _in_a_container() -> bool:
+    return any(os.path.exists(mark) for mark in ("/.dockerenv", "/run/.containerenv"))
+
+
+def _refuse_root_where_others_have_accounts() -> None:
+    """PostgreSQL will not run as root, so for root its package runs it as a new
+    user, and opens every folder on the way there, /root included, to all users.
+    That harms nobody in a container or where root is the only person."""
+    if os.geteuid() != 0 or _in_a_container():
+        return
+    people = [entry.pw_name for entry in pwd.getpwall() if 1000 <= entry.pw_uid < 60000 and entry.pw_name != "pgserver"]
+    if people:
+        raise LocalInstallError(
+            "start it as an ordinary user, not as root: its database cannot run as root, "
+            "and working around that would let every user on this machine look into root's folders"
+        )
+
+
 def _spawn(home: Path) -> subprocess.Popen[bytes]:
+    _refuse_root_where_others_have_accounts()
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
     env = {**os.environ, "UNITARES_LOCAL_HOME": str(home)}
     if os.environ.get("UNITARES_LOCAL_HOME", "").strip():
@@ -784,6 +808,8 @@ def cli_main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", nargs="?", choices=("status", "stop", "serve"), help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
+        if fcntl is None:
+            raise LocalInstallError("Windows is not supported yet; run it inside WSL, or use the Docker install")
         if args.command == "serve":
             return serve()
         if args.command == "status":
