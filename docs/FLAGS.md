@@ -121,6 +121,7 @@ additions merge cleanly. -->
 | `UNITARES_ENABLE_HYBRID` | `False` | True when hybrid RRF retrieval should run | src/retrieval.py |
 | `UNITARES_ENABLE_RELATED_EXPANSION` | varies: `None (no reader fallback)` (src/retrieval.py:77); `False` (src/retrieval.py:78) | True when related-finding expansion should run | src/retrieval.py |
 | `UNITARES_ENABLE_RERANKER` | `False` | True when the reranker should run | src/reranker.py |
+| `UNITARES_EXPIRED_TOKENS` | `'log'` | ``UNITARES_EXPIRED_TOKENS``: ``log`` (default) or ``refuse`` | src/mcp_handlers/identity/session.py |
 | `UNITARES_EXTERNAL_TRUSTED_GITHUB_APPS` | `''` | Comma-separated APP_ID:BOT_ACTOR_ID or BOT_ACTOR_ID allowlist for external PR authors. | src/http_routes/external_events.py |
 | `UNITARES_FILE_LEASES_ENABLED` | `'1'` | Answer the plugin while the main server runs, on a private database only | src/lease_plane/file_claims.py |
 | `UNITARES_FINDINGS_AGENT_TOKEN` | `''` | Optional per-agent findings-scoped bearer for POST /api/findings; falls back to HTTP/MCP env tokens when unset. | agents/common/findings.py |

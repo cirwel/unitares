@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **identity:** every route that reads an agent from a continuity token (PATH 0 in the middleware and the handler, the PATH 2.8 rebind over MCP and REST, the REST ownership check, identity and onboard) now goes through one rule, `proven_token_agent_uuid`. `UNITARES_EXPIRED_TOKENS=log` (the default) keeps today's acceptance of an expired token and logs `[EXPIRED_TOKEN] route=...` for each one; `refuse` makes an expired token prove nothing, and a PATH 0 resume that presents one gets `continuity_token_expired` with the repair (resume by the saved `client_session_id`). Any other value is read as `refuse`.
+- **identity:** continuity tokens carry their session id sealed (`esid`, AES-GCM under a key derived from the continuity secret) instead of readable (`sid`). Only `resolve_continuity_token`, after it checks `exp`, opens it. Tokens minted before this change still resolve until they expire.
+- **sdk:** `GovernanceAgent` resumes by its saved `client_session_id` when its anchor's continuity token has expired, so a resident that slept past the token's hour keeps working under `UNITARES_EXPIRED_TOKENS=refuse`; a session id that names another agent raises `IdentityDriftError`.
+
 ---
 
 ## [5.1.0] - 2026-12-21

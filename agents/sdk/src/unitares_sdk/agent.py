@@ -36,6 +36,26 @@ from unitares_sdk.utils import (
 
 logger = logging.getLogger(__name__)
 
+
+def _token_expired_locally(token: str | None, *, skew_s: int = 30) -> bool:
+    """Whether a continuity token's ``exp`` has passed, read without the key.
+
+    The payload is base64 JSON, so the exp is readable here; the signature is
+    the server's to check. A token that cannot be read counts as not expired,
+    leaving the decision to the server."""
+    if not token or not isinstance(token, str):
+        return False
+    try:
+        import base64
+        import json
+
+        part = token.split(".", 2)[1]
+        payload = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+        exp = payload.get("exp")
+        return type(exp) is int and exp + skew_s < int(time.time())
+    except Exception:
+        return False
+
 # Tag set stamped on every resident identity when persistent=True.
 #   - 'persistent':  exempts from auto_archive_orphan_agents
 #   - 'autonomous':  exempts from loop-detection pattern 4 (agent_loop_detection.py:216)
@@ -347,6 +367,19 @@ class GovernanceAgent:
         """Identity resolution: UUID lookup (fast) or fresh onboard."""
         self._load_session()
 
+        # A gap longer than the token's hour leaves the anchor with an expired
+        # token, which a server running UNITARES_EXPIRED_TOKENS=refuse does not
+        # accept as proof. The saved client_session_id still names this agent,
+        # so resume by it and take the fresh token the server returns.
+        if (
+            self.agent_uuid
+            and self.client_session_id
+            and _token_expired_locally(self.continuity_token)
+        ):
+            if await self._resume_by_session_id(client):
+                await self._reconcile_resident_tags(client)
+                return
+
         # Fast path: we know who we are — just tell the server
         if self.agent_uuid:
             # Identity Honesty Part C: server's PATH 0 now requires
@@ -433,6 +466,32 @@ class GovernanceAgent:
         # Phase-1, 2026-04-23), so this is usually a no-op against a current
         # server; it still covers pre-Phase-1 deploys where the server didn't.
         await self._reconcile_resident_tags(client)
+
+    async def _resume_by_session_id(self, client: GovernanceClient) -> bool:
+        """Resume by the saved client_session_id. True when the server named
+        this same agent; False (with nothing changed) when it did not answer
+        usefully, so the caller falls back to the token path."""
+        expected = self.agent_uuid
+        try:
+            result = await client.identity(
+                name=self.name,
+                resume=True,
+                client_session_id=self.client_session_id,
+            )
+        except Exception as e:
+            logger.warning(
+                "%s: resume by client_session_id failed (%s); trying the token path",
+                self.name, e,
+            )
+            return False
+        got = getattr(result, "uuid", None) or client.agent_uuid
+        if got != expected:
+            from .errors import IdentityDriftError
+            raise IdentityDriftError(expected, got)
+        self._sync_from_client(client)
+        self._save_session()
+        logger.info("%s: resumed via client_session_id %s", self.name, (expected or "?")[:12])
+        return True
 
     async def _reconcile_resident_tags(self, client: GovernanceClient) -> None:
         """Non-fatal guard wrapper around :meth:`_reconcile_resident_tags_inner`.

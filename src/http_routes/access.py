@@ -735,9 +735,9 @@ async def _explicit_bind_corroboration(arguments: dict) -> str:
                     return "csid"
     continuity_token = arguments.get("continuity_token")
     if isinstance(continuity_token, str) and continuity_token:
-        from src.mcp_handlers.identity.session import extract_token_agent_uuid_safe
+        from src.mcp_handlers.identity.session import proven_token_agent_uuid
 
-        token_agent_uuid = extract_token_agent_uuid_safe(continuity_token)
+        token_agent_uuid = proven_token_agent_uuid(continuity_token, route="http_claim")
         if token_agent_uuid and token_agent_uuid == claimed_agent_id:
             return "token"
     return "none"
@@ -1009,7 +1009,7 @@ async def _resolve_http_session_binding(
         derive_session_key,
         resolve_session_identity,
     )
-    from src.mcp_handlers.identity.session import extract_token_agent_uuid_safe
+    from src.mcp_handlers.identity.session import proven_token_agent_uuid
 
     # Whether the caller itself sent a usable client_session_id. One that
     # normalizes to nothing (blank, whitespace, symbols only) is dropped by
@@ -1024,8 +1024,8 @@ async def _resolve_http_session_binding(
     set_session_resolution_source(None)
     session_key = await derive_session_key(signals, arguments)
     derived_source = get_session_resolution_source()
-    token_agent_uuid = extract_token_agent_uuid_safe(
-        arguments.get("continuity_token")
+    token_agent_uuid = proven_token_agent_uuid(
+        arguments.get("continuity_token"), route="path2_8_http"
     )
     proof_read = False
     if not token_agent_uuid:

@@ -763,9 +763,10 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
     if _direct_uuid and name in ("identity", "onboard"):
         # Identity Honesty Part C: require matching continuity_token.
         # Matches the handler-layer gate in identity/handlers.py PATH 0.
-        from ..identity.session import extract_token_agent_uuid_safe
-        _partc_token_aid = extract_token_agent_uuid_safe(
-            arguments.get("continuity_token") if arguments else None
+        from ..identity.session import proven_token_agent_uuid
+        _partc_token_aid = proven_token_agent_uuid(
+            arguments.get("continuity_token") if arguments else None,
+            route="path0_middleware",
         )
         _partc_owned = _partc_token_aid == _direct_uuid
 
@@ -901,9 +902,10 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
         return name, arguments, ctx
 
     # Extract agent UUID from continuity token for PATH 2.8 direct lookup
-    from ..identity.session import extract_token_agent_uuid_safe
-    _token_agent_uuid = extract_token_agent_uuid_safe(
-        arguments.get("continuity_token") if arguments else None
+    from ..identity.session import proven_token_agent_uuid
+    _token_agent_uuid = proven_token_agent_uuid(
+        arguments.get("continuity_token") if arguments else None,
+        route="path2_8_middleware",
     )
 
     # #945 §1: short-circuit identity resolution for pre_onboard READ calls

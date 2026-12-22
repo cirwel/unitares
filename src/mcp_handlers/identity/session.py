@@ -190,6 +190,118 @@ def get_continuity_secret() -> Optional[bytes]:
     return _get_continuity_secret()
 
 
+_SID_KEY_DOMAIN = b"unitares.token.sid.v1"
+_SID_AAD = b"unitares.continuity_token.esid"
+_SID_NONCE_BYTES = 12
+
+
+def _sid_key(secret: bytes) -> bytes:
+    return hmac.new(secret, _SID_KEY_DOMAIN, hashlib.sha256).digest()
+
+
+def _seal_sid(secret: bytes, client_session_id: str) -> str:
+    """Encrypt a session id for a token payload (AES-256-GCM, key from the
+    continuity secret). The token's payload is only base64, so a plaintext
+    ``sid`` let anyone holding a token, expired or not, read the keyed
+    session id out of it and present that id directly, which never expires.
+    Rotating the continuity key rotates this key with it."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    nonce = secrets.token_bytes(_SID_NONCE_BYTES)
+    sealed = AESGCM(_sid_key(secret)).encrypt(nonce, client_session_id.encode(), _SID_AAD)
+    return _b64url_encode(nonce + sealed)
+
+
+def _open_sid(secret: bytes, esid: object) -> Optional[str]:
+    """The session id sealed by ``_seal_sid``, or None if absent or invalid."""
+    if not esid or not isinstance(esid, str):
+        return None
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        raw = _b64url_decode(esid)
+        nonce, sealed = raw[:_SID_NONCE_BYTES], raw[_SID_NONCE_BYTES:]
+        if len(nonce) != _SID_NONCE_BYTES or not sealed:
+            return None
+        return AESGCM(_sid_key(secret)).decrypt(nonce, sealed, _SID_AAD).decode()
+    except Exception:
+        return None
+
+
+EXPIRED_TOKENS_ENV = "UNITARES_EXPIRED_TOKENS"
+_EXPIRED_TOKEN_MODES = ("log", "refuse")
+_warned_bad_expired_mode = False
+
+
+def expired_token_mode() -> str:
+    """``UNITARES_EXPIRED_TOKENS``: ``log`` (default) or ``refuse``.
+
+    ``log`` keeps today's behaviour for a token whose ``exp`` has passed and
+    logs ``[EXPIRED_TOKEN]`` for each one, so the operator can see who still
+    presents one before switching. ``refuse`` makes an expired token prove
+    nothing at any route that reads an agent from a token
+    (``proven_token_agent_uuid``). Any other value is read as ``refuse``.
+    """
+    global _warned_bad_expired_mode
+    raw = os.environ.get(EXPIRED_TOKENS_ENV, "log").strip().lower() or "log"
+    if raw in _EXPIRED_TOKEN_MODES:
+        return raw
+    if not _warned_bad_expired_mode:
+        _warned_bad_expired_mode = True
+        logger.warning(
+            "[EXPIRED_TOKEN] %s=%r is not log or refuse; treating it as refuse",
+            EXPIRED_TOKENS_ENV, raw,
+        )
+    return "refuse"
+
+
+def token_is_expired(token: object, *, now: Optional[int] = None) -> Optional[bool]:
+    """True/False for a token that verifies; None for one that does not."""
+    if not token or not isinstance(token, str):
+        return None
+    try:
+        payload = _decode_token_payload(token)
+    except Exception:
+        return None
+    if payload is None:
+        return None
+    current = int(time.time()) if now is None else int(now)
+    exp = _token_exp_claim(payload, current)
+    return exp is None or exp + _CLOCK_SKEW_TOLERANCE < current
+
+
+def proven_token_agent_uuid(token: object, *, route: str) -> Optional[str]:
+    """The agent a continuity token proves, under the one freshness rule.
+
+    Every route that binds a session or vouches for an agent from a token's
+    ``aid`` reads it through here, so the token's lifetime means the same
+    thing everywhere. A token that does not verify proves nothing. One that
+    verifies but has expired (or has an unreadable ``exp``) proves its agent
+    in ``log`` mode, with an ``[EXPIRED_TOKEN]`` line naming ``route``, and
+    proves nothing in ``refuse`` mode. ``extract_token_agent_uuid`` stays the
+    expiry-blind primitive for telemetry and for callers that check freshness
+    themselves (``recertify_strong_tier``).
+    """
+    if not token:
+        return None
+    try:
+        token_str = str(token)
+        aid = extract_token_agent_uuid(token_str)
+    except Exception:
+        return None
+    if not aid:
+        return None
+    if not token_is_expired(token_str):
+        return aid
+    mode = expired_token_mode()
+    logger.warning(
+        "[EXPIRED_TOKEN] route=%s agent=%s... mode=%s: an expired continuity_token "
+        "named this agent%s",
+        route, aid[:8], mode, "; refused" if mode == "refuse" else "; still accepted",
+    )
+    return None if mode == "refuse" else aid
+
+
 def create_continuity_token(
     agent_uuid: str,
     client_session_id: str,
@@ -212,7 +324,11 @@ def create_continuity_token(
     payload = {
         "v": 1,
         "opv": _OWNERSHIP_PROOF_VERSION,  # S1-a: forward-compat ownership-proof schema version
-        "sid": str(client_session_id),
+        # The session id is sealed, not readable: an expired token must not
+        # hand its holder a session id that outlives the token (see
+        # ``_seal_sid``). Only this server can open it, and only through
+        # ``resolve_continuity_token``, which checks ``exp`` first.
+        "esid": _seal_sid(secret, str(client_session_id)),
         "aid": str(agent_uuid),
         "mf": _normalize_pin_model_type(model_type),
         "ch": _normalize_pin_client_hint(client_hint),
@@ -434,7 +550,12 @@ def resolve_continuity_token(
         if exp is None or exp + _CLOCK_SKEW_TOLERANCE < current:
             return None
 
-        sid = payload.get("sid")
+        sid = _open_sid(secret, payload.get("esid"))
+        if sid is None:
+            # A token minted before session ids were sealed. It still has to
+            # be unexpired (checked above), so this branch closes by itself
+            # one TTL after deploy.
+            sid = payload.get("sid")
         if not sid or not isinstance(sid, str):
             return None
 

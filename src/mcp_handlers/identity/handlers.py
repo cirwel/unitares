@@ -55,6 +55,7 @@ from .session import (
     create_continuity_token,
     resolve_continuity_token,
     extract_token_agent_uuid,
+    proven_token_agent_uuid,
     extract_token_iat,
     normalize_client_session_id,
     normalize_client_session_id_argument,
@@ -1057,7 +1058,9 @@ async def _try_resume_by_agent_uuid_direct(
     # whose `aid` claim matches the requested UUID.
     _partc_token_aid = None
     if arguments.get("continuity_token"):
-        _partc_token_aid = extract_token_agent_uuid(str(arguments["continuity_token"]))
+        _partc_token_aid = proven_token_agent_uuid(
+            str(arguments["continuity_token"]), route="path0_handler"
+        )
     _partc_owned = _partc_token_aid == _direct_uuid
 
     # S19 substrate-attestation gate (PR3e): when the resume request arrives
@@ -1140,6 +1143,31 @@ async def _try_resume_by_agent_uuid_direct(
         _partc_mode = identity_strict_mode()
         if _partc_mode == "strict":
             await _emit_identity_hijack_event(_direct_uuid, "strict", _partc_token_aid)
+            _caller_token = arguments.get("continuity_token")
+            if (
+                _caller_token
+                and extract_token_agent_uuid(str(_caller_token)) == _direct_uuid
+            ):
+                # The token is this agent's and verifies, but it has expired
+                # and UNITARES_EXPIRED_TOKENS=refuse. A new token comes from
+                # resuming by the saved client_session_id, not from the
+                # anchor's old token.
+                return error_response(
+                    (
+                        "continuity_token has expired, so it no longer proves "
+                        "this agent_uuid. Resume with your saved client_session_id "
+                        "(identity(resume=true) without agent_uuid or continuity_token), "
+                        "then store the fresh continuity_token it returns."
+                    ),
+                    recovery={
+                        "reason": "continuity_token_expired",
+                        "agent_uuid": _direct_uuid,
+                        "hint": (
+                            "Tokens last one hour. Keep the client_session_id from "
+                            "onboard in the anchor and resume by it after a gap."
+                        ),
+                    },
+                )
             return error_response(
                 (
                     "Bare agent_uuid resume is not permitted. Include "
@@ -1539,7 +1567,7 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
     # If session bindings expired, this allows rebinding without forking.
     _token_agent_uuid = None
     if _id_caller_token:
-        _token_agent_uuid = extract_token_agent_uuid(_id_caller_token)
+        _token_agent_uuid = proven_token_agent_uuid(_id_caller_token, route="identity_handler")
 
     # STEP 1: Check for existing identity under BASE key first (unless force_new).
     session_key = base_session_key
@@ -2788,7 +2816,7 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             token_str=_caller_token_for_resume,
         )
     if _caller_token_for_resume:
-        _token_agent_uuid = extract_token_agent_uuid(_caller_token_for_resume)
+        _token_agent_uuid = proven_token_agent_uuid(_caller_token_for_resume, route="onboard_handler")
 
     middleware_identity = _middleware_identity_for_session(arguments, base_session_key)
 
