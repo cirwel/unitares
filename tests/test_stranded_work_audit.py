@@ -7,6 +7,11 @@ import pytest
 from scripts.dev import stranded_work_audit as audit
 
 
+@pytest.fixture(autouse=True)
+def offline_associations(monkeypatch):
+    monkeypatch.setattr(audit, "_associated_prs", lambda repo, sha: [])
+
+
 def test_unmerged_patch_commits_returns_only_positive_patch_ids(monkeypatch):
     monkeypatch.setattr(
         audit,
@@ -116,6 +121,70 @@ def test_dangling_squash_landing_requires_current_master_match(
     assert findings[0]["reason"] == "no_pr_route"
     if not evolved:
         assert "exact changed-file state is accounted for" in findings[0]["detail"]
+
+
+@pytest.mark.parametrize("case", ["exact", "advanced", "closed", "foreign", "api_error"])
+def test_other_open_pr_must_track_exact_tip(monkeypatch, case):
+    monkeypatch.setattr(audit, "remote_branches", lambda: ["copy1", "copy2"])
+    monkeypatch.setattr(audit, "run", lambda *cmd: "tip")
+    monkeypatch.setattr(audit, "newest_pr", lambda repo, branch: None)
+    monkeypatch.setattr(audit, "tip_age_days", lambda branch: 11)
+    monkeypatch.setattr(audit, "unmerged_patch_commits", lambda branch: ["unique"])
+    monkeypatch.setattr(audit, "_end_state_differs", lambda branch, commits: True)
+    monkeypatch.setattr(audit, "sensitive_paths", lambda branch: [])
+    calls = []
+
+    def associated(repo, sha):
+        calls.append((repo, sha))
+        if case == "api_error":
+            raise subprocess.CalledProcessError(1, "gh api")
+        return [{
+            "number": 29, "state": "closed" if case == "closed" else "open",
+            "head": {"sha": "later" if case == "advanced" else sha},
+            "base": {"repo": {"full_name": "other/repo" if case == "foreign" else repo}},
+        }]
+
+    monkeypatch.setattr(audit, "_associated_prs", associated)
+    findings = audit.audit("example/repo", 7)
+    assert calls == [("example/repo", "tip")]
+    assert [f["class"] for f in findings] == ([] if case == "exact" else ["DANGLING-REVIEW"] * 2)
+
+
+@pytest.mark.parametrize("case", ["exact", "partial", "unreachable", "other_base", "bad_sha"])
+def test_associated_squash_requires_exact_landing(dangling_history, monkeypatch, case):
+    git, path = dangling_history
+    monkeypatch.setattr(audit, "newest_pr", lambda repo, branch: None)
+    path.write_text("branch edit\n")
+    git("commit", "-am", "Edit")
+    git("rm", "example.txt")
+    git("commit", "-m", "Delete")
+    git("update-ref", "refs/remotes/origin/topic", "HEAD")
+    git("checkout", "master")
+    git("merge", "--squash", "topic")
+    if case == "partial":
+        path.write_text("kept instead\n")
+        git("add", "example.txt")
+    git("commit", "-m", "Squash via a different branch")
+    landing = git("rev-parse", "HEAD")
+    if case == "unreachable":
+        git("checkout", "-b", "independent", "origin/master")
+    path.write_text("later evolution\n")
+    git("add", "example.txt")
+    git("commit", "-m", "Advance master")
+    git("update-ref", "refs/remotes/origin/master", "HEAD")
+    monkeypatch.setattr(audit, "_associated_prs", lambda repo, sha: [{
+        "number": 56, "state": "closed", "merged_at": "2026-11-23T23:22:30Z",
+        "base": {"ref": "feature" if case == "other_base" else "master",
+                 "repo": {"full_name": repo}},
+        "merge_commit_sha": "HEAD" if case == "bad_sha" else landing,
+    }])
+
+    [finding] = audit.audit("example/repo", 7)
+    if case == "exact":
+        assert finding["class"] == "PRUNABLE"
+        assert "PR #56" in finding["detail"]
+    else:
+        assert finding["class"] == "DANGLING-REVIEW"
 
 
 @pytest.mark.parametrize("path_scan_failure", [False, True])
