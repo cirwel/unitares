@@ -32,6 +32,9 @@ any consideration would be agreed and disclosed before enrollment.
 
 ## What participation involves
 
+These steps describe the v0 study design. Recruitment ended on 2026-11-30
+without enrollment. No action is needed.
+
 1. **Short fit call.** Confirm the workload, infrastructure, outcome source,
    relationship to the maintainer, and publication expectations.
 2. **Install and connect.** Start a release-tagged Docker Compose stack, run
@@ -40,10 +43,9 @@ any consideration would be agreed and disclosed before enrollment.
 3. **Plumbing check.** Emit at least three outcomes through each declared
    producer and confirm that the recorded rows are attributable and visible
    to the registered analysis.
-4. **Enrollment.** Add the release, fleet shape, producers, harness hashes,
-   demo identity and deletion timestamp, plumbing counts, and publication
-   consent to the append-only
-   [enrollment ledger](../proposals/active/independent-operator-cohort-enrollments.md).
+4. **Enrollment.** The [enrollment ledger](../proposals/active/independent-operator-cohort-enrollments.md)
+   required the release, fleet shape, producers, harness hashes, demo identity
+   and deletion timestamp, plumbing counts, and publication consent.
 5. **Operate for 28 UTC days.** Use the agents for their ordinary work. Keep a
    timestamped friction log and record maintainer-support time.
 6. **Review the report.** The operator reviews and approves every public post
