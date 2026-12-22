@@ -798,6 +798,7 @@ jobs:
         # Resident refuses a server that does not list it.
         UNITARES_RESIDENTS: client-release-check
       run: |
+        trap 'cd /tmp && unitares stop || true' EXIT
         python -m venv /tmp/clients
         /tmp/clients/bin/pip install -q ./agents/sdk "unitares-resident @ git+https://github.com/cirwel/unitares-resident@0907e1f7172f872c952ffe35092c92ffba3df9d5"
         check() {

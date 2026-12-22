@@ -7,10 +7,11 @@ plugin took a check-in recorded without a score for a failure and stopped
 reporting after three turns. This runs, against a live server:
 
 1. The Hermes plugin's own hooks, for five turns. The server must accept all
-   five. Its circuit opens after three failures, so three would prove nothing.
-2. UNITARES Resident on the SDK, for two cycles, plus its ``doctor`` check. It
-   must hear a verdict when the server scores check-ins, and none when it does
-   not.
+   five, and the plugin must log no failure: it hides errors from Hermes, so a
+   reply it misread shows up only in its log.
+2. UNITARES Resident on the SDK, for two cycles, plus its ``doctor`` check. Both
+   check-ins must arrive as assessed when the server scores them, and as
+   recorded without a verdict when it does not.
 
 Run it in an environment that has ``unitares-sdk`` and ``unitares-resident``.
 The Hermes plugin is a source folder, because its catalog installs a commit.
@@ -25,6 +26,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 from pathlib import Path
 import subprocess
@@ -61,6 +63,13 @@ def hermes(url: str) -> None:
         def register_hook(self, name: str, hook: Any) -> None:
             self.hooks[name] = hook
 
+    problems: list[str] = []
+
+    class Problems(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            problems.append(record.getMessage())
+
+    logging.getLogger("unitares_host_adapter").addHandler(Problems(logging.WARNING))
     context = Context()
     binding.register(context, adapter=adapter)
     session = {"session_id": "client-release-check", "model": "check", "platform": "ci"}
@@ -68,13 +77,15 @@ def hermes(url: str) -> None:
     for _ in range(TURNS):
         context.hooks["post_llm_call"](assistant_response="done", **session)
     version = unitares_host_adapter.__version__
-    if len(accepted) != TURNS:
-        raise SystemExit(f"Hermes plugin {version}: {len(accepted)} of {TURNS} turns recorded")
+    if len(accepted) != TURNS or problems:
+        raise SystemExit("\n  ".join([f"Hermes plugin {version}: {len(accepted)} of {TURNS} turns recorded", *problems]))
     print(f"Hermes plugin {version}: {TURNS} of {TURNS} turns recorded")
 
 
 def resident(url: str, scores: bool) -> None:
     from importlib.metadata import version
+
+    from unitares_sdk.client import GovernanceClient
 
     from unitares_resident.cli import run_live_doctor
     from unitares_resident.config import ResidentConfig
@@ -89,20 +100,22 @@ def resident(url: str, scores: bool) -> None:
         async def next_turn(self) -> ResidentTurn:
             return ResidentTurn(summary="client release check", complexity=0.2, confidence=0.8)
 
-    verdicts: list[Any] = []
+    heard: list[str] = []
+    checkin = GovernanceClient.checkin
 
-    class Agent(ResidentAgent):
-        async def on_after_checkin(self, client: Any, checkin_result: Any, cycle_result: Any) -> None:
-            verdicts.append(checkin_result.verdict)
-            await super().on_after_checkin(client, checkin_result, cycle_result)
+    async def noted(self: Any, *args: Any, **kwargs: Any) -> Any:
+        result = await checkin(self, *args, **kwargs)
+        heard.append(type(result).__name__)
+        return result
 
+    GovernanceClient.checkin = noted
     os.environ["UNITARES_FIRST_RUN"] = "1"  # A new agent: there is no saved identity.
-    agent = Agent(config, Backend())
+    agent = ResidentAgent(config, Backend())
     for _ in range(2):
         asyncio.run(agent.run_once())
-    if len(verdicts) != (2 if scores else 0):
-        raise SystemExit(f"Resident: verdicts {verdicts} from a server with scores {'on' if scores else 'off'}")
-    print(f"Resident {version('unitares-resident')} on SDK {version('unitares-sdk')}: 2 cycles, verdicts {verdicts}")
+    if heard != ["CheckinResult" if scores else "CheckinRecorded"] * 2:
+        raise SystemExit(f"Resident: heard {heard} from a server with scores {'on' if scores else 'off'}")
+    print(f"Resident {version('unitares-resident')} on SDK {version('unitares-sdk')}: heard {heard}")
 
 
 def main() -> int:
@@ -123,7 +136,7 @@ def main() -> int:
     for client, source in [*(("hermes", path) for path in args.hermes), ("resident", None)]:
         # Its own process and home, so no client sees another's saved identity.
         with tempfile.TemporaryDirectory() as home:
-            env = {name: value for name, value in os.environ.items() if not name.startswith("UNITARES_")}
+            env = {name: value for name, value in os.environ.items() if not name.startswith(("UNITARES_", "XDG_", "PYTHONPATH"))}
             env.update(HOME=home, HERMES_HOME=home)
             if source:
                 env["PYTHONPATH"] = str(source.resolve(strict=True))
