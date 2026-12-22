@@ -1,1 +1,0 @@
-- **CI:** when GitHub has no macOS runner to give, the Tests run is now rerun automatically, up to three attempts in all, instead of leaving the required check red with every test passing. The check itself is unchanged: it still needs the macOS tests to pass, and a run with any other failure is left alone.
