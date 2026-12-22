@@ -57,6 +57,17 @@ _GRADE_RANK = {grade: rank for rank, grade in enumerate(GRADE_ORDER)}
 #: Such a row can never be graded above TOOL_OBSERVED -- at write time or when
 #: an audit surface re-grades it later -- because the two top grades assert a
 #: non-agent observation.
+#: The highest grade a caller's own description of its work can earn on the
+#: public path. It sits BELOW the calibration admission weight (0.65,
+#: ``_MIN_TACTICAL_EVIDENCE_WEIGHT`` in ``src/outcomes.py``) on purpose: every
+#: TOOL_OBSERVED trigger except ``phase5_emitter`` is vocabulary the caller
+#: writes (a ``source`` string, ``kind`` plus ``exit_code``, ``tool`` plus a
+#: return code, a ``captured_output`` payload), so capping self-attested rows at
+#: TOOL_OBSERVED let an agent move its own claim into calibration by describing
+#: a tool run in the right shape. The grade still records what the payload
+#: looked like in ``corroboration_reasons``; it no longer trains on it.
+SELF_ATTESTED_CEILING = SELF_REPORT_WITH_REFS
+
 #: Explicit opt-out from the default cap. A caller that has ESTABLISHED trust by
 #: some means other than the payload passes this; nothing else lifts the cap.
 #: Deliberately not ``None``: omission and "I checked, it is trusted" must not
@@ -452,11 +463,11 @@ def _has_substrate_evidence(detail: Mapping[str, Any], verification_source: str 
 #: agent that DESCRIBES a tool call in the right shape reaches the same grade as
 #: one the server watched make it.
 #:
-#: This asymmetry is recorded, not resolved. 0.65 is also the calibration
-#: admission threshold (``_MIN_TACTICAL_EVIDENCE_WEIGHT``), so the distinction
-#: decides whether a row trains the tactical channel. Narrowing the set is an
-#: operator call that wants the distribution first --
-#: ``scripts/diagnostics/outcome_evidence_provenance_split.py`` reports it.
+#: 0.65 is also the calibration admission threshold
+#: (``_MIN_TACTICAL_EVIDENCE_WEIGHT``). The public path no longer lets the
+#: caller-authored triggers reach it: an unvouched caller is capped at
+#: SELF_ATTESTED_CEILING, below the threshold, so describing a tool call
+#: changes the recorded reasons but never admits the row to calibration.
 SERVER_SET_TOOL_TRIGGERS = frozenset({"phase5_emitter"})
 
 #: Reference families the hint may advertise. "command" is left out on
@@ -695,18 +706,19 @@ def corroboration_upgrade_hint(grade: str | None, *, ceiling: str | None) -> str
     calibration floor before that call is made, so the hint names only the
     reference keys, which stay below it, and the cap.
 
-    Only self-attested rows (ceiling TOOL_OBSERVED, the public path's cap) get
-    a hint: a vouched in-process emitter is not an agent reading advice, and
-    the cap sentence would be false for it.
+    Only self-attested rows (ceiling SELF_ATTESTED_CEILING, the public path's
+    cap) get a hint: a vouched in-process emitter is not an agent reading
+    advice, and the cap sentence would be false for it.
     """
-    if grade != CLAIM_ONLY or ceiling != TOOL_OBSERVED:
+    if grade != CLAIM_ONLY or ceiling != SELF_ATTESTED_CEILING:
         return None
     ref_keys = ", ".join(_REF_EXAMPLE_KEYS.values())
     return (
         f"A reference in detail ({ref_keys}) raises this to "
         f"{SELF_REPORT_WITH_REFS}. "
-        f"Self-attested detail is capped at {TOOL_OBSERVED} whatever it carries; "
-        f"higher grades need server_observation or external_signal provenance, "
+        f"Self-attested detail is capped at {SELF_ATTESTED_CEILING} whatever it "
+        f"carries, which is below the calibration admission weight; higher "
+        f"grades need server_observation or external_signal provenance, "
         f"which a caller cannot set."
     )
 

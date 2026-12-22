@@ -26,6 +26,7 @@ from src.grounding.outcome_anchors import (
 )
 from src.outcome_corroboration import (
     GRADE_WEIGHTS,
+    SELF_ATTESTED_CEILING,
     TOOL_OBSERVED,
     ceiling_for_verification_source,
     corroboration_upgrade_hint,
@@ -475,8 +476,12 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
     verification_source = arguments.get("verification_source") or "agent_reported_tool_result"
     # TRUST IS OPT-IN, CAPPING IS THE DEFAULT.
     #
-    # An unvouched caller is capped at TOOL_OBSERVED whatever it claims -- not
-    # merely when it claims to be an agent. That is deliberate: deriving the cap
+    # An unvouched caller is capped at SELF_ATTESTED_CEILING (0.35, below the
+    # 0.65 calibration admission weight) whatever it claims -- not merely when
+    # it claims to be an agent. The cap sat at TOOL_OBSERVED until 2026-12, and
+    # TOOL_OBSERVED's triggers (`source: tool_result`, `kind` plus `exit_code`,
+    # `captured_output`, ...) are all caller-written, so a self-report shaped
+    # like a tool result trained calibration. That is deliberate: deriving the cap
     # from `verification_source` alone would re-expose the grader the moment a
     # future public handler forgot the source downgrade, since the schema lets a
     # caller ASK for external_signal.
@@ -491,7 +496,7 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
     corroboration_ceiling = (
         ceiling_for_verification_source(verification_source)
         if trusted_ingestion
-        else TOOL_OBSERVED
+        else SELF_ATTESTED_CEILING
     )
     detail = enrich_detail_with_corroboration(
         detail,

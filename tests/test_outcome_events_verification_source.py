@@ -380,7 +380,7 @@ async def test_public_record_result_returns_the_hint_but_never_persists_it():
     payload, persisted = await _inline_record({"summary": "Finished the work."})
 
     hint = payload["corroboration_hint"]
-    assert hint and "pr_url" in hint and "capped at tool_observed" in hint
+    assert hint and "pr_url" in hint and "capped at self_report_with_refs" in hint
     assert "corroboration_hint" not in persisted
     env = build_experience_envelope("record_result", "outcome_event", payload)
     assert env["state_summary"]["corroboration_hint"] == hint
@@ -531,6 +531,7 @@ async def test_phase5_enabled_row_still_trains_calibration():
             "outcome_type": "test_passed",
             "confidence": 0.8,
             "detail": _phase5_detail(),
+            "_trusted_ingestion": True,  # as the Phase-5 emitter passes it
             "verification_source": "agent_reported_tool_result",
         })
 

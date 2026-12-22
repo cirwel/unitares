@@ -328,7 +328,7 @@ class TestCappingIsTheDefault:
     def test_unvouched_write_is_capped(self):
         assert self._ceiling_seen(
             self._base(verification_source="agent_reported_tool_result")
-        ) == "tool_observed"
+        ) == "self_report_with_refs"
 
     def test_unvouched_write_is_capped_even_claiming_server_provenance(self):
         """The invariant that makes a forgotten path safe: an unvouched caller
@@ -339,13 +339,13 @@ class TestCappingIsTheDefault:
         for claimed in ("external_signal", "server_observation"):
             assert self._ceiling_seen(
                 self._base(verification_source=claimed)
-            ) == "tool_observed", claimed
+            ) == "self_report_with_refs", claimed
 
     def test_write_path_with_no_provenance_at_all_is_capped(self):
         """Safe by omission: the enumeration condition in practice. Rather than
         listing today's public entrypoints, this pins the property EVERY path
         inherits -- pass nothing, get capped."""
-        assert self._ceiling_seen(self._base()) == "tool_observed"
+        assert self._ceiling_seen(self._base()) == "self_report_with_refs"
 
     def test_vouched_provenance_keeps_the_range_its_own_label_asserts(self):
         """The inversion must not silently disarm legitimate ingestion: the
@@ -729,11 +729,17 @@ class TestEveryWritePathIsAccountedFor:
     def test_no_unvouched_caller_can_reach_the_top_two_grades(self):
         """Ties the enumeration to the invariant: for every call site that does
         NOT vouch itself, the grader is handed a ceiling."""
-        from src.outcome_corroboration import GRADE_ORDER, TOOL_OBSERVED
+        from src.outcome_corroboration import (
+            GRADE_ORDER,
+            SELF_ATTESTED_CEILING,
+            TOOL_OBSERVED,
+        )
 
-        capped_rank = GRADE_ORDER.index(TOOL_OBSERVED)
-        # The two grades that assert a NON-AGENT observer saw this.
+        capped_rank = GRADE_ORDER.index(SELF_ATTESTED_CEILING)
+        # Everything above the public cap: the calibration admission grade and
+        # the two grades that assert a NON-AGENT observer saw this.
         assert [g for g in GRADE_ORDER[capped_rank + 1:]] == [
+            TOOL_OBSERVED,
             "substrate_observed",
             "externally_verified",
         ]
@@ -744,20 +750,22 @@ class TestEveryWritePathIsAccountedFor:
                 "detail": {"source": "sensor_sync", "evidence_source": "github"},
                 "verification_source": "external_signal",
             }
-        ) == TOOL_OBSERVED
+        ) == SELF_ATTESTED_CEILING
 
 
-class TestOperatorDecisionIsPinned:
-    """The operator decided (criterion: "best for federation") that capped rows
-    REMAIN eligible to train tactical calibration at exactly 0.65.
+class TestPublicCapSitsBelowTheCalibrationGate:
+    """A caller's own description of its work no longer trains calibration.
 
-    That decision rests on a factual claim about the gate's comparison
-    direction, which the author originally got backwards in the PR body. Pin the
-    fact so the recorded decision cannot be quietly invalidated by moving a
-    constant or flipping a `<` to `<=`.
+    This class pinned a 2026-09-18 decision, recorded under the "best for
+    federation" delegation, that capped public rows REMAIN eligible to train
+    tactical calibration at exactly 0.65. The 2026-11-28 operator ruling reads
+    such delegated selections as agent advisories, and the 2026-12-06 review
+    found every 0.65 trigger on the public path is caller-written. The public
+    cap now sits at SELF_ATTESTED_CEILING, below the gate. The gate itself,
+    and what a vouched TOOL_OBSERVED row earns, are unchanged.
     """
 
-    def test_the_cap_lands_exactly_on_the_calibration_gate(self):
+    def test_tool_observed_still_lands_exactly_on_the_gate(self):
         from src.mcp_handlers.observability.outcome_events import (
             _MIN_TACTICAL_EVIDENCE_WEIGHT,
         )
@@ -765,21 +773,15 @@ class TestOperatorDecisionIsPinned:
 
         assert GRADE_WEIGHTS[TOOL_OBSERVED] == _MIN_TACTICAL_EVIDENCE_WEIGHT
 
-    def test_a_capped_row_is_admitted_to_calibration_not_excluded(self):
-        """The actuation fact the decision was made against: the gate excludes
-        `evidence_weight < MIN`, so equality passes. A capped row still trains
-        calibration, and calibration_error reaches the drift/EISV path. If this
-        inverts, the operator's decision was made against a premise that no
-        longer holds and must be revisited, not silently inherited."""
+    def test_a_publicly_capped_row_is_excluded_from_calibration(self):
         from src.mcp_handlers.observability.outcome_events import (
             _MIN_TACTICAL_EVIDENCE_WEIGHT,
         )
-        from src.outcome_corroboration import GRADE_WEIGHTS, TOOL_OBSERVED
+        from src.outcome_corroboration import GRADE_WEIGHTS, SELF_ATTESTED_CEILING
 
-        capped_weight = GRADE_WEIGHTS[TOOL_OBSERVED]
-        assert not (capped_weight < _MIN_TACTICAL_EVIDENCE_WEIGHT), (
-            "a capped row is now EXCLUDED from calibration. That is a different "
-            "policy than the one recorded; re-open the operator decision."
+        assert GRADE_WEIGHTS[SELF_ATTESTED_CEILING] < _MIN_TACTICAL_EVIDENCE_WEIGHT, (
+            "the public cap reaches the calibration gate again, so a caller can "
+            "admit its own claim by describing a tool run"
         )
 
     def test_grades_below_the_cap_are_still_excluded(self):
@@ -806,11 +808,13 @@ class TestCallerControlledEvidenceVocabulary:
     calibration gate's `<`) with no flag at all. Stripping phase5_emitter
     alone does not close it.
 
-    NOT closed here on purpose: it affects what trains *tactical calibration*,
-    not the E/I verdict path this PR is scoped to. E/I is already closed --
+    The grader still reads that vocabulary; what changed is what it can buy on
+    the public path. record_outcome caps an unvouched caller at
+    SELF_ATTESTED_CEILING, below the calibration gate, so the shape alone no
+    longer trains tactical calibration (TestPublicCapSitsBelowTheCalibrationGate,
+    tests/test_self_attested_ceiling.py). E/I was already closed --
     get_recent_outcomes admits external_signal only, and public callers can no
-    longer claim that value. Capping the grade would change which outcomes
-    train calibration, which is a product decision rather than a bug fix.
+    longer claim that value.
     """
 
     def test_detail_vocabulary_alone_reaches_tool_observed(self):

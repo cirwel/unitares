@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **outcome evidence:** an agent can no longer admit its own claim to calibration by describing a tool run. `record_result` / `outcome_event` capped an unvouched caller at `tool_observed` (0.65), which is also the calibration admission weight, and every `tool_observed` trigger that path reads is written by the caller: a `source` string such as `tool_result`, `kind` with `exit_code`, `tool` with a return code, a `tool_results` or `captured_output` payload, and caller-claimed substrate or CI markers that the cap folded down to 0.65. The public cap is now `self_report_with_refs` (0.35, `SELF_ATTESTED_CEILING`), below the gate, so those shapes are still graded and explained in `corroboration_reasons` but no longer train. This reverses the 2026-09-18 delegated selection that kept capped rows eligible at exactly 0.65. Vouched ingestion (the operator-gated harness route, dialectic resolution, the Phase-5 emitter) keeps its provenance ceiling. `corroboration_hint` now names the new cap.
+
 ---
 
 ## [5.1.0] - 2026-12-21

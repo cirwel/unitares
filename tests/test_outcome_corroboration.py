@@ -528,13 +528,14 @@ class TestVouchedProvenanceIsNotAWarrantForItsPayload:
 # detail" guessed test_exit_code / artifact_hash / external_verifier_id, none of
 # which the grader reads (2026-09-24). The hint names the reference keys that do
 # count, pinned here to the grader. It deliberately does NOT name the shapes that
-# reach tool_observed: that grade is the calibration admission weight, and a
-# caller can reach it by description alone (SERVER_SET_TOOL_TRIGGERS), which is
-# an open operator decision the hint must not pre-empt.
+# reach tool_observed: that grade is the calibration admission weight. The public
+# path now caps at SELF_ATTESTED_CEILING, below it, so a description cannot reach
+# it there; the hint still stays silent about those shapes.
 
 from src.outcome_corroboration import (  # noqa: E402
     CLAIM_ONLY,
     GRADE_WEIGHTS,
+    SELF_ATTESTED_CEILING,
     SELF_REPORT_WITH_REFS,
     SUBSTRATE_OBSERVED,
     TOOL_OBSERVED,
@@ -549,7 +550,7 @@ from src.mcp_handlers.observability.outcome_events import (  # noqa: E402
 
 def _public_grade(detail):
     return assess_outcome_corroboration(
-        "task_completed", detail, "agent_reported_tool_result", ceiling=TOOL_OBSERVED
+        "task_completed", detail, "agent_reported_tool_result", ceiling=SELF_ATTESTED_CEILING
     ).grade
 
 
@@ -583,20 +584,20 @@ def test_what_the_hint_advertises_stays_below_the_calibration_floor():
 
 
 def test_claim_only_hint_names_references_and_the_cap_but_no_tool_recipe():
-    hint = corroboration_upgrade_hint(CLAIM_ONLY, ceiling=TOOL_OBSERVED)
+    hint = corroboration_upgrade_hint(CLAIM_ONLY, ceiling=SELF_ATTESTED_CEILING)
     for key in _REF_EXAMPLE_KEYS.values():
         assert key in hint
-    assert f"capped at {TOOL_OBSERVED}" in hint
+    assert f"capped at {SELF_ATTESTED_CEILING}" in hint
     for recipe_word in ("exit_code", "returncode", "captured_output", "tool_results", "kind"):
         assert recipe_word not in hint
 
 
 @pytest.mark.parametrize("grade", [SELF_REPORT_WITH_REFS, TOOL_OBSERVED])
 def test_no_hint_above_claim_only(grade):
-    assert corroboration_upgrade_hint(grade, ceiling=TOOL_OBSERVED) is None
+    assert corroboration_upgrade_hint(grade, ceiling=SELF_ATTESTED_CEILING) is None
 
 
-@pytest.mark.parametrize("ceiling", [SUBSTRATE_OBSERVED, NO_CEILING, None, "bogus"])
+@pytest.mark.parametrize("ceiling", [TOOL_OBSERVED, SUBSTRATE_OBSERVED, NO_CEILING, None, "bogus"])
 def test_no_hint_off_the_self_attested_path(ceiling):
     """The cap sentence is only true for the public path; nobody else gets it."""
     assert corroboration_upgrade_hint(CLAIM_ONLY, ceiling=ceiling) is None

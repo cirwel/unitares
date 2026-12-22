@@ -114,11 +114,11 @@ posture*; it is not the live path.
 ## Calibration Ledger and Corroboration Mechanics
 
 - **Evidence weight by observer**: an outcome you submit yourself is graded
-  `tool_observed` (evidence weight 0.65) at best, because the public path caps a
-  caller attesting its own result — and 0.65 is exactly the calibration
-  admission floor, so a self-described tool call is admitted at the boundary,
-  not above it. Rows the server or an external signal observed can grade higher
-  (0.85 / 1.00). The grade is not a score of your work; it is a statement about
+  `self_report_with_refs` (evidence weight 0.35) at best, because the public
+  path caps a caller attesting its own result, and that cap is below the 0.65
+  calibration admission floor: describing a tool call (`kind` with `exit_code`,
+  `captured_output`, a `source` string) does not admit the row. Rows the server
+  or an external signal observed can grade higher (0.85 / 1.00). The grade is not a score of your work; it is a statement about
   who checked. When a claim grades `claim_only`, the response's
   `corroboration_hint` names the reference keys the grader reads (they reach
   `self_report_with_refs`, below the calibration floor). The response's
