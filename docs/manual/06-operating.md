@@ -53,6 +53,14 @@ UNITARES has run in production since November 2025 on a **single-operator fleet*
 
 **Multi-tenant or public-facing deployment needs a harder auth posture than the defaults.** Set bearer/OAuth gates and host allowlists before exposing anything. Vulnerability reports: [`../../SECURITY.md`](../../.github/SECURITY.md). Full scope and threat model: [`../SCOPE_AND_THREAT_MODEL.md`](../SCOPE_AND_THREAT_MODEL.md).
 
+For a shared deployment, replace the Compose-only development Ed25519 seed in
+`UNITARES_LEASE_ATTESTATION_SIGNING_KEY`, set a stable
+`UNITARES_LEASE_ATTESTATION_ISSUER`, and configure each trusted peer (up to 32
+for `/v1/lease/*`; `/v1/msg/*` and `/v1/dialectic/*` remain single-issuer until
+their tables persist issuer) as an issuer-to-HTTPS `/v1/lease-holder/keys` entry
+in `UNITARES_LEASE_TRUSTED_ISSUERS`. Never copy a private seed or continuity
+token into the lease plane.
+
 ## 6.4 Tuning governance thresholds
 
 Read thresholds with `config(action="get")`; change them with `config(action="set", thresholds={...})` (writes require a bound session whose agent carries the operator-granted `admin` tag; overrides are held in process memory and reset when the server restarts). Defaults and margin computation live in [`config/governance_config.py`](../../config/governance_config.py). Prefer leaving defaults in place until the falsifiability harness ([chapter 5](05-reading-the-signals.md#reading-the-instrument-and-evaluating-its-uses)) tells you a change helps on *your* fleet.
@@ -81,11 +89,228 @@ Most readers can skip these; reach for them when the need is specific.
 
 For fleets that coordinate, the **CIRS protocol** ([`../guides/CIRS_PROTOCOL.md`](../guides/CIRS_PROTOCOL.md)) defines the message types agents use to hand off and synchronize. The **lease plane** (port `8788`) is the Elixir/OTP coordination layer for single-writer surfaces. Both are specialized — you don't need them for a basic governed fleet.
 
+`make coordination-demo` verifies the
+live coordination boundary by onboarding two participants, rejecting A's
+request-bound attestation when it claims B's UUID, refusing replay of a captured
+attestation, acquiring one `maintenance:/` surface, refusing a second holder,
+handing ownership over through identity-checked mutations, and releasing it.
+The local proof uses one operator and a deployment-specific audience. Lease
+rows (`/v1/lease/*`) persist verified `(holder_issuer, holder_subject)`
+principals and `UNITARES_LEASE_TRUSTED_ISSUERS` supports up to 32 trusted
+issuers for lease acquire, lifecycle mutations, and handoff. When
+`UNITARES_LEASE_TRUSTED_ISSUERS` configures more than one issuer,
+`POST /v1/lease/handoff/offer` requires `to_holder_issuer` to identify the
+recipient's issuer (single-issuer installs keep it optional). Non-lease routes
+(`/v1/msg/*` and `/v1/dialectic/*`) still permit at most one trusted issuer for
+`lat.v1.` attestations (returning `503 identity_verification_unavailable` when
+more than one trusted issuer is configured) until their tables also persist
+issuer attribution. Multi-issuer lease verification does not establish
+cross-operator trust or outcome benefit.
+
+The same lease plane protects files. With the
+[governance plugin](https://github.com/cirwel/unitares-governance-plugin)
+installed, Claude Code and Codex take a lease on each file before editing it and
+release it afterwards, so a second agent editing the same file in the same
+checkout is refused instead of overwriting the first. With the Compose defaults
+this needs no setup: the plugin presents the stack's development bearer to the
+loopback lease plane. If you set your own `LEASE_PLANE_BEARER_TOKEN` in `.env`,
+put the same line in `~/.config/unitares/secrets.env` (or point
+`UNITARES_SECRETS_ENV` at a file that has it) so the plugin can present it. When
+leases are enabled but would not work, the plugin says so at session start.
+
+Run `make demo` next to send six warmup check-ins and print the real governance
+API response shape. It verifies identity and telemetry wiring; it does not
+exercise self-relative scoring or establish predictive value. Run `make demo-record`
+to walk through the three-agent shared-record flow (initial finding, supersede with
+root cause, graded outcome, unbound search, and declared lineage) against the same
+live stack.
+
+The coordination demo talks to both the governance server and the lease plane,
+so give it both ports. If only one port is moved and nothing in the environment
+or `.env` states the other, it refuses to start (exit 2) rather than fall back
+to the other default and register its demo agents on whatever server answers
+there. If one half really is on its default port, set that port explicitly.
+
 ## 6.7 Updates and backups
 
-On a Docker install, `./scripts/unitares update --check` reports whether a newer release is published, and `./scripts/unitares update` moves to it. Before it applies any migration it stops the writers and dumps the database to `~/.unitares/backups/` (or `UNITARES_BACKUP_DIR`); a failed migration or rebuild puts the previous release's code back, unless the attempt advanced the protected dialectic schema (or the schema afterwards cannot be read), in which case it leaves the new release checked out with the writers stopped for you to repair forward. A rollback restores code only, never the database: the script reports which release the code is at and which schema the database is at. [Updating](02-install.md#updating) has the full behavior, and the one-time step for installs made before the command existed.
+The one-command install updates with `uvx unitares stop`, then `uvx --refresh unitares`. It writes a backup before a release that changes the database. Homebrew has its own [updater](../install/CHOOSING_INSTALLATION.md#control-a-configured-homebrew-installation).
+
+### Docker
+
+From the checkout, see whether a newer release is published, then move to it:
+
+```bash
+./scripts/unitares update --check
+./scripts/unitares update
+```
+
+`update` resolves the newest published release (or `--to <tag>`), prints the
+installed and target versions, and asks before changing anything (`--yes` skips
+the prompt; `--check` only reports). It manages only this checkout's Docker
+Compose stack and refuses, leaving the code and the database schema as they
+were, when:
+
+- tracked files have local changes, or `db/postgres` holds untracked files;
+- the database schema is newer than anything the target release knows, so moving
+  to an older release is not supported (it learns this only after fetching the
+  target's tag and starting the database, which stay fetched and running);
+- this machine runs UNITARES as a macOS LaunchAgent ([§3.7](03-running-the-server.md#37-run-at-login-macos-launchagent)).
+
+On confirmation it checks out the target, stops the governance server and lease
+plane, starts the database, and — if the release has pending migrations — writes
+a `0600` backup to `~/.unitares/backups/unitares-<time>-before-<tag>.sql.gz` (or
+`UNITARES_BACKUP_DIR`) and applies them with `scripts/dev/apply_migrations.py`
+inside the database container, then rebuilds, restarts, and verifies deep health
+(`healthy` or `moderate`). If the dump fails, nothing is migrated. If a
+migration or rebuild fails before crossing the protected dialectic schema
+frontier (migrations 077 and 078), `update` checks the previous release back out
+and rebuilds it; if the attempt crossed 077 or 078 during this update (or the
+schema version cannot be read afterwards), it leaves the target release checked
+out with the writers stopped for forward repair. A checkout already on the
+target release goes through the same steps without moving the code.
+
+When upgrading from v3.3.0 or earlier, fetch and check out the target tag first
+so the new `update` script runs with the 077/078 quiescence attestation:
+
+```bash
+git fetch --depth 1 --no-tags origin "+refs/tags/vX.Y.Z:refs/tags/vX.Y.Z"
+git checkout --detach vX.Y.Z
+docker compose up -d --build --wait postgres-age   # only from a release before v3.0.0
+./scripts/unitares update --to vX.Y.Z
+```
+
+Because `vX.Y.Z` is already checked out before `update` runs on this manual path,
+if `update` stops before the release's protected migrations are applied (077 and
+078 for v3.4.0) it restarts the stack from the checked-out Compose file; to run
+the previous release instead, check that release out and run
+`docker compose up -d --wait`.
 
 These dumps are taken only when a release brings migrations. They are gzipped plain SQL, readable only by your account, and nothing prunes them, so clear old ones yourself. They are not a backup schedule; for one, run `pg_dump` on a timer yourself.
+
+### Updating a bare-metal or LaunchAgent install
+
+`update` manages only a Compose stack, so on a [bare-metal install](../install/PLAYBOOK.md)
+or a [LaunchAgent](03-running-the-server.md#37-run-at-login-macos-launchagent)
+run the same steps by hand from the checkout. Set `DB_POSTGRES_URL` to your
+server's database URL, verify a clean checkout and no untracked files under
+`db/postgres` (the migration runner applies every `NNN_*.sql` file under
+`db/postgres/migrations/`), and fetch the target release:
+
+```bash
+export DB_POSTGRES_URL="postgresql://localhost:5432/governance"
+git status --porcelain --untracked-files=no     # must print nothing
+git ls-files --others --exclude-standard -- db/postgres   # must print nothing
+PREV=$(git rev-parse HEAD)                      # the release you are leaving
+TAG="v$(curl -fsSL https://raw.githubusercontent.com/cirwel/unitares/master/PUBLISHED_VERSION)"
+echo "$TAG"                                     # the newest release; set TAG yourself to pick another
+git fetch --depth 1 --no-tags origin "+refs/tags/$TAG:refs/tags/$TAG"
+```
+
+Confirm this is not a downgrade (stop if the database's current version on the
+first line exceeds the target release's newest migration on the second):
+
+```bash
+psql "$DB_POSTGRES_URL" -Atqc "SELECT COALESCE(MAX(version), 0) FROM core.schema_migrations"
+git ls-tree --name-only "$TAG" -- db/postgres/migrations/ \
+  | sed -n 's|.*/\([0-9][0-9]*\)_[^/]*\.sql$|\1|p' | sort -n | tail -n 1 | sed 's/^0*//'
+```
+
+Stop the server and lease plane, confirm they are gone by service registration,
+process, and listening port, then update the checkout and virtualenv:
+
+```bash
+launchctl unload ~/Library/LaunchAgents/com.unitares.governance-mcp.plist   # if you use it
+launchctl unload ~/Library/LaunchAgents/com.unitares.lease-plane.plist      # if you use it
+launchctl list | grep -E 'com\.unitares\.(governance-mcp|lease-plane)'    # must print nothing
+pgrep -fl 'src/mcp_server\.py|mix run --no-halt'                          # must print nothing
+lsof -nP -iTCP:8767 -iTCP:8788 -sTCP:LISTEN                               # must print nothing
+git checkout --detach "$TAG"
+source .venv/bin/activate
+# Releases before the requirements/ folder keep this file at the root.
+requirements=requirements/full.txt
+[ -f "$requirements" ] || requirements=requirements-full.txt
+pip install -r "$requirements" -c constraints.txt
+```
+
+Back up the database, inspect pending migrations, and apply them (do not migrate
+unless the backup prints `backup ok`, and pass `--dialectic-writers-quiesced`
+only after verifying all writers to this database are stopped):
+
+```bash
+mkdir -p ~/.unitares/backups && chmod 700 ~/.unitares/backups
+( set -o pipefail; umask 077
+  pg_dump "$DB_POSTGRES_URL" | gzip > ~/.unitares/backups/unitares-$(date +%Y%m%d-%H%M%S)-before-$TAG.sql.gz ) \
+  && echo "backup ok"
+python3 scripts/dev/apply_migrations.py --db-url "$DB_POSTGRES_URL"
+python3 scripts/dev/apply_migrations.py --db-url "$DB_POSTGRES_URL" --apply --dialectic-writers-quiesced
+```
+
+If `git diff "$PREV" "$TAG" -- scripts/ops/com.unitares.governance-mcp.plist`
+shows changes, merge them into your installed plist by hand rather than
+re-rendering from [§3.7](03-running-the-server.md#37-run-at-login-macos-launchagent)
+(re-rendering overwrites tokens, secrets, and `DB_POSTGRES_URL`). If the lease
+plane runs from a separate deploy checkout (see the
+[lease-plane runbook](../operations/lease-plane-operator-runbook.md)), advance
+that checkout to `$TAG` before loading its plist:
+
+```bash
+plutil -extract WorkingDirectory raw ~/Library/LaunchAgents/com.unitares.lease-plane.plist
+LP=$(git -C "$(plutil -extract WorkingDirectory raw ~/Library/LaunchAgents/com.unitares.lease-plane.plist)" rev-parse --show-toplevel)
+git -C "$LP" fetch --depth 1 --no-tags origin "+refs/tags/$TAG:refs/tags/$TAG"
+git -C "$LP" checkout --detach "$TAG"
+```
+
+Restart the services and verify deep health (`healthy` or `moderate`) and the
+lease plane's `build_sha`:
+
+```bash
+launchctl load ~/Library/LaunchAgents/com.unitares.governance-mcp.plist   # or: python src/mcp_server.py --port 8767
+launchctl load ~/Library/LaunchAgents/com.unitares.lease-plane.plist      # if you stopped it
+./scripts/unitares health
+curl -s http://localhost:8767/health/deep
+curl -s http://127.0.0.1:8788/health; git rev-parse --short "$TAG^{commit}"   # if you run the lease plane
+```
+
+If a migration fails, do not start the previous release over the database until
+you know where the schema stopped (the `psql` query above). If it did not cross
+077 or 078 during this update, you can roll back with
+`git checkout --detach "$PREV"`, reinstall its dependencies, and restart what you
+stopped; if it crossed either one during this update (or you cannot read the
+version), stay on `$TAG`, fix the reported cause, and rerun `--apply` (or restore
+from the backup).
+
+### The agent plugin
+
+The [governance plugin](https://github.com/cirwel/unitares-governance-plugin)
+is installed into each agent client rather than the server; update it after
+upgrading the server, then start a new session (or run `/reload-plugins` in
+Claude Code; in Codex, review updated hooks under `/hooks`):
+
+```bash
+# Claude Code
+claude plugin marketplace update unitares-governance
+claude plugin update unitares-governance@unitares-governance
+
+# Codex
+codex plugin marketplace upgrade unitares-governance
+```
+
+### Reinstalling and side-by-side installs
+
+Compose names the project after the checkout directory (`unitares`) and keeps
+state in named volumes under that project name, so upgrades and fresh clones
+reuse existing data:
+
+- To switch to another checkout, run `docker compose down` without `-v` in the
+  old one, so your data stays.
+- For a clean install (deleting stack data), run `docker compose down -v` in the
+  old checkout first.
+- For a side-by-side install, set `COMPOSE_PROJECT_NAME` in the new checkout's
+  `.env` and run `docker compose down` (without `-v`) in the first checkout so
+  fixed `container_name` values do not collide (`stop` is not enough, because
+  stopped containers still hold their fixed `container_name` values, and
+  `restart: unless-stopped` revives un-stopped containers when the Docker daemon
+  restarts).
 
 ## 6.8 Exporting the record for offline reading
 

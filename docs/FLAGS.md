@@ -113,6 +113,7 @@ for someone running a server.
 | `UNITARES_LEASE_PLANE_HTTP_PORT` | `''` | Answer the plugin while the main server runs, on a private database only | src/lease_plane/file_claims.py |
 | `UNITARES_LEASE_PLANE_URL` | `'http://127.0.0.1:8788'` | read by _lease_plane_url() | src/mcp_handlers/dialectic/governed_spawn.py |
 | `UNITARES_LEGACY_SESSION_IDS` | `'refuse'` | How presented legacy agent-{uuid12} ids are treated: refuse, log or accept. | src/mcp_handlers/identity/stable_session.py |
+| `UNITARES_LOCAL_PORT` | `''` | The one port to use, when the person names it. | src/local_install.py |
 | `UNITARES_MCP_ALLOWED_HOSTS` | `[] (via split_csv_env)` | Build TransportSecuritySettings for FastMCP | src/mcp_listen_config.py |
 | `UNITARES_MCP_ALLOWED_ORIGINS` | `[] (via split_csv_env)` | Build TransportSecuritySettings for FastMCP | src/mcp_listen_config.py |
 | `UNITARES_MCP_BEARER_TOKEN` | varies: `None (no reader fallback)` (src/dialectic_reviewer_config.py, src/gateway/client.py, src/mcp_compat.py, src/mcp_handlers/dialectic/orchestrator_dispatch.py, src/mcp_server_std.py, agents/sdk/src/unitares_sdk/client.py, agents/sdk/src/unitares_sdk/sync_client.py); `''` (src/local_install.py, agents/common/http_client.py) | (fixed settings, secret bindings) for the reviewer's launch profile | src/dialectic_reviewer_config.py, src/gateway/client.py (+7 more) |
@@ -247,7 +248,6 @@ ordinary install does not need them.
 | `UNITARES_LEASE_PLANE_UNIX_SOCKET` | `''` | Build a lease-plane client lazily | agents/sdk/src/unitares_sdk/_substrate.py, agents/sdk/src/unitares_sdk/lease_plane/advisory.py, agents/sdk/src/unitares_sdk/lease_plane/client.py |
 | `UNITARES_LINEAGE_TRANSITIVE_ARCHIVAL` | `None (no reader fallback)` | Whether transitive succession-reachability DRIVES archival (vs shadow) | src/mcp_handlers/lifecycle/stuck.py |
 | `UNITARES_LOCAL_HOME` | `''` | read by server_home() | src/local_install.py |
-| `UNITARES_LOCAL_PORT` | `''` | The one port to use, when the person names it. | src/local_install.py |
 | `UNITARES_LOCK_DIR` | `None (no reader fallback)` | — | src/state_locking.py |
 | `UNITARES_MCP_ALLOW_NULL_ORIGIN` | `True` | Build TransportSecuritySettings for FastMCP | src/mcp_listen_config.py |
 | `UNITARES_MCP_DNS_REBIND_PROTECTION` | `''` | Whether Host/Origin validation is enforced on the MCP transports | src/mcp_listen_config.py |

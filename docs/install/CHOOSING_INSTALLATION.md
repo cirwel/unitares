@@ -7,15 +7,18 @@ the first copy's data or switch its clients.
 
 ## Available paths
 
-- **Homebrew preview, recommended for Apple Silicon desktop Macs:** the published
+- **One command, recommended on your own machine:** `uvx unitares`, on macOS or
+  Linux. It brings its own database. Follow the
+  [installation manual](../manual/02-install.md#on-your-own-machine).
+- **Homebrew preview, for Apple Silicon desktop Macs:** the published
   [cirwel/unitares tap](https://github.com/cirwel/homebrew-unitares) installs the
   native server, lease plane, PostgreSQL 17 with AGE/pgvector, and Redis. Docker
   is not required. Follow the tap's install and first-time database steps, then
   the [native setup guide](HOMEBREW_SETUP.md). Services run in the Homebrew
   owner's logged-in macOS account. Intel macOS and Linux are outside this preview.
-- **Docker Compose:** the recommended cross-platform, server and CI path. It
+- **Docker Compose:** recommended for a server other machines connect to, and for CI. It
   runs the services together and keeps data in Docker volumes. Follow the
-  [installation manual](../manual/02-install.md#21-docker-quickstart).
+  [installation manual](../manual/02-install.md#on-a-server).
 - **Native source checkout:** the advanced operator/developer path, maintained
   in the [source install playbook](PLAYBOOK.md). Its manual extension builds
   and Python environment are separate from the packaged Homebrew installation.
@@ -35,7 +38,7 @@ preview. Choose the path whose operating procedure fits your host.
 Installation method and optional capabilities are separate choices. Semantic
 search needs embeddings; model-assisted consultation needs a configured model.
 Neither capability appears merely by changing Docker to Homebrew. The manual's
-[capability table](../manual/02-install.md#24-quickstart-defaults-and-a-full-setup)
+[capability table](../manual/03-running-the-server.md#38-parts-you-can-switch-on-or-off)
 names the defaults and the explicit setup for each feature.
 
 ## Before creating another installation
