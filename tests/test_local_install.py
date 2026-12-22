@@ -360,7 +360,7 @@ def test_the_server_is_tied_to_its_own_database_and_keeps_the_persons_settings(m
 def test_the_settings_file_explains_itself_and_starts_with_the_defaults(tmp_path):
     chosen = local_install.read_settings(tmp_path)
     assert chosen == {
-        "UNITARES_FILE_LEASES_ENABLED": "1", "UNITARES_HOST_ADAPTER_ENABLED": "1", "UNITARES_CHECKIN_ASSESSOR": "none",
+        "UNITARES_FILE_LEASES_ENABLED": "1", "UNITARES_HOST_ADAPTER_ENABLED": "1", "UNITARES_CHECKIN_ASSESSOR": "eisv",
     }
     text = local_install.settings_file(tmp_path).read_text(encoding="utf-8")
     assert "unitares stop" in text

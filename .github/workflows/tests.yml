@@ -774,6 +774,45 @@ jobs:
         python scripts/ci/plugin_file_lease_proof.py --plugin-dir _plugin --work-dir "$RUNNER_TEMP/lease-proof"
         cd /tmp && unitares stop
 
+    # Clients are pinned for the same reason. Move a pin when that client
+    # releases. The first Hermes pin is the commit its catalog installs.
+    - name: Check out the published Hermes plugin
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        repository: cirwel/unitares-host-adapter
+        ref: bf534cf031593f785b6022f0edf0fc594c2aa912
+        path: _hermes-published
+        persist-credentials: false
+
+    - name: Check out the next Hermes plugin
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        repository: cirwel/unitares-host-adapter
+        ref: ce15e6b40078fedf7b1cf20bb74596e47ab04f3e
+        path: _hermes-next
+        persist-credentials: false
+
+    - name: Real clients against that server, with check-in scores on and off
+      env:
+        UNITARES_LOCAL_HOME: /tmp/uni/server
+        # Resident refuses a server that does not list it.
+        UNITARES_RESIDENTS: client-release-check
+      run: |
+        trap 'cd /tmp && unitares stop || true' EXIT
+        python -m venv /tmp/clients
+        /tmp/clients/bin/pip install -q ./agents/sdk "unitares-resident @ git+https://github.com/cirwel/unitares-resident@0907e1f7172f872c952ffe35092c92ffba3df9d5"
+        check() {
+          sed -i "s/^check_in_scores = .*/check_in_scores = $1/" "$UNITARES_LOCAL_HOME/settings.toml"
+          grep -qx "check_in_scores = $1" "$UNITARES_LOCAL_HOME/settings.toml"
+          (cd /tmp && unitares < /dev/null)
+          /tmp/clients/bin/python scripts/ci/client_release_check.py --url http://127.0.0.1:8767/mcp/ "${@:2}"
+          (cd /tmp && unitares stop)
+        }
+        check true --scores on --hermes _hermes-published/src --hermes _hermes-next/src
+        # The published plugin (0.3.3) stops after three turns without scores.
+        # Add it here once its catalog installs a version with the fix.
+        check false --scores off --hermes _hermes-next/src
+
   sdk-package:
     # Be our own consumer.
     #
