@@ -2225,5 +2225,7 @@ async def apply_experience_envelope(name: str, arguments: Dict[str, Any], ctx, r
     from src.services.model_observations import attach_model_observation
 
     projected = await _apply_experience_envelope(name, arguments, ctx, result)
-    projected = await attach_model_observation(projected)
+    projected = await attach_model_observation(
+        projected, name=name, arguments=arguments
+    )
     return await attach_notices(name, arguments, ctx, projected)

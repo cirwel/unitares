@@ -16,12 +16,18 @@ from uuid import UUID
 from mcp.types import TextContent
 
 from src.model_harness_provenance import normalize_persisted_runtime_provenance
+from src.tool_call_sets import call_set
 
 
 LOOKUP_TIMEOUT_SECONDS = 0.25
 CACHE_SECONDS = 15.0
 CACHE_LIMIT = 256
 CANDIDATE_LIMIT = 32
+# The reads a caller uses to inspect itself; aliases such as
+# check_working_state match through the call they dispatch to.
+FULL_OBSERVATION_CALLS = call_set(
+    "model_observations.full_block", tools={"identity", "get_governance_metrics"},
+)
 _cache: OrderedDict[str, tuple[float, dict | None]] = OrderedDict()
 
 
@@ -91,8 +97,36 @@ async def _cached_observation(agent_uuid: str) -> dict | None:
     return result
 
 
-async def attach_model_observation(result):
-    """Add caller attribution after response shaping, without changing identity."""
+def _routine_observation(observation: dict) -> dict:
+    """The entries a caller can check, under the same key and paths as the full block.
+
+    ``agent_uuid`` stays because a cross-agent read's own ``agent_uuid`` names
+    its subject; ``observed_at`` and ``scope`` stay because this is a record,
+    not a claim about the model serving the current request.
+    """
+    model = observation.get("model")
+    model = model if isinstance(model, dict) else {}
+    routine = {
+        "agent_uuid": observation.get("agent_uuid"),
+        "model": {k: model[k] for k in ("identifier", "exact", "verification") if k in model},
+    }
+    routine.update({k: observation[k] for k in ("observed_at", "scope") if k in observation})
+    return routine
+
+
+def _full_observation_requested(name: str | None, arguments: dict | None) -> bool:
+    if name and FULL_OBSERVATION_CALLS.matches(name, arguments):
+        return True
+    mode = arguments.get("response_mode") if isinstance(arguments, dict) else None
+    return str(mode or "").strip().lower() == "full"
+
+
+async def attach_model_observation(result, *, name: str | None = None, arguments: dict | None = None):
+    """Add caller attribution after response shaping, without changing identity.
+
+    ``name`` is the invoked or canonical tool. Routine replies carry the short projection;
+    ``response_mode='full'`` and the self-inspection reads carry the whole block.
+    """
     from src.mcp_handlers.context import get_context_resolved_agent_id, get_session_proof_origin
     from src.mcp_handlers.identity_bootstrap import identity_refusal_status
     from src.logging_utils import get_logger
@@ -137,7 +171,10 @@ async def attach_model_observation(result):
         else:
             # A cross-agent read's agent_uuid can name its subject. This field
             # always names the caller and carries its own UUID to avoid ambiguity.
-            payload["caller_model_observation"] = observation
+            payload["caller_model_observation"] = (
+                observation if _full_observation_requested(name, arguments)
+                else _routine_observation(observation)
+            )
         size = payload.get("_response_size")
         if isinstance(size, dict):
             measured = len(json.dumps(

@@ -360,7 +360,7 @@ async def test_dispatch_sync_state_reply_is_byte_identical_and_stages_once(
     )
     monkeypatch.setattr(
         "src.services.model_observations.attach_model_observation",
-        AsyncMock(side_effect=lambda r: r),
+        AsyncMock(side_effect=lambda r, **_: r),
     )
     monkeypatch.setattr(
         "src.knowledge_notices.attach_notices",
