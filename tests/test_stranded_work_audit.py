@@ -176,7 +176,8 @@ def test_associated_squash_requires_exact_landing(dangling_history, monkeypatch,
         "number": 56, "state": "closed", "merged_at": "2026-11-23T23:22:30Z",
         "base": {"ref": "feature" if case == "other_base" else "master",
                  "repo": {"full_name": repo}},
-        "merge_commit_sha": "HEAD" if case == "bad_sha" else landing,
+        # A valid abbreviation would prove the landing without the full-ID guard.
+        "merge_commit_sha": landing[:12] if case == "bad_sha" else landing,
     }])
 
     [finding] = audit.audit("example/repo", 7)
