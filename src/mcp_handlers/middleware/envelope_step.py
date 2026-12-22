@@ -1382,6 +1382,11 @@ def build_experience_envelope(
         reading_coverage = payload.get("reading_coverage")
         if isinstance(reading_coverage, dict) and not include_raw:
             envelope["reading_coverage"] = reading_coverage
+        # Which published axes are held rather than read. Sent on every
+        # check-in while it applies, unlike the coverage account above.
+        held_axes = payload.get("held_axes")
+        if isinstance(held_axes, dict) and held_axes and not include_raw:
+            envelope["held_axes"] = held_axes
         # This check-in's non-fatal warnings (update_response_service mints
         # them, e.g. "confidence dampened" on a weak binding or a failed
         # evidence write; the tool description says to inspect them for

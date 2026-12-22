@@ -508,7 +508,7 @@ def _project_sync_receipt(
         receipt["verdict_caveat"] = caveat
     # This check-in's own notices, which no later read returns. Each is
     # present only when it has something to say.
-    for key in ("warnings", "outcomes_in_e", "reading_coverage"):
+    for key in ("warnings", "outcomes_in_e", "reading_coverage", "held_axes"):
         if envelope.get(key):
             receipt[key] = envelope[key]
     # The caller opted into recall: an empty list is its answer (0 hits), and
