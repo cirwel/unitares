@@ -352,19 +352,24 @@ class TestExplicitOutcomeEventCalibration:
              patch('src.calibration.calibration_checker', mock_checker), \
              patch('src.sequential_calibration.sequential_calibration_tracker', mock_seq_tracker):
 
-            from src.mcp_handlers.observability.outcome_events import handle_outcome_event
-            result = await handle_outcome_event({
+            # Admitted rows now come from server-controlled ingestion (the
+            # operator-gated harness route); the public handler caps a
+            # caller below the calibration gate (test_self_attested_ceiling).
+            from src.outcomes import record_outcome
+            result = await record_outcome({
+                'agent_id': 'agent-test',
+                'verification_source': 'external_signal',
+                '_trusted_ingestion': True,
                 'outcome_type': 'test_passed',
                 'confidence': 0.85,
                 'detail': {
-                    'phase5_emitter': True,
                     'kind': 'test',
                     'tool': 'pytest',
                     'exit_code': 0,
                 },
             })
 
-        parsed = parse_result(result)
+        parsed = result
         assert parsed.get('outcome_id') == 'oe-1'
 
         # Should have recorded both prediction and tactical
@@ -557,12 +562,17 @@ class TestExplicitOutcomeEventCalibration:
 
             mock_runtime.return_value.monitors = {}
 
-            from src.mcp_handlers.observability.outcome_events import handle_outcome_event
-            result = await handle_outcome_event({
+            # Admitted rows now come from server-controlled ingestion (the
+            # operator-gated harness route); the public handler caps a
+            # caller below the calibration gate (test_self_attested_ceiling).
+            from src.outcomes import record_outcome
+            result = await record_outcome({
+                'agent_id': 'agent-tf',
+                'verification_source': 'external_signal',
+                '_trusted_ingestion': True,
                 'outcome_type': 'test_failed',
                 'confidence': 0.9,  # Overconfident!
                 'detail': {
-                    'phase5_emitter': True,
                     'kind': 'test',
                     'tool': 'pytest',
                     'exit_code': 1,
@@ -672,19 +682,24 @@ class TestPredictionIdLookup:
 
             mock_runtime.return_value.monitors = {'agent-pid': mock_monitor}
 
-            from src.mcp_handlers.observability.outcome_events import handle_outcome_event
-            result = await handle_outcome_event({
+            # Admitted rows now come from server-controlled ingestion (the
+            # operator-gated harness route); the public handler caps a
+            # caller below the calibration gate (test_self_attested_ceiling).
+            from src.outcomes import record_outcome
+            result = await record_outcome({
+                'agent_id': 'agent-pid',
+                'verification_source': 'external_signal',
+                '_trusted_ingestion': True,
                 'outcome_type': 'test_passed',
                 'prediction_id': pid,
                 'detail': {
-                    'phase5_emitter': True,
                     'kind': 'test',
                     'tool': 'pytest',
                     'exit_code': 0,
                 },
             })
 
-        parsed = parse_result(result)
+        parsed = result
         assert parsed.get('outcome_id') == 'oe-pid-1'
 
         # Registry was consumed (two-phase path)

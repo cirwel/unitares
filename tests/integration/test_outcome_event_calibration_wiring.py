@@ -80,7 +80,9 @@ class TestOutcomeEventToTacticalChannel:
         per_channel = fresh_checker.compute_tactical_metrics_per_channel()
         assert "tasks" not in per_channel
 
-    async def test_tool_observed_task_completed_populates_tasks_channel(self, fresh_checker, monkeypatch):
+    async def test_public_tool_shaped_report_does_not_populate_tasks_channel(self, fresh_checker, monkeypatch):
+        """The public handler caps a caller below the calibration gate, so
+        describing a tool run (`kind` + `tool` + `exit_code`) no longer trains."""
         _patch_handler_deps(monkeypatch)
 
         await handle_outcome_event({
@@ -97,24 +99,44 @@ class TestOutcomeEventToTacticalChannel:
         })
 
         per_channel = fresh_checker.compute_tactical_metrics_per_channel()
+        assert "tasks" not in per_channel
+
+    @staticmethod
+    async def _record_vouched(**args):
+        """Server-controlled ingestion (the operator-gated harness route), which
+        is where admitted rows come from now."""
+        from src.outcomes import record_outcome
+
+        await record_outcome({
+            "agent_id": "test-agent",
+            "verification_source": "external_signal",
+            "_trusted_ingestion": True,
+            **args,
+        })
+
+    async def test_vouched_task_completed_populates_tasks_channel(self, fresh_checker, monkeypatch):
+        _patch_handler_deps(monkeypatch)
+
+        await self._record_vouched(
+            outcome_type="task_completed",
+            confidence=0.8,
+            outcome_score=1.0,
+            detail={"kind": "command", "tool": "make", "exit_code": 0},
+        )
+
+        per_channel = fresh_checker.compute_tactical_metrics_per_channel()
         assert "tasks" in per_channel, f"expected 'tasks' in {list(per_channel)}"
         assert sum(b.count for b in per_channel["tasks"].values()) == 1
 
     async def test_task_failed_populates_tasks_channel(self, fresh_checker, monkeypatch):
         _patch_handler_deps(monkeypatch)
 
-        await handle_outcome_event({
-            "outcome_type": "task_failed",
-            "agent_id": "test-agent",
-            "confidence": 0.6,
-            "outcome_score": 0.0,
-            "detail": {
-                "phase5_emitter": True,
-                "kind": "command",
-                "tool": "make",
-                "exit_code": 1,
-            },
-        })
+        await self._record_vouched(
+            outcome_type="task_failed",
+            confidence=0.6,
+            outcome_score=0.0,
+            detail={"kind": "command", "tool": "make", "exit_code": 1},
+        )
 
         per_channel = fresh_checker.compute_tactical_metrics_per_channel()
         assert "tasks" in per_channel
@@ -123,18 +145,12 @@ class TestOutcomeEventToTacticalChannel:
     async def test_test_passed_populates_tests_channel(self, fresh_checker, monkeypatch):
         _patch_handler_deps(monkeypatch)
 
-        await handle_outcome_event({
-            "outcome_type": "test_passed",
-            "agent_id": "test-agent",
-            "confidence": 0.9,
-            "outcome_score": 1.0,
-            "detail": {
-                "phase5_emitter": True,
-                "kind": "test",
-                "tool": "pytest",
-                "exit_code": 0,
-            },
-        })
+        await self._record_vouched(
+            outcome_type="test_passed",
+            confidence=0.9,
+            outcome_score=1.0,
+            detail={"kind": "test", "tool": "pytest", "exit_code": 0},
+        )
 
         per_channel = fresh_checker.compute_tactical_metrics_per_channel()
         assert "tests" in per_channel

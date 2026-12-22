@@ -30,6 +30,7 @@ async def _run(extra_detail):
         "is_bad": False,
         "confidence": 0.9,                       # _confidence present
         "verification_source": "external_signal",  # -> evidence_weight 1.0, clears the 0.65 gate
+        "_trusted_ingestion": True,  # the harness route vouches; unvouched rows cap below the gate
         "detail": {"kind": "test", "tool": "python", "exit_code": 0, **extra_detail},
     }
     with patch("src.db.get_db", return_value=db), \
