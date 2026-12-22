@@ -624,7 +624,8 @@ Two related flags are on by default and need nothing: `UNITARES_PHI_TELEMETRY_ON
 (the behavioral verdict is authoritative and Φ is telemetry) and
 `GOVERNANCE_NON_AUTHORED_COLD_START_GUARD`. Turning either off is a rollback, not
 a setup step; the registry's Theme 6 says what each does. The generated
-[flag catalog](../FLAGS.md) lists every variable the server reads.
+[flag catalog](../FLAGS.md) lists the variables the Python code reads, grouped by
+who each one is for.
 
 <a id="a-smaller-stack-the-core-profile"></a>
 
