@@ -373,8 +373,9 @@ class TestCappingIsTheDefault:
         ) == "externally_verified"
 
     def test_vouched_caller_does_not_get_a_blanket_pass(self):
-        """A vouched site that emits AGENT-attested rows -- the Phase-5 evidence
-        loop does exactly this -- keeps those rows capped."""
+        """A vouched site that emits AGENT-attested rows keeps those rows
+        capped at the provenance ceiling, not lifted to the top of the scale.
+        (The Phase-5 emitter no longer vouches its rows at all.)"""
         assert self._ceiling_seen(
             self._base(
                 verification_source="agent_reported_tool_result",

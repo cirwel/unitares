@@ -53,10 +53,6 @@ GRADE_ORDER = (
 
 _GRADE_RANK = {grade: rank for rank, grade in enumerate(GRADE_ORDER)}
 
-#: verification_source values that denote a caller attesting its OWN result.
-#: Such a row can never be graded above TOOL_OBSERVED -- at write time or when
-#: an audit surface re-grades it later -- because the two top grades assert a
-#: non-agent observation.
 #: The highest grade a caller's own description of its work can earn on the
 #: public path. It sits BELOW the calibration admission weight (0.65,
 #: ``_MIN_TACTICAL_EVIDENCE_WEIGHT`` in ``src/outcomes.py``) on purpose: every
@@ -133,7 +129,13 @@ def audit_ceiling_for_stored_row(
     """
     ceiling = ceiling_for_verification_source(verification_source)
     stored = detail.get("corroboration_grade") if isinstance(detail, Mapping) else None
-    if stored in _GRADE_RANK and _GRADE_RANK[stored] < _GRADE_RANK[ceiling]:
+    # Stored detail is JSON: a list or object here would make the membership
+    # test raise and abort the whole audit window, so only a string counts.
+    if (
+        isinstance(stored, str)
+        and stored in _GRADE_RANK
+        and _GRADE_RANK[stored] < _GRADE_RANK[ceiling]
+    ):
         return stored
     return ceiling
 
@@ -483,9 +485,10 @@ def _has_substrate_evidence(detail: Mapping[str, Any], verification_source: str 
 #: The single TOOL_OBSERVED trigger the SERVER sets. ``phase5_emitter`` is
 #: written by the phase-5 emitter itself (``src/mcp_handlers/updates/phases.py``)
 #: and is stripped from caller-supplied detail on the public path, so a caller
-#: cannot spell it. Every other trigger below is caller-authored vocabulary: an
-#: agent that DESCRIBES a tool call in the right shape reaches the same grade as
-#: one the server watched make it.
+#: cannot spell it. The flag says the server relayed the item, not that it saw
+#: the tool run: the items are the agent's own ``recent_tool_results``, so the
+#: emitter does not vouch them and they take SELF_ATTESTED_CEILING. Every other
+#: trigger below is caller-authored vocabulary.
 #:
 #: 0.65 is also the calibration admission threshold
 #: (``_MIN_TACTICAL_EVIDENCE_WEIGHT``). The public path no longer lets the
@@ -722,13 +725,11 @@ def corroboration_upgrade_hint(grade: str | None, *, ceiling: str | None) -> str
     an external agent guessed test_exit_code / artifact_hash /
     external_verifier_id, none of which the grader reads (2026-09-24).
 
-    Deliberately stops at SELF_REPORT_WITH_REFS (0.35). The next grade,
-    TOOL_OBSERVED, is 0.65, which is also the calibration admission weight,
-    and a caller can reach it by DESCRIBING a tool result in the right shape
-    (see SERVER_SET_TOOL_TRIGGERS: recorded, not resolved, and an operator
-    call). Advertising those shapes to every caller would move rows across the
-    calibration floor before that call is made, so the hint names only the
-    reference keys, which stay below it, and the cap.
+    Stops at SELF_REPORT_WITH_REFS (0.35), which is also SELF_ATTESTED_CEILING:
+    on the public path nothing a caller writes grades higher, so the hint names
+    the reference keys that reach it and the cap. It does not list the
+    tool-call shapes (``kind`` plus ``exit_code`` and the like), which the cap
+    folds to the same grade and which would only read as a recipe.
 
     Only self-attested rows (ceiling SELF_ATTESTED_CEILING, the public path's
     cap) get a hint: a vouched in-process emitter is not an agent reading

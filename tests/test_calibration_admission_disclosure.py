@@ -343,9 +343,7 @@ def _replaying_db(*, queued=None):
 async def test_bound_replay_reports_the_outbox_state_the_store_read():
     """The store reads whether the first write left a delivery row; a replay
     reports that, so a later rule change cannot rewrite history."""
-    response = await _record_bound(
-        _replaying_db(queued=False), {"kind": "test", "tool": "pytest", "exit_code": 0},
-    )
+    response = await _record_bound(_replaying_db(queued=False), ADMITTED_DETAIL, **VOUCHED)
     assert response["idempotent_replay"] is True
     assert response["calibration_admission"] == "not_admitted"
     assert response["calibration_admission_reasons"] == [NOT_ADMITTED_NOT_QUEUED]

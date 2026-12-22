@@ -779,3 +779,12 @@ def test_audit_ceiling_takes_the_weaker_of_provenance_and_stored_grade():
         "server_observation", {"corroboration_grade": "bogus"}
     ) == "substrate_observed"
     assert audit_ceiling_for_stored_row("external_signal", None) == "externally_verified"
+
+
+@pytest.mark.parametrize("stored", [["tool_observed"], {"grade": "x"}, 3, None])
+def test_audit_ceiling_ignores_a_non_string_stored_grade(stored):
+    from src.outcome_corroboration import audit_ceiling_for_stored_row
+
+    assert audit_ceiling_for_stored_row(
+        "server_observation", {"corroboration_grade": stored}
+    ) == "substrate_observed"

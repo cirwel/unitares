@@ -98,3 +98,29 @@ async def test_capped_row_says_why_it_was_capped():
     )
     # Capping down never asserts a verification the cap took away.
     assert "test" not in persisted["verified_fields"]
+
+
+@pytest.mark.asyncio
+async def test_record_outcome_leaves_the_callers_trust_key_alone():
+    """A vouched caller that retries with the same dict stays vouched."""
+    from src.outcomes import record_outcome
+
+    db = MagicMock()
+    db.get_latest_eisv_by_agent_id = AsyncMock(return_value=None)
+    db.get_latest_confidence_before = AsyncMock(return_value=None)
+    db.record_outcome_event = AsyncMock(return_value="outcome-id")
+    args = {
+        "agent_id": "agent-1",
+        "outcome_type": "test_passed",
+        "confidence": 0.8,
+        "verification_source": "external_signal",
+        "_trusted_ingestion": True,
+        "detail": {"kind": "test", "tool": "pytest", "exit_code": 0},
+    }
+    with patch("src.db.get_db", return_value=db), \
+         patch("src.calibration.calibration_checker", MagicMock()):
+        first = await record_outcome(args)
+        second = await record_outcome(args)
+
+    assert args["_trusted_ingestion"] is True
+    assert first["evidence_weight"] == second["evidence_weight"] == 1.0

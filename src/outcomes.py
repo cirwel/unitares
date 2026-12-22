@@ -243,6 +243,10 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
     from src.db import get_db
     from src.mcp_handlers.context import get_context_client_session_id
 
+    # Work on a copy: the trust key is popped below, and popping it from the
+    # caller's dict made a retry or replay with the same dict run unvouched,
+    # capped at SELF_ATTESTED_CEILING and silently refused by calibration.
+    arguments = dict(arguments)
     outcome_type = arguments["outcome_type"]
     agent_id = arguments["agent_id"]
     mcp_server = _get_monitor_runtime()
