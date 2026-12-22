@@ -93,7 +93,7 @@ plans.
 **With the one-command install (`uvx unitares`)** there is nothing to set up.
 If `claude`, `codex` or `agy` is installed and signed in on the machine,
 `consult` can ask it. `other_models = false` in the server's `settings.toml`
-(`uvx unitares status` shows where it is) turns this off.
+(`uvx unitares status` shows where it is while the server runs) turns this off.
 
 **With a source or Homebrew install,** the server has to run directly on the
 same machine as the tools, which the Docker image does not contain. It also
