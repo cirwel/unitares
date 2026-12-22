@@ -1,16 +1,17 @@
 # Public site (GitHub Pages)
 
 This folder holds the sources for the public UNITARES GitHub Pages directory.
-The artifact index, read-only demo, ontology glossary, interactive glossary
+The overview, read-only demo, ontology glossary, interactive glossary
 viewer, and latest glossary drift audit are published to GitHub Pages. Each page
 is **generated from repository markdown**; the built HTML is never hand-edited.
 
 | File | Role |
 | --- | --- |
-| [`index.md`](index.md) | Repository artifacts index page source |
+| [`page.template.html`](page.template.html) | Shared page shell: nav, theme, type and footer for every page |
+| [`index.md`](index.md) | Overview page source |
 | [`demo.md`](demo.md) | Read-only demo source; the build fills its facts, record ids and link names from `tests/accountability_journey/incident-v0.json` and fails on anything it cannot fill |
 | [`demo-interactive.template.html`](demo-interactive.template.html) | Interactive 5-step incident walkthrough embedded into `demo.html`; step headings, prose, and quotes come from `demo.md` (`## 1.`–`## 5.`), records/edges/questions are validated against `tests/accountability_journey/incident-v0.json`, and the build fails on missing sections, mismatched ids/relations, or missing `<h2>` placement |
-| [`glossary-viewer.template.html`](glossary-viewer.template.html) | Interactive glossary viewer template; the build injects the glossary data |
+| [`glossary-viewer.template.html`](glossary-viewer.template.html) | Glossary search, embedded into the shared shell; the build injects the glossary data and links each entry to its place in `glossary.html` |
 | [`favicon.svg`](favicon.svg) | Site icon |
 | `README.md` (this file) | Maintainer notes; the build does not render it, so it is not published |
 
@@ -22,10 +23,10 @@ this README also redeploys the (unchanged) site.
 - `scripts/dev/build_public_site.py` renders `docs/public-site/index.md`,
   `docs/public-site/demo.md` (filled from the accountability-journey fixture),
   `docs/ontology/glossary.md`, and the latest `glossary-drift-audit-*.md` into a
-  small static site (`build/public-site/`) with a shared theme. Only the
+  small static site (`build/public-site/`), each page set in `page.template.html`. Only the
   `markdown` pip package is needed — no model API, no paid service.
-- The **interactive viewer** (`glossary-viewer.html` — search + homonym /
-  single-sense / Rosetta / open-gap filters) is generated from a structured
+- The **interactive viewer** (`glossary-viewer.html`, linkable as
+  `glossary-viewer.html?q=<term>`) is generated from a structured
   parse of the same `glossary.md` (`scripts/dev/glossary_data.py` injected into
   `docs/public-site/glossary-viewer.template.html`), so it holds no data copy
   of its own. The old hand-maintained viewer prototype (a standalone
@@ -93,8 +94,8 @@ of truth are unchanged; only the served hostname moves.
 ## Copy discipline: one sentence, owned by the README
 
 The landing page's heading and first paragraph copy the root README's tagline
-("Accountability infrastructure for long-running AI agents") and its three
-definition sentences verbatim. Those are the two short paragraphs beginning
+("Accountability infrastructure for long-running AI agents"), the one-line
+summary under it, and its three definition sentences verbatim. Those are the two short paragraphs beginning
 "UNITARES is self-hosted accountability infrastructure"; the problem paragraph
 above them is README-only and is not copied. The build test
 `tests/test_build_public_site.py` asserts the definition sentence is present in
