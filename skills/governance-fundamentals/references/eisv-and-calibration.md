@@ -83,6 +83,13 @@ Filtered response modes show `reading_coverage` whenever the set of defaulted
 axes changes from the previous check-in, including when a reading becomes fully
 measured; full mode always carries it.
 
+Filtered modes and the `response_mode="compact"` envelope also carry
+`held_axes` on every check-in while an axis is held: check-ins since that
+axis was last read, or `null` if it never was. A held number is the last
+reading, not a steady one. The default `sync_state` receipt publishes no
+E/I/S/V and omits it; full mode has the same counts in
+`behavioral.state.since_reading`.
+
 With unread axes held (the default), live estimation stages count check-ins that
 read something:
 
