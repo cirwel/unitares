@@ -10,7 +10,7 @@ python src/mcp_server.py --port 8767
 
 Within a few seconds you should see a log line ending like `Uvicorn running on http://127.0.0.1:8767`. Under Docker, `docker compose up -d --wait` starts it for you.
 
-From a Docker checkout, `./scripts/unitares` wraps the same steps: `start` and `stop` start and stop the stack's containers (`stop` does not remove them), and `logs [service]` follows a service's log (the governance server by default). `status`, `health` and `diag` are read-only checks; `./scripts/unitares help` lists the rest. The same script picks the model (`model`, see [Choose a model](02-install.md#choose-a-model-optional)) and moves the install to a new release (`update`, see [Updating](02-install.md#updating)).
+From a Docker checkout, `./scripts/unitares` wraps the same steps: `start` and `stop` start and stop the stack's containers (`stop` does not remove them), and `logs [service]` follows a service's log (the governance server by default). `status`, `health` and `diag` are read-only checks; `./scripts/unitares help` lists the rest. The same script picks the model (`model`, see [Choose a model](02-install.md#choose-a-model-optional)) and moves the install to a new release (`update`, see [Updates and backups](06-operating.md#67-updates-and-backups)).
 
 **The server binds to `127.0.0.1` only by default** — it is not reachable from your LAN until you opt in (see [§3.5](#35-exposing-beyond-loopback)). That default is intentional: it assumes a single trusted operator network, and multi-tenant or internet-facing use needs a harder auth posture (see [`SCOPE_AND_THREAT_MODEL.md`](../SCOPE_AND_THREAT_MODEL.md#scope-and-threat-model)).
 
@@ -163,6 +163,242 @@ launchctl list | grep unitares
 ```
 
 The template sets `UNITARES_BIND_ALL_INTERFACES=0` and passes no `--host`, so the rendered plist binds `127.0.0.1` — set that key to `1`, or set `UNITARES_MCP_HOST`, only when LAN clients connect directly; a tunnel or reverse proxy on the same host does not need it (`default_listen_host` in `src/mcp_listen_config.py`). Its `DB_POSTGRES_URL` names the `postgres` role and password rather than the user/password-free trust-auth DSN. Other tunables are inline at the top of the rendered plist.
+
+## 3.8 Parts you can switch on or off
+
+The Docker quickstart runs the server, PostgreSQL (with the AGE and pgvector
+extensions installed), Redis and the lease plane. Several capabilities are off
+in it, either because they need something the stack does not start (a model
+server, the agent orchestrator, the embeddings package) or because they change
+live decisions and wait on an operator. Each row names what the quickstart
+does, how to turn the capability on, and what is missing while it is off.
+
+Compose reads `.env` only to fill in variables that `docker-compose.yml` already
+names in the `governance-mcp` environment block: the knowledge backend, the
+`consult` model and the lease attestation settings. Any other variable in the
+table needs an environment entry of its own. Put it in
+`docker-compose.override.yml`, which Compose reads automatically:
+
+```yaml
+services:
+  governance-mcp:
+    environment:
+      UNITARES_ENABLE_RERANKER: "1"
+```
+
+Then recreate the service (`docker compose up -d governance-mcp`), with
+`--build` where the row says the image changes. Naming files with `-f` or
+`COMPOSE_FILE` turns the automatic override off, so with the full override
+below list all three:
+`COMPOSE_FILE=docker-compose.yml:docker-compose.full.yml:docker-compose.override.yml`.
+
+Semantic search and hybrid ranking come together in an override file, which
+builds a local image with the embeddings package and sets both flags:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.full.yml up -d --wait --build
+```
+
+Pass both files on every later `docker compose` command, or set
+`COMPOSE_FILE=docker-compose.yml:docker-compose.full.yml` in `.env`. The file's
+header lists what it changes and the one-time re-embed for findings stored
+before it.
+
+The search flags are in [§3.6](#search-and-retrieval-flags).
+
+| Capability | Quickstart default | How to enable | Without it | Source |
+|---|---|---|---|---|
+| Semantic search | Off: the image omits `sentence-transformers` and no embedding model is named | `docker-compose.full.yml` (above): it builds with `INSTALL_EMBEDDINGS=1` and sets `UNITARES_EMBEDDING_MODEL=bge-m3`; needs the `age` backend. Findings stored before then have no vector until `scripts/migration/reembed_corpus.py --only-missing` fills them | Search matches terms only; a query worded differently from the finding does not find it | `requirements/docker.txt`; `src/embeddings.py`; `src/storage/knowledge_graph_age.py` (`semantic_search`); `UNITARES_EMBEDDING_MODEL` |
+| Model for `consult` and the local reviewer | None named | `UNITARES_MODEL_BASE_URL` and `UNITARES_MODEL_ID` ([Choose a model](02-install.md#choose-a-model-optional)), or `./scripts/unitares model` | `consult` answers `MODEL_NOT_CONFIGURED` (no model chosen and no explicitly configured endpoint with a sole served model); `request_review` records the thesis and waits for a peer or the operator | `docker-compose.yml`; `UNITARES_MODEL_BASE_URL`, `UNITARES_MODEL_ID` |
+| CLI hosts for `consult(effort='thorough')` and `delegate_inference` | Not available: the image has none of the command-line tools, and no Compose service starts the agent orchestrator | Not from this stack: it needs a source install ([steps](../guides/CONSULT.md#turn-it-on)). There, run the agent orchestrator, then set `UNITARES_HOST_ADAPTER_ENABLED=1`, `AGENT_ORCHESTRATOR_BEARER_TOKEN`, and an authenticated Codex, Claude or Antigravity CLI | Those calls fail and say the extension is not configured; `list_inference_hosts` reports it under `extensions.agent_orchestrator` | `src/mcp_handlers/support/inference_registry.py`; `UNITARES_HOST_ADAPTER_ENABLED` |
+| Orchestrated and cross-family dialectic review | Off: reviews run in-process | `UNITARES_DIALECTIC_ORCHESTRATED_REVIEW=1` with the agent orchestrator reachable at `AGENT_ORCHESTRATOR_URL`; `UNITARES_DIALECTIC_REVIEWER_HOST` (or `_HOSTS`) picks the reviewer backend | Reviews come from the in-process reviewer (with a model) or a peer; no separately identified reviewer process from another model family. Any dispatch failure falls back to in-process | `src/mcp_handlers/dialectic/orchestrator_dispatch.py` (`orchestrated_review_enabled`); `UNITARES_DIALECTIC_ORCHESTRATED_REVIEW` |
+| Lease-holder attestations (Ed25519) | On, signed with a published development seed and issuer `unitares-local` | Set your own `UNITARES_LEASE_ATTESTATION_SIGNING_KEY`, a stable `UNITARES_LEASE_ATTESTATION_ISSUER`, and `UNITARES_LEASE_TRUSTED_ISSUERS` (see [§6.3](06-operating.md#63-security-posture)) | With the published seed, anyone holding the compose file can sign an attestation the stack accepts; it is for a loopback install only | `docker-compose.yml`; `docs/DEPLOYMENT_SECURITY.md`; `UNITARES_LEASE_ATTESTATION_SIGNING_KEY` |
+| Grounded E/I/S shadow | Off | `UNITARES_GROUNDING_SHADOW=1` | No `grounding_shadow` audit events comparing grounded values with the heuristic ones | `config/governance_config.py`; `UNITARES_GROUNDING_SHADOW` |
+| Grounded E/I/S apply | Off | `UNITARES_GROUNDING_APPLY=1`. It changes coherence, E, I and S for every agent; its wake condition is in the [dormant-capability registry](../operations/dormant-capability-registry.md), Theme 6 | Canonical metrics come from the heuristic and ODE path | `config/governance_config.py` (`grounding_apply_enabled`); `UNITARES_GROUNDING_APPLY` |
+| Cold-start risk confirmation actuation | Shadow on, actuation off | `GOVERNANCE_COLD_START_RISK_CONFIRMATION_ACTUATION=true`; the flag alone does not actuate until the registry's Theme 6 conditions are met (`actuation_ready=false`) | A fallback-owned `risk_pause` actuates without waiting for adjacent evidence; the shadow still counts what would have been deferred | `config/governance_config.py`; `GOVERNANCE_COLD_START_RISK_CONFIRMATION_*` |
+| Verification floor | Shadow on, floor off | `GOVERNANCE_VERIFICATION_FLOOR=true`; council-gated, see `docs/proposals/active/verification-weighted-verdict-v0.md` | The independent verification signal is recorded in shadow and does not change verdicts | `config/governance_config.py`; `src/verification_floor_shadow.py`; `GOVERNANCE_VERIFICATION_FLOOR` |
+
+Two related flags are on by default and need nothing: `UNITARES_PHI_TELEMETRY_ONLY`
+(the behavioral verdict is authoritative and Φ is telemetry) and
+`GOVERNANCE_NON_AUTHORED_COLD_START_GUARD`. Turning either off is a rollback, not
+a setup step; the registry's Theme 6 says what each does. The generated
+[flag catalog](../FLAGS.md) lists the variables the Python code reads, grouped by
+who each one is for.
+
+<a id="a-smaller-stack-the-core-profile"></a>
+
+### Running with fewer parts
+
+Short on resources, or only trying the server out? You can run it without
+Redis, leases and EISV. It is the same server and the same database, with those
+parts switched off:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.core.yml up -d --wait
+```
+
+On a `master` checkout, add `--build`. Without it Compose uses the last
+published image, which can predate the settings in this file. Releases up to and
+including v5.0.0 switch off Redis and leases only: EISV stays on there, and
+review requests are refused.
+
+You give up three things:
+
+- **Leases and agent messages.** Agents cannot claim a file or message each
+  other through the server.
+- **EISV.** A check-in is recorded and returns a receipt, with no score, verdict
+  or recommendation.
+- **Some continuity.** An agent that passes its `client_session_id` keeps its
+  identity across a restart. One that does not starts over.
+
+Identity, findings and search, reviews, outcomes and the complete export work.
+
+To keep later commands on this setup, including `./scripts/unitares update`,
+add this line to `.env` instead of passing `-f`:
+
+```bash
+COMPOSE_FILE=docker-compose.yml:docker-compose.core.yml
+```
+
+If your `.env` already has that line, updating past v5.0.0 switches EISV off:
+check-ins stop returning scores, and the EISV history you have stays in the
+database but stops growing.
+
+To switch everything back on, remove the `COMPOSE_FILE` line and run
+`docker compose up -d --wait`; the database is the same. Do that for a
+deployment that runs for long, serves several clients or uses leases. Check-ins
+recorded with EISV off keep their checkpoints and are not assessed later.
+
+#### Reference
+
+Other documents call this setup the core profile, after the file name. It sets
+`UNITARES_CHECKIN_ASSESSOR=none` ([flag catalog](../FLAGS.md)). A check-in then
+records its checkpoint (identity, sequence and a bounded, credential-scrubbed
+report excerpt) and computes no verdict, risk, margin, E/I/S/V or policy action.
+The server refuses to start with `none` under `UNITARES_POLICY_ACTUATION=enforce`.
+Dialectic sessions are written directly to PostgreSQL, because the lease plane
+that verifies identity for the BEAM writer is not running.
+
+| | With fewer parts |
+|---|---|
+| Onboard, identity resumption by a keyed `client_session_id` (stored in PostgreSQL, survives a restart), lineage declaration | Work |
+| Check-ins (`sync_state`) | Record a checkpoint; the receipt carries no assessment |
+| `record_result`, knowledge store and search, `request_review` and dialectic, `export(action='file', complete_package=true)` | Work. An outcome carries no EISV snapshot; the export carries checkpoints, findings and outcomes, with no estimator history |
+| `check_working_state` | Reports identity, lifecycle, the write gate and the latest checkpoint |
+| `self_recovery` | Works. It reads and reports no risk or stability reading, so ownership and status decide |
+| EISV-only tools (`simulate_update`, `get_thresholds`, `set_thresholds`, `config`, `cirs_protocol`, `get_trajectory_status`, `verify_trajectory_identity`, `outcome_correlation`, `calibration`, `observe` with `agent`, `compare`, `similar` or `anomalies`) and the history-only export | Answer `ASSESSOR_DISABLED` |
+| Prediction ids (minted when a check-in states a confidence) | Kept in process memory: one minted before a restart no longer binds an outcome after it |
+| Non-keyed session keys (`X-Session-ID`, `Mcp-Session-Id`, fingerprint pins), OAuth state, provider cooldowns | Kept in process memory, lost on restart |
+| Onboard pins (the continuity a client gets when it does not pass its `client_session_id`) | Not available: the pin has no fallback without Redis, so pass `client_session_id` |
+| Surface leases, agent messages and coordination (the lease plane) | Not available |
+| Background tasks that read EISV state (automatic calibration, class promotion, lineage scoring, stuck-agent recovery) | Do not start |
+
+The Minimal Core Matrix workflow runs this setup on every change to
+`docker-compose.core.yml` or its probe. It checks the check-in receipt and
+stored rows, `record_result`, dialectic, a restart, the complete export and the
+running services.
+
+Residents, orchestrated review, governed spawn, the GitHub outcome observer,
+the Discord bridge, dashboard extensions and route packs are off in the
+default stack too, and this setup turns none of them on. On the client side,
+an agent using the governance plugin against it sets
+`UNITARES_FILE_LEASES_ENABLED=0` in the plugin's environment, since there is
+no lease plane, and needs none of the dev-fleet hooks; the plugin needs no
+code change.
+
+Not yet available: the same choice under Homebrew (the formula depends on Redis
+and the lease plane, and its service script starts all four services), a setup
+without the AGE extension (the stock database init and the server's required
+extensions both expect it), and prediction ids that survive a restart.
+
+## 3.9 Model settings
+
+Naming one turns on two things: `consult` answers
+from it, and a `request_review` that no peer has claimed can be taken by the
+in-process local reviewer, which drafts the antithesis and a proposed
+synthesis. Without a model, `consult` answers "Standard advisory
+consultation is unavailable", with `MODEL_NOT_CONFIGURED` when none is named and
+`MODEL_PROVIDER_UNAVAILABLE` when the named server does not answer, and
+`request_review` records the thesis and leaves the review
+waiting for a peer or the operator. That also happens with a model when the
+thesis is about the review system itself (recusal), when the model runs past
+the review time budget, or when its synthesis does not approve.
+
+This model is the only one a default install uses. The stronger CLI lane
+(`consult(effort='thorough')` and `delegate_inference`, reported under
+`extensions.agent_orchestrator` by `list_inference_hosts`) requires the separate
+BEAM agent orchestrator service, which no Compose service starts (see
+[§3.8](#38-parts-you-can-switch-on-or-off)). It also needs the command-line
+tools on the server's own machine, so it runs from a source install, not the
+Docker image; the steps are in [Ask another model](../guides/CONSULT.md#turn-it-on).
+
+The model is reached through one OpenAI-compatible endpoint, named by two
+settings:
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `UNITARES_MODEL_BASE_URL` | Base URL of the model server, including `/v1` | Explicit model requests use `http://localhost:11434/v1` when unset. Set this explicitly to enable automatic selection of the endpoint's sole served model. |
+| `UNITARES_MODEL_ID` | The default model, used when an agent names none | None. An agent can pick with `consult(model=...)`. Otherwise use this configured default, or the sole model at an explicitly configured endpoint; without either, return `MODEL_NOT_CONFIGURED`. |
+
+Ollama is the server these steps are tested with; other OpenAI-compatible
+servers (vLLM, LM Studio, llama.cpp's server) can be named the same way (a URL
+with no path gets `/v1` added; API-key-protected servers are not supported yet).
+From the checkout, once your model server is running and has a model:
+
+```bash
+./scripts/unitares model
+```
+
+It lists the models the server offers (`GET {base}/models`), writes your choice
+to `.env`, rebuilds the server, and checks that the server can reach the model
+(`--base-url` points at another server; `--no-docker` prints the settings for
+Homebrew or source installs, where Homebrew uses
+`$(brew --prefix)/etc/unitares/native.env`; link `./scripts/unitares` to
+`~/.local/bin/unitares` to run it as `unitares`). After configuring local
+inference, `consult(effort='thorough', allow_degraded=True)` permits standard
+local advice when the thorough lane is unavailable (`allow_degraded` is false by
+default and never grants cloud-provider access).
+
+To configure Ollama on the Docker host manually:
+
+```bash
+ollama pull <your-model>
+cat >> .env <<'EOF'
+UNITARES_MODEL_BASE_URL=http://host.docker.internal:11434/v1
+UNITARES_MODEL_ID=<your-model>
+EOF
+docker compose up -d --build governance-mcp
+```
+
+Inside the container, the Docker host is reached as `host.docker.internal` (on
+Linux, set `OLLAMA_HOST=0.0.0.0` for Ollama and allow port 11434 from the Docker
+bridge only). Pass `--build` when enabling a model on an existing install. The
+legacy `UNITARES_OLLAMA_BASE`, `UNITARES_OLLAMA_BASE_URL`, and
+`UNITARES_LLM_MODEL` names were removed in v3.3.0; nothing reads or warns about
+them, so rename them to `UNITARES_MODEL_BASE_URL` and `UNITARES_MODEL_ID` in
+`.env` or in the LaunchAgent plist (`./scripts/unitares model` rewrites `.env`
+only).
+
+**Where the prompt goes.** `consult` (and the deprecated `call_model`, removed
+no earlier than 2026-12-02) default to `privacy='local'`, and the in-process reviewer, check-in coaching and
+knowledge synthesis always count as local. The server classifies an endpoint as
+local from the URL alone, never from DNS:
+
+- an IP address is local when it is loopback, in a private RFC 1918 range, or
+  in a network listed in `UNITARES_TRUSTED_NETWORKS` (add `100.64.0.0/10` there
+  for a Tailscale peer, or an IPv6 unique-local range; note that on a source
+  install, adding a range to `UNITARES_TRUSTED_NETWORKS` also lets callers from
+  that network reach the REST API without a token, whereas under Compose callers
+  arrive through the Docker bridge so it changes only which model endpoints count
+  as local);
+- a hostname is local only when it is `localhost`, `host.docker.internal`, or
+  listed in `UNITARES_MODEL_LOCAL_HOSTS` (comma-separated, e.g. `vllm` or
+  `gpu-box.lan`);
+- `UNITARES_MODEL_PRIVACY=local` or `external` overrides both.
+
+Anything else is refused for local requests with `MODEL_ENDPOINT_NOT_LOCAL`
+before anything is sent. `consult(privacy='cloud_allowed')` (or the deprecated
+`call_model(privacy='auto')`) may use an external endpoint.
 
 ---
 
