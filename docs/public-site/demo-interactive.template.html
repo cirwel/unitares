@@ -1,18 +1,18 @@
 <!-- Interactive incident walkthrough widget embedded into demo.html by
      scripts/dev/build_public_site.py from docs/public-site/demo.md and
      tests/accountability_journey/incident-v0.json.
-     Uses the CIRWEL house register tokens from PAGE_TEMPLATE. The interactive
+     Uses the CIRWEL house register tokens from page.template.html. The interactive
      section starts hidden and is revealed by JS, so no-JS visitors see only
-     the <noscript> notice and the complete static walkthrough below. -->
+     the <noscript> notice and the complete text of the steps below. -->
 <section class="demo-stage" id="demo-stage" aria-label="Interactive incident walkthrough" hidden>
   <div class="demo-bar">
     <div class="demo-bar-left">
       <span class="demo-counter" id="demo-counter">Step 1 of 5</span>
     </div>
     <div class="demo-controls">
-      <button type="button" class="demo-btn" id="demo-prev" aria-label="Previous step">← Prev</button>
-      <button type="button" class="demo-btn demo-btn-primary" id="demo-play">▶ Play</button>
-      <button type="button" class="demo-btn" id="demo-next" aria-label="Next step">Next →</button>
+      <button type="button" class="demo-btn" id="demo-prev" aria-label="Previous step">Previous</button>
+      <button type="button" class="demo-btn demo-btn-primary" id="demo-play">Play</button>
+      <button type="button" class="demo-btn" id="demo-next" aria-label="Next step">Next</button>
     </div>
   </div>
 
@@ -20,10 +20,6 @@
 
   <div class="demo-grid">
     <div class="demo-panel">
-      <div class="demo-panel-head">
-        <span class="demo-panel-label">Step</span>
-        <span class="demo-tag" id="demo-step-tag"></span>
-      </div>
       <h3 class="demo-step-title" id="demo-step-title"></h3>
       <p class="demo-step-summary" id="demo-step-lead"></p>
       <blockquote class="demo-quote" id="demo-step-quote" hidden></blockquote>
@@ -33,7 +29,7 @@
 
     <div class="demo-panel">
       <div class="demo-panel-head">
-        <span class="demo-panel-label">UNITARES records</span>
+        <span class="demo-panel-label">What the record holds</span>
         <span class="demo-tag" id="demo-rec-count"></span>
       </div>
       <div id="demo-records" class="demo-records"></div>
@@ -53,53 +49,51 @@
 </noscript>
 
 <style>
-  .demo-stage{margin:24px 0 38px;border-top:2px solid rgb(var(--ink));border-bottom:1px solid rgb(var(--line));padding:18px 0 22px}
-  .demo-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px}
-  .demo-bar-left{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap}
-  .demo-panel-label,.demo-counter,.demo-tag{font:500 11.5px/1.3 ui-monospace,"JetBrains Mono",Menlo,monospace;letter-spacing:.12em;text-transform:uppercase}
-  .demo-counter,.demo-panel-label{color:rgb(var(--dim))}
+  .demo-stage{margin:32px 0 28px;border-top:1px solid rgb(var(--ink));padding:18px 0 0}
+  .demo-stage p,.demo-stage blockquote{max-width:none}
+  .demo-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+  .demo-counter,.demo-panel-label,.demo-tag{color:rgb(var(--dim));font-size:15px;font-style:italic}
   .demo-controls{display:flex;gap:8px;flex-wrap:wrap}
-  .demo-btn{appearance:none;background:transparent;color:rgb(var(--ink));border:1px solid rgb(var(--line));padding:7px 12px;font:500 12px/1 ui-monospace,"JetBrains Mono",Menlo,monospace;letter-spacing:.08em;text-transform:uppercase;cursor:pointer}
+  .demo-btn{appearance:none;background:transparent;color:rgb(var(--ink));border:1px solid rgb(var(--line));padding:8px 14px;font:400 16px/1.3 var(--text);cursor:pointer}
   .demo-btn:hover:not(:disabled){border-color:rgb(var(--acc));color:rgb(var(--acc))}
-  .demo-btn:disabled{opacity:.4;cursor:default}
+  .demo-btn:disabled{opacity:.45;cursor:default}
   .demo-btn-primary{background:rgb(var(--acc));border-color:rgb(var(--acc));color:rgb(var(--bg))}
   .demo-btn-primary:hover:not(:disabled){color:rgb(var(--bg));filter:brightness(1.08)}
-  .demo-steps{list-style:none;margin:0 0 18px;padding:0;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px}
-  .demo-step-btn{width:100%;text-align:left;appearance:none;background:transparent;color:rgb(var(--dim));border:1px solid rgb(var(--line));padding:9px 10px;cursor:pointer;font:400 13px/1.3 Georgia,"Times New Roman",serif;display:flex;flex-direction:column;gap:4px}
-  .demo-step-btn .demo-step-n{font:600 11px/1 ui-monospace,"JetBrains Mono",Menlo,monospace;letter-spacing:.1em;text-transform:uppercase;color:rgb(var(--dim))}
-  .demo-step-btn.active{border-color:rgb(var(--acc));border-top-width:2px;color:rgb(var(--ink))}
-  .demo-step-btn.active .demo-step-n{color:rgb(var(--acc))}
-  .demo-step-btn.done{color:rgb(var(--ink))}
-  .demo-grid{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,.95fr);gap:22px;align-items:start}
-  .demo-panel{border-top:1px solid rgb(var(--line));padding-top:12px}
-  .demo-panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
-  .demo-tag{padding:3px 7px;border:1px solid rgb(var(--acc));color:rgb(var(--acc))}
-  .demo-step-title{margin:4px 0 8px;font-size:21px;line-height:1.2}
-  .demo-step-summary,.demo-step-detail{margin:0 0 12px;font-size:15.5px;color:rgb(var(--dim))}
-  .demo-quote{margin:10px 0 12px;border-left:2px solid rgb(var(--acc));padding:6px 14px;font-style:italic;color:rgb(var(--ink))}
-  .demo-edge-line{font:400 12.5px/1.5 ui-monospace,"JetBrains Mono",Menlo,monospace;color:rgb(var(--dim));border-top:1px dashed rgb(var(--line));padding-top:8px}
+  .demo-steps{list-style:none;margin:0 0 28px;padding:0;max-width:none;display:grid;grid-template-columns:repeat(5,minmax(0,1fr))}
+  .demo-steps li{margin:0}
+  .demo-step-btn{width:100%;text-align:left;appearance:none;background:transparent;color:rgb(var(--dim));border:0;border-bottom:1px solid rgb(var(--line));padding:8px 4px 10px 0;cursor:pointer;font:400 16px/1.3 var(--text)}
+  .demo-step-btn .demo-step-n{margin-right:.5em}
+  .demo-step-btn:hover{color:rgb(var(--acc))}
+  .demo-step-btn.done{color:rgb(var(--ink));border-bottom-color:rgb(var(--acc))}
+  .demo-step-btn.active{color:rgb(var(--ink));font-weight:700;border-bottom:3px solid rgb(var(--acc));padding-bottom:8px}
+  .demo-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:48px;align-items:start}
+  .demo-panel-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-bottom:10px}
+  .demo-step-title{margin:0 0 12px;font-size:25px}
+  .demo-quote{font-size:19px;line-height:1.45;margin:16px 0}
+  .demo-edge-line{font:400 14px/1.6 var(--mono);color:rgb(var(--dim));overflow-wrap:anywhere}
   .demo-edge-line strong{color:rgb(var(--acc));font-weight:600}
-  .demo-records{display:flex;flex-direction:column;gap:8px}
-  .demo-rec{border:1px solid rgb(var(--line));padding:9px 11px;font-size:14px}
-  .demo-rec.is-new{border-color:rgb(var(--acc));border-left-width:3px}
-  .demo-rec.is-superseded{border-style:dashed;opacity:.82}
-  .demo-rec-top{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:4px}
-  .demo-rec-id{font:600 12.5px/1.3 ui-monospace,"JetBrains Mono",Menlo,monospace;color:rgb(var(--ink))}
-  .demo-rec-status{font:500 10.5px/1 ui-monospace,"JetBrains Mono",Menlo,monospace;letter-spacing:.1em;text-transform:uppercase;color:rgb(var(--dim))}
-  .demo-rec-body{color:rgb(var(--dim));font-size:13.5px;line-height:1.45}
-  .demo-rec-edges{margin-top:5px;font:400 11.5px/1.4 ui-monospace,"JetBrains Mono",Menlo,monospace;color:rgb(var(--acc))}
-  .demo-rec-sup{margin-top:4px;font:400 11px/1.4 ui-monospace,"JetBrains Mono",Menlo,monospace;color:rgb(var(--dim))}
-  .demo-recon{margin-top:18px;border-top:1px solid rgb(var(--line));padding-top:14px}
-  .demo-recon-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
-  .demo-q{border-top:1px solid rgb(var(--line));padding-top:7px;font-size:13.5px}
-  .demo-q-label{font:500 11.5px/1.3 ui-monospace,"JetBrains Mono",Menlo,monospace;color:rgb(var(--dim));text-transform:uppercase;letter-spacing:.06em}
-  .demo-q-ans{margin-top:3px;color:rgb(var(--ink))}
-  .demo-q-src{margin-top:2px;font:400 11.5px/1.3 ui-monospace,"JetBrains Mono",Menlo,monospace;color:rgb(var(--acc))}
-  .demo-noscript{font-size:14px;color:rgb(var(--dim));font-style:italic;margin:8px 0 18px}
+  .demo-rec{border-top:1px solid rgb(var(--line));padding:12px 0;overflow-wrap:anywhere}
+  .demo-rec.is-new{border-top:2px solid rgb(var(--acc))}
+  .demo-rec.is-superseded .demo-rec-body{text-decoration:line-through;text-decoration-color:rgb(var(--dim))}
+  .demo-rec-top{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:3px}
+  .demo-rec-id{font:600 14.5px/1.4 var(--mono)}
+  .demo-rec-status{color:rgb(var(--dim));font-size:15px;font-style:italic}
+  .demo-rec-body{color:rgb(var(--dim));font-size:15.5px;line-height:1.5}
+  .demo-rec-edges,.demo-rec-sup,.demo-q-src{margin-top:4px;font:400 13.5px/1.5 var(--mono);color:rgb(var(--acc))}
+  .demo-rec-sup{color:rgb(var(--dim))}
+  .demo-recon{margin-top:32px}
+  .demo-recon-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 48px}
+  .demo-q{border-top:1px solid rgb(var(--line));padding:12px 0;font-size:16px;line-height:1.5;overflow-wrap:anywhere}
+  .demo-q-label{color:rgb(var(--dim));font-style:italic} .demo-q-label::first-letter{text-transform:uppercase}
+  .demo-text{border-top:1px solid rgb(var(--line));border-bottom:1px solid rgb(var(--line));padding:14px 0}
+  .demo-text summary{cursor:pointer} .demo-text summary:hover{color:rgb(var(--acc))}
+  .demo-text h2{margin-top:32px}
   @media (max-width:740px){
-    .demo-steps{grid-template-columns:repeat(2,minmax(0,1fr))}
-    .demo-grid,.demo-recon-grid{grid-template-columns:1fr}
+    .demo-grid,.demo-recon-grid{grid-template-columns:minmax(0,1fr);gap:28px}
+    .demo-recon-grid{gap:0}
+    .demo-step-btn{font-size:14px;padding-right:2px} .demo-step-btn .demo-step-n{display:block;margin:0}
   }
+  @media print{.demo-stage{display:none}}
 </style>
 
 <script>
@@ -121,7 +115,6 @@
   const elStage = document.getElementById("demo-stage");
   const elSteps = document.getElementById("demo-steps");
   const elCounter = document.getElementById("demo-counter");
-  const elTag = document.getElementById("demo-step-tag");
   const elTitle = document.getElementById("demo-step-title");
   const elLead = document.getElementById("demo-step-lead");
   const elQuote = document.getElementById("demo-step-quote");
@@ -141,7 +134,7 @@
       clearInterval(timer);
       timer = null;
     }
-    btnPlay.textContent = "▶ Play";
+    btnPlay.textContent = "Play";
   }
 
   // Create step buttons once so activating a step never destroys keyboard focus.
@@ -151,7 +144,7 @@
     btn.type = "button";
     btn.className = "demo-step-btn";
     btn.dataset.step = String(idx);
-    btn.innerHTML = '<span class="demo-step-n">0' + item.number + "</span>"
+    btn.innerHTML = '<span class="demo-step-n">' + item.number + "</span>"
       + "<span>" + esc(item.short_label) + "</span>";
     btn.addEventListener("click", function () {
       stopPlay();
@@ -166,7 +159,6 @@
   function render() {
     const s = STEPS[stepIdx];
     elCounter.textContent = "Step " + s.number + " of " + STEPS.length;
-    elTag.textContent = "0" + s.number + " · " + s.short_label;
     elTitle.textContent = s.title;
     elLead.textContent = s.lead_in;
     if (s.quote) {
@@ -221,8 +213,8 @@
         return e.relation === "authored" && Object.prototype.hasOwnProperty.call(supersededTargets, e.target);
       });
       const factLines = Object.keys(r.facts || {}).map(function (k) {
-        return esc(k.replace(/_/g, " ")) + ": " + esc(r.facts[k]);
-      }).join(" · ");
+        return "<div>" + esc(k.replace(/_/g, " ")) + ": " + esc(r.facts[k]) + "</div>";
+      }).join("");
       const recEdges = (r.edges || []).map(function (e) {
         return esc(e.relation) + " → " + esc(e.target);
       }).join(" · ");
@@ -273,7 +265,7 @@
     if (timer) { stopPlay(); return; }
     stepIdx = 0;
     render();
-    btnPlay.textContent = "■ Stop";
+    btnPlay.textContent = "Stop";
     timer = setInterval(function () {
       if (stepIdx >= STEPS.length - 1) { stopPlay(); return; }
       stepIdx++;

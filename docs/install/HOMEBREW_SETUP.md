@@ -187,7 +187,7 @@ Unindexed backups are never deleted. Old kegs remain Homebrew's
 responsibility; keep the predecessor until the new installation and backup have
 been validated, then use Homebrew's own cleanup procedure when appropriate.
 
-Maintainers hand stable releases to the tap through the protected deterministic
+Maintainers hand stable releases to the tap through the deterministic
 [Homebrew release sync](../operations/homebrew-release-sync.md). It opens a
 draft tap PR and cannot merge it; bottle construction and publication remain
 separate operator-gated actions.
@@ -200,9 +200,9 @@ The tagged commit must contain the attesting workflow; older unsigned assets
 cannot acquire this guarantee by running a newer workflow on `master`.
 Signing, tap rendering and draft-PR publication use separate runners. The tap
 renderer refuses to run if the shared App private key is available outside the
-protected environment; publication applies its proposed patch as data without
-executing tap scripts. Source publication and draft-PR publication require
-separate environment approvals when required reviewers are configured.
+protected environment. Draft-PR publication runs from `master`'s copy of its
+workflow, only for the newest release on `master`'s first-parent history, and
+applies the proposed patch as data without executing tap scripts.
 
 Users can verify a downloaded source archive with a current authenticated GitHub
 CLI and an expected full commit obtained independently from the reviewed release:
