@@ -38,7 +38,7 @@ A cohesive, multi-chapter front door for operators and integrators. Thin chapter
 - **[`PRODUCT_DEFINITION.md`](PRODUCT_DEFINITION.md)** — what UNITARES is, in plain language: the one-sentence product, the Core/userland boundary, MCP's place in the stack, identity, claims/evidence, review, outcomes, and reconstruction, and the honest limits. Start here when the architecture nouns aren't landing.
 - **[`UNIFIED_ARCHITECTURE.md`](UNIFIED_ARCHITECTURE.md)** — the canonical architecture doc, organized around the record: userlands and interfaces, then the core layers (identity and lineage, findings and the knowledge graph, review, outcomes, policy and the EISV instrument), coordination, and storage, with each layer's maturity. Start here for architecture.
 - **[`EISV_COMPUTATION.md`](EISV_COMPUTATION.md)** — the owner of the EISV instrument: how each check-in's state estimate, risk, and margin are computed, the warmup stages, and what the evidence does and does not show.
-- **[`FLAGS.md`](FLAGS.md)** — generated catalog of `UNITARES_*` / `GOVERNANCE_*` environment reads and their reader fallbacks.
+- **[`FLAGS.md`](FLAGS.md)** — generated catalog of `UNITARES_*` / `GOVERNANCE_*` environment reads and their reader fallbacks, grouped by who each one is for.
 - **[`REPO_SCOPE.md`](REPO_SCOPE.md)** — what belongs in this repository and what belongs in an operator's own deployment repository.
 - **[`INTERFACE_CONTRACT.md`](INTERFACE_CONTRACT.md)** — versioned, transport-neutral capability names and the boundary between tool reachability and host lifecycle integration.
 - **[`REVIEWER_GUIDE.md`](REVIEWER_GUIDE.md)** — guided tour for reviewers evaluating the project.

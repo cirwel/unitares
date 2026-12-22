@@ -261,3 +261,69 @@ def test_explicit_purpose_outranks_the_first_readers_docstring():
     flags = fc.collect()
     for name, purpose in fc.PURPOSES.items():
         assert flags[name].purpose == purpose
+
+
+def test_a_flag_is_filed_by_where_the_repository_names_it(tmp_path):
+    files = {
+        fc.SETTINGS_SOURCE: '_SWITCHES = {"scores": _Switch(False, "x", "UNITARES_SWITCH", "1", "0")}\n',
+        fc.REGISTRY_SOURCE: (
+            "## Theme 5\nUNITARES_OTHER_THEME\n## Theme 6 - gated\n`UNITARES_TRIAL_X=1` UNITARES_SWITCH\n"
+            "### Ledger\n`UNITARES_LEDGER_X`\n## Theme 7\nUNITARES_LATER_THEME\n"
+        ),
+        ".env.example": "# UNITARES_PORT_X=1\nUNITARES_TRIAL_X=\n",
+        "docker-compose.cloud.yml": "a: ${UNITARES_CLOUD_X:-}\n",
+        "docs/manual/02-install.md": "Set `UNITARES_MANUAL_X`.\n",
+        "docs/DEPLOYMENT_SECURITY.md": "Set `UNITARES_SECURE_X`.\n",
+    }
+    for rel, text in files.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    expected = {
+        "UNITARES_SWITCH": "settings",
+        "UNITARES_TRIAL_X": "gated",
+        "UNITARES_LEDGER_X": "gated",
+        "UNITARES_PORT_X": "deployment",
+        "UNITARES_CLOUD_X": "deployment",
+        "UNITARES_MANUAL_X": "deployment",
+        "UNITARES_SECURE_X": "deployment",
+        "UNITARES_OTHER_THEME": "internal",
+        "UNITARES_LATER_THEME": "internal",
+        # A longer name does not file the shorter one it contains.
+        "UNITARES_PORT": "internal",
+    }
+    assert fc.audiences(expected, tmp_path) == expected
+
+
+def test_a_renamed_source_fails_instead_of_emptying_a_section():
+    with pytest.raises(ValueError, match="_SWITCHES"):
+        fc._settings_flags("OTHER = {}\n")
+    with pytest.raises(ValueError, match="Theme 6"):
+        fc._gated_flags("## Theme 5\n")
+
+
+def test_the_settings_section_is_the_settings_file():
+    from src.local_install import _SWITCHES
+
+    filed = fc.audiences(fc.collect())
+    assert {name for name, key in filed.items() if key == "settings"} == {
+        switch.variable for switch in _SWITCHES.values()
+    }
+
+
+def test_every_flag_is_listed_once():
+    flags = fc.collect()
+    rendered = fc.render(flags)
+    listed = [line.split("`")[1] for line in rendered.splitlines() if line.startswith("| `")]
+    assert sorted(listed) == sorted(flags)
+
+
+@pytest.mark.parametrize(
+    "rel", [fc.SETTINGS_SOURCE, fc.REGISTRY_SOURCE, ".env.example", "docker-compose.cloud.yml",
+            "docs/manual/02-install.md", "docs/DEPLOYMENT_SECURITY.md"],
+)
+def test_preflight_rechecks_the_catalog_when_a_source_changes(rel):
+    import preflight
+
+    assert preflight.touches_flag_catalog(rel)
