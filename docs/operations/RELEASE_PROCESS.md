@@ -31,7 +31,8 @@ Release dispatch, the pin pull request and the `sdk-v*` tag (operator decision,
 release: Promote Release moves `latest` once its own checks pass. Until
 2026-12-22 the operator approved a `release-promotion` environment at that point,
 after the same checks had passed; that approval was removed as adding nothing
-they had not checked (operator decision, 2026-12-22). The agents' GitHub App
+they had not checked (operator, 2026-12-22, KG
+`2026-12-22T08:41:36.525445+00:00`). The agents' GitHub App
 holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
 `2026-10-18T10:37:46.085398+00:00`).
 

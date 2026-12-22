@@ -301,7 +301,13 @@ def test_manual_publication_keeps_the_workflow_ref_bound_to_the_tag():
 
 
 def test_mutation_jobs_revalidate_before_writing():
-    assert JOBS["promote"]["permissions"]["actions"] == "read"
+    # actions: read served only the removed environment reviewer lookup.
+    assert JOBS["promote"]["permissions"] == {
+        "contents": "read",
+        "attestations": "read",
+        "packages": "write",
+    }
+    assert "actions" not in JOBS["verify"]["permissions"]
     promote_names = [step.get("name") for step in JOBS["promote"]["steps"]]
     assert promote_names.index("Revalidate release evidence before moving latest") < (
         promote_names.index("Log in to GHCR")

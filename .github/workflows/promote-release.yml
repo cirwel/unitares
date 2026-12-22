@@ -8,8 +8,8 @@ name: Promote Release
 # branch's PR and queues it (GITHUB_TOKEN cannot open pull requests in this
 # repository by setting). No person approves the promotion: until 2026-12-22 a
 # required reviewer on a `release-promotion` environment did, after these same
-# checks had passed, and saw nothing they had not (operator decision,
-# 2026-12-22).
+# checks had passed, and saw nothing they had not (operator, 2026-12-22,
+# KG 2026-12-22T08:41:36.525445+00:00).
 #
 # The lease-plane and database images are verified but never tagged `latest`.
 # The tagged docker-compose.yml already names them by the release tag
@@ -50,7 +50,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      actions: read
       attestations: read
       packages: read
     outputs:
@@ -370,7 +369,6 @@ jobs:
     needs: [verify, native-bootstrap]
     runs-on: ubuntu-latest
     permissions:
-      actions: read
       contents: read
       attestations: read
       packages: write
