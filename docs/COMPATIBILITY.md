@@ -41,6 +41,10 @@ would remove them.
 - v5.1.1 keeps interface contract 3.3.0, adds no server database migrations
   and keeps Python support. Check-in responses in filtered modes and the
   `compact` envelope gain `held_axes` while an E/I/S/V axis is held (#3598).
+  An outcome an unvouched caller reports through `record_result` or
+  `outcome_event` now caps at `self_report_with_refs` (0.35), below the
+  calibration gate, so it is still graded but no longer trains calibration;
+  vouched ingestion keeps its ceiling (#3596).
   For operators: the health watchdog's database check now writes
   `FAIL governance db pool` for a saturated pool or a status other than
   `connected` (that was a `WARN`), so a sustained saturation now raises the
