@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<!-- Shared page shell for every page of the public site. Built by
+     scripts/dev/build_public_site.py, which fills the double-underscore tokens.
+     One shell means the nav, theme and type cannot differ between pages. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#F5F1E8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#15110D" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<title>__TITLE__</title>
+<meta name="description" content="__DESCRIPTION__">
+<meta property="og:type" content="website">
+<meta property="og:title" content="__TITLE__">
+<meta property="og:description" content="__DESCRIPTION__">
+<meta property="og:image" content="__SITE_URL__social-preview.png">
+<meta name="twitter:card" content="summary_large_image">
+<script>
+  try{var i=localStorage.getItem('cirwel-impression');if(i==='dark'||i==='light'){document.documentElement.setAttribute('data-theme',i);var m=document.querySelectorAll('meta[name="theme-color"]');if(m.length>=2){m[0].setAttribute('content',i==='dark'?'#15110D':'#F5F1E8');m[1].setAttribute('content',i==='light'?'#F5F1E8':'#15110D');}}}catch(e){}
+  document.documentElement.classList.add('js');
+</script>
+<style>
+  /* The CIRWEL house register, as cirwel.org sets it: cream and oxblood by
+     day, bistre and verdigris by night, hairlines instead of cards. Tokens are
+     copied from cirwel-site's tailwind.config.mjs; system serifs stand in for
+     Bodoni Moda and EB Garamond because this site ships no webfonts.
+     Didot is for headings only: its hairlines vanish at text sizes. */
+  :root{--bg:245 241 232;--line:201 192 174;--ink:26 22 18;--dim:92 84 74;--acc:122 31 31;
+    --display:Didot,"Bodoni MT",Georgia,serif;--text:Georgia,"Times New Roman",serif;--mono:ui-monospace,"JetBrains Mono",Menlo,Consolas,monospace;
+    color-scheme:light}
+  @media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--bg:21 17 13;--line:85 74 60;--ink:219 210 191;--dim:168 159 144;--acc:127 175 162;color-scheme:dark}}
+  :root[data-theme="dark"]{--bg:21 17 13;--line:85 74 60;--ink:219 210 191;--dim:168 159 144;--acc:127 175 162;color-scheme:dark}
+  *{box-sizing:border-box}
+  html{-webkit-text-size-adjust:100%}
+  body{margin:0;background:rgb(var(--bg));color:rgb(var(--ink));font:17px/1.6 var(--text);font-variant-numeric:lining-nums}
+  .wrap{max-width:1120px;margin:0 auto;padding-left:24px;padding-right:24px}
+
+  .site{border-bottom:1px solid rgb(var(--line))}
+  .site .wrap{display:flex;align-items:center;gap:8px 28px;flex-wrap:wrap;padding-top:16px;padding-bottom:16px}
+  .site .brand{font:700 20px/1.2 var(--display);letter-spacing:.06em;text-decoration:none}
+  .site nav{display:flex;flex:1;flex-wrap:wrap;gap:6px 22px}
+  .site nav a,.subnav a{color:rgb(var(--dim));text-decoration:none;font-size:16px;line-height:1.5}
+  .site nav a:hover,.subnav a:hover{color:rgb(var(--acc))}
+  .site nav a.active{color:rgb(var(--ink));box-shadow:0 2px 0 rgb(var(--acc))}
+  .site nav .out{margin-left:auto}
+  .impression{display:none;align-items:center;gap:.45em;cursor:pointer;background:none;border:0;padding:4px 0;color:rgb(var(--dim));font:400 15px/1.4 var(--text)}
+  .js .impression{display:inline-flex}
+  .impression:hover{color:rgb(var(--acc))}
+  .impression [data-impression-state]{min-width:2.6em;text-align:left}
+  .subnav{display:flex;flex-wrap:wrap;gap:6px 22px;margin:0 0 36px;padding:0 0 12px;border-bottom:1px solid rgb(var(--line))}
+  .subnav a[aria-current]{color:rgb(var(--ink));box-shadow:0 2px 0 rgb(var(--acc))}
+
+  main{padding-top:44px;padding-bottom:80px}
+  h1,h2,h3{font-family:var(--display);font-weight:600;line-height:1.18;text-wrap:balance;scroll-margin-top:20px;overflow-wrap:break-word}
+  h1{font-size:42px;margin:0 0 18px;max-width:20em}
+  h2{font-size:27px;margin:56px 0 14px}
+  h3{font-size:21px;margin:36px 0 10px}
+  p,ul,ol,blockquote{max-width:43rem}
+  p{margin:0 0 1em} li{margin-bottom:.35em}
+  .lead{font-size:20px;line-height:1.5;color:rgb(var(--dim))}
+  a{color:inherit;text-decoration:underline;text-decoration-color:rgb(var(--acc) / .55);text-decoration-thickness:1px;text-underline-offset:.2em}
+  a:hover{color:rgb(var(--acc));text-decoration-color:currentColor}
+  :focus-visible{outline:2px solid rgb(var(--acc));outline-offset:3px}
+  code{font-family:var(--mono);font-size:.84em;overflow-wrap:anywhere}
+  pre{max-width:43rem;border:1px solid rgb(var(--line));padding:12px 14px;overflow:auto;font-size:15px;line-height:1.6;margin:0 0 1em}
+  pre code{overflow-wrap:normal}
+  .tablewrap{overflow-x:auto;margin:16px 0 22px}
+  table{border-collapse:collapse;width:100%;font-size:15.5px;line-height:1.5}
+  th,td{border-bottom:1px solid rgb(var(--line));padding:10px 18px 10px 0;text-align:left;vertical-align:top}
+  th{color:rgb(var(--dim));font-weight:400;font-style:italic}
+  /* `anywhere` would let a narrow column split a term mid-word. */
+  td code{overflow-wrap:break-word} td:first-child{min-width:9.5em}
+  blockquote{border-left:2px solid rgb(var(--acc));margin:16px 0;padding:2px 18px;font-style:italic} blockquote p{margin:0}
+  hr{border:0;border-top:1px solid rgb(var(--line));margin:36px 0}
+  .meta{margin:0 0 28px;color:rgb(var(--dim));font-size:15.5px;line-height:1.55;max-width:43rem}
+  .meta div{margin-bottom:.35em} .meta strong{font-weight:400;color:rgb(var(--ink));font-style:italic}
+
+  .with-toc{display:grid;grid-template-columns:220px minmax(0,1fr);gap:56px;align-items:start}
+  .toc{position:sticky;top:24px;max-height:calc(100vh - 48px);overflow-y:auto;font-size:15px;line-height:1.4}
+  .toc summary{cursor:pointer;color:rgb(var(--dim));font-style:italic;margin-bottom:10px}
+  .toc ul{list-style:none;margin:0;padding:0} .toc ul ul{padding-left:14px;margin:6px 0 10px}
+  .toc li{margin:0 0 7px} .toc ul ul li{margin-bottom:4px}
+  .toc a{text-decoration:none;color:rgb(var(--dim))} .toc a:hover{color:rgb(var(--acc))}
+
+  .actions{display:flex;flex-wrap:wrap;gap:12px;margin:26px 0 0;max-width:none}
+  .actions a{padding:10px 18px;border:1px solid rgb(var(--acc));color:rgb(var(--acc));text-decoration:none;line-height:1.4}
+  .actions a:first-child{background:rgb(var(--acc));color:rgb(var(--bg))}
+  .actions a:hover{text-decoration:underline}
+  .shot{margin:48px 0 0;max-width:960px} .shot img{display:block;width:100%;height:auto;border:1px solid rgb(var(--line))}
+  .shot figcaption{margin-top:10px;color:rgb(var(--dim));font-size:15px}
+  .shot .on-dark{display:none}
+  :root[data-theme="dark"] .shot .on-dark{display:block} :root[data-theme="dark"] .shot .on-light{display:none}
+  @media (prefers-color-scheme: dark){:root:not([data-theme="light"]) .shot .on-dark{display:block} :root:not([data-theme="light"]) .shot .on-light{display:none}}
+  .columns{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 44px}
+  .columns h3{margin-top:12px} .columns ul{list-style:none;padding:0;margin:0}
+
+  .site-foot{border-top:1px solid rgb(var(--line));color:rgb(var(--dim));font-size:15px}
+  .site-foot .wrap{display:flex;flex-wrap:wrap;gap:8px 28px;justify-content:space-between;padding-top:20px;padding-bottom:44px}
+
+  @media (max-width:900px){
+    .with-toc{display:block}
+    .toc{position:static;max-height:none;margin-bottom:32px;border-bottom:1px solid rgb(var(--line));padding-bottom:10px}
+  }
+  @media (max-width:640px){
+    .wrap{padding-left:18px;padding-right:18px}
+    main{padding-top:30px} h1{font-size:32px} h2{font-size:24px;margin-top:44px}
+    .site nav{order:3;flex-basis:100%;gap:4px 14px} .site nav a{font-size:15.5px} .site nav .out{margin-left:0}
+    .impression{margin-left:auto}
+    .columns{grid-template-columns:1fr}
+    .tablewrap table{min-width:540px}
+  }
+  @media print{:root,:root:not([data-theme="light"]),:root[data-theme="dark"]{--bg:255 255 255;--line:170 170 170;--ink:26 22 18;--dim:92 84 74;--acc:122 31 31;color-scheme:light} .impression,.toc,.subnav,.site nav{display:none!important} .with-toc{display:block}}
+</style>
+</head>
+<body>
+<header class="site">
+  <div class="wrap">
+    <a class="brand" href="index.html">UNITARES</a>
+    <nav aria-label="Site">
+      <a href="index.html"__NAV_HOME__>Overview</a>
+      <a href="demo.html"__NAV_DEMO__>Demo</a>
+      <a href="glossary.html"__NAV_GLOSSARY__>Glossary</a>
+      <a class="out" href="https://cirwel.org">cirwel.org</a>
+      <a href="__REPO_URL__">GitHub</a>
+    </nav>
+    <button id="impression" type="button" class="impression" aria-label="Theme: automatic">
+    <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+      <circle cx="8" cy="8" r="6.6" fill="none" stroke="currentColor" stroke-width="1"/>
+      <path d="M 8 1.4 A 6.6 6.6 0 0 1 8 14.6 Z" fill="currentColor"/>
+      <g stroke="currentColor" stroke-width="0.6" opacity="0.85">
+        <line x1="3.2" y1="5.4" x2="6.4" y2="5.4"/>
+        <line x1="2.2" y1="8" x2="6.4" y2="8"/>
+        <line x1="3.2" y1="10.6" x2="6.4" y2="10.6"/>
+      </g>
+    </svg>
+    <span data-impression-state>Auto</span>
+  </button>
+  </div>
+</header>
+<main class="wrap">
+__BODY__
+</main>
+<footer class="site-foot">
+  <div class="wrap">
+    <span>UNITARES is open source under Apache-2.0.</span>
+    <span>Generated from <a href="__SOURCE_URL__">__SOURCE_PATH__</a></span>
+  </div>
+</footer>
+<script>
+(function(){
+  var btn=document.getElementById('impression');
+  if(!btn)return;
+  var text=btn.querySelector('[data-impression-state]');
+  var order=['auto','light','dark'];
+  var attr={auto:null,light:'light',dark:'dark'};
+  var says={auto:'Theme follows your system. Switch to light.',light:'Theme: light. Switch to dark.',dark:'Theme: dark. Switch to automatic.'};
+  var state='auto';
+  try{var s=localStorage.getItem('cirwel-impression');if(s==='light'||s==='dark')state=s;}catch(e){}
+  function apply(){
+    var v=attr[state];
+    if(v)document.documentElement.setAttribute('data-theme',v);
+    else document.documentElement.removeAttribute('data-theme');
+    var m=document.querySelectorAll('meta[name="theme-color"]');
+    if(m.length>=2){m[0].setAttribute('content',v==='dark'?'#15110D':'#F5F1E8');m[1].setAttribute('content',v==='light'?'#F5F1E8':'#15110D');}
+    if(text)text.textContent=state.charAt(0).toUpperCase()+state.slice(1);
+    btn.setAttribute('aria-label',says[state]);
+    btn.setAttribute('title',says[state]);
+    try{if(v)localStorage.setItem('cirwel-impression',v);else localStorage.removeItem('cirwel-impression');}catch(e){}
+  }
+  apply();
+  btn.addEventListener('click',function(){state=order[(order.indexOf(state)+1)%order.length];apply();});
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,1 @@
+- **Release tags:** `prepare_release.py --after-merge` now prints the tag command with the agents' App as tagger (`unitares-agents[bot]`) and as an annotated tag, since no signing key is configured. `v5.1.0` and `sdk-v0.7.1` were tagged without it and name the operator's Git identity; the v5.1.0 release page says so, and the tags are not re-cut.

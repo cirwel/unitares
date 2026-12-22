@@ -146,7 +146,8 @@ def test_tier_one_install_is_release_pinned_and_single_command() -> None:
     )
 
     assert pin in manual
-    install = readme.split("## Install\n", 1)[1].split("\n## ", 1)[0]
+    # The one command comes first; the Docker server install is the subsection after it.
+    install = readme.split("## Install\n", 1)[1].split("\n## ", 1)[0].split("### With Docker\n", 1)[1]
     assert install.count("```bash") == 1
     # One command over several lines: `&&` ends each line, so a failed step still
     # stops the rest and Compose never runs in the wrong directory.
@@ -164,6 +165,7 @@ def test_tier_one_install_is_release_pinned_and_single_command() -> None:
 
 def test_operator_manual_keeps_coordination_validation_detail() -> None:
     manual = _read("docs/manual/02-install.md")
+    operating = _read("docs/manual/06-operating.md")
     compose = _read("docker-compose.yml")
 
     assert "make coordination-demo" in manual
@@ -224,7 +226,7 @@ def test_operator_manual_keeps_coordination_validation_detail() -> None:
     assert "UNITARES_LEASE_TRUST_INSECURE_HTTP_URLS:" in compose
     assert "UNITARES_LEASE_TRUST_ALLOW_INSECURE_HTTP:" not in compose
     assert "UNITARES_LEASE_ATTESTATION_SIGNING_KEY:" in compose
-    assert "refusing replay" in manual
+    assert "refusing replay" in operating
     assert "UNITARES_CONTINUITY_TOKEN_SECRET:" in compose
     assert "UNITARES_MCP_BEARER_TOKENS:" in compose
     assert (
@@ -263,7 +265,7 @@ def test_operator_manual_keeps_coordination_validation_detail() -> None:
     assert 'bash -s -- --verify-runtime <<<"$unitares_runtime_setup"' in cloud_runbook
     assert "./scripts/dev/review.sh review" not in cloud_runbook
     assert "machine with the reviewer CLI can run `./scripts/dev/review.sh --reviewer PROVIDER`." in cloud_runbook
-    assert "rejecting A's" in manual
+    assert "rejecting A's" in operating
     assert "condition: service_healthy" in compose
 
     makefile = _read("Makefile")

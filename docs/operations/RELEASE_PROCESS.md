@@ -27,9 +27,12 @@ citation triage and skill-attestation pruning into a multi-hour audit.
 The releasing agent performs every step in this section and in *SDK release*:
 the version choice, changelog, review, merge, tag, release page, Promote
 Release dispatch, the pin pull request and the `sdk-v*` tag (operator decision,
-2026-10-17, KG `2026-10-18T05:54:48.538440+00:00`). The operator's one act per
-release is approving the `release-promotion` environment, which GitHub enforces
-with a required reviewer who must be a user or team. The agents' GitHub App
+2026-10-17, KG `2026-10-18T05:54:48.538440+00:00`). The operator has no act per
+release: Promote Release moves `latest` once its own checks pass. Until
+2026-12-22 the operator approved a `release-promotion` environment at that point,
+after the same checks had passed; that approval was removed as adding nothing
+they had not checked (operator, 2026-12-22, KG
+`2026-12-22T08:41:36.525445+00:00`). The agents' GitHub App
 holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
 `2026-10-18T10:37:46.085398+00:00`).
 
@@ -83,12 +86,13 @@ holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
    to print the exact post-merge commands with the SHA and version filled in.
    It also rebuilds `release-notes-X.Y.Z.md` from the merged commit's changelog,
    so entries folded in while the release PR was under review are in the notes.
-   Create and push the annotated tag on the merged release commit when signing is
-   available:
-   `git tag -s vX.Y.Z <merged-sha> -m "UNITARES vX.Y.Z" && unitares-github -- git push origin vX.Y.Z`.
-   Do not replace an existing public tag merely to add a signature. A tag an agent
-   creates names that agent as its tagger, not the Git identity configured on the
-   host.
+   Create and push the annotated tag on the merged release commit, as the agents'
+   App: `GIT_COMMITTER_NAME='unitares-agents[bot]' GIT_COMMITTER_EMAIL='342195540+unitares-agents[bot]@users.noreply.github.com' git tag -a vX.Y.Z <merged-sha> -m "UNITARES vX.Y.Z" && unitares-github -- git push origin vX.Y.Z`
+   (`prepare_release.py --after-merge` prints it with the SHA filled in).
+   Without those two settings the tag names the Git identity configured on the
+   host, which is how `v5.1.0` and `sdk-v0.7.1` came to name the operator; their
+   release page says so. Do not replace an existing public tag to change its
+   tagger or to add a signature.
 6. **[Releasing agent] Publish the GitHub release page (triggers `Publish Container` and Zenodo).**
    Run `unitares-github -- gh release create vX.Y.Z --title "vX.Y.Z" --notes-file "$(git rev-parse --git-dir)/release-prep/release-notes-X.Y.Z.md"`.
    If `unitares-github` refuses `gh release` as an unsupported command, stop
@@ -117,10 +121,9 @@ holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
    ```bash
    unitares-github -- gh workflow run promote-release.yml -f tag=vX.Y.Z
    ```
-8. **[Operator] Approve the `release-promotion` environment.**
-   In the GitHub Actions run for `Promote Release`, after `verify` and
-   `native-bootstrap` pass, approve the `release-promotion` environment. The
-   `promote` job re-verifies freshness and points `ghcr.io/cirwel/unitares:latest`
+8. **[Releasing agent] Let `Promote Release` finish.**
+   Once `verify` and `native-bootstrap` pass, the `promote` job re-verifies
+   freshness and points `ghcr.io/cirwel/unitares:latest`
    at the verified multi-arch index digest without rebuilding, and the `pin` job
    pushes branch `publish/vX.Y.Z` updating `PUBLISHED_VERSION`, install pins, and
    `docs/COMPATIBILITY.md` rows (`compat_published_row.py` and
@@ -186,13 +189,12 @@ holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
 
 Publication creates the versioned artifact. Promotion moves `latest` to an
 already verified artifact without rebuilding it. The Promote Release workflow
-performs the steps below behind the `release-promotion` environment; they are
+performs the steps below once its checks pass; they are
 written out so the operation can be audited, or run by hand if the workflow is
 unavailable (for example, on a repository's very first release before `latest`
 exists).
 
-One-time setup: create the `release-promotion` environment with at least one
-required reviewer (user or team). Docker documents this single-index operation
+Docker documents this single-index operation
 as a [carbon copy](https://docs.docker.com/reference/cli/docker/buildx/imagetools/create/).
 
 Record the release tag, source commit, multi-architecture **index digest**, both
@@ -237,7 +239,7 @@ The SDK has its own version series in `agents/sdk/pyproject.toml`.
 2. **[Releasing agent] Tag and push `sdk-vX.Y.Z` at the merged `master` commit (triggers `publish-sdk.yml`).**
    Confirm the `pypi` GitHub environment and PyPI trusted publisher are
    registered for `cirwel/unitares` / `publish-sdk.yml`. Create and push
-   `sdk-vX.Y.Z` at the merged commit (`git tag -s sdk-vX.Y.Z <merged-sha> -m "unitares-sdk vX.Y.Z" && unitares-github -- git push origin sdk-vX.Y.Z`);
+   `sdk-vX.Y.Z` at the merged commit, with the same two tagger settings as the server tag (`git tag -a sdk-vX.Y.Z <merged-sha> -m "unitares-sdk vX.Y.Z" && unitares-github -- git push origin sdk-vX.Y.Z`);
    pushing the `sdk-v*` tag triggers `publish-sdk.yml`, which refuses a tag whose
    version differs from `agents/sdk/pyproject.toml`.
 3. **[Operator / Releasing agent] Approve the `pypi` environment if gated, then verify PyPI.**

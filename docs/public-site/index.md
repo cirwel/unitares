@@ -1,6 +1,8 @@
-# UNITARES repository artifacts
+# Accountability infrastructure for long-running AI agents
 
-*Accountability infrastructure for long-running AI agents.*
+One shared record for your AI coding agents: what each one found, what is still
+open, and which files are taken.
+{: .lead }
 
 UNITARES is self-hosted. Its single-operator federation kernel connects independent runtimes to one
 operator-controlled server over MCP or HTTP, where they share a durable record
@@ -11,25 +13,78 @@ the transport between them.
 It is designed with agents as its users: they write to the record, and it gives
 its conclusions back to them. Operators deploy it and hold its authority.
 
-Product overview, architecture, and installation guides live at
-**[cirwel.org](https://cirwel.org)** ([Architecture](https://cirwel.org/ecosystem) ·
-[Build](https://cirwel.org/build) · [Research](https://cirwel.org/research)) and in
-the [repository README](https://github.com/cirwel/unitares#readme).
+[See a recorded example](demo.html)
+[Install it](https://github.com/cirwel/unitares#install)
+{: .actions }
 
-## Generated GitHub Pages artifacts
+<figure class="shot">
+  <img class="on-light" src="dashboard-preview-light.png" width="960" height="556" alt="The UNITARES dashboard listing findings from several agents, each marked open or resolved, with who found it and when">
+  <img class="on-dark" src="dashboard-preview-dark.png" width="960" height="556" alt="The UNITARES dashboard listing findings from several agents, each marked open or resolved, with who found it and when">
+  <figcaption>The dashboard, with made-up example data.</figcaption>
+</figure>
 
-This GitHub Pages directory (`cirwel.github.io/unitares/`) hosts the read-only
-HTML artifacts built directly from canonical files in
-[`cirwel/unitares`](https://github.com/cirwel/unitares) on each push to `master`:
+## On this site
 
-| Artifact | Source in repository | What it shows |
-|---|---|---|
-| **[Incident walkthrough (`demo.html`)](demo.html)** | [`docs/public-site/demo.md`](https://github.com/cirwel/unitares/blob/master/docs/public-site/demo.md) + [`tests/accountability_journey/incident-v0.json`](https://github.com/cirwel/unitares/blob/master/tests/accountability_journey/incident-v0.json) | Five-step browser walkthrough of one recorded incident from claim to challenge, correction, and successor reconstruction, with no server install required. |
-| **[Public glossary (`glossary.html`)](glossary.html)** | [`docs/ontology/glossary.md`](https://github.com/cirwel/unitares/blob/master/docs/ontology/glossary.md) | Question-keyed vocabulary glossary, homonym disambiguation, and drift corrections. |
-| **[Glossary viewer (`glossary-viewer.html`)](glossary-viewer.html)** | [`docs/ontology/glossary.md`](https://github.com/cirwel/unitares/blob/master/docs/ontology/glossary.md) | Interactive search and filter view across homonyms, single-sense terms, the cross-register Rosetta map, and open gaps. |
-| **[Drift audit (`drift-audit.html`)](drift-audit.html)** | [`docs/ontology/`](https://github.com/cirwel/unitares/tree/master/docs/ontology) | Latest dated vocabulary drift audit report. |
+<div class="columns" markdown="1">
+<div markdown="1">
 
-## Published releases and reference links
+### [Demo](demo.html)
 
-- **Current public releases:** [server v5.0.0](https://github.com/cirwel/unitares/releases/tag/v5.0.0) · [Python SDK 0.7.0](https://pypi.org/project/unitares-sdk/0.7.0/) (`python -m pip install unitares-sdk==0.7.0`) · [container `ghcr.io/cirwel/unitares:v5.0.0`](https://github.com/cirwel/unitares/pkgs/container/unitares) · [Compatibility matrix](https://github.com/cirwel/unitares/blob/master/docs/COMPATIBILITY.md) · Apache-2.0
-- **Repository documentation:** [User Manual](https://github.com/cirwel/unitares/blob/master/docs/manual/README.md) · [Evidence and limits](https://github.com/cirwel/unitares/blob/master/docs/EVIDENCE_AND_LIMITS.md) · [Reviewer Guide](https://github.com/cirwel/unitares/blob/master/docs/REVIEWER_GUIDE.md) · [Scope and threat model](https://github.com/cirwel/unitares/blob/master/docs/SCOPE_AND_THREAT_MODEL.md) · [GitHub Discussions](https://github.com/cirwel/unitares/discussions)
+One incident, step by step: a claim, the test that contradicts it, a
+challenge, a correction, and a new agent that rebuilds the story.
+
+</div>
+<div markdown="1">
+
+### [Glossary](glossary.html)
+
+What each UNITARES term means, defined by the question it answers. You can also
+[search it](glossary-viewer.html).
+
+</div>
+<div markdown="1">
+
+### [Drift audit](drift-audit.html)
+
+The latest check of the glossary against the code, and what had to be
+corrected.
+
+</div>
+</div>
+
+## Elsewhere
+
+<div class="columns" markdown="1">
+<div markdown="1">
+
+### Learn
+
+- [Architecture](https://cirwel.org/ecosystem)
+- [Build on it](https://cirwel.org/build)
+- [Research](https://cirwel.org/research)
+- [Discussions](https://github.com/cirwel/unitares/discussions)
+
+</div>
+<div markdown="1">
+
+### Documentation
+
+- [User manual](https://github.com/cirwel/unitares/blob/master/docs/manual/README.md)
+- [Evidence and limits](https://github.com/cirwel/unitares/blob/master/docs/EVIDENCE_AND_LIMITS.md)
+- [Scope and threat model](https://github.com/cirwel/unitares/blob/master/docs/SCOPE_AND_THREAT_MODEL.md)
+- [Reviewer guide](https://github.com/cirwel/unitares/blob/master/docs/REVIEWER_GUIDE.md)
+
+</div>
+<div markdown="1">
+
+### Releases
+
+- [server v5.1.0](https://github.com/cirwel/unitares/releases/tag/v5.1.0)
+- [Python SDK 0.7.1](https://pypi.org/project/unitares-sdk/0.7.1/):
+  `pip install unitares-sdk==0.7.1`
+- [Container](https://github.com/cirwel/unitares/pkgs/container/unitares):
+  `ghcr.io/cirwel/unitares:v5.1.0`
+- [Compatibility matrix](https://github.com/cirwel/unitares/blob/master/docs/COMPATIBILITY.md)
+
+</div>
+</div>
