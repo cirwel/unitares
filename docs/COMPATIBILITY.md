@@ -8,7 +8,7 @@ artifact in another.
 
 | Artifact | Current version | Role and compatibility |
 |---|---:|---|
-| UNITARES server | `v5.1.0` | Source version string. Master may carry further unreleased changes, collected as fragments in `docs/changelog.d/` until the next release. Source delivery alone does not establish artifact availability. |
+| UNITARES server | `v5.1.1` | Source version string. Master may carry further unreleased changes, collected as fragments in `docs/changelog.d/` until the next release. Source delivery alone does not establish artifact availability. |
 | Published server/container | `v5.1.0` | Verified release. The tag, its published release page, the server and lease-plane images for linux/amd64 and linux/arm64, their SPDX SBOMs, and provenance bound to the tag's source commit were verified before GHCR `latest` moved to this release in [Promote Release run 50993093279](https://github.com/cirwel/unitares/actions/runs/50993093279). What changed and how to upgrade: [release notes](https://github.com/cirwel/unitares/releases/tag/v5.1.0). |
 | `unitares-governance` plugin | `v0.4.73` | Carries the skills bundle for server `v5.1.0`, whose changelog entry names it as the bundle carrier (`plugin-bundle-recut: v0.4.73`). The plugin's [release notes](https://github.com/cirwel/unitares-governance-plugin/releases/tag/v0.4.73) record the mirrored commit and the file-by-file comparison. This is bundle parity, not a new end-to-end host test. The previously recorded host baseline is Claude Code 2.1.220+ and Codex CLI 0.146.0+. |
 | `unitares-sdk` | `0.7.1` | Published Python client for resident and custom integrations. `sdk-v0.7.1` is the newest SDK tag in server `v5.1.0`, and PyPI serves it. Install it with `pip install unitares-sdk==0.7.1`; use a server Git tag only when deliberately testing an unreleased SDK build. What changed: [changelog](CHANGELOG.md). |
@@ -38,6 +38,15 @@ would remove them.
 
 ## Compatibility policy
 
+- v5.1.1 keeps interface contract 3.3.0, adds no server database migrations
+  and keeps Python support. Check-in responses in filtered modes and the
+  `compact` envelope gain `held_axes` while an E/I/S/V axis is held (#3598).
+  For operators: the health watchdog's database check now writes
+  `FAIL governance db pool` for a saturated pool or a status other than
+  `connected` (that was a `WARN`), so a sustained saturation now raises the
+  job (#3591). Releases no longer wait for a person: Promote Release moves
+  `latest` once its checks pass (#3600), and the Homebrew tap PR is opened from
+  `master`'s workflow (#3605), whose environment must admit only `master`.
 - v5.1.0 moves the negotiated interface contract from 3.1.0 to 3.3.0. Both
   steps add fields: `record_result` reports `calibration_admission` (3.2.0),
   and a server with no check-in assessor returns a receipt with
