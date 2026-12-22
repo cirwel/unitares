@@ -113,6 +113,30 @@ def ceiling_for_verification_source(verification_source: str | None) -> str:
     """
     return _PROVENANCE_CEILINGS.get(verification_source or "", TOOL_OBSERVED)
 
+
+def audit_ceiling_for_stored_row(
+    verification_source: str | None, detail: Mapping[str, Any] | None
+) -> str:
+    """Ceiling for RE-GRADING a stored row on an audit surface.
+
+    The provenance ceiling alone is not what the write path applied: since
+    2026-12 the recorder caps an unvouched caller at SELF_ATTESTED_CEILING, below
+    the provenance ceiling for ``agent_reported_tool_result``. Re-grading such a
+    row with the provenance ceiling lifted it back to tool_observed / 0.65 in
+    the audit while the stored verdict said self_report_with_refs / 0.35.
+
+    So the audit takes the weaker of the provenance ceiling and the grade the
+    write path stored. It never raises: a stored grade above the provenance
+    ceiling, an unknown value or no stored grade (pre-grader rows) leaves the
+    provenance ceiling as it was. A caller that forged a low stored grade only
+    lowers its own row, and vouched rows keep the grade they were awarded.
+    """
+    ceiling = ceiling_for_verification_source(verification_source)
+    stored = detail.get("corroboration_grade") if isinstance(detail, Mapping) else None
+    if stored in _GRADE_RANK and _GRADE_RANK[stored] < _GRADE_RANK[ceiling]:
+        return stored
+    return ceiling
+
 _CLAIM_FIELD_FAMILIES = {
     "pr": {
         "pr",

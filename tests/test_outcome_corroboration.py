@@ -759,3 +759,23 @@ def test_verified_fields_follow_whole_word_markers(source, verified):
 ])
 def test_mentions_directly(source, markers, expected):
     assert _mentions(source, markers) is expected
+
+
+# --- audit re-grading of stored rows ------------------------------------------
+
+def test_audit_ceiling_takes_the_weaker_of_provenance_and_stored_grade():
+    from src.outcome_corroboration import audit_ceiling_for_stored_row
+
+    # The write path capped a public row below the provenance ceiling.
+    assert audit_ceiling_for_stored_row(
+        "agent_reported_tool_result", {"corroboration_grade": "self_report_with_refs"}
+    ) == "self_report_with_refs"
+    # A stored grade never raises the ceiling.
+    assert audit_ceiling_for_stored_row(
+        "agent_reported_tool_result", {"corroboration_grade": "externally_verified"}
+    ) == "tool_observed"
+    # Unknown or missing stored grades leave the provenance ceiling.
+    assert audit_ceiling_for_stored_row(
+        "server_observation", {"corroboration_grade": "bogus"}
+    ) == "substrate_observed"
+    assert audit_ceiling_for_stored_row("external_signal", None) == "externally_verified"

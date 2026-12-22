@@ -492,7 +492,7 @@ async def _handle_outcome_evidence(arguments: Dict[str, Any]) -> Sequence[TextCo
     from src.db import get_db
     from src.outcome_corroboration import (
         assess_outcome_corroboration,
-        ceiling_for_verification_source,
+        audit_ceiling_for_stored_row,
     )
 
     diagnostic = str(
@@ -599,7 +599,7 @@ async def _handle_outcome_evidence(arguments: Dict[str, Any]) -> Sequence[TextCo
             outcome_type=row["outcome_type"],
             detail=detail,
             verification_source=verification_source,
-            ceiling=ceiling_for_verification_source(verification_source),
+            ceiling=audit_ceiling_for_stored_row(verification_source, detail),
         ).as_metadata()
         return detail, metadata, verification_source
 
