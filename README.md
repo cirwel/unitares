@@ -51,7 +51,7 @@ A different model may catch what yours missed. With `consult`, whichever agent y
 - **Private by default.** Questions go to a model you run yourself unless the agent explicitly allows an outside one.
 - **Uses what you already have.** A local model, or your existing Claude, Codex and Antigravity plans (calls count toward their limits).
 
-**[See a real answer, and how to use it →](docs/guides/CONSULT.md)** With the one-command install, it can also ask the Claude, Codex and Antigravity apps already signed in on your machine. With Docker, it asks a local model.
+**[See a real answer, and how to use it →](docs/guides/CONSULT.md)** With the one-command install, it can also ask the Claude, Codex and Antigravity command-line tools already signed in on your machine. With Docker, it asks a local model.
 
 ## Install
 

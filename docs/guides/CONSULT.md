@@ -68,12 +68,9 @@ What to expect:
 Start Ollama, or another OpenAI-compatible server, and give it a model. Then
 tell UNITARES which model to use:
 
-- **One-command install (`uvx unitares`):** with Ollama on its usual port, an
-  agent can already name a model, `consult(model="<your-model>")`. To set a
-  default, give the command the setting, for example
-  `claude mcp add unitares -e UNITARES_MODEL_ID=<your-model> -- uvx unitares`
-  (add `UNITARES_MODEL_BASE_URL` for another server), then run
-  `uvx unitares stop` so the next agent starts the server with it.
+- **One-command install (`uvx unitares`):** with Ollama on its usual port, the
+  agent names the model when it asks, `consult(model="<your-model>")`. This
+  install has no setting for a default model.
 - **Docker install:** from your checkout, run
 
   ```bash
