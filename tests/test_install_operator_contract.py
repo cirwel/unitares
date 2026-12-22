@@ -147,7 +147,7 @@ def test_tier_one_install_is_release_pinned_and_single_command() -> None:
 
     assert pin in manual
     # The one command comes first; the Docker server install is the subsection after it.
-    install = readme.split("## Install\n", 1)[1].split("\n## ", 1)[0].split("### On a server\n", 1)[1]
+    install = readme.split("## Install\n", 1)[1].split("\n## ", 1)[0].split("### With Docker\n", 1)[1]
     assert install.count("```bash") == 1
     # One command over several lines: `&&` ends each line, so a failed step still
     # stops the rest and Compose never runs in the wrong directory.

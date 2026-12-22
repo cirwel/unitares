@@ -51,7 +51,7 @@ A different model may catch what yours missed. With `consult`, whichever agent y
 - **Private by default.** Questions go to a model you run yourself unless the agent explicitly allows an outside one.
 - **Uses what you already have.** A local model, or your existing Claude, Codex and Antigravity plans (calls count toward their limits).
 
-**[See a real answer, and how to use it →](docs/guides/CONSULT.md)** With the one-command install, it can ask the Claude, Codex and Antigravity apps already signed in on your machine. The Docker install needs one extra service for that.
+**[See a real answer, and how to use it →](docs/guides/CONSULT.md)** With the one-command install, it can also ask the Claude, Codex and Antigravity apps already signed in on your machine. With Docker, it asks a local model.
 
 ## Install
 
@@ -77,9 +77,9 @@ uvx unitares
 
 The first agent starts the server and later ones share it, so what one agent saves, the next can find. Everything stays in one folder on your machine. Typed in a terminal, `uvx unitares` prints the address of the dashboard, `uvx unitares status` shows, while it runs, where your data and settings are, and `uvx unitares stop` stops the server and keeps your data. The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows what agents send and get back.
 
-### On a server
+### With Docker
 
-For a server that other machines connect to, run it in Docker. You need Git, `curl` and Docker Compose.
+To run the server in Docker instead, you need Git, `curl` and Docker Compose.
 
 ```bash
 v=$(curl -fsSL https://raw.githubusercontent.com/cirwel/unitares/master/PUBLISHED_VERSION) &&

@@ -68,6 +68,12 @@ What to expect:
 Start Ollama, or another OpenAI-compatible server, and give it a model. Then
 tell UNITARES which model to use:
 
+- **One-command install (`uvx unitares`):** with Ollama on its usual port, an
+  agent can already name a model, `consult(model="<your-model>")`. To set a
+  default, give the command the setting, for example
+  `claude mcp add unitares -e UNITARES_MODEL_ID=<your-model> -- uvx unitares`
+  (add `UNITARES_MODEL_BASE_URL` for another server), then run
+  `uvx unitares stop` so the next agent starts the server with it.
 - **Docker install:** from your checkout, run
 
   ```bash
@@ -95,7 +101,7 @@ If `claude`, `codex` or `agy` is installed and signed in on the machine,
 `consult` can ask it. `other_models = false` in the server's `settings.toml`
 (`uvx unitares status` shows where it is while the server runs) turns this off.
 
-**With a source or Homebrew install,** the server has to run directly on the
+**With a source install,** the server has to run directly on the
 same machine as the tools, which the Docker image does not contain. It also
 needs one extra service, the agent orchestrator, which starts the tools and
 collects their answers. You need [Elixir](https://elixir-lang.org/install.html).
