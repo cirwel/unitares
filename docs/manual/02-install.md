@@ -14,7 +14,9 @@ codex mcp add unitares -- uvx unitares    # Codex
 
 Any other MCP client: add `uvx unitares` as a local (stdio) server. The first
 agent starts the server and later ones share it. If UNITARES already runs on
-this machine, however it was installed, agents join that one.
+this machine on port 8767, however it was installed, agents join that one. If it
+runs on another port, set `UNITARES_LOCAL_PORT` to that port in each agent's
+entry; otherwise they start a second server with its own data.
 
 | In a terminal | |
 |---|---|
