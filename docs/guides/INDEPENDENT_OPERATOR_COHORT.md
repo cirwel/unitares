@@ -3,7 +3,7 @@
 **Recruitment for v0 closed on 2026-11-30.** No operator enrolled by
 the deadline. The [standing result](https://github.com/cirwel/unitares/issues/1607#issuecomment-7545042685)
 records that no evaluation ran. This guide preserves the study requirements
-for reference. Enrollment would require a dated protocol amendment.
+for reference.
 
 The study's protocol was registered before recruitment began. Negative,
 inconclusive, and abandoned runs are reported as readily as successful ones.

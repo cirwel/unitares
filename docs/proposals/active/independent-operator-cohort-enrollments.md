@@ -22,8 +22,8 @@ first qualifying check-in.
 
 ## Entry template
 
-Copy this block for a phase-1 enrollment PR; every field is required, and
-"none" is an acceptable value only where it is true:
+The v0 phase-1 template required every field. An entry could use "none"
+only where accurate.
 
 ```markdown
 ### <operator pseudonym> — phase 1, <UTC date>
@@ -50,4 +50,4 @@ Phase-2 amendment template:
 
 ---
 
-*(no enrollments yet)*
+*No enrollments by the v0 deadline of 2026-11-30.*

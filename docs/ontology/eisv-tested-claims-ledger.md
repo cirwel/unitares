@@ -1,7 +1,7 @@
 # EISV Tested Claims — Detailed Audit Ledger
 
 **Status:** Active audit ledger companion to [`eisv-proprioception-contract.md`](eisv-proprioception-contract.md)
-**Last Updated:** November 4, 2026
+**Last Updated:** December 22, 2026
 
 > **Scope:** Complete 54-row source-cited audit log, wave notes, and inline
 > amendments for [`eisv-proprioception-contract.md`](eisv-proprioception-contract.md#tested-claims--ledger).
