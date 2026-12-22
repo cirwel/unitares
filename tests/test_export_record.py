@@ -1170,8 +1170,11 @@ def test_integrity_statement_claims_only_what_an_unsigned_bundle_shows():
     assert "not altered after export" not in statement
     assert "Nothing in this bundle is signed" in statement
     assert "compared with a copy kept elsewhere" in statement
+    # A release folds the changelog fragment into docs/CHANGELOG.md.
+    fragment = REPO_ROOT / "docs" / "changelog.d" / "added-offline-record-export.md"
+    changelog = fragment if fragment.exists() else REPO_ROOT / "docs" / "CHANGELOG.md"
     for path in (REPO_ROOT / "docs" / "manual" / "06-operating.md",
-                 REPO_ROOT / "docs" / "changelog.d" / "added-offline-record-export.md",
+                 changelog,
                  REPO_ROOT / "scripts" / "ops" / "export_record.py"):
         assert "not altered after export" not in path.read_text(), path
 
