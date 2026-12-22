@@ -354,7 +354,14 @@ def touches_flag_catalog(rel: str) -> bool:
         rel.startswith(("src/", "config/", "scripts/", "governance_core/", "agents/"))
         or rel.lower().startswith("docker")
         or name.startswith("docker")
-        or rel == "docs/FLAGS.md"
+        # The files a flag's section is read from, and the catalog itself.
+        or rel.startswith("docs/manual/")
+        or rel in {
+            ".env.example",
+            "docs/DEPLOYMENT_SECURITY.md",
+            "docs/FLAGS.md",
+            "docs/operations/dormant-capability-registry.md",
+        }
     )
 
 
