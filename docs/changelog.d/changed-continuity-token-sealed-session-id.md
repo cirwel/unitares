@@ -1,0 +1,1 @@
+- **identity:** continuity tokens carry their session id sealed (`esid`, AES-GCM under a key derived from the continuity secret) instead of readable (`sid`). Only `resolve_continuity_token`, after it checks `exp`, opens it. Tokens minted before this change still resolve until they expire (#3595).

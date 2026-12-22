@@ -1,0 +1,1 @@
+- **sdk:** `GovernanceAgent` resumes by its saved `client_session_id` when its anchor's continuity token has expired, so a resident that slept past the token's hour keeps working under `UNITARES_EXPIRED_TOKENS=refuse`; a session id that names another agent raises `IdentityDriftError` (#3595).
