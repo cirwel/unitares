@@ -25,8 +25,8 @@ entry; otherwise they start a second server with its own data.
 | `uvx unitares stop` | stop it and keep your data |
 
 The settings file, `settings.toml`, turns three parts on or off: `file_claims`,
-`other_models` and `check_in_scores` (EISV, off at first). A change counts from
-the next start. This install has no semantic search and no graph links between
+`other_models` and `check_in_scores` (EISV). All three start on. A change
+counts from the next start. This install has no semantic search and no graph links between
 findings; Docker has the links, and [can add the search](03-running-the-server.md#38-parts-you-can-switch-on-or-off).
 
 To update, run `uvx unitares stop`, then `uvx --refresh unitares`.
