@@ -270,7 +270,7 @@ components. Their meaning and maturity stages are in
 - Codex, Claude Code, and ChatGPT: use the
   [governance plugin](https://github.com/cirwel/unitares-governance-plugin) for
   MCP, lifecycle hooks, skills, and per-file edit leases via the lease plane in
-  Claude Code and Codex ([§2.1](02-install.md#21-docker-quickstart)), or its
+  Claude Code and Codex ([Installation](02-install.md#on-a-server)), or its
   [hook-free portable skill package](https://github.com/cirwel/unitares-governance-plugin/blob/master/docs/chatgpt.md)
   for ChatGPT; see [`CODEX_START.md`](../guides/CODEX_START.md) for the explicit
   Codex and ChatGPT lifecycle workflow.
