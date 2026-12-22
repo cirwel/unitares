@@ -98,6 +98,12 @@ def test_a_disconnected_database_is_a_failure_the_wrapper_counts(run):
     assert "] FAIL governance db pool — error" in log
 
 
+@pytest.mark.parametrize("status", ["", "\n", None])
+def test_an_empty_or_missing_status_is_a_failure(run, status):
+    log = run(database={"status": status, "pool_size": 6, "pool_idle": 6, "pool_max": 25})
+    assert "] FAIL governance db pool — unknown" in log
+
+
 def test_a_failed_governance_probe_is_not_reported_as_a_missing_role(run):
     log = run(codes={"8767": "000"}, database=connected(6, 6))
     assert "FAIL UNITARES governance MCP — HTTP 000" in log

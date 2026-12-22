@@ -147,7 +147,7 @@ try:
     db = json.load(sys.stdin).get('database') or {}
 except Exception:
     db = {}
-status = db.get('status', 'unknown')
+status = str(db.get('status') or '').strip() or 'unknown'
 size, idle, top = (db.get(k) for k in ('pool_size', 'pool_idle', 'pool_max'))
 if status != 'connected':
     print(status)
