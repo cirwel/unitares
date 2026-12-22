@@ -112,7 +112,7 @@ completed, **not** that the server is ready; read its database-readiness line.
   cannot repair a missing base schema or migration registry.
 - **Existing registry, schema not verified:** inspect the bootstrap stage.
   If the base schema is complete and only numbered migrations remain, follow
-  the manual's [database backup and migration steps](../manual/02-install.md#updating-a-bare-metal-or-launchagent-install): back up,
+  the manual's [database backup and migration steps](../manual/06-operating.md#updating-a-bare-metal-or-launchagent-install): back up,
   quiesce both writers and use `scripts/dev/apply_migrations.py`. If the base
   bootstrap itself is incomplete, preserve and inspect it or restore a backup;
   do not treat numbered migrations as a generic repair. Do not rerun fresh

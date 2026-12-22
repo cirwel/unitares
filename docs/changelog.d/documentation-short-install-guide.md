@@ -1,0 +1,1 @@
+- **docs:** The install guide is one page: `uvx unitares` on your own machine, Docker on a server, and links to the other ways. Updating, switching parts on or off, and model settings moved to the manual chapters on running and operating the server.
