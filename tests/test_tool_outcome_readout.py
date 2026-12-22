@@ -58,3 +58,11 @@ async def test_a_cut_window_says_its_totals_are_minimums(query):
 @pytest.mark.parametrize("bad", [True, -1, "4", None])
 def test_a_malformed_count_reads_as_not_reported(bad):
     assert ro.tool_outcome_reading({"tool_delta": bad})["tool_calls"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_total_is_unknown_when_any_turn_did_not_report_it(query):
+    query([_row("t2", tool_delta=2, tool_unknown_status_delta=0), _row("t1", tool_delta=3)])
+    out = await ro.read_tool_outcomes("a")
+    assert out["tool_calls"] == 5
+    assert out["unknown_status"] is None

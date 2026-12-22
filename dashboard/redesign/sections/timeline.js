@@ -77,7 +77,7 @@
   // so it is never drawn as a failure.
   const plural = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
   function toolsTitle(e) {
-    const calls = typeof e.tool_calls === "number" ? plural(e.tool_calls, "tool call") : "Tool calls (count not reported)";
+    const calls = typeof e.tool_calls === "number" ? (e.lower_bound ? "at least " : "") + plural(e.tool_calls, "tool call") : "Tool calls (count not reported)";
     return e.marked_errors ? `${calls} · ${e.marked_errors} marked as errors` : calls;
   }
 
@@ -112,7 +112,7 @@
     const meta = {};
     (model.agents || []).forEach((a) => { meta[a.agent_id] = a; });
     const rows = {};
-    const rowOf = (id) => rows[id] || (rows[id] = { id, marks: [], bands: [], last: 0, parent: null, checkins: 0, tools: 0, toolTurns: 0 });
+    const rowOf = (id) => rows[id] || (rows[id] = { id, marks: [], bands: [], last: 0, parent: null, checkins: 0, tools: 0, toolTurns: 0, toolsPartial: false });
     // Keys come from the event itself, so a selection survives a refresh
     // that adds or drops other events.
     BY_KEY = {};
@@ -136,8 +136,8 @@
         p.last = Math.max(p.last, t);
         return;
       }
-      // A turn with no tool calls is a reading, but there is nothing to draw.
-      if (e.kind === "tools" && e.tool_calls === 0) return;
+      // A complete turn with no tool calls is a reading with nothing to draw.
+      if (e.kind === "tools" && e.tool_calls === 0 && !e.lower_bound) return;
       const row = rowOf(e.agent_id);
       row.last = Math.max(row.last, t);
       if (e.kind === "dialectic") {
@@ -165,6 +165,7 @@
       } else if (e.kind === "tools") {
         row.toolTurns++;
         row.tools += e.tool_calls || 0;
+        if (e.lower_bound || typeof e.tool_calls !== "number") row.toolsPartial = true;
       }
       row.marks.push({ key: keep(e), cls, glyph, left: pct(e.ts), e });
     });
@@ -215,7 +216,7 @@
   function rowHtml(r, labels) {
     const sub = r.child && r.parent
       ? `↳ ${RELATION_TEXT[r.relation].row} ${esc(labels[r.parent] || shortId(r.parent))}`
-      : [r.meta.model_type, r.meta.trust_tier, `${r.checkins} check-in${r.checkins === 1 ? "" : "s"}`, r.toolTurns ? plural(r.tools, "tool call") : ""].filter(Boolean).map(esc).join(" · ");
+      : [r.meta.model_type, r.meta.trust_tier, `${r.checkins} check-in${r.checkins === 1 ? "" : "s"}`, r.toolTurns ? (r.toolsPartial ? "at least " : "") + plural(r.tools, "tool call") : ""].filter(Boolean).map(esc).join(" · ");
     const bands = r.bands.map((b) => `<button type="button" class="tl-band ${b.cls}${state.sel === b.key ? " sel" : ""}" style="left:${b.left.toFixed(3)}%;width:${b.width.toFixed(3)}%" data-k="${esc(b.key)}" aria-label="${esc(title(b.e))}, ${esc(r.label)}"></button>`).join("");
     const marks = r.marks.map((m) => {
       const label = `${title(m.e)}, ${r.label}, ${utc(m.e.ts)}`;

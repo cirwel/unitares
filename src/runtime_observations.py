@@ -801,8 +801,10 @@ async def read_tool_outcomes(
     ]
 
     def total(field: str) -> int | None:
-        known = [turn[field] for turn in turns if turn[field] is not None]
-        return sum(known) if known else None
+        # One turn without the count makes the total unknown: summing the rest
+        # would read the missing one as zero.
+        values = [turn[field] for turn in turns]
+        return sum(values) if values and None not in values else None
 
     return {
         "window_hours": hours,

@@ -224,13 +224,30 @@ describe("Timeline tab", () => {
     const marks = [...t.rows()[0].querySelectorAll(".tl-mk.tools")];
     expect(marks).toHaveLength(2);
     expect(marks.some((m) => m.classList.contains("bad"))).toBe(false);
-    expect(t.rows()[0].querySelector(".tl-sub").textContent).toContain("13 tool calls");
+    expect(t.rows()[0].querySelector(".tl-sub").textContent).toContain("at least 13 tool calls");
     expect(t.rows()[1].querySelector(".tl-sub").textContent).not.toContain("tool call");
     marks[0].click();
     const detail = t.doc.getElementById("tl-detail").textContent;
     expect(detail).toContain("9 tool calls · 2 marked as errors");
     expect(detail).toContain("at least 9");
     expect(detail).toContain("not reported");
+  });
+
+  it("states an exact tool-call total only when every turn is complete", async () => {
+    const turn = (min, n, lower) => ({ kind: "tools", ts: iso(min), agent_id: uid(0), event_id: `t-${min}`, tool_calls: n, marked_errors: 0, lower_bound: lower });
+    const sub = async (...turns) => {
+      const f = fixture(2);
+      f.events.push(...turns);
+      const t = await mount(f);
+      return { text: t.rows()[0].querySelector(".tl-sub").textContent, marks: t.rows()[0].querySelectorAll(".tl-mk.tools").length };
+    };
+    const whole = await sub(turn(2, 9, false), turn(1, 4, false));
+    expect(whole.text).toContain("13 tool calls");
+    expect(whole.text).not.toContain("at least");
+    expect((await sub(turn(2, 9, false), turn(1, null, false))).text).toContain("at least 9 tool calls");
+    const cut = await sub(turn(1, 0, true));
+    expect(cut.text).toContain("at least 0 tool calls");
+    expect(cut.marks).toBe(1);
   });
 
   it("renders external GitHub events neutrally without alarm classes and shows details", async () => {
