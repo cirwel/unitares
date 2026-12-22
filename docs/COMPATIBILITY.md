@@ -8,7 +8,7 @@ artifact in another.
 
 | Artifact | Current version | Role and compatibility |
 |---|---:|---|
-| UNITARES server | `v5.0.0` | Source version string. Master may carry further unreleased changes, collected as fragments in `docs/changelog.d/` until the next release. Source delivery alone does not establish artifact availability. |
+| UNITARES server | `v5.1.0` | Source version string. Master may carry further unreleased changes, collected as fragments in `docs/changelog.d/` until the next release. Source delivery alone does not establish artifact availability. |
 | Published server/container | `v5.0.0` | Verified release. The tag, its published release page, the server and lease-plane images for linux/amd64 and linux/arm64, their SPDX SBOMs, and provenance bound to the tag's source commit were verified before GHCR `latest` moved to this release in [Promote Release run 50581263760](https://github.com/cirwel/unitares/actions/runs/50581263760). What changed and how to upgrade: [release notes](https://github.com/cirwel/unitares/releases/tag/v5.0.0). |
 | `unitares-governance` plugin | `v0.4.70` | Carries the skills bundle for server `v5.0.0`, whose changelog entry names it as the bundle carrier (`plugin-bundle-recut: v0.4.70`). The plugin's [release notes](https://github.com/cirwel/unitares-governance-plugin/releases/tag/v0.4.70) record the mirrored commit and the file-by-file comparison. This is bundle parity, not a new end-to-end host test. The previously recorded host baseline is Claude Code 2.1.220+ and Codex CLI 0.146.0+. |
 | `unitares-sdk` | `0.7.0` | Published Python client for resident and custom integrations. `sdk-v0.7.0` is the newest SDK tag in server `v5.0.0`, and PyPI serves it. Install it with `pip install unitares-sdk==0.7.0`; use a server Git tag only when deliberately testing an unreleased SDK build. What changed: [changelog](CHANGELOG.md). |
@@ -38,6 +38,17 @@ would remove them.
 
 ## Compatibility policy
 
+- v5.1.0 moves the negotiated interface contract from 3.1.0 to 3.3.0. Both
+  steps are additive: `record_result` reports `calibration_admission` (3.2.0),
+  and a server running with no check-in assessor returns a receipt with
+  `assessor: "none"` and no verdict (3.3.0). No database migrations. The server
+  distribution is now named `unitares` (it was `governance-mcp`, never
+  published); its new `unitares` command runs the server with a private
+  PostgreSQL on macOS and Linux, not on Alpine (no musl build of that
+  database) or native Windows. `unitares-sdk` 0.7.1 is tagged with this
+  release: against a server with no assessor it returns `CheckinRecorded`
+  instead of a `proceed` verdict. Python support is unchanged (server 3.14+,
+  SDK 3.12+).
 - v5.0.0 moves the negotiated interface contract from 2.5.0 to 3.1.0. The
   major step is one changed default: a `sync_state` call that names no
   `response_mode` (and has no agent verbosity preference or

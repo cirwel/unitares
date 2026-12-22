@@ -1,1 +1,0 @@
-- **Review retries** now recognize quota outages in historical follow-up records and Claude limit messages that name the affected model. Failed attempts still earn no review credit.
