@@ -39,16 +39,27 @@ would remove them.
 ## Compatibility policy
 
 - v5.1.0 moves the negotiated interface contract from 3.1.0 to 3.3.0. Both
-  steps are additive: `record_result` reports `calibration_admission` (3.2.0),
-  and a server running with no check-in assessor returns a receipt with
-  `assessor: "none"` and no verdict (3.3.0). No database migrations. The server
-  distribution is now named `unitares` (it was `governance-mcp`, never
-  published); its new `unitares` command runs the server with a private
-  PostgreSQL on macOS and Linux, not on Alpine (no musl build of that
-  database) or native Windows. `unitares-sdk` 0.7.1 is tagged with this
-  release: against a server with no assessor it returns `CheckinRecorded`
-  instead of a `proceed` verdict. Python support is unchanged (server 3.14+,
-  SDK 3.12+).
+  steps add fields: `record_result` reports `calibration_admission` (3.2.0),
+  and a server with no check-in assessor returns a receipt with
+  `assessor: "none"` and no verdict (3.3.0). No server database migrations.
+  What changes on upgrade:
+  - An install whose `.env` pins `docker-compose.core.yml` stops scoring
+    check-ins (the core profile now runs with no assessor). Clients on
+    `unitares-sdk` 0.7.0 or older read those receipts as `proceed`; 0.7.1,
+    tagged with this release, returns `CheckinRecorded`.
+  - The bare `unitares-trial` command now starts the whole server (the
+    `unitares` command), which brings the trial's findings across. Naming a
+    trial file keeps the trial. A trial database the trial opens is upgraded in
+    place to schema version 3, and an older `unitares-trial` cannot open it.
+  - The server distribution is now named `unitares` (it was `governance-mcp`,
+    never published). Its `unitares` command runs the server; the operator
+    command `scripts/unitares`, which Homebrew also installs as `unitares`, is
+    a different program. `uvx unitares` keeps them apart; installing both onto
+    one PATH lets one hide the other.
+  - Neither `unitares` nor `unitares-trial` installs on Alpine Linux, because
+    the bundled PostgreSQL has no musl build; Docker still works there. On
+    native Windows, `unitares` says to use WSL or Docker.
+  Python support is unchanged (server 3.14+, SDK 3.12+).
 - v5.0.0 moves the negotiated interface contract from 2.5.0 to 3.1.0. The
   major step is one changed default: a `sync_state` call that names no
   `response_mode` (and has no agent verbosity preference or
