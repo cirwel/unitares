@@ -148,6 +148,20 @@ def _surfaced_reading_coverage(response_data: dict) -> Optional[dict]:
     return None
 
 
+def _with_held_axes(result: dict, response_data: dict) -> dict:
+    """Mark held E/I/S/V numbers in a filtered response, on every check-in.
+
+    ``held_axes`` maps each held axis to the check-ins since it was last read
+    (null: never read). Absent when every axis was read.
+    """
+    from src.reading_coverage import held_axes_for_response
+
+    held = held_axes_for_response(response_data)
+    if held:
+        result["held_axes"] = held
+    return result
+
+
 def _bounded_text(value: Any) -> Any:
     """Collapse free text to one bounded line for filtered response modes."""
     if not isinstance(value, str):
@@ -757,7 +771,7 @@ def _format_standard(response_data: dict, task_type: str, saved_trust_tier: Any 
         enforcement_summary = _compact_enforcement(enforcement_source)
     if enforcement_summary is not None:
         result["enforcement"] = enforcement_summary
-    return result
+    return _with_held_axes(result, response_data)
 
 def _format_mirror(response_data: dict, saved_trust_tier: Any, meta: Any = None) -> dict:
     """Build mirror response: a lens on the full data, not a filter that hides it."""
@@ -1067,7 +1081,7 @@ def _format_mirror(response_data: dict, saved_trust_tier: Any, meta: Any = None)
             "knowledge_surfacing_degraded",
         ),
     )
-    return result
+    return _with_held_axes(result, response_data)
 
 
 def _format_minimal(response_data: dict, using_default_mode: bool, saved_trust_tier: Any) -> dict:
@@ -1131,7 +1145,7 @@ def _format_minimal(response_data: dict, using_default_mode: bool, saved_trust_t
         result["identity_notifications"] = identity_notifications
     _copy_passthrough_fields(response_data, result, ("warnings", "evidence_status"))
 
-    return result
+    return _with_held_axes(result, response_data)
 
 def _format_compact(response_data: dict, using_default_mode: bool, saved_trust_tier: Any) -> dict:
     """Build compact response: brief metrics + decision summary."""
@@ -1271,7 +1285,7 @@ def _format_compact(response_data: dict, using_default_mode: bool, saved_trust_t
             "Use response_mode='full' for complete policy and enforcement diagnostics."
         )
 
-    return result
+    return _with_held_axes(result, response_data)
 
 def _strip_context(response_data: dict, is_new_agent: bool, key_was_generated: bool, api_key_auto_retrieved: bool):
     """Strip optional context fields for minimal/compact/mirror modes (in-place)."""

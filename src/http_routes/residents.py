@@ -222,6 +222,8 @@ def _extract_eisv_fields(event: dict) -> dict:
         "I": eisv.get("I"),
         "S": eisv.get("S"),
         "V": eisv.get("V"),
+        # None: this event does not say which numbers are held.
+        "held_axes": event.get("held_axes"),
         "coherence": event.get("coherence") if event.get("coherence") is not None else metrics.get("coherence"),
         "risk_score": metrics.get("risk_score") if metrics.get("risk_score") is not None else event.get("risk"),
         # Verdict can come from decision.action (governance dynamics) or
@@ -411,6 +413,7 @@ async def http_residents(request):
                     "metadata_last_update": "2026-04-14T...",
                     "latest_eisv_at": "2026-04-14T...",
                     "eisv": {"E": ..., "I": ..., "S": ..., "V": ...},
+                    "held_axes": {"I": 8563, "V": null},  # check-ins since read; null = never
                     "coherence": 0.48,
                     "risk_score": 0.12,
                     "verdict": "proceed",
@@ -581,6 +584,7 @@ async def http_residents(request):
                     "S": flat["S"],
                     "V": flat["V"],
                 } if flat else None,
+                "held_axes": flat["held_axes"] if flat else None,
                 "coherence": flat["coherence"] if flat else None,
                 "risk_score": flat["risk_score"] if flat else None,
                 "verdict": flat["verdict"] if flat else None,

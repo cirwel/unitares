@@ -102,6 +102,50 @@ def build_reading_coverage(derivation: Any) -> dict[str, Any] | None:
     }
 
 
+def held_axes(behavioral_state: Any) -> dict[str, int | None]:
+    """Axes whose published number is held, with check-ins since the last reading.
+
+    ``behavioral_state`` is ``BehavioralEISV.to_dict()`` or its persisted form.
+    ``None`` as a value means the axis has never been read, so its number is a
+    placeholder. Empty when every axis was read on this check-in, or when the
+    state was not kept under the hold (every number is then a computed step).
+
+    Unlike the coverage account, which is news only when it changes, this
+    travels with the numbers on every check-in: a held number looks exactly
+    like a steady one, so the marker has to be where the number is.
+    """
+    if not isinstance(behavioral_state, Mapping) or behavioral_state.get("hold_unread") is not True:
+        return {}
+    readings = behavioral_state.get("readings")
+    since = behavioral_state.get("since_reading")
+    if not isinstance(readings, Mapping) or not isinstance(since, Mapping):
+        return {}
+    held: dict[str, int | None] = {}
+    for axis in (*AXES, "V"):
+        if not readings.get(axis):
+            held[axis] = None
+        elif since.get(axis):
+            held[axis] = int(since[axis])
+    return held
+
+
+def held_axes_for_response(response_data: Any) -> dict[str, int | None]:
+    """``held_axes`` for the published E/I/S/V of one check-in response.
+
+    Empty while the published numbers come from the ODE fallback: those are
+    not the behavioral values the reading counters describe.
+    """
+    if not isinstance(response_data, Mapping):
+        return {}
+    metrics = response_data.get("metrics")
+    behavioral = response_data.get("behavioral")
+    if not isinstance(metrics, Mapping) or not isinstance(behavioral, Mapping):
+        return {}
+    if metrics.get("primary_eisv_source") != "behavioral":
+        return {}
+    return held_axes(behavioral.get("state"))
+
+
 def evidence_key(coverage: Mapping[str, Any]) -> tuple:
     """What has to change for the account to be news to the agent."""
     defaulted = coverage.get("defaulted") or {}

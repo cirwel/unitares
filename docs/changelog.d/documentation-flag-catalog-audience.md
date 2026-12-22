@@ -1,0 +1,1 @@
+- **docs:** `docs/FLAGS.md` now groups environment flags by who they are for: the three settings-file switches, gated experiments and optional lanes, deployment settings, and internal ones. The group is read from where the repository already names each flag. No flag was added, removed or changed.
