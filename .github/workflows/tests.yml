@@ -903,10 +903,9 @@ jobs:
     # had this job cancelled with no runner ever assigned; five of those ended
     # within a minute of the old 15-minute limit (the rest were superseded by
     # a newer push), and three of them turned master red with every test
-    # passing. GitHub documents this limit as execution time, and runner
-    # acquisition can also fail on its own, so this is a measured bet: if
-    # cancellations without a runner continue at other durations, the remedy
-    # is in the aggregate check, not here.
+    # passing. Raising the limit to 30 did not help: on 2026-12-21 five
+    # master runs lost this job at 15 minutes, because GitHub gives up on
+    # finding a runner by then. rerun-unassigned-runner.yml reruns those.
     timeout-minutes: 30
     steps:
     - name: Checkout code
