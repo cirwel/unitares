@@ -1,1 +1,0 @@
-- **README layout:** the trial commands now come before the server install, each in its own copyable block; the feature list is five plainly named items; the Docker command is split over lines; and the picture shows the findings list instead of risk scores. The sentence defining "single-operator" moved to `docs/PRODUCT_DEFINITION.md`.
