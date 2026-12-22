@@ -1,0 +1,296 @@
+name: Homebrew tap publish
+
+# Opens or updates the draft tap PR for a release that "Homebrew release sync"
+# signed and rendered. workflow_run always runs the default branch's copy of
+# this file, and the `homebrew-release-sync` environment, which holds the
+# shared App key, admits only master. So only reviewed master code reaches the
+# key, and no person approves each run: the checks in `verify` stand in for
+# that approval. The source run executed the release tag's own copy of
+# homebrew-release-sync.yml; it is trusted only once that tag is the newest
+# stable release, its commit is on master's first-parent line and it builds on
+# the previous release, which means the copy that ran was reviewed and the
+# release is not a replay or a downgrade. The patch is the tap renderer's
+# output and stays untrusted data. `verify` holds no secret; `publish` gets
+# the key and uses only values `verify` checked. Neither marks the tap PR
+# ready, labels it for merge, or merges it.
+on:
+  workflow_run:
+    workflows: ["Homebrew release sync"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: homebrew-tap-publish
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'cirwel/unitares' &&
+      vars.UNITARES_HOMEBREW_RELEASE_SYNC_ENABLED == 'true' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.path == '.github/workflows/homebrew-release-sync.yml' &&
+      github.event.workflow_run.repository.full_name == 'cirwel/unitares' &&
+      github.event.workflow_run.head_repository.full_name == 'cirwel/unitares' &&
+      (github.event.workflow_run.event == 'release' || github.event.workflow_run.event == 'workflow_dispatch')
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+      commit: ${{ steps.release.outputs.commit }}
+      sha256: ${{ steps.release.outputs.sha256 }}
+      url: ${{ steps.release.outputs.url }}
+      tap_commit: ${{ steps.artifact.outputs.tap_commit }}
+      patch_sha256: ${{ steps.artifact.outputs.patch_sha256 }}
+    env:
+      SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+      SOURCE_REF_NAME: ${{ github.event.workflow_run.head_branch }}
+    steps:
+      - name: Check out master with release tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require the newest reviewed, published release behind the source run
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_REF_NAME" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || {
+            echo "source run was not at a stable release tag: $SOURCE_REF_NAME" >&2; exit 1; }
+          tag="$SOURCE_REF_NAME"
+          version="${BASH_REMATCH[1]}"
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "SOURCE_SHA is malformed" >&2; exit 1; }
+          master=refs/remotes/origin/master
+          test "$(git rev-parse --verify --quiet "refs/tags/$tag^{commit}")" = "$SOURCE_SHA" || {
+            echo "$tag does not point at the source run's commit" >&2; exit 1; }
+          # The run executed the tag's copy of homebrew-release-sync.yml. A
+          # commit on master's first-parent line was merged as reviewed; a
+          # side-branch commit inside a merge, or one off master, was not.
+          # Through a file: under pipefail, grep -q stopping at a match would
+          # fail the pipeline exactly when the commit is found.
+          git rev-list --first-parent "$master" > "$RUNNER_TEMP/first-parent"
+          grep -qxF "$SOURCE_SHA" "$RUNNER_TEMP/first-parent" || {
+            echo "$tag ($SOURCE_SHA) is not on master's first-parent history" >&2; exit 1; }
+          stable="$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V)"
+          newest="$(printf '%s\n' "$stable" | tail -n 1)"
+          test "$newest" = "$tag" || {
+            echo "$tag is not the newest stable release ($newest is)" >&2; exit 1; }
+          previous="$(printf '%s\n' "$stable" | tail -n 2 | head -n 1)"
+          if [ "$previous" != "$tag" ]; then
+            git merge-base --is-ancestor "$(git rev-parse "refs/tags/$previous^{commit}")" "$SOURCE_SHA" || {
+              echo "$tag does not build on $previous; refusing a release cut from older history" >&2; exit 1; }
+          fi
+          read -r draft prerelease < <(gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
+            --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"')
+          if [ "$draft" != false ] || [ "$prerelease" != false ]; then
+            echo "$tag has no published stable release page" >&2; exit 1
+          fi
+          archive="$RUNNER_TEMP/unitares-$version.tar.gz"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+            --pattern "unitares-$version.tar.gz" --output "$archive"
+          gh attestation verify "$archive" --repo cirwel/unitares \
+            --signer-workflow cirwel/unitares/.github/workflows/homebrew-release-sync.yml \
+            --source-ref "refs/tags/$tag" --source-digest "$SOURCE_SHA" \
+            --signer-digest "$SOURCE_SHA" --deny-self-hosted-runners \
+            --format json > "$RUNNER_TEMP/source-verification.json"
+          jq -e 'type == "array" and length > 0' "$RUNNER_TEMP/source-verification.json"
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "commit=$SOURCE_SHA"
+            echo "sha256=$(sha256sum "$archive" | cut -d' ' -f1)"
+            echo "url=https://github.com/cirwel/unitares/releases/download/$tag/unitares-$version.tar.gz"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download the source run's transition artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: homebrew-transition-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/tap-transition
+
+      - name: Require exactly the patch and the tap base, as plain files
+        id: artifact
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/tap-transition"
+          { test -d "$dir" && test ! -L "$dir"; } || {
+            echo "the transition artifact is not a plain directory" >&2; exit 1; }
+          test "$(cd "$dir" && ls -A | sort | tr '\n' ' ')" = "release.patch tap-commit " || {
+            echo "the transition artifact must hold only release.patch and tap-commit" >&2; exit 1; }
+          for name in release.patch tap-commit; do
+            test -f "$dir/$name" && test ! -L "$dir/$name" || {
+              echo "$name in the transition artifact is not a regular file" >&2; exit 1; }
+          done
+          tap_commit="$(cat "$dir/tap-commit")"
+          [[ "$tap_commit" =~ ^[0-9a-f]{40}$ ]] || { echo "tap_commit is malformed" >&2; exit 1; }
+          echo "tap_commit=$tap_commit" >> "$GITHUB_OUTPUT"
+          echo "patch_sha256=$(sha256sum "$dir/release.patch" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+  # Only this job sees the App key. It runs no tap code and applies the patch
+  # as data, after checking it is the one `verify` read.
+  publish:
+    needs: verify
+    permissions:
+      contents: read
+      actions: read
+    environment: homebrew-release-sync
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
+      UNITARES_VERSION: ${{ needs.verify.outputs.version }}
+      UNITARES_COMMIT: ${{ needs.verify.outputs.commit }}
+      UNITARES_ARCHIVE_SHA256: ${{ needs.verify.outputs.sha256 }}
+      UNITARES_ARCHIVE_URL: ${{ needs.verify.outputs.url }}
+    steps:
+      - name: Verify protected environment arming secret
+        env:
+          ARMED: ${{ secrets.UNITARES_HOMEBREW_RELEASE_SYNC_ARMED }}
+        run: test "$ARMED" = true
+
+      - name: Download the same transition artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: homebrew-transition-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/tap-transition
+
+      - name: Require the patch that verify read
+        env:
+          PATCH_SHA256: ${{ needs.verify.outputs.patch_sha256 }}
+        run: |
+          set -euo pipefail
+          patch="$RUNNER_TEMP/tap-transition/release.patch"
+          { test -f "$patch" && test ! -L "$patch"; } || {
+            echo "release.patch is missing or not a regular file" >&2; exit 1; }
+          [[ "$PATCH_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "PATCH_SHA256 is malformed" >&2; exit 1; }
+          test "$(sha256sum "$patch" | cut -d' ' -f1)" = "$PATCH_SHA256" || {
+            echo "release.patch differs from the one verify checked" >&2; exit 1; }
+
+      - name: Mint a tap-scoped App token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        id: app
+        with:
+          client-id: ${{ vars.UNITARES_AGENT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.UNITARES_AGENT_APP_PRIVATE_KEY }}
+          owner: cirwel
+          repositories: homebrew-unitares
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Check out the tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: cirwel/homebrew-unitares
+          token: ${{ steps.app.outputs.token }}
+          path: _tap
+          persist-credentials: true
+          fetch-depth: 0
+
+      - name: Apply the proposed data patch and open the draft tap PR
+        working-directory: _tap
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          EXPECTED_TAP_COMMIT: ${{ needs.verify.outputs.tap_commit }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_TAP_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "EXPECTED_TAP_COMMIT is malformed" >&2; exit 1; }
+          test "$(git rev-parse origin/main)" = "$EXPECTED_TAP_COMMIT" || {
+            echo "tap main changed after rendering; rerun all Homebrew release sync jobs or dispatch a new run at the release tag" >&2
+            exit 1
+          }
+          branch=auto/homebrew-release-sync
+          remote_ref="refs/remotes/origin/$branch"
+          lease="--force-with-lease=refs/heads/$branch:"
+          if git show-ref --verify --quiet "$remote_ref"; then
+            expected_remote="$(git rev-parse "$remote_ref")"
+            authors="$(git log --format='%ae' "origin/main..$remote_ref")"
+            while IFS= read -r author; do
+              if [ -n "$author" ] && \
+                  [ "$author" != '342195540+unitares-agents[bot]@users.noreply.github.com' ]; then
+                echo "automation branch contains a non-bot commit; refusing to overwrite it" >&2
+                exit 1
+              fi
+            done <<< "$authors"
+            git checkout -B "$branch" "$remote_ref"
+            git reset --hard origin/main
+            lease="--force-with-lease=refs/heads/$branch:$expected_remote"
+          else
+            git checkout -B "$branch" origin/main
+          fi
+          patch="$RUNNER_TEMP/tap-transition/release.patch"
+          test -f "$patch"
+          test ! -L "$patch"
+          if [ -s "$patch" ]; then
+            # Inspect NUL-delimited paths before writing anything. --include
+            # would silently drop out-of-scope edits instead of refusing them.
+            git apply --numstat -z "$patch" > "$RUNNER_TEMP/tap-patch-paths"
+            entries=0
+            while IFS=$'\t' read -r -d '' added deleted path; do
+              case "$path" in
+                Formula/unitares.rb|Formula/unitares-lease-plane.rb|SOURCES.json) ;;
+                *) echo "unexpected patch path: $path" >&2; exit 1 ;;
+              esac
+              entries=$((entries + 1))
+            done < "$RUNNER_TEMP/tap-patch-paths"
+            test "$entries" -gt 0
+            git -c core.hooksPath=/dev/null apply --index "$patch"
+            # Restrict both names and modes; no code or Git configuration from
+            # the renderer is executed on this credential-bearing runner.
+            while IFS= read -r path; do
+              case "$path" in
+                Formula/unitares.rb|Formula/unitares-lease-plane.rb|SOURCES.json) ;;
+                *) echo "unexpected patch path: $path" >&2; exit 1 ;;
+              esac
+              test "$(git ls-files --stage -- "$path" | cut -d' ' -f1)" = 100644
+            done < <(git diff --cached --name-only --no-renames)
+          fi
+          if [ -s "$patch" ]; then
+            # Path and mode checks cannot see what the formula says. Require the
+            # release this job verified, rather than whatever the renderer wrote.
+            grep -qF "url \"$UNITARES_ARCHIVE_URL\"" Formula/unitares.rb || {
+              echo "Formula/unitares.rb does not name the verified archive URL" >&2; exit 1; }
+            grep -qF "sha256 \"$UNITARES_ARCHIVE_SHA256\"" Formula/unitares.rb || {
+              echo "Formula/unitares.rb does not carry the verified archive SHA-256" >&2; exit 1; }
+          fi
+          git config user.name "unitares-agents[bot]"
+          git config user.email "342195540+unitares-agents[bot]@users.noreply.github.com"
+          if git diff --cached --quiet; then
+            echo "Tap already matches $TAG." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git -c core.hooksPath=/dev/null commit -m "chore(release): sync UNITARES $TAG"
+          git push "$lease" --force-if-includes origin "HEAD:refs/heads/$branch"
+          body="$RUNNER_TEMP/homebrew-pr-body.md"
+          printf '%s\n' \
+            "This draft updates the tap to UNITARES $TAG at $UNITARES_COMMIT." \
+            "" \
+            "Evidence:" \
+            "- immutable release asset: $UNITARES_ARCHIVE_URL" \
+            "- SHA-256: $UNITARES_ARCHIVE_SHA256" \
+            "- the renderer verifies the release contains the native updater and every tracked source before it may remove any remaining v3.5.0 DATA backport" \
+            "" \
+            "Keep this draft until installed Apple Silicon acceptance passes. This workflow never publishes bottles or authorizes merge." \
+            > "$body"
+          existing="$(gh pr list --repo cirwel/homebrew-unitares --head "$branch" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --repo cirwel/homebrew-unitares \
+              --title "chore(release): sync UNITARES $TAG" --body-file "$body"
+          else
+            gh pr create --repo cirwel/homebrew-unitares --base main --head "$branch" \
+              --draft --title "chore(release): sync UNITARES $TAG" --body-file "$body"
+          fi
