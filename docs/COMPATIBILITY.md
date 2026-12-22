@@ -40,12 +40,13 @@ would remove them.
 
 - v5.2.0 keeps interface contract 3.3.0, adds no server database migrations
   and keeps Python support. A new `uvx unitares` install now starts with
-  check-in scores on, so its check-ins return a verdict instead of a plain
-  receipt; an install that already has a `settings.toml` keeps what it says
-  (#3614). The Docker setups are unchanged. The published Hermes plugin (0.3.3)
-  works with a new install as it comes; on a server without scores it stops
-  reporting after three turns. Every server build is now tested with the real
-  Hermes plugin, SDK and Resident (#3615).
+  check-in scores on, so a check-in returns a policy action and risk fields
+  instead of a plain receipt; inferred pauses stay advisory by default. A value
+  in an existing `settings.toml` still counts; a file without
+  `check_in_scores` gets the new default (#3614). The Docker setups are
+  unchanged. The published Hermes plugin (0.3.3) works with a new install as it
+  comes. On a server without scores, which includes the core Docker setup, it
+  stops reporting after three turns.
 - v5.1.1 keeps interface contract 3.3.0, adds no server database migrations
   and keeps Python support. Check-in responses in filtered modes and the
   `compact` envelope gain `held_axes` while an E/I/S/V axis is held (#3598).

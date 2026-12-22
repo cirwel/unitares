@@ -14,10 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [5.2.0] - 2026-12-22
 
 ### Added
-- **CI:** every build of the server package now runs the real Hermes plugin, SDK and Resident against the server it installs, with check-in scores on and off. A client that cannot read a reply fails the build. The clients are pinned commits, so a new client release is covered once its pin moves (#3615).
+- **CI:** the server package job now runs the real Hermes plugin, SDK and Resident, at pinned commits, against the server it installs, with check-in scores on and off. A client that cannot read a reply fails the job. The published Hermes plugin (0.3.3) is run only with scores on, because without them it is known to stop reporting after three turns (#3615).
 
 ### Changed
-- **One-command install (`uvx unitares`):** check-in scores (EISV) are now on by default, as in the full Docker setup, so every part in `settings.toml` starts on. An install that already has a `settings.toml` keeps what the file says: set `check_in_scores = true` there to turn them on. `check_in_scores = false` still turns them off. The published Hermes plugin (0.3.3) needs them: without scores it stops reporting after three turns (#3614).
+- **One-command install (`uvx unitares`):** check-in scores (EISV) are now on by default, as in the full Docker setup, so every part in `settings.toml` starts on. A scored check-in returns a policy action and risk fields; a pause it infers is advice by default and blocks nothing. An existing `settings.toml` is not rewritten: a value in it still counts, and a file without the line gets the new default. `check_in_scores = false` turns scores off (#3614).
 
 ### Documentation
 - **README install:** the README shows one install, `uvx unitares`. Docker, Homebrew and source installs are in the install guide (#3616). The docs name both PyPI packages, `unitares` for the server and `unitares-sdk` for your own agents (#3612).
