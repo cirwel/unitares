@@ -488,8 +488,8 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
     #
     # A vouched in-process or operator-gated caller still does not get a blanket
     # pass: its ceiling comes from the provenance it recorded, so a trusted site
-    # that emits agent-attested rows (the Phase-5 evidence loop does) keeps those
-    # rows capped while its server-observed rows are held to what
+    # that emits agent-attested rows keeps those rows capped while its
+    # server-observed rows are held to what
     # `server_observation` itself asserts -- substrate_observed, not the top of
     # the scale. Vouching the transport is not vouching the text it carries.
     trusted_ingestion = bool(arguments.pop(_TRUSTED_INGESTION_KEY, False))

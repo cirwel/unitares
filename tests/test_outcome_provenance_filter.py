@@ -455,11 +455,13 @@ class TestCappingIsTheDefault:
             # path. Neither is a trust grant.
             "src/outcomes.py",
             "src/mcp_handlers/observability/outcome_events.py",
-            # The three grants.
+            # The two grants.
             # src/http_routes/sentinel.py left 2026-09-27 with operator adjudication.
+            # src/mcp_handlers/updates/phases.py (Phase-5 evidence) left 2026-12:
+            # it relays the agent's own recent_tool_results, so it takes the
+            # public cap rather than a provenance ceiling.
             "src/http_routes/substrate.py",
             "src/mcp_handlers/dialectic/resolution.py",
-            "src/mcp_handlers/updates/phases.py",
         }, vouched
 
 

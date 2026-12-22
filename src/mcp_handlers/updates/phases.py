@@ -1836,13 +1836,11 @@ async def _post_update_phase5_evidence(ctx: UpdateContext) -> None:
                 if evidence_mode == "shadow":
                     detail["shadow_write"] = True
                 await record_outcome({
-                    # In-process emitter: vouched, so its ceiling comes from
-                    # the provenance below (tool_observed, 0.65). That is the
-                    # calibration admission weight, so in `enable` mode these
-                    # rows train even though the public path now caps the same
-                    # agent-written shapes below it (SELF_ATTESTED_CEILING).
-                    # Enabling Phase-5 writes is the operator's switch for that.
-                    "_trusted_ingestion": True,
+                    # Deliberately NOT vouched (no _trusted_ingestion). The
+                    # items are the agent's own recent_tool_results, the same
+                    # agent-written shapes the public path caps, so they take
+                    # the same SELF_ATTESTED_CEILING and never train
+                    # calibration, whatever UNITARES_PHASE5_EVIDENCE_WRITE says.
                     "outcome_type": outcome_type,
                     "is_bad": is_bad,
                     "prediction_id": _prediction_id_for_phase5_evidence(ctx, evidence),
