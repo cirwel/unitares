@@ -1,0 +1,1 @@
+- **CI:** the end-to-end S-validation plumbing test now has 480 seconds instead of 240. It usually takes 140 to 175 seconds in CI, and one slow runner crossed the old limit. What it runs and checks is unchanged.
