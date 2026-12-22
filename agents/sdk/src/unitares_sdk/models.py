@@ -59,6 +59,23 @@ class CheckinReplay(_GovModel):
     message: str | None = None
 
 
+class CheckinRecorded(_GovModel):
+    """A check-in the server recorded without assessing it (``assessor: "none"``).
+
+    There is no verdict, because none was made: a server that runs no assessor
+    records the checkpoint and returns a receipt. Treating that as ``proceed``
+    would report an approval nobody gave.
+    """
+
+    success: Literal[True]
+    assessor: Literal["none"]
+    checkpoint: dict[str, Any]
+    prediction_id: str | None = None
+    next_action: str | None = None
+    message: str | None = None
+    warnings: list[Any] | None = None
+
+
 class NoteResult(_GovModel):
     success: bool
     discovery_id: str | None = None

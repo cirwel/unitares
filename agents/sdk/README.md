@@ -142,7 +142,7 @@ Override these to extend behavior:
 | Hook | When | Signature | Return |
 |---|---|---|---|
 | `run_cycle(client)` | Each iteration. The only required override. | `(client) -> CycleResult \| None` | `CycleResult` or `None` |
-| `on_after_checkin(client, checkin_result, cycle_result)` | After each check-in, even on pause/reject. Use for receipt or metric logging, state writes, and custom telemetry that needs the server response. | All three args typed via `unitares_sdk.models`. | `None` |
+| `on_after_checkin(client, checkin_result, cycle_result)` | After each assessed check-in, even on pause/reject. Not for a replay (`CheckinReplay`) or a check-in the server recorded without assessing (`CheckinRecorded`): neither carries a verdict. Use for receipt or metric logging, state writes, and custom telemetry that needs the server response. | All three args typed via `unitares_sdk.models`. | `None` |
 | `on_verdict_pause(client, checkin_result, cycle_result)` | When the server returns a `pause` policy action (`verdict`). Use for self-recovery. | Same arg signature as `on_after_checkin` for consistency. | `True` to retry the check-in once; `False` to let `VerdictError` propagate. |
 
 Hook exceptions are logged and swallowed — a broken hook cannot take
