@@ -96,3 +96,17 @@ def test_marker_reaches_the_dashboard_feeds():
     assert _extract_eisv_fields(event)["held_axes"] == {"I": 3}
     # An event from before the marker says nothing, rather than "not held".
     assert _extract_eisv_fields({"eisv": {}})["held_axes"] is None
+
+
+def test_default_receipt_does_not_name_axes_it_does_not_publish():
+    from src.mcp_handlers.middleware.envelope_helpers import _project_sync_receipt
+
+    envelope = {
+        "success": True, "tool": "sync_state",
+        "state_summary": {"action": "proceed", "risk_score": 0.1},
+        "reading_coverage": {"changed": True},
+        "held_axes": {"I": 3},
+    }
+    receipt = _project_sync_receipt(envelope, {}, None, stop_guidance=False)
+    assert "held_axes" not in receipt
+    assert receipt["reading_coverage"] == {"changed": True}
