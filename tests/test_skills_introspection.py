@@ -424,6 +424,23 @@ def test_index_and_fetch_list_companion_references():
     assert "_references_content" not in fetched
 
 
+# Ceilings, not targets: they sit just above the longest file of each kind.
+SKILL_WORD_LIMITS = {"SKILL.md": 1800, "references": 1600}
+
+
+def test_skill_files_stay_under_the_word_limit():
+    """Skills only grew: unitares-dashboard reached 3,200 words, much of it the
+    history of its own rules. Cut or move detail to its source; do not raise these."""
+    skills = Path(__file__).resolve().parents[1] / "skills"
+    over = []
+    for path in sorted(skills.glob("*/**/*.md")):
+        limit = SKILL_WORD_LIMITS["SKILL.md" if path.name == "SKILL.md" else "references"]
+        words = len(path.read_text(encoding="utf-8").split())
+        if words > limit:
+            over.append(f"{path.relative_to(skills)}: {words} words, limit {limit}")
+    assert not over, over
+
+
 def _strip_server_time(payload: dict) -> dict:
     return {k: v for k, v in payload.items() if k != "server_time"}
 

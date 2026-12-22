@@ -1,0 +1,1 @@
+- **skills:** `unitares-dashboard` is cut from about 3,200 words to 860: it keeps the section checklist and hard rules and points to source for the rest. A test now limits the length of every bundled skill file. No dashboard behavior changes.
