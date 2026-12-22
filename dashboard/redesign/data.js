@@ -530,6 +530,8 @@
     // first, plus the agents they name. An empty window is live ("nothing
     // happened"); only a failed or malformed response falls back.
     async timeline(opts) {
+      // `tools` is served only when named, so every kind drawn is named.
+      const TIMELINE_KINDS = "checkin,outcome,lifecycle,knowledge,lineage,dialectic,external,tools";
       const o = opts || {};
       const h = Number.isFinite(o.hours) ? Math.max(1, Math.min(168, Math.round(o.hours))) : 6;
       const sub = o.includeSubstrate !== false;
@@ -537,7 +539,7 @@
       // more check-ins than the default 500 (portal-live-timeline-v0 §3), and a
       // shorter window must never show fewer rows than a longer one.
       return withFallback(async () => {
-        const j = await authFetch("/v1/timeline?hours=" + h + "&include_substrate=" + (sub ? "1" : "0") + "&limit=2000");
+        const j = await authFetch("/v1/timeline?hours=" + h + "&include_substrate=" + (sub ? "1" : "0") + "&limit=2000&kinds=" + TIMELINE_KINDS);
         if (!j || !j.success || !Array.isArray(j.events)) return null;
         return {
           hours: h, window: j.window || null, events: j.events, agents: j.agents || [],

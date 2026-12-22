@@ -40,9 +40,17 @@ PROBE_ANSWERS = ("same_process", "new_process", "cannot_tell", "no_answer")
 # same identity-bound path and deliberately NOT an activity kind: the activity
 # read model summarizes timed windows, and these windows follow the host's
 # transcript instead, so summing the two together would mix two quantities.
-# Nothing reads this kind yet; it is collected unscored.
+# Read unscored by ``tool_outcome_reading`` (the timeline's ``tools`` kind) and
+# ``read_tool_outcomes`` (an agent's own view through ``observe``).
 TOOL_OUTCOME_KIND = "tool_outcome_rollup"
+TOOL_OUTCOME_EVENT_TYPE = RUNTIME_EVENT_PREFIX + TOOL_OUTCOME_KIND
 TOOL_OUTCOME_WINDOW_BASES = ("transcript_cursor",)
+TOOL_OUTCOME_NOTE = (
+    "Counts from the host's own record of tool calls, one entry per turn. "
+    "marked_errors can include a search that found nothing or a test meant to "
+    "fail, and a command that fails but reports success is not counted. "
+    "Not a score, and not an input to EISV or any verdict."
+)
 VALID_KINDS = {*ACTIVITY_KINDS, COMPACTION_KIND, PROBE_KIND, TOOL_OUTCOME_KIND}
 RUNTIME_EVENT_TYPES = tuple(RUNTIME_EVENT_PREFIX + kind for kind in ACTIVITY_KINDS)
 COMPACTION_EVENT_TYPE = RUNTIME_EVENT_PREFIX + COMPACTION_KIND
@@ -744,6 +752,70 @@ def _normalize_tool_outcomes(payload: dict[str, Any]) -> dict[str, Any]:
     if unknown is not None:
         result["tool_unknown_status_delta"] = unknown
     return result
+
+
+def _reported_count(payload: Mapping[str, Any], field: str) -> int | None:
+    """A stored count, or None when the row did not report one."""
+    value = payload.get(field)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def tool_outcome_reading(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """The counts of one stored tool-outcome row, under reader-facing names.
+
+    A count the row did not carry is None, never 0. ``lower_bound`` is True
+    when the window is known to be incomplete, so its counts are minimums.
+    """
+    return {
+        "tool_calls": _reported_count(payload, "tool_delta"),
+        "marked_errors": _reported_count(payload, "tool_error_delta"),
+        "not_executed": _reported_count(payload, "tool_not_executed_delta"),
+        "repeated_failures": _reported_count(payload, "repeat_failure_delta"),
+        "unknown_status": _reported_count(payload, "tool_unknown_status_delta"),
+        "lower_bound": payload.get("window_truncated") is True,
+        "host": str(payload.get("host_family") or "") or None,
+    }
+
+
+async def read_tool_outcomes(
+    agent_id: str, *, hours: int = 24, limit: int = 500, recent: int = 10,
+) -> dict[str, Any]:
+    """One agent's tool-outcome counts over the last ``hours``, unscored.
+
+    ``turns_recorded`` 0 means no record in the window, which is not the same
+    as no tool calls: a host without the hook sends nothing.
+    """
+    from src.audit_db import query_audit_events_async
+
+    start = datetime.now(timezone.utc) - timedelta(hours=hours)
+    rows = await query_audit_events_async(
+        agent_id=agent_id, event_type=TOOL_OUTCOME_EVENT_TYPE,
+        start_time=start.isoformat(), limit=limit + 1, order="desc",
+    )
+    more = len(rows) > limit
+    turns = [
+        {"ts": row.get("timestamp"), **tool_outcome_reading(_as_mapping(row.get("details")))}
+        for row in rows[:limit]
+    ]
+
+    def total(field: str) -> int | None:
+        known = [turn[field] for turn in turns if turn[field] is not None]
+        return sum(known) if known else None
+
+    return {
+        "window_hours": hours,
+        "turns_recorded": len(turns),
+        "tool_calls": total("tool_calls"),
+        "marked_errors": total("marked_errors"),
+        "not_executed": total("not_executed"),
+        "repeated_failures": total("repeated_failures"),
+        "unknown_status": total("unknown_status"),
+        "lower_bound": more or any(turn["lower_bound"] for turn in turns),
+        "recent_turns": list(reversed(turns[:recent])),
+        "note": TOOL_OUTCOME_NOTE,
+    }
 
 
 def _normalize_probe(payload: dict[str, Any]) -> dict[str, Any]:

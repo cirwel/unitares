@@ -216,6 +216,23 @@ describe("Timeline tab", () => {
     expect(t.names()[0]).toContain("<img");
   });
 
+  it("draws tool-call turns neutrally, totals them, and skips empty turns", async () => {
+    const f = fixture(2);
+    const tools = (min, n, extra) => ({ kind: "tools", ts: iso(min), agent_id: uid(0), event_id: `t-${min}`, tool_calls: n, marked_errors: 0, not_executed: 0, repeated_failures: 0, unknown_status: null, lower_bound: false, host: "claude", ...extra });
+    f.events.push(tools(2, 9, { marked_errors: 2, lower_bound: true }), tools(1, 4), tools(0.5, 0));
+    const t = await mount(f);
+    const marks = [...t.rows()[0].querySelectorAll(".tl-mk.tools")];
+    expect(marks).toHaveLength(2);
+    expect(marks.some((m) => m.classList.contains("bad"))).toBe(false);
+    expect(t.rows()[0].querySelector(".tl-sub").textContent).toContain("13 tool calls");
+    expect(t.rows()[1].querySelector(".tl-sub").textContent).not.toContain("tool call");
+    marks[0].click();
+    const detail = t.doc.getElementById("tl-detail").textContent;
+    expect(detail).toContain("9 tool calls · 2 marked as errors");
+    expect(detail).toContain("at least 9");
+    expect(detail).toContain("not reported");
+  });
+
   it("renders external GitHub events neutrally without alarm classes and shows details", async () => {
     const r = fixture(2);
     r.events.push({
@@ -248,6 +265,8 @@ describe("Timeline tab", () => {
   });
 });
 
+const KINDS = "&kinds=checkin,outcome,lifecycle,knowledge,lineage,dialectic,external,tools";
+
 describe("DATA.timeline", () => {
   it("asks for the window and the substrate choice", async () => {
     const dom = new JSDOM("<div></div>", { runScripts: "outside-only", url: "https://gov.example/dashboard" });
@@ -255,7 +274,7 @@ describe("DATA.timeline", () => {
     dom.window.fetch = async (url) => { urls.push(url); return { ok: true, status: 200, json: async () => ({ success: true, events: [], agents: [], truncated: [], counts: {} }) }; };
     dom.window.eval(dataSource);
     const r = await dom.window.DATA.timeline({ hours: 24, includeSubstrate: false });
-    expect(urls[0]).toBe("/v1/timeline?hours=24&include_substrate=0&limit=2000");
+    expect(urls[0]).toBe("/v1/timeline?hours=24&include_substrate=0&limit=2000" + KINDS);
     expect(r.source).toBe("live");
     expect(r.data.events).toEqual([]);
   });
@@ -267,7 +286,7 @@ describe("DATA.timeline", () => {
     dom.window.eval(dataSource);
     await dom.window.DATA.timeline({ hours: 1 });
     await dom.window.DATA.timeline({ hours: 6 });
-    expect(urls).toEqual(["/v1/timeline?hours=1&include_substrate=1&limit=2000", "/v1/timeline?hours=6&include_substrate=1&limit=2000"]);
+    expect(urls).toEqual(["/v1/timeline?hours=1&include_substrate=1&limit=2000" + KINDS, "/v1/timeline?hours=6&include_substrate=1&limit=2000" + KINDS]);
   });
 });
 

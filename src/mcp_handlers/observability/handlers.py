@@ -346,6 +346,15 @@ async def handle_observe_agent(arguments: Dict[str, Any]) -> Sequence[TextConten
     except Exception:
         pass
 
+    # What the host recorded about this agent's tool calls. Kept beside the
+    # observation, not in it: it is unscored and feeds nothing.
+    tool_outcomes = None
+    try:
+        from src.runtime_observations import read_tool_outcomes
+        tool_outcomes = await read_tool_outcomes(agent_id)
+    except Exception:
+        logger.debug("observe: tool outcomes skipped for %s", agent_id, exc_info=True)
+
     # Add EISV labels for API documentation
     visible_agent_id, uuid_redacted = _observed_agent_identifier(agent_id, meta)
     response_data = {
@@ -357,6 +366,8 @@ async def handle_observe_agent(arguments: Dict[str, Any]) -> Sequence[TextConten
         response_data["uuid_redacted"] = True
     if profile_data:
         response_data["profile"] = profile_data
+    if tool_outcomes is not None:
+        response_data["tool_outcomes"] = tool_outcomes
 
     return success_response(response_data)
 
