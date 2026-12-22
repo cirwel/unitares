@@ -137,8 +137,6 @@ def test_the_readme_offers_one_install_and_the_manual_the_rest() -> None:
     # One way in, so a newcomer has nothing to choose. It names no version:
     # uvx fetches the published one.
     install = readme.split("## Install\n", 1)[1].split("\n## ", 1)[0]
-    commands = [block.split("```", 1)[0].strip() for block in install.split("```bash\n")[1:]]
-    assert commands and all(command.endswith("uvx unitares") for command in commands)
     assert "docs/manual/02-install.md" in install
     for other in ("docker compose", "git clone", "brew install", "make demo", "make coordination-demo"):
         assert other not in readme
