@@ -25,9 +25,9 @@ one.
 2. `.github/workflows/homebrew-tap-publish.yml` runs when that workflow
    completes. `workflow_run` always runs the default branch's copy of a file, so
    this is reviewed `master` code. Its `verify` job holds no secret. It requires
-   the source run's tag to be the newest stable release, to point at the run's
-   commit, to sit on `master`'s first-parent history, and to build on the
-   previous release. It requires a published, non-prerelease release page and an
+   the source run's tag to point at the run's commit and sit on `master`'s
+   first-parent history, and to be the newest of the published stable releases
+   tagged on that line, with every earlier one in its history. It requires a published, non-prerelease release page and an
    archive whose attestation names the tag workflow, the tag and that commit. It
    accepts an artifact holding only the patch and the tap commit, as regular
    files. Only then does the `publish` job enter the `homebrew-release-sync`
@@ -35,9 +35,11 @@ one.
    patch is the one `verify` read, mints a token scoped only to
    `cirwel/homebrew-unitares` with contents and pull-request writes, refuses a
    tap base that changed since rendering, and applies only the two formula files
-   and `SOURCES.json` as regular files. It requires `Formula/unitares.rb` to
-   name the verified archive URL and SHA-256, executes no tap scripts, and opens
-   or updates the single `auto/homebrew-release-sync` draft PR.
+   and `SOURCES.json` as regular files. Each formula's only `url`, `sha256`
+   or `mirror` declarations must be exactly the verified archive URL and SHA-256,
+   even when the patch is empty. It executes no tap scripts, and opens or updates
+   the single `auto/homebrew-release-sync` draft PR. Only the first attempt of a
+   publish run publishes.
 
 Why this needs no approval: a tag on a commit that was never merged runs that
 commit's copy of the first workflow, which could be anything. That copy holds
@@ -90,8 +92,9 @@ at the same tag, is idempotent: the archive must match, and the publisher
 regenerates the draft branch from current tap `main`. The publisher reads the
 artifact of the attempt that triggered it. If tap `main` advanced after
 rendering, publication refuses until the release sync is rerun in full, which
-renders the new base; rerunning only `Homebrew tap publish` reuses the old
-patch and keeps refusing. A different existing asset is a
+renders the new base. Re-running `Homebrew tap publish` itself publishes
+nothing: its `publish` job runs only on a first attempt, because a re-run would
+reuse old checks. A different existing asset is a
 hard failure and requires investigation. The tap also provides a protected
 manual `release-sync.yml` recovery workflow using the same evidence contract.
 Dispatch the upstream workflow at the release tag, for example

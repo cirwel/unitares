@@ -130,7 +130,7 @@ def test_tap_code_cannot_inherit_upstream_signing_or_release_write_authority():
     assert 'secrets.' not in yaml.safe_dump(verifying)
     assert publishing['environment'] == 'homebrew-release-sync'
     assert publishing['needs'] == 'verify'
-    assert 'if' not in publishing  # it runs only when verify ran and passed
+    assert publishing['if'] == "vars.UNITARES_HOMEBREW_RELEASE_SYNC_ENABLED == 'true' && github.run_attempt == 1"
     for condition in (
         "vars.UNITARES_HOMEBREW_RELEASE_SYNC_ENABLED == 'true'",
         "github.event.workflow_run.conclusion == 'success'",
@@ -149,6 +149,7 @@ def test_tap_code_cannot_inherit_upstream_signing_or_release_write_authority():
     assert 'git rev-list --first-parent "$master"' in gate and 'master=refs/remotes/origin/master' in gate
     assert '| grep -q' not in gate  # a pipe into grep -q fails under pipefail on a match
     assert 'is not the newest stable release' in gate and 'does not build on' in gate
+    assert '--exclude-drafts --exclude-pre-releases' in gate
     assert '--source-ref "refs/tags/$tag"' in gate and '--signer-digest "$SOURCE_SHA"' in gate
     names = [s['name'] for s in publishing['steps']]
     assert names.index('Require the patch that verify read') < names.index('Mint a tap-scoped App token')
@@ -175,7 +176,7 @@ def test_render_guard_refuses_a_repository_level_app_key(release_env):
         assert result.returncode == expected
 
 
-@pytest.mark.parametrize('mode', ['regular', 'extra_only', 'mixed_extra', 'symlink', 'deletion', 'missing', 'empty', 'rename_from_extra', 'wrong_url', 'wrong_sha'])
+@pytest.mark.parametrize('mode', ['regular', 'extra_only', 'mixed_extra', 'symlink', 'deletion', 'missing', 'empty', 'rename_from_extra', 'wrong_url', 'wrong_sha', 'empty_outdated', 'comment_decoy', 'extra_url', 'lease_plane_stale'])
 def test_publisher_patch_policy_with_real_git(tmp_path, mode):
     repo = tmp_path / 'repo'
     repo.mkdir()
@@ -187,10 +188,16 @@ def test_publisher_patch_policy_with_real_git(tmp_path, mode):
     git('init', '-q')
     git('config', 'user.name', 'Fixture')
     git('config', 'user.email', 'fixture@example.invalid')
+    url = 'https://github.com/cirwel/unitares/releases/download/v3.7.0/unitares-3.7.0.tar.gz'
+    sha = 'a' * 64
+    verified = f'class U\n  url "{url}"\n  sha256 "{sha}"\nend\n'
+    outdated = verified.replace('3.7.0', '3.6.0').replace(sha, 'f' * 64)
     target = repo / 'Formula/unitares.rb'
+    lease = repo / 'Formula/unitares-lease-plane.rb'
     target.parent.mkdir()
-    target.write_text('original\n')
-    (repo / 'Formula/unitares-lease-plane.rb').write_text('original\n')
+    baseline = verified if mode == 'empty' else outdated
+    target.write_text(baseline)
+    lease.write_text(baseline)
     if mode == 'rename_from_extra':
         (repo / 'scripts').mkdir()
         (repo / 'scripts/rename-source').write_text('rename candidate\n')
@@ -202,14 +209,20 @@ def test_publisher_patch_policy_with_real_git(tmp_path, mode):
     outside.write_text('outside unchanged\n')
     if mode == 'rename_from_extra':
         git('mv', 'scripts/rename-source', 'SOURCES.json')
-    url = 'https://github.com/cirwel/unitares/releases/download/v3.7.0/unitares-3.7.0.tar.gz'
-    sha = 'a' * 64
-    if mode in ('regular', 'mixed_extra'):
-        target.write_text(f'  url "{url}"\n  sha256 "{sha}"\n')
+    if mode in ('regular', 'mixed_extra', 'wrong_url', 'wrong_sha', 'comment_decoy', 'extra_url'):
+        target.write_text(verified)
+        lease.write_text(verified)
+    if mode == 'lease_plane_stale':
+        target.write_text(verified)
     if mode == 'wrong_url':
-        target.write_text(f'  url "{url.replace("3.7.0", "3.6.0")}"\n  sha256 "{sha}"\n')
+        target.write_text(verified.replace('v3.7.0/unitares-3.7.0', 'v3.6.0/unitares-3.6.0'))
     if mode == 'wrong_sha':
-        target.write_text(f'  url "{url}"\n  sha256 "{"b" * 64}"\n')
+        target.write_text(verified.replace(sha, 'b' * 64))
+    if mode == 'comment_decoy':
+        # The verified values only in a comment; the live declarations differ.
+        target.write_text(f'class U\n  # url "{url}"\n  # sha256 "{sha}"\n' + outdated.split('\n', 1)[1])
+    if mode == 'extra_url':
+        target.write_text(verified.replace('end\n', '  stable do\n    url "https://example.invalid/x.tar.gz"\n  end\nend\n'))
     if mode in ('extra_only', 'mixed_extra'):
         (repo / 'scripts').mkdir()
         (repo / 'scripts/untrusted.py').write_text('raise RuntimeError("must never execute")\n')
@@ -239,8 +252,10 @@ def test_publisher_patch_policy_with_real_git(tmp_path, mode):
         assert git('diff', '--cached', '--name-only') == b''
     if mode == 'rename_from_extra':
         assert 'unexpected patch path: scripts/rename-source' in result.stderr
+    if mode in ('wrong_url', 'wrong_sha', 'comment_decoy', 'extra_url', 'lease_plane_stale', 'empty_outdated'):
+        assert 'must declare exactly the verified archive URL and SHA-256' in result.stderr
     if mode == 'regular':
-        assert git('diff', '--cached', '--name-only').decode().strip() == 'Formula/unitares.rb'
+        assert git('diff', '--cached', '--name-only').decode().split() == ['Formula/unitares-lease-plane.rb', 'Formula/unitares.rb']
 
 
 def _gate_script():
@@ -275,7 +290,9 @@ def gate_repo(tmp_path):
     git('commit', '-q', '--allow-empty', '-m', 'stray')
     shas['stray'] = git('rev-parse', 'HEAD')
     git('checkout', '-q', 'master')
-    git('update-ref', 'refs/remotes/origin/master', shas['release'])
+    git('commit', '-q', '--allow-empty', '-m', 'after')
+    shas['after'] = git('rev-parse', 'HEAD')
+    git('update-ref', 'refs/remotes/origin/master', shas['after'])
     git('tag', 'v1.0.0', shas['base'])
     git('tag', 'v1.1.0', shas['release'])
     bin_dir = tmp_path / 'bin'
@@ -284,6 +301,7 @@ def gate_repo(tmp_path):
 printf '%s\\n' "$*" >> "$CALLS"
 case "$1 $2" in
   'release view') printf '%s\\n' "$RELEASE_STATE" ;;
+  'release list') printf '%b\\n' "$PUBLISHED_TAGS" ;;
   'release download')
     while [ $# -gt 0 ]; do [ "$1" = --output ] && { printf 'archive' > "$2"; exit 0; }; shift; done; exit 1 ;;
   'attestation verify') [ "$BAD_SIGNATURE" = true ] && exit 1; printf '[{}]\\n' ;;
@@ -297,7 +315,7 @@ esac
     env = {**os.environ, 'PATH': f'{bin_dir}:{os.environ["PATH"]}', 'RUNNER_TEMP': str(tmp_path),
            'GITHUB_OUTPUT': str(tmp_path / 'outputs'), 'GITHUB_REPOSITORY': 'cirwel/unitares',
            'CALLS': str(tmp_path / 'calls'), 'RELEASE_STATE': 'false false', 'BAD_SIGNATURE': 'false',
-           'SOURCE_REF_NAME': 'v1.1.0', 'SOURCE_SHA': shas['release']}
+           'SOURCE_REF_NAME': 'v1.1.0', 'SOURCE_SHA': shas['release'], 'PUBLISHED_TAGS': 'v1.0.0\\nv1.1.0'}
     return repo, git, shas, env
 
 
@@ -325,6 +343,7 @@ def test_tap_publish_gate_accepts_the_newest_release_on_master(gate_repo, tmp_pa
     ('decoy_origin_master_tag', "not on master's first-parent history"),
     ('replay_older_release', 'is not the newest stable release'),
     ('cut_from_older_history', 'does not build on'),
+    ('two_tags_on_older_commit', 'does not build on'),
     ('draft_release', 'no published stable release page'),
     ('prerelease', 'no published stable release page'),
     ('bad_signature', ''),
@@ -350,7 +369,12 @@ def test_tap_publish_gate_refuses(gate_repo, case, message):
         env.update(SOURCE_REF_NAME='v1.0.0', SOURCE_SHA=shas['base'])
     elif case == 'cut_from_older_history':
         git('tag', 'v2.0.0', shas['mid'])
-        env.update(SOURCE_REF_NAME='v2.0.0', SOURCE_SHA=shas['mid'])
+        env.update(SOURCE_REF_NAME='v2.0.0', SOURCE_SHA=shas['mid'], PUBLISHED_TAGS='v1.0.0\\nv1.1.0\\nv2.0.0')
+    elif case == 'two_tags_on_older_commit':
+        git('tag', 'v2.0.0', shas['mid'])
+        git('tag', 'v2.0.1', shas['mid'])
+        env.update(SOURCE_REF_NAME='v2.0.1', SOURCE_SHA=shas['mid'],
+                   PUBLISHED_TAGS='v1.0.0\\nv1.1.0\\nv2.0.0\\nv2.0.1')
     elif case == 'draft_release':
         env['RELEASE_STATE'] = 'true false'
     elif case == 'prerelease':
@@ -434,3 +458,15 @@ def test_artifact_check_refuses_a_symlinked_directory(tmp_path):
                             env={**os.environ, 'RUNNER_TEMP': str(tmp_path), 'GITHUB_OUTPUT': str(tmp_path / 'o')},
                             capture_output=True, text=True)
     assert result.returncode != 0 and 'not a plain directory' in result.stderr
+
+
+@pytest.mark.parametrize('case', ['stray_higher_tag_off_master', 'unpublished_higher_tag_on_master'])
+def test_tap_publish_gate_ignores_tags_that_are_not_published_master_releases(gate_repo, case):
+    repo, git, shas, env = gate_repo
+    if case == 'stray_higher_tag_off_master':
+        git('tag', 'v9.0.0', shas['stray'])
+        env['PUBLISHED_TAGS'] = 'v1.0.0\\nv1.1.0\\nv9.0.0'
+    else:
+        git('tag', 'v1.2.0', shas['after'])  # tagged, release page not published yet
+    result = _run_gate(repo, env)
+    assert result.returncode == 0, result.stderr
