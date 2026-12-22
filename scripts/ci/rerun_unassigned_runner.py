@@ -43,10 +43,10 @@ def left_red(why: str) -> int:
     return 0
 
 
-def never_got_a_runner(repo: str, job: dict) -> bool:
+def never_got_a_runner(job: dict) -> bool:
     if job["conclusion"] != "cancelled" or job.get("runner_id") or job.get("steps"):
         return False
-    notes = gh_json("api", f"repos/{repo}/check-runs/{job['id']}/annotations")
+    notes = gh_json("api", f"{job['check_run_url']}/annotations")
     return any(UNASSIGNED_TEXT in (note.get("message") or "") for note in notes)
 
 
@@ -66,7 +66,7 @@ def evaluate(repo: str, run_id: str) -> int:
     for job in jobs:
         if job["conclusion"] in ("success", "skipped") or job["name"] == AGGREGATE_JOB:
             continue
-        if not never_got_a_runner(repo, job):
+        if not never_got_a_runner(job):
             return left_red(f"`{job['name']}` ended {job['conclusion']}, and not for want of a runner.")
         unplaced.append(job["name"])
     if not unplaced:

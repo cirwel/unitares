@@ -23,7 +23,9 @@ spec.loader.exec_module(rerun)
 
 
 def job(name, conclusion="success", runner_id=7, steps=({"name": "x"},), id=1):
+    # The check-run id differs from the job id here on purpose.
     return {"id": id, "name": name, "conclusion": conclusion,
+            "check_run_url": f"https://api.github.com/repos/o/r/check-runs/{id + 900}",
             "runner_id": runner_id, "steps": list(steps)}
 
 
@@ -40,7 +42,7 @@ class GitHub:
 
     def get(self, _api, path):
         if path.endswith("/annotations"):
-            assert "/check-runs/2/" in path
+            assert path == "https://api.github.com/repos/o/r/check-runs/902/annotations"
             return self.notes
         if "/jobs?" in path:
             return {"total_count": self.total or len(self.jobs), "jobs": self.jobs}
