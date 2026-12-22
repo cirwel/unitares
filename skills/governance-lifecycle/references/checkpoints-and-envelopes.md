@@ -147,7 +147,10 @@ describes the assessment-row acknowledgement:
   reads `not_queued` only, since the first reply named the conditions. Read it
   rather than inferring admission from
   `calibration_excluded: false`; a `claim_only` row is not excluded and still
-  does not train calibration.
+  does not train calibration. An outcome you report yourself, or send as
+  `recent_tool_results`, is capped below the evidence floor however it is
+  phrased, so expect `below_evidence_floor` unless the server or an outside
+  signal observed it.
 - When `UNITARES_REVIEW_NUDGE` is enabled, a warmed session may receive a
   once-per-session `review_suggested` nudge for low confidence, high complexity,
   or a guide verdict, pointing to `request_review` (on-record review) or

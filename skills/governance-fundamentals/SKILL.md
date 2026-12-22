@@ -157,7 +157,9 @@ provenance.
 
 - Grounding comes from objective signals (test pass/fail, exit codes, lint, file
   ops) via `auto_ground_truth.py` and `outcome_event`, without requiring human
-  validation for deterministic evidence.
+  validation for deterministic evidence. Only rows the server or an outside
+  signal observed train calibration; an agent's own report of those signals is
+  recorded and graded but not admitted.
 - Self-submitted outcomes (`record_result` / `outcome_event`) cap at
   `self_report_with_refs` (evidence weight 0.35), below the 0.65 calibration
   admission floor, however the detail is phrased; server/external observations
