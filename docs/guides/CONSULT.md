@@ -68,6 +68,9 @@ What to expect:
 Start Ollama, or another OpenAI-compatible server, and give it a model. Then
 tell UNITARES which model to use:
 
+- **One-command install (`uvx unitares`):** with Ollama on its usual port, the
+  agent names the model when it asks, `consult(model="<your-model>")`. This
+  install has no setting for a default model.
 - **Docker install:** from your checkout, run
 
   ```bash
@@ -85,15 +88,20 @@ tell UNITARES which model to use:
 Other servers, and which addresses count as local, are in
 [Choose a model](../manual/02-install.md#choose-a-model-optional).
 
-### Claude, Codex and Antigravity (source install)
+### Claude, Codex and Antigravity
 
 This uses the command-line tools you are already signed in to, on your existing
-plans. The UNITARES server has to run directly on the same machine, from a
-[source install](../install/PLAYBOOK.md): the Docker image does not contain
-those tools.
+plans.
 
-It also needs one extra service, the agent orchestrator, which starts the tools
-and collects their answers. You need [Elixir](https://elixir-lang.org/install.html).
+**With the one-command install (`uvx unitares`)** there is nothing to set up.
+If `claude`, `codex` or `agy` is installed and signed in on the machine,
+`consult` can ask it. `other_models = false` in the server's `settings.toml`
+(`uvx unitares status` shows where it is while the server runs) turns this off.
+
+**With a source install,** the server has to run directly on the
+same machine as the tools, which the Docker image does not contain. It also
+needs one extra service, the agent orchestrator, which starts the tools and
+collects their answers. You need [Elixir](https://elixir-lang.org/install.html).
 
 1. Make a token that the server and the service share:
 
@@ -126,6 +134,7 @@ and collects their answers. You need [Elixir](https://elixir-lang.org/install.ht
 
 If you call `consult` with `effort="thorough"` and name no host, the server
 picks for you and skips models from the caller's own company. With more than one
-to choose from, it asks you to set an order first; the
+to choose from, it asks the agent to name one (`host_id`) or for an order set in
+the inference hosts file; the
 [intent map](../integration/INTENT_MAP.md#model-calls) covers that and the other
 routing rules.
