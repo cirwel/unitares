@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rerun a failed Tests run whose only problem is a job that got no runner.
+"""Rerun a failed Tests run whose only problem is a macOS job with no runner.
 
 GitHub cancels a hosted-runner job it cannot place after about 15 minutes,
 whatever the job's own timeout-minutes says. The required `test (3.12)` check
@@ -9,12 +9,16 @@ the missing job again. It never reports a result of its own.
 
 It reruns only when every one of these holds; anything else is left red:
 
-- every job passed or was skipped, except the aggregate check and the
-  unplaced job or jobs;
-- each unplaced job was cancelled with no runner and no steps, and carries
+- every job passed or was skipped, except the macOS job and the aggregate
+  check, which stops at the missing macOS result before its own checks run;
+- the macOS job was cancelled with no runner and no steps, and carries
   GitHub's "not acquired by Runner" annotation;
+- the run came from a push or a pull request; the merge queue has already
+  dropped the entry behind a failed merge_group run;
 - the run is still the newest for its branch and event, because rerunning an
-  older one would cancel the newer run through the concurrency group;
+  older one would cancel the newer run through the concurrency group. Forks
+  that share a branch name look like one branch here, so the older of two
+  such runs is left red;
 - fewer than MAX_ATTEMPTS attempts have been made.
 
 GITHUB_TOKEN-only, no metered APIs (execution-cost policy).
@@ -34,6 +38,8 @@ from merge_loss_common import degraded, gh, gh_json, summary  # noqa: E402
 
 GUARD = "rerun-unassigned-runner"
 AGGREGATE_JOB = "test (3.12)"
+MACOS_JOB = "macos platform tests"
+EVENTS = ("push", "pull_request")
 UNASSIGNED_TEXT = "was not acquired by Runner"
 MAX_ATTEMPTS = 3
 
@@ -54,6 +60,8 @@ def evaluate(repo: str, run_id: str) -> int:
     run = gh_json("api", f"repos/{repo}/actions/runs/{run_id}")
     if run["status"] != "completed" or run["conclusion"] != "failure":
         return left_red(f"Run {run_id} is {run['status']}/{run['conclusion']}, not a finished failure.")
+    if run["event"] not in EVENTS:
+        return left_red(f"Run {run_id} came from {run['event']}.")
     if run["run_attempt"] >= MAX_ATTEMPTS:
         return left_red(f"Run {run_id} already had {run['run_attempt']} attempts.")
 
@@ -62,15 +70,13 @@ def evaluate(repo: str, run_id: str) -> int:
     if len(jobs) != page["total_count"]:
         return degraded(GUARD, f"read {len(jobs)} of {page['total_count']} jobs")
 
-    unplaced = []
     for job in jobs:
-        if job["conclusion"] in ("success", "skipped") or job["name"] == AGGREGATE_JOB:
+        if job["name"] in (MACOS_JOB, AGGREGATE_JOB) or job["conclusion"] in ("success", "skipped"):
             continue
-        if not never_got_a_runner(job):
-            return left_red(f"`{job['name']}` ended {job['conclusion']}, and not for want of a runner.")
-        unplaced.append(job["name"])
-    if not unplaced:
-        return left_red("Every job got a runner.")
+        return left_red(f"`{job['name']}` ended {job['conclusion']}.")
+    macos = [job for job in jobs if job["name"] == MACOS_JOB]
+    if len(macos) != 1 or not never_got_a_runner(macos[0]):
+        return left_red(f"`{MACOS_JOB}` was not left without a runner.")
 
     query = urlencode({"branch": run["head_branch"], "event": run["event"], "per_page": 1})
     newest = gh_json("api", f"repos/{repo}/actions/workflows/{run['workflow_id']}/runs?{query}")
@@ -80,7 +86,7 @@ def evaluate(repo: str, run_id: str) -> int:
     gh("api", "--method", "POST", f"repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs")
     summary(
         f"**{GUARD}: rerun requested** for run {run_id} after attempt {run['run_attempt']} "
-        f"of at most {MAX_ATTEMPTS}. No runner was assigned to: {', '.join(unplaced)}."
+        f"of at most {MAX_ATTEMPTS}. No runner was assigned to `{MACOS_JOB}`."
     )
     return 0
 

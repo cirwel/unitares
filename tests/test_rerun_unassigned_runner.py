@@ -83,12 +83,14 @@ def test_reruns_when_the_only_problem_is_a_missing_runner(github, capsys):
     lambda g: g.mac.update(steps=[{"name": "Checkout code"}]),
     lambda g: g.notes.clear(),
     lambda g: g.jobs.remove(g.mac),
+    lambda g: (g.mac.update(name="dashboard"), g.jobs.append(job(rerun.MACOS_JOB))),
+    lambda g: g.run.update(event="merge_group"),
     lambda g: g.run.update(run_attempt=rerun.MAX_ATTEMPTS),
     lambda g: g.run.update(status="in_progress", conclusion=None),
     lambda g: setattr(g, "newest", 51),
     lambda g: setattr(g, "total", 101),
 ], ids=["other-job-failed", "macos-tests-failed", "had-a-runner", "had-steps", "no-annotation",
-        "aggregate-only", "attempts-spent", "already-rerunning", "superseded", "partial-job-list"])
+        "aggregate-only", "other-job-unplaced", "merge-queue", "attempts-spent", "already-rerunning", "superseded", "partial-job-list"])
 def test_leaves_every_other_run_alone(github, change):
     change(github)
     assert rerun.main() == 0
@@ -109,7 +111,17 @@ def test_workflow_runs_trusted_code_and_names_match_tests_yml():
     workflow = yaml.safe_load(text)
     tests = yaml.safe_load((WORKFLOWS / "tests.yml").read_text(encoding="utf-8"))
     assert workflow[True]["workflow_run"]["workflows"] == [tests["name"]]
-    assert tests["jobs"]["test"]["name"] == rerun.AGGREGATE_JOB
+    aggregate = tests["jobs"]["test"]
+    assert aggregate["name"] == rerun.AGGREGATE_JOB
+    assert tests["jobs"]["macos-platform"]["name"] == rerun.MACOS_JOB
+    # A missing macOS job must stop the aggregate before it can fail on its own
+    # checks (shard legs, coverage), or a rerun could hide that failure.
+    names = [step["name"] for step in aggregate["steps"]]
+    assert names[:3] == [
+        "Require native bootstrap and recovery acceptance to pass",
+        "Require every test shard to pass",
+        "Require the macOS platform tests to pass",
+    ]
     assert workflow["permissions"] == {"contents": "read"}
     steps = workflow["jobs"]["rerun"]["steps"]
     assert steps[0]["with"]["ref"] == "${{ github.event.repository.default_branch }}"
