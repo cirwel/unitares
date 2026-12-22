@@ -128,7 +128,7 @@ CLAUDE.md as read by the readers does not list "tag a release" or "CI gate seman
 
 **Basis:** operator delegation, 2026-10-22: "can you make the calls for the federation". The working agent made each choice below under that delegation; nothing here claims that the operator weighed each option. Merging this document is the ratification, and the operator vetoes by removing the merge label.
 
-**Changed since this was drafted.** On 2026-10-17 the operator gave the agents every release act except the `release-promotion` approval, including the tag and the release page (KG `2026-10-18T05:54:48.538440+00:00`). On 2026-10-18 the agents' App was granted `actions: write` for the Promote Release dispatch (#2898). `RELEASE_PROCESS.md` now says both. Read "the operator tags" and "the operator performs each act" above in that light: the releasing agent does those acts.
+**Changed since this was drafted.** On 2026-10-17 the operator gave the agents every release act except the `release-promotion` approval, including the tag and the release page (KG `2026-10-18T05:54:48.538440+00:00`). On 2026-10-18 the agents' App was granted `actions: write` for the Promote Release dispatch (#2898). On 2026-12-22 the operator dropped the `release-promotion` approval too, since it came after the same checks and added nothing they had not checked: Promote Release now moves `latest` once they pass. `RELEASE_PROCESS.md` now says all three. Read "the operator tags" and "the operator performs each act" above in that light: the releasing agent does those acts.
 
 | # | Decision | Taken | Why |
 |---|---|---|---|
