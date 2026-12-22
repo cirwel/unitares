@@ -36,6 +36,7 @@ check() {
 
 failures=0
 governance_ok=0
+governance_listed=0
 
 # --- governance-host roster, from the registry --------------------------------
 roster=""
@@ -62,6 +63,7 @@ fi
 if [ -n "$roster" ]; then
     while IFS=$'\t' read -r name url accepted role; do
         [ -n "$url" ] || continue
+        [ "$role" = "governance" ] && governance_listed=1
         if check "$name" "$url" "$accepted"; then
             # Keyed off the registry's role marker, never off a port literal.
             # Matching the port here would be the same hand-kept coupling this
@@ -81,9 +83,11 @@ if [ -n "$roster" ]; then
             failures=$((failures + 1))
         fi
     done <<< "$roster"
-    if [ "$governance_ok" -eq 0 ]; then
+    if [ "$governance_listed" -eq 0 ]; then
         # A roster with no governance probe means the registry lost its role
-        # marker. Silence here would suppress the pool check invisibly.
+        # marker. Silence here would suppress the pool check invisibly. A
+        # governance probe that is listed but failed has its own FAIL line;
+        # reporting that as a missing role sent triage to the registry.
         echo "[$(ts)] FAIL health-watchdog roster — no probe declares role=governance; the Postgres pool check cannot run" >> "$LOG"
         failures=$((failures + 1))
     fi
@@ -131,17 +135,27 @@ fi
 # Gated on the GOVERNANCE probe specifically, not on the aggregate. With six
 # rostered services, an aggregate gate would let a routine dialectic-live or
 # wave3a restart suppress a real pool problem for the whole window.
+# A FAIL line, not WARN: the fleet wrapper alerts only on a FAIL name seen on
+# two checks in a row, so one busy moment stays quiet and a sustained problem
+# surfaces. "connected" alone said nothing about exhaustion: on 2026-12-21 the
+# server logged thousands of pool acquire timeouts while this read stayed
+# clean. Saturated = the pool at its maximum size with no idle connection.
 if [ "$governance_ok" -eq 1 ]; then
-    db_status=$(curl -s --max-time 5 "$GOVERNANCE_HEALTH_URL" 2>/dev/null | "$PYTHON" -c "
+    db_report=$(curl -s --max-time 5 "$GOVERNANCE_HEALTH_URL" 2>/dev/null | "$PYTHON" -c "
 import sys, json
 try:
-    d = json.load(sys.stdin)
-    print(d.get('database', {}).get('status', 'unknown'))
+    db = json.load(sys.stdin).get('database') or {}
 except Exception:
-    print('unknown')
-" 2>/dev/null)
-    if [ "$db_status" != "connected" ]; then
-        echo "[$(ts)] WARN governance db pool: $db_status" >> "$LOG"
+    db = {}
+status = db.get('status', 'unknown')
+size, idle, top = (db.get(k) for k in ('pool_size', 'pool_idle', 'pool_max'))
+if status != 'connected':
+    print(status)
+elif all(isinstance(v, int) for v in (size, idle, top)) and top > 0 and size >= top and idle == 0:
+    print(f'saturated: all {top} connections in use')
+" 2>/dev/null) || db_report="unknown"
+    if [ -n "$db_report" ]; then
+        echo "[$(ts)] FAIL governance db pool — $db_report" >> "$LOG"
         failures=$((failures + 1))
     fi
 fi
