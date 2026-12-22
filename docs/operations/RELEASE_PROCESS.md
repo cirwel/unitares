@@ -83,12 +83,13 @@ holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
    to print the exact post-merge commands with the SHA and version filled in.
    It also rebuilds `release-notes-X.Y.Z.md` from the merged commit's changelog,
    so entries folded in while the release PR was under review are in the notes.
-   Create and push the annotated tag on the merged release commit when signing is
-   available:
-   `git tag -s vX.Y.Z <merged-sha> -m "UNITARES vX.Y.Z" && unitares-github -- git push origin vX.Y.Z`.
-   Do not replace an existing public tag merely to add a signature. A tag an agent
-   creates names that agent as its tagger, not the Git identity configured on the
-   host.
+   Create and push the annotated tag on the merged release commit, as the agents'
+   App: `GIT_COMMITTER_NAME='unitares-agents[bot]' GIT_COMMITTER_EMAIL='342195540+unitares-agents[bot]@users.noreply.github.com' git tag -a vX.Y.Z <merged-sha> -m "UNITARES vX.Y.Z" && unitares-github -- git push origin vX.Y.Z`
+   (`prepare_release.py --after-merge` prints it with the SHA filled in).
+   Without those two settings the tag names the Git identity configured on the
+   host, which is how `v5.1.0` and `sdk-v0.7.1` came to name the operator; their
+   release page says so. Do not replace an existing public tag to change its
+   tagger or to add a signature.
 6. **[Releasing agent] Publish the GitHub release page (triggers `Publish Container` and Zenodo).**
    Run `unitares-github -- gh release create vX.Y.Z --title "vX.Y.Z" --notes-file "$(git rev-parse --git-dir)/release-prep/release-notes-X.Y.Z.md"`.
    If `unitares-github` refuses `gh release` as an unsupported command, stop
@@ -237,7 +238,7 @@ The SDK has its own version series in `agents/sdk/pyproject.toml`.
 2. **[Releasing agent] Tag and push `sdk-vX.Y.Z` at the merged `master` commit (triggers `publish-sdk.yml`).**
    Confirm the `pypi` GitHub environment and PyPI trusted publisher are
    registered for `cirwel/unitares` / `publish-sdk.yml`. Create and push
-   `sdk-vX.Y.Z` at the merged commit (`git tag -s sdk-vX.Y.Z <merged-sha> -m "unitares-sdk vX.Y.Z" && unitares-github -- git push origin sdk-vX.Y.Z`);
+   `sdk-vX.Y.Z` at the merged commit, with the same two tagger settings as the server tag (`git tag -a sdk-vX.Y.Z <merged-sha> -m "unitares-sdk vX.Y.Z" && unitares-github -- git push origin sdk-vX.Y.Z`);
    pushing the `sdk-v*` tag triggers `publish-sdk.yml`, which refuses a tag whose
    version differs from `agents/sdk/pyproject.toml`.
 3. **[Operator / Releasing agent] Approve the `pypi` environment if gated, then verify PyPI.**

@@ -711,6 +711,16 @@ def refresh_release_notes(repo_root: Path, version: str, sha: str, notes_file: P
     return True
 
 
+# The releasing agent tags as the agents' GitHub App, not as whoever the host's
+# Git is configured for: v5.1.0 and sdk-v0.7.1 were tagged without this and name
+# the operator as tagger. No signing key is configured for the App, so the tag is
+# annotated, not signed.
+AGENT_TAGGER_ENV = (
+    "GIT_COMMITTER_NAME='unitares-agents[bot]' "
+    "GIT_COMMITTER_EMAIL='342195540+unitares-agents[bot]@users.noreply.github.com'"
+)
+
+
 def format_after_merge(version: str, sha: str, notes_file: Path | None = None) -> str:
     clean_version = version.lstrip("v")
     tag = f"v{clean_version}"
@@ -724,7 +734,7 @@ def format_after_merge(version: str, sha: str, notes_file: Path | None = None) -
         f"## 1. Releasing Agent — Create and push the release tag\n"
         f"```bash\n"
         f"unitares-github -- git fetch origin master\n"
-        f'git tag -s {tag} {sha} -m "UNITARES {tag}"\n'
+        f'{AGENT_TAGGER_ENV} git tag -a {tag} {sha} -m "UNITARES {tag}"\n'
         f"unitares-github -- git push origin {tag}\n"
         f"```\n\n"
         f"## 2. Releasing Agent — Publish the GitHub release page (triggers Publish Container)\n"
