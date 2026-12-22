@@ -48,17 +48,17 @@ only surface and not the agent runtime itself.
 
 ### Two fast paths
 
-- **Operator, "just make it run":** [Install](../../README.md#install) (Homebrew preview on Apple Silicon Mac or Docker Compose) → [3 · Running the server](03-running-the-server.md). Full setup options, Compose profiles, and source playbook: [2 · Installation](02-install.md).
+- **Operator, "just make it run":** [2 · Installation](02-install.md) → [3 · Running the server](03-running-the-server.md).
 - **Integrator, "I have a server, wire my agent":** [4 · Integrating agents](04-integrating-agents.md) → [5 · Reading the record](05-reading-the-signals.md).
 
 ## Chapters
 
 1. **[Overview & concepts](01-overview.md)** — what it is, where it fits, the record's vocabulary (identity, findings, review, outcomes), the policy action, and the EISV instrument.
-2. **[Installation](02-install.md)** — Apple Silicon Homebrew preview, Docker quickstart and the parts you can switch on or off, and the bare-metal (Postgres + AGE + pgvector) playbook.
-3. **[Running the server](03-running-the-server.md)** — entry point, ports, transports, the dashboard, environment configuration, and exposing beyond loopback.
+2. **[Installation](02-install.md)** — one command on your own machine, Docker on a server, and links to the other ways.
+3. **[Running the server](03-running-the-server.md)** — entry point, ports, transports, the dashboard, environment configuration, the parts you can switch on or off, model settings, and exposing beyond loopback.
 4. **[Integrating agents](04-integrating-agents.md)** — the check-in loop, identity rules, primary tools, policy-action handling, and links to the complete client references.
 5. **[Reading the record](05-reading-the-signals.md)** — findings and shared memory, outcomes and their trust boundary, the policy action and recovery, then the EISV instrument and how *not* to trust its numbers blindly.
-6. **[Operating](06-operating.md)** — resident agents, security posture, database ownership, config tuning, and the operator runbook map.
+6. **[Operating](06-operating.md)** — resident agents, security posture, database ownership, config tuning, updates and backups, and the operator runbook map.
 7. **[Troubleshooting](07-troubleshooting.md)** — routes to the symptom-indexed troubleshooting guide and the install playbook.
 
 ## Where the canonical docs live
