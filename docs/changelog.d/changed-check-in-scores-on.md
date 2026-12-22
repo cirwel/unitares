@@ -1,1 +1,0 @@
-- **One-command install (`uvx unitares`):** check-in scores (EISV) are now on by default, as in the full Docker setup, so every part in `settings.toml` starts on. An install that already has a `settings.toml` keeps what the file says: set `check_in_scores = true` there to turn them on. `check_in_scores = false` still turns them off.

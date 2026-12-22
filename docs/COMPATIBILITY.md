@@ -8,7 +8,7 @@ artifact in another.
 
 | Artifact | Current version | Role and compatibility |
 |---|---:|---|
-| UNITARES server | `v5.1.1` | Source version string. Master may carry further unreleased changes, collected as fragments in `docs/changelog.d/` until the next release. Source delivery alone does not establish artifact availability. |
+| UNITARES server | `v5.2.0` | Source version string. Master may carry further unreleased changes, collected as fragments in `docs/changelog.d/` until the next release. Source delivery alone does not establish artifact availability. |
 | Published server/container | `v5.1.1` | Verified release. The tag, its published release page, the server and lease-plane images for linux/amd64 and linux/arm64, their SPDX SBOMs, and provenance bound to the tag's source commit were verified before GHCR `latest` moved to this release in [Promote Release run 51085992219](https://github.com/cirwel/unitares/actions/runs/51085992219). What changed and how to upgrade: [release notes](https://github.com/cirwel/unitares/releases/tag/v5.1.1). |
 | `unitares-governance` plugin | `v0.4.76` | Carries the skills bundle for server `v5.1.1`, whose changelog entry names it as the bundle carrier (`plugin-bundle-recut: v0.4.76`). The plugin's [release notes](https://github.com/cirwel/unitares-governance-plugin/releases/tag/v0.4.76) record the mirrored commit and the file-by-file comparison. This is bundle parity, not a new end-to-end host test. The previously recorded host baseline is Claude Code 2.1.220+ and Codex CLI 0.146.0+. |
 | `unitares-sdk` | `0.7.1` | Published Python client for resident and custom integrations. `sdk-v0.7.1` is the newest SDK tag in server `v5.1.1`, and PyPI serves it. Install it with `pip install unitares-sdk==0.7.1`; use a server Git tag only when deliberately testing an unreleased SDK build. What changed: [changelog](CHANGELOG.md). |
@@ -38,6 +38,14 @@ would remove them.
 
 ## Compatibility policy
 
+- v5.2.0 keeps interface contract 3.3.0, adds no server database migrations
+  and keeps Python support. A new `uvx unitares` install now starts with
+  check-in scores on, so its check-ins return a verdict instead of a plain
+  receipt; an install that already has a `settings.toml` keeps what it says
+  (#3614). The Docker setups are unchanged. The published Hermes plugin (0.3.3)
+  works with a new install as it comes; on a server without scores it stops
+  reporting after three turns. Every server build is now tested with the real
+  Hermes plugin, SDK and Resident (#3615).
 - v5.1.1 keeps interface contract 3.3.0, adds no server database migrations
   and keeps Python support. Check-in responses in filtered modes and the
   `compact` envelope gain `held_axes` while an E/I/S/V axis is held (#3598).
