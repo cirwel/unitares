@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import signal
 import time
 from dataclasses import dataclass
@@ -37,12 +38,20 @@ from unitares_sdk.utils import (
 logger = logging.getLogger(__name__)
 
 
-def _token_expired_locally(token: str | None, *, skew_s: int = 30) -> bool:
-    """Whether a continuity token's ``exp`` has passed, read without the key.
+def _token_usable_locally(
+    token: str | None, *, skew_s: int = 30, max_ttl_s: int = 3600
+) -> bool:
+    """Whether a continuity token's ``exp`` still leaves room to use it.
 
-    The payload is base64 JSON, so the exp is readable here; the signature is
-    the server's to check. A token that cannot be read counts as not expired,
-    leaving the decision to the server."""
+    Read without the key: the payload is base64 JSON, and the signature is
+    the server's to check. The test is stricter than the server's, never
+    looser, so the agent switches to its session id before the server would
+    refuse the token: ``exp`` must be an integer, at least ``skew_s`` ahead
+    of now (a client clock that lags the server, or a slow request, still
+    lands inside the token's life), and no further ahead than any token the
+    server mints (the server reads an older, longer-lived token as expired).
+    A missing or unreadable token is not usable.
+    """
     if not token or not isinstance(token, str):
         return False
     try:
@@ -52,9 +61,30 @@ def _token_expired_locally(token: str | None, *, skew_s: int = 30) -> bool:
         part = token.split(".", 2)[1]
         payload = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
         exp = payload.get("exp")
-        return type(exp) is int and exp + skew_s < int(time.time())
     except Exception:
         return False
+    if type(exp) is not int:
+        return False
+    now = int(time.time())
+    return now + skew_s < exp <= now + max_ttl_s + skew_s
+
+
+_KEYED_SESSION_ID = re.compile(r"^agent-([0-9a-f]{8}-[0-9a-f]{3})-[a-z2-7]{20}$")
+
+
+def _keyed_session_id_for(session_id: str | None, agent_uuid: str | None) -> bool:
+    """Whether ``session_id`` is a server-keyed id for ``agent_uuid``.
+
+    A keyed id authenticates itself on the server: it resolves to its agent
+    with no stored binding, or is refused outright, so resuming by it cannot
+    fall through to minting a new agent the way an unbound legacy or
+    client-chosen id can.
+    """
+    if not session_id or not agent_uuid:
+        return False
+    m = _KEYED_SESSION_ID.match(session_id)
+    return bool(m) and m.group(1) == agent_uuid.lower()[:12]
+
 
 # Tag set stamped on every resident identity when persistent=True.
 #   - 'persistent':  exempts from auto_archive_orphan_agents
@@ -371,11 +401,11 @@ class GovernanceAgent:
         # token, which a server running UNITARES_EXPIRED_TOKENS=refuse does not
         # accept as proof. The saved client_session_id still names this agent,
         # so resume by it and take the fresh token the server returns.
-        if (
-            self.agent_uuid
-            and self.client_session_id
-            and _token_expired_locally(self.continuity_token)
-        ):
+        session_resume_ok = bool(self.agent_uuid) and _keyed_session_id_for(
+            self.client_session_id, self.agent_uuid
+        )
+        if session_resume_ok and not _token_usable_locally(self.continuity_token):
+            session_resume_ok = False  # tried once below; not again on failure
             if await self._resume_by_session_id(client):
                 await self._reconcile_resident_tags(client)
                 return
@@ -406,6 +436,12 @@ class GovernanceAgent:
                 self._save_session()
                 logger.info("%s: resumed via UUID %s", self.name, self.agent_uuid[:12])
             except Exception as e:
+                # The server may have refused the token (expired by its clock,
+                # or never readable here). A keyed session id still names this
+                # agent and cannot mint one, so try it before giving up.
+                if session_resume_ok and await self._resume_by_session_id(client):
+                    await self._reconcile_resident_tags(client)
+                    return
                 logger.error(
                     "%s: UUID lookup failed for %s: %s — refusing to create ghost",
                     self.name, self.agent_uuid[:12], e,
@@ -480,8 +516,14 @@ class GovernanceAgent:
             )
         except Exception as e:
             logger.warning(
-                "%s: resume by client_session_id failed (%s); trying the token path",
+                "%s: resume by client_session_id failed (%s)",
                 self.name, e,
+            )
+            return False
+        if getattr(result, "archived", None):
+            logger.warning(
+                "%s: client_session_id maps to an archived agent, which identity() does not resume",
+                self.name,
             )
             return False
         got = getattr(result, "uuid", None) or client.agent_uuid

@@ -265,9 +265,40 @@ def token_is_expired(token: object, *, now: Optional[int] = None) -> Optional[bo
         return None
     if payload is None:
         return None
+    return _payload_expired(payload, now=now)
+
+
+def _payload_expired(payload: Dict[str, Any], *, now: Optional[int] = None) -> bool:
     current = int(time.time()) if now is None else int(now)
     exp = _token_exp_claim(payload, current)
     return exp is None or exp + _CLOCK_SKEW_TOLERANCE < current
+
+
+EXPIRED_TOKEN_REFUSAL_REASON = "continuity_token_expired"
+EXPIRED_TOKEN_REFUSAL_MESSAGE = (
+    "continuity_token has expired, so it no longer proves this agent_uuid. "
+    "Resume with your saved client_session_id: "
+    "identity(resume=true, client_session_id=<saved id>), without agent_uuid "
+    "or continuity_token. Then store the fresh continuity_token it returns."
+)
+EXPIRED_TOKEN_REFUSAL_HINT = (
+    "Tokens last one hour. Keep the client_session_id from onboard in the "
+    "anchor and resume by it after a gap."
+)
+
+
+def token_expired_for_agent(token: object, agent_uuid: object) -> bool:
+    """True when ``token`` verifies, names ``agent_uuid`` and has expired:
+    the case a PATH 0 refusal should name as ``continuity_token_expired``."""
+    if not token or not agent_uuid:
+        return False
+    try:
+        payload = _decode_token_payload(str(token))
+    except Exception:
+        return False
+    if payload is None or payload.get("aid") != agent_uuid:
+        return False
+    return _payload_expired(payload)
 
 
 def proven_token_agent_uuid(token: object, *, route: str) -> Optional[str]:
@@ -284,14 +315,19 @@ def proven_token_agent_uuid(token: object, *, route: str) -> Optional[str]:
     """
     if not token:
         return None
+    # One decode for both the agent and the expiry, so the two cannot
+    # disagree: a second verification that failed would read as "not
+    # expired" and let the token through in refuse mode.
     try:
-        token_str = str(token)
-        aid = extract_token_agent_uuid(token_str)
+        payload = _decode_token_payload(str(token))
     except Exception:
         return None
-    if not aid:
+    if payload is None:
         return None
-    if not token_is_expired(token_str):
+    aid = payload.get("aid")
+    if not aid or not isinstance(aid, str):
+        return None
+    if not _payload_expired(payload):
         return aid
     mode = expired_token_mode()
     logger.warning(

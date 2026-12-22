@@ -162,7 +162,6 @@ identity(agent_uuid="<uuid>", continuity_token="<token>", resume=true) # same li
 When `start_session` or `identity` returns `refused: true` (`identity_required`,
 `lineage_declaration_required`, `lineage_coincidental_rejected`,
 `resume_proof_required`, `continuity_token_resume_rejected`,
-`continuity_token_expired`,
 `credentials_withheld`), or `bind_session` returns `rebind_refused` (do not
 retry or forge), read `references/identity-and-recovery.md`
 (remote MCP: `skills(name="governance-lifecycle", reference="identity-and-recovery.md")`).

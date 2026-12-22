@@ -1,5 +1,6 @@
-"""An anchor whose continuity_token has expired resumes by its saved
-client_session_id, so a server that refuses expired tokens does not strand it."""
+"""An anchor whose continuity_token is expired, or about to be, resumes by its
+saved keyed client_session_id, so a server that refuses expired tokens does
+not strand it, and resuming that way can never mint a new agent."""
 from __future__ import annotations
 
 import base64
@@ -9,10 +10,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from unitares_sdk.agent import GovernanceAgent, _token_expired_locally
+from unitares_sdk.agent import GovernanceAgent, _keyed_session_id_for, _token_usable_locally
 from unitares_sdk.client import GovernanceClient
 from unitares_sdk.errors import IdentityDriftError
 from unitares_sdk.models import IdentityResult
+
+UUID = "eeeeeeee-1111-2222-3333-444444444444"
+OTHER = "ffffffff-1111-2222-3333-444444444444"
+KEYED = "agent-eeeeeeee-111-abcdefghijklmnopqrst"
 
 
 class _Agent(GovernanceAgent):
@@ -23,7 +28,7 @@ class _Agent(GovernanceAgent):
         return None
 
 
-def _token(aid: str, *, exp: int | None) -> str:
+def _token(aid: str, *, exp) -> str:
     claims = {"aid": aid}
     if exp is not None:
         claims["exp"] = exp
@@ -31,15 +36,16 @@ def _token(aid: str, *, exp: int | None) -> str:
     return f"v1.{payload}.sig"
 
 
-def _client(uuid: str = "uuid-test"):
+def _client(uuid: str = UUID, *, archived=None):
     client = AsyncMock(spec=GovernanceClient)
-    client.client_session_id = "sid-test"
+    client.client_session_id = KEYED
     client.continuity_token = None
     client.agent_uuid = None
     result = IdentityResult(
-        client_session_id="sid-test",
+        client_session_id=KEYED,
         uuid=uuid,
         continuity_token=_token(uuid, exp=int(time.time()) + 3600),
+        archived=archived,
     )
 
     async def _identity(**kwargs):
@@ -53,29 +59,41 @@ def _client(uuid: str = "uuid-test"):
     return client
 
 
-def _agent(tmp_path, *, exp: int | None):
+def _agent(tmp_path, *, exp, session_id: str = KEYED):
     agent = _Agent(session_file=tmp_path / ".session")
-    agent.agent_uuid = "uuid-test"
-    agent.client_session_id = "sid-test"
-    agent.continuity_token = _token("uuid-test", exp=exp)
+    agent.agent_uuid = UUID
+    agent.client_session_id = session_id
+    agent.continuity_token = _token(UUID, exp=exp)
     agent._load_session = lambda: None
     return agent
 
 
-def test_token_expired_locally():
+def test_token_usable_locally():
     now = int(time.time())
-    assert _token_expired_locally(_token("a", exp=now - 3600)) is True
-    assert _token_expired_locally(_token("a", exp=now + 3600)) is False
-    # Inside the clock-skew allowance.
-    assert _token_expired_locally(_token("a", exp=now - 10)) is False
-    # Unreadable tokens are left to the server.
-    assert _token_expired_locally(_token("a", exp=None)) is False
-    assert _token_expired_locally("not-a-token") is False
-    assert _token_expired_locally(None) is False
+    assert _token_usable_locally(_token("a", exp=now + 3600)) is True
+    assert _token_usable_locally(_token("a", exp=now - 3600)) is False
+    # Inside the skew window the token is about to fail on the server: switch early.
+    assert _token_usable_locally(_token("a", exp=now + 10)) is False
+    assert _token_usable_locally(_token("a", exp=now - 10)) is False
+    # Longer-lived than any token the server mints: the server reads it as expired.
+    assert _token_usable_locally(_token("a", exp=now + 30 * 86400)) is False
+    # Unreadable exp, unreadable token, no token.
+    assert _token_usable_locally(_token("a", exp=None)) is False
+    assert _token_usable_locally(_token("a", exp=float(now + 600))) is False
+    assert _token_usable_locally("not-a-token") is False
+    assert _token_usable_locally(None) is False
+
+
+def test_keyed_session_id_for():
+    assert _keyed_session_id_for(KEYED, UUID) is True
+    assert _keyed_session_id_for(KEYED, OTHER) is False
+    assert _keyed_session_id_for("agent-eeeeeeee-111", UUID) is False  # legacy
+    assert _keyed_session_id_for("sid-test", UUID) is False
+    assert _keyed_session_id_for(None, UUID) is False
 
 
 @pytest.mark.asyncio
-async def test_expired_token_resumes_by_session_id(tmp_path):
+async def test_expired_token_resumes_by_keyed_session_id(tmp_path):
     agent = _agent(tmp_path, exp=int(time.time()) - 2 * 3600)
     client = _client()
 
@@ -83,10 +101,22 @@ async def test_expired_token_resumes_by_session_id(tmp_path):
 
     client.identity.assert_awaited_once()
     kwargs = client.identity.call_args.kwargs
-    assert kwargs.get("client_session_id") == "sid-test"
+    assert kwargs.get("client_session_id") == KEYED
     assert "agent_uuid" not in kwargs
     assert "continuity_token" not in kwargs
-    assert not _token_expired_locally(agent.continuity_token)
+    assert _token_usable_locally(agent.continuity_token)
+
+
+@pytest.mark.asyncio
+async def test_unkeyed_session_id_never_takes_the_session_path(tmp_path):
+    """A legacy or client-chosen id can miss and mint; only keyed ids are used."""
+    agent = _agent(tmp_path, exp=int(time.time()) - 2 * 3600, session_id="agent-eeeeeeee-111")
+    client = _client()
+
+    await agent._ensure_identity(client)
+
+    client.identity.assert_awaited_once()
+    assert client.identity.call_args.kwargs.get("agent_uuid") == UUID
 
 
 @pytest.mark.asyncio
@@ -96,17 +126,51 @@ async def test_fresh_token_keeps_the_uuid_fast_path(tmp_path):
 
     await agent._ensure_identity(client)
 
-    kwargs = client.identity.call_args.kwargs
-    assert kwargs.get("agent_uuid") == "uuid-test"
+    client.identity.assert_awaited_once()
+    assert client.identity.call_args.kwargs.get("agent_uuid") == UUID
+
+
+@pytest.mark.asyncio
+async def test_token_refused_by_the_server_falls_back_to_the_session_id(tmp_path):
+    """The client thought the token was fine; the server's clock said no."""
+    agent = _agent(tmp_path, exp=int(time.time()) + 3600)
+    client = _client()
+    real = client.identity.side_effect
+    calls = []
+
+    async def _token_refused(**kwargs):
+        calls.append(kwargs)
+        if "agent_uuid" in kwargs:
+            raise Exception("continuity_token_expired")
+        return await real(**kwargs)
+
+    client.identity = AsyncMock(side_effect=_token_refused)
+
+    await agent._ensure_identity(client)
+
+    assert [("agent_uuid" in c) for c in calls] == [True, False]
+    assert calls[1].get("client_session_id") == KEYED
 
 
 @pytest.mark.asyncio
 async def test_session_id_naming_another_agent_raises(tmp_path):
     agent = _agent(tmp_path, exp=int(time.time()) - 2 * 3600)
-    client = _client(uuid="uuid-other")
+    client = _client(uuid=OTHER)
 
     with pytest.raises(IdentityDriftError):
         await agent._ensure_identity(client)
+
+
+@pytest.mark.asyncio
+async def test_archived_match_is_not_a_resume(tmp_path):
+    agent = _agent(tmp_path, exp=int(time.time()) - 2 * 3600)
+    client = _client(archived=True)
+
+    await agent._ensure_identity(client)
+
+    # The session path declined, so the token path ran next.
+    assert client.identity.await_count == 2
+    assert client.identity.call_args.kwargs.get("agent_uuid") == UUID
 
 
 @pytest.mark.asyncio
@@ -127,4 +191,4 @@ async def test_failed_session_id_resume_falls_back_to_the_token_path(tmp_path):
     await agent._ensure_identity(client)
 
     assert client.identity.await_count == 2
-    assert client.identity.call_args.kwargs.get("agent_uuid") == "uuid-test"
+    assert client.identity.call_args.kwargs.get("agent_uuid") == UUID

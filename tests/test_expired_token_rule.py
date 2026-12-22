@@ -149,8 +149,8 @@ def test_binding_routes_read_the_agent_through_the_rule(path):
     for route in _BINDING_SITES[path]:
         assert f'route="{route}"' in source
     if path.endswith("handlers.py"):
-        # The expiry-blind primitive is left only for the refusal message.
-        assert source.count("extract_token_agent_uuid(") == 1
+        # No binding route in the handler reads a token's agent expiry-blind.
+        assert "extract_token_agent_uuid(" not in source
 
 
 # --- PATH 0 ---------------------------------------------------------------
@@ -165,7 +165,9 @@ async def test_path0_refuses_expired_token_with_its_own_reason(monkeypatch):
 
     assert data.get("success") is False
     assert data["recovery"]["reason"] == "continuity_token_expired"
-    assert "client_session_id" in data["error"] or "client_session_id" in json.dumps(data)
+    # The repair names the session id to pass; identity(resume=true) alone,
+    # with no session header, would mint a fresh agent.
+    assert "client_session_id=<saved id>" in data["error"]
 
 
 @pytest.mark.asyncio
@@ -235,3 +237,81 @@ async def test_path2_8_rebind_gets_no_agent_from_an_expired_token_in_refuse_mode
 async def test_path2_8_rebind_still_gets_the_agent_from_a_fresh_token(monkeypatch):
     monkeypatch.setenv("UNITARES_EXPIRED_TOKENS", "refuse")
     assert await _token_agent_seen_by_resolver(_mint()) == _UUID
+
+
+# --- one decode, no fail-open ----------------------------------------------
+
+
+def test_rule_reads_agent_and_expiry_from_one_decode(monkeypatch):
+    """A second verification that failed used to read as "not expired"."""
+    from src.mcp_handlers.identity import session
+
+    monkeypatch.setenv("UNITARES_EXPIRED_TOKENS", "refuse")
+    token = _expired()
+    real = session._decode_token_payload
+    calls = []
+
+    def _once(t):
+        calls.append(t)
+        return real(t) if len(calls) == 1 else None
+
+    monkeypatch.setattr(session, "_decode_token_payload", _once)
+    assert session.proven_token_agent_uuid(token, route="t") is None
+    assert len(calls) == 1
+
+
+def test_rule_proves_nothing_when_decoding_raises(monkeypatch):
+    from src.mcp_handlers.identity import session
+
+    def _boom(t):
+        raise RuntimeError("secret unavailable")
+
+    monkeypatch.setattr(session, "_decode_token_payload", _boom)
+    assert session.proven_token_agent_uuid(_mint(), route="t") is None
+
+
+# --- PATH 0 through the full dispatcher ------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_dispatched_path0_with_expired_token_gets_continuity_token_expired(monkeypatch):
+    """The middleware runs before the handler; the caller must still get the
+    expired-token refusal, not bare_uuid_resume_denied."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from src.mcp_handlers import dispatch_tool
+    from src.mcp_handlers.middleware import identity_step
+
+    monkeypatch.setenv("UNITARES_IDENTITY_STRICT", "strict")
+    monkeypatch.setenv("UNITARES_EXPIRED_TOKENS", "refuse")
+    fake_server = MagicMock(monitors={_UUID: object()}, agent_metadata={})
+    with patch("src.mcp_handlers.shared.get_mcp_server", return_value=fake_server), \
+         patch.object(identity_step, "_load_binding_from_redis", AsyncMock(return_value=None)), \
+         patch("src.mcp_handlers.identity.handlers._schedule_path0_audit_write", side_effect=lambda w: None):
+        result = await dispatch_tool(
+            "identity", {"agent_uuid": _UUID, "continuity_token": _expired(), "resume": True}
+        )
+    data = json.loads(result[0].text)
+    assert data.get("success") is False
+    assert data["recovery"]["reason"] == "continuity_token_expired"
+
+
+@pytest.mark.asyncio
+async def test_middleware_names_the_expired_token_refusal(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from src.mcp_handlers.middleware import identity_step
+
+    monkeypatch.setenv("UNITARES_IDENTITY_STRICT", "strict")
+    monkeypatch.setenv("UNITARES_EXPIRED_TOKENS", "refuse")
+    ctx = MagicMock()
+    ctx.strict_reject = False
+    ctx.identity_result = None
+    with patch("src.mcp_handlers.context.get_session_signals", return_value=None):
+        _, _, out = await identity_step.resolve_identity(
+            "identity",
+            {"agent_uuid": _UUID, "continuity_token": _expired(), "resume": True},
+            ctx,
+        )
+    assert out.strict_reject is True
+    assert out.identity_result["reason"] == "continuity_token_expired"

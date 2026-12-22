@@ -818,6 +818,29 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
                 from config.governance_config import identity_strict_mode
                 _partc_mode = identity_strict_mode()
 
+            from ..identity.session import (
+                EXPIRED_TOKEN_REFUSAL_MESSAGE,
+                EXPIRED_TOKEN_REFUSAL_REASON,
+                token_expired_for_agent,
+            )
+            _expired_own_token = token_expired_for_agent(
+                arguments.get("continuity_token") if arguments else None, _direct_uuid,
+            )
+            if not _defer_to_substrate_handler and _partc_mode == "strict" and _expired_own_token:
+                # Same refusal the identity handler gives: the caller holds
+                # this agent's token, which has expired under refuse mode.
+                ctx.strict_reject = True
+                ctx.identity_result = {
+                    "error": EXPIRED_TOKEN_REFUSAL_MESSAGE,
+                    "reason": EXPIRED_TOKEN_REFUSAL_REASON,
+                    "agent_uuid": _direct_uuid,
+                }
+                logger.warning(
+                    "[IDENTITY_STRICT] Middleware rejected PATH 0 passthrough: "
+                    "agent_uuid=%s... presented an expired continuity_token",
+                    _direct_uuid[:8],
+                )
+                return name, arguments, ctx
             if not _defer_to_substrate_handler and _partc_mode == "strict":
                 ctx.strict_reject = True
                 ctx.identity_result = {

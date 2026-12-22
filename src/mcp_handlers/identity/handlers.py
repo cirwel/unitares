@@ -1143,29 +1143,23 @@ async def _try_resume_by_agent_uuid_direct(
         _partc_mode = identity_strict_mode()
         if _partc_mode == "strict":
             await _emit_identity_hijack_event(_direct_uuid, "strict", _partc_token_aid)
-            _caller_token = arguments.get("continuity_token")
-            if (
-                _caller_token
-                and extract_token_agent_uuid(str(_caller_token)) == _direct_uuid
-            ):
+            from .session import (
+                EXPIRED_TOKEN_REFUSAL_HINT,
+                EXPIRED_TOKEN_REFUSAL_MESSAGE,
+                EXPIRED_TOKEN_REFUSAL_REASON,
+                token_expired_for_agent,
+            )
+            if token_expired_for_agent(arguments.get("continuity_token"), _direct_uuid):
                 # The token is this agent's and verifies, but it has expired
                 # and UNITARES_EXPIRED_TOKENS=refuse. A new token comes from
                 # resuming by the saved client_session_id, not from the
                 # anchor's old token.
                 return error_response(
-                    (
-                        "continuity_token has expired, so it no longer proves "
-                        "this agent_uuid. Resume with your saved client_session_id "
-                        "(identity(resume=true) without agent_uuid or continuity_token), "
-                        "then store the fresh continuity_token it returns."
-                    ),
+                    EXPIRED_TOKEN_REFUSAL_MESSAGE,
                     recovery={
-                        "reason": "continuity_token_expired",
+                        "reason": EXPIRED_TOKEN_REFUSAL_REASON,
                         "agent_uuid": _direct_uuid,
-                        "hint": (
-                            "Tokens last one hour. Keep the client_session_id from "
-                            "onboard in the anchor and resume by it after a gap."
-                        ),
+                        "hint": EXPIRED_TOKEN_REFUSAL_HINT,
                     },
                 )
             return error_response(

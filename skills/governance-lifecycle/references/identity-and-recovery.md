@@ -41,7 +41,8 @@ servers or unwrapped handler payloads.
 - **An expired `continuity_token`**: every route reads a token's agent through
   one rule. Under the default `UNITARES_EXPIRED_TOKENS=log` an expired token is
   still accepted and logged; under `refuse` it proves nothing, and a PATH 0
-  resume that presents one is refused with `continuity_token_expired`. After a
+  resume that presents one gets an error (`success: false`) whose
+  `recovery.reason` is `continuity_token_expired`. After a
   gap longer than the hour, resume with the saved `client_session_id`
   (`identity(resume=true, client_session_id=...)`, no `agent_uuid` or token)
   and keep the fresh token it returns.

@@ -674,10 +674,11 @@ def test_path0_substrate_does_not_use_resolve_continuity_token():
         "residents would silently regress under TTL/clock-skew changes. "
         "See S1-a + S19 interaction note in the Chronicler-shape test."
     )
-    # Positive contract: PATH 0 still uses extract_token_agent_uuid for Part-C
-    # ownership proof (which intentionally ignores expiry), and the S19
-    # substrate gate via verify_substrate_at_resume.
-    assert "extract_token_agent_uuid" in src
+    # Positive contract: PATH 0 reads the Part-C ownership proof through the
+    # one freshness rule (proven_token_agent_uuid: accepted and logged under
+    # UNITARES_EXPIRED_TOKENS=log, refused under refuse), and keeps the S19
+    # substrate gate via verify_substrate_at_resume, which needs no token.
+    assert "proven_token_agent_uuid" in src
     assert "verify_substrate_at_resume" in src
 
 
