@@ -191,11 +191,11 @@ async def handle_outcome_event(arguments: Dict[str, Any]) -> Sequence[TextConten
     # (outcome_corroboration._nested_contexts), so a top-level strip alone
     # leaves detail={"verification_source": "external_signal"} forging
     # EXTERNALLY_VERIFIED / weight 1.00 straight past the column downgrade.
-    # Strip the explicit provenance keys at every depth. Known residual, left
-    # deliberately: the grader's free-text trusted-source vocabulary
-    # (_has_verified_marker + _TRUSTED_EXTERNAL_SOURCES) remains claimable and
-    # is tracked as follow-up hardening — it predates this change and closing
-    # it means restructuring the grader's trust model, not sanitizing input.
+    # Strip the explicit provenance keys at every depth. The grader's free-text
+    # trusted-source vocabulary (_has_verified_marker + _TRUSTED_EXTERNAL_SOURCES,
+    # _TRUSTED_TOOL_SOURCES) stays claimable by design; what it can buy is
+    # bounded by the ceiling below, which keeps a caller under the calibration
+    # admission weight however its detail is phrased.
     if _gate_args.get("detail"):
         _gate_args["detail"] = _strip_provenance_claims(_gate_args["detail"])
     # Stripping the explicit keys does not reach the grader's FREE-TEXT source
@@ -204,9 +204,10 @@ async def handle_outcome_event(arguments: Dict[str, Any]) -> Sequence[TextConten
     # stripped, and _has_substrate_evidence matches those against
     # _TRUSTED_SUBSTRATE_MARKERS with no verified-marker requirement -- so
     # detail={"source": "sensor_sync"} still reached SUBSTRATE_OBSERVED (0.85).
-    # The grade is capped in outcomes.record_outcome, which caps by
-    # default; this path only has to make sure the caller cannot vouch for
-    # ITSELF by supplying the internal trust key.
+    # The grade is capped in outcomes.record_outcome, which caps an unvouched
+    # caller at SELF_ATTESTED_CEILING (0.35, below the 0.65 calibration
+    # admission weight); this path only has to make sure the caller cannot
+    # vouch for ITSELF by supplying the internal trust key.
     _gate_args.pop(_TRUSTED_INGESTION_KEY, None)
     if _claimed_source and _claimed_source != "agent_reported_tool_result":
         logger.info(
