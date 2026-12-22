@@ -9,8 +9,8 @@ applied lifecycle hold, pause expiry, or `self_recovery` blockers.
 `start_session` returns `agent_uuid` (server identity anchor for this process),
 `client_session_id` (proof string for this running process — never cross-process
 selfhood), `continuity_token` (short-lived possession proof for PATH 0
-anti-hijack rebinds: 1-hour rolling TTL, does not establish process-instance
-continuity by itself), and diagnostics (`session_resolution_source`,
+anti-hijack rebinds: it expires one hour after issue and does not establish
+process-instance continuity by itself), and diagnostics (`session_resolution_source`,
 `identity_assurance`, `deprecations`). Use raw `onboard(...)` only for older
 servers or unwrapped handler payloads.
 
@@ -38,6 +38,13 @@ servers or unwrapped handler payloads.
   (`status: continuity_token_resume_rejected`; the S1-a deprecation window has
   closed). Declare lineage with `parent_agent_id` for a new process, or rebind
   the same live process with `identity(agent_uuid, continuity_token, resume=true)`.
+- **An expired `continuity_token`**: every route reads a token's agent through
+  one rule. Under the default `UNITARES_EXPIRED_TOKENS=log` an expired token is
+  still accepted and logged; under `refuse` it proves nothing, and a PATH 0
+  resume that presents one is refused with `continuity_token_expired`. After a
+  gap longer than the hour, resume with the saved `client_session_id`
+  (`identity(resume=true, client_session_id=...)`, no `agent_uuid` or token)
+  and keep the fresh token it returns.
 - **Bare `onboard()`**: older servers may pin-resume on weak session/IP:UA
   signals; current servers refuse weak-signal resumes (`resume_proof_required`).
   Use `start_session(force_new=true)` for a new process identity.
