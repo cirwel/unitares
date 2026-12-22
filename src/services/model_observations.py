@@ -114,18 +114,13 @@ def _routine_observation(observation: dict) -> dict:
     return routine
 
 
-def _full_observation_requested(name: str | None, arguments: dict | None) -> bool:
-    if name and FULL_OBSERVATION_CALLS.matches(name, arguments):
-        return True
-    mode = arguments.get("response_mode") if isinstance(arguments, dict) else None
-    return str(mode or "").strip().lower() == "full"
-
-
-async def attach_model_observation(result, *, name: str | None = None, arguments: dict | None = None):
+async def attach_model_observation(result, *, name: str | None = None):
     """Add caller attribution after response shaping, without changing identity.
 
-    ``name`` is the invoked or canonical tool. Routine replies carry the short projection;
-    ``response_mode='full'`` and the self-inspection reads carry the whole block.
+    ``name`` is the invoked or canonical tool. The self-inspection reads carry
+    the whole block and every other reply the short projection. ``response_mode``
+    does not decide: validation has already filled an omitted one with the schema
+    default, which is ``full`` on ``knowledge``.
     """
     from src.mcp_handlers.context import get_context_resolved_agent_id, get_session_proof_origin
     from src.mcp_handlers.identity_bootstrap import identity_refusal_status
@@ -172,7 +167,7 @@ async def attach_model_observation(result, *, name: str | None = None, arguments
             # A cross-agent read's agent_uuid can name its subject. This field
             # always names the caller and carries its own UUID to avoid ambiguity.
             payload["caller_model_observation"] = (
-                observation if _full_observation_requested(name, arguments)
+                observation if name and FULL_OBSERVATION_CALLS.matches(name)
                 else _routine_observation(observation)
             )
         size = payload.get("_response_size")

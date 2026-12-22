@@ -1623,10 +1623,10 @@ Operators may run check-ins with no assessor (UNITARES_CHECKIN_ASSESSOR=none, wh
 
 ## 3.4.0 (2026-12-22)
 
-Routine tool replies carry a short caller_model_observation (caller UUID, model identifier, exactness, verification, observed_at and scope); response_mode='full', identity and check_working_state still return the whole block.
+Routine tool replies carry a short caller_model_observation (caller UUID, model identifier, exactness, verification, observed_at and scope); identity and check_working_state still return the whole block.
 
 - **Affected output:** the optional `caller_model_observation` block on successful, caller-proven replies. A routine reply keeps `agent_uuid`, `model.identifier`, `model.exact`, `model.verification`, `observed_at` and `scope`. It no longer carries `harness`, `record`, or the model's `provider`, `source`, `provider_source`, `reporting_channel`, `missing_reason` and `provider_missing_reason`.
-- **Where the whole block is:** any call that passes `response_mode="full"`, and always `identity` and `check_working_state` (`get_governance_metrics`). Through `use_tool`, pass `response_mode` inside `arguments`.
+- **Where the whole block is:** `identity` and `check_working_state` (`get_governance_metrics`), in every response mode. `response_mode="full"` on any other tool, `sync_state` included, no longer adds it.
 - **Unchanged:** the key, the path of every entry that remains, the `sync_state` receipt's `caller_model`, when the block is omitted, and everything recorded. This is reply shaping only.
 - **Compatibility:** a minor release. The block is an optional diagnostic field outside the lifecycle guarantees and nothing is renamed. A client that reads one of the dropped entries takes it from one of the calls above.
 - **Schema digests:** none move; no tool, argument or input schema changes.
