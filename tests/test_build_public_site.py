@@ -367,28 +367,53 @@ def test_build_rewrites_relative_markdown_links_to_github_blobs(tmp_path):
 
 
 def test_every_internal_link_and_image_resolves(tmp_path):
-    import html
     import re
+    from html.parser import HTMLParser
+
+    class Page(HTMLParser):
+        """Collects ids, references and headings; script text is not markup."""
+
+        def __init__(self):
+            super().__init__()
+            self.ids, self.refs, self.h1, self.brand = set(), [], 0, None
+
+        def handle_starttag(self, tag, attrs):
+            attributes = dict(attrs)
+            self.ids.add(attributes.get("id"))
+            self.refs += [attributes[k] for k in ("href", "src") if attributes.get(k)]
+            self.h1 += tag == "h1"
+            if attributes.get("class") == "brand":
+                self.brand = attributes["href"]
 
     build(tmp_path, None)
-    pages = {p.name: p.read_text(encoding="utf-8") for p in tmp_path.glob("*.html")}
+    pages = {}
+    for path in tmp_path.glob("*.html"):
+        text = path.read_text(encoding="utf-8")
+        assert re.findall(r"__[A-Z][A-Z_]+__", text) == [], path.name
+        pages[path.name] = Page()
+        pages[path.name].feed(text)
     assert set(pages) == {
         "index.html", "demo.html", "glossary.html", "glossary-viewer.html", "drift-audit.html",
     }
-    ids = {name: set(re.findall(r'\sid="([^"]+)"', text)) for name, text in pages.items()}
-    for name, text in pages.items():
-        markup = re.sub(r"<script>.*?</script>", "", text, flags=re.S)
+    for name, page in pages.items():
         # The brand goes to this site's own front page, not off-site.
-        assert '<a class="brand" href="index.html">' in markup, name
-        assert re.findall(r"__[A-Z][A-Z_]+__", text) == [], name
-        assert len(re.findall(r"<h1[ >]", markup)) == 1, name
-        for ref in re.findall(r'(?:href|src)="([^"]+)"', markup):
+        assert page.brand == "index.html", name
+        assert page.h1 == 1, name
+        for ref in page.refs:
             if re.match(r"https?://|mailto:", ref):
                 continue
-            target, _, anchor = html.unescape(ref).partition("#")
+            target, _, anchor = ref.partition("#")
             assert (tmp_path / (target or name)).is_file(), f"{name}: {ref}"
             if anchor:
-                assert anchor in ids[target or name], f"{name}: {ref}"
+                assert anchor in pages[target or name].ids, f"{name}: {ref}"
+
+
+def test_deploy_watches_every_image_the_build_publishes():
+    from scripts.dev.build_public_site import SITE_ASSETS
+
+    workflow = (PROJECT_ROOT / ".github" / "workflows" / "public-pages.yml").read_text(encoding="utf-8")
+    for name in SITE_ASSETS:
+        assert f'"docs/assets/{name}"' in workflow, name
 
 
 def test_search_entries_link_to_their_place_in_the_glossary(tmp_path):
