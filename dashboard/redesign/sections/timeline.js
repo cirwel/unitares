@@ -84,12 +84,18 @@
     return events.filter((e) => !folded.has(e)).concat(marks);
   }
 
-  const CI_WORDS = { failure: "failed", success: "passed" };
+  const CI_WORDS = new Map([["failure", "failed"], ["success", "passed"]]);
   // [word, results] pairs, failures first, then the most common.
   function ciByConclusion(runs) {
-    const by = {};
-    runs.forEach((r) => { const c = r.conclusion || "completed"; const w = CI_WORDS[c] || c.replace(/_/g, " "); (by[w] = by[w] || []).push(r); });
-    return Object.entries(by).sort((a, b) => (b[0] === "failed") - (a[0] === "failed") || b[1].length - a[1].length);
+    // The server does not check a conclusion's type, so read any value as text.
+    const by = new Map();
+    runs.forEach((r) => {
+      const c = String(r.conclusion || "");
+      const w = CI_WORDS.get(c) || c.replace(/_/g, " ").trim() || "completed";
+      if (!by.has(w)) by.set(w, []);
+      by.get(w).push(r);
+    });
+    return [...by].sort((a, b) => (b[0] === "failed") - (a[0] === "failed") || b[1].length - a[1].length);
   }
   const ciSummary = (runs) => ciByConclusion(runs).map(([w, rs]) => `${rs.length} ${w}`).join(", ");
 

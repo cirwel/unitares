@@ -278,6 +278,21 @@ describe("Timeline tab", () => {
     expect(JSON.stringify(r.events)).toBe(before);
   });
 
+  it("still draws when a CI result carries malformed values", async () => {
+    const r = fixture(2);
+    [1, "__proto__", "constructor", { a: 1 }, ["x"], [], true, null, "timed_out"].forEach((conclusion, i) => r.events.push({
+      kind: "external", ts: iso(i + 1), agent_id: uid(0), event_id: `odd-${i}`, event_type: "github.ci_result",
+      repo: "example/repo", pr: 42, head_sha: "abc1234", workflow: { n: i }, failed_jobs: [i], conclusion,
+    }));
+    const t = await mount(r);
+    const mark = t.rows()[0].querySelector(".tl-mk.external");
+    expect(mark.title).toContain("1 timed out");
+    expect(mark.title).toContain("1 proto, ");
+    expect(mark.title).toContain("2 completed");
+    mark.click();
+    expect(t.doc.getElementById("tl-detail").textContent).toContain("Timed out (1)");
+  });
+
   it("keeps two agents' results on one commit apart", async () => {
     const r = fixture(2);
     for (const agent of [0, 1]) for (const n of [1, 2]) r.events.push({
