@@ -56,6 +56,13 @@ class _FakeSQLConn:
             self.tx_exits += 1
 
     async def fetch(self, sql: str, *args):
+        if "response_to_id = ANY($1::text[])" in sql:
+            self.sql_events.append(sql)
+            return [
+                {"response_to_id": row["response_to_id"], "id": did}
+                for did, row in self.discoveries.items()
+                if row.get("response_to_id") in set(args[0])
+            ]
         if "FROM knowledge.discoveries" in sql and "ANY($1::text[])" in sql:
             ids = set(args[0])
             return [
@@ -1815,3 +1822,22 @@ async def test_pending_mirror_preserves_age_metadata_and_quotes_custom_graph_sch
 
     assert any('to_regclass(\'"CustomGraph"."SUPERSEDES"\')' in q for q in seen_sql)
     assert any('FROM "CustomGraph"."SUPERSEDES"' in q and 'JOIN "CustomGraph"."Discovery"' in q for q in seen_sql)
+
+
+@pytest.mark.asyncio
+async def test_get_corrected_by_groups_correcting_replies_and_is_failsoft():
+    db = _FakeSQLDB({
+        "old-1": {"agent_id": "a1", "status": "open"},
+        "fix-2": {"agent_id": "a2", "status": "open", "response_to_id": "old-1"},
+        "fix-1": {"agent_id": "a2", "status": "cold", "response_to_id": "old-1"},
+    })
+    for backend in (KnowledgeGraphPostgres(), KnowledgeGraphAGE()):
+        backend._get_db = AsyncMock(return_value=db)
+        assert await backend.get_corrected_by(["old-1", "x"]) == {"old-1": ["fix-2", "fix-1"]}
+        assert await backend.get_corrected_by([]) == {}
+        backend._get_db = AsyncMock(side_effect=RuntimeError("db down"))
+        assert await backend.get_corrected_by(["old-1"]) == {}
+    # Only the two correcting reply types count, never an elaboration.
+    sql = next(s for s in db.conn.sql_events if "response_to_id" in s)
+    assert "response_type IN ('correction', 'supersedes')" in sql
+    assert "ORDER BY created_at DESC" in sql
