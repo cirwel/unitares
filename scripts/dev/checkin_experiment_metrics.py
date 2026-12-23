@@ -342,6 +342,9 @@ def compute_checkin_experiment_report(
             probe_payload = _decode_json_dict(r_probe.get("payload"))
             if probe_payload.get("experiment_id") != experiment_id:
                 continue
+            # Direct callers can supply a longer history than the SQL adapter.
+            if normalize_utc_timestamp(r_probe["ts"], name="event.ts") > as_of:
+                continue
             if probe_payload.get("experiment_varies_wording") is True:
                 experiment_varies_wording = True
             for w_key in ("assigned_wording_variant", "wording_variant"):
@@ -379,7 +382,7 @@ def compute_checkin_experiment_report(
             sess.first_exposed_at = ts
         if variant:
             sess.variants_seen.add(variant)
-        if wording_delivered and ts <= as_of:
+        if wording_delivered:
             sess.wording_delivered = True
             if (
                 sess.first_wording_delivered_at is None
@@ -402,6 +405,8 @@ def compute_checkin_experiment_report(
         if payload.get("experiment_id") != experiment_id:
             continue
         ts = normalize_utc_timestamp(row["ts"], name="exposure.ts")
+        if ts > as_of:
+            continue
         agent_id = str(row["agent_id"]).strip() if row.get("agent_id") else None
         session_ref = str(row["session_id"]).strip() if row.get("session_id") else None
         is_transport_sid = bool(
@@ -645,6 +650,8 @@ def compute_checkin_experiment_report(
             if payload.get("experiment_id") != experiment_id:
                 continue
             ev_ts = normalize_utc_timestamp(row["ts"], name="event.ts")
+            if ev_ts > as_of:
+                continue
             aid = str(row["agent_id"]).strip() if row.get("agent_id") else None
             sid = str(row["session_id"]).strip() if row.get("session_id") else None
             uid = _resolve_event_session(aid, sid, ev_ts)
@@ -656,15 +663,14 @@ def compute_checkin_experiment_report(
                 sessions_by_root[uid].variants_seen.add(variant)
             if is_checkin_list:
                 if (
-                    ev_ts <= as_of
-                    and payload.get("wording_delivered") is True
+                    payload.get("wording_delivered") is True
                     and payload.get("wording_variant")
                 ):
                     sessions_by_root[uid].wording_variants_seen.add(
                         str(payload["wording_variant"]).strip()
                     )
                 ep_cls = str(payload.get("epistemic_class") or "agent_report")
-                if ev_ts <= as_of and ep_cls in AGENT_CHECKIN_EPISTEMIC_CLASSES:
+                if ep_cls in AGENT_CHECKIN_EPISTEMIC_CLASSES:
                     prev_min = earliest_agent_checkin_by_uid.get(uid)
                     if prev_min is None or ev_ts < prev_min:
                         earliest_agent_checkin_by_uid[uid] = ev_ts
