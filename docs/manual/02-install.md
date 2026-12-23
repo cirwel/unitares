@@ -37,7 +37,7 @@ For a server other machines connect to, run it in Docker. You need Git and
 Docker Compose; the last line, a check, also needs `make` and Python 3.
 
 ```bash
-git clone --branch v5.1.1 --depth 1 https://github.com/cirwel/unitares.git
+git clone --branch v5.2.0 --depth 1 https://github.com/cirwel/unitares.git
 cd unitares
 docker compose up -d --wait
 make coordination-demo
