@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 - **README install:** the README shows one install, `uvx unitares`. Docker, Homebrew and source installs are in the install guide (#3616). The docs name both PyPI packages, `unitares` for the server and `unitares-sdk` for your own agents (#3612).
+- **README install:** plugin users are told to skip `claude mcp add` and `codex mcp add`, because the plugin already connects Claude Code and Codex and adding both shows every tool twice; they start the server by typing `uvx unitares` in a terminal, and again after a restart (#3613).
 
 ---
 

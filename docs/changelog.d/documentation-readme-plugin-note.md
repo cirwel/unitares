@@ -1,1 +1,0 @@
-- **README install:** plugin users are told to skip `claude mcp add` and `codex mcp add`, because the plugin already connects Claude Code and Codex and adding both shows every tool twice; they start the server by typing `uvx unitares` in a terminal, and again after a restart.
