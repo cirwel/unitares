@@ -278,19 +278,25 @@ describe("Timeline tab", () => {
     expect(JSON.stringify(r.events)).toBe(before);
   });
 
-  it("still draws when a CI result carries malformed values", async () => {
+  it("still draws when GitHub events carry malformed values", async () => {
     const r = fixture(2);
-    [1, "__proto__", "constructor", { a: 1 }, ["x"], [], true, null, "timed_out"].forEach((conclusion, i) => r.events.push({
-      kind: "external", ts: iso(i + 1), agent_id: uid(0), event_id: `odd-${i}`, event_type: "github.ci_result",
-      repo: "example/repo", pr: 42, head_sha: "abc1234", workflow: { n: i }, failed_jobs: [i], conclusion,
-    }));
+    const bad = { toString: null, valueOf: null };
+    const odd = [1, true, null, "", "__proto__", "timed_out", {}, [], [bad], bad];
+    const base = { kind: "external", ts: iso(1), agent_id: uid(0), event_type: "github.ci_result", repo: "example/repo", pr: 42, head_sha: "abc1234", workflow: "CI", conclusion: "success" };
+    // Folded together, every field odd in turn, and on each other event type.
+    odd.forEach((v, i) => r.events.push({ ...base, event_id: `c-${i}`, conclusion: v, workflow: v, failed_jobs: [v], attempt: v }));
+    for (const field of ["repo", "pr", "head_sha", "event_id", "event_type", "fingerprint", "producer", "failed_jobs"]) {
+      for (const n of [1, 2]) r.events.push({ ...base, event_id: `f-${field}-${n}`, [field]: bad });
+    }
+    r.events.push({ ...base, event_id: "rev", event_type: "github.review_record", reviewer: bad, key: bad, verdict: bad, findings: bad });
     const t = await mount(r);
-    const mark = t.rows()[0].querySelector(".tl-mk.external");
-    expect(mark.title).toContain("1 timed out");
-    expect(mark.title).toContain("1 proto, ");
-    expect(mark.title).toContain("2 completed");
-    mark.click();
-    expect(t.doc.getElementById("tl-detail").textContent).toContain("Timed out (1)");
+    const count = t.rows()[0].querySelectorAll(".tl-mk.external").length;
+    expect(count).toBeGreaterThan(5);
+    for (let i = 0; i < count; i++) {
+      t.rows()[0].querySelectorAll(".tl-mk.external")[i].click();
+      expect(t.doc.getElementById("tl-detail").textContent).toContain("Repository");
+    }
+    expect(t.doc.getElementById("tl-mount").innerHTML).toContain("1 timed out");
   });
 
   it("keeps two agents' results on one commit apart", async () => {

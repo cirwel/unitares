@@ -61,6 +61,15 @@
     unknown: { mark: "Declared lineage", row: "declared lineage from", name: "declared, kind not registered" },
   };
 
+  // The server forwards an external event's optional fields unchecked. Turn
+  // any object into its JSON text here, once, so no later step can throw on it.
+  const plain = (v) => (v && typeof v === "object" ? JSON.stringify(v) : v);
+  function plainExternal(e) {
+    if (!e || e.kind !== "external") return e;
+    return Object.fromEntries(Object.entries(e).map(([k, v]) =>
+      [k, k === "failed_jobs" && Array.isArray(v) ? v.map(plain) : plain(v)]));
+  }
+
   // One push starts a dozen or more workflows, each its own record. Draw one
   // mark per agent, pull request and commit, at the latest result; every
   // result stays in the mark's record. A result with no commit stays alone.
@@ -87,7 +96,6 @@
   const CI_WORDS = new Map([["failure", "failed"], ["success", "passed"]]);
   // [word, results] pairs, failures first, then the most common.
   function ciByConclusion(runs) {
-    // The server does not check a conclusion's type, so read any value as text.
     const by = new Map();
     runs.forEach((r) => {
       const c = String(r.conclusion || "");
@@ -153,7 +161,7 @@
     };
 
     const paused = {};
-    foldCi(model.events || []).forEach((e) => {
+    foldCi((model.events || []).map(plainExternal)).forEach((e) => {
       if (!e || !e.agent_id || isNaN(Date.parse(e.ts))) return;
       const t = Date.parse(e.ts);
       if (e.kind === "lineage" && e.parent_agent_id) {
