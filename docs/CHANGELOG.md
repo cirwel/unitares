@@ -11,6 +11,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.2.0] - 2026-12-23
+
+### Added
+- **CI:** the server package job now runs the real Hermes plugin, SDK and Resident, at pinned commits, against the server it installs, with check-in scores on and off. A client that cannot read a reply fails the job. The published Hermes plugin (0.3.3) is run only with scores on, because without them it is known to stop reporting after three turns (#3615).
+
+### Changed
+- **One-command install (`uvx unitares`):** check-in scores (EISV) are now on by default, as in the full Docker setup, so every part in `settings.toml` starts on. A scored check-in returns a policy action and risk fields; a pause it infers is advice by default and blocks nothing. An existing `settings.toml` is not rewritten: a value in it still counts, and a file without the line gets the new default. `check_in_scores = false` turns scores off (#3614).
+
+### Fixed
+- **CI:** a pull request that changes only `docs/`, `skills/` or Markdown files no longer waits for a macOS runner. A new `macos scope` job lists the pull request's files, counting a renamed file under both names, and the macOS platform job skips when every file is documentation. The required `test (3.12)` check accepts that skip only on that decision. Code, test, dependency and workflow changes, every push and every merge group still run the macOS tests, and a file list GitHub cannot give in full counts as code. GitHub went hours without a free macOS runner on 2026-12-22, and every pull request failed the required check, documentation included (#3618). (#3618).
+
+### Documentation
+- **README install:** the README shows one install, `uvx unitares`. Docker, Homebrew and source installs are in the install guide (#3616). The docs name both PyPI packages, `unitares` for the server and `unitares-sdk` for your own agents (#3612).
+- **README install:** plugin users are told to skip `claude mcp add` and `codex mcp add`, because the plugin already connects Claude Code and Codex and adding both shows every tool twice; they start the server by typing `uvx unitares` in a terminal, and again after a restart (#3613).
+
+---
+
 ## [5.1.1] - 2026-12-22
 
 ### Changed
