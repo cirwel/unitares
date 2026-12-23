@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import re
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -57,12 +58,24 @@ class _FakeSQLConn:
 
     async def fetch(self, sql: str, *args):
         if "response_to_id = ANY($1::text[])" in sql:
-            self.sql_events.append(sql)
-            return [
-                {"response_to_id": row["response_to_id"], "id": did}
+            # Apply the statement's own lists and order, so dropping one from
+            # the query changes what this returns.
+            def listed(pattern):
+                found = re.search(pattern + r" \(([^)]*)\)", sql)
+                return set(re.findall(r"'(\w+)'", found.group(1))) if found else None
+            types = listed(r"AND response_type IN")
+            excluded = listed(r"'open'\) NOT IN") or set()
+            rows = [
+                {"response_to_id": row["response_to_id"], "id": did, "at": row["created_at"]}
                 for did, row in self.discoveries.items()
                 if row.get("response_to_id") in set(args[0])
+                and (types is None or row.get("response_type") in types)
+                and (row.get("status") or "open") not in excluded
+                and not ("AND id <> response_to_id" in sql and did == row["response_to_id"])
             ]
+            if "ORDER BY created_at DESC, id DESC" in sql:
+                rows.sort(key=lambda row: (row["at"], row["id"]), reverse=True)
+            return rows
         if "FROM knowledge.discoveries" in sql and "ANY($1::text[])" in sql:
             ids = set(args[0])
             return [
@@ -1825,19 +1838,27 @@ async def test_pending_mirror_preserves_age_metadata_and_quotes_custom_graph_sch
 
 
 @pytest.mark.asyncio
-async def test_get_corrected_by_groups_correcting_replies_and_is_failsoft():
+async def test_get_corrected_by_keeps_live_corrections_newest_first_and_is_failsoft():
+    def reply(day, response_type="correction", status="open", to="old-1"):
+        return {"agent_id": "a2", "status": status, "response_to_id": to,
+                "response_type": response_type, "created_at": f"2026-12-{day:02}"}
+
     db = _FakeSQLDB({
         "old-1": {"agent_id": "a1", "status": "open"},
-        "fix-2": {"agent_id": "a2", "status": "open", "response_to_id": "old-1"},
-        "fix-1": {"agent_id": "a2", "status": "cold", "response_to_id": "old-1"},
+        "fix-old-cold": reply(2, status="cold"),
+        "fix-new": reply(9, "supersedes"),
+        "fix-null-status": reply(5, status=None),
+        "fix-replaced": reply(10, status="superseded"),
+        "fix-disputed": reply(11, status="disputed"),
+        "fix-rejected": reply(12, status="wont_fix"),
+        "more-detail": reply(13, "elaboration"),
+        "objection": reply(14, "disagree"),
+        "self": reply(15, to="self"),
     })
     for backend in (KnowledgeGraphPostgres(), KnowledgeGraphAGE()):
         backend._get_db = AsyncMock(return_value=db)
-        assert await backend.get_corrected_by(["old-1", "x"]) == {"old-1": ["fix-2", "fix-1"]}
+        assert await backend.get_corrected_by(["old-1", "self", "x"]) == {
+            "old-1": ["fix-new", "fix-null-status", "fix-old-cold"]}
         assert await backend.get_corrected_by([]) == {}
         backend._get_db = AsyncMock(side_effect=RuntimeError("db down"))
         assert await backend.get_corrected_by(["old-1"]) == {}
-    # Only the two correcting reply types count, never an elaboration.
-    sql = next(s for s in db.conn.sql_events if "response_to_id" in s)
-    assert "response_type IN ('correction', 'supersedes')" in sql
-    assert "ORDER BY created_at DESC" in sql
