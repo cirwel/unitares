@@ -157,10 +157,13 @@ provenance.
 
 - Grounding comes from objective signals (test pass/fail, exit codes, lint, file
   ops) via `auto_ground_truth.py` and `outcome_event`, without requiring human
-  validation for deterministic evidence.
-- Self-submitted outcomes cap at `tool_observed` (evidence weight 0.65, the
-  calibration admission floor); server/external observations grade higher
-  (0.85 / 1.00). Overconfidence lowers Integrity / raises uncertainty.
+  validation for deterministic evidence. Only rows the server or an outside
+  signal observed train calibration; an agent's own report of those signals is
+  recorded and graded but not admitted.
+- Self-submitted outcomes (`record_result` / `outcome_event`) cap at
+  `self_report_with_refs` (evidence weight 0.35), below the 0.65 calibration
+  admission floor, however the detail is phrased; server/external observations
+  grade higher (0.85 / 1.00). Overconfidence lowers Integrity / raises uncertainty.
 - When an agent omits confidence, the deployed compatibility estimator still
   gives legacy `C(V_ODE)` 55% of its base weight, exposed as
   `confidence_reliability.coherence_dependency=ode_control_feedback` — known

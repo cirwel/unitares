@@ -205,8 +205,11 @@ def parse_contract(raw: Mapping[str, Any]) -> list[Check]:
 
 
 def _grade(detail: Mapping[str, Any]) -> tuple[str, float]:
-    # Agent-written rows: provenance is agent_reported_tool_result, which caps
-    # the grade at tool_observed exactly as the outcome recorder does.
+    # Agent-written rows: provenance is agent_reported_tool_result, whose
+    # provenance ceiling is tool_observed. The outcome recorder caps public
+    # rows lower (SELF_ATTESTED_CEILING) because it decides calibration
+    # admission; this advisory check grades what the agent reported running,
+    # so it keeps the provenance ceiling.
     assessment = assess_outcome_corroboration(
         "task_completed", detail, verification_source="agent_reported_tool_result"
     )

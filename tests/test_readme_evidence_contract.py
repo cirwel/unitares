@@ -28,15 +28,14 @@ def test_readme_leads_with_the_product_and_earned_capabilities() -> None:
         assert term in PRODUCT_DEFINITION
 
 
-def test_readme_commands_are_copyable_and_one_install_comes_first() -> None:
+def test_readme_commands_are_copyable_and_offer_one_install() -> None:
     install = README.split("## Install\n", 1)[1].split("\n## ", 1)[0]
     blocks = [part.split("```", 1)[0].strip() for part in install.split("```bash\n")[1:]]
-    assert blocks[:3] == [
+    assert blocks == [
         "claude mcp add unitares -- uvx unitares",
         "codex mcp add unitares -- uvx unitares",
         "uvx unitares",
     ]
-    assert install.index("uvx unitares") < install.index("### With Docker")
     assert "## Try it" not in README
 
 

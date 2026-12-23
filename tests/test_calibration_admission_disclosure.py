@@ -124,6 +124,13 @@ def _mock_db(*, queued=None):
     return db
 
 
+#: An admitted row needs vouched provenance: the public path caps a caller's
+#: own detail below the calibration floor (tests/test_self_attested_ceiling.py),
+#: so the "admitted" cases below arrive the way the harness route sends them.
+VOUCHED = {"verification_source": "external_signal", "_trusted_ingestion": True}
+ADMITTED_DETAIL = {"kind": "test", "tool": "pytest", "exit_code": 0}
+
+
 async def _record(args_extra, *, db=None, checker=None, tracker=None):
     db = db or _mock_db()
     checker = checker or MagicMock()
@@ -161,7 +168,8 @@ async def test_admitted_unbound_outcome_is_reported_recorded():
     response, checker = await _record({
         "confidence": 0.8,
         "outcome_type": "test_passed",
-        "detail": {"kind": "test", "tool": "pytest", "exit_code": 0},
+        "detail": ADMITTED_DETAIL,
+        **VOUCHED,
     })
     assert response["calibration_admission"] == "recorded"
     assert response["calibration_admission_reasons"] == []
@@ -179,7 +187,8 @@ async def test_a_write_that_raises_after_another_succeeded_is_failed_not_unchang
         {
             "confidence": 0.8,
             "outcome_type": "test_passed",
-            "detail": {"kind": "test", "tool": "pytest", "exit_code": 0},
+            "detail": ADMITTED_DETAIL,
+            **VOUCHED,
         },
         checker=checker,
     )
@@ -202,7 +211,8 @@ async def test_a_raising_calibration_write_is_reported_failed():
         {
             "confidence": 0.8,
             "outcome_type": "test_passed",
-            "detail": {"kind": "test", "tool": "pytest", "exit_code": 0},
+            "detail": ADMITTED_DETAIL,
+            **VOUCHED,
         },
         checker=checker,
     )
@@ -222,7 +232,8 @@ async def test_a_raising_sequential_calibration_write_is_reported_failed():
         {
             "confidence": 0.8,
             "outcome_type": "test_passed",
-            "detail": {"kind": "test", "tool": "pytest", "exit_code": 0},
+            "detail": ADMITTED_DETAIL,
+            **VOUCHED,
         },
         tracker=tracker,
     )
@@ -247,7 +258,7 @@ def _bound_monitor(confidence=0.83):
     return monitor, prediction_id
 
 
-async def _record_bound(db, detail):
+async def _record_bound(db, detail, **extra):
     monitor, prediction_id = _bound_monitor()
     server = MagicMock()
     server.monitors = {"agent-1": monitor}
@@ -256,6 +267,7 @@ async def _record_bound(db, detail):
         "outcome_type": "test_passed",
         "prediction_id": prediction_id,
         "detail": detail,
+        **extra,
     }
     with (
         patch("src.db.get_db", return_value=db),
@@ -273,9 +285,7 @@ async def test_bound_outcome_reports_the_outbox_answer_not_a_rederivation():
     """The detail clears the rule, but the store reports it queued nothing:
     the reply follows the store and names that, rather than an empty list."""
     db = _mock_db(queued=False)
-    response = await _record_bound(
-        db, {"kind": "test", "tool": "pytest", "exit_code": 0},
-    )
+    response = await _record_bound(db, ADMITTED_DETAIL, **VOUCHED)
     assert response["calibration_admission"] == "not_admitted"
     assert response["calibration_admission_reasons"] == [NOT_ADMITTED_NOT_QUEUED]
 
@@ -293,9 +303,7 @@ async def test_a_queued_outcome_carries_no_refusal_reasons():
 @pytest.mark.asyncio
 async def test_bound_outcome_queued_by_the_outbox_is_reported_queued():
     db = _mock_db(queued=True)
-    response = await _record_bound(
-        db, {"kind": "test", "tool": "pytest", "exit_code": 0},
-    )
+    response = await _record_bound(db, ADMITTED_DETAIL, **VOUCHED)
     assert response["calibration_admission"] == "queued"
     assert response["calibration_admission_reasons"] == []
 
@@ -335,9 +343,7 @@ def _replaying_db(*, queued=None):
 async def test_bound_replay_reports_the_outbox_state_the_store_read():
     """The store reads whether the first write left a delivery row; a replay
     reports that, so a later rule change cannot rewrite history."""
-    response = await _record_bound(
-        _replaying_db(queued=False), {"kind": "test", "tool": "pytest", "exit_code": 0},
-    )
+    response = await _record_bound(_replaying_db(queued=False), ADMITTED_DETAIL, **VOUCHED)
     assert response["idempotent_replay"] is True
     assert response["calibration_admission"] == "not_admitted"
     assert response["calibration_admission_reasons"] == [NOT_ADMITTED_NOT_QUEUED]
@@ -370,9 +376,7 @@ async def test_bound_replay_falls_back_to_the_rule_when_the_store_does_not_say()
         }
 
     db.record_bound_outcome_event = AsyncMock(side_effect=replay)
-    response = await _record_bound(
-        db, {"kind": "test", "tool": "pytest", "exit_code": 0},
-    )
+    response = await _record_bound(db, ADMITTED_DETAIL, **VOUCHED)
     assert response["idempotent_replay"] is True
     assert response["calibration_admission"] == "queued"
 
