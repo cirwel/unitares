@@ -981,3 +981,22 @@ def test_missing_tags_fail_rather_than_skip(repo: Repo):
     result = _run(repo.path, CLAIMS)
     assert result.returncode == 1
     assert "cannot verify" in result.stderr
+
+
+def test_the_plugin_is_compared_with_the_release_commits_skills_not_a_later_change(repo: Repo, tmp_path: Path):
+    """A skills change merged after the release commit belongs to the next release."""
+    _skills_release(repo)
+    served = _published_plugin(tmp_path, repo, **{"v0.4.14": "same"})  # mirrors the release commit
+    repo.commit("docs(skills): later guidance (#12)", {"skills/x/SKILL.md": "later\n"})
+    result = _run(repo.path, DRIFT, env=served)
+    assert result.returncode == 0, result.stdout
+    assert "fingerprint verified" in result.stdout
+
+
+def test_a_plugin_mirroring_a_later_change_does_not_clear_the_release(repo: Repo, tmp_path: Path):
+    _skills_release(repo)
+    repo.commit("docs(skills): later guidance (#12)", {"skills/x/SKILL.md": "later\n"})
+    served = _published_plugin(tmp_path, repo, **{"v0.4.14": "same"})  # mirrors HEAD, not the release
+    result = _run(repo.path, DRIFT, env=served)
+    assert result.returncode == 1
+    assert "ships a different skills bundle" in result.stdout

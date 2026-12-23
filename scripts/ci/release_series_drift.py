@@ -31,6 +31,8 @@ import os
 import re
 import subprocess
 import sys
+import tarfile
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -310,8 +312,19 @@ def _skills_manifest_module():
     return module
 
 
-def recut_carries_bundle(tag: str) -> tuple[bool, str]:
-    """Whether the declared plugin release ships the bundle this tree ships.
+def _skills_at(anchor: str, into: Path) -> Path:
+    """The skills/ tree as it stands at `anchor`, extracted under `into`."""
+    archive = subprocess.run(["git", "-C", str(REPO_ROOT), "archive", "--format=tar", anchor, "skills"],
+                             capture_output=True, check=True).stdout
+    archive_path = into / "skills.tar"
+    archive_path.write_bytes(archive)
+    with tarfile.open(archive_path) as tar:
+        tar.extractall(into, filter="data")
+    return into / "skills"
+
+
+def recut_carries_bundle(tag: str, anchor: str = "HEAD") -> tuple[bool, str]:
+    """Whether the declared plugin release ships the bundle the release at `anchor` ships.
 
     The declaration alone cleared the gate until 2026-12-22. v5.1.1 was first
     declared as carried by plugin v0.4.75 and the gate passed, though a skills
@@ -319,6 +332,9 @@ def recut_carries_bundle(tag: str) -> tuple[bool, str]:
     caught it. So the declared tag's own fingerprint is now read and compared
     with this tree's. A tag that does not exist yet, or cannot be read, does
     not clear the gate: the plugin must be tagged before a release names it.
+    The bundle compared is the one at the release anchor that main() inspects,
+    not the working tree: a skills change that merges after the release commit
+    belongs to the next release.
     """
     module = _skills_manifest_module()
     if module is None:
@@ -332,8 +348,13 @@ def recut_carries_bundle(tag: str) -> tuple[bool, str]:
     if fetched.returncode != 0:
         return False, (f"could not read plugin {tag}'s skills fingerprint "
                        f"(curl exit {fetched.returncode}); tag the plugin release before naming it")
-    expected = module.build_manifest(REPO_ROOT / "skills")
-    files = len(module._iter_skill_files(REPO_ROOT / "skills"))
+    with tempfile.TemporaryDirectory() as scratch:
+        try:
+            skills = _skills_at(anchor, Path(scratch))
+        except (subprocess.CalledProcessError, tarfile.TarError, OSError) as exc:
+            return False, f"could not read skills/ at {anchor} ({type(exc).__name__})"
+        expected = module.build_manifest(skills)
+        files = len(module._iter_skill_files(skills))
     if fetched.stdout == expected:
         return True, f"plugin {tag} ships this bundle ({files} files, fingerprint verified)"
     return False, f"plugin {tag} ships a different skills bundle than this tree"
@@ -442,7 +463,7 @@ def main() -> int:
             # passed a plugin release that lacked a later skills change.
             recut = recut_declared()
             if recut:
-                carried, why = recut_carries_bundle(recut)
+                carried, why = recut_carries_bundle(recut, anchor=anchor)
                 print(f"    declared as carried by plugin {recut}: {why}")
                 if not carried:
                     print(f"    resolution: {series['resolution']}, tag it, then name "
