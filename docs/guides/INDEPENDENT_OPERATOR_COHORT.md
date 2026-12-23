@@ -1,9 +1,9 @@
 # Independent-operator cohort
 
-UNITARES is looking for one operator who runs at least one genuine agent
-workload and wants a durable record across its sessions, restarts, and
-handoffs. This is a bounded usability study, not a sales program and not a
-request to generate synthetic traffic.
+**Recruitment for v0 closed on 2026-11-30.** No operator enrolled by
+the deadline. The [standing result](https://github.com/cirwel/unitares/issues/1607#issuecomment-7545042685)
+records that no evaluation ran. This guide preserves the study requirements
+for reference.
 
 The study's protocol was registered before recruitment began. Negative,
 inconclusive, and abandoned runs are reported as readily as successful ones.
@@ -32,6 +32,9 @@ any consideration would be agreed and disclosed before enrollment.
 
 ## What participation involves
 
+These steps describe the v0 study design. Recruitment ended on 2026-11-30
+without enrollment. No action is needed.
+
 1. **Short fit call.** Confirm the workload, infrastructure, outcome source,
    relationship to the maintainer, and publication expectations.
 2. **Install and connect.** Start a release-tagged Docker Compose stack, run
@@ -40,10 +43,9 @@ any consideration would be agreed and disclosed before enrollment.
 3. **Plumbing check.** Emit at least three outcomes through each declared
    producer and confirm that the recorded rows are attributable and visible
    to the registered analysis.
-4. **Enrollment.** Add the release, fleet shape, producers, harness hashes,
-   demo identity and deletion timestamp, plumbing counts, and publication
-   consent to the append-only
-   [enrollment ledger](../proposals/active/independent-operator-cohort-enrollments.md).
+4. **Enrollment.** The [enrollment ledger](../proposals/active/independent-operator-cohort-enrollments.md)
+   required the release, fleet shape, producers, harness hashes, demo identity
+   and deletion timestamp, plumbing counts, and publication consent.
 5. **Operate for 28 UTC days.** Use the agents for their ordinary work. Keep a
    timestamped friction log and record maintainer-support time.
 6. **Review the report.** The operator reviews and approves every public post
@@ -126,23 +128,3 @@ analysis is described as attested rather than independently reproducible.
 The study can establish whether one independent operator deployed and operated
 the tested release under the registered conditions. It cannot establish broad
 adoption, predictive validity across fleets, or causal incident prevention.
-
-## Express interest
-
-Supply these details either in a comment on
-[issue #1607](https://github.com/cirwel/unitares/issues/1607) or by email at
-`founder@cirwel.org`:
-
-- the agent clients or runtimes you operate;
-- roughly how many agents or recurring jobs are active;
-- the real work they perform;
-- the outcome source you could connect; and
-- the host on which you would run Docker Compose.
-
-If those details should not be public, comment only that you are interested
-and send the five-item intake by email. The issue comment leaves a visible
-recruitment trace without exposing deployment details.
-
-Recruitment closes on **2026-11-30**. If no valid operator enrolls by that
-date, the protocol requires recording recruitment as the unresolved dependency
-rather than substituting maintainer or synthetic traffic.

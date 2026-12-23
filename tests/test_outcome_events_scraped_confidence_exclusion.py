@@ -60,6 +60,7 @@ async def _run(args_extra, *, latest_confidence=None, monitor=None, env=None):
         "outcome_score": 1.0,
         "is_bad": False,
         "verification_source": "external_signal",  # evidence_weight 1.0, clears the 0.65 gate
+        "_trusted_ingestion": True,  # the harness route vouches; unvouched rows cap below the gate
         "detail": {"kind": "test", "tool": "python", "exit_code": 0},
         **args_extra,
     }

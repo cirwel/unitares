@@ -75,7 +75,7 @@ Files here are capped at 800 lines. Files already longer are listed with their c
 | [`eisv-incremental-value-ablation-v1.md`](../eisv-incremental-value-ablation-v1.md) | **Active** · Draft preregistration (protocol 0.3.1); no cohort enrolled and no experiment scheduled |
 | [`legacy-coherence-identity-ablation-v0.md`](legacy-coherence-identity-ablation-v0.md) | **Built (partial)** · Measurement-only. Initial 30-day aggregation read completed in `docs/analysis/shadow-reads-2026-10-14.md` with `physical`/`behavioral` split in `docs/EVALUATION_INDEX.md` (#2807); conditions 2–5 remain unfulfilled |
 | [`eisv-per-agent-i-calibration-v0.md`](eisv-per-agent-i-calibration-v0.md) | **Built (partial)** · `UNITARES_PER_AGENT_I_CALIBRATION=1` default-on since SN1 / v4.0.0 (#2818); verified-pair evaluation open under the 2026-11-18 `SH1` stability baseline (`agent-advisory`) (re-read 2026-11-28) |
-| [`independent-operator-cohort-enrollments.md`](independent-operator-cohort-enrollments.md) | **Active** · Append-only enrollment ledger for the cohort protocol; entries are added by PR and never edited |
+| [`independent-operator-cohort-enrollments.md`](independent-operator-cohort-enrollments.md) | **Active** · Append-only ledger for the cohort protocol. Recruitment for v0 ended on 2026-11-30 without enrollment. |
 
 ## Effect authorization design
 

@@ -1,7 +1,7 @@
 # EISV Tested Claims — Detailed Audit Ledger
 
 **Status:** Active audit ledger companion to [`eisv-proprioception-contract.md`](eisv-proprioception-contract.md)
-**Last Updated:** November 4, 2026
+**Last Updated:** December 22, 2026
 
 > **Scope:** Complete 54-row source-cited audit log, wave notes, and inline
 > amendments for [`eisv-proprioception-contract.md`](eisv-proprioception-contract.md#tested-claims--ledger).
@@ -1172,9 +1172,11 @@ regime this document assigns to I in the sensory class split above. It does not
 mean fitting the instrument to the outcome it is later scored against. Fitting
 one before the read would also put an outcome-discrimination result in front of
 the operator in the pre-read window. That was one of the reasons #2410 was
-parked on 2026-09-24. It may be revisited after the 12-01 read reports, and only
-as an arm inside the incremental-value ablation
-(`docs/proposals/eisv-incremental-value-ablation-v1.md`).
+parked on 2026-09-24. Review limited any follow-up to an arm of the
+[incremental-value ablation](../proposals/eisv-incremental-value-ablation-v1.md).
+The [registered read](../proposals/registered/eisv-outcome-grounding-stop-rule-v0.md#result-2026-11-03)
+closed on 2026-11-03 with insufficient eligible evidence.
+[No resource study is planned](https://github.com/cirwel/unitares/issues/2410#issuecomment-7028233745).
 
 **Decided 2026-09-25, ratified on merge: the same label channel is not a
 new premise.** The authority for this is the registered stop rule, not this
