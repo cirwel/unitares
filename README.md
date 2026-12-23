@@ -79,18 +79,7 @@ The first agent starts the server and later ones share it, so what one agent sav
 
 Using the [plugin](#connect-your-agent)? It connects Claude Code and Codex on its own, so skip `claude mcp add` and `codex mcp add`: adding both shows every tool twice. Start the server by typing `uvx unitares` in a terminal instead, and again after the computer restarts.
 
-### With Docker
-
-To run the server in Docker instead, you need Git, `curl` and Docker Compose.
-
-```bash
-v=$(curl -fsSL https://raw.githubusercontent.com/cirwel/unitares/master/PUBLISHED_VERSION) &&
-git clone --branch "v$v" --depth 1 https://github.com/cirwel/unitares.git &&
-cd unitares &&
-docker compose up -d --wait
-```
-
-Then point your agent at `http://localhost:8767/mcp/` and open the dashboard at `http://localhost:8767/dashboard`. The [install guide](docs/manual/02-install.md) covers Homebrew, custom ports, updates, and the parts you can switch on or off.
+The [install guide](docs/manual/02-install.md) covers settings, updates, and running it on a server that other machines connect to.
 
 ## Connect your agent
 

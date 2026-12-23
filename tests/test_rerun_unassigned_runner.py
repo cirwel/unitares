@@ -117,9 +117,10 @@ def test_workflow_runs_trusted_code_and_names_match_tests_yml():
     # A missing macOS job must stop the aggregate before it can fail on its own
     # checks (shard legs, coverage), or a rerun could hide that failure.
     names = [step["name"] for step in aggregate["steps"]]
-    assert names[:3] == [
+    assert names[:4] == [
         "Require native bootstrap and recovery acceptance to pass",
         "Require every test shard to pass",
+        "Require the macOS scope decision",
         "Require the macOS platform tests to pass",
     ]
     assert workflow["permissions"] == {"contents": "read"}
