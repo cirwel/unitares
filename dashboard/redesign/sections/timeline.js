@@ -112,7 +112,9 @@
     const meta = {};
     (model.agents || []).forEach((a) => { meta[a.agent_id] = a; });
     const rows = {};
-    const rowOf = (id) => rows[id] || (rows[id] = { id, marks: [], bands: [], last: 0, parent: null, checkins: 0, tools: 0, toolTurns: 0, toolsPartial: false });
+    // The server dropped older turns, so every row's total is a minimum.
+    const toolsCut = (model.truncated || []).includes("tools");
+    const rowOf = (id) => rows[id] || (rows[id] = { id, marks: [], bands: [], last: 0, parent: null, checkins: 0, tools: 0, toolTurns: 0, toolsPartial: toolsCut });
     // Keys come from the event itself, so a selection survives a refresh
     // that adds or drops other events.
     BY_KEY = {};

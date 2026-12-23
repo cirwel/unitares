@@ -245,6 +245,10 @@ describe("Timeline tab", () => {
     expect(whole.text).toContain("13 tool calls");
     expect(whole.text).not.toContain("at least");
     expect((await sub(turn(2, 9, false), turn(1, null, false))).text).toContain("at least 9 tool calls");
+    const dropped = fixture(2);
+    dropped.events.push(turn(1, 4, false));
+    dropped.truncated = ["tools"];
+    expect((await mount(dropped)).rows()[0].querySelector(".tl-sub").textContent).toContain("at least 4 tool calls");
     const cut = await sub(turn(1, 0, true));
     expect(cut.text).toContain("at least 0 tool calls");
     expect(cut.marks).toBe(1);
