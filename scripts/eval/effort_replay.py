@@ -139,10 +139,14 @@ def read_recorded(recorded: Mapping[str, Any], rules: Mapping[str, Any]) -> str:
     """Name what the server's own rows say about a stretch of work."""
     if recorded["basis"] == "not_identified":
         return SESSION_NOT_IDENTIFIED
-    if recorded["checkins"] == 0 and recorded["tool_outcome_rollups"] == 0:
-        return NOTHING_RECORDED
     if recorded["outside_results"] > 0:
         return OUTSIDE_RESULT_SEEN
+    if (
+        recorded["checkins"] == 0
+        and recorded["tool_outcome_rollups"] == 0
+        and not recorded.get("self_reported_result_seen")
+    ):
+        return NOTHING_RECORDED
     if recorded["max_checkins_one_session_hour"] >= rules["min_checkins_busy"]:
         return BUSY_NO_OUTSIDE_RESULT
     return NOT_BUSY

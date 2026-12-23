@@ -88,6 +88,21 @@ def test_an_outside_result_changes_the_recorded_reading(fixture: dict) -> None:
     assert read_recorded(recorded, fixture["rules"]) == OUTSIDE_RESULT_SEEN
 
 
+def test_an_outside_result_counts_even_without_check_ins(fixture: dict) -> None:
+    job = next(c for c in fixture["cases"] if c["id"] == "billing-refusals-2026-12-10")
+    recorded = {**job["recorded"], "outside_results": 1}
+
+    assert read_recorded(job["recorded"], fixture["rules"]) == NOTHING_RECORDED
+    assert read_recorded(recorded, fixture["rules"]) == OUTSIDE_RESULT_SEEN
+
+
+def test_a_self_reported_result_alone_is_not_nothing(fixture: dict) -> None:
+    job = next(c for c in fixture["cases"] if c["id"] == "billing-refusals-2026-12-10")
+    recorded = {**job["recorded"], "self_reported_result_seen": True}
+
+    assert read_recorded(recorded, fixture["rules"]) == "not_busy"
+
+
 @pytest.mark.parametrize(
     ("change", "expected"),
     [
