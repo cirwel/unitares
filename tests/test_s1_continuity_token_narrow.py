@@ -655,8 +655,9 @@ def test_path0_substrate_does_not_use_resolve_continuity_token():
     """Substrate-anchored residents (Vigil/Sentinel via S19 M3-v2) must resolve
     independently of ``resolve_continuity_token``'s expiry contract.
 
-    PATH 0's Part-C ownership gate uses ``extract_token_agent_uuid`` (ignores
-    expiry per PR #42) and the substrate-attestation gate uses ``peer_pid``
+    PATH 0's Part-C ownership gate uses ``proven_token_agent_uuid`` (one
+    freshness rule set by UNITARES_EXPIRED_TOKENS) and the substrate-attestation
+    gate uses ``peer_pid``
     + ``verify_substrate_at_resume``. Neither path exercises
     ``resolve_continuity_token``. If a future refactor wires
     ``resolve_continuity_token`` into ``_try_resume_by_agent_uuid_direct``,

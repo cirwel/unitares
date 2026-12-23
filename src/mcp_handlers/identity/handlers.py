@@ -986,8 +986,10 @@ def _observe_path0_token_accept(
 ) -> Optional[Dict[str, Any]]:
     """Record and surface the age of the token that proved a PATH 0 resume.
 
-    Observation only: acceptance is unchanged, and an expired-but-signed token
-    still proves ownership here (PR #42). Returns the caller-facing
+    Observation only: it never changes acceptance. Whether an expired-but-signed
+    token still proves ownership here is decided by ``proven_token_agent_uuid``
+    (accepted and logged under ``UNITARES_EXPIRED_TOKENS=log``, refused under
+    ``refuse``). Returns the caller-facing
     ``continuity_token_freshness`` block, or None when no token proved
     ownership (substrate attestation, or no token at all).
     """
@@ -1142,7 +1144,6 @@ async def _try_resume_by_agent_uuid_direct(
         from config.governance_config import identity_strict_mode
         _partc_mode = identity_strict_mode()
         if _partc_mode == "strict":
-            await _emit_identity_hijack_event(_direct_uuid, "strict", _partc_token_aid)
             from .session import (
                 EXPIRED_TOKEN_REFUSAL_HINT,
                 EXPIRED_TOKEN_REFUSAL_MESSAGE,
@@ -1153,7 +1154,9 @@ async def _try_resume_by_agent_uuid_direct(
                 # The token is this agent's and verifies, but it has expired
                 # and UNITARES_EXPIRED_TOKENS=refuse. A new token comes from
                 # resuming by the saved client_session_id, not from the
-                # anchor's old token.
+                # anchor's old token. This is the agent's own stale proof,
+                # not a hijack attempt, so no identity_hijack_suspected event
+                # (the middleware's expired-own-token branch does the same).
                 return error_response(
                     EXPIRED_TOKEN_REFUSAL_MESSAGE,
                     recovery={
@@ -1162,6 +1165,7 @@ async def _try_resume_by_agent_uuid_direct(
                         "hint": EXPIRED_TOKEN_REFUSAL_HINT,
                     },
                 )
+            await _emit_identity_hijack_event(_direct_uuid, "strict", _partc_token_aid)
             return error_response(
                 (
                     "Bare agent_uuid resume is not permitted. Include "

@@ -174,6 +174,34 @@ async def test_archived_match_is_not_a_resume(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_archived_reply_leaves_no_fresh_token_on_the_client(tmp_path):
+    """The archived warning still carries a fresh token. Declining it must put
+    the client back, so the token path cannot send that token."""
+    agent = _agent(tmp_path, exp=None)
+    agent.continuity_token = None  # the anchor kept no token of its own
+    client = _client(archived=True)
+    fresh = client.identity.side_effect
+    sent = []
+
+    async def _record(**kwargs):
+        sent.append(kwargs)
+        return await fresh(**kwargs)
+
+    client.identity = AsyncMock(side_effect=_record)
+
+    assert await agent._resume_by_session_id(client) is False
+    assert client.continuity_token is None
+    assert client.agent_uuid is None
+    assert client.client_session_id == KEYED
+
+    sent.clear()
+    await agent._ensure_identity(client)
+    token_path = [c for c in sent if c.get("agent_uuid") == UUID]
+    assert len(token_path) == 1
+    assert "continuity_token" not in token_path[0]
+
+
+@pytest.mark.asyncio
 async def test_failed_session_id_resume_falls_back_to_the_token_path(tmp_path):
     agent = _agent(tmp_path, exp=int(time.time()) - 2 * 3600)
     client = _client()

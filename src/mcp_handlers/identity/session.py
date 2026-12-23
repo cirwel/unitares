@@ -470,13 +470,11 @@ def continuity_token_freshness(
 ) -> Optional[Dict[str, Any]]:
     """Report a signature-verified token's age and expiry, without enforcing it.
 
-    Observation only. PATH 0 accepts an expired token as ownership proof
-    (``extract_token_agent_uuid``, PR #42), which predates S1's 1h rolling
-    TTL and S1-c's retirement of cross-process resume. Before anyone decides
-    whether PATH 0 should refuse expired tokens, the fleet needs a count of
-    who presents them; this helper feeds that count and tells the caller.
-    It is deliberately separate from ``extract_token_agent_uuid`` (whose
-    contract says not to tighten it) and never changes acceptance.
+    Observation only. Whether PATH 0 accepts an expired token as ownership
+    proof is decided by ``proven_token_agent_uuid`` and
+    ``UNITARES_EXPIRED_TOKENS`` (``log`` accepts and logs it, ``refuse``
+    refuses it). This helper feeds the count of who presents expired tokens
+    and tells the caller; it never changes acceptance.
 
     Returns None when the token does not verify. ``expired`` applies the same
     clock-skew tolerance ``resolve_continuity_token`` uses, and, like it,

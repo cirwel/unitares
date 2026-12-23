@@ -508,6 +508,21 @@ class GovernanceAgent:
         this same agent; False (with nothing changed) when it did not answer
         usefully, so the caller falls back to the token path."""
         expected = self.agent_uuid
+        # client.identity() stores whatever the reply carries, including a
+        # fresh token on an archived-agent warning. Put the client back as it
+        # was on every False, so the token path cannot pick that token up.
+        saved = {
+            attr: getattr(client, attr, None)
+            for attr in ("agent_uuid", "client_session_id", "continuity_token", "resident_name")
+        }
+
+        def _restore() -> None:
+            for attr, value in saved.items():
+                try:
+                    setattr(client, attr, value)
+                except Exception:
+                    pass
+
         try:
             result = await client.identity(
                 name=self.name,
@@ -515,12 +530,14 @@ class GovernanceAgent:
                 client_session_id=self.client_session_id,
             )
         except Exception as e:
+            _restore()
             logger.warning(
                 "%s: resume by client_session_id failed (%s)",
                 self.name, e,
             )
             return False
         if getattr(result, "archived", None):
+            _restore()
             logger.warning(
                 "%s: client_session_id maps to an archived agent, which identity() does not resume",
                 self.name,

@@ -171,6 +171,36 @@ async def test_path0_refuses_expired_token_with_its_own_reason(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_path0_expired_own_token_raises_no_hijack_alert(monkeypatch):
+    """An agent's own signed token that merely expired is not a hijack attempt:
+    PATH 0 refuses it without broadcasting identity_hijack_suspected."""
+    monkeypatch.setenv("UNITARES_IDENTITY_STRICT", "strict")
+    monkeypatch.setenv("UNITARES_EXPIRED_TOKENS", "refuse")
+
+    with patch(
+        "src.mcp_handlers.identity.handlers._emit_identity_hijack_event"
+    ) as emit:
+        data, _audit = await _resume_fastpath(_expired())
+
+    assert data["recovery"]["reason"] == "continuity_token_expired"
+    emit.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_path0_bare_uuid_still_raises_the_hijack_alert(monkeypatch):
+    monkeypatch.setenv("UNITARES_IDENTITY_STRICT", "strict")
+    monkeypatch.setenv("UNITARES_EXPIRED_TOKENS", "refuse")
+
+    with patch(
+        "src.mcp_handlers.identity.handlers._emit_identity_hijack_event"
+    ) as emit:
+        data, _audit = await _resume_fastpath(None)
+
+    assert data["recovery"]["reason"] == "bare_uuid_resume_denied"
+    emit.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_path0_fresh_token_still_resumes_in_refuse_mode(monkeypatch):
     monkeypatch.setenv("UNITARES_IDENTITY_STRICT", "strict")
     monkeypatch.setenv("UNITARES_EXPIRED_TOKENS", "refuse")
