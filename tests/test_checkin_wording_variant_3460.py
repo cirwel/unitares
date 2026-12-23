@@ -1129,7 +1129,7 @@ async def test_sync_state_reply_and_sh1_metrics_are_byte_identical_across_contro
 
     monkeypatch.setattr(
         "src.services.model_observations.attach_model_observation",
-        AsyncMock(side_effect=lambda r: r),
+        AsyncMock(side_effect=lambda r, **_: r),
     )
     monkeypatch.setattr(
         "src.knowledge_notices.attach_notices",
