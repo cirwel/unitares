@@ -77,18 +77,9 @@ uvx unitares
 
 The first agent starts the server and later ones share it, so what one agent saves, the next can find. Everything stays in one folder on your machine. Typed in a terminal, `uvx unitares` prints the address of the dashboard, `uvx unitares status` shows, while it runs, where your data and settings are, and `uvx unitares stop` stops the server and keeps your data. The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows what agents send and get back.
 
-### With Docker
+Using the [plugin](#connect-your-agent)? It connects Claude Code and Codex on its own, so skip `claude mcp add` and `codex mcp add`: adding both shows every tool twice. Start the server by typing `uvx unitares` in a terminal instead, and again after the computer restarts.
 
-To run the server in Docker instead, you need Git, `curl` and Docker Compose.
-
-```bash
-v=$(curl -fsSL https://raw.githubusercontent.com/cirwel/unitares/master/PUBLISHED_VERSION) &&
-git clone --branch "v$v" --depth 1 https://github.com/cirwel/unitares.git &&
-cd unitares &&
-docker compose up -d --wait
-```
-
-Then point your agent at `http://localhost:8767/mcp/` and open the dashboard at `http://localhost:8767/dashboard`. The [install guide](docs/manual/02-install.md) covers Homebrew, custom ports, updates, and the parts you can switch on or off.
+The [install guide](docs/manual/02-install.md) covers settings, updates, and running it on a server that other machines connect to.
 
 ## Connect your agent
 
