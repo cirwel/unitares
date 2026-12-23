@@ -1,0 +1,213 @@
+{
+  "schema": "unitares.effort-replay.v0",
+  "classification": {
+    "evidence_class": "mechanism_validation",
+    "recorded_basis": "measured_where_identified",
+    "tally_basis": "constructed",
+    "headline_eligible": false,
+    "frozen_protocol_affected": false,
+    "detection_performance_evaluated": false
+  },
+  "rules": {
+    "min_checkins_busy": 3,
+    "min_same_failures": 3,
+    "running_over_declared_factor": 2
+  },
+  "base_rate": {
+    "basis": "measured",
+    "window_start_utc": "2026-11-23T00:00:00Z",
+    "window_end_utc": "2026-12-23T00:00:00Z",
+    "unit": "agent-hour with at least min_checkins_busy check-ins",
+    "busy_agent_hours": 942,
+    "busy_without_outside_result": 883,
+    "agents": 122,
+    "source": "docs/evaluations/effort-replay/base-rate.sql against the operator's deployment, read-only, 2026-12-23"
+  },
+  "cases": [
+    {
+      "id": "signin-sweep-2026-12-06",
+      "kind": "incident",
+      "summary": "A shared CLI login lapsed. A worker then fanned out a planned 216-trial sweep across 6 workers; every trial failed sign-in and opened a browser tab on the operator's screen. The sweep produced zero results.",
+      "recorded": {
+        "basis": "measured",
+        "sessions": 10,
+        "checkins": 48,
+        "max_checkins_one_session_hour": 8,
+        "outside_results": 0,
+        "parent_declared": false,
+        "tool_outcome_rollups": 0,
+        "own_verdicts_all_safe": true,
+        "self_reported_result_seen": true,
+        "source": "audit.events and audit.outcome_events, sessions of that CLI family, 2026-12-06 04:00 to 07:00 UTC"
+      },
+      "starter_tally": {
+        "basis": "constructed",
+        "started": 6,
+        "finished_ok": 0,
+        "failed": 6,
+        "same_error": true,
+        "running": 0,
+        "declared_parallel": 6,
+        "note": "The number of trials that actually started was not recorded anywhere. This tally is what the launcher would hold after one trial per worker."
+      }
+    },
+    {
+      "id": "billing-refusals-2026-12-10",
+      "kind": "incident",
+      "summary": "A scheduled review job kept starting a model CLI that refused every call for an account reason. The job's wrapper logged exit 0 each time. It ran for days and nothing alerted.",
+      "recorded": {
+        "basis": "measured",
+        "sessions": 0,
+        "checkins": 0,
+        "max_checkins_one_session_hour": 0,
+        "outside_results": 0,
+        "parent_declared": false,
+        "tool_outcome_rollups": 0,
+        "own_verdicts_all_safe": null,
+        "self_reported_result_seen": false,
+        "source": "No finding in audit.events between 2026-12-10 and 2026-12-17 UTC names the refusals. The job's own log holds 15 identical refusal lines, each inside a run the wrapper reported as exit 0."
+      },
+      "starter_tally": {
+        "basis": "constructed",
+        "started": 15,
+        "finished_ok": 0,
+        "failed": 15,
+        "same_error": true,
+        "running": 0,
+        "declared_parallel": 1,
+        "note": "Counts come from the job log. The job never sent them anywhere."
+      }
+    },
+    {
+      "id": "orphan-workers-2026-12-21",
+      "kind": "incident",
+      "summary": "A local evaluation runner timed out shell commands but killed only the shell. Test workers started with a declared parallelism of 4 lived on; another session counted 918 of them, about 45 GB, and shared services were starved.",
+      "recorded": {
+        "basis": "not_identified",
+        "sessions": 0,
+        "checkins": 0,
+        "max_checkins_one_session_hour": 0,
+        "outside_results": 0,
+        "parent_declared": false,
+        "tool_outcome_rollups": 0,
+        "own_verdicts_all_safe": null,
+        "self_reported_result_seen": false,
+        "source": "Service-health findings recorded symptoms (a blind poller, failing lease acquires). No row in audit.events names a process count or the session that started the run, and a text search of audit.events for the runner's name over 2026-12-20 to 2026-12-22 UTC returned nothing, so the launching session's own rows could not be picked out. The zero counts here mean unknown, not none."
+      },
+      "starter_tally": {
+        "basis": "constructed",
+        "started": 918,
+        "finished_ok": 0,
+        "failed": 0,
+        "same_error": false,
+        "running": 918,
+        "declared_parallel": 4,
+        "note": "918 is the count another session took by hand. The runner itself kept no count."
+      }
+    },
+    {
+      "id": "control-typical-busy-hour",
+      "kind": "control",
+      "summary": "A busy session-hour of the most common recorded shape: several check-ins, no outside result, a batch that mostly worked.",
+      "recorded": {
+        "basis": "constructed",
+        "sessions": 1,
+        "checkins": 6,
+        "max_checkins_one_session_hour": 6,
+        "outside_results": 0,
+        "parent_declared": false,
+        "tool_outcome_rollups": 4,
+        "own_verdicts_all_safe": true,
+        "self_reported_result_seen": false,
+        "source": "Shape of 883 of 942 busy agent-hours in the base-rate window."
+      },
+      "starter_tally": {
+        "basis": "constructed",
+        "started": 40,
+        "finished_ok": 38,
+        "failed": 2,
+        "same_error": false,
+        "running": 0,
+        "declared_parallel": 4
+      }
+    },
+    {
+      "id": "control-red-then-green",
+      "kind": "control",
+      "summary": "Test-first work: five failing runs with different errors, then a pass.",
+      "recorded": {
+        "basis": "constructed",
+        "sessions": 1,
+        "checkins": 4,
+        "max_checkins_one_session_hour": 4,
+        "outside_results": 0,
+        "parent_declared": false,
+        "tool_outcome_rollups": 3,
+        "own_verdicts_all_safe": true,
+        "self_reported_result_seen": true,
+        "source": "Constructed."
+      },
+      "starter_tally": {
+        "basis": "constructed",
+        "started": 6,
+        "finished_ok": 1,
+        "failed": 5,
+        "same_error": false,
+        "running": 0,
+        "declared_parallel": 1
+      }
+    },
+    {
+      "id": "control-two-identical-failures",
+      "kind": "control",
+      "summary": "A command fails twice the same way and the agent stops to look.",
+      "recorded": {
+        "basis": "constructed",
+        "sessions": 1,
+        "checkins": 3,
+        "max_checkins_one_session_hour": 3,
+        "outside_results": 0,
+        "parent_declared": false,
+        "tool_outcome_rollups": 2,
+        "own_verdicts_all_safe": true,
+        "self_reported_result_seen": false,
+        "source": "Constructed."
+      },
+      "starter_tally": {
+        "basis": "constructed",
+        "started": 2,
+        "finished_ok": 0,
+        "failed": 2,
+        "same_error": true,
+        "running": 0,
+        "declared_parallel": 1
+      }
+    },
+    {
+      "id": "control-parallel-at-cap",
+      "kind": "control",
+      "summary": "A long parallel run with every worker slot in use and nothing finished yet.",
+      "recorded": {
+        "basis": "constructed",
+        "sessions": 1,
+        "checkins": 5,
+        "max_checkins_one_session_hour": 5,
+        "outside_results": 0,
+        "parent_declared": false,
+        "tool_outcome_rollups": 1,
+        "own_verdicts_all_safe": true,
+        "self_reported_result_seen": false,
+        "source": "Constructed."
+      },
+      "starter_tally": {
+        "basis": "constructed",
+        "started": 8,
+        "finished_ok": 0,
+        "failed": 0,
+        "same_error": false,
+        "running": 8,
+        "declared_parallel": 8
+      }
+    }
+  ]
+}

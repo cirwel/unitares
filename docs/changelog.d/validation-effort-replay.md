@@ -1,0 +1,1 @@
+- **evaluation:** replay fixture for three incidents where work ran without a result. The server's own rows do not tell them apart from ordinary busy hours (883 of 942 busy agent-hours in the measured window had no outside result); counts kept by whatever starts the work would, in constructed tallies. No readout or ingest path is added, and detection performance is not evaluated.
