@@ -26,6 +26,8 @@ Usage:
 
 from __future__ import annotations
 
+import importlib.util
+import os
 import re
 import subprocess
 import sys
@@ -38,6 +40,13 @@ RECUT = re.compile(r"<!--\s*plugin-bundle-recut:\s*(v[\d.]+)\s*-->")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VERSION_FILE = REPO_ROOT / "VERSION"
+
+# Where a plugin release's skills fingerprint is read. `{tag}` is the declared
+# plugin tag. The environment variable exists for tests (a file:// template).
+PLUGIN_MANIFEST_URL = os.environ.get(
+    "UNITARES_PLUGIN_MANIFEST_URL",
+    "https://raw.githubusercontent.com/cirwel/unitares-governance-plugin/{tag}/skills/SKILLS_MANIFEST.sha256",
+)
 
 SERIES = [
     {
@@ -65,11 +74,11 @@ SERIES = [
         ),
     },
     {
-        # The plugin's tags live in another repository, so this check cannot
-        # know the mirror's state and does not claim to. What it can say is
-        # local and exact: the bundle this tree ships is not the bundle the
-        # last server release shipped, so whatever the plugin mirrored then is
-        # no longer current. Confirming the re-cut is the reader's job.
+        # The plugin's tags live in another repository. What this check can say
+        # locally is exact: the bundle this tree ships is not the bundle the
+        # last server release shipped. The release entry then names the plugin
+        # release that carries it, and main() compares that tag's published
+        # fingerprint (recut_carries_bundle).
         # skills/.attestations/ is excluded here to match the bundle fingerprint
         # in scripts/dev/skills_manifest.py (and the plugin parity check), which
         # deliberately omits .attestations/ so re-stamping an attestation after
@@ -290,6 +299,46 @@ def recut_declared() -> str | None:
     return match.group(1) if match else None
 
 
+def _skills_manifest_module():
+    """scripts/dev/skills_manifest.py, the one definition of the bundle fingerprint."""
+    path = REPO_ROOT / "scripts" / "dev" / "skills_manifest.py"
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("skills_manifest", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def recut_carries_bundle(tag: str) -> tuple[bool, str]:
+    """Whether the declared plugin release ships the bundle this tree ships.
+
+    The declaration alone cleared the gate until 2026-12-22. v5.1.1 was first
+    declared as carried by plugin v0.4.75 and the gate passed, though a skills
+    change merged afterwards (#3596) was not in v0.4.75. Only a hand comparison
+    caught it. So the declared tag's own fingerprint is now read and compared
+    with this tree's. A tag that does not exist yet, or cannot be read, does
+    not clear the gate: the plugin must be tagged before a release names it.
+    """
+    module = _skills_manifest_module()
+    if module is None:
+        return False, "scripts/dev/skills_manifest.py is missing, so the bundle cannot be compared"
+    url = PLUGIN_MANIFEST_URL.format(tag=tag)
+    try:
+        fetched = subprocess.run(["curl", "-fsSL", "--max-time", "20", url],
+                                 capture_output=True, text=True, timeout=40)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"could not read plugin {tag}'s skills fingerprint ({type(exc).__name__})"
+    if fetched.returncode != 0:
+        return False, (f"could not read plugin {tag}'s skills fingerprint "
+                       f"(curl exit {fetched.returncode}); tag the plugin release before naming it")
+    expected = module.build_manifest(REPO_ROOT / "skills")
+    files = len(module._iter_skill_files(REPO_ROOT / "skills"))
+    if fetched.stdout == expected:
+        return True, f"plugin {tag} ships this bundle ({files} files, fingerprint verified)"
+    return False, f"plugin {tag} ships a different skills bundle than this tree"
+
+
 def is_release_tree() -> bool:
     """True when VERSION names a release this tree has not actually shipped.
 
@@ -386,15 +435,19 @@ def main() -> int:
             print(f"    resolution: {series['resolution']}")
             blocking += 1
         elif series["version_file"] is None:
-            # This script cannot see the plugin's tags, so it cannot observe the
-            # re-cut. It reads a declaration instead — which is the only kind of
-            # clearance available for a fact that lives in another repository.
-            # Without one the gate was unsatisfiable: the printed remediation
-            # said "record the decision in the release notes" and nothing read
-            # any such record, so a correctly-mirrored release stayed red.
+            # The plugin's tags live in another repository. The release entry
+            # names the plugin release that carries this bundle, and that tag's
+            # published fingerprint is compared with this tree's. Without a
+            # declaration the gate was unsatisfiable; with an unchecked one it
+            # passed a plugin release that lacked a later skills change.
             recut = recut_declared()
             if recut:
-                print(f"    declared as carried by plugin {recut}")
+                carried, why = recut_carries_bundle(recut)
+                print(f"    declared as carried by plugin {recut}: {why}")
+                if not carried:
+                    print(f"    resolution: {series['resolution']}, tag it, then name "
+                          f"that tag in the release entry")
+                    blocking += 1
             else:
                 print(f"    this tree ships a different bundle than {finding['tag']} did")
                 print(f"    resolution: {series['resolution']}, then declare it "
