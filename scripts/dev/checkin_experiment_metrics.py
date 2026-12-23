@@ -673,12 +673,12 @@ def compute_checkin_experiment_report(
     attrition_by_reason: dict[str, int] = Counter()
     outside_window_sessions = 0
     mixed_variant_sessions = 0
-    # Preserve the original exclusion total while distinguishing missing
-    # delivery evidence from a first delivery after the session already called.
+    # Only delivery exposure rows establish enrollment. A check-in may
+    # report delivery from memory even when that exposure write failed.
     wording_exclusions = {
-        "no_delivery_no_checkin": 0,
-        "no_delivery_with_checkin": 0,
-        "first_delivery_after_checkin": 0,
+        "no_delivery_row_no_checkin": 0,
+        "no_delivery_row_with_checkin": 0,
+        "first_delivery_row_after_checkin": 0,
     }
     eligible_sessions: dict[str, tuple[_CanonicalSession, str]] = {}
 
@@ -704,7 +704,7 @@ def compute_checkin_experiment_report(
         if experiment_varies_wording:
             first_c_ts = earliest_agent_checkin_by_uid.get(uid)
             if not sess.wording_delivered:
-                key = "no_delivery_no_checkin" if first_c_ts is None else "no_delivery_with_checkin"
+                key = "no_delivery_row_no_checkin" if first_c_ts is None else "no_delivery_row_with_checkin"
                 wording_exclusions[key] += 1
                 continue
             if (
@@ -712,7 +712,7 @@ def compute_checkin_experiment_report(
                 and sess.first_wording_delivered_at is not None
                 and first_c_ts < sess.first_wording_delivered_at
             ):
-                wording_exclusions["first_delivery_after_checkin"] += 1
+                wording_exclusions["first_delivery_row_after_checkin"] += 1
                 continue
         variant_name = next(iter(sess.variants_seen))
         eligible_sessions[uid] = (sess, variant_name)
@@ -1448,9 +1448,9 @@ def format_human_report(report: Mapping[str, Any]) -> str:
     reasons = att.get("wording_exclusions")
     if reasons and any(reasons.values()):
         lines.append(
-            f"  no wording delivery recorded: {reasons['no_delivery_no_checkin']} without "
-            f"an agent check-in, {reasons['no_delivery_with_checkin']} with one or more. "
-            f"First delivery after an agent check-in: {reasons['first_delivery_after_checkin']}."
+            f"  no wording-delivery exposure row: {reasons['no_delivery_row_no_checkin']} without "
+            f"an agent check-in, {reasons['no_delivery_row_with_checkin']} with one or more. "
+            f"First delivery row after an agent check-in: {reasons['first_delivery_row_after_checkin']}."
         )
     variants = report.get("variants") or {}
     if not variants:
