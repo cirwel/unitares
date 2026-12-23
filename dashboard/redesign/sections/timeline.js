@@ -61,9 +61,42 @@
     unknown: { mark: "Declared lineage", row: "declared lineage from", name: "declared, kind not registered" },
   };
 
+  // One push starts a dozen or more workflows, each its own record. Draw one
+  // mark per agent, pull request and commit, at the latest result; every
+  // result stays in the mark's record. A result with no commit stays alone.
+  function foldCi(events) {
+    const groups = new Map();
+    events.forEach((e) => {
+      if (!e || e.event_type !== "github.ci_result" || !e.agent_id || !e.head_sha || isNaN(Date.parse(e.ts))) return;
+      const key = ["ci", e.agent_id, e.repo, e.pr, e.head_sha].join("|");
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(e);
+    });
+    const folded = new Set();
+    const marks = [];
+    groups.forEach((runs, key) => {
+      if (runs.length < 2) return;
+      runs.forEach((e) => folded.add(e));
+      const last = runs.reduce((a, b) => (Date.parse(b.ts) > Date.parse(a.ts) ? b : a));
+      marks.push({ kind: "external", event_type: "github.ci_result", ts: last.ts, agent_id: last.agent_id,
+        repo: last.repo, pr: last.pr, head_sha: last.head_sha, group_key: key, runs });
+    });
+    return events.filter((e) => !folded.has(e)).concat(marks);
+  }
+
+  const CI_WORDS = { failure: "failed", success: "passed" };
+  // [word, results] pairs, failures first, then the most common.
+  function ciByConclusion(runs) {
+    const by = {};
+    runs.forEach((r) => { const c = r.conclusion || "completed"; const w = CI_WORDS[c] || c.replace(/_/g, " "); (by[w] = by[w] || []).push(r); });
+    return Object.entries(by).sort((a, b) => (b[0] === "failed") - (a[0] === "failed") || b[1].length - a[1].length);
+  }
+  const ciSummary = (runs) => ciByConclusion(runs).map(([w, rs]) => `${rs.length} ${w}`).join(", ");
+
   function externalTitle(e) {
     const pr = e.pr != null ? `PR #${e.pr}` : "PR";
     const t = e.event_type || "";
+    if (e.runs) return `CI · ${pr} · ${ciSummary(e.runs)}`;
     if (t === "github.pr_opened") return `${pr} opened`;
     if (t === "github.pr_merged") return `${pr} merged`;
     if (t === "github.pr_closed") return `${pr} closed`;
@@ -108,13 +141,13 @@
     // that adds or drops other events.
     BY_KEY = {};
     const keep = (e) => {
-      const key = [e.kind, e.agent_id, e.ts, e.event_id || e.fingerprint || e.outcome_id || e.session_id || e.authored_by || ""].join("|");
+      const key = e.group_key || [e.kind, e.agent_id, e.ts, e.event_id || e.fingerprint || e.outcome_id || e.session_id || e.authored_by || ""].join("|");
       BY_KEY[key] = e;
       return key;
     };
 
     const paused = {};
-    (model.events || []).forEach((e) => {
+    foldCi(model.events || []).forEach((e) => {
       if (!e || !e.agent_id || isNaN(Date.parse(e.ts))) return;
       const t = Date.parse(e.ts);
       if (e.kind === "lineage" && e.parent_agent_id) {
@@ -261,7 +294,17 @@
           ["Repository", e.repo || "—"],
           ["PR", e.pr != null ? `#${e.pr}` : "—"]
         );
-        if (e.event_type === "github.ci_result") {
+        if (e.runs) {
+          note = "Every CI result recorded in this window for one commit. A re-run is its own result.";
+          ciByConclusion(e.runs).forEach(([word, runs]) => {
+            const names = runs.map((r) => {
+              const jobs = Array.isArray(r.failed_jobs) && r.failed_jobs.length ? ` (${r.failed_jobs.join(", ")})` : "";
+              const attempt = r.attempt > 1 ? `, attempt ${r.attempt}` : "";
+              return (r.workflow || r.app || "check") + attempt + jobs;
+            });
+            rows.push([`${word[0].toUpperCase()}${word.slice(1)} (${runs.length})`, names.join("; ")]);
+          });
+        } else if (e.event_type === "github.ci_result") {
           rows.push(["Workflow", e.workflow || e.app || "—"], ["Conclusion", e.conclusion || "—"]);
           if (Array.isArray(e.failed_jobs) && e.failed_jobs.length) {
             rows.push(["Failed jobs", e.failed_jobs.join(", ")]);

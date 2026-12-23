@@ -246,6 +246,48 @@ describe("Timeline tab", () => {
     expect(detail).toContain("smoke");
     expect(detail).toContain("100#42:ci:700:1");
   });
+
+  it("draws one mark per commit for its CI results and lists every one", async () => {
+    const r = fixture(2);
+    const ci = (i, extra) => ({
+      kind: "external", ts: iso(20 - i), agent_id: uid(0), event_id: `ci-${i}`, event_type: "github.ci_result",
+      repo: "example/repo", pr: 42, head_sha: "abc1234", workflow: `wf-${i}`, conclusion: "success", ...extra,
+    });
+    r.events.push(
+      ci(0), ci(1), ci(2, { conclusion: "skipped" }), ci(3, { workflow: "Tests", conclusion: "failure", failed_jobs: ["shard 2"] }),
+      ci(4, { workflow: "Tests", attempt: 2 }),
+      ci(5, { head_sha: "def5678" }), ci(6, { head_sha: null }), ci(7, { head_sha: null }),
+      { ...ci(8), event_type: "github.pr_merged" },
+    );
+    const before = JSON.stringify(r.events);
+    const t = await mount(r);
+    const marks = [...t.rows()[0].querySelectorAll(".tl-mk.external")];
+    // One for abc1234, one for def5678, two with no commit, one merge.
+    expect(marks).toHaveLength(5);
+    const fold = marks.find((m) => m.title.includes("passed"));
+    expect(fold.title).toContain("CI · PR #42 · 1 failed, 3 passed, 1 skipped");
+    expect(fold.title).toContain("17:44:00 UTC");
+    expect(fold.classList.contains("bad")).toBe(false);
+    fold.click();
+    const detail = t.doc.getElementById("tl-detail").textContent;
+    expect(detail).toContain("Tests (shard 2)");
+    expect(detail).toContain("wf-0; wf-1; Tests, attempt 2");
+    expect(detail).toContain("wf-2");
+    expect(detail).toContain("abc1234");
+    // Folding is a view: the response is not changed.
+    expect(JSON.stringify(r.events)).toBe(before);
+  });
+
+  it("keeps two agents' results on one commit apart", async () => {
+    const r = fixture(2);
+    for (const agent of [0, 1]) for (const n of [1, 2]) r.events.push({
+      kind: "external", ts: iso(n), agent_id: uid(agent), event_id: `x-${agent}-${n}`, event_type: "github.ci_result",
+      repo: "example/repo", pr: 42, head_sha: "abc1234", workflow: `wf-${n}`, conclusion: "success",
+    });
+    const t = await mount(r);
+    // The fixture's third row is a subagent with no CI.
+    expect(t.rows().map((row) => row.querySelectorAll(".tl-mk.external").length).sort()).toEqual([0, 1, 1]);
+  });
 });
 
 describe("DATA.timeline", () => {
