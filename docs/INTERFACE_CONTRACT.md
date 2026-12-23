@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.3.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.4.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1620,3 +1620,14 @@ Operators may run check-ins with no assessor (UNITARES_CHECKIN_ASSESSOR=none, wh
 - **Compatibility:** additive for clients of the default server, whose replies do not change. A client that may meet a no-assessor server branches on `assessor == "none"` (or a missing `action`) rather than reading a missing action as `proceed`.
 - **Descriptions and schema digests:** the descriptions of `sync_state`, `process_agent_update`, `check_working_state`, `get_governance_metrics` and `outcome_event` gain one clause on what a server run with `UNITARES_CHECKIN_ASSESSOR=none` returns, on every server. Tool descriptions are not part of the input schemas, and no input schema changes, so no `input_schema_sha256` and not `surface_sha256` moves; the version records the output change. The MCP `instructions` sentence about `sync_state` also says when no assessor runs; it is outside the digests.
 - **Client action:** none for the default server. Clients of a core-profile server read success from `success` and the checkpoint receipt.
+
+## 3.4.0 (2026-12-22)
+
+Routine tool replies carry a short caller_model_observation (caller UUID, model identifier, exactness, verification, observed_at and scope); identity and check_working_state still return the whole block.
+
+- **Affected output:** the optional `caller_model_observation` block on successful, caller-proven replies. A routine reply keeps `agent_uuid`, `model.identifier`, `model.exact`, `model.verification`, `observed_at` and `scope`. It no longer carries `harness`, `record`, or the model's `provider`, `source`, `provider_source`, `reporting_channel`, `missing_reason` and `provider_missing_reason`.
+- **Where the whole block is:** `identity` and `check_working_state` (`get_governance_metrics`), in every response mode. `response_mode="full"` on any other tool, `sync_state` included, no longer adds it.
+- **Unchanged:** the key, the path of every entry that remains, the `sync_state` receipt's `caller_model`, when the block is omitted, and everything recorded. This is reply shaping only.
+- **Compatibility:** a minor release. The block is an optional diagnostic field outside the lifecycle guarantees and nothing is renamed. A client that reads one of the dropped entries takes it from one of the calls above.
+- **Schema digests:** none move; no tool, argument or input schema changes.
+- **Client action:** none unless a client reads a dropped entry from a routine reply.
