@@ -233,6 +233,81 @@ def checkpoint_boundary_response(ctx, *, code: str, message: str, replay: bool =
     return [TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))]
 
 
+async def checkpoint_receipt_only_response(ctx):
+    """Answer ``receipt_only``: report an existing checkpoint, accept nothing.
+
+    Called once the caller's identity is resolved and proven, and before the
+    pause, lifecycle, loop and admission checks. A retry of a check-in that
+    was already accepted can be refused by those checks, and the handler's
+    time limit returns no receipt at all, so neither says whether the
+    checkpoint exists. This read does, for the caller's own identity and only
+    for the exact key and content it submits.
+
+    The reply never carries a verdict, metrics or a prediction id, and no
+    assessment is claimed or repeated. ``checkpoint.assessment.status`` is the
+    delivery's recorded status, so a caller can tell an assessment that
+    returned from one that was abandoned.
+    """
+    from src.db import get_db
+
+    agent_id = ctx.agent_uuid
+
+    def reply(*, success: bool, checkpoint, code: str | None = None, message: str | None = None):
+        payload = {
+            "success": success, "agent_id": agent_id, "receipt_only": True,
+            "checkpoint": checkpoint, "assessment_repeated": False,
+        }
+        if code is not None:
+            payload.update(error_code=code, error=message)
+        return [TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))]
+
+    if ctx.checkpoint_key is None:
+        return reply(
+            success=False, checkpoint=None, code="CHECKPOINT_LOOKUP_KEY_REQUIRED",
+            message="receipt_only needs the idempotency_key the check-in was submitted with.",
+        )
+    try:
+        db = get_db()
+        identity = await db.get_identity(agent_id)
+        receipt = None if identity is None else await db.lookup_checkpoint(
+            agent_id=agent_id, identity_id=identity.identity_id,
+            idempotency_key=ctx.checkpoint_key, request_payload=ctx.checkpoint_request,
+        )
+        if receipt is None:
+            return reply(
+                success=False, checkpoint=None, code="CHECKPOINT_NOT_FOUND",
+                message="No checkpoint exists for this identity, idempotency key and content.",
+            )
+        checkpoint = receipt.to_dict()
+        if getattr(ctx, "checkin_assessor", None) == "none":
+            checkpoint["assessment"] = {
+                "assessor": "none", "status": "not_requested", "automatic_replay": False,
+            }
+        else:
+            status = await db.get_checkpoint_assessment_status(
+                checkpoint_id=receipt.checkpoint_id, assessor=ASSESSOR,
+            )
+            checkpoint["assessment"] = {
+                "assessor": ASSESSOR, "status": status or "not_claimed",
+                "automatic_replay": False,
+                "completion_means": "execution_returned; effects_are_not_atomic",
+            }
+    except CheckpointConflict:
+        return reply(
+            success=False, checkpoint=None, code="CHECKPOINT_KEY_CONFLICT",
+            message="This idempotency key is already bound to different submitted check-in content.",
+        )
+    except Exception:
+        # Nothing is known either way. Not "not found": the caller would take
+        # that as permission to treat the check-in as never accepted.
+        logger.warning("Checkpoint receipt lookup unavailable", exc_info=True)
+        return reply(
+            success=False, checkpoint=None, code="CHECKPOINT_LOOKUP_UNAVAILABLE",
+            message="The checkpoint ledger could not be read. Nothing is known about this check-in; ask again.",
+        )
+    return reply(success=True, checkpoint=checkpoint)
+
+
 def checkpoint_recorded_response(ctx):
     """Fresh acceptance on a server with no assessor: the receipt and nothing else.
 

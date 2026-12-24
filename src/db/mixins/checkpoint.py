@@ -209,6 +209,19 @@ class CheckpointMixin:
             ))
 
 
+    async def get_checkpoint_assessment_status(
+        self, *, checkpoint_id: str, assessor: str,
+    ) -> str | None:
+        """The delivery's recorded status, or None when none was ever claimed (read only)."""
+        checkpoint = uuid.UUID(checkpoint_id)
+        assessor = checked_assessor(assessor)
+        async with self.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT status FROM assessment.checkpoint_deliveries "
+                "WHERE checkpoint_id = $1 AND assessor = $2",
+                checkpoint, assessor,
+            )
+
     async def list_identity_checkpoints(self, identity_id: int, *, limit: int) -> list[dict]:
         """Newest-first neutral checkpoints for one identity (read only)."""
         if not isinstance(limit, int) or limit < 1:
