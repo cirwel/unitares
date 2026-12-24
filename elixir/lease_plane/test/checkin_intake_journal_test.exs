@@ -844,6 +844,24 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
   end
 
   @tag capture_log: true
+  test "a second parking call racing the first fails with the same sync", %{dir: dir} do
+    j = start(dir)
+    {:ok, 1} = Journal.append(j, item(1))
+
+    :sys.replace_state(j, fn state ->
+      :ok = :file.close(state.mark_io)
+      state
+    end)
+
+    tasks = for _ <- 1..4, do: Task.async(fn -> Journal.settle(j, "id-1", {:parked, "x"}) end)
+    results = Task.await_many(tasks, 15_000)
+    assert Enum.all?(results, &match?({:error, {:sync_failed, _}}, &1))
+    assert Enum.map(Journal.pending(j), & &1.id) == ["id-1"]
+    assert Journal.parked(j) == []
+    Process.exit(j, :kill)
+  end
+
+  @tag capture_log: true
   test "a failed sync while parking leaves the item pending, not parked", %{dir: dir} do
     j = start(dir)
     {:ok, 1} = Journal.append(j, item(1))

@@ -308,7 +308,13 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
         {:reply, {:error, :fence_not_recorded}, state}
 
       {:ok, %{settled?: :parked}} when elem(outcome, 0) == :parked ->
-        {:reply, {:error, :already_parked}, state}
+        if state.waiting == [] do
+          {:reply, {:error, :already_parked}, state}
+        else
+          # As for a second final settlement: wait for the sync the first
+          # parking may still be waiting on, and fail with it.
+          {:noreply, await_flush(state, from, {:error, :already_parked}, nil)}
+        end
 
       {:ok, %{ordinal: ordinal} = entry} ->
         at = DateTime.utc_now()
