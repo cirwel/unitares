@@ -231,10 +231,21 @@ def compact_trace(trace: Any) -> dict[str, Any] | None:
 
 def snapshot_for_persistence(monitor: Any) -> dict[str, Any] | None:
     """The block written under ``state_json.stated_confidence``, or None when empty."""
+    # While a restore is still owed (the stored history has not been read back
+    # yet), write no block: a row carrying only the statements made since the
+    # restart would otherwise stand in for the full history on the next read.
+    if getattr(monitor, NEEDS_RESTORE_ATTR, False) is True:
+        return None
     history = history_of(monitor)
     if not history:
         return None
     return {"history": history}
+
+
+def has_stored_history(state_json: Any) -> bool:
+    """Whether a stored row's ``state_json`` carries a stated-confidence block."""
+    block = state_json.get(STATE_KEY) if isinstance(state_json, Mapping) else None
+    return isinstance(block, Mapping) and bool(clean_history(block.get("history")))
 
 
 def restore_from_state(monitor: Any, state_json: Any) -> bool:

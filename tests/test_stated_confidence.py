@@ -252,7 +252,7 @@ async def test_record_agent_state_writes_the_key_into_state_json():
 
 
 @pytest.mark.asyncio
-async def test_hydration_restores_the_history_once_from_the_latest_row():
+async def test_hydration_restores_the_history_once_from_the_newest_row_that_has_it():
     from src import agent_monitor_state
 
     snapshot = snapshot_for_persistence(_monitor_with(0.8, 0.6, 0.7))
@@ -260,7 +260,7 @@ async def test_hydration_restores_the_history_once_from_the_latest_row():
     monitor = SimpleNamespace(state=SimpleNamespace(update_count=4))
     setattr(monitor, NEEDS_RESTORE_ATTR, True)
     with patch(
-        "src.agent_storage.get_latest_agent_state", new=AsyncMock(return_value=latest)
+        "src.agent_storage.get_agent_state_history", new=AsyncMock(return_value=[latest])
     ) as read:
         assert await agent_monitor_state.ensure_hydrated(monitor, "a") is False
         assert [r["value"] for r in history_of(monitor)] == [0.8, 0.6, 0.7]
@@ -692,14 +692,19 @@ def test_concurrent_callers_share_one_restore_and_a_failed_read_is_retried(monke
     ]
     calls = {"n": 0, "fail": True}
 
-    async def fake_latest(agent_id):
+    async def fake_history(agent_id, limit=100, exclude_synthetic=False):
         calls["n"] += 1
         await asyncio.sleep(0.01)
         if calls["fail"]:
             raise RuntimeError("database unavailable")
-        return SimpleNamespace(state_json={sc.STATE_KEY: {"history": stored}})
+        # Newest first: the latest row was written while the restore was owed
+        # and carries no block; the one before it holds the history.
+        return [
+            SimpleNamespace(state_json={"verdict": "safe"}),
+            SimpleNamespace(state_json={sc.STATE_KEY: {"history": stored}}),
+        ]
 
-    monkeypatch.setattr(agent_storage, "get_latest_agent_state", fake_latest)
+    monkeypatch.setattr(agent_storage, "get_agent_state_history", fake_history)
 
     async def scenario():
         monitor = SimpleNamespace()
@@ -708,6 +713,14 @@ def test_concurrent_callers_share_one_restore_and_a_failed_read_is_retried(monke
         # A failed read restores nothing and leaves the mark set.
         assert await agent_monitor_state.hydrate_stated_confidence_if_missing(monitor, "a") is False
         assert getattr(monitor, sc.NEEDS_RESTORE_ATTR) is True
+
+        # While the restore is owed, a statement made meanwhile is kept in
+        # memory but no replacement block is written to the row.
+        sc.record_statement(
+            monitor,
+            {"value": 0.4, "at": "2026-12-24T10:00:00+00:00", "source": "stated"},
+        )
+        assert sc.snapshot_for_persistence(monitor) is None
 
         # Two callers arriving together wait on one read; both see the history.
         calls["fail"] = False
@@ -718,8 +731,10 @@ def test_concurrent_callers_share_one_restore_and_a_failed_read_is_retried(monke
         )
         assert calls["n"] == before + 1
         assert first is True and second is True
-        assert [r["value"] for r in sc.history_of(monitor)] == [0.8, 0.7]
+        assert [r["value"] for r in sc.history_of(monitor)] == [0.8, 0.7, 0.4]
         assert getattr(monitor, sc.NEEDS_RESTORE_ATTR) is False
+        # Restored: the full history is written again.
+        assert [r["value"] for r in sc.snapshot_for_persistence(monitor)["history"]] == [0.8, 0.7, 0.4]
 
         # Drained: no further read.
         assert await agent_monitor_state.hydrate_stated_confidence_if_missing(monitor, "a") is False

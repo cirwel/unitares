@@ -413,8 +413,18 @@ def _restore_stated_confidence(monitor: UNITARESMonitor, state_json: object) -> 
     Display only (src/stated_confidence.py). Never raises.
     """
     try:
-        from src.stated_confidence import NEEDS_RESTORE_ATTR, restore_from_state
+        from src.stated_confidence import (
+            NEEDS_RESTORE_ATTR,
+            has_stored_history,
+            restore_from_state,
+        )
 
+        if not has_stored_history(state_json):
+            # This row carries no block. An older row may (rows written while a
+            # restore was still owed carry none), so leave the search to
+            # hydrate_stated_confidence_if_missing.
+            setattr(monitor, NEEDS_RESTORE_ATTR, True)
+            return False
         setattr(monitor, NEEDS_RESTORE_ATTR, False)
         return restore_from_state(monitor, state_json)
     except Exception:
@@ -428,8 +438,10 @@ async def hydrate_stated_confidence_if_missing(
 ) -> bool:
     """Restore the stated-confidence history for a monitor loaded from a file snapshot.
 
-    The file snapshot does not carry the history; the latest durable row does.
-    Drains the mark `get_or_create_monitor` set, but only once the row has
+    The file snapshot does not carry the history; the durable rows do. Reads the
+    newest row that carries it. Until that read succeeds no row is written with
+    a replacement block (``snapshot_for_persistence``), so a failed read cannot
+    lose the stored history. Drains the mark `get_or_create_monitor` set, but only once the row has
     been read: callers that arrive while the read is in flight await the same
     read, so a check-in cannot record and persist a statement ahead of the
     restore, and a failed read leaves the mark set so the next caller retries.
@@ -449,13 +461,19 @@ async def hydrate_stated_confidence_if_missing(
         async def _restore() -> bool:
             from src import agent_storage
 
-            latest = await agent_storage.get_latest_agent_state(agent_id)
+            from src.stated_confidence import has_stored_history, restore_from_state
+
+            # Newest first. Take the newest row that carries a block: rows
+            # written while a restore was owed carry none, so the latest row
+            # is not always the one holding the history.
+            rows = await agent_storage.get_agent_state_history(agent_id, limit=50)
             restored = False
-            if latest is not None:
-                restored = _restore_stated_confidence(
-                    monitor, getattr(latest, "state_json", None)
-                )
-            # The row was read (or there is none): nothing left to restore.
+            for row in rows or []:
+                state_json = getattr(row, "state_json", None)
+                if has_stored_history(state_json):
+                    restored = restore_from_state(monitor, state_json)
+                    break
+            # The rows were read: nothing left to restore.
             setattr(monitor, NEEDS_RESTORE_ATTR, False)
             return restored
 
