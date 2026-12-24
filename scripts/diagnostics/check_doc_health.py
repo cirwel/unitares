@@ -201,11 +201,6 @@ _MOVED_REF_PATTERN = re.compile(
 # A markdown link to a non-.md file: `[client](../../src/lease_plane/client.py)`.
 # check_relative_links covers only .md targets.
 _MOVED_REF_LINK_PATTERN = re.compile(r"\]\(([^)\s#]+)(?:#[^)\s]*)?\)")
-# A line that already says the file is gone is the fix this check asks for.
-_MOVED_REF_ACKNOWLEDGED = re.compile(
-    r"\b(?:gone|removed|deleted|retired|renamed|moved|formerly|no longer|was at)\b",
-    re.IGNORECASE,
-)
 _MOVED_REF_DATED_DOC = re.compile(r"-\d{4}-\d{2}(?:-\d{2})?\.md$")
 _MOVED_REF_BASELINE = Path("scripts") / "diagnostics" / "doc_moved_refs_baseline.txt"
 
@@ -265,11 +260,6 @@ def check_moved_refs(
             continue
         seen = set()
         for i, line in enumerate(fpath.read_text(errors="replace").splitlines(), 1):
-            # Judge the prose only: a path such as `src/removed_items.py` is not
-            # an acknowledgement.
-            prose = _MOVED_REF_LINK_PATTERN.sub("]", re.sub(r"`[^`]*`", "", line))
-            if _MOVED_REF_ACKNOWLEDGED.search(prose):
-                continue
             refs = [
                 _strip_ref_locator(m.group(1).rstrip(".,;:)"))
                 for m in _MOVED_REF_PATTERN.finditer(line)
@@ -291,7 +281,7 @@ def check_moved_refs(
                     continue
                 warnings.append(
                     f"  {rel}:{i}: `{ref_path}` was moved or deleted; "
-                    "point at where it is now, or say on that line that it is gone"
+                    "point at where it is now, or name it in plain words without the path"
                 )
     return warnings
 
