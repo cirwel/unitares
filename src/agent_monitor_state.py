@@ -429,23 +429,46 @@ async def hydrate_stated_confidence_if_missing(
     """Restore the stated-confidence history for a monitor loaded from a file snapshot.
 
     The file snapshot does not carry the history; the latest durable row does.
-    Single-shot: drains the mark `get_or_create_monitor` set. Never raises.
+    Drains the mark `get_or_create_monitor` set, but only once the row has
+    been read: callers that arrive while the read is in flight await the same
+    read, so a check-in cannot record and persist a statement ahead of the
+    restore, and a failed read leaves the mark set so the next caller retries.
+    Never raises.
     """
+    import asyncio
+
     from src.stated_confidence import NEEDS_RESTORE_ATTR
 
     if getattr(monitor, NEEDS_RESTORE_ATTR, False) is not True:
         return False
-    try:
-        setattr(monitor, NEEDS_RESTORE_ATTR, False)
-        from src import agent_storage
 
-        latest = await agent_storage.get_latest_agent_state(agent_id)
-        if latest is None:
-            return False
-        return _restore_stated_confidence(monitor, getattr(latest, "state_json", None))
+    task_attr = "_stated_confidence_restore_task"
+    task = getattr(monitor, task_attr, None)
+    if task is None or task.done():
+
+        async def _restore() -> bool:
+            from src import agent_storage
+
+            latest = await agent_storage.get_latest_agent_state(agent_id)
+            restored = False
+            if latest is not None:
+                restored = _restore_stated_confidence(
+                    monitor, getattr(latest, "state_json", None)
+                )
+            # The row was read (or there is none): nothing left to restore.
+            setattr(monitor, NEEDS_RESTORE_ATTR, False)
+            return restored
+
+        task = asyncio.ensure_future(_restore())
+        setattr(monitor, task_attr, task)
+    try:
+        return bool(await asyncio.shield(task))
     except Exception as exc:
         logger.debug("Stated confidence hydration failed: %s", type(exc).__name__)
         return False
+    finally:
+        if task.done() and getattr(monitor, task_attr, None) is task:
+            setattr(monitor, task_attr, None)
 
 
 async def hydrate_from_db_if_fresh(monitor: UNITARESMonitor, agent_id: str) -> bool:

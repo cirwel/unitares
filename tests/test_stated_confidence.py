@@ -677,3 +677,52 @@ def test_restore_merges_with_a_statement_recorded_while_it_was_pending():
     # Restoring the same row again adds nothing.
     assert sc.restore_from_state(monitor, state_json) is False
     assert len(sc.history_of(monitor)) == 4
+
+
+def test_concurrent_callers_share_one_restore_and_a_failed_read_is_retried(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from src import agent_monitor_state, agent_storage
+    from src import stated_confidence as sc
+
+    stored = [
+        {"value": 0.8, "at": "2026-12-23T10:00:00+00:00", "source": "stated"},
+        {"value": 0.7, "at": "2026-12-23T11:00:00+00:00", "source": "stated"},
+    ]
+    calls = {"n": 0, "fail": True}
+
+    async def fake_latest(agent_id):
+        calls["n"] += 1
+        await asyncio.sleep(0.01)
+        if calls["fail"]:
+            raise RuntimeError("database unavailable")
+        return SimpleNamespace(state_json={sc.STATE_KEY: {"history": stored}})
+
+    monkeypatch.setattr(agent_storage, "get_latest_agent_state", fake_latest)
+
+    async def scenario():
+        monitor = SimpleNamespace()
+        setattr(monitor, sc.NEEDS_RESTORE_ATTR, True)
+
+        # A failed read restores nothing and leaves the mark set.
+        assert await agent_monitor_state.hydrate_stated_confidence_if_missing(monitor, "a") is False
+        assert getattr(monitor, sc.NEEDS_RESTORE_ATTR) is True
+
+        # Two callers arriving together wait on one read; both see the history.
+        calls["fail"] = False
+        before = calls["n"]
+        first, second = await asyncio.gather(
+            agent_monitor_state.hydrate_stated_confidence_if_missing(monitor, "a"),
+            agent_monitor_state.hydrate_stated_confidence_if_missing(monitor, "a"),
+        )
+        assert calls["n"] == before + 1
+        assert first is True and second is True
+        assert [r["value"] for r in sc.history_of(monitor)] == [0.8, 0.7]
+        assert getattr(monitor, sc.NEEDS_RESTORE_ATTR) is False
+
+        # Drained: no further read.
+        assert await agent_monitor_state.hydrate_stated_confidence_if_missing(monitor, "a") is False
+        assert calls["n"] == before + 1
+
+    asyncio.run(scenario())
