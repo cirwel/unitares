@@ -299,6 +299,15 @@ defmodule UnitaresLeasePlane.HTTPRouter do
           reason: "transient lease-plane error; nothing was committed"
         })
 
+      {:error, :path_outside_allowed_roots} ->
+        json(conn, 422, %{
+          ok: false,
+          error: "path_outside_allowed_roots",
+          reason:
+            "the target is not under a directory listed in " <>
+              "UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS; nothing was written"
+        })
+
       # Executor validation rejections — client errors (bad payload/path), not 500s.
       {:error, reason}
       when reason in [

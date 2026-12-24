@@ -18,6 +18,8 @@ defmodule UnitaresLeasePlane.FileWriteExecutor do
 
   @behaviour UnitaresLeasePlane.EffectExecutor
 
+  require Logger
+
   alias UnitaresLeasePlane.{Canonicalize, Repo}
 
   # Per-class payload ceiling for file_write; global hard backstop applied above.
@@ -38,12 +40,14 @@ defmodule UnitaresLeasePlane.FileWriteExecutor do
     end
   end
 
-  @doc false
-  def resolved_target_surface(payload, leases) do
+  @doc """
+  The canonical target of a payload, when it names the lease the caller holds.
+  This says the three labels agree; it does not say the path may be written.
+  """
+  def bound_target_surface(payload, leases) do
     with raw when is_binary(raw) <- Map.get(payload, "path") || {:error, :path_required},
          {:ok, canonical} <- Canonicalize.canonicalize("file://" <> raw),
-         true <- canonical in lease_surfaces(leases) || {:error, :surface_path_mismatch},
-         :ok <- check_allowed_root(strip_scheme(canonical)) do
+         true <- canonical in lease_surfaces(leases) || {:error, :surface_path_mismatch} do
       {:ok, canonical}
     else
       {:error, reason} -> {:error, reason}
@@ -51,11 +55,30 @@ defmodule UnitaresLeasePlane.FileWriteExecutor do
     end
   end
 
+  @doc false
+  def resolved_target_surface(payload, leases) do
+    with {:ok, canonical} <- bound_target_surface(payload, leases),
+         :ok <- check_allowed_surface(canonical) do
+      {:ok, canonical}
+    end
+  end
+
+  @doc """
+  `:ok` when a canonical `file://` surface sits under a listed root. The
+  dispatch asks this before it admits a new write; a retry of a write that
+  already committed is answered from its stored record without asking.
+  """
+  def check_allowed_surface("file://" <> path), do: check_allowed_root(path)
+  def check_allowed_surface(_), do: {:error, :path_outside_allowed_roots}
+
   @doc """
   Turn the operator's root list (`UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS`,
   absolute directories separated by `:`) into the canonical form the path
   check compares against. A root that is relative, is `/`, or cannot be
-  canonicalized is dropped: the list only ever gets narrower.
+  canonicalized is dropped with a warning, so a bad entry never widens the
+  list. `:` is the separator, so a directory with `:` in its name cannot be
+  listed. Case is folded the way lease surfaces are (one probe of the temp
+  directory), so list roots on a volume with the same case rule.
   """
   def parse_roots(nil), do: []
 
@@ -63,6 +86,7 @@ defmodule UnitaresLeasePlane.FileWriteExecutor do
     raw
     |> String.split(":", trim: true)
     |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
     |> Enum.flat_map(&canonical_root/1)
     |> Enum.uniq()
   end
@@ -70,11 +94,20 @@ defmodule UnitaresLeasePlane.FileWriteExecutor do
   defp canonical_root("/" <> _ = dir) do
     case Canonicalize.canonicalize("file://" <> dir) do
       {:ok, "file://" <> path} when path not in ["", "/"] -> [path]
-      _ -> []
+      _ -> dropped_root(dir)
     end
   end
 
-  defp canonical_root(_), do: []
+  defp canonical_root(dir), do: dropped_root(dir)
+
+  defp dropped_root(dir) do
+    Logger.warning(
+      "lease_plane file_write: ignoring root #{inspect(dir)} in " <>
+        "UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS (need an absolute directory other than /)"
+    )
+
+    []
+  end
 
   # A file_write may only land under a directory the operator listed. The list
   # is empty unless configured, so an unconfigured plane writes nowhere. The

@@ -239,6 +239,15 @@ defmodule UnitaresLeasePlane.Application do
               "but UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE (dispatch) is off — enable both or neither."
     end
 
+    # Not a boot refusal: the same plane serves leases. But a plane with file
+    # writes on and nowhere to write refuses every one, so say it once here.
+    if enabled and Application.get_env(:lease_plane, :file_write_allowed_roots, []) == [] do
+      Logger.warning(
+        "lease_plane: file_write is switched on but UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS " <>
+          "lists no usable directory; every file_write will be refused with path_outside_allowed_roots"
+      )
+    end
+
     :ok
   end
 

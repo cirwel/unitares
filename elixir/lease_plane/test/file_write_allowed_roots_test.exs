@@ -97,6 +97,39 @@ defmodule UnitaresLeasePlane.FileWriteAllowedRootsTest do
   end
 
   @tag :tmp_dir
+  test "a current-directory segment in a missing tail is refused", %{tmp_dir: dir} do
+    root = Path.join(dir, "state")
+    File.mkdir_p!(root)
+    allow([root])
+
+    assert {:error, :path_outside_allowed_roots} = resolve(Path.join(root, "missing/./a.json"))
+  end
+
+  @tag :tmp_dir
+  test "a label match alone is not permission to write", %{tmp_dir: dir} do
+    Application.put_env(:lease_plane, :file_write_allowed_roots, [])
+    path = Path.join(dir, "a.json")
+
+    assert {:ok, bound} =
+             FileWriteExecutor.bound_target_surface(%{"path" => path}, [%{surface: surface(path)}])
+
+    assert {:error, :path_outside_allowed_roots} = FileWriteExecutor.check_allowed_surface(bound)
+
+    assert {:error, :path_outside_allowed_roots} =
+             FileWriteExecutor.check_allowed_surface("repo://x")
+  end
+
+  test "an ignored root is named in a warning" do
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert FileWriteExecutor.parse_roots("relative/dir:/") == []
+      end)
+
+    assert log =~ "relative/dir"
+    assert log =~ "UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS"
+  end
+
+  @tag :tmp_dir
   test "the dry-run reports the refusal instead of a would-write", %{tmp_dir: dir} do
     Application.put_env(:lease_plane, :file_write_allowed_roots, [])
     path = Path.join(dir, "a.json")
