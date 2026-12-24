@@ -214,7 +214,7 @@ distribution and downstream calibration need prospective outcome comparison.
 
 ### Inputs not read, by decision
 
-A bare self-reported `confidence` moves no behavioral axis. The signal `I` reads is agreement between a forecast and an independently observed result: `cal_I` needs the agent's own verified confidence-and-outcome pairs, and `consistency_I` needs recorded outcome scores. No such pairs are supplied today, so `I` is unread for an agent without outcome rows, its number is the placeholder, and `axis_readings` marks it `never_read`. This is an unresolved supply question (which process pairs a forecast with an observed result, and for which agents), not a retirement of `I`: the axis and its formula are unchanged and read as soon as pairs arrive. The response chart that measured which inputs move which axis is in pull request #3636.
+A bare self-reported `confidence` moves no behavioral axis. The signal `I` reads is agreement between a forecast and an independently observed result: `cal_I` needs the agent's own verified confidence-and-outcome pairs, and `consistency_I` needs recorded outcome scores. A read of live rows on 2026-12-24 found no agent with a verified pair, so `I` is unread for an agent without outcome rows, its number is the placeholder, and `axis_readings` marks it `never_read`. This is an unresolved supply question (which process pairs a forecast with an observed result, and for which agents), not a retirement of `I`: the axis and its formula are unchanged and read as soon as pairs arrive. The response chart that measured which inputs move which axis is in pull request #3636.
 
 ## Step 2 — Smoothing, and what V really is (`src/behavioral_state.py`)
 
