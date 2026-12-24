@@ -299,6 +299,15 @@ defmodule UnitaresLeasePlane.HTTPRouter do
           reason: "transient lease-plane error; nothing was committed"
         })
 
+      {:error, :spawn_profile_not_allowed} ->
+        json(conn, 422, %{
+          ok: false,
+          error: "spawn_profile_not_allowed",
+          reason:
+            "the launch profile is not listed in " <>
+              "UNITARES_GOVERNED_EFFECT_SPAWN_PROFILES; nothing was spawned"
+        })
+
       # Executor validation rejections — client errors (bad payload/path), not 500s.
       {:error, reason}
       when reason in [
