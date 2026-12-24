@@ -40,6 +40,8 @@ prometheus-client>=0.19.0,<1.0.0
 
 # PostgreSQL backend driver (required for the Postgres-backed server)
 asyncpg>=0.29.0,<1.0.0
+# The private PostgreSQL the `unitares` command runs on (src/local_install.py).
+pixeltable-pgserver>=0.7.2,<1.0.0
 
 # Redis runtime continuity support (required in production; demo degrades local-only)
 redis>=5.0.0,<9.0.0

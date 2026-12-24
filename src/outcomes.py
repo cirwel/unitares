@@ -26,6 +26,7 @@ from src.grounding.outcome_anchors import (
 )
 from src.outcome_corroboration import (
     GRADE_WEIGHTS,
+    SELF_ATTESTED_CEILING,
     TOOL_OBSERVED,
     ceiling_for_verification_source,
     corroboration_upgrade_hint,
@@ -242,6 +243,10 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
     from src.db import get_db
     from src.mcp_handlers.context import get_context_client_session_id
 
+    # Work on a copy: the trust key is popped below, and popping it from the
+    # caller's dict made a retry or replay with the same dict run unvouched,
+    # capped at SELF_ATTESTED_CEILING and silently refused by calibration.
+    arguments = dict(arguments)
     outcome_type = arguments["outcome_type"]
     agent_id = arguments["agent_id"]
     mcp_server = _get_monitor_runtime()
@@ -475,23 +480,27 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
     verification_source = arguments.get("verification_source") or "agent_reported_tool_result"
     # TRUST IS OPT-IN, CAPPING IS THE DEFAULT.
     #
-    # An unvouched caller is capped at TOOL_OBSERVED whatever it claims -- not
-    # merely when it claims to be an agent. That is deliberate: deriving the cap
+    # An unvouched caller is capped at SELF_ATTESTED_CEILING (0.35, below the
+    # 0.65 calibration admission weight) whatever it claims -- not merely when
+    # it claims to be an agent. The cap sat at TOOL_OBSERVED until 2026-12, and
+    # TOOL_OBSERVED's triggers (`source: tool_result`, `kind` plus `exit_code`,
+    # `captured_output`, ...) are all caller-written, so a self-report shaped
+    # like a tool result trained calibration. That is deliberate: deriving the cap
     # from `verification_source` alone would re-expose the grader the moment a
     # future public handler forgot the source downgrade, since the schema lets a
     # caller ASK for external_signal.
     #
     # A vouched in-process or operator-gated caller still does not get a blanket
     # pass: its ceiling comes from the provenance it recorded, so a trusted site
-    # that emits agent-attested rows (the Phase-5 evidence loop does) keeps those
-    # rows capped while its server-observed rows are held to what
+    # that emits agent-attested rows keeps those rows capped while its
+    # server-observed rows are held to what
     # `server_observation` itself asserts -- substrate_observed, not the top of
     # the scale. Vouching the transport is not vouching the text it carries.
     trusted_ingestion = bool(arguments.pop(_TRUSTED_INGESTION_KEY, False))
     corroboration_ceiling = (
         ceiling_for_verification_source(verification_source)
         if trusted_ingestion
-        else TOOL_OBSERVED
+        else SELF_ATTESTED_CEILING
     )
     detail = enrich_detail_with_corroboration(
         detail,

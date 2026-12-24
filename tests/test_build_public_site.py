@@ -16,16 +16,18 @@ def test_build_separates_product_landing_from_glossary(tmp_path):
     server_version = (PROJECT_ROOT / "PUBLISHED_VERSION").read_text(encoding="utf-8").strip()
     landing_text = " ".join(landing.split())
 
-    # The landing copies the README's tagline and definition verbatim; cirwel.org
-    # pins the same strings against the README (its claims register), so one
+    # The landing copies the README's tagline and the product page's definition
+    # verbatim; cirwel.org pins the same strings (its claims register), so one
     # sentence stays one sentence across every surface.
     assert "Accountability infrastructure for long-running AI agents" in landing_text
-    readme_text = " ".join((PROJECT_ROOT / "README.md").read_text(encoding="utf-8").split())
+    product_text = " ".join(
+        (PROJECT_ROOT / "docs" / "PRODUCT_DEFINITION.md").read_text(encoding="utf-8").split()
+    )
     definition = (
         "Its single-operator federation kernel connects independent runtimes to one "
         "operator-controlled server over MCP or HTTP"
     )
-    assert definition in readme_text
+    assert definition in product_text
     assert definition in landing_text
     # The landing states what runs and links the ledger; the scope wording
     # lives in the ledger, where a reviewer reads it beside the data.
@@ -37,13 +39,12 @@ def test_build_separates_product_landing_from_glossary(tmp_path):
     assert "did not establish predictive lift" in ledger_text
     assert "read-specific power" in ledger_text
     assert "inconclusive, not a demonstrated negative" in ledger_text
-    # The index page is a directory of generated repository artifacts, not a
-    # rival product landing page alongside cirwel.org and README.md.
-    assert "<title>UNITARES — Repository artifacts</title>" in landing
-    assert "UNITARES repository artifacts" in landing_text
-    assert 'class="brand" href="https://cirwel.org"' in landing
-    assert 'href="index.html" class="active">Artifacts</a>' in landing
-    assert 'href="https://cirwel.org">cirwel.org ↗</a>' in landing
+    # The overview says what UNITARES is in the README's words and hands off:
+    # installing lives in the README, architecture on cirwel.org.
+    assert "<title>UNITARES: accountability infrastructure for long-running AI agents</title>" in landing
+    assert 'href="index.html" class="active">Overview</a>' in landing
+    assert 'href="https://cirwel.org">cirwel.org</a>' in landing
+    assert 'href="https://github.com/cirwel/unitares#install"' in landing
     assert 'href="demo.html"' in landing
     assert 'href="glossary.html"' in landing
     assert 'href="glossary-viewer.html"' in landing
@@ -59,8 +60,7 @@ def test_build_separates_product_landing_from_glossary(tmp_path):
 
     assert "UNITARES Glossary" in glossary
     assert "field is inventing terms" in glossary
-    assert 'href="index.html">Artifacts</a>' in glossary
-    assert 'class="brand" href="https://cirwel.org"' in glossary
+    assert 'href="index.html">Overview</a>' in glossary
 
     assert (tmp_path / "drift-audit.html").is_file()
     assert (tmp_path / "favicon.svg").is_file()
@@ -119,11 +119,9 @@ def test_build_renders_readonly_demo_from_journey_fixture(tmp_path):
     assert "Probably not if one repository" not in demo_text
     # Reachable from the artifact directory and the nav.
     assert 'href="demo.html"' in landing
-    # The viewer has its own nav template; it links cirwel.org and the demo too.
     viewer_html = (tmp_path / "glossary-viewer.html").read_text(encoding="utf-8")
     assert 'href="demo.html"' in viewer_html
-    assert 'class="brand" href="https://cirwel.org"' in viewer_html
-    assert 'href="index.html">Artifacts</a>' in viewer_html
+    assert 'href="index.html">Overview</a>' in viewer_html
     assert 'href="demo.html" class="active"' in demo
     # Interactive explorer is embedded single-source from demo.md and incident-v0.json,
     # starts hidden for clean no-JS degradation, and keeps <noscript> outside it.
@@ -366,3 +364,78 @@ def test_build_rewrites_relative_markdown_links_to_github_blobs(tmp_path):
     assert "https://github.com/cirwel/unitares/blob/master/docs/ontology/glossary.md" in rewritten
     assert "[code](glossary.md)" in rewritten
 
+
+
+def test_every_internal_link_and_image_resolves(tmp_path):
+    import re
+    from html.parser import HTMLParser
+
+    class Page(HTMLParser):
+        """Collects ids, references and headings; script text is not markup."""
+
+        def __init__(self):
+            super().__init__()
+            self.ids, self.refs, self.h1, self.brand = set(), [], 0, None
+
+        def handle_starttag(self, tag, attrs):
+            attributes = dict(attrs)
+            self.ids.add(attributes.get("id"))
+            self.refs += [attributes[k] for k in ("href", "src") if attributes.get(k)]
+            self.h1 += tag == "h1"
+            if attributes.get("class") == "brand":
+                self.brand = attributes["href"]
+
+    build(tmp_path, None)
+    pages = {}
+    for path in tmp_path.glob("*.html"):
+        text = path.read_text(encoding="utf-8")
+        assert re.findall(r"__[A-Z][A-Z_]+__", text) == [], path.name
+        pages[path.name] = Page()
+        pages[path.name].feed(text)
+    assert set(pages) == {
+        "index.html", "demo.html", "glossary.html", "glossary-viewer.html", "drift-audit.html",
+    }
+    for name, page in pages.items():
+        # The brand goes to this site's own front page, not off-site.
+        assert page.brand == "index.html", name
+        assert page.h1 == 1, name
+        for ref in page.refs:
+            if re.match(r"https?://|mailto:", ref):
+                continue
+            target, _, anchor = ref.partition("#")
+            assert (tmp_path / (target or name)).is_file(), f"{name}: {ref}"
+            if anchor:
+                assert anchor in pages[target or name].ids, f"{name}: {ref}"
+
+
+def test_deploy_watches_every_image_the_build_publishes():
+    from scripts.dev.build_public_site import SITE_ASSETS
+
+    workflow = (PROJECT_ROOT / ".github" / "workflows" / "public-pages.yml").read_text(encoding="utf-8")
+    for name in SITE_ASSETS:
+        assert f'"docs/assets/{name}"' in workflow, name
+
+
+def test_search_entries_link_to_their_place_in_the_glossary(tmp_path):
+    import json
+    import re
+
+    build(tmp_path, None)
+    glossary = (tmp_path / "glossary.html").read_text(encoding="utf-8")
+    viewer = (tmp_path / "glossary-viewer.html").read_text(encoding="utf-8")
+    data = json.loads(re.search(r"const DATA=(.*);\n", viewer).group(1))
+    entries = data["homonyms"] + data["single_sense"] + data["open_gaps"]
+    assert entries
+    for entry in entries:
+        assert f'id="{entry["anchor"]}"' in glossary, entry
+
+
+def test_pr_number_at_line_start_is_text_not_a_heading():
+    from scripts.dev.build_public_site import render
+
+    assert "<h1" not in render("Intro\n\n#3463 changed it.\n")
+    assert "#3463 changed it." in render("Intro\n\n#3463 changed it.\n")
+    assert "<h2" in render("## Real heading\n")
+    # Code keeps its own hashes, with no stray backslash.
+    assert "#!/bin/sh" in render("```\n#!/bin/sh\n```\n")
+    assert "\\#" not in render("```\n#!/bin/sh\n```\n")

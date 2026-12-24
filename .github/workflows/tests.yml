@@ -376,8 +376,9 @@ jobs:
     if: ${{ always() }}
     # macos-platform rides on this context so its identity-proof tests block
     # a merge without a second protected check; it finishes well inside the
-    # slowest shard, so the gate waits no longer.
-    needs: [test_shard, macos-platform, native-bootstrap]
+    # slowest shard, so the gate waits no longer. macos-scope says when a pull
+    # request may skip it: only one that changes docs, Markdown or skills.
+    needs: [test_shard, macos-scope, macos-platform, native-bootstrap]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -409,8 +410,16 @@ jobs:
         echo "one or more test shards failed or were cancelled" >&2
         exit 1
 
+    - name: Require the macOS scope decision
+      # Without it nobody can say whether the macOS job was allowed to skip.
+      if: ${{ needs.macos-scope.result != 'success' }}
+      run: |
+        echo "the macOS scope decision failed or was cancelled" >&2
+        exit 1
+
     - name: Require the macOS platform tests to pass
-      if: ${{ needs.macos-platform.result != 'success' }}
+      # A skip passes only where macos-scope said the run does not need them.
+      if: ${{ needs.macos-platform.result != 'success' && !(needs.macos-scope.outputs.required == 'false' && needs.macos-platform.result == 'skipped') }}
       run: |
         echo "the macOS platform tests failed, skipped a test, or were cancelled" >&2
         exit 1
@@ -590,8 +599,9 @@ jobs:
 
   server-package:
     # Build the non-editable distribution and keep the checkout off sys.path.
-    # Setuptools otherwise treats `src/` as a layout root, flattens the literal
-    # `src` package, and silently drops the top-level governance_core package.
+    # The wheel installs the one name `unitares`, with the server's own packages
+    # inside it (setup.py). Steps that import those packages directly put that
+    # folder on the path themselves; the commands must find it on their own.
     #
     # This job existed before 2026-08-19 but only imported `src`, `governance_core`
     # and `src.versioning` — none of which import `config`. So it passed green
@@ -615,12 +625,23 @@ jobs:
       run: |
         python -m pip install --upgrade pip build
         python -m build
-        pip install dist/governance_mcp-*.whl -c constraints.txt
+        pip install dist/unitares-*.whl -c constraints.txt
+        cd /tmp && echo "SERVER_ROOT=$(python -c 'from unitares.cli import server_root; print(server_root())')" >> "$GITHUB_ENV"
 
     - name: Verify installed package layout and metadata
       run: |
         cd /tmp
         python - <<'PY'
+        from importlib.metadata import files, packages_distributions
+        from importlib.util import find_spec
+
+        # The two commands are the only files outside the package's own folders.
+        names = {path.parts[0] for path in files("unitares")} - {".."}
+        assert all(name == "unitares" or name.startswith("unitares-") for name in names), names
+        assert not any(find_spec(name) for name in ("src", "config", "db", "dashboard", "skills", "governance_core"))
+        assert [name for name, owners in packages_distributions().items() if "unitares" in owners] == ["unitares"]
+        PY
+        PYTHONPATH="$SERVER_ROOT" python - <<'PY'
         from importlib.metadata import version
         from importlib.resources import files
         from pathlib import Path
@@ -632,7 +653,7 @@ jobs:
         import src.eisv.validation as canonical_validation
         from src.versioning import load_version_from_file
 
-        installed_version = version("governance-mcp")
+        installed_version = version("unitares")
         assert installed_version != "0.0.0"
         assert legacy_formatting is canonical_formatting
         assert legacy_validation is canonical_validation
@@ -651,7 +672,7 @@ jobs:
     - name: Standalone import smoke (no repo on path)
       run: |
         cd /tmp
-        python - <<'PY'
+        PYTHONPATH="$SERVER_ROOT" python - <<'PY'
         # Every import here except src.monitor_result (whose `config` imports are
         # function-local) is module-level and reaches `config`, which is the
         # regression this guards. Kept to the CORE dependency set on purpose:
@@ -699,7 +720,7 @@ jobs:
                         found = json.loads((await s.call_tool("search_shared_memory", {"query": "Trial smoke"})).content[0].text)
                         assert found["count"] == 1
                         chk = json.loads((await s.call_tool("sync_state", {"complexity": 0.4, "confidence": 0.8})).content[0].text)
-                        assert chk["posture"] == "observe" and chk["prediction_id"]
+                        assert chk["assessor"] == "none" and "risk_score" not in chk and chk["prediction_id"]
                         res = json.loads((await s.call_tool("record_result", {"outcome_type": "test_passed", "prediction_id": chk["prediction_id"]})).content[0].text)
                         assert res["success"] is True and res["prediction_bound"] is True
                 subprocess.run(["unitares-trial", "export-bundle", str(bundle), "--db", str(db)], check=True)
@@ -709,6 +730,97 @@ jobs:
         asyncio.run(run())
         print("trial wheel smoke OK")
         PY
+
+    - name: The unitares command from the installed wheel (own database, no repo)
+      env:
+        UNITARES_LOCAL_HOME: /tmp/uni/server
+      run: |
+        cd /tmp
+        PYTHONPATH="$SERVER_ROOT" python - <<'PY'
+        import re, urllib.parse, urllib.request
+        from src import local_install
+
+        port = local_install.ensure_running()
+        page = f"http://127.0.0.1:{port}/dashboard"
+        with urllib.request.urlopen(page) as reply:
+            base, html = reply.geturl(), reply.read().decode()
+        base = urllib.parse.urljoin(base, (re.findall(r'<base href="([^"]+)"', html) or [""])[0])
+        wanted = re.findall(r'<(?:script|link)[^>]+(?:src|href)="([^"]+\.(?:js|css)(?:\?[^"]*)?)"', html)
+        assert len(wanted) > 5, wanted
+        for name in wanted:
+            url = urllib.parse.urljoin(base, name)
+            if not url.startswith(f"http://127.0.0.1:{port}/"):
+                continue
+            with urllib.request.urlopen(url) as reply:  # Raises on anything but success.
+                assert len(reply.read()) > 100, url
+        print(f"dashboard and its {len(wanted)} files OK")
+        guides = list((local_install.server_home() / "app").glob("*/skills/*/references/*.md"))
+        assert len(guides) > 5, guides
+        print(f"{len(guides)} agent guide references OK")
+        PY
+        unitares status
+
+    # Pinned like the one in docker-quickstart.yml, so that a plugin merge cannot
+    # turn this job red on an unrelated PR.
+    - name: Check out the governance plugin at a pinned commit
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        repository: cirwel/unitares-governance-plugin
+        ref: b82f137b32fc6892aacb21ba285b0d025f895d0d
+        path: _plugin
+        persist-credentials: false
+
+    - name: The plugin's file claims against that server
+      env:
+        UNITARES_LOCAL_HOME: /tmp/uni/server
+        LEASE_PLANE_BASE_URL: http://127.0.0.1:8788
+        # The proof makes claims required, and a required claim names its bearer
+        # and transport instead of relying on the loopback default.
+        LEASE_PLANE_BEARER_TOKEN: unitares-local-lease-plane
+        UNITARES_ALLOW_INSECURE_LOOPBACK_LEASE_HTTP: "1"
+        UNITARES_SECRETS_ENV: /dev/null
+      run: |
+        python scripts/ci/plugin_file_lease_proof.py --plugin-dir _plugin --work-dir "$RUNNER_TEMP/lease-proof"
+        cd /tmp && unitares stop
+
+    # Clients are pinned for the same reason. Move a pin when that client
+    # releases. The first Hermes pin is the commit its catalog installs.
+    - name: Check out the published Hermes plugin
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        repository: cirwel/unitares-host-adapter
+        ref: bf534cf031593f785b6022f0edf0fc594c2aa912
+        path: _hermes-published
+        persist-credentials: false
+
+    - name: Check out the next Hermes plugin
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        repository: cirwel/unitares-host-adapter
+        ref: ce15e6b40078fedf7b1cf20bb74596e47ab04f3e
+        path: _hermes-next
+        persist-credentials: false
+
+    - name: Real clients against that server, with check-in scores on and off
+      env:
+        UNITARES_LOCAL_HOME: /tmp/uni/server
+        # Resident refuses a server that does not list it.
+        UNITARES_RESIDENTS: client-release-check
+      run: |
+        trap 'cd /tmp && unitares stop || true' EXIT
+        python -m venv /tmp/clients
+        /tmp/clients/bin/pip install -q ./agents/sdk "unitares-resident @ git+https://github.com/cirwel/unitares-resident@0907e1f7172f872c952ffe35092c92ffba3df9d5"
+        check() {
+          sed -i "s/^check_in_scores = .*/check_in_scores = $1/" "$UNITARES_LOCAL_HOME/settings.toml"
+          grep -qx "check_in_scores = $1" "$UNITARES_LOCAL_HOME/settings.toml"
+          (cd /tmp && unitares < /dev/null)
+          /tmp/clients/bin/python scripts/ci/client_release_check.py --url http://127.0.0.1:8767/mcp/ "${@:2}"
+          (cd /tmp && unitares stop)
+        }
+        check true --scores on --hermes _hermes-published/src --hermes _hermes-next/src
+        # The published plugin (0.3.3) stops after three turns without scores.
+        # Add it here once its catalog installs a version with the fix.
+        check false --scores off --hermes _hermes-next/src
 
   sdk-package:
     # Be our own consumer.
@@ -824,6 +936,63 @@ jobs:
         tests/test_mcp_text_compact.py
         -q
 
+  macos-scope:
+    # Decides whether this run needs the macOS platform tests. GitHub has gone
+    # hours without a free macOS runner (2026-12-02, 2026-12-21, 2026-12-22),
+    # and the required check then failed every pull request, including ones
+    # that change only documentation. Those tests load src/substrate, the
+    # Unix-socket listener, src/lease_plane/canonicalize and scripts/unitares;
+    # a pull request that changes nothing but docs/, skills/ or Markdown
+    # cannot change what they exercise, so it skips the job. Every other pull
+    # request, every push and every merge group runs it. A renamed file counts
+    # under both names, and a file list GitHub cannot give in full counts as
+    # code.
+    name: macos scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      required: ${{ steps.scope.outputs.required }}
+    steps:
+    - name: Decide whether the macOS platform tests must run
+      id: scope
+      env:
+        GH_TOKEN: ${{ github.token }}
+        EVENT_NAME: ${{ github.event_name }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        REPORTED_FILES: ${{ github.event.pull_request.changed_files }}
+      run: |
+        set -euo pipefail
+        required=true
+        if [ "$EVENT_NAME" = pull_request ]; then
+          listing="$RUNNER_TEMP/changed-files"
+          if gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
+              --jq '.[] | [.filename, (.previous_filename // "")] | @tsv' > "$listing"; then
+            listed=$(wc -l < "$listing" | tr -d ' ')
+            if [ "$listed" -gt 0 ] && [ "$listed" = "$REPORTED_FILES" ]; then
+              only_docs=true
+              while IFS=$'\t' read -r name previous; do
+                for path in "$name" "$previous"; do
+                  [ -n "$path" ] || continue
+                  case "$path" in
+                    docs/*|skills/*|*.md) ;;
+                    *) only_docs=false ;;
+                  esac
+                done
+              done < "$listing"
+              if [ "$only_docs" = true ]; then required=false; fi
+            fi
+          fi
+        fi
+        echo "required=$required" >> "$GITHUB_OUTPUT"
+        if [ "$required" = true ]; then
+          echo "macOS platform tests: required." >> "$GITHUB_STEP_SUMMARY"
+        else
+          echo "macOS platform tests: not needed; this pull request changes only docs, Markdown or skills." >> "$GITHUB_STEP_SUMMARY"
+        fi
+
   macos-platform:
     # The test shards run on Linux, where these files skip themselves: the
     # substrate identity proof reads a Unix-socket peer's PID, executable path
@@ -834,15 +1003,16 @@ jobs:
     # the selected tests need neither Postgres nor Redis. Every test here must
     # run, so a skip fails the job rather than passing quietly.
     name: macos platform tests
+    needs: macos-scope
+    if: ${{ needs.macos-scope.outputs.required == 'true' }}
     runs-on: macos-latest
     # The run itself takes about a minute. On 2026-12-02, 12 of 39 Tests runs
     # had this job cancelled with no runner ever assigned; five of those ended
     # within a minute of the old 15-minute limit (the rest were superseded by
     # a newer push), and three of them turned master red with every test
-    # passing. GitHub documents this limit as execution time, and runner
-    # acquisition can also fail on its own, so this is a measured bet: if
-    # cancellations without a runner continue at other durations, the remedy
-    # is in the aggregate check, not here.
+    # passing. Raising the limit to 30 did not help: on 2026-12-21 five
+    # master runs lost this job at 15 minutes, because GitHub gives up on
+    # finding a runner by then. rerun-unassigned-runner.yml reruns those.
     timeout-minutes: 30
     steps:
     - name: Checkout code

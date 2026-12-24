@@ -32,9 +32,11 @@ def test_shared_contract_http_setup_has_runnable_dependency_contract() -> None:
         assert install in setup
         assert start in setup
 
-    full = tomllib.loads(_read("pyproject.toml"))["project"][
-        "optional-dependencies"
-    ]["full"]
+    project = tomllib.loads(_read("pyproject.toml"))["project"]
+    # The `.[full]` command above must keep working; what it named is installed
+    # by default now, because the `unitares` command runs the whole server.
+    assert "full" in project["optional-dependencies"]
+    full = project["dependencies"]
     assert "uvicorn>=0.35.0,<1.0.0" in full
     assert any(requirement.startswith("starlette") for requirement in full)
     assert "webauthn>=2.8.0,<4.0.0" in full
@@ -66,8 +68,8 @@ def _installed_names(relative: str) -> set[str]:
 
 
 def test_full_extra_and_requirements_full_agree_on_what_is_installed() -> None:
-    """pyproject's `full` extra and requirements/full.txt are hand-maintained
-    separately, and nothing compared them as sets.
+    """What a plain install (and `.[full]`) carries and requirements/full.txt are
+    hand-maintained separately, and nothing compared them as sets.
 
     That is how sentence-transformers came to sit in both while the container
     excluded it, and it is how a later edit to one file could silently miss the
@@ -79,15 +81,17 @@ def test_full_extra_and_requirements_full_agree_on_what_is_installed() -> None:
     carries the `dev` extra plus fakeredis, which is in no extra at all — so
     this asserts only that nothing in `full` is missing from it.
     """
-    extras = tomllib.loads(_read("pyproject.toml"))["project"][
-        "optional-dependencies"
-    ]
-    full = {_requirement_name(requirement) for requirement in extras["full"]}
-    installed = _installed_names("requirements/full.txt")
+    project = tomllib.loads(_read("pyproject.toml"))["project"]
+    declared = project["dependencies"] + project["optional-dependencies"]["full"]
+    full = {_requirement_name(requirement) for requirement in declared}
+    assert "uvicorn" in full  # The server's requirements are really in the set.
+    # full.txt starts with `-r core.txt`.
+    assert "\n-r core.txt\n" in _read("requirements/full.txt")
+    installed = _installed_names("requirements/full.txt") | _installed_names("requirements/core.txt")
 
     missing = sorted(full - installed)
     assert not missing, (
-        f"in pyproject's `full` extra but not installed by "
+        f"installed by pyproject but not by "
         f"requirements/full.txt: {missing}"
     )
 
@@ -100,9 +104,8 @@ def test_optional_extras_are_not_installed_by_default() -> None:
     162 MB without). The extra only means something if the default install
     paths leave it out, so assert that rather than trusting the comment.
     """
-    extras = tomllib.loads(_read("pyproject.toml"))["project"][
-        "optional-dependencies"
-    ]
+    project = tomllib.loads(_read("pyproject.toml"))["project"]
+    extras = project["optional-dependencies"]
     optional = {_requirement_name(r) for r in extras["embeddings"]}
 
     for requirements_file in ("requirements/full.txt", "requirements/docker.txt"):
@@ -112,10 +115,10 @@ def test_optional_extras_are_not_installed_by_default() -> None:
             f"extra exists to keep off the default path"
         )
 
-    full = {_requirement_name(r) for r in extras["full"]}
-    assert not (optional & full), (
-        "the `embeddings` extra duplicates a package already in `full`, so "
-        "`.[full]` would install it regardless"
+    default = {_requirement_name(r) for r in project["dependencies"] + extras["full"]}
+    assert not (optional & default), (
+        "the `embeddings` extra duplicates a package every install already "
+        "gets, so leaving it out would change nothing"
     )
 
 
@@ -127,35 +130,30 @@ def test_dev_install_provides_starlette_testclient_backend() -> None:
     assert "httpx2>=2.0.0,<3.0.0" in _read("requirements/full.txt")
 
 
-def test_tier_one_install_is_release_pinned_and_single_command() -> None:
+def test_the_readme_offers_one_install_and_the_manual_the_rest() -> None:
     readme = _read("README.md")
     manual = _read("docs/manual/02-install.md")
 
-    # Source bumps must not advertise an unavailable release. Public examples
-    # advance only after tag, release page, and container verification.
-    # The README resolves that verified version at install time, so a release
-    # never has to edit it; the manual keeps the explicit, bot-maintained pin.
-    published = _read("PUBLISHED_VERSION").strip()
-    pin = f"git clone --branch v{published} --depth 1"
-    lookup = (
-        'v=$(curl -fsSL https://raw.githubusercontent.com/cirwel/unitares/master/PUBLISHED_VERSION)'
-        ' && git clone --branch "v$v" --depth 1'
-    )
-
-    assert pin in manual
+    # One way in, so a newcomer has nothing to choose. It names no version:
+    # uvx fetches the published one.
     install = readme.split("## Install\n", 1)[1].split("\n## ", 1)[0]
-    assert install.count("```bash") == 1
-    assert install.count(lookup) == 1
+    assert "docs/manual/02-install.md" in install
+    for other in ("docker compose", "git clone", "brew install", "make demo", "make coordination-demo"):
+        assert other not in readme
     assert re.search(r"--branch v\d", readme) is None
-    assert "docker compose up -d --wait" in install
-    assert "docker compose down" in install
-    assert "scripts/install/launch.sh" in install
-    assert "make demo" not in readme
-    assert "make coordination-demo" not in readme
+
+    # Source bumps must not advertise an unavailable release. The manual's pin
+    # advances only after tag, release page, and container verification.
+    published = _read("PUBLISHED_VERSION").strip()
+    assert f"git clone --branch v{published} --depth 1" in manual
+    assert "docker compose up -d --wait" in manual
+    assert "`docker compose down` without `-v`" in manual
+    assert "scripts/install/launch.sh" in manual
 
 
 def test_operator_manual_keeps_coordination_validation_detail() -> None:
     manual = _read("docs/manual/02-install.md")
+    operating = _read("docs/manual/06-operating.md")
     compose = _read("docker-compose.yml")
 
     assert "make coordination-demo" in manual
@@ -216,7 +214,7 @@ def test_operator_manual_keeps_coordination_validation_detail() -> None:
     assert "UNITARES_LEASE_TRUST_INSECURE_HTTP_URLS:" in compose
     assert "UNITARES_LEASE_TRUST_ALLOW_INSECURE_HTTP:" not in compose
     assert "UNITARES_LEASE_ATTESTATION_SIGNING_KEY:" in compose
-    assert "refusing replay" in manual
+    assert "refusing replay" in operating
     assert "UNITARES_CONTINUITY_TOKEN_SECRET:" in compose
     assert "UNITARES_MCP_BEARER_TOKENS:" in compose
     assert (
@@ -255,7 +253,7 @@ def test_operator_manual_keeps_coordination_validation_detail() -> None:
     assert 'bash -s -- --verify-runtime <<<"$unitares_runtime_setup"' in cloud_runbook
     assert "./scripts/dev/review.sh review" not in cloud_runbook
     assert "machine with the reviewer CLI can run `./scripts/dev/review.sh --reviewer PROVIDER`." in cloud_runbook
-    assert "rejecting A's" in manual
+    assert "rejecting A's" in operating
     assert "condition: service_healthy" in compose
 
     makefile = _read("Makefile")

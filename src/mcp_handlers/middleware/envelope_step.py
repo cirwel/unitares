@@ -1382,6 +1382,12 @@ def build_experience_envelope(
         reading_coverage = payload.get("reading_coverage")
         if isinstance(reading_coverage, dict) and not include_raw:
             envelope["reading_coverage"] = reading_coverage
+        # Which published axes are held rather than read. Sent on every
+        # check-in while it applies, unlike the coverage account above. The
+        # default receipt publishes no E/I/S/V, so it does not carry this.
+        held_axes = payload.get("held_axes")
+        if isinstance(held_axes, dict) and held_axes and not include_raw:
+            envelope["held_axes"] = held_axes
         # This check-in's non-fatal warnings (update_response_service mints
         # them, e.g. "confidence dampened" on a weak binding or a failed
         # evidence write; the tool description says to inspect them for
@@ -2219,5 +2225,5 @@ async def apply_experience_envelope(name: str, arguments: Dict[str, Any], ctx, r
     from src.services.model_observations import attach_model_observation
 
     projected = await _apply_experience_envelope(name, arguments, ctx, result)
-    projected = await attach_model_observation(projected)
+    projected = await attach_model_observation(projected, name=name)
     return await attach_notices(name, arguments, ctx, projected)

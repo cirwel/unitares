@@ -108,7 +108,11 @@ def test_check_ghcr_visibility_distinguishes_public_private_and_missing():
 
 def test_format_after_merge_renders_copy_paste_sequence():
     card = prepare_release.format_after_merge("3.5.1", "deadbeef1234", Path("/tmp/notes.md"))
-    assert 'git tag -s v3.5.1 deadbeef1234 -m "UNITARES v3.5.1"' in card
+    assert (
+        "GIT_COMMITTER_NAME='unitares-agents[bot]' "
+        "GIT_COMMITTER_EMAIL='342195540+unitares-agents[bot]@users.noreply.github.com' "
+        'git tag -a v3.5.1 deadbeef1234 -m "UNITARES v3.5.1"'
+    ) in card
     assert "unitares-github -- git push origin v3.5.1" in card
     assert "unitares-github -- gh release create v3.5.1" in card
     assert "python3 scripts/ops/prepare_release.py --check-ghcr --version 3.5.1" in card
@@ -341,7 +345,7 @@ def test_after_merge_takes_the_version_from_the_merged_commit_and_refuses_unknow
 
     rc = prepare_release.main(["--root", str(repo), "--after-merge", "--sha", sha, "--output-dir", str(out)])
     assert rc == 0
-    assert "git tag -s v1.0.1" in capsys.readouterr().out
+    assert "git tag -a v1.0.1" in capsys.readouterr().out
     assert "- **new:** second (#2)." in (out / "release-notes-1.0.1.md").read_text(encoding="utf-8")
     assert not (out / "release-notes-1.0.0.md").exists()
 

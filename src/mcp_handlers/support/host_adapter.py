@@ -44,7 +44,7 @@ from typing import Any, Dict, List, Optional
 
 import logging
 
-from . import host_availability
+from . import direct_runner, host_availability
 from .codex_app_server_client import (
     LANE_CONFIG_OVERRIDE_COUNT as CODEX_LANE_OVERRIDE_COUNT,
     admin_config_conflict as codex_admin_config_conflict,
@@ -313,18 +313,30 @@ HOST_ADAPTER_EXTENSION_NOTE = (
 )
 
 
+_DIRECT_NOTE = (
+    "This server runs the Codex, Claude and Antigravity adapters itself, through "
+    "the command-line tools signed in on its machine. They serve "
+    "delegate_inference and consult(effort='thorough'). "
+    "other_models in its settings.toml turns them on or off; "
+    "UNITARES_HOST_ADAPTER_ENABLED (1 or 0) wins over the file."
+)
+
+
+def host_adapter_note() -> str:
+    """What the strong hosts are and how to turn them on, for this server."""
+    return _DIRECT_NOTE if direct_runner.runs_directly() else HOST_ADAPTER_EXTENSION_NOTE
+
+
 def host_adapter_ids() -> tuple[str, ...]:
-    """The host ids the orchestrator extension serves."""
+    """The host ids the orchestrator extension, or this server directly, serves."""
     return tuple(_HOST_COMMANDS)
 
 
 def host_adapter_lane_configured() -> bool:
-    """Whether this server is set up to use the orchestrator extension at all:
-    the opt-in flag AND the orchestrator bearer. Per-host readiness (CLI on
+    """Whether this server is set up to run host adapters at all: the opt-in flag
+    AND either the orchestrator bearer or the direct route. Per-host readiness (CLI on
     PATH, cooldown, operator switch-off) is ``host_adapter_available``."""
-    return host_adapter_enabled() and bool(
-        os.environ.get("AGENT_ORCHESTRATOR_BEARER_TOKEN")
-    )
+    return host_adapter_enabled() and _can_run_commands()
 
 
 def host_adapter_disabled_hosts() -> frozenset[str]:
@@ -366,13 +378,19 @@ def codex_app_server_instrumentation_enabled() -> bool:
     ).strip().lower() not in ("0", "false", "no", "off")
 
 
+def _can_run_commands() -> bool:
+    """A configured orchestrator, or this server's own runner (direct_runner)."""
+    return direct_runner.runs_directly() or bool(os.environ.get("AGENT_ORCHESTRATOR_BEARER_TOKEN"))
+
+
 def _orchestrator_url() -> str:
     return os.environ.get("AGENT_ORCHESTRATOR_URL", "http://127.0.0.1:8789").rstrip("/")
 
 
 def host_adapter_available(host_id: str) -> bool:
     """A host adapter is available only when: opt-in flag on, its CLI resolves,
-    a bearer token for the orchestrator is configured, and the provider is not
+    there is a way to run it (a bearer token for the orchestrator, or the direct
+    route), and the provider is not
     in a cooldown after a quota or auth failure (host_availability). Orchestrator
     reachability is checked at call time (fail-safe), not here, to keep this
     cheap for the registry."""
@@ -387,7 +405,7 @@ def host_adapter_available(host_id: str) -> bool:
         return False
     if resolve_host_cli(host_id) is None:
         return False
-    return bool(os.environ.get("AGENT_ORCHESTRATOR_BEARER_TOKEN"))
+    return _can_run_commands()
 
 
 # The bare marker line ``codex exec`` prints immediately before the assistant
@@ -846,6 +864,109 @@ def _raw_spawn_spec(
     return spec
 
 
+def _terminal_result(
+    host_id: str,
+    family: str,
+    output: Any,
+    exit_status: Optional[int],
+    *,
+    provenance: Dict[str, Any],
+    started: float,
+    execution_id: Optional[str],
+) -> Dict[str, Any]:
+    """Judge a finished command's output, however it was run."""
+    if isinstance(output, str):
+        output = output.splitlines()
+    provider_text, provider_metadata = extract_cli_result(output, family=family)
+    text, terminal_answer, terminal_answer_error = _validate_terminal_answer(
+        provider_text
+    )
+    provenance.update(provider_metadata)
+    provenance["terminal_answer"] = terminal_answer
+    provenance["latency_ms"] = int((time.monotonic() - started) * 1000)
+    adapter_ok = exit_status == 0
+    adapter_error = None
+    if family == "anthropic_claude":
+        if provider_metadata.get("provider_is_error"):
+            adapter_ok = False
+            # Carry the provider's own words (a usage limit and its reset
+            # time, a logged-out CLI) so the failure can be classified.
+            detail = provider_text.strip().replace("\n", " ")[:300]
+            adapter_error = "Claude CLI reported an error result" + (
+                f": {detail}" if detail else ""
+            )
+    elif family in ("openai_codex", "google_antigravity"):
+        provider_errors = provider_metadata.get("provider_errors")
+        if isinstance(provider_errors, list) and provider_errors:
+            adapter_ok = False
+            source = (
+                "Codex app-server" if family == "openai_codex" else "Antigravity CLI"
+            )
+            adapter_error = f"{source} reported: {provider_errors[-1]}"
+    if adapter_ok and terminal_answer_error:
+        adapter_ok = False
+        adapter_error = terminal_answer_error
+    return {
+        "ok": adapter_ok,
+        "host_id": host_id,
+        "dispatch_phase": "terminal",
+        "status": terminal_answer["status"],
+        "text": text,
+        "raw": "\n".join(output),
+        "exit_status": exit_status,
+        "execution_id": execution_id,
+        "agent_id": execution_id,
+        "provenance": provenance,
+        **({"error": adapter_error} if adapter_error else {}),
+    }
+
+
+async def _run_direct(
+    host_id: str,
+    family: str,
+    spec: Dict[str, Any],
+    *,
+    timeout_s: int,
+    deadline: Optional[float],
+    provenance: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Run the command in this server. Same result shape as the orchestrator route.
+
+    The command is always over when this returns, so no result here is
+    ``still_running`` and nothing is left to poll.
+    """
+    started = time.monotonic()
+    budget_s = float(timeout_s)
+    if deadline is not None:
+        budget_s = min(budget_s, deadline - started)
+    ended = await direct_runner.run(spec, timeout_s=budget_s)
+    if not ended["started"]:
+        return {
+            "ok": False,
+            "host_id": host_id,
+            "dispatch_phase": "preflight",
+            "error": (
+                "call deadline reached before the CLI could be started"
+                if ended["timed_out"] else f"could not start the CLI: {ended.get('error')}"
+            ),
+            "provenance": provenance,
+        }
+    if ended["timed_out"] or ended.get("error"):
+        return {
+            "ok": False,
+            "host_id": host_id,
+            "dispatch_phase": "terminal",
+            "error": ended.get("error") or f"no answer within {budget_s:.0f}s; the CLI was stopped",
+            "raw": "\n".join(ended["output"]),
+            "exit_status": ended["exit_status"],
+            "provenance": provenance,
+        }
+    return _terminal_result(
+        host_id, family, ended["output"], ended["exit_status"],
+        provenance=provenance, started=started, execution_id=None,
+    )
+
+
 async def invoke_host_adapter(
     host_id: str,
     prompt: str,
@@ -960,6 +1081,35 @@ async def invoke_host_adapter(
                 "(codex sandbox probe); the codex lane refuses to run"
             ),
         }
+    if direct_runner.runs_directly():
+        provenance = {
+            "transport": "host_adapter",
+            "host_id": host_id,
+            "model_family": family,
+            "cost_class": "subscription_backed",
+            "via": direct_runner.ROUTE,
+            "launch_profile": None,
+            "model_requested": model,
+            "model_selection_source": "caller" if model else "cli_default",
+        }
+        try:
+            spec = _raw_spawn_spec(
+                host_id, shell_cmd, cli_path, prompt,
+                timeout_s=timeout_s, sandbox=sandbox, cd=cd, model=model,
+            )
+        except Exception as exc:  # noqa: BLE001 - "never raises"; nothing was started
+            return {"ok": False, "host_id": host_id, "dispatch_phase": "preflight",
+                    "error": f"could not prepare the CLI: {type(exc).__name__}", "provenance": provenance}
+        try:
+            return await _run_direct(
+                host_id, family, spec, timeout_s=timeout_s, deadline=deadline, provenance=provenance,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the runner has stopped the command by now
+            return {"ok": False, "host_id": host_id, "dispatch_phase": "terminal",
+                    "error": f"the CLI run failed: {type(exc).__name__}", "provenance": provenance}
+
     bearer = os.environ.get("AGENT_ORCHESTRATOR_BEARER_TOKEN")
     if not bearer:
         return {
@@ -1111,52 +1261,10 @@ async def invoke_host_adapter(
             }
 
         result = (aw.json() or {}).get("result") or {}
-        output = result.get("output") or []
-        if isinstance(output, str):
-            output = output.splitlines()
-        exit_status = result.get("exit_status")
-        provider_text, provider_metadata = extract_cli_result(output, family=family)
-        text, terminal_answer, terminal_answer_error = _validate_terminal_answer(
-            provider_text
+        return _terminal_result(
+            host_id, family, result.get("output") or [], result.get("exit_status"),
+            provenance=provenance, started=started, execution_id=execution_id,
         )
-        provenance.update(provider_metadata)
-        provenance["terminal_answer"] = terminal_answer
-        provenance["latency_ms"] = int((time.monotonic() - started) * 1000)
-        adapter_ok = exit_status == 0
-        adapter_error = None
-        if family == "anthropic_claude":
-            if provider_metadata.get("provider_is_error"):
-                adapter_ok = False
-                # Carry the provider's own words (a usage limit and its reset
-                # time, a logged-out CLI) so the failure can be classified.
-                detail = provider_text.strip().replace("\n", " ")[:300]
-                adapter_error = "Claude CLI reported an error result" + (
-                    f": {detail}" if detail else ""
-                )
-        elif family in ("openai_codex", "google_antigravity"):
-            provider_errors = provider_metadata.get("provider_errors")
-            if isinstance(provider_errors, list) and provider_errors:
-                adapter_ok = False
-                source = (
-                    "Codex app-server" if family == "openai_codex" else "Antigravity CLI"
-                )
-                adapter_error = f"{source} reported: {provider_errors[-1]}"
-        if adapter_ok and terminal_answer_error:
-            adapter_ok = False
-            adapter_error = terminal_answer_error
-        return {
-            "ok": adapter_ok,
-            "host_id": host_id,
-            "dispatch_phase": "terminal",
-            "status": terminal_answer["status"],
-            "text": text,
-            "raw": "\n".join(output),
-            "exit_status": exit_status,
-            "execution_id": execution_id,
-            "agent_id": execution_id,
-            "provenance": provenance,
-            **({"error": adapter_error} if adapter_error else {}),
-        }
     except Exception as exc:  # noqa: BLE001 — any failure degrades to a structured error
         logger.warning("[host_adapter] %s invocation failed: %r", host_id, exc)
         return {

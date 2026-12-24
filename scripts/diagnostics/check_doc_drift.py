@@ -144,7 +144,7 @@ PRODUCT_CATEGORY: tuple[str, tuple[str, ...]] = ("product category", ("federatio
 # every other check would still pass.
 SINGLE_OPERATOR_SCOPE: tuple[str, tuple[str, ...]] = ("single-operator scope", ("single-operator",))
 
-# The one public product sentence, settled 2026-09-16 and owned by README.md.
+# The public tagline, settled 2026-09-16 and owned by README.md.
 # Surfaces that introduce the product carry it verbatim; the registry row in
 # docs/dev/CANONICAL_SOURCES.md is the prose record. Declared once here so a
 # surface cannot be aligned to a near-miss of it.
@@ -157,22 +157,30 @@ CANONICAL_TAGLINE: tuple[str, tuple[str, ...]] = (
 # in the linked product, capability, and evidence documents rather than being
 # repeated beside every earned claim on the landing page.
 PUBLIC_POSITIONING_CHECKS: dict[str, list[tuple[str, tuple[str, ...]]]] = {
-    "README.md": [
-        PRODUCT_CATEGORY,
-        SINGLE_OPERATOR_SCOPE,
-        CANONICAL_TAGLINE,
-        ("claims and evidence", ("claims and evidence",)),
-        ("review", ("review",)),
-        ("outcomes", ("outcomes",)),
-        ("reconstruction", ("reconstruction",)),
-        (
-            "operator ownership",
-            ("operator-owned accountability layer", "operator-owned record"),
-        ),
-    ],
+    # The README says what the product does in plain words. The category noun, its
+    # scope and the definition that carries them are on docs/PRODUCT_DEFINITION.md,
+    # which the README links to; tests/test_readme_evidence_contract.py holds the
+    # README's own capability list.
+    "README.md": [CANONICAL_TAGLINE],
     "docs/PRODUCT_DEFINITION.md": [
         PRODUCT_CATEGORY,
         SINGLE_OPERATOR_SCOPE,
+        (
+            "what single-operator means",
+            (
+                # Whole and verbatim: cirwel.org prints it and checks it here.
+                "The operator is whoever administers a deployment, one person or a team "
+                "holding its operator credentials, so \"single-operator\" means one "
+                "administrative root, not one user.",
+            ),
+        ),
+        (
+            "public definition",
+            (
+                "Its single-operator federation kernel connects independent runtimes to "
+                "one operator-controlled server over MCP or HTTP",
+            ),
+        ),
         ("claims and evidence", ("claims and evidence",)),
         ("review", ("review",)),
         ("outcomes", ("outcomes",)),

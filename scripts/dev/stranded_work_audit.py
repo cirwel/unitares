@@ -34,6 +34,10 @@ Classification per remote branch (skips master/main, archive/*, backup/*):
   ACTIVE    newest PR is OPEN, or the branch tip is younger than --active-days.
             Not reported.
 
+Before reporting DANGLING-REVIEW, check for a PR under another branch name.
+An open PR at the exact tip is ACTIVE. An associated merge with the exact
+same net change on master is PRUNABLE.
+
 Every finding also carries a `reason` naming the event that produced it, and
 `post_merge_push_rate` tallies them. The classes above say what to DO about one
 branch; the tally says how often the stranding mechanism fires at all. Those
@@ -62,6 +66,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import re
 import subprocess
@@ -203,7 +208,45 @@ def _annotate(finding: dict, commits: list[str]) -> dict:
     return finding
 
 
+def _associated_prs(repo: str, sha: str) -> list[dict]:
+    return json.loads(run("gh", "api", f"repos/{repo}/commits/{sha}/pulls"))
+
+
+def _net_change(revisions: str) -> bytes:
+    """Compare full before/after object IDs, modes and literal path bytes."""
+    return subprocess.check_output(
+        ["git", "diff", "--raw", "--no-abbrev", "--no-renames", "-z", revisions, "--"]
+    )
+
+
+def _other_route(repo: str, sha: str) -> tuple[str, int] | None:
+    """Require positive evidence before resolving a dangling tip under another name."""
+    try:
+        for pr in _associated_prs(repo, sha):
+            if pr["base"]["repo"]["full_name"].casefold() != repo.casefold():
+                continue
+            if pr["state"] == "open" and pr["head"]["sha"] == sha:
+                return "open", pr["number"]
+            if not pr.get("merged_at") or pr["base"]["ref"] != "master":
+                continue
+            merge = pr["merge_commit_sha"]
+            if not re.fullmatch(r"[0-9a-f]{40}", merge):
+                continue
+            if not succeeds("git", "merge-base", "--is-ancestor", merge, "origin/master"):
+                continue
+            # Association alone includes work removed before merge. Require
+            # the entire branch delta, including deletions, in that landing.
+            delta = _net_change(f"origin/master...{sha}")
+            if delta and delta == _net_change(f"{merge}^..{merge}"):
+                return "merged", pr["number"]
+    except (subprocess.CalledProcessError, ValueError, KeyError, TypeError, AttributeError):
+        pass  # Missing or inconclusive evidence leaves the original finding intact.
+    return None
+
+
 def audit(repo: str, active_days: int, review_days: int = 14) -> list[dict]:
+    # Several remote names can point at one tip. Refresh on the next audit.
+    other_route = functools.cache(_other_route)
     findings = []
     for branch in remote_branches():
         sha = run("git", "rev-parse", f"origin/{branch}").strip()
@@ -299,6 +342,17 @@ def audit(repo: str, active_days: int, review_days: int = 14) -> list[dict]:
                 if len(sensitive) > 3:
                     shown += f" (+{len(sensitive) - 3} more)"
                 reasons.append(f"sensitive path: {shown}")
+            if reasons and (other := other_route(repo, sha)):
+                state, number = other
+                if state == "open":
+                    continue  # ACTIVE under a different branch name
+                findings.append({
+                    "branch": branch,
+                    "class": "PRUNABLE",
+                    "reason": "no_pr_route",
+                    "detail": f"exact branch change landed via associated PR #{number}",
+                })
+                continue
             classification = "DANGLING-REVIEW" if reasons else "DANGLING-STALE"
             detail = f"{len(commits)} unique commit(s), {route}, tip {age}d old"
             if reasons:

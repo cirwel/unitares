@@ -8,10 +8,10 @@ artifact in another.
 
 | Artifact | Current version | Role and compatibility |
 |---|---:|---|
-| UNITARES server | `v5.0.0` | Source version string. Master may carry further unreleased changes, collected as fragments in `docs/changelog.d/` until the next release. Source delivery alone does not establish artifact availability. |
-| Published server/container | `v5.0.0` | Verified release. The tag, its published release page, the server and lease-plane images for linux/amd64 and linux/arm64, their SPDX SBOMs, and provenance bound to the tag's source commit were verified before GHCR `latest` moved to this release in [Promote Release run 50581263760](https://github.com/cirwel/unitares/actions/runs/50581263760). What changed and how to upgrade: [release notes](https://github.com/cirwel/unitares/releases/tag/v5.0.0). |
-| `unitares-governance` plugin | `v0.4.70` | Carries the skills bundle for server `v5.0.0`, whose changelog entry names it as the bundle carrier (`plugin-bundle-recut: v0.4.70`). The plugin's [release notes](https://github.com/cirwel/unitares-governance-plugin/releases/tag/v0.4.70) record the mirrored commit and the file-by-file comparison. This is bundle parity, not a new end-to-end host test. The previously recorded host baseline is Claude Code 2.1.220+ and Codex CLI 0.146.0+. |
-| `unitares-sdk` | `0.7.0` | Published Python client for resident and custom integrations. `sdk-v0.7.0` is the newest SDK tag in server `v5.0.0`, and PyPI serves it. Install it with `pip install unitares-sdk==0.7.0`; use a server Git tag only when deliberately testing an unreleased SDK build. What changed: [changelog](CHANGELOG.md). |
+| UNITARES server | `v5.2.0` | Source version string. Master may carry further unreleased changes, collected as fragments in `docs/changelog.d/` until the next release. Source delivery alone does not establish artifact availability. |
+| Published server/container | `v5.2.0` | Verified release. The tag, its published release page, the server and lease-plane images for linux/amd64 and linux/arm64, their SPDX SBOMs, and provenance bound to the tag's source commit were verified before GHCR `latest` moved to this release in [Promote Release run 51235607839](https://github.com/cirwel/unitares/actions/runs/51235607839). What changed and how to upgrade: [release notes](https://github.com/cirwel/unitares/releases/tag/v5.2.0). |
+| `unitares-governance` plugin | `v0.4.76` | Carries the skills bundle for server `v5.1.1`, whose changelog entry names it as the bundle carrier (`plugin-bundle-recut: v0.4.76`). The plugin's [release notes](https://github.com/cirwel/unitares-governance-plugin/releases/tag/v0.4.76) record the mirrored commit and the file-by-file comparison. This is bundle parity, not a new end-to-end host test. The previously recorded host baseline is Claude Code 2.1.220+ and Codex CLI 0.146.0+. |
+| `unitares-sdk` | `0.7.1` | Published Python client for resident and custom integrations. `sdk-v0.7.1` is the newest SDK tag in server `v5.2.0`, and PyPI serves it. Install it with `pip install unitares-sdk==0.7.1`; use a server Git tag only when deliberately testing an unreleased SDK build. What changed: [changelog](CHANGELOG.md). |
 | `unitares-host-adapter` | `0.3` alpha | Separately released host bindings; capabilities vary by host and remain pre-stable. |
 | Paper / reproducibility kit | paper `v6.9.3`, kit `v6.8.1-repro` | Research and evaluation artifacts, not runtime dependencies or server compatibility numbers. |
 
@@ -25,16 +25,63 @@ stated, what is actually true, and the evidence a future release note needs.
 | Name | Meaning |
 |---|---|
 | UNITARES | Project and server product name. |
-| `governance-mcp` | Historical Python distribution name for the server checkout; it is not currently published on PyPI. |
+| `unitares` | Python distribution of the server and its command (`uvx unitares`). It is a command, not a library: only `unitares` is importable, and its contents are not an API. |
+| `governance-mcp` | The same distribution's name before it was published. It was never on PyPI. |
 | `unitares-sdk` / `unitares_sdk` | Python distribution and import package for client and resident integrations. |
 | `unitares-governance` | Installable Claude Code/Codex plugin name. |
 
-Changing the historical server distribution name would break existing editable
-installs and automation for little immediate user value. New public prose should
-lead with **UNITARES server** and treat `governance-mcp` as package metadata.
+The server distribution was renamed when it became installable from PyPI. An
+existing editable install keeps working. To move it to the new name, run
+`pip uninstall governance-mcp` first and reinstall afterwards: both names install
+the `unitares` and `unitares-trial` commands, so uninstalling the old one second
+would remove them.
 
 ## Compatibility policy
 
+- v5.2.0 keeps interface contract 3.3.0, adds no server database migrations
+  and keeps Python support. A new `uvx unitares` install now starts with
+  check-in scores on, so a check-in returns a policy action and risk fields
+  instead of a plain receipt; inferred pauses stay advisory by default. A value
+  in an existing `settings.toml` still counts; a file without
+  `check_in_scores` gets the new default (#3614). The Docker setups are
+  unchanged. The published Hermes plugin (0.3.3) works with a new install as it
+  comes. On a server without scores, which includes the core Docker setup, it
+  stops reporting after three turns.
+- v5.1.1 keeps interface contract 3.3.0, adds no server database migrations
+  and keeps Python support. Check-in responses in filtered modes and the
+  `compact` envelope gain `held_axes` while an E/I/S/V axis is held (#3598).
+  An outcome an unvouched caller reports through `record_result` or
+  `outcome_event` now caps at `self_report_with_refs` (0.35), below the
+  calibration gate, so it is still graded but no longer trains calibration;
+  vouched ingestion keeps its ceiling (#3596).
+  For operators: the health watchdog's database check now writes
+  `FAIL governance db pool` for a saturated pool or a status other than
+  `connected` (that was a `WARN`), so a sustained saturation now raises the
+  job (#3591). Releases no longer wait for a person: Promote Release moves
+  `latest` once its checks pass (#3600), and the Homebrew tap PR is opened from
+  `master`'s workflow (#3605), whose environment must admit only `master`.
+- v5.1.0 moves the negotiated interface contract from 3.1.0 to 3.3.0. Both
+  steps add fields: `record_result` reports `calibration_admission` (3.2.0),
+  and a server with no check-in assessor returns a receipt with
+  `assessor: "none"` and no verdict (3.3.0). No server database migrations.
+  What changes on upgrade:
+  - An install whose `.env` pins `docker-compose.core.yml` stops scoring
+    check-ins (the core profile now runs with no assessor). Clients on
+    `unitares-sdk` 0.7.0 or older read those receipts as `proceed`; 0.7.1,
+    tagged with this release, returns `CheckinRecorded`.
+  - The bare `unitares-trial` command now starts the whole server (the
+    `unitares` command), which brings the trial's findings across. Naming a
+    trial file keeps the trial. A trial database the trial opens is upgraded in
+    place to schema version 3, and an older `unitares-trial` cannot open it.
+  - The server distribution is now named `unitares` (it was `governance-mcp`,
+    never published). Its `unitares` command runs the server; the operator
+    command `scripts/unitares`, which Homebrew also installs as `unitares`, is
+    a different program. `uvx unitares` keeps them apart; installing both onto
+    one PATH lets one hide the other.
+  - Neither `unitares` nor `unitares-trial` installs on Alpine Linux, because
+    the bundled PostgreSQL has no musl build; Docker still works there. On
+    native Windows, `unitares` says to use WSL or Docker.
+  Python support is unchanged (server 3.14+, SDK 3.12+).
 - v5.0.0 moves the negotiated interface contract from 2.5.0 to 3.1.0. The
   major step is one changed default: a `sync_state` call that names no
   `response_mode` (and has no agent verbosity preference or

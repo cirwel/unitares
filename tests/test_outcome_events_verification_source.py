@@ -380,7 +380,7 @@ async def test_public_record_result_returns_the_hint_but_never_persists_it():
     payload, persisted = await _inline_record({"summary": "Finished the work."})
 
     hint = payload["corroboration_hint"]
-    assert hint and "pr_url" in hint and "capped at tool_observed" in hint
+    assert hint and "pr_url" in hint and "capped at self_report_with_refs" in hint
     assert "corroboration_hint" not in persisted
     env = build_experience_envelope("record_result", "outcome_event", payload)
     assert env["state_summary"]["corroboration_hint"] == hint
@@ -514,8 +514,10 @@ async def test_phase5_shadow_row_is_calibration_excluded():
 
 
 @pytest.mark.asyncio
-async def test_phase5_enabled_row_still_trains_calibration():
-    """Enable mode keeps supplying calibration — the contract's whole purpose."""
+async def test_phase5_enabled_row_does_not_train_calibration():
+    """Phase-5 items are the agent's own recent_tool_results, so the emitter
+    no longer vouches them: enable mode records and grades them, capped like
+    the public path, and they do not train calibration."""
     from src.outcomes import record_outcome
 
     db = MagicMock()
@@ -535,5 +537,7 @@ async def test_phase5_enabled_row_still_trains_calibration():
         })
 
     persisted_detail = db.record_outcome_event.await_args.kwargs["detail"]
-    assert persisted_detail["calibration_excluded"] is False
-    checker.record_prediction.assert_called_once()
+    assert persisted_detail["corroboration_grade"] == "self_report_with_refs"
+    assert persisted_detail["hard_exogenous"] is False
+    checker.record_prediction.assert_not_called()
+    checker.record_tactical_decision.assert_not_called()

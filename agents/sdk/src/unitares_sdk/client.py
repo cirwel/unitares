@@ -35,6 +35,7 @@ from unitares_sdk.models import (
     _host_ids_list,
     ArchiveResult,
     AuditResult,
+    CheckinRecorded,
     CheckinReplay,
     CheckinResult,
     CleanupResult,
@@ -681,11 +682,13 @@ class GovernanceClient:
         response_mode: str = "compact",
         epistemic_class: str | None = None,
         **kwargs: Any,
-    ) -> CheckinResult | CheckinReplay:
+    ) -> CheckinResult | CheckinReplay | CheckinRecorded:
         """Check in with governance via the advertised ``sync_state`` tool.
 
         A repeated idempotency key can return a ``CheckinReplay`` with the
         accepted checkpoint and no new verdict.
+        A server with no assessor returns ``CheckinRecorded``: the checkpoint,
+        and no verdict.
 
         ``sync_state`` is the promoted agent-facing alias of the raw
         ``process_agent_update`` handler (same dispatch, same response shape;
@@ -758,8 +761,8 @@ class GovernanceClient:
                 raise refusal
 
         result = parse_checkin_result(raw)
-        if isinstance(result, CheckinReplay):
-            return result
+        if isinstance(result, (CheckinReplay, CheckinRecorded)):
+            return result  # No assessment, so no metrics to pass on.
         metrics = result.metrics
 
         # RFC §7.13: emit substrate observation to lease_plane.surface_leases

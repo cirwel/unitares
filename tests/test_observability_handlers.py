@@ -3019,6 +3019,54 @@ class TestHandleOutcomeEvidence:
         assert by_id["verified-pr"]["claim_fields"]["unverified"] == []
 
     @pytest.mark.asyncio
+    async def test_audit_keeps_the_ceiling_the_write_path_applied(self):
+        """A public tool-shaped report is stored at self_report_with_refs; the
+        audit must not re-grade it to tool_observed with the provenance
+        ceiling. A vouched row keeps the grade it was awarded."""
+        rows = [
+            self._row(
+                outcome_id="public-tool-shaped",
+                outcome_type="test_passed",
+                detail={
+                    "kind": "test", "tool": "pytest", "exit_code": 0,
+                    "corroboration_grade": "self_report_with_refs",
+                    "evidence_weight": 0.35,
+                },
+            ),
+            self._row(
+                outcome_id="vouched-server",
+                outcome_type="test_passed",
+                verification_source="server_observation",
+                detail={
+                    "kind": "test", "tool": "pytest", "exit_code": 0,
+                    "corroboration_grade": "substrate_observed",
+                    "evidence_weight": 0.85,
+                },
+            ),
+            self._row(
+                outcome_id="legacy-ungraded",
+                outcome_type="test_passed",
+                detail={"kind": "test", "tool": "pytest", "exit_code": 0},
+            ),
+        ]
+        db = _FakeOutcomeEvidenceDB(rows)
+
+        with patch("src.db.get_db", return_value=db):
+            from src.mcp_handlers.observability.handlers import handle_outcome_evidence
+            result = await handle_outcome_evidence({
+                "diagnostic": "field_verification",
+                "since": "7d",
+            })
+
+        data = parse_result(result)
+        by_id = {event["outcome_id"]: event for event in data["events"]}
+        assert by_id["public-tool-shaped"]["corroboration_grade"] == "self_report_with_refs"
+        assert by_id["vouched-server"]["corroboration_grade"] == "substrate_observed"
+        # No stored grade (pre-grader row): the provenance ceiling is unchanged.
+        assert by_id["legacy-ungraded"]["corroboration_grade"] == "tool_observed"
+        assert data["by_grade"].get("tool_observed") == 1
+
+    @pytest.mark.asyncio
     async def test_agent_summary_flags_high_completion_low_corroboration(self):
         rows = [
             self._row(outcome_id="a1", agent_id="agent-low", detail={"summary": "Done 1"}),

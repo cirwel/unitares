@@ -1,0 +1,42 @@
+name: Rerun Unassigned Runner
+
+# When GitHub has no macOS runner to give, it cancels `macos platform tests`
+# after about 15 minutes and the required `test (3.12)` check goes red with
+# every test passing (5 of 12 master runs on 2026-12-21). This asks GitHub to
+# run the missing job again. The required check stays strict: nothing here can
+# turn it green without the macOS tests passing. Conditions are in the script.
+#
+# workflow_run executes the default branch's copy of this file with a write
+# token, so it must never check out or run code from the triggering run.
+#
+# GITHUB_TOKEN-only, no metered APIs (execution-cost policy).
+
+on:
+  workflow_run:
+    workflows: [Tests]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  rerun:
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write   # rerun the failed jobs
+      checks: read     # read the "not acquired by Runner" annotation
+    steps:
+      - name: Checkout default branch (script only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Rerun if the only problem was a missing runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: python3 scripts/ci/rerun_unassigned_runner.py

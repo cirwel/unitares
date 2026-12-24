@@ -70,7 +70,7 @@ def _compact_eisv_event(event: dict) -> dict:
     parses both.
     """
     out: dict = {}
-    for key in ("type", "timestamp", "agent_id", "agent_name", "eisv", "coherence", "risk"):
+    for key in ("type", "timestamp", "agent_id", "agent_name", "eisv", "held_axes", "coherence", "risk"):
         if key in event:
             out[key] = event[key]
 

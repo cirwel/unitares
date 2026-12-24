@@ -1,9 +1,11 @@
 """Render docs/assets/dashboard-preview-{light,dark}.png for the root README.
 
-Captures the redesigned operator dashboard (dashboard/redesign/app.html) from its
+Captures the Discoveries screen of the operator dashboard
+(dashboard/redesign/app.html), which shows what agents found and shared, from its
 deterministic, fleet-neutral offline fixture (dashboard/redesign/snapshot.js) in
 both `paper` (light) and `ink` (dark) themes using headless Google Chrome at 2x
-scale, then downsamples with Pillow so text edges stay crisp.
+scale, then downsamples with Pillow so text edges stay crisp. The window is about
+as wide as a README column, so the text stays readable at the size GitHub shows it.
 
 Maintainer tool: nothing in the install or CI path depends on it.
 
@@ -21,8 +23,12 @@ HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 APP = REPO / "dashboard" / "redesign" / "app.html"
 ASSETS = REPO / "docs" / "assets"
-WIDTH = 1280
-HEIGHT = 804
+PANE = "discoveries"
+WIDTH = 960
+# The window is tall enough to load the list; the picture keeps the slice below
+# the page header and the link chart, where the findings themselves are.
+HEIGHT = 1300
+TOP, BOTTOM = 452, 1008
 CHROME_CANDIDATES = (
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "google-chrome",
@@ -47,7 +53,7 @@ def render_theme(browser: str, theme: str, out_path: pathlib.Path) -> None:
     from PIL import Image  # Pillow is a maintainer-only tool dependency, not a runtime dependency
 
     raw = HERE / f"dashboard-preview-{theme}-2x.png"
-    url = f"{APP.as_uri()}?theme={theme}"
+    url = f"{APP.as_uri()}?theme={theme}#{PANE}"
     try:
         subprocess.run(
             [
@@ -64,9 +70,8 @@ def render_theme(browser: str, theme: str, out_path: pathlib.Path) -> None:
             check=True,
             capture_output=True,
         )
-        Image.open(raw).convert("RGB").resize((WIDTH, HEIGHT), Image.LANCZOS).save(
-            out_path, optimize=True
-        )
+        page = Image.open(raw).convert("RGB").resize((WIDTH, HEIGHT), Image.LANCZOS)
+        page.crop((0, TOP, WIDTH, BOTTOM)).save(out_path, optimize=True)
     finally:
         raw.unlink(missing_ok=True)
     print(f"wrote {out_path} ({out_path.stat().st_size} bytes)")

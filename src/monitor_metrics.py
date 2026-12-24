@@ -30,10 +30,32 @@ from src.coherence_provenance import (
     ODE_CONTROL_FEEDBACK_ROLE,
 )
 
-# Module-level stability cache (shared across all monitors, keyed by agent_id)
-_stability_cache: Dict[str, Dict[str, Any]] = {}
+# Stability check cache, keyed by the check's inputs. approximate_stability_check
+# reads only theta and dt (it takes the default dynamics parameters and a fixed
+# complexity), so agents with the same theta share one result. It costs about
+# 0.2 s on the event loop. Keyed by agent_id, every agent in one listing expired
+# together: on 2026-12-21 each five-minute recompute of 50 agents froze the
+# server for 16-22 s.
+_stability_cache: Dict[tuple, Dict[str, Any]] = {}
 _STABILITY_CACHE_TTL = 300  # 5 minutes
 _STABILITY_CACHE_MAX = 256  # max entries before eviction
+
+
+def _stability_for(monitor: Any) -> Dict[str, Any]:
+    """Lyapunov stability check for a monitor's theta, cached 5 min per input."""
+    theta = monitor.state.unitaires_theta
+    key = (theta.C1, theta.eta1, theta.eta2, config.DT)
+    now = _time.monotonic()
+    cached = _stability_cache.get(key)
+    if cached and (now - cached["_ts"]) < _STABILITY_CACHE_TTL:
+        return cached
+    result = approximate_stability_check(theta=theta, dt=config.DT)
+    result["_ts"] = now
+    _stability_cache[key] = result
+    if len(_stability_cache) > _STABILITY_CACHE_MAX:
+        oldest_key = min(_stability_cache, key=lambda k: _stability_cache[k].get("_ts", 0))
+        del _stability_cache[oldest_key]
+    return result
 
 
 def get_monitor_metrics(monitor: Any, include_state: bool = True) -> Dict:
@@ -56,22 +78,8 @@ def get_monitor_metrics(monitor: Any, include_state: bool = True) -> Dict:
         decision_counts = dict(counts)
         decision_counts['total'] = len(decision_history)
 
-    # Check stability (Lyapunov eigenvalue analysis, cached 5 min per agent)
-    now = _time.monotonic()
-    cached = _stability_cache.get(monitor.agent_id)
-    if cached and (now - cached["_ts"]) < _STABILITY_CACHE_TTL:
-        stability_result = cached
-    else:
-        stability_result = approximate_stability_check(
-            theta=state.unitaires_theta,
-            dt=config.DT,
-        )
-        stability_result["_ts"] = now
-        _stability_cache[monitor.agent_id] = stability_result
-        # Evict oldest entries if cache exceeds max size
-        if len(_stability_cache) > _STABILITY_CACHE_MAX:
-            oldest_key = min(_stability_cache, key=lambda k: _stability_cache[k].get("_ts", 0))
-            del _stability_cache[oldest_key]
+    # Check stability (Lyapunov eigenvalue analysis, cached 5 min per theta)
+    stability_result = _stability_for(monitor)
 
     # Calculate status consistently with process_update()
     # Health status uses RECENT TREND (mean of last 10 risk scores), not overall mean

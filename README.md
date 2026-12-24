@@ -7,7 +7,9 @@
 
 ### Accountability infrastructure for long-running AI agents.
 
-**A shared record, advisory edit leases, and lasting review notes for your AI coding agents, so each session can see what the others found and are working on.**
+One shared record for your AI coding agents: what each one found, what is still open, and which files are taken.
+
+**[Install in one command](#install)** · **[See a recorded example](https://cirwel.github.io/unitares/demo.html)**
 
 [![Tests](https://github.com/cirwel/unitares/actions/workflows/tests.yml/badge.svg)](https://github.com/cirwel/unitares/actions/workflows/tests.yml)
 [![Python](https://img.shields.io/badge/python-3.14+-5C544A?style=flat-square&labelColor=1A1612)](https://www.python.org/downloads/)
@@ -28,47 +30,62 @@ AI coding agents such as Claude Code, Codex, Gemini CLI, and Hermes each keep th
 
 UNITARES is a server you run yourself. Your agents write to it and read from it, whichever tool or model they use.
 
-- **Claims and evidence.** Agents save what they found and the evidence for it. When a finding turns out wrong, it links forward to its correction, so later sessions find the right one.
-- **Edit leases.** Before editing a file, a cooperating agent can check whether another session has claimed it.
-- **Governed review.** Objections and open conditions stay attached to the work across restarts.
-- **Outcome grounding.** Test, build, and task results are recorded against the work they belong to.
-- **Identity and lineage.** Each write is tied to the agent process that made it, and a successor can say whose work it continues.
-- **Reconstruction.** A new session can look up what earlier sessions found, what is still open, and how things turned out.
+- **Shared findings.** Agents save what they found and the evidence for it. When a finding turns out wrong, it links forward to its correction, so later sessions find the right one.
+- **File claims.** The [plugin](#connect-your-agent) for Claude Code, Codex and Antigravity blocks an edit to a file that another cooperating session has claimed.
+- **Reviews that last.** Objections and open conditions stay attached to the work across restarts.
+- **Second opinions.** Before committing to a plan, an agent can [ask a different model](#ask-another-model) what is wrong with it.
+- **Results on record.** Test, build and task results are stored with the work they belong to, under the agent process that reported them.
 
-It speaks MCP, the standard way AI tools connect to outside services, and plain HTTP.
-
-**[See it in a recorded example →](https://cirwel.github.io/unitares/demo.html)** (no install needed)
+A new session can look up what earlier ones found, what is still open, and how things turned out. UNITARES speaks MCP, the standard way AI tools connect to outside services, and plain HTTP.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dashboard-preview-dark.png">
-  <img src="docs/assets/dashboard-preview-light.png" alt="UNITARES dashboard showing active agents, check-ins, reviews, findings, and system health (synthetic example data)">
+  <img src="docs/assets/dashboard-preview-light.png" alt="The UNITARES dashboard listing findings from several agents, each marked open or resolved, with who found it and when (made-up example data)">
 </picture>
+
+## Ask another model
+
+A different model may catch what yours missed. With `consult`, whichever agent you are using can put a plan, a diff or an assumption in front of another model and get its critique back in the same session.
+
+- **Ask one, or two or three at once.** Codex can check Claude's design, or Claude can check Codex's. Each model answers separately and nothing blends the answers, so you see where they disagree.
+- **Private by default.** Questions go to a model you run yourself unless the agent explicitly allows an outside one.
+- **Uses what you already have.** A local model, or your existing Claude, Codex and Antigravity plans (calls count toward their limits).
+
+**[See a real answer, and how to use it →](docs/guides/CONSULT.md)** With the one-command install, it can also ask the Claude, Codex and Antigravity command-line tools already signed in on your machine. With Docker, it asks a local model.
 
 ## Install
 
-**Quick trial, one command, no separate database server.** With [uv](https://docs.astral.sh/uv/getting-started/installation/) installed (it fetches the right Python for you), add the trial server to your agent:
+One command, on macOS or Linux (on Windows, inside WSL). You need [uv](https://docs.astral.sh/uv/getting-started/installation/), which fetches the right Python for you.
 
-- Claude Code: `claude mcp add unitares-trial -- uvx --from git+https://github.com/cirwel/unitares unitares-trial`
-- Codex: `codex mcp add unitares-trial -- uvx --from git+https://github.com/cirwel/unitares unitares-trial`
-- Any other MCP client: use `uvx --from git+https://github.com/cirwel/unitares unitares-trial` as a local (stdio) server command.
-
-The trial runs the current development version and keeps its data in `~/.local/share/unitares/trial.sqlite3` (`--db PATH` changes it). From a clone, `pip install . && unitares-trial` starts the same server. The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows what agents send and get back.
-
-**Full server with Docker** (needs Git, `curl`, and Docker Compose):
+Claude Code:
 
 ```bash
-v=$(curl -fsSL https://raw.githubusercontent.com/cirwel/unitares/master/PUBLISHED_VERSION) && git clone --branch "v$v" --depth 1 https://github.com/cirwel/unitares.git && cd unitares && docker compose up -d --wait
+claude mcp add unitares -- uvx unitares
 ```
 
-Then point your agent at `http://localhost:8767/mcp/` and open the dashboard at `http://localhost:8767/dashboard`. Homebrew, smaller or larger setups, custom ports, and updates are in the [install guide](docs/manual/02-install.md).
+Codex:
 
-To switch to another checkout later, run `docker compose down` without `-v` so your data stays, or use the [managed launcher](docs/manual/02-install.md#managed-checkout-alternative), `scripts/install/launch.sh`.
+```bash
+codex mcp add unitares -- uvx unitares
+```
+
+Any other MCP client, as a local (stdio) server command:
+
+```bash
+uvx unitares
+```
+
+The first agent starts the server and later ones share it, so what one agent saves, the next can find. Everything stays in one folder on your machine. Typed in a terminal, `uvx unitares` prints the address of the dashboard, `uvx unitares status` shows, while it runs, where your data and settings are, and `uvx unitares stop` stops the server and keeps your data. The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows what agents send and get back.
+
+Using the [plugin](#connect-your-agent)? It connects Claude Code and Codex on its own, so skip `claude mcp add` and `codex mcp add`: adding both shows every tool twice. Start the server by typing `uvx unitares` in a terminal instead, and again after the computer restarts.
+
+The [install guide](docs/manual/02-install.md) covers settings, updates, and running it on a server that other machines connect to.
 
 ## Connect your agent
 
 | You use | Start here |
 |---|---|
-| Claude Code, Codex, or ChatGPT | [`unitares-governance-plugin`](https://github.com/cirwel/unitares-governance-plugin) sets up the connection and skills, and adds advisory per-file edit leases for Claude Code and Codex |
+| Claude Code, Codex, Antigravity, or ChatGPT | [`unitares-governance-plugin`](https://github.com/cirwel/unitares-governance-plugin) sets up the connection and skills, and adds advisory per-file edit leases for Claude Code and Codex, and for Antigravity |
 | Hermes Agent or an OpenAI-compatible client | [`unitares-host-adapter`](https://github.com/cirwel/unitares-host-adapter) |
 | Any other MCP client | [MCP setup](docs/integration/MCP_CLIENTS.md) |
 | Your own Python agent | [Python SDK](agents/sdk/README.md) (`pip install unitares-sdk`) |
@@ -77,37 +94,22 @@ Agents can read the [lifecycle skill](skills/governance-lifecycle/SKILL.md) to l
 
 ## Good to know
 
-- **You own it.** UNITARES runs on your machine or server and keeps an operator-owned record. The operator is whoever administers a deployment, one person or a team holding its operator credentials, so "single-operator" means one administrative root, not one user.
+- **You own it.** UNITARES runs on your own machine or server, and you keep the record.
 - **It complements your tools.** It works alongside Git, issue trackers, handoff notes, evals, and guardrails.
 - **Advisory by default.** UNITARES records and recommends. Your agents keep their own models, tools, and loops.
 - **Early project.** It is under active development by an independent researcher. Expect rough edges, and please [open an issue](https://github.com/cirwel/unitares/issues) when something is unclear.
-
-## How it fits together
-
-UNITARES is self-hosted. Its single-operator federation kernel connects independent runtimes to one operator-controlled server over MCP or HTTP, where they share a durable record while keeping their own models, tools, and loops. They interoperate with each other over their own transports or A2A; UNITARES is the record behind them, not the transport between them.
-
-The record holds claims and evidence, review, outcomes, and reconstruction for later sessions, each bound to the process that recorded it.
-
-When an agent checks in at a milestone, an instrument called EISV summarizes its recent behavior and returns feedback and a policy recommendation, advisory by default with opt-in hold enforcement ([computation contract](docs/EISV_COMPUTATION.md#role-runtime-and-evidence)). The project calls this **Digital proprioception**: it gives an agent runtime [proprioception](docs/ontology/eisv-proprioception-contract.md), a reading of its own state. Storage is PostgreSQL and Redis.
 
 ## Learn more
 
 | Goal | Read |
 |---|---|
-| Understand the product | [Product definition](docs/PRODUCT_DEFINITION.md) · [Architecture](docs/UNIFIED_ARCHITECTURE.md) · [Scope and threat model](docs/SCOPE_AND_THREAT_MODEL.md) |
+| Understand the product | [Product definition](docs/PRODUCT_DEFINITION.md) · [How it fits together](docs/PRODUCT_DEFINITION.md#how-it-fits-together) · [Architecture](docs/UNIFIED_ARCHITECTURE.md) · [Scope and threat model](docs/SCOPE_AND_THREAT_MODEL.md) |
 | Run a deployment | [Operator manual](docs/manual/README.md) |
 | See it without installing | [Recorded example](https://cirwel.github.io/unitares/demo.html) |
+| See how check-ins are scored | [EISV](docs/EISV_COMPUTATION.md#role-runtime-and-evidence) · [What it does and does not measure](docs/ontology/eisv-proprioception-contract.md) |
 | Check the evidence | [Evidence and limits](docs/EVIDENCE_AND_LIMITS.md) · [Reviewer Guide](docs/REVIEWER_GUIDE.md) · [Paper](https://doi.org/10.5281/zenodo.19647159) · [Public dataset](https://huggingface.co/datasets/hikewa/unitares-eisv-trajectories) |
-| Contribute | [Contributing](.github/CONTRIBUTING.md) · [Development guide](AGENTS.md) |
+| Contribute | [Contributing](.github/CONTRIBUTING.md) · [Development guide](AGENTS.md) · [Contributions to other projects](docs/PRODUCT_DEFINITION.md#contributions-to-other-projects) |
 | Everything else | [Documentation index](docs/README.md) |
-
-## Upstream contributions
-
-Contributions to other projects:
-
-- A [Tenstorrent bug report](https://github.com/tenstorrent/tt-metal/issues/57988) that led to a tensor-slicing [fix with regression tests](https://github.com/tenstorrent/tt-metal/pull/64384), now merged.
-- A [merged Hermes plugin patch](https://github.com/soyelmismo/hermes-antigravity-subscription/pull/13) for reusing an Antigravity login on macOS.
-- Everything filed from the `cirwel` account and marked `Provenance: UNITARES`: [issues](https://github.com/search?q=is%3Apublic+author%3Acirwel+-user%3Acirwel+%22Provenance%3A+UNITARES%22+in%3Abody&type=issues) · [pull requests](https://github.com/search?q=is%3Apublic+author%3Acirwel+-user%3Acirwel+%22Provenance%3A+UNITARES%22+in%3Abody&type=pullrequests).
 
 ## Citation and license
 

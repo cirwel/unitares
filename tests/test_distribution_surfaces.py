@@ -457,6 +457,20 @@ def test_page_contains_drifts_on_retired_wording() -> None:
     assert "retired wording" in result.message
 
 
+def test_retired_preview_metadata_survives_a_fresh_overview() -> None:
+    html = """
+    <meta content="Returns Verdicts" name="description">
+    <meta property="og:description" content="returns verdicts">
+    <meta name="twitter:description" content="Fresh wording">
+    <p>cirwel/unitares Accountability</p>
+    """
+    net = FakeNet(http={PAGE: 200}, pages={PAGE: html})
+    probe = {**PAGE_PROBE, "absent": ["returns verdicts"]}
+    [result] = ds.probe_page_contains("p", probe, net, PROJECT_ROOT)
+    assert result.status == "DRIFT"
+    assert "(found in description, og:description)" in result.message
+
+
 def test_page_contains_keeps_a_deadline_for_fields_it_cannot_read() -> None:
     probe = {**PAGE_PROBE, "last_verified": "2026-10-01", "max_age_days": 45, "observed": "seen"}
     net = FakeNet(http={PAGE: 200}, pages={PAGE: "cirwel/unitares Accountability"})

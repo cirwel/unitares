@@ -1,1 +1,0 @@
-- Interface contract 3.2.0: record_result and the harness outcome reply say what calibration did with the outcome: calibration_admission is queued, recorded, not_admitted or failed, with calibration_admission_reasons for a refusal.
