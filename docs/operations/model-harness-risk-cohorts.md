@@ -66,8 +66,13 @@ sits beside the identity signature and also survives compact friendly responses
 that omit the signature. Its `agent_uuid` always identifies the caller, even
 when an `agent` or `observe` read describes a different agent.
 
+A routine reply carries a short form: `agent_uuid`, the model's `identifier`,
+`exact` and `verification`, `observed_at` and `scope`. `identity` and
+`check_working_state` (`get_governance_metrics`) carry the full block, whatever
+the `response_mode`. Both forms use the same key and the same paths. The `sync_state` receipt keeps its own smaller `caller_model`.
+
 The projection reads host observation audit events and non-synthetic governance
-state records. It carries the model identifier, source, exactness, verification
+state records. The full block carries the model identifier, source, exactness, verification
 and reporting channel, the separately sourced harness, original `observed_at`,
 and an audit-event or state-record pointer. `scope` is
 `latest_recorded_observation`: this is historical evidence, not a guarantee

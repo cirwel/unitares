@@ -7,6 +7,9 @@ than by importing internals and stubbing the parts under test.
 
 from __future__ import annotations
 
+import importlib.util
+import os
+
 import subprocess
 import sys
 from pathlib import Path
@@ -20,14 +23,34 @@ DRIFT = REPO_ROOT / "scripts/ci/release_series_drift.py"
 CHANGELOG_HEAD = "# Changelog\n\n---\n\n## [Unreleased]\n\n_Nothing yet._\n\n---\n\n"
 
 
-def _run(repo: Path, script: Path, *args: str) -> subprocess.CompletedProcess:
+SKILLS_MANIFEST = REPO_ROOT / "scripts/dev/skills_manifest.py"
+
+
+def _run(repo: Path, script: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     target = repo / "scripts" / "ci" / script.name
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(script.read_text(encoding="utf-8"), encoding="utf-8")
+    # The drift script compares plugin bundles with the one fingerprint definition.
+    manifest_tool = repo / "scripts" / "dev" / SKILLS_MANIFEST.name
+    manifest_tool.parent.mkdir(parents=True, exist_ok=True)
+    manifest_tool.write_text(SKILLS_MANIFEST.read_text(encoding="utf-8"), encoding="utf-8")
     return subprocess.run(
         [sys.executable, str(target), *args],
-        capture_output=True, text=True, cwd=repo,
+        capture_output=True, text=True, cwd=repo, env={**os.environ, **(env or {})},
     )
+
+
+def _published_plugin(tmp_path: Path, repo: "Repo", **tags: str) -> dict[str, str]:
+    """Serve plugin skills fingerprints from files: `same` mirrors the repo, else the given text."""
+    spec = importlib.util.spec_from_file_location("skills_manifest_for_tests", SKILLS_MANIFEST)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    served = tmp_path / "plugin-manifests"
+    served.mkdir(exist_ok=True)
+    for tag, content in tags.items():
+        text = module.build_manifest(repo.path / "skills") if content == "same" else content
+        (served / f"{tag}.sha256").write_text(text, encoding="utf-8")
+    return {"UNITARES_PLUGIN_MANIFEST_URL": f"file://{served}/{{tag}}.sha256"}
 
 
 class Repo:
@@ -784,19 +807,50 @@ def test_a_deleted_version_file_blocks_rather_than_clears(repo: Repo):
     assert result.returncode == 1
 
 
-def test_a_declared_plugin_recut_clears_the_skills_series(repo: Repo):
-    """Without this the gate was unsatisfiable: correct mirroring stayed red."""
+def _skills_release(repo: Repo, recut: str = "v0.4.14") -> None:
     repo.commit("docs(skills): seed", {"skills/x/SKILL.md": "seed\n"})
     repo.commit("docs(skills): correct margin guidance (#10)", {
         "skills/x/SKILL.md": "corrected\n"})
     repo.commit("chore(release): 1.1.0 (#99)", {
         "VERSION": "1.1.0\n",
         "docs/CHANGELOG.md": _entry(
-            "1.1.0", "<!-- plugin-bundle-recut: v0.4.14 -->\n\n- **skills:** corrected (#10)"),
+            "1.1.0", f"<!-- plugin-bundle-recut: {recut} -->\n\n- **skills:** corrected (#10)"),
     })
-    result = _run(repo.path, DRIFT)
-    assert result.returncode == 0
+
+
+def test_a_declared_plugin_recut_clears_the_skills_series(repo: Repo, tmp_path: Path):
+    """Without this the gate was unsatisfiable: correct mirroring stayed red."""
+    _skills_release(repo)
+    result = _run(repo.path, DRIFT, env=_published_plugin(tmp_path, repo, **{"v0.4.14": "same"}))
+    assert result.returncode == 0, result.stdout
     assert "carried by plugin v0.4.14" in result.stdout
+    assert "fingerprint verified" in result.stdout
+
+
+def test_a_declared_plugin_that_ships_another_bundle_blocks_the_release(repo: Repo, tmp_path: Path):
+    """v5.1.1 first named plugin v0.4.75, which lacked a later skills change, and passed."""
+    _skills_release(repo)
+    result = _run(repo.path, DRIFT, env=_published_plugin(
+        tmp_path, repo, **{"v0.4.14": "# aggregate: stale\nabc  x/SKILL.md\n"}))
+    assert result.returncode == 1
+    assert "plugin v0.4.14 ships a different skills bundle than this tree" in result.stdout
+
+
+def test_a_declared_plugin_that_is_not_tagged_yet_blocks_the_release(repo: Repo, tmp_path: Path):
+    _skills_release(repo, recut="v0.4.15")
+    result = _run(repo.path, DRIFT, env=_published_plugin(tmp_path, repo, **{"v0.4.14": "same"}))
+    assert result.returncode == 1
+    assert "could not read plugin v0.4.15's skills fingerprint" in result.stdout
+    assert "tag the plugin release before naming it" in result.stdout
+
+
+def test_a_mismatched_plugin_is_advisory_off_a_release_tree(repo: Repo, tmp_path: Path):
+    _skills_release(repo)
+    repo.tag("v1.1.0")
+    repo.commit("docs(skills): later guidance (#11)", {"skills/x/SKILL.md": "later\n"})
+    result = _run(repo.path, DRIFT, env=_published_plugin(tmp_path, repo, **{"v0.4.14": "# other\n"}))
+    assert result.returncode == 0
+    assert "advisory" in result.stdout
 
 
 def test_an_already_bumped_series_is_not_blocking(repo: Repo):
@@ -927,3 +981,22 @@ def test_missing_tags_fail_rather_than_skip(repo: Repo):
     result = _run(repo.path, CLAIMS)
     assert result.returncode == 1
     assert "cannot verify" in result.stderr
+
+
+def test_the_plugin_is_compared_with_the_release_commits_skills_not_a_later_change(repo: Repo, tmp_path: Path):
+    """A skills change merged after the release commit belongs to the next release."""
+    _skills_release(repo)
+    served = _published_plugin(tmp_path, repo, **{"v0.4.14": "same"})  # mirrors the release commit
+    repo.commit("docs(skills): later guidance (#12)", {"skills/x/SKILL.md": "later\n"})
+    result = _run(repo.path, DRIFT, env=served)
+    assert result.returncode == 0, result.stdout
+    assert "fingerprint verified" in result.stdout
+
+
+def test_a_plugin_mirroring_a_later_change_does_not_clear_the_release(repo: Repo, tmp_path: Path):
+    _skills_release(repo)
+    repo.commit("docs(skills): later guidance (#12)", {"skills/x/SKILL.md": "later\n"})
+    served = _published_plugin(tmp_path, repo, **{"v0.4.14": "same"})  # mirrors HEAD, not the release
+    result = _run(repo.path, DRIFT, env=served)
+    assert result.returncode == 1
+    assert "ships a different skills bundle" in result.stdout

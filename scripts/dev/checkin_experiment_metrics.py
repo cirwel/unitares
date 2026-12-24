@@ -337,10 +337,13 @@ def compute_checkin_experiment_report(
     #      alone when the session ended before onboarding/calling.
     experiment_varies_wording = False
     distinct_wordings_in_stage: set[str] = set()
-    for src_rows in (exposures, checkins):
+    for src_rows, ts_name in ((exposures, "exposure.ts"), (checkins, "event.ts")):
         for r_probe in src_rows:
             probe_payload = _decode_json_dict(r_probe.get("payload"))
             if probe_payload.get("experiment_id") != experiment_id:
+                continue
+            # Direct callers can supply a longer history than the SQL adapter.
+            if normalize_utc_timestamp(r_probe["ts"], name=ts_name) > as_of:
                 continue
             if probe_payload.get("experiment_varies_wording") is True:
                 experiment_varies_wording = True
@@ -379,7 +382,7 @@ def compute_checkin_experiment_report(
             sess.first_exposed_at = ts
         if variant:
             sess.variants_seen.add(variant)
-        if wording_delivered and ts <= as_of:
+        if wording_delivered:
             sess.wording_delivered = True
             if (
                 sess.first_wording_delivered_at is None
@@ -402,6 +405,8 @@ def compute_checkin_experiment_report(
         if payload.get("experiment_id") != experiment_id:
             continue
         ts = normalize_utc_timestamp(row["ts"], name="exposure.ts")
+        if ts > as_of:
+            continue
         agent_id = str(row["agent_id"]).strip() if row.get("agent_id") else None
         session_ref = str(row["session_id"]).strip() if row.get("session_id") else None
         is_transport_sid = bool(
@@ -645,6 +650,8 @@ def compute_checkin_experiment_report(
             if payload.get("experiment_id") != experiment_id:
                 continue
             ev_ts = normalize_utc_timestamp(row["ts"], name="event.ts")
+            if ev_ts > as_of:
+                continue
             aid = str(row["agent_id"]).strip() if row.get("agent_id") else None
             sid = str(row["session_id"]).strip() if row.get("session_id") else None
             uid = _resolve_event_session(aid, sid, ev_ts)
@@ -656,15 +663,14 @@ def compute_checkin_experiment_report(
                 sessions_by_root[uid].variants_seen.add(variant)
             if is_checkin_list:
                 if (
-                    ev_ts <= as_of
-                    and payload.get("wording_delivered") is True
+                    payload.get("wording_delivered") is True
                     and payload.get("wording_variant")
                 ):
                     sessions_by_root[uid].wording_variants_seen.add(
                         str(payload["wording_variant"]).strip()
                     )
                 ep_cls = str(payload.get("epistemic_class") or "agent_report")
-                if ev_ts <= as_of and ep_cls in AGENT_CHECKIN_EPISTEMIC_CLASSES:
+                if ep_cls in AGENT_CHECKIN_EPISTEMIC_CLASSES:
                     prev_min = earliest_agent_checkin_by_uid.get(uid)
                     if prev_min is None or ev_ts < prev_min:
                         earliest_agent_checkin_by_uid[uid] = ev_ts
@@ -673,7 +679,13 @@ def compute_checkin_experiment_report(
     attrition_by_reason: dict[str, int] = Counter()
     outside_window_sessions = 0
     mixed_variant_sessions = 0
-    unexposed_wording_sessions = 0
+    # Only delivery exposure rows establish enrollment. A check-in may
+    # report delivery from memory even when that exposure write failed.
+    wording_exclusions = {
+        "no_delivery_row_no_checkin": 0,
+        "no_delivery_row_with_checkin": 0,
+        "first_delivery_row_after_checkin": 0,
+    }
     eligible_sessions: dict[str, tuple[_CanonicalSession, str]] = {}
 
     def _session_enrollment_ts(sess: _CanonicalSession) -> datetime:
@@ -697,12 +709,16 @@ def compute_checkin_experiment_report(
             continue
         if experiment_varies_wording:
             first_c_ts = earliest_agent_checkin_by_uid.get(uid)
-            if not sess.wording_delivered or (
+            if not sess.wording_delivered:
+                key = "no_delivery_row_no_checkin" if first_c_ts is None else "no_delivery_row_with_checkin"
+                wording_exclusions[key] += 1
+                continue
+            if (
                 first_c_ts is not None
                 and sess.first_wording_delivered_at is not None
                 and first_c_ts < sess.first_wording_delivered_at
             ):
-                unexposed_wording_sessions += 1
+                wording_exclusions["first_delivery_row_after_checkin"] += 1
                 continue
         variant_name = next(iter(sess.variants_seen))
         eligible_sessions[uid] = (sess, variant_name)
@@ -1142,7 +1158,8 @@ def compute_checkin_experiment_report(
             "eligible_exposed_sessions": len(eligible_sessions),
             "outside_enrollment_window_sessions": outside_window_sessions,
             "mixed_variant_sessions_excluded": mixed_variant_sessions,
-            "unexposed_wording_sessions_excluded": unexposed_wording_sessions,
+            "unexposed_wording_sessions_excluded": sum(wording_exclusions.values()),
+            "wording_exclusions": wording_exclusions,
             "non_adopter_sessions_excluded": dict(sorted(attrition_by_reason.items())),
             "pre_window_or_unlinked_events_excluded": pre_window_events_excluded,
             "non_advertised_forecasts_excluded": non_advertised_forecasts_excluded,
@@ -1434,6 +1451,13 @@ def format_human_report(report: Mapping[str, Any]) -> str:
             f"non_adopter={att['non_adopter_sessions_excluded']})"
         ),
     ]
+    reasons = att.get("wording_exclusions")
+    if reasons and any(reasons.values()):
+        lines.append(
+            f"  no wording-delivery exposure row: {reasons['no_delivery_row_no_checkin']} without "
+            f"an agent check-in, {reasons['no_delivery_row_with_checkin']} with one or more. "
+            f"First delivery row after an agent check-in: {reasons['first_delivery_row_after_checkin']}."
+        )
     variants = report.get("variants") or {}
     if not variants:
         lines.append("  variants: no eligible exposed sessions recorded in window")

@@ -38,9 +38,10 @@ this README also redeploys the (unchanged) site.
   glossary (`src/governance_glossary.py`) go stale.
 - `.github/workflows/public-pages.yml` runs the build and deploys to Pages on
   every push to `master` that touches the site sources, glossary, drift audit,
-  build script, parser, viewer template, workflow, or the accountability-journey
-  fixture the demo is filled from (so editing that fixture republishes the site,
-  and a fixture the demo cannot fill fails the build). Also runnable via
+  build script, parser, viewer template, published images, workflow, or the
+  accountability-journey fixture the demo is filled from (so editing that
+  fixture republishes the site, and a fixture the demo cannot fill fails the
+  build). Also runnable via
   **Actions → public-pages → Run workflow**.
 
 Build locally to preview:
@@ -91,22 +92,21 @@ Recommended alias: **`unitares.cirwel.org`**. To switch:
 That's the whole switch — one flag + one DNS record. The site content and source
 of truth are unchanged; only the served hostname moves.
 
-## Copy discipline: one sentence, owned by the README
+## Copy discipline: each sentence has one owner
 
-The landing page's heading and first paragraph copy the root README's tagline
-("Accountability infrastructure for long-running AI agents"), the one-line
-summary under it, and its three definition sentences verbatim. Those are the two short paragraphs beginning
-"UNITARES is self-hosted accountability infrastructure"; the problem paragraph
-above them is README-only and is not copied. The build test
-`tests/test_build_public_site.py` asserts the definition sentence is present in
-both files. cirwel.org pins the same strings against the
-README through its claims register (`cirwel-site/src/data/claims.json`) and
-states the rule in its `EDITORIAL.md`; the social card's tagline constant in
-`scripts/dev/brand/render_social_preview.py` follows the README too. To change
-the sentence, change the README first, then this landing page, then the site.
-Ten different phrasings were live across these surfaces on 2026-09-16
-(`docs/proposals/archive/public-presentation-critique-2026-09-16.md`); this is what keeps it
-at one.
+The landing page copies its shared wording verbatim:
+
+- The heading (the tagline, "Accountability infrastructure for long-running AI
+  agents") and the one-line summary under it come from the root `README.md`.
+- The paragraph beginning "UNITARES is self-hosted" comes from
+  [`docs/PRODUCT_DEFINITION.md`](../PRODUCT_DEFINITION.md#how-it-fits-together).
+
+To change one, change its owner first, then this landing page, then cirwel.org,
+which pins the same strings through its claims register
+(`cirwel-site/src/data/claims.json`) and states the rule in its `EDITORIAL.md`.
+The tagline constant in `scripts/dev/brand/render_social_preview.py` follows the
+README too. `tests/test_build_public_site.py` checks that the landing page
+carries the tagline and that the definition appears in both files.
 
 The page is set in the CIRWEL house register (cream and oxblood, bistre and
 verdigris at night) with system serifs, so it reads as the same publication as
