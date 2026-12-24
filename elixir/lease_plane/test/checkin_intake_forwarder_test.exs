@@ -10,9 +10,27 @@ defmodule UnitaresLeasePlane.CheckinIntake.ForwarderTest do
         "checkin-intake-forwarder-#{System.unique_integer([:positive])}-#{System.os_time(:nanosecond)}"
       )
 
-    on_exit(fn -> File.rm_rf!(dir) end)
     {:ok, journal} = GenServer.start(Journal, dir: dir)
+
+    # Stop the journal before its files are removed. A forwarder stops
+    # with its journal, and takes its delivery attempts with it.
+    on_exit(fn ->
+      stop_and_wait(journal)
+      File.rm_rf!(dir)
+    end)
+
     %{dir: dir, journal: journal}
+  end
+
+  defp stop_and_wait(pid) do
+    ref = Process.monitor(pid)
+    Process.exit(pid, :kill)
+
+    receive do
+      {:DOWN, ^ref, :process, ^pid, _} -> :ok
+    after
+      5_000 -> :ok
+    end
   end
 
   defp item(n, key \\ "agent-a") do
@@ -425,26 +443,20 @@ defmodule UnitaresLeasePlane.CheckinIntake.ForwarderTest do
     assert [%{id: "id-1"}] = Journal.pending(j)
   end
 
-  @tag capture_log: true
   test "the forwarder stops when its journal does", %{journal: j} do
     f = start_forwarder(j, scripted(%{}))
     ref = Process.monitor(f)
     Process.exit(j, :kill)
-    assert_receive {:DOWN, ^ref, :process, ^f, {:journal_down, :killed}}, 5_000
+    assert_receive {:DOWN, ^ref, :process, ^f, {:shutdown, {:journal_down, :killed}}}, 5_000
   end
 
   test "a crash report does not print queued payloads", %{journal: j} do
     f = start_forwarder(j, {fn _ -> Process.sleep(:infinity) end, fn _ -> :not_found end})
     {:ok, _} = Journal.append(j, Map.put(item(1), :payload, %{"secret" => "do-not-print-me"}))
 
-    log =
-      ExUnit.CaptureLog.capture_log(fn ->
-        ref = Process.monitor(f)
-        send(f, {:EXIT, GenServer.whereis(j), :simulated})
-        assert_receive {:DOWN, ^ref, :process, ^f, _}, 5_000
-      end)
-
-    assert log =~ "journal_down"
+    # An abnormal stop prints the state and the last message.
+    log = ExUnit.CaptureLog.capture_log(fn -> :ok = GenServer.stop(f, :simulated_crash) end)
+    assert log =~ "simulated_crash"
     refute log =~ "do-not-print-me"
   end
 
