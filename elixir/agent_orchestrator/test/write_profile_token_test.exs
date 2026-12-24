@@ -1,3 +1,32 @@
+defmodule AgentOrchestrator.WriteProfileTokenTest.FlipAtAdmission do
+  @moduledoc false
+  # Stands in for the profiles server on the HTTP surface. It forwards every
+  # call, and before the first admission it runs `flip` (which rewrites the
+  # profiles file) and has the real server reload: a reload that lands after
+  # a request was prepared and write-checked, and before it is admitted.
+  use GenServer
+
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: opts[:name])
+
+  @impl true
+  def init(opts), do: {:ok, %{real: opts[:real], flip: opts[:flip]}}
+
+  @impl true
+  def handle_call({:admit, _, _, _} = call, _from, %{flip: flip} = state) when flip != nil do
+    flip.()
+    send(state.real, :reload)
+    {:reply, GenServer.call(state.real, call), %{state | flip: nil}}
+  end
+
+  def handle_call(call, _from, state), do: {:reply, GenServer.call(state.real, call), state}
+
+  @impl true
+  def handle_cast(cast, state) do
+    GenServer.cast(state.real, cast)
+    {:noreply, state}
+  end
+end
+
 defmodule AgentOrchestrator.WriteProfileTokenTest do
   @moduledoc """
   The optional write token (`AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN`) and the
@@ -77,7 +106,32 @@ defmodule AgentOrchestrator.WriteProfileTokenTest do
       Enum.each(AgentOrchestrator.list(), &AgentOrchestrator.stop(&1, :test_cleanup))
     end)
 
-    %{name: name}
+    %{name: name, path: path}
+  end
+
+  # From now on, a reload marks or unmarks `profile` just before admission.
+  defp flip_at_admission(name, path, profile, write_capable) do
+    proxy = :"flip_#{System.unique_integer([:positive])}"
+
+    flip = fn ->
+      File.write!(
+        path,
+        document(%{
+          "alpha" => profile(%{"write_capable" => true}),
+          "beta" => profile(%{}),
+          "gamma" => profile(%{"write_capable" => false}),
+          profile => profile(%{"write_capable" => write_capable})
+        })
+      )
+    end
+
+    start_supervised!(
+      {AgentOrchestrator.WriteProfileTokenTest.FlipAtAdmission,
+       name: proxy, real: name, flip: flip},
+      id: proxy
+    )
+
+    Application.put_env(:agent_orchestrator, :profiles_server, proxy)
   end
 
   defp set_write_token(value \\ @write),
@@ -128,6 +182,39 @@ defmodule AgentOrchestrator.WriteProfileTokenTest do
       {:ok, marked} = Profiles.parse(document(%{"a" => profile(%{"write_capable" => true})}))
       {:ok, plain} = Profiles.parse(document(%{"a" => profile(%{})}))
       assert marked["a"].digest == plain["a"].digest
+      # The admission revision does move with it, and is the digest otherwise.
+      refute marked["a"].revision == plain["a"].revision
+      assert plain["a"].revision == plain["a"].digest
+    end
+
+    test "a change of the attribute alone is a changed profile at admission", %{
+      name: name,
+      path: path
+    } do
+      {:ok, unmarked} = Profiles.prepare(name, %{"profile" => "beta"})
+      {:ok, marked} = Profiles.prepare(name, %{"profile" => "alpha"})
+
+      File.write!(
+        path,
+        document(%{"alpha" => profile(%{}), "beta" => profile(%{"write_capable" => true})})
+      )
+
+      send(name, :reload)
+
+      assert {:error, :profile_changed, _} =
+               Profiles.admit(name, "beta", unmarked.revision, "ex-flip-1")
+
+      assert {:error, :profile_changed, _} =
+               Profiles.admit(name, "alpha", marked.revision, "ex-flip-2")
+
+      # The retry digest is the same before and after, in both directions.
+      assert {:ok, %{digest: beta, write_capable: true}} =
+               Profiles.prepare(name, %{"profile" => "beta"})
+
+      assert {:ok, %{digest: alpha, write_capable: false}} =
+               Profiles.prepare(name, %{"profile" => "alpha"})
+
+      assert beta == unmarked.digest and alpha == marked.digest
     end
 
     test "is reported by prepare and by status, by attribute", %{name: name} do
@@ -261,6 +348,78 @@ defmodule AgentOrchestrator.WriteProfileTokenTest do
       Application.delete_env(:agent_orchestrator, :bearer_token)
       assert {503, _} = post(@write, "alpha")
       Application.put_env(:agent_orchestrator, :bearer_token, @shared)
+    end
+  end
+
+  describe "a reload that changes the attribute between the write check and admission" do
+    setup do
+      set_write_token()
+      :ok
+    end
+
+    test "unmarked to marked: the shared bearer's request is refused as changed, nothing starts",
+         %{name: name, path: path} do
+      flip_at_admission(name, path, "beta", true)
+
+      # Prepared and write-checked while beta is unmarked; marked by admission.
+      assert {409, body} = post(@shared, "beta")
+      assert body["error"] == "profile_changed"
+      refute Map.has_key?(body, "execution_id")
+      assert AgentOrchestrator.list() == []
+      assert %{write_capable: ["alpha", "beta"]} = Profiles.status(name)
+
+      # The retry meets the write check on the profile as now loaded.
+      assert {403, %{"error" => "write_profile_requires_write_token"}} = post(@shared, "beta")
+      assert AgentOrchestrator.list() == []
+      assert {201, _} = post(@write, "beta")
+    end
+
+    test "unmarked to marked, keyed: nothing starts and the key is not spent", %{
+      name: name,
+      path: path
+    } do
+      flip_at_admission(name, path, "beta", true)
+
+      assert {409, %{"error" => "profile_changed"}} = post(@shared, "beta", "key-flip")
+      assert AgentOrchestrator.list() == []
+      assert {403, _} = post(@shared, "beta", "key-flip")
+      assert AgentOrchestrator.list() == []
+      assert {201, %{"idempotent" => false}} = post(@write, "beta", "key-flip")
+    end
+
+    test "marked to unmarked: the request is refused as changed, and a retry starts", %{
+      name: name,
+      path: path
+    } do
+      flip_at_admission(name, path, "alpha", false)
+
+      assert {409, %{"error" => "profile_changed"}} = post(@write, "alpha", "key-back")
+      assert AgentOrchestrator.list() == []
+      assert %{write_capable: []} = Profiles.status(name)
+
+      # Unmarked now, so either bearer starts it; the same key is a new start.
+      assert {201, %{"execution_id" => id, "idempotent" => false}} =
+               post(@shared, "alpha", "key-back")
+
+      assert {200, %{"execution_id" => ^id}} = post(@write, "alpha", "key-back")
+    end
+
+    test "a keyed start made before the profile was marked still replays to the write token", %{
+      name: name,
+      path: path
+    } do
+      assert {201, %{"execution_id" => id}} = post(@shared, "beta", "key-kept")
+
+      File.write!(
+        path,
+        document(%{"alpha" => profile(%{}), "beta" => profile(%{"write_capable" => true})})
+      )
+
+      send(name, :reload)
+      assert {403, _} = post(@shared, "beta", "key-kept")
+
+      assert {200, %{"execution_id" => ^id, "idempotent" => true}} =
+               post(@write, "beta", "key-kept")
     end
   end
 

@@ -76,7 +76,12 @@ defmodule AgentOrchestrator.Profiles.Schema do
         max_per_hour: max_per_hour
       }
 
-      {:ok, Map.put(profile, :digest, profile_digest(profile))}
+      digest = profile_digest(profile)
+
+      {:ok,
+       profile
+       |> Map.put(:digest, digest)
+       |> Map.put(:revision, profile_revision(digest, write_capable))}
     end
   end
 
@@ -159,7 +164,8 @@ defmodule AgentOrchestrator.Profiles.Schema do
   # rotating a secret's value leaves the digest (and a keyed retry) unchanged.
   # `write_capable` decides who may start the profile, not what runs, and is
   # checked on every request before a keyed retry replays, so it stays out:
-  # marking a profile leaves the keys of its earlier starts valid.
+  # marking a profile leaves the keys of its earlier starts valid. It is part
+  # of the admission revision instead (profile_revision/2).
   defp profile_digest(profile) do
     profile
     |> Map.delete(:write_capable)
@@ -169,6 +175,14 @@ defmodule AgentOrchestrator.Profiles.Schema do
     |> :erlang.term_to_binary([:deterministic])
     |> sha256()
   end
+
+  # What admission holds a prepared request to: the digest and the attribute.
+  # The write check runs on the prepared profile, so a reload that changes
+  # the attribute in either direction before admission must refuse the
+  # request as changed, never start it on the earlier answer. Equal to the
+  # digest for a profile that is not write-capable.
+  defp profile_revision(digest, false), do: digest
+  defp profile_revision(digest, true), do: sha256(digest <> ":write_capable")
 
   # ---------- request preparation ----------
 
@@ -214,7 +228,7 @@ defmodule AgentOrchestrator.Profiles.Schema do
          profile: name,
          spec: spec,
          digest: digest,
-         revision: profile.digest,
+         revision: profile.revision,
          write_capable: profile.write_capable
        }}
     end

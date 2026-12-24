@@ -221,9 +221,9 @@ defmodule AgentOrchestrator.HTTPRouter do
   end
 
   # The profile's own attribute decides, never its name. `prepared` is one
-  # reading of the loaded profiles: the attribute comes from the same profile
-  # the spec and the keyed digest were built from, on every request, a keyed
-  # retry included.
+  # reading of the loaded profiles, and its revision covers the attribute:
+  # admission refuses the request as changed (`profile_changed`) if a reload
+  # has altered the attribute since, so nothing starts on a stale answer.
   defp write_allowed(conn, prepared) do
     if prepared.write_capable and not HTTPAuth.write_authorized?(conn),
       do: {:error, :write_token_required},

@@ -119,7 +119,7 @@ defmodule AgentOrchestrator.Profiles do
   @doc """
   Validate a request body against the loaded profiles and build its runner
   spec, without its secrets. Returns `{:ok, %{profile: name, spec: spec,
-  digest: digest, revision: profile_digest, write_capable: boolean}}` or `{:error, code, detail}`,
+  digest: digest, revision: profile_revision, write_capable: boolean}}` or `{:error, code, detail}`,
   where `code` is `:schema_invalid`, `:unknown_profile` or
   `:profiles_unavailable`. Admission must be given the same `revision`.
   """
@@ -240,7 +240,7 @@ defmodule AgentOrchestrator.Profiles do
 
   defp admit_current(name, revision, execution_id, state) do
     case state.profiles && Map.get(state.profiles, name) do
-      %{digest: ^revision} = profile ->
+      %{revision: ^revision} = profile ->
         admit_profile(profile, name, execution_id, state)
 
       _changed_or_gone ->
