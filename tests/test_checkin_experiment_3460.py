@@ -994,6 +994,39 @@ def test_compute_checkin_experiment_report_covers_zero_calls_repeats_forecasts_a
     assert "[control]" in text and "[candidate]" in text
 
 
+@pytest.mark.parametrize(
+    "source, change",
+    [
+        ("exposures", {"experiment_varies_wording": True}),
+        ("checkins", {"experiment_varies_wording": True}),
+        ("exposures", {"variant": "other"}),
+        ("checkins", {"variant": "other"}),
+        ("forecasts", {"variant": "other"}),
+    ],
+)
+def test_report_ignores_post_cutoff_events_before_linking_and_variant_checks(source, change):
+    start = datetime(2026, 12, 5, 10, tzinfo=UTC)
+    cutoff = start + timedelta(hours=1)
+    row = {
+        "ts": start,
+        "agent_id": str(uuid.uuid4()),
+        "session_id": "csid:cutoff",
+        "payload": {"experiment_id": "cutoff", "variant": "control", "exposure_surface": "onboard"},
+    }
+    inputs = dict(
+        experiment_id="cutoff", window_start=start, window_end=cutoff, as_of=cutoff,
+        exposures=[row], checkins=[{**row, "ts": cutoff}], forecasts=[],
+    )
+    expected = compute_checkin_experiment_report(**inputs)
+    assert expected["variants"]["control"]["agent_checkins_total"] == 1
+    inputs[source].append({
+        **row,
+        "ts": cutoff + timedelta(microseconds=1),
+        "payload": {**row["payload"], **change},
+    })
+    assert compute_checkin_experiment_report(**inputs) == expected
+
+
 def test_resumed_agent_with_distinct_session_ids_counts_as_separate_sessions():
     exp = "checkin-resume-split"
     t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
