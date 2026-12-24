@@ -739,6 +739,16 @@ def _base_data(request: ConsultRequest) -> dict[str, Any]:
     }
 
 
+# What a caller may rely on. The server knows what it sent a host, not what the
+# host did with it, so this says what was supplied and never that a host "ran
+# nothing": one lane's shell is not disabled.
+_COVERAGE_GUIDANCE = (
+    "Each host that answered was supplied only the brief. Before relying on what "
+    "it says about code or live state the brief did not show, check that against "
+    "the repository or the running system."
+)
+
+
 def _failed(
     request: ConsultRequest,
     *,
@@ -1066,6 +1076,7 @@ def _success(
         ), provenance=recorded)
 
     data = _base_data(request)
+    data["guidance"]["coverage"] = _COVERAGE_GUIDANCE
     privacy_class = provenance.get("privacy_class", "unknown")
     external_processing = privacy_class != "local"
     data.update({
@@ -1963,7 +1974,7 @@ async def _handle_council(
                 "Use request_review when you need governed, on-record judgment."
             ),
             "council": (
-                "Each member answered on its own. Nothing combined or ranked the "
+                "Each member answers on its own. Nothing combines or ranks the "
                 "answers; agreement between models is not a verdict."
             ),
         },
@@ -2033,6 +2044,8 @@ async def _handle_council(
         ],
         "message": f"{answered} of {len(members)} council members answered.",
     })
+    if answered:
+        data["guidance"]["coverage"] = _COVERAGE_GUIDANCE
     if not answered:
         # Caller-correctable only when every member was refused as invalid
         # (a host the operator's job excludes or switched off).

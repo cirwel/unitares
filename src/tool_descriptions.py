@@ -183,12 +183,12 @@ _INFERENCE_DESCRIPTION_OVERRIDES = {
         "governance update."
     ),
     "consult": (
-        "Ask a model or council to critique a design or assumption (no review "
-        "record; thorough/council is opt-in; on-record: request_review).\n\n"
+        "Ask 1-3 models about pasted text; they get only the brief, not your "
+        "files or live system (no review record; on-record: request_review).\n\n"
         "Send a brief, get back advisory model evidence, never a governed "
-        "verdict. The host sees only the brief: it cannot open your files, "
-        "repository or local paths, or run your commands, so paste the diff, "
-        "text and any source excerpts into it. effort='thorough' asks a strong model (Claude, Codex or "
+        "verdict. The host is sent only the brief, not your files, repository, "
+        "local paths or running system, so paste the diff, text and any source "
+        "excerpts into it. effort='thorough' asks a strong model (Claude, Codex or "
         "Antigravity) from a family other than the caller's, when detectable, "
         "unless host_id explicitly pins an existing host. Automatic selection "
         "follows consult.thorough.prefer in UNITARES_INFERENCE_HOSTS_FILE; "
