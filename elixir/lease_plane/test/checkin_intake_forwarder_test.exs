@@ -1,0 +1,450 @@
+defmodule UnitaresLeasePlane.CheckinIntake.ForwarderTest do
+  use ExUnit.Case, async: true
+
+  alias UnitaresLeasePlane.CheckinIntake.{Forwarder, Journal}
+
+  setup do
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "checkin-intake-forwarder-#{System.unique_integer([:positive])}-#{System.os_time(:nanosecond)}"
+      )
+
+    on_exit(fn -> File.rm_rf!(dir) end)
+    {:ok, journal} = GenServer.start(Journal, dir: dir)
+    %{dir: dir, journal: journal}
+  end
+
+  defp item(n, key \\ "agent-a") do
+    %{
+      id: "id-#{n}",
+      key: "key-#{n}",
+      queue_key: key,
+      digest: "digest-#{n}",
+      payload: %{"n" => n}
+    }
+  end
+
+  defp accepted(id, assessment \\ "completed") do
+    {:ok, 200,
+     %{
+       "success" => true,
+       "result" => %{
+         "success" => true,
+         "checkpoint" => %{
+           "status" => "accepted",
+           "checkpoint_id" => "cp-" <> id,
+           "idempotent_replay" => false,
+           "assessment" => %{"status" => assessment}
+         }
+       }
+     }}
+  end
+
+  defp coded(code) do
+    {:ok, 200, %{"success" => true, "result" => %{"success" => false, "error_code" => code}}}
+  end
+
+  # A scripted Python server. `script` maps an item id to the list of
+  # answers its successive delivery attempts get; the last one repeats.
+  # Every call is reported to the test process.
+  defp scripted(script, lookups \\ %{}) do
+    test = self()
+    {:ok, agent} = Agent.start_link(fn -> %{} end)
+
+    deliver = fn item ->
+      n =
+        Agent.get_and_update(agent, fn seen ->
+          {Map.get(seen, item.id, 0), Map.update(seen, item.id, 1, &(&1 + 1))}
+        end)
+
+      send(test, {:deliver, item.id, n})
+      answers = Map.get(script, item.id, [accepted(item.id)])
+
+      case Enum.at(answers, n, List.last(answers)) do
+        fun when is_function(fun, 0) -> fun.()
+        answer -> answer
+      end
+    end
+
+    lookup = fn item ->
+      send(test, {:lookup, item.id})
+      Map.get(lookups, item.id, :not_found)
+    end
+
+    {deliver, lookup}
+  end
+
+  defp start_forwarder(journal, {deliver, lookup}, opts \\ []) do
+    {:ok, pid} =
+      GenServer.start(
+        Forwarder,
+        [
+          journal: journal,
+          deliver: deliver,
+          lookup: lookup,
+          observer: self(),
+          base_backoff_ms: 1,
+          max_backoff_ms: 5
+        ] ++ opts
+      )
+
+    pid
+  end
+
+  defp settled(id) do
+    assert_receive {:checkin_intake_settled, ^id, outcome}, 5_000
+    outcome
+  end
+
+  test "delivers an item stored after it started, and settles it in the journal", %{journal: j} do
+    f = start_forwarder(j, scripted(%{}))
+    {:ok, _} = Journal.append(j, item(1))
+    assert settled("id-1") == {:delivered, "cp-id-1"}
+    assert Journal.pending(j) == []
+    assert %{settled: %{delivered: 1}, queued: 0, in_flight: 0} = Forwarder.stats(f)
+  end
+
+  test "picks up what the journal already held when it starts", %{journal: j} do
+    for n <- 1..3, do: {:ok, _} = Journal.append(j, item(n))
+    start_forwarder(j, scripted(%{}))
+    for n <- 1..3, do: assert(settled("id-#{n}") == {:delivered, "cp-id-#{n}"})
+    assert Journal.pending(j) == []
+  end
+
+  test "one key's items are delivered one at a time, in arrival order", %{journal: j} do
+    test = self()
+
+    # Each delivery waits to be released, so an out-of-order or
+    # overlapping start would be seen.
+    slow = fn item ->
+      send(test, {:started, item.id, self()})
+
+      receive do
+        :go -> accepted(item.id)
+      end
+    end
+
+    start_forwarder(j, {slow, fn _ -> :not_found end}, max_concurrency: 8)
+    for n <- 1..4, do: {:ok, _} = Journal.append(j, item(n))
+
+    for n <- 1..4 do
+      id = "id-#{n}"
+      assert_receive {:started, ^id, pid}, 5_000
+      refute_receive {:started, _, _}, 50
+      send(pid, :go)
+      assert settled(id) == {:delivered, "cp-" <> id}
+    end
+  end
+
+  test "keys do not wait for each other", %{journal: j} do
+    test = self()
+
+    deliver = fn item ->
+      send(test, {:started, item.id, self()})
+
+      receive do
+        :go -> accepted(item.id)
+      end
+    end
+
+    start_forwarder(j, {deliver, fn _ -> :not_found end}, max_concurrency: 8)
+    {:ok, _} = Journal.append(j, item(1, "agent-a"))
+    {:ok, _} = Journal.append(j, item(2, "agent-b"))
+    assert_receive {:started, "id-1", a}, 5_000
+    assert_receive {:started, "id-2", b}, 5_000
+
+    # The later key finishes first.
+    send(b, :go)
+    assert settled("id-2") == {:delivered, "cp-id-2"}
+    send(a, :go)
+    assert settled("id-1") == {:delivered, "cp-id-1"}
+  end
+
+  test "no more than the cap run at once", %{journal: j} do
+    test = self()
+
+    deliver = fn item ->
+      send(test, {:started, item.id, self()})
+
+      receive do
+        :go -> accepted(item.id)
+      end
+    end
+
+    start_forwarder(j, {deliver, fn _ -> :not_found end}, max_concurrency: 2)
+    for n <- 1..5, do: {:ok, _} = Journal.append(j, item(n, "agent-#{n}"))
+
+    assert_receive {:started, _, p1}, 5_000
+    assert_receive {:started, _, p2}, 5_000
+    refute_receive {:started, _, _}, 100
+
+    send(p1, :go)
+    assert_receive {:started, _, p3}, 5_000
+    refute_receive {:started, _, _}, 100
+    for p <- [p2, p3], do: send(p, :go)
+    assert_receive {:started, _, p4}, 5_000
+    assert_receive {:started, _, p5}, 5_000
+    for p <- [p4, p5], do: send(p, :go)
+    for n <- 1..5, do: assert({:delivered, _} = settled("id-#{n}"))
+  end
+
+  test "a dependency failure is retried with the same item until it is accepted", %{journal: j} do
+    script = %{
+      "id-1" => [
+        coded("LOCK_TIMEOUT"),
+        {:error, :econnrefused},
+        coded("TIMEOUT"),
+        accepted("id-1")
+      ]
+    }
+
+    start_forwarder(j, scripted(script))
+    {:ok, _} = Journal.append(j, item(1))
+    assert settled("id-1") == {:delivered, "cp-id-1"}
+    for n <- 0..3, do: assert_received({:deliver, "id-1", ^n})
+    refute_received {:lookup, _}
+  end
+
+  test "a later item waits behind one that is being retried", %{journal: j} do
+    script = %{
+      "id-1" => [coded("REGISTRY_UNAVAILABLE"), coded("REGISTRY_UNAVAILABLE"), accepted("id-1")]
+    }
+
+    start_forwarder(j, scripted(script))
+    {:ok, _} = Journal.append(j, item(1))
+    {:ok, _} = Journal.append(j, item(2))
+    assert settled("id-1") == {:delivered, "cp-id-1"}
+    assert settled("id-2") == {:delivered, "cp-id-2"}
+
+    # id-2 was not attempted until id-1 had been delivered three times.
+    order =
+      for _ <- 1..4 do
+        assert_received {:deliver, id, n}
+        {id, n}
+      end
+
+    assert order == [{"id-1", 0}, {"id-1", 1}, {"id-1", 2}, {"id-2", 0}]
+  end
+
+  test "an accepted check-in whose assessment did not finish is settled as unassessed", %{
+    journal: j
+  } do
+    script = %{"id-1" => [accepted("id-1", "failed")]}
+    start_forwarder(j, scripted(script))
+    {:ok, _} = Journal.append(j, item(1))
+    assert settled("id-1") == {:accepted_unassessed, "cp-id-1"}
+  end
+
+  test "a final answer is recorded as a refusal only after the receipt lookup finds nothing",
+       %{journal: j} do
+    script = %{"id-1" => [coded("CHECKPOINT_KEY_CONFLICT")]}
+    start_forwarder(j, scripted(script))
+    {:ok, _} = Journal.append(j, item(1))
+    assert settled("id-1") == {:refused, "CHECKPOINT_KEY_CONFLICT"}
+    assert_received {:lookup, "id-1"}
+  end
+
+  test "a refusal on replay is recorded as delivered when the receipt exists", %{journal: j} do
+    # Accepted on an earlier attempt whose reply was lost; the agent was
+    # then paused, so the replay is refused.
+    script = %{"id-1" => [coded("AGENT_PAUSED")]}
+    lookups = %{"id-1" => {:found, "cp-original", :unknown}}
+    start_forwarder(j, scripted(script, lookups))
+    {:ok, _} = Journal.append(j, item(1))
+    assert settled("id-1") == {:accepted_unassessed, "cp-original"}
+  end
+
+  test "an answer nobody recognises is parked, and the next item proceeds", %{journal: j} do
+    script = %{"id-1" => [{:ok, 200, %{"result" => %{"something" => "new"}, "success" => true}}]}
+    start_forwarder(j, scripted(script))
+    {:ok, _} = Journal.append(j, item(1))
+    {:ok, _} = Journal.append(j, item(2))
+    assert settled("id-1") == {:parked, "unrecognised_result"}
+    assert settled("id-2") == {:delivered, "cp-id-2"}
+  end
+
+  test "when the lookup cannot be made the item is retried, not refused", %{journal: j} do
+    {:ok, calls} = Agent.start_link(fn -> 0 end)
+    test = self()
+
+    deliver = fn item ->
+      n = Agent.get_and_update(calls, &{&1, &1 + 1})
+      send(test, {:deliver, item.id, n})
+      if n < 2, do: coded("AGENT_PAUSED"), else: accepted(item.id)
+    end
+
+    lookup = fn _item -> {:error, :unavailable} end
+    start_forwarder(j, {deliver, lookup})
+    {:ok, _} = Journal.append(j, item(1))
+    assert settled("id-1") == {:delivered, "cp-id-1"}
+    assert_received {:deliver, "id-1", 2}
+  end
+
+  test "an item that keeps failing is parked after the attempt limit and its queue moves on",
+       %{journal: j} do
+    script = %{"id-1" => [coded("DATABASE_ERROR")]}
+    start_forwarder(j, scripted(script), max_attempts: 4)
+    {:ok, _} = Journal.append(j, item(1))
+    {:ok, _} = Journal.append(j, item(2))
+    assert settled("id-1") == {:parked, "retries_exhausted:DATABASE_ERROR"}
+    assert settled("id-2") == {:delivered, "cp-id-2"}
+    for n <- 0..3, do: assert_received({:deliver, "id-1", ^n})
+    refute_received {:deliver, "id-1", 4}
+  end
+
+  test "a delivery call that never answers is given up and retried", %{journal: j} do
+    {:ok, calls} = Agent.start_link(fn -> 0 end)
+    test = self()
+
+    deliver = fn item ->
+      n = Agent.get_and_update(calls, &{&1, &1 + 1})
+      send(test, {:attempt, n, self()})
+      if n == 0, do: Process.sleep(:infinity), else: accepted(item.id)
+    end
+
+    start_forwarder(j, {deliver, fn _ -> :not_found end}, attempt_timeout_ms: 50)
+    {:ok, _} = Journal.append(j, item(1))
+    assert_receive {:attempt, 0, hung}, 5_000
+    ref = Process.monitor(hung)
+    assert settled("id-1") == {:delivered, "cp-id-1"}
+    # The hung call was killed, not left running.
+    assert_receive {:DOWN, ^ref, :process, ^hung, :killed}, 5_000
+  end
+
+  test "attempts die with the forwarder", %{journal: j} do
+    test = self()
+
+    hang = fn _item ->
+      send(test, {:attempt, self()})
+      Process.sleep(:infinity)
+    end
+
+    f = start_forwarder(j, {hang, fn _ -> :not_found end})
+    {:ok, _} = Journal.append(j, item(1))
+    assert_receive {:attempt, pid}, 5_000
+    ref = Process.monitor(pid)
+    Process.exit(f, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^pid, _}, 5_000
+    # The journal outlives the forwarder and still holds the item.
+    assert [%{id: "id-1"}] = Journal.pending(j)
+  end
+
+  @tag capture_log: true
+  test "the forwarder stops when its journal does", %{journal: j} do
+    f = start_forwarder(j, scripted(%{}))
+    ref = Process.monitor(f)
+    Process.exit(j, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^f, {:journal_down, :killed}}, 5_000
+  end
+
+  test "a crash report does not print queued payloads", %{journal: j} do
+    f = start_forwarder(j, {fn _ -> Process.sleep(:infinity) end, fn _ -> :not_found end})
+    {:ok, _} = Journal.append(j, Map.put(item(1), :payload, %{"secret" => "do-not-print-me"}))
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        ref = Process.monitor(f)
+        send(f, {:EXIT, GenServer.whereis(j), :simulated})
+        assert_receive {:DOWN, ^ref, :process, ^f, _}, 5_000
+      end)
+
+    assert log =~ "journal_down"
+    refute log =~ "do-not-print-me"
+  end
+
+  @tag capture_log: true
+  test "a delivery call that crashes or exits is a failed attempt, not a stuck queue", %{
+    journal: j
+  } do
+    script = %{
+      "id-1" => [fn -> raise "boom" end, fn -> exit(:gone) end, accepted("id-1")]
+    }
+
+    start_forwarder(j, scripted(script))
+    {:ok, _} = Journal.append(j, item(1))
+    assert settled("id-1") == {:delivered, "cp-id-1"}
+  end
+
+  test "an item is not delivered twice when the journal reports it twice", %{journal: j} do
+    {:ok, _} = Journal.append(j, item(1))
+
+    f =
+      start_forwarder(j, scripted(%{"id-1" => [fn -> Process.sleep(50) && accepted("id-1") end]}))
+
+    [held] = Journal.pending(j)
+    send(f, {:checkin_intake_accepted, held})
+    send(f, {:checkin_intake_accepted, held})
+    assert settled("id-1") == {:delivered, "cp-id-1"}
+    assert_received {:deliver, "id-1", 0}
+    refute_received {:deliver, "id-1", 1}
+  end
+
+  test "nothing is lost when the forwarder is killed mid-delivery and started again", %{
+    journal: j
+  } do
+    test = self()
+
+    hang = fn item ->
+      send(test, {:started, item.id})
+      Process.sleep(:infinity)
+    end
+
+    {:ok, f} =
+      GenServer.start(Forwarder,
+        journal: j,
+        deliver: hang,
+        lookup: fn _ -> :not_found end,
+        observer: self()
+      )
+
+    for n <- 1..3, do: {:ok, _} = Journal.append(j, item(n))
+    assert_receive {:started, "id-1"}, 5_000
+
+    ref = Process.monitor(f)
+    Process.exit(f, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^f, :killed}, 5_000
+    assert length(Journal.pending(j)) == 3
+
+    start_forwarder(j, scripted(%{}))
+    for n <- 1..3, do: assert(settled("id-#{n}") == {:delivered, "cp-id-#{n}"})
+    assert Journal.pending(j) == []
+  end
+
+  test "many keys with failures: every item ends settled exactly once, in order per key",
+       %{journal: j} do
+    keys = for k <- 1..6, do: "agent-#{k}"
+    items = for n <- 1..60, do: item(n, Enum.at(keys, rem(n, 6)))
+
+    # Every third item fails twice before it is accepted.
+    script =
+      for %{id: id} <- items,
+          rem(String.to_integer(String.trim_leading(id, "id-")), 3) == 0,
+          into: %{} do
+        {id, [coded("LOCK_TIMEOUT"), {:error, :timeout}, accepted(id)]}
+      end
+
+    start_forwarder(j, scripted(script), max_concurrency: 3)
+    for i <- items, do: {:ok, _} = Journal.append(j, i)
+
+    order =
+      for _ <- items do
+        assert_receive {:checkin_intake_settled, id, {:delivered, _}}, 10_000
+        id
+      end
+
+    assert Enum.sort(order) == Enum.sort(Enum.map(items, & &1.id))
+    refute_receive {:checkin_intake_settled, _, _}, 100
+
+    by_key = Map.new(items, &{&1.id, &1.queue_key})
+
+    for key <- keys do
+      mine =
+        for id <- order, by_key[id] == key, do: String.to_integer(String.trim_leading(id, "id-"))
+
+      assert mine == Enum.sort(mine)
+    end
+
+    assert Journal.pending(j) == []
+  end
+end

@@ -688,6 +688,65 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     stop(j)
   end
 
+  test "a subscriber gets what is held and then each new item once, in order", %{dir: dir} do
+    j = start(dir)
+    for n <- 1..3, do: {:ok, _} = Journal.append(j, item(n))
+    :ok = Journal.settle(j, "id-2", {:delivered, "c"})
+
+    assert Enum.map(Journal.subscribe(j, self()), & &1.id) == ["id-1", "id-3"]
+    refute_receive {:checkin_intake_accepted, _}, 50
+
+    tasks = for n <- 4..23, do: Task.async(fn -> Journal.append(j, item(n)) end)
+    Task.await_many(tasks, 15_000)
+
+    announced =
+      for _ <- 4..23 do
+        assert_receive {:checkin_intake_accepted, item}, 5_000
+        item.ordinal
+      end
+
+    assert announced == Enum.to_list(4..23)
+
+    # A duplicate is not announced again.
+    assert {:ok, :duplicate, 4} = Journal.append(j, item(4))
+    refute_receive {:checkin_intake_accepted, _}, 50
+    stop(j)
+  end
+
+  test "a subscriber that exits is dropped, and a new one takes over", %{dir: dir} do
+    j = start(dir)
+    test = self()
+
+    first =
+      spawn(fn ->
+        send(test, {:first_got, Journal.subscribe(j, self())})
+        Process.sleep(:infinity)
+      end)
+
+    assert_receive {:first_got, []}, 5_000
+    Process.exit(first, :kill)
+    {:ok, 1} = Journal.append(j, item(1))
+    assert Enum.map(Journal.subscribe(j, self()), & &1.id) == ["id-1"]
+    {:ok, 2} = Journal.append(j, item(2))
+    assert_receive {:checkin_intake_accepted, %{id: "id-2"}}, 5_000
+    stop(j)
+  end
+
+  @tag capture_log: true
+  test "a crash report does not print held payloads", %{dir: dir} do
+    j = start(dir)
+    {:ok, _} = Journal.append(j, Map.put(item(1), :payload, %{"secret" => "do-not-print-me"}))
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        # An abnormal stop prints the state and the last message.
+        :ok = GenServer.stop(j, :simulated_crash)
+      end)
+
+    assert log =~ "simulated_crash"
+    refute log =~ "do-not-print-me"
+  end
+
   test "the directory is 0700 and the journal 0600, also after compaction", %{dir: dir} do
     j = start(dir)
     {:ok, _} = Journal.append(j, item(1))

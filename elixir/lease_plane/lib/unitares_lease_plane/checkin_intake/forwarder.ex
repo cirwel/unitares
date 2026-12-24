@@ -1,0 +1,375 @@
+defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
+  @moduledoc """
+  Delivers journalled check-ins to the Python server and records what
+  became of each (`docs/proposals/active/checkin-intake-on-beam-v0.md`
+  §4.4).
+
+  One process schedules every delivery:
+
+    * **Order.** Each queue key has its own queue in arrival order, and at
+      most one of its items is being delivered at a time. A later item
+      for a key never starts before the earlier one is settled. Keys do
+      not wait for each other.
+    * **A cap.** At most `:max_concurrency` deliveries run at once, across
+      all keys, so that a server that has just come back is not handed
+      every queue together.
+    * **Retries.** An attempt the classifier calls `:retry` is tried again
+      with the same key after a capped, jittered backoff. After
+      `:max_attempts` the item is parked and its queue moves on.
+    * **Ask before recording a refusal.** A final or unrecognised answer
+      is followed by a receipt lookup. If the check-in turns out to have
+      been accepted, it is recorded as delivered. If the lookup cannot be
+      made, the item is retried, not refused.
+    * **Assessment is tracked apart from acceptance.** An accepted
+      check-in whose assessment is not known to have finished is settled
+      as `:accepted_unassessed`.
+
+  The two calls to the Python server are injected as functions, so this
+  module holds no transport, URL or credential:
+
+    * `:deliver` takes an item and returns `{:ok, status, body}` or
+      `{:error, reason}`, as `Classifier.classify/1` expects.
+    * `:lookup` takes an item and returns `{:found, checkpoint_id,
+      :completed | :unknown}`, `:not_found`, `:conflict` or
+      `{:error, reason}`.
+
+  Nothing in the supervision tree starts this module yet.
+  """
+
+  use GenServer
+
+  require Logger
+
+  alias UnitaresLeasePlane.CheckinIntake.{Classifier, Journal}
+
+  @default_max_concurrency 4
+  @default_base_backoff_ms 500
+  @default_max_backoff_ms 60_000
+  @default_max_attempts 20
+  # Above the Python handler's own 60 s limit, so that its answer about a
+  # slow check-in is heard before the attempt is given up.
+  @default_attempt_timeout_ms 90_000
+  @max_detail_bytes 256
+
+  # ── Public API ────────────────────────────────────────────────────────
+
+  @doc """
+  Starts a forwarder.
+
+  Required: `:journal`, `:deliver`, `:lookup`. Optional: `:name`,
+  `:max_concurrency`, `:base_backoff_ms`, `:max_backoff_ms`,
+  `:max_attempts`, `:attempt_timeout_ms`, and `:observer`, a pid that is sent
+  `{:checkin_intake_settled, id, outcome}` after each settlement is
+  stored.
+  """
+  def start_link(opts) do
+    {name, opts} = Keyword.pop(opts, :name)
+    GenServer.start_link(__MODULE__, opts, if(name, do: [name: name], else: []))
+  end
+
+  @doc """
+  Counts for a health report: `:queued` (not yet started), `:in_flight`,
+  `:backing_off` (keys waiting to retry), `:keys`, and `:settled`, a map
+  of outcome tag to count since this process started.
+  """
+  @spec stats(GenServer.server()) :: map()
+  def stats(forwarder), do: GenServer.call(forwarder, :stats)
+
+  # ── GenServer ─────────────────────────────────────────────────────────
+
+  @impl true
+  def init(opts) do
+    journal = Keyword.fetch!(opts, :journal)
+
+    state = %{
+      journal: journal,
+      deliver: Keyword.fetch!(opts, :deliver),
+      lookup: Keyword.fetch!(opts, :lookup),
+      observer: Keyword.get(opts, :observer),
+      max_concurrency: Keyword.get(opts, :max_concurrency, @default_max_concurrency),
+      base_backoff_ms: Keyword.get(opts, :base_backoff_ms, @default_base_backoff_ms),
+      max_backoff_ms: Keyword.get(opts, :max_backoff_ms, @default_max_backoff_ms),
+      max_attempts: Keyword.get(opts, :max_attempts, @default_max_attempts),
+      attempt_timeout_ms: Keyword.get(opts, :attempt_timeout_ms, @default_attempt_timeout_ms),
+      journal_pid: nil,
+      # queue key => :queue of items, arrival order; the head is the item
+      # being worked on when the key is busy.
+      queues: %{},
+      # ids queued or in flight, so that an item is never held twice
+      known: MapSet.new(),
+      # keys with a head item that may start now, oldest request first
+      ready: :queue.new(),
+      # keys whose head item is being delivered or looked up
+      busy: MapSet.new(),
+      # keys waiting for a backoff timer
+      waiting: MapSet.new(),
+      # queue key => attempts made on its head item
+      attempts: %{},
+      # attempt pid => %{timer:, key:, phase:, verdict:}
+      in_flight: %{},
+      settled: %{}
+    }
+
+    # Attempts are linked, so that they die with this process and cannot
+    # go on holding a connection after it. Their exits are trapped; the
+    # journal's is not survived: this process holds nothing the journal
+    # does not, and rebuilds from it when both are started again.
+    Process.flag(:trap_exit, true)
+    journal_pid = GenServer.whereis(journal)
+    Process.link(journal_pid)
+    state = %{state | journal_pid: journal_pid}
+    state = journal |> Journal.subscribe(self()) |> Enum.reduce(state, &enqueue(&2, &1))
+    {:ok, schedule(state)}
+  end
+
+  @impl true
+  def handle_call(:stats, _from, state) do
+    queued =
+      Enum.reduce(state.queues, 0, fn {key, queue}, acc ->
+        acc + :queue.len(queue) - if(MapSet.member?(state.busy, key), do: 1, else: 0)
+      end)
+
+    reply = %{
+      queued: queued,
+      in_flight: map_size(state.in_flight),
+      backing_off: MapSet.size(state.waiting),
+      keys: map_size(state.queues),
+      settled: state.settled
+    }
+
+    {:reply, reply, state}
+  end
+
+  @impl true
+  def handle_info({:checkin_intake_accepted, item}, state) do
+    {:noreply, state |> enqueue(item) |> schedule()}
+  end
+
+  def handle_info({:attempt_result, pid, result}, state), do: finish_attempt(state, pid, result)
+
+  def handle_info({:EXIT, pid, reason}, %{journal_pid: pid} = state) do
+    {:stop, {:journal_down, reason}, state}
+  end
+
+  # An attempt that exits after reporting has already been taken out of
+  # `in_flight`; one that is still there died without an answer.
+  def handle_info({:EXIT, pid, reason}, state) do
+    finish_attempt(state, pid, {:error, {:attempt_crashed, reason}})
+  end
+
+  def handle_info({:attempt_timeout, pid}, state) do
+    if Map.has_key?(state.in_flight, pid) do
+      Process.unlink(pid)
+      Process.exit(pid, :kill)
+      finish_attempt(state, pid, {:error, :attempt_timeout})
+    else
+      {:noreply, state}
+    end
+  end
+
+  def handle_info({:retry, key}, state) do
+    if MapSet.member?(state.waiting, key) do
+      state = %{state | waiting: MapSet.delete(state.waiting, key)}
+      {:noreply, state |> make_ready(key) |> schedule()}
+    else
+      {:noreply, state}
+    end
+  end
+
+  def handle_info(_other, state), do: {:noreply, state}
+
+  # A crash report prints the state and the last message. Both can hold
+  # check-in payloads, so neither is printed.
+  @impl true
+  def format_status(status) do
+    status
+    |> Map.replace(:message, :redacted)
+    |> Map.update(:state, nil, fn
+      %{queues: queues, in_flight: in_flight} ->
+        %{keys: map_size(queues), in_flight: map_size(in_flight)}
+
+      other ->
+        other
+    end)
+  end
+
+  # ── Queues ────────────────────────────────────────────────────────────
+
+  defp enqueue(state, item) do
+    if MapSet.member?(state.known, item.id) do
+      state
+    else
+      key = item.queue_key
+      queue = Map.get(state.queues, key, :queue.new())
+      first? = :queue.is_empty(queue)
+
+      state = %{
+        state
+        | queues: Map.put(state.queues, key, :queue.in(item, queue)),
+          known: MapSet.put(state.known, item.id)
+      }
+
+      if first?, do: make_ready(state, key), else: state
+    end
+  end
+
+  defp make_ready(state, key), do: %{state | ready: :queue.in(key, state.ready)}
+
+  defp head(state, key) do
+    {:value, item} = :queue.peek(Map.fetch!(state.queues, key))
+    item
+  end
+
+  # Starts as many ready keys as the cap allows.
+  defp schedule(state) do
+    if map_size(state.in_flight) < state.max_concurrency do
+      case :queue.out(state.ready) do
+        {:empty, _} ->
+          state
+
+        {{:value, key}, ready} ->
+          state = %{state | ready: ready}
+          state |> start(key, :deliver, nil) |> schedule()
+      end
+    else
+      state
+    end
+  end
+
+  # Runs one call to the Python server in its own process, so that a slow
+  # or crashing call cannot stall the schedule.
+  defp start(state, key, phase, verdict) do
+    item = head(state, key)
+    fun = if phase == :deliver, do: state.deliver, else: state.lookup
+    parent = self()
+
+    pid = spawn_link(fn -> send(parent, {:attempt_result, self(), fun.(item)}) end)
+    timer = Process.send_after(self(), {:attempt_timeout, pid}, state.attempt_timeout_ms)
+
+    %{
+      state
+      | busy: MapSet.put(state.busy, key),
+        in_flight:
+          Map.put(state.in_flight, pid, %{timer: timer, key: key, phase: phase, verdict: verdict})
+    }
+  end
+
+  defp finish_attempt(state, pid, result) do
+    case Map.pop(state.in_flight, pid) do
+      {nil, _} ->
+        {:noreply, state}
+
+      {flight, in_flight} ->
+        Process.cancel_timer(flight.timer)
+        state = %{state | in_flight: in_flight}
+        {:noreply, state |> handle_result(flight, result) |> schedule()}
+    end
+  end
+
+  # ── Results ───────────────────────────────────────────────────────────
+
+  defp handle_result(state, %{phase: :deliver, key: key}, result) do
+    case Classifier.classify(result) do
+      {:delivered, checkpoint_id, assessment} ->
+        settle(state, key, delivered_outcome(checkpoint_id, assessment))
+
+      {:retry, reason} ->
+        retry(state, key, reason)
+
+      {tag, _detail} = verdict when tag in [:final, :park] ->
+        # Not the last word: the check-in may have been accepted on an
+        # earlier attempt and refused on this replay.
+        start(state, key, :lookup, verdict)
+    end
+  end
+
+  defp handle_result(state, %{phase: :lookup, key: key, verdict: verdict}, result) do
+    case result do
+      {:found, checkpoint_id, assessment} when is_binary(checkpoint_id) ->
+        settle(state, key, delivered_outcome(checkpoint_id, assessment))
+
+      :not_found ->
+        settle(state, key, refusal_outcome(verdict))
+
+      :conflict ->
+        settle(state, key, {:refused, "CHECKPOINT_KEY_CONFLICT"})
+
+      other ->
+        # The lookup could not be made, so nothing is known. Try the
+        # delivery again later; do not record a refusal on a guess.
+        retry(state, key, "lookup_unavailable:" <> inspect(other))
+    end
+  end
+
+  defp delivered_outcome(checkpoint_id, :completed), do: {:delivered, checkpoint_id}
+  defp delivered_outcome(checkpoint_id, _unknown), do: {:accepted_unassessed, checkpoint_id}
+
+  defp refusal_outcome({:final, code}), do: {:refused, code}
+  defp refusal_outcome({:park, reason}), do: {:parked, reason}
+
+  defp retry(state, key, reason) do
+    attempts = Map.get(state.attempts, key, 0) + 1
+
+    if attempts >= state.max_attempts do
+      settle(state, key, {:parked, "retries_exhausted:" <> reason})
+    else
+      Process.send_after(self(), {:retry, key}, backoff_ms(state, attempts))
+
+      %{
+        state
+        | attempts: Map.put(state.attempts, key, attempts),
+          busy: MapSet.delete(state.busy, key),
+          waiting: MapSet.put(state.waiting, key)
+      }
+    end
+  end
+
+  # Capped doubling with jitter, so that keys that failed together do not
+  # all come back together.
+  defp backoff_ms(state, attempts) do
+    ceiling =
+      min(state.max_backoff_ms, state.base_backoff_ms * Integer.pow(2, min(attempts - 1, 20)))
+
+    half = div(ceiling, 2)
+    half + :rand.uniform(max(ceiling - half, 1))
+  end
+
+  # Records the outcome of the key's head item. The item leaves the queue
+  # only once the journal has stored the settlement; if it cannot, the
+  # item stays at the head and is retried, so nothing is dropped from
+  # memory that the journal still holds as pending.
+  defp settle(state, key, {tag, detail}) do
+    item = head(state, key)
+    outcome = {tag, bound(detail)}
+
+    case Journal.settle(state.journal, item.id, outcome) do
+      result when result in [:ok, {:error, :already_settled}] ->
+        if state.observer, do: send(state.observer, {:checkin_intake_settled, item.id, outcome})
+        {_, queue} = :queue.out(Map.fetch!(state.queues, key))
+
+        state = %{
+          state
+          | known: MapSet.delete(state.known, item.id),
+            busy: MapSet.delete(state.busy, key),
+            attempts: Map.delete(state.attempts, key),
+            settled: Map.update(state.settled, tag, 1, &(&1 + 1))
+        }
+
+        if :queue.is_empty(queue) do
+          %{state | queues: Map.delete(state.queues, key)}
+        else
+          make_ready(%{state | queues: Map.put(state.queues, key, queue)}, key)
+        end
+
+      {:error, reason} ->
+        Logger.error("checkin intake forwarder: could not store a settlement: #{inspect(reason)}")
+        Process.send_after(self(), {:retry, key}, state.max_backoff_ms)
+        %{state | busy: MapSet.delete(state.busy, key), waiting: MapSet.put(state.waiting, key)}
+    end
+  end
+
+  defp bound(detail) when byte_size(detail) <= @max_detail_bytes, do: detail
+
+  defp bound(detail),
+    do: detail |> binary_part(0, @max_detail_bytes) |> String.replace_invalid("")
+end

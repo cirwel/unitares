@@ -123,6 +123,19 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     GenServer.call(journal, {:settle, id, outcome}, timeout)
   end
 
+  @doc """
+  Makes `pid` the journal's subscriber and returns the items with no
+  settlement, oldest arrival first, as one step.
+
+  From then on every newly stored item is sent to `pid` as
+  `{:checkin_intake_accepted, item}`, in arrival order and only after its
+  sync. Nothing stored falls between the returned list and the messages.
+  There is one subscriber; a later call replaces it, and a subscriber that
+  exits is dropped.
+  """
+  @spec subscribe(GenServer.server(), pid()) :: [item()]
+  def subscribe(journal, pid) when is_pid(pid), do: GenServer.call(journal, {:subscribe, pid})
+
   @doc "Items with no settlement, oldest arrival first."
   @spec pending(GenServer.server()) :: [item()]
   def pending(journal), do: GenServer.call(journal, :pending)
@@ -168,6 +181,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
       damaged_copy: nil,
       bytes: 0,
       lock_port: nil,
+      subscriber: nil,
       mark_path: Path.join(dir, "checkin-intake.mark"),
       mark_io: nil,
       mark_slot: 0,
@@ -283,12 +297,17 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     end
   end
 
-  def handle_call(:pending, _from, state) do
-    items =
-      state.pending |> Enum.sort_by(fn {ordinal, _} -> ordinal end) |> Enum.map(&elem(&1, 1))
-
-    {:reply, items, state}
+  def handle_call({:subscribe, pid}, _from, state) do
+    # Items still waiting for their sync are not in the reply's past: they
+    # are announced when that sync succeeds. Flush first, so that the
+    # returned list and the later messages do not overlap.
+    state = flush(state)
+    if state.subscriber, do: Process.demonitor(elem(state.subscriber, 1), [:flush])
+    ref = Process.monitor(pid)
+    {:reply, pending_items(state), %{state | subscriber: {pid, ref}}}
   end
+
+  def handle_call(:pending, _from, state), do: {:reply, pending_items(state), state}
 
   def handle_call(:stats, _from, state) do
     oldest =
@@ -335,6 +354,10 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   @impl true
   def handle_info(:flush, state), do: {:noreply, flush(state)}
 
+  def handle_info({:DOWN, ref, :process, pid, _reason}, %{subscriber: {pid, ref}} = state) do
+    {:noreply, %{state | subscriber: nil}}
+  end
+
   # The helper holding the directory lock went away, so this process can
   # no longer claim to be the only writer.
   def handle_info({port, {:exit_status, status}}, %{lock_port: port} = state) do
@@ -360,6 +383,25 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     :ok
   end
 
+  defp pending_items(state) do
+    state.pending |> Enum.sort_by(fn {ordinal, _} -> ordinal end) |> Enum.map(&elem(&1, 1))
+  end
+
+  # A crash report prints the state and the last message. Both can hold
+  # check-in payloads, so neither is printed.
+  @impl true
+  def format_status(status) do
+    status
+    |> Map.replace(:message, :redacted)
+    |> Map.update(:state, nil, fn
+      %{pending: pending, integrity: integrity, path: path} ->
+        %{pending: map_size(pending), integrity: integrity, path: path}
+
+      other ->
+        other
+    end)
+  end
+
   # ── Group commit ──────────────────────────────────────────────────────
 
   # Callers are answered only after the sync. Requests that arrive while
@@ -383,7 +425,11 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
 
     case result do
       {:ok, state} ->
-        for {from, reply, _undo} <- Enum.reverse(waiting), do: GenServer.reply(from, reply)
+        for {from, reply, undo} <- Enum.reverse(waiting) do
+          announce(state, undo)
+          GenServer.reply(from, reply)
+        end
+
         state
 
       {:error, reason} ->
@@ -400,6 +446,12 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
         fence(state, {:sync_failed, reason})
     end
   end
+
+  # Tells the subscriber about a newly stored item, once it is synced.
+  defp announce(%{subscriber: {pid, _ref}}, {:append, item}),
+    do: send(pid, {:checkin_intake_accepted, item})
+
+  defp announce(_state, _undo), do: :ok
 
   defp undo(state, nil), do: state
 
