@@ -280,12 +280,39 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     pending = Journal.pending(j)
     assert length(pending) < 10
     assert {:error, :integrity} = Journal.append(j, item(99))
+
+    # Draining what survived writes new records past the gap. The fence
+    # must still hold afterwards.
+    for held <- pending, do: :ok = Journal.settle(j, held.id, {:parked, "integrity"})
+    assert Journal.pending(j) == []
     stop(j)
 
-    # The fence holds across restarts.
     j = start(dir)
     assert Journal.stats(j).integrity == :gap
+    assert {:error, :integrity} = Journal.append(j, item(99))
+    assert {:error, :integrity} = Journal.compact(j)
+    assert File.exists?(Path.join(dir, "checkin-intake.fenced"))
+    assert mode(Path.join(dir, "checkin-intake.fenced")) == 0o600
     stop(j)
+  end
+
+  @tag capture_log: true
+  test "a failed sync on a settlement leaves the item pending with its payload", %{dir: dir} do
+    j = start(dir)
+    {:ok, 1} = Journal.append(j, item(1))
+    {:ok, 2} = Journal.append(j, item(2))
+
+    :sys.replace_state(j, fn state ->
+      :ok = :file.close(state.mark_io)
+      state
+    end)
+
+    assert {:error, {:sync_failed, _}} = Journal.settle(j, "id-1", {:delivered, "c"})
+    pending = Journal.pending(j)
+    assert Enum.map(pending, & &1.id) == ["id-1", "id-2"]
+    assert hd(pending).payload == item(1).payload
+    assert Journal.stats(j).integrity == :gap
+    Process.exit(j, :kill)
   end
 
   @tag capture_log: true

@@ -32,8 +32,9 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
 
   A fenced journal still lists and settles what it holds, so that it can
   be drained. It does not compact, because renumbering would hide the gap.
-  There is no call that clears the fence yet; that belongs with the
-  operator tooling later in stage 0.
+  The fence is written to its own file, `checkin-intake.fenced`, and holds
+  across restarts until that file is removed. There is no call that clears
+  it yet; that belongs with the operator tooling later in stage 0.
 
   ## Not started by the application
 
@@ -230,6 +231,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
 
       {:ok, %{ordinal: ordinal} = entry} ->
         record = {:v1, :settle, state.next_n, id, outcome, DateTime.utc_now()}
+        item = Map.get(state.pending, ordinal)
 
         with :ok <- validate_outcome(outcome),
              :ok <- :disk_log.log(state.log, record) do
@@ -241,7 +243,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
               pending: Map.delete(state.pending, ordinal)
           }
 
-          {:noreply, await_flush(state, from, :ok, {:settle, id, entry, state.pending[ordinal]})}
+          {:noreply, await_flush(state, from, :ok, {:settle, id, entry, item})}
         else
           {:error, reason} -> {:reply, {:error, reason}, state}
         end
@@ -345,7 +347,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
             do: GenServer.reply(from, {:error, {:sync_failed, reason}})
 
         state = Enum.reduce(waiting, state, fn {_, _, undo}, st -> undo(st, undo) end)
-        %{state | integrity: :gap}
+        fence(state, {:sync_failed, reason})
     end
   end
 
@@ -362,6 +364,36 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   defp undo(state, {:settle, id, entry, item}) do
     state = %{state | index: Map.put(state.index, id, entry)}
     if item, do: %{state | pending: Map.put(state.pending, entry.ordinal, item)}, else: state
+  end
+
+  # ── The fence ────────────────────────────────────────────────────────
+
+  # Once a gap has been seen it is written down in its own file. Later
+  # records would otherwise carry the numbering and the mark past the gap,
+  # and the next start would read the journal as healthy.
+  defp fence_path(state), do: Path.join(state.dir, "checkin-intake.fenced")
+
+  defp fence(state, reason) do
+    path = fence_path(state)
+
+    unless File.exists?(path) do
+      body = "#{DateTime.to_iso8601(DateTime.utc_now())} #{inspect(reason)}\n"
+
+      with {:ok, io} <- :file.open(path, [:write, :binary, :raw]),
+           :ok <- :file.write(io, body),
+           :ok <- :file.sync(io),
+           :ok <- :file.close(io),
+           :ok <- File.chmod(path, 0o600) do
+        :ok
+      else
+        error ->
+          Logger.error(
+            "checkin intake journal: could not write the fence file: #{inspect(error)}"
+          )
+      end
+    end
+
+    %{state | integrity: :gap}
   end
 
   # ── The mark ──────────────────────────────────────────────────────────
@@ -603,6 +635,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
             state
         end
 
+      state = if state.integrity == :gap, do: fence(state, :found_at_open), else: state
+
       if state.integrity == :gap do
         Logger.error(
           "checkin intake journal: acknowledged records are missing; " <>
@@ -650,7 +684,12 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
           mark -> mark > (last_n || 0)
         end
 
-    next_n = if last_n, do: last_n + 1, else: state.next_n
+    # A fence written earlier holds until an operator removes it.
+    gap? = gap? or File.exists?(fence_path(state))
+
+    # Never reuse a number the mark has vouched for.
+    highest = max(last_n || 0, if(is_integer(state.mark), do: state.mark, else: 0))
+    next_n = if highest > 0, do: highest + 1, else: state.next_n
     %{state | next_n: next_n, integrity: if(gap?, do: :gap, else: :ok)}
   end
 
@@ -747,7 +786,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
 
       case write_mark(state, state.next_n - 1) do
         {:ok, state} -> {:ok, state}
-        {:error, reason} -> {:error, reason, %{state | integrity: :gap}}
+        {:error, reason} -> {:error, reason, fence(state, {:mark_after_compaction, reason})}
       end
     else
       error ->
@@ -770,7 +809,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
       {:error, :no_such_log} ->
         case open_log(state.path, :read_write, false) do
           {:ok, log} -> %{state | log: log}
-          {:error, _} -> %{state | integrity: :gap}
+          {:error, reason} -> fence(state, {:reopen_after_compaction, reason})
         end
 
       _info ->
