@@ -18,10 +18,11 @@ from src.db import postgres_backend as pb
 
 
 class SlowPool:
-    """An empty pool whose next connection takes ``delay`` seconds to open."""
+    """An empty pool whose next connection opens once ``accepting`` is set."""
 
-    def __init__(self, delay: float, *, size: int = 0, maximum: int = 5):
-        self.delay, self.size, self.maximum = delay, size, maximum
+    def __init__(self, *, size: int = 0, maximum: int = 5):
+        self.size, self.maximum = size, maximum
+        self.accepting = asyncio.Event()
         self.timeouts: list[float] = []
         self.released: list[object] = []
 
@@ -36,7 +37,7 @@ class SlowPool:
 
     async def acquire(self, timeout=None):
         self.timeouts.append(timeout)
-        await asyncio.wait_for(asyncio.sleep(self.delay), timeout)
+        await asyncio.wait_for(self.accepting.wait(), timeout)
         return object()
 
     async def release(self, conn):
@@ -52,12 +53,12 @@ def backend(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_pool_creation_outlives_the_callers_that_gave_up(backend):
-    pool, calls = SlowPool(0), 0
+    pool, calls, accepting = SlowPool(), 0, asyncio.Event()
 
     async def slow_create():
         nonlocal calls
         calls += 1
-        await asyncio.sleep(0.1)
+        await accepting.wait()
         return pool
 
     with patch.object(backend, "_create_pool", slow_create):
@@ -66,6 +67,7 @@ async def test_pool_creation_outlives_the_callers_that_gave_up(backend):
         )
         assert all(isinstance(r, ConnectionError) for r in results)
         assert backend.connect_failing_since is not None
+        accepting.set()
         await backend._pool_creation
         assert await backend._ensure_pool() is pool
     assert calls == 1
@@ -73,8 +75,42 @@ async def test_pool_creation_outlives_the_callers_that_gave_up(backend):
 
 
 @pytest.mark.asyncio
-async def test_failed_creation_is_retried_by_the_next_caller(backend):
-    pool, outcomes = SlowPool(0), [ConnectionError("refused"), None]
+async def test_startup_waits_out_a_slow_first_connection(backend):
+    """Startup exits if init() raises, so it cannot use the short caller wait."""
+    class Reached(Exception):
+        pass
+
+    async def slow_create():
+        await asyncio.sleep(10 * pb.POOL_WAIT_TIMEOUT_SECONDS)
+        return SlowPool()
+
+    with patch.object(backend, "_create_pool", slow_create), patch.object(
+        backend, "acquire", side_effect=Reached
+    ):
+        with pytest.raises(Reached):
+            await backend.init()
+    assert backend._pool is not None
+
+
+@pytest.mark.asyncio
+async def test_refused_connection_marks_the_outage(backend):
+    pool = backend._pool = SlowPool()
+
+    async def refused(timeout=None):
+        raise ConnectionRefusedError("stopped")
+
+    pool.acquire = refused
+    with pytest.raises(ConnectionRefusedError):
+        async with backend.acquire():
+            pass
+    assert backend.connect_failing_since is not None
+    await asyncio.gather(*backend._late_acquires)
+
+
+@pytest.mark.asyncio
+async def test_failed_creation_is_retried_by_the_next_caller(backend, monkeypatch):
+    monkeypatch.setattr(pb, "POOL_WAIT_TIMEOUT_SECONDS", 30.0)
+    pool, outcomes = SlowPool(), [ConnectionError("refused"), None]
 
     async def create():
         error = outcomes.pop(0)
@@ -106,10 +142,10 @@ async def test_close_stops_a_creation_in_progress(backend):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("how", ["timeout", "cancelled"])
 async def test_connection_that_arrives_late_joins_the_pool(backend, how):
-    pool = backend._pool = SlowPool(0.1)
+    pool = backend._pool = SlowPool()
 
     async def use():
-        async with backend.acquire(timeout=0.02 if how == "timeout" else 5):
+        async with backend.acquire(timeout=0.02 if how == "timeout" else 30):
             pytest.fail("the connection cannot be ready yet")
 
     task = asyncio.create_task(use())
@@ -123,6 +159,7 @@ async def test_connection_that_arrives_late_joins_the_pool(backend, how):
         with pytest.raises(asyncio.CancelledError):
             await task
     assert pool.released == []
+    pool.accepting.set()
     await asyncio.gather(*backend._late_acquires)
     assert len(pool.released) == 1
     assert pool.timeouts == [pb.CONNECT_ATTEMPT_TIMEOUT_SECONDS]
@@ -131,7 +168,7 @@ async def test_connection_that_arrives_late_joins_the_pool(backend, how):
 
 @pytest.mark.asyncio
 async def test_full_pool_still_times_out_at_the_callers_limit(backend):
-    pool = backend._pool = SlowPool(1, size=5, maximum=5)
+    pool = backend._pool = SlowPool(size=5, maximum=5)
     with pytest.raises(ConnectionError, match="exhausted"):
         async with backend.acquire(timeout=0.02):
             pass
@@ -144,8 +181,8 @@ async def test_full_pool_still_times_out_at_the_callers_limit(backend):
 @pytest.mark.parametrize(
     "db, overall, database",
     [
-        (SimpleNamespace(_pool=SlowPool(0), connect_failing_since=None), "ok", "connected"),
-        (SimpleNamespace(_pool=SlowPool(0), connect_failing_since=1.0), "degraded", "connect_failing"),
+        (SimpleNamespace(_pool=SlowPool(), connect_failing_since=None), "ok", "connected"),
+        (SimpleNamespace(_pool=SlowPool(), connect_failing_since=1.0), "degraded", "connect_failing"),
         (SimpleNamespace(_pool=None, connect_failing_since=None), "degraded", "no_pool"),
     ],
 )

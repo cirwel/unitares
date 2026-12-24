@@ -284,9 +284,12 @@ class PostgresBackend(
         # When connecting began to fail, or None; /health reports it.
         self.connect_failing_since: Optional[float] = None
 
-    async def _ensure_pool(self) -> asyncpg.Pool:
+    async def _ensure_pool(self, wait: Optional[float] = None) -> asyncpg.Pool:
         """
         Ensure connection pool is available, recreating if necessary.
+
+        ``wait`` bounds how long this caller waits for a pool being created;
+        the default is POOL_WAIT_TIMEOUT_SECONDS.
 
         This provides automatic recovery from:
         - Pool becoming None after close()
@@ -425,14 +428,16 @@ class PostgresBackend(
             creation = loop.create_task(self._create_and_install_pool())
             creation.add_done_callback(_consume_task_result)
             self._pool_creation = creation
+        if wait is None:
+            wait = POOL_WAIT_TIMEOUT_SECONDS
         try:
             return await asyncio.wait_for(
-                asyncio.shield(creation), timeout=POOL_WAIT_TIMEOUT_SECONDS
+                asyncio.shield(creation), timeout=wait
             )
         except asyncio.TimeoutError:
             self._note_connect_failure()
             raise ConnectionError(
-                f"PostgreSQL is still connecting after {POOL_WAIT_TIMEOUT_SECONDS:g}s; "
+                f"PostgreSQL is still connecting after {wait:g}s; "
                 "the attempt continues in the background. Retry shortly."
             ) from None
         except asyncio.CancelledError:
@@ -486,6 +491,7 @@ class PostgresBackend(
             await pool.release(conn)
             self.connect_failing_since = None
         except Exception as e:
+            self._note_connect_failure()
             logger.debug("Late connection attempt failed: %s", type(e).__name__)
 
     async def _create_pool(self):
@@ -570,7 +576,10 @@ class PostgresBackend(
                         f"Current pool: {pool.get_size()}/{pool.get_max_size()}. "
                         f"Try increasing DB_POSTGRES_MAX_CONN or check for connection leaks."
                     )
-                except BaseException:
+                except BaseException as error:
+                    if isinstance(error, Exception) and _pool_must_connect(pool):
+                        # Refused outright, for one: the database is stopped.
+                        ctx_self.backend._note_connect_failure()
                     # Cancellation (anyio task-group teardown) or any other
                     # exception after asyncpg has internally registered a
                     # connection but before we return it would leak that
@@ -685,8 +694,10 @@ class PostgresBackend(
     async def init(self) -> None:
         """Initialize connection pool and verify schema."""
         already_existed = self._pool is not None
-        # Delegate pool creation to _ensure_pool (handles locking, dedup)
-        await self._ensure_pool()
+        # Delegate pool creation to _ensure_pool (handles locking, dedup).
+        # Startup exits when this raises, so wait out the whole attempt; its
+        # own timeout ends it first.
+        await self._ensure_pool(wait=CONNECT_ATTEMPT_TIMEOUT_SECONDS + 5.0)
 
         # Skip schema verification if pool already existed (already verified)
         if already_existed:
