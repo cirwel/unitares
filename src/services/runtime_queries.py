@@ -84,6 +84,7 @@ def _build_eisv_semantics(metrics: Dict[str, Any], monitor: Any) -> Dict[str, An
 
     behavioral_eisv = None
     behavioral_confidence = 0.0
+    behavioral_state_dict = None
     try:
         beh = getattr(monitor, "_behavioral_state", None)
         confidence_value = getattr(beh, "confidence", 0.0) if beh is not None else 0.0
@@ -93,6 +94,8 @@ def _build_eisv_semantics(metrics: Dict[str, Any], monitor: Any) -> Dict[str, An
             try:
                 beh_dict = beh.to_dict()
                 warmup = beh_dict.get("warmup")
+                if isinstance(beh_dict, dict):
+                    behavioral_state_dict = beh_dict
             except Exception:
                 pass
             behavioral_eisv = {
@@ -102,6 +105,10 @@ def _build_eisv_semantics(metrics: Dict[str, Any], monitor: Any) -> Dict[str, An
                 "V": float(getattr(beh, "V")),
                 "confidence": behavioral_confidence,
                 "warmup": warmup,
+                # Axes with no reading on record (placeholders), and axes the
+                # assessment does not score (never read, or stale).
+                "unread": (behavioral_state_dict or {}).get("unread"),
+                "unscored": (behavioral_state_dict or {}).get("unscored"),
                 "observation_source": getattr(
                     monitor, "_behavioral_obs_source", None
                 ),
@@ -151,6 +158,12 @@ def _build_eisv_semantics(metrics: Dict[str, Any], monitor: Any) -> Dict[str, An
     primary_source = "behavioral" if behavioral_confidence >= 0.3 else "ode_fallback"
     from src.governance_glossary import explain_eisv_source
     primary_source_meta = explain_eisv_source(primary_source)
+    # Per-axis provenance of the primary vector; display only.
+    try:
+        from src.reading_coverage import axis_readings as _axis_readings
+        axis_readings_view = _axis_readings(behavioral_state_dict, primary_source)
+    except Exception:
+        axis_readings_view = None
     ode_diagnostics = {
         "phi": metrics.get("phi"),
         "verdict": metrics.get("verdict"),
@@ -166,6 +179,7 @@ def _build_eisv_semantics(metrics: Dict[str, Any], monitor: Any) -> Dict[str, An
         "eisv_labels": get_eisv_glossary(),
         "primary_eisv_source": primary_source,
         "primary_eisv_source_meta": primary_source_meta,
+        "axis_readings": axis_readings_view,
         "behavioral_eisv": behavioral_eisv,
         "ode_eisv": ode_eisv,
         "ode_diagnostics": ode_diagnostics,
@@ -693,6 +707,7 @@ async def get_governance_metrics_data(agent_id: str, arguments: Dict[str, Any], 
             "primary_eisv_source_meta": explain_eisv_source(
                 standardized_metrics.get("primary_eisv_source")
             ),
+            "axis_readings": standardized_metrics.get("axis_readings"),
             "summary": standardized_metrics.get("summary"),
             "guidance": (
                 "Submit one check-in to activate governance."
@@ -802,6 +817,7 @@ async def get_governance_metrics_data(agent_id: str, arguments: Dict[str, Any], 
             "purpose": getattr(meta, "purpose", None),
             "summary": standardized_metrics.get("summary", "unknown"),
             "primary_eisv_source": standardized_metrics.get("primary_eisv_source"),
+            "axis_readings": standardized_metrics.get("axis_readings"),
             "E": _lite_eisv_value("E", metrics.get("E")),
             "I": _lite_eisv_value("I", metrics.get("I")),
             "S": _lite_eisv_value("S", metrics.get("S")),

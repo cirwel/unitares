@@ -1,0 +1,361 @@
+"""Every shown E/I/S/V number says where it comes from."""
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from src.behavioral_state import STALE_AFTER_UPDATES, BehavioralEISV
+from src.http_routes.residents import _durable_row_axis_readings, _extract_eisv_fields
+from src.http_routes.telemetry import _compact_eisv_event
+from src.mcp_handlers.response_formatter import (
+    _format_compact,
+    _format_minimal,
+    _format_mirror,
+    _format_standard,
+)
+from src.mcp_handlers.updates.enrichments import enrich_axis_readings
+from src.reading_coverage import (
+    axis_readings,
+    axis_readings_for_monitor,
+    axis_readings_for_response,
+    axis_readings_for_stored_state,
+    held_axes,
+    held_axes_for_response,
+    mark_source_change,
+    source_change_line,
+)
+
+
+def _state(i_readings, blind_checkins):
+    state = BehavioralEISV()
+    state.hold_unread = True
+    for _ in range(i_readings):
+        state.update(0.8, 0.7, 0.2)
+    for _ in range(blind_checkins):
+        state.update(0.8, None, 0.2)
+    return state
+
+
+def _response(state, source="behavioral"):
+    return {
+        "metrics": {
+            "E": state.E, "I": state.I, "S": state.S, "V": state.V,
+            "coherence": 0.5, "risk_score": 0.1, "verdict": "safe",
+            "primary_eisv_source": source,
+        },
+        "decision": {"action": "proceed"},
+        "behavioral": {"state": state.to_dict()},
+    }
+
+
+def _statuses(readings):
+    return {axis: entry["status"] for axis, entry in readings["axes"].items()}
+
+
+def test_read_and_held_axes_under_the_behavioral_source():
+    readings = axis_readings(_state(5, 3).to_dict(), "behavioral")
+    assert readings["shown_from"] == "behavioral"
+    assert readings["axes"] == {
+        "E": {"status": "read", "checkins_since_read": 0},
+        "I": {"status": "held", "checkins_since_read": 3},
+        "S": {"status": "read", "checkins_since_read": 0},
+        "V": {"status": "held", "checkins_since_read": 3},
+    }
+    assert "never_read" in readings["note"]
+
+
+def test_never_read_axis_is_a_placeholder_with_no_count():
+    readings = axis_readings(_state(0, 4).to_dict(), "behavioral")
+    assert readings["axes"]["I"] == {"status": "never_read", "checkins_since_read": None}
+    assert readings["axes"]["V"] == {"status": "never_read", "checkins_since_read": None}
+    assert readings["axes"]["E"]["status"] == "read"
+
+
+def test_stale_starts_at_the_limit_the_assessment_uses():
+    below = axis_readings(_state(5, STALE_AFTER_UPDATES - 1).to_dict(), "behavioral")
+    at = axis_readings(_state(5, STALE_AFTER_UPDATES).to_dict(), "behavioral")
+    assert below["axes"]["I"]["status"] == "held"
+    assert at["axes"]["I"] == {"status": "stale", "checkins_since_read": STALE_AFTER_UPDATES}
+    # The same boundary the assessment scores by.
+    state = _state(5, STALE_AFTER_UPDATES)
+    assert not state.is_scored("I")
+
+
+def test_persisted_form_gives_the_same_answer():
+    state = _state(5, 3)
+    assert axis_readings(state.to_dict_for_persistence(), "behavioral") == axis_readings(
+        state.to_dict(), "behavioral"
+    )
+
+
+def test_ode_fallback_marks_every_axis_prior_and_keeps_the_behavioral_status():
+    readings = axis_readings(_state(0, 4).to_dict(), "ode_fallback")
+    assert readings["shown_from"] == "ode_fallback"
+    assert _statuses(readings) == dict.fromkeys("EISV", "prior")
+    assert {axis: entry["behavioral"] for axis, entry in readings["axes"].items()} == {
+        "E": "read", "I": "never_read", "S": "read", "V": "never_read",
+    }
+    assert readings["axes"]["E"]["checkins_since_read"] == 0
+    assert readings["axes"]["I"]["checkins_since_read"] is None
+    assert "prior" in readings["note"]
+
+
+def test_legacy_state_is_computed_on_every_axis():
+    state = _state(5, 3).to_dict()
+    state["hold_unread"] = False
+    readings = axis_readings(state, "behavioral")
+    assert readings["axes"] == dict.fromkeys(
+        "EISV", {"status": "computed", "checkins_since_read": None}
+    )
+    assert "computed" in readings["note"]
+    # A row from before reading counters existed.
+    assert _statuses(axis_readings({"E": 0.7, "confidence": 0.9}, "behavioral")) == dict.fromkeys(
+        "EISV", "computed"
+    )
+
+
+def test_legacy_state_under_the_fallback_is_still_prior():
+    state = _state(5, 3).to_dict()
+    state["hold_unread"] = False
+    readings = axis_readings(state, "ode_fallback")
+    assert readings["axes"]["I"] == {
+        "status": "prior", "checkins_since_read": None, "behavioral": "computed",
+    }
+
+
+def test_other_source_is_passed_through_and_not_called_a_reading():
+    readings = axis_readings(_state(5, 0).to_dict(), "physical_sensor")
+    assert readings["shown_from"] == "physical_sensor"
+    assert _statuses(readings) == dict.fromkeys("EISV", "unknown")
+    assert axis_readings(_state(5, 0).to_dict(), None)["shown_from"] == "unknown"
+
+
+@pytest.mark.parametrize("bad", [None, [], "state", 3])
+def test_no_state_mapping_gives_none(bad):
+    assert axis_readings(bad, "behavioral") is None
+
+
+def test_response_helper_reads_source_and_state():
+    state = _state(5, 3)
+    assert axis_readings_for_response(_response(state)) == axis_readings(
+        state.to_dict(), "behavioral"
+    )
+    assert axis_readings_for_response(_response(state, "ode_fallback"))["shown_from"] == "ode_fallback"
+    assert axis_readings_for_response(None) is None
+    assert axis_readings_for_response({"metrics": {}}) is None
+
+
+def test_held_axes_is_unchanged_for_the_same_inputs():
+    cases = [
+        (_state(5, 3), "behavioral", '{"I": 3, "V": 3}'),
+        (_state(0, 4), "behavioral", '{"I": null, "V": null}'),
+        (_state(5, 0), "behavioral", "{}"),
+        (_state(5, 3), "ode_fallback", "{}"),
+        (_state(0, 4), "ode_fallback", "{}"),
+    ]
+    for state, source, expected in cases:
+        response = _response(state, source)
+        before = json.dumps(held_axes_for_response(response))
+        axis_readings_for_response(response)
+        assert before == expected
+        assert json.dumps(held_axes_for_response(response)) == expected
+    assert json.dumps(held_axes(_state(5, 3).to_dict())) == '{"I": 3, "V": 3}'
+    legacy = _state(5, 3).to_dict()
+    legacy["hold_unread"] = False
+    assert held_axes(legacy) == {}
+
+
+@pytest.mark.parametrize("fmt", [
+    lambda d: _format_minimal(d, False, None),
+    lambda d: _format_compact(d, False, None),
+    lambda d: _format_mirror(d, None),
+    lambda d: _format_standard(d, None),
+])
+@pytest.mark.parametrize("source", ["behavioral", "ode_fallback"])
+def test_every_filtered_mode_carries_axis_readings_under_both_sources(fmt, source):
+    state = _state(0, 4)
+    result = fmt(_response(state, source))
+    assert result["axis_readings"] == axis_readings(state.to_dict(), source)
+    # held_axes keeps its meaning: empty (absent) under the fallback.
+    assert result.get("held_axes", {}) == (
+        {"I": None, "V": None} if source == "behavioral" else {}
+    )
+
+
+def test_formatters_leave_the_numbers_as_numbers():
+    state = _state(0, 4)
+    result = _format_minimal(_response(state), False, None)
+    for axis in "EISV":
+        assert isinstance(result[axis], float)
+    assert result["primary_eisv_source"] == "behavioral"
+
+
+def _ctx(response, monitor):
+    return SimpleNamespace(response_data=response, monitor=monitor)
+
+
+def test_first_check_in_carries_no_source_change():
+    monitor = SimpleNamespace()
+    ctx = _ctx(_response(_state(0, 4), "ode_fallback"), monitor)
+    enrich_axis_readings(ctx)
+    assert ctx.response_data["axis_readings"]["shown_from"] == "ode_fallback"
+    assert "source_changed" not in ctx.response_data["axis_readings"]
+    assert monitor._axis_readings_shown_from == "ode_fallback"
+
+
+def test_unchanged_source_carries_no_notice():
+    monitor = SimpleNamespace()
+    for _ in range(2):
+        ctx = _ctx(_response(_state(5, 0), "behavioral"), monitor)
+        enrich_axis_readings(ctx)
+    assert "source_changed" not in ctx.response_data["axis_readings"]
+    assert "source" not in " ".join(_format_mirror(ctx.response_data, None)["mirror"])
+
+
+def test_source_change_is_marked_and_said_once():
+    monitor = SimpleNamespace()
+    enrich_axis_readings(_ctx(_response(_state(0, 4), "ode_fallback"), monitor))
+    ctx = _ctx(_response(_state(5, 0), "behavioral"), monitor)
+    enrich_axis_readings(ctx)
+    readings = ctx.response_data["axis_readings"]
+    assert readings["source_changed"] == {"from": "ode_fallback", "to": "behavioral"}
+
+    mirror = _format_mirror(ctx.response_data, None)
+    assert mirror["axis_readings"]["source_changed"] == {"from": "ode_fallback", "to": "behavioral"}
+    lines = [line for line in mirror["mirror"] if "change of source, not of state" in line]
+    assert lines == [
+        "The E, I, S and V shown now come from behavioral readings; last check-in "
+        "they came from the legacy estimator (ODE fallback), so a jump between the "
+        "two is a change of source, not of state."
+    ]
+    for fmt in (_format_minimal, _format_compact):
+        assert fmt(ctx.response_data, False, None)["axis_readings"]["source_changed"]
+
+    # The next check-in on the same source says nothing.
+    ctx = _ctx(_response(_state(5, 0), "behavioral"), monitor)
+    enrich_axis_readings(ctx)
+    assert "source_changed" not in ctx.response_data["axis_readings"]
+
+
+def test_enrichment_without_a_behavioral_block_adds_nothing():
+    ctx = _ctx({"metrics": {"primary_eisv_source": "ode_fallback"}}, SimpleNamespace())
+    enrich_axis_readings(ctx)
+    assert "axis_readings" not in ctx.response_data
+
+
+def test_mark_source_change_and_line_are_pure():
+    readings = axis_readings(_state(5, 0).to_dict(), "behavioral")
+    assert "source_changed" not in mark_source_change(dict(readings), None)
+    assert "source_changed" not in mark_source_change(dict(readings), "behavioral")
+    assert source_change_line(readings) is None
+    assert source_change_line(None) is None
+
+
+def test_monitor_helper_applies_the_selection_rule():
+    state = _state(5, 3)
+
+    def monitor(confidence):
+        return SimpleNamespace(
+            _behavioral_state=SimpleNamespace(confidence=confidence, to_dict=state.to_dict)
+        )
+
+    assert axis_readings_for_monitor(monitor(0.3)) == (
+        "behavioral", axis_readings(state.to_dict(), "behavioral"),
+    )
+    source, readings = axis_readings_for_monitor(monitor(0.29))
+    assert source == "ode_fallback"
+    assert _statuses(readings) == dict.fromkeys("EISV", "prior")
+    assert axis_readings_for_monitor(SimpleNamespace()) == (None, None)
+
+
+def test_get_metrics_names_the_source_of_the_values_it_picked():
+    from src.governance_monitor import UNITARESMonitor
+
+    monitor = UNITARESMonitor("axis-readings-test", load_state=False)
+    metrics = monitor.get_metrics()
+    confident = monitor._behavioral_state.confidence >= 0.3
+    assert metrics["primary_eisv_source"] == ("behavioral" if confident else "ode_fallback")
+    assert (metrics["E"], metrics["I"], metrics["S"], metrics["V"]) == monitor.get_primary_eisv()
+
+
+def test_stored_row_uses_the_source_the_row_recorded():
+    state = _state(0, 4).to_dict_for_persistence()
+    row = {
+        "behavioral_eisv": state,
+        "eisv_telemetry": {"measurement": {"primary": {"source": "ode_fallback"}}},
+    }
+    source, readings = axis_readings_for_stored_state(row)
+    assert source == "ode_fallback"
+    assert readings == axis_readings(state, "ode_fallback")
+    assert axis_readings_for_stored_state({"behavioral_eisv": state}) == (None, None)
+    assert axis_readings_for_stored_state(
+        {"eisv_telemetry": {"measurement": {"primary": {"source": "behavioral"}}}}
+    ) == ("behavioral", None)
+
+
+def test_durable_resident_row_carries_source_and_readings():
+    state = _state(0, 4).to_dict_for_persistence()
+    source, readings = _durable_row_axis_readings(
+        {"eisv_source": "behavioral", "behavioral_eisv": json.dumps(state)}
+    )
+    assert source == "behavioral"
+    assert readings["axes"]["I"]["status"] == "never_read"
+    # A row from a query without the columns, or without a recorded source.
+    assert _durable_row_axis_readings({"e": 0.5}) == (None, None)
+    assert _durable_row_axis_readings({"eisv_source": None, "behavioral_eisv": state}) == (None, None)
+
+
+def test_marker_reaches_the_dashboard_feeds():
+    state = _state(0, 4)
+    readings = axis_readings(state.to_dict(), "ode_fallback")
+    event = {
+        "type": "eisv_update",
+        "eisv": {"E": 0.5, "I": 0.5, "S": 0.2, "V": 0.0},
+        "held_axes": {},
+        "axis_readings": readings,
+        "metrics": {"primary_eisv_source": "ode_fallback"},
+    }
+    flat = _extract_eisv_fields(event)
+    assert flat["axis_readings"] == readings
+    assert flat["eisv_source"] == "ode_fallback"
+    assert _compact_eisv_event(event)["axis_readings"] == readings
+
+
+def _live_monitor():
+    from src.governance_monitor import UNITARESMonitor
+
+    monitor = UNITARESMonitor("axis-readings-surfaces", load_state=False)
+    monitor._behavioral_state = _state(0, 4)
+    return monitor
+
+
+def test_metrics_read_carries_axis_readings_and_unread_axes():
+    from src.services.runtime_queries import build_eisv_semantics
+
+    monitor = _live_monitor()
+    view = build_eisv_semantics(monitor.get_metrics(include_state=False), monitor)
+    state = monitor._behavioral_state.to_dict()
+    assert view["axis_readings"] == axis_readings(state, view["primary_eisv_source"])
+    assert view["behavioral_eisv"]["unread"] == state["unread"] == ["I", "V"]
+    assert view["behavioral_eisv"]["unscored"] == state["unscored"]
+
+
+def test_metrics_envelope_state_summary_carries_axis_readings_with_the_numbers():
+    from src.mcp_handlers.middleware.envelope_helpers import _metrics_state_summary
+
+    readings = axis_readings(_state(0, 4).to_dict(), "ode_fallback")
+    payload = {"E": 0.5, "primary_eisv_source": "ode_fallback", "axis_readings": readings}
+    assert _metrics_state_summary(payload)["axis_readings"] == readings
+    assert "axis_readings" not in _metrics_state_summary(payload, operational_only=True)
+
+
+def test_observe_current_state_carries_source_and_axis_readings():
+    from src.pattern_analysis import analyze_agent_patterns
+
+    monitor = _live_monitor()
+    current = analyze_agent_patterns(monitor)["current_state"]
+    source, readings = axis_readings_for_monitor(monitor)
+    assert current["primary_eisv_source"] == source
+    assert current["axis_readings"] == readings
+    assert (current["E"], current["I"], current["S"], current["V"]) == monitor.get_primary_eisv()

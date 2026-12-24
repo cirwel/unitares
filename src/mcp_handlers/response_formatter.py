@@ -154,11 +154,16 @@ def _with_held_axes(result: dict, response_data: dict) -> dict:
     ``held_axes`` maps each held axis to the check-ins since it was last read
     (null: never read). Absent when every axis was read.
     """
-    from src.reading_coverage import held_axes_for_response
+    from src.reading_coverage import axis_readings_for_response, held_axes_for_response
 
     held = held_axes_for_response(response_data)
     if held:
         result["held_axes"] = held
+    # Where each published number comes from. Unlike ``held_axes`` this is
+    # present under the ODE fallback too, where every axis is a prior.
+    readings = axis_readings_for_response(response_data)
+    if readings is not None:
+        result["axis_readings"] = readings
     return result
 
 
@@ -987,6 +992,13 @@ def _format_mirror(response_data: dict, saved_trust_tier: Any, meta: Any = None)
     if reading_coverage is not None:
         from src.reading_coverage import mirror_line as coverage_line
         mirror_signals.append(coverage_line(reading_coverage))
+
+    # 8b. Source change: the published vector switched between behavioral
+    # readings and the legacy estimator since the previous check-in.
+    from src.reading_coverage import axis_readings_for_response, source_change_line
+    source_line = source_change_line(axis_readings_for_response(response_data))
+    if source_line:
+        mirror_signals.append(source_line)
 
     # In-flow review nudge (#1685): render as a mirror line so the suggestion
     # is visible in the mode that actionable states resolve to.

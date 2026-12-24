@@ -1388,6 +1388,11 @@ def build_experience_envelope(
         held_axes = payload.get("held_axes")
         if isinstance(held_axes, dict) and held_axes and not include_raw:
             envelope["held_axes"] = held_axes
+        # Where each published number comes from; present under the ODE
+        # fallback too, and carries the source-change notice when there is one.
+        axis_readings = payload.get("axis_readings")
+        if isinstance(axis_readings, dict) and axis_readings and not include_raw:
+            envelope["axis_readings"] = axis_readings
         # This check-in's non-fatal warnings (update_response_service mints
         # them, e.g. "confidence dampened" on a weak binding or a failed
         # evidence write; the tool description says to inspect them for

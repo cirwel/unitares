@@ -173,6 +173,19 @@ Missing inputs fall back to fixed neutral defaults rather than dropping the term
 - Inside `behavioral.state`, the smoothed `E`/`I`/`S`/`V` fields stay numbers: the last reading, or the bootstrap value (0.5, 0.5, 0.2, 0.0) for an axis never read. Read them with `unread`. However, top-level `metrics.E`/`I`/`S`/`V` (`primary_eisv`, via `UNITARESMonitor.get_primary_eisv`) reports `behavioral.state` only once `behavioral.confidence >= 0.3`; before 3 check-ins read something or when every axis goes stale (`confidence == 0.0`), `primary_eisv_source` reports `ode_fallback` and top-level `metrics.E`/`I`/`S`/`V` returns the ODE state (which continues receiving the filled `sensor_eisv` arithmetic as its spring anchor when coupling allows).
 - Before three check-ins of history the sensor cannot run; under the hold those check-ins read nothing, where the response-structure inputs used to stand in.
 
+**Every shown number says where it comes from** (`axis_readings`, `src/reading_coverage.py`). Filtered check-in responses, the `compact` envelope, `get_governance_metrics`, `observe` on one agent, the `dashboard` tool and the resident and telemetry feeds carry `axis_readings` beside the E/I/S/V they show: `shown_from` (the `primary_eisv_source` of the shown vector), a per-axis `status` with `checkins_since_read`, and a one-sentence `note`. It restates the source the check-in already chose and the reading counters the state already keeps; nothing in the policy path reads it. The `status` describes the shown number:
+
+| `shown_from` | `status` | The shown number is |
+|---|---|---|
+| `behavioral` | `read` | measured on this check-in |
+| `behavioral` | `held` | an earlier reading, carried forward |
+| `behavioral` | `stale` | a held reading at or past `STALE_AFTER_UPDATES`, which the assessment no longer scores |
+| `behavioral` | `never_read` | the bootstrap placeholder, not a reading |
+| `behavioral` | `computed` | a computed step, from a state not kept under the hold (no per-axis record) |
+| `ode_fallback` | `prior` | the legacy estimator's, on every axis, because behavioral confidence is below 0.3 |
+
+Under `ode_fallback` each axis also carries `behavioral` (one of the statuses above), so what the behavioral channel has sensed stays visible while the fallback is shown. `held_axes` keeps its meaning and stays empty under the fallback; `axis_readings` is present there too. When `shown_from` differs from the same agent's previous check-in in this server process, the check-in response adds `axis_readings.source_changed` (`from`, `to`) and mirror mode says it in one sentence: the two vectors come from different estimators, so a jump between them is a change of source, not of state. The first check-in after a server start carries no such notice. Read surfaces that show the raw legacy-estimator state for every agent (`observe` compare, the agent list) label it `eisv_source: "ode_state"`.
+
 Optional blends (when those signals exist): continuity-log inputs (≤20%), tool error-rate (≤15%), tool velocity / unique-tools ratio (≤10%). The weights are hand-set engineering parameters.
 
 **De-looping and per-agent calibration switches** (both **default ON** (`1`, era `SN1`), hashed into the instrument configuration in `src/eisv_instrument.py`; set to `0`/`false`/`no`/`off` to restore the legacy self-loop and shared-fleet-calibration formulas above):
@@ -198,6 +211,10 @@ aggregate overconfidence penalty can later raise ODE S. Responses now disclose
 the source, role, weight, and `coherence_is_health_evidence=false` under
 `confidence_reliability`; the formula is not silently reweighted because its
 distribution and downstream calibration need prospective outcome comparison.
+
+### Inputs not read, by decision
+
+A bare self-reported `confidence` moves no behavioral axis. The signal `I` reads is agreement between a forecast and an independently observed result: `cal_I` needs the agent's own verified confidence-and-outcome pairs, and `consistency_I` needs recorded outcome scores. No such pairs are supplied today, so `I` is unread for an agent without outcome rows, its number is the placeholder, and `axis_readings` marks it `never_read`. This is an unresolved supply question (which process pairs a forecast with an observed result, and for which agents), not a retirement of `I`: the axis and its formula are unchanged and read as soon as pairs arrive. The response chart that measured which inputs move which axis is in pull request #3636.
 
 ## Step 2 — Smoothing, and what V really is (`src/behavioral_state.py`)
 
