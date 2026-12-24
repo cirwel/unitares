@@ -10,6 +10,7 @@ defmodule UnitaresLeasePlane.GovernedEffect.Execution do
   alias UnitaresLeasePlane.EffectRepo
   alias UnitaresLeasePlane.FileWriteExecutor
   alias UnitaresLeasePlane.GovernedEffect
+  alias UnitaresLeasePlane.GovernedEffect.SpawnProfiles
   alias UnitaresLeasePlane.OrchestratorClient
   alias UnitaresLeasePlane.Repo
 
@@ -33,7 +34,9 @@ defmodule UnitaresLeasePlane.GovernedEffect.Execution do
   # veto (verdict/action), AND the §7 strong-tier re-certification — the veto
   # endpoint re-verifies the proposer's forwarded continuity_token to the
   # `strong` tier; a proposer that does not re-certify strong is blocked the
-  # same as a flagged one (`GovernanceVetoClient.check/1`). `agent_spawn` is
+  # same as a flagged one (`GovernanceVetoClient.check/1`). A payload that names
+  # a launch profile must also name one the operator listed
+  # (`admit_agent_spawn/2`), checked before the veto. `agent_spawn` is
   # irreversible (§5b), so there is no rollback to prove; idempotency is the
   # load-bearing safety property here — a retry must never spawn twice.
   @doc false
@@ -513,10 +516,10 @@ defmodule UnitaresLeasePlane.GovernedEffect.Execution do
         {:error, :idempotency_conflict}
 
       {:ok, %{payload: %{}}} ->
-        spawn_and_record(env, digest)
+        admit_agent_spawn(env, digest)
 
       {:ok, nil} ->
-        spawn_and_record(env, digest)
+        admit_agent_spawn(env, digest)
 
       {:error, reason} ->
         Logger.warning(
@@ -527,6 +530,28 @@ defmodule UnitaresLeasePlane.GovernedEffect.Execution do
         {:error, :persist_failed}
     end
   end
+
+  # A new profile spawn is admitted only when the operator's list names its
+  # profile (UNITARES_GOVERNED_EFFECT_SPAWN_PROFILES). This runs after the
+  # retry lookup on purpose: a spawn that already committed is answered from
+  # its stored record even if the list was narrowed since. It runs before the
+  # veto and before anything is sent to the orchestrator. A payload without
+  # `profile` is the raw spawn form, which the orchestrator's own raw-spawn
+  # setting governs.
+  defp admit_agent_spawn(%{payload: %{"profile" => profile}} = env, digest) do
+    if SpawnProfiles.allowed?(profile) do
+      spawn_and_record(env, digest)
+    else
+      Logger.info(
+        "governed_effect execute agent_spawn refused: profile #{inspect(profile)} " <>
+          "is not listed surface=#{env.surface}"
+      )
+
+      {:error, :spawn_profile_not_allowed}
+    end
+  end
+
+  defp admit_agent_spawn(env, digest), do: spawn_and_record(env, digest)
 
   defp spawn_and_record(env, digest) do
     effect_id = GovernedEffect.gen_effect_id()

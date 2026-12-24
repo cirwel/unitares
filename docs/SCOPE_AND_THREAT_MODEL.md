@@ -353,7 +353,10 @@ surface, so it is the place a motivated attacker would aim. It is **off by defau
 a fail-closed boot guard blocks commit-without-dispatch), and when an operator enables
 it every effect is gated by strong-tier identity re-certification, a per-effect
 governance veto (`POST /v1/effect-veto`) on every path, a bearer token, loopback
-binding, per-class payload ceilings, and content-hash reversibility. Under the
+binding, per-class payload ceilings, and content-hash reversibility. An
+`agent_spawn` that names a launch profile is forwarded only when
+`UNITARES_GOVERNED_EFFECT_SPAWN_PROFILES` lists the profile; unset, the list is
+`dialectic.reviewer` alone. Under the
 default `observe` posture the veto refuses on identity tier, lifecycle status,
 effect binding and a pause action; a stored `high-risk` verdict is returned as
 advice (`verdict_advisory`) and refuses only under `enforce`, because before
