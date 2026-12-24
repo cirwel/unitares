@@ -90,7 +90,7 @@ BASE_URL = "http://localhost:8767"
 
 @pytest.fixture(autouse=True)
 def _isolated_step3_env(monkeypatch):
-    monkeypatch.delenv("UNITARES_CHECKIN_EXPERIMENT_ID", raising=False)
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_ID", ce.DEFAULT_EXPERIMENT_ID)
     monkeypatch.delenv("UNITARES_CHECKIN_EXPERIMENT_VARIANTS", raising=False)
     monkeypatch.delenv("UNITARES_MCP_BEARER_TOKENS", raising=False)
     monkeypatch.setattr(tool_modes, "TOOL_MODE", "progressive")

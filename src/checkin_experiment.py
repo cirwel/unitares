@@ -412,8 +412,14 @@ def parse_variant_specs(raw: str) -> tuple[CheckinVariantSpec, ...]:
 
 
 def resolve_experiment_config() -> CheckinExperimentConfig:
-    """Resolve ``UNITARES_CHECKIN_EXPERIMENT_ID`` and ``_VARIANTS`` safely."""
-    raw_id = os.getenv("UNITARES_CHECKIN_EXPERIMENT_ID", DEFAULT_EXPERIMENT_ID).strip()
+    """Resolve ``UNITARES_CHECKIN_EXPERIMENT_ID`` and ``_VARIANTS`` safely.
+
+    Off unless an experiment id is set. Step 3 varied ``tools/list`` wording,
+    which the stateless ``/mcp/`` transport cannot attribute to a session, so
+    it enrolled nobody (#3460). ``DEFAULT_EXPERIMENT_ID`` stays the id the
+    metrics reader reports on.
+    """
+    raw_id = os.getenv("UNITARES_CHECKIN_EXPERIMENT_ID", "off").strip()
     raw_variants = os.getenv("UNITARES_CHECKIN_EXPERIMENT_VARIANTS", DEFAULT_VARIANT_SPEC).strip()
     if not raw_id or raw_id.lower() in _DISABLED_VALUES:
         return CheckinExperimentConfig(enabled=False, experiment_id="", variants=())
