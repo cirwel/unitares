@@ -148,6 +148,60 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     stop(j)
   end
 
+  test "a full journal can always be drained within its bound", %{dir: dir} do
+    j = start(dir, max_bytes: 20_000, reserve_bytes: 0)
+
+    accepted =
+      for n <- 1..200, match?({:ok, _}, Journal.append(j, item(n))), do: "id-#{n}"
+
+    assert length(accepted) > 5
+    assert {:error, :full} = Journal.append(j, item(999))
+    detail = String.duplicate("r", 256)
+    for id <- accepted, do: assert(:ok = Journal.settle(j, id, {:parked, detail}))
+    assert Journal.pending(j) == []
+    stats = Journal.stats(j)
+    assert stats.bytes <= stats.max_bytes
+    assert File.stat!(path(dir)).size <= stats.max_bytes
+    stop(j)
+  end
+
+  test "an oversized settlement detail is refused and the item stays pending", %{dir: dir} do
+    j = start(dir)
+    {:ok, 1} = Journal.append(j, item(1))
+
+    assert {:error, :invalid_outcome} =
+             Journal.settle(j, "id-1", {:parked, String.duplicate("r", 257)})
+
+    assert Enum.map(Journal.pending(j), & &1.id) == ["id-1"]
+    stop(j)
+  end
+
+  @tag capture_log: true
+  test "a gap that cannot be written down freezes the journal, settlements included",
+       %{dir: dir} do
+    j = start(dir)
+    {:ok, 1} = Journal.append(j, item(1))
+
+    # The next sync fails, and the directory refuses new files, so the
+    # fence cannot be created.
+    :sys.replace_state(j, fn state ->
+      :ok = :file.close(state.mark_io)
+      state
+    end)
+
+    File.chmod!(dir, 0o500)
+    on_exit(fn -> File.chmod(dir, 0o700) end)
+
+    assert {:error, {:sync_failed, _}} = Journal.append(j, item(2))
+    refute File.exists?(Path.join(dir, "checkin-intake.fenced"))
+    assert Journal.stats(j).integrity == :gap
+    assert {:error, :integrity} = Journal.append(j, item(3))
+    assert {:error, :fence_not_recorded} = Journal.settle(j, "id-1", {:delivered, "c"})
+    assert Enum.map(Journal.pending(j), & &1.id) == ["id-1"]
+    File.chmod!(dir, 0o700)
+    Process.exit(j, :kill)
+  end
+
   test "every acknowledged item survives the owner being killed", %{dir: dir} do
     Process.put(:journal_path, path(dir))
     j = start(dir)

@@ -51,6 +51,12 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   @default_max_bytes 64 * 1024 * 1024
   @default_reserve_bytes 1024 * 1024
 
+  # A settlement's detail is a checkpoint id, a reply code or a short
+  # reason. Bounding it bounds the settlement record, which admission
+  # reserves room for.
+  @max_outcome_detail_bytes 256
+  @settlement_bytes 512
+
   @type outcome ::
           {:delivered, String.t()}
           | {:accepted_unassessed, String.t()}
@@ -102,7 +108,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   Records the final outcome of an item and returns after it is synced.
 
   Settling an unknown id is `{:error, :unknown_id}`; settling twice is
-  `{:error, :already_settled}`.
+  `{:error, :already_settled}`. The outcome's detail is at most
+  #{256} bytes.
   """
   @spec settle(GenServer.server(), String.t(), outcome(), timeout()) :: :ok | {:error, term()}
   def settle(journal, id, outcome, timeout \\ 15_000) do
@@ -148,6 +155,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
       # ordinal => item, unsettled only
       pending: %{},
       integrity: :ok,
+      # False only when a gap was seen and could not be written down.
+      fence_recorded: true,
       repaired: false,
       damaged_copy: nil,
       bytes: 0,
@@ -239,6 +248,11 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
 
       {:ok, %{settled?: true}} ->
         {:reply, {:error, :already_settled}, state}
+
+      {:ok, _} when not state.fence_recorded ->
+        # A settlement would carry the numbering and the mark past a gap
+        # that nothing on disk records. Hold everything as it is.
+        {:reply, {:error, :fence_not_recorded}, state}
 
       {:ok, %{ordinal: ordinal} = entry} ->
         record = {:v1, :settle, state.next_n, id, outcome, DateTime.utc_now()}
@@ -404,7 +418,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   defp fence(state, reason) do
     path = fence_path(state)
 
-    unless File.exists?(path) do
+    if not File.exists?(path) do
       body = "#{DateTime.to_iso8601(DateTime.utc_now())} #{inspect(reason)}\n"
 
       with {:ok, io} <- :file.open(path, [:write, :binary, :raw]),
@@ -413,16 +427,18 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
            :ok <- :file.close(io),
            :ok <- File.chmod(path, 0o600),
            :ok <- sync_dir(state.dir) do
-        :ok
+        %{state | integrity: :gap}
       else
         error ->
           Logger.error(
             "checkin intake journal: could not write the fence file: #{inspect(error)}"
           )
-      end
-    end
 
-    %{state | integrity: :gap}
+          %{state | integrity: :gap, fence_recorded: false}
+      end
+    else
+      %{state | integrity: :gap}
+    end
   end
 
   # ── The mark ──────────────────────────────────────────────────────────
@@ -528,9 +544,12 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   defp check_integrity(_), do: {:error, :integrity}
 
   defp check_room(state, attrs) do
+    # Room for this item, and for the settlement of it and of everything
+    # already held, so that a full journal can always be drained.
     needed = :erlang.external_size(attrs) + 256
+    settlements = (map_size(state.pending) + 1) * @settlement_bytes
 
-    if state.bytes + needed > state.max_bytes - state.reserve_bytes do
+    if state.bytes + needed + settlements > state.max_bytes - state.reserve_bytes do
       {:error, :full}
     else
       :ok
@@ -538,7 +557,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   end
 
   defp validate_outcome({tag, detail})
-       when tag in [:delivered, :accepted_unassessed, :refused, :parked] and is_binary(detail),
+       when tag in [:delivered, :accepted_unassessed, :refused, :parked] and is_binary(detail) and
+              byte_size(detail) <= @max_outcome_detail_bytes,
        do: :ok
 
   defp validate_outcome(_), do: {:error, :invalid_outcome}
@@ -707,7 +727,9 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
         )
       end
 
-      {:ok, state}
+      # A journal that starts with a gap it cannot write down does not
+      # start: a later restart could read it as healthy.
+      if state.fence_recorded, do: {:ok, state}, else: {:error, :fence_not_recorded}
     end
   end
 
