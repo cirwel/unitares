@@ -80,22 +80,22 @@ retained only to explain earlier reports. Do not cite it.
 
 **Before re-running either script to ask "does EISV predict bad outcomes yet",
 read [`proposals/registered/eisv-outcome-grounding-stop-rule-v0.md`](proposals/registered/eisv-outcome-grounding-stop-rule-v0.md).**
-That question has a pre-registered confirmatory read on 2026-12-01 with a kill
-criterion. The historical 2026-07-31 `≈ 0.05 AUC` bound is withdrawn for the
+That question had one pre-registered confirmatory read with a kill criterion.
+It ran once, on 2026-11-03, and its track is closed (result below). The historical 2026-07-31 `≈ 0.05 AUC` bound is withdrawn for the
 intended claim: it used the contaminated `--anchor-scope all` cohort, and its
 101 "clusters" were prior-state permutation blocks rather than independent
-adjudicated failures. The registered read now fixes `--anchor-scope trusted`
-explicitly, and both prediction scripts now default to the trusted scope so an
+adjudicated failures. The registered read fixed `--anchor-scope trusted`
+explicitly, and both prediction scripts default to the trusted scope so an
 omitted flag cannot silently reproduce the contaminated cohort. Ad-hoc reruns
-between now and then will keep surfacing a selected maximum that the null
-explains. Corpora that might one day answer the question better than organic
+keep surfacing a selected maximum that the null explains. Corpora that might one day answer the question better than organic
 telemetry are recorded under
 [Candidate corpora](#candidate-corpora--not-yet-evaluated) — recorded, not run.
 
 Since the [2026-10-15 amendment](proposals/registered/eisv-outcome-grounding-stop-rule-v0.md#amendment-2026-10-15-data-boundary-at-the-first-instrument-change), the read's data boundary ends at the
 first deployed change to the live EISV update path
 (`instrument_change_at` in `REGISTERED_READ_MANIFEST`) when that precedes
-2026-12-01; the read is described as amended after interim exposure.
+the originally scheduled date of 2026-12-01; the read is described as amended
+after interim exposure.
 
 **Result, 2026-11-03.** The registered read ran once, on 2026-11-03 under the
 [run-date amendment](proposals/registered/eisv-outcome-grounding-stop-rule-v0.md#amendment-2026-11-03-run-date).
@@ -177,10 +177,10 @@ concealment measurement.
 
 The 2026-08-11 run repeated the already-documented frozen command solely to
 replace stale public wording. It is a dated descriptive snapshot, not the
-2026-12-01 preregistered decision read and not a standing AUC bound. After the
+preregistered decision read and not a standing AUC bound. After the
 frozen cutoff, two six-hour jobs also exposed live outcome discrimination or
 point estimates: 51 watchdog executions (42 completed) and 52 guard executions
-(43 completed). Both are paused. The December report must disclose those reads
+(43 completed). Both are paused. A report of the decision read must disclose those reads
 and cannot claim to be the only post-registration read or unqualified
 analysis-blind.
 
@@ -202,6 +202,7 @@ Compact run provenance and all 12 overall rows are preserved in
 | Trajectory-quality shadow evaluation on an external agentic-RL harness (MiMo-V2.6 / Uni-Agent), protocol v0.1 in knowledge-graph notes of 2026-09-22 | Whether prefix UNITARES observations predict independent quality or reward-hacking labels among verifier-passing sibling rollouts, beyond task, harness, length and tool-count baselines; the other named path in the same contract section | Not filed, not started; needs external labelled rollouts this deployment does not have | The scheduled read closed on 2026-11-03. Independent labels could provide the new premise required to reopen it. |
 | `docs/evaluations/eisv-s-faithfulness/result-v0.md` + `scripts/analysis/eisv_s_faithfulness.py` | Label-free S validation the contract assigns to that axis: offline test-retest reliability and faithfulness under injected interventions, run through `UNITARESMonitor.process_update` in the preservation driver's hermetic harness (no database, no registered-series rows), plus a counterfactual that holds the regime-instability term constant | Exploratory, synthetic, not pre-registered. S rises with the predicted sign and dose for overclaimed complexity, confidence collapse and thrash; an honestly reported work shift moves it +0.007 (se 0.020), and a vocabulary-only change -0.038 (se 0.016), a shift the regime term accounts for. Identical inputs replay identically. Holding the regime term constant cuts resting S step SD by 94% (0.0273 to 0.0016); paired response differences are reported as exploratory estimates (ledger row 46): the term mostly reads S's own jitter through `detect_regime`. No outcome claim; no S change authorized before the 2026-12-01 read | current (2026-10-12, build `19fcf68db`) |
 | [S-axis v1 result](evaluations/eisv-s-faithfulness/result-v1.md) · [protocol](proposals/registered/eisv-s-validation-v1.md) · [predictions](proposals/registered/eisv-s-prediction-v1.md) · `scripts/analysis/eisv_s_validation_v1.py` | Reconstructed RK1 estimator, synthetic paired interventions and retests | Both arms retained all 200 seeds. The switching arm missed recovery and agreement. The regime-held arm met all five criteria. | operator sign-off 2026-12-07 |
+| [Response chart v0](evaluations/eisv-response-chart/result-v0.md) + [`summary-v0.json`](evaluations/eisv-response-chart/summary-v0.json) + `scripts/analysis/eisv_response_chart.py` | Label-free response chart for all four axes on the deployed defaults (HU1 + SD1 + SH1 on SN1): one supplied input changed at a time in synthetic check-in streams through `populate_behavioral_sensor_state` and `UNITARESMonitor.process_update`, for authored, instrumented and automatic hook reporters; signs for the authored and instrumented conditions committed before the run | Exploratory, synthetic, not pre-registered. 23 of 26 pre-run sign predictions matched (n = 12 seeds per condition); hook conditions were respecified after an independent check and are reported separately. Complexity mismatch, outcome rows, tool failures, tool rate and verified calibration move the predicted axes with a dose response; self-reported confidence, honest work shifts and cadence move none. An authored reporter never gets an I reading; a hook reporter with plain excerpts gets no reading and is shown legacy ODE values, and one whose excerpt contains a question gets E and S read. Every synthetic step of the run (28,560) drew `safe`. No outcome claim | current (2026-12-24) |
 | `docs/evaluations/eisv-i-rest-live-read/rule-v0.md` + `docs/evaluations/eisv-i-rest-live-read/result-v0.md` ✓ | Live check of the 2026-10-15 basin and I-rest repairs under the pre-declared rule: `RK1` (`2026-10-16T02:59:50Z..2026-10-22T14:27:20Z`, 8,273 rows) vs pre-repair `ID` (`2026-10-05T22:06:59Z..2026-10-15T13:45:00Z`, 10,950 rows), never pooled, behavioral `safe` → `approve` share per stratum against contract row 50's fixed `[44.1%, 84.5%]` fleet-mix reference. Telemetry only; no outcome, efficacy, or harm-prevention claim | Rule declared 2026-10-16; read completed 2026-11-18 (`range-only`): `Sentinel`/`Vigil`/`Watcher` `INCONCLUSIVE` (`N=1 < 5`, `100% > 50%`); `engaged_ephemeral` `ABOVE, loop-consistent` (`RK1` `93.0%` `1461/1571`, `N=31` vs `ID` `26.2%` `614/2341`, `N=60`; `+66.8 pp`; `E trend p50 = +0.0688` [`N=31`]; directionally compatible with `decision_e` loop, not causal isolation) |
 | `docs/evaluations/eisv-ei-referent/result-v0.md` + `docs/proposals/active/eisv-per-agent-i-calibration-v0.md` + `scripts/analysis/eisv_i_calibration_shadow_read.py` | E/I source decomposition and #2818 fleet/default-input audit, pooled calibration design and verified-pair comparison protocol | Historical rows 47–48 describe the frozen fleet signal. Row 49 records exploratory level/spread arithmetic on legacy temporal pairs; grades and nearby confidence do not establish verified forecast/outcome binding. Raw-I threshold exposure is not live basin reclassification. Verified-pair comparison remains unrun; source, predictor and supply gates unchanged | source audit / proposed protocol (2026-10-15); historical measurements retained |
 | `docs/proposals/registered/self-improvement-loop-evaluation-v0.md` | Three-arm preregistration separating operational closure, fixed automation, and adaptive learning; adaptive-versus-fixed held-out performance is the primary estimand | Registered at #1806 (`c68d6997`, 2026-08-22); original DRAFT header preserved. No cohort enrolled and no experiment scheduled | awaiting enrollment |
@@ -242,9 +243,11 @@ into a reviewer's column is indistinguishable from a reviewer's verdict.
 ## Candidate corpora — not yet evaluated
 
 Entries here are **candidates only**. None has been run against the
-discrimination scripts above, and none may be run before the 2026-12-01
-confirmatory read defined in
-[`proposals/registered/eisv-outcome-grounding-stop-rule-v0.md`](proposals/registered/eisv-outcome-grounding-stop-rule-v0.md).
+discrimination scripts above. The confirmatory read defined in
+[`proposals/registered/eisv-outcome-grounding-stop-rule-v0.md`](proposals/registered/eisv-outcome-grounding-stop-rule-v0.md)
+ran on 2026-11-03 and closed, so running one now would reopen the outcome
+question: under that rule's reopening clause it needs a new premise with its
+own declaration first.
 Listing a corpus is a record that it exists and what it would still need — not a
 claim that it produces lift.
 

@@ -74,7 +74,7 @@ class TestBootstrapEmit:
         assert kwargs["service"] == "governance_mcp"
         assert kwargs["event_type"] == BOOTSTRAP_EVENT_TYPE
         assert kwargs["payload"]["error_class"] == "TimeoutError"
-        assert kwargs["payload"]["timeout_s"] == 5.0
+        assert kwargs["payload"]["timeout_s"] == 60.0
         assert "db_url_hash" in kwargs["payload"]
         assert isinstance(kwargs["payload"]["db_url_hash"], str)
         assert len(kwargs["payload"]["db_url_hash"]) > 0
@@ -195,7 +195,7 @@ class TestCredentialSafeErrors:
         message = str(excinfo.value)
         rendered = "".join(traceback.format_exception(excinfo.value))
         assert "PostgreSQL" in message
-        assert ("timeout after 5s" if failure_type is asyncio.TimeoutError else "ValueError") in message
+        assert ("timeout after 60s" if failure_type is asyncio.TimeoutError else "ValueError") in message
         assert "supersecret" not in message + rendered
         assert url not in message + rendered
         assert "connection refused" not in message
