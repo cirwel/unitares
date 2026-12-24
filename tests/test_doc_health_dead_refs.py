@@ -990,6 +990,8 @@ def test_moved_ref_flags_markdown_link_to_moved_file(stub_repo, doc_health):
         '[client](../../../src/lease_plane/client.py "Client")',
         "[client](../../../src/lease_plane/client.py#L10 'Client')",
         "[client](<../../../src/lease_plane/client.py>)",
+        "[client](../../../src/lease_plane/client.py:73)",
+        "[client](../../../src/lease_plane/client.py:Client)",
     ],
 )
 def test_moved_ref_link_forms(stub_repo, doc_health, link):

@@ -270,6 +270,7 @@ def check_moved_refs(
                 target = m.group(1)
                 if _ABSOLUTE_URL.match(target):
                     continue
+                target = _strip_ref_locator(target)
                 # A link may be written relative to the document or to the repo
                 # root; either reading that names a once-tracked path counts.
                 # A link may be written relative to the document or to the repo
