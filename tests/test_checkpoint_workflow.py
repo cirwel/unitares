@@ -48,6 +48,7 @@ class _CheckpointLedger:
         self.claim_ack_error = None
         self.claim_error_before_write = None
         self.finish_ack_error = None
+        self.lookup_error = None
 
     async def accept(self, **kwargs):
         key = kwargs["idempotency_key"]
@@ -74,6 +75,21 @@ class _CheckpointLedger:
             error, self.accept_ack_error = self.accept_ack_error, None
             raise error
         return receipt
+
+    async def lookup(self, *, agent_id, identity_id, idempotency_key, request_payload):
+        if self.lookup_error is not None:
+            raise self.lookup_error
+        key_digest, digest = checkpoint_digests(b"c" * 32, idempotency_key, request_payload)
+        if (identity_id, key_digest) not in self.bindings:
+            return None
+        prior_digest, receipt = self.bindings[(identity_id, key_digest)]
+        if digest != prior_digest:
+            raise CheckpointConflict(receipt.checkpoint_id)
+        return replace(receipt, replayed=True)
+
+    async def assessment_status(self, *, checkpoint_id, assessor):
+        claim = self.claims.get(checkpoint_id)
+        return None if claim is None else claim.status
 
     async def claim(self, *, checkpoint_id, assessor):
         if self.claim_error_before_write is not None:
@@ -106,6 +122,8 @@ def _harness(ledger, *, text="Completed the implementation.", key="work-unit-1",
     harness.db.accept_checkpoint = AsyncMock(side_effect=ledger.accept)
     harness.db.claim_checkpoint_assessment = AsyncMock(side_effect=ledger.claim)
     harness.db.finish_checkpoint_assessment = AsyncMock(side_effect=ledger.finish)
+    harness.db.lookup_checkpoint = AsyncMock(side_effect=ledger.lookup)
+    harness.db.get_checkpoint_assessment_status = AsyncMock(side_effect=ledger.assessment_status)
     result = deepcopy(harness.server.process_update_authenticated_async.return_value)
     harness.assess = AsyncMock(return_value=result)
 
@@ -703,3 +721,243 @@ async def test_accepted_checkpoint_propagates_id_and_outcomes_bind_without_monit
     assert captured["detail"]["reported_confidence"] == 0.88
     assert captured["detail"]["checkpoint_id"] == "ckpt-outcome-303"
     assert get_agent_predictions(agent_id)[pred_id]["consumed"] is True
+
+
+# ── receipt_only: ask whether a check-in was accepted, and accept nothing ──
+
+
+def _nothing_written(harness):
+    harness.db.accept_checkpoint.assert_not_awaited()
+    harness.db.claim_checkpoint_assessment.assert_not_awaited()
+    _no_assessment_effects(harness)
+
+
+@pytest.mark.asyncio
+async def test_receipt_only_reports_not_found_and_accepts_nothing():
+    ledger = _CheckpointLedger()
+    asking = _harness(ledger, receipt_only=True)
+
+    result = await _run(asking)
+
+    assert result["success"] is False
+    assert result["error_code"] == "CHECKPOINT_NOT_FOUND"
+    assert result["checkpoint"] is None
+    assert result["receipt_only"] is True
+    assert ledger.accepted == []
+    _nothing_written(asking)
+    _no_operational_verdict(result)
+
+    # Asking did not reserve the key: the check-in itself is still new.
+    accepted = await _run(_harness(ledger))
+    assert accepted["checkpoint"]["idempotent_replay"] is False
+    assert len(ledger.accepted) == 1
+
+
+@pytest.mark.asyncio
+async def test_receipt_only_returns_the_receipt_and_the_recorded_assessment_status():
+    ledger = _CheckpointLedger()
+    accepted = await _run(_harness(ledger))
+    asking = _harness(ledger, receipt_only=True)
+
+    result = await _run(asking)
+
+    assert result["success"] is True
+    assert result["receipt_only"] is True
+    assert result["assessment_repeated"] is False
+    assert "error_code" not in result
+    for field in ("checkpoint_id", "seq", "recorded_at", "accepted_attempt_id"):
+        assert result["checkpoint"][field] == accepted["checkpoint"][field]
+    assert result["checkpoint"]["status"] == "accepted"
+    # Unlike a replay, which can only say "not_repeated".
+    assert result["checkpoint"]["assessment"]["status"] == "completed"
+    assert len(ledger.accepted) == 1
+    _nothing_written(asking)
+    _no_operational_verdict(result)
+
+
+@pytest.mark.asyncio
+async def test_receipt_only_tells_a_failed_assessment_from_an_abandoned_one():
+    ledger = _CheckpointLedger()
+    failing = _harness(ledger)
+    failing.assess.side_effect = RuntimeError("estimator broke")
+    await _run(failing)
+
+    failed = await _run(_harness(ledger, receipt_only=True))
+    assert failed["checkpoint"]["assessment"]["status"] == "failed"
+
+    # A claim that was started and never finished: the handler's time limit
+    # cancelled the assessment.
+    checkpoint_id = ledger.accepted[0].checkpoint_id
+    ledger.claims[checkpoint_id] = replace(ledger.claims[checkpoint_id], status="started")
+    abandoned = await _run(_harness(ledger, receipt_only=True))
+    assert abandoned["success"] is True
+    assert abandoned["checkpoint"]["assessment"]["status"] == "started"
+
+    # Accepted, and no assessment was ever claimed.
+    del ledger.claims[checkpoint_id]
+    unclaimed = await _run(_harness(ledger, receipt_only=True))
+    assert unclaimed["checkpoint"]["assessment"]["status"] == "not_claimed"
+
+
+@pytest.mark.asyncio
+async def test_receipt_only_keeps_a_key_conflict_a_conflict():
+    ledger = _CheckpointLedger()
+    await _run(_harness(ledger))
+    asking = _harness(ledger, text="A different unit of work.", receipt_only=True)
+
+    result = await _run(asking)
+
+    assert result["success"] is False
+    assert result["error_code"] == "CHECKPOINT_KEY_CONFLICT"
+    assert result["checkpoint"] is None
+    _nothing_written(asking)
+
+
+@pytest.mark.asyncio
+async def test_receipt_only_needs_the_key():
+    ledger = _CheckpointLedger()
+    asking = _harness(ledger, key=None, receipt_only=True)
+
+    result = await _run(asking)
+
+    assert result["error_code"] == "CHECKPOINT_LOOKUP_KEY_REQUIRED"
+    asking.db.lookup_checkpoint.assert_not_awaited()
+    _nothing_written(asking)
+
+
+@pytest.mark.asyncio
+async def test_receipt_only_says_unavailable_not_absent_when_the_ledger_cannot_be_read():
+    ledger = _CheckpointLedger()
+    await _run(_harness(ledger))
+    ledger.lookup_error = ConnectionError("pool acquire timed out")
+    asking = _harness(ledger, receipt_only=True)
+
+    result = await _run(asking)
+
+    assert result["success"] is False
+    assert result["error_code"] == "CHECKPOINT_LOOKUP_UNAVAILABLE"
+    assert result["checkpoint"] is None
+    _nothing_written(asking)
+
+
+@pytest.mark.asyncio
+async def test_receipt_only_with_no_durable_identity_is_not_found():
+    ledger = _CheckpointLedger()
+    asking = _harness(ledger, receipt_only=True)
+    asking.db.get_identity = AsyncMock(return_value=None)
+
+    result = await _run(asking)
+
+    assert result["error_code"] == "CHECKPOINT_NOT_FOUND"
+    asking.db.lookup_checkpoint.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_receipt_only_answers_for_a_paused_agent_whose_retry_is_refused():
+    ledger = _CheckpointLedger()
+    accepted = await _run(_harness(ledger))
+
+    # The agent is paused after its check-in was accepted. A retry of that
+    # check-in is refused before the ledger is consulted.
+    retry = _harness(ledger)
+    retry.server.agent_metadata[retry.agent_id].status = "paused"
+    with patch(
+        "src.mcp_handlers.support.pause_ttl.maybe_auto_expire_pause_async",
+        new=AsyncMock(return_value=False),
+    ), patch("src.mcp_handlers.support.pause_ttl.record_paused_refusal"), patch(
+        "src.mcp_handlers.support.pause_ttl.paused_refusal_recovery", return_value={},
+    ):
+        refused = await _run(retry)
+        assert refused["error_code"] == "AGENT_PAUSED"
+        assert "checkpoint" not in refused
+
+        asking = _harness(ledger, receipt_only=True)
+        asking.server.agent_metadata[asking.agent_id].status = "paused"
+        result = await _run(asking)
+
+    assert result["success"] is True
+    assert result["checkpoint"]["checkpoint_id"] == accepted["checkpoint"]["checkpoint_id"]
+    _nothing_written(asking)
+
+
+@pytest.mark.asyncio
+async def test_receipt_only_is_refused_like_a_check_in_when_the_caller_did_not_prove_the_binding():
+    ledger = _CheckpointLedger()
+    await _run(_harness(ledger))
+    asking = _harness(ledger, receipt_only=True)
+
+    with _patch_real_spine_edges(asking), patch(
+        "src.mcp_handlers.context.get_session_proof_origin", return_value="server_inferred",
+    ), patch(
+        "src.mcp_handlers.identity_bootstrap.is_strict_identity_required", return_value=True,
+    ), patch(
+        "src.mcp_handlers.identity_bootstrap.is_exempt_from_caller_proof",
+        new=AsyncMock(return_value=False),
+    ):
+        result = parse_result(await run_process_update_workflow(asking.ctx))
+
+    assert result.get("refused") is True
+    assert "checkpoint" not in result
+    asking.db.lookup_checkpoint.assert_not_awaited()
+    asking.db.get_checkpoint_assessment_status.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["true", 1, "yes", [True]])
+async def test_receipt_only_that_is_not_a_boolean_is_refused_and_nothing_is_accepted(value):
+    ledger = _CheckpointLedger()
+    asking = _harness(ledger, receipt_only=value)
+
+    result = await _run(asking)
+
+    assert result["success"] is False
+    assert result["error_code"] == "INVALID_PARAM"
+    assert ledger.accepted == []
+    asking.db.lookup_checkpoint.assert_not_awaited()
+    _nothing_written(asking)
+
+
+@pytest.mark.asyncio
+async def test_receipt_only_false_is_an_ordinary_check_in():
+    ledger = _CheckpointLedger()
+    harness = _harness(ledger, receipt_only=False)
+
+    result = await _run(harness)
+
+    assert result["checkpoint"]["status"] == "accepted"
+    assert "receipt_only" not in result
+    harness.db.lookup_checkpoint.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_receipt_only_does_not_change_what_content_a_key_is_bound_to():
+    # The flag is not part of the submitted content: asking with it finds
+    # the check-in that was submitted without it.
+    ledger = _CheckpointLedger()
+    plain = _harness(ledger)
+    await _run(plain)
+    asking = _harness(ledger, receipt_only=True)
+    await _run(asking)
+    assert asking.ctx.checkpoint_request == plain.ctx.checkpoint_request
+
+
+@pytest.mark.asyncio
+async def test_receipt_only_on_a_server_with_no_assessor():
+    ledger = _CheckpointLedger()
+    with patch("src.services.update_workflow_service.checkin_assessor", return_value="none"), patch(
+        "src.agent_loop_detection.policy_actuation_posture", return_value="observe",
+    ):
+        await _run(_harness(ledger))
+        asking = _harness(ledger, receipt_only=True)
+        result = await _run(asking)
+
+    assert result["success"] is True
+    assert result["checkpoint"]["assessment"] == {
+        "assessor": "none", "status": "not_requested", "automatic_replay": False,
+    }
+    asking.db.get_checkpoint_assessment_status.assert_not_awaited()
+
+
+def test_receipt_only_is_a_declared_boolean_parameter():
+    assert ProcessAgentUpdateParams().receipt_only is False
+    assert ProcessAgentUpdateParams(receipt_only=True).receipt_only is True

@@ -431,6 +431,29 @@ async def full_counts(identity_id):
         await conn.close()
 
 
+async def test_assessment_status_reads_each_recorded_state_and_writes_nothing(identities):
+    receipt = await accept(Backend(), identities[0])
+    read = lambda: Backend().get_checkpoint_assessment_status(  # noqa: E731
+        checkpoint_id=receipt.checkpoint_id, assessor="fixture",
+    )
+    # Accepted, and no assessment was ever claimed.
+    assert await read() is None
+    owner = await Backend().claim_checkpoint_assessment(checkpoint_id=receipt.checkpoint_id, assessor="fixture")
+    assert await read() == "started"
+    # Reading is not claiming: the owner's claim is untouched and still finishes.
+    assert await read() == "started"
+    assert await Backend().finish_checkpoint_assessment(
+        checkpoint_id=receipt.checkpoint_id, assessor="fixture",
+        claim_token=owner.claim_token, status="completed",
+    )
+    assert await read() == "completed"
+    # Another assessor's delivery is a different row.
+    assert await Backend().get_checkpoint_assessment_status(
+        checkpoint_id=receipt.checkpoint_id, assessor="someone-else",
+    ) is None
+    assert await counts(identities[0][1]) == {"checkpoints": 1, "events": 1, "last_seq": 1}
+
+
 @pytest.fixture
 def no_assessor_storage(monkeypatch):
     """Real PostgreSQL acceptance; admission and agent resolution are stubbed."""
