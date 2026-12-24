@@ -216,6 +216,44 @@ describe("Timeline tab", () => {
     expect(t.names()[0]).toContain("<img");
   });
 
+  it("draws tool-call turns neutrally, totals them, and skips empty turns", async () => {
+    const f = fixture(2);
+    const tools = (min, n, extra) => ({ kind: "tools", ts: iso(min), agent_id: uid(0), event_id: `t-${min}`, tool_calls: n, marked_errors: 0, not_executed: 0, repeated_failures: 0, unknown_status: null, lower_bound: false, host: "claude", ...extra });
+    f.events.push(tools(2, 9, { marked_errors: 2, lower_bound: true }), tools(1, 4), tools(0.5, 0));
+    const t = await mount(f);
+    const marks = [...t.rows()[0].querySelectorAll(".tl-mk.tools")];
+    expect(marks).toHaveLength(2);
+    expect(marks.some((m) => m.classList.contains("bad"))).toBe(false);
+    expect(t.rows()[0].querySelector(".tl-sub").textContent).toContain("at least 13 tool calls");
+    expect(t.rows()[1].querySelector(".tl-sub").textContent).not.toContain("tool call");
+    marks[0].click();
+    const detail = t.doc.getElementById("tl-detail").textContent;
+    expect(detail).toContain("9 tool calls · 2 marked as errors");
+    expect(detail).toContain("at least 9");
+    expect(detail).toContain("not reported");
+  });
+
+  it("states an exact tool-call total only when every turn is complete", async () => {
+    const turn = (min, n, lower) => ({ kind: "tools", ts: iso(min), agent_id: uid(0), event_id: `t-${min}`, tool_calls: n, marked_errors: 0, lower_bound: lower });
+    const sub = async (...turns) => {
+      const f = fixture(2);
+      f.events.push(...turns);
+      const t = await mount(f);
+      return { text: t.rows()[0].querySelector(".tl-sub").textContent, marks: t.rows()[0].querySelectorAll(".tl-mk.tools").length };
+    };
+    const whole = await sub(turn(2, 9, false), turn(1, 4, false));
+    expect(whole.text).toContain("13 tool calls");
+    expect(whole.text).not.toContain("at least");
+    expect((await sub(turn(2, 9, false), turn(1, null, false))).text).toContain("at least 9 tool calls");
+    const dropped = fixture(2);
+    dropped.events.push(turn(1, 4, false));
+    dropped.truncated = ["tools"];
+    expect((await mount(dropped)).rows()[0].querySelector(".tl-sub").textContent).toContain("at least 4 tool calls");
+    const cut = await sub(turn(1, 0, true));
+    expect(cut.text).toContain("at least 0 tool calls");
+    expect(cut.marks).toBe(1);
+  });
+
   it("renders external GitHub events neutrally without alarm classes and shows details", async () => {
     const r = fixture(2);
     r.events.push({
@@ -248,14 +286,17 @@ describe("Timeline tab", () => {
   });
 });
 
+const AGENT_KINDS = "&kinds=checkin,outcome,lifecycle,knowledge,lineage,dialectic,external";
+const KINDS = AGENT_KINDS + ",tools";
+
 describe("DATA.timeline", () => {
-  it("asks for the window and the substrate choice", async () => {
+  it("asks for the window, and for no hook-recorded kind when hook observations are off", async () => {
     const dom = new JSDOM("<div></div>", { runScripts: "outside-only", url: "https://gov.example/dashboard" });
     const urls = [];
     dom.window.fetch = async (url) => { urls.push(url); return { ok: true, status: 200, json: async () => ({ success: true, events: [], agents: [], truncated: [], counts: {} }) }; };
     dom.window.eval(dataSource);
     const r = await dom.window.DATA.timeline({ hours: 24, includeSubstrate: false });
-    expect(urls[0]).toBe("/v1/timeline?hours=24&include_substrate=0&limit=2000");
+    expect(urls[0]).toBe("/v1/timeline?hours=24&include_substrate=0&limit=2000" + AGENT_KINDS);
     expect(r.source).toBe("live");
     expect(r.data.events).toEqual([]);
   });
@@ -267,7 +308,7 @@ describe("DATA.timeline", () => {
     dom.window.eval(dataSource);
     await dom.window.DATA.timeline({ hours: 1 });
     await dom.window.DATA.timeline({ hours: 6 });
-    expect(urls).toEqual(["/v1/timeline?hours=1&include_substrate=1&limit=2000", "/v1/timeline?hours=6&include_substrate=1&limit=2000"]);
+    expect(urls).toEqual(["/v1/timeline?hours=1&include_substrate=1&limit=2000" + KINDS, "/v1/timeline?hours=6&include_substrate=1&limit=2000" + KINDS]);
   });
 });
 

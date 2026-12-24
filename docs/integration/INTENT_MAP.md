@@ -241,7 +241,8 @@ see (f). Raw model and timeout controls remain on hidden `delegate_inference`.
 
 Neither reports current work. `agent` returns registration and lifecycle:
 label, status, a declared `purpose`, update count and last-seen date.
-`observe` returns EISV state and verdict patterns. The server does not keep
+`observe` returns EISV state and verdict patterns, plus `tool_outcomes`:
+unscored tool-call counts from the host, not what the calls were. The server does not keep
 check-in text as history, and `cirs_protocol(protocol="state_announce")`
 carries EISV state and a trajectory signature, not a task description
 (`src/mcp_handlers/cirs/state.py`). The nearest thing to "what are they
