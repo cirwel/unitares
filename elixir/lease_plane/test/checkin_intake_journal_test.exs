@@ -404,6 +404,20 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     stop(j)
   end
 
+  @tag capture_log: true
+  test "a missing mark beside a journal with acknowledged items fences it", %{dir: dir} do
+    j = start(dir)
+    {:ok, 1} = Journal.append(j, item(1))
+    stop(j)
+
+    File.rm!(Path.join(dir, "checkin-intake.mark"))
+
+    j = start(dir)
+    assert Journal.stats(j).integrity == :gap
+    assert {:error, :integrity} = Journal.append(j, item(2))
+    stop(j)
+  end
+
   test "an empty mark beside a journal that acknowledged nothing is not damage", %{dir: dir} do
     j = start(dir)
     stop(j)

@@ -468,7 +468,9 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     with {:ok, io} <- :file.open(state.mark_path, [:read, :write, :binary, :raw]),
          :ok <- File.chmod(state.mark_path, 0o600),
          :ok <- if(existed?, do: :ok, else: sync_dir(state.dir)),
-         {:ok, mark, slot} <- read_mark(io, existed?) do
+         # A mark that is missing beside a journal that is there is judged
+         # like one that is empty.
+         {:ok, mark, slot} <- read_mark(io, existed? or File.exists?(state.path)) do
       {:ok, %{state | mark_io: io, mark: mark, mark_slot: slot}}
     end
   end
@@ -648,6 +650,14 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     end
   end
 
+  defp sync_file(path) do
+    with {:ok, io} <- :file.open(path, [:read, :write, :raw]) do
+      result = :file.sync(io)
+      _ = :file.close(io)
+      result
+    end
+  end
+
   defp open_and_load(state) do
     if File.exists?(state.path) do
       with {:ok, records, badbytes} <- read_file(state.path),
@@ -711,6 +721,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
 
     with {:ok, _} <- File.copy(state.path, copy),
          :ok <- File.chmod(copy, 0o600),
+         :ok <- sync_file(copy),
          {:ok, tmp_log} <- open_log(tmp, :read_write, false),
          :ok <- File.chmod(tmp, 0o600),
          :ok <- log_terms(tmp_log, known),
