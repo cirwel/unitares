@@ -96,16 +96,17 @@
   }
 
   const CI_WORDS = new Map([["failure", "failed"], ["success", "passed"]]);
+  const CI_FAILED = new Set(["failed", "timed out", "startup failure"]);
   // [word, results] pairs, failures first, then the most common.
   function ciByConclusion(runs) {
     const by = new Map();
     runs.forEach((r) => {
-      const c = String(r.conclusion || "");
-      const w = CI_WORDS.get(c) || c.replace(/_/g, " ").trim() || "completed";
+      const c = String(r.conclusion || "").trim().toLowerCase();
+      const w = CI_WORDS.get(c) || c.replace(/_/g, " ") || "completed";
       if (!by.has(w)) by.set(w, []);
       by.get(w).push(r);
     });
-    return [...by].sort((a, b) => (b[0] === "failed") - (a[0] === "failed") || b[1].length - a[1].length);
+    return [...by].sort((a, b) => CI_FAILED.has(b[0]) - CI_FAILED.has(a[0]) || b[1].length - a[1].length);
   }
   const ciSummary = (runs) => ciByConclusion(runs).map(([w, rs]) => `${rs.length} ${w}`).join(", ");
 
@@ -321,6 +322,9 @@
             });
             rows.push([`${word[0].toUpperCase()}${word.slice(1)} (${runs.length})`, names.join("; ")]);
           });
+          const distinct = (k) => [...new Set(e.runs.map((r) => r[k]).filter(Boolean))].join("; ");
+          if (distinct("fingerprint")) rows.push(["Fingerprints", distinct("fingerprint")]);
+          if (distinct("producer")) rows.push(["Producer", distinct("producer")]);
         } else if (e.event_type === "github.ci_result") {
           rows.push(["Workflow", e.workflow || e.app || "—"], ["Conclusion", e.conclusion || "—"]);
           if (Array.isArray(e.failed_jobs) && e.failed_jobs.length) {

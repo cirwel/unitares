@@ -293,6 +293,20 @@ describe("Timeline tab", () => {
     expect(detail).not.toContain("()");
   });
 
+  it("lists failures of every kind first and keeps each result's record", async () => {
+    const ci = (n, conclusion) => ({ kind: "external", ts: iso(9 - n), agent_id: uid(0), event_id: `r-${n}`, event_type: "github.ci_result",
+      repo: "example/repo", pr: 42, head_sha: "abc1234", workflow: `wf-${n}`, conclusion, fingerprint: `fp-${n}`, producer: "github_observer" });
+    const r = fixture(2);
+    r.events.push(ci(1, "success"), ci(2, "success"), ci(3, "success"), ci(4, " Failure "), ci(5, "failure"), ci(6, "timed_out"));
+    const t = await mount(r);
+    const mark = t.rows()[0].querySelector(".tl-mk.external");
+    expect(mark.title).toContain("CI · PR #42 · 2 failed, 1 timed out, 3 passed");
+    mark.click();
+    const detail = t.doc.getElementById("tl-detail").textContent;
+    for (const n of [1, 2, 3, 4, 5, 6]) expect(detail).toContain(`fp-${n}`);
+    expect(detail.split("github_observer")).toHaveLength(2);
+  });
+
   it("still draws when GitHub events carry malformed values", async () => {
     const r = fixture(2);
     const bad = { toString: null, valueOf: null };
