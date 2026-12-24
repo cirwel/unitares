@@ -30,6 +30,14 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   before its callers were answered. A mark above the last readable record
   is also a gap.
 
+  If a sync fails while the journal is running, every waiting caller is
+  told so, the journal is fenced, and the process stops. A record whose
+  sync failed may still be in the file. The next start reads the file and
+  treats what it finds as what happened: such an item is held, or such a
+  settlement stands, even though its caller was told it failed. Callers
+  therefore retry with the same id, which the journal answers as a
+  duplicate or as already settled.
+
   A fenced journal still lists and settles what it holds, so that it can
   be drained. It does not compact, because renumbering would hide the gap.
   The fence is written to its own file, `checkin-intake.fenced`, and holds
@@ -209,6 +217,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
       damaged_copy: nil,
       bytes: 0,
       lock_port: nil,
+      # Set when a sync has failed; the process stops straight after.
+      broken: nil,
       subscriber: nil,
       mark_path: Path.join(dir, "checkin-intake.mark"),
       mark_io: nil,
@@ -400,11 +410,14 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     # returned list and the later messages do not overlap.
     state = flush(state)
 
-    case state.subscriber do
-      {other, _ref} when other != pid ->
+    case state do
+      %{broken: reason} when reason != nil ->
+        {:stop, {:sync_failed, reason}, {:error, {:sync_failed, reason}}, state}
+
+      %{subscriber: {other, _ref}} when other != pid ->
         {:reply, {:error, :already_subscribed}, state}
 
-      current ->
+      %{subscriber: current} ->
         if current, do: Process.demonitor(elem(current, 1), [:flush])
         ref = Process.monitor(pid)
         {:reply, {:ok, pending_items(state)}, %{state | subscriber: {pid, ref}}}
@@ -440,24 +453,39 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     # before the file is replaced.
     state = flush(state)
 
-    if state.integrity == :ok do
-      case do_compact(state) do
-        {:ok, state} ->
-          {:reply, :ok, state}
+    cond do
+      state.broken != nil ->
+        reason = {:sync_failed, state.broken}
+        {:stop, reason, {:error, reason}, state}
 
-        {:error, reason, state} ->
-          # Memory may no longer match the file that is in place. Stop, and
-          # let the next start read the truth from disk.
-          {:stop, {:compaction_failed, reason}, {:error, reason}, state}
-      end
-    else
-      # Rewriting the file would renumber what survived and hide the gap.
-      {:reply, {:error, :integrity}, state}
+      state.integrity == :ok ->
+        compact_now(state)
+
+      true ->
+        # Rewriting the file would renumber what survived and hide the gap.
+        {:reply, {:error, :integrity}, state}
+    end
+  end
+
+  defp compact_now(state) do
+    case do_compact(state) do
+      {:ok, state} ->
+        {:reply, :ok, state}
+
+      {:error, reason, state} ->
+        # Memory may no longer match the file that is in place. Stop, and
+        # let the next start read the truth from disk.
+        {:stop, {:compaction_failed, reason}, {:error, reason}, state}
     end
   end
 
   @impl true
-  def handle_info(:flush, state), do: {:noreply, flush(state)}
+  def handle_info(:flush, state) do
+    case flush(state) do
+      %{broken: nil} = state -> {:noreply, state}
+      %{broken: reason} = state -> {:stop, {:sync_failed, reason}, state}
+    end
+  end
 
   def handle_info({:DOWN, ref, :process, pid, _reason}, %{subscriber: {pid, ref}} = state) do
     {:noreply, %{state | subscriber: nil}}
@@ -543,10 +571,12 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
         state
 
       {:error, reason} ->
-        # Not confirmed on disk. The callers are told so, the records are
-        # taken back out of memory so that a retry is not answered as a
-        # duplicate of something durable, and new items are refused until
-        # an operator has looked.
+        # Not confirmed on disk. The callers are told so, the journal is
+        # fenced so that new items are refused until an operator has
+        # looked, and the process then stops (see the callers of this
+        # function). Memory and the file may no longer agree: a record can
+        # be in the file although its caller was told it failed. The next
+        # start reads the file, and the file is the truth.
         Logger.error("checkin intake journal: sync failed: #{inspect(reason)}")
 
         for {from, _reply, _undo, _announce} <- Enum.reverse(waiting),
@@ -555,7 +585,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
         # Newest first, so that each record is taken back out on top of
         # the state it was written onto.
         state = Enum.reduce(waiting, state, fn {_, _, undo, _}, st -> undo(st, undo) end)
-        fence(state, {:sync_failed, reason})
+        %{fence(state, {:sync_failed, reason}) | broken: reason}
     end
   end
 

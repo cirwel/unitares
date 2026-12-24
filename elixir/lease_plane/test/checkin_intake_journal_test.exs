@@ -37,6 +37,30 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     end)
   end
 
+  # Makes the next durability step fail: the mark file handle is closed
+  # underneath the journal.
+  defp break_sync(journal) do
+    :sys.replace_state(journal, fn state ->
+      :ok = :file.close(state.mark_io)
+      state
+    end)
+  end
+
+  defp await_sync_failure(journal) do
+    ref = Process.monitor(journal)
+    assert_receive {:DOWN, ^ref, :process, ^journal, reason}, 5_000
+    assert match?({:sync_failed, _}, reason) or reason == :noproc
+    wait_until(fn -> not Process.alive?(journal) end)
+  end
+
+  # A caller that was still queued when the journal stopped sees an exit,
+  # not an answer.
+  defp safely(fun) do
+    fun.()
+  catch
+    :exit, _ -> {:error, :journal_stopped}
+  end
+
   defp wait_until(fun, tries \\ 500) do
     cond do
       fun.() -> :ok
@@ -217,29 +241,22 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
   end
 
   @tag capture_log: true
-  test "a gap that cannot be written down freezes the journal, settlements included",
-       %{dir: dir} do
+  test "a failed sync stops the journal even when the fence cannot be written", %{dir: dir} do
     j = start(dir)
     {:ok, 1} = Journal.append(j, item(1))
-
-    # The next sync fails, and the directory refuses new files, so the
-    # fence cannot be created.
-    :sys.replace_state(j, fn state ->
-      :ok = :file.close(state.mark_io)
-      state
-    end)
-
+    break_sync(j)
     File.chmod!(dir, 0o500)
     on_exit(fn -> File.chmod(dir, 0o700) end)
 
     assert {:error, {:sync_failed, _}} = Journal.append(j, item(2))
+    await_sync_failure(j)
     refute File.exists?(Path.join(dir, "checkin-intake.fenced"))
-    assert Journal.stats(j).integrity == :gap
-    assert {:error, :integrity} = Journal.append(j, item(3))
-    assert {:error, :fence_not_recorded} = Journal.settle(j, "id-1", {:delivered, "c"})
-    assert Enum.map(Journal.pending(j), & &1.id) == ["id-1"]
     File.chmod!(dir, 0o700)
-    Process.exit(j, :kill)
+
+    # It starts again from the file, and still holds what it acknowledged.
+    j = start(dir)
+    assert "id-1" in Enum.map(Journal.pending(j), & &1.id)
+    stop(j)
   end
 
   test "every acknowledged item survives the owner being killed", %{dir: dir} do
@@ -477,42 +494,53 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     stop(j)
   end
 
-  @tag capture_log: true
-  test "settlements retried against a failing sync stop at the size bound", %{dir: dir} do
-    j = start(dir, max_bytes: 6_000, reserve_bytes: 0)
+  test "parking and releasing one item over and over runs into the bound; compaction makes room",
+       %{dir: dir} do
+    j = start(dir, max_bytes: 8_000, reserve_bytes: 0)
     {:ok, 1} = Journal.append(j, item(1))
 
-    :sys.replace_state(j, fn state ->
-      :ok = :file.close(state.mark_io)
-      state
-    end)
+    cycle = fn ->
+      with :ok <- Journal.settle(j, "id-1", {:parked, "again"}), do: Journal.release(j, "id-1")
+    end
 
-    results = for _ <- 1..60, do: Journal.settle(j, "id-1", {:parked, "retry"})
-    assert {:error, {:sync_failed, _}} = hd(results)
-    assert {:error, :full} = List.last(results)
-    assert Journal.stats(j).bytes <= 6_000
-    assert Enum.map(Journal.pending(j), & &1.id) == ["id-1"]
-    Process.exit(j, :kill)
+    results = for _ <- 1..200, do: cycle.()
+    assert {:error, :full} in results
+    assert Journal.stats(j).bytes <= 8_000
+
+    # Whichever state it stopped in, the item is still held with its payload.
+    held = Journal.pending(j) ++ Enum.map(Journal.parked(j), & &1.item)
+    assert [%{id: "id-1", payload: payload}] = held
+    assert payload == item(1).payload
+
+    :ok = Journal.compact(j)
+    assert cycle.() in [:ok, {:error, :already_parked}]
+    stop(j)
   end
 
   @tag capture_log: true
-  test "a second settlement racing the first fails with the same sync", %{dir: dir} do
+  test "settlements racing a failed sync: none reports success, and the file decides", %{dir: dir} do
     j = start(dir)
     {:ok, 1} = Journal.append(j, item(1))
+    break_sync(j)
 
-    :sys.replace_state(j, fn state ->
-      :ok = :file.close(state.mark_io)
-      state
-    end)
+    tasks =
+      for _ <- 1..4,
+          do: Task.async(fn -> safely(fn -> Journal.settle(j, "id-1", {:delivered, "c"}) end) end)
 
-    tasks = for _ <- 1..4, do: Task.async(fn -> Journal.settle(j, "id-1", {:delivered, "c"}) end)
     results = Task.await_many(tasks, 15_000)
 
-    # None of them may report a settlement, or a prior settlement, that
-    # did not reach the disk.
-    assert Enum.all?(results, &match?({:error, {:sync_failed, _}}, &1))
-    assert Enum.map(Journal.pending(j), & &1.id) == ["id-1"]
-    Process.exit(j, :kill)
+    # None may report a settlement, or a prior settlement, that was not
+    # confirmed on disk.
+    assert Enum.all?(results, &match?({:error, _}, &1))
+    refute {:error, :already_settled} in results
+    await_sync_failure(j)
+
+    # The record may or may not be in the file. Either way the next start
+    # is consistent, and settling again ends in the same place.
+    j = start(dir)
+    assert Journal.settle(j, "id-1", {:delivered, "c"}) in [:ok, {:error, :already_settled}]
+    assert Journal.pending(j) == []
+    stop(j)
   end
 
   test "a second settlement racing a successful first is told so after the sync", %{dir: dir} do
@@ -526,22 +554,41 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
   end
 
   @tag capture_log: true
-  test "a failed sync on a settlement leaves the item pending with its payload", %{dir: dir} do
+  test "after a failed sync on a settlement, later transitions and a restart stay consistent",
+       %{dir: dir} do
     j = start(dir)
     {:ok, 1} = Journal.append(j, item(1))
     {:ok, 2} = Journal.append(j, item(2))
-
-    :sys.replace_state(j, fn state ->
-      :ok = :file.close(state.mark_io)
-      state
-    end)
+    break_sync(j)
 
     assert {:error, {:sync_failed, _}} = Journal.settle(j, "id-1", {:delivered, "c"})
-    pending = Journal.pending(j)
-    assert Enum.map(pending, & &1.id) == ["id-1", "id-2"]
-    assert hd(pending).payload == item(1).payload
+    await_sync_failure(j)
+
+    # The settlement may be in the file although its caller was told it
+    # failed. The file is the truth: id-1 is settled or it is pending with
+    # its payload, never something in between.
+    j = start(dir)
     assert Journal.stats(j).integrity == :gap
-    Process.exit(j, :kill)
+
+    case Enum.map(Journal.pending(j), & &1.id) do
+      ["id-2"] ->
+        assert {:error, :already_settled} = Journal.settle(j, "id-1", {:parked, "late"})
+
+      ["id-1", "id-2"] ->
+        assert hd(Journal.pending(j)).payload == item(1).payload
+        assert :ok = Journal.settle(j, "id-1", {:parked, "late"})
+        assert [%{item: %{id: "id-1", payload: payload}}] = Journal.parked(j)
+        assert payload == item(1).payload
+        assert :ok = Journal.release(j, "id-1")
+    end
+
+    stop(j)
+
+    # And once more from the file.
+    j = start(dir)
+    for held <- Journal.pending(j), do: assert(is_map(held.payload))
+    for %{item: held} <- Journal.parked(j), do: assert(is_map(held.payload))
+    stop(j)
   end
 
   @tag capture_log: true
@@ -582,30 +629,31 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
   end
 
   @tag capture_log: true
-  test "a failed sync answers every waiting caller with an error and is not a duplicate later",
+  test "a failed sync tells every waiting caller, stops the journal and leaves it fenced",
        %{dir: dir} do
     j = start(dir)
     {:ok, 1} = Journal.append(j, item(1))
+    break_sync(j)
 
-    # Make the next durability step fail: the mark file handle is closed
-    # underneath the journal.
-    :sys.replace_state(j, fn state ->
-      :ok = :file.close(state.mark_io)
-      state
-    end)
-
-    tasks = for _ <- 1..3, do: Task.async(fn -> Journal.append(j, item(2)) end)
+    tasks = for _ <- 1..3, do: Task.async(fn -> safely(fn -> Journal.append(j, item(2)) end) end)
     results = Task.await_many(tasks, 15_000)
     assert Enum.all?(results, &match?({:error, _}, &1))
     assert Enum.any?(results, &match?({:error, {:sync_failed, _}}, &1))
+    await_sync_failure(j)
 
-    # The unconfirmed item is not held, and a retry is refused, not
-    # answered as a duplicate of something durable.
-    assert Enum.map(Journal.pending(j), & &1.id) == ["id-1"]
-    assert {:error, :integrity} = Journal.append(j, item(2))
-    assert {:ok, :duplicate, 1} = Journal.append(j, item(1))
+    j = start(dir)
     assert Journal.stats(j).integrity == :gap
-    Process.exit(j, :kill)
+    assert File.exists?(Path.join(dir, "checkin-intake.fenced"))
+    assert {:error, :integrity} = Journal.append(j, item(3))
+
+    # What was acknowledged is held. The item whose sync failed may be in
+    # the file; if so it is held once, and a retry is a duplicate of it.
+    ids = Enum.map(Journal.pending(j), & &1.id)
+    assert "id-1" in ids
+    assert ids -- ["id-1", "id-2"] == []
+    assert ids == Enum.uniq(ids)
+    assert {:ok, :duplicate, 1} = Journal.append(j, item(1))
+    stop(j)
   end
 
   test "a duplicate sent alongside its first copy is answered after the same sync", %{dir: dir} do
@@ -862,37 +910,27 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
   end
 
   @tag capture_log: true
-  test "a second parking call racing the first fails with the same sync", %{dir: dir} do
+  test "parking calls racing a failed sync: none reports success, and the payload survives",
+       %{dir: dir} do
     j = start(dir)
     {:ok, 1} = Journal.append(j, item(1))
+    break_sync(j)
 
-    :sys.replace_state(j, fn state ->
-      :ok = :file.close(state.mark_io)
-      state
-    end)
+    tasks =
+      for _ <- 1..4,
+          do: Task.async(fn -> safely(fn -> Journal.settle(j, "id-1", {:parked, "x"}) end) end)
 
-    tasks = for _ <- 1..4, do: Task.async(fn -> Journal.settle(j, "id-1", {:parked, "x"}) end)
     results = Task.await_many(tasks, 15_000)
-    assert Enum.all?(results, &match?({:error, {:sync_failed, _}}, &1))
-    assert Enum.map(Journal.pending(j), & &1.id) == ["id-1"]
-    assert Journal.parked(j) == []
-    Process.exit(j, :kill)
-  end
+    assert Enum.all?(results, &match?({:error, _}, &1))
+    refute {:error, :already_parked} in results
+    await_sync_failure(j)
 
-  @tag capture_log: true
-  test "a failed sync while parking leaves the item pending, not parked", %{dir: dir} do
+    # Pending or parked, as the file has it; held once, with its payload.
     j = start(dir)
-    {:ok, 1} = Journal.append(j, item(1))
-
-    :sys.replace_state(j, fn state ->
-      :ok = :file.close(state.mark_io)
-      state
-    end)
-
-    assert {:error, {:sync_failed, _}} = Journal.settle(j, "id-1", {:parked, "x"})
-    assert Enum.map(Journal.pending(j), & &1.id) == ["id-1"]
-    assert Journal.parked(j) == []
-    Process.exit(j, :kill)
+    held = Journal.pending(j) ++ Enum.map(Journal.parked(j), & &1.item)
+    assert [%{id: "id-1", payload: payload}] = held
+    assert payload == item(1).payload
+    stop(j)
   end
 
   test "parked items count toward the bound and can still be resolved inside it", %{dir: dir} do
