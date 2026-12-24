@@ -171,18 +171,37 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     stop(j)
   end
 
-  test "the longest allowed id and detail still settle inside the reserved room", %{dir: dir} do
-    j = start(dir, max_bytes: 6_000, reserve_bytes: 0)
+  test "the longest allowed id, tag and detail still settle inside the reserved room",
+       %{dir: dir} do
+    j = start(dir, max_bytes: 20_000, reserve_bytes: 0)
     long = fn n -> String.pad_leading("#{n}", 128, "i") end
 
     accepted =
-      for n <- 1..50, match?({:ok, _}, Journal.append(j, item(n, %{id: long.(n)}))), do: long.(n)
+      for n <- 1..200,
+          match?({:ok, _}, Journal.append(j, item(n, %{id: long.(n)}))),
+          do: long.(n)
 
-    assert accepted != []
+    assert length(accepted) > 5
+    assert {:error, :full} = Journal.append(j, item(999))
     detail = String.duplicate("r", 256)
-    for id <- accepted, do: assert(:ok = Journal.settle(j, id, {:parked, detail}))
-    assert File.stat!(path(dir)).size <= 6_000
-    assert Journal.stats(j).bytes <= 6_000
+
+    for id <- accepted,
+        do: assert(:ok = Journal.settle(j, id, {:accepted_unassessed, detail}))
+
+    assert File.stat!(path(dir)).size <= 20_000
+    assert Journal.stats(j).bytes <= 20_000
+    stop(j)
+  end
+
+  test "a journal directory created several levels deep survives a restart", %{dir: dir} do
+    deep = Path.join([dir, "a", "b", "c"])
+    j = start(deep)
+    {:ok, 1} = Journal.append(j, item(1))
+    assert mode(deep) == 0o700
+    stop(j)
+
+    j = start(deep)
+    assert Enum.map(Journal.pending(j), & &1.id) == ["id-1"]
     stop(j)
   end
 

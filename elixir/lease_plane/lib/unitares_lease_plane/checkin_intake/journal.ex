@@ -53,9 +53,11 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
 
   # A settlement's detail is a checkpoint id, a reply code or a short
   # reason. Bounding it bounds the settlement record, which admission
-  # reserves room for.
+  # reserves room for. The largest settlement this module can write, a
+  # 128-byte id with the longest tag and a 256-byte detail, is 654 bytes
+  # by `record_bytes/1`; a test holds the reserve above that.
   @max_outcome_detail_bytes 256
-  @settlement_bytes 512
+  @settlement_bytes 768
 
   # The id is repeated in the settlement record, so its limit is part of
   # that bound. The key's limit is the check-in `idempotency_key` limit.
@@ -573,9 +575,28 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   # ── Open, repair, load ────────────────────────────────────────────────
 
   defp prepare_dir(dir) do
+    dir = Path.expand(dir)
+    created = missing_components(dir, [])
+
     with :ok <- File.mkdir_p(dir),
          :ok <- File.chmod(dir, 0o700) do
-      :ok
+      # A directory made just now exists durably only once its parent has
+      # been synced.
+      Enum.reduce_while(created, :ok, fn path, :ok ->
+        case sync_dir(Path.dirname(path)) do
+          :ok -> {:cont, :ok}
+          {:error, reason} -> {:halt, {:error, {:dir_sync_failed, reason}}}
+        end
+      end)
+    end
+  end
+
+  # The directories that `mkdir_p` is about to create, outermost first.
+  defp missing_components(path, acc) do
+    if File.exists?(path) or Path.dirname(path) == path do
+      acc
+    else
+      missing_components(Path.dirname(path), [path | acc])
     end
   end
 
