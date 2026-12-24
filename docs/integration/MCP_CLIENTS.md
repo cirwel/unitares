@@ -123,6 +123,10 @@ plugin, rules written for the old name stop matching and Claude Code asks for
 approval on every call. Add the plugin rule to `permissions.allow` in
 `~/.claude/settings.json` and delete the old one.
 
+A `*` rule approves every tool on the server in every project, including the
+ones that write. For narrower access, name tools one at a time or put the rule
+in one project's `.claude/settings.json`.
+
 ## Endpoints
 
 | Endpoint | Transport | Use case |
