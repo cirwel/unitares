@@ -526,6 +526,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   def format_status(status) do
     status
     |> Map.replace(:message, :redacted)
+    |> Map.replace_lazy(:reason, &redact_reason/1)
+    |> Map.replace(:log, [])
     |> Map.update(:state, nil, fn
       %{pending: pending, integrity: integrity, path: path} ->
         %{pending: map_size(pending), integrity: integrity, path: path}
@@ -534,6 +536,14 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
         other
     end)
   end
+
+  # The exit reason of a crash carries a stacktrace, and the top frame of
+  # a clause error holds the arguments, which can be an item. Only the
+  # kind of the reason is printed.
+  defp redact_reason(reason) when is_atom(reason), do: reason
+  defp redact_reason({%module{}, stack}) when is_list(stack), do: {module, :redacted}
+  defp redact_reason({kind, _detail}) when is_atom(kind), do: {kind, :redacted}
+  defp redact_reason(_reason), do: :redacted
 
   # ── Group commit ──────────────────────────────────────────────────────
 
@@ -1063,8 +1073,11 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
       end)
 
     # A file that had to be rebuilt and yielded nothing has lost its base
-    # record, and with it the arrival high-water mark.
-    gap? = gap? or (records == [] and state.repaired)
+    # record, and with it the arrival high-water mark. The exception is a
+    # journal whose mark has never been written: nothing was ever
+    # acknowledged from it, so it is a first start that was cut short, and
+    # it starts again as new.
+    gap? = gap? or (records == [] and state.repaired and state.mark not in [:empty, 0])
 
     # Records the mark vouches for must all be readable.
     gap? =

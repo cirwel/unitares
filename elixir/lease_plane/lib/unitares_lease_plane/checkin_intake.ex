@@ -243,10 +243,13 @@ defmodule UnitaresLeasePlane.CheckinIntake do
 
       {:error, :full} ->
         # Full may mean full of settled history. Take that out and try
-        # once more before refusing a report there is room for.
-        if retry? and Journal.compact(@journal) == :ok,
-          do: append(attrs, origin, false),
-          else: {:error, :full}
+        # once more before refusing a report there is room for. With
+        # nothing settled a rewrite frees nothing and only holds the
+        # journal up, so none is made.
+        if retry? and Journal.stats(@journal).settled_held > 0 and
+             Journal.compact(@journal) == :ok,
+           do: append(attrs, origin, false),
+           else: {:error, :full}
 
       {:error, :integrity} ->
         {:error, :fenced}

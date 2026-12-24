@@ -125,6 +125,24 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClientTest do
                PythonClient.deliver(item(%{}), Keyword.put(opts, :timeout_ms, 100))
     end
 
+    test "a client whose process is gone reports that, without the request", %{opts: opts} do
+      :ok = :inets.stop(:httpc, PythonClient.profile())
+      on_exit(fn -> PythonClient.ensure_profile() end)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:error, :http_client_down} =
+                   PythonClient.deliver(item(%{"secret" => "s3cret-argument"}), opts)
+
+          assert {:error, {:lookup_capability_unknown, :http_client_down}} =
+                   PythonClient.lookup(item(%{}), opts)
+        end)
+
+      refute log =~ "s3cret-argument"
+      refute log =~ "stub-token"
+      :ok = PythonClient.ensure_profile()
+    end
+
     test "an item without stored arguments is refused before any request", %{opts: opts} do
       assert {:error, :malformed_item} = PythonClient.deliver(%{key: "k", payload: "x"}, opts)
       refute_receive {:request, _, _, _}, 100

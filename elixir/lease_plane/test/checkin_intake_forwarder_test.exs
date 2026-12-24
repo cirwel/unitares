@@ -554,4 +554,155 @@ defmodule UnitaresLeasePlane.CheckinIntake.ForwarderTest do
 
     assert Journal.pending(j) == []
   end
+
+  describe "what a failed attempt or a crash may show" do
+    import ExUnit.CaptureLog
+
+    test "a call that raises is retried by its kind; nothing of the item is logged or stored", %{
+      journal: journal
+    } do
+      test = self()
+      {:ok, counter} = Agent.start_link(fn -> 0 end)
+
+      deliver = fn item ->
+        if Agent.get_and_update(counter, &{&1, &1 + 1}) == 0 do
+          raise ArgumentError, "bearer s3cret-token payload #{inspect(item.payload)}"
+        else
+          send(test, :second_attempt)
+          accepted(item.id)
+        end
+      end
+
+      log =
+        capture_log(fn ->
+          {:ok, _} =
+            Journal.append(journal, Map.put(item(1), :payload, %{"private" => "s3cret-payload"}))
+
+          {:ok, forwarder} =
+            Forwarder.start_link(
+              journal: journal,
+              deliver: deliver,
+              lookup: fn _ -> :not_found end,
+              observer: test,
+              base_backoff_ms: 5,
+              max_backoff_ms: 10
+            )
+
+          assert_receive :second_attempt, 2_000
+          assert_receive {:checkin_intake_settled, "id-1", {:delivered, "cp-id-1"}}, 2_000
+          GenServer.stop(forwarder)
+        end)
+
+      refute log =~ "s3cret"
+    end
+
+    test "a call that keeps raising is parked with a reason that names only the kind", %{
+      journal: journal
+    } do
+      deliver = fn item -> raise "s3cret #{inspect(item.payload)}" end
+
+      {:ok, _} =
+        Journal.append(journal, Map.put(item(1), :payload, %{"private" => "s3cret-payload"}))
+
+      log =
+        capture_log(fn ->
+          {:ok, forwarder} =
+            Forwarder.start_link(
+              journal: journal,
+              deliver: deliver,
+              lookup: fn _ -> :not_found end,
+              observer: self(),
+              base_backoff_ms: 1,
+              max_backoff_ms: 2,
+              max_attempts: 3
+            )
+
+          assert_receive {:checkin_intake_settled, "id-1", {:parked, reason}}, 2_000
+          assert reason =~ "attempt_raised"
+          assert reason =~ "RuntimeError"
+          refute reason =~ "s3cret"
+          GenServer.stop(forwarder)
+        end)
+
+      refute log =~ "s3cret"
+    end
+
+    test "format_status keeps only the kind of an exit reason" do
+      stack = [{Forwarder, :enqueue, [%{}, %{payload: %{"private" => "s3cret-payload"}}], []}]
+
+      for module <- [Forwarder, Journal] do
+        shown =
+          module.format_status(%{
+            message: {:checkin_intake_accepted, %{payload: "s3cret-payload"}},
+            reason:
+              {%FunctionClauseError{module: Forwarder, function: :enqueue, arity: 2}, stack},
+            log: [{:in, {:checkin_intake_accepted, %{payload: "s3cret-payload"}}}],
+            state: :unrecognised
+          })
+
+        refute inspect(shown) =~ "s3cret"
+        assert shown.reason == {FunctionClauseError, :redacted}
+        assert module.format_status(%{reason: :shutdown}).reason == :shutdown
+
+        assert module.format_status(%{reason: {:shutdown, {:journal_down, "s3cret"}}}).reason ==
+                 {:shutdown, :redacted}
+
+        assert module.format_status(%{reason: {"s3cret", 1}}).reason == :redacted
+      end
+    end
+  end
+
+  describe "a settlement the journal cannot store" do
+    defmodule RefusingJournal do
+      @moduledoc false
+      use GenServer
+
+      def init({items, refusals, test}),
+        do: {:ok, %{items: items, refusals: refusals, test: test}}
+
+      def handle_call({:subscribe, _pid}, _from, state), do: {:reply, {:ok, state.items}, state}
+
+      def handle_call({:settle, id, outcome}, _from, %{refusals: 0} = state) do
+        send(state.test, {:stored, id, outcome})
+        {:reply, :ok, state}
+      end
+
+      def handle_call({:settle, id, _outcome}, _from, state) do
+        send(state.test, {:refused, id})
+        {:reply, {:error, :full}, %{state | refusals: state.refusals - 1}}
+      end
+    end
+
+    test "is tried again by itself; the check-in is not sent to the server a second time" do
+      test = self()
+      first = item(1) |> Map.merge(%{ordinal: 1, received_at: DateTime.utc_now()})
+      second = item(2) |> Map.merge(%{ordinal: 2, received_at: DateTime.utc_now()})
+      {:ok, journal} = GenServer.start_link(RefusingJournal, {[first, second], 3, test})
+
+      deliver = fn item ->
+        send(test, {:sent, item.id})
+        accepted(item.id)
+      end
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        {:ok, forwarder} =
+          Forwarder.start_link(
+            journal: journal,
+            deliver: deliver,
+            lookup: fn _ -> :not_found end,
+            base_backoff_ms: 1,
+            max_backoff_ms: 5
+          )
+
+        assert_receive {:stored, "id-1", {:delivered, "cp-id-1"}}, 2_000
+        assert_receive {:stored, "id-2", {:delivered, "cp-id-2"}}, 2_000
+        GenServer.stop(forwarder)
+      end)
+
+      messages = Process.info(self(), :messages) |> elem(1)
+      assert Enum.count(messages, &(&1 == {:sent, "id-1"})) == 1
+      assert Enum.count(messages, &(&1 == {:sent, "id-2"})) == 1
+      assert Enum.count(messages, &(&1 == {:refused, "id-1"})) == 3
+    end
+  end
 end

@@ -1002,4 +1002,49 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     assert {:error, {:journal_open_failed, _}} =
              GenServer.start(Journal, dir: Path.join(blocker, "sub"))
   end
+
+  describe "a first start that was cut short" do
+    test "a journal file with no records and a mark never written starts as new" do
+      dir =
+        Path.join(
+          System.tmp_dir!(),
+          "checkin-intake-firststart-#{System.unique_integer([:positive])}"
+        )
+
+      File.mkdir_p!(dir)
+      on_exit(fn -> File.rm_rf!(dir) end)
+      path = Path.join(dir, "checkin-intake.journal")
+
+      # What is on disk if the process dies after creating both files and
+      # before the base record: an open, empty log and an empty mark.
+      {:ok, log} =
+        :disk_log.open(
+          name: make_ref(),
+          file: String.to_charlist(path <> ".making"),
+          type: :halt,
+          format: :internal
+        )
+
+      File.cp!(path <> ".making", path)
+      :ok = :disk_log.close(log)
+      File.rm!(path <> ".making")
+      File.write!(Path.join(dir, "checkin-intake.mark"), "")
+
+      {:ok, journal} = GenServer.start(Journal, dir: dir)
+      stats = Journal.stats(journal)
+      assert stats.integrity == :ok
+      refute File.exists?(Path.join(dir, "checkin-intake.fenced"))
+
+      assert {:ok, 1} =
+               Journal.append(journal, %{
+                 id: "a",
+                 key: "k",
+                 queue_key: "q",
+                 digest: "d",
+                 payload: %{}
+               })
+
+      GenServer.stop(journal)
+    end
+  end
 end

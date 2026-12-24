@@ -579,7 +579,11 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
 
       assert 202 in statuses
       assert List.last(statuses) == 503
+      # Nothing is settled, so a rewrite would free nothing: none is made.
+      path = Path.join(dir, "checkin-intake.journal")
+      inode = File.stat!(path).inode
       assert {503, %{"error" => "intake_full"}} = submit("agent-z", %{"response_text" => "x"})
+      assert File.stat!(path).inode == inode
 
       status = health()["checkin_intake"]
       assert status["state"] == "running"

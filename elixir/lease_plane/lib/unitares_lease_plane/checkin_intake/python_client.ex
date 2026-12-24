@@ -154,7 +154,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClient do
       autoredirect: false
     ]
 
-    case :httpc.request(:get, request, http_opts, [body_format: :binary], @profile) do
+    case request(:get, request, http_opts) do
       {:ok, {{_version, 200, _reason}, _headers, response}} ->
         case Jason.decode(response) do
           {:ok, %{"tools" => tools}} when is_list(tools) -> {:ok, Enum.any?(tools, &declares?/1)}
@@ -254,7 +254,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClient do
         autoredirect: false
       ]
 
-      case :httpc.request(:post, request, http_opts, [body_format: :binary], @profile) do
+      case request(:post, request, http_opts) do
         {:ok, {{_version, status, _reason}, _headers, response}} ->
           {:ok, status, decode(response)}
 
@@ -266,6 +266,15 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClient do
       {:error, %Protocol.UndefinedError{}} -> {:error, :arguments_not_json}
       {:error, reason} -> {:error, reason}
     end
+  end
+
+  # If the profile's process is gone, `:httpc.request/5` exits, and the
+  # exit reason holds the whole request: the bearer and the arguments.
+  # The exit is caught here so that neither reaches a log or a caller.
+  defp request(method, request, http_opts) do
+    :httpc.request(method, request, http_opts, [body_format: :binary], @profile)
+  catch
+    :exit, _reason -> {:error, :http_client_down}
   end
 
   defp decode(response) do

@@ -108,6 +108,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
       attempts: %{},
       # attempt pid => %{timer:, key:, phase:, verdict:}
       in_flight: %{},
+      # queue key => an outcome the journal has not yet stored
+      unsettled: %{},
       settled: %{}
     }
 
@@ -164,8 +166,9 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
 
   # An attempt that exits after reporting has already been taken out of
   # `in_flight`; one that is still there died without an answer.
-  def handle_info({:EXIT, pid, reason}, state) do
-    finish_attempt(state, pid, {:error, {:attempt_crashed, reason}})
+  # The reason can hold what the attempt was working on. It is not kept.
+  def handle_info({:EXIT, pid, _reason}, state) do
+    finish_attempt(state, pid, {:error, :attempt_crashed})
   end
 
   def handle_info({:attempt_timeout, pid}, state) do
@@ -181,7 +184,13 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
   def handle_info({:retry, key}, state) do
     if MapSet.member?(state.waiting, key) do
       state = %{state | waiting: MapSet.delete(state.waiting, key)}
-      {:noreply, state |> make_ready(key) |> schedule()}
+
+      case Map.fetch(state.unsettled, key) do
+        # The outcome is known and only its record is owed. Store it; do
+        # not send the check-in to the server again.
+        {:ok, outcome} -> {:noreply, state |> settle(key, outcome) |> schedule()}
+        :error -> {:noreply, state |> make_ready(key) |> schedule()}
+      end
     else
       {:noreply, state}
     end
@@ -208,6 +217,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
   def format_status(status) do
     status
     |> Map.replace(:message, :redacted)
+    |> Map.replace_lazy(:reason, &redact_reason/1)
+    |> Map.replace(:log, [])
     |> Map.update(:state, nil, fn
       %{queues: queues, in_flight: in_flight} ->
         %{keys: map_size(queues), in_flight: map_size(in_flight)}
@@ -216,6 +227,14 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
         other
     end)
   end
+
+  # The exit reason of a crash carries a stacktrace, and the top frame of
+  # a clause error holds the arguments, which can be an item. Only the
+  # kind of the reason is printed.
+  defp redact_reason(reason) when is_atom(reason), do: reason
+  defp redact_reason({%module{}, stack}) when is_list(stack), do: {module, :redacted}
+  defp redact_reason({kind, _detail}) when is_atom(kind), do: {kind, :redacted}
+  defp redact_reason(_reason), do: :redacted
 
   # ── Queues ────────────────────────────────────────────────────────────
 
@@ -267,7 +286,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
     fun = if phase == :deliver, do: state.deliver, else: state.lookup
     parent = self()
 
-    pid = spawn_link(fn -> send(parent, {:attempt_result, self(), fun.(item)}) end)
+    pid = spawn_link(fn -> send(parent, {:attempt_result, self(), attempt(fun, item)}) end)
     timer = Process.send_after(self(), {:attempt_timeout, pid}, state.attempt_timeout_ms)
 
     %{
@@ -276,6 +295,17 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
         in_flight:
           Map.put(state.in_flight, pid, %{timer: timer, key: key, phase: phase, verdict: verdict})
     }
+  end
+
+  # A call that raises or exits is an attempt that failed, reported by
+  # its kind. Left to crash, the process would log its exit reason, which
+  # can hold the item and the request's credentials.
+  defp attempt(fun, item) do
+    fun.(item)
+  rescue
+    error -> {:error, {:attempt_raised, error.__struct__}}
+  catch
+    kind, _value -> {:error, {:attempt_raised, kind}}
   end
 
   defp finish_attempt(state, pid, result) do
@@ -371,13 +401,13 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
 
   # Records the outcome of the key's head item. The item leaves the queue
   # only once the journal has stored the settlement; if it cannot, the
-  # item stays at the head and is retried, so nothing is dropped from
-  # memory that the journal still holds as pending.
+  # item stays at the head with its outcome, and storing that outcome is
+  # tried again later. The check-in itself is not sent again.
   defp settle(state, key, {tag, detail}) do
     item = head(state, key)
     outcome = {tag, bound(detail)}
 
-    case Journal.settle(state.journal, item.id, outcome) do
+    case store_settlement(state.journal, item.id, outcome) do
       result when result in [:ok, {:error, :already_settled}, {:error, :already_parked}] ->
         if state.observer, do: send(state.observer, {:checkin_intake_settled, item.id, outcome})
         {_, queue} = :queue.out(Map.fetch!(state.queues, key))
@@ -387,6 +417,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
           | known: MapSet.delete(state.known, item.id),
             busy: MapSet.delete(state.busy, key),
             attempts: Map.delete(state.attempts, key),
+            unsettled: Map.delete(state.unsettled, key),
             settled: Map.update(state.settled, tag, 1, &(&1 + 1))
         }
 
@@ -399,8 +430,22 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
       {:error, reason} ->
         Logger.error("checkin intake forwarder: could not store a settlement: #{inspect(reason)}")
         Process.send_after(self(), {:retry, key}, state.max_backoff_ms)
-        %{state | busy: MapSet.delete(state.busy, key), waiting: MapSet.put(state.waiting, key)}
+
+        %{
+          state
+          | busy: MapSet.delete(state.busy, key),
+            waiting: MapSet.put(state.waiting, key),
+            unsettled: Map.put(state.unsettled, key, outcome)
+        }
     end
+  end
+
+  # A journal that is busy past the call's limit is one more reason the
+  # settlement was not stored, not a reason for this process to stop.
+  defp store_settlement(journal, id, outcome) do
+    Journal.settle(journal, id, outcome)
+  catch
+    :exit, {:timeout, _call} -> {:error, :journal_timeout}
   end
 
   defp bound(detail) when byte_size(detail) <= @max_detail_bytes, do: detail
