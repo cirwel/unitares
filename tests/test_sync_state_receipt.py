@@ -470,7 +470,7 @@ def _service_ctx(kind: str):
 def _no_later_notices(monkeypatch):
     monkeypatch.setattr(
         "src.services.model_observations.attach_model_observation",
-        AsyncMock(side_effect=lambda result: result),
+        AsyncMock(side_effect=lambda result, **_: result),
     )
     monkeypatch.setattr(
         "src.knowledge_notices.attach_notices",
@@ -646,7 +646,7 @@ async def test_receipt_carries_compact_caller_model(_caller, monkeypatch, exact,
 
 
 @pytest.mark.asyncio
-async def test_other_shapes_keep_the_full_caller_model_observation(_caller, monkeypatch):
+async def test_other_shapes_keep_the_caller_model_observation_key(_caller, monkeypatch):
     observation = _observation(_caller)
     monkeypatch.setattr(observations, "read_model_observation", AsyncMock(return_value=observation))
     compact = _envelope(_with_receipts(_source()), "compact")
@@ -656,7 +656,7 @@ async def test_other_shapes_keep_the_full_caller_model_observation(_caller, monk
     )
     enriched = json.loads(result[0].text)
 
-    assert enriched["caller_model_observation"] == observation
+    assert enriched["caller_model_observation"] == observations._routine_observation(observation)
     assert "caller_model" not in enriched
 
 

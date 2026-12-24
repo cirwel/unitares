@@ -673,7 +673,13 @@ def compute_checkin_experiment_report(
     attrition_by_reason: dict[str, int] = Counter()
     outside_window_sessions = 0
     mixed_variant_sessions = 0
-    unexposed_wording_sessions = 0
+    # Only delivery exposure rows establish enrollment. A check-in may
+    # report delivery from memory even when that exposure write failed.
+    wording_exclusions = {
+        "no_delivery_row_no_checkin": 0,
+        "no_delivery_row_with_checkin": 0,
+        "first_delivery_row_after_checkin": 0,
+    }
     eligible_sessions: dict[str, tuple[_CanonicalSession, str]] = {}
 
     def _session_enrollment_ts(sess: _CanonicalSession) -> datetime:
@@ -697,12 +703,16 @@ def compute_checkin_experiment_report(
             continue
         if experiment_varies_wording:
             first_c_ts = earliest_agent_checkin_by_uid.get(uid)
-            if not sess.wording_delivered or (
+            if not sess.wording_delivered:
+                key = "no_delivery_row_no_checkin" if first_c_ts is None else "no_delivery_row_with_checkin"
+                wording_exclusions[key] += 1
+                continue
+            if (
                 first_c_ts is not None
                 and sess.first_wording_delivered_at is not None
                 and first_c_ts < sess.first_wording_delivered_at
             ):
-                unexposed_wording_sessions += 1
+                wording_exclusions["first_delivery_row_after_checkin"] += 1
                 continue
         variant_name = next(iter(sess.variants_seen))
         eligible_sessions[uid] = (sess, variant_name)
@@ -1142,7 +1152,8 @@ def compute_checkin_experiment_report(
             "eligible_exposed_sessions": len(eligible_sessions),
             "outside_enrollment_window_sessions": outside_window_sessions,
             "mixed_variant_sessions_excluded": mixed_variant_sessions,
-            "unexposed_wording_sessions_excluded": unexposed_wording_sessions,
+            "unexposed_wording_sessions_excluded": sum(wording_exclusions.values()),
+            "wording_exclusions": wording_exclusions,
             "non_adopter_sessions_excluded": dict(sorted(attrition_by_reason.items())),
             "pre_window_or_unlinked_events_excluded": pre_window_events_excluded,
             "non_advertised_forecasts_excluded": non_advertised_forecasts_excluded,
@@ -1434,6 +1445,13 @@ def format_human_report(report: Mapping[str, Any]) -> str:
             f"non_adopter={att['non_adopter_sessions_excluded']})"
         ),
     ]
+    reasons = att.get("wording_exclusions")
+    if reasons and any(reasons.values()):
+        lines.append(
+            f"  no wording-delivery exposure row: {reasons['no_delivery_row_no_checkin']} without "
+            f"an agent check-in, {reasons['no_delivery_row_with_checkin']} with one or more. "
+            f"First delivery row after an agent check-in: {reasons['first_delivery_row_after_checkin']}."
+        )
     variants = report.get("variants") or {}
     if not variants:
         lines.append("  variants: no eligible exposed sessions recorded in window")
