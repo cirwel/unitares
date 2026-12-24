@@ -723,7 +723,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     for n <- 1..3, do: {:ok, _} = Journal.append(j, item(n))
     :ok = Journal.settle(j, "id-2", {:delivered, "c"})
 
-    assert Enum.map(Journal.subscribe(j, self()), & &1.id) == ["id-1", "id-3"]
+    assert {:ok, held} = Journal.subscribe(j, self())
+    assert Enum.map(held, & &1.id) == ["id-1", "id-3"]
     refute_receive {:checkin_intake_accepted, _}, 50
 
     tasks = for n <- 4..23, do: Task.async(fn -> Journal.append(j, item(n)) end)
@@ -753,10 +754,16 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
         Process.sleep(:infinity)
       end)
 
-    assert_receive {:first_got, []}, 5_000
+    assert_receive {:first_got, {:ok, []}}, 5_000
+
+    # While the first is alive, nobody else may subscribe; it may again.
+    assert {:error, :already_subscribed} = Journal.subscribe(j, self())
+    ref = Process.monitor(first)
     Process.exit(first, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^first, :killed}, 5_000
     {:ok, 1} = Journal.append(j, item(1))
-    assert Enum.map(Journal.subscribe(j, self()), & &1.id) == ["id-1"]
+    assert {:ok, [%{id: "id-1"}]} = Journal.subscribe(j, self())
+    assert {:ok, [%{id: "id-1"}]} = Journal.subscribe(j, self())
     {:ok, 2} = Journal.append(j, item(2))
     assert_receive {:checkin_intake_accepted, %{id: "id-2"}}, 5_000
     stop(j)
@@ -827,18 +834,29 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     {:ok, 1} = Journal.append(j, item(1))
     {:ok, 2} = Journal.append(j, item(2))
     :ok = Journal.settle(j, "id-1", {:parked, "x"})
-    assert Journal.subscribe(j, self()) |> Enum.map(& &1.id) == ["id-2"]
+    assert {:ok, [%{id: "id-2"}]} = Journal.subscribe(j, self())
 
     assert {:error, :not_parked} = Journal.release(j, "id-2")
     assert {:error, :unknown_id} = Journal.release(j, "nope")
     assert :ok = Journal.release(j, "id-1")
-    assert_receive {:checkin_intake_accepted, %{id: "id-1", ordinal: 1}}, 5_000
-    assert Enum.map(Journal.pending(j), & &1.id) == ["id-1", "id-2"]
+    # Released means arriving again: a new ordinal, behind what is held.
+    assert_receive {:checkin_intake_accepted, %{id: "id-1", ordinal: 3}}, 5_000
+    assert Enum.map(Journal.pending(j), &{&1.id, &1.ordinal}) == [{"id-2", 2}, {"id-1", 3}]
     assert Journal.parked(j) == []
+    assert {:ok, 4} = Journal.append(j, item(4))
+    stop(j)
+
+    # The same order is read back after a restart, and after compaction.
+    j = start(dir)
+    order = [{"id-2", 2}, {"id-1", 3}, {"id-4", 4}]
+    assert Enum.map(Journal.pending(j), &{&1.id, &1.ordinal}) == order
+    :ok = Journal.compact(j)
+    assert Enum.map(Journal.pending(j), &{&1.id, &1.ordinal}) == order
+    assert {:ok, 5} = Journal.append(j, item(5))
     stop(j)
 
     j = start(dir)
-    assert Enum.map(Journal.pending(j), & &1.id) == ["id-1", "id-2"]
+    assert Enum.map(Journal.pending(j), & &1.ordinal) == [2, 3, 4, 5]
     assert Journal.parked(j) == []
     stop(j)
   end

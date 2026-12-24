@@ -118,8 +118,16 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
     journal_pid = GenServer.whereis(journal)
     Process.link(journal_pid)
     state = %{state | journal_pid: journal_pid}
-    state = journal |> Journal.subscribe(self()) |> Enum.reduce(state, &enqueue(&2, &1))
-    {:ok, schedule(state)}
+
+    case Journal.subscribe(journal, self()) do
+      {:ok, held} ->
+        {:ok, held |> Enum.reduce(state, &enqueue(&2, &1)) |> schedule()}
+
+      {:error, :already_subscribed} ->
+        # Another forwarder is delivering from this journal. Two would
+        # each deliver every item.
+        {:stop, :journal_already_has_a_forwarder}
+    end
   end
 
   @impl true

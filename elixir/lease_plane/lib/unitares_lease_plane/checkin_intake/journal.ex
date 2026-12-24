@@ -132,10 +132,12 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   From then on every newly stored item is sent to `pid` as
   `{:checkin_intake_accepted, item}`, in arrival order and only after its
   sync. Nothing stored falls between the returned list and the messages.
-  There is one subscriber; a later call replaces it, and a subscriber that
-  exits is dropped.
+  There is one subscriber. While it is alive another process is refused
+  with `{:error, :already_subscribed}`, since two would each deliver every
+  item. A subscriber that exits is dropped, and the same process may
+  subscribe again.
   """
-  @spec subscribe(GenServer.server(), pid()) :: [item()]
+  @spec subscribe(GenServer.server(), pid()) :: {:ok, [item()]} | {:error, :already_subscribed}
   def subscribe(journal, pid) when is_pid(pid), do: GenServer.call(journal, {:subscribe, pid})
 
   @doc """
@@ -150,9 +152,9 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   def parked(journal), do: GenServer.call(journal, :parked)
 
   @doc """
-  Makes a parked item pending again, and announces it to the subscriber
-  as a newly stored item, so that it is delivered again in its key's
-  queue.
+  Makes a parked item pending again. It is treated as arriving again: it
+  takes a new ordinal, goes to the back of its key's queue, and is
+  announced to the subscriber as a newly stored item.
   """
   @spec release(GenServer.server(), String.t(), timeout()) :: :ok | {:error, term()}
   def release(journal, id, timeout \\ 15_000),
@@ -343,8 +345,14 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   def handle_call({:release, id}, from, state) do
     case Map.fetch(state.index, id) do
       {:ok, %{settled?: :parked, ordinal: ordinal} = entry} when state.fence_recorded ->
-        record = {:v1, :release, state.next_n, id, DateTime.utc_now()}
+        # A released item arrives again: it takes a new ordinal and goes
+        # to the back of its key's queue. Its place is then the same
+        # whether the forwarder hears of it now or reads it after a
+        # restart.
+        new_ordinal = state.next_ordinal
+        record = {:v1, :release, state.next_n, id, new_ordinal, DateTime.utc_now()}
         %{item: item} = parked = Map.fetch!(state.parked, ordinal)
+        item = %{item | ordinal: new_ordinal}
 
         with :ok <- check_settlement_room(state, record),
              :ok <- :disk_log.log(state.log, record) do
@@ -352,12 +360,13 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
             state
             | bytes: state.bytes + record_bytes(record),
               next_n: state.next_n + 1,
-              index: Map.put(state.index, id, %{entry | settled?: false}),
+              next_ordinal: new_ordinal + 1,
+              index: Map.put(state.index, id, %{entry | settled?: false, ordinal: new_ordinal}),
               parked: Map.delete(state.parked, ordinal),
-              pending: Map.put(state.pending, ordinal, item)
+              pending: Map.put(state.pending, new_ordinal, item)
           }
 
-          undo = {:restore, {id, entry, nil, parked}}
+          undo = {:unrelease, id, entry, parked, new_ordinal}
           {:noreply, await_flush(state, from, :ok, undo, item)}
         else
           {:error, reason} -> {:reply, {:error, reason}, state}
@@ -390,9 +399,16 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     # are announced when that sync succeeds. Flush first, so that the
     # returned list and the later messages do not overlap.
     state = flush(state)
-    if state.subscriber, do: Process.demonitor(elem(state.subscriber, 1), [:flush])
-    ref = Process.monitor(pid)
-    {:reply, pending_items(state), %{state | subscriber: {pid, ref}}}
+
+    case state.subscriber do
+      {other, _ref} when other != pid ->
+        {:reply, {:error, :already_subscribed}, state}
+
+      current ->
+        if current, do: Process.demonitor(elem(current, 1), [:flush])
+        ref = Process.monitor(pid)
+        {:reply, {:ok, pending_items(state)}, %{state | subscriber: {pid, ref}}}
+    end
   end
 
   def handle_call(:pending, _from, state), do: {:reply, pending_items(state), state}
@@ -570,6 +586,15 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
       | index: Map.put(state.index, id, entry),
         pending: put_or_delete.(state.pending, pending_item),
         parked: put_or_delete.(state.parked, parked_entry)
+    }
+  end
+
+  defp undo(state, {:unrelease, id, entry, parked, new_ordinal}) do
+    %{
+      state
+      | index: Map.put(state.index, id, entry),
+        pending: Map.delete(state.pending, new_ordinal),
+        parked: Map.put(state.parked, entry.ordinal, parked)
     }
   end
 
@@ -1040,7 +1065,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
        when is_integer(n) and is_atom(tag) and is_binary(detail),
        do: true
 
-  defp known_record?({:v1, :release, n, _, _}) when is_integer(n), do: true
+  defp known_record?({:v1, :release, n, _, o, _}) when is_integer(n) and is_integer(o), do: true
   defp known_record?(_), do: false
 
   defp base?({:v1, :base, _, _}), do: true
@@ -1049,7 +1074,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   defp record_number({:v1, :base, n, _}), do: n
   defp record_number({:v1, :accept, n, _}), do: n
   defp record_number({:v1, :settle, n, _, _, _}), do: n
-  defp record_number({:v1, :release, n, _, _}), do: n
+  defp record_number({:v1, :release, n, _, _, _}), do: n
 
   defp apply_record(state, {:v1, :base, _n, next_ordinal}) do
     %{state | next_ordinal: max(state.next_ordinal, next_ordinal)}
@@ -1080,14 +1105,15 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     end
   end
 
-  defp apply_record(state, {:v1, :release, _n, id, _at}) do
+  defp apply_record(state, {:v1, :release, _n, id, new_ordinal, _at}) do
     with {:ok, %{settled?: :parked} = entry} <- Map.fetch(state.index, id),
          {:ok, %{item: item}} <- Map.fetch(state.parked, entry.ordinal) do
       %{
         state
-        | index: Map.put(state.index, id, %{entry | settled?: false}),
+        | next_ordinal: max(state.next_ordinal, new_ordinal + 1),
+          index: Map.put(state.index, id, %{entry | settled?: false, ordinal: new_ordinal}),
           parked: Map.delete(state.parked, entry.ordinal),
-          pending: Map.put(state.pending, entry.ordinal, item)
+          pending: Map.put(state.pending, new_ordinal, %{item | ordinal: new_ordinal})
       }
     else
       _ -> state

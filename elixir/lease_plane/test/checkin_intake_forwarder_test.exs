@@ -288,6 +288,60 @@ defmodule UnitaresLeasePlane.CheckinIntake.ForwarderTest do
     assert Journal.pending(j) == []
   end
 
+  test "a second forwarder on the same journal does not start", %{journal: j} do
+    f = start_forwarder(j, scripted(%{}))
+    Process.flag(:trap_exit, true)
+
+    assert {:error, :journal_already_has_a_forwarder} =
+             GenServer.start(Forwarder,
+               journal: j,
+               deliver: fn _ -> flunk("a second forwarder delivered") end,
+               lookup: fn _ -> :not_found end
+             )
+
+    # The first is unaffected.
+    {:ok, _} = Journal.append(j, item(1))
+    assert settled("id-1") == {:delivered, "cp-id-1"}
+    assert Process.alive?(f)
+  end
+
+  test "a released item goes behind its key's queue, live and after a restart alike",
+       %{journal: j} do
+    test = self()
+
+    # id-1 is parked on its first attempt; everything else waits to be let go.
+    deliver = fn item ->
+      send(test, {:started, item.id, self()})
+
+      receive do
+        {:answer, answer} -> answer
+      end
+    end
+
+    f = start_forwarder(j, {deliver, fn _ -> :not_found end})
+    for n <- 1..3, do: {:ok, _} = Journal.append(j, item(n))
+    assert_receive {:started, "id-1", p}, 5_000
+    send(p, {:answer, coded("AGENT_PAUSED")})
+    assert settled("id-1") == {:parked, "AGENT_PAUSED"}
+    assert_receive {:started, "id-2", p2}, 5_000
+
+    # Released while id-2 is in flight and id-3 is queued.
+    :ok = Journal.release(j, "id-1")
+    assert Enum.map(Journal.pending(j), & &1.id) == ["id-2", "id-3", "id-1"]
+
+    # Stop the forwarder; a new one must work in that same order.
+    :ok = GenServer.stop(f)
+    _ = p2
+    start_forwarder(j, {deliver, fn _ -> :not_found end})
+
+    for id <- ["id-2", "id-3", "id-1"] do
+      assert_receive {:started, ^id, pid}, 5_000
+      refute_receive {:started, _, _}, 50
+      send(pid, {:answer, accepted(id)})
+      assert settled(id) == {:delivered, "cp-" <> id}
+    end
+  end
+
   test "when the lookup cannot be made the item is retried, not refused", %{journal: j} do
     {:ok, calls} = Agent.start_link(fn -> 0 end)
     test = self()
