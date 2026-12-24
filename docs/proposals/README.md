@@ -21,8 +21,10 @@ implementation is Built. The archive includes Parked questions that may resume.
 ## Dispositions
 
 Each index row carries a tag. A tag is a dated reading of the document's own
-status line, last re-read on **2026-11-23**; earlier readings are in this file's
-git history. Tags are not a work queue or permission to build: an Active row can
+status line, and rows were read on different dates: the first reading was on
+2026-09-03, the last full re-read on **2026-11-23**, and the Active rows were
+re-read on **2026-12-24**. A row that no re-read flagged keeps its earlier
+reading. The earlier passes are in this file's git history. Tags are not a work queue or permission to build: an Active row can
 be blocked or already partly built. Read the body and its linked implementation
 before choosing work.
 
@@ -35,7 +37,7 @@ before choosing work.
 | **Closed** | A recorded decision, refutation, superseded draft, negative result, or dated record retained as provenance. |
 
 Current counts:
-Built 53 · Registered 8 · Active 6 · Parked 40 · Closed 38
+Built 54 · Registered 8 · Active 6 · Parked 39 · Closed 38
 
 The counts cover the tagged entries across all three indexes and are checked
 mechanically; the tags remain a dated reading. A protocol that registers at
