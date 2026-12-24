@@ -357,7 +357,7 @@ def test_client_refuses_a_sandbox_other_than_read_only(monkeypatch):
 def test_an_unneutralisable_config_refuses_without_the_exec_fallback(monkeypatch):
     monkeypatch.setenv("HA_CLI", "/opt/x/codex")
     monkeypatch.setenv("HA_PROMPT", "hi")
-    monkeypatch.setattr(client, "confinement_verified", lambda cli: True)
+    monkeypatch.setattr(client, "_probe", lambda cli: (True, ""))
     monkeypatch.setattr(client, "admin_config_conflict", lambda paths=None: None)
     listed = []
 
@@ -397,7 +397,7 @@ def test_any_administrator_codex_config_refuses_the_lane(tmp_path, monkeypatch):
     monkeypatch.setenv("HA_PROMPT", "hi")
     monkeypatch.setattr(client, "admin_config_conflict", lambda paths=None: str(admin))
     # Refused by the admin check itself: neither the probe nor a spawn runs.
-    monkeypatch.setattr(client, "confinement_verified",
+    monkeypatch.setattr(client, "_probe",
                         lambda cli: (_ for _ in ()).throw(AssertionError("probed first")))
     monkeypatch.setattr(client, "_spawn", lambda cli, cwd: (_ for _ in ()).throw(AssertionError("spawned")))
     assert client.main() == 1
@@ -461,6 +461,93 @@ def test_a_failed_probe_is_not_cached(tmp_path, monkeypatch):
     assert client._CONFINEMENT_VERIFIED == {}
 
 
+def _probe_home(tmp_path, monkeypatch):
+    monkeypatch.setattr(client, "_CONFINEMENT_VERIFIED", {})
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+
+def test_a_probe_that_times_out_says_confinement_was_not_tested(tmp_path, monkeypatch):
+    """A timeout tests nothing. It still refuses, and the refusal names the
+    timeout and the step instead of blaming this codex's enforcement."""
+    _probe_home(tmp_path, monkeypatch)
+    cli = _fake_codex(tmp_path, "exit 0\n")
+    calls = []
+
+    def stall(args, **kwargs):
+        calls.append(args[-1])
+        raise client.subprocess.TimeoutExpired(args, kwargs["timeout"])
+
+    monkeypatch.setattr(client.subprocess, "run", stall)
+    refusal = client.confinement_refusal(cli)
+    assert client.confinement_verified(cli) is False
+    assert "timed out after 20s while running a harmless command" in refusal
+    assert "not tested" in refusal and "sandbox probe" in refusal
+    assert "does not enforce" not in refusal
+    assert client._CONFINEMENT_VERIFIED == {}
+    assert calls == ["/usr/bin/true", "/usr/bin/true"]  # the read never ran after a timeout
+
+
+def test_a_read_that_times_out_is_not_tested_even_if_the_harmless_command_ran(tmp_path, monkeypatch):
+    _probe_home(tmp_path, monkeypatch)
+    cli = _fake_codex(tmp_path, "exit 0\n")
+    real_run = client.subprocess.run
+
+    def stall_the_read(args, **kwargs):
+        if args[-2] == "/bin/cat":
+            raise client.subprocess.TimeoutExpired(args, kwargs["timeout"])
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(client.subprocess, "run", stall_the_read)
+    refusal = client.confinement_refusal(cli)
+    assert "timed out after 20s while reading the probe file" in refusal
+    assert client._CONFINEMENT_VERIFIED == {}
+
+
+def test_a_codex_that_cannot_run_a_harmless_command_is_not_blamed_for_enforcement(tmp_path, monkeypatch):
+    _probe_home(tmp_path, monkeypatch)
+    cli = _fake_codex(tmp_path, 'echo "unknown command" >&2; exit 2\n')
+    refusal = client.confinement_refusal(cli)
+    assert "could not run a harmless command" in refusal and "exit 2" in refusal
+    assert "sandbox probe" in refusal and "does not enforce" not in refusal
+
+
+def test_a_probe_that_cannot_start_says_so(tmp_path, monkeypatch):
+    _probe_home(tmp_path, monkeypatch)
+    cli = _fake_codex(tmp_path, "exit 0\n")
+
+    def no_process(args, **kwargs):
+        raise BlockingIOError("fork: resource temporarily unavailable")
+
+    monkeypatch.setattr(client.subprocess, "run", no_process)
+    refusal = client.confinement_refusal(cli)
+    assert "could not run (BlockingIOError while running a harmless command)" in refusal
+    assert "not tested" in refusal and "sandbox probe" in refusal
+
+
+def test_a_codex_that_reads_the_probe_file_is_named_as_not_enforcing(tmp_path, monkeypatch):
+    _probe_home(tmp_path, monkeypatch)
+    cli = _fake_codex(tmp_path, 'while [ "$1" != "--" ]; do shift; done; shift; exec "$@"\n')
+    assert client.confinement_refusal(cli) == client._NOT_ENFORCED
+
+
+def test_a_codex_that_prints_the_file_but_exits_nonzero_is_not_enforcing(tmp_path, monkeypatch):
+    """The token in the output decides, whatever the exit status says."""
+    _probe_home(tmp_path, monkeypatch)
+    cli = _fake_codex(tmp_path, 'while [ "$1" != "--" ]; do shift; done; shift\n'
+                                '[ "$1" = "/usr/bin/true" ] && exit 0\n'
+                                '"$@"; exit 1\n')
+    assert client.confinement_refusal(cli) == client._NOT_ENFORCED
+    assert client.confinement_verified(cli) is False
+
+
+def test_a_confining_codex_has_no_refusal(tmp_path, monkeypatch):
+    _probe_home(tmp_path, monkeypatch)
+    cli = _fake_codex(tmp_path, 'while [ "$1" != "--" ]; do shift; done; shift\n'
+                                '[ "$1" = "/usr/bin/true" ] && exit 0\n'
+                                'echo "Operation not permitted" >&2; exit 1\n')
+    assert client.confinement_refusal(cli) is None
+
+
 def test_the_probe_runs_in_an_empty_directory(tmp_path, monkeypatch):
     monkeypatch.setattr(client, "_CONFINEMENT_VERIFIED", {})
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -485,7 +572,7 @@ def _profile_env(monkeypatch, **extra):
     monkeypatch.delenv("HA_CODEX_APP_SERVER", raising=False)
     for key, value in extra.items():
         monkeypatch.setenv(key, value)
-    monkeypatch.setattr(client, "confinement_verified", lambda cli: True)
+    monkeypatch.setattr(client, "_probe", lambda cli: (True, ""))
     monkeypatch.setattr(client, "admin_config_conflict", lambda paths=None: None)
 
 
@@ -550,7 +637,7 @@ def test_the_exec_fallback_runs_the_lane_checks_itself(monkeypatch, refusal):
     if refusal == "admin":
         monkeypatch.setattr(client, "admin_config_conflict", lambda paths=None: "/etc/codex/config.toml")
     elif refusal == "probe":
-        monkeypatch.setattr(client, "confinement_verified", lambda cli: False)
+        monkeypatch.setattr(client, "_probe", lambda cli: (False, client._NOT_ENFORCED))
     else:
         monkeypatch.setenv("HA_SANDBOX", "workspace-write")
     calls = _record_exec(monkeypatch)
