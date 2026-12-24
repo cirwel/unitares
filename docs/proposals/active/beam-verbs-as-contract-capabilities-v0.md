@@ -232,8 +232,8 @@ Two conventions this must follow:
 
 - **Consolidated action-router tools**, one per noun (`msg`, `lease`) — like
   `knowledge` and `dialectic` — not eight new names on a registry that already
-  carries 43 registered tools plus 8 workflow aliases, all advertised in every
-  tool mode.
+  carries 43 registered tools plus 8 workflow aliases, 13 of them advertised in
+  the default `progressive` mode.
 - **Stakes classification is mandatory, not optional.** Every new `(tool,
   action)` pair needs an entry in `src/mcp_handlers/stakes_table.py`, which
   fails closed to `high` for unknown pairs. The table is currently inert (no
