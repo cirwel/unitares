@@ -87,6 +87,15 @@ defmodule UnitaresLeasePlane.Application do
       System.get_env("UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE_COMMIT") == "1"
     )
 
+    # Directories a file_write may land under. Empty unless configured.
+    Application.put_env(
+      :lease_plane,
+      :file_write_allowed_roots,
+      UnitaresLeasePlane.FileWriteExecutor.parse_roots(
+        System.get_env("UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS")
+      )
+    )
+
     # Explicit record_only -> execute continuity remains independently gated.
     # A deploy may exercise direct execute without accepting promotion claims;
     # the promotion gate is enabled only after the continuity review conditions

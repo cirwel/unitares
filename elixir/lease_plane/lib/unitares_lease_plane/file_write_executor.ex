@@ -9,6 +9,11 @@ defmodule UnitaresLeasePlane.FileWriteExecutor do
 
   Both dispatch and commit flags default off. Commit-off is a validating
   dry-run with no reservation or filesystem mutation.
+
+  The target must also sit under a directory named in
+  `UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS`. That list is empty by default,
+  and both the dry-run and the live write refuse a path outside it with
+  `:path_outside_allowed_roots`.
   """
 
   @behaviour UnitaresLeasePlane.EffectExecutor
@@ -37,11 +42,59 @@ defmodule UnitaresLeasePlane.FileWriteExecutor do
   def resolved_target_surface(payload, leases) do
     with raw when is_binary(raw) <- Map.get(payload, "path") || {:error, :path_required},
          {:ok, canonical} <- Canonicalize.canonicalize("file://" <> raw),
-         true <- canonical in lease_surfaces(leases) || {:error, :surface_path_mismatch} do
+         true <- canonical in lease_surfaces(leases) || {:error, :surface_path_mismatch},
+         :ok <- check_allowed_root(strip_scheme(canonical)) do
       {:ok, canonical}
     else
       {:error, reason} -> {:error, reason}
       _ -> {:error, :surface_path_mismatch}
+    end
+  end
+
+  @doc """
+  Turn the operator's root list (`UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS`,
+  absolute directories separated by `:`) into the canonical form the path
+  check compares against. A root that is relative, is `/`, or cannot be
+  canonicalized is dropped: the list only ever gets narrower.
+  """
+  def parse_roots(nil), do: []
+
+  def parse_roots(raw) when is_binary(raw) do
+    raw
+    |> String.split(":", trim: true)
+    |> Enum.map(&String.trim/1)
+    |> Enum.flat_map(&canonical_root/1)
+    |> Enum.uniq()
+  end
+
+  defp canonical_root("/" <> _ = dir) do
+    case Canonicalize.canonicalize("file://" <> dir) do
+      {:ok, "file://" <> path} when path not in ["", "/"] -> [path]
+      _ -> []
+    end
+  end
+
+  defp canonical_root(_), do: []
+
+  # A file_write may only land under a directory the operator listed. The list
+  # is empty unless configured, so an unconfigured plane writes nowhere. The
+  # check runs on the canonical path, after links in the existing part of the
+  # path are resolved, and refuses any `.` or `..` segment left in a tail that
+  # does not exist yet.
+  defp check_allowed_root(path) do
+    segments = String.split(path, "/")
+
+    cond do
+      "." in segments or ".." in segments -> {:error, :path_outside_allowed_roots}
+      Enum.any?(allowed_roots(), &String.starts_with?(path, &1 <> "/")) -> :ok
+      true -> {:error, :path_outside_allowed_roots}
+    end
+  end
+
+  defp allowed_roots do
+    case Application.get_env(:lease_plane, :file_write_allowed_roots, []) do
+      roots when is_list(roots) -> Enum.filter(roots, &is_binary/1)
+      _ -> []
     end
   end
 

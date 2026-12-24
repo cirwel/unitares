@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Governed effects (`file_write`):** a file write is now accepted only under a directory listed in `UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS` (absolute directories separated by `:`). The list is empty by default, so a lease plane with file writes switched on refuses every `file_write`, dry-run included, with `path_outside_allowed_roots` until the operator names the directories. The check runs on the canonical path, after links are resolved. Operators who use `file_write` must set the variable when they upgrade.
+
 ---
 
 ## [5.2.0] - 2026-12-23
