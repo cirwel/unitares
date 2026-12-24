@@ -326,3 +326,48 @@ def test_sync_state_still_passes_every_extra_end_to_end():
 
     assert dispatch.await_args.args[1]["harness_type"] == "r6"
     assert "unknown_parameters" not in _payload(result)
+
+
+@pytest.mark.parametrize("action", [None, "thesis", "typo"])
+def test_review_action_cannot_fall_through_to_a_write(action):
+    with patch("src.tool_registration.dispatch_tool", AsyncMock()) as dispatch:
+        result = _run(_registered("request_review"), {
+            "action": action, "issue_description": "do not file", "session_id": "example",
+        })
+    dispatch.assert_not_awaited()
+    answer = _payload(result)
+    assert answer["success"] is False
+    assert answer["error_code"] == "USE_DIALECTIC"
+    assert "use_tool(tool_name='dialectic'" in answer["error"]
+
+
+@pytest.mark.parametrize("query", [
+    {"action": "get", "session_id": "abc", "check_timeout": False},
+    {"action": "list", "status": "resolved", "limit": 3, "include_transcript": False},
+])
+def test_review_reads_keep_selectors_through_the_registered_wrapper(query):
+    from src.mcp_handlers.schemas.dialectic import DialecticParams
+    from src.tool_registration import SELECTED_ARGUMENT_PASSTHROUGH_TOOLS
+
+    for action in ("list", "get"):
+        assert set(DialecticParams.ACTION_FIELDS[action]) <= SELECTED_ARGUMENT_PASSTHROUGH_TOOLS["request_review"]
+    reply = [TextContent(type="text", text='{"success":true,"sessions":[]}')]
+    with patch("src.tool_registration.dispatch_tool", AsyncMock(return_value=reply)) as dispatch:
+        result = _run(_registered("request_review"), query)
+    assert dispatch.await_args.args == ("request_review", query)
+    assert _payload(result) == {"success": True, "sessions": []}
+
+
+@pytest.mark.parametrize("action", ["get", "list"])
+def test_registered_review_read_runs_the_read_handler_and_returns_its_payload(action):
+    from src.mcp_handlers.dialectic import handlers
+
+    reply = [TextContent(type="text", text='{"success":true,"sessions":["example"]}')]
+    target = "_handle_list_dialectic_sessions" if action == "list" else "_handle_get_dialectic_session"
+    with patch.object(handlers, target, AsyncMock(return_value=reply)) as read, \
+         patch("src.tool_registration.record_tool_usage"):
+        result = _run(_registered("request_review"), {
+            "action": action, **({"session_id": "example"} if action == "get" else {"limit": 2}),
+        })
+    read.assert_awaited_once()
+    assert _payload(result)["sessions"] == ["example"]

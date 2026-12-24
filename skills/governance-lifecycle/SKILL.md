@@ -67,7 +67,7 @@ source_files:
 ## Don't Panic: six rules
 
 Mostly Harmless Guide to the normal agent path, verified against interface
-contract `3.4.0` on 2026-12-22.
+contract `3.5.0` on 2026-12-23.
 
 1. **Keep process identity honest.** Call `start_session(force_new=true)` once
    per process; reuse its `client_session_id` only within that process. Restarts
@@ -186,9 +186,9 @@ sync_state(
   the legacy `state_persistence` assessment writer is non-idempotent.
 - **Predictions**: if `sync_state` returns a `prediction_id`, thread that exact
   ID into `record_result(..., prediction_id="...")` when the outcome lands.
-- **Identity refusals** return `refused: true`, `status`, `next_step`,
-  `safe_options`, `do_not` with `success: true` — branch on `refused`/`status`,
-  not `success is False`, and do not repeat the call.
+- **Identity refusals** stop the operation. Check `refused: true` before
+  `success`, which can be true or absent. Read `status` and follow the
+  supplied recovery guidance before retrying.
 - **No assessor**: a server whose operator runs it without a check-in
   assessor (the opt-in core profile) returns `assessor: "none"` and the
   checkpoint receipt, with no action, verdict or risk. There is nothing to

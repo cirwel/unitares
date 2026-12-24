@@ -156,7 +156,7 @@ class HealthCheckParams(AgentIdentityMixin):
     """
     Perform deep diagnostic check of the governance system.
     """
-    lite: bool = Field(True, description="Lite mode (default: true). Returns only component statuses without nested info/stats blocks. Set to false for full diagnostic detail.")
+    lite: bool = Field(True, description="Unbound callers see summary health only. With diagnostic access, false includes full check details.")
 
 class GetTelemetryMetricsParams(AgentIdentityMixin):
     """Parameters for get_telemetry_metrics"""

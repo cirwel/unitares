@@ -70,7 +70,7 @@ from src.mcp_handlers import dispatch_tool
 # affect the wrapper (a function-local import re-resolves the name from the
 # source module on each call, so it bypasses a patch on this module's
 # namespace). FIND-A3 review fold.
-from src.wave3a_routing import get_route as _wave3a_get_route
+from src.wave3a_routing import get_route as _wave3a_get_route, probe_supports_call
 from src.wave3a_beam_proxy import proxy_to_beam as _wave3a_proxy_to_beam
 # tool_usage telemetry (#1387). Module-level for the same two reasons as the
 # Wave 3a imports: zero per-call import cost on the dispatch hot path, and
@@ -376,7 +376,7 @@ def get_tool_wrapper(tool_name: str):
                 # are at module top-level (FIND-A3 review fold) so the
                 # per-call cost is zero and ``patch()``-style mocks work.
                 beam_url = _wave3a_get_route(tool_name)
-                if beam_url is not None:
+                if beam_url is not None and probe_supports_call(tool_name, kwargs):
                     proxy_result = await _wave3a_proxy_to_beam(
                         tool_name=tool_name,
                         beam_url=beam_url,
@@ -526,6 +526,20 @@ def _mcp_wire_handlers(get_handler):
         handler = get_handler(tool_name)
 
         async def wire_handler(**kwargs):
+            # Preserve the two session reads supported on other transports.
+            # Never turn a different router operation into a new request.
+            if tool_name == "request_review" and kwargs.get("action", "request") not in (
+                "request", "list", "get",
+            ):
+                return _mcp_wire_result({
+                    "success": False,
+                    "error_code": "USE_DIALECTIC",
+                    "error": (
+                        "No review was opened. For other actions, inspect "
+                        "describe_tool(tool_name='dialectic') and call "
+                        "use_tool(tool_name='dialectic', arguments={...})."
+                    ),
+                })
             return _mcp_wire_result(await handler(**kwargs))
 
         return wire_handler
@@ -647,6 +661,11 @@ _KG_WRITE_PROVENANCE_KEYS = frozenset(
     {"runtime_provenance", "execution_scope", "subagent_type"}
 )
 SELECTED_ARGUMENT_PASSTHROUGH_TOOLS: Dict[str, frozenset] = {
+    # The advertised alias stays focused on opening a review. Explicit
+    # reads must keep their selectors and filters through FastMCP as well.
+    "request_review": frozenset({
+        "action", "session_id", "check_timeout", "fields", "status", "limit", "include_transcript",
+    }),
     "knowledge": _KG_WRITE_PROVENANCE_KEYS,
     "store_finding": _KG_WRITE_PROVENANCE_KEYS,
     "leave_note": _KG_WRITE_PROVENANCE_KEYS,

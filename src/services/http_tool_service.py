@@ -45,7 +45,7 @@ from src.services.tool_usage_recorder import (
     resolve_minted_agent_id,
 )
 from src.wave3a_beam_proxy import proxy_to_beam
-from src.wave3a_routing import get_route as wave3a_get_route
+from src.wave3a_routing import get_route as wave3a_get_route, probe_supports_call
 
 ToolHandler = Callable[[Dict[str, Any]], Awaitable[Any]]
 
@@ -239,6 +239,14 @@ async def _execute_http_get_governance_metrics(arguments: Dict[str, Any]) -> Any
 
 
 async def _execute_http_health_check(arguments: Dict[str, Any]) -> Any:
+    from src.diagnostic_visibility import can_read_diagnostics
+
+    if not can_read_diagnostics():
+        # Do not run deep checks (or expose their exception strings) on
+        # behalf of an unbound caller. The MCP handler reads the cache.
+        from src.mcp_handlers.admin.handlers import handle_health_check
+
+        return await handle_health_check(arguments)
     return await get_health_check_data(arguments)
 
 
@@ -477,7 +485,7 @@ async def execute_http_tool(tool_name: str, arguments: Dict[str, Any]) -> Any:
         # the existing Python path — same fallback semantics as the MCP
         # wrapper at ``src/mcp_server.py::get_tool_wrapper``.
         beam_url = wave3a_get_route(tool_name)
-        if beam_url is not None:
+        if beam_url is not None and probe_supports_call(tool_name, arguments):
             proxy_result = await proxy_to_beam(
                 tool_name=tool_name,
                 beam_url=beam_url,

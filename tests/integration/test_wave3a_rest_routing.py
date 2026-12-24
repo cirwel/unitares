@@ -223,7 +223,7 @@ def stub_tool_usage(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.asyncio
 async def test_rest_routing_hit_returns_unwrapped_beam_response(
-    stub_server, captured_events, monkeypatch: pytest.MonkeyPatch
+    stub_server, captured_events, monkeypatch: pytest.MonkeyPatch, resolved_diagnostic_reader
 ):
     """Routed tool over REST → BEAM response (unwrapped), direct handler untouched.
 

@@ -343,7 +343,8 @@ INTERFACE_CONTRACT_SCHEMA = "unitares.interface-contract.v1"
 # 3.2.0 (2026-12-06): record_result and the harness outcome reply say what calibration did with the outcome: calibration_admission is queued, recorded, not_admitted or failed, with calibration_admission_reasons for a refusal.
 # 3.3.0 (2026-12-20): Operators may run check-ins with no assessor (UNITARES_CHECKIN_ASSESSOR=none, which only the opt-in core Compose profile sets): sync_state returns the checkpoint receipt with assessor none and no verdict, risk or policy action, check_working_state reports identity and the latest checkpoint, and assessor-only tools answer ASSESSOR_DISABLED; the default eisv assessor and every existing reply are unchanged.
 # 3.4.0 (2026-12-22): Routine tool replies carry a short caller_model_observation (caller UUID, model identifier, exactness, verification, observed_at and scope); identity and check_working_state still return the whole block.
-INTERFACE_CONTRACT_VERSION = "3.4.0"
+# 3.5.0 (2026-12-23): Check refused before success. Unbound diagnostic reads expose less detail, and the typed review shortcut rejects conflicting actions before dispatch.
+INTERFACE_CONTRACT_VERSION = "3.5.0"
 LIFECYCLE_ENVELOPE_SCHEMA = "unitares.lifecycle-envelope.v1"
 SUPPORTED_MCP_SPECIFIER = ">=1.26.0,<3.0.0"
 FEDERATION_LIFECYCLE_CAPABILITIES = (
@@ -665,6 +666,15 @@ def build_interface_contract(mode: str = "full") -> dict[str, Any]:
             "lifecycle": {
                 "schema": LIFECYCLE_ENVELOPE_SCHEMA,
                 "capabilities": list(FEDERATION_LIFECYCLE_CAPABILITIES),
+                # Check this before success. The SDK deliberately receives
+                # a non-error result to prevent a retry that mints an identity.
+                "refusal_envelope": {
+                    "required": ["refused", "status", "tool"],
+                    "constants": {"refused": True},
+                    "takes_precedence_over": "success",
+                    "success_may_be_omitted": True,
+                    "retry_with_mint": False,
+                },
                 "success_envelope": {
                     "required": list(LIFECYCLE_SUCCESS_REQUIRED_FIELDS),
                     "constants": {"success": True},

@@ -76,6 +76,7 @@ def patch_context_agent_id():
 # handle_get_server_info
 # ============================================================================
 
+@pytest.mark.usefixtures("resolved_diagnostic_reader")
 class TestGetServerInfo:
 
     @pytest.mark.asyncio
@@ -2536,6 +2537,7 @@ class TestListTools:
 # handle_get_server_info - psutil edge cases
 # ============================================================================
 
+@pytest.mark.usefixtures("resolved_diagnostic_reader")
 class TestGetServerInfoPsutil:
 
     @pytest.mark.asyncio

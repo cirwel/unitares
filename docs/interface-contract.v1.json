@@ -1,6 +1,6 @@
 {
   "schema": "unitares.interface-contract.v1",
-  "version": "3.4.0",
+  "version": "3.5.0",
   "scope": "tool_surface_and_lifecycle_envelopes",
   "mode": "full",
   "advertisement": {
@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "68e3527dbc77737a623167e4fe05aa50432ca812a72cbd84f27c503ff54a18fc",
+  "surface_sha256": "d71d7dc356d7a0063a9a0c59bb7397eb87adff822d73da9a07f628e3048d3190",
   "capabilities": [
     {
       "name": "start_session",
@@ -114,7 +114,7 @@
       "name": "health_check",
       "implementation": "health_check",
       "kind": "canonical_tool",
-      "input_schema_sha256": "febfe1dfe55f532b8fac126ff04e492b227e3c8f6dea1aee75b997f6b9782070",
+      "input_schema_sha256": "f4f5ca71608607410a17ac91930a2ea91f14fdb38d7ce4071be596dd20d8d843",
       "transport_names": {
         "mcp_streamable_http": "health_check",
         "rest_v1_tools": "health_check",
@@ -169,7 +169,7 @@
       "name": "detect_stuck_agents",
       "implementation": "detect_stuck_agents",
       "kind": "canonical_tool",
-      "input_schema_sha256": "6436f665839e913f90189372c8c434310f4bd36652f2d53d342f9a90ad409525",
+      "input_schema_sha256": "8f995cacf03b5ad6c56d4fae3a088211e54230a8a47fbaca227b058dd91525ca",
       "transport_names": {
         "mcp_streamable_http": "detect_stuck_agents",
         "rest_v1_tools": "detect_stuck_agents",
@@ -609,6 +609,19 @@
         "check_working_state",
         "record_result"
       ],
+      "refusal_envelope": {
+        "required": [
+          "refused",
+          "status",
+          "tool"
+        ],
+        "constants": {
+          "refused": true
+        },
+        "takes_precedence_over": "success",
+        "success_may_be_omitted": true,
+        "retry_with_mint": false
+      },
       "success_envelope": {
         "required": [
           "success",

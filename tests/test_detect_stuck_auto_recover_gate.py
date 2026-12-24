@@ -1,7 +1,7 @@
 """detect_stuck_agents: the auto_recover branch is operator-only.
 
-The sweep runs pre_onboard, so an unbound caller reaches the handler. Reading
-the stuck set is fine; the auto_recover branch archives superseded parents,
+An unbound caller reaches the handler but needs diagnostic access to read
+the stuck set. The auto_recover branch archives superseded parents,
 opens dialectic sessions against other agents and resumes them, so it takes
 an X-Unitares-Operator token like the other cross-agent lifecycle writes.
 The in-process background recovery task keeps working through
@@ -75,6 +75,17 @@ async def test_unbound_auto_recover_is_refused_without_mutation(sweep_mocks, val
 
 
 @pytest.mark.asyncio
+async def test_no_diagnostics_no_fleet_sweep(sweep_mocks):
+    from src.mcp_handlers.lifecycle.stuck import handle_detect_stuck_agents
+
+    with _request_signals(transport="rest", x_agent_id="claimed"):
+        data = _payload(await handle_detect_stuck_agents({"agent_id": "claimed"}))
+    assert data["error_code"] == "DIAGNOSTICS_RESTRICTED"
+    assert "summary" not in data and "stuck_agents" not in data
+    sweep_mocks["server"].load_metadata_async.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_wrong_operator_token_is_refused(sweep_mocks, monkeypatch):
     monkeypatch.setenv("UNITARES_OPERATOR_TOKENS", _TOKEN)
     from src.mcp_handlers.lifecycle.stuck import handle_detect_stuck_agents
@@ -88,7 +99,7 @@ async def test_wrong_operator_token_is_refused(sweep_mocks, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("args", [{}, {"auto_recover": False}, {"auto_recover": "false"}, {"auto_recover": "0"}])
-async def test_unbound_detect_only_still_works(sweep_mocks, args, monkeypatch):
+async def test_bound_detect_only_still_works(sweep_mocks, args, monkeypatch, resolved_diagnostic_reader):
     """The read path stays pre_onboard; a string "false" is not a request."""
     monkeypatch.delenv("UNITARES_OPERATOR_TOKENS", raising=False)
     from src.mcp_handlers.lifecycle.stuck import handle_detect_stuck_agents

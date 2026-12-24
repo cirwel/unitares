@@ -1024,8 +1024,7 @@ async def handle_detect_stuck_agents(arguments: Dict[str, Any]) -> Sequence:
     """
     auto_recover = _auto_recover_requested(arguments.get("auto_recover", False))
     if auto_recover:
-        # The sweep itself stays pre_onboard (dashboard refresh, unbound
-        # observers). The mutating branch does not: it archives superseded
+        # Recovery needs more than a diagnostic read. It archives superseded
         # parents, opens dialectic sessions against other agents and resumes
         # them, so it takes the same principal as the other cross-agent
         # lifecycle writes: an X-Unitares-Operator token
@@ -1048,6 +1047,16 @@ async def handle_detect_stuck_agents(arguments: Dict[str, Any]) -> Sequence:
                     "action": "Retry without auto_recover, or present an operator token",
                     "related_tools": ["operator_resume_agent", "self_recovery"],
                 },
+            )]
+    else:
+        from src.diagnostic_visibility import can_read_diagnostics
+
+        if not can_read_diagnostics():
+            return [error_response(
+                "Fleet diagnostics require a bound session or authenticated dashboard. "
+                "Use your existing client_session_id.",
+                error_code="DIAGNOSTICS_RESTRICTED",
+                error_category="auth_error",
             )]
     return await run_stuck_agent_sweep(arguments, auto_recover=auto_recover)
 

@@ -1118,15 +1118,14 @@ Monitor agents, compare patterns, and detect anomalies
 - **Timeout:** 15s
 - **Related:** `observe`, `agent`
 
-Sweeps active agents for margin-timeout, cognitive-loop and time-box stuck states. The advertised timeout_minutes and auto_resolve are accepted and ignored; the honoured critical_margin_timeout_minutes and tight_margin_timeout_minutes ride unadvertised. Its one inactivity signal, cadence_silence, fires only for an agent that had an established check-in cadence and then went quiet, so a silent agent without one is never flagged: this is not a general liveness detector. The unadvertised auto_recover=true also mutates state, writing notes, opening dialectic sessions, resuming agents and archiving superseded parents, so it requires an operator caller (X-Unitares-Operator token); anyone else is refused with NOT_OPERATOR. Agents tagged autonomous or embodied (or embodied's deprecated alias) are skipped entirely; a changed non-empty result appends a stuck_detected audit entry. To act on one named agent, use operator_resume_agent.
+Sweeps active agents for margin-timeout, cognitive-loop and time-box stuck states. Requires a resolved identity or diagnostic credentials. Legacy timeout_minutes and auto_resolve are ignored. Use critical_margin_timeout_minutes and tight_margin_timeout_minutes. Its one inactivity signal, cadence_silence, fires only for an agent that had an established check-in cadence and then went quiet, so a silent agent without one is never flagged: this is not a general liveness detector. The unadvertised auto_recover=true also mutates state, writing notes, opening dialectic sessions, resuming agents and archiving superseded parents, so it requires an operator caller (X-Unitares-Operator token); anyone else is refused with NOT_OPERATOR. Agents tagged autonomous or embodied (or embodied's deprecated alias) are skipped entirely; a changed non-empty result appends a stuck_detected audit entry. To act on one named agent, use operator_resume_agent.
 
-Detection rules — an agent is stuck only when in a problematic STATE or actively looping. Inactivity alone is NOT stuck:
-1) Critical margin + no updates > 5 min → reason "critical_margin_timeout"
-2) Tight margin + no updates > 15 min → reason "tight_margin_timeout"
-3) Cognitive loop pattern (repeating unproductive behavior) → reason "cognitive_loop"
-4) Time box exceeded → reason "time_box_exceeded"
-
-NOT detected (deliberate — avoids false-positiving on agents that legitimately finished and went idle): a previously-HEALTHY agent that simply goes silent. There is no pure inactivity timeout. This tool does NOT flag a silently-hung or abandoned agent whose last state was healthy — do not rely on it for liveness/hang detection.
+Detection rules
+1) Critical margin and no updates for longer than critical_margin_timeout_minutes (default 5) → "critical_margin_timeout"
+2) Tight margin, no updates for longer than both tight_margin_timeout_minutes and 60 minutes, at least 50 updates, and either risk > 0.45 or entropy S > 0.5 → "tight_margin_timeout"
+3) Repeating unproductive behavior → "cognitive_loop"
+4) Time box exceeded → "time_box_exceeded"
+5) An established reporting cadence followed by unusual silence, even after a healthy report → "cadence_silence". This soft signal requires verification and never triggers auto-recovery.
 
 USE CASES:
 - Identify agents in a problematic state that may need recovery
@@ -1139,7 +1138,7 @@ RETURNS:
   "stuck_agents": [
     {
       "agent_id": "string",
-      "reason": "critical_margin_timeout | tight_margin_timeout | cognitive_loop | time_box_exceeded",
+      "reason": "critical_margin_timeout | tight_margin_timeout | cognitive_loop | time_box_exceeded | cadence_silence",
       "age_minutes": float | null,
       "details": "string"
     }
@@ -1164,12 +1163,12 @@ EXAMPLE REQUEST:
 
 PARAMS:
 - critical_margin_timeout_minutes (default 5)
-- tight_margin_timeout_minutes (default 15)
+- tight_margin_timeout_minutes (default 15, effective floor 60)
 - min_updates (default 1) — agents below this are treated as orphans, not stuck
 - include_pattern_detection (default true)
 - auto_recover (default false; operator only)
 - note_cooldown_minutes (default 120)
-- max_age_minutes — DEPRECATED, accepted but ignored (there is no inactivity rule; kept for API compatibility)
+- max_age_minutes — DEPRECATED, accepted but ignored (kept for API compatibility)
 
 ### `observe`
 
@@ -1465,7 +1464,7 @@ System administration, health checks, and diagnostics
 - **Timeout:** 5s; not applied to a REST call by this exact name (see Timeouts above)
 - **Related:** `admin(action='server_info')`, `admin(action='telemetry')`
 
-Reads the last cached snapshot of this governance server's own subsystems. Nothing is probed at call time, so the answer lags the ~30s refresh, is flagged stale past 90s, and before the first probe lands the call returns an error instead of a snapshot. Needs no identity binding. For installed Python dependencies and server-module availability use get_workspace_health; for one agent's governance state use get_governance_metrics.
+Reads the last cached snapshot of this governance server's own subsystems. Nothing is probed at call time, so the answer lags the ~30s refresh, is flagged stale past 90s, and before the first probe lands the call returns an error instead of a snapshot. Unbound callers see status, version, time and cache freshness only. Detailed checks require a resolved identity or diagnostic credentials. Authenticated REST can run live checks. For installed Python dependencies and server-module availability use get_workspace_health; for one agent's governance state use get_governance_metrics.
 
 USE CASES:
 - Monitor system health and component status
@@ -1607,7 +1606,7 @@ Returns the server-authored governance skill bundle, read fresh from disk on eve
 - **Timeout:** 20s for the router; some actions stop sooner (table below)
 - **Related:** `health_check`, `observe`, `config`
 
-Runs one server-side diagnostic or maintenance operation named by action. Only server_info answers an unbound caller; the rest need a bound identity. connections reports the transport and whether this client bound, and debug_context the identity-injection and registry detail behind a dispatch problem; neither grades subsystems, which is health_check. workspace_health checks installed Python dependencies and server-module availability on the server, never the caller's machine; it does not discover desktop clients or require a development checkout. telemetry reads the bound caller's skip rate and confidence over window_hours; calibration is excluded unless include_calibration=true and is fleet-wide cumulative state, not a window_hours slice. tool_usage reads per-tool call counts over window_hours, where a zero means no call was recorded, not a capability nobody wanted. For one agent's EISV use check_working_state. cleanup_locks removes agent lock files that no process holds and that are older than max_age_seconds (dry_run previews), and never a held lock; validate_path only warns, never blocks; admin(action='reset_monitor') drops just the in-memory monitor, which rebuilds from persisted state.
+Runs one server-side diagnostic or maintenance operation named by action. Only server_info answers an unbound caller, with version, transport, tool count and health. Process details require a resolved identity or diagnostic credentials. Other actions need a bound identity. connections reports the transport and whether this client bound, and debug_context the identity-injection and registry detail behind a dispatch problem; neither grades subsystems, which is health_check. workspace_health checks installed Python dependencies and server-module availability on the server, never the caller's machine; it does not discover desktop clients or require a development checkout. telemetry reads the bound caller's skip rate and confidence over window_hours; calibration is excluded unless include_calibration=true and is fleet-wide cumulative state, not a window_hours slice. tool_usage reads per-tool call counts over window_hours, where a zero means no call was recorded, not a capability nobody wanted. For one agent's EISV use check_working_state. cleanup_locks removes agent lock files that no process holds and that are older than max_age_seconds (dry_run previews), and never a held lock; validate_path only warns, never blocks; admin(action='reset_monitor') drops just the in-memory monitor, which rebuilds from persisted state.
 
 | Action | Identity | Timeout (at most) | Older names |
 |---|---|---|---|

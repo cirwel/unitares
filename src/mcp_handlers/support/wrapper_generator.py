@@ -361,6 +361,15 @@ def _build_annotated_type(
     else:
         return Annotated[Optional[base_type], Field(default=None, **field_kwargs)]
 
+def _handler_arguments(tool_name: str, kwargs: dict) -> dict:
+    # FastMCP fills omitted declared options with None. Review action is an
+    # extra, so a present null is explicit and must reach the write guard.
+    return {
+        k: v for k, v in kwargs.items()
+        if v is not None or (tool_name == "request_review" and k == "action")
+    }
+
+
 def _create_simple_wrapper(
     tool_name: str,
     param_info: list,
@@ -418,7 +427,7 @@ def _create_simple_wrapper(
         kwargs.pop(DROPPED_ARGUMENTS_KEY, None)
 
         # Filter out None values for cleaner handler calls
-        filtered = {k: v for k, v in kwargs.items() if v is not None}
+        filtered = _handler_arguments(tool_name, kwargs)
         handler = get_handler(tool_name)
         result = await handler(**filtered)
         return attach_unknown_parameters(
@@ -540,7 +549,7 @@ def _create_session_wrapper(
         kwargs.pop(DROPPED_ARGUMENTS_KEY, None)
 
         # Filter out None values
-        filtered = {k: v for k, v in kwargs.items() if v is not None}
+        filtered = _handler_arguments(tool_name, kwargs)
         handler = get_handler(tool_name)
         result = await handler(**filtered)
         return attach_unknown_parameters(

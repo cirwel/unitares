@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.4.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.5.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -50,7 +50,12 @@ A contract capability is:
    under full advertisement, every transport listing.
 
 The `federation.lifecycle` section also names the product-facing lifecycle
-capabilities and their normalized success/failure envelope. It guarantees the
+capabilities and their success, refusal and failure envelopes. Inspect the
+tool payload (on REST, the inner `result`) for `refused: true` **first**.
+This stops the operation even when `success` is true or absent. Use `status`
+and the supplied recovery guidance. Never mint a replacement automatically.
+The SDK treats a generic failure differently, so refusal remains a separate
+outcome. It guarantees the
 small stable seam a separate userland needs: successful lifecycle calls carry
 `success`, `tool`, and `next_action`; optional state, risk, recovery, memory,
 and raw-governance fields may be omitted when they have nothing to say. It does
@@ -1631,3 +1636,31 @@ Routine tool replies carry a short caller_model_observation (caller UUID, model 
 - **Compatibility:** a minor release. The block is an optional diagnostic field outside the lifecycle guarantees and nothing is renamed. A client that reads one of the dropped entries takes it from one of the calls above.
 - **Schema digests:** none move; no tool, argument or input schema changes.
 - **Client action:** none unless a client reads a dropped entry from a routine reply.
+
+## 3.5.0 (2026-12-23)
+
+Check refused before success. Unbound diagnostic reads expose less detail, and the typed review shortcut rejects conflicting actions before dispatch.
+
+The handshake now describes the existing identity refusal in
+`federation.lifecycle.refusal_envelope`. The SDK can keep using its current
+branch order. A failed continuity proof reports whether a binding exists.
+
+Unbound `health_check` and `admin(action='server_info')` calls return summaries.
+`detect_stuck_agents` requires a resolved session or diagnostic credentials
+before it scans. A checked REST bearer or dashboard session and a valid
+operator token each authorize diagnostic reads. Recovery still requires the
+operator credential. Local network admission alone grants no tool detail.
+
+The `health_check` description and `detect_stuck_agents` timeout and minimum
+update fields change those two input digests and the surface digest. Refresh
+cached schemas. The legacy timeout and auto-resolve inputs remain ignored.
+
+On BEAM deployments, full and action-specific descriptions now use Python
+dispatch because the probe serves only the short view. The proxy replaces
+the probe's masked server time with the UTC response time.
+
+The typed `request_review` shortcut still advertises the opening request.
+It preserves explicit list and get calls and rejects unsupported actions.
+Schema-driven clients can call
+`use_tool(tool_name='dialectic', arguments={'action':'list'})` or pass
+`{'action':'get','session_id':'…'}` to the same tool.

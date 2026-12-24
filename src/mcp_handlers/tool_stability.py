@@ -300,12 +300,12 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
     "request_review": ToolAlias(
         old_name="request_review", new_name="dialectic", reason="intuitive_alias",
         migration_note=(
-            "Open a governed, on-record review. issue_description is the thesis "
-            "by default; set use_brief_as_thesis=false for two calls. Proxy-filed "
-            "reviews should pass reviewed_work_author_agent_ids to recuse declared "
-            "authors. Requires a session-owned registered identity; refuses with "
-            "SESSION_EXISTS if one is active, and skips without a session while "
-            "waiting_input. dialectic advances the session; consult is advisory."
+            "Open a governed, on-record review. Requires a bound identity. "
+            "issue_description is the thesis unless use_brief_as_thesis=false. "
+            "For proxy reviews, recuse authors via reviewed_work_author_agent_ids. "
+            "SESSION_EXISTS means one is active. Skips while waiting_input. "
+            "Read via use_tool(tool_name='dialectic', arguments={'action':'list'}) "
+            "or {'action':'get','session_id':'…'}. consult is advisory."
         ),
         inject_action="request", inject_defaults={"use_brief_as_thesis": True},
         experience=True),

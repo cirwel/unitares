@@ -402,7 +402,9 @@ def _check_ws_auth(websocket, *, http_api_token: str | None) -> bool:
     return False
 
 
-def _check_http_auth(request, *, http_api_token: str | None) -> bool:
+def _check_http_auth(
+    request, *, http_api_token: str | None, allow_trusted_network: bool = True
+) -> bool:
     """Bearer token auth for HTTP endpoints.
 
     Strict mode — selected by ``UNITARES_REST_STRICT``, which defaults to
@@ -443,7 +445,7 @@ def _check_http_auth(request, *, http_api_token: str | None) -> bool:
     # Legacy / local posture: trusted network -> bearer -> validated session.
     # A foreign browser page loses the network bypass but can still present
     # a bearer or session below.
-    if _is_trusted_network(request) and not _foreign_browser_request(request):
+    if allow_trusted_network and _is_trusted_network(request) and not _foreign_browser_request(request):
         return True
     auth = request.headers.get("authorization") or request.headers.get("Authorization")
     token = _bearer_from_header(auth)
@@ -583,9 +585,9 @@ _HTTP_PREBIND_SKIP_TOOLS = {
     "identity",
     "onboard",
     "bind_session",
-    "health_check",
+    # Diagnostic reads use the standard pre_onboard read path so an
+    # explicitly supplied session can resolve on REST as it does on MCP.
     "list_tools",
-    "get_server_info",
     "describe_tool",
     "debug_request_context",
 }

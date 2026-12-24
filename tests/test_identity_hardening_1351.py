@@ -84,13 +84,28 @@ class TestIdentityWarningStep:
         mark_continuity_token_invalid()
         set_session_resolution_source("explicit_client_session_id")
         result = await apply_identity_warnings(
-            "get_state", {}, _ctx(), _result({"success": True, "data": 1})
+            "get_state", {}, SimpleNamespace(bound_agent_id="agent"), _result({"success": True, "data": 1})
         )
         payload = json.loads(result[0].text)
         (warning,) = payload["identity_warnings"]
         assert warning["code"] == "continuity_token_invalid"
         assert warning["resolved_via"] == "explicit_client_session_id"
         assert payload["data"] == 1  # payload otherwise untouched
+
+    @pytest.mark.asyncio
+    async def test_oauth_client_is_not_a_binding(self):
+        mark_continuity_token_invalid()
+        set_session_resolution_source("oauth_client_id")
+        with patch("src.mcp_handlers.context.get_context_resolved_agent_id", return_value=None):
+            result = await apply_identity_warnings(
+                "check_working_state", {}, _ctx(), _result({"success": True})
+            )
+        warning, = json.loads(result[0].text)["identity_warnings"]
+        assert warning["bound"] is False
+        assert warning["resolved_via"] == "unbound"
+        assert "remained unbound" in warning["message"]
+        assert "identity()" not in warning["message"]
+        assert "onboard" not in warning["message"]
 
     @pytest.mark.asyncio
     async def test_no_warning_when_flag_clear(self):

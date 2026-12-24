@@ -322,6 +322,10 @@ async def _call_beam(
     token = os.environ.get(BEAM_TOKEN_ENV)
     if token:
         headers["authorization"] = f"Bearer {token}"
+    # The description probe is always short and accepts only tool_name.
+    # Keep the caller's options intact for a possible Python fallback.
+    if tool_name == "describe_tool" and kwargs.get("lite") is True:
+        kwargs = {k: v for k, v in kwargs.items() if k != "lite"}
     body = {"tool_name": tool_name, "arguments": kwargs}
     # Per-call client: Wave 3a calls are HTTP-over-localhost (no TLS), so
     # connection setup cost is negligible against the 500ms budget. A shared
@@ -365,6 +369,17 @@ async def proxy_to_beam(
     return shapes are mutually exclusive: ok=True → use BEAM response,
     ok=False → fall back to Python. No third state.
     """
+    # A diagnostic probe runs before MCP identity resolution. A caller
+    # supplying proof needs normal dispatch to receive the bound view.
+    if tool_name == "health_check" or tool_name == "get_server_info":
+        from src.mcp_handlers.context import get_session_signals
+
+        signals = get_session_signals()
+        if (
+            kwargs.get("client_session_id") or kwargs.get("continuity_token")
+            or (signals and signals.x_session_id)
+        ):
+            return ProxyResult(ok=False, fallback_reason="resolve_session")
     start = time.monotonic()
     try:
         body = await asyncio.wait_for(
@@ -521,6 +536,16 @@ async def proxy_to_beam(
         beam_url=beam_url,
     )
     _record_proxy_metric(tool_name, "ok", elapsed_ms)
+    # This fast path returns before Python handler dispatch. Apply the
+    # same visibility rules and stamp the response at the public boundary,
+    # leaving the deterministic internal probe fixture alone.
+    from src.diagnostic_visibility import visible_diagnostics
+
+    body = visible_diagnostics(tool_name, body)
+    if body.get("server_time") == "<MASKED_TIMESTAMP>":
+        from datetime import datetime, timezone
+
+        body = {**body, "server_time": datetime.now(timezone.utc).isoformat()}
     return ProxyResult(ok=True, response=body, elapsed_ms=elapsed_ms)
 
 

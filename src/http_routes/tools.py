@@ -29,11 +29,18 @@ from src.interface_contract import (
     get_public_tool_definitions,
 )
 from src.tool_annotations import annotation_payload
+from src.tool_call_sets import call_set
 
 from src import http_agent_tokens
 from src.http_routes import access
 
 logger = get_logger(__name__)
+
+_DIAGNOSTIC_CALLS = call_set(
+    "rest.diagnostic_credentials",
+    tools={"health_check", "detect_stuck_agents", "use_tool"},
+    actions={("admin", "server_info")},
+)
 
 
 def _serialize_mcp_content_item(item):
@@ -252,6 +259,15 @@ async def _execute_http_tool_in_context(
     )
 
     signals = access._build_http_session_signals(request)
+    if agent_scope is None and _DIAGNOSTIC_CALLS.matches(tool_name, arguments):
+        from dataclasses import replace
+
+        # A dashboard session or configured bearer can read diagnostics.
+        # Admission on the local network alone conveys no such credential.
+        signals = replace(signals, diagnostic_reader=access._check_http_auth(
+            request, http_api_token=os.getenv("UNITARES_HTTP_API_TOKEN"),
+            allow_trusted_network=False,
+        ))
     signals_token = set_session_signals(signals)
     # Start the identity context unbound. ``X-Agent-Id`` remains available in
     # SessionSignals as a compatibility/recovery hint, but it is caller input —

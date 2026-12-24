@@ -2166,6 +2166,10 @@ async def _apply_experience_envelope(name: str, arguments: Dict[str, Any], ctx, 
         invoked = getattr(ctx, "original_name", None)
         if not invoked or not is_experience_alias(invoked):
             return result
+        # The review alias can carry an explicit router action. A read
+        # is a session result, never an acknowledgement of a new review.
+        if invoked == "request_review" and arguments.get("action") in ("list", "get"):
+            return result
 
         if not (isinstance(result, (list, tuple)) and result and hasattr(result[0], "text")):
             return result
