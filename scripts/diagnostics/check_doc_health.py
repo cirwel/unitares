@@ -198,8 +198,8 @@ _MOVED_REF_PATTERN = re.compile(
     r"`((?:src|config|scripts|docs|db|dashboard|tests|agents|elixir|governance_core"
     r"|skills|commands)/[^`\s]+)`"
 )
-# A markdown link to a non-.md file: `[client](../../src/lease_plane/client.py)`.
-# check_relative_links covers only .md targets.
+# A markdown link, with or without a title or angle brackets. .md targets are
+# included: check_relative_links reads only the plain `[x](path.md)` form.
 _MOVED_REF_LINK_PATTERN = re.compile(
     r"\]\(\s*<?([^)\s#>]+)>?(?:#[^)\s]*)?(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)"
 )
@@ -268,7 +268,7 @@ def check_moved_refs(
             ]
             for m in _MOVED_REF_LINK_PATTERN.finditer(line):
                 target = m.group(1)
-                if _ABSOLUTE_URL.match(target) or target.endswith(".md"):
+                if _ABSOLUTE_URL.match(target):
                     continue
                 # A link may be written relative to the document or to the repo
                 # root; either reading that names a once-tracked path counts.

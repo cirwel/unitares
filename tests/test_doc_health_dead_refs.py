@@ -1006,3 +1006,14 @@ def test_moved_ref_link_that_resolves_beside_the_document_is_fine(stub_repo, doc
     (md.parent / "client.py").touch()
     md.write_text("See [client](client.py).\n")
     assert doc_health.check_moved_refs([md], {"client.py"}) == []
+
+
+@pytest.mark.parametrize(
+    "link",
+    ['[old](../../../docs/old.md "Old design")', "[old](<../../../docs/old.md>)"],
+)
+def test_moved_ref_covers_titled_links_to_moved_documents(stub_repo, doc_health, link):
+    md = stub_repo / "docs" / "proposals" / "active" / "design.md"
+    md.parent.mkdir(parents=True)
+    md.write_text(f"See {link}.\n")
+    assert len(doc_health.check_moved_refs([md], {"docs/old.md"})) == 1
