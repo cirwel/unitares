@@ -19,6 +19,23 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
 
   defp start(dir, opts \\ []) do
     {:ok, pid} = GenServer.start(Journal, [dir: dir] ++ opts)
+
+    # A test that fails before its own stop must not leave the journal,
+    # its file handles and its lock helper behind. Exit hooks run newest
+    # first, so this runs before the directory is removed.
+    on_exit(fn ->
+      if Process.alive?(pid) do
+        ref = Process.monitor(pid)
+        Process.exit(pid, :kill)
+
+        receive do
+          {:DOWN, ^ref, :process, ^pid, _} -> :ok
+        after
+          5_000 -> :ok
+        end
+      end
+    end)
+
     pid
   end
 

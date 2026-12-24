@@ -155,8 +155,10 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
 
   def handle_info({:attempt_result, pid, result}, state), do: finish_attempt(state, pid, result)
 
+  # A shutdown reason: stopping with the journal is this process doing
+  # its job, not a fault of its own to report.
   def handle_info({:EXIT, pid, reason}, %{journal_pid: pid} = state) do
-    {:stop, {:journal_down, reason}, state}
+    {:stop, {:shutdown, {:journal_down, reason}}, state}
   end
 
   # An attempt that exits after reporting has already been taken out of
