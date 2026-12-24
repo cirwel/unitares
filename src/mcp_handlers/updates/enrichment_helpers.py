@@ -651,7 +651,7 @@ async def _enrich_websocket_broadcast_impl(ctx: UpdateContext) -> None:
             ctx.response_data.get("eisv_telemetry")
         )
 
-        from src.reading_coverage import held_axes_for_response
+        from src.reading_coverage import axis_readings_for_response, held_axes_for_response
 
         await broadcaster_instance.broadcast({
             "type": "eisv_update",
@@ -660,6 +660,7 @@ async def _enrich_websocket_broadcast_impl(ctx: UpdateContext) -> None:
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "eisv": eisv_data,
             "held_axes": held_axes_for_response(ctx.response_data),
+            "axis_readings": axis_readings_for_response(ctx.response_data),
             "coherence": coherence_val,
             "metrics": metrics,
             "decision": ctx.response_data.get("decision", {}),

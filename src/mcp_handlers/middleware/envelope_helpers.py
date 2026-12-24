@@ -1111,6 +1111,11 @@ def _metrics_state_summary(
             )
         if value is not None:
             state.setdefault(key, value)
+    # Per-axis provenance travels with the E/I/S/V it describes, so the tier
+    # that shows no E/I/S/V does not carry it.
+    axis_readings = payload.get("axis_readings")
+    if not operational_only and isinstance(axis_readings, dict) and axis_readings:
+        state.setdefault("axis_readings", axis_readings)
     return state
 
 

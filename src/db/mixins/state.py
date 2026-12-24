@@ -687,7 +687,9 @@ async def fetch_latest_durable_eisv_for_identities(
                s.integrity AS i, s.entropy AS s_entropy, s.volatility AS v,
                s.coherence, s.risk_score,
                s.state_json->>'verdict' AS verdict,
-               s.state_json->>'action'  AS action
+               s.state_json->>'action'  AS action,
+               s.state_json #>> '{eisv_telemetry,measurement,primary,source}' AS eisv_source,
+               s.state_json->'behavioral_eisv' AS behavioral_eisv
         FROM core.agent_state s
         WHERE s.identity_id = ANY($1::bigint[])
           AND s.synthetic = false
