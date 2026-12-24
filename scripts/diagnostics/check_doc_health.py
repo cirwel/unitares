@@ -182,6 +182,97 @@ def check_dead_refs(md_files: list[Path]) -> list[str]:
     return warnings
 
 
+# --- Check 1a: References to files that have moved or been deleted ---
+#
+# check_dead_refs exempts proposals (and plans/specs/handoffs) because a design
+# document names files it would create, and it only matches six path prefixes.
+# That exemption also hid the commonest kind of staleness in living documents:
+# a pointer to a file that existed when the document was written and has since
+# been moved or deleted. Git can tell the two apart. A path that was once
+# tracked and is gone now is drift; a path that was never tracked is a plan.
+# This check flags only the first kind, so it needs no exemption for planned
+# files and no judgment call. Dated records (`-YYYY-MM-DD.md`, `-YYYY-MM.md`)
+# are left alone: they describe the tree as it was on their date.
+
+_MOVED_REF_PATTERN = re.compile(
+    r"`((?:src|config|scripts|docs|db|dashboard|tests|agents|elixir|governance_core"
+    r"|skills|commands)/[^`\s]+)`"
+)
+_MOVED_REF_DATED_DOC = re.compile(r"-\d{4}-\d{2}(?:-\d{2})?\.md$")
+_MOVED_REF_BASELINE = Path("scripts") / "diagnostics" / "doc_moved_refs_baseline.txt"
+
+
+def _paths_once_tracked() -> set[str] | None:
+    """Paths git has recorded as deleted or renamed away, or None if unknown.
+
+    None means the history is not available (a shallow clone or no git), and
+    the caller must say so instead of reporting a clean result.
+    """
+    try:
+        shallow = subprocess.run(
+            ["git", "rev-parse", "--is-shallow-repository"],
+            cwd=REPO_ROOT, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        if shallow != "false":
+            return None
+        out = subprocess.run(
+            ["git", "log", "--diff-filter=DR", "--name-status", "--format=", "-M"],
+            cwd=REPO_ROOT, capture_output=True, text=True, check=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    gone = set()
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2 and parts[0][:1] in ("D", "R"):
+            gone.add(parts[1])
+    return gone
+
+
+def _load_moved_ref_baseline() -> set[tuple[str, str]]:
+    path = REPO_ROOT / _MOVED_REF_BASELINE
+    if not path.exists():
+        return set()
+    entries = set()
+    for line in path.read_text().splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        doc, _, ref = line.partition("\t")
+        entries.add((doc, ref))
+    return entries
+
+
+def check_moved_refs(
+    md_files: list[Path],
+    once_tracked: set[str],
+    baseline: set[tuple[str, str]] | None = None,
+) -> list[str]:
+    baseline = baseline or set()
+    warnings = []
+    for fpath in md_files:
+        rel = fpath.relative_to(REPO_ROOT)
+        if _MOVED_REF_DATED_DOC.search(rel.name) or "archive" in rel.parts:
+            continue
+        if rel.name.endswith(_REVIEW_SUFFIXES):
+            continue
+        seen = set()
+        for i, line in enumerate(fpath.read_text(errors="replace").splitlines(), 1):
+            for match in _MOVED_REF_PATTERN.finditer(line):
+                ref_path = _strip_ref_locator(match.group(1).rstrip(".,;:)"))
+                if ref_path in seen or any(c in ref_path for c in "*<>{}"):
+                    continue
+                seen.add(ref_path)
+                if ref_path not in once_tracked or (REPO_ROOT / ref_path).exists():
+                    continue
+                if (rel.as_posix(), ref_path) in baseline:
+                    continue
+                warnings.append(
+                    f"  {rel}:{i}: `{ref_path}` was moved or deleted; "
+                    "point at where it is now, or say it is gone"
+                )
+    return warnings
+
+
 # --- Check 1b: Broken relative .md links ---
 #
 # check_dead_refs only matches paths that START with a known repo root
@@ -1639,6 +1730,14 @@ def main():
     dead = check_dead_refs(md_files)
     if dead:
         all_warnings.append(("Dead file references", dead))
+
+    once_tracked = _paths_once_tracked()
+    if once_tracked is None:
+        print("📄 Doc health: moved-file check not run (git history unavailable)")
+    else:
+        moved = check_moved_refs(md_files, once_tracked, _load_moved_ref_baseline())
+        if moved:
+            all_warnings.append(("References to moved or deleted files", moved))
 
     rel_links = check_relative_links(md_files + archive_rel_link_files)
     if rel_links:
