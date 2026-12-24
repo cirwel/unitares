@@ -562,6 +562,9 @@ def test_nothing_that_computes_state_reads_the_trace():
 def test_the_only_readers_of_the_history_are_the_trace_module_and_its_callers():
     allowed = {
         "src/stated_confidence.py",
+        # The CI1 switch's mode string and the keys that mark, on a derived
+        # confidence's metadata, that a statement was made. It reads no history.
+        "src/confidence.py",
         "src/agent_storage.py",
         "src/agent_monitor_state.py",
         "src/agent_lifecycle.py",

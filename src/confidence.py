@@ -26,7 +26,8 @@ do not cite its determinism as evidence for it.
 
 import hashlib
 import math
-from typing import Dict, Any, Tuple, TYPE_CHECKING
+import os
+from typing import Dict, Any, Optional, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from src.governance_state import GovernanceState
@@ -51,6 +52,60 @@ AGENT_OFFSET_HALF_WIDTH = 0.01
 # real change in agent state. Bump this string on any future change to the
 # scheme; do not reuse a version across two formulas.
 AGENT_OFFSET_SCHEME = "blake2b-v1"
+
+STATED_CONFIDENCE_ESTIMATOR_INERT_ENV = "UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT"
+STATED_CONFIDENCE_ESTIMATOR_INERT_MODE = "stated_confidence_inert_v1"
+
+
+# Keys under which a derived confidence's metadata records the caller's
+# statement while the switch is on. Defined once here; the monitor, the result
+# builder and the response formatter read them through these names.
+STATEMENT_REPORTED_KEY = "stated_confidence_reported"
+STATEMENT_VALUE_KEY = "stated_confidence_value"
+
+
+def mark_statement(metadata: Dict[str, Any], stated: Optional[float]) -> None:
+    """Record on derived-confidence metadata whether the caller stated one."""
+    metadata[STATEMENT_REPORTED_KEY] = stated is not None
+    if stated is not None:
+        metadata[STATEMENT_VALUE_KEY] = float(stated)
+
+
+def statement_was_reported(metadata: Optional[Dict[str, Any]]) -> bool:
+    """True when the metadata marks a caller statement the estimator did not use."""
+    return bool((metadata or {}).get(STATEMENT_REPORTED_KEY))
+
+
+def confidence_statement_inert_enabled() -> bool:
+    """Return True when a caller-stated confidence is kept out of the estimator.
+
+    Controlled by ``UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT`` (default OFF;
+    set to ``1``/``true``/``yes``/``on`` to enable). Turning it on changes
+    persisted values for check-ins that state a confidence, so making it the
+    default needs an instrument-era entry and a regenerated golden file. With
+    it on, ``UNITARESMonitor.process_update`` runs
+    every estimator step exactly as it does when the caller states nothing:
+    the drift vector's calibration term gets the omitted-confidence constant
+    and the lambda1 gate reads the derived confidence. Stating a confidence
+    and omitting one then produce the same E, I, S, V, Phi, coherence, risk,
+    verdict, action, regime, drift vector and lambda1.
+
+    The statement itself is still recorded: the stated-confidence trace
+    (``src/stated_confidence.py``), the self-report telemetry record, the
+    audit row, the dual-log reflective entry and its reported
+    over/underconfidence flags, and the prediction ``record_result`` can pair
+    with an outcome.
+
+    With it off, the stated number replaces the derived one: its movement
+    enters the drift vector's calibration term (deviation from the agent's
+    confidence baseline and from its previous value) and it gates lambda1, so
+    a stated value at or above the controller threshold lets a lambda1 update
+    through that the derived value may have skipped. With it on, an agent that
+    states a confidence gets the derived value at that gate, like every agent
+    that omits one.
+    """
+    raw = os.environ.get(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
 
 
 def stable_agent_offset(agent_id: str) -> float:

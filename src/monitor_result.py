@@ -470,6 +470,15 @@ def build_result(
             'known_limitations': confidence_metadata.get('known_limitations', []),
         }
     }
+    # Under UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT the source above is the
+    # estimator's own on every check-in; this says whether the caller stated a
+    # confidence, which the estimator did not use. Absent with the switch off.
+    from src.confidence import STATEMENT_REPORTED_KEY
+
+    if STATEMENT_REPORTED_KEY in confidence_metadata:
+        result['confidence_reliability'][STATEMENT_REPORTED_KEY] = bool(
+            confidence_metadata[STATEMENT_REPORTED_KEY]
+        )
 
     # Verdict provenance: decompose risk by signal source so a reader can see
     # how much of the verdict is self-attested vs measured (dogfood P0).
