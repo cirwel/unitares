@@ -133,8 +133,10 @@ The intake makes no identity or authorization decision and holds no identity sta
 the owner of every row it owns today. Three additions on the Python side are needed for the intake
 to do its job; none moves ownership, and each is listed with the stage that needs it:
 
-- **(P1) Receipt lookup.** A read that takes an authenticated identity and a key and returns the
-  checkpoint receipt with its assessment status, without passing the admission gates. It wires the
+- **(P1) Receipt lookup.** A read that takes an authenticated identity, a key and the report's
+  content, and returns the checkpoint receipt with its assessment status only when the stored
+  content digest matches, without passing the admission gates. A key that exists with different
+  content is reported as a conflict, never as a receipt. It wires the
   existing `lookup_checkpoint`. *Stage 0.*
 - **(P2) Machine-readable outcomes.** Every check-in refusal and failure carries a stable code, and
   the REST reply distinguishes a dependency failure from a deliberate refusal. *Stage 0.*
@@ -178,7 +180,11 @@ instance or migration layer.
 
 - **One effective key per report, fixed before the first attempt.** The caller's
   `idempotency_key` when present, otherwise one the intake generates. Every attempt on every path
-  uses it. The intake never replaces a caller's key.
+  uses it. The intake never replaces a caller's key. A generated key protects retries made by the
+  intake, after it has stored the report. It cannot protect a caller that sent no key, lost the
+  intake's acknowledgement and sends the report again: that second send is a new report, as it is
+  today. Callers that need that protection send their own key, and the plugin's automatic
+  check-ins will (stage 3).
 - **Order.** Items carry a global arrival ordinal. Delivery is serialized per queue key, which in
   stage 0 is the identity the load generator assigns and in stage 2 is the identity Python resolved
   at hand-off. Once an identity has a pending item, later reports for it queue behind that item
@@ -189,7 +195,8 @@ instance or migration layer.
   timeout, HTTP 5xx, transport failure. *Anything else is parked*, with the reply kept, and counts
   as a failure of the drill that produced it. P2 exists to shrink the "anything else" set.
 - **Before recording a refusal, ask.** After any refusal or ambiguous reply the forwarder calls P1
-  for the effective key. If a checkpoint exists, the item is delivered, whatever the refusal said.
+  for the effective key and content. If a checkpoint with matching content exists, the item is
+  delivered, whatever the refusal said. A key conflict stays a refusal.
 - **Limits.** Capped exponential backoff with jitter, a retry ceiling after which the item is
   parked and the next proceeds, a global cap on concurrent deliveries so a recovering database is
   not hit by every queue at once, and an HTTP timeout above Python's 60 s handler limit.
@@ -233,8 +240,8 @@ Each is a test that runs. Results go to the operator with the stage 2 proposal.
 1. **No loss.** Across every drill, each acknowledged item ends with exactly one checkpoint, or
    with a refusal the load generator expected. Parked items and unexpected refusals fail the drill.
 2. **No duplicate.** For each payload the load generator sent, at most one checkpoint exists across
-   all identities, including after a lost acknowledgement, a replay after settlement, and a restart
-   at each commit boundary.
+   all identities, including after a lost delivery acknowledgement from Python, a replay after
+   settlement, a caller retry that carries its own key, and a restart at each commit boundary.
 3. **No misattribution.** Each checkpoint's identity equals the identity the load generator used
    for that payload. The drills include two sessions for one identity and a session rebound between
    attempts.
