@@ -128,6 +128,12 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     assert {:error, {:missing, [:payload]}} = Journal.append(j, Map.delete(item(1), :payload))
     assert {:error, :invalid_field} = Journal.append(j, item(1, %{id: ""}))
     assert {:error, :invalid_item} = Journal.append(j, "not a map")
+
+    for {field, limit} <- [id: 128, key: 200, queue_key: 200, digest: 128] do
+      assert {:error, :invalid_field} =
+               Journal.append(j, item(1, %{field => String.duplicate("a", limit + 1)}))
+    end
+
     assert Journal.pending(j) == []
     stop(j)
   end
@@ -162,6 +168,21 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     stats = Journal.stats(j)
     assert stats.bytes <= stats.max_bytes
     assert File.stat!(path(dir)).size <= stats.max_bytes
+    stop(j)
+  end
+
+  test "the longest allowed id and detail still settle inside the reserved room", %{dir: dir} do
+    j = start(dir, max_bytes: 6_000, reserve_bytes: 0)
+    long = fn n -> String.pad_leading("#{n}", 128, "i") end
+
+    accepted =
+      for n <- 1..50, match?({:ok, _}, Journal.append(j, item(n, %{id: long.(n)}))), do: long.(n)
+
+    assert accepted != []
+    detail = String.duplicate("r", 256)
+    for id <- accepted, do: assert(:ok = Journal.settle(j, id, {:parked, detail}))
+    assert File.stat!(path(dir)).size <= 6_000
+    assert Journal.stats(j).bytes <= 6_000
     stop(j)
   end
 

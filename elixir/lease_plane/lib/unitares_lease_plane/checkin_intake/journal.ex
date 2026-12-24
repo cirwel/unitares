@@ -57,6 +57,10 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   @max_outcome_detail_bytes 256
   @settlement_bytes 512
 
+  # The id is repeated in the settlement record, so its limit is part of
+  # that bound. The key's limit is the check-in `idempotency_key` limit.
+  @field_limits [id: 128, key: 200, queue_key: 200, digest: 128]
+
   @type outcome ::
           {:delivered, String.t()}
           | {:accepted_unassessed, String.t()}
@@ -91,7 +95,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   @doc """
   Stores one item and returns after it is synced.
 
-  `attrs` needs `:id`, `:key`, `:queue_key`, `:digest` and `:payload`;
+  `attrs` needs `:id` (at most 128 bytes), `:key` (200), `:queue_key`
+  (200), `:digest` (128) and `:payload`;
   `:received_at` defaults to now. Returns `{:ok, ordinal}` for a new item,
   `{:ok, :duplicate, ordinal}` when the id is already held with the same
   digest, and `{:error, :id_conflict}` when it is held with another.
@@ -515,7 +520,9 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
       missing != [] ->
         {:error, {:missing, missing}}
 
-      not Enum.all?([:id, :key, :queue_key, :digest], &non_empty_binary?(Map.get(attrs, &1))) ->
+      not Enum.all?(@field_limits, fn {field, limit} ->
+        bounded_binary?(Map.get(attrs, field), limit)
+      end) ->
         {:error, :invalid_field}
 
       true ->
@@ -525,7 +532,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
 
   defp validate(_), do: {:error, :invalid_item}
 
-  defp non_empty_binary?(v), do: is_binary(v) and v != ""
+  defp bounded_binary?(v, limit), do: is_binary(v) and v != "" and byte_size(v) <= limit
 
   defp lookup(state, attrs) do
     case Map.fetch(state.index, attrs.id) do
