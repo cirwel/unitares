@@ -274,8 +274,12 @@ async def handle_observe_agent(arguments: Dict[str, Any]) -> Sequence[TextConten
     # The agent's own stated-confidence trace, beside the state and not part
     # of it (src/stated_confidence.py). Absent when it has never stated one.
     try:
+        from src.agent_monitor_state import hydrate_stated_confidence_if_missing
         from src.stated_confidence import trace_for_monitor
 
+        # After a restart the history is in the stored rows, not on a monitor
+        # loaded from its file snapshot: bring it back before reading it.
+        await hydrate_stated_confidence_if_missing(monitor, agent_id)
         stated_confidence = trace_for_monitor(monitor)
         if stated_confidence and isinstance(observation, dict):
             observation["stated_confidence"] = stated_confidence
