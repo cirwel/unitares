@@ -337,13 +337,13 @@ def compute_checkin_experiment_report(
     #      alone when the session ended before onboarding/calling.
     experiment_varies_wording = False
     distinct_wordings_in_stage: set[str] = set()
-    for src_rows in (exposures, checkins):
+    for src_rows, ts_name in ((exposures, "exposure.ts"), (checkins, "event.ts")):
         for r_probe in src_rows:
             probe_payload = _decode_json_dict(r_probe.get("payload"))
             if probe_payload.get("experiment_id") != experiment_id:
                 continue
             # Direct callers can supply a longer history than the SQL adapter.
-            if normalize_utc_timestamp(r_probe["ts"], name="event.ts") > as_of:
+            if normalize_utc_timestamp(r_probe["ts"], name=ts_name) > as_of:
                 continue
             if probe_payload.get("experiment_varies_wording") is True:
                 experiment_varies_wording = True
