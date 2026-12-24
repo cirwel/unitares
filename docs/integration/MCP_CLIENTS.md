@@ -45,9 +45,15 @@ Nothing binds an identity or checks in for it.
 | Governance proxy (host adapter) | OpenAI-compatible clients with no hooks | No. It sits in front of the model server | One identity for every request through the proxy | Proxy-owned |
 | [`unitares-sdk`](../../agents/sdk/README.md) `GovernanceAgent` | Your own long-running or scheduled agent | Yes | Runtime-owned | Runtime-owned |
 
-In Claude Code and Codex, use the plugin or your own entry, not both: with both,
-every tool appears twice under two names. Antigravity and Hermes need the layer
-and a direct entry together.
+In Claude Code and Codex, use the plugin or your own entry, not both.
+Antigravity and Hermes need the layer and a direct entry together.
+
+With both in Claude Code, the result depends on where your entry points
+([Claude Code: scope precedence](https://code.claude.com/docs/en/mcp#scope-hierarchy-and-precedence)).
+An entry with the same URL as the plugin's connection replaces it: Claude Code
+connects once and tools keep your entry's name. An entry spelled differently
+(`127.0.0.1` for `localhost`) or the `uvx unitares` command connects alongside
+it, and every tool appears twice.
 
 Claude Code and Codex plugin hooks also take per-file edit leases. Those go to a
 second port, `:8788`, not to `/mcp/`. With the one-command install the
