@@ -141,8 +141,11 @@ listing, reading, awaiting and stopping executions, the other profiles), so
 a caller needs only one of the two, and a caller that starts a write-capable
 profile follows and stops its execution with the write token. The token
 gates profile spawns and the executions they start. Raw
-spawns are governed by `AGENT_ORCHESTRATOR_RAW_SPAWN`, which is `deny`
-whenever a profiles file is configured. The two tokens must differ: the
+spawns are governed by `AGENT_ORCHESTRATOR_RAW_SPAWN`, which defaults to
+`deny` whenever a profiles file is configured. A raw spawn is never
+write-capable and never needs the write token, so the write token separates
+callers only while raw spawns are denied: do not rely on it on an
+installation that sets `AGENT_ORCHESTRATOR_RAW_SPAWN=allow`. The two tokens must differ: the
 orchestrator refuses to start when they are equal. `GET /v1/health` reports
 `write_token` (`set` or `unset`) and, under `profiles`, the names of the
 loaded `write_capable` profiles.
