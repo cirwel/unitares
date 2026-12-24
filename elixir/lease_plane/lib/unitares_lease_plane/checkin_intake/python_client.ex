@@ -23,9 +23,11 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClient do
   ## A lookup is only sent to a server that declares it
 
   Such a server would also run the request as a check-in, which could
-  accept one. Before the first lookup the client reads the server's tool
+  accept one. Before a lookup the client reads the server's tool
   listing (`GET /v1/tools?mode=full`) and sends nothing unless
-  `process_agent_update` declares `receipt_only` there.
+  `process_agent_update` declares `receipt_only` there. It reads the
+  listing again before every lookup, so a server that is rolled back is
+  not sent one.
 
   ## Transport
 
@@ -97,7 +99,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClient do
 
   @doc """
   What is known about the server's receipt lookup, for the health report:
-  `"supported"`, `"not_supported"` (as of the last check) or
+  `"supported"` or `"not_supported"`, as of the last lookup, or
   `"not_checked"`.
   """
   def receipt_lookup_state do
@@ -109,19 +111,20 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClient do
   end
 
   # A server that does not declare `receipt_only` passes the parameter
-  # through and runs the request as a check-in. So the lookup is not sent
-  # at all until the server's own tool listing declares the parameter. A
-  # yes is kept for the life of the node; a no is asked again after
-  # 60 s, since the server may have been
-  # updated.
+  # through and runs the request as a check-in. So the server's own tool
+  # listing is read before every lookup, and the lookup is sent only when
+  # the listing declares the parameter. A yes is never remembered: the
+  # server may be rolled back while this node keeps running. Lookups are
+  # rare (one after a refusal), so the extra read costs little. A no is
+  # remembered for 60 s.
+  #
+  # What is left is a server replaced between the listing and the request
+  # that follows it at once, on the same address.
   defp ensure_receipt_lookup(opts) do
     with {:ok, base} <- base_url(opts) do
       now = System.monotonic_time(:millisecond)
 
       case Application.get_env(:lease_plane, @capability_key) do
-        {^base, :supported, _at} ->
-          :ok
-
         {^base, :unsupported, at} when now - at < @capability_recheck_ms ->
           {:error, :lookup_unsupported}
 

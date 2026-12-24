@@ -168,7 +168,9 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClientTest do
              }
     end
 
-    test "reads the tool listing once, then remembers that the lookup is supported", %{opts: opts} do
+    test "reads the tool listing before every lookup, so a rolled-back server is not sent one", %{
+      opts: opts
+    } do
       reply(%{
         "result" => %{
           "receipt_only" => true,
@@ -180,9 +182,15 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClientTest do
       assert PythonClient.receipt_lookup_state() == "not_checked"
       assert :not_found = PythonClient.lookup(item(%{}), opts)
       assert_receive {:listing, "/v1/tools", "mode=full"}
+      assert_receive {:request, _, _, _}
       assert PythonClient.receipt_lookup_state() == "supported"
-      assert :not_found = PythonClient.lookup(item(%{}), opts)
-      refute_receive {:listing, _, _}, 100
+
+      # The server is replaced by one that does not know the parameter.
+      tools(["idempotency_key"])
+      assert {:error, :lookup_unsupported} = PythonClient.lookup(item(%{}), opts)
+      assert_receive {:listing, _, _}
+      refute_receive {:request, _, _, _}, 100
+      assert PythonClient.receipt_lookup_state() == "not_supported"
     end
 
     test "sends nothing to a server that does not declare receipt_only", %{opts: opts} do

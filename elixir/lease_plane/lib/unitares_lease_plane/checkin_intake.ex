@@ -209,8 +209,11 @@ defmodule UnitaresLeasePlane.CheckinIntake do
          :ok <- check_size(canonical) do
       id =
         case origin do
-          :caller -> "k-" <> hex(:crypto.hash(:sha256, [queue_key, 0, key]))
-          :generated -> "g-" <> hex(:crypto.strong_rand_bytes(24))
+          :caller ->
+            "k-" <> hex(:crypto.hash(:sha256, [<<byte_size(queue_key)::32>>, queue_key, key]))
+
+          :generated ->
+            "g-" <> hex(:crypto.strong_rand_bytes(24))
         end
 
       attrs = %{

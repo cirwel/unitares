@@ -256,6 +256,12 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
                submit("agent-b", %{"response_text" => "y", "idempotency_key" => "k1"})
     end
 
+    test "keys that differ only in where a NUL byte falls do not collide" do
+      assert {202, a} = submit("a", %{"response_text" => "x", "idempotency_key" => <<0, ?b>>})
+      assert {202, b} = submit(<<?a, 0>>, %{"response_text" => "y", "idempotency_key" => "b"})
+      assert a["intake_id"] != b["intake_id"]
+    end
+
     test "malformed requests are refused and nothing is stored" do
       for body <- [
             %{"arguments" => %{}},
