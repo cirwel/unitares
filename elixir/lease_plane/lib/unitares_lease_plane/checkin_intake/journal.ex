@@ -266,6 +266,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
         item = Map.get(state.pending, ordinal)
 
         with :ok <- validate_outcome(outcome),
+             :ok <- check_settlement_room(state, record),
              :ok <- :disk_log.log(state.log, record) do
           state = %{
             state
@@ -478,6 +479,12 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   # the journal.
   defp read_mark(io, existed?) do
     case :file.pread(io, 0, 2 * @mark_slot_bytes) do
+      :eof when existed? ->
+        # A mark file that was there already and is empty. Whether that is
+        # damage depends on whether the journal holds anything a mark
+        # should have vouched for; `replay/2` decides.
+        {:ok, :empty, 0}
+
       :eof ->
         {:ok, 0, 0}
 
@@ -563,6 +570,13 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     else
       :ok
     end
+  end
+
+  # Admission reserves room for every settlement, so this only refuses
+  # when records have piled up some other way, such as settlements retried
+  # against a sync that keeps failing.
+  defp check_settlement_room(state, record) do
+    if state.bytes + record_bytes(record) > state.max_bytes, do: {:error, :full}, else: :ok
   end
 
   defp validate_outcome({tag, detail})
@@ -794,6 +808,9 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
       gap? or
         case state.mark do
           :unreadable -> true
+          # Every acknowledgement writes the mark first, so an empty mark
+          # beside a journal with anything past its base record is damage.
+          :empty -> Enum.any?(records, &(known_record?(&1) and not base?(&1)))
           mark -> mark > (last_n || 0)
         end
 

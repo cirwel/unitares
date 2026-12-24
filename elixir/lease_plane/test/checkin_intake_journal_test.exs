@@ -391,6 +391,49 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
   end
 
   @tag capture_log: true
+  test "an emptied mark beside a journal with acknowledged items fences it", %{dir: dir} do
+    j = start(dir)
+    {:ok, 1} = Journal.append(j, item(1))
+    stop(j)
+
+    File.write!(Path.join(dir, "checkin-intake.mark"), "")
+
+    j = start(dir)
+    assert Journal.stats(j).integrity == :gap
+    assert Enum.map(Journal.pending(j), & &1.id) == ["id-1"]
+    stop(j)
+  end
+
+  test "an empty mark beside a journal that acknowledged nothing is not damage", %{dir: dir} do
+    j = start(dir)
+    stop(j)
+    File.write!(Path.join(dir, "checkin-intake.mark"), "")
+
+    j = start(dir)
+    assert Journal.stats(j).integrity == :ok
+    assert {:ok, 1} = Journal.append(j, item(1))
+    stop(j)
+  end
+
+  @tag capture_log: true
+  test "settlements retried against a failing sync stop at the size bound", %{dir: dir} do
+    j = start(dir, max_bytes: 6_000, reserve_bytes: 0)
+    {:ok, 1} = Journal.append(j, item(1))
+
+    :sys.replace_state(j, fn state ->
+      :ok = :file.close(state.mark_io)
+      state
+    end)
+
+    results = for _ <- 1..60, do: Journal.settle(j, "id-1", {:parked, "retry"})
+    assert {:error, {:sync_failed, _}} = hd(results)
+    assert {:error, :full} = List.last(results)
+    assert Journal.stats(j).bytes <= 6_000
+    assert Enum.map(Journal.pending(j), & &1.id) == ["id-1"]
+    Process.exit(j, :kill)
+  end
+
+  @tag capture_log: true
   test "a failed sync on a settlement leaves the item pending with its payload", %{dir: dir} do
     j = start(dir)
     {:ok, 1} = Journal.append(j, item(1))
