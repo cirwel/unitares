@@ -1,11 +1,11 @@
-"""A stated confidence changes nothing in the estimator, behind a switch.
+"""A stated confidence changes nothing in the estimator (era ``CI1``).
 
 Runs the same check-in sequence through the real ``UNITARESMonitor`` once
 without a confidence and once per stated pattern, and compares everything the
-estimator produced. With ``UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT`` on the
-runs must be identical; with it off (the default), today's behaviour (a stated
-0.8 followed by 0.3 lowers Phi on the check-in where it moves) must still be
-there, so the switch is shown to be what changes it.
+estimator produced. With ``UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT`` on (the
+default) the runs must be identical; with it off, the earlier behaviour (a
+stated 0.8 followed by 0.3 lowers Phi on the check-in where it moves) must
+still be there, so the switch is shown to be what changed it.
 """
 
 from __future__ import annotations
@@ -102,9 +102,9 @@ def estimator():
     driver._reset_process_global_state()
 
 
-def test_the_switch_defaults_off(monkeypatch):
+def test_the_switch_defaults_on(monkeypatch):
     monkeypatch.delenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, raising=False)
-    assert confidence_statement_inert_enabled() is False
+    assert confidence_statement_inert_enabled() is True
     assert STATED_CONFIDENCE_ESTIMATOR_INERT_MODE == "stated_confidence_inert_v1"
     for off in ("0", "false", "no", "off", ""):
         monkeypatch.setenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, off)
@@ -116,7 +116,7 @@ def test_the_switch_defaults_off(monkeypatch):
 
 @pytest.mark.parametrize("pattern", sorted(STATED_PATTERNS))
 def test_stating_a_confidence_changes_no_estimator_output(monkeypatch, estimator, pattern):
-    monkeypatch.setenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, "1")
+    monkeypatch.delenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, raising=False)
     omitted, _, _ = _run("inert-probe", lambda i: None)
     stated, _, _ = _run("inert-probe", STATED_PATTERNS[pattern])
     for i, (a, b) in enumerate(zip(omitted, stated, strict=True)):
@@ -124,8 +124,8 @@ def test_stating_a_confidence_changes_no_estimator_output(monkeypatch, estimator
 
 
 def test_with_the_switch_off_a_moving_statement_still_lowers_phi(monkeypatch, estimator):
-    """Today's behaviour is the default: the switch is what removes it."""
-    monkeypatch.delenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, raising=False)
+    """The pre-CI1 behaviour, kept reachable: the switch is what removed it."""
+    monkeypatch.setenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, "0")
     omitted, _, _ = _run("inert-probe", lambda i: None)
     stated, results, _ = _run("inert-probe", STATED_PATTERNS["0.80_then_0.30"])
 
@@ -144,8 +144,8 @@ def test_with_the_switch_off_a_moving_statement_still_lowers_phi(monkeypatch, es
 
 def test_with_the_switch_off_a_statement_still_gates_lambda1(monkeypatch, estimator):
     """Derived confidence sits under the controller threshold in this sequence,
-    so lambda1 updates are skipped; a stated 0.95 lets them through by default."""
-    monkeypatch.delenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, raising=False)
+    so lambda1 updates are skipped; a stated 0.95 used to let them through."""
+    monkeypatch.setenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, "0")
     off, _, _ = _run("inert-probe", lambda i: 0.95)
     monkeypatch.setenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, "1")
     on, _, _ = _run("inert-probe", lambda i: 0.95)
@@ -161,7 +161,7 @@ def test_the_statement_is_still_recorded(monkeypatch, estimator):
     """The estimator ignores it; the records of the statement keep it."""
     import src.audit_log as audit_log
 
-    monkeypatch.setenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, "1")
+    monkeypatch.delenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, raising=False)
     with patch.object(audit_log.audit_logger, "log_auto_attest") as attest:
         _, results, monitor = _run("inert-probe", lambda i: 0.85)
     result = results[-1]
@@ -196,7 +196,7 @@ def test_the_statement_is_still_recorded(monkeypatch, estimator):
 def test_a_dampened_statement_is_still_labelled_in_the_audit_row(monkeypatch, estimator):
     import src.audit_log as audit_log
 
-    monkeypatch.setenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, "1")
+    monkeypatch.delenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, raising=False)
     driver._reset_process_global_state()
     driver._Clock.now = driver.START
     monitor = driver._new_monitor("inert-probe")

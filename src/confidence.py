@@ -79,11 +79,9 @@ def statement_was_reported(metadata: Optional[Dict[str, Any]]) -> bool:
 def confidence_statement_inert_enabled() -> bool:
     """Return True when a caller-stated confidence is kept out of the estimator.
 
-    Controlled by ``UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT`` (default OFF;
-    set to ``1``/``true``/``yes``/``on`` to enable). Turning it on changes
-    persisted values for check-ins that state a confidence, so making it the
-    default needs an instrument-era entry and a regenerated golden file. With
-    it on, ``UNITARESMonitor.process_update`` runs
+    Controlled by ``UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT`` (default ON,
+    era ``CI1``; set to ``0``/``false``/``no``/``off``/``""`` to restore the
+    earlier behaviour). With it on, ``UNITARESMonitor.process_update`` runs
     every estimator step exactly as it does when the caller states nothing:
     the drift vector's calibration term gets the omitted-confidence constant
     and the lambda1 gate reads the derived confidence. Stating a confidence
@@ -104,7 +102,7 @@ def confidence_statement_inert_enabled() -> bool:
     states a confidence gets the derived value at that gate, like every agent
     that omits one.
     """
-    raw = os.environ.get(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, "0").strip().lower()
+    raw = os.environ.get(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, "1").strip().lower()
     return raw in ("1", "true", "yes", "on")
 
 

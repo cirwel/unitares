@@ -393,7 +393,7 @@ def test_a_threshold_override_changes_the_instrument_id():
     ("UNITARES_DROP_CONTINUITY_E_BLEND", "0"),
     ("UNITARES_DROP_UNIQUE_TOOLS_I_BLEND", "0"),
     ("UNITARES_ACTOR_WORK_TOOL_STATS", "0"),
-    ("UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT", "1"),
+    ("UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT", "0"),
     ("UNITARES_I_DYNAMICS", "logistic"),
     ("UNITARES_INTEGRATOR", "euler"),
     ("UNITARES_PARAMS_PROFILE", "v41"),
@@ -723,7 +723,7 @@ def test_sn1_is_timed_and_post_deploy_window_is_single_era():
     assert eisv_eras.boundaries_crossed(_t("2026-11-06"), _t("2026-11-16"), stamp_filtered=True) == []
     assert eisv_eras.boundaries_crossed(_t("2026-11-06"), _t("2026-11-16")) == []
     assert "SN1" in [b.id for b in eisv_eras.boundaries_crossed(_t("2026-11-01"), _t("2026-11-10"))]
-    assert eisv_eras.current_era_id() == "SH1"
+    assert eisv_eras.current_era_id() == "CI1"
 
 
 def test_the_unflagged_input_gate_splits_the_rk1_window():
@@ -746,7 +746,7 @@ def test_the_unflagged_input_gate_splits_the_rk1_window():
         ("RR1", _t("2026-11-03T22:00"), _t("2026-11-03T23:04:03")),
         ("TD1", _t("2026-11-03T23:06:24"), _t("2026-11-04")),
     ]
-    assert eisv_eras.current_era_id() == "SH1"
+    assert eisv_eras.current_era_id() == "CI1"
 
 
 def test_final_cutover_eras_are_timed_at_the_shared_restart():
@@ -758,10 +758,14 @@ def test_final_cutover_eras_are_timed_at_the_shared_restart():
         assert b.effective_at == restart, b.id
         assert b.interval == (restart, _t("2026-11-18T08:11:03")), b.id
     crossed = eisv_eras.boundaries_crossed(_t("2026-11-17"), _t("2026-11-19"))
-    assert [b.id for b in crossed] == ["HU1", "SD1", "SH1"]
+    # CI1 is registered without a time until it deploys, so a time window that
+    # reaches past the cutover also reports it; only the timed ones are pinned.
+    assert [b.id for b in crossed if b.effective_at is not None] == ["HU1", "SD1", "SH1"]
     pieces = eisv_eras.era_windows(_t("2026-11-18T07:00"), _t("2026-11-18T09:00"))
     assert pieces == [
         ("SN1", _t("2026-11-18T07:00"), restart),
         ("SH1", _t("2026-11-18T08:11:03"), _t("2026-11-18T09:00")),
     ]
-    assert eisv_eras.current_era_window_start() == (_t("2026-11-18T08:11:03"), None)
+    # While CI1 has no time, the current era starts at the last timed boundary
+    # and readers select its rows by the stamp.
+    assert eisv_eras.current_era_window_start() == (_t("2026-11-18T08:11:03"), "CI1")

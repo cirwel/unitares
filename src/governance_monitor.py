@@ -1273,9 +1273,9 @@ class UNITARESMonitor:
         # and the audit row.
         self_confidence = confidence
         # What the estimator is allowed to see of it. Under
-        # UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT (default off) that is
-        # nothing: every estimator step below runs as it does when the caller
-        # omits a confidence. With the switch off it is the statement itself.
+        # UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT (default on, era CI1) that
+        # is nothing: every estimator step below runs as it does when the
+        # caller omits a confidence. With the switch off it is the statement.
         statement_inert = confidence_statement_inert_enabled()
         estimator_statement = None if statement_inert else confidence
         client_session_id = agent_state.get('client_session_id', '')
