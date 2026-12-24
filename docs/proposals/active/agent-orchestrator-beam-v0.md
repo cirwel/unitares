@@ -177,7 +177,10 @@ orchestrator is no longer drive-only-from-inside-the-VM.
   files) can be held to a second bearer, `AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN`.
   Unset, the shared bearer starts every profile, as before. Set, such a
   profile starts only for that token (`403 write_profile_requires_write_token`
-  otherwise), checked before admission and before a keyed retry replays.
+  otherwise), checked before admission and before a keyed retry replays. An
+  execution records the attribute at start, and with the token set the
+  routes that read, await or stop it answer the shared bearer `404
+  not_found`, as for an unknown id, and the list routes leave it out.
   Operator steps: `docs/operations/agent-orchestrator-build-lane.md`.
 - **Spec translation is whitelist-only.** The JSON body → `AgentRunner` spec
   mapping never `String.to_atom`s caller input (atom-exhaustion guard); lease /

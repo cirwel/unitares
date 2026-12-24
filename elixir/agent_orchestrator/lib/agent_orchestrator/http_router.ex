@@ -60,6 +60,13 @@ defmodule AgentOrchestrator.HTTPRouter do
   starts every profile, as before. `/v1/health` reports `write_token` as
   `set` or `unset`.
 
+  An execution remembers, from the moment it starts, whether its profile was
+  write-capable. With the write token set, the routes that read, await or
+  stop one execution answer the shared bearer for such an execution exactly
+  as they answer an unknown id (404 `not_found`), and the two list routes
+  leave it out. The write token sees every execution. Without the variable
+  these routes behave as before.
+
   ## Envelope
 
   Every response is `{ok: boolean, ...}` JSON with a `protocol_version` field.
@@ -76,6 +83,7 @@ defmodule AgentOrchestrator.HTTPRouter do
 
   require Logger
 
+  alias AgentOrchestrator.AgentRunner
   alias AgentOrchestrator.HTTPAuth
   alias AgentOrchestrator.Profiles
 
@@ -135,7 +143,11 @@ defmodule AgentOrchestrator.HTTPRouter do
   end
 
   get "/v1/agents" do
-    ids = AgentOrchestrator.list()
+    ids =
+      if HTTPAuth.write_authorized?(conn),
+        do: AgentOrchestrator.list(),
+        else: AgentRunner.list_not_write_capable()
+
     json(conn, 200, %{ok: true, agents: ids, count: length(ids)})
   end
 
@@ -152,7 +164,7 @@ defmodule AgentOrchestrator.HTTPRouter do
   end
 
   get "/v1/executions" do
-    details = AgentOrchestrator.list_details()
+    details = Enum.filter(AgentOrchestrator.list_details(), &visible?(conn, &1))
     ids = Enum.map(details, & &1.execution_id)
 
     json(conn, 200, %{
@@ -252,7 +264,14 @@ defmodule AgentOrchestrator.HTTPRouter do
     fn execution_id ->
       case Profiles.admit(prepared.profile, prepared.revision, execution_id) do
         {:ok, secret_env} ->
-          spec = Map.put(prepared.spec, :secret_env, fn -> secret_env end)
+          # The execution carries the attribute this request was checked
+          # and admitted on (the revision covers it), for as long as it and
+          # its retained result exist.
+          spec =
+            prepared.spec
+            |> Map.put(:secret_env, fn -> secret_env end)
+            |> Map.put(:write_capable, prepared.write_capable)
+
           {:ok, spec, &admission_outcome(execution_id, &1)}
 
         {:error, code, detail} ->
@@ -654,19 +673,67 @@ defmodule AgentOrchestrator.HTTPRouter do
     json(conn, 503, %{ok: false, error: "service_unavailable", reason: "spawn failed"})
   end
 
+  # ---------- write-capable executions ----------
+
+  # An execution started from a write-capable profile belongs to the write
+  # token once one is configured. The attribute is the one the execution
+  # recorded at start, never a fresh reading of the profiles, and the
+  # credential check is HTTPAuth's constant-time comparison. With no write
+  # token configured `write_authorized?/1` is true for every request, so
+  # nothing here changes an answer.
+  defp visible?(conn, execution) do
+    Map.get(execution, :write_capable) != true or HTTPAuth.write_authorized?(conn)
+  end
+
+  # Runs before a route acts on one execution, so a refused request neither
+  # waits on it nor stops it. A refusal is `:not_found`, the answer an
+  # unknown id gets: the shared bearer learns nothing about the execution,
+  # not even that the id is live. An id this cannot place is let through to
+  # the route, which answers `not_found` on its own.
+  defp execution_access(conn, execution_id) do
+    if HTTPAuth.write_authorized?(conn) do
+      :ok
+    else
+      case AgentRunner.write_capable?(execution_id) do
+        {:ok, true} -> {:error, :not_found}
+        _ -> :ok
+      end
+    end
+  end
+
+  defp not_found(conn), do: json(conn, 404, %{ok: false, error: "not_found"})
+
+  # `visible?/2` on the result is the same rule read from the result itself,
+  # for a result that reaches a response by any path.
+  defp result_response(conn, result) do
+    if visible?(conn, result),
+      do: json(conn, 200, %{ok: true, result: present(result)}),
+      else: not_found(conn)
+  end
+
   # ---------- helpers ----------
 
   defp snapshot_response(conn, execution_id) do
-    case AgentOrchestrator.snapshot(execution_id) do
-      {:ok, result} -> json(conn, 200, %{ok: true, result: present(result)})
-      {:error, :not_found} -> json(conn, 404, %{ok: false, error: "not_found"})
+    with :ok <- execution_access(conn, execution_id),
+         {:ok, result} <- AgentOrchestrator.snapshot(execution_id) do
+      result_response(conn, result)
+    else
+      {:error, :not_found} -> not_found(conn)
     end
   end
 
   defp await_response(conn, execution_id) do
+    with :ok <- execution_access(conn, execution_id) do
+      await_execution(conn, execution_id)
+    else
+      {:error, :not_found} -> not_found(conn)
+    end
+  end
+
+  defp await_execution(conn, execution_id) do
     case AgentOrchestrator.await(execution_id, await_timeout(conn.body_params)) do
       {:ok, result} ->
-        json(conn, 200, %{ok: true, result: present(result)})
+        result_response(conn, result)
 
       {:error, :timeout} ->
         # The await deadline passed; the execution may still be running.
@@ -679,14 +746,16 @@ defmodule AgentOrchestrator.HTTPRouter do
         })
 
       {:error, :not_found} ->
-        json(conn, 404, %{ok: false, error: "not_found"})
+        not_found(conn)
     end
   end
 
   defp stop_response(conn, execution_id) do
-    case AgentOrchestrator.stop(execution_id) do
-      :ok -> json(conn, 200, %{ok: true, execution_id: execution_id})
-      {:error, :not_found} -> json(conn, 404, %{ok: false, error: "not_found"})
+    with :ok <- execution_access(conn, execution_id),
+         :ok <- AgentOrchestrator.stop(execution_id) do
+      json(conn, 200, %{ok: true, execution_id: execution_id})
+    else
+      {:error, :not_found} -> not_found(conn)
     end
   end
 
@@ -744,6 +813,7 @@ defmodule AgentOrchestrator.HTTPRouter do
       presence: details.presence,
       lineage: details.lineage,
       profile: Map.get(details, :profile),
+      write_capable: Map.get(details, :write_capable) == true,
       exit_status: encode_status(details.exit_status),
       running: details.running
     }

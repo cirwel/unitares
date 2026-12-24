@@ -117,9 +117,30 @@ restart the orchestrator. Change both together: an orchestrator that does not
 have the variable yet answers `401` to the write token, and one that has it
 answers `403` to the shared bearer on these profiles.
 
+An execution keeps, from the moment it starts, the attribute its profile had
+then; a later change to the profiles file does not alter it. With the write
+token set, the same rule covers that execution afterwards:
+
+| Route | Shared bearer, write-capable execution | Write token |
+|---|---|---|
+| `GET /v1/executions/:id` (read, with captured output) | `404 not_found` | answered |
+| `POST /v1/executions/:id/await` | `404 not_found`, at once | answered |
+| `DELETE /v1/executions/:id` | `404 not_found`; the execution keeps running | stopped |
+| `GET /v1/executions` (list) | left out of the ids, the details and `count` | listed |
+
+The `/v1/agents/:id` and `GET /v1/agents` aliases follow the same rule. The
+refusal is the answer an unknown id gets, so it does not say whether the
+execution exists. This covers a finished execution's retained result too,
+and an execution started before the variable was set. Executions that are
+not write-capable, and every execution while the variable is unset, are
+answered as before. `GET /v1/health` (`active_agents`) and `GET /v1/metrics`
+still count every execution for either bearer.
+
 The write token is accepted on every route the shared bearer is (health,
 listing, reading, awaiting and stopping executions, the other profiles), so
-a caller needs only one of the two. The token gates profile spawns. Raw
+a caller needs only one of the two, and a caller that starts a write-capable
+profile follows and stops its execution with the write token. The token
+gates profile spawns and the executions they start. Raw
 spawns are governed by `AGENT_ORCHESTRATOR_RAW_SPAWN`, which is `deny`
 whenever a profiles file is configured. The two tokens must differ: the
 orchestrator refuses to start when they are equal. `GET /v1/health` reports
