@@ -754,37 +754,44 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     with :ok <- File.chmod(state.path, 0o600) do
       state = replay(%{state | bytes: file_bytes(state.path)}, records)
 
-      state =
-        cond do
-          records == [] and not state.repaired ->
-            state = write_base(state)
-            :ok = sync_dir(state.dir)
-            state
-
-          state.repaired and state.integrity == :ok ->
-            # An unclean stop that lost nothing acknowledged: the copy has
-            # no further use.
-            _ = File.rm(state.damaged_copy)
-            %{state | damaged_copy: nil}
-
-          true ->
-            state
-        end
-
+      # A gap is written down before anything else is written. A base
+      # record written first would number the journal past the old mark,
+      # and a stop just then would leave it reading as healthy.
       state = if state.integrity == :gap, do: fence(state, :found_at_open), else: state
 
-      if state.integrity == :gap do
-        Logger.error(
-          "checkin intake journal: acknowledged records are missing; " <>
-            "refusing new items. Damaged copy: #{inspect(state.damaged_copy)}"
-        )
-      end
+      cond do
+        not state.fence_recorded ->
+          # A journal that starts with a gap it cannot write down does not
+          # start: a later restart could read it as healthy.
+          {:error, :fence_not_recorded}
 
-      # A journal that starts with a gap it cannot write down does not
-      # start: a later restart could read it as healthy.
-      if state.fence_recorded, do: {:ok, state}, else: {:error, :fence_not_recorded}
+        state.integrity == :gap ->
+          Logger.error(
+            "checkin intake journal: acknowledged records are missing; " <>
+              "refusing new items. Damaged copy: #{inspect(state.damaged_copy)}"
+          )
+
+          {:ok, ensure_base(state, records)}
+
+        state.repaired ->
+          # An unclean stop that lost nothing acknowledged: the copy has
+          # no further use.
+          _ = File.rm(state.damaged_copy)
+          {:ok, ensure_base(%{state | damaged_copy: nil}, records)}
+
+        true ->
+          {:ok, ensure_base(state, records)}
+      end
     end
   end
+
+  defp ensure_base(state, []) do
+    state = write_base(state)
+    :ok = sync_dir(state.dir)
+    state
+  end
+
+  defp ensure_base(state, _records), do: state
 
   defp write_base(state) do
     record = {:v1, :base, state.next_n, state.next_ordinal}

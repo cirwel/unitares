@@ -418,6 +418,26 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     stop(j)
   end
 
+  @tag capture_log: true
+  test "a journal that vanished while its mark survived is fenced, and stays fenced",
+       %{dir: dir} do
+    j = start(dir)
+    for n <- 1..3, do: {:ok, _} = Journal.append(j, item(n))
+    stop(j)
+
+    File.rm!(path(dir))
+
+    j = start(dir)
+    assert Journal.stats(j).integrity == :gap
+    assert File.exists?(Path.join(dir, "checkin-intake.fenced"))
+    assert {:error, :integrity} = Journal.append(j, item(9))
+    stop(j)
+
+    j = start(dir)
+    assert Journal.stats(j).integrity == :gap
+    stop(j)
+  end
+
   test "an empty mark beside a journal that acknowledged nothing is not damage", %{dir: dir} do
     j = start(dir)
     stop(j)
