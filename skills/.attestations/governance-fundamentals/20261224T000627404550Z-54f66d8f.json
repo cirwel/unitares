@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-fundamentals",
-  "verified_at": "2026-12-24T00:04:56Z",
+  "verified_at": "2026-12-24T00:06:27Z",
   "verified_date": "2026-12-24",
-  "verifier": "Claude (claude-opus-5-6), re-checked after #3608: envelope_step.py changed only by passing the tool name to attach_model_observation; the skill makes no claim about caller_model_observation, and its envelope and check_working_state statements are unaffected",
+  "verifier": "Claude (claude-opus-5-6), re-checked against merged master: #3596 (outcome sources) and #3608 (envelope_step.py) were each stamped before the other landed; the skill does not describe caller_model_observation, and its outcome grade and calibration admission claims match outcomes.py",
   "source_digests": {
     "unitares/config/governance_config.py": "6112deea9bd0c7e9",
     "unitares/docs/EISV_COMPUTATION.md": "04b4878f3fa5e900",
