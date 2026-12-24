@@ -146,6 +146,10 @@ stored record.
   nothing and every profile spawn is refused. To add a profile, name
   `dialectic.reviewer` too if the reviewer should keep working.
 
+The dialectic reviewer dispatch treats `spawn_profile_not_allowed` as a
+refusal: it does not fall back to spawning the profile directly on the
+orchestrator, and the dialectic reports `reviewer_profile_refused`.
+
 The plane logs one warning at boot for each entry it ignores (one that is not
 a profile name), and one when agent spawns are on and the list is empty.
 

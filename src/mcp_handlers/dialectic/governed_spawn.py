@@ -27,6 +27,8 @@ Failure routing (load-bearing — each bucket chosen deliberately):
   refusal or an ambiguous outcome. Callers must degrade to the IN-PROCESS
   synthetic reviewer and must NOT fall back to a direct orchestrator spawn:
     * 403 governance_blocked — a direct spawn would bypass the veto;
+    * 422 spawn_profile_not_allowed — the plane's operator list does not
+      name the launch profile; a direct spawn would bypass the list;
     * timeout / error after the request was sent — the plane may have spawned
       (agent_spawn is irreversible; a direct retry risks a double spawn);
     * idempotent replay or 409 — a prior dispatch for this spec already ran;
@@ -287,6 +289,13 @@ def classify_response(status_code: int, body: Dict[str, Any]) -> GovernedSpawnRe
     if status_code == 401:
         return GovernedSpawnResult(
             GovernedOutcome.CONFIG_ERROR, detail="lease plane bearer rejected"
+        )
+    if status_code == 422 and body.get("error") == "spawn_profile_not_allowed":
+        # The plane's operator list (UNITARES_GOVERNED_EFFECT_SPAWN_PROFILES)
+        # does not name this launch profile. That is a refusal, not a malformed
+        # envelope: a direct spawn of the same profile would bypass the list.
+        return GovernedSpawnResult(
+            GovernedOutcome.REFUSED, detail="spawn_profile_not_allowed"
         )
     if status_code == 422:
         # Envelope malformed = producer bug. Fall back to the direct path so a
