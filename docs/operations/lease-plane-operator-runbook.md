@@ -128,6 +128,34 @@ worktree, "is the merged fix actually live?" has a clean answer:
 
 > Incident 2026-06-02: a merged fix (#568) was **not** live because the service ran from the dev checkout, which sat on a feature branch with uncommitted edits to the same file. The dedicated worktree exists to make running-code == `origin/master` by construction. This is the running-process-vs-master-commit drift class.
 
+## Governed agent spawns: the launch-profile list
+
+This applies only if the plist sets `UNITARES_GOVERNED_EFFECT_EXECUTE_AGENT_SPAWN=1`.
+The shipped template does not.
+
+An `agent_spawn` that names a launch profile is forwarded to the orchestrator
+only when `UNITARES_GOVERNED_EFFECT_SPAWN_PROFILES` lists the profile: names
+separated by `,`. Any other profile gets a 422 `spawn_profile_not_allowed`
+before the governance veto runs and before anything is sent to the
+orchestrator. A retry of a spawn that already committed still returns its
+stored record.
+
+- **Unset:** the list is `dialectic.reviewer` alone, the one profile the
+  dialectic reviewer dispatch sends. Nothing needs setting for that producer.
+- **Set:** the list is exactly the names in the value. Set to empty, it lists
+  nothing and every profile spawn is refused. To add a profile, name
+  `dialectic.reviewer` too if the reviewer should keep working.
+
+The plane logs one warning at boot for each entry it ignores (one that is not
+a profile name), and one when agent spawns are on and the list is empty.
+
+The list covers profile payloads only. A raw spawn (a payload with `cmd` and
+no `profile`) is governed by the orchestrator's own raw-spawn setting.
+
+The value is read at boot. After changing it in the plist, reload the job in
+full (bootout, then bootstrap); a kickstart or a hot code reload does not
+re-read the plist.
+
 ## Stop
 
 Graceful stop releases all *local-holder* leases (the BEAM-monitored ones) by writing release rows. *Remote-holder* leases are unaffected and continue to be tracked via Postgres heartbeat-TTL until their holders re-heartbeat or expire naturally.

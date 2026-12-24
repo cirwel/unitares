@@ -99,6 +99,7 @@ defmodule UnitaresLeasePlane.GovernedEffect do
           | {:error, :revoked | :custody_expired | :custody_unavailable}
           | {:error, :persist_failed}
           | {:error, :spawn_failed}
+          | {:error, :spawn_profile_not_allowed}
           | {:error, String.t()}
   def handle(%{} = body) do
     with {:ok, env} <- validate(body) do
