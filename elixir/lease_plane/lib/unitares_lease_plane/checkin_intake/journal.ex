@@ -24,6 +24,17 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   journal then reports `integrity: :gap`, keeps the damaged file beside the
   repaired one, and refuses new items until an operator has looked.
 
+  Record numbers cannot show that the last acknowledged records are
+  missing, since what is left still counts up without a gap. A second
+  small file, the mark, holds the highest record number that was synced
+  before its callers were answered. A mark above the last readable record
+  is also a gap.
+
+  A fenced journal still lists and settles what it holds, so that it can
+  be drained. It does not compact, because renumbering would hide the gap.
+  There is no call that clears the fence yet; that belongs with the
+  operator tooling later in stage 0.
+
   ## Not started by the application
 
   Nothing in the supervision tree starts this module yet. It is the first
@@ -137,11 +148,17 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
       repaired: false,
       damaged_copy: nil,
       bytes: 0,
+      mark_path: Path.join(dir, "checkin-intake.mark"),
+      mark_io: nil,
+      mark_slot: 0,
+      # Highest record number confirmed in the mark file when it was opened.
+      mark: 0,
       waiting: [],
       flush_scheduled: false
     }
 
     with :ok <- prepare_dir(dir),
+         {:ok, state} <- open_mark(state),
          {:ok, state} <- open_and_load(state) do
       {:ok, state}
     else
@@ -183,14 +200,23 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
               pending: Map.put(state.pending, item.ordinal, item)
           }
 
-          {:noreply, await_flush(state, from, {:ok, item.ordinal})}
+          {:noreply, await_flush(state, from, {:ok, item.ordinal}, {:append, item})}
 
         {:error, reason} ->
           {:reply, {:error, {:write_failed, reason}}, state}
       end
     else
-      {:duplicate, ordinal} -> {:reply, {:ok, :duplicate, ordinal}, state}
-      {:error, _} = err -> {:reply, err, state}
+      {:duplicate, ordinal} ->
+        if state.waiting == [] do
+          {:reply, {:ok, :duplicate, ordinal}, state}
+        else
+          # The first copy may still be waiting for its sync. This answer
+          # waits for the same one, and fails with it.
+          {:noreply, await_flush(state, from, {:ok, :duplicate, ordinal}, nil)}
+        end
+
+      {:error, _} = err ->
+        {:reply, err, state}
     end
   end
 
@@ -215,7 +241,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
               pending: Map.delete(state.pending, ordinal)
           }
 
-          {:noreply, await_flush(state, from, :ok)}
+          {:noreply, await_flush(state, from, :ok, {:settle, id, entry, state.pending[ordinal]})}
         else
           {:error, reason} -> {:reply, {:error, reason}, state}
         end
@@ -255,9 +281,14 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     # before the file is replaced.
     state = flush(state)
 
-    case do_compact(state) do
-      {:ok, state} -> {:reply, :ok, state}
-      {:error, reason, state} -> {:reply, {:error, reason}, state}
+    if state.integrity == :ok do
+      case do_compact(state) do
+        {:ok, state} -> {:reply, :ok, state}
+        {:error, reason, state} -> {:reply, {:error, reason}, state}
+      end
+    else
+      # Rewriting the file would renumber what survived and hide the gap.
+      {:reply, {:error, :integrity}, state}
     end
   end
 
@@ -272,41 +303,126 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
       _ = :disk_log.close(state.log)
     end
 
+    if state.mark_io, do: :file.close(state.mark_io)
+
     :ok
   end
 
   # ── Group commit ──────────────────────────────────────────────────────
 
   # Callers are answered only after the sync. Requests that arrive while
-  # one is pending share the next sync.
-  defp await_flush(state, from, reply) do
+  # one is pending share the next sync. `undo` says how to take the record
+  # back out of memory if that sync fails.
+  defp await_flush(state, from, reply, undo) do
     unless state.flush_scheduled, do: send(self(), :flush)
-    %{state | waiting: [{from, reply} | state.waiting], flush_scheduled: true}
+    %{state | waiting: [{from, reply, undo} | state.waiting], flush_scheduled: true}
   end
 
   defp flush(%{waiting: []} = state), do: %{state | flush_scheduled: false}
 
   defp flush(state) do
-    result = :disk_log.sync(state.log)
-
-    for {from, reply} <- Enum.reverse(state.waiting) do
-      case result do
-        :ok -> GenServer.reply(from, reply)
-        {:error, reason} -> GenServer.reply(from, {:error, {:sync_failed, reason}})
-      end
-    end
-
+    waiting = state.waiting
     state = %{state | waiting: [], flush_scheduled: false}
 
+    result =
+      with :ok <- :disk_log.sync(state.log) do
+        write_mark(state, state.next_n - 1)
+      end
+
     case result do
-      :ok ->
+      {:ok, state} ->
+        for {from, reply, _undo} <- Enum.reverse(waiting), do: GenServer.reply(from, reply)
         state
 
       {:error, reason} ->
-        # The records are in memory but were not confirmed on disk, and the
-        # callers were told so. Refuse new items until an operator looks.
+        # Not confirmed on disk. The callers are told so, the records are
+        # taken back out of memory so that a retry is not answered as a
+        # duplicate of something durable, and new items are refused until
+        # an operator has looked.
         Logger.error("checkin intake journal: sync failed: #{inspect(reason)}")
+
+        for {from, _reply, _undo} <- Enum.reverse(waiting),
+            do: GenServer.reply(from, {:error, {:sync_failed, reason}})
+
+        state = Enum.reduce(waiting, state, fn {_, _, undo}, st -> undo(st, undo) end)
         %{state | integrity: :gap}
+    end
+  end
+
+  defp undo(state, nil), do: state
+
+  defp undo(state, {:append, item}) do
+    %{
+      state
+      | index: Map.delete(state.index, item.id),
+        pending: Map.delete(state.pending, item.ordinal)
+    }
+  end
+
+  defp undo(state, {:settle, id, entry, item}) do
+    state = %{state | index: Map.put(state.index, id, entry)}
+    if item, do: %{state | pending: Map.put(state.pending, entry.ordinal, item)}, else: state
+  end
+
+  # ── The mark ──────────────────────────────────────────────────────────
+
+  # A second small file records the highest record number that has been
+  # synced and is about to be acknowledged. Record numbers alone cannot
+  # show that the last acknowledged records are missing, because what is
+  # left still counts up without a gap; a mark higher than the last
+  # readable record can.
+  #
+  # Two fixed slots are written in turn, each with a checksum, so that a
+  # write cut short spoils one slot and leaves the previous mark readable.
+
+  @mark_slot_bytes 12
+
+  defp open_mark(state) do
+    existed? = File.exists?(state.mark_path)
+
+    with {:ok, io} <- :file.open(state.mark_path, [:read, :write, :binary, :raw]),
+         :ok <- File.chmod(state.mark_path, 0o600),
+         {:ok, mark, slot} <- read_mark(io, existed?) do
+      {:ok, %{state | mark_io: io, mark: mark, mark_slot: slot}}
+    end
+  end
+
+  # Returns the highest valid mark and the slot to write next. A mark file
+  # that exists with content but has no valid slot cannot vouch for
+  # anything; that is reported as the highest possible mark, which fences
+  # the journal.
+  defp read_mark(io, existed?) do
+    case :file.pread(io, 0, 2 * @mark_slot_bytes) do
+      :eof ->
+        {:ok, 0, 0}
+
+      {:ok, data} ->
+        slots =
+          for {slot, offset} <- [{0, 0}, {1, @mark_slot_bytes}],
+              byte_size(data) >= offset + @mark_slot_bytes,
+              <<n::unsigned-64, crc::unsigned-32>> = binary_part(data, offset, @mark_slot_bytes),
+              crc == :erlang.crc32(<<n::unsigned-64>>),
+              do: {n, slot}
+
+        case Enum.max(slots, fn -> nil end) do
+          {n, slot} -> {:ok, n, 1 - slot}
+          nil when existed? -> {:ok, :unreadable, 0}
+          nil -> {:ok, 0, 0}
+        end
+
+      {:error, reason} ->
+        {:error, {:mark_unreadable, reason}}
+    end
+  end
+
+  defp write_mark(state, n) do
+    data = <<n::unsigned-64, :erlang.crc32(<<n::unsigned-64>>)::unsigned-32>>
+
+    with :ok <- :file.pwrite(state.mark_io, state.mark_slot * @mark_slot_bytes, data),
+         :ok <- :file.sync(state.mark_io) do
+      {:ok, %{state | mark_slot: 1 - state.mark_slot}}
+    else
+      {:error, reason} -> {:error, {:mark_write_failed, reason}}
     end
   end
 
@@ -489,7 +605,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
 
       if state.integrity == :gap do
         Logger.error(
-          "checkin intake journal: records are missing after repair; " <>
+          "checkin intake journal: acknowledged records are missing; " <>
             "refusing new items. Damaged copy: #{inspect(state.damaged_copy)}"
         )
       end
@@ -525,6 +641,15 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     # A file that had to be rebuilt and yielded nothing has lost its base
     # record, and with it the arrival high-water mark.
     gap? = gap? or (records == [] and state.repaired)
+
+    # Records the mark vouches for must all be readable.
+    gap? =
+      gap? or
+        case state.mark do
+          :unreadable -> true
+          mark -> mark > (last_n || 0)
+        end
+
     next_n = if last_n, do: last_n + 1, else: state.next_n
     %{state | next_n: next_n, integrity: if(gap?, do: :gap, else: :ok)}
   end
@@ -589,9 +714,15 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     _ = File.rm(tmp)
     items = state.pending |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1))
 
+    # Record numbers carry on from the old file. Whichever file is in
+    # place after a stop, its last record number is at least the mark.
+    base_n = state.next_n
+
     records =
-      [{:v1, :base, 1, state.next_ordinal}] ++
-        (items |> Enum.with_index(2) |> Enum.map(fn {item, n} -> {:v1, :accept, n, item} end))
+      [{:v1, :base, base_n, state.next_ordinal}] ++
+        (items
+         |> Enum.with_index(base_n + 1)
+         |> Enum.map(fn {item, n} -> {:v1, :accept, n, item} end))
 
     with {:ok, tmp_log} <- open_log(tmp, :read_write, false),
          :ok <- File.chmod(tmp, 0o600),
@@ -606,14 +737,18 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
           {item.id, %{ordinal: item.ordinal, digest: item.digest, settled?: false}}
         end)
 
-      {:ok,
-       %{
-         state
-         | log: log,
-           next_n: length(records) + 1,
-           index: index,
-           bytes: file_bytes(state.path)
-       }}
+      state = %{
+        state
+        | log: log,
+          next_n: base_n + length(records),
+          index: index,
+          bytes: file_bytes(state.path)
+      }
+
+      case write_mark(state, state.next_n - 1) do
+        {:ok, state} -> {:ok, state}
+        {:error, reason} -> {:error, reason, %{state | integrity: :gap}}
+      end
     else
       error ->
         reason =

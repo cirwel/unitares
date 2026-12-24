@@ -259,6 +259,109 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     stop(j)
   end
 
+  @tag capture_log: true
+  test "losing the last acknowledged record is a gap, even though numbers still run", %{dir: dir} do
+    j = start(dir)
+    for n <- 1..10, do: {:ok, _} = Journal.append(j, item(n))
+    stop(j)
+
+    # Cut the end off the file: the last acknowledged records are gone and
+    # what is left still counts up without a break.
+    file = path(dir)
+    size = File.stat!(file).size
+    {:ok, io} = :file.open(file, [:read, :write, :binary])
+    {:ok, _} = :file.position(io, size - 400)
+    :ok = :file.truncate(io)
+    :ok = :file.close(io)
+
+    j = start(dir)
+    stats = Journal.stats(j)
+    assert stats.integrity == :gap
+    pending = Journal.pending(j)
+    assert length(pending) < 10
+    assert {:error, :integrity} = Journal.append(j, item(99))
+    stop(j)
+
+    # The fence holds across restarts.
+    j = start(dir)
+    assert Journal.stats(j).integrity == :gap
+    stop(j)
+  end
+
+  @tag capture_log: true
+  test "a fenced journal refuses to compact, so the gap cannot be renumbered away", %{dir: dir} do
+    j = start(dir)
+    for n <- 1..10, do: {:ok, _} = Journal.append(j, item(n))
+    stop(j)
+
+    file = path(dir)
+    {:ok, io} = :file.open(file, [:read, :write, :binary])
+    {:ok, _} = :file.position(io, File.stat!(file).size - 400)
+    :ok = :file.truncate(io)
+    :ok = :file.close(io)
+
+    j = start(dir)
+    assert Journal.stats(j).integrity == :gap
+    assert {:error, :integrity} = Journal.compact(j)
+    stop(j)
+
+    j = start(dir)
+    assert Journal.stats(j).integrity == :gap
+    assert {:error, :integrity} = Journal.append(j, item(99))
+    stop(j)
+  end
+
+  @tag capture_log: true
+  test "a mark file with no readable slot fences the journal", %{dir: dir} do
+    j = start(dir)
+    {:ok, _} = Journal.append(j, item(1))
+    stop(j)
+
+    File.write!(Path.join(dir, "checkin-intake.mark"), :binary.copy(<<255>>, 24))
+
+    j = start(dir)
+    assert Journal.stats(j).integrity == :gap
+    assert Enum.map(Journal.pending(j), & &1.id) == ["id-1"]
+    stop(j)
+  end
+
+  @tag capture_log: true
+  test "a failed sync answers every waiting caller with an error and is not a duplicate later",
+       %{dir: dir} do
+    j = start(dir)
+    {:ok, 1} = Journal.append(j, item(1))
+
+    # Make the next durability step fail: the mark file handle is closed
+    # underneath the journal.
+    :sys.replace_state(j, fn state ->
+      :ok = :file.close(state.mark_io)
+      state
+    end)
+
+    tasks = for _ <- 1..3, do: Task.async(fn -> Journal.append(j, item(2)) end)
+    results = Task.await_many(tasks, 15_000)
+    assert Enum.all?(results, &match?({:error, _}, &1))
+    assert Enum.any?(results, &match?({:error, {:sync_failed, _}}, &1))
+
+    # The unconfirmed item is not held, and a retry is refused, not
+    # answered as a duplicate of something durable.
+    assert Enum.map(Journal.pending(j), & &1.id) == ["id-1"]
+    assert {:error, :integrity} = Journal.append(j, item(2))
+    assert {:ok, :duplicate, 1} = Journal.append(j, item(1))
+    assert Journal.stats(j).integrity == :gap
+    Process.exit(j, :kill)
+  end
+
+  test "a duplicate sent alongside its first copy is answered after the same sync", %{dir: dir} do
+    j = start(dir)
+    tasks = for _ <- 1..20, do: Task.async(fn -> Journal.append(j, item(1)) end)
+    results = Task.await_many(tasks, 15_000)
+    assert Enum.count(results, &(&1 == {:ok, 1})) == 1
+    assert Enum.count(results, &(&1 == {:ok, :duplicate, 1})) == 19
+    assert length(Journal.pending(j)) == 1
+    stop(j)
+  end
+
   test "compaction drops settled items, keeps pending ones and the ordinal high-water mark",
        %{dir: dir} do
     j = start(dir)
