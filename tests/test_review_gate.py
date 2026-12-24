@@ -4337,8 +4337,7 @@ def test_the_codex_reviewer_refuses_without_verified_confinement(monkeypatch, tm
     from types import SimpleNamespace
 
     monkeypatch.setattr(rg, "_codex_lane_client", lambda: SimpleNamespace(
-        lane_config_overrides=_REAL_CODEX_LANE.lane_config_overrides,
-        probe_refusal=_REAL_CODEX_LANE.probe_refusal, **lane))
+        lane_config_overrides=_REAL_CODEX_LANE.lane_config_overrides, **lane))
     calls = _fake_agy(monkeypatch, ["VERDICT: CLEAN\n"])
     text, note = rg.run_reviewer("codex", "PROMPT", tmp_path, 30)
     assert calls == []  # never launched

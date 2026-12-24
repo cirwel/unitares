@@ -3588,7 +3588,7 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
             return ("codex is not on PATH", "could not start codex: not found on PATH")
         refusal = lane.admin_config_conflict()
         if refusal is None and not lane.confinement_verified(cli):
-            refusal = lane.probe_refusal(cli)
+            refusal = "this codex does not enforce the lane's permission profile (sandbox probe)"
         if refusal is not None:
             codex_dir.cleanup()
             # A startup failure: it will not clear by itself, so back off.
