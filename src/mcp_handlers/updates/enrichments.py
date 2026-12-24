@@ -1123,6 +1123,25 @@ def enrich_axis_readings(ctx: UpdateContext) -> None:
     except Exception as e:
         logger.debug(f"Could not build axis_readings: {e}")
 
+# ─── Stated confidence ──────────────────────────────────────────────
+#
+# Not lite_safe: the trace is the agent's own statement shown back, so it is
+# on minimal check-ins too. The history itself is kept before the state row is
+# written (phases._record_stated_confidence), so the row carries the statement.
+@enrichment(order=208)
+def enrich_stated_confidence(ctx: UpdateContext) -> None:
+    """Show the agent's stated confidence beside its own recent level.
+
+    Display only (src/stated_confidence.py). Absent when the agent has never
+    stated a confidence and stated none on this check-in.
+    """
+    try:
+        trace = ctx.stated_confidence_trace
+        if isinstance(trace, dict) and trace:
+            ctx.response_data["stated_confidence"] = dict(trace)
+    except Exception as e:
+        logger.debug(f"Could not attach stated_confidence: {e}")
+
 # ─── Learning Context ──────────────────────────────────────────────────
 
 
