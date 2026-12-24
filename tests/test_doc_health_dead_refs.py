@@ -981,3 +981,20 @@ def test_moved_ref_flags_markdown_link_to_moved_file(stub_repo, doc_health):
     warnings = doc_health.check_moved_refs([md], {"src/lease_plane/client.py"})
     assert len(warnings) == 1
     assert "src/lease_plane/client.py" in warnings[0]
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "[client](src/lease_plane/client.py)",
+        '[client](../../../src/lease_plane/client.py "Client")',
+        "[client](../../../src/lease_plane/client.py#L10 'Client')",
+        "[client](<../../../src/lease_plane/client.py>)",
+    ],
+)
+def test_moved_ref_link_forms(stub_repo, doc_health, link):
+    md = stub_repo / "docs" / "proposals" / "active" / "design.md"
+    md.parent.mkdir(parents=True)
+    md.write_text(f"See {link}.\n")
+    warnings = doc_health.check_moved_refs([md], {"src/lease_plane/client.py"})
+    assert len(warnings) == 1

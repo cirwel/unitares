@@ -200,7 +200,9 @@ _MOVED_REF_PATTERN = re.compile(
 )
 # A markdown link to a non-.md file: `[client](../../src/lease_plane/client.py)`.
 # check_relative_links covers only .md targets.
-_MOVED_REF_LINK_PATTERN = re.compile(r"\]\(([^)\s#]+)(?:#[^)\s]*)?\)")
+_MOVED_REF_LINK_PATTERN = re.compile(
+    r"\]\(\s*<?([^)\s#>]+)>?(?:#[^)\s]*)?(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)"
+)
 _MOVED_REF_DATED_DOC = re.compile(r"-\d{4}-\d{2}(?:-\d{2})?\.md$")
 _MOVED_REF_BASELINE = Path("scripts") / "diagnostics" / "doc_moved_refs_baseline.txt"
 
@@ -268,9 +270,12 @@ def check_moved_refs(
                 target = m.group(1)
                 if _ABSOLUTE_URL.match(target) or target.endswith(".md"):
                     continue
-                resolved = os.path.normpath(os.path.join(rel.parent.as_posix(), target))
-                if not resolved.startswith(".."):
-                    refs.append(Path(resolved).as_posix())
+                # A link may be written relative to the document or to the repo
+                # root; either reading that names a once-tracked path counts.
+                for base in (rel.parent.as_posix(), ""):
+                    resolved = os.path.normpath(os.path.join(base, target))
+                    if not resolved.startswith(".."):
+                        refs.append(Path(resolved).as_posix())
             for ref_path in refs:
                 if ref_path in seen or any(c in ref_path for c in "*<>{}"):
                     continue
