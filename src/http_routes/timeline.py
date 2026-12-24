@@ -24,10 +24,14 @@ from src.http_routes.external_events import (
 from src.http_routes.telemetry import _LIFECYCLE_EVENT_TYPES
 from src.identity.host_session import host_session_summary
 from src.logging_utils import get_logger
+from src.runtime_observations import TOOL_OUTCOME_EVENT_TYPE, tool_outcome_reading
 
 logger = get_logger(__name__)
 
-TIMELINE_KINDS = ("checkin", "outcome", "lifecycle", "knowledge", "lineage", "dialectic", "external")
+_DEFAULT_KINDS = ("checkin", "outcome", "lifecycle", "knowledge", "lineage", "dialectic", "external")
+# `tools` (per-turn tool-call counts) is served only when named, so a reader
+# that asks for no kinds keeps getting the kinds it already draws.
+TIMELINE_KINDS = (*_DEFAULT_KINDS, "tools")
 _SUPPORTED_PARAMS = {
     "hours", "agent_id", "kinds", "limit", "include_substrate", "include_trajectory",
 }
@@ -101,7 +105,7 @@ async def http_timeline(request):
       - agent_id: one agent's UUID; lineage rows naming it as parent and
         dialectic sessions naming it as reviewer are included too
       - kinds: comma list from checkin, outcome, lifecycle, knowledge,
-        lineage, dialectic, external (default all)
+        lineage, dialectic, external, tools (default all but tools)
       - limit: newest rows kept PER KIND (default 500, max 2000);
         `truncated` names each kind that hit it
       - include_substrate: hook-recorded check-ins as well as the agent's
@@ -135,7 +139,7 @@ async def http_timeline(request):
                 "safe_options": list(TIMELINE_KINDS),
             }, status_code=400)
     else:
-        kinds = list(TIMELINE_KINDS)
+        kinds = list(_DEFAULT_KINDS)
 
     hours = _clamped_int(params.get("hours"), _DEFAULT_HOURS, 1, _MAX_HOURS)
     limit = _clamped_int(params.get("limit"), _DEFAULT_LIMIT, 1, _MAX_LIMIT)
@@ -232,6 +236,7 @@ async def http_timeline(request):
                 "knowledge": ["knowledge_write"],
                 "lineage": ["lineage_declared"],
                 "external": sorted(EXTERNAL_GITHUB_EVENT_TYPES),
+                "tools": [TOOL_OUTCOME_EVENT_TYPE],
             }
             for kind, event_types in audit_kinds.items():
                 if kind not in kinds:
@@ -273,6 +278,8 @@ async def http_timeline(request):
                         for field in EXTERNAL_EVENT_OPTIONAL_FIELDS:
                             if field in payload and field not in event:
                                 event[field] = payload[field]
+                    elif kind == "tools":
+                        event.update(tool_outcome_reading(payload))
                     events.append(event)
 
             if "dialectic" in kinds:
