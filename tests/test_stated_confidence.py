@@ -654,3 +654,26 @@ def test_the_trace_changes_no_estimator_output():
     assert result["estimator_set_the_history"] is False
     # Recorded, not asserted equal: what a stated confidence already changes.
     assert isinstance(result["stating_vs_omitting"], dict)
+
+
+def test_restore_merges_with_a_statement_recorded_while_it_was_pending():
+    """A check-in may append before a slow restore finishes; older rows go back in front."""
+    from types import SimpleNamespace
+
+    from src import stated_confidence as sc
+
+    monitor = SimpleNamespace()
+    newer = {"value": 0.4, "at": "2026-12-24T10:00:00+00:00", "source": "stated"}
+    setattr(monitor, sc.HISTORY_ATTR, [newer])
+    stored = [
+        {"value": 0.8, "at": "2026-12-23T10:00:00+00:00", "source": "stated"},
+        {"value": 0.7, "at": "2026-12-23T11:00:00+00:00", "source": "stated"},
+        {"value": 0.9, "at": "2026-12-23T12:00:00+00:00", "source": "stated"},
+    ]
+    state_json = {sc.STATE_KEY: {"history": stored}}
+
+    assert sc.restore_from_state(monitor, state_json) is True
+    assert [r["value"] for r in sc.history_of(monitor)] == [0.8, 0.7, 0.9, 0.4]
+    # Restoring the same row again adds nothing.
+    assert sc.restore_from_state(monitor, state_json) is False
+    assert len(sc.history_of(monitor)) == 4

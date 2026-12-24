@@ -240,16 +240,26 @@ def snapshot_for_persistence(monitor: Any) -> dict[str, Any] | None:
 def restore_from_state(monitor: Any, state_json: Any) -> bool:
     """Restore a monitor's history from a stored row's ``state_json``.
 
-    Leaves a history already on the monitor alone. Returns whether anything
-    was restored.
+    Merges with any history already on the monitor instead of replacing or
+    skipping it. A check-in can append a statement while a restore is still
+    waiting on the database; the stored statements are older, so they are put
+    back in front of it. Records are matched on time and value, so restoring
+    the same row twice adds nothing. Returns whether anything was added.
     """
-    if monitor is None or isinstance(getattr(monitor, HISTORY_ATTR, None), list):
+    if monitor is None:
         return False
     block = state_json.get(STATE_KEY) if isinstance(state_json, Mapping) else None
-    history = clean_history(block.get("history") if isinstance(block, Mapping) else None)
-    if not history:
+    stored = clean_history(block.get("history") if isinstance(block, Mapping) else None)
+    if not stored:
         return False
-    setattr(monitor, HISTORY_ATTR, history)
+    current = getattr(monitor, HISTORY_ATTR, None)
+    current = list(current) if isinstance(current, list) else []
+    seen = {(r.get("at"), r.get("value")) for r in current}
+    missing = [r for r in stored if (r.get("at"), r.get("value")) not in seen]
+    if not missing:
+        return False
+    merged = sorted(missing + current, key=lambda r: str(r.get("at") or ""))
+    setattr(monitor, HISTORY_ATTR, merged[-HISTORY_MAX:])
     return True
 
 
