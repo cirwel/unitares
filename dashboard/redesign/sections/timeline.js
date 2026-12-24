@@ -77,15 +77,17 @@
     const groups = new Map();
     events.forEach((e) => {
       if (!e || e.event_type !== "github.ci_result" || !e.agent_id || !e.head_sha || isNaN(Date.parse(e.ts))) return;
-      const key = ["ci", e.agent_id, e.repo, e.pr, e.head_sha].join("|");
+      const key = JSON.stringify(["ci", e.agent_id, e.repo, e.pr, e.head_sha]);
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(e);
     });
     const folded = new Set();
     const marks = [];
     groups.forEach((runs, key) => {
-      if (runs.length < 2) return;
       runs.forEach((e) => folded.add(e));
+      // One result is drawn as itself, but keeps the commit's key, so a
+      // selection survives the next result arriving.
+      if (runs.length < 2) { marks.push(Object.assign({}, runs[0], { group_key: key })); return; }
       const last = runs.reduce((a, b) => (Date.parse(b.ts) > Date.parse(a.ts) ? b : a));
       marks.push({ kind: "external", event_type: "github.ci_result", ts: last.ts, agent_id: last.agent_id,
         repo: last.repo, pr: last.pr, head_sha: last.head_sha, group_key: key, runs });
@@ -312,7 +314,8 @@
           note = "Every CI result recorded in this window for one commit. A re-run is its own result.";
           ciByConclusion(e.runs).forEach(([word, runs]) => {
             const names = runs.map((r) => {
-              const jobs = Array.isArray(r.failed_jobs) && r.failed_jobs.length ? ` (${r.failed_jobs.join(", ")})` : "";
+              const failedJobs = Array.isArray(r.failed_jobs) ? r.failed_jobs.filter((j) => j != null && j !== "") : [];
+              const jobs = failedJobs.length ? ` (${failedJobs.join(", ")})` : "";
               const attempt = r.attempt > 1 ? `, attempt ${r.attempt}` : "";
               return (r.workflow || r.app || "check") + attempt + jobs;
             });

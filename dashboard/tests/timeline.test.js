@@ -278,6 +278,21 @@ describe("Timeline tab", () => {
     expect(JSON.stringify(r.events)).toBe(before);
   });
 
+  it("keeps a commit's mark selected when its next CI result arrives", async () => {
+    const ci = (n, extra) => ({ kind: "external", ts: iso(5 - n), agent_id: uid(0), event_id: `s-${n}`, event_type: "github.ci_result",
+      repo: "example/repo", pr: 42, head_sha: "abc1234", workflow: `wf-${n}`, conclusion: "success", ...extra });
+    const r = fixture(2);
+    r.events.push(ci(1));
+    const t = await mount(r);
+    t.rows()[0].querySelector(".tl-mk.external").click();
+    r.events.push(ci(2, { conclusion: "failure", failed_jobs: [null] }));
+    await t.dom.window.Timeline.load();
+    expect(t.rows()[0].querySelector(".tl-mk.external").classList.contains("sel")).toBe(true);
+    const detail = t.doc.getElementById("tl-detail").textContent;
+    expect(detail).toContain("1 failed, 1 passed");
+    expect(detail).not.toContain("()");
+  });
+
   it("still draws when GitHub events carry malformed values", async () => {
     const r = fixture(2);
     const bad = { toString: null, valueOf: null };
