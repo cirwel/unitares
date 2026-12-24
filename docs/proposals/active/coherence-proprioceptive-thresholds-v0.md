@@ -192,7 +192,7 @@ Choosing `k` is a policy call and should be recorded as one.
    and carries an arithmetic reachability bound (`|z| <= (V_MAX - V_MIN) / floor`)
    that a bad k cannot satisfy by construction. Reachability stays necessary, never
    sufficient: a k chosen because traffic was quiet at it still passes. See
-   [`../operations/positive-control-validity-2026-08-23.md`](../../operations/positive-control-validity-2026-08-23.md).
+   [`../../operations/positive-control-validity-2026-08-23.md`](../../operations/positive-control-validity-2026-08-23.md).
 
 ## 7. Reproduce
 
