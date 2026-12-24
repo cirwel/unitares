@@ -88,7 +88,7 @@ User- and integrator-facing how-tos. Thin by design — most architecture lives 
 
 ### `integration/` — MCP and client wiring
 
-- [`MCP_CLIENTS.md`](integration/MCP_CLIENTS.md) — every way a client connects (plugin, adapter, direct MCP, stdio bridge, SDK, REST, hosted connector, gateway), what each automates, and Claude Code tool names
+- [`MCP_CLIENTS.md`](integration/MCP_CLIENTS.md) — every way to reach the server (one-command install, direct MCP, stdio bridge, REST, hosted connector, gateway), every layer that adds the lifecycle (plugin, host adapter, SDK), and Claude Code tool names
 - [`REMOTE_CONNECTORS.md`](integration/REMOTE_CONNECTORS.md) — operator reference for hosted connectors, tunnels, Bearer and OAuth
 - [`INTENT_MAP.md`](integration/INTENT_MAP.md) — *draft:* the tool surface organized by agent need, with recipes and the guarantees it does not make
 - [`INTENT_MAP_AUDIT.md`](integration/INTENT_MAP_AUDIT.md) — *draft:* overlaps, gaps and open questions behind the intent map, and a proposed check for new tools

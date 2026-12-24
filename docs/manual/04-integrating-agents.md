@@ -106,8 +106,8 @@ The primary tools return a compact agent-facing envelope that lifts
 `agent_uuid`, `client_session_id` and `next_action`. Read aliases,
 bounded `sync_state` modes, and the write acknowledgements of `store_finding`,
 `update_finding` and `record_result` omit the repeated raw payload by default,
-as does a plain fresh `start_session` (pass `response_mode="full"` on the mint
-to keep it) and a routine `request_review`: one whose review opened and now
+as does a plain fresh `start_session`, which carries no `raw_governance_hint`
+(pass `response_mode="full"` on the mint to keep the payload) and a routine `request_review`: one whose review opened and now
 waits on a known move (`response_shape: "routine"`, with `state_summary`
 keeping `session_id`, `phase` and `whose_move`). A review ack that carries the
 review itself (a verdict, recusal, facilitation request or reviewer-host limit)
@@ -130,7 +130,9 @@ apply, it is a `knowledge(action="details", discovery_id=...)` read, which
 returns the stored record rather than the ack's payload. No read returns the
 omitted payload, so these three write acks do not set
 `raw_governance_available`, and neither does a bounded `sync_state`: no read
-returns a check-in's own decision payload, and `response_mode="full"` applies
+returns a check-in's own decision payload (reason, margin, policy gates,
+enforcement), `check_working_state(verbosity="full")` reports the current state
+rather than what the check-in decided, and `response_mode="full"` applies
 to the next check-in, which writes one. Only the two read aliases set the flag. Write-time warnings and a bounded
 `related_discoveries` snapshot stay in the ack because that read does not
 return the warnings or the snapshot's summary previews; the snapshot's ids are
@@ -271,8 +273,9 @@ components. Their meaning and maturity stages are in
 
 ## 4.5 Connect a client or resident
 
-Every route (governance plugin, host adapter, direct MCP, stdio bridge, Python
-SDK, REST, hosted connector, gateway) is listed once, with its setup, in
+Every way to reach the server (one-command install, direct MCP, stdio bridge,
+REST, hosted connector, gateway) and every layer that adds the lifecycle
+(governance plugin, host adapter, Python SDK) is listed once, with its setup, in
 [Connecting a client](../integration/MCP_CLIENTS.md#routes).
 
 ---
