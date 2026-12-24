@@ -216,6 +216,7 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
       assert status["state"] == "running"
       assert status["journal"]["pending"] == 0
       assert status["forwarder"]["settled"] == %{"delivered" => 1}
+      assert status["receipt_lookup"] in ["not_checked", "supported", "not_supported"]
     end
 
     test "without a key one is generated, and a second send is a new report" do
@@ -376,6 +377,8 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
 
       # Refuses the first delivery of each key with a dependency failure,
       # accepts the second, and answers lookups from what it accepted.
+      def call(%{method: "GET"} = conn, _opts), do: send_resp(conn, 200, ~s({"tools":[]}))
+
       def call(conn, _opts) do
         {:ok, body, conn} = read_body(conn)
         arguments = Jason.decode!(body)["arguments"]
@@ -450,6 +453,71 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
 
       assert_receive {:checkin_intake_settled, ^id, {:delivered, "cp-net-1"}}, 5_000
       assert :ets.lookup(table, "net-1") == [{"net-1", 2}]
+    end
+  end
+
+  describe "settled history" do
+    alias UnitaresLeasePlane.CheckinIntake.Compactor
+
+    test "due?/2 needs something settled, a healthy journal and a file past the share" do
+      stats = %{integrity: :ok, settled_held: 3, bytes: 250, max_bytes: 1_000}
+      assert Compactor.due?(stats, 25)
+      refute Compactor.due?(%{stats | bytes: 249}, 25)
+      refute Compactor.due?(%{stats | settled_held: 0}, 25)
+      refute Compactor.due?(%{stats | integrity: :gap}, 25)
+      refute Compactor.due?(nil, 25)
+    end
+
+    test "delivered reports never fill the journal", %{parent: parent, dir: dir} do
+      on(dir)
+      # Room for a handful of reports; forty are sent one after another.
+      start(parent,
+        journal_opts: [max_bytes: 8_000, reserve_bytes: 1_000],
+        compactor_opts: [interval_ms: 3_600_000]
+      )
+
+      for n <- 1..40 do
+        assert {202, %{"intake_id" => id}} =
+                 submit("agent-a", %{"response_text" => String.duplicate("x", 300), "n" => n})
+
+        assert_receive {:checkin_intake_settled, ^id, {:delivered, _}}, 2_000
+      end
+
+      assert health()["checkin_intake"]["journal"]["pending"] == 0
+    end
+
+    test "the compactor removes settled records on its own", %{parent: parent, dir: dir} do
+      on(dir)
+
+      start(parent,
+        journal_opts: [max_bytes: 8_000, reserve_bytes: 1_000],
+        compactor_opts: [interval_ms: 25, threshold_percent: 10]
+      )
+
+      for n <- 1..4 do
+        assert {202, %{"intake_id" => id}} = submit("agent-a", %{"n" => n})
+        assert_receive {:checkin_intake_settled, ^id, {:delivered, _}}, 2_000
+      end
+
+      held = fn -> Journal.stats(CheckinIntake.journal()).settled_held end
+      Enum.find(1..80, fn _ -> held.() == 0 || (Process.sleep(25) && false) end)
+      assert held.() == 0
+    end
+
+    test "a compactor that is killed comes back without disturbing the journal", %{
+      parent: parent,
+      dir: dir
+    } do
+      on(dir)
+      start(parent)
+      journal = Process.whereis(CheckinIntake.journal())
+      compactor = Process.whereis(CheckinIntake.compactor())
+      ref = Process.monitor(compactor)
+      Process.exit(compactor, :kill)
+      assert_receive {:DOWN, ^ref, _, _, _}, 2_000
+      Process.sleep(50)
+      assert Process.whereis(CheckinIntake.journal()) == journal
+      assert is_pid(Process.whereis(CheckinIntake.compactor()))
     end
   end
 

@@ -20,6 +20,13 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClient do
   carries `receipt_only: true`. Without it the lookup is an error, which
   the forwarder treats as "nothing is known".
 
+  ## A lookup is only sent to a server that declares it
+
+  Such a server would also run the request as a check-in, which could
+  accept one. Before the first lookup the client reads the server's tool
+  listing (`GET /v1/tools?mode=full`) and sends nothing unless
+  `process_agent_update` declares `receipt_only` there.
+
   ## Transport
 
   Requests go through `:httpc` under their own profile with
@@ -35,6 +42,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClient do
   @tool "process_agent_update"
   @default_timeout_ms 75_000
   @default_connect_timeout_ms 2_000
+  @capability_key :checkin_intake_receipt_lookup
+  @capability_recheck_ms 60_000
 
   @type item :: %{
           required(:key) => String.t(),
@@ -80,10 +89,92 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClient do
   @spec lookup(item(), keyword()) ::
           {:found, String.t(), :completed | :unknown} | :not_found | :conflict | {:error, term()}
   def lookup(item, opts \\ []) do
-    with {:ok, arguments} <- arguments(item) do
+    with {:ok, arguments} <- arguments(item),
+         :ok <- ensure_receipt_lookup(opts) do
       arguments |> Map.put("receipt_only", true) |> post(opts) |> read_lookup()
     end
   end
+
+  @doc """
+  What is known about the server's receipt lookup, for the health report:
+  `"supported"`, `"not_supported"` (as of the last check) or
+  `"not_checked"`.
+  """
+  def receipt_lookup_state do
+    case Application.get_env(:lease_plane, @capability_key) do
+      {_base, :supported, _at} -> "supported"
+      {_base, :unsupported, _at} -> "not_supported"
+      _ -> "not_checked"
+    end
+  end
+
+  # A server that does not declare `receipt_only` passes the parameter
+  # through and runs the request as a check-in. So the lookup is not sent
+  # at all until the server's own tool listing declares the parameter. A
+  # yes is kept for the life of the node; a no is asked again after
+  # 60 s, since the server may have been
+  # updated.
+  defp ensure_receipt_lookup(opts) do
+    with {:ok, base} <- base_url(opts) do
+      now = System.monotonic_time(:millisecond)
+
+      case Application.get_env(:lease_plane, @capability_key) do
+        {^base, :supported, _at} ->
+          :ok
+
+        {^base, :unsupported, at} when now - at < @capability_recheck_ms ->
+          {:error, :lookup_unsupported}
+
+        _ ->
+          case declares_receipt_only(base, opts) do
+            {:ok, true} ->
+              Application.put_env(:lease_plane, @capability_key, {base, :supported, now})
+              :ok
+
+            {:ok, false} ->
+              Application.put_env(:lease_plane, @capability_key, {base, :unsupported, now})
+              {:error, :lookup_unsupported}
+
+            {:error, reason} ->
+              {:error, {:lookup_capability_unknown, reason}}
+          end
+      end
+    end
+  end
+
+  defp declares_receipt_only(base, opts) do
+    request = {String.to_charlist(base <> "/v1/tools?mode=full"), headers(opts)}
+
+    http_opts = [
+      timeout: min(Keyword.get(opts, :timeout_ms, @default_timeout_ms), 15_000),
+      connect_timeout: Keyword.get(opts, :connect_timeout_ms, @default_connect_timeout_ms),
+      autoredirect: false
+    ]
+
+    case :httpc.request(:get, request, http_opts, [body_format: :binary], @profile) do
+      {:ok, {{_version, 200, _reason}, _headers, response}} ->
+        case Jason.decode(response) do
+          {:ok, %{"tools" => tools}} when is_list(tools) -> {:ok, Enum.any?(tools, &declares?/1)}
+          _ -> {:error, :tool_listing_unreadable}
+        end
+
+      {:ok, {{_version, status, _reason}, _headers, _response}} ->
+        {:error, {:tool_listing_status, status}}
+
+      {:error, reason} ->
+        {:error, transport_reason(reason)}
+    end
+  end
+
+  defp declares?(%{
+         "function" => %{
+           "name" => @tool,
+           "parameters" => %{"properties" => %{"receipt_only" => _}}
+         }
+       }),
+       do: true
+
+  defp declares?(_tool), do: false
 
   @doc false
   # Public for its tests: the reading of a lookup reply, apart from the

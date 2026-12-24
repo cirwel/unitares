@@ -9,6 +9,16 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClientTest do
 
     def init(opts), do: opts
 
+    def call(%{method: "GET"} = conn, _opts) do
+      send(
+        :persistent_term.get({__MODULE__, :test}),
+        {:listing, conn.request_path, conn.query_string}
+      )
+
+      {status, reply} = :persistent_term.get({__MODULE__, :tools})
+      send_resp(conn, status, reply)
+    end
+
     def call(conn, _opts) do
       {:ok, body, conn} = read_body(conn)
       test = :persistent_term.get({__MODULE__, :test})
@@ -29,12 +39,38 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClientTest do
     :ok = PythonClient.ensure_profile()
     :persistent_term.put({Stub, :test}, self())
     :persistent_term.put({Stub, :reply}, {200, ~s({"result":{}})})
+    tools(["idempotency_key", "receipt_only"])
+    Application.delete_env(:lease_plane, :checkin_intake_receipt_lookup)
+    on_exit(fn -> Application.delete_env(:lease_plane, :checkin_intake_receipt_lookup) end)
 
     server =
       start_supervised!({Bandit, plug: Stub, ip: {127, 0, 0, 1}, port: 0, startup_log: false})
 
     {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
     {:ok, opts: [url: "http://127.0.0.1:#{port}/", token: "stub-token"]}
+  end
+
+  defp tools(parameters) do
+    listing = %{
+      "tools" => [
+        %{
+          "type" => "function",
+          "function" => %{
+            "name" => "other",
+            "parameters" => %{"properties" => %{"receipt_only" => %{}}}
+          }
+        },
+        %{
+          "type" => "function",
+          "function" => %{
+            "name" => "process_agent_update",
+            "parameters" => %{"type" => "object", "properties" => Map.new(parameters, &{&1, %{}})}
+          }
+        }
+      ]
+    }
+
+    :persistent_term.put({Stub, :tools}, {200, Jason.encode!(listing)})
   end
 
   defp item(arguments, key \\ "key-1"),
@@ -130,6 +166,89 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClientTest do
                "idempotency_key" => "key-1",
                "receipt_only" => true
              }
+    end
+
+    test "reads the tool listing once, then remembers that the lookup is supported", %{opts: opts} do
+      reply(%{
+        "result" => %{
+          "receipt_only" => true,
+          "success" => false,
+          "error_code" => "CHECKPOINT_NOT_FOUND"
+        }
+      })
+
+      assert PythonClient.receipt_lookup_state() == "not_checked"
+      assert :not_found = PythonClient.lookup(item(%{}), opts)
+      assert_receive {:listing, "/v1/tools", "mode=full"}
+      assert PythonClient.receipt_lookup_state() == "supported"
+      assert :not_found = PythonClient.lookup(item(%{}), opts)
+      refute_receive {:listing, _, _}, 100
+    end
+
+    test "sends nothing to a server that does not declare receipt_only", %{opts: opts} do
+      tools(["idempotency_key", "response_text"])
+
+      assert {:error, :lookup_unsupported} =
+               PythonClient.lookup(item(%{"response_text" => "x"}), opts)
+
+      assert_receive {:listing, _, _}
+      refute_receive {:request, _, _, _}, 100
+      assert PythonClient.receipt_lookup_state() == "not_supported"
+
+      # Within the recheck window the answer is remembered: no listing, no request.
+      assert {:error, :lookup_unsupported} = PythonClient.lookup(item(%{}), opts)
+      refute_receive {:listing, _, _}, 100
+      refute_receive {:request, _, _, _}, 50
+    end
+
+    test "a no is asked again once the window has passed, so an updated server is found", %{
+      opts: opts
+    } do
+      tools([])
+      assert {:error, :lookup_unsupported} = PythonClient.lookup(item(%{}), opts)
+      {base, :unsupported, at} = Application.get_env(:lease_plane, :checkin_intake_receipt_lookup)
+
+      Application.put_env(
+        :lease_plane,
+        :checkin_intake_receipt_lookup,
+        {base, :unsupported, at - 61_000}
+      )
+
+      tools(["receipt_only"])
+
+      reply(%{
+        "result" => %{
+          "receipt_only" => true,
+          "success" => false,
+          "error_code" => "CHECKPOINT_NOT_FOUND"
+        }
+      })
+
+      assert :not_found = PythonClient.lookup(item(%{}), opts)
+    end
+
+    test "a listing that cannot be read sends nothing and remembers nothing", %{opts: opts} do
+      for bad <- [{503, "down"}, {200, "not json"}, {200, ~s({"tools":"x"})}] do
+        :persistent_term.put({Stub, :tools}, bad)
+        assert {:error, {:lookup_capability_unknown, _}} = PythonClient.lookup(item(%{}), opts)
+        refute_receive {:request, _, _, _}, 50
+        assert PythonClient.receipt_lookup_state() == "not_checked"
+      end
+    end
+
+    test "a yes for one server is not carried to another address", %{opts: opts} do
+      reply(%{
+        "result" => %{
+          "receipt_only" => true,
+          "success" => false,
+          "error_code" => "CHECKPOINT_NOT_FOUND"
+        }
+      })
+
+      assert :not_found = PythonClient.lookup(item(%{}), opts)
+
+      assert {:error, {:lookup_capability_unknown, :failed_connect}} =
+               PythonClient.lookup(item(%{}), url: "http://127.0.0.1:1", connect_timeout_ms: 500)
     end
   end
 

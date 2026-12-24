@@ -29,11 +29,12 @@ defmodule UnitaresLeasePlane.CheckinIntake do
 
   require Logger
 
-  alias UnitaresLeasePlane.CheckinIntake.{Forwarder, Journal}
+  alias UnitaresLeasePlane.CheckinIntake.{Forwarder, Journal, PythonClient}
 
   @supervisor __MODULE__.Supervisor
   @journal __MODULE__.JournalServer
   @forwarder __MODULE__.ForwarderServer
+  @compactor __MODULE__.CompactorServer
 
   @max_key_bytes 200
   @default_max_arguments_bytes 262_144
@@ -46,6 +47,7 @@ defmodule UnitaresLeasePlane.CheckinIntake do
 
   def journal, do: @journal
   def forwarder, do: @forwarder
+  def compactor, do: @compactor
   def supervisor, do: @supervisor
 
   @doc "Whether the switch is on. Says nothing about whether it is running."
@@ -130,7 +132,7 @@ defmodule UnitaresLeasePlane.CheckinIntake do
     use Supervisor
 
     alias UnitaresLeasePlane.CheckinIntake
-    alias UnitaresLeasePlane.CheckinIntake.{Forwarder, Journal, PythonClient}
+    alias UnitaresLeasePlane.CheckinIntake.{Compactor, Forwarder, Journal, PythonClient}
 
     @impl true
     def init(opts) do
@@ -154,9 +156,15 @@ defmodule UnitaresLeasePlane.CheckinIntake do
           lookup: Keyword.get(opts, :lookup, &PythonClient.lookup/1)
         )
 
+      compactor_opts =
+        opts
+        |> Keyword.get(:compactor_opts, [])
+        |> Keyword.merge(journal: CheckinIntake.journal(), name: CheckinIntake.compactor())
+
       children = [
         {Journal, journal_opts},
-        {Forwarder, forwarder_opts}
+        {Forwarder, forwarder_opts},
+        {Compactor, compactor_opts}
       ]
 
       # The forwarder holds nothing the journal does not, and must start
@@ -219,14 +227,29 @@ defmodule UnitaresLeasePlane.CheckinIntake do
 
   def submit(_params), do: {:error, {:invalid, "body must be an object"}}
 
-  defp append(attrs, origin) do
+  defp append(attrs, origin, retry? \\ true) do
     case Journal.append(@journal, attrs) do
-      {:ok, ordinal} -> {:ok, receipt(attrs, origin, ordinal, false)}
-      {:ok, :duplicate, ordinal} -> {:ok, receipt(attrs, origin, ordinal, true)}
-      {:error, :id_conflict} -> {:error, :key_conflict}
-      {:error, :full} -> {:error, :full}
-      {:error, :integrity} -> {:error, :fenced}
-      {:error, _reason} -> {:error, :unavailable}
+      {:ok, ordinal} ->
+        {:ok, receipt(attrs, origin, ordinal, false)}
+
+      {:ok, :duplicate, ordinal} ->
+        {:ok, receipt(attrs, origin, ordinal, true)}
+
+      {:error, :id_conflict} ->
+        {:error, :key_conflict}
+
+      {:error, :full} ->
+        # Full may mean full of settled history. Take that out and try
+        # once more before refusing a report there is room for.
+        if retry? and Journal.compact(@journal) == :ok,
+          do: append(attrs, origin, false),
+          else: {:error, :full}
+
+      {:error, :integrity} ->
+        {:error, :fenced}
+
+      {:error, _reason} ->
+        {:error, :unavailable}
     end
   catch
     :exit, {:noproc, _} -> {:error, :not_running}
@@ -342,6 +365,7 @@ defmodule UnitaresLeasePlane.CheckinIntake do
     %{enabled: true, state: state}
     |> Map.merge(journal_status(journal))
     |> Map.put(:forwarder, forwarder)
+    |> Map.put(:receipt_lookup, PythonClient.receipt_lookup_state())
   end
 
   defp journal_status(nil), do: %{journal: nil}
