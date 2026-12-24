@@ -33,7 +33,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
       :completed | :unknown}`, `:not_found`, `:conflict` or
       `{:error, reason}`.
 
-  Nothing in the supervision tree starts this module yet.
+  `UnitaresLeasePlane.CheckinIntake` starts this module with
+  `PythonClient` for both calls, and only when the intake is switched on.
   """
 
   use GenServer

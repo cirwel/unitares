@@ -44,10 +44,10 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   across restarts until that file is removed. There is no call that clears
   it yet; that belongs with the operator tooling later in stage 0.
 
-  ## Not started by the application
+  ## Started by the intake
 
-  Nothing in the supervision tree starts this module yet. It is the first
-  piece of stage 0 and is exercised by its tests only.
+  `UnitaresLeasePlane.CheckinIntake` starts this module, and only when the
+  intake is switched on.
   """
 
   use GenServer

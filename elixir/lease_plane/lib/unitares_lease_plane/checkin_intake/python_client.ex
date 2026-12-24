@@ -1,0 +1,208 @@
+defmodule UnitaresLeasePlane.CheckinIntake.PythonClient do
+  @moduledoc """
+  The two calls the check-in intake makes to the Python server
+  (`docs/proposals/active/checkin-intake-on-beam-v0.md` §4.4).
+
+  Both are `POST /v1/tools/call` with `name: "process_agent_update"`:
+
+    * `deliver/2` sends a stored check-in with its effective key. It
+      returns what `Classifier.classify/1` takes and decides nothing
+      itself.
+    * `lookup/2` sends the same arguments with `receipt_only: true`, which
+      asks whether a checkpoint already exists for that identity, key and
+      content, and accepts nothing.
+
+  ## A lookup is only believed when the server says it was one
+
+  A server that does not know `receipt_only` would treat the lookup as a
+  check-in. Its reply would then be about a new attempt, not about what
+  was stored before. Every answer is therefore read only when the reply
+  carries `receipt_only: true`. Without it the lookup is an error, which
+  the forwarder treats as "nothing is known".
+
+  ## Transport
+
+  Requests go through `:httpc` under their own profile with
+  `connection: close`, so that a check-in that takes a minute cannot hold
+  a connection another request is queued behind, here or in the lease
+  plane's other clients. The request limit is above the Python handler's
+  own 60 s limit, so that its answer about a slow check-in is heard.
+
+  Arguments and reply bodies are never logged.
+  """
+
+  @profile :unitares_checkin_intake
+  @tool "process_agent_update"
+  @default_timeout_ms 75_000
+  @default_connect_timeout_ms 2_000
+
+  @type item :: %{
+          required(:key) => String.t(),
+          required(:payload) => term(),
+          optional(any()) => any()
+        }
+
+  @doc "The `:httpc` profile these requests use. The supervisor starts it."
+  def profile, do: @profile
+
+  @doc """
+  Starts the `:httpc` profile if it is not running. Safe to call again.
+  """
+  @spec ensure_profile() :: :ok | {:error, term()}
+  def ensure_profile do
+    case :inets.start(:httpc, profile: @profile) do
+      {:ok, _pid} -> :ok
+      {:error, {:already_started, _pid}} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
+  Delivers one stored check-in. Returns `{:ok, status, body}` with the
+  decoded JSON body, or the raw body if it did not decode, and
+  `{:error, reason}` when no reply was received.
+
+  Options: `:url`, `:token`, `:timeout_ms`, `:connect_timeout_ms`. The
+  first two default to the lease plane's governance settings.
+  """
+  @spec deliver(item(), keyword()) :: {:ok, non_neg_integer(), term()} | {:error, term()}
+  def deliver(item, opts \\ []) do
+    with {:ok, arguments} <- arguments(item) do
+      post(Map.delete(arguments, "receipt_only"), opts)
+    end
+  end
+
+  @doc """
+  Asks whether a checkpoint exists for the item's identity, key and
+  content. Returns `{:found, checkpoint_id, :completed | :unknown}`,
+  `:not_found`, `:conflict`, or `{:error, reason}` when nothing is known.
+  """
+  @spec lookup(item(), keyword()) ::
+          {:found, String.t(), :completed | :unknown} | :not_found | :conflict | {:error, term()}
+  def lookup(item, opts \\ []) do
+    with {:ok, arguments} <- arguments(item) do
+      arguments |> Map.put("receipt_only", true) |> post(opts) |> read_lookup()
+    end
+  end
+
+  @doc false
+  # Public for its tests: the reading of a lookup reply, apart from the
+  # transport.
+  def read_lookup({:ok, 200, %{"result" => %{"receipt_only" => true} = result}}) do
+    case result do
+      %{"success" => true, "checkpoint" => %{"status" => "accepted", "checkpoint_id" => id}}
+      when is_binary(id) and id != "" ->
+        {:found, id, assessment(result["checkpoint"])}
+
+      %{"success" => false, "error_code" => "CHECKPOINT_NOT_FOUND"} ->
+        :not_found
+
+      %{"success" => false, "error_code" => "CHECKPOINT_KEY_CONFLICT"} ->
+        :conflict
+
+      %{"error_code" => code} when is_binary(code) ->
+        {:error, {:lookup_refused, bound(code)}}
+
+      _other ->
+        {:error, :lookup_unrecognised}
+    end
+  end
+
+  def read_lookup({:ok, 200, %{"result" => result}}) when is_map(result) do
+    # Either the server does not know `receipt_only`, or the request was
+    # refused before the lookup ran. Neither says anything about the
+    # checkpoint.
+    {:error, {:lookup_not_answered, reply_code(result)}}
+  end
+
+  def read_lookup({:ok, status, _body}) when is_integer(status),
+    do: {:error, {:lookup_http_status, status}}
+
+  def read_lookup({:error, reason}), do: {:error, reason}
+  def read_lookup(_other), do: {:error, :lookup_unrecognised}
+
+  # ── Internals ─────────────────────────────────────────────────────────
+
+  # The effective key is fixed when the item is stored. Every attempt and
+  # every lookup carries it, whatever the stored arguments say.
+  defp arguments(%{key: key, payload: %{"arguments" => arguments}})
+       when is_binary(key) and is_map(arguments) do
+    {:ok, Map.put(arguments, "idempotency_key", key)}
+  end
+
+  defp arguments(_item), do: {:error, :malformed_item}
+
+  # Only a lookup whose assessment is recorded as returned counts as
+  # completed, as in `Classifier`.
+  defp assessment(%{"assessment" => %{"status" => "completed"}}), do: :completed
+  defp assessment(_checkpoint), do: :unknown
+
+  defp reply_code(%{"error_code" => code}) when is_binary(code), do: bound(code)
+  defp reply_code(%{"status" => status}) when is_binary(status), do: bound(status)
+  defp reply_code(_result), do: "uncoded"
+
+  defp bound(text) when byte_size(text) <= 64, do: text
+  defp bound(text), do: text |> binary_part(0, 64) |> String.replace_invalid("")
+
+  defp post(arguments, opts) do
+    with {:ok, base} <- base_url(opts),
+         {:ok, body} <- Jason.encode(%{"name" => @tool, "arguments" => arguments}) do
+      request = {
+        String.to_charlist(base <> "/v1/tools/call"),
+        headers(opts),
+        ~c"application/json",
+        body
+      }
+
+      http_opts = [
+        timeout: Keyword.get(opts, :timeout_ms, @default_timeout_ms),
+        connect_timeout: Keyword.get(opts, :connect_timeout_ms, @default_connect_timeout_ms),
+        autoredirect: false
+      ]
+
+      case :httpc.request(:post, request, http_opts, [body_format: :binary], @profile) do
+        {:ok, {{_version, status, _reason}, _headers, response}} ->
+          {:ok, status, decode(response)}
+
+        {:error, reason} ->
+          {:error, transport_reason(reason)}
+      end
+    else
+      {:error, %Jason.EncodeError{}} -> {:error, :arguments_not_json}
+      {:error, %Protocol.UndefinedError{}} -> {:error, :arguments_not_json}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp decode(response) do
+    case Jason.decode(response) do
+      {:ok, decoded} -> decoded
+      {:error, _reason} -> response
+    end
+  end
+
+  # `:httpc` errors can carry the request, and so the arguments. Only the
+  # kind of failure is kept.
+  defp transport_reason(reason) when is_atom(reason), do: reason
+  defp transport_reason({:failed_connect, _details}), do: :failed_connect
+  defp transport_reason({kind, _details}) when is_atom(kind), do: kind
+  defp transport_reason(_reason), do: :transport_error
+
+  defp base_url(opts) do
+    case Keyword.get(opts, :url) || Application.get_env(:lease_plane, :governance_url) do
+      url when is_binary(url) and byte_size(url) > 0 -> {:ok, String.trim_trailing(url, "/")}
+      _ -> {:error, :governance_url_unset}
+    end
+  end
+
+  defp headers(opts) do
+    token = Keyword.get(opts, :token) || Application.get_env(:lease_plane, :governance_api_token)
+
+    auth =
+      if is_binary(token) and token != "",
+        do: [{~c"authorization", String.to_charlist("Bearer " <> token)}],
+        else: []
+
+    [{~c"connection", ~c"close"} | auth]
+  end
+end
