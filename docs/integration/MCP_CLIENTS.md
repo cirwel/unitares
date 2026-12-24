@@ -1,45 +1,70 @@
 # Connecting a client
 
-There is one server and one MCP endpoint: `http://localhost:8767/mcp/`. Every
-route on this page ends there. The routes differ in who decides when to call
-the tools.
+There is one server. MCP clients reach it at `/mcp/` (port `8767`); scripts and
+hooks reach it at `/v1/tools/call`. Both reach the same tools and the same
+record.
 
-- **MCP** makes the tools reachable. Any client that speaks Streamable HTTP MCP
-  can connect; Claude is one client family, not a server-side assumption.
-- **A plugin, host adapter or agent runtime** adds the lifecycle on top: it
-  binds an identity when a process starts, checks in, and forwards host events.
-  It reaches the server over the same MCP endpoint and the REST endpoint.
+Three things sit around that server and are easy to mistake for separate
+systems:
 
-"Automatic" is therefore a property of the client host, never of MCP itself.
+- **A plugin, host adapter or agent runtime** is a layer on top of a connection.
+  It runs the lifecycle: it carries the session identity between calls, checks
+  in, and forwards host events. "Automatic" is a property of the client host,
+  never of MCP itself.
+- **A tunnel or reverse proxy** only gives the same server a public address. It
+  adds no tools and no lifecycle.
+- **The gateway** is a second port in front of the same server with fewer tools.
+
+Installing a plugin does not start a server. Start one first
+([Installation](../manual/02-install.md)).
 
 ## Routes
 
-Use one route per client. A client with both the plugin and a direct entry gets
-every tool twice, under two names.
+### Ways to reach the server
 
-| Route | Use it for | Set up | Binds identity and checks in for you |
-|---|---|---|---|
-| Governance plugin | Claude Code, Codex, Antigravity | [`unitares-governance-plugin`](https://github.com/cirwel/unitares-governance-plugin): MCP connection, lifecycle hooks, skills, per-file edit leases ([Installation](../manual/02-install.md#on-a-server)) | Yes, through the host's hooks |
-| Portable skill package | ChatGPT | The plugin's [hook-free package](https://github.com/cirwel/unitares-governance-plugin/blob/master/docs/chatgpt.md); lifecycle in [`CODEX_START.md`](../guides/CODEX_START.md) | No: the agent follows the skill |
-| Host adapter | Hermes Agent, other model hosts and thin clients | `hermes plugins install unitares`, or the [host adapter](https://github.com/cirwel/unitares-host-adapter) directly | Yes, adapter-owned |
-| Direct MCP | Any Streamable HTTP MCP client | [Config below](#direct-mcp-configuration) | No: the agent calls `start_session` itself |
-| Stdio bridge | Clients without HTTP MCP, such as Claude Desktop | [`mcp-remote` config below](#direct-mcp-configuration) | No |
-| Python SDK | Your own long-running or scheduled agent | [`unitares-sdk`](../../agents/sdk/README.md) and its `GovernanceAgent` | Yes, runtime-owned |
-| REST | Scripts, CLIs, non-MCP clients | `POST /v1/tools/call` ([call shape](../manual/03-running-the-server.md#33-transports--three-ways-to-call-it)) | No |
-| Hosted connector | Claude.ai, ChatGPT, Perplexity over public HTTPS | [Remote and hosted connectors](REMOTE_CONNECTORS.md): tunnel or proxy, Host allowlist, Bearer or OAuth | No |
-| Gateway (`:8768`) | Weak external clients that need a reduced tool surface | Optional proxy to the same server; not started by Compose | No |
+On each of these the agent calls the tools itself, `start_session` included.
+Nothing binds an identity or checks in for it.
 
-The Hermes plugin asks at install for `UNITARES_MCP_URL`, your server's endpoint
-(for example `http://localhost:8767/mcp/`). With it unset, the plugin logs a
-warning and sends nothing. `hermes plugins install cirwel/unitares-host-adapter`
-installs the unreleased repository version instead.
+| Route | Use it for | Set up |
+|---|---|---|
+| One-command install (stdio) | Claude Code, Codex, any client that runs a local stdio server | `claude mcp add unitares -- uvx unitares`, `codex mcp add unitares -- uvx unitares`, or `uvx unitares` as the server command. The first agent starts the server and later ones join it ([Installation](../manual/02-install.md#on-your-own-machine)) |
+| Direct MCP | Any Streamable HTTP MCP client, with a server already running | [Config below](#direct-mcp-configuration) |
+| Stdio bridge | Clients without HTTP MCP, such as Claude Desktop, with a server already running | [`mcp-remote` config below](#direct-mcp-configuration) |
+| REST | Scripts, CLIs, non-MCP clients | `POST /v1/tools/call` ([call shape](../manual/03-running-the-server.md#33-transports--three-ways-to-call-it)) |
+| Hosted connector | Claude.ai, ChatGPT, Perplexity over public HTTPS | [Remote and hosted connectors](REMOTE_CONNECTORS.md): tunnel or proxy, Host allowlist, Bearer or OAuth |
+| Gateway (`:8768`) | Weak external clients that need a reduced tool surface | Optional; not started by Compose. It forwards to `:8767` and exposes six tools: `status`, `checkin`, `search`, `note`, `query`, `help`. It cannot start a session: for a write that needs an identity, pass a `client_session_id` from `start_session` on `:8767` |
+
+### Layers that add the lifecycle
+
+| Layer | Hosts | Brings its own MCP connection | Identity | Check-ins |
+|---|---|---|---|---|
+| [Governance plugin](https://github.com/cirwel/unitares-governance-plugin#install) | Claude Code, Codex | Yes. Skip `claude mcp add` and `codex mcp add`, and start the server by typing `uvx unitares` in a terminal | The hooks prompt the agent to call `start_session` and carry its session id on later calls. They create the identity themselves only with `UNITARES_AUTO_ONBOARD=on` | Automatic at turn stop, labeled apart from a check-in the agent writes. Claude Code also checks in on edits |
+| Governance plugin | Antigravity | No. Register the endpoint as a direct entry and install the hooks with the plugin's installer ([Antigravity](https://github.com/cirwel/unitares-governance-plugin#antigravity)) | As above | As above |
+| [Portable skill package](https://github.com/cirwel/unitares-governance-plugin/blob/master/docs/chatgpt.md) | ChatGPT | No. It needs an app already registered in ChatGPT or a hosted connector | The agent calls `start_session`, following the skill ([`CODEX_START.md`](../guides/CODEX_START.md)) | The agent's own |
+| Hermes plugin ([host adapter](https://github.com/cirwel/unitares-host-adapter)) | Hermes Agent | No. It registers hooks only; add the server as a normal Hermes MCP server if the agent should call tools itself | Adapter-owned | One per turn, adapter-owned |
+| Governance proxy (host adapter) | OpenAI-compatible clients with no hooks | No. It sits in front of the model server | One identity for every request through the proxy | Proxy-owned |
+| [`unitares-sdk`](../../agents/sdk/README.md) `GovernanceAgent` | Your own long-running or scheduled agent | Yes | Runtime-owned | Runtime-owned |
+
+In Claude Code and Codex, use the plugin or your own entry, not both: with both,
+every tool appears twice under two names. Antigravity and Hermes need the layer
+and a direct entry together.
+
+Claude Code and Codex plugin hooks also take per-file edit leases. Those go to a
+separate service, the lease plane on `:8788`, not to the governance server.
+
+For Hermes, install the reviewed `unitares` plugin from the Hermes plugin
+catalog with `hermes plugins install unitares`
+(`hermes plugins install cirwel/unitares-host-adapter` installs the unreleased
+repository version instead). At install it asks for `UNITARES_MCP_URL`, your
+server's endpoint (for example `http://localhost:8767/mcp/`). With it unset, the
+plugin logs a warning and sends nothing.
 
 On every route:
 
-- Hooks and adapters see only the events their host exposes. Codex gives a
-  strong explicit start and sparse check-ins at meaningful boundaries; Claude
-  Code exposes a denser hook stream. Core accepts both and does not require
-  their event volumes to match.
+- Hooks and adapters see only the events their host exposes; a route with no
+  hooks forwards none. Codex gives a strong explicit start and sparse check-ins
+  at meaningful boundaries; Claude Code exposes a denser hook stream. Core
+  accepts both and does not require their event volumes to match.
 - The client decides what to do with a returned policy action outside
   UNITARES-governed writes.
 - UNITARES Resident (early skeleton) is a sibling userland, not an elevated
@@ -88,10 +113,10 @@ a different name on each route:
 
 | Route | Tool name | Allow rule |
 |---|---|---|
-| Direct entry named `unitares` | `mcp__unitares__sync_state` | `mcp__unitares__*` |
+| Your own entry named `unitares` (one-command install or direct MCP) | `mcp__unitares__sync_state` | `mcp__unitares__*` |
 | Governance plugin | `mcp__plugin_unitares-governance_unitares-governance__sync_state` | `mcp__plugin_unitares-governance_unitares-governance__*` |
 
-A permission rule matches one name only. If you move from a direct entry to the
+A permission rule matches one name only. If you move from your own entry to the
 plugin, rules written for the old name stop matching and Claude Code asks for
 approval on every call. Add the plugin rule to `permissions.allow` in
 `~/.claude/settings.json` and delete the old one.
@@ -115,9 +140,10 @@ The server binds to `127.0.0.1` by default. For LAN or remote access:
 - Configure `UNITARES_MCP_ALLOWED_HOSTS` and `UNITARES_MCP_ALLOWED_ORIGINS` (comma-separated) to allowlist Host and Origin headers.
 - Optional: `UNITARES_HTTP_CORS_EXTRA_ORIGINS`, `UNITARES_MCP_ALLOW_NULL_ORIGIN` (default on for `file://`).
 
-See [`scripts/ops/`](../../scripts/ops/) for an example LaunchAgent plist with
-bind-all plus allowlists, and
-[Remote and hosted connectors](REMOTE_CONNECTORS.md) for a public host, its
+[`scripts/ops/`](../../scripts/ops/) holds a LaunchAgent plist template, which
+binds loopback until you change it
+([§3.7](../manual/03-running-the-server.md#37-run-at-login-macos-launchagent)).
+See [Remote and hosted connectors](REMOTE_CONNECTORS.md) for a public host, its
 authentication and what to check when nothing can connect.
 
 ## After connecting
