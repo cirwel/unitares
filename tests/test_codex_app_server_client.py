@@ -461,6 +461,80 @@ def test_a_failed_probe_is_not_cached(tmp_path, monkeypatch):
     assert client._CONFINEMENT_VERIFIED == {}
 
 
+def _stalling_probe(monkeypatch, stalls):
+    """Make the first ``stalls`` probe commands time out; the rest run."""
+    real_run, limits = client.subprocess.run, []
+
+    def run(args, **kwargs):
+        limits.append(kwargs["timeout"])
+        if len(limits) <= stalls:
+            raise client.subprocess.TimeoutExpired(args, kwargs["timeout"])
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(client.subprocess, "run", run)
+    return limits
+
+
+_CONFINING = ('while [ "$1" != "--" ]; do shift; done; shift\n'
+              '[ "$1" = "/usr/bin/true" ] && exit 0\n'
+              'echo "Operation not permitted" >&2; exit 1\n')
+
+
+def test_a_probe_command_that_times_out_is_run_once_more_with_the_longer_limit(tmp_path, monkeypatch):
+    """A busy machine stalled the probe past its first limit (2026-12-24); one
+    slower attempt still verifies a codex that does confine."""
+    monkeypatch.setattr(client, "_CONFINEMENT_VERIFIED", {})
+    monkeypatch.setattr(client, "_LAST_PROBE_FAILURE", {})
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    cli = _fake_codex(tmp_path, _CONFINING)
+    limits = _stalling_probe(monkeypatch, stalls=1)
+    assert client.confinement_verified(cli) is True
+    assert limits == [client.PROBE_TIMEOUT_S, client.PROBE_RETRY_TIMEOUT_S, client.PROBE_TIMEOUT_S]
+    assert client.probe_failure(cli) is None
+
+
+def test_a_probe_that_times_out_twice_is_unverified_and_says_so(tmp_path, monkeypatch):
+    """A timeout tests nothing, so it never verifies; the refusal says the
+    probe timed out instead of blaming this codex."""
+    monkeypatch.setattr(client, "_CONFINEMENT_VERIFIED", {})
+    monkeypatch.setattr(client, "_LAST_PROBE_FAILURE", {})
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    cli = _fake_codex(tmp_path, _CONFINING)
+    limits = _stalling_probe(monkeypatch, stalls=2)
+    assert client.confinement_verified(cli) is False
+    assert limits == [client.PROBE_TIMEOUT_S, client.PROBE_RETRY_TIMEOUT_S]
+    assert client._CONFINEMENT_VERIFIED == {}
+    assert client.probe_failure(cli) == client.PROBE_TIMED_OUT
+    refusal = client.probe_refusal(cli)
+    assert "timed out" in refusal and "sandbox probe" in refusal
+    assert "does not enforce" not in refusal
+
+
+def test_an_unconfining_codex_is_still_named_as_such_after_a_retry(tmp_path, monkeypatch):
+    """The retry changes nothing about what counts: a codex that reads the
+    probe file on the slower attempt is refused as not enforcing."""
+    monkeypatch.setattr(client, "_CONFINEMENT_VERIFIED", {})
+    monkeypatch.setattr(client, "_LAST_PROBE_FAILURE", {})
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    cli = _fake_codex(tmp_path, 'while [ "$1" != "--" ]; do shift; done; shift; exec "$@"\n')
+    _stalling_probe(monkeypatch, stalls=1)
+    assert client.confinement_verified(cli) is False
+    assert client.probe_failure(cli) == client.PROBE_NOT_ENFORCED
+    assert "does not enforce" in client.probe_refusal(cli)
+
+
+def test_a_later_success_clears_the_recorded_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(client, "_CONFINEMENT_VERIFIED", {})
+    monkeypatch.setattr(client, "_LAST_PROBE_FAILURE", {})
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    cli = _fake_codex(tmp_path, _CONFINING)
+    with monkeypatch.context() as stalled:
+        _stalling_probe(stalled, stalls=2)
+        assert client.confinement_verified(cli) is False
+    assert client.confinement_verified(cli) is True
+    assert client.probe_failure(cli) is None
+
+
 def test_the_probe_runs_in_an_empty_directory(tmp_path, monkeypatch):
     monkeypatch.setattr(client, "_CONFINEMENT_VERIFIED", {})
     monkeypatch.setenv("HOME", str(tmp_path / "home"))

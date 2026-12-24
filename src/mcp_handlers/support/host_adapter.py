@@ -52,6 +52,7 @@ from .codex_app_server_client import (
     lane_config_overrides as codex_lane_config_overrides,
     lane_workdir as codex_lane_workdir,  # noqa: F401 - for the dialectic reviewer
     mcp_disable_overrides as codex_mcp_disable_overrides,  # noqa: F401 - for the dialectic reviewer
+    probe_refusal as codex_probe_refusal,
 )
 
 logger = logging.getLogger(__name__)
@@ -1076,10 +1077,7 @@ async def invoke_host_adapter(
             "ok": False,
             "host_id": host_id,
             "dispatch_phase": dispatch_phase,
-            "error": (
-                "this codex does not enforce the lane's permission profile "
-                "(codex sandbox probe); the codex lane refuses to run"
-            ),
+            "error": f"{codex_probe_refusal(cli_path)}; the codex lane refuses to run",
         }
     if direct_runner.runs_directly():
         provenance = {

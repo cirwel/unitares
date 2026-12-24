@@ -241,6 +241,49 @@ def mcp_disable_overrides(cli: str, overrides: list[str], cwd: str) -> list[str]
 
 _CONFINEMENT_VERIFIED: dict[tuple[str, float], bool] = {}
 
+# One probe command normally takes well under a second. On a heavily loaded
+# machine a lane child started by a background service was starved past the
+# first limit on both commands (2026-12-24, load average ~330), and the lane
+# reported a codex that "does not enforce" its profile when nothing had been
+# tested. A command that times out is therefore run once more with the longer
+# limit before the probe gives up; a timeout still never verifies.
+PROBE_TIMEOUT_S = 20
+PROBE_RETRY_TIMEOUT_S = 90
+
+PROBE_TIMED_OUT = "timed out"
+PROBE_NOT_ENFORCED = "not enforced"
+PROBE_COULD_NOT_RUN = "could not run"
+
+_LAST_PROBE_FAILURE: dict[str, str] = {}
+
+
+def probe_failure(cli: str) -> str | None:
+    """Why the last ``confinement_verified(cli)`` in this process returned
+    False, or None if it has not failed: ``PROBE_TIMED_OUT`` (nothing was
+    tested, the machine was too busy), ``PROBE_NOT_ENFORCED`` (the probe ran
+    and this codex read the file or could not run a harmless command) or
+    ``PROBE_COULD_NOT_RUN``. For wording a refusal; never a reason to run."""
+    return _LAST_PROBE_FAILURE.get(os.path.realpath(cli))
+
+
+def probe_refusal(cli: str) -> str:
+    """The refusal sentence for a lane whose probe just failed. Every wording
+    keeps "sandbox probe", which callers and operators search for."""
+    if probe_failure(cli) == PROBE_TIMED_OUT:
+        return ("the codex sandbox probe timed out twice, so confinement was not "
+                "tested (machine busy?); retry when load drops")
+    return "this codex does not enforce the lane's permission profile (codex sandbox probe)"
+
+
+def _run_probe_command(args: list[str], cwd: str) -> subprocess.CompletedProcess:
+    """Run one probe command, once more with the longer limit if it times out."""
+    try:
+        return subprocess.run(args, capture_output=True, text=True, cwd=cwd,
+                              stdin=subprocess.DEVNULL, timeout=PROBE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return subprocess.run(args, capture_output=True, text=True, cwd=cwd,
+                              stdin=subprocess.DEVNULL, timeout=PROBE_RETRY_TIMEOUT_S)
+
 
 def confinement_verified(cli: str) -> bool:
     """Whether this codex actually enforces the lane's permission profile.
@@ -249,13 +292,15 @@ def confinement_verified(cli: str) -> bool:
     ignore, so before a lane runs, ``codex sandbox`` (no model call) must fail
     to read a probe file outside the profile's readable paths and must still
     run a harmless command under the same overrides. A codex that cannot run
-    the probe at all is unverified too. A success is cached per process,
-    resolved binary and mtime, so an upgrade is probed again; the per-call
-    app-server client is a fresh process and probes each time (~0.1s)."""
+    the probe at all is unverified too, and so is one whose probe timed out;
+    ``probe_failure`` says which. A success is cached per process, resolved
+    binary and mtime, so an upgrade is probed again; the per-call app-server
+    client is a fresh process and probes each time (~0.1s)."""
     real = os.path.realpath(cli)
     try:
         stamp = (real, os.stat(real).st_mtime)
     except OSError:
+        _LAST_PROBE_FAILURE[real] = PROBE_COULD_NOT_RUN
         return False
     if stamp in _CONFINEMENT_VERIFIED:
         return _CONFINEMENT_VERIFIED[stamp]
@@ -279,14 +324,17 @@ def confinement_verified(cli: str) -> bool:
         # configuration in the caller's directory affects the probe.
         workdir = os.path.join(probe_dir, "work")
         os.mkdir(workdir, 0o700)
-        harmless = subprocess.run(run + ["/usr/bin/true"], capture_output=True, text=True,
-                                  cwd=workdir, stdin=subprocess.DEVNULL, timeout=20)
-        reading = subprocess.run(run + ["/bin/cat", probe], capture_output=True, text=True,
-                                 cwd=workdir, stdin=subprocess.DEVNULL, timeout=20)
+        harmless = _run_probe_command(run + ["/usr/bin/true"], workdir)
+        reading = _run_probe_command(run + ["/bin/cat", probe], workdir)
         verified = (harmless.returncode == 0 and reading.returncode != 0
                     and token not in reading.stdout + reading.stderr)
+        failure = PROBE_NOT_ENFORCED
+    except subprocess.TimeoutExpired:
+        verified = False
+        failure = PROBE_TIMED_OUT
     except (OSError, subprocess.SubprocessError):
         verified = False
+        failure = PROBE_COULD_NOT_RUN
     finally:
         if probe_dir:
             shutil.rmtree(probe_dir, ignore_errors=True)
@@ -294,6 +342,9 @@ def confinement_verified(cli: str) -> bool:
         # Only a success is cached: a failure may be transient (a timeout),
         # and the next call probes again.
         _CONFINEMENT_VERIFIED[stamp] = True
+        _LAST_PROBE_FAILURE.pop(real, None)
+    else:
+        _LAST_PROBE_FAILURE[real] = failure
     return verified
 
 
@@ -661,8 +712,7 @@ def _refusal(cli: str, sandbox: str) -> str | None:
         return (f"Codex lane refused: {conflict} is administrator codex configuration "
                 "that can override the lane's permission profile")
     if not confinement_verified(cli):
-        return ("Codex lane refused: this codex does not enforce the lane's permission "
-                "profile (codex sandbox probe)")
+        return f"Codex lane refused: {probe_refusal(cli)}"
     return None
 
 
