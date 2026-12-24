@@ -28,14 +28,20 @@ Reporter profiles (what a stream supplies outside the intervention):
   no outcomes, no tool rows, no verified calibration pairs.
 * ``instrumented``: the same, plus 20 recent good outcomes, 60 tool calls an
   hour with no failures, and 20 recent verified calibration pairs (error 0.10).
-* ``hook``: the plugin's automatic turn summary (``hooks/post-stop``): fixed
-  shape text, ``epistemic_class=substrate_interpretation``, a complexity value,
-  no confidence, tool rows supplied.
+* ``hook``: the plugin's automatic turn summary, in the form
+  ``scripts/stop_hook_event.py`` of the plugin builds it: ``Turn summary: N tool
+  calls (names); response excerpt: ...``, ``epistemic_class=
+  substrate_interpretation``, complexity ``min(N / 10, 0.85)``, no confidence,
+  tool rows supplied.
+* ``outcome_hook``: the same reporter with 20 recent good outcome rows.
 
 ``PREDICTIONS`` was written from a reading of ``src/behavioral_sensor.py``
 before the first run and committed before the results. A sign is the expected
 direction of the mean change during the intervention against the same-profile
-control; ``0`` means no movement expected.
+control; ``0`` means no movement expected. The conditions in ``POST_REVIEW``
+were respecified after an independent check found the first hook template did
+not match what the plugin sends; their signs were written after that check and
+are not counted as pre-run predictions.
 
 Usage:
     python3 scripts/analysis/eisv_response_chart.py --seeds 12 --jobs 4 \\
@@ -108,12 +114,18 @@ PREDICTIONS = {
     "i_calibration_0.30":   ("instrumented", (0, -1, +1)),
     "i_calibration_0.50":   ("instrumented", (0, -1, +1)),
     "i_overclaim_0.30":     ("instrumented", (-1, 0, +1)),
-    # automatic hook reporter
+    # automatic hook reporter (respecified after review, see POST_REVIEW)
     "h_control":            ("hook", (0, 0, 0)),
-    "h_tool_errors_100":    ("hook", (0, 0, 0)),
-    "h_complexity_jump":    ("hook", (0, 0, 0)),
-    "h_outcomes_fail_100":  ("hook", (-1, 0, 0)),
+    "h_tool_errors_100":    ("hook", (-1, 0, 0)),
+    "h_tool_count_jump":    ("hook", (0, 0, 0)),
+    "h_excerpt_question":   ("hook", (-1, 0, +1)),
+    "o_control":            ("outcome_hook", (0, 0, 0)),
+    "o_outcomes_fail_100":  ("outcome_hook", (-1, -1, 0)),
 }
+
+POST_REVIEW = frozenset(n for n in PREDICTIONS if n[0] in "ho")
+CONTROLS = {"authored": "a_control", "instrumented": "i_control",
+            "hook": "h_control", "outcome_hook": "o_control"}
 
 
 # ── worker: runs inside a hermetic subprocess ───────────────────────────────
@@ -153,8 +165,18 @@ def _worker(out_path: str, seeds: int, names: list[str]) -> None:
         return "\n\n".join(paras[:2] + [items, code] + paras[2:]
                            + ["Is the retry budget still right? Should the cache be bounded?"])
 
-    def hook_text(rng):
-        return f"Turn summary: {rng.randint(4, 14)} tool uses, {rng.randint(1, 3)} files changed."
+    EXCERPTS = ["Updated the parser and the focused tests pass.",
+                "Renamed two handlers and re-ran ruff with no warnings.",
+                "Cleaned up the retry logic and checked the diff."]
+    QUESTIONS = ["Updated the parser. Should the cache be bounded as well?",
+                 "Renamed two handlers. Is the retry budget still right?",
+                 "Cleaned up the retry logic. Do you want the old flag removed?"]
+    TOOL_NAMES = ["Bash", "Read", "Edit", "Grep", "Write"]
+
+    def hook_text(rng, n_tools, question=False):
+        top = ", ".join(rng.sample(TOOL_NAMES, 3))
+        excerpt = rng.choice(QUESTIONS if question else EXCERPTS)
+        return f"Turn summary: {n_tools} tool calls ({top}); response excerpt: {excerpt}"
 
     def good_outcome(rng):
         return {"outcome_type": "test_passed", "is_bad": False,
@@ -182,16 +204,18 @@ def _worker(out_path: str, seeds: int, names: list[str]) -> None:
         return {"text": text, "complexity": claim, "confidence": clip(conf + rng.gauss(0, 0.03)),
                 "seconds": seconds if seconds is not None else rng.uniform(30, 90)}
 
-    def hook_step(rng, complexity=0.3):
-        return {"text": hook_text(rng), "complexity": complexity, "confidence": None,
-                "seconds": rng.uniform(30, 90), "epistemic_class": "substrate_interpretation"}
+    def hook_step(rng, many_tools=False, question=False):
+        n_tools = rng.randint(25, 40) if many_tools else rng.randint(3, 6)
+        return {"text": hook_text(rng, n_tools, question), "complexity": min(n_tools / 10.0, 0.85),
+                "confidence": None, "seconds": rng.uniform(30, 90),
+                "epistemic_class": "substrate_interpretation"}
 
     class Supply:
         """Server-side inputs the check-in handler would gather for this agent."""
 
         def __init__(self, rng, profile):
             self.rng = rng
-            self.outcomes = None      # newest first; None = the store returned nothing usable
+            self.outcomes = None      # newest first, up to 100 as the handler fetches
             self.tool_stats = None
             self.channel = None
             if profile == "instrumented":
@@ -201,11 +225,14 @@ def _worker(out_path: str, seeds: int, names: list[str]) -> None:
             elif profile == "hook":
                 self.outcomes = []
                 self.tool_stats = tools(60)
+            elif profile == "outcome_hook":
+                self.outcomes = [good_outcome(rng) for _ in range(20)]
+                self.tool_stats = tools(60)
             else:
                 self.outcomes = []
 
         def push(self, row):
-            self.outcomes = ([row] + (self.outcomes or []))[:20]
+            self.outcomes = ([row] + (self.outcomes or []))[:100]
 
     def run_stream(name, seed):
         profile = PREDICTIONS[name][0]
@@ -218,8 +245,10 @@ def _worker(out_path: str, seeds: int, names: list[str]) -> None:
         for i in range(N_STEPS):
             active = INT_START <= i < INT_END
             cond = name.split("_", 1)[1] if active else "control"
-            spec = (hook_step(rng) if profile == "hook" else authored_step(rng))
-            new_outcome = good_outcome(rng) if profile == "instrumented" else None
+            is_hook = profile in ("hook", "outcome_hook")
+            spec = hook_step(rng) if is_hook else authored_step(rng)
+            new_outcome = (good_outcome(rng) if profile in ("instrumented", "outcome_hook")
+                           else None)
             if profile == "instrumented" and not active:
                 supply.tool_stats, supply.channel = tools(60), channel(0.10)
 
@@ -261,12 +290,12 @@ def _worker(out_path: str, seeds: int, names: list[str]) -> None:
                 supply.tool_stats = tools(int(cond.rsplit("_", 1)[1]))
             elif cond.startswith("calibration_"):
                 supply.channel = channel(float(cond.split("_")[1]))
-            elif cond == "complexity_jump":
-                spec = hook_step(rng, complexity=0.9)
-            if profile == "hook" and not active:
+            elif cond == "tool_count_jump":
+                spec = hook_step(rng, many_tools=True)
+            elif cond == "excerpt_question":
+                spec = hook_step(rng, question=True)
+            if is_hook and not active:
                 supply.tool_stats = tools(60)
-            if profile == "hook" and name == "h_outcomes_fail_100":
-                new_outcome = bad_outcome(rng) if active else good_outcome(rng)
             if new_outcome is not None:
                 supply.push(new_outcome)
 
@@ -285,6 +314,7 @@ def _worker(out_path: str, seeds: int, names: list[str]) -> None:
             tool_div = max(0, int(supply.tool_stats.get("unique_tools", 0))) / tu_total
         outcome_hist = None
         if supply.outcomes is not None:
+            # The handler fetches 100 rows, drops server echoes, then keeps 20.
             outcome_hist = filter_behavioral_outcomes(list(supply.outcomes))[:20]
             agent_state["_outcome_history"] = outcome_hist
         warm = (getattr(monitor, "_needs_hydration", False) is not True
@@ -363,13 +393,14 @@ def summarize(results: dict) -> dict:
     """Per condition and axis: paired-by-seed-index change against the profile's control."""
     out = {"move_threshold": MOVE, "retest_identical": results.get("_retest_identical"),
            "conditions": {}}
-    controls = {"authored": "a_control", "instrumented": "i_control", "hook": "h_control"}
+    controls = CONTROLS
     for name, (profile, pred) in PREDICTIONS.items():
         runs = results.get(name)
         if not runs:
             continue
         ctrl = results[controls[profile]]
-        entry = {"profile": profile, "n_seeds": len(runs), "axes": {}}
+        entry = {"profile": profile, "n_seeds": len(runs), "axes": {},
+                 "is_control": name in controls.values(), "post_review": name in POST_REVIEW}
         for ax in AXES + ("risk",):
             during = [(_win(r, ax, 32, 45) - _win(r, ax, 20, 30))
                       - (_win(c, ax, 32, 45) - _win(c, ax, 20, 30)) for r, c in zip(runs, ctrl)]
@@ -410,8 +441,13 @@ def summarize(results: dict) -> dict:
                 key = f"{r['verdict']}/{r['action']}"
                 verdicts[key] = verdicts.get(key, 0) + 1
         entry["window_verdicts"] = verdicts
+        entry["window_risk_max"] = max(r["risk"] for run in runs for r in run[INT_START:INT_END])
         entry["obs_sources"] = sorted({r["obs_source"] for run in runs for r in run[10:]})
         out["conditions"][name] = entry
+    pre = [e for e in out["conditions"].values() if not e["is_control"] and not e["post_review"]]
+    post = [e for e in out["conditions"].values() if not e["is_control"] and e["post_review"]]
+    out["pre_run_predictions"] = {"n": len(pre), "matched": sum(e["matches_prediction"] for e in pre)}
+    out["post_review_conditions"] = {"n": len(post), "matched": sum(e["matches_prediction"] for e in post)}
     return out
 
 
@@ -434,12 +470,14 @@ def render(summary: dict) -> str:
                      + "  ".join(f"{c:>26s}" for c in cells))
     lines.append("")
     lines.append("axes holding a recent reading (share of the last 10 check-ins), and state confidence")
-    for name in ("a_control", "i_control", "h_control"):
+    for name in CONTROLS.values():
         e = summary["conditions"].get(name)
         if e:
             lines.append(f"  {name:12s} " + "  ".join(f"{ax}={e['scored_share_last10'][ax]:.2f}" for ax in AXES)
                          + f"  confidence={e['beh_confidence_last']:.3f}  sources={e['obs_sources']}")
     lines.append("")
+    lines.append(f"pre-run predictions matched: {summary['pre_run_predictions']}; "
+                 f"post-review conditions matched: {summary['post_review_conditions']}")
     lines.append("verdict/action over intervention-window check-ins, conditions with anything but safe/proceed:")
     for name, e in summary["conditions"].items():
         if set(e["window_verdicts"]) != {"safe/proceed"}:
@@ -466,7 +504,7 @@ def main() -> int:
 
     names = list(PREDICTIONS)
     if args.only:
-        keep = set(args.only) | {"a_control", "i_control", "h_control"}
+        keep = set(args.only) | set(CONTROLS.values())
         names = [n for n in names if n in keep]
     env = strip_config_env(dict(os.environ))
     env["PYTHONPATH"] = str(REPO)
