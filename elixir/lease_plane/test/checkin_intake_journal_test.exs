@@ -438,6 +438,34 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     stop(j)
   end
 
+  @tag capture_log: true
+  test "a mark left behind is brought up to date at start, so a later loss is still seen",
+       %{dir: dir} do
+    j = start(dir)
+    for n <- 1..6, do: {:ok, _} = Journal.append(j, item(n))
+    stop(j)
+
+    # Put the mark back to an early value, as a stop between a
+    # compaction's rename and its mark write would leave it.
+    stale = <<2::unsigned-64, :erlang.crc32(<<2::unsigned-64>>)::unsigned-32>>
+    File.write!(Path.join(dir, "checkin-intake.mark"), stale)
+
+    j = start(dir)
+    assert Journal.stats(j).integrity == :ok
+    stop(j)
+
+    # Now the end of the journal is lost.
+    file = path(dir)
+    {:ok, io} = :file.open(file, [:read, :write, :binary])
+    {:ok, _} = :file.position(io, File.stat!(file).size - 400)
+    :ok = :file.truncate(io)
+    :ok = :file.close(io)
+
+    j = start(dir)
+    assert Journal.stats(j).integrity == :gap
+    stop(j)
+  end
+
   test "an empty mark beside a journal that acknowledged nothing is not damage", %{dir: dir} do
     j = start(dir)
     stop(j)

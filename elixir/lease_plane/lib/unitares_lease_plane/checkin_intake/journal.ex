@@ -777,13 +777,18 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
           # An unclean stop that lost nothing acknowledged: the copy has
           # no further use.
           _ = File.rm(state.damaged_copy)
-          {:ok, ensure_base(%{state | damaged_copy: nil}, records)}
+          refresh_mark(ensure_base(%{state | damaged_copy: nil}, records))
 
         true ->
-          {:ok, ensure_base(state, records)}
+          refresh_mark(ensure_base(state, records))
       end
     end
   end
+
+  # A healthy journal starts with its mark at its last record. The mark
+  # can be behind after a stop between a compaction's rename and its own
+  # mark write, and a stale mark would not notice a later loss.
+  defp refresh_mark(state), do: write_mark(state, state.next_n - 1)
 
   defp ensure_base(state, []) do
     state = write_base(state)
