@@ -646,6 +646,7 @@ async def record_agent_state(
     coherence_form: Optional[str] = None,
     eisv_instrument: Optional[Mapping[str, Any]] = None,
     report_excerpt: Optional[str] = None,
+    stated_confidence: Optional[Mapping[str, Any]] = None,
 ) -> int:
     """
     Record agent EISV state to PostgreSQL.
@@ -742,6 +743,10 @@ async def record_agent_state(
     # hydrate gap that left the fleet permanently is_baselined=false (2026-06-03).
     if behavioral_eisv:
         state_json["behavioral_eisv"] = dict(behavioral_eisv)
+    # The agent's own stated-confidence history (src/stated_confidence.py), so
+    # the trace survives a restart. Display only: nothing computed reads it.
+    if stated_confidence:
+        state_json["stated_confidence"] = dict(stated_confidence)
     # Which instrument produced this row's EISV: "physical" (caller published
     # sensor_data["eisv"], e.g. Lumen's Pi) or "behavioral" (computed here from
     # governance observables). phases.py gates the behavioral sensor on the
