@@ -45,7 +45,7 @@ UTC = timezone.utc
 
 @pytest.fixture(autouse=True)
 def _clean_experiment_state(monkeypatch):
-    monkeypatch.delenv("UNITARES_CHECKIN_EXPERIMENT_ID", raising=False)
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_ID", ce.DEFAULT_EXPERIMENT_ID)
     monkeypatch.delenv("UNITARES_CHECKIN_EXPERIMENT_VARIANTS", raising=False)
     ce.reset_experiment_state_for_tests()
     yield
@@ -55,6 +55,20 @@ def _clean_experiment_state(monkeypatch):
 # ---------------------------------------------------------------------------
 # 1. Variant configuration & deterministic assignment
 # ---------------------------------------------------------------------------
+
+
+def test_experiment_is_off_until_an_id_is_set(monkeypatch):
+    monkeypatch.delenv("UNITARES_CHECKIN_EXPERIMENT_ID", raising=False)
+    assert ce.resolve_experiment_config().enabled is False
+
+    tools = [SimpleNamespace(name="sync_state", description="built-in")]
+    signals = SimpleNamespace(x_session_id="xsid-off", mcp_session_id=None)
+    served = ce.apply_listed_tools_wording(tools, surface="http_tools_list", signals=signals)
+    assert served[0] is tools[0] and served[0].description == "built-in"
+    assert ce.record_surface_listing_exposure("http_tools_list", signals=signals) is None
+
+    # The metrics reader still reports on the step 3 data already recorded.
+    assert ce.DEFAULT_EXPERIMENT_ID == ce.STEP3_EXPERIMENT_ID
 
 
 def test_default_step3_and_explicit_step2_config_variants(monkeypatch):
