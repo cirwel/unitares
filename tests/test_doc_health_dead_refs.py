@@ -962,3 +962,27 @@ def test_committed_moved_ref_baseline_holds_on_this_tree(doc_health):
         doc_health.collect_md_files(), once_tracked, doc_health._load_moved_ref_baseline()
     )
     assert warnings == []
+
+
+def test_moved_ref_accepts_line_that_says_the_file_is_gone(stub_repo, doc_health):
+    md = stub_repo / "design.md"
+    md.write_text("`src/gone.py` was removed; use `src/audit_log.py`.\n")
+    assert doc_health.check_moved_refs([md], {"src/gone.py"}) == []
+
+
+def test_moved_ref_flags_markdown_link_to_moved_file(stub_repo, doc_health):
+    md = stub_repo / "docs" / "proposals" / "active" / "design.md"
+    md.parent.mkdir(parents=True)
+    md.write_text(
+        "[client](../../../src/lease_plane/client.py) and "
+        "[log](../../../src/audit_log.py) and [site](https://example.org/x.py)\n"
+    )
+    warnings = doc_health.check_moved_refs([md], {"src/lease_plane/client.py"})
+    assert len(warnings) == 1
+    assert "src/lease_plane/client.py" in warnings[0]
+
+
+def test_moved_ref_acknowledgement_is_read_from_prose_not_paths(stub_repo, doc_health):
+    md = stub_repo / "design.md"
+    md.write_text("See `src/removed_items.py`.\n")
+    assert len(doc_health.check_moved_refs([md], {"src/removed_items.py"})) == 1
