@@ -148,7 +148,17 @@ stored record.
 
 The dialectic reviewer dispatch treats `spawn_profile_not_allowed` as a
 refusal: it does not fall back to spawning the profile directly on the
-orchestrator, and the dialectic reports `reviewer_profile_refused`.
+orchestrator. The dispatch names a profile only with launch profiles on
+(`UNITARES_ORCHESTRATOR_PROFILES=1`), and in that mode the in-process reviewer
+does not stand in either: the session is left awaiting facilitation with the
+reason `reviewer_profile_refused`, and the reply names the profile under
+`reviewer_profile`. The specific refusal is in the governance server's log.
+
+**Order when narrowing the list.** The governance server learned this reply in
+the same release as the list. Upgrade and restart the governance server to
+that release before setting the variable to a list that leaves out a profile a
+producer sends. With the variable unset there is no order to keep: the default
+lists the profile the producer sends.
 
 The plane logs one warning at boot for each entry it ignores (one that is not
 a profile name), and one when agent spawns are on and the list is empty.
