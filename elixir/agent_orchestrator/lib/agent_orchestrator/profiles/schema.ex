@@ -11,7 +11,7 @@ defmodule AgentOrchestrator.Profiles.Schema do
   @provisioned ~w(UNITARES_SERVER_URL UNITARES_CLIENT_SESSION_ID UNITARES_ORCHESTRATED
                   UNITARES_PARENT_AGENT_ID UNITARES_SPAWN_REASON)
   @profile_keys ~w(cmd args cd env vars lineage server_url lease max_runtime_ms
-                   max_output_lines max_concurrent max_per_hour)
+                   max_output_lines max_concurrent max_per_hour write_capable)
   @env_keys ~w(inherit set secrets)
   @var_keys ~w(max_bytes pattern required)
   @request_keys ~w(profile vars max_runtime_ms max_output_lines lineage)
@@ -54,6 +54,7 @@ defmodule AgentOrchestrator.Profiles.Schema do
          {:ok, lineage} <- one_of(Map.get(raw, "lineage", "none"), ~w(none caller), "lineage"),
          {:ok, server_url} <- optional_http_url(raw["server_url"]),
          {:ok, lease} <- parse_lease(raw["lease"]),
+         {:ok, write_capable} <- boolean(Map.get(raw, "write_capable", false), "write_capable"),
          {:ok, max_runtime} <- positive(raw["max_runtime_ms"], "max_runtime_ms"),
          {:ok, max_lines} <- positive(Map.get(raw, "max_output_lines", 1000), "max_output_lines"),
          {:ok, max_concurrent} <- positive(raw["max_concurrent"], "max_concurrent"),
@@ -68,6 +69,7 @@ defmodule AgentOrchestrator.Profiles.Schema do
         lineage: lineage,
         server_url: server_url,
         lease: lease,
+        write_capable: write_capable,
         max_runtime_ms: max_runtime,
         max_output_lines: max_lines,
         max_concurrent: max_concurrent,
@@ -155,8 +157,12 @@ defmodule AgentOrchestrator.Profiles.Schema do
 
   # Everything that changes what runs; secrets are named by source variable, so
   # rotating a secret's value leaves the digest (and a keyed retry) unchanged.
+  # `write_capable` decides who may start the profile, not what runs, and is
+  # checked on every request before a keyed retry replays, so it stays out:
+  # marking a profile leaves the keys of its earlier starts valid.
   defp profile_digest(profile) do
     profile
+    |> Map.delete(:write_capable)
     |> Map.update!(:vars, fn vars ->
       Map.new(vars, fn {k, v} -> {k, Map.delete(v, :pattern)} end)
     end)
@@ -203,7 +209,14 @@ defmodule AgentOrchestrator.Profiles.Schema do
           )
         )
 
-      {:ok, %{profile: name, spec: spec, digest: digest, revision: profile.digest}}
+      {:ok,
+       %{
+         profile: name,
+         spec: spec,
+         digest: digest,
+         revision: profile.digest,
+         write_capable: profile.write_capable
+       }}
     end
   end
 
