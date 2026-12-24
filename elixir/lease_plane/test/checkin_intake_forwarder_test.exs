@@ -330,6 +330,23 @@ defmodule UnitaresLeasePlane.CheckinIntake.ForwarderTest do
     assert [%{id: "id-1"}] = Journal.pending(j)
   end
 
+  test "attempts are stopped when the forwarder is stopped normally", %{journal: j} do
+    test = self()
+
+    hang = fn _item ->
+      send(test, {:attempt, self()})
+      Process.sleep(:infinity)
+    end
+
+    f = start_forwarder(j, {hang, fn _ -> :not_found end})
+    {:ok, _} = Journal.append(j, item(1))
+    assert_receive {:attempt, pid}, 5_000
+    ref = Process.monitor(pid)
+    :ok = GenServer.stop(f)
+    assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 5_000
+    assert [%{id: "id-1"}] = Journal.pending(j)
+  end
+
   @tag capture_log: true
   test "the forwarder stops when its journal does", %{journal: j} do
     f = start_forwarder(j, scripted(%{}))

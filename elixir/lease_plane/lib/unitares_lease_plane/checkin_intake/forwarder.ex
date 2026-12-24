@@ -178,6 +178,19 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
 
   def handle_info(_other, state), do: {:noreply, state}
 
+  # A linked process is not taken down by a normal exit, so attempts still
+  # running are stopped by hand. Otherwise one could go on delivering an
+  # item that a replacement forwarder has started again.
+  @impl true
+  def terminate(_reason, state) do
+    for {pid, _flight} <- state.in_flight do
+      Process.unlink(pid)
+      Process.exit(pid, :kill)
+    end
+
+    :ok
+  end
+
   # A crash report prints the state and the last message. Both can hold
   # check-in payloads, so neither is printed.
   @impl true

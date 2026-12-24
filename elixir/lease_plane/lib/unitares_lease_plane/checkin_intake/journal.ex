@@ -268,7 +268,13 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
         {:reply, {:error, :unknown_id}, state}
 
       {:ok, %{settled?: true}} ->
-        {:reply, {:error, :already_settled}, state}
+        if state.waiting == [] do
+          {:reply, {:error, :already_settled}, state}
+        else
+          # The settlement it refers to may still be waiting for its sync.
+          # This answer waits for the same one, and fails with it.
+          {:noreply, await_flush(state, from, {:error, :already_settled}, nil)}
+        end
 
       {:ok, _} when not state.fence_recorded ->
         # A settlement would carry the numbering and the mark past a gap

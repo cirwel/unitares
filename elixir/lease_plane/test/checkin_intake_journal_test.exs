@@ -496,6 +496,36 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
   end
 
   @tag capture_log: true
+  test "a second settlement racing the first fails with the same sync", %{dir: dir} do
+    j = start(dir)
+    {:ok, 1} = Journal.append(j, item(1))
+
+    :sys.replace_state(j, fn state ->
+      :ok = :file.close(state.mark_io)
+      state
+    end)
+
+    tasks = for _ <- 1..4, do: Task.async(fn -> Journal.settle(j, "id-1", {:delivered, "c"}) end)
+    results = Task.await_many(tasks, 15_000)
+
+    # None of them may report a settlement, or a prior settlement, that
+    # did not reach the disk.
+    assert Enum.all?(results, &match?({:error, {:sync_failed, _}}, &1))
+    assert Enum.map(Journal.pending(j), & &1.id) == ["id-1"]
+    Process.exit(j, :kill)
+  end
+
+  test "a second settlement racing a successful first is told so after the sync", %{dir: dir} do
+    j = start(dir)
+    {:ok, 1} = Journal.append(j, item(1))
+    tasks = for _ <- 1..6, do: Task.async(fn -> Journal.settle(j, "id-1", {:delivered, "c"}) end)
+    results = Task.await_many(tasks, 15_000)
+    assert Enum.count(results, &(&1 == :ok)) == 1
+    assert Enum.count(results, &(&1 == {:error, :already_settled})) == 5
+    stop(j)
+  end
+
+  @tag capture_log: true
   test "a failed sync on a settlement leaves the item pending with its payload", %{dir: dir} do
     j = start(dir)
     {:ok, 1} = Journal.append(j, item(1))
