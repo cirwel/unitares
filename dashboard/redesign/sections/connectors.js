@@ -8,9 +8,19 @@
   let credentialGeneration = 0;
   let createInFlight = false;
   const el = (id) => document.getElementById(id);
-  function message(text, error) {
-    el("connector-status").textContent = text;
-    el("connector-status").className = "security-status" + (error ? " error" : "");
+  function message(text, error, setupUrl) {
+    const status = el("connector-status");
+    status.textContent = text;
+    status.className = "security-status" + (error ? " error" : "");
+    // A setup failure names the page that holds the steps. Only an https link is shown.
+    if (typeof setupUrl === "string" && setupUrl.startsWith("https://")) {
+      const link = document.createElement("a");
+      link.href = setupUrl;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = "Setup steps";
+      status.append(" ", link);
+    }
   }
   function field(label, value, secret) {
     return `<label class="security-secret-label">${esc(label)}
@@ -49,7 +59,7 @@
       settings = null;
       syncControls();
       el("connector-list").textContent = "Connector list unavailable.";
-      message(error.message, true);
+      message(error.message, true, error.setupUrl);
       return false;
     }
   }
