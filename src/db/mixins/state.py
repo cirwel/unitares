@@ -296,6 +296,38 @@ class StateMixin:
                 return None
             return self._row_to_agent_state(row)
 
+    async def get_latest_state_json_block(
+        self,
+        identity_id: int,
+        key: str,
+    ) -> Optional[Any]:
+        """The value of ``state_json[key]`` on the newest measured row that carries it.
+
+        For display blocks that not every row carries, where the latest row
+        may lack the key while an older one holds it. Returns None when no row
+        of this identity carries the key.
+        """
+        from config.governance_config import GovernanceConfig
+        async with self.acquire() as conn:
+            value = await conn.fetchval(
+                """
+                SELECT s.state_json -> $3
+                FROM core.agent_state s
+                WHERE s.identity_id = $1 AND s.epoch = $2
+                  AND s.synthetic = false
+                  AND s.state_json ? $3
+                ORDER BY s.recorded_at DESC
+                LIMIT 1
+                """,
+                identity_id, GovernanceConfig.CURRENT_EPOCH, key,
+            )
+        if isinstance(value, str):
+            try:
+                return json.loads(value)
+            except (TypeError, ValueError):
+                return None
+        return value
+
     async def get_agent_state_history(
         self,
         identity_id: int,

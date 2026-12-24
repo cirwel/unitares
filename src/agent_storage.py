@@ -855,6 +855,18 @@ async def get_agent_state_history(
     return await db.get_agent_state_history(identity.identity_id, limit=limit)
 
 
+async def get_latest_state_json_block(agent_id: str, key: str) -> Optional[Any]:
+    """``state_json[key]`` from the newest measured row that carries it, or None."""
+    await _ensure_db_ready()
+    db = get_db()
+
+    identity = await db.get_identity(agent_id)
+    if not identity:
+        return None
+
+    return await db.get_latest_state_json_block(identity.identity_id, key)
+
+
 async def get_latest_agent_state(agent_id: str) -> Optional[AgentStateRecord]:
     """Get latest agent state."""
     await _ensure_db_ready()

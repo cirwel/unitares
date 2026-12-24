@@ -461,19 +461,14 @@ async def hydrate_stated_confidence_if_missing(
         async def _restore() -> bool:
             from src import agent_storage
 
-            from src.stated_confidence import has_stored_history, restore_from_state
+            from src.stated_confidence import STATE_KEY, restore_from_state
 
-            # Newest first. Take the newest row that carries a block: rows
+            # The newest row that carries a block, however far back: rows
             # written while a restore was owed carry none, so the latest row
             # is not always the one holding the history.
-            rows = await agent_storage.get_agent_state_history(agent_id, limit=50)
-            restored = False
-            for row in rows or []:
-                state_json = getattr(row, "state_json", None)
-                if has_stored_history(state_json):
-                    restored = restore_from_state(monitor, state_json)
-                    break
-            # The rows were read: nothing left to restore.
+            block = await agent_storage.get_latest_state_json_block(agent_id, STATE_KEY)
+            restored = restore_from_state(monitor, {STATE_KEY: block}) if block else False
+            # The lookup answered: nothing left to restore.
             setattr(monitor, NEEDS_RESTORE_ATTR, False)
             return restored
 

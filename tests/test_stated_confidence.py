@@ -260,7 +260,8 @@ async def test_hydration_restores_the_history_once_from_the_newest_row_that_has_
     monitor = SimpleNamespace(state=SimpleNamespace(update_count=4))
     setattr(monitor, NEEDS_RESTORE_ATTR, True)
     with patch(
-        "src.agent_storage.get_agent_state_history", new=AsyncMock(return_value=[latest])
+        "src.agent_storage.get_latest_state_json_block",
+        new=AsyncMock(return_value=latest.state_json[STATE_KEY]),
     ) as read:
         assert await agent_monitor_state.ensure_hydrated(monitor, "a") is False
         assert [r["value"] for r in history_of(monitor)] == [0.8, 0.6, 0.7]
@@ -692,19 +693,15 @@ def test_concurrent_callers_share_one_restore_and_a_failed_read_is_retried(monke
     ]
     calls = {"n": 0, "fail": True}
 
-    async def fake_history(agent_id, limit=100, exclude_synthetic=False):
+    async def fake_block(agent_id, key):
         calls["n"] += 1
         await asyncio.sleep(0.01)
         if calls["fail"]:
             raise RuntimeError("database unavailable")
-        # Newest first: the latest row was written while the restore was owed
-        # and carries no block; the one before it holds the history.
-        return [
-            SimpleNamespace(state_json={"verdict": "safe"}),
-            SimpleNamespace(state_json={sc.STATE_KEY: {"history": stored}}),
-        ]
+        assert key == sc.STATE_KEY
+        return {"history": stored}
 
-    monkeypatch.setattr(agent_storage, "get_agent_state_history", fake_history)
+    monkeypatch.setattr(agent_storage, "get_latest_state_json_block", fake_block)
 
     async def scenario():
         monitor = SimpleNamespace()
@@ -741,3 +738,29 @@ def test_concurrent_callers_share_one_restore_and_a_failed_read_is_retried(monke
         assert calls["n"] == before + 1
 
     asyncio.run(scenario())
+
+
+def test_keyed_lookup_selects_the_newest_row_that_carries_the_block():
+    """The query filters on the key, so rows without the block cannot hide it."""
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from src.db.mixins.state import StateMixin
+
+    seen = {}
+
+    class _Conn:
+        async def fetchval(self, sql, *args):
+            seen["sql"], seen["args"] = sql, args
+            return '{"history": [{"value": 0.8, "at": "t", "source": "stated"}]}'
+
+    class _Db(StateMixin):
+        @asynccontextmanager
+        async def acquire(self):
+            yield _Conn()
+
+    block = asyncio.run(_Db().get_latest_state_json_block(7, "stated_confidence"))
+    assert block == {"history": [{"value": 0.8, "at": "t", "source": "stated"}]}
+    assert "s.state_json ? $3" in seen["sql"] and "ORDER BY s.recorded_at DESC" in seen["sql"]
+    assert "s.synthetic = false" in seen["sql"]
+    assert seen["args"][0] == 7 and seen["args"][2] == "stated_confidence"
