@@ -67,6 +67,12 @@ def test_store_defaults_discovery_type_and_the_description_says_so():
     )
     assert request.discovery_type == "note"
 
+    # A call to /v1/tools/call on 5.2.0 that left the field out was refused as type 'none'.
+    request = _parse_single_store_request(
+        {"summary": "a finding", "discovery_type": None}, "a-1", None, False
+    )
+    assert request.discovery_type == "note"
+
 
 @pytest.mark.asyncio
 async def test_audit_events_passes_target_agent_id_through_unresolved():

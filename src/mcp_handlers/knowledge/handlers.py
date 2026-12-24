@@ -468,7 +468,8 @@ def _parse_single_store_request(
     is_anonymous_writer: bool,
 ) -> _KnowledgeStoreRequest:
     """Validate the fields needed before opening the graph backend."""
-    discovery_type = _normalize_discovery_type(arguments.get("discovery_type", "note"))
+    # A caller that sends the field as null means the same as one that leaves it out.
+    discovery_type = _normalize_discovery_type(arguments.get("discovery_type") or "note")
     if discovery_type not in VALID_DISCOVERY_TYPES:
         raise _StoreResponseError(
             _invalid_enum_response(
