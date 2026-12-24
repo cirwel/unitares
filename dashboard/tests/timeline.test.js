@@ -286,16 +286,17 @@ describe("Timeline tab", () => {
   });
 });
 
-const KINDS = "&kinds=checkin,outcome,lifecycle,knowledge,lineage,dialectic,external,tools";
+const AGENT_KINDS = "&kinds=checkin,outcome,lifecycle,knowledge,lineage,dialectic,external";
+const KINDS = AGENT_KINDS + ",tools";
 
 describe("DATA.timeline", () => {
-  it("asks for the window and the substrate choice", async () => {
+  it("asks for the window, and for no hook-recorded kind when hook observations are off", async () => {
     const dom = new JSDOM("<div></div>", { runScripts: "outside-only", url: "https://gov.example/dashboard" });
     const urls = [];
     dom.window.fetch = async (url) => { urls.push(url); return { ok: true, status: 200, json: async () => ({ success: true, events: [], agents: [], truncated: [], counts: {} }) }; };
     dom.window.eval(dataSource);
     const r = await dom.window.DATA.timeline({ hours: 24, includeSubstrate: false });
-    expect(urls[0]).toBe("/v1/timeline?hours=24&include_substrate=0&limit=2000" + KINDS);
+    expect(urls[0]).toBe("/v1/timeline?hours=24&include_substrate=0&limit=2000" + AGENT_KINDS);
     expect(r.source).toBe("live");
     expect(r.data.events).toEqual([]);
   });
