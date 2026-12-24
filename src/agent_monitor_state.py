@@ -407,6 +407,47 @@ async def hydrate_resolved_authority_if_missing(
         return False
 
 
+def _restore_stated_confidence(monitor: UNITARESMonitor, state_json: object) -> bool:
+    """Restore the stated-confidence history from durable row JSON and drain its mark.
+
+    Display only (src/stated_confidence.py). Never raises.
+    """
+    try:
+        from src.stated_confidence import NEEDS_RESTORE_ATTR, restore_from_state
+
+        setattr(monitor, NEEDS_RESTORE_ATTR, False)
+        return restore_from_state(monitor, state_json)
+    except Exception:
+        logger.debug("Stated confidence restore skipped", exc_info=True)
+        return False
+
+
+async def hydrate_stated_confidence_if_missing(
+    monitor: UNITARESMonitor,
+    agent_id: str,
+) -> bool:
+    """Restore the stated-confidence history for a monitor loaded from a file snapshot.
+
+    The file snapshot does not carry the history; the latest durable row does.
+    Single-shot: drains the mark `get_or_create_monitor` set. Never raises.
+    """
+    from src.stated_confidence import NEEDS_RESTORE_ATTR
+
+    if getattr(monitor, NEEDS_RESTORE_ATTR, False) is not True:
+        return False
+    try:
+        setattr(monitor, NEEDS_RESTORE_ATTR, False)
+        from src import agent_storage
+
+        latest = await agent_storage.get_latest_agent_state(agent_id)
+        if latest is None:
+            return False
+        return _restore_stated_confidence(monitor, getattr(latest, "state_json", None))
+    except Exception as exc:
+        logger.debug("Stated confidence hydration failed: %s", type(exc).__name__)
+        return False
+
+
 async def hydrate_from_db_if_fresh(monitor: UNITARESMonitor, agent_id: str) -> bool:
     """Rehydrate a fresh monitor from core.agent_state when the JSON file is missing.
 
@@ -508,6 +549,9 @@ async def hydrate_from_db_if_fresh(monitor: UNITARESMonitor, agent_id: str) -> b
         except Exception:
             logger.debug("Behavioral baseline restore during hydrate skipped", exc_info=True)
 
+        # The agent's own stated-confidence history (display only).
+        _restore_stated_confidence(monitor, latest_sj)
+
         logger.info(
             "Hydrated monitor from core.agent_state: "
             "%s records, coherence=%.3f, regime=%s",
@@ -557,12 +601,16 @@ async def ensure_hydrated(monitor: UNITARESMonitor, agent_id: str) -> bool:
     # monitors in test fixtures fall through to hydrate and crash on
     # `MagicMock > 0` inside hydrate_from_db_if_fresh.
     if getattr(monitor, "_needs_hydration", False) is not True:
+        await hydrate_stated_confidence_if_missing(monitor, agent_id)
         return False
     try:
         if getattr(monitor.state, "update_count", 0) > 0:
             return await hydrate_resolved_authority_if_missing(monitor, agent_id)
         return await hydrate_from_db_if_fresh(monitor, agent_id)
     finally:
+        # A fresh hydrate restores the stated-confidence history from the row
+        # it read; any other path reads the latest row for it here.
+        await hydrate_stated_confidence_if_missing(monitor, agent_id)
         # Single-shot: drain the mark even on hydrate failure (DB unreachable
         # etc.) so we don't retry on every subsequent read. Behavior degrades
         # to seed defaults — same as the pre-fix state.

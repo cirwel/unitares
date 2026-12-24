@@ -271,6 +271,17 @@ async def handle_observe_agent(arguments: Dict[str, Any]) -> Sequence[TextConten
             }
         }
 
+    # The agent's own stated-confidence trace, beside the state and not part
+    # of it (src/stated_confidence.py). Absent when it has never stated one.
+    try:
+        from src.stated_confidence import trace_for_monitor
+
+        stated_confidence = trace_for_monitor(monitor)
+        if stated_confidence and isinstance(observation, dict):
+            observation["stated_confidence"] = stated_confidence
+    except Exception:
+        logger.debug("observe: stated_confidence skipped for %s", agent_id, exc_info=True)
+
     # Use meta.total_updates as authoritative count (Postgres-backed, survives restarts)
     meta = mcp_server.agent_metadata.get(agent_id)
     if meta and observation.get("current_state"):

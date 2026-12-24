@@ -164,6 +164,11 @@ def _with_held_axes(result: dict, response_data: dict) -> dict:
     readings = axis_readings_for_response(response_data)
     if readings is not None:
         result["axis_readings"] = readings
+    # The agent's own stated confidence against its own recent level; a
+    # readout beside E/I/S/V, not part of them.
+    stated = response_data.get("stated_confidence")
+    if isinstance(stated, dict) and stated:
+        result["stated_confidence"] = stated
     return result
 
 
@@ -999,6 +1004,13 @@ def _format_mirror(response_data: dict, saved_trust_tier: Any, meta: Any = None)
     source_line = source_change_line(axis_readings_for_response(response_data))
     if source_line:
         mirror_signals.append(source_line)
+
+    # 8c. Stated confidence: the statement beside the agent's own recent
+    # level, when there is a statement and a reference to show it against.
+    from src.stated_confidence import mirror_line as stated_confidence_line
+    stated_line = stated_confidence_line(response_data.get("stated_confidence"))
+    if stated_line:
+        mirror_signals.append(stated_line)
 
     # In-flow review nudge (#1685): render as a mirror line so the suggestion
     # is visible in the mode that actionable states resolve to.

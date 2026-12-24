@@ -1116,6 +1116,12 @@ def _metrics_state_summary(
     axis_readings = payload.get("axis_readings")
     if not operational_only and isinstance(axis_readings, dict) and axis_readings:
         state.setdefault("axis_readings", axis_readings)
+    # The agent's own stated-confidence trace rides beside them, without the
+    # list of recent values.
+    from src.stated_confidence import compact_trace
+    stated_confidence = compact_trace(payload.get("stated_confidence"))
+    if not operational_only and stated_confidence:
+        state.setdefault("stated_confidence", stated_confidence)
     return state
 
 
