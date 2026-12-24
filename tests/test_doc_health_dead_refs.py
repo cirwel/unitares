@@ -1017,3 +1017,11 @@ def test_moved_ref_covers_titled_links_to_moved_documents(stub_repo, doc_health,
     md.parent.mkdir(parents=True)
     md.write_text(f"See {link}.\n")
     assert len(doc_health.check_moved_refs([md], {"docs/old.md"})) == 1
+
+
+def test_moved_ref_link_that_resolves_from_repo_root_is_fine(stub_repo, doc_health):
+    md = stub_repo / "docs" / "proposals" / "active" / "design.md"
+    md.parent.mkdir(parents=True)
+    md.write_text("See [log](src/audit_log.py).\n")
+    gone = {"docs/proposals/active/src/audit_log.py"}
+    assert doc_health.check_moved_refs([md], gone) == []

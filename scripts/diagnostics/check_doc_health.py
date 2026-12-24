@@ -272,13 +272,19 @@ def check_moved_refs(
                     continue
                 # A link may be written relative to the document or to the repo
                 # root; either reading that names a once-tracked path counts.
-                # The document-relative reading wins when it resolves.
-                relative = os.path.normpath(os.path.join(rel.parent.as_posix(), target))
-                if not relative.startswith("..") and (REPO_ROOT / relative).exists():
+                # A link may be written relative to the document or to the repo
+                # root. If either reading resolves, the link is fine.
+                readings = [
+                    r
+                    for r in (
+                        os.path.normpath(os.path.join(rel.parent.as_posix(), target)),
+                        os.path.normpath(target),
+                    )
+                    if not r.startswith("..")
+                ]
+                if any((REPO_ROOT / r).exists() for r in readings):
                     continue
-                for resolved in (relative, os.path.normpath(target)):
-                    if not resolved.startswith(".."):
-                        refs.append(Path(resolved).as_posix())
+                refs.extend(Path(r).as_posix() for r in readings)
             for ref_path in refs:
                 if ref_path in seen or any(c in ref_path for c in "*<>{}"):
                     continue
