@@ -57,7 +57,7 @@ def confined(monkeypatch):
     directories sit under /tmp on Linux. The temp-root tests set their own."""
     monkeypatch.setattr(codex_client, "admin_config_conflict", lambda paths=None: None)
     monkeypatch.setattr(codex_client, "TEMP_ROOTS", ())
-    monkeypatch.setattr(codex_client, "confinement_verified", lambda cli: True)
+    monkeypatch.setattr(codex_client, "_probe", lambda cli: (True, ""))
     modules = {"codex_app_server_client": codex_client,
                "claude_cli_client": claude_client,
                "antigravity_cli_client": agy_client}
@@ -238,7 +238,7 @@ def test_a_model_that_could_read_as_an_option_is_refused(shim, repos, capfd, con
 
 
 def test_codex_refuses_without_confinement(shim, repos, capfd, confined, monkeypatch):
-    monkeypatch.setattr(codex_client, "confinement_verified", lambda cli: False)
+    monkeypatch.setattr(codex_client, "_probe", lambda cli: (False, codex_client._NOT_ENFORCED))
     code, seen, err = _run(_env("codex", shim, repos), capfd)
     assert (code, seen) == (client.EXIT_NOT_CONFINED, None)
     assert "sandbox probe" in err
