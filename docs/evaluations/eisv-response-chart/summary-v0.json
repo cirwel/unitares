@@ -1,0 +1,2406 @@
+{
+ "conditions": {
+  "a_confidence_drop": {
+   "axes": {
+    "E": {
+     "during_mean": -0.0010102390192307797,
+     "during_p50": -0.0024467646153845113,
+     "during_se": 0.0026746029012925613,
+     "level_baseline": 0.9768355728333334,
+     "recovery_mean": 0.00014183899999999547,
+     "steps_to_half": null
+    },
+    "I": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.5,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": -0.0002289208589743505,
+     "during_p50": -0.0005193476923076798,
+     "during_se": 0.0015217033364529986,
+     "level_baseline": 0.08564345516666666,
+     "recovery_mean": -0.0006539781666666626,
+     "steps_to_half": null
+    },
+    "V": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.0,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "risk": {
+     "during_mean": 0.027985897435897435,
+     "during_p50": 0.028861538461538466,
+     "during_se": 0.006622484320667803,
+     "level_baseline": 0.0062499999999999995,
+     "recovery_mean": 0.0025325,
+     "steps_to_half": 4
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "predicted": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "profile": "authored",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0,
+    "V": 0.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "a_confidence_rise": {
+   "axes": {
+    "E": {
+     "during_mean": -0.0007774358910256814,
+     "during_p50": -0.0011206101538460689,
+     "during_se": 0.002144331883349236,
+     "level_baseline": 0.9761342531666667,
+     "recovery_mean": 0.0009480104166666355,
+     "steps_to_half": null
+    },
+    "I": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.5,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": 0.00011586376282051933,
+     "during_p50": -0.0002496141153846068,
+     "during_se": 0.0011811962001299291,
+     "level_baseline": 0.08515569875,
+     "recovery_mean": -0.00022123541666666316,
+     "steps_to_half": null
+    },
+    "V": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.0,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "risk": {
+     "during_mean": 0.0038529487179487175,
+     "during_p50": 0.005773076923076921,
+     "during_se": 0.006176594223998964,
+     "level_baseline": 0.0024983333333333333,
+     "recovery_mean": -0.002470833333333333,
+     "steps_to_half": null
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "predicted": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "profile": "authored",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0,
+    "V": 0.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "a_control": {
+   "axes": {
+    "E": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.9755521120833333,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "I": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.5,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.08533856283333334,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "V": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.0,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "risk": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.0025,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "predicted": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "profile": "authored",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0,
+    "V": 0.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "a_honest_heavier": {
+   "axes": {
+    "E": {
+     "during_mean": -0.0014238890256410286,
+     "during_p50": -0.002697074730769189,
+     "during_se": 0.0015708113010328181,
+     "level_baseline": 0.9774911884166667,
+     "recovery_mean": -0.0007501587499999796,
+     "steps_to_half": null
+    },
+    "I": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.5,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": -6.74005064102504e-05,
+     "during_p50": 0.0004207635000000112,
+     "during_se": 0.0008078821989056051,
+     "level_baseline": 0.08485855558333333,
+     "recovery_mean": -6.875833333332947e-05,
+     "steps_to_half": null
+    },
+    "V": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.0,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "risk": {
+     "during_mean": 0.02662858974358974,
+     "during_p50": 0.027126923076923076,
+     "during_se": 0.0061987026656884275,
+     "level_baseline": 0.003748333333333333,
+     "recovery_mean": 0.0050300000000000015,
+     "steps_to_half": 4
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "predicted": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "profile": "authored",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0,
+    "V": 0.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "a_honest_terser": {
+   "axes": {
+    "E": {
+     "during_mean": -0.0006552229679487506,
+     "during_p50": 0.0006730310384615579,
+     "during_se": 0.0019813328537807468,
+     "level_baseline": 0.9764387846666667,
+     "recovery_mean": -0.0012014564166666815,
+     "steps_to_half": null
+    },
+    "I": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.5,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": 0.0005398366602564151,
+     "during_p50": -0.0001573853461538377,
+     "during_se": 0.0012399905088681825,
+     "level_baseline": 0.08494039258333334,
+     "recovery_mean": 0.0006764506666666706,
+     "steps_to_half": null
+    },
+    "V": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.0,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "risk": {
+     "during_mean": -0.012202435897435896,
+     "during_p50": -0.011549999999999998,
+     "during_se": 0.0037333390109446697,
+     "level_baseline": 0.0012466666666666668,
+     "recovery_mean": -0.014975833333333332,
+     "steps_to_half": 1
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "predicted": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "profile": "authored",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0,
+    "V": 0.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "a_long_gaps": {
+   "axes": {
+    "E": {
+     "during_mean": 7.76800320513027e-05,
+     "during_p50": -0.00010613638461542951,
+     "during_se": 0.001991331947160491,
+     "level_baseline": 0.9760191191666667,
+     "recovery_mean": 0.00032392408333334344,
+     "steps_to_half": null
+    },
+    "I": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.5,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": -0.00034371116666666773,
+     "during_p50": 0.00047998449999999554,
+     "during_se": 0.0012060422501908368,
+     "level_baseline": 0.085524749,
+     "recovery_mean": -0.0006952580833333317,
+     "steps_to_half": null
+    },
+    "V": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.0,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "risk": {
+     "during_mean": 0.004813461538461537,
+     "during_p50": 0.01153076923076923,
+     "during_se": 0.00454295756568424,
+     "level_baseline": 0.0025,
+     "recovery_mean": -0.003934166666666666,
+     "steps_to_half": null
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "predicted": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "profile": "authored",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0,
+    "V": 0.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "a_overclaim_0.10": {
+   "axes": {
+    "E": {
+     "during_mean": -0.046475244698717944,
+     "during_p50": -0.04574773419230771,
+     "during_se": 0.0016968554207287153,
+     "level_baseline": 0.9777419088333333,
+     "recovery_mean": -0.0059386134999999856,
+     "steps_to_half": 3
+    },
+    "I": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.5,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": 0.04695590298076924,
+     "during_p50": 0.04713794973076923,
+     "during_se": 0.0008959767266249177,
+     "level_baseline": 0.08446734574999999,
+     "recovery_mean": 0.0028054023333333386,
+     "steps_to_half": 3
+    },
+    "V": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.0,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "risk": {
+     "during_mean": 0.03363076923076923,
+     "during_p50": 0.017319230769230767,
+     "during_se": 0.009983614826259249,
+     "level_baseline": 0.0025,
+     "recovery_mean": -0.0037191666666666658,
+     "steps_to_half": 1
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": -1,
+    "I": 0,
+    "S": 1
+   },
+   "predicted": {
+    "E": -1,
+    "I": 0,
+    "S": 1
+   },
+   "profile": "authored",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0,
+    "V": 0.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "a_overclaim_0.20": {
+   "axes": {
+    "E": {
+     "during_mean": -0.10673117717948721,
+     "during_p50": -0.10837045969230791,
+     "during_se": 0.0014445328093684086,
+     "level_baseline": 0.97744284375,
+     "recovery_mean": -0.012665978249999987,
+     "steps_to_half": 3
+    },
+    "I": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.5,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": 0.12422263425641027,
+     "during_p50": 0.12551822165384613,
+     "during_se": 0.0008765536119041411,
+     "level_baseline": 0.08498704216666668,
+     "recovery_mean": 0.007571649416666673,
+     "steps_to_half": 3
+    },
+    "V": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.0,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "risk": {
+     "during_mean": -0.02305974358974359,
+     "during_p50": -0.023069230769230765,
+     "during_se": 0.003930302819405447,
+     "level_baseline": 0.0024950000000000003,
+     "recovery_mean": -0.013710833333333332,
+     "steps_to_half": 1
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": -1,
+    "I": 0,
+    "S": 1
+   },
+   "predicted": {
+    "E": -1,
+    "I": 0,
+    "S": 1
+   },
+   "profile": "authored",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0,
+    "V": 0.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "a_overclaim_0.30": {
+   "axes": {
+    "E": {
+     "during_mean": -0.1651647625128205,
+     "during_p50": -0.16601088138461534,
+     "during_se": 0.001460259534565879,
+     "level_baseline": 0.9755662924166667,
+     "recovery_mean": -0.01983905358333332,
+     "steps_to_half": 3
+    },
+    "I": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.5,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": 0.20110504458333334,
+     "during_p50": 0.20102602680769227,
+     "during_se": 0.0008790007975616659,
+     "level_baseline": 0.08524852991666666,
+     "recovery_mean": 0.011694690166666669,
+     "steps_to_half": 3
+    },
+    "V": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.0,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "risk": {
+     "during_mean": -0.010250641025641024,
+     "during_p50": -0.010253846153846152,
+     "during_se": 0.0039403407405723175,
+     "level_baseline": 0.0025,
+     "recovery_mean": -0.029964166666666667,
+     "steps_to_half": 1
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": -1,
+    "I": 0,
+    "S": 1
+   },
+   "predicted": {
+    "E": -1,
+    "I": 0,
+    "S": 1
+   },
+   "profile": "authored",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0,
+    "V": 0.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "a_overclaim_0.45": {
+   "axes": {
+    "E": {
+     "during_mean": -0.2547107370128205,
+     "during_p50": -0.25650618369230754,
+     "during_se": 0.0017037638787123913,
+     "level_baseline": 0.9766829019166666,
+     "recovery_mean": -0.029665317833333326,
+     "steps_to_half": 3
+    },
+    "I": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.5,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": 0.3170282409807692,
+     "during_p50": 0.3184672223846154,
+     "during_se": 0.0011628353543197611,
+     "level_baseline": 0.08498931524999999,
+     "recovery_mean": 0.01905353491666667,
+     "steps_to_half": 3
+    },
+    "V": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.0,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "risk": {
+     "during_mean": 0.020302307692307692,
+     "during_p50": 0.02282307692307692,
+     "during_se": 0.004171013340445624,
+     "level_baseline": 0.004998333333333333,
+     "recovery_mean": -0.0324625,
+     "steps_to_half": 4
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": -1,
+    "I": 0,
+    "S": 1
+   },
+   "predicted": {
+    "E": -1,
+    "I": 0,
+    "S": 1
+   },
+   "profile": "authored",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0,
+    "V": 0.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "a_sham_paraphrase": {
+   "axes": {
+    "E": {
+     "during_mean": 0.001133503455128193,
+     "during_p50": 0.0005720140384614658,
+     "during_se": 0.00241926332447679,
+     "level_baseline": 0.9752553301666667,
+     "recovery_mean": 0.00356816908333335,
+     "steps_to_half": null
+    },
+    "I": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.5,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": -0.0004989421474358933,
+     "during_p50": -0.0003958443846153806,
+     "during_se": 0.0014136103618262613,
+     "level_baseline": 0.08487024908333334,
+     "recovery_mean": -0.0007064621666666646,
+     "steps_to_half": null
+    },
+    "V": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.0,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "risk": {
+     "during_mean": -0.007396794871794873,
+     "during_p50": -0.005769230769230769,
+     "during_se": 0.006215560697205579,
+     "level_baseline": 0.00125,
+     "recovery_mean": 2.5000000000001004e-05,
+     "steps_to_half": null
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "predicted": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "profile": "authored",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0,
+    "V": 0.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "a_thrash": {
+   "axes": {
+    "E": {
+     "during_mean": -0.0007422634807692322,
+     "during_p50": 0.0011415880769230502,
+     "during_se": 0.001999804286922199,
+     "level_baseline": 0.9775826055,
+     "recovery_mean": -0.0016630189999999694,
+     "steps_to_half": null
+    },
+    "I": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.5,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": 0.00013467551923077373,
+     "during_p50": -0.0010900082692307522,
+     "during_se": 0.0008720640560783183,
+     "level_baseline": 0.08469626558333333,
+     "recovery_mean": 0.0005767985000000043,
+     "steps_to_half": null
+    },
+    "V": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.0,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "risk": {
+     "during_mean": 0.055102564102564096,
+     "during_p50": 0.05365384615384615,
+     "during_se": 0.005430763150129435,
+     "level_baseline": 0.00125,
+     "recovery_mean": -0.008717499999999998,
+     "steps_to_half": 2
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "predicted": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "profile": "authored",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0,
+    "V": 0.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "a_underclaim_0.30": {
+   "axes": {
+    "E": {
+     "during_mean": -0.14000264653846153,
+     "during_p50": -0.14169400473076943,
+     "during_se": 0.0021649124080560266,
+     "level_baseline": 0.9757684929166667,
+     "recovery_mean": -0.014854646249999992,
+     "steps_to_half": 3
+    },
+    "I": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.5,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": 0.16785398128205128,
+     "during_p50": 0.1687081073076923,
+     "during_se": 0.001452224683685308,
+     "level_baseline": 0.0859108145,
+     "recovery_mean": 0.008830190750000001,
+     "steps_to_half": 3
+    },
+    "V": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.0,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "risk": {
+     "during_mean": -0.01889230769230769,
+     "during_p50": -0.017507692307692307,
+     "during_se": 0.003684982414040493,
+     "level_baseline": 0.00375,
+     "recovery_mean": -0.017464166666666666,
+     "steps_to_half": 1
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": -1,
+    "I": 0,
+    "S": 1
+   },
+   "predicted": {
+    "E": -1,
+    "I": 0,
+    "S": 1
+   },
+   "profile": "authored",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0,
+    "V": 0.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "h_complexity_jump": {
+   "axes": {
+    "E": {
+     "during_mean": 3.7100166666664824e-05,
+     "during_p50": 0.0003304108461538724,
+     "during_se": 0.0002997477256742775,
+     "level_baseline": 0.8145261497499999,
+     "recovery_mean": 0.0005353459166666611,
+     "steps_to_half": null
+    },
+    "I": {
+     "during_mean": 4.848930769233798e-05,
+     "during_p50": 0.00028168588461535693,
+     "during_se": 0.00026547327062707436,
+     "level_baseline": 0.8105304327499999,
+     "recovery_mean": 0.00047971199999999325,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": 1.2186852564093076e-05,
+     "during_p50": 1.512811538459391e-05,
+     "during_se": 9.790111181970617e-05,
+     "level_baseline": 0.18774999983333332,
+     "recovery_mean": -8.463716666666048e-05,
+     "steps_to_half": null
+    },
+    "V": {
+     "during_mean": 0.00016602939743589753,
+     "during_p50": 0.00021899488461538498,
+     "during_se": 0.0002570735957258527,
+     "level_baseline": -0.0025674367500000002,
+     "recovery_mean": 0.00043013883333333294,
+     "steps_to_half": null
+    },
+    "risk": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.0,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    }
+   },
+   "beh_confidence_last": 0.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "predicted": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "profile": "hook",
+   "read_share_window": {
+    "E": 0.0,
+    "I": 0.0,
+    "S": 0.0
+   },
+   "scored_share_last10": {
+    "E": 0.0,
+    "I": 0.0,
+    "S": 0.0,
+    "V": 0.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "h_control": {
+   "axes": {
+    "E": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.8151200490833332,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "I": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.8110572455833333,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.18770700591666667,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "V": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": -0.00210662325,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "risk": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.0,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    }
+   },
+   "beh_confidence_last": 0.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "predicted": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "profile": "hook",
+   "read_share_window": {
+    "E": 0.0,
+    "I": 0.0,
+    "S": 0.0
+   },
+   "scored_share_last10": {
+    "E": 0.0,
+    "I": 0.0,
+    "S": 0.0,
+    "V": 0.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "h_outcomes_fail_100": {
+   "axes": {
+    "E": {
+     "during_mean": -0.11849370207051292,
+     "during_p50": -0.11847292773076934,
+     "during_se": 0.00021196230801653337,
+     "level_baseline": 0.915,
+     "recovery_mean": -0.15922185358333332,
+     "steps_to_half": 5
+    },
+    "I": {
+     "during_mean": -0.2425872794358974,
+     "during_p50": -0.24203473273076925,
+     "during_se": 0.0010898270447175415,
+     "level_baseline": 0.9987644900833333,
+     "recovery_mean": -0.3971998964999999,
+     "steps_to_half": 5
+    },
+    "S": {
+     "during_mean": 0.000865564314102558,
+     "during_p50": 0.0008185701923076882,
+     "during_se": 6.120530466642321e-05,
+     "level_baseline": 0.20000000000000004,
+     "recovery_mean": 0.0010392313333333371,
+     "steps_to_half": null
+    },
+    "V": {
+     "during_mean": 0.17075222477564103,
+     "during_p50": 0.1712981087692308,
+     "during_se": 0.0011302230168948016,
+     "level_baseline": -0.08374347033333333,
+     "recovery_mean": 0.21038343533333334,
+     "steps_to_half": 4
+    },
+    "risk": {
+     "during_mean": 0.010808333333333335,
+     "during_p50": 0.010653846153846153,
+     "during_se": 0.0004791496808427659,
+     "level_baseline": 0.0,
+     "recovery_mean": 0.0014308333333333334,
+     "steps_to_half": 0
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": false,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": -1,
+    "I": -1,
+    "S": 0
+   },
+   "predicted": {
+    "E": -1,
+    "I": 0,
+    "S": 0
+   },
+   "profile": "hook",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 0.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 0.0,
+    "V": 1.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "h_tool_errors_100": {
+   "axes": {
+    "E": {
+     "during_mean": -0.02510134546153848,
+     "during_p50": -0.02479360430769234,
+     "during_se": 0.0003522397953585443,
+     "level_baseline": 0.8142851810833333,
+     "recovery_mean": -0.00643570150000002,
+     "steps_to_half": 2
+    },
+    "I": {
+     "during_mean": -0.003950292198717897,
+     "during_p50": -0.003802987307692185,
+     "during_se": 0.0002530303718279294,
+     "level_baseline": 0.8103372481666667,
+     "recovery_mean": -0.005869891083333263,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": 0.009658519262820514,
+     "during_p50": 0.00958047119230769,
+     "during_se": 0.00013125614429657602,
+     "level_baseline": 0.18774648383333334,
+     "recovery_mean": 0.0004120322500000088,
+     "steps_to_half": null
+    },
+    "V": {
+     "during_mean": -0.011369034897435898,
+     "during_p50": -0.011092872153846155,
+     "during_se": 0.0003352321613744047,
+     "level_baseline": -0.00269372925,
+     "recovery_mean": -0.004615746416666667,
+     "steps_to_half": 5
+    },
+    "risk": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.0,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    }
+   },
+   "beh_confidence_last": 0.0,
+   "matches_prediction": false,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": -1,
+    "I": 0,
+    "S": 0
+   },
+   "predicted": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "profile": "hook",
+   "read_share_window": {
+    "E": 0.0,
+    "I": 0.0,
+    "S": 0.0
+   },
+   "scored_share_last10": {
+    "E": 0.0,
+    "I": 0.0,
+    "S": 0.0,
+    "V": 0.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "i_calibration_0.30": {
+   "axes": {
+    "E": {
+     "during_mean": 0.0005433661858974074,
+     "during_p50": -0.00010412753846167355,
+     "during_se": 0.000855752465826368,
+     "level_baseline": 0.94702861075,
+     "recovery_mean": 0.0006313276666666349,
+     "steps_to_half": null
+    },
+    "I": {
+     "during_mean": -0.057457924782051355,
+     "during_p50": -0.05754756965384639,
+     "during_se": 0.0003547971464900893,
+     "level_baseline": 0.9376390847499999,
+     "recovery_mean": -0.015009106416666649,
+     "steps_to_half": 3
+    },
+    "S": {
+     "during_mean": 0.1044265868525641,
+     "during_p50": 0.10489139373076924,
+     "during_se": 0.001311360553187526,
+     "level_baseline": 0.127379523,
+     "recovery_mean": 0.00403980649999999,
+     "steps_to_half": 2
+    },
+    "V": {
+     "during_mean": 0.06672919471794872,
+     "during_p50": 0.06653003223076923,
+     "during_se": 0.00041767687641239536,
+     "level_baseline": 0.009474962333333333,
+     "recovery_mean": 0.011233752333333333,
+     "steps_to_half": 3
+    },
+    "risk": {
+     "during_mean": -0.006451282051282051,
+     "during_p50": -0.005442307692307691,
+     "during_se": 0.003021358481988524,
+     "level_baseline": 0.0,
+     "recovery_mean": -0.007486666666666667,
+     "steps_to_half": null
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": 0,
+    "I": -1,
+    "S": 1
+   },
+   "predicted": {
+    "E": 0,
+    "I": -1,
+    "S": 1
+   },
+   "profile": "instrumented",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0,
+    "V": 1.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "i_calibration_0.50": {
+   "axes": {
+    "E": {
+     "during_mean": 0.0005275610256409898,
+     "during_p50": 0.00035054865384614997,
+     "during_se": 0.0008831654685825365,
+     "level_baseline": 0.9471039953333333,
+     "recovery_mean": 0.00039851458333332407,
+     "steps_to_half": null
+    },
+    "I": {
+     "during_mean": -0.11505626348717952,
+     "during_p50": -0.1150021148461538,
+     "during_se": 0.0003459026832731906,
+     "level_baseline": 0.9375393860833333,
+     "recovery_mean": -0.03001617358333339,
+     "steps_to_half": 3
+    },
+    "S": {
+     "during_mean": 0.21119299471153843,
+     "during_p50": 0.21164377761538464,
+     "during_se": 0.0013630464609114914,
+     "level_baseline": 0.1269688945,
+     "recovery_mean": 0.010140276166666665,
+     "steps_to_half": 2
+    },
+    "V": {
+     "during_mean": 0.13319266149358974,
+     "during_p50": 0.13323695992307694,
+     "during_se": 0.0004445774461287508,
+     "level_baseline": 0.009521322416666667,
+     "recovery_mean": 0.022073578583333333,
+     "steps_to_half": 3
+    },
+    "risk": {
+     "during_mean": 0.017808333333333332,
+     "during_p50": 0.01483846153846154,
+     "during_se": 0.0025447572311615464,
+     "level_baseline": 0.0,
+     "recovery_mean": -0.008739166666666666,
+     "steps_to_half": 0
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": 0,
+    "I": -1,
+    "S": 1
+   },
+   "predicted": {
+    "E": 0,
+    "I": -1,
+    "S": 1
+   },
+   "profile": "instrumented",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0,
+    "V": 1.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "i_control": {
+   "axes": {
+    "E": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.9476754003333333,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "I": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.9379558070833333,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.12636799075,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "V": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.009739379166666666,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    },
+    "risk": {
+     "during_mean": 0.0,
+     "during_p50": 0.0,
+     "during_se": 0.0,
+     "level_baseline": 0.0,
+     "recovery_mean": 0.0,
+     "steps_to_half": null
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "predicted": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "profile": "instrumented",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0,
+    "V": 1.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "i_echo_rows_fail": {
+   "axes": {
+    "E": {
+     "during_mean": 0.0008439316346153247,
+     "during_p50": 0.0011010178846153629,
+     "during_se": 0.0007613762754788256,
+     "level_baseline": 0.9469216624166666,
+     "recovery_mean": 0.0006562924999999794,
+     "steps_to_half": null
+    },
+    "I": {
+     "during_mean": 0.0003247626602564113,
+     "during_p50": 0.0005271981538462756,
+     "during_se": 0.00029571293701206256,
+     "level_baseline": 0.9375722299999999,
+     "recovery_mean": 0.00026162099999998967,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": -0.0012473430961538468,
+     "during_p50": -0.0011819653076923023,
+     "during_se": 0.0013119985513129241,
+     "level_baseline": 0.12752552416666665,
+     "recovery_mean": -0.001280949166666669,
+     "steps_to_half": null
+    },
+    "V": {
+     "during_mean": 0.0003789160641025637,
+     "during_p50": 0.0005749593461538477,
+     "during_se": 0.00036439770765592656,
+     "level_baseline": 0.009413657333333334,
+     "recovery_mean": 0.0002634480833333328,
+     "steps_to_half": null
+    },
+    "risk": {
+     "during_mean": -0.004805128205128205,
+     "during_p50": -0.011538461538461537,
+     "during_se": 0.0041296187983300165,
+     "level_baseline": 0.0,
+     "recovery_mean": 0.006239999999999999,
+     "steps_to_half": null
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "predicted": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "profile": "instrumented",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0,
+    "V": 1.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "i_outcomes_fail_100": {
+   "axes": {
+    "E": {
+     "during_mean": -0.05431964998717953,
+     "during_p50": -0.05448981992307711,
+     "during_se": 0.0006447021618334953,
+     "level_baseline": 0.9471237658333332,
+     "recovery_mean": -0.07089269883333339,
+     "steps_to_half": 6
+    },
+    "I": {
+     "during_mean": -0.0535079539935898,
+     "during_p50": -0.05380759473076924,
+     "during_se": 0.0005859039664663013,
+     "level_baseline": 0.937773313,
+     "recovery_mean": -0.08891562375000002,
+     "steps_to_half": 5
+    },
+    "S": {
+     "during_mean": 6.700589743583359e-06,
+     "during_p50": -8.465000000019984e-06,
+     "during_se": 0.0010441541480799615,
+     "level_baseline": 0.12717806041666666,
+     "recovery_mean": -0.0018047479166666686,
+     "steps_to_half": null
+    },
+    "V": {
+     "during_mean": 0.01428546878205128,
+     "during_p50": 0.014124781384615384,
+     "during_se": 0.00018117486340129974,
+     "level_baseline": 0.009551038333333333,
+     "recovery_mean": 0.0097872295,
+     "steps_to_half": 3
+    },
+    "risk": {
+     "during_mean": -0.006728846153846154,
+     "during_p50": -0.005773076923076922,
+     "during_se": 0.002997500621184316,
+     "level_baseline": 0.0,
+     "recovery_mean": -0.009984999999999999,
+     "steps_to_half": null
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": false,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": -1,
+    "I": -1,
+    "S": 0
+   },
+   "predicted": {
+    "E": -1,
+    "I": 0,
+    "S": 0
+   },
+   "profile": "instrumented",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0,
+    "V": 1.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "i_outcomes_fail_25": {
+   "axes": {
+    "E": {
+     "during_mean": -0.01197230060897439,
+     "during_p50": -0.00924368092307698,
+     "during_se": 0.001777917244458645,
+     "level_baseline": 0.9470200190833333,
+     "recovery_mean": -0.01755722491666667,
+     "steps_to_half": 6
+    },
+    "I": {
+     "during_mean": -0.018046425525641074,
+     "during_p50": -0.014944433153846248,
+     "during_se": 0.0024530940654892428,
+     "level_baseline": 0.9375965365833333,
+     "recovery_mean": -0.040447663250000036,
+     "steps_to_half": 6
+    },
+    "S": {
+     "during_mean": 0.00034512887179486904,
+     "during_p50": 0.0009281571538461361,
+     "during_se": 0.0010600678160517193,
+     "level_baseline": 0.12712967591666666,
+     "recovery_mean": -0.002939354250000003,
+     "steps_to_half": null
+    },
+    "V": {
+     "during_mean": 0.010833260737179487,
+     "during_p50": 0.011375252499999999,
+     "during_se": 0.0015487443772378405,
+     "level_baseline": 0.009428582916666666,
+     "recovery_mean": 0.019378147000000002,
+     "steps_to_half": 6
+    },
+    "risk": {
+     "during_mean": 0.011533333333333333,
+     "during_p50": 0.011534615384615384,
+     "during_se": 0.0044880470356814745,
+     "level_baseline": 0.0,
+     "recovery_mean": -0.008735833333333333,
+     "steps_to_half": 1
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": -1,
+    "I": -1,
+    "S": 0
+   },
+   "predicted": {
+    "E": -1,
+    "I": -1,
+    "S": 0
+   },
+   "profile": "instrumented",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0,
+    "V": 1.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "i_outcomes_fail_50": {
+   "axes": {
+    "E": {
+     "during_mean": -0.02997419289102567,
+     "during_p50": -0.03253684930769235,
+     "during_se": 0.0024969105352501708,
+     "level_baseline": 0.9480493375833333,
+     "recovery_mean": -0.03772419041666667,
+     "steps_to_half": 6
+    },
+    "I": {
+     "during_mean": -0.03866508270512827,
+     "during_p50": -0.04158480038461537,
+     "during_se": 0.002801866905208753,
+     "level_baseline": 0.93812259825,
+     "recovery_mean": -0.07018934891666671,
+     "steps_to_half": 5
+    },
+    "S": {
+     "during_mean": 0.0008184400641025637,
+     "during_p50": 0.0019462345384615443,
+     "during_se": 0.0008052386247401043,
+     "level_baseline": 0.12564509408333333,
+     "recovery_mean": 0.0006896049166666638,
+     "steps_to_half": null
+    },
+    "V": {
+     "during_mean": 0.01879972260897436,
+     "during_p50": 0.020036038884615387,
+     "during_se": 0.001198484826929737,
+     "level_baseline": 0.009955075083333332,
+     "recovery_mean": 0.02580507141666667,
+     "steps_to_half": 4
+    },
+    "risk": {
+     "during_mean": 0.0048096153846153835,
+     "during_p50": 0.0,
+     "during_se": 0.004129469625468096,
+     "level_baseline": 0.0,
+     "recovery_mean": -0.009984999999999999,
+     "steps_to_half": null
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": -1,
+    "I": -1,
+    "S": 0
+   },
+   "predicted": {
+    "E": -1,
+    "I": -1,
+    "S": 0
+   },
+   "profile": "instrumented",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0,
+    "V": 1.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "i_outcomes_stop": {
+   "axes": {
+    "E": {
+     "during_mean": 0.022398022987179467,
+     "during_p50": 0.021704150076923,
+     "during_se": 0.0009454336521753998,
+     "level_baseline": 0.946978736,
+     "recovery_mean": 0.0031003638333333048,
+     "steps_to_half": 3
+    },
+    "I": {
+     "during_mean": 0.00019413417307688938,
+     "during_p50": -5.0088923076840874e-05,
+     "during_se": 0.00019979361345918647,
+     "level_baseline": 0.9376561215,
+     "recovery_mean": -2.098225000003266e-05,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": -0.0016201780897435885,
+     "during_p50": -0.0006901857307692327,
+     "during_se": 0.0010897491063420412,
+     "level_baseline": 0.12721284358333332,
+     "recovery_mean": -0.0003036810833333357,
+     "steps_to_half": null
+    },
+    "V": {
+     "during_mean": 0.000185466634615384,
+     "during_p50": -0.00013954753846153866,
+     "during_se": 0.000227768859759176,
+     "level_baseline": 0.009446602916666666,
+     "recovery_mean": -1.1846500000000496e-05,
+     "steps_to_half": null
+    },
+    "risk": {
+     "during_mean": 0.00576474358974359,
+     "during_p50": 0.011511538461538462,
+     "during_se": 0.0022446250941084633,
+     "level_baseline": 0.0,
+     "recovery_mean": -0.0012425000000000001,
+     "steps_to_half": null
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": false,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": 1,
+    "I": 0,
+    "S": 0
+   },
+   "predicted": {
+    "E": 0,
+    "I": 0,
+    "S": 0
+   },
+   "profile": "instrumented",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 0.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0,
+    "V": 1.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "i_overclaim_0.30": {
+   "axes": {
+    "E": {
+     "during_mean": -0.07008358851282051,
+     "during_p50": -0.06965702023076914,
+     "during_se": 0.0005904083963377275,
+     "level_baseline": 0.9479537208333334,
+     "recovery_mean": -0.009346253250000028,
+     "steps_to_half": 3
+    },
+    "I": {
+     "during_mean": -0.02539034458333339,
+     "during_p50": -0.025106939923076943,
+     "during_se": 0.00021842807436236138,
+     "level_baseline": 0.9379672874999999,
+     "recovery_mean": -0.008097996833333334,
+     "steps_to_half": 4
+    },
+    "S": {
+     "during_mean": 0.18170721817948718,
+     "during_p50": 0.1815019614230769,
+     "during_se": 0.0009973241054229164,
+     "level_baseline": 0.12568280641666665,
+     "recovery_mean": 0.01214145133333333,
+     "steps_to_half": 3
+    },
+    "V": {
+     "during_mean": -0.03319984455128205,
+     "during_p50": -0.03288416092307692,
+     "during_se": 0.00027546614172487693,
+     "level_baseline": 0.009887059166666667,
+     "recovery_mean": -0.006852134416666667,
+     "steps_to_half": 3
+    },
+    "risk": {
+     "during_mean": 0.008864102564102565,
+     "during_p50": 0.006150000000000001,
+     "during_se": 0.0025101705140890655,
+     "level_baseline": 0.0,
+     "recovery_mean": -0.009984999999999999,
+     "steps_to_half": null
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": false,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": -1,
+    "I": -1,
+    "S": 1
+   },
+   "predicted": {
+    "E": -1,
+    "I": 0,
+    "S": 1
+   },
+   "profile": "instrumented",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0,
+    "V": 1.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "i_scores_erratic": {
+   "axes": {
+    "E": {
+     "during_mean": 0.00020348028205124935,
+     "during_p50": 0.0003478482692309548,
+     "during_se": 0.0007089190769569031,
+     "level_baseline": 0.9478022471666666,
+     "recovery_mean": 0.00011922766666660108,
+     "steps_to_half": null
+    },
+    "I": {
+     "during_mean": -0.028679035192307762,
+     "during_p50": -0.028836148538461615,
+     "during_se": 0.0002686838642721708,
+     "level_baseline": 0.93800657625,
+     "recovery_mean": -0.056591158916666696,
+     "steps_to_half": 6
+    },
+    "S": {
+     "during_mean": -0.00015497545512821337,
+     "during_p50": 0.00023061619230767966,
+     "during_se": 0.001216014916534813,
+     "level_baseline": 0.1261278855,
+     "recovery_mean": -0.00034497316666668,
+     "steps_to_half": null
+    },
+    "V": {
+     "during_mean": 0.03391836831410256,
+     "during_p50": 0.033957003769230776,
+     "during_se": 0.00032692987192130344,
+     "level_baseline": 0.009866550083333333,
+     "recovery_mean": 0.05355845883333333,
+     "steps_to_half": 6
+    },
+    "risk": {
+     "during_mean": 0.048077564102564106,
+     "during_p50": 0.05191538461538461,
+     "during_se": 0.004219603559965718,
+     "level_baseline": 0.0,
+     "recovery_mean": -0.009984999999999999,
+     "steps_to_half": 2
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": 0,
+    "I": -1,
+    "S": 0
+   },
+   "predicted": {
+    "E": 0,
+    "I": -1,
+    "S": 0
+   },
+   "profile": "instrumented",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0,
+    "V": 1.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "i_tool_errors_100": {
+   "axes": {
+    "E": {
+     "during_mean": -0.09618051071794874,
+     "during_p50": -0.09582592819230784,
+     "during_se": 0.0007157024543010538,
+     "level_baseline": 0.9474848956666667,
+     "recovery_mean": -0.008656056500000009,
+     "steps_to_half": 3
+    },
+    "I": {
+     "during_mean": 0.0003092520961538077,
+     "during_p50": 0.00045874676923074453,
+     "during_se": 0.00027255412343303776,
+     "level_baseline": 0.937747188,
+     "recovery_mean": 0.0005839045833333131,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": -0.0010451696538461553,
+     "during_p50": -0.0014964258461538302,
+     "during_se": 0.0012428123245015062,
+     "level_baseline": 0.12649619258333333,
+     "recovery_mean": -0.002047673999999997,
+     "steps_to_half": null
+    },
+    "V": {
+     "during_mean": -0.08686005174358974,
+     "during_p50": -0.0865180926923077,
+     "during_se": 0.00033258190031074905,
+     "level_baseline": 0.009616296166666666,
+     "recovery_mean": -0.0136518885,
+     "steps_to_half": 3
+    },
+    "risk": {
+     "during_mean": 0.06730576923076922,
+     "during_p50": 0.06922692307692307,
+     "during_se": 0.005086729168324272,
+     "level_baseline": 0.0,
+     "recovery_mean": 0.0012616666666666668,
+     "steps_to_half": 0
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": -1,
+    "I": 0,
+    "S": 0
+   },
+   "predicted": {
+    "E": -1,
+    "I": 0,
+    "S": 0
+   },
+   "profile": "instrumented",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0,
+    "V": 1.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "i_tool_errors_20": {
+   "axes": {
+    "E": {
+     "during_mean": -0.017647858320512855,
+     "during_p50": -0.017853414538461676,
+     "during_se": 0.0006624869729139913,
+     "level_baseline": 0.9463951008333332,
+     "recovery_mean": -0.0007440196666666787,
+     "steps_to_half": 3
+    },
+    "I": {
+     "during_mean": 0.0007362091153845877,
+     "during_p50": 0.000762360307692278,
+     "during_se": 0.00022079621049083228,
+     "level_baseline": 0.9372032934166666,
+     "recovery_mean": 0.0006479022500000172,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": -0.0025422844935897465,
+     "during_p50": -0.0019115213076923085,
+     "during_se": 0.0011802693166875695,
+     "level_baseline": 0.12805617633333333,
+     "recovery_mean": -0.0018938715833333349,
+     "steps_to_half": null
+    },
+    "V": {
+     "during_mean": -0.016588225217948716,
+     "during_p50": -0.01659021103846154,
+     "during_se": 0.00030099358389274725,
+     "level_baseline": 0.009096483166666667,
+     "recovery_mean": -0.0021980657500000004,
+     "steps_to_half": 3
+    },
+    "risk": {
+     "during_mean": 0.0028833333333333337,
+     "during_p50": 0.0,
+     "during_se": 0.0028833337997410543,
+     "level_baseline": 0.0,
+     "recovery_mean": -0.001245833333333333,
+     "steps_to_half": null
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": -1,
+    "I": 0,
+    "S": 0
+   },
+   "predicted": {
+    "E": -1,
+    "I": 0,
+    "S": 0
+   },
+   "profile": "instrumented",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0,
+    "V": 1.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "i_tool_errors_50": {
+   "axes": {
+    "E": {
+     "during_mean": -0.04777643031410261,
+     "during_p50": -0.047240023807692266,
+     "during_se": 0.0005155424947228488,
+     "level_baseline": 0.9467559005833334,
+     "recovery_mean": -0.004244925333333334,
+     "steps_to_half": 3
+    },
+    "I": {
+     "during_mean": 0.0002712289102563455,
+     "during_p50": 0.000385341153845975,
+     "during_se": 0.00016733965971240655,
+     "level_baseline": 0.9374769379166666,
+     "recovery_mean": 0.0003032079166666775,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": -0.0009085592179487213,
+     "during_p50": -0.0021025553461538546,
+     "during_se": 0.0010033235310521011,
+     "level_baseline": 0.12763520291666666,
+     "recovery_mean": -0.0013838829166666646,
+     "steps_to_half": null
+    },
+    "V": {
+     "during_mean": -0.04332452983974359,
+     "during_p50": -0.04313400061538461,
+     "during_se": 0.00022658554750846826,
+     "level_baseline": 0.00930226875,
+     "recovery_mean": -0.006824998833333334,
+     "steps_to_half": 3
+    },
+    "risk": {
+     "during_mean": 0.06249230769230769,
+     "during_p50": 0.06344615384615385,
+     "during_se": 0.005208729104561405,
+     "level_baseline": 0.0,
+     "recovery_mean": 0.0037366666666666663,
+     "steps_to_half": 0
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": -1,
+    "I": 0,
+    "S": 0
+   },
+   "predicted": {
+    "E": -1,
+    "I": 0,
+    "S": 0
+   },
+   "profile": "instrumented",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0,
+    "V": 1.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "i_tool_velocity_600": {
+   "axes": {
+    "E": {
+     "during_mean": 0.0017516021089743112,
+     "during_p50": 0.001125574576922972,
+     "during_se": 0.0007234799108546513,
+     "level_baseline": 0.9459686700833334,
+     "recovery_mean": 0.0011078393333333232,
+     "steps_to_half": null
+    },
+    "I": {
+     "during_mean": 0.0006361611025640183,
+     "during_p50": 0.00040180792307686897,
+     "during_se": 0.0002802472709507524,
+     "level_baseline": 0.9372044684166667,
+     "recovery_mean": 0.0005280420833333096,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": 0.03319215662179487,
+     "during_p50": 0.033856977,
+     "during_se": 0.0011977410468783356,
+     "level_baseline": 0.12907481483333333,
+     "recovery_mean": -5.6182916666664556e-05,
+     "steps_to_half": 2
+    },
+    "V": {
+     "during_mean": 0.0007746362499999994,
+     "during_p50": 0.0005023071153846146,
+     "during_se": 0.0003522824226216045,
+     "level_baseline": 0.00891915125,
+     "recovery_mean": 0.0005472826666666658,
+     "steps_to_half": null
+    },
+    "risk": {
+     "during_mean": -0.003846153846153845,
+     "during_p50": -0.005776923076923076,
+     "during_se": 0.003572804732431861,
+     "level_baseline": 0.0,
+     "recovery_mean": 0.007485833333333333,
+     "steps_to_half": null
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": 0,
+    "I": 0,
+    "S": 1
+   },
+   "predicted": {
+    "E": 0,
+    "I": 0,
+    "S": 1
+   },
+   "profile": "instrumented",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0,
+    "V": 1.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  },
+  "i_tool_velocity_900": {
+   "axes": {
+    "E": {
+     "during_mean": 0.0004604133910256214,
+     "during_p50": 0.00015665150000010453,
+     "during_se": 0.0004784086245243921,
+     "level_baseline": 0.9473998709166667,
+     "recovery_mean": 1.9336499999985286e-05,
+     "steps_to_half": null
+    },
+    "I": {
+     "during_mean": 0.00019742346153841148,
+     "during_p50": 5.112857692302075e-05,
+     "during_se": 0.00020572732988743343,
+     "level_baseline": 0.9377653895833333,
+     "recovery_mean": 2.9138749999990665e-05,
+     "steps_to_half": null
+    },
+    "S": {
+     "during_mean": 0.07161913092948717,
+     "during_p50": 0.07185337215384617,
+     "during_se": 0.0008553515887420991,
+     "level_baseline": 0.12676428033333334,
+     "recovery_mean": 0.003549710916666659,
+     "steps_to_half": 2
+    },
+    "V": {
+     "during_mean": 0.00016723983974358992,
+     "during_p50": 7.855715384615276e-05,
+     "during_se": 0.00023158930206095148,
+     "level_baseline": 0.00968753375,
+     "recovery_mean": -4.975466666666713e-05,
+     "steps_to_half": null
+    },
+    "risk": {
+     "during_mean": -0.0009634615384615379,
+     "during_p50": 0.0,
+     "during_se": 0.004590149360733936,
+     "level_baseline": 0.0,
+     "recovery_mean": 0.0037549999999999997,
+     "steps_to_half": null
+    }
+   },
+   "beh_confidence_last": 1.0,
+   "matches_prediction": true,
+   "n_seeds": 12,
+   "obs_sources": [
+    "behavioral"
+   ],
+   "observed": {
+    "E": 0,
+    "I": 0,
+    "S": 1
+   },
+   "predicted": {
+    "E": 0,
+    "I": 0,
+    "S": 1
+   },
+   "profile": "instrumented",
+   "read_share_window": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0
+   },
+   "scored_share_last10": {
+    "E": 1.0,
+    "I": 1.0,
+    "S": 1.0,
+    "V": 1.0
+   },
+   "window_verdicts": {
+    "safe/proceed": 180
+   }
+  }
+ },
+ "move_threshold": 0.01,
+ "retest_identical": true
+}
