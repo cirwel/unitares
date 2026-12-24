@@ -764,3 +764,15 @@ def test_keyed_lookup_selects_the_newest_row_that_carries_the_block():
     assert "s.state_json ? $3" in seen["sql"] and "ORDER BY s.recorded_at DESC" in seen["sql"]
     assert "s.synthetic = false" in seen["sql"]
     assert seen["args"][0] == 7 and seen["args"][2] == "stated_confidence"
+
+
+def test_observe_restores_the_history_before_reading_it():
+    """A read surface must not show an empty trace while a restore is owed."""
+    import inspect
+
+    from src.mcp_handlers.observability import handlers
+
+    source = inspect.getsource(handlers)
+    restore = source.index("await hydrate_stated_confidence_if_missing(monitor, agent_id)")
+    read = source.index("stated_confidence = trace_for_monitor(monitor)")
+    assert restore < read
