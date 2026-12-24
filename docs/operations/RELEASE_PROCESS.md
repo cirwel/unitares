@@ -72,8 +72,11 @@ holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
    - Add the `- vX.Y.Z` prose bullet to [`docs/COMPATIBILITY.md`](../COMPATIBILITY.md)
      (`tests/test_compat_component_rows.py` requires it).
    - If `release_series_drift.py` reports `skills/` changes, mirror them with
-     `scripts/dev/sync-plugin-skills.sh`, cut the plugin release, and record
-     `<!-- plugin-bundle-recut: vX.Y.Z -->` in `## [X.Y.Z]`.
+     `scripts/dev/sync-plugin-skills.sh`, tag the plugin release, and record
+     `<!-- plugin-bundle-recut: vX.Y.Z -->` in `## [X.Y.Z]`. The check reads that
+     tag's `skills/SKILLS_MANIFEST.sha256` and blocks unless it matches this
+     tree's bundle, so tag the plugin first, and re-check after any skills
+     change that merges before the release does.
 4. **[Releasing agent] Run validation and open the release PR.**
    Run `./scripts/dev/test-cache.sh` and `make validate`. If step 2 reported
    `NEEDS-QUICKSTART`, ensure the Docker quickstart runs on a Docker-capable host
@@ -175,8 +178,9 @@ holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
   ```
 - **Independent series drift (`release_series_drift.py` and `published_claims.py`):**
   `release_series_drift.py` blocks a server release when `agents/sdk/` or `skills/`
-  changed since its last tag without a forward version bump or
-  `<!-- plugin-bundle-recut: vX.Y.Z -->` declaration. `published_claims.py` runs
+  changed since its last tag without a forward version bump or a
+  `<!-- plugin-bundle-recut: vX.Y.Z -->` declaration whose plugin tag ships this
+  tree's skills fingerprint. `published_claims.py` runs
   on every PR to verify that any SDK version advertised on a public surface has
   a matching `sdk-v*` tag.
 - **Scheduled sync monitors:** Mondays at 09:07 UTC (`sdk-release-sync.yml`) and
