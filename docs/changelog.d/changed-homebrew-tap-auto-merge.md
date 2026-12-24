@@ -1,0 +1,1 @@
+- **Homebrew release sync:** the tap now merges a release PR by itself once the installed package passes its test, so `brew` gets a release without anyone acting. It first rebuilds the change with the tap's reviewed renderer, requires an exact match, and checks the formula's Python lock against the release's requirements; a refusal is commented on the tap PR.

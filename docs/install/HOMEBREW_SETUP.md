@@ -189,8 +189,9 @@ been validated, then use Homebrew's own cleanup procedure when appropriate.
 
 Maintainers hand stable releases to the tap through the deterministic
 [Homebrew release sync](../operations/homebrew-release-sync.md). It opens a
-draft tap PR and cannot merge it; bottle construction and publication remain
-separate operator-gated actions.
+draft tap PR, which the tap merges by itself once the installed package passes
+its test. Bottle construction and publication remain separate operator-gated
+actions.
 
 The release sync signs the deterministic source archive with a GitHub artifact
 attestation and verifies its repository, workflow, tag and exact commit before

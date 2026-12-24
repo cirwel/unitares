@@ -81,9 +81,12 @@ the backport floor. The workflow resolves that PR's actual squash-merge commit,
 requires it to be an ancestor of the release commit, and refuses an open or
 unmerged PR. File presence alone therefore cannot retire the temporary patch.
 
-The automation never marks the tap PR ready, applies a merge label, merges it,
-or publishes bottles. The draft remains blocked on review and the tap's exact
-installed acceptance run.
+These two workflows never merge the tap PR or publish bottles. The tap's own
+`release-merge.yml` merges it once the exact commit passes the tap's installed
+acceptance run, with no reviewer: it rebuilds the change with the renderer on
+the tap's `main`, requires the PR to be identical, and requires the formula's
+Python lock to meet the release's declared requirements. If it refuses, it
+comments on the tap PR, and an agent fixes the cause and gets that fix reviewed.
 
 ## Recovery and reruns
 
