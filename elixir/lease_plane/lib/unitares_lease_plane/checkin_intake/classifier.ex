@@ -137,7 +137,12 @@ defmodule UnitaresLeasePlane.CheckinIntake.Classifier do
   # completed. A replay says "not_repeated" whatever became of the
   # original.
   defp assessment(%{"checkpoint" => checkpoint} = result) do
-    status = get_in(checkpoint, ["assessment", "status"])
+    status =
+      case Map.get(checkpoint, "assessment") do
+        %{"status" => status} -> status
+        _missing_or_malformed -> nil
+      end
+
     replay? = Map.get(checkpoint, "idempotent_replay") == true
     failed? = Map.has_key?(result, "error_code") or Map.get(result, "success") == false
 

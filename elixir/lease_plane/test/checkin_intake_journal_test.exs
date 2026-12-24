@@ -777,6 +777,108 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     refute log =~ "do-not-print-me"
   end
 
+  test "a parked item keeps its payload through restart and compaction until it is resolved",
+       %{dir: dir} do
+    j = start(dir)
+    for n <- 1..4, do: {:ok, _} = Journal.append(j, item(n))
+    :ok = Journal.settle(j, "id-1", {:delivered, "c"})
+    :ok = Journal.settle(j, "id-2", {:parked, "retries_exhausted:TIMEOUT"})
+    :ok = Journal.settle(j, "id-3", {:parked, "AGENT_PAUSED"})
+    assert {:error, :already_parked} = Journal.settle(j, "id-2", {:parked, "again"})
+
+    check = fn j ->
+      assert Enum.map(Journal.pending(j), & &1.id) == ["id-4"]
+
+      assert [
+               %{item: %{id: "id-2", payload: p2}, reason: "retries_exhausted:TIMEOUT"},
+               %{item: %{id: "id-3"}, reason: "AGENT_PAUSED", parked_at: %DateTime{}}
+             ] = Journal.parked(j)
+
+      assert p2 == item(2).payload
+      assert %{pending: 1, parked: 2} = Journal.stats(j)
+    end
+
+    check.(j)
+    :ok = Journal.compact(j)
+    check.(j)
+    stop(j)
+
+    j = start(dir)
+    check.(j)
+
+    # A parked id is still known: the same item is a duplicate, not new.
+    assert {:ok, :duplicate, 2} = Journal.append(j, item(2))
+
+    # Resolving one with a final outcome lets its payload go.
+    :ok = Journal.settle(j, "id-2", {:delivered, "found-later"})
+    assert {:error, :already_settled} = Journal.settle(j, "id-2", {:refused, "X"})
+    assert Enum.map(Journal.parked(j), & &1.item.id) == ["id-3"]
+    :ok = Journal.compact(j)
+    stop(j)
+
+    j = start(dir)
+    assert Enum.map(Journal.parked(j), & &1.item.id) == ["id-3"]
+    assert Journal.stats(j).integrity == :ok
+    stop(j)
+  end
+
+  test "releasing a parked item makes it pending again and announces it", %{dir: dir} do
+    j = start(dir)
+    {:ok, 1} = Journal.append(j, item(1))
+    {:ok, 2} = Journal.append(j, item(2))
+    :ok = Journal.settle(j, "id-1", {:parked, "x"})
+    assert Journal.subscribe(j, self()) |> Enum.map(& &1.id) == ["id-2"]
+
+    assert {:error, :not_parked} = Journal.release(j, "id-2")
+    assert {:error, :unknown_id} = Journal.release(j, "nope")
+    assert :ok = Journal.release(j, "id-1")
+    assert_receive {:checkin_intake_accepted, %{id: "id-1", ordinal: 1}}, 5_000
+    assert Enum.map(Journal.pending(j), & &1.id) == ["id-1", "id-2"]
+    assert Journal.parked(j) == []
+    stop(j)
+
+    j = start(dir)
+    assert Enum.map(Journal.pending(j), & &1.id) == ["id-1", "id-2"]
+    assert Journal.parked(j) == []
+    stop(j)
+  end
+
+  @tag capture_log: true
+  test "a failed sync while parking leaves the item pending, not parked", %{dir: dir} do
+    j = start(dir)
+    {:ok, 1} = Journal.append(j, item(1))
+
+    :sys.replace_state(j, fn state ->
+      :ok = :file.close(state.mark_io)
+      state
+    end)
+
+    assert {:error, {:sync_failed, _}} = Journal.settle(j, "id-1", {:parked, "x"})
+    assert Enum.map(Journal.pending(j), & &1.id) == ["id-1"]
+    assert Journal.parked(j) == []
+    Process.exit(j, :kill)
+  end
+
+  test "parked items count toward the bound and can still be resolved inside it", %{dir: dir} do
+    j = start(dir, max_bytes: 20_000, reserve_bytes: 0)
+
+    accepted =
+      for n <- 1..200, match?({:ok, _}, Journal.append(j, item(n))), do: "id-#{n}"
+
+    for id <- accepted,
+        do: assert(:ok = Journal.settle(j, id, {:parked, String.duplicate("r", 256)}))
+
+    assert {:error, :full} = Journal.append(j, item(999))
+
+    for id <- accepted,
+        do:
+          assert(:ok = Journal.settle(j, id, {:accepted_unassessed, String.duplicate("c", 256)}))
+
+    assert Journal.stats(j).bytes <= 20_000
+    assert File.stat!(path(dir)).size <= 20_000
+    stop(j)
+  end
+
   test "the directory is 0700 and the journal 0600, also after compaction", %{dir: dir} do
     j = start(dir)
     {:ok, _} = Journal.append(j, item(1))

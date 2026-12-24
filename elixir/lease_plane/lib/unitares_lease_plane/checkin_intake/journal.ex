@@ -115,7 +115,9 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   Records the final outcome of an item and returns after it is synced.
 
   Settling an unknown id is `{:error, :unknown_id}`; settling twice is
-  `{:error, :already_settled}`. The outcome's detail is at most
+  `{:error, :already_settled}`. `{:parked, reason}` is not a final
+  outcome: the item's payload is kept (see `parked/1`), and it can be
+  settled again with any other outcome. The outcome's detail is at most
   #{256} bytes.
   """
   @spec settle(GenServer.server(), String.t(), outcome(), timeout()) :: :ok | {:error, term()}
@@ -136,12 +138,32 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   @spec subscribe(GenServer.server(), pid()) :: [item()]
   def subscribe(journal, pid) when is_pid(pid), do: GenServer.call(journal, {:subscribe, pid})
 
+  @doc """
+  Parked items, oldest arrival first, each as
+  `%{item: item, reason: reason, parked_at: time}`.
+
+  A parked item was not delivered and is not known to be refused. The
+  journal keeps its payload, through compaction too, until it is settled
+  with another outcome or released.
+  """
+  @spec parked(GenServer.server()) :: [map()]
+  def parked(journal), do: GenServer.call(journal, :parked)
+
+  @doc """
+  Makes a parked item pending again, and announces it to the subscriber
+  as a newly stored item, so that it is delivered again in its key's
+  queue.
+  """
+  @spec release(GenServer.server(), String.t(), timeout()) :: :ok | {:error, term()}
+  def release(journal, id, timeout \\ 15_000),
+    do: GenServer.call(journal, {:release, id}, timeout)
+
   @doc "Items with no settlement, oldest arrival first."
   @spec pending(GenServer.server()) :: [item()]
   def pending(journal), do: GenServer.call(journal, :pending)
 
   @doc """
-  Counts and state for a health report: `:pending`, `:settled_held`,
+  Counts and state for a health report: `:pending`, `:parked`, `:settled_held`,
   `:bytes`, `:max_bytes`, `:oldest_pending_at`, `:integrity`
   (`:ok | :gap`), `:repaired` (whether the last open repaired the file) and
   `:damaged_copy` (path of the retained damaged file, or nil).
@@ -174,6 +196,10 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
       index: %{},
       # ordinal => item, unsettled only
       pending: %{},
+      # ordinal => %{item:, reason:, at:}. A parked item was not delivered
+      # and is not known to be refused; its payload is kept until someone
+      # settles it with another outcome or releases it.
+      parked: %{},
       integrity: :ok,
       # False only when a gap was seen and could not be written down.
       fence_recorded: true,
@@ -242,7 +268,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
               pending: Map.put(state.pending, item.ordinal, item)
           }
 
-          {:noreply, await_flush(state, from, {:ok, item.ordinal}, {:append, item})}
+          {:noreply, await_flush(state, from, {:ok, item.ordinal}, {:append, item}, item)}
 
         {:error, reason} ->
           {:reply, {:error, {:write_failed, reason}}, state}
@@ -281,26 +307,76 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
         # that nothing on disk records. Hold everything as it is.
         {:reply, {:error, :fence_not_recorded}, state}
 
+      {:ok, %{settled?: :parked}} when elem(outcome, 0) == :parked ->
+        {:reply, {:error, :already_parked}, state}
+
       {:ok, %{ordinal: ordinal} = entry} ->
-        record = {:v1, :settle, state.next_n, id, outcome, DateTime.utc_now()}
-        item = Map.get(state.pending, ordinal)
+        at = DateTime.utc_now()
+        record = {:v1, :settle, state.next_n, id, outcome, at}
+        before = {id, entry, Map.get(state.pending, ordinal), Map.get(state.parked, ordinal)}
 
         with :ok <- validate_outcome(outcome),
              :ok <- check_settlement_room(state, record),
+             :ok <- :disk_log.log(state.log, record) do
+          state =
+            apply_outcome(
+              %{state | bytes: state.bytes + record_bytes(record), next_n: state.next_n + 1},
+              id,
+              entry,
+              outcome,
+              at
+            )
+
+          {:noreply, await_flush(state, from, :ok, {:restore, before})}
+        else
+          {:error, reason} -> {:reply, {:error, reason}, state}
+        end
+    end
+  end
+
+  def handle_call({:release, id}, from, state) do
+    case Map.fetch(state.index, id) do
+      {:ok, %{settled?: :parked, ordinal: ordinal} = entry} when state.fence_recorded ->
+        record = {:v1, :release, state.next_n, id, DateTime.utc_now()}
+        %{item: item} = parked = Map.fetch!(state.parked, ordinal)
+
+        with :ok <- check_settlement_room(state, record),
              :ok <- :disk_log.log(state.log, record) do
           state = %{
             state
             | bytes: state.bytes + record_bytes(record),
               next_n: state.next_n + 1,
-              index: Map.put(state.index, id, %{entry | settled?: true}),
-              pending: Map.delete(state.pending, ordinal)
+              index: Map.put(state.index, id, %{entry | settled?: false}),
+              parked: Map.delete(state.parked, ordinal),
+              pending: Map.put(state.pending, ordinal, item)
           }
 
-          {:noreply, await_flush(state, from, :ok, {:settle, id, entry, item})}
+          undo = {:restore, {id, entry, nil, parked}}
+          {:noreply, await_flush(state, from, :ok, undo, item)}
         else
           {:error, reason} -> {:reply, {:error, reason}, state}
         end
+
+      {:ok, %{settled?: :parked}} ->
+        {:reply, {:error, :fence_not_recorded}, state}
+
+      {:ok, _} ->
+        {:reply, {:error, :not_parked}, state}
+
+      :error ->
+        {:reply, {:error, :unknown_id}, state}
     end
+  end
+
+  def handle_call(:parked, _from, state) do
+    items =
+      state.parked
+      |> Enum.sort_by(&elem(&1, 0))
+      |> Enum.map(fn {_, %{item: item, reason: reason, at: at}} ->
+        %{item: item, reason: reason, parked_at: at}
+      end)
+
+    {:reply, items, state}
   end
 
   def handle_call({:subscribe, pid}, _from, state) do
@@ -324,7 +400,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
 
     reply = %{
       pending: map_size(state.pending),
-      settled_held: Enum.count(state.index, fn {_, e} -> e.settled? end),
+      settled_held: Enum.count(state.index, fn {_, e} -> e.settled? == true end),
+      parked: map_size(state.parked),
       bytes: state.bytes,
       max_bytes: state.max_bytes,
       oldest_pending_at: oldest,
@@ -413,9 +490,14 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   # Callers are answered only after the sync. Requests that arrive while
   # one is pending share the next sync. `undo` says how to take the record
   # back out of memory if that sync fails.
-  defp await_flush(state, from, reply, undo) do
+  defp await_flush(state, from, reply, undo, announce \\ nil) do
     unless state.flush_scheduled, do: send(self(), :flush)
-    %{state | waiting: [{from, reply, undo} | state.waiting], flush_scheduled: true}
+
+    %{
+      state
+      | waiting: [{from, reply, undo, announce} | state.waiting],
+        flush_scheduled: true
+    }
   end
 
   defp flush(%{waiting: []} = state), do: %{state | flush_scheduled: false}
@@ -431,8 +513,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
 
     case result do
       {:ok, state} ->
-        for {from, reply, undo} <- Enum.reverse(waiting) do
-          announce(state, undo)
+        for {from, reply, _undo, announce} <- Enum.reverse(waiting) do
+          announce(state, announce)
           GenServer.reply(from, reply)
         end
 
@@ -445,19 +527,21 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
         # an operator has looked.
         Logger.error("checkin intake journal: sync failed: #{inspect(reason)}")
 
-        for {from, _reply, _undo} <- Enum.reverse(waiting),
+        for {from, _reply, _undo, _announce} <- Enum.reverse(waiting),
             do: GenServer.reply(from, {:error, {:sync_failed, reason}})
 
-        state = Enum.reduce(waiting, state, fn {_, _, undo}, st -> undo(st, undo) end)
+        # Newest first, so that each record is taken back out on top of
+        # the state it was written onto.
+        state = Enum.reduce(waiting, state, fn {_, _, undo, _}, st -> undo(st, undo) end)
         fence(state, {:sync_failed, reason})
     end
   end
 
   # Tells the subscriber about a newly stored item, once it is synced.
-  defp announce(%{subscriber: {pid, _ref}}, {:append, item}),
+  defp announce(%{subscriber: {pid, _ref}}, %{id: _} = item),
     do: send(pid, {:checkin_intake_accepted, item})
 
-  defp announce(_state, _undo), do: :ok
+  defp announce(_state, _nothing), do: :ok
 
   defp undo(state, nil), do: state
 
@@ -469,9 +553,40 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     }
   end
 
-  defp undo(state, {:settle, id, entry, item}) do
-    state = %{state | index: Map.put(state.index, id, entry)}
-    if item, do: %{state | pending: Map.put(state.pending, entry.ordinal, item)}, else: state
+  # Puts an item back exactly as it was before a settlement or release.
+  defp undo(state, {:restore, {id, entry, pending_item, parked_entry}}) do
+    put_or_delete = fn map, value ->
+      if value, do: Map.put(map, entry.ordinal, value), else: Map.delete(map, entry.ordinal)
+    end
+
+    %{
+      state
+      | index: Map.put(state.index, id, entry),
+        pending: put_or_delete.(state.pending, pending_item),
+        parked: put_or_delete.(state.parked, parked_entry)
+    }
+  end
+
+  # What a settlement does to memory, for a new record and for replay
+  # alike. Parking keeps the payload; any other outcome lets it go.
+  defp apply_outcome(state, id, entry, {:parked, reason}, at) do
+    item = Map.get(state.pending, entry.ordinal) || get_in(state.parked, [entry.ordinal, :item])
+
+    %{
+      state
+      | index: Map.put(state.index, id, %{entry | settled?: :parked}),
+        pending: Map.delete(state.pending, entry.ordinal),
+        parked: Map.put(state.parked, entry.ordinal, %{item: item, reason: reason, at: at})
+    }
+  end
+
+  defp apply_outcome(state, id, entry, _outcome, _at) do
+    %{
+      state
+      | index: Map.put(state.index, id, %{entry | settled?: true}),
+        pending: Map.delete(state.pending, entry.ordinal),
+        parked: Map.delete(state.parked, entry.ordinal)
+    }
   end
 
   # ── The fence ────────────────────────────────────────────────────────
@@ -623,7 +738,13 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     # Room for this item, and for the settlement of it and of everything
     # already held, so that a full journal can always be drained.
     needed = :erlang.external_size(attrs) + 256
-    settlements = (map_size(state.pending) + 1) * @settlement_bytes
+    # Each held item may yet be parked and then given a final outcome:
+    # two settlement records. A parked item has one of those behind it,
+    # but reserving two for it as well keeps the sum simple and safe.
+    # Releasing and parking the same item over and over is not reserved
+    # for; it runs into the bound, and compaction folds that history away.
+    held = map_size(state.pending) + map_size(state.parked)
+    settlements = (held + 1) * 2 * @settlement_bytes
 
     if state.bytes + needed + settlements > state.max_bytes - state.reserve_bytes do
       {:error, :full}
@@ -909,7 +1030,11 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   defp known_record?({:v1, :accept, n, %{id: _, ordinal: _, digest: _}}) when is_integer(n),
     do: true
 
-  defp known_record?({:v1, :settle, n, _, _, _}) when is_integer(n), do: true
+  defp known_record?({:v1, :settle, n, _, {tag, detail}, _})
+       when is_integer(n) and is_atom(tag) and is_binary(detail),
+       do: true
+
+  defp known_record?({:v1, :release, n, _, _}) when is_integer(n), do: true
   defp known_record?(_), do: false
 
   defp base?({:v1, :base, _, _}), do: true
@@ -918,6 +1043,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   defp record_number({:v1, :base, n, _}), do: n
   defp record_number({:v1, :accept, n, _}), do: n
   defp record_number({:v1, :settle, n, _, _, _}), do: n
+  defp record_number({:v1, :release, n, _, _}), do: n
 
   defp apply_record(state, {:v1, :base, _n, next_ordinal}) do
     %{state | next_ordinal: max(state.next_ordinal, next_ordinal)}
@@ -937,18 +1063,28 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     }
   end
 
-  defp apply_record(state, {:v1, :settle, _n, id, _outcome, _at}) do
+  defp apply_record(state, {:v1, :settle, _n, id, outcome, at}) do
     case Map.fetch(state.index, id) do
       {:ok, entry} ->
-        %{
-          state
-          | index: Map.put(state.index, id, %{entry | settled?: true}),
-            pending: Map.delete(state.pending, entry.ordinal)
-        }
+        apply_outcome(state, id, entry, outcome, at)
 
       :error ->
         # A settlement whose item was compacted away or lost. Nothing to do.
         state
+    end
+  end
+
+  defp apply_record(state, {:v1, :release, _n, id, _at}) do
+    with {:ok, %{settled?: :parked} = entry} <- Map.fetch(state.index, id),
+         {:ok, %{item: item}} <- Map.fetch(state.parked, entry.ordinal) do
+      %{
+        state
+        | index: Map.put(state.index, id, %{entry | settled?: false}),
+          parked: Map.delete(state.parked, entry.ordinal),
+          pending: Map.put(state.pending, entry.ordinal, item)
+      }
+    else
+      _ -> state
     end
   end
 
@@ -962,17 +1098,31 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   defp do_compact(state) do
     tmp = state.path <> ".compact"
     _ = File.rm(tmp)
-    items = state.pending |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1))
+    # Pending items are kept, and so are parked ones, each followed by the
+    # record that parked it. Only items with a final outcome are dropped.
+    kept =
+      Enum.map(state.pending, fn {ordinal, item} -> {ordinal, item, nil} end) ++
+        Enum.map(state.parked, fn {ordinal, parked} -> {ordinal, parked.item, parked} end)
+
+    kept = Enum.sort_by(kept, &elem(&1, 0))
 
     # Record numbers carry on from the old file. Whichever file is in
     # place after a stop, its last record number is at least the mark.
     base_n = state.next_n
 
-    records =
-      [{:v1, :base, base_n, state.next_ordinal}] ++
-        (items
-         |> Enum.with_index(base_n + 1)
-         |> Enum.map(fn {item, n} -> {:v1, :accept, n, item} end))
+    {body, _next} =
+      Enum.flat_map_reduce(kept, base_n + 1, fn
+        {_ordinal, item, nil}, n ->
+          {[{:v1, :accept, n, item}], n + 1}
+
+        {_ordinal, item, parked}, n ->
+          {[
+             {:v1, :accept, n, item},
+             {:v1, :settle, n + 1, item.id, {:parked, parked.reason}, parked.at}
+           ], n + 2}
+      end)
+
+    records = [{:v1, :base, base_n, state.next_ordinal} | body]
 
     with {:ok, tmp_log} <- open_log(tmp, :read_write, false),
          :ok <- File.chmod(tmp, 0o600),
@@ -984,8 +1134,13 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
          :ok <- sync_dir(state.dir),
          {:ok, log} <- open_log(state.path, :read_write, false) do
       index =
-        Map.new(items, fn item ->
-          {item.id, %{ordinal: item.ordinal, digest: item.digest, settled?: false}}
+        Map.new(kept, fn {_ordinal, item, parked} ->
+          {item.id,
+           %{
+             ordinal: item.ordinal,
+             digest: item.digest,
+             settled?: if(parked, do: :parked, else: false)
+           }}
         end)
 
       state = %{

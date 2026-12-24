@@ -282,7 +282,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
   # ── Results ───────────────────────────────────────────────────────────
 
   defp handle_result(state, %{phase: :deliver, key: key}, result) do
-    case Classifier.classify(result) do
+    case classify(result) do
       {:delivered, checkpoint_id, assessment} ->
         settle(state, key, delivered_outcome(checkpoint_id, assessment))
 
@@ -312,6 +312,17 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
         # delivery again later; do not record a refusal on a guess.
         retry(state, key, "lookup_unavailable:" <> inspect(other))
     end
+  end
+
+  # The classifier has a clause for every shape it knows of and a default
+  # for the rest. Should it still raise on a reply, that one item is
+  # parked; the schedule for every other key is not lost with it.
+  defp classify(result) do
+    Classifier.classify(result)
+  rescue
+    error ->
+      Logger.error("checkin intake forwarder: classifier raised #{inspect(error.__struct__)}")
+      {:park, "classifier_error"}
   end
 
   defp delivered_outcome(checkpoint_id, :completed), do: {:delivered, checkpoint_id}
@@ -356,7 +367,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
     outcome = {tag, bound(detail)}
 
     case Journal.settle(state.journal, item.id, outcome) do
-      result when result in [:ok, {:error, :already_settled}] ->
+      result when result in [:ok, {:error, :already_settled}, {:error, :already_parked}] ->
         if state.observer, do: send(state.observer, {:checkin_intake_settled, item.id, outcome})
         {_, queue} = :queue.out(Map.fetch!(state.queues, key))
 

@@ -129,6 +129,16 @@ defmodule UnitaresLeasePlane.CheckinIntake.ClassifierTest do
       assert Classifier.classify(ok(body)) == {:delivered, @checkpoint_id, :unknown}
     end
 
+    test "a receipt whose assessment is missing or malformed is accepted, assessment unknown" do
+      for bad <- [nil, "unexpected", 7, [], %{"state" => "completed"}] do
+        body = %{"success" => true, "checkpoint" => receipt(%{"assessment" => bad})}
+        assert Classifier.classify(ok(body)) == {:delivered, @checkpoint_id, :unknown}
+      end
+
+      body = %{"success" => true, "checkpoint" => Map.delete(receipt(), "assessment")}
+      assert Classifier.classify(ok(body)) == {:delivered, @checkpoint_id, :unknown}
+    end
+
     test "a receipt without a usable id is not a delivery" do
       for bad <- [nil, "", 7] do
         body = %{"success" => true, "checkpoint" => receipt(%{"checkpoint_id" => bad})}

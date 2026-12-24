@@ -264,6 +264,30 @@ defmodule UnitaresLeasePlane.CheckinIntake.ForwarderTest do
     assert settled("id-2") == {:delivered, "cp-id-2"}
   end
 
+  test "a parked item keeps its payload and is delivered again when released", %{journal: j} do
+    {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+    deliver = fn item ->
+      n = Agent.get_and_update(calls, &{&1, &1 + 1})
+      if n == 0, do: coded("AGENT_PAUSED"), else: accepted(item.id)
+    end
+
+    start_forwarder(j, {deliver, fn _ -> :not_found end})
+    {:ok, _} = Journal.append(j, item(1))
+    assert settled("id-1") == {:parked, "AGENT_PAUSED"}
+
+    assert [%{item: %{id: "id-1", payload: %{"n" => 1}}, reason: "AGENT_PAUSED"}] =
+             Journal.parked(j)
+
+    :ok = Journal.compact(j)
+    assert [%{item: %{id: "id-1", payload: %{"n" => 1}}}] = Journal.parked(j)
+
+    :ok = Journal.release(j, "id-1")
+    assert settled("id-1") == {:delivered, "cp-id-1"}
+    assert Journal.parked(j) == []
+    assert Journal.pending(j) == []
+  end
+
   test "when the lookup cannot be made the item is retried, not refused", %{journal: j} do
     {:ok, calls} = Agent.start_link(fn -> 0 end)
     test = self()
