@@ -9,9 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-- **eisv:** the main surfaces that show E/I/S/V now say where each number comes from. `axis_readings` carries the source of the vector (`shown_from`) and a per-axis status: `read`, `held`, `stale` or `never_read` for behavioral numbers, `prior` on every axis while the legacy estimator is shown (with the behavioral status beside it), `computed` for a state with no per-axis record. It rides on filtered check-in responses, the `compact` envelope, `get_governance_metrics`, `observe`, the dashboard tool and the resident and telemetry feeds, and unlike `held_axes` it is present under the ODE fallback. A check-in whose source differs from the agent's previous one adds `axis_readings.source_changed`, and mirror mode says so in one sentence. `get_metrics()` now names `primary_eisv_source`; `observe` compare and the agent list label their raw estimator numbers `eisv_source: "ode_state"`. No measurement, threshold, verdict, existing field or stored value changes.
-
 ---
 
 ## [5.2.0] - 2026-12-23
