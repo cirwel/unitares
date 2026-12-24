@@ -914,6 +914,9 @@ def record_reviewed(rec: Record, body: str) -> bool:
     if (rec.verdict not in {"CLEAN", "FINDINGS"} or rec.disposed
             or (rec.verdict == "FINDINGS" and rec.scope == "full-required")):
         return True
+    # GitHub returns CRLF for a comment written in the web UI; the header and
+    # footer patterns, like the line splits below them, read it as LF.
+    body = body.replace("\r\n", "\n").replace("\r", "\n")
     rest = RECORD_RE.sub("", body.lstrip(), count=1)
     header = _RECORD_HEADER_RE.match(rest)
     if rec.reviewer == "codex-native" and rec.verdict == "CLEAN":
@@ -3988,7 +3991,7 @@ def render_body(rec: Record, heading: str, text: str) -> str:
         text = public
     if len(text) > COMMENT_LIMIT:
         # The verdict is the last line (parse_verdict); keep it after the cut.
-        last = text.rstrip().rpartition("\n")[2]
+        last = (text.rstrip().splitlines() or [""])[-1]
         text = text[:COMMENT_LIMIT] + "\n\n… (truncated; full text in the local .review-cache)"
         if VERDICT_RE.fullmatch(last):
             text += "\n\n" + last
