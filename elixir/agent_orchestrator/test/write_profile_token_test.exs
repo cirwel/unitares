@@ -84,7 +84,17 @@ defmodule AgentOrchestrator.WriteProfileTokenTest do
         # Named so that nothing in a name says which profile is write-capable.
         "alpha" => profile(%{"write_capable" => true}),
         "beta" => profile(%{}),
-        "gamma" => profile(%{"write_capable" => false})
+        "gamma" => profile(%{"write_capable" => false}),
+        # Prints the names (never the values) of PATH and of either bearer in
+        # its environment, and asks to inherit both bearers.
+        "delta" =>
+          profile(%{
+            "args" => [
+              "-c",
+              "env | grep -E '^(PATH|AGENT_ORCHESTRATOR_(WRITE_)?BEARER_TOKEN)=' | cut -d= -f1"
+            ],
+            "env" => %{"inherit" => ["PATH", "AGENT_ORCHESTRATOR_BEARER_TOKEN", @variable]}
+          })
       })
     )
 
@@ -420,6 +430,56 @@ defmodule AgentOrchestrator.WriteProfileTokenTest do
 
       assert {200, %{"execution_id" => ^id, "idempotent" => true}} =
                post(@write, "beta", "key-kept")
+    end
+  end
+
+  describe "the tokens stay with the orchestrator" do
+    setup do
+      saved =
+        for name <- ["AGENT_ORCHESTRATOR_BEARER_TOKEN", @variable],
+            do: {name, System.get_env(name)}
+
+      on_exit(fn ->
+        Enum.each(saved, fn
+          {name, nil} -> System.delete_env(name)
+          {name, value} -> System.put_env(name, value)
+        end)
+      end)
+
+      System.put_env("AGENT_ORCHESTRATOR_BEARER_TOKEN", @shared)
+      System.put_env(@variable, @write)
+      set_write_token()
+      :ok
+    end
+
+    test "a profile-launched child gets neither bearer, even from a profile that inherits them" do
+      assert {201, %{"execution_id" => id}} = post(@shared, "delta")
+      assert {:ok, %{exit_status: 0, output: names}} = AgentOrchestrator.await(id, 5_000)
+      assert names == ["PATH"]
+    end
+
+    test "health, a refusal and the log name the variable and never its value" do
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          for token <- [@shared, @write] do
+            conn =
+              conn(:get, "/v1/health")
+              |> put_req_header("authorization", "Bearer " <> token)
+              |> HTTPRouter.call(HTTPRouter.init([]))
+
+            assert conn.status == 200
+            refute conn.resp_body =~ @write
+            refute conn.resp_body =~ @shared
+          end
+
+          assert {403, body} = post(@shared, "alpha")
+          refute Jason.encode!(body) =~ @write
+          assert {201, %{"execution_id" => id}} = post(@write, "alpha")
+          stop(id)
+        end)
+
+      refute log =~ @write
+      refute log =~ @shared
     end
   end
 

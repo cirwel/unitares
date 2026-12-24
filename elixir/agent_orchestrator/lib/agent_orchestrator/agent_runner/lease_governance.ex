@@ -52,7 +52,8 @@ defmodule AgentOrchestrator.AgentRunner.LeaseGovernance do
     "UNITARES_LEASE_PLANE_BEARER_TOKEN",
     "UNITARES_HTTP_API_TOKEN",
     "UNITARES_MCP_BEARER_TOKEN",
-    "AGENT_ORCHESTRATOR_BEARER_TOKEN"
+    "AGENT_ORCHESTRATOR_BEARER_TOKEN",
+    "AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN"
   ]
 
   # Shape check only (8-4-4-4-12 hex) — ancestry truth is the server's call.
