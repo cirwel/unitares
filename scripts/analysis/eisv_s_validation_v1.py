@@ -72,7 +72,16 @@ RK1_RECONSTRUCTION_FLAGS: Dict[str, str] = {
     "UNITARES_DROP_CONTINUITY_E_BLEND": "0",
     "UNITARES_DROP_UNIQUE_TOOLS_I_BLEND": "0",
     "UNITARES_ACTOR_WORK_TOOL_STATS": "0",
+    # Amendment 2026-12-24 (protocol, "Amendment 2026-12-24"): an eighth
+    # post-d2b3fac3d default-ON switch (CI1). It is read in src/confidence.py
+    # and applied in src/governance_monitor.py, outside S_PATH_SOURCE_FILES.
+    "UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT": "0",
 }
+# Reconstruction flags that are not read in S_PATH_SOURCE_FILES, so the S-path
+# env-flag inventory does not expect to find them there.
+RK1_FLAGS_OUTSIDE_S_PATH: frozenset[str] = frozenset({
+    "UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT",
+})
 
 S_PATH_SOURCE_FILES: Tuple[str, ...] = (
     "src/behavioral_sensor.py",
@@ -81,7 +90,9 @@ S_PATH_SOURCE_FILES: Tuple[str, ...] = (
     "src/monitor_regime.py",
     "src/dual_log/continuity.py",
 )
-S_PATH_ALLOWED_ENV_FLAGS: frozenset[str] = frozenset(RK1_RECONSTRUCTION_FLAGS) | {
+S_PATH_ALLOWED_ENV_FLAGS: frozenset[str] = (
+    frozenset(RK1_RECONSTRUCTION_FLAGS) - RK1_FLAGS_OUTSIDE_S_PATH
+) | {
     "UNITARES_OUTCOME_PROVENANCE_FILTER",
 }
 
@@ -479,9 +490,11 @@ def assert_rk1_configuration(*, ablate_regime: bool) -> None:
     from governance_core.ethical_drift import EthicalDriftVector
     import src.behavioral_sensor as bs
     import src.eisv_instrument as inst
+    from src.confidence import confidence_statement_inert_enabled
 
     inst.reset_caches()
     checks = {
+        "confidence_statement_inert_enabled": confidence_statement_inert_enabled(),
         "neutralize_sensor_self_loops_enabled": bs.neutralize_sensor_self_loops_enabled(),
         "per_agent_i_calibration_enabled": bs.per_agent_i_calibration_enabled(),
         "hold_unread_axes_enabled": bs.hold_unread_axes_enabled(),
