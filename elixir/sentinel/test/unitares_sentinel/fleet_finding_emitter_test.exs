@@ -120,6 +120,52 @@ defmodule UnitaresSentinel.FleetFindingEmitterTest do
                "[SELF] Sentinel entropy outlier (z=2.8, S=1.000)"
   end
 
+  describe "socket status in the check-in" do
+    defmodule FakeSocket do
+      use GenServer
+      def start_link(connected?), do: GenServer.start_link(__MODULE__, connected?)
+      @impl true
+      def init(connected?), do: {:ok, connected?}
+      @impl true
+      def handle_call(:connected?, _from, connected?), do: {:reply, connected?, connected?}
+    end
+
+    defp checkin_for(opts) do
+      FleetFindingEmitter.tick(
+        [
+          snapshot: %{active_agents: 2, agents: %{}, events: []},
+          analysis_fun: fn _snapshot, _opts -> [] end,
+          emit_findings: false,
+          emit_checkins: false,
+          cycle_count: 1
+        ] ++ opts
+      ).checkin
+    end
+
+    test "reads the consumer's state when no flag is passed" do
+      {:ok, up} = FakeSocket.start_link(true)
+      {:ok, down} = FakeSocket.start_link(false)
+
+      connected = checkin_for(ws_server: up)
+      assert connected.response_text =~ "WS: connected"
+      assert_in_delta connected.confidence, 0.85, 0.000_001
+
+      disconnected = checkin_for(ws_server: down)
+      assert disconnected.response_text =~ "WS: DISCONNECTED"
+      assert_in_delta disconnected.confidence, 0.70, 0.000_001
+    end
+
+    test "a consumer that is not running reads as not connected" do
+      assert checkin_for(ws_server: :no_such_sentinel_socket).response_text =~
+               "WS: DISCONNECTED"
+    end
+
+    test "an explicit flag wins over the probe" do
+      {:ok, up} = FakeSocket.start_link(true)
+      assert checkin_for(ws_server: up, ws_connected?: false).response_text =~ "WS: DISCONNECTED"
+    end
+  end
+
   test "GenServer wraps runtime tick in advisory lease acquire and release" do
     parent = self()
     lease_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
