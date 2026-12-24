@@ -45,7 +45,10 @@ defmodule AgentOrchestrator.Profiles do
   then secrets resolved from the orchestrator's environment at spawn, then
   the caller's variables; the runner adds its provisioned variables last. A
   caller variable may never name an inherited, fixed, secret or provisioned
-  variable, and that is checked when the file loads. Resolved secret values
+  variable, and that is checked when the file loads. No profile may name
+  either of the orchestrator's own bearers (`AGENT_ORCHESTRATOR_BEARER_TOKEN`,
+  `AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN`) as an inherited, fixed, secret or
+  caller variable, or as the source of a secret. Resolved secret values
   are redacted from the output the orchestrator captures and returns. A
   profile whose secret source is unset, shorter than four bytes or holds a
   line break is `unconfigured` and refuses its own spawns; the others are

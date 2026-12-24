@@ -90,7 +90,11 @@ the caller:
 - never send the request's text to the orchestrator or into the brief.
 
 The orchestrator's bearer is held by the caller, never by the requester, and
-never reaches the child.
+never reaches the child. That holds for both of the orchestrator's bearers
+and for every spawn: the runner removes `AGENT_ORCHESTRATOR_BEARER_TOKEN` and
+`AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN` from each child's environment, and a
+profiles file in which a profile names either one (as an inherited, fixed,
+secret or caller variable, or as the source of a secret) does not load.
 
 ## The write token
 

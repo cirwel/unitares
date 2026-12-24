@@ -50,6 +50,8 @@ defmodule AgentOrchestrator.WriteProfileTokenTest do
   @shared "test-bearer-token"
   @write "test-write-token"
   @variable "AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN"
+  @bearers ["AGENT_ORCHESTRATOR_BEARER_TOKEN", @variable]
+  @print_names "env | grep -E '^(PATH|AGENT_ORCHESTRATOR_(WRITE_)?BEARER_TOKEN)=' | cut -d= -f1"
 
   defp profile(overrides) do
     Map.merge(
@@ -86,15 +88,8 @@ defmodule AgentOrchestrator.WriteProfileTokenTest do
         "beta" => profile(%{}),
         "gamma" => profile(%{"write_capable" => false}),
         # Prints the names (never the values) of PATH and of either bearer in
-        # its environment, and asks to inherit both bearers.
-        "delta" =>
-          profile(%{
-            "args" => [
-              "-c",
-              "env | grep -E '^(PATH|AGENT_ORCHESTRATOR_(WRITE_)?BEARER_TOKEN)=' | cut -d= -f1"
-            ],
-            "env" => %{"inherit" => ["PATH", "AGENT_ORCHESTRATOR_BEARER_TOKEN", @variable]}
-          })
+        # its environment.
+        "delta" => profile(%{"args" => ["-c", @print_names]})
       })
     )
 
@@ -103,8 +98,7 @@ defmodule AgentOrchestrator.WriteProfileTokenTest do
     name = :"write_profiles_#{System.unique_integer([:positive])}"
 
     start_supervised!(
-      {Profiles,
-       name: name, file: path, reload_ms: 60_000, environ: fn -> %{"PATH" => "/bin"} end},
+      {Profiles, name: name, file: path, reload_ms: 60_000, environ: &System.get_env/0},
       id: name
     )
 
@@ -436,8 +430,7 @@ defmodule AgentOrchestrator.WriteProfileTokenTest do
   describe "the tokens stay with the orchestrator" do
     setup do
       saved =
-        for name <- ["AGENT_ORCHESTRATOR_BEARER_TOKEN", @variable],
-            do: {name, System.get_env(name)}
+        for name <- @bearers, do: {name, System.get_env(name)}
 
       on_exit(fn ->
         Enum.each(saved, fn
@@ -452,10 +445,49 @@ defmodule AgentOrchestrator.WriteProfileTokenTest do
       :ok
     end
 
-    test "a profile-launched child gets neither bearer, even from a profile that inherits them" do
+    test "a profile-launched child gets neither bearer from the orchestrator's environment" do
+      # The profiles server reads the real environment, which holds both.
+      assert Enum.all?(@bearers, &is_binary(System.get_env(&1)))
       assert {201, %{"execution_id" => id}} = post(@shared, "delta")
       assert {:ok, %{exit_status: 0, output: names}} = AgentOrchestrator.await(id, 5_000)
       assert names == ["PATH"]
+    end
+
+    test "a profile that names either bearer is refused when the file is read" do
+      for bearer <- @bearers,
+          {where, overrides} <- [
+            {"inherited", %{"env" => %{"inherit" => ["PATH", bearer]}}},
+            {"fixed", %{"env" => %{"inherit" => ["PATH"], "set" => %{bearer => "value"}}}},
+            {"secret name",
+             %{"env" => %{"inherit" => ["PATH"], "secrets" => %{bearer => "HOME"}}}},
+            {"secret source",
+             %{"env" => %{"inherit" => ["PATH"], "secrets" => %{"OTHER_NAME" => bearer}}}},
+            {"caller variable", %{"vars" => %{bearer => %{"max_bytes" => 64}}}}
+          ] do
+        assert {:error, reason} = Profiles.parse(document(%{"a" => profile(overrides)})),
+               "#{bearer} as #{where} was accepted"
+
+        assert reason =~ bearer
+        assert reason =~ "never reaches a child"
+      end
+    end
+
+    test "a child gets neither bearer from a spawn's own env or secrets" do
+      # Below profile validation: the runner drops both names whatever the
+      # spawn's env or secrets say, and still passes the other variables.
+      {:ok, id, _pid} =
+        AgentOrchestrator.run(%{
+          cmd: "/bin/sh",
+          args: ["-c", "env | cut -d= -f1"],
+          lease: false,
+          env: [{"AGENT_ORCHESTRATOR_BEARER_TOKEN", "from-the-request"}, {"KEPT_PLAIN", "1"}],
+          secret_env: fn -> [{@variable, "from-a-secret"}, {"KEPT_SECRET", "kept-secret"}] end
+        })
+
+      assert {:ok, %{exit_status: 0, output: names}} = AgentOrchestrator.await(id, 5_000)
+      assert "KEPT_PLAIN" in names
+      assert "KEPT_SECRET" in names
+      for bearer <- @bearers, do: refute(bearer in names)
     end
 
     test "health, a refusal and the log name the variable and never its value" do

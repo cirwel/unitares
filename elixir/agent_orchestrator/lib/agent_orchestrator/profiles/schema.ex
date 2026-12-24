@@ -10,6 +10,10 @@ defmodule AgentOrchestrator.Profiles.Schema do
   # caller set them.
   @provisioned ~w(UNITARES_SERVER_URL UNITARES_CLIENT_SESSION_ID UNITARES_ORCHESTRATED
                   UNITARES_PARENT_AGENT_ID UNITARES_SPAWN_REASON)
+  # The orchestrator's own HTTP bearers. No profile may hand either to a child,
+  # under its own name or as the source of a secret; the runner removes both
+  # from every child as well (agent_runner/lease_governance.ex).
+  @orchestrator_bearers ~w(AGENT_ORCHESTRATOR_BEARER_TOKEN AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN)
   @profile_keys ~w(cmd args cd env vars lineage server_url lease max_runtime_ms
                    max_output_lines max_concurrent max_per_hour write_capable)
   @env_keys ~w(inherit set secrets)
@@ -95,8 +99,13 @@ defmodule AgentOrchestrator.Profiles.Schema do
          {:ok, secrets} <- string_map(Map.get(raw, "secrets", %{}), "env.secrets"),
          :ok <- env_names(Map.keys(secrets) ++ Map.values(secrets), "env.secrets") do
       fixed = Map.keys(set) ++ Map.keys(secrets)
+      bearer = Enum.find(inherit ++ fixed ++ Map.values(secrets), &(&1 in @orchestrator_bearers))
 
       cond do
+        bearer != nil ->
+          {:error,
+           "env may not name #{bearer}: the orchestrator's own bearer never reaches a child"}
+
         Enum.any?(fixed, &(&1 in inherit)) ->
           {:error, "env.set and env.secrets may not name an inherited variable"}
 
@@ -148,6 +157,16 @@ defmodule AgentOrchestrator.Profiles.Schema do
   defp compile_pattern(_), do: {:error, "pattern must be a string"}
 
   defp disjoint_names(env, vars) do
+    case Enum.find(Map.keys(vars), &(&1 in @orchestrator_bearers)) do
+      nil ->
+        disjoint_taken_names(env, vars)
+
+      name ->
+        {:error, "vars may not name #{name}: the orchestrator's own bearer never reaches a child"}
+    end
+  end
+
+  defp disjoint_taken_names(env, vars) do
     taken = env.inherit ++ Map.keys(env.set) ++ Map.keys(env.secrets) ++ @provisioned
 
     case Enum.find(Map.keys(vars), &(&1 in taken)) do
