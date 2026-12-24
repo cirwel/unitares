@@ -446,6 +446,49 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     stop(j)
   end
 
+  test "a second journal on the same directory is refused and changes nothing", %{dir: dir} do
+    j = start(dir)
+    {:ok, 1} = Journal.append(j, item(1))
+
+    Process.flag(:trap_exit, true)
+
+    assert {:error, {:journal_open_failed, :already_owned}} =
+             GenServer.start(Journal, dir: dir)
+
+    # The first owner is unaffected.
+    assert {:ok, 2} = Journal.append(j, item(2))
+    stop(j)
+
+    # Once it has stopped, the directory can be owned again.
+    j = start(dir)
+    assert Enum.map(Journal.pending(j), & &1.ordinal) == [1, 2]
+    stop(j)
+  end
+
+  @tag capture_log: true
+  test "a compaction that cannot finish stops the journal and loses nothing", %{dir: dir} do
+    j = start(dir)
+    for n <- 1..10, do: {:ok, _} = Journal.append(j, item(n))
+    for n <- 1..4, do: :ok = Journal.settle(j, "id-#{n}", {:delivered, "c"})
+
+    # Something sits where the replacement file would be written.
+    blocker = path(dir) <> ".compact"
+    File.mkdir_p!(blocker)
+    File.write!(Path.join(blocker, "x"), "x")
+
+    ref = Process.monitor(j)
+    assert {:error, _} = Journal.compact(j)
+    assert_receive {:DOWN, ^ref, :process, ^j, {:compaction_failed, _}}, 5_000
+    File.rm_rf!(blocker)
+
+    j = start(dir)
+    assert Enum.map(Journal.pending(j), & &1.id) == for(n <- 5..10, do: "id-#{n}")
+    assert Journal.stats(j).integrity == :ok
+    assert {:ok, 11} = Journal.append(j, item(11))
+    assert :ok = Journal.compact(j)
+    stop(j)
+  end
+
   test "the directory is 0700 and the journal 0600, also after compaction", %{dir: dir} do
     j = start(dir)
     {:ok, _} = Journal.append(j, item(1))

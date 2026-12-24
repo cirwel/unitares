@@ -44,6 +44,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
 
   use GenServer
 
+  alias UnitaresLeasePlane.UnixSocket
+
   require Logger
 
   @default_max_bytes 64 * 1024 * 1024
@@ -149,6 +151,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
       repaired: false,
       damaged_copy: nil,
       bytes: 0,
+      lock_port: nil,
       mark_path: Path.join(dir, "checkin-intake.mark"),
       mark_io: nil,
       mark_slot: 0,
@@ -159,9 +162,17 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     }
 
     with :ok <- prepare_dir(dir),
-         {:ok, state} <- open_mark(state),
-         {:ok, state} <- open_and_load(state) do
-      {:ok, state}
+         {:ok, lock_port} <- acquire_ownership(dir, 20) do
+      state = %{state | lock_port: lock_port}
+
+      with {:ok, state} <- open_mark(state),
+           {:ok, state} <- open_and_load(state) do
+        {:ok, state}
+      else
+        {:error, reason} ->
+          UnixSocket.release_lifetime_lock(lock_port)
+          {:stop, {:journal_open_failed, reason}}
+      end
     else
       {:error, reason} -> {:stop, {:journal_open_failed, reason}}
     end
@@ -285,8 +296,13 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
 
     if state.integrity == :ok do
       case do_compact(state) do
-        {:ok, state} -> {:reply, :ok, state}
-        {:error, reason, state} -> {:reply, {:error, reason}, state}
+        {:ok, state} ->
+          {:reply, :ok, state}
+
+        {:error, reason, state} ->
+          # Memory may no longer match the file that is in place. Stop, and
+          # let the next start read the truth from disk.
+          {:stop, {:compaction_failed, reason}, {:error, reason}, state}
       end
     else
       # Rewriting the file would renumber what survived and hide the gap.
@@ -296,6 +312,17 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
 
   @impl true
   def handle_info(:flush, state), do: {:noreply, flush(state)}
+
+  # The helper holding the directory lock went away, so this process can
+  # no longer claim to be the only writer.
+  def handle_info({port, {:exit_status, status}}, %{lock_port: port} = state) do
+    {:stop, {:lock_lost, status}, %{state | lock_port: nil}}
+  end
+
+  def handle_info({:EXIT, port, reason}, %{lock_port: port} = state) do
+    {:stop, {:lock_lost, reason}, %{state | lock_port: nil}}
+  end
+
   def handle_info(_other, state), do: {:noreply, state}
 
   @impl true
@@ -306,6 +333,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     end
 
     if state.mark_io, do: :file.close(state.mark_io)
+    UnixSocket.release_lifetime_lock(state.lock_port)
 
     :ok
   end
@@ -383,7 +411,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
            :ok <- :file.write(io, body),
            :ok <- :file.sync(io),
            :ok <- :file.close(io),
-           :ok <- File.chmod(path, 0o600) do
+           :ok <- File.chmod(path, 0o600),
+           :ok <- sync_dir(state.dir) do
         :ok
       else
         error ->
@@ -414,6 +443,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
 
     with {:ok, io} <- :file.open(state.mark_path, [:read, :write, :binary, :raw]),
          :ok <- File.chmod(state.mark_path, 0o600),
+         :ok <- if(existed?, do: :ok, else: sync_dir(state.dir)),
          {:ok, mark, slot} <- read_mark(io, existed?) do
       {:ok, %{state | mark_io: io, mark: mark, mark_slot: slot}}
     end
@@ -526,6 +556,36 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   # that the damaged file can be kept and so that a file that was closed
   # cleanly but is unreadable in places is handled the same way as one
   # that was not closed.
+  # One writer per directory. Two would hand out the same record numbers
+  # and ordinals. The lock is a kernel `flock` held by a helper for this
+  # process's lifetime; a previous owner that has just died may take a
+  # moment to let go, so a busy lock is retried briefly.
+  defp acquire_ownership(dir, tries) do
+    case UnixSocket.acquire_lifetime_lock(Path.join(dir, "checkin-intake.lock")) do
+      {:ok, port} ->
+        {:ok, port}
+
+      {:error, :eaddrinuse} when tries > 0 ->
+        Process.sleep(50)
+        acquire_ownership(dir, tries - 1)
+
+      {:error, :eaddrinuse} ->
+        {:error, :already_owned}
+
+      {:error, reason} ->
+        {:error, {:lock_failed, reason}}
+    end
+  end
+
+  # A new or renamed file is only as durable as its directory entry.
+  defp sync_dir(dir) do
+    with {:ok, io} <- :file.open(dir, [:read, :raw, :directory]) do
+      result = :file.sync(io)
+      _ = :file.close(io)
+      result
+    end
+  end
+
   defp open_and_load(state) do
     if File.exists?(state.path) do
       with {:ok, records, badbytes} <- read_file(state.path),
@@ -595,6 +655,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
          :ok <- :disk_log.sync(tmp_log),
          :ok <- :disk_log.close(tmp_log),
          :ok <- File.rename(tmp, state.path),
+         :ok <- sync_dir(state.dir),
          {:ok, log} <- open_log(state.path, :read_write, false) do
       state = %{state | log: log, repaired: true, damaged_copy: copy}
       # An unknown record is one this code cannot account for.
@@ -623,7 +684,9 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
       state =
         cond do
           records == [] and not state.repaired ->
-            write_base(state)
+            state = write_base(state)
+            :ok = sync_dir(state.dir)
+            state
 
           state.repaired and state.integrity == :ok ->
             # An unclean stop that lost nothing acknowledged: the copy has
@@ -770,6 +833,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
          :ok <- :disk_log.close(tmp_log),
          :ok <- :disk_log.close(state.log),
          :ok <- File.rename(tmp, state.path),
+         :ok <- sync_dir(state.dir),
          {:ok, log} <- open_log(state.path, :read_write, false) do
       index =
         Map.new(items, fn item ->
@@ -797,23 +861,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
           end
 
         Logger.error("checkin intake journal: compaction failed: #{inspect(reason)}")
-        {:error, reason, reopen_after_failed_compact(state)}
-    end
-  end
-
-  # If compaction stopped after closing the journal, open it again. The
-  # old file is still in place unless the rename happened, in which case
-  # the new one is; either way it is this journal's current file.
-  defp reopen_after_failed_compact(state) do
-    case :disk_log.info(state.log) do
-      {:error, :no_such_log} ->
-        case open_log(state.path, :read_write, false) do
-          {:ok, log} -> %{state | log: log}
-          {:error, reason} -> fence(state, {:reopen_after_compaction, reason})
-        end
-
-      _info ->
-        state
+        {:error, reason, state}
     end
   end
 
