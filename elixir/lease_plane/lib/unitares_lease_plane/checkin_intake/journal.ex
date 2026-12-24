@@ -1,0 +1,656 @@
+defmodule UnitaresLeasePlane.CheckinIntake.Journal do
+  @moduledoc """
+  Local append-only journal for the check-in intake
+  (`docs/proposals/active/checkin-intake-on-beam-v0.md` §4.3).
+
+  The journal is the intake's first durable store. It is a file, not a
+  PostgreSQL table, because holding a report through a PostgreSQL stall is
+  the purpose. One process owns the log; every append and settlement is
+  written and then synced before its caller is answered, so an `:ok` reply
+  means the record reached the operating system's storage barrier.
+
+  ## What the sync covers
+
+  `:disk_log.sync/1` calls `file:sync/1`. On macOS that is a write barrier:
+  it covers a killed process and an operating-system crash, not a power
+  loss. Callers must not promise more.
+
+  ## Records
+
+  Every record carries a record number that rises by one. After an unclean
+  stop `:disk_log` repairs the file and drops bytes it cannot read. Numbers
+  that still run without a gap mean only the unsynced tail was lost, which
+  no caller was told about. A gap means an acknowledged record is gone: the
+  journal then reports `integrity: :gap`, keeps the damaged file beside the
+  repaired one, and refuses new items until an operator has looked.
+
+  ## Not started by the application
+
+  Nothing in the supervision tree starts this module yet. It is the first
+  piece of stage 0 and is exercised by its tests only.
+  """
+
+  use GenServer
+
+  require Logger
+
+  @default_max_bytes 64 * 1024 * 1024
+  @default_reserve_bytes 1024 * 1024
+
+  @type outcome ::
+          {:delivered, String.t()}
+          | {:accepted_unassessed, String.t()}
+          | {:refused, String.t()}
+          | {:parked, String.t()}
+
+  @type item :: %{
+          id: String.t(),
+          key: String.t(),
+          queue_key: String.t(),
+          ordinal: pos_integer(),
+          received_at: DateTime.t(),
+          digest: String.t(),
+          payload: term()
+        }
+
+  # ── Public API ────────────────────────────────────────────────────────
+
+  @doc """
+  Starts a journal.
+
+  Options: `:dir` (required), `:name`, `:max_bytes`, `:reserve_bytes`.
+  `:reserve_bytes` is headroom kept for settlements once new items are
+  being refused.
+  """
+  def start_link(opts) do
+    {name, opts} = Keyword.pop(opts, :name)
+    gen_opts = if name, do: [name: name], else: []
+    GenServer.start_link(__MODULE__, opts, gen_opts)
+  end
+
+  @doc """
+  Stores one item and returns after it is synced.
+
+  `attrs` needs `:id`, `:key`, `:queue_key`, `:digest` and `:payload`;
+  `:received_at` defaults to now. Returns `{:ok, ordinal}` for a new item,
+  `{:ok, :duplicate, ordinal}` when the id is already held with the same
+  digest, and `{:error, :id_conflict}` when it is held with another.
+  `{:error, :full}` and `{:error, :integrity}` refuse the item; nothing
+  was stored.
+  """
+  @spec append(GenServer.server(), map(), timeout()) ::
+          {:ok, pos_integer()} | {:ok, :duplicate, pos_integer()} | {:error, term()}
+  def append(journal, attrs, timeout \\ 15_000) do
+    GenServer.call(journal, {:append, attrs}, timeout)
+  end
+
+  @doc """
+  Records the final outcome of an item and returns after it is synced.
+
+  Settling an unknown id is `{:error, :unknown_id}`; settling twice is
+  `{:error, :already_settled}`.
+  """
+  @spec settle(GenServer.server(), String.t(), outcome(), timeout()) :: :ok | {:error, term()}
+  def settle(journal, id, outcome, timeout \\ 15_000) do
+    GenServer.call(journal, {:settle, id, outcome}, timeout)
+  end
+
+  @doc "Items with no settlement, oldest arrival first."
+  @spec pending(GenServer.server()) :: [item()]
+  def pending(journal), do: GenServer.call(journal, :pending)
+
+  @doc """
+  Counts and state for a health report: `:pending`, `:settled_held`,
+  `:bytes`, `:max_bytes`, `:oldest_pending_at`, `:integrity`
+  (`:ok | :gap`), `:repaired` (whether the last open repaired the file) and
+  `:damaged_copy` (path of the retained damaged file, or nil).
+  """
+  @spec stats(GenServer.server()) :: map()
+  def stats(journal), do: GenServer.call(journal, :stats)
+
+  @doc """
+  Rewrites the file without settled items. Appends wait while it runs.
+  """
+  @spec compact(GenServer.server(), timeout()) :: :ok | {:error, term()}
+  def compact(journal, timeout \\ 60_000), do: GenServer.call(journal, :compact, timeout)
+
+  # ── GenServer ─────────────────────────────────────────────────────────
+
+  @impl true
+  def init(opts) do
+    Process.flag(:trap_exit, true)
+    dir = Keyword.fetch!(opts, :dir)
+
+    state = %{
+      dir: dir,
+      path: Path.join(dir, "checkin-intake.journal"),
+      log: nil,
+      max_bytes: Keyword.get(opts, :max_bytes, @default_max_bytes),
+      reserve_bytes: Keyword.get(opts, :reserve_bytes, @default_reserve_bytes),
+      next_n: 1,
+      next_ordinal: 1,
+      # id => %{ordinal:, digest:, settled?:}
+      index: %{},
+      # ordinal => item, unsettled only
+      pending: %{},
+      integrity: :ok,
+      repaired: false,
+      damaged_copy: nil,
+      bytes: 0,
+      waiting: [],
+      flush_scheduled: false
+    }
+
+    with :ok <- prepare_dir(dir),
+         {:ok, state} <- open_and_load(state) do
+      {:ok, state}
+    else
+      {:error, reason} -> {:stop, {:journal_open_failed, reason}}
+    end
+  end
+
+  @impl true
+  def handle_call({:append, attrs}, from, state) do
+    with {:ok, attrs} <- validate(attrs),
+         :new <- lookup(state, attrs),
+         :ok <- check_integrity(state),
+         :ok <- check_room(state, attrs) do
+      item = %{
+        id: attrs.id,
+        key: attrs.key,
+        queue_key: attrs.queue_key,
+        ordinal: state.next_ordinal,
+        received_at: Map.get(attrs, :received_at) || DateTime.utc_now(),
+        digest: attrs.digest,
+        payload: attrs.payload
+      }
+
+      record = {:v1, :accept, state.next_n, item}
+
+      case :disk_log.log(state.log, record) do
+        :ok ->
+          state = %{
+            state
+            | bytes: state.bytes + record_bytes(record),
+              next_n: state.next_n + 1,
+              next_ordinal: state.next_ordinal + 1,
+              index:
+                Map.put(state.index, item.id, %{
+                  ordinal: item.ordinal,
+                  digest: item.digest,
+                  settled?: false
+                }),
+              pending: Map.put(state.pending, item.ordinal, item)
+          }
+
+          {:noreply, await_flush(state, from, {:ok, item.ordinal})}
+
+        {:error, reason} ->
+          {:reply, {:error, {:write_failed, reason}}, state}
+      end
+    else
+      {:duplicate, ordinal} -> {:reply, {:ok, :duplicate, ordinal}, state}
+      {:error, _} = err -> {:reply, err, state}
+    end
+  end
+
+  def handle_call({:settle, id, outcome}, from, state) do
+    case Map.fetch(state.index, id) do
+      :error ->
+        {:reply, {:error, :unknown_id}, state}
+
+      {:ok, %{settled?: true}} ->
+        {:reply, {:error, :already_settled}, state}
+
+      {:ok, %{ordinal: ordinal} = entry} ->
+        record = {:v1, :settle, state.next_n, id, outcome, DateTime.utc_now()}
+
+        with :ok <- validate_outcome(outcome),
+             :ok <- :disk_log.log(state.log, record) do
+          state = %{
+            state
+            | bytes: state.bytes + record_bytes(record),
+              next_n: state.next_n + 1,
+              index: Map.put(state.index, id, %{entry | settled?: true}),
+              pending: Map.delete(state.pending, ordinal)
+          }
+
+          {:noreply, await_flush(state, from, :ok)}
+        else
+          {:error, reason} -> {:reply, {:error, reason}, state}
+        end
+    end
+  end
+
+  def handle_call(:pending, _from, state) do
+    items =
+      state.pending |> Enum.sort_by(fn {ordinal, _} -> ordinal end) |> Enum.map(&elem(&1, 1))
+
+    {:reply, items, state}
+  end
+
+  def handle_call(:stats, _from, state) do
+    oldest =
+      case Enum.min_by(state.pending, fn {ordinal, _} -> ordinal end, fn -> nil end) do
+        nil -> nil
+        {_, item} -> item.received_at
+      end
+
+    reply = %{
+      pending: map_size(state.pending),
+      settled_held: Enum.count(state.index, fn {_, e} -> e.settled? end),
+      bytes: state.bytes,
+      max_bytes: state.max_bytes,
+      oldest_pending_at: oldest,
+      integrity: state.integrity,
+      repaired: state.repaired,
+      damaged_copy: state.damaged_copy
+    }
+
+    {:reply, reply, state}
+  end
+
+  def handle_call(:compact, _from, state) do
+    # Anything written so far must be on disk, and its callers answered,
+    # before the file is replaced.
+    state = flush(state)
+
+    case do_compact(state) do
+      {:ok, state} -> {:reply, :ok, state}
+      {:error, reason, state} -> {:reply, {:error, reason}, state}
+    end
+  end
+
+  @impl true
+  def handle_info(:flush, state), do: {:noreply, flush(state)}
+  def handle_info(_other, state), do: {:noreply, state}
+
+  @impl true
+  def terminate(_reason, state) do
+    if state.log do
+      _ = flush(state)
+      _ = :disk_log.close(state.log)
+    end
+
+    :ok
+  end
+
+  # ── Group commit ──────────────────────────────────────────────────────
+
+  # Callers are answered only after the sync. Requests that arrive while
+  # one is pending share the next sync.
+  defp await_flush(state, from, reply) do
+    unless state.flush_scheduled, do: send(self(), :flush)
+    %{state | waiting: [{from, reply} | state.waiting], flush_scheduled: true}
+  end
+
+  defp flush(%{waiting: []} = state), do: %{state | flush_scheduled: false}
+
+  defp flush(state) do
+    result = :disk_log.sync(state.log)
+
+    for {from, reply} <- Enum.reverse(state.waiting) do
+      case result do
+        :ok -> GenServer.reply(from, reply)
+        {:error, reason} -> GenServer.reply(from, {:error, {:sync_failed, reason}})
+      end
+    end
+
+    state = %{state | waiting: [], flush_scheduled: false}
+
+    case result do
+      :ok ->
+        state
+
+      {:error, reason} ->
+        # The records are in memory but were not confirmed on disk, and the
+        # callers were told so. Refuse new items until an operator looks.
+        Logger.error("checkin intake journal: sync failed: #{inspect(reason)}")
+        %{state | integrity: :gap}
+    end
+  end
+
+  # ── Append checks ─────────────────────────────────────────────────────
+
+  @required [:id, :key, :queue_key, :digest, :payload]
+
+  defp validate(attrs) when is_map(attrs) do
+    missing = Enum.reject(@required, &Map.has_key?(attrs, &1))
+
+    cond do
+      missing != [] ->
+        {:error, {:missing, missing}}
+
+      not Enum.all?([:id, :key, :queue_key, :digest], &non_empty_binary?(Map.get(attrs, &1))) ->
+        {:error, :invalid_field}
+
+      true ->
+        {:ok, attrs}
+    end
+  end
+
+  defp validate(_), do: {:error, :invalid_item}
+
+  defp non_empty_binary?(v), do: is_binary(v) and v != ""
+
+  defp lookup(state, attrs) do
+    case Map.fetch(state.index, attrs.id) do
+      :error ->
+        :new
+
+      {:ok, %{digest: digest, ordinal: ordinal}} when digest == attrs.digest ->
+        {:duplicate, ordinal}
+
+      {:ok, _} ->
+        {:error, :id_conflict}
+    end
+  end
+
+  defp check_integrity(%{integrity: :ok}), do: :ok
+  defp check_integrity(_), do: {:error, :integrity}
+
+  defp check_room(state, attrs) do
+    needed = :erlang.external_size(attrs) + 256
+
+    if state.bytes + needed > state.max_bytes - state.reserve_bytes do
+      {:error, :full}
+    else
+      :ok
+    end
+  end
+
+  defp validate_outcome({tag, detail})
+       when tag in [:delivered, :accepted_unassessed, :refused, :parked] and is_binary(detail),
+       do: :ok
+
+  defp validate_outcome(_), do: {:error, :invalid_outcome}
+
+  # ── Open, repair, load ────────────────────────────────────────────────
+
+  defp prepare_dir(dir) do
+    with :ok <- File.mkdir_p(dir),
+         :ok <- File.chmod(dir, 0o700) do
+      :ok
+    end
+  end
+
+  # Loading is done by this module, not by `:disk_log`'s own repair, so
+  # that the damaged file can be kept and so that a file that was closed
+  # cleanly but is unreadable in places is handled the same way as one
+  # that was not closed.
+  defp open_and_load(state) do
+    if File.exists?(state.path) do
+      with {:ok, records, badbytes} <- read_file(state.path),
+           {:ok, clean?} <- closed_cleanly?(state.path) do
+        if clean? and badbytes == 0 do
+          with {:ok, log} <- open_log(state.path, :read_write, false) do
+            finish_open(%{state | log: log}, records)
+          end
+        else
+          rebuild(state, records)
+        end
+      end
+    else
+      with {:ok, log} <- open_log(state.path, :read_write, false) do
+        finish_open(%{state | log: log}, [])
+      end
+    end
+  end
+
+  # Read-only opens never repair, and their chunks report unreadable
+  # bytes instead of failing.
+  defp read_file(path) do
+    with {:ok, log} <- open_log(path, :read_only, false) do
+      result = read_all(log, :start, [], 0)
+      _ = :disk_log.close(log)
+      result
+    end
+  end
+
+  defp read_all(log, cont, acc, bad) do
+    case :disk_log.chunk(log, cont) do
+      :eof -> {:ok, Enum.reverse(acc), bad}
+      {:error, reason} -> {:error, reason}
+      {cont, terms} -> read_all(log, cont, Enum.reverse(terms) ++ acc, bad)
+      {cont, terms, badbytes} -> read_all(log, cont, Enum.reverse(terms) ++ acc, bad + badbytes)
+    end
+  end
+
+  defp closed_cleanly?(path) do
+    case open_log(path, :read_write, false) do
+      {:ok, log} ->
+        _ = :disk_log.close(log)
+        {:ok, true}
+
+      {:error, {:need_repair, log}} ->
+        _ = :disk_log.close(log)
+        {:ok, false}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  # Keeps the file as found, then writes a fresh one holding every record
+  # that could be read, with its original number, and puts it in place.
+  defp rebuild(state, records) do
+    copy = state.path <> ".damaged-" <> Integer.to_string(System.os_time(:millisecond))
+    tmp = state.path <> ".rebuild"
+    _ = File.rm(tmp)
+    known = Enum.filter(records, &known_record?/1)
+
+    with {:ok, _} <- File.copy(state.path, copy),
+         :ok <- File.chmod(copy, 0o600),
+         {:ok, tmp_log} <- open_log(tmp, :read_write, false),
+         :ok <- File.chmod(tmp, 0o600),
+         :ok <- log_terms(tmp_log, known),
+         :ok <- :disk_log.sync(tmp_log),
+         :ok <- :disk_log.close(tmp_log),
+         :ok <- File.rename(tmp, state.path),
+         {:ok, log} <- open_log(state.path, :read_write, false) do
+      state = %{state | log: log, repaired: true, damaged_copy: copy}
+      # An unknown record is one this code cannot account for.
+      finish_open(state, records)
+    end
+  end
+
+  defp log_terms(_log, []), do: :ok
+  defp log_terms(log, terms), do: :disk_log.log_terms(log, terms)
+
+  defp open_log(path, mode, repair) do
+    :disk_log.open(
+      name: {__MODULE__, path, mode},
+      file: String.to_charlist(path),
+      type: :halt,
+      format: :internal,
+      mode: mode,
+      repair: repair
+    )
+  end
+
+  defp finish_open(state, records) do
+    with :ok <- File.chmod(state.path, 0o600) do
+      state = replay(%{state | bytes: file_bytes(state.path)}, records)
+
+      state =
+        cond do
+          records == [] and not state.repaired ->
+            write_base(state)
+
+          state.repaired and state.integrity == :ok ->
+            # An unclean stop that lost nothing acknowledged: the copy has
+            # no further use.
+            _ = File.rm(state.damaged_copy)
+            %{state | damaged_copy: nil}
+
+          true ->
+            state
+        end
+
+      if state.integrity == :gap do
+        Logger.error(
+          "checkin intake journal: records are missing after repair; " <>
+            "refusing new items. Damaged copy: #{inspect(state.damaged_copy)}"
+        )
+      end
+
+      {:ok, state}
+    end
+  end
+
+  defp write_base(state) do
+    record = {:v1, :base, state.next_n, state.next_ordinal}
+    :ok = :disk_log.log(state.log, record)
+    :ok = :disk_log.sync(state.log)
+    %{state | next_n: state.next_n + 1, bytes: state.bytes + record_bytes(record)}
+  end
+
+  # Rebuilds memory from the records and checks that record numbers run
+  # without a gap.
+  defp replay(state, records) do
+    {state, last_n, gap?} =
+      Enum.reduce(records, {state, nil, false}, fn record, {st, last_n, gap?} ->
+        if known_record?(record) do
+          n = record_number(record)
+
+          gap? =
+            gap? or (last_n != nil and n != last_n + 1) or (last_n == nil and not base?(record))
+
+          {apply_record(st, record), n, gap?}
+        else
+          {st, last_n, true}
+        end
+      end)
+
+    # A file that had to be rebuilt and yielded nothing has lost its base
+    # record, and with it the arrival high-water mark.
+    gap? = gap? or (records == [] and state.repaired)
+    next_n = if last_n, do: last_n + 1, else: state.next_n
+    %{state | next_n: next_n, integrity: if(gap?, do: :gap, else: :ok)}
+  end
+
+  defp known_record?({:v1, :base, n, o}) when is_integer(n) and is_integer(o), do: true
+
+  defp known_record?({:v1, :accept, n, %{id: _, ordinal: _, digest: _}}) when is_integer(n),
+    do: true
+
+  defp known_record?({:v1, :settle, n, _, _, _}) when is_integer(n), do: true
+  defp known_record?(_), do: false
+
+  defp base?({:v1, :base, _, _}), do: true
+  defp base?(_), do: false
+
+  defp record_number({:v1, :base, n, _}), do: n
+  defp record_number({:v1, :accept, n, _}), do: n
+  defp record_number({:v1, :settle, n, _, _, _}), do: n
+
+  defp apply_record(state, {:v1, :base, _n, next_ordinal}) do
+    %{state | next_ordinal: max(state.next_ordinal, next_ordinal)}
+  end
+
+  defp apply_record(state, {:v1, :accept, _n, item}) do
+    %{
+      state
+      | next_ordinal: max(state.next_ordinal, item.ordinal + 1),
+        index:
+          Map.put(state.index, item.id, %{
+            ordinal: item.ordinal,
+            digest: item.digest,
+            settled?: false
+          }),
+        pending: Map.put(state.pending, item.ordinal, item)
+    }
+  end
+
+  defp apply_record(state, {:v1, :settle, _n, id, _outcome, _at}) do
+    case Map.fetch(state.index, id) do
+      {:ok, entry} ->
+        %{
+          state
+          | index: Map.put(state.index, id, %{entry | settled?: true}),
+            pending: Map.delete(state.pending, entry.ordinal)
+        }
+
+      :error ->
+        # A settlement whose item was compacted away or lost. Nothing to do.
+        state
+    end
+  end
+
+  # ── Compaction ────────────────────────────────────────────────────────
+
+  # Writes a replacement holding the arrival high-water mark and every
+  # unsettled item, syncs it, and renames it over the journal. A stop
+  # before the rename leaves the old file; a stop after it leaves the new
+  # one. Both hold every unsettled item. A settlement lost this way means a
+  # redelivery, which the receiver's idempotency key absorbs.
+  defp do_compact(state) do
+    tmp = state.path <> ".compact"
+    _ = File.rm(tmp)
+    items = state.pending |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1))
+
+    records =
+      [{:v1, :base, 1, state.next_ordinal}] ++
+        (items |> Enum.with_index(2) |> Enum.map(fn {item, n} -> {:v1, :accept, n, item} end))
+
+    with {:ok, tmp_log} <- open_log(tmp, :read_write, false),
+         :ok <- File.chmod(tmp, 0o600),
+         :ok <- :disk_log.log_terms(tmp_log, records),
+         :ok <- :disk_log.sync(tmp_log),
+         :ok <- :disk_log.close(tmp_log),
+         :ok <- :disk_log.close(state.log),
+         :ok <- File.rename(tmp, state.path),
+         {:ok, log} <- open_log(state.path, :read_write, false) do
+      index =
+        Map.new(items, fn item ->
+          {item.id, %{ordinal: item.ordinal, digest: item.digest, settled?: false}}
+        end)
+
+      {:ok,
+       %{
+         state
+         | log: log,
+           next_n: length(records) + 1,
+           index: index,
+           bytes: file_bytes(state.path)
+       }}
+    else
+      error ->
+        reason =
+          case error do
+            {:error, r} -> r
+            other -> other
+          end
+
+        Logger.error("checkin intake journal: compaction failed: #{inspect(reason)}")
+        {:error, reason, reopen_after_failed_compact(state)}
+    end
+  end
+
+  # If compaction stopped after closing the journal, open it again. The
+  # old file is still in place unless the rename happened, in which case
+  # the new one is; either way it is this journal's current file.
+  defp reopen_after_failed_compact(state) do
+    case :disk_log.info(state.log) do
+      {:error, :no_such_log} ->
+        case open_log(state.path, :read_write, false) do
+          {:ok, log} -> %{state | log: log}
+          {:error, _} -> %{state | integrity: :gap}
+        end
+
+      _info ->
+        state
+    end
+  end
+
+  # The owner keeps its own count: the file's size when opened, plus an
+  # estimate for each record written since. It is a bound, not an audit.
+  defp file_bytes(path) do
+    case File.stat(path) do
+      {:ok, %{size: size}} -> size
+      _ -> 0
+    end
+  end
+
+  defp record_bytes(record), do: :erlang.external_size(record) + 8
+end

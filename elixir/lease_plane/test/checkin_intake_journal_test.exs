@@ -1,0 +1,351 @@
+defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
+  use ExUnit.Case, async: true
+
+  import Bitwise
+
+  alias UnitaresLeasePlane.CheckinIntake.Journal
+  alias UnitaresLeasePlane.CheckinIntakeJournalDrill, as: Drill
+
+  setup do
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "checkin-intake-journal-#{System.unique_integer([:positive])}-#{System.os_time(:nanosecond)}"
+      )
+
+    on_exit(fn -> File.rm_rf!(dir) end)
+    %{dir: dir}
+  end
+
+  defp start(dir, opts \\ []) do
+    {:ok, pid} = GenServer.start(Journal, [dir: dir] ++ opts)
+    pid
+  end
+
+  defp stop(pid), do: GenServer.stop(pid)
+
+  # Kills the owner. `:disk_log` runs the log in its own process and closes
+  # it when the owner dies, so this is a crashed owner, not a crashed node.
+  defp kill(pid) do
+    ref = Process.monitor(pid)
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 5_000
+
+    wait_until(fn ->
+      :disk_log.info({Journal, Process.get(:journal_path), :read_write}) ==
+        {:error, :no_such_log}
+    end)
+  end
+
+  defp wait_until(fun, tries \\ 500) do
+    cond do
+      fun.() -> :ok
+      tries == 0 -> flunk("condition not reached")
+      true -> Process.sleep(10) && wait_until(fun, tries - 1)
+    end
+  end
+
+  # Runs a function in a separate Erlang node that is then halted without
+  # flushing or closing anything: the nearest thing to `kill -9` on the
+  # service. Returns what it returned before the halt.
+  defp in_node_then_halt(module, function, args) do
+    {:ok, peer, node} =
+      :peer.start(%{connection: :standard_io, args: [~c"-pa" | :code.get_path()]})
+
+    result = :peer.call(peer, module, function, args, 30_000)
+    _ = catch_exit(:peer.call(peer, :erlang, :halt, [0, [flush: false]], 5_000))
+    wait_until(fn -> not Process.alive?(peer) end)
+    _ = node
+    result
+  end
+
+  defp item(n, overrides \\ %{}) do
+    Map.merge(
+      %{
+        id: "id-#{n}",
+        key: "key-#{n}",
+        queue_key: "agent-#{rem(n, 3)}",
+        digest: "digest-#{n}",
+        payload: %{"n" => n, "text" => String.duplicate("x", 200)}
+      },
+      overrides
+    )
+  end
+
+  defp path(dir), do: Path.join(dir, "checkin-intake.journal")
+
+  defp mode(file), do: File.stat!(file).mode &&& 0o777
+
+  test "items survive a clean restart in arrival order and ordinals continue", %{dir: dir} do
+    j = start(dir)
+    assert {:ok, 1} = Journal.append(j, item(1))
+    assert {:ok, 2} = Journal.append(j, item(2))
+    assert {:ok, 3} = Journal.append(j, item(3))
+    stop(j)
+
+    j = start(dir)
+    assert Enum.map(Journal.pending(j), & &1.id) == ["id-1", "id-2", "id-3"]
+    assert Enum.map(Journal.pending(j), & &1.ordinal) == [1, 2, 3]
+    assert {:ok, 4} = Journal.append(j, item(4))
+    assert %{integrity: :ok, repaired: false, pending: 4} = Journal.stats(j)
+    stop(j)
+  end
+
+  test "a settled item is not pending after a restart, and cannot be settled twice", %{dir: dir} do
+    j = start(dir)
+    {:ok, _} = Journal.append(j, item(1))
+    {:ok, _} = Journal.append(j, item(2))
+    assert :ok = Journal.settle(j, "id-1", {:delivered, "checkpoint-a"})
+    assert {:error, :already_settled} = Journal.settle(j, "id-1", {:refused, "X"})
+    assert {:error, :unknown_id} = Journal.settle(j, "nope", {:refused, "X"})
+    assert {:error, :invalid_outcome} = Journal.settle(j, "id-2", {:lost, "X"})
+    stop(j)
+
+    j = start(dir)
+    assert Enum.map(Journal.pending(j), & &1.id) == ["id-2"]
+    assert %{pending: 1, settled_held: 1} = Journal.stats(j)
+    stop(j)
+  end
+
+  test "the same id is a duplicate with the same digest and a conflict with another", %{dir: dir} do
+    j = start(dir)
+    assert {:ok, 1} = Journal.append(j, item(1))
+    assert {:ok, :duplicate, 1} = Journal.append(j, item(1))
+    assert {:error, :id_conflict} = Journal.append(j, item(1, %{digest: "other"}))
+    assert length(Journal.pending(j)) == 1
+
+    # Still a duplicate after settlement and restart: the id is remembered
+    # until compaction.
+    :ok = Journal.settle(j, "id-1", {:delivered, "c"})
+    stop(j)
+    j = start(dir)
+    assert {:ok, :duplicate, 1} = Journal.append(j, item(1))
+    stop(j)
+  end
+
+  test "malformed items are refused and store nothing", %{dir: dir} do
+    j = start(dir)
+    assert {:error, {:missing, [:payload]}} = Journal.append(j, Map.delete(item(1), :payload))
+    assert {:error, :invalid_field} = Journal.append(j, item(1, %{id: ""}))
+    assert {:error, :invalid_item} = Journal.append(j, "not a map")
+    assert Journal.pending(j) == []
+    stop(j)
+  end
+
+  test "a full journal refuses new items by name and still takes settlements", %{dir: dir} do
+    j = start(dir, max_bytes: 6_000, reserve_bytes: 2_000)
+
+    results = for n <- 1..40, do: Journal.append(j, item(n))
+    accepted = Enum.count(results, &match?({:ok, _}, &1))
+    assert accepted > 0
+    assert {:error, :full} in results
+    # Once full, it stays full: no later item slipped in.
+    first_full = Enum.find_index(results, &(&1 == {:error, :full}))
+    assert Enum.all?(Enum.drop(results, first_full), &(&1 == {:error, :full}))
+
+    assert :ok = Journal.settle(j, "id-1", {:delivered, "c"})
+    assert length(Journal.pending(j)) == accepted - 1
+    stop(j)
+  end
+
+  test "every acknowledged item survives the owner being killed", %{dir: dir} do
+    Process.put(:journal_path, path(dir))
+    j = start(dir)
+    for n <- 1..25, do: {:ok, _} = Journal.append(j, item(n))
+    :ok = Journal.settle(j, "id-7", {:refused, "CHECKPOINT_KEY_CONFLICT"})
+    kill(j)
+
+    j = start(dir)
+    ids = Enum.map(Journal.pending(j), & &1.id)
+    assert ids == for(n <- 1..25, n != 7, do: "id-#{n}")
+    stats = Journal.stats(j)
+    assert stats.integrity == :ok
+    assert stats.damaged_copy == nil
+    assert {:ok, 26} = Journal.append(j, item(26))
+    stop(j)
+  end
+
+  test "every acknowledged item survives the whole node halting without a close", %{dir: dir} do
+    acked = in_node_then_halt(Drill, :append_and_leave_open, [dir, 25, "id-7"])
+
+    assert acked == Enum.to_list(1..25)
+
+    j = start(dir)
+    assert Enum.map(Journal.pending(j), & &1.id) == for(n <- 1..25, n != 7, do: "id-#{n}")
+    stats = Journal.stats(j)
+    # The file was not closed, so it was rebuilt; nothing acknowledged was
+    # missing, so the copy is not kept.
+    assert stats.repaired
+    assert stats.integrity == :ok
+    assert stats.damaged_copy == nil
+    assert {:ok, 26} = Journal.append(j, item(26))
+    stop(j)
+
+    # And the rebuilt file opens cleanly next time.
+    j = start(dir)
+    assert %{repaired: false, integrity: :ok, pending: 25} = Journal.stats(j)
+    stop(j)
+  end
+
+  test "concurrent appends all get distinct ordinals and all survive a kill", %{dir: dir} do
+    Process.put(:journal_path, path(dir))
+    j = start(dir)
+
+    results =
+      1..60
+      |> Task.async_stream(fn n -> Journal.append(j, item(n)) end, max_concurrency: 60)
+      |> Enum.map(fn {:ok, r} -> r end)
+
+    ordinals = for {:ok, o} <- results, do: o
+    assert length(ordinals) == 60
+    assert Enum.sort(ordinals) == Enum.to_list(1..60)
+    kill(j)
+
+    j = start(dir)
+    assert length(Journal.pending(j)) == 60
+    assert Journal.stats(j).integrity == :ok
+    stop(j)
+  end
+
+  test "a torn tail loses only the tail and is reported as a repair", %{dir: dir} do
+    Process.put(:journal_path, path(dir))
+    j = start(dir)
+    for n <- 1..10, do: {:ok, _} = Journal.append(j, item(n))
+    kill(j)
+
+    # A write that stopped part-way: half a record at the end of the file.
+    File.write!(path(dir), <<1, 2, 3, 4, 5, 6, 7, 8, 9>>, [:append])
+
+    j = start(dir)
+    assert Enum.map(Journal.pending(j), & &1.id) == for(n <- 1..10, do: "id-#{n}")
+    stats = Journal.stats(j)
+    assert stats.repaired
+    assert stats.integrity == :ok
+    assert stats.damaged_copy == nil
+    assert {:ok, 11} = Journal.append(j, item(11))
+    stop(j)
+  end
+
+  @tag capture_log: true
+  test "damage in the middle is a gap: new items are refused and the damaged file is kept",
+       %{dir: dir} do
+    Process.put(:journal_path, path(dir))
+    j = start(dir)
+    for n <- 1..30, do: {:ok, _} = Journal.append(j, item(n))
+    kill(j)
+
+    # Overwrite a stretch in the middle of the file.
+    file = path(dir)
+    size = File.stat!(file).size
+    {:ok, io} = :file.open(file, [:read, :write, :binary])
+    {:ok, _} = :file.position(io, div(size, 2))
+    :ok = :file.write(io, :binary.copy(<<0>>, 700))
+    :ok = :file.close(io)
+
+    j = start(dir)
+    stats = Journal.stats(j)
+    assert stats.repaired
+    assert stats.integrity == :gap
+    assert is_binary(stats.damaged_copy)
+    assert File.exists?(stats.damaged_copy)
+    assert mode(stats.damaged_copy) == 0o600
+
+    # What could be read is still there to deliver, and can be settled.
+    pending = Journal.pending(j)
+    assert length(pending) > 0
+    assert length(pending) < 30
+    assert {:error, :integrity} = Journal.append(j, item(99))
+    assert :ok = Journal.settle(j, hd(pending).id, {:parked, "integrity"})
+    stop(j)
+  end
+
+  test "compaction drops settled items, keeps pending ones and the ordinal high-water mark",
+       %{dir: dir} do
+    j = start(dir)
+    for n <- 1..40, do: {:ok, _} = Journal.append(j, item(n))
+    for n <- 1..35, do: :ok = Journal.settle(j, "id-#{n}", {:delivered, "c-#{n}"})
+    before = Journal.stats(j).bytes
+
+    assert :ok = Journal.compact(j)
+    stats = Journal.stats(j)
+    assert stats.bytes < before
+    assert stats.pending == 5
+    assert stats.settled_held == 0
+    assert Enum.map(Journal.pending(j), & &1.ordinal) == [36, 37, 38, 39, 40]
+    assert {:ok, 41} = Journal.append(j, item(41))
+    assert :ok = Journal.settle(j, "id-36", {:delivered, "c"})
+    stop(j)
+
+    j = start(dir)
+    assert Enum.map(Journal.pending(j), & &1.ordinal) == [37, 38, 39, 40, 41]
+    assert Journal.stats(j).integrity == :ok
+    assert {:ok, 42} = Journal.append(j, item(42))
+    stop(j)
+  end
+
+  test "compacting an empty journal keeps the high-water mark", %{dir: dir} do
+    j = start(dir)
+    for n <- 1..3, do: {:ok, _} = Journal.append(j, item(n))
+    for n <- 1..3, do: :ok = Journal.settle(j, "id-#{n}", {:delivered, "c"})
+    assert :ok = Journal.compact(j)
+    stop(j)
+
+    j = start(dir)
+    assert Journal.pending(j) == []
+    assert {:ok, 4} = Journal.append(j, item(4))
+    stop(j)
+  end
+
+  test "appends made while a compaction is queued are kept", %{dir: dir} do
+    j = start(dir)
+    for n <- 1..20, do: {:ok, _} = Journal.append(j, item(n))
+    for n <- 1..10, do: :ok = Journal.settle(j, "id-#{n}", {:delivered, "c"})
+
+    tasks =
+      [Task.async(fn -> Journal.compact(j) end)] ++
+        for n <- 21..40, do: Task.async(fn -> Journal.append(j, item(n)) end)
+
+    results = Task.await_many(tasks, 30_000)
+    assert hd(results) == :ok
+    assert Enum.all?(tl(results), &match?({:ok, _}, &1))
+    stop(j)
+
+    j = start(dir)
+    assert length(Journal.pending(j)) == 30
+    assert Journal.stats(j).integrity == :ok
+    stop(j)
+  end
+
+  test "the directory is 0700 and the journal 0600, also after compaction", %{dir: dir} do
+    j = start(dir)
+    {:ok, _} = Journal.append(j, item(1))
+    assert mode(dir) == 0o700
+    assert mode(path(dir)) == 0o600
+    :ok = Journal.compact(j)
+    assert mode(path(dir)) == 0o600
+    stop(j)
+  end
+
+  test "stats report the oldest pending arrival", %{dir: dir} do
+    j = start(dir)
+    assert Journal.stats(j).oldest_pending_at == nil
+    t1 = ~U[2026-12-24 02:30:00Z]
+    t2 = ~U[2026-12-24 02:31:00Z]
+    {:ok, _} = Journal.append(j, item(1, %{received_at: t1}))
+    {:ok, _} = Journal.append(j, item(2, %{received_at: t2}))
+    assert Journal.stats(j).oldest_pending_at == t1
+    :ok = Journal.settle(j, "id-1", {:accepted_unassessed, "c"})
+    assert Journal.stats(j).oldest_pending_at == t2
+    stop(j)
+  end
+
+  test "an unusable directory stops the journal with a named reason", %{dir: dir} do
+    File.mkdir_p!(dir)
+    blocker = Path.join(dir, "file")
+    File.write!(blocker, "x")
+    Process.flag(:trap_exit, true)
+
+    assert {:error, {:journal_open_failed, _}} =
+             GenServer.start(Journal, dir: Path.join(blocker, "sub"))
+  end
+end
