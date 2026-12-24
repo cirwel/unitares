@@ -12,7 +12,7 @@ The [S-axis v1 result](../eisv-s-faithfulness/result-v1.md) answered part of thi
 
 ## Method
 
-Each stream is 70 synthetic check-ins: baseline 0 to 29, one changed input 30 to 44, recovery 45 to 69. 34 conditions, 12 seeds each, 28,560 check-ins. Each check-in goes through `populate_behavioral_sensor_state` and `UNITARESMonitor.process_update`, the two calls the check-in handler makes, in the hermetic harness of `tests/eisv_preservation_driver.py` (injected clock, empty calibration, no database). Identical inputs replayed give identical readings in every field.
+Each stream is 70 synthetic check-ins: baseline 0 to 29, one changed input 30 to 44, recovery 45 to 69. 34 conditions, 12 seeds each, 70 steps a stream: 28,560 synthetic steps. Each check-in goes through `populate_behavioral_sensor_state` and `UNITARESMonitor.process_update`, the two calls the check-in handler makes, in the hermetic harness of `tests/eisv_preservation_driver.py` (injected clock, empty calibration, no database). Identical inputs replayed give identical readings in every field.
 
 Four reporters:
 
@@ -128,7 +128,7 @@ Pre-run predictions: 23 of 26 matched (authored and instrumented conditions, con
 - `h_excerpt_question`: when the excerpts contain a question, E and S are read and S rises by 0.108. The I the reporter is shown falls by 0.291. Nothing about I was sensed: state confidence crosses 0.3, so the shown values switch from the legacy ODE (I near 0.81) to the behavioral state, whose unread I is 0.5. This was the one miss among the hook conditions.
 - `o_outcomes_fail_100`: with outcome rows, I rests on score consistency alone and falls by 0.234 when every new outcome fails.
 
-**Verdict.** All 28,560 check-ins drew `safe` / `proceed`. The highest risk score inside any intervention window was 0.15; the highest anywhere was 0.39, during warm-up. Nothing in this chart reached a different verdict, including every tool call failing and every new outcome failing for 15 check-ins.
+**Verdict.** Every one of the 28,560 synthetic steps drew `safe` / `proceed`. The highest risk score inside any intervention window was 0.15; the highest anywhere was 0.39, during warm-up. Nothing in this chart reached a different verdict, including every tool call failing and every new outcome failing for 15 check-ins.
 
 ## Limits
 
