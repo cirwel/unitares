@@ -998,3 +998,11 @@ def test_moved_ref_link_forms(stub_repo, doc_health, link):
     md.write_text(f"See {link}.\n")
     warnings = doc_health.check_moved_refs([md], {"src/lease_plane/client.py"})
     assert len(warnings) == 1
+
+
+def test_moved_ref_link_that_resolves_beside_the_document_is_fine(stub_repo, doc_health):
+    md = stub_repo / "docs" / "design.md"
+    md.parent.mkdir(parents=True)
+    (md.parent / "client.py").touch()
+    md.write_text("See [client](client.py).\n")
+    assert doc_health.check_moved_refs([md], {"client.py"}) == []
