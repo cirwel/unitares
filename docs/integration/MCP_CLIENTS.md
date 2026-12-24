@@ -50,7 +50,9 @@ every tool appears twice under two names. Antigravity and Hermes need the layer
 and a direct entry together.
 
 Claude Code and Codex plugin hooks also take per-file edit leases. Those go to a
-separate service, the lease plane on `:8788`, not to the governance server.
+second port, `:8788`, not to `/mcp/`. With the one-command install the
+governance server answers file claims on that port itself; a server deployment
+runs the separate lease plane there.
 
 For Hermes, install the reviewed `unitares` plugin from the Hermes plugin
 catalog with `hermes plugins install unitares`
