@@ -21,8 +21,15 @@ defmodule AgentOrchestrator.Profiles do
                   "secrets": {"CHILD_VAR": "ORCHESTRATOR_VAR"}},
           "vars": {"PROMPT": {"max_bytes": 65536, "pattern": "...", "required": true}},
           "lineage": "none" | "caller", "server_url": "http://...", "lease": false,
+          "write_capable": true,
           "max_runtime_ms": 600000, "max_output_lines": 1000,
           "max_concurrent": 2, "max_per_hour": 30}}}
+
+  `write_capable` marks a profile whose agent may change files in a working
+  directory; absent means false. It is an attribute of the profile, never
+  inferred from its name, and `AgentOrchestrator.HTTPRouter` asks for the
+  write token on such a profile when one is configured
+  (`AgentOrchestrator.HTTPAuth`).
 
   Unknown keys are refused. The file and its directory must belong to this
   user and be writable by no one else. Without the variable, profile spawns
@@ -112,7 +119,7 @@ defmodule AgentOrchestrator.Profiles do
   @doc """
   Validate a request body against the loaded profiles and build its runner
   spec, without its secrets. Returns `{:ok, %{profile: name, spec: spec,
-  digest: digest, revision: profile_digest}}` or `{:error, code, detail}`,
+  digest: digest, revision: profile_digest, write_capable: boolean}}` or `{:error, code, detail}`,
   where `code` is `:schema_invalid`, `:unknown_profile` or
   `:profiles_unavailable`. Admission must be given the same `revision`.
   """
@@ -627,6 +634,8 @@ defmodule AgentOrchestrator.Profiles do
       file: state.file,
       digest: state.digest,
       profiles: profiles |> Map.keys() |> Enum.sort(),
+      # By attribute, for the doctor: the loaded profiles marked write-capable.
+      write_capable: for({n, %{write_capable: true}} <- profiles, do: n) |> Enum.sort(),
       unconfigured: unconfigured,
       error: state.error
     }
