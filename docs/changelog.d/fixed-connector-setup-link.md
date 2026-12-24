@@ -1,0 +1,1 @@
+- **dashboard:** when OAuth is not configured or failed to start, the Connectors tab now links to `docs/integration/REMOTE_CONNECTORS.md`, the page that holds the setup steps, and a test fails if that page is moved or removed.

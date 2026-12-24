@@ -814,6 +814,12 @@ def test_connectors_route_distinguishes_oauth_startup_failure_from_unconfigured(
     r_unconfigured = TestClient(unconfigured_app).get("/auth/connectors", headers=headers)
     assert r_unconfigured.status_code == 503
     assert "OAuth is not configured on this server" in r_unconfigured.json()["error"]
+    # The link must name a setup page that exists in this repository.
+    from pathlib import Path
+
+    assert r_unconfigured.json()["setup_url"] == routes._SETUP_URL
+    assert routes._SETUP_URL.endswith("/" + routes._SETUP_DOC)
+    assert (Path(__file__).resolve().parents[1] / routes._SETUP_DOC).is_file()
 
     failed_app = Starlette()
     _register_application_routes(
@@ -830,5 +836,6 @@ def test_connectors_route_distinguishes_oauth_startup_failure_from_unconfigured(
     assert r_failed.status_code == 503
     err = r_failed.json()["error"]
     assert "OAuth startup failed on this server" in err
+    assert r_failed.json()["setup_url"] == routes._SETUP_URL
     assert "not configured" not in err
     assert "unitares_connector_" not in err
