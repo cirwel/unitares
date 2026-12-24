@@ -52,7 +52,7 @@ them written down as a rule:
 | --- | --- | --- |
 | Dialectic phase / resolve | `dialectic` MCP tool → Python → `POST /v1/dialectic/{phase,resolve}` (`src/mcp_handlers/dialectic/beam_resolve_client.py`, called from `dialectic/session.py:204` and `handlers.py:134`) | BEAM verb behind a capability — **yes** |
 | `agent:/` presence lease | Server-side side-effect on the onboard/check-in path (`src/mcp_handlers/identity/agent_presence_lease.py`) | BEAM verb behind a capability — **deliberately no** |
-| `/v1/msg/send`, `/v1/msg/inbox` | Raw HTTP with out-of-band credentials only (`elixir/.../http_router.ex:644,694`) | **unanswered** |
+| `/v1/msg/send`, `/v1/msg/inbox` | Raw HTTP with out-of-band credentials only (`post "/v1/msg/send"` and `post "/v1/msg/inbox"` in `elixir/lease_plane/lib/unitares_lease_plane/http_router.ex`) | **unanswered** |
 
 The middle row is the one to read carefully, because it is easy to mistake for a
 precedent and it is not one. `agent_presence_lease.py` *does* mint the identity
@@ -201,7 +201,7 @@ route and whose agent-facing adapter preserves governance assurance. The
 adapter is part of the security boundary, not a disposable forwarding shim.
 **That composite implementation is not representable today, and an earlier
 draft of this section overstated how close it is.** `_capability_record`
-(`src/interface_contract.py:155`) can only describe tools that exist in the
+(in `src/interface_contract.py`) can only describe tools that exist in the
 `@mcp_tool` registry:
 `get_public_tool_definitions` filters every definition against that registry,
 the record's `implementation` field is the alias-resolved *Python tool name*,
@@ -232,8 +232,8 @@ Two conventions this must follow:
 
 - **Consolidated action-router tools**, one per noun (`msg`, `lease`) — like
   `knowledge` and `dialectic` — not eight new names on a registry that already
-  carries 66 registered tools, 30 of them advertised in the default `lite`
-  profile.
+  carries 43 registered tools plus 8 workflow aliases, all advertised in every
+  tool mode.
 - **Stakes classification is mandatory, not optional.** Every new `(tool,
   action)` pair needs an entry in `src/mcp_handlers/stakes_table.py`, which
   fails closed to `high` for unknown pairs. The table is currently inert (no
@@ -441,14 +441,14 @@ refuse, not fall back.
 two of them.** `inbox` is not a read: `Repo.inbox/2` atomically claims a
 recipient's pending rows — one statement sets `delivery_state='delivered'`
 before returning them, using `FOR UPDATE SKIP LOCKED`
-(`elixir/.../repo.ex:653-690`). A timeout between BEAM's commit and the
+(`inbox/2` in `elixir/lease_plane/lib/unitares_lease_plane/repo/messaging.ex`). A timeout between BEAM's commit and the
 caller's receipt makes that mail **unreachable through the normal inbox query**
-until `purge_expired_messages` reaps it at TTL (`repo.ex:692-717`); refusing
+until `purge_expired_messages` reaps it at TTL (same module); refusing
 the retry does not bring those rows back into the inbox. The rows are not
 physically destroyed at commit, which matters: a design that reads by cursor
 rather than by claim can still see them. `send` takes no caller-supplied
 idempotency key — `send_message` omits `message_id` on insert
-(`repo.ex:603-610`) and migration 069 line 103 supplies
+(`repo/messaging.ex`) and migration 069 line 103 supplies
 `DEFAULT gen_random_uuid()` — so retrying an ambiguous timeout can post the
 same message twice.
 
@@ -729,8 +729,8 @@ does not establish runtime readiness.
 
 **Steps 1 and 2 also have a concrete prerequisite this document originally
 missed.**
-`mint_lease_attestation` refuses any path that is not `/v1/lease/...`
-(`validate_path`, `src/lease_attestation.py:176-184`), so the server-side
+`mint_lease_attestation` (`src/lease_attestation.py`) refuses any method/path pair outside the calling mint site's
+declared scope, and no mint site declares `/v1/msg/send` or `/v1/msg/inbox`, so the server-side
 minting helper that §7's invariant depends on **cannot mint a proof for
 `/v1/msg/send` or `/v1/msg/inbox` today**. Be precise about what widening that
 allowlist changes, because an earlier draft overstated it: every attestation
