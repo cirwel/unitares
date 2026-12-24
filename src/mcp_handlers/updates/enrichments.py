@@ -1098,7 +1098,9 @@ def enrich_reading_coverage(ctx: UpdateContext) -> None:
 
 # ─── Axis readings ──────────────────────────────────────────────────
 
-@enrichment(order=207, lite_safe=True)
+# Not lite_safe: it keeps the previous source on the monitor, so it has to run
+# on minimal check-ins too or the next notice compares against a stale source.
+@enrichment(order=207)
 def enrich_axis_readings(ctx: UpdateContext) -> None:
     """Say where each published E/I/S/V number comes from, on every check-in.
 

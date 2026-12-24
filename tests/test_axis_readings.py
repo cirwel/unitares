@@ -359,3 +359,12 @@ def test_observe_current_state_carries_source_and_axis_readings():
     assert current["primary_eisv_source"] == source
     assert current["axis_readings"] == readings
     assert (current["E"], current["I"], current["S"], current["V"]) == monitor.get_primary_eisv()
+
+
+def test_source_tracking_enrichment_runs_on_minimal_check_ins():
+    """The enrichment keeps the previous source, so the minimal skip must not apply."""
+    import src.mcp_handlers.updates.enrichments  # noqa: F401 - registers enrichments
+    from src.mcp_handlers.updates.pipeline import _ENRICHMENTS
+
+    entry = next(e for e in _ENRICHMENTS if e.name == "enrich_axis_readings")
+    assert entry.lite_safe is False
