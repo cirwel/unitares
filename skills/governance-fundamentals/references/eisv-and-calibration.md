@@ -102,6 +102,12 @@ from your previous check-in: a jump between the two vectors is then a change of
 source, not of your state. The default `sync_state` receipt shows no E/I/S/V
 and carries neither.
 
+When you pass `confidence` on a check-in, the response also carries
+`stated_confidence`: your value, its `source` (`stated`, `capped`, or
+`defaulted` when a relay filled it in), a `reference` (the median of your own
+recent statements, once three exist) and the signed `deviation` from it. It is
+your own readout. Nothing scores it and no axis, risk term or verdict reads it.
+
 With unread axes held (the default), live estimation stages count check-ins that
 read something:
 
