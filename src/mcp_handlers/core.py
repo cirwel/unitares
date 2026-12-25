@@ -764,8 +764,9 @@ async def handle_process_agent_update(arguments: Dict[str, Any]) -> Sequence[Tex
         # the archival liveness gate can distinguish a live ephemeral agent from
         # an exited one. Residents + raw-MCP agents bypass onboard, so liveness
         # belongs here. Fire-and-forget; never affects the check-in result.
-        # Not for receipt_only: a lookup may be made for an agent that has exited.
-        if arguments.get("receipt_only") is not True:
+        # Not for a lookup, well formed or not: it may be made for an agent that
+        # has exited.
+        if arguments.get("receipt_only") is None or arguments["receipt_only"] is False:
             _schedule_agent_presence_heartbeat(ctx)
         return result
     except PermissionError as e:

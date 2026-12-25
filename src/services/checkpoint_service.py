@@ -233,6 +233,25 @@ def checkpoint_boundary_response(ctx, *, code: str, message: str, replay: bool =
     return [TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))]
 
 
+# What a lookup's answer means for the caller, by error code; None is "found".
+_LOOKUP_NEXT_ACTION = {
+    None: (
+        "This check-in is recorded; do not send it again. "
+        "No new assessment or policy decision is supplied."
+    ),
+    "CHECKPOINT_NOT_FOUND": (
+        "Send the check-in with the same idempotency_key and content. "
+        "If an earlier attempt may still be running, ask again first."
+    ),
+    "CHECKPOINT_KEY_CONFLICT": (
+        "This key belongs to other content. Repeat the lookup with the original "
+        "content, or use a new key for a new check-in."
+    ),
+    "CHECKPOINT_LOOKUP_KEY_REQUIRED": "Repeat the lookup with the check-in's idempotency_key.",
+    "CHECKPOINT_LOOKUP_UNAVAILABLE": "Repeat the lookup later.",
+}
+
+
 async def checkpoint_receipt_only_response(ctx):
     """Answer ``receipt_only``: report an existing checkpoint, accept nothing.
 
@@ -256,6 +275,7 @@ async def checkpoint_receipt_only_response(ctx):
         payload = {
             "success": success, "agent_id": agent_id, "receipt_only": True,
             "checkpoint": checkpoint, "assessment_repeated": False,
+            "next_action": _LOOKUP_NEXT_ACTION[code],
         }
         if code is not None:
             payload.update(error_code=code, error=message)
@@ -279,14 +299,16 @@ async def checkpoint_receipt_only_response(ctx):
                 message="No checkpoint exists for this identity, idempotency key and content.",
             )
         checkpoint = receipt.to_dict()
-        if getattr(ctx, "checkin_assessor", None) == "none":
+        # The record comes first: the server may have had an assessor when the
+        # check-in was accepted and have none now.
+        status = await db.get_checkpoint_assessment_status(
+            checkpoint_id=receipt.checkpoint_id, assessor=ASSESSOR,
+        )
+        if status is None and getattr(ctx, "checkin_assessor", None) == "none":
             checkpoint["assessment"] = {
                 "assessor": "none", "status": "not_requested", "automatic_replay": False,
             }
         else:
-            status = await db.get_checkpoint_assessment_status(
-                checkpoint_id=receipt.checkpoint_id, assessor=ASSESSOR,
-            )
             checkpoint["assessment"] = {
                 "assessor": ASSESSOR, "status": status or "not_claimed",
                 "automatic_replay": False,

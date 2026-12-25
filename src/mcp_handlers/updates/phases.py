@@ -434,7 +434,7 @@ async def resolve_identity_and_guards(ctx: UpdateContext) -> Optional[Sequence[T
         from src.services.checkpoint_service import checkpoint_receipt_only_response
 
         return await checkpoint_receipt_only_response(ctx)
-    if receipt_only not in (None, False):
+    if receipt_only is not None and receipt_only is not False:
         # The REST path does not run schema validation. A caller that meant
         # to ask and sent "true" must not have a check-in accepted instead.
         return [error_response(

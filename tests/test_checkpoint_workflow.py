@@ -903,7 +903,7 @@ async def test_receipt_only_is_refused_like_a_check_in_when_the_caller_did_not_p
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", ["true", 1, "yes", [True]])
+@pytest.mark.parametrize("value", ["true", 1, 0, 0.0, "", "yes", [True]])
 async def test_receipt_only_that_is_not_a_boolean_is_refused_and_nothing_is_accepted(value):
     ledger = _CheckpointLedger()
     asking = _harness(ledger, receipt_only=value)
@@ -955,9 +955,36 @@ async def test_receipt_only_on_a_server_with_no_assessor():
     assert result["checkpoint"]["assessment"] == {
         "assessor": "none", "status": "not_requested", "automatic_replay": False,
     }
-    asking.db.get_checkpoint_assessment_status.assert_not_awaited()
 
 
 def test_receipt_only_is_a_declared_boolean_parameter():
     assert ProcessAgentUpdateParams().receipt_only is False
     assert ProcessAgentUpdateParams(receipt_only=True).receipt_only is True
+
+
+@pytest.mark.asyncio
+async def test_receipt_only_reports_the_recorded_assessment_after_the_assessor_is_switched_off():
+    ledger = _CheckpointLedger()
+    first = _harness(ledger)
+    first.assess.side_effect = RuntimeError("assessment failed")
+    await _run(first)
+
+    with patch("src.services.update_workflow_service.checkin_assessor", return_value="none"), patch(
+        "src.agent_loop_detection.policy_actuation_posture", return_value="observe",
+    ):
+        result = await _run(_harness(ledger, receipt_only=True))
+
+    assert result["checkpoint"]["assessment"]["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_each_receipt_only_answer_says_what_to_do_next():
+    ledger = _CheckpointLedger()
+    missing = await _run(_harness(ledger, receipt_only=True))
+    await _run(_harness(ledger))
+    found = await _run(_harness(ledger, receipt_only=True))
+    conflict = await _run(_harness(ledger, text="Other work.", receipt_only=True))
+
+    assert "do not send it again" in found["next_action"]
+    assert missing["next_action"].startswith("Send the check-in")
+    assert "other content" in conflict["next_action"]

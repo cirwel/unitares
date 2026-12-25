@@ -382,7 +382,7 @@ async def test_release_that_leaves_another_holder_does_not_skip_later_inserts(mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("receipt_only, renewals", [(True, 0), (False, 1)])
+@pytest.mark.parametrize("receipt_only, renewals", [(True, 0), ("true", 0), (0, 0), (False, 1), (None, 1)])
 async def test_a_receipt_lookup_does_not_renew_presence(monkeypatch, receipt_only, renewals):
     from src.mcp_handlers import core
 
