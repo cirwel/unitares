@@ -316,6 +316,21 @@ async def unwrap_kwargs(name: str, arguments: Dict[str, Any], ctx) -> Any:
     return name, arguments, ctx
 
 
+def review_action_error(name: str, arguments: dict):
+    """Apply the same shortcut contract on typed MCP and shared dispatch."""
+    if name == "request_review" and arguments.get("action", "request") not in (
+        "request", "list", "get",
+    ):
+        return error_response(
+            "No review was opened. For other actions, inspect "
+            "describe_tool(tool_name='dialectic') and call "
+            "use_tool(tool_name='dialectic', arguments={...}).",
+            error_code="USE_DIALECTIC",
+            error_category="validation_error",
+        )
+    return None
+
+
 async def resolve_alias(name: str, arguments: Dict[str, Any], ctx) -> Any:
     """Resolve tool aliases, inject action parameters, normalize alias params."""
     from ..tool_stability import resolve_tool_alias
@@ -483,6 +498,12 @@ async def inject_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
 async def validate_params(name: str, arguments: Dict[str, Any], ctx) -> Any:
     """Parameter validation: aliases → Pydantic model_validate (if available)."""
     from ..validators import apply_param_aliases
+
+    # Keep alias resolution in sync with the identity gate. Check the original
+    # shortcut before normalization can turn an invalid action into a default.
+    error = review_action_error(getattr(ctx, "original_name", None) or name, arguments)
+    if error is not None:
+        return [error]
 
     # The MCP protocol wrapper retains this original dict to attribute its
     # post-dispatch audit row. Validation may replace ``arguments`` with a

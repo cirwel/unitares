@@ -258,8 +258,11 @@ async def _execute_http_tool_in_context(
         set_session_signals,
     )
 
+    from src.mcp_handlers.middleware.params_step import unwrapped_views
+
     signals = access._build_http_session_signals(request)
-    if agent_scope is None and _DIAGNOSTIC_CALLS.matches(tool_name, arguments):
+    views = unwrapped_views(arguments, access._DISPATCH_UNWRAP_DEPTH) if "kwargs" in arguments else (arguments,)
+    if agent_scope is None and any(_DIAGNOSTIC_CALLS.matches(tool_name, view) for view in views):
         from dataclasses import replace
 
         # A dashboard session or configured bearer can read diagnostics.

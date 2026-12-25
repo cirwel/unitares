@@ -416,6 +416,25 @@ def _strict_identity_refusal_or_none(
     )
 
 
+def _http_probe_arguments(tool_name: str, arguments: dict) -> dict | None:
+    """Separate REST transport metadata from the request the probe understands."""
+    if tool_name not in ("health_check", "get_server_info", "describe_tool"):
+        return arguments
+
+    from src.diagnostic_visibility import can_read_diagnostics
+    from src.mcp_handlers.context import get_csid_transport_injected
+
+    # Privileged REST health reads run live checks, never the snapshot probe.
+    if tool_name == "health_check" and can_read_diagnostics():
+        return None
+    probe = arguments.copy()
+    if get_csid_transport_injected() or not probe.get("client_session_id"):
+        probe.pop("client_session_id", None)
+    probe.pop("client_hint", None)
+    probe.pop("model_type", None)
+    return probe
+
+
 async def execute_http_tool(tool_name: str, arguments: Dict[str, Any]) -> Any:
     """Execute a tool for the HTTP API.
 
@@ -485,11 +504,12 @@ async def execute_http_tool(tool_name: str, arguments: Dict[str, Any]) -> Any:
         # the existing Python path — same fallback semantics as the MCP
         # wrapper at ``src/mcp_server.py::get_tool_wrapper``.
         beam_url = wave3a_get_route(tool_name)
-        if beam_url is not None and probe_supports_call(tool_name, arguments):
+        probe_args = _http_probe_arguments(tool_name, arguments) if beam_url is not None else None
+        if probe_args is not None and probe_supports_call(tool_name, probe_args):
             proxy_result = await proxy_to_beam(
                 tool_name=tool_name,
                 beam_url=beam_url,
-                kwargs=arguments,
+                kwargs=probe_args,
             )
             if proxy_result.ok:
                 latency_ms = int((time.monotonic() - t0) * 1000)

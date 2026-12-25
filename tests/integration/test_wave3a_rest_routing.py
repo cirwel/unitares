@@ -78,6 +78,7 @@ async def _beam_stub_handler(request: Request) -> Response:
         parsed = json.loads(body) if body else {}
     except Exception:
         parsed = {}
+    request.app.state.last_call = parsed
     return JSONResponse(
         {
             "ok": True,
@@ -96,6 +97,7 @@ class _StubServer:
     def __init__(self, port: int) -> None:
         self.port = port
         app = Starlette(routes=[Route("/", _beam_stub_handler, methods=["POST"])])
+        self.app = app
         config = uvicorn.Config(
             app,
             host="127.0.0.1",
@@ -223,12 +225,12 @@ def stub_tool_usage(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.asyncio
 async def test_rest_routing_hit_returns_unwrapped_beam_response(
-    stub_server, captured_events, monkeypatch: pytest.MonkeyPatch, resolved_diagnostic_reader
+    stub_server, captured_events, monkeypatch: pytest.MonkeyPatch
 ):
     """Routed tool over REST → BEAM response (unwrapped), direct handler untouched.
 
     Asserts:
-    - Result carries ``served_by=beam_stub`` (BEAM was hit).
+    - The stub receives the public request without transport metadata.
     - Envelope transport keys (``ok``, ``protocol_version``) are stripped
       so REST callers see handler-shape output (parity with the Python
       direct handler).
@@ -253,22 +255,26 @@ async def test_rest_routing_hit_returns_unwrapped_beam_response(
     )
     wave3a_routing.set_route("health_check", stub_server.url)
 
-    result = await http_tool_service.execute_http_tool(
-        "health_check", {"lite": True}
-    )
+    from src.http_routes import access, tools
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(access, "_extract_client_session_id", AsyncMock(return_value=("synthetic", False)))
+    args = {"lite": True, "client_hint": "test", "model_type": "test"}
+    await tools._inject_http_client_session(None, args)
+    result = await http_tool_service.execute_http_tool("health_check", args)
 
     assert direct_handler_calls == []
-    assert isinstance(result, dict)
-    # Envelope transport keys stripped by _unwrap_wave3a_envelope_for_http.
-    assert "ok" not in result
-    assert "protocol_version" not in result
-    # Handler payload preserved.
-    assert result["served_by"] == "beam_stub"
-    assert result["status"] == "healthy"
-    assert result["echo"] == {
+    assert result == {"status": "healthy"}
+    assert stub_server.app.state.last_call == {
         "tool_name": "health_check",
         "arguments": {"lite": True},
     }
+    assert args["client_session_id"] == "synthetic"
+    for name, query in (("get_server_info", {}), ("describe_tool", {"tool_name": "observe", "lite": True})):
+        wave3a_routing.set_route(name, stub_server.url)
+        await http_tool_service.execute_http_tool(name, {**args, **query})
+        expected = {"tool_name": "observe"} if name == "describe_tool" else {"lite": True}
+        assert stub_server.app.state.last_call == {"tool_name": name, "arguments": expected}
     # Success path emits no events.
     assert captured_events == []
 
