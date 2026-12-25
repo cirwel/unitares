@@ -241,13 +241,8 @@ def test_record_not_grade_wording_meets_legibility_vocab_and_byte_contracts():
     assert "to grade that check-in" not in sync_rNg
     assert "call the separate simulate_update tool" in sync_rNg
     assert not _find_private_vocab(sync_rNg, "sync_state.record_not_grade_wording")
-    # Opens with recognised verb and contains zero dated policy markers
-    problems = [
-        p
-        for p in check_description("sync_state", sync_rNg)
-        if not p.startswith("first line is ")
-    ]
-    assert not problems, problems
+    # Conforms fully to the routing-line contract (<= 140 char Line 1, verb opener, no dated policy IDs)
+    assert check_description("sync_state", sync_rNg) == []
 
     pau_short = ce.checkin_tool_description(
         "process_agent_update",
@@ -259,10 +254,14 @@ def test_record_not_grade_wording_meets_legibility_vocab_and_byte_contracts():
         wording_variant="record_not_grade_wording",
         verbosity="full",
     )
+    assert check_description("process_agent_update", pau_short) == []
     assert EISV_INLINE_SUMMARY in pau_short
-    assert EISV_INLINE_SUMMARY in pau_full
+    assert pau_short.count(EISV_INLINE_SUMMARY) == 1
+    assert pau_full.count(EISV_INLINE_SUMMARY) == 1
     assert "observational state estimate rather than a grade" in pau_short
     assert "nothing to grade this check-in against" not in pau_short
+    assert "nothing to grade this check-in against" not in pau_full
+    assert "Record a work check-in. After admission" not in pau_full
     assert "the separate simulate_update tool" in pau_short
     assert "S22 PROVENANCE FIELDS" in pau_full
 
@@ -537,7 +536,11 @@ async def test_stateless_onboard_without_wording_surface_is_honest_until_describ
             (await handle_list_tools({"lite": False, "client_session_id": ctrl_csid}))[0].text
         )
         by_name = {t["name"]: t["description"] for t in list_full["tools"]}
-        assert "to grade that check-in later" in by_name["sync_state"]
+        expected_ctrl_first_line = ce.checkin_tool_description(
+            "sync_state", wording_variant="baseline"
+        ).splitlines()[0]
+        assert by_name["sync_state"] == expected_ctrl_first_line
+        assert "not a grade" not in by_name["sync_state"]
         await asyncio.sleep(0)
     finally:
         reset_session_context(ctx_ctrl)
