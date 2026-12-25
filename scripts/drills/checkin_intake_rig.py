@@ -129,6 +129,11 @@ class Proxy:
         self._server.close()
 
 
+def fields(body) -> dict:
+    """The reply as an object. A failing server may send text or nothing."""
+    return body if isinstance(body, dict) else {}
+
+
 def http(method: str, url: str, body=None, token: str | None = None, timeout: float = 10.0):
     """Returns (status, decoded body); raises OSError when there is no reply."""
     request = urllib.request.Request(url, method=method)
@@ -261,10 +266,12 @@ class Rig:
 
     def python_health(self):
         status, body = http("GET", f"http://127.0.0.1:{self.python_port}/health", timeout=3)
-        return status == 200 and body.get("database", {}).get("status") == "connected"
+        return status == 200 and fields(body).get("database", {}).get("status") == "connected"
 
     def intake(self):
         _, body = http("GET", f"http://127.0.0.1:{self.lease_port}/v1/health", token=self.lease_token, timeout=5)
+        if "checkin_intake" not in fields(body):
+            raise ValueError(f"no intake state in {body!r:.200}")
         return body["checkin_intake"]
 
     def tool(self, name: str, arguments: dict, timeout: float = 70.0):
@@ -272,7 +279,7 @@ class Rig:
             "POST", f"http://127.0.0.1:{self.python_port}/v1/tools/call",
             {"name": name, "arguments": arguments}, token=self.api_token, timeout=timeout,
         )
-        return body.get("result")
+        return fields(body).get("result")
 
     def submit(self, queue_key: str, arguments: dict, timeout: float = 10.0):
         return http(

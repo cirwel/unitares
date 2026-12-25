@@ -992,6 +992,18 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
   end
 
   @tag capture_log: true
+  test "a dead subscriber whose exit is not yet known does not keep a new one out", %{dir: dir} do
+    j = start(dir)
+    {dead, ref} = spawn_monitor(fn -> :ok end)
+    assert_receive {:DOWN, ^ref, :process, ^dead, _}, 5_000
+    :sys.replace_state(j, &%{&1 | subscriber: {dead, make_ref()}})
+
+    assert {:ok, []} = Journal.subscribe(j, self())
+    {:ok, 1} = Journal.append(j, item(1))
+    assert_receive {:checkin_intake_accepted, %{id: "id-1"}}, 5_000
+    stop(j)
+  end
+
   test "a crash report does not print held payloads", %{dir: dir} do
     j = start(dir)
     {:ok, _} = Journal.append(j, Map.put(item(1), :payload, %{"secret" => "do-not-print-me"}))

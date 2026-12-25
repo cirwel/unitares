@@ -268,13 +268,64 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClient do
     end
   end
 
+  # `:httpc` runs a request in a process of its own, which goes on when the
+  # caller is killed. An attempt that is stopped must not leave its request
+  # open beside the one that replaces it, so a guard makes the request on
+  # the caller's behalf and cancels it when the caller goes away.
+  defp request(method, request, http_opts) do
+    caller = self()
+    tag = make_ref()
+    {guard, monitor} = spawn_monitor(fn -> guard(caller, tag, method, request, http_opts) end)
+
+    result =
+      receive do
+        {^tag, {:ok, id}} -> await_reply(id, http_opts)
+        {^tag, {:error, reason}} -> {:error, reason}
+        {:DOWN, ^monitor, :process, ^guard, _reason} -> {:error, :http_client_down}
+      end
+
+    send(guard, {tag, :done})
+    Process.demonitor(monitor, [:flush])
+    result
+  end
+
+  defp guard(caller, tag, method, request, http_opts) do
+    monitor = Process.monitor(caller)
+    result = start_request(method, request, http_opts, caller)
+    send(caller, {tag, result})
+
+    with {:ok, id} <- result do
+      receive do
+        {^tag, :done} -> :ok
+        {:DOWN, ^monitor, :process, ^caller, _reason} -> :ok
+      end
+
+      # Does nothing to a request that has been answered.
+      :httpc.cancel_request(id, @profile)
+    end
+  catch
+    _kind, _reason -> :ok
+  end
+
   # If the profile's process is gone, `:httpc.request/5` exits, and the
   # exit reason holds the whole request: the bearer and the arguments.
   # The exit is caught here so that neither reaches a log or a caller.
-  defp request(method, request, http_opts) do
-    :httpc.request(method, request, http_opts, [body_format: :binary], @profile)
+  defp start_request(method, request, http_opts, receiver) do
+    options = [body_format: :binary, sync: false, receiver: receiver]
+    :httpc.request(method, request, http_opts, options, @profile)
   catch
     :exit, _reason -> {:error, :http_client_down}
+  end
+
+  # `:httpc` keeps the time itself and reports a timeout. The limit here is
+  # for a client that goes away without a word.
+  defp await_reply(id, http_opts) do
+    receive do
+      {:http, {^id, {:error, reason}}} -> {:error, reason}
+      {:http, {^id, {_status_line, _headers, _body} = reply}} -> {:ok, reply}
+    after
+      http_opts[:timeout] + http_opts[:connect_timeout] + 1_000 -> {:error, :http_client_down}
+    end
   end
 
   defp decode(response) do

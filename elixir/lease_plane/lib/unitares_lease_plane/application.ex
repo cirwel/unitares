@@ -215,11 +215,14 @@ defmodule UnitaresLeasePlane.Application do
 
     opts = [strategy: :one_for_one, name: UnitaresLeasePlane.Supervisor]
 
+    # Before the HTTP listener is up: a submit that comes in ahead of the
+    # intake is told "not running" (503, try again), not "off" (404).
+    UnitaresLeasePlane.CheckinIntake.configure_from_env()
+
     with {:ok, pid} <- Supervisor.start_link(children, opts) do
       # After everything else is up, and never able to fail this start: the
       # check-in intake is a temporary child that the lease plane can run
       # without. Off unless UNITARES_CHECKIN_INTAKE=1.
-      UnitaresLeasePlane.CheckinIntake.configure_from_env()
       UnitaresLeasePlane.CheckinIntake.start_under(pid)
       {:ok, pid}
     end

@@ -424,12 +424,13 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
         {:stop, {:sync_failed, reason}, {:error, {:sync_failed, reason}}, state}
 
       %{subscriber: {other, _ref}} when other != pid ->
-        {:reply, {:error, :already_subscribed}, state}
+        # Its replacement can ask before the notice of its exit is here.
+        if Process.alive?(other),
+          do: {:reply, {:error, :already_subscribed}, state},
+          else: subscribe_now(state, pid)
 
-      %{subscriber: current} ->
-        if current, do: Process.demonitor(elem(current, 1), [:flush])
-        ref = Process.monitor(pid)
-        {:reply, {:ok, pending_items(state)}, %{state | subscriber: {pid, ref}}}
+      _free_or_same ->
+        subscribe_now(state, pid)
     end
   end
 
@@ -450,6 +451,12 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
         # Rewriting the file would renumber what survived and hide the gap.
         {:reply, {:error, :integrity}, state}
     end
+  end
+
+  defp subscribe_now(state, pid) do
+    if state.subscriber, do: Process.demonitor(elem(state.subscriber, 1), [:flush])
+    ref = Process.monitor(pid)
+    {:reply, {:ok, pending_items(state)}, %{state | subscriber: {pid, ref}}}
   end
 
   defp compact_now(state) do

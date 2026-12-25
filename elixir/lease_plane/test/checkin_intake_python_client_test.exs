@@ -50,6 +50,28 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClientTest do
     {:ok, opts: [url: "http://127.0.0.1:#{port}/", token: "stub-token"]}
   end
 
+  test "a caller that is killed takes its request with it" do
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listen)
+    opts = [url: "http://127.0.0.1:#{port}", timeout_ms: 60_000]
+
+    caller = spawn(fn -> PythonClient.deliver(item(%{"response_text" => "x"}), opts) end)
+    {:ok, socket} = :gen_tcp.accept(listen, 5_000)
+    {:ok, "POST " <> _} = :gen_tcp.recv(socket, 0, 5_000)
+    Process.exit(caller, :kill)
+
+    # The server never answers; the connection is closed from the far side.
+    assert closed?(socket)
+    :gen_tcp.close(listen)
+  end
+
+  defp closed?(socket) do
+    case :gen_tcp.recv(socket, 0, 5_000) do
+      {:ok, _rest_of_request} -> closed?(socket)
+      {:error, reason} -> reason == :closed
+    end
+  end
+
   defp tools(parameters) do
     listing = %{
       "tools" => [
