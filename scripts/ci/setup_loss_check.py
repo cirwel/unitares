@@ -159,12 +159,14 @@ def result_matched(s: Server) -> None:
 @ability("a finding is saved under its author", core=True)
 def finding_saved(s: Server) -> None:
     s.state["findings"] = ids = []
-    for summary, extra in (
-        ("Parser pool exhausted under retry storm", {"tags": ["parser", "database"]}),
-        ("Parser retry storm fixed by backoff", {"tags": ["parser"]}),
+    for summary, tags in (
+        (f"Parser pool exhausted under retry storm {s.state['run']}", ["parser", "database"]),
+        (f"Parser retry storm fixed by backoff {s.state['run']}", ["parser"]),
+        # Shares no word or tag with any search below, so finding it means the search did not filter.
+        ("Login cookies vanish at sign-out", ["browser"]),
     ):
-        reply = s.call("knowledge", action="store", summary=f"{summary} {s.state['run']}", details="setup loss check",
-                       discovery_type="insight", **extra)
+        reply = s.call("knowledge", action="store", summary=summary, details="setup loss check",
+                       discovery_type="insight", tags=tags)
         ids.append(first(reply, "discovery_id"))
         need(ids[-1], "no id for a saved finding")
         saved = s.call("knowledge", "b", action="details", discovery_id=ids[-1]).get("discovery") or {}
@@ -173,7 +175,9 @@ def finding_saved(s: Server) -> None:
 
 def found(s: Server, which: int, **query: Any) -> None:
     rows = s.call("knowledge", "b", action="search", limit=20, **query).get("discoveries") or []
-    need(any(s.state["findings"][which] in json.dumps(row) for row in rows), f"not in the results for {query}")
+    ids = {row.get("discovery_id") or row.get("id") for row in rows}
+    need(s.state["findings"][which] in ids, f"not in the results for {query}")
+    need(s.state["findings"][2] not in ids, f"an unrelated finding is in the results for {query}")
 
 
 @ability("another agent finds it by its words", core=True)
@@ -206,7 +210,7 @@ def replies(s: Server) -> None:
 
 @ability("a replaced finding names its replacement", core=True)
 def replaced(s: Server) -> None:
-    old, new = s.state["findings"]
+    old, new = s.state["findings"][:2]
     s.call("knowledge", action="supersede", discovery_id=new, supersedes_id=old)
     details = s.call("knowledge", action="details", discovery_id=old)
     need(new in json.dumps(details), "the old finding does not name the new one")

@@ -89,11 +89,18 @@ def test_only_a_real_match_counts_as_matched(monkeypatch, binding, matched):
             check.outcome_binds(server, "p")
 
 
-def test_a_row_from_an_earlier_run_does_not_count(monkeypatch):
-    server = check.Server("http://x", {"findings": ["this-run"]})
-    monkeypatch.setattr(server, "call", lambda *_, **__: {"discoveries": [{"discovery_id": "earlier-run"}]})
-    with pytest.raises(AssertionError):
+@pytest.mark.parametrize("rows, right", [
+    (["wanted"], True), (["wanted", "earlier-run"], True), (["earlier-run"], False), ([], False),
+    (["wanted", "unrelated"], False),
+])
+def test_a_search_must_return_the_finding_and_leave_out_the_unrelated_one(monkeypatch, rows, right):
+    server = check.Server("http://x", {"findings": ["wanted", "other", "unrelated"]})
+    monkeypatch.setattr(server, "call", lambda *_, **__: {"discoveries": [{"discovery_id": row} for row in rows]})
+    if right:
         check.found(server, 0, query="pool")
+    else:
+        with pytest.raises(AssertionError):
+            check.found(server, 0, query="pool")
 
 
 @pytest.mark.parametrize("author, right", [("a", True), ("b", False), (None, False)])
