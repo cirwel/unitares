@@ -392,9 +392,23 @@ def test_tree_entry_recursive_and_truncated_tree_sha_fallback_and_transient_exit
     # Truncated recursive tree walks tree SHAs component-by-component.
     assert reader.tree_entry("ref_trunc", "src/a.py") == {"path": "a.py", "mode": "100644", "type": "blob", "sha": "cccc"}
     assert reader.tree_entry("ref_trunc", "no/such/file.py") is None
-    # 502 raises TransientProofError -> CLI main() returns exit 2.
+    # 502 and 404 both raise TransientProofError -> CLI main() returns exit 2 (never cached permanently).
     assert verifier.main(["--repo", "o/r", "--base", "master", "--pinned", "p1", "--head", "err502"]) == 2
-    assert verifier.main(["--repo", "o/r", "--base", "master", "--pinned", "p1", "--head", "missing404"]) == 1
+    assert verifier.main(["--repo", "o/r", "--base", "master", "--pinned", "p1", "--head", "missing404"]) == 2
+    # Structural refusal (non-merge commit) returns definitive exit 1.
+    assert verifier.main(["--repo", "o/r", "--base", "master", "--pinned", "p1", "--head", "ref_trunc"]) == 1
+
+
+def test_git_merge_file_accepts_histogram_and_myers_clean_outputs() -> None:
+    # Repeated separator lines where histogram (git merge ort) and Myers can align differently:
+    # verify _git_merge_file_matches accepts exact output from histogram without false refusal.
+    base = b"def a():\n    x = 1\n    return x\n\ndef b():\n    y = 2\n    return y\n"
+    ours = b"def a():\n    x = 10\n    return x\n\ndef b():\n    y = 2\n    return y\n"
+    theirs = b"def a():\n    x = 1\n    return x\n\ndef b():\n    y = 20\n    return y\n"
+    expected = b"def a():\n    x = 10\n    return x\n\ndef b():\n    y = 20\n    return y\n"
+    verifier._git_merge_file_matches(ours, base, theirs, expected)
+    with pytest.raises(verifier.ProofFailed, match="differs from clean git merge-file"):
+        verifier._git_merge_file_matches(ours, base, theirs, expected + b"# extra\n")
 
 
 @pytest.mark.skipif(shutil.which("jq") is None or shutil.which("bash") is None, reason="needs bash and jq")
@@ -431,8 +445,8 @@ def test_pr_babysitter_carries_approval_across_verified_clean_merge_and_rejects_
     try:
         for sub in (
             "t1", "t2_transient", "t2_refused", "t2_proven", "t3_agent_clean", "t3_agent_next_tick",
-            "t3_agent_real_commit", "t4_declared", "t4_declared_next", "t5_armed", "t5_armed_sneaky_push",
-            "t5_step2_after_disarm", "t6_dry_run",
+            "t3_agent_real_commit", "t4_declared", "t4_declared_next", "t5_armed", "t5_armed_transient",
+            "t5_armed_sneaky_push", "t5_step2_after_disarm", "t6_dry_run",
         ):
             (tmp_path / sub).mkdir()
 
@@ -568,6 +582,21 @@ def test_pr_babysitter_carries_approval_across_verified_clean_merge_and_rejects_
         )
         assert calls == []
 
+        # 5a-transient. Armed PR hits transient verifier error (exit 2): disarms fail-closed AND holds slot
+        # so PR #2 cannot jump the queue on the same tick!
+        (tmp_path / "transient_pairs").write_text("eee trn\n")
+        tl2 = qmod._timeline(labelled_min_ago=8, pushed_min_ago=20)
+        calls, out = qmod._run(
+            tmp_path / "t5_armed_transient",
+            [qmod._pr(1, head="trn", armed_min_ago=5), qmod._pr(2)],
+            timelines={1: tl_agent_merge, 2: tl2},
+            compares={"trn": qmod.CHANGE_B},
+            PR_QUEUE_STATE_FILE=str(state_file),
+        )
+        assert calls == ["pr merge 1 -R o/r --disable-auto"]
+        assert "approval check could not run" in out
+        (tmp_path / "transient_pairs").unlink()
+
         # 5b. Fail-closed loophole regression: armed PR receives post-label non-merge push `fff`
         # with IDENTICAL diff fingerprint (CHANGE_B) -> still_approved MUST disarm without pinning `fff`,
         # and subsequent Step 2 MUST reject `fff` as stale-push!
@@ -594,6 +623,7 @@ def test_pr_babysitter_carries_approval_across_verified_clean_merge_and_rejects_
 
         # 6. DRY_RUN=1 mutates neither GitHub nor state/neg-cache files.
         before_state = state_file.read_text()
+        before_neg = neg_file.read_text() if neg_file.exists() else None
         calls, _ = qmod._run(
             tmp_path / "t6_dry_run",
             [qmod._pr(1, head="ggg")],
@@ -604,5 +634,7 @@ def test_pr_babysitter_carries_approval_across_verified_clean_merge_and_rejects_
         )
         assert calls == []
         assert state_file.read_text() == before_state
+        after_neg = neg_file.read_text() if neg_file.exists() else None
+        assert after_neg == before_neg
     finally:
         qmod.SCRIPT = old_script

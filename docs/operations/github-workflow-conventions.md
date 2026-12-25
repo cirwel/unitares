@@ -1208,14 +1208,15 @@ Draft PRs cannot be queued, so mark ready first.
   (within 15 minutes of application), it pins the head and a diff fingerprint
   (`master...<SHA>` added/removed lines or blob SHA) and arms with
   `--match-head-commit`. A clean base update preserves the approval — either
-  directly when the fingerprint matches, or across a stacked-parent or
-  overlapping clean merge verified statelessly by
-  `scripts/ops/verify_clean_base_merge.py` (two-parent merge commits onto
-  `master` with zero manual edits, conflict resolutions, or mode tampering,
-  excluding 3-way overlaps on `second_family_paths` to match
-  `review_gate.py`); a follow-up push, manual conflict resolution, sensitive-path
-  3-way overlap, or unpinned label older than 15 minutes is skipped until the
-  label is removed and re-added. The pin catches honest follow-up pushes or
+  directly on a GitHub base update when the fingerprint matches (with
+  `auth_path` still requiring a passing `review` on `second_family_paths`), or
+  across a stacked-parent, overlapping, or agent-pushed clean base merge
+  verified statelessly by `scripts/ops/verify_clean_base_merge.py` (two-parent
+  merge commits onto `master` with zero manual edits, conflict resolutions, or
+  mode tampering; the verifier also refuses distinct-content 3-way overlaps on
+  `second_family_paths`); a follow-up push, manual conflict resolution, or
+  unpinned label older than 15 minutes is skipped until the label is removed
+  and re-added. The pin catches honest follow-up pushes or
   branch mutations after approval, not hostile actors sharing the same
   credentials.
 - **Governance-sensitive PRs land after two-family review (operator rulings,
@@ -1487,7 +1488,7 @@ this entirely).
 | Your PR is READY and you hold queue-entry authority (CI green, `review` passing) | `gh pr ready <n>`, then `gh pr edit <n> --add-label approved-to-merge`; the queue lands it (section 4) |
 | Your READY, labelled PR is governance-sensitive | Get `review` passing with two model families on the current head; the queue arms it (section 4). A diff touching the sensitivity manifest, its checker or its workflow is landed directly by an agent once CI is green and two families outside its authors have reviewed the current head |
 | You have readiness-only authority | Mark an unlabeled draft ready, leave it unlabeled, and wait for a separate verified queue-entry grant before revalidation and labeling |
-| You pushed again after labelling (or resolved a conflict / overlapped on `second_family_paths`) | once validation passes again: `gh pr edit <n> --remove-label approved-to-merge`, then `gh pr edit <n> --add-label approved-to-merge` (a label already present records no new approval; clean base merges and stacked-parent landings carry forward automatically) |
+| You pushed again after labelling (or resolved a conflict / triggered a `second_family_paths` 3-way overlap) | once validation passes again: `gh pr edit <n> --remove-label approved-to-merge`, then `gh pr edit <n> --add-label approved-to-merge` (a label already present records no new approval; clean base merges and stacked-parent landings carry forward automatically) |
 | Tempted to stack a third PR on a stack | Fold it into the one below instead |
 | Tenth total cycle or later | Reassess scope and recurring findings; total count warns without blocking useful fix verification |
 | Docs/tests-only, knowingly skipping the PR | `./scripts/dev/ship.sh --direct "msg"` (the opt-out) |

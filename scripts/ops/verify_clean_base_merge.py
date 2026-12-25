@@ -43,7 +43,6 @@ MAX_BLOB_BYTES = 2 * 1024 * 1024
 REGULAR_FILE_MODES = frozenset({"100644", "100755"})
 _SAFE_REF_RE = re.compile(r"^[A-Za-z0-9._/@^~+-]{1,256}$")
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{4,64}$")
-_DEFINITIVE_HTTP_RE = re.compile(r"\bHTTP (?:404|422)\b")
 
 
 class ProofFailed(Exception):
@@ -94,8 +93,6 @@ class GitHubReader:
         except OSError as exc:
             raise TransientProofError(f"gh api {path} failed to launch: {exc}") from exc
         if proc.returncode != 0:
-            if _DEFINITIVE_HTTP_RE.search(proc.stderr or ""):
-                raise ProofFailed(f"gh api {path} returned definitive client error")
             raise TransientProofError(f"gh api {path} failed (exit {proc.returncode})")
         try:
             data = json.loads(proc.stdout)
@@ -246,7 +243,15 @@ def _expected_merged_mode(mode_mb: str | None, mode_p: str, mode_b: str) -> str:
     raise ProofFailed(f"mode conflict: mb={mode_mb} p={mode_p} b={mode_b}")
 
 
-def _git_merge_file(ours: bytes, base: bytes, theirs: bytes, *, timeout: float = 15.0) -> bytes:
+def _git_merge_file_matches(
+    ours: bytes,
+    base: bytes,
+    theirs: bytes,
+    expected: bytes,
+    *,
+    timeout: float = 15.0,
+) -> None:
+    """Verify `expected` matches clean `git merge-file` output under histogram (ort) or Myers."""
     with tempfile.TemporaryDirectory(prefix="unitares-merge-proof-") as td:
         p_ours = Path(td) / "ours"
         p_base = Path(td) / "base"
@@ -257,22 +262,32 @@ def _git_merge_file(ours: bytes, base: bytes, theirs: bytes, *, timeout: float =
         env = dict(os.environ)
         env["GIT_CONFIG_NOSYSTEM"] = "1"
         env["GIT_CONFIG_GLOBAL"] = "/dev/null"
-        try:
-            proc = subprocess.run(
-                ["git", "merge-file", "-p", str(p_ours), str(p_base), str(p_theirs)],
-                cwd=td,
-                env=env,
-                capture_output=True,
-                timeout=timeout,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise TransientProofError("git merge-file timed out") from exc
-        except OSError as exc:
-            raise TransientProofError(f"git merge-file failed to launch: {exc}") from exc
-        if proc.returncode != 0:
-            raise ProofFailed(f"git merge-file did not merge cleanly (exit {proc.returncode})")
-        return proc.stdout
+
+        last_rc: int | None = None
+        saw_clean = False
+        for extra in (("--diff-algorithm=histogram",), ()):
+            try:
+                proc = subprocess.run(
+                    ["git", "merge-file", "-p", *extra, str(p_ours), str(p_base), str(p_theirs)],
+                    cwd=td,
+                    env=env,
+                    capture_output=True,
+                    timeout=timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise TransientProofError("git merge-file timed out") from exc
+            except OSError as exc:
+                raise TransientProofError(f"git merge-file failed to launch: {exc}") from exc
+            if proc.returncode == 0:
+                saw_clean = True
+                if proc.stdout == expected:
+                    return
+            else:
+                last_rc = proc.returncode
+        if saw_clean:
+            raise ProofFailed("merged content differs from clean git merge-file output")
+        raise ProofFailed(f"git merge-file did not merge cleanly (exit {last_rc})")
 
 
 def _matches_any_glob(path: str, globs: tuple[str, ...]) -> bool:
@@ -409,8 +424,8 @@ def _verify_single_merge(
                 raise ProofFailed(f"convergent overlap {path} changed in merge")
             continue
 
-        # Distinct content or mode on a sensitive/second-family path: match
-        # review_gate.py's 2026-09-28 boundary and require fresh human/owner approval.
+        # Distinct content or mode on a protected file: refuse clean-merge proof
+        # carry-forward on that file so a fresh owner approval covers the overlap.
         if forbid_overlap_globs and _matches_any_glob(path, forbid_overlap_globs):
             raise ProofFailed(f"overlapping merge on protected path {path}")
 
@@ -446,14 +461,13 @@ def _verify_single_merge(
         merged_actual = reader.blob_bytes(t_m["sha"])
         if any(b"\x00" in buf for buf in (ours, base_bytes, theirs, merged_actual)):
             raise ProofFailed(f"binary file overlap on {path}")
-        merged_expected = _git_merge_file(
+        _git_merge_file_matches(
             ours,
             base_bytes,
             theirs,
+            merged_actual,
             timeout=reader.remaining_timeout(15.0),
         )
-        if merged_actual != merged_expected:
-            raise ProofFailed(f"merged content for {path} differs from clean git merge-file output")
 
     return pr_parent
 

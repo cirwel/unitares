@@ -53,9 +53,10 @@
 # The maintainer vetoes by removing the label. It approves the PR as it stood when the label went on. The
 # script pins the head and diff fingerprint it first sees under a label
 # (STATE_FILE); a later head stays covered while the diff is unchanged across a
-# base update, or when scripts/ops/verify_clean_base_merge.py proves a chain of
-# clean two-parent merges onto the base branch with zero edits or conflict
-# resolutions (excluding 3-way overlaps on second_family_paths). Any other
+# GitHub base update, or when scripts/ops/verify_clean_base_merge.py proves a
+# chain of clean two-parent merges onto the base branch with zero edits or
+# conflict resolutions (the verifier also refuses distinct-content 3-way
+# overlaps on second_family_paths). Any other
 # commit or diff change is stale
 # until the label is removed and re-added, which pins afresh. A label is pinned only if
 # the script sees it within PR_QUEUE_PIN_WINDOW_MIN of going on; an older one
@@ -449,6 +450,12 @@ DECLARED_DEADLINE_SEC="${PR_QUEUE_DECLARED_DEADLINE_SEC:-120}"
 case "$DECLARED_DEADLINE_SEC" in
   ''|*[!0-9]*) log "PR_QUEUE_DECLARED_DEADLINE_SEC must be a whole number of seconds; nothing done"; exit 1 ;;
 esac
+case "$CLEAN_MERGE_MAX_HOPS" in
+  ''|0|0?*|*[!0-9]*) log "PR_QUEUE_CLEAN_MERGE_MAX_HOPS must be a positive whole number; nothing done"; exit 1 ;;
+esac
+case "$MERGE_PROOF_TIMEOUT_SEC" in
+  ''|0|0?*|*[!0-9]*) log "PR_QUEUE_MERGE_PROOF_TIMEOUT_SEC must be a positive whole number of seconds; nothing done"; exit 1 ;;
+esac
 # At most six digits (about 694 days), so the shell's integer comparison
 # below can never overflow into an error that reads as "no window", and no
 # leading zero, which jq --argjson rejects when it computes the window's end.
@@ -461,12 +468,6 @@ case "$REQUIRE_EFFECT" in
 esac
 case "$ADOPT_MIN" in
   ''|*[!0-9]*) log "PR_QUEUE_ADOPT_MIN must be a whole number of minutes; nothing done"; exit 1 ;;
-esac
-case "$CLEAN_MERGE_MAX_HOPS" in
-  ''|0|0?*|*[!0-9]*) log "PR_QUEUE_CLEAN_MERGE_MAX_HOPS must be a positive whole number; nothing done"; exit 1 ;;
-esac
-case "$MERGE_PROOF_TIMEOUT_SEC" in
-  ''|0|0?*|*[!0-9]*) log "PR_QUEUE_MERGE_PROOF_TIMEOUT_SEC must be a positive whole number of seconds; nothing done"; exit 1 ;;
 esac
 
 READ_RETRY_DELAY="${PR_QUEUE_READ_RETRY_DELAY:-1}"
@@ -744,10 +745,13 @@ approval_times() {
 # mid-tick). Per file: name, status, previous name, and only the patch's added
 # and removed lines (no hunk headers, no context, both of which a clean base
 # update can shift), so a clean base update leaves the fingerprint unchanged; a file with no patch (binary, or too large) contributes its blob
-# SHA instead. A later head stays covered only while the fingerprint matches:
-# commit metadata (committer name, message, even a web-flow signature) is
-# author-controlled or API-mintable, so it cannot prove a commit was only a
-# base update, but the content can. A removed-and-re-added label pins afresh.
+# SHA instead. A later head stays covered when the fingerprint matches across a
+# GitHub base update, or when clean_base_merge_proof proves a clean base-merge
+# chain from the pinned head (including across stacked-parent landings or
+# clean agent-pushed base merges): commit metadata (committer name, message,
+# even a web-flow signature) is author-controlled or API-mintable, so it cannot
+# prove a commit was only a base update, whereas the verified merge content can.
+# A removed-and-re-added label pins afresh.
 # A missing state file reads as no pins; an unreadable one is an error, never
 # "no pins", since that would re-approve whatever head is there now.
 pinned() {  # <pr> <labelled-at> -> "<sha> <fingerprint>[ <provenance>]"
@@ -764,7 +768,8 @@ MERGE_PROOF_NEG_FILE="$STATE_FILE.merge-proof-neg"
 # clean two-parent merges with BASE (zero manual edits or conflict resolutions,
 # and no 3-way overlaps on second_family_paths).
 # Exit codes: 0=clean, 1=definitive refusal (cached in MERGE_PROOF_NEG_FILE),
-# 2=transient API/timeout error (never cached; caller defers without notice).
+# 2=transient API/timeout error (never cached; Steps 0/2 defer without notice,
+# Step 1 disarms fail-closed while holding the slot).
 clean_base_merge_proof() {  # <pinned-sha> <head-sha>
   local verifier="$SCRIPT_DIR/verify_clean_base_merge.py" rc=0 glob cache_tag
   local -a args
@@ -806,12 +811,15 @@ fingerprint() {
     | tojson' 2>/dev/null | shasum -a 256 | cut -c1-64
 }
 
-# An armed, labelled PR whose head has moved since its pin stays armed only if
-# its content still matches (GitHub's base updates move the head too).
+# An armed, labelled PR whose head has moved since its pin stays armed when a
+# GitHub base update preserves its fingerprint, or when clean_base_merge_proof
+# verifies a clean base-merge chain (required whenever a non-updater commit
+# postdates the label, even if the fingerprint matches).
 # --match-head-commit binds only the arming; a push after it would otherwise
 # merge. With no pin (armed by hand, or state lost) it is left alone.
+# Returns 0=approved, 1=changed/unverified, 2=transient proof error (disarm + hold).
 still_approved() {  # <pr> <head>
-  local times at pushed_at line sha fp prov now
+  local times at pushed_at line sha fp prov now rc=0
   times=$(approval_times "$1") || return 1
   at=$({ grep '^L ' <<<"$times" || true; } | cut -d' ' -f2 | sort | tail -1)
   pushed_at=$({ grep '^C ' <<<"$times" || true; } | cut -d' ' -f2 | sort | tail -1)
@@ -822,21 +830,23 @@ still_approved() {  # <pr> <head>
   [ "$sha" = "$2" ] && return 0
   now=$(fingerprint "$2") || return 1
   if [ -n "$pushed_at" ] && [[ "$pushed_at" > "$at" ]]; then
-    if clean_base_merge_proof "$sha" "$2"; then
+    clean_base_merge_proof "$sha" "$2" || rc=$?
+    if [ "$rc" -eq 0 ]; then
       pin "$1" "$2" "$at" "$now" clean_merge || return 1
       return 0
     fi
-    return 1
+    return "$rc"
   fi
   if [ "$now" = "$fp" ]; then
     pin "$1" "$2" "$at" "$now" || return 1
     return 0
   fi
-  if clean_base_merge_proof "$sha" "$2"; then
+  clean_base_merge_proof "$sha" "$2" || rc=$?
+  if [ "$rc" -eq 0 ]; then
     pin "$1" "$2" "$at" "$now" clean_merge || return 1
     return 0
   fi
-  return 1
+  return "$rc"
 }
 
 # Prints the latest label time, or nothing when there is no label event;
@@ -1753,8 +1763,13 @@ while read -r pr; do
     hold_reason="a disarmed PR needs its squash subject refreshed"
   elif [ "$(jq -r .mergeable <<<"$pr")" = "CONFLICTING" ]; then
     reason="CONFLICTING"
-  elif ! still_approved "$n" "$(jq -r .headRefOid <<<"$pr")"; then
-    reason="its head changed since the approval"
+  elif still_rc=0; still_approved "$n" "$(jq -r .headRefOid <<<"$pr")" || still_rc=$?; [ "$still_rc" -ne 0 ]; then
+    if [ "$still_rc" -eq 2 ]; then
+      reason="its approval check could not run"
+      hold_reason="a disarmed PR's approval check could not run"
+    else
+      reason="its head changed since the approval"
+    fi
   elif unmet=$(REQUIRED_CHECKS="$REQUIRED_CHECKS${verdict:+ review}" unmet_required_checks "$pr") && [ -n "$unmet" ]; then
     # Anything but SUCCESS disarms: review is not a branch-protection check,
     # so an armed PR would otherwise merge without it (NEUTRAL means
