@@ -405,10 +405,10 @@ def build_alias_tool_definition(
         inject_action=bool(alias.inject_action),
     )
     verbosity = os.getenv("UNITARES_TOOL_SCHEMA_VERBOSITY", "short").strip().lower()
-    if verbosity == "full":
-        description = alias_full_description(alias) or f"Alias for {actual_name}"
-    else:
+    if verbosity == "short":
         description = alias.migration_note or f"Alias for {actual_name}"
+    else:
+        description = alias_full_description(alias) or f"Alias for {actual_name}"
     # An alias is annotated in its own right rather than inheriting the
     # implementation tool's hints: it narrows the schema, and a router alias
     # pins one action, so its side effects are a subset of what the router as a

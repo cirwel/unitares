@@ -1259,7 +1259,7 @@ def checkin_tool_description(
     """
     from src.tool_descriptions import TOOL_SUMMARIES, split_description
 
-    is_short = (verbosity or "short").strip().lower() == "short"
+    is_short = (verbosity if verbosity is not None else "short").strip().lower() == "short"
     if wording_variant != RECORD_NOT_GRADE_WORDING_VARIANT:
         if fallback is not None:
             return split_description(fallback)[0] if (is_short and tool_name == "process_agent_update") else fallback

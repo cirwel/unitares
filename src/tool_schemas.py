@@ -195,12 +195,13 @@ def _validate_consolidated_tool_order(
 
 
 def first_line(s: str | None) -> str:
-    """The first non-empty line of a description, stripped.
+    """The first non-empty line (the routing line) of a description, stripped.
 
-    This is the description ``tools/list`` serves under the default short
-    verbosity, and since 2026-09-12 also the one full ``list_tools`` and the
-    compact ``describe_tool`` view serve for an advertised name. The lite
-    ``list_tools`` handshake is names-only.
+    Under the default short verbosity, ``tools/list`` serves the full summary
+    paragraph (Line 1 routing line plus optional compact Block 2 cues); full
+    ``list_tools`` and compact ``describe_tool`` serve this first line so every
+    discovery surface opens with the same routing line. The lite ``list_tools``
+    handshake is names-only.
     """
     if not s:
         return ""
