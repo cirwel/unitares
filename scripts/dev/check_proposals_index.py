@@ -162,7 +162,11 @@ BUILT_STATUS_RE = re.compile(
     r"\b(?:built|shipped|implemented|merged|landed|deployed|partial(?:ly)?)\b",
     re.IGNORECASE,
 )
-NEGATED_BUILT_RE = re.compile(r"\b(?:not|never)\s+(?:yet\s+)?(?:built|implemented)\b", re.IGNORECASE)
+NEGATED_BUILT_RE = re.compile(
+    r"\b(?:not|never|nothing|none|no\s+\w+)\s+(?:(?:yet|been|is|are|was)\s+)*"
+    r"(?:built|shipped|implemented|merged|landed|deployed)\b",
+    re.IGNORECASE,
+)
 STATUS_VALUE_RE = re.compile(
     r"(?:^\s*[-*>]?\s*|[·|]\s*)\**status\**\s*[:：]\**\s*(.*)", re.IGNORECASE
 )

@@ -354,7 +354,17 @@ def _add_built_row(tree: Path, name: str, status: str, folder: str = "active") -
     index.write_text(index.read_text() + f"\n| [`{name}`]({name}) | **Built** · x |\n")
 
 
-@pytest.mark.parametrize("status", ["Draft v0, design-only, unreviewed", "Proposed; not built"])
+@pytest.mark.parametrize(
+    "status",
+    [
+        "Draft v0, design-only, unreviewed",
+        "Proposed; not built",
+        "Draft; not yet shipped",
+        "Proposed; never deployed",
+        "Draft; nothing merged",
+        "Draft; no code landed",
+    ],
+)
 def test_built_row_with_unbuilt_status_is_reported(tree: Path, status: str):
     _add_built_row(tree, "zz-fixture-v0.md", status)
     result = _run_tree(tree)
