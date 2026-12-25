@@ -126,7 +126,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Classifier do
   defp classify_result(%{"error" => "Error executing tool " <> _}),
     do: {:retry, "tool_execution_error"}
 
-  defp classify_result(%{"error_code" => code}) when is_binary(code), do: {:park, code}
+  defp classify_result(%{"error_code" => code}) when is_binary(code), do: {:park, bound(code)}
 
   defp classify_result(%{"error_type" => type}) when is_binary(type),
     do: {:park, detail("error_type", type)}
@@ -154,10 +154,12 @@ defmodule UnitaresLeasePlane.CheckinIntake.Classifier do
   defp outer_error_type(%{"error_type" => type}) when is_binary(type), do: type
   defp outer_error_type(_body), do: "untyped"
 
-  # Details are stored in the journal, which bounds them.
-  defp detail(prefix, value) do
-    text = "#{prefix}:#{value}"
+  # The value comes from a reply body, so it can be any JSON.
+  defp detail(prefix, value) when is_binary(value), do: bound(prefix <> ":" <> value)
+  defp detail(prefix, _not_text), do: prefix <> ":malformed"
 
+  # Details are stored in the journal, which bounds them.
+  defp bound(text) do
     if byte_size(text) <= @max_detail_bytes do
       text
     else

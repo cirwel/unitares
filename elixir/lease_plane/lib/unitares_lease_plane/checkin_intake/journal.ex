@@ -162,7 +162,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   item. A subscriber that exits is dropped, and the same process may
   subscribe again.
   """
-  @spec subscribe(GenServer.server(), pid()) :: {:ok, [item()]} | {:error, :already_subscribed}
+  @spec subscribe(GenServer.server(), pid()) :: {:ok, [item()]} | {:error, term()}
   def subscribe(journal, pid) when is_pid(pid), do: GenServer.call(journal, {:subscribe, pid})
 
   @doc """
@@ -250,11 +250,14 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
          {:ok, lock_port} <- acquire_ownership(dir, 20) do
       state = %{state | lock_port: lock_port}
 
-      with {:ok, state} <- open_mark(state),
+      with :ok <- await_log_closed(state.path, 100),
+           {:ok, state} <- open_mark(state),
            {:ok, state} <- open_and_load(state) do
         {:ok, state}
       else
         {:error, reason} ->
+          # The log first: whoever takes the lock next must find it closed.
+          _ = :disk_log.close(log_name(state.path, :read_write))
           UnixSocket.release_lifetime_lock(lock_port)
           {:stop, {:journal_open_failed, reason}}
       end
@@ -304,13 +307,10 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
       end
     else
       {:duplicate, ordinal} ->
-        if state.waiting == [] do
-          {:reply, {:ok, :duplicate, ordinal}, state}
-        else
-          # The first copy may still be waiting for its sync. This answer
-          # waits for the same one, and fails with it.
-          {:noreply, await_flush(state, from, {:ok, :duplicate, ordinal}, nil)}
-        end
+        reply_after_sync(state, from, {:ok, :duplicate, ordinal})
+
+      {:error, :id_conflict} = err ->
+        reply_after_sync(state, from, err)
 
       {:error, _} = err ->
         {:reply, err, state}
@@ -323,16 +323,10 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
         {:reply, {:error, :unknown_id}, state}
 
       {:ok, %{ordinal: ordinal}} when arrival != :any and ordinal != arrival ->
-        {:reply, {:error, :superseded}, state}
+        reply_after_sync(state, from, {:error, :superseded})
 
       {:ok, %{settled?: true}} ->
-        if state.waiting == [] do
-          {:reply, {:error, :already_settled}, state}
-        else
-          # The settlement it refers to may still be waiting for its sync.
-          # This answer waits for the same one, and fails with it.
-          {:noreply, await_flush(state, from, {:error, :already_settled}, nil)}
-        end
+        reply_after_sync(state, from, {:error, :already_settled})
 
       {:ok, _} when not state.fence_recorded ->
         # A settlement would carry the numbering and the mark past a gap
@@ -340,13 +334,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
         {:reply, {:error, :fence_not_recorded}, state}
 
       {:ok, %{settled?: :parked}} when elem(outcome, 0) == :parked ->
-        if state.waiting == [] do
-          {:reply, {:error, :already_parked}, state}
-        else
-          # As for a second final settlement: wait for the sync the first
-          # parking may still be waiting on, and fail with it.
-          {:noreply, await_flush(state, from, {:error, :already_parked}, nil)}
-        end
+        reply_after_sync(state, from, {:error, :already_parked})
 
       {:ok, %{ordinal: ordinal} = entry} ->
         at = DateTime.utc_now()
@@ -406,22 +394,23 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
         {:reply, {:error, :fence_not_recorded}, state}
 
       {:ok, _} ->
-        {:reply, {:error, :not_parked}, state}
+        reply_after_sync(state, from, {:error, :not_parked})
 
       :error ->
         {:reply, {:error, :unknown_id}, state}
     end
   end
 
-  def handle_call(:parked, _from, state) do
-    items =
-      state.parked
-      |> Enum.sort_by(&elem(&1, 0))
-      |> Enum.map(fn {_, %{item: item, reason: reason, at: at}} ->
-        %{item: item, reason: reason, parked_at: at}
-      end)
+  # Reads report what is on disk, so they flush first. If that fails the
+  # journal is stopping, and the caller sees it exit.
+  def handle_call(read, _from, state) when read in [:parked, :pending, :stats] do
+    case flush(state) do
+      %{broken: nil} = state ->
+        {:reply, read(read, state), state}
 
-    {:reply, items, state}
+      %{broken: reason} = state ->
+        {:stop, {:sync_failed, reason}, state}
+    end
   end
 
   def handle_call({:subscribe, pid}, _from, state) do
@@ -442,30 +431,6 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
         ref = Process.monitor(pid)
         {:reply, {:ok, pending_items(state)}, %{state | subscriber: {pid, ref}}}
     end
-  end
-
-  def handle_call(:pending, _from, state), do: {:reply, pending_items(state), state}
-
-  def handle_call(:stats, _from, state) do
-    oldest =
-      case Enum.min_by(state.pending, fn {ordinal, _} -> ordinal end, fn -> nil end) do
-        nil -> nil
-        {_, item} -> item.received_at
-      end
-
-    reply = %{
-      pending: map_size(state.pending),
-      settled_held: Enum.count(state.index, fn {_, e} -> e.settled? == true end),
-      parked: map_size(state.parked),
-      bytes: state.bytes,
-      max_bytes: state.max_bytes,
-      oldest_pending_at: oldest,
-      integrity: state.integrity,
-      repaired: state.repaired,
-      damaged_copy: state.damaged_copy
-    }
-
-    {:reply, reply, state}
   end
 
   def handle_call(:compact, _from, state) do
@@ -523,7 +488,12 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
 
   def handle_info(_other, state), do: {:noreply, state}
 
+  # Without the lock another process may own the files by now. Nothing more
+  # is written, the mark above all, and callers still waiting get no
+  # success: they see this process exit.
   @impl true
+  def terminate(_reason, %{lock_port: nil}), do: :ok
+
   def terminate(_reason, state) do
     if state.log do
       _ = flush(state)
@@ -534,6 +504,36 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     UnixSocket.release_lifetime_lock(state.lock_port)
 
     :ok
+  end
+
+  defp read(:pending, state), do: pending_items(state)
+
+  defp read(:parked, state) do
+    state.parked
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.map(fn {_, %{item: item, reason: reason, at: at}} ->
+      %{item: item, reason: reason, parked_at: at}
+    end)
+  end
+
+  defp read(:stats, state) do
+    oldest =
+      case Enum.min_by(state.pending, fn {ordinal, _} -> ordinal end, fn -> nil end) do
+        nil -> nil
+        {_, item} -> item.received_at
+      end
+
+    %{
+      pending: map_size(state.pending),
+      settled_held: Enum.count(state.index, fn {_, e} -> e.settled? == true end),
+      parked: map_size(state.parked),
+      bytes: state.bytes,
+      max_bytes: state.max_bytes,
+      oldest_pending_at: oldest,
+      integrity: state.integrity,
+      repaired: state.repaired,
+      damaged_copy: state.damaged_copy
+    }
   end
 
   defp pending_items(state) do
@@ -579,6 +579,12 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
         flush_scheduled: true
     }
   end
+
+  # An answer that describes what is already held. The record it refers to
+  # may still be waiting for its sync; the answer then waits for the same
+  # one, and fails with it.
+  defp reply_after_sync(%{waiting: []} = state, _from, reply), do: {:reply, reply, state}
+  defp reply_after_sync(state, from, reply), do: {:noreply, await_flush(state, from, reply, nil)}
 
   defp flush(%{waiting: []} = state), do: %{state | flush_scheduled: false}
 
@@ -911,6 +917,23 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     end
   end
 
+  # `:disk_log` runs a log in a process of its own, which closes it some
+  # time after a killed owner is gone. Opening the name before that would
+  # join the old log, and read as a clean file one that is not.
+  defp await_log_closed(path, tries) do
+    case :disk_log.info(log_name(path, :read_write)) do
+      {:error, :no_such_log} ->
+        :ok
+
+      _open when tries > 0 ->
+        Process.sleep(20)
+        await_log_closed(path, tries - 1)
+
+      _open ->
+        {:error, :log_still_open}
+    end
+  end
+
   # A new or renamed file is only as durable as its directory entry.
   defp sync_dir(dir) do
     with {:ok, io} <- :file.open(dir, [:read, :raw, :directory]) do
@@ -989,7 +1012,11 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     _ = File.rm(tmp)
     known = Enum.filter(records, &known_record?/1)
 
-    with {:ok, _} <- File.copy(state.path, copy),
+    # A gap is written down before the damaged file is replaced: the
+    # replacement holds only what could be read, and a stop right after the
+    # rename would leave it reading as healthy.
+    with :ok <- record_gap(%{state | repaired: true}, records),
+         {:ok, _} <- File.copy(state.path, copy),
          :ok <- File.chmod(copy, 0o600),
          :ok <- sync_file(copy),
          {:ok, tmp_log} <- open_log(tmp, :read_write, false),
@@ -1006,12 +1033,26 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     end
   end
 
+  defp record_gap(state, records) do
+    case replay(state, records) do
+      %{integrity: :gap} = judged ->
+        if fence(judged, :found_at_open).fence_recorded,
+          do: :ok,
+          else: {:error, :fence_not_recorded}
+
+      _healthy ->
+        :ok
+    end
+  end
+
   defp log_terms(_log, []), do: :ok
   defp log_terms(log, terms), do: :disk_log.log_terms(log, terms)
 
+  defp log_name(path, mode), do: {__MODULE__, path, mode}
+
   defp open_log(path, mode, repair) do
     :disk_log.open(
-      name: {__MODULE__, path, mode},
+      name: log_name(path, mode),
       file: String.to_charlist(path),
       type: :halt,
       format: :internal,
@@ -1105,8 +1146,9 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
         case state.mark do
           :unreadable -> true
           # Every acknowledgement writes the mark first, so an empty mark
-          # beside a journal with anything past its base record is damage.
-          :empty -> Enum.any?(records, &(known_record?(&1) and not base?(&1)))
+          # beside a journal with anything past its first base record is
+          # damage. A later base record is the work of a compaction.
+          :empty -> Enum.any?(records, &(known_record?(&1) and not first_base?(&1)))
           mark -> mark > (last_n || 0)
         end
 
@@ -1133,6 +1175,9 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
 
   defp base?({:v1, :base, _, _}), do: true
   defp base?(_), do: false
+
+  defp first_base?({:v1, :base, n, _}), do: n == 1
+  defp first_base?(_), do: false
 
   defp record_number({:v1, :base, n, _}), do: n
   defp record_number({:v1, :accept, n, _}), do: n

@@ -358,6 +358,16 @@ defmodule UnitaresLeasePlane.CheckinIntake.ClassifierTest do
     end
   end
 
+  test "a detail that is not text does not raise" do
+    for value <- [%{"a" => 1}, ["a"], 7] do
+      assert Classifier.classify(ok(%{"error_type" => "unexpected_error", "error_code" => value})) ==
+               {:retry, "unexpected_error:malformed"}
+
+      assert Classifier.classify(ok(identity_required(%{"resume_rejected_reason" => value}))) ==
+               {:park, "identity_required:malformed"}
+    end
+  end
+
   test "every detail fits the journal's settlement bound" do
     long = String.duplicate("é", 400)
 
@@ -365,6 +375,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.ClassifierTest do
       Classifier.classify({:error, long}),
       Classifier.classify({:ok, 500, %{"error_type" => long}}),
       Classifier.classify(ok(%{"error_type" => long})),
+      Classifier.classify(ok(%{"error_code" => long})),
       Classifier.classify(ok(identity_required(%{"resume_rejected_reason" => long})))
     ]
 

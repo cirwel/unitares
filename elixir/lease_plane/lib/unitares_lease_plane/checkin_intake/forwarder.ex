@@ -132,6 +132,9 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
         # Another forwarder is delivering from this journal. Two would
         # each deliver every item.
         {:stop, :journal_already_has_a_forwarder}
+
+      {:error, reason} ->
+        {:stop, {:journal_unavailable, reason}}
     end
   end
 
@@ -343,7 +346,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
 
   defp handle_result(state, %{phase: :lookup, key: key, verdict: verdict}, result) do
     case result do
-      {:found, checkpoint_id, assessment} when is_binary(checkpoint_id) ->
+      {:found, checkpoint_id, assessment} when is_binary(checkpoint_id) and checkpoint_id != "" ->
         settle(state, key, delivered_outcome(checkpoint_id, assessment))
 
       :not_found ->

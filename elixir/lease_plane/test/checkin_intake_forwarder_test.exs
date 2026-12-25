@@ -652,6 +652,42 @@ defmodule UnitaresLeasePlane.CheckinIntake.ForwarderTest do
     end
   end
 
+  test "a lookup that finds a receipt without an id has found nothing", %{journal: journal} do
+    {:ok, 1} = Journal.append(journal, item(1))
+
+    {:ok, _} =
+      Forwarder.start_link(
+        journal: journal,
+        deliver: fn _ -> coded("CHECKPOINT_KEY_CONFLICT") end,
+        lookup: fn _ -> {:found, "", :completed} end,
+        max_attempts: 1,
+        observer: self()
+      )
+
+    assert_receive {:checkin_intake_settled, "id-1", {:parked, "retries_exhausted:" <> _}}, 3_000
+  end
+
+  test "a journal that cannot be read stops the start with a named reason" do
+    defmodule BrokenJournal do
+      @moduledoc false
+      use GenServer
+      def init(nil), do: {:ok, nil}
+
+      def handle_call({:subscribe, _pid}, _from, state),
+        do: {:reply, {:error, {:sync_failed, :einval}}, state}
+    end
+
+    Process.flag(:trap_exit, true)
+    {:ok, journal} = GenServer.start(BrokenJournal, nil)
+
+    assert {:error, {:journal_unavailable, {:sync_failed, :einval}}} =
+             Forwarder.start_link(
+               journal: journal,
+               deliver: fn _ -> :ok end,
+               lookup: fn _ -> :not_found end
+             )
+  end
+
   describe "a settlement the journal cannot store" do
     defmodule RefusingJournal do
       @moduledoc false

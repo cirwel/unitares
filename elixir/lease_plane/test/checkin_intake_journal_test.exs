@@ -47,11 +47,6 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     ref = Process.monitor(pid)
     Process.exit(pid, :kill)
     assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 5_000
-
-    wait_until(fn ->
-      :disk_log.info({Journal, Process.get(:journal_path), :read_write}) ==
-        {:error, :no_such_log}
-    end)
   end
 
   # Makes the next durability step fail: the mark file handle is closed
@@ -277,7 +272,6 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
   end
 
   test "every acknowledged item survives the owner being killed", %{dir: dir} do
-    Process.put(:journal_path, path(dir))
     j = start(dir)
     for n <- 1..25, do: {:ok, _} = Journal.append(j, item(n))
     :ok = Journal.settle(j, "id-7", {:refused, "CHECKPOINT_KEY_CONFLICT"})
@@ -316,7 +310,6 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
   end
 
   test "concurrent appends all get distinct ordinals and all survive a kill", %{dir: dir} do
-    Process.put(:journal_path, path(dir))
     j = start(dir)
 
     results =
@@ -336,7 +329,6 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
   end
 
   test "a torn tail loses only the tail and is reported as a repair", %{dir: dir} do
-    Process.put(:journal_path, path(dir))
     j = start(dir)
     for n <- 1..10, do: {:ok, _} = Journal.append(j, item(n))
     kill(j)
@@ -357,7 +349,6 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
   @tag capture_log: true
   test "damage in the middle is a gap: new items are refused and the damaged file is kept",
        %{dir: dir} do
-    Process.put(:journal_path, path(dir))
     j = start(dir)
     for n <- 1..30, do: {:ok, _} = Journal.append(j, item(n))
     kill(j)
@@ -670,6 +661,172 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     assert ids -- ["id-1", "id-2"] == []
     assert ids == Enum.uniq(ids)
     assert {:ok, :duplicate, 1} = Journal.append(j, item(1))
+    stop(j)
+  end
+
+  # Holds the journal, queues `calls` in order, and lets it go, so that all
+  # of them are handled before the sync they share.
+  defp in_one_batch(journal, calls, between \\ fn -> :ok end) do
+    :sys.suspend(journal)
+
+    tasks =
+      for {call, n} <- Enum.with_index(calls, 1) do
+        task = Task.async(fn -> safely(fn -> call.() end) end)
+        wait_until(fn -> Process.info(journal, :message_queue_len) == {:message_queue_len, n} end)
+        task
+      end
+
+    between.()
+    :sys.resume(journal)
+    Task.await_many(tasks, 15_000)
+  end
+
+  @tag capture_log: true
+  test "no answer or read reports a record whose sync then fails", %{dir: dir} do
+    j = start(dir)
+    {:ok, 1} = Journal.append(j, item(1))
+    {:ok, 2} = Journal.append(j, item(2))
+    :ok = Journal.settle(j, "id-2", {:parked, "x"})
+    break_sync(j)
+
+    results =
+      in_one_batch(j, [
+        fn -> Journal.append(j, item(3)) end,
+        fn -> Journal.append(j, item(3)) end,
+        fn -> Journal.append(j, %{item(3) | digest: "other"}) end,
+        fn -> Journal.release(j, "id-2") end,
+        fn -> Journal.release(j, "id-2") end,
+        fn -> Journal.pending(j) end
+      ])
+
+    assert {writes, [{:error, :journal_stopped}]} = Enum.split(results, -1)
+    assert Enum.all?(writes, &match?({:error, {:sync_failed, _}}, &1))
+
+    await_sync_failure(j)
+  end
+
+  @tag capture_log: true
+  test "each read waits for the records before it", %{dir: dir} do
+    for read <- [:pending, :parked, :stats] do
+      dir = Path.join(dir, "#{read}")
+      j = start(dir)
+      break_sync(j)
+
+      assert [{:error, {:sync_failed, _}}, {:error, :journal_stopped}] =
+               in_one_batch(j, [
+                 fn -> Journal.append(j, item(1)) end,
+                 fn -> apply(Journal, read, [j]) end
+               ])
+
+      await_sync_failure(j)
+    end
+  end
+
+  @tag capture_log: true
+  test "a journal that lost its lock writes nothing more and reports no success", %{dir: dir} do
+    j = start(dir)
+    {:ok, 1} = Journal.append(j, item(1))
+    mark = File.read!(Path.join(dir, "checkin-intake.mark"))
+    ref = Process.monitor(j)
+    port = :sys.get_state(j).lock_port
+
+    # The append is handled first, then the loss of the lock, and only then
+    # would the sync come.
+    lose_lock = fn -> send(j, {port, {:exit_status, 1}}) end
+    results = in_one_batch(j, [fn -> Journal.append(j, item(2)) end], lose_lock)
+
+    assert results == [{:error, :journal_stopped}]
+    assert_receive {:DOWN, ^ref, :process, ^j, {:lock_lost, 1}}, 5_000
+    assert File.read!(Path.join(dir, "checkin-intake.mark")) == mark
+  end
+
+  # Something in the way of the fence file: a link that leads nowhere.
+  defp block_fence(dir),
+    do: File.ln_s!(Path.join(dir, "nowhere/x"), Path.join(dir, "checkin-intake.fenced"))
+
+  defp log_info(dir), do: :disk_log.info({Journal, path(dir), :read_write})
+
+  @tag capture_log: true
+  test "a damaged file is not replaced before its gap is written down", %{dir: dir} do
+    j = start(dir)
+    for n <- 1..3, do: {:ok, _} = Journal.append(j, item(n))
+    stop(j)
+    # An acknowledged record cut off the end.
+    file = path(dir)
+    File.write!(file, binary_part(File.read!(file), 0, File.stat!(file).size - 200))
+    damaged = File.read!(file)
+    block_fence(dir)
+
+    assert {:error, {:journal_open_failed, :fence_not_recorded}} =
+             GenServer.start(Journal, dir: dir)
+
+    assert File.read!(file) == damaged
+
+    File.rm!(Path.join(dir, "checkin-intake.fenced"))
+    j = start(dir)
+    assert %{integrity: :gap, pending: 2} = Journal.stats(j)
+    stop(j)
+  end
+
+  @tag capture_log: true
+  test "a start that fails after opening the log closes it before letting go of the lock",
+       %{dir: dir} do
+    for _ <- 1..20 do
+      File.rm_rf!(dir)
+      j = start(dir)
+      {:ok, _} = Journal.append(j, item(1))
+      stop(j)
+      File.rm!(path(dir))
+      block_fence(dir)
+
+      assert {:error, {:journal_open_failed, :fence_not_recorded}} =
+               GenServer.start(Journal, dir: dir)
+
+      assert log_info(dir) == {:error, :no_such_log}
+    end
+  end
+
+  @tag capture_log: true
+  test "a start waits for the previous owner's log to close", %{dir: dir} do
+    j = start(dir)
+    {:ok, _} = Journal.append(j, item(1))
+    stop(j)
+
+    # A log still open under the name, as just after an owner was killed.
+    test = self()
+
+    holder =
+      spawn(fn ->
+        {:ok, _} =
+          :disk_log.open(
+            name: {Journal, path(dir), :read_write},
+            file: String.to_charlist(path(dir)),
+            type: :halt,
+            format: :internal
+          )
+
+        send(test, :open)
+        Process.sleep(300)
+      end)
+
+    assert_receive :open, 5_000
+    j = start(dir)
+    refute Process.alive?(holder)
+    assert %{integrity: :ok, pending: 1} = Journal.stats(j)
+    stop(j)
+  end
+
+  @tag capture_log: true
+  test "an emptied mark beside a journal compacted to nothing fences it", %{dir: dir} do
+    j = start(dir)
+    {:ok, 1} = Journal.append(j, item(1))
+    :ok = Journal.settle(j, "id-1", {:delivered, "c"})
+    :ok = Journal.compact(j)
+    stop(j)
+    File.write!(Path.join(dir, "checkin-intake.mark"), "")
+
+    j = start(dir)
+    assert Journal.stats(j).integrity == :gap
     stop(j)
   end
 

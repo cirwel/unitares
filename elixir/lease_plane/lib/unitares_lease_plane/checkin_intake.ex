@@ -203,7 +203,15 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   one, and a generated key otherwise. A caller's key is never replaced.
   With a caller's key, sending the same report again is answered as a
   duplicate of the stored one, which keeps the arguments it was first sent
-  with; the same key with different content is a conflict. Without one, a second send is a new report.
+  with; the same key with different content is a conflict. Without one, a
+  second send is a new report.
+
+  Content is compared as sent, apart from proof and reply format. The
+  Python server fills in its defaults first, so a field left out once and
+  sent as its default the next time is a conflict here and a replay there.
+  Its defaults are not copied: a copy that went stale would report a
+  changed report as a duplicate. A conflict loses nothing, since the first
+  report is stored.
 
   Returns `{:ok, receipt}` or `{:error, reason}` with `reason` one of
   `{:invalid, detail}`, `:too_large`, `:key_conflict`, `:full`, `:fenced`,
