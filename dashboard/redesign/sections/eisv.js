@@ -491,6 +491,9 @@
       if (inf.causes.includes("source_switch") && inf.source_change) {
         lines.push(`Inflection: source switch (${inf.source_change.from} → ${inf.source_change.to})`);
       }
+      if (inf.causes.includes("instrument_change") && inf.instrument_change) {
+        lines.push(`Inflection: instrument ${inf.instrument_change.from || "unrecorded"} → ${inf.instrument_change.to || "unrecorded"}`);
+      }
       if (inf.causes.includes("composition_shift")) {
         const added = formatTermShift(inf.added_terms);
         const dropped = formatTermShift(inf.dropped_terms);
@@ -725,6 +728,9 @@
       if (causes.includes("source_switch") && inf.source_change) {
         events.push({ stamp, t: pt.t, kind: "source switch", detail: `${inf.source_change.from} → ${inf.source_change.to} (regime change, not behavioral drift)` });
       }
+      if (causes.includes("instrument_change") && inf.instrument_change) {
+        events.push({ stamp, t: pt.t, kind: "instrument change", detail: `${inf.instrument_change.from || "unrecorded"} → ${inf.instrument_change.to || "unrecorded"} (instrument boundary)` });
+      }
       if (causes.includes("composition_shift")) {
         const added = formatTermShift(inf.added_terms);
         const dropped = formatTermShift(inf.dropped_terms);
@@ -854,6 +860,7 @@
   // Whether Fleet readings has a row that opens a trajectory. It lists only
   // configured residents, so an install with none has nothing to click, and
   // the prompt must not point at a grid that is not there.
+  const hasConfiguredResidents = () => (MODEL.residents || []).some((r) => r && r.id);
   const pickable = () => (MODEL.residents || []).some((r) => r && r.id && r.eisv && r.eisv.E != null);
 
   function selectableAgents() {
@@ -907,8 +914,9 @@
 
   function currentIdleMode() {
     const hasRes = pickable();
+    const hasCfg = hasConfiguredResidents();
     const hasRec = (MODEL.recentAgents || []).some((a) => a && a.id);
-    return `${hasRes ? 1 : 0}:${hasRec ? 1 : 0}`;
+    return `${hasRes ? 1 : 0}:${hasCfg ? 1 : 0}:${hasRec ? 1 : 0}`;
   }
 
   function syncPickerOptionsInPlace() {
@@ -930,13 +938,16 @@
         <span class="spring"></span>${controls}<span class="fresh">${sub}</span>${trajSource ? sourceBadge(trajSource) : ""}</div>`;
     const note = (txt) => `<p style="color:var(--muted);font-size:var(--text-sm);margin:0">${txt}</p>`;
     const hasRecent = (MODEL.recentAgents || []).some((a) => a && a.id);
+    const hasCfgRes = hasConfiguredResidents();
     lastIdleMode = selectedId ? null : currentIdleMode();
     let inner;
     if (!selectedId) inner = pickable()
       ? headHTML("click a row above") + note("Select a row in Fleet readings" + (hasRecent ? " or pick a recently active agent" : "") + " to see that agent's own EISV observation history.")
-      : hasRecent
-        ? headHTML("pick a recent agent") + note("No residents are configured; pick a recently active agent above to see its own EISV observation history.")
-        : headHTML("no agent selected") + note("Fleet readings lists the residents this deployment configures, and there are none, so there is no row to pick here. The Risk tab's picker opens the check-in history of any recently active agent.");
+      : hasCfgRes
+        ? headHTML("pick an agent") + note("Configured residents have no current Fleet readings row yet; pick an agent above to see its own EISV observation history.")
+        : hasRecent
+          ? headHTML("pick a recent agent") + note("No residents are configured; pick a recently active agent above to see its own EISV observation history.")
+          : headHTML("no agent selected") + note("Fleet readings lists the residents this deployment configures, and there are none, so there is no row to pick here. The Risk tab's picker opens the check-in history of any recently active agent.");
     else if (trajLoading) inner = headHTML("loading…") + note("Loading trajectory…");
     else if (!trajPoints.length) inner = headHTML("no history") + note("No observation history available" + (trajSource === "snapshot" ? " offline." : "."));
     else {

@@ -87,6 +87,10 @@ async def http_agent_history(request):
             state_json = r["state_json"]
             telemetry_summary = summarize_state_eisv_telemetry(state_json)
             axis_readings = _compact_axis_readings(state_json)
+            raw_inst = state_json.get("eisv_instrument")
+            inst_id = r.get("instrument_id") if "instrument_id" in r else (
+                raw_inst.get("id") if isinstance(raw_inst, dict) else None
+            )
             point = {
                 "t": r["recorded_at"].isoformat(),
                 "E": r["e"], "I": r["i"], "S": r["s_entropy"], "V": r["v"],
@@ -109,6 +113,7 @@ async def http_agent_history(request):
                 "epistemic_class": r["epistemic_class"],
                 "telemetry_available": bool(r["telemetry_available"]),
                 "telemetry": telemetry_summary,
+                "instrument_id": inst_id,
                 "axis_readings": axis_readings,
                 "stated_confidence": stated_traces[index],
                 # Response-local source runs over unsampled history. Consumers
@@ -281,7 +286,27 @@ def _reconstruct_stated_confidence_series(rows: list) -> list[dict | None]:
                 stmt_src = "defaulted"
 
         if stmt_src in ("stated", "capped"):
-            raw_trace = build_trace(history[:-1], history[-1]) if history else None
+            if history:
+                raw_trace = build_trace(history[:-1], history[-1])
+            else:
+                # snapshot_for_persistence() omits state_json.stated_confidence
+                # while DB restoration is pending; reconstruct this check-in's
+                # statement from self_report without claiming statement #1.
+                from src.stated_confidence import classify_statement
+
+                reported = self_report.get("confidence_reported") if self_report else None
+                effective = self_report.get("confidence_effective") if self_report else None
+                rec = classify_statement(
+                    reported,
+                    effective,
+                    capped=(stmt_src == "capped"),
+                    confidence_source=None,
+                    at=(envelope.get("observed_at") if envelope else None)
+                    or (curr_recorded_at.isoformat() if curr_recorded_at else ""),
+                )
+                raw_trace = build_trace([], rec)
+                if isinstance(raw_trace, dict):
+                    raw_trace["statements"] = None
             traces.append(_strip_note(raw_trace))
             seq_prev_tail = curr_tail_key
             seq_prev_recorded_at = curr_recorded_at
@@ -407,6 +432,18 @@ def _recorded_source_name(value) -> bool:
     return isinstance(value, str) and bool(value) and value not in ("unknown", "unknown_legacy")
 
 
+def _has_recorded_source(point: dict | None) -> bool:
+    """True only when ``point`` carries a recorded telemetry envelope source, not a legacy inference."""
+    if not isinstance(point, dict):
+        return False
+    if point.get("telemetry_available") is False:
+        return False
+    tel = point.get("telemetry")
+    if isinstance(tel, dict) and tel.get("schema") == "eisv.telemetry.summary.legacy":
+        return False
+    return True
+
+
 def _unsampled_prev_point_projection(
     sql_prev: dict,
     *,
@@ -453,6 +490,8 @@ def _unsampled_prev_point_projection(
             if prev_at is not None
             else sql_prev.get("recorded_at")
         ),
+        "telemetry_available": bool(sql_prev.get("telemetry_available")),
+        "instrument_id": sql_prev.get("instrument_id"),
         "telemetry": {
             "primary_source": prev_primary,
             "measurement_source": prev_meas,
@@ -465,10 +504,8 @@ def _unsampled_prev_point_projection(
 def _transition_inflection_between(
     prev_point: dict | None,
     curr_point: dict | None,
-    *,
-    require_same_segment: bool = True,
 ) -> tuple[list[str], dict]:
-    """Compare two points for source_switch or composition_shift only."""
+    """Compare two points for source_switch, instrument_change, or composition_shift."""
     if prev_point is None or curr_point is None:
         return [], {}
     curr_tel = curr_point.get("telemetry") or {}
@@ -477,11 +514,15 @@ def _transition_inflection_between(
     curr_meas = curr_tel.get("measurement_source")
     prev_primary = prev_tel.get("primary_source")
     prev_meas = prev_tel.get("measurement_source")
+    prev_recorded = _has_recorded_source(prev_point)
+    curr_recorded = _has_recorded_source(curr_point)
     causes: list[str] = []
     detail: dict = {}
 
     if (
-        _recorded_source_name(prev_primary)
+        prev_recorded
+        and curr_recorded
+        and _recorded_source_name(prev_primary)
         and _recorded_source_name(curr_primary)
         and (
             prev_primary != curr_primary
@@ -498,15 +539,25 @@ def _transition_inflection_between(
             "to": f"{curr_primary}/{curr_meas}",
         }
 
-    curr_seg = (curr_point.get("chart_segments") or {}).get("eisv")
-    prev_seg = (prev_point.get("chart_segments") or {}).get("eisv")
-    same_segment = (curr_seg == prev_seg) if require_same_segment else (curr_meas == prev_meas)
+    if (
+        "instrument_id" in prev_point
+        and "instrument_id" in curr_point
+        and prev_point.get("instrument_id") != curr_point.get("instrument_id")
+    ):
+        causes.append("instrument_change")
+        detail["instrument_change"] = {
+            "from": prev_point.get("instrument_id"),
+            "to": curr_point.get("instrument_id"),
+        }
+
     curr_terms = curr_tel.get("active_terms")
     prev_terms = prev_tel.get("active_terms")
     if (
-        curr_primary == "behavioral"
+        prev_recorded
+        and curr_recorded
+        and curr_primary == "behavioral"
         and prev_primary == "behavioral"
-        and same_segment
+        and curr_meas == prev_meas
         and isinstance(curr_terms, dict)
         and isinstance(prev_terms, dict)
         and curr_terms != prev_terms
@@ -580,7 +631,7 @@ def _resolve_inflection_predecessor(
             and skipped > 0
         ):
             gap_causes, gap_detail = _transition_inflection_between(
-                prev_returned_point, obs_prev, require_same_segment=False
+                prev_returned_point, obs_prev
             )
             prev_src_run = prev_ret_d.get("source_run")
             obs_prev_src_run = curr_d.get("prev_obs_source_run")
@@ -593,18 +644,11 @@ def _resolve_inflection_predecessor(
                 gap_causes.append("source_excursion")
                 gap_detail["source_transitions"] = obs_prev_src_run - prev_src_run
 
-            prev_inst = prev_ret_d.get("instrument_id")
-            obs_prev_inst = sql_prev.get("instrument_id")
             prev_inst_run = prev_ret_d.get("instrument_run")
             obs_prev_inst_run = curr_d.get("prev_obs_instrument_run")
-            if prev_inst != obs_prev_inst:
-                gap_causes.append("instrument_change")
-                gap_detail["instrument_change"] = {
-                    "from": prev_inst,
-                    "to": obs_prev_inst,
-                }
-            elif (
-                isinstance(prev_inst_run, int)
+            if (
+                "instrument_change" not in gap_causes
+                and isinstance(prev_inst_run, int)
                 and isinstance(obs_prev_inst_run, int)
                 and obs_prev_inst_run > prev_inst_run
             ):
@@ -644,7 +688,7 @@ def _resolve_inflection_predecessor(
     )
     if prev_returned_point is not None and skipped_mock > 0:
         gap_causes, gap_detail = _transition_inflection_between(
-            prev_returned_point, curr_point, require_same_segment=False
+            prev_returned_point, curr_point
         )
         interval = (
             {
@@ -666,66 +710,13 @@ def _point_inflection(prev_point: dict | None, curr_point: dict) -> dict:
     """Classify the mechanism behind a history point's movement or stability."""
     curr_tel = curr_point.get("telemetry") or {}
     curr_primary = curr_tel.get("primary_source")
-    curr_meas = curr_tel.get("measurement_source")
-    causes: list[str] = []
-    detail: dict = {}
-
-    if prev_point is not None:
-        prev_tel = prev_point.get("telemetry") or {}
-        prev_primary = prev_tel.get("primary_source")
-        prev_meas = prev_tel.get("measurement_source")
-        if (
-            _recorded_source_name(prev_primary)
-            and _recorded_source_name(curr_primary)
-            and (
-                prev_primary != curr_primary
-                or (
-                    _recorded_source_name(prev_meas)
-                    and _recorded_source_name(curr_meas)
-                    and prev_meas != curr_meas
-                )
-            )
-        ):
-            causes.append("source_switch")
-            detail["source_change"] = {
-                "from": f"{prev_primary}/{prev_meas}",
-                "to": f"{curr_primary}/{curr_meas}",
-            }
-
-        curr_seg = (curr_point.get("chart_segments") or {}).get("eisv")
-        prev_seg = (prev_point.get("chart_segments") or {}).get("eisv")
-        same_segment = curr_seg == prev_seg  # None==None in unit tests without SQL segments
-        curr_terms = curr_tel.get("active_terms")
-        prev_terms = prev_tel.get("active_terms")
-        if (
-            curr_primary == "behavioral"
-            and prev_primary == "behavioral"
-            and same_segment
-            and isinstance(curr_terms, dict)
-            and isinstance(prev_terms, dict)
-            and curr_terms != prev_terms
-        ):
-            added: dict[str, list[str]] = {}
-            dropped: dict[str, list[str]] = {}
-            for axis in ("E", "I", "S"):
-                c_set = set(curr_terms.get(axis) or ())
-                p_set = set(prev_terms.get(axis) or ())
-                add_list = [t for t in (curr_terms.get(axis) or ()) if t not in p_set]
-                drop_list = [t for t in (prev_terms.get(axis) or ()) if t not in c_set]
-                if add_list:
-                    added[axis] = add_list
-                if drop_list:
-                    dropped[axis] = drop_list
-            if added or dropped:
-                causes.append("composition_shift")
-                if added:
-                    detail["added_terms"] = added
-                if dropped:
-                    detail["dropped_terms"] = dropped
+    causes, detail = _transition_inflection_between(prev_point, curr_point)
 
     readings = curr_point.get("axis_readings")
     axes = readings.get("axes") if isinstance(readings, dict) else None
-    shown_from = readings.get("shown_from") if isinstance(readings, dict) else curr_primary
+    shown_from = readings.get("shown_from") if isinstance(readings, dict) else (
+        curr_primary if _has_recorded_source(curr_point) else None
+    )
     if shown_from == "ode_fallback":
         causes.append("ode_prior")
     elif shown_from == "behavioral" and isinstance(axes, dict):

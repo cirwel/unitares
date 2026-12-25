@@ -1077,3 +1077,116 @@ def test_history_decodes_non_mapping_record_rows_with_string_state_json():
     # Predecessor stated_tail from unsampled_prev was read despite non-dict Record + str JSONB.
     assert pt["stated_confidence"]["source"] == "not_stated"
     assert pt["stated_confidence"]["value"] is None
+
+
+@pytest.mark.asyncio
+async def test_pending_restore_confidence_unrecorded_legacy_sources_and_plotted_instrument_changes():
+    """Regression tests for Round-3 review findings on #3696:
+    1) Pending restoration (no state_json.stated_confidence block, self_report has
+       confidence_statement_source='stated' and confidence_reported=0.82) reconstructs
+       the statement with statements=None rather than returning None.
+    2) Un-enveloped legacy rows (telemetry_available=False) do not emit false ode_prior,
+       false source_switch, or false source_excursion when followed by enveloped rows.
+    3) Plotted rows where instrument_id changes AND active_terms change emit both
+       instrument_change and composition_shift on point['inflection'].
+    """
+    from src.behavioral_state import BehavioralEISV
+
+    t0 = datetime(2026, 8, 9, 18, 0, 0, tzinfo=timezone.utc)
+    beh = BehavioralEISV()
+    beh.hold_unread = True
+    for _ in range(6):
+        beh.update(0.75, None, 0.18)
+    snap = beh.to_dict_for_persistence()
+    snap["obs_source"] = "behavioral_sensor"
+
+    def _deriv(has_out: bool) -> dict:
+        return {
+            "kind": "behavioral_sensor",
+            "missing_inputs": [],
+            "components": {
+                "schema": "eisv.behavioral.components.v1",
+                "dimensions": {
+                    "E": {"components": [
+                        {"name": "complexity_calibration", "observed": True},
+                        {"name": "outcome_success", "observed": has_out},
+                    ]},
+                    "I": {"components": [{"name": "calibration_accuracy", "observed": False}]},
+                    "S": {"components": [{"name": "ethical_drift", "observed": True}]},
+                },
+            },
+        }
+
+    # Row 1: Legacy row with NO eisv_telemetry and NO behavioral_eisv.
+    r1_sj = {"E": 0.70}
+    # Row 2: Legacy row with behavioral_eisv (inferred behavioral/behavioral_sensor) but NO eisv_telemetry.
+    r2_sj = {"E": 0.73, "behavioral_eisv": snap}
+    # Row 3 (skipped in mode=all, limit=2 over 4 rows): Enveloped behavioral/behavioral_sensor,
+    # pending restoration (no stated_confidence block, confidence_statement_source='stated', 0.82).
+    r3_env = build_eisv_telemetry_envelope(
+        metrics={"E": 0.75, "I": 0.50, "S": 0.18, "V": 0.00, "primary_eisv_source": "behavioral"},
+        behavioral_snapshot=snap,
+        submitted_sensor=None,
+        submitted_source=None,
+        derivation=_deriv(True),
+        policy_evaluation={"action": "proceed", "sub_action": "approve"},
+        enforcement={"requested": False, "applied": False},
+        self_report={
+            "confidence_reported": 0.82,
+            "confidence_effective": 0.82,
+            "confidence_dampened": False,
+            "confidence_statement_source": "stated",
+        },
+    )
+    r3_sj = {"E": 0.75, "behavioral_eisv": snap, "eisv_telemetry": r3_env, "eisv_instrument": {"id": "era-v1"}}
+    # Row 4: Plotted row where instrument changes era-v1 -> era-v2 AND outcome_success drops!
+    r4_env = build_eisv_telemetry_envelope(
+        metrics={"E": 0.74, "I": 0.50, "S": 0.18, "V": 0.00, "primary_eisv_source": "behavioral"},
+        behavioral_snapshot=snap,
+        submitted_sensor=None,
+        submitted_source=None,
+        derivation=_deriv(False),
+        policy_evaluation={"action": "proceed", "sub_action": "approve"},
+        enforcement={"requested": False, "applied": False},
+    )
+    r4_sj = {"E": 0.74, "behavioral_eisv": snap, "eisv_telemetry": r4_env, "eisv_instrument": {"id": "era-v2"}}
+
+    fixtures = [
+        {
+            "state_id": idx,
+            "identity_id": 1,
+            "recorded_at": (t0 + timedelta(minutes=idx)).isoformat(),
+            "integrity": 0.50, "entropy": 0.18, "volatility": 0.00, "coherence": 0.50,
+            "risk_score": 0.10, "epistemic_class": "agent_report", "synthetic": False,
+            "state_json": sj,
+        }
+        for idx, sj in enumerate([r1_sj, r2_sj, r3_sj, r4_sj], start=1)
+    ]
+
+    # 1) Full recent mode (all 4 rows plotted):
+    recent = await _query_fixture_history(fixtures, mode="recent", limit=4)
+    r_pts = recent["points"]
+    # Bare legacy row 1 has unrecorded source -> NOT tagged ode_prior.
+    assert "ode_prior" not in r_pts[0]["inflection"]["causes"]
+    # Legacy row 2 -> enveloped row 3: no false source_switch; row 3 reconstructs pending-restore stated confidence!
+    assert "source_switch" not in r_pts[2]["inflection"]["causes"]
+    assert r_pts[2]["stated_confidence"] == {
+        "value": 0.82,
+        "source": "stated",
+        "reference": None,
+        "deviation": None,
+        "statements": None,
+    }
+    # Plotted row 4: reports BOTH instrument_change AND composition_shift!
+    assert "instrument_change" in r_pts[3]["inflection"]["causes"]
+    assert r_pts[3]["inflection"]["instrument_change"] == {"from": "era-v1", "to": "era-v2"}
+    assert "composition_shift" in r_pts[3]["inflection"]["causes"]
+    assert r_pts[3]["inflection"]["dropped_terms"] == {"E": ["outcome_success"]}
+
+    # 2) Decimated mode='all', limit=2 (plots rns 1, 2, 4; skips enveloped rn=3 after legacy rn=2):
+    dec = await _query_fixture_history(fixtures, mode="all", limit=2)
+    d_pts = dec["points"]
+    assert len(d_pts) == 3  # rns 1, 2, 4
+    gap = d_pts[2].get("sampled_interval_inflection") or {}
+    assert "source_excursion" not in (gap.get("causes") or [])
+    assert "source_switch" not in (gap.get("causes") or [])

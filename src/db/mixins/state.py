@@ -1421,6 +1421,7 @@ async def fetch_agent_history_rows(
                 lag(coherence_producer) OVER w AS previous_coherence_producer,
                 lag(instrument_id) OVER w AS previous_instrument_id,
                 lag(maturity_phase) OVER w AS previous_maturity_phase,
+                lag(telemetry_available) OVER w AS previous_telemetry_available,
                 lag(active_terms_fp) OVER w AS previous_active_terms_fp,
                 min(rn) OVER () AS first_requested_rn
             FROM requested
@@ -1440,6 +1441,8 @@ async def fetch_agent_history_rows(
                     OR instrument_id IS DISTINCT FROM previous_instrument_id
                     THEN 1 ELSE 0 END) OVER (ORDER BY rn) AS coherence_segment,
                 sum(CASE WHEN rn > first_requested_rn
+                    AND telemetry_available
+                    AND previous_telemetry_available
                     AND (primary_source IS DISTINCT FROM previous_primary_source
                          OR measurement_source IS DISTINCT FROM previous_measurement_source)
                     THEN 1 ELSE 0 END) OVER (ORDER BY rn) AS source_run,

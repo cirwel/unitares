@@ -808,9 +808,10 @@ describe("EISV telemetry source separation", () => {
     const { dom, charts } = await section({ source: "live", data: { points } }, rawEvents);
     await click(dom, '[data-traj-id="agent-1"]');
     const tape = dom.window.document.getElementById("eisv-inflection-tape");
-    expect(tape.textContent).toContain("sampled-gap shift");
+    const kinds = Array.from(tape.querySelectorAll(".tag")).map((el) => el.textContent.trim());
+    expect(kinds).toContain("sampled-gap shift");
+    expect(kinds).not.toContain("composition shift");
     expect(tape.textContent).toContain("1 unplotted obs");
-    expect(tape.textContent).not.toContain("12:04composition shift");
     const upper = charts.filter((c) => c.canvas.id === "eisv-traj-upper").at(-1);
     const tooltipLines = upper.options.plugins.tooltip.callbacks.afterBody([{ dataIndex: 1 }]).join(" ");
     expect(tooltipLines).toContain("Prior sampled gap (1 unplotted): composition shift (−E[outcome_success])");

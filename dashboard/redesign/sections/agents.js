@@ -191,6 +191,9 @@
       if (inf.causes.includes("source_switch") && inf.source_change) {
         lines.push(`Source switch: ${inf.source_change.from} → ${inf.source_change.to}`);
       }
+      if (inf.causes.includes("instrument_change") && inf.instrument_change) {
+        lines.push(`Instrument: ${inf.instrument_change.from || "unrecorded"} → ${inf.instrument_change.to || "unrecorded"}`);
+      }
       if (inf.causes.includes("composition_shift")) {
         const added = histFormatTermShift(inf.added_terms);
         const dropped = histFormatTermShift(inf.dropped_terms);
