@@ -8477,6 +8477,29 @@ def test_a_clean_marker_without_its_review_is_not_a_review(real_floor, text):
     assert beside == ("action_required" if "FINDINGS(2)" in text else "success")
 
 
+_CHECKED = _EXAMINED + "\n\n- [P2] foo.py:12 is verified fixed"
+
+
+@pytest.mark.parametrize("text,opens", [
+    (_CHECKED + "\n\nVERDICT: CLEAN\n\nOne more thing.", False),
+    (_CHECKED + "\n\nVERDICT: CLEAN\n\n---\nProvenance: elsewhere", False),
+    (_CHECKED, True),                                         # no conclusion: keep it open
+    (_CHECKED + "\n\nVERDICT: FINDINGS(1)\n\nVERDICT: CLEAN\n\nMore.", True),
+])
+def test_a_refused_clean_record_opens_only_findings_it_declares(real_floor, text, opens):
+    k = "k" * 64
+    rec = full_record(k, "CLEAN", 0, False, "gemini-reviewer")
+    bad = _owner(rg.render_body(rec, "CLEAN", text))
+    assert rg.partial_finding_count(bad["body"]) >= 1  # the titles alone read as findings
+    assert rg.review_check(rg.latest_matching([bad], k))[0] == (
+        "action_required" if opens else "neutral")
+    assert rg.passing_families([bad], k) == set()  # never a pass either way
+    _, good = _gate_written(k, reviewer="claude")
+    beside = rg.review_check(rg.latest_matching([_owner(good), bad], k))[0]
+    assert beside == ("action_required" if opens else "success")
+    assert ("google" in rg.key_review_coverage([bad], k)[1]) is opens
+
+
 def test_findings_without_their_review_stay_open_and_give_no_coverage(real_floor):
     k = "k" * 64
     bare = full_record(k, "FINDINGS", 1, False, "gemini-reviewer")

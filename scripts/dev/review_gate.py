@@ -1095,7 +1095,7 @@ def latest_matching(comments: list[dict], key: str,
             # Interrupted reviews can still contain concrete findings. Preserve
             # legacy FAILED records too; a later outage or CLEAN cannot erase
             # them, and disposing them must not invent completed coverage.
-            if rec.verdict == "FAILED" and (partial := partial_finding_count(body)):
+            if rec.verdict == "FAILED" and (partial := declared_finding_count(body)):
                 rec.verdict, rec.findings, rec.scope = "FINDINGS", partial, "full-required"
             if (rec.scope == "fix"
                     and not (followup_objects_valid(rec) and fix_coverage_valid(rec, comments, native))):
@@ -2425,7 +2425,7 @@ def key_review_coverage(
         rec = comment_record(c)
         if rec is None or rec.key != key:
             continue
-        if rec.verdict == "FAILED" and (partial := partial_finding_count(body)):
+        if rec.verdict == "FAILED" and (partial := declared_finding_count(body)):
             rec.verdict, rec.findings, rec.scope = "FINDINGS", partial, "full-required"
         if rec.disposed and not dispositions_complete(body, rec.findings):
             rec.disposed = False
@@ -2901,6 +2901,20 @@ def partial_finding_count(text: str) -> int:
     parsed = parse_verdict(text)
     return max(len(FINDING_TITLE_RE.findall(text)),
                parsed[1] if parsed and parsed[0] == "FINDINGS" else 0)
+
+
+def declared_finding_count(body: str) -> int:
+    """The findings a record that is not a completed review still holds open.
+
+    A CLEAN marker whose text concludes CLEAN, and nowhere concludes FINDINGS,
+    raised none: the `[P2]` items it names are ones it checked. Refused as a
+    review, it is UNREVIEWED, not findings nobody made."""
+    rec = parse_record(body)
+    if rec and rec.verdict == "CLEAN":
+        verdicts = {v[0] for line in body.splitlines() if (v := parse_verdict(line))}
+        if verdicts == {"CLEAN"}:
+            return 0
+    return partial_finding_count(body)
 
 
 def _review_answer(text: str, note: str, out_dir: Path) -> str:
