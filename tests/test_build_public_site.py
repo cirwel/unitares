@@ -29,6 +29,12 @@ def test_build_separates_product_landing_from_glossary(tmp_path):
     )
     assert definition in product_text
     assert definition in landing_text
+    # Above the fold uses plain MCP-server framing matching README.md; the
+    # precise definition sits below the fold under "In precise terms".
+    above_the_fold, below_the_fold = landing_text.split('class="actions"', 1)
+    assert "open-source, self-hosted MCP server" in above_the_fold
+    assert "federation kernel" not in above_the_fold
+    assert definition in below_the_fold
     # The landing states what runs and links the ledger; the scope wording
     # lives in the ledger, where a reviewer reads it beside the data.
     assert "docs/EVIDENCE_AND_LIMITS.md" in landing
@@ -39,9 +45,12 @@ def test_build_separates_product_landing_from_glossary(tmp_path):
     assert "did not establish predictive lift" in ledger_text
     assert "read-specific power" in ledger_text
     assert "inconclusive, not a demonstrated negative" in ledger_text
-    # The overview says what UNITARES is in the README's words and hands off:
+    # The overview pairs UNITARES with its category in <title> and hands off:
     # installing lives in the README, architecture on cirwel.org.
-    assert "<title>UNITARES: accountability infrastructure for long-running AI agents</title>" in landing
+    assert (
+        "<title>UNITARES — open-source MCP server for shared agent memory &amp; "
+        "cross-model review</title>"
+    ) in landing
     assert 'href="index.html" class="active">Overview</a>' in landing
     assert 'href="https://cirwel.org">cirwel.org</a>' in landing
     assert 'href="https://github.com/cirwel/unitares#install"' in landing
