@@ -13,8 +13,9 @@ to ``state.coherence``, whose producer is legacy ``C(V_ODE)`` directional
 control feedback. That input is not independent confidence or health evidence.
 The dependency is surfaced in returned metadata so a prospective deconfounding
 experiment can measure the distributional/calibration shift before changing the
-live formula. Do not silently reweight this path: its output feeds calibration
-history and can later affect the entropy penalty.
+live formula. Do not silently reweight this path: its output is the confidence
+every response reports and it gates lambda1. A check-in does not record it into
+calibration history (``src/monitor_calibration.py``).
 
 Second un-validated term: the per-agent offset (``stable_agent_offset``).
 Making it reproducible across restarts fixed a defect in HOW the term is
