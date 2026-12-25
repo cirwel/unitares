@@ -347,11 +347,13 @@ def test_the_private_database_needs_no_extension():
 def test_the_server_is_tied_to_its_own_database_and_keeps_the_persons_settings(monkeypatch):
     monkeypatch.setenv("DB_POSTGRES_URL", "postgresql://elsewhere/governance")
     monkeypatch.setenv("REDIS_ENABLED", "1")
+    monkeypatch.setenv("UNITARES_EMBEDDING_MODEL", "bge-m3")
     monkeypatch.setenv("UNITARES_CHECKIN_ASSESSOR", "eisv")
     from_file = {"UNITARES_CHECKIN_ASSESSOR": "none"}
     env = local_install.server_environment("postgresql:///unitares?host=/tmp/x", from_file)
     assert env["DB_POSTGRES_URL"] == "postgresql:///unitares?host=/tmp/x"
     assert env["REDIS_ENABLED"] == "0"
+    assert "UNITARES_EMBEDDING_MODEL" not in env
     assert env["UNITARES_CHECKIN_ASSESSOR"] == "eisv"
     monkeypatch.delenv("UNITARES_CHECKIN_ASSESSOR")
     assert local_install.server_environment("x", from_file)["UNITARES_CHECKIN_ASSESSOR"] == "none"

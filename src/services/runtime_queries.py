@@ -1304,11 +1304,10 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
 
         own_model = local_embedding_model.local_runtime_selected()
         own_model_failed = own_model and local_embedding_model.failed()
-        if os.getenv("UNITARES_EMBEDDED_DATABASE", "") == "1":
+        if local_embedding_model.on_private_database():
             # Only its own switch counts there, not another model that happens
             # to be named in the environment or installed.
             embedder_requested = False
-            embedder_ok = embedder_ok and own_model
             configured_embedder = local_embedding_model.MODEL_NAME if own_model else ""
         if semantic_search_reachable:
             kg_status = "healthy"
@@ -1341,7 +1340,7 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
                 "Knowledge search uses words until search by meaning is ready: "
                 f"{local_embedding_model.state()}."
             )
-        elif kg_status == NOT_CONFIGURED and os.getenv("UNITARES_EMBEDDED_DATABASE", "") == "1":
+        elif kg_status == NOT_CONFIGURED and local_embedding_model.on_private_database():
             checks["knowledge_graph"]["note"] = (
                 "Knowledge search uses words: search_by_meaning is off in settings.toml."
             )

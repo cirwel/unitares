@@ -56,12 +56,14 @@ NO_NETWORK = "could not download the search model"
 BROKEN = "could not use the search model"
 
 
+def on_private_database() -> bool:
+    """True for the `unitares` command, where no other embedding model is used."""
+    return os.getenv("UNITARES_EMBEDDED_DATABASE", "").strip() == "1"
+
+
 def local_runtime_selected() -> bool:
     """True on the `unitares` command's own database with this model switched on."""
-    return (
-        os.getenv("UNITARES_EMBEDDED_DATABASE", "").strip() == "1"
-        and os.getenv(RUNTIME_ENV, "").strip().lower() == "numpy"
-    )
+    return on_private_database() and os.getenv(RUNTIME_ENV, "").strip().lower() == "numpy"
 
 
 def _read_safetensors(path: Path) -> dict[str, np.ndarray]:

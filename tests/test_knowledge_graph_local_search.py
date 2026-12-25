@@ -116,6 +116,16 @@ async def test_the_shared_embedding_service_uses_the_same_model(selected, monkey
     assert await service.embed("login") == FakeModel().encode("login").tolist()
 
 
+@pytest.mark.asyncio
+async def test_switched_off_means_no_other_model_steps_in(selected, monkeypatch):
+    monkeypatch.setenv(local_embedding_model.RUNTIME_ENV, "none")
+    monkeypatch.setattr(embeddings, "SENTENCE_TRANSFORMERS_AVAILABLE", True)
+    service = embeddings.EmbeddingsService()
+    assert embeddings.embeddings_available() is False and service.is_available() is False
+    with pytest.raises(RuntimeError, match="not ready"):
+        await service.embed("login")
+
+
 @pytest.fixture
 def database_url():
     pgserver = pytest.importorskip("pixeltable_pgserver")

@@ -490,7 +490,10 @@ def server_environment(db_url: str, settings: dict[str, str]) -> dict[str, str]:
         "UNITARES_EMBEDDED_DATABASE": "1",
         "UNITARES_HOST_ADAPTER_DIRECT": "1",
     })
-    for name in ("UNITARES_TRIAL_MODE", "UNITARES_PROXY_URL", "UNITARES_STDIO_PROXY_HTTP_URL", "PYTHONPATH"):
+    for name in (
+        "UNITARES_TRIAL_MODE", "UNITARES_PROXY_URL", "UNITARES_STDIO_PROXY_HTTP_URL", "PYTHONPATH",
+        "UNITARES_EMBEDDING_MODEL",  # This install has one model, and its table fits only that.
+    ):
         env.pop(name, None)
     return env
 
