@@ -2,7 +2,7 @@
 
 **Created:** April 29, 2026  
 **Last Updated:** September 4, 2026
-**Status:** Accepted — R6 tracked in `docs/ontology/plan.md`; S22 resolved 2026-05-06  
+**Status:** Accepted — R6 and S22 (resolved 2026-05-06) are recorded in the archived ledger `docs/ontology/plan-2026-06-14.md`  
 **Companion to:** `docs/ontology/identity.md`, `docs/ontology/plan.md`
 
 **Re-verified September 4, 2026 — no content drift found.** Every implementation
@@ -16,8 +16,9 @@ discriminators (`src/thread_identity.py`), the `agent_reported_tool_result` /
 `s22_candidate_envelope_coverage.py`). The only correction this pass needed was
 the status line: `plan.md` has recorded S22 as resolved since 2026-05-06 and
 carries a 2026-05-23 promotion-scope refresh, while this document still called
-itself a draft awaiting review. `plan.md` remains the current record for
-promotion decisions; this document is the standing rationale behind them.
+itself a draft awaiting review. `plan-2026-06-14.md` is the preserved snapshot of
+the promotion decisions (`plan.md` now only locates it; current priorities are in
+`../ROADMAP.md`); this document is the standing rationale behind them.
 
 ---
 
@@ -228,7 +229,7 @@ and harness/model fields as descriptive context rather than identity proof.
 
 ### Process updates
 
-`process_agent_update` should eventually accept optional context fields such as:
+`process_agent_update` accepts optional context fields such as:
 
 ```json
 {
@@ -369,7 +370,7 @@ Operator helper:
 
 ## Proposed plan rows
 
-This document suggests adding one research row and one system row to `docs/ontology/plan.md` if accepted.
+The R6 research row and the S22 system row below are in `docs/ontology/plan-2026-06-14.md`.
 
 ### R6 — Harness-substrate plurality
 
@@ -426,9 +427,9 @@ Live closure 2026-05-06:
 ## Immediate next steps
 
 1. Review this document against `identity.md` for contradictions.
-2. If accepted, add R6/S22 rows to `docs/ontology/plan.md`.
+2. R6/S22 rows added (now in `docs/ontology/plan-2026-06-14.md`).
 3. Run H4 as the first canonical experiment because it already has positive dogfood evidence.
-4. Run H5 next: same bounded task across Hermes, Claude Code, and Codex CLI, using the same `comparison_key` on each write.
+4. H5 closed 2026-05-06 (key `s22-h5-2026-05-06`, see above). Before any candidate-envelope promotion, run H7/H8 and gateway/Discord/cron dogfood on a fresh `comparison_key` (see `plan-2026-06-14.md`, Track D).
 5. Promote concrete schema changes only after at least two harnesses expose the same need.
 
 ## Definition of done

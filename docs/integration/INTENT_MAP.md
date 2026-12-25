@@ -47,7 +47,7 @@ To authorize a new MCP client, use the dashboard **Connectors** tab (or the
 operator-authenticated `/auth/connectors` REST surface). This is server
 administration, not an agent MCP tool or a model channel. It adds durable OAuth
 client registrations to the existing transport; it does not grant operator
-privileges to an agent identity. See [the setup steps](MCP_CLIENTS.md#add-a-connector-without-restarting).
+privileges to an agent identity. See [the setup steps](REMOTE_CONNECTORS.md#add-a-connector-without-restarting).
 
 ## Model calls
 
@@ -58,7 +58,7 @@ record**. Privacy narrows the first.
 |---|---|---|
 | Advice from whatever is configured, local only | `consult` (defaults: `effort="standard"`, `privacy="local"`) | `purpose` is `answer`, `critique`, `summarize` or `generate`. Writes an audit row with keyed hashes, not text (`_record_consultation`, `src/mcp_handlers/support/consultation.py`) |
 | Advice from a strong model of another family | `consult(effort="thorough", privacy="cloud_allowed")` | Needs the operator's agent-orchestrator extension (off by default). The server picks the host from the `consult.thorough` job (the operator's inference hosts file; without an order, only one eligible available host can be selected): it skips the caller's own family, inferred from transport signals, and takes the first available host, reporting the rest in `skipped` with a reason code (`_thorough_plan`, `_caller_family`). Set `host_id` to select a specific existing host instead |
-| Advice from 2 or 3 model families at once (a council) | `consult(host_ids=[...], privacy="cloud_allowed")` | Name 2 or 3 distinct CLI hosts. Each runs as a pinned consult in parallel, with its own audit record linked by `council_id`, and answers separately under `members`. Nothing combines or ranks the answers. One member failing leaves the others (`status: "partial"`) (`_handle_council`) |
+| Advice from 2 or 3 model families at once | `consult(host_ids=[...], privacy="cloud_allowed")` | Name 2 or 3 distinct CLI hosts. Each runs as a pinned consult in parallel, with its own audit record linked by `council_id`, and answers separately under `members`. Nothing combines or ranks the answers. One member failing leaves the others (`status: "partial"`) (`_handle_council`) |
 | A specific subscription CLI: Claude, Codex or Antigravity | `consult(host_id=..., privacy="cloud_allowed")` | Pin `claude:host-adapter`, `codex:host-adapter` or `antigravity:host-adapter`; `allow_degraded` must stay false. No alternate host is tried. `delegate_inference` remains available for raw model/timeout controls |
 | Advice from a specific HTTP host | `consult(host_id=...)` | Pin `ollama:local` or `hf:router`; HF requires `privacy="cloud_allowed"`. No fallback; consult takes no raw model/token/temperature controls, by design; the deprecated `call_model` keeps them until its removal (no earlier than 2026-12-02) |
 | A raw completion on a local or Hugging Face host | `consult(effort='standard')`; `call_model` *(hidden, deprecated 2026-10-16, removal no earlier than 2026-12-02)* only for model, temperature or max_tokens control | `provider` `auto`/`ollama`/`hf`, or `host_id` from `list_inference_hosts`; only hosts whose `accepts_host_id_from` includes `call_model` (local Ollama, HF router) are accepted |
@@ -241,7 +241,8 @@ see (f). Raw model and timeout controls remain on hidden `delegate_inference`.
 
 Neither reports current work. `agent` returns registration and lifecycle:
 label, status, a declared `purpose`, update count and last-seen date.
-`observe` returns EISV state and verdict patterns. The server does not keep
+`observe` returns EISV state and verdict patterns, plus `tool_outcomes`:
+unscored tool-call counts from the host, not what the calls were. The server does not keep
 check-in text as history, and `cirs_protocol(protocol="state_announce")`
 carries EISV state and a trajectory signature, not a task description
 (`src/mcp_handlers/cirs/state.py`). The nearest thing to "what are they

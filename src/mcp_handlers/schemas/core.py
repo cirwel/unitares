@@ -751,6 +751,15 @@ class ProcessAgentUpdateParams(AgentIdentityMixin):
             "every call. Existing identity and lifecycle admission still apply."
         ),
     )
+    receipt_only: bool = Field(
+        default=False,
+        description=(
+            "Ask whether this check-in was already accepted, and accept nothing. "
+            "Send the same content and idempotency_key as the original call. "
+            "Returns its checkpoint with the recorded assessment status, or "
+            "CHECKPOINT_NOT_FOUND. No verdict is returned and no assessment runs."
+        ),
+    )
     parameters: List[float] = Field(
         default_factory=list,
         description="Agent parameters vector (optional, deprecated)."
@@ -1515,14 +1524,14 @@ class ConsultParams(AgentIdentityMixin):
     host_ids: Optional[List[str]] = Field(
         None,
         description=(
-            "Council: ask 2 or 3 distinct CLI hosts (claude:host-adapter, "
+            "Ask 2 or 3 distinct CLI hosts (claude:host-adapter, "
             "codex:host-adapter, antigravity:host-adapter) the same brief in "
             "parallel; each answer comes back separately under members, with "
             "its own audit record. Needs cloud_allowed; effort is thorough, "
             "allow_degraded false, and host_id unset. Nothing combines the "
             "answers. No fallback or same-family exclusion: you choose the hosts."
         ),
-        json_schema_extra={"brief": "Council of 2-3 CLI hosts; needs cloud_allowed."},
+        json_schema_extra={"brief": "Ask 2-3 CLI hosts at once; needs cloud_allowed."},
     )
 
     brief: str = Field(

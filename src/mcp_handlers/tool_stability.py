@@ -305,7 +305,8 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
             "reviews should pass reviewed_work_author_agent_ids to recuse declared "
             "authors. Requires a session-owned registered identity; refuses with "
             "SESSION_EXISTS if one is active, and skips without a session while "
-            "waiting_input. dialectic advances the session; consult is advisory."
+            "waiting_input. dialectic advances the session; consult is advisory. "
+            "Not a PR diff review."
         ),
         inject_action="request", inject_defaults={"use_brief_as_thesis": True},
         experience=True),

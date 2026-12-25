@@ -83,6 +83,16 @@ async def handle_dashboard(arguments: ToolArgumentsDict) -> Sequence[TextContent
                 "risk": round(risk, 4) if risk is not None else 0,
                 "verdict": verdict,
             }
+            # Where the stored row's numbers come from, when the row says.
+            try:
+                from src.reading_coverage import axis_readings_for_stored_state
+                stored_source, stored_readings = axis_readings_for_stored_state(sj)
+            except Exception:
+                stored_source, stored_readings = None, None
+            if stored_source is not None:
+                state_by_agent[s.agent_id]["primary_eisv_source"] = stored_source
+            if stored_readings is not None:
+                state_by_agent[s.agent_id]["axis_readings"] = stored_readings
 
         # Filter: recent_days=1 by default. Agents tagged ``pinned`` are
         # always included regardless of recency (see is_pinned below).
@@ -162,6 +172,13 @@ async def handle_dashboard(arguments: ToolArgumentsDict) -> Sequence[TextContent
                                 "S": round(beh.S, 4),
                                 "V": round(beh.V, 4),
                             }
+                            try:
+                                from src.reading_coverage import axis_readings
+                                live_readings = axis_readings(beh.to_dict(), "behavioral")
+                            except Exception:
+                                live_readings = None
+                            if live_readings is not None:
+                                agent_entry["behavioral"]["axis_readings"] = live_readings
                         beh_verdict = getattr(monitor, '_last_behavioral_verdict', None)
                         if beh_verdict:
                             agent_entry.setdefault("eisv", {})["behavioral_verdict"] = beh_verdict

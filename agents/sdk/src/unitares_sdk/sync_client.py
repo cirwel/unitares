@@ -414,8 +414,8 @@ class SyncGovernanceClient:
 
         Advisory only, never an on-record verdict (use request_review for
         that). ``effort`` left as None lets the server infer it from
-        ``host_id`` (standard when none is pinned). ``host_ids`` asks a
-        council of 2 or 3 CLI hosts in parallel (needs
+        ``host_id`` (standard when none is pinned). ``host_ids`` asks
+        2 or 3 CLI hosts in parallel (needs
         privacy="cloud_allowed"); their answers are in ``members``. The server forbids
         unknown arguments, so extra kwargs are passed through as given and
         rejected by the server if it does not know them.

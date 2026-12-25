@@ -62,15 +62,16 @@ callable.
 - `agent()` — agent lifecycle router (`list`, `get`, `update`, `archive`,
   `resume`, `delete`).
 - `calibration()` — inspect or update calibration data.
-- `consult(brief=..., purpose="critique")` — advisory model or council critique
+- `consult(brief=..., purpose="critique")` — advisory critique from one or more models
   when choosing between plausible designs, before an irreversible schema or
   contract step, or when a key assumption is unverified (never an on-record
-  verdict and never satisfies implementation review; use `request_review` once a
-  diff exists). Advertised by default; requires a configured inference host
+  verdict and never satisfies implementation review; once a diff exists, get a
+  recorded review of that diff, which `request_review` is not). Advertised by
+  default; requires a configured inference host
   (`list_inference_hosts`): `effort="standard"` queries a local host, while
-  `effort="thorough"` or `host_ids=[...]` (parallel 2–3 host council) requires
+  `effort="thorough"` or `host_ids=[...]` (2–3 hosts in parallel) requires
   `privacy="cloud_allowed"` and the opt-in CLI host-adapter extension. Cap at
-  one consult per design decision. A host sees only the brief, never your files
+  one consult per design decision. A host is given only the brief, never your files
   or repository: paste the diff, text and source excerpts in. A failure with
   `failure.upstream.hint` means the host ran but gave no usable answer, which is
   usually the brief, not an outage; follow `recovery.action`.
@@ -92,6 +93,8 @@ callable.
   them by design). Choose a local model via `consult(model=...)` from
   `list_inference_hosts` for `ollama:local`.
 - `observe()` — read governance observations and fleet diagnostics.
+  `observe(action="agent")` defaults to you; its `tool_outcomes` counts your
+  tool calls, host-marked errors and repeated failures over 24 hours, unscored.
 - `config()` — read or change runtime thresholds; writes are privileged.
 - `list_tools()` / `describe_tool()` — inspect the deployed catalog; default
   `list_tools()` is a name-only handshake, `list_tools(lite=false)` returns rich

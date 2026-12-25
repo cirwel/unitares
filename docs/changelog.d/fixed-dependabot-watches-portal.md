@@ -1,0 +1,1 @@
+- **CI:** Dependabot now watches `elixir/portal`. Its lockfile was missing from the list of Elixir apps, so it received no update pull requests and fell several `plug` releases behind the other apps.

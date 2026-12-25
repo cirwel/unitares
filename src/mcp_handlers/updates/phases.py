@@ -423,6 +423,26 @@ async def resolve_identity_and_guards(ctx: UpdateContext) -> Optional[Sequence[T
                 }
             )]
 
+    # receipt_only: report an existing checkpoint for this caller's own key
+    # and content, and accept nothing. Answered here, after the caller is
+    # resolved and its proof checked above, and before the registry, pause,
+    # lifecycle and admission checks below: those can refuse the retry of a
+    # check-in that was already accepted, which leaves its caller unable to
+    # learn that it was. Only the literal True asks for it.
+    receipt_only = ctx.arguments.get("receipt_only")
+    if receipt_only is True:
+        from src.services.checkpoint_service import checkpoint_receipt_only_response
+
+        return await checkpoint_receipt_only_response(ctx)
+    if receipt_only is not None and receipt_only is not False:
+        # The REST path does not run schema validation. A caller that meant
+        # to ask and sent "true" must not have a check-in accepted instead.
+        return [error_response(
+            "receipt_only must be the boolean true or false",
+            error_code="INVALID_PARAM",
+            error_category="validation_error",
+        )]
+
     # agent_metadata caches the registry; it is not the registry. A registered
     # agent is absent from it until the background load finishes after a
     # server start. On a miss, read the one record from PostgreSQL before anything
@@ -784,6 +804,22 @@ def transform_inputs(ctx: UpdateContext) -> Optional[Sequence[TextContent]]:
                 f"Identity assurance is weak ({ctx.identity_assurance.get('session_source')}); "
                 f"confidence dampened from {original_confidence:.2f} to {ctx.confidence:.2f}."
             )
+
+    # The caller's own statement, kept for the stated-confidence trace. Built
+    # from the value before the cap; read only by the display path.
+    try:
+        from datetime import datetime, timezone
+        from src.stated_confidence import classify_statement
+
+        ctx.stated_confidence = classify_statement(
+            reported_confidence,
+            ctx.confidence,
+            capped=ctx.confidence_dampened,
+            confidence_source=ctx.arguments.get("confidence_source"),
+            at=datetime.now(timezone.utc).isoformat(),
+        )
+    except Exception as e:
+        logger.debug(f"Stated confidence not classified: {e}")
 
     # Ethical Drift
     ctx.ethical_drift = ctx.arguments.get("ethical_drift", [0.0, 0.0, 0.0])
@@ -1700,6 +1736,7 @@ async def _persist_agent_state_row(
             eisv_telemetry=eisv_telemetry,
             coherence_form=getattr(ctx, "coherence_form", None),
             eisv_instrument=_eisv_instrument_stamp(monitor),
+            stated_confidence=_stated_confidence_snapshot(monitor),
             report_excerpt=report_excerpt,
         )
         ctx.state_persistence = StatePersistenceReceipt.from_acknowledgement(state_id)
@@ -1739,6 +1776,7 @@ async def _persist_agent_state_row(
                 eisv_telemetry=eisv_telemetry,
                 coherence_form=getattr(ctx, "coherence_form", None),
                 eisv_instrument=_eisv_instrument_stamp(monitor),
+                stated_confidence=_stated_confidence_snapshot(monitor),
                 report_excerpt=report_excerpt,
             )
             ctx.state_persistence = StatePersistenceReceipt.from_acknowledgement(state_id)
@@ -1877,8 +1915,42 @@ async def _post_update_phase5_evidence(ctx: UpdateContext) -> None:
             ctx.warnings.append(warning)
 
 
+async def _record_stated_confidence(ctx: UpdateContext) -> None:
+    """Build this check-in's stated-confidence trace and add it to the history.
+
+    Runs before the state row is written so the row carries the statement.
+    Display only: the history lives on a private monitor attribute that no
+    state, risk or verdict computation reads.
+    """
+    try:
+        from src.stated_confidence import build_trace, history_of, record_statement
+
+        monitor = ctx.monitor
+        if monitor is None:
+            return
+        # First check-in after a restart: bring the history back from the
+        # latest stored row before adding to it (single-shot, no-op after).
+        from src.agent_monitor_state import hydrate_stated_confidence_if_missing
+
+        await hydrate_stated_confidence_if_missing(monitor, ctx.agent_id)
+        ctx.stated_confidence_trace = build_trace(history_of(monitor), ctx.stated_confidence)
+        record_statement(monitor, ctx.stated_confidence)
+    except Exception as e:
+        logger.debug(f"Stated confidence not recorded: {e}")
+
+
+def _stated_confidence_snapshot(monitor: Any) -> Optional[dict]:
+    try:
+        from src.stated_confidence import snapshot_for_persistence
+
+        return snapshot_for_persistence(monitor)
+    except Exception:
+        return None
+
+
 async def execute_post_update_effects(ctx: UpdateContext) -> None:
     """Run post-update effects in their established fail-soft order."""
+    await _record_stated_confidence(ctx)
     await _post_update_health_and_baselines(ctx)
     await _post_update_cirs_and_drift(ctx)
     if not await _post_update_record_state(ctx):

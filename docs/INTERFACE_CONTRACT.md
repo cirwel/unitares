@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.4.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.7.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -65,7 +65,7 @@ The contract deliberately does **not** imply that a
 client host installs lifecycle hooks, forwards edit or stop events, schedules
 check-ins, or honors a returned policy action outside UNITARES-governed writes.
 Those are host-integration capabilities, documented separately in the
-[client capability matrix](integration/CLIENT_CAPABILITY_MATRIX.md).
+[routes table](integration/MCP_CLIENTS.md#routes).
 
 ### Policy recommendation and actuation
 
@@ -1631,3 +1631,40 @@ Routine tool replies carry a short caller_model_observation (caller UUID, model 
 - **Compatibility:** a minor release. The block is an optional diagnostic field outside the lifecycle guarantees and nothing is renamed. A client that reads one of the dropped entries takes it from one of the calls above.
 - **Schema digests:** none move; no tool, argument or input schema changes.
 - **Client action:** none unless a client reads a dropped entry from a routine reply.
+
+## 3.5.0 (2026-12-23)
+
+consult's short description says its hosts get only the brief, and a consult or council that was answered carries guidance.coverage saying so; the council's standing note no longer says members answered when none did.
+
+- **Description:** the first line of `consult`, the only text the progressive tool list shows, now reads "Ask 1-3 models about pasted text; they get only the brief, not your files or live system (no review record; on-record: request_review)." The limit was already in the full description; the short one named a "council" and left it out.
+- **Output:** `guidance.coverage` is added to a single consultation that was answered (completed or degraded) and to a council in which at least one member answered. It says each host was supplied only the brief and that what it says about code or live state the brief did not show should be checked before it is relied on. It states what was supplied because the server does not observe what a host did. A refusal, a failure and a council nobody answered do not carry it.
+- **Output:** `guidance.council` is reworded to the present tense ("Each member answers on its own...") because it is also returned when no member answered.
+- **Unchanged:** the schema names, `council_id`, the error codes, member entries (they never carried `guidance`) and everything recorded.
+- **Compatibility:** a minor release. One optional key is added inside `guidance` and one guidance string changes.
+- **Schema digests:** none move; no tool, argument or input schema changes.
+- **Client action:** none.
+
+## 3.6.0 (2026-12-24)
+
+consult's text calls the hosts it asks models, not council members; wire names are unchanged
+
+- **Why:** "council" also names a set of reviewers that examine the work itself. A consult of several models is given only pasted text, and its reply used the same word.
+- **Output:** a multi-model consult's `message` reads "Consult: N of M models answered. Those that answered were given only the brief, not the code or the running system." The second sentence is left out when none answered. `guidance.council` says "Each model answers on its own" and adds that this is a consult, not a council of reviewers that examine the work. The messages and recovery text of `INVALID_CONSULT_COUNCIL`, `CONSULT_COUNCIL_FAILED` and the other `host_ids` refusals say hosts or models.
+- **Descriptions:** `consult` and its `host_ids` argument no longer say "council", and the full description says once, not twice, that hosts get only the brief. `request_review` says it is not a PR diff review, in the line `tools/list` serves and in the full description.
+- **Unchanged:** the wire names `unitares.consultation_council.v1`, `council_id`, `guidance.council`, `members`, the error codes and the `reason` values. They are legacy names for a consult of several models; no alias is added.
+- **Compatibility:** a minor release. Only human-readable strings change; a client that matches on them should use the error code, `status` or `answered` instead.
+- **Schema digests:** `consult`'s `input_schema_sha256` and `surface_sha256` move, because the `host_ids` description is part of the input schema. No argument, type or constraint changes.
+- **Client action:** none.
+
+## 3.7.0 (2026-12-25)
+
+process_agent_update and sync_state take receipt_only, which reports an existing check-in and accepts nothing
+
+- **Why:** a caller that lost the reply to a check-in could only send it again. A pause, lifecycle or cooldown check can refuse that retry although the check-in was accepted, so the caller could not learn that it was.
+- **Input:** `receipt_only` (boolean, default `false`). Send it with the original `idempotency_key` and content. The REST endpoint does no schema conversion, so there a value such as the string `"true"` is refused with `INVALID_PARAM` instead of being recorded as a check-in.
+- **Output:** `receipt_only: true`, `success`, `checkpoint`, `assessment_repeated: false` and a `next_action` for that answer. `checkpoint.assessment.status` is the recorded status: `completed`, `failed`, `started`, `not_claimed`, or `not_requested` on a server with no assessor. There is no verdict, metric or prediction. `sync_state` returns the same reply with its own `tool` name, whatever the `response_mode`.
+- **Codes:** `CHECKPOINT_NOT_FOUND`, `CHECKPOINT_KEY_CONFLICT` (the key is bound to other content), `CHECKPOINT_LOOKUP_KEY_REQUIRED`, and `CHECKPOINT_LOOKUP_UNAVAILABLE` (the ledger could not be read, so nothing is known).
+- **Limits:** the caller's identity and proof are checked as for a check-in, and only its own checkpoints are reported. "Not found" says what is committed now: a check-in still being handled can be accepted afterwards. A lookup does not renew the agent's presence.
+- **Compatibility:** a minor release; the argument is optional and calls without it are unchanged. A server before 3.7.0 may ignore the argument and record a check-in, so read the contract version or the tool's schema first.
+- **Schema digests:** `input_schema_sha256` moves for `process_agent_update` and `sync_state`, and with them `surface_sha256`, because of the new property.
+- **Client action:** none.

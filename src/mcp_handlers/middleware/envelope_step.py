@@ -1388,6 +1388,17 @@ def build_experience_envelope(
         held_axes = payload.get("held_axes")
         if isinstance(held_axes, dict) and held_axes and not include_raw:
             envelope["held_axes"] = held_axes
+        # Where each published number comes from; present under the ODE
+        # fallback too, and carries the source-change notice when there is one.
+        axis_readings = payload.get("axis_readings")
+        if isinstance(axis_readings, dict) and axis_readings and not include_raw:
+            envelope["axis_readings"] = axis_readings
+        # The agent's own stated confidence against its own recent level,
+        # without the list of recent values (the full response keeps it).
+        from src.stated_confidence import compact_trace
+        stated_confidence = compact_trace(payload.get("stated_confidence"))
+        if stated_confidence and not include_raw:
+            envelope["stated_confidence"] = stated_confidence
         # This check-in's non-fatal warnings (update_response_service mints
         # them, e.g. "confidence dampened" on a weak binding or a failed
         # evidence write; the tool description says to inspect them for
@@ -2161,6 +2172,11 @@ async def _apply_experience_envelope(name: str, arguments: Dict[str, Any], ctx, 
         payload = json.loads(result[0].text)
         if not isinstance(payload, dict):
             return result
+        # A receipt_only answer is already small, and its assessment status is
+        # what was asked for. The envelope would drop that status, and would
+        # tell a caller whose check-in was not found to keep its receipt.
+        if name == "process_agent_update" and payload.get("receipt_only") is True:
+            return _refusal_with_friendly_tool(payload, invoked, result)
         checkpoint_error = (
             name == "process_agent_update"
             and "checkpoint" in _harvest_payload(payload)
