@@ -245,7 +245,10 @@ must remain usable locally without a required vendor or metered service.
 4. General model routing, inference hosting, and agent-framework features.
 5. A general workload-identity or enterprise-registry product.
 6. Generic tracing dashboards and generic evaluation workflows.
-7. New EISV product features before the registered 2026-12-01 read. Keep the
+7. New EISV product features before the registered 2026-12-01 read (it ran
+   2026-11-03;
+   [result](../proposals/registered/eisv-outcome-grounding-stop-rule-v0.md#result-2026-11-03)).
+   Keep the
    current instrument stable through that read; decide default advisory posture
    and structural decoupling afterward.
 8. New preregistrations until at least one existing runnable protocol collects

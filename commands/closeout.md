@@ -59,7 +59,7 @@ and use the ship helper:
 - `./scripts/dev/ship.sh "commit message"` is the default route: a **draft PR for
   every change**, per `docs/operations/github-workflow-conventions.md`. Once CI is
   green and the review passes, mark it ready and apply `approved-to-merge` (the
-  merge queue lands it; a `governance-sensitive` PR waits for the operator). Runtime/detached work mints a fresh agent-prefixed
+  merge queue lands it; a `governance-sensitive` PR also needs two reviewer families on the current head). Runtime/detached work mints a fresh agent-prefixed
   branch; non-runtime work on a named branch opens the draft PR on that branch
 - `./scripts/dev/ship.sh --direct "commit message"` opts out for docs/tests-only
   pushes where you knowingly skip the PR

@@ -93,7 +93,7 @@ share one constant feature reading. It is not proof that outcomes are
 independent between blocks, so the table reports bad rows and agents alongside
 the block count.
 
-The preregistered stop rule and next confirmatory date live in
+The preregistered stop rule and the result of its registered read live in
 [`../proposals/registered/eisv-outcome-grounding-stop-rule-v0.md`](../proposals/registered/eisv-outcome-grounding-stop-rule-v0.md).
 
 ## Protocol disclosure — added 2026-08-23

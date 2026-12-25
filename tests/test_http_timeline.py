@@ -498,3 +498,37 @@ async def test_sql_against_live_db(live_postgres_backend, monkeypatch):
         child_view = json.loads((await http_timeline(_request(f"agent_id={CHILD}"))).body)
     assert child_view["counts"]["dialectic"] == 1  # matched as reviewer
     assert child_view["counts"]["lifecycle"] == 1
+
+
+class TestToolOutcomes:
+    """`tools`: per-turn tool-call counts, served only when named."""
+
+    def _db(self, **payload):
+        rows = _rows()
+        rows["runtime_observation.tool_outcome_rollup"] = [
+            {"ts": NOW - timedelta(minutes=2), "event_id": "t1", "agent_id": PARENT,
+             "event_type": "runtime_observation.tool_outcome_rollup",
+             "payload": json.dumps(payload)},
+        ]
+        return _mock_db(rows=rows)
+
+    def test_not_served_unless_named(self, client):
+        db, calls = self._db(tool_delta=3)
+        body = _get(client, db=db).json()
+        assert "tools" not in body["kinds"]
+        assert not any(e["kind"] == "tools" for e in body["events"])
+        assert not any("runtime_observation.tool_outcome_rollup" in str(args) for _, args in calls)
+
+    def test_counts_are_served_and_absent_ones_are_null(self, client):
+        db, _ = self._db(tool_delta=9, tool_error_delta=2, tool_not_executed_delta=1,
+                         repeat_failure_delta=0, window_truncated=True, host_family="claude",
+                         slot_hash="secret-slot")
+        body = _get(client, "?kinds=tools", db=db).json()
+        (event,) = body["events"]
+        assert (event["tool_calls"], event["marked_errors"], event["not_executed"]) == (9, 2, 1)
+        assert event["repeated_failures"] == 0
+        assert event["unknown_status"] is None
+        assert event["lower_bound"] is True
+        assert event["agent_id"] == PARENT
+        assert "slot_hash" not in event
+        assert not {"is_bad", "verdict", "risk_score"} & set(event)
