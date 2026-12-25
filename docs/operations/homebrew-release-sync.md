@@ -6,46 +6,67 @@ Apple Silicon acceptance have each been verified.
 
 ## Stable-release path
 
-`.github/workflows/homebrew-release-sync.yml` runs for a published stable
-release, or by explicit dispatch for recovery. The `homebrew-release-sync`
-environment should require operator approval for each privileged job. Its
-environment-scoped variables and secrets provide the shared `unitares-agents` App
-client ID and private key; the minted token is scoped only to
-`cirwel/homebrew-unitares`, with contents and pull-request writes.
-The workflow also fails closed unless the repository variable
-`UNITARES_HOMEBREW_RELEASE_SYNC_ENABLED` is exactly `true`; enabling it is an
-explicit operator rollout decision after the environment protection, its
-environment-scoped `UNITARES_HOMEBREW_RELEASE_SYNC_ARMED=true` secret, and the
-App grant have been checked. Before arming either privileged stage:
+Two workflows carry a stable release to the tap, and no person approves either
+one.
 
-- Store `UNITARES_AGENT_APP_PRIVATE_KEY` only in the protected environment;
-  remove any copy from repository or organization secret scope. Otherwise the
-  renderer refuses after source publication, leaving no tap PR.
-- Configure the environment's deployment rules to permit the release tags
-  (`v*` tag rule), with required reviewers. A branch-only policy blocks the
-  mandatory tag-context runs; restrict deployment refs rather than relying on
-  approval alone.
+1. `.github/workflows/homebrew-release-sync.yml` runs for a published stable
+   release, or by explicit dispatch at the tag for recovery. It runs the tag's
+   own copy of the file and holds no secret. It checks out the exact tag,
+   verifies that the workflow event's ref and SHA match that tag and commit, and
+   creates `unitares-VERSION.tar.gz` with `git archive` and `gzip -n`. It signs a
+   GitHub artifact attestation and verifies the fixed repository/workflow, tag,
+   source and signer commit before uploading the archive, and only when the
+   release has no asset by that name. An existing asset must be byte-identical
+   and is never overwritten. A separate runner, with read-only tokens, runs the
+   tap's offline release renderer and keeps its proposed patch, with the tap
+   commit it was rendered on, as an artifact of the run. The renderer refuses to
+   execute if the shared App key is visible from repository or organization
+   secrets.
+2. `.github/workflows/homebrew-tap-publish.yml` runs when that workflow
+   completes. `workflow_run` always runs the default branch's copy of a file, so
+   this is reviewed `master` code. Its `verify` job holds no secret. It requires
+   the source run's tag to point at the run's commit and sit on `master`'s
+   first-parent history, and to be the newest of the published stable releases
+   tagged on that line, with every earlier one in its history. It requires a published, non-prerelease release page and an
+   archive whose attestation names the tag workflow, the tag and that commit. It
+   accepts an artifact holding only the patch and the tap commit, as regular
+   files. Only then does the `publish` job enter the `homebrew-release-sync`
+   environment and get the shared `unitares-agents` App key. It checks that the
+   patch is the one `verify` read, mints a token scoped only to
+   `cirwel/homebrew-unitares` with contents and pull-request writes, refuses a
+   tap base that changed since rendering, and applies only the two formula files
+   and `SOURCES.json` as regular files. Each formula's only `url`, `sha256`
+   or `mirror` declarations must be exactly the verified archive URL and SHA-256,
+   even when the patch is empty. It executes no tap scripts, and opens or updates
+   the single `auto/homebrew-release-sync` draft PR. Only the first attempt of a
+   publish run publishes.
 
-The workflow checks out the exact tag, verifies that the workflow event's ref
-and SHA match that tag and commit, and creates `unitares-VERSION.tar.gz` with
-`git archive` and `gzip -n`. It signs a GitHub artifact attestation and verifies
-the fixed repository/workflow, tag, source and signer commit before uploading
-the archive, and only when the release has no asset by that name. An existing asset must be
-byte-identical and is never overwritten. It then runs the tap's offline release
-renderer and opens or updates the single `auto/homebrew-release-sync` draft PR.
-Three runners separate source signing/publication, tap rendering, and draft-PR
-publication. The renderer has read-only tokens and no protected environment; it
-refuses to execute if the shared App key is visible from repository/organization
-secrets. Put that key only in the protected environment. The publisher consumes
-an immutable patch artifact from this run and applies only the two formula files
-and `SOURCES.json` as regular files. It executes no tap scripts and refuses a tap
-base that changed since rendering. The shared App remains a privileged operator
-credential across repositories; these jobs do not claim to isolate an independently
-compromised, operator-approved workflow elsewhere that holds that key.
+Why this needs no approval: a tag on a commit that was never merged runs that
+commit's copy of the first workflow, which could be anything. That copy holds
+no secret, and the key is reachable only from `master`, so it never sees one.
+The second workflow trusts the first one's output only once the tag's commit
+is on `master`'s first-parent line, so the copy that ran was reviewed, and only
+for the newest release, so an old release cannot be replayed or a new tag cut
+from older history. The patch is the renderer's output and stays untrusted
+data. The shared App remains a privileged credential across repositories:
+anything that can merge to `master` can change these workflows, so `master`'s
+branch protection is what guards the key, and these jobs do not isolate a
+compromised workflow elsewhere that holds it. A tap-only App would narrow that.
 
-With required environment reviewers, source publication and draft-PR publication
-have separate approvals. The source archive may already be published while the
-second approval is pending; the tap PR does not exist until that stage succeeds.
+Settings (one time):
+
+- `homebrew-release-sync` environment: deployment branches limited to
+  `master`, with no tag rule and no required reviewer. It holds
+  `UNITARES_AGENT_APP_PRIVATE_KEY`, the App client ID variable and
+  `UNITARES_HOMEBREW_RELEASE_SYNC_ARMED=true`. Keep the key out of repository
+  and organization secret scope; otherwise the renderer refuses after source
+  publication, leaving no tap PR.
+- Repository variable `UNITARES_HOMEBREW_RELEASE_SYNC_ENABLED=true`. Both
+  workflows fail closed without it, and the publisher also without the arming
+  secret.
+
+The source archive is published before the tap PR exists, so a failed or
+refused publish leaves an attested asset and no PR.
 That transition advances both `Formula/unitares.rb` and the release-coupled
 `Formula/unitares-lease-plane.rb` from the same immutable asset.
 
@@ -60,17 +81,23 @@ the backport floor. The workflow resolves that PR's actual squash-merge commit,
 requires it to be an ancestor of the release commit, and refuses an open or
 unmerged PR. File presence alone therefore cannot retire the temporary patch.
 
-The automation never marks the tap PR ready, applies a merge label, merges it,
-or publishes bottles. The draft remains blocked on review and the tap's exact
-installed acceptance run.
+These two workflows never merge the tap PR or publish bottles. The tap's own
+`release-merge.yml` merges it once the exact commit passes the tap's installed
+acceptance run, with no reviewer: it rebuilds the change with the renderer on
+the tap's `main`, requires the PR to be identical, and requires the formula's
+Python lock to meet the release's declared requirements. If it refuses, it
+comments on the tap PR, and an agent fixes the cause and gets that fix reviewed.
 
 ## Recovery and reruns
 
-A full rerun ("Re-run all jobs") or a new dispatch at the same tag is
-idempotent: the archive must match and the draft branch is regenerated from
-current tap `main`. "Re-run failed jobs" reuses the earlier renderer outputs;
-if tap `main` advanced, publication keeps refusing until all jobs are rerun or
-a new tagged dispatch renders the new base. A different existing asset is a
+A full rerun ("Re-run all jobs") of `Homebrew release sync`, or a new dispatch
+at the same tag, is idempotent: the archive must match, and the publisher
+regenerates the draft branch from current tap `main`. The publisher reads the
+artifact of the attempt that triggered it. If tap `main` advanced after
+rendering, publication refuses until the release sync is rerun in full, which
+renders the new base. Re-running `Homebrew tap publish` itself publishes
+nothing: its `publish` job runs only on a first attempt, because a re-run would
+reuse old checks. A different existing asset is a
 hard failure and requires investigation. The tap also provides a protected
 manual `release-sync.yml` recovery workflow using the same evidence contract.
 Dispatch the upstream workflow at the release tag, for example

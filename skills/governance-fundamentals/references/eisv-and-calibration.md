@@ -83,6 +83,31 @@ Filtered response modes show `reading_coverage` whenever the set of defaulted
 axes changes from the previous check-in, including when a reading becomes fully
 measured; full mode always carries it.
 
+Filtered modes and the `response_mode="compact"` envelope also carry
+`held_axes` on every check-in while an axis is held: check-ins since that
+axis was last read, or `null` if it never was. A held number is the last
+reading, not a steady one. The default `sync_state` receipt publishes no
+E/I/S/V and omits it; full mode has the same counts in
+`behavioral.state.since_reading`.
+
+Check-in responses, `get_governance_metrics`, `observe` for one agent, the
+event feed and the resident views carry `axis_readings`, which says where each
+shown number comes from. The agent list and `observe` compare show raw
+legacy-estimator state and label it `eisv_source` only.
+`shown_from` is `behavioral` or `ode_fallback`. Per axis, `status` is `read`
+(measured on this check-in), `held`, `stale`, or `never_read` (the number is a
+placeholder). Under `ode_fallback` every axis is `prior`, with the behavioral
+channel's own status beside it. `source_changed` appears when the source differs
+from your previous check-in: a jump between the two vectors is then a change of
+source, not of your state. The default `sync_state` receipt shows no E/I/S/V
+and carries neither.
+
+When you pass `confidence` on a check-in, the response also carries
+`stated_confidence`: your value, its `source` (`stated`, `capped`, or
+`defaulted` when a relay filled it in), a `reference` (the median of your own
+recent statements, once three exist) and the signed `deviation` from it. It is
+your own readout. Nothing scores it and no axis, risk term or verdict reads it.
+
 With unread axes held (the default), live estimation stages count check-ins that
 read something:
 
@@ -114,11 +139,12 @@ posture*; it is not the live path.
 ## Calibration Ledger and Corroboration Mechanics
 
 - **Evidence weight by observer**: an outcome you submit yourself is graded
-  `tool_observed` (evidence weight 0.65) at best, because the public path caps a
-  caller attesting its own result — and 0.65 is exactly the calibration
-  admission floor, so a self-described tool call is admitted at the boundary,
-  not above it. Rows the server or an external signal observed can grade higher
-  (0.85 / 1.00). The grade is not a score of your work; it is a statement about
+  `self_report_with_refs` (evidence weight 0.35) at best, because the public
+  path caps a caller attesting its own result, and that cap is below the 0.65
+  calibration admission floor: describing a tool call (`kind` with `exit_code`,
+  `captured_output`, a `source` string) does not admit the row, and neither do
+  the `recent_tool_results` you send with a check-in. Rows the server
+  or an external signal observed can grade higher (0.85 / 1.00). The grade is not a score of your work; it is a statement about
   who checked. When a claim grades `claim_only`, the response's
   `corroboration_hint` names the reference keys the grader reads (they reach
   `self_report_with_refs`, below the calibration floor). The response's

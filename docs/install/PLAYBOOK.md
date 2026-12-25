@@ -3,7 +3,7 @@
 > **This is the advanced source-checkout path.** For packaged Apple Silicon
 > Mac installations, use the [public Homebrew preview](https://github.com/cirwel/homebrew-unitares)
 > and its first-time setup steps. For containers, use the manual's
-> [Docker quickstart](../manual/02-install.md#21-docker-quickstart). Do not apply
+> [Docker quickstart](../manual/02-install.md#on-a-server). Do not apply
 > this page's manual extension builds or pip commands inside a Homebrew keg.
 
 **Goal:** take a blank macOS install to a state where the governance MCP server is serving on `http://localhost:8767`, an MCP client can perform a check-in successfully, and the dashboard is reachable.
@@ -326,7 +326,7 @@ Keep the bootstrap log and identify the exact source release or installed
 package that produced it. Confirm `DB_POSTGRES_URL` names the affected database.
 Stop both the server and lease plane, verify their processes and listening
 ports are gone, and take a successful database backup as described in
-[the native update procedure](../manual/02-install.md#updating-a-bare-metal-or-launchagent-install).
+[the native update procedure](../manual/06-operating.md#updating-a-bare-metal-or-launchagent-install).
 Do not start either writer until recovery and verification succeed.
 
 For the known 3.4.0 failure immediately after migration 062, the base schema and

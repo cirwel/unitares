@@ -90,7 +90,7 @@ BASE_URL = "http://localhost:8767"
 
 @pytest.fixture(autouse=True)
 def _isolated_step3_env(monkeypatch):
-    monkeypatch.delenv("UNITARES_CHECKIN_EXPERIMENT_ID", raising=False)
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_ID", ce.DEFAULT_EXPERIMENT_ID)
     monkeypatch.delenv("UNITARES_CHECKIN_EXPERIMENT_VARIANTS", raising=False)
     monkeypatch.delenv("UNITARES_MCP_BEARER_TOKENS", raising=False)
     monkeypatch.setattr(tool_modes, "TOOL_MODE", "progressive")
@@ -472,6 +472,8 @@ async def test_stateless_onboard_without_wording_surface_is_honest_until_describ
     )
     assert pre_report["attrition"]["eligible_exposed_sessions"] == 0
     assert pre_report["attrition"]["unexposed_wording_sessions_excluded"] == 2
+    assert pre_report["attrition"]["wording_exclusions"]["no_delivery_row_no_checkin"] == 2
+    assert "2 without an agent check-in" in format_human_report(pre_report)
     assert pre_report["variants"] == {}
 
     # 2. Treatment session calls describe_tool(sync_state), but first DB write FAILS:
@@ -785,6 +787,23 @@ def test_checkin_before_late_wording_delivery_is_excluded_symmetrically():
     )
     assert report["attrition"]["eligible_exposed_sessions"] == 0
     assert report["attrition"]["unexposed_wording_sessions_excluded"] == 1
+    assert report["attrition"]["wording_exclusions"]["first_delivery_row_after_checkin"] == 1
+    assert "First delivery row after an agent check-in: 1" in format_human_report(report)
+
+    # The check-in can report delivery even if the exposure write failed.
+    # Only the missing exposure row determines this exclusion.
+    checkins[0]["payload"]["wording_delivered"] = True
+    missing = compute_checkin_experiment_report(
+        experiment_id=ce.STEP3_EXPERIMENT_ID,
+        window_start=t0,
+        window_end=t0 + timedelta(hours=1),
+        as_of=t0 + timedelta(hours=1),
+        exposures=exposures[:1],
+        checkins=checkins,
+    )
+    assert missing["attrition"]["unexposed_wording_sessions_excluded"] == 1
+    assert missing["attrition"]["wording_exclusions"]["no_delivery_row_with_checkin"] == 1
+    assert "1 with one or more" in format_human_report(missing)
 
 
 def test_undelivered_reconnect_transport_row_preserves_arm_symmetry():
@@ -1129,7 +1148,7 @@ async def test_sync_state_reply_and_sh1_metrics_are_byte_identical_across_contro
 
     monkeypatch.setattr(
         "src.services.model_observations.attach_model_observation",
-        AsyncMock(side_effect=lambda r: r),
+        AsyncMock(side_effect=lambda r, **_: r),
     )
     monkeypatch.setattr(
         "src.knowledge_notices.attach_notices",

@@ -785,6 +785,22 @@ def transform_inputs(ctx: UpdateContext) -> Optional[Sequence[TextContent]]:
                 f"confidence dampened from {original_confidence:.2f} to {ctx.confidence:.2f}."
             )
 
+    # The caller's own statement, kept for the stated-confidence trace. Built
+    # from the value before the cap; read only by the display path.
+    try:
+        from datetime import datetime, timezone
+        from src.stated_confidence import classify_statement
+
+        ctx.stated_confidence = classify_statement(
+            reported_confidence,
+            ctx.confidence,
+            capped=ctx.confidence_dampened,
+            confidence_source=ctx.arguments.get("confidence_source"),
+            at=datetime.now(timezone.utc).isoformat(),
+        )
+    except Exception as e:
+        logger.debug(f"Stated confidence not classified: {e}")
+
     # Ethical Drift
     ctx.ethical_drift = ctx.arguments.get("ethical_drift", [0.0, 0.0, 0.0])
 
@@ -1700,6 +1716,7 @@ async def _persist_agent_state_row(
             eisv_telemetry=eisv_telemetry,
             coherence_form=getattr(ctx, "coherence_form", None),
             eisv_instrument=_eisv_instrument_stamp(monitor),
+            stated_confidence=_stated_confidence_snapshot(monitor),
             report_excerpt=report_excerpt,
         )
         ctx.state_persistence = StatePersistenceReceipt.from_acknowledgement(state_id)
@@ -1739,6 +1756,7 @@ async def _persist_agent_state_row(
                 eisv_telemetry=eisv_telemetry,
                 coherence_form=getattr(ctx, "coherence_form", None),
                 eisv_instrument=_eisv_instrument_stamp(monitor),
+                stated_confidence=_stated_confidence_snapshot(monitor),
                 report_excerpt=report_excerpt,
             )
             ctx.state_persistence = StatePersistenceReceipt.from_acknowledgement(state_id)
@@ -1836,10 +1854,11 @@ async def _post_update_phase5_evidence(ctx: UpdateContext) -> None:
                 if evidence_mode == "shadow":
                     detail["shadow_write"] = True
                 await record_outcome({
-                    # In-process emitter: vouched, but its ceiling still comes
-                    # from the provenance below, so these agent-attested rows
-                    # stay capped exactly as the public path's do.
-                    "_trusted_ingestion": True,
+                    # Deliberately NOT vouched (no _trusted_ingestion). The
+                    # items are the agent's own recent_tool_results, the same
+                    # agent-written shapes the public path caps, so they take
+                    # the same SELF_ATTESTED_CEILING and never train
+                    # calibration, whatever UNITARES_PHASE5_EVIDENCE_WRITE says.
                     "outcome_type": outcome_type,
                     "is_bad": is_bad,
                     "prediction_id": _prediction_id_for_phase5_evidence(ctx, evidence),
@@ -1876,8 +1895,42 @@ async def _post_update_phase5_evidence(ctx: UpdateContext) -> None:
             ctx.warnings.append(warning)
 
 
+async def _record_stated_confidence(ctx: UpdateContext) -> None:
+    """Build this check-in's stated-confidence trace and add it to the history.
+
+    Runs before the state row is written so the row carries the statement.
+    Display only: the history lives on a private monitor attribute that no
+    state, risk or verdict computation reads.
+    """
+    try:
+        from src.stated_confidence import build_trace, history_of, record_statement
+
+        monitor = ctx.monitor
+        if monitor is None:
+            return
+        # First check-in after a restart: bring the history back from the
+        # latest stored row before adding to it (single-shot, no-op after).
+        from src.agent_monitor_state import hydrate_stated_confidence_if_missing
+
+        await hydrate_stated_confidence_if_missing(monitor, ctx.agent_id)
+        ctx.stated_confidence_trace = build_trace(history_of(monitor), ctx.stated_confidence)
+        record_statement(monitor, ctx.stated_confidence)
+    except Exception as e:
+        logger.debug(f"Stated confidence not recorded: {e}")
+
+
+def _stated_confidence_snapshot(monitor: Any) -> Optional[dict]:
+    try:
+        from src.stated_confidence import snapshot_for_persistence
+
+        return snapshot_for_persistence(monitor)
+    except Exception:
+        return None
+
+
 async def execute_post_update_effects(ctx: UpdateContext) -> None:
     """Run post-update effects in their established fail-soft order."""
+    await _record_stated_confidence(ctx)
     await _post_update_health_and_baselines(ctx)
     await _post_update_cirs_and_drift(ctx)
     if not await _post_update_record_state(ctx):

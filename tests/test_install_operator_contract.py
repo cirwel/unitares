@@ -130,40 +130,30 @@ def test_dev_install_provides_starlette_testclient_backend() -> None:
     assert "httpx2>=2.0.0,<3.0.0" in _read("requirements/full.txt")
 
 
-def test_tier_one_install_is_release_pinned_and_single_command() -> None:
+def test_the_readme_offers_one_install_and_the_manual_the_rest() -> None:
     readme = _read("README.md")
     manual = _read("docs/manual/02-install.md")
 
-    # Source bumps must not advertise an unavailable release. Public examples
-    # advance only after tag, release page, and container verification.
-    # The README resolves that verified version at install time, so a release
-    # never has to edit it; the manual keeps the explicit, bot-maintained pin.
-    published = _read("PUBLISHED_VERSION").strip()
-    pin = f"git clone --branch v{published} --depth 1"
-    lookup = (
-        'v=$(curl -fsSL https://raw.githubusercontent.com/cirwel/unitares/master/PUBLISHED_VERSION)'
-        ' && git clone --branch "v$v" --depth 1'
-    )
-
-    assert pin in manual
+    # One way in, so a newcomer has nothing to choose. It names no version:
+    # uvx fetches the published one.
     install = readme.split("## Install\n", 1)[1].split("\n## ", 1)[0]
-    assert install.count("```bash") == 1
-    # One command over several lines: `&&` ends each line, so a failed step still
-    # stops the rest and Compose never runs in the wrong directory.
-    command = install.split("```bash\n", 1)[1].split("```", 1)[0].strip()
-    assert " ".join(command.split()).count(lookup) == 1
-    assert all(line.endswith("&&") for line in command.splitlines()[:-1])
-    assert re.search(r"--branch v\d", readme) is None
-    assert "docker compose up -d --wait" in install
     assert "docs/manual/02-install.md" in install
+    for other in ("docker compose", "git clone", "brew install", "make demo", "make coordination-demo"):
+        assert other not in readme
+    assert re.search(r"--branch v\d", readme) is None
+
+    # Source bumps must not advertise an unavailable release. The manual's pin
+    # advances only after tag, release page, and container verification.
+    published = _read("PUBLISHED_VERSION").strip()
+    assert f"git clone --branch v{published} --depth 1" in manual
+    assert "docker compose up -d --wait" in manual
     assert "`docker compose down` without `-v`" in manual
     assert "scripts/install/launch.sh" in manual
-    assert "make demo" not in readme
-    assert "make coordination-demo" not in readme
 
 
 def test_operator_manual_keeps_coordination_validation_detail() -> None:
     manual = _read("docs/manual/02-install.md")
+    operating = _read("docs/manual/06-operating.md")
     compose = _read("docker-compose.yml")
 
     assert "make coordination-demo" in manual
@@ -224,7 +214,7 @@ def test_operator_manual_keeps_coordination_validation_detail() -> None:
     assert "UNITARES_LEASE_TRUST_INSECURE_HTTP_URLS:" in compose
     assert "UNITARES_LEASE_TRUST_ALLOW_INSECURE_HTTP:" not in compose
     assert "UNITARES_LEASE_ATTESTATION_SIGNING_KEY:" in compose
-    assert "refusing replay" in manual
+    assert "refusing replay" in operating
     assert "UNITARES_CONTINUITY_TOKEN_SECRET:" in compose
     assert "UNITARES_MCP_BEARER_TOKENS:" in compose
     assert (
@@ -263,7 +253,7 @@ def test_operator_manual_keeps_coordination_validation_detail() -> None:
     assert 'bash -s -- --verify-runtime <<<"$unitares_runtime_setup"' in cloud_runbook
     assert "./scripts/dev/review.sh review" not in cloud_runbook
     assert "machine with the reviewer CLI can run `./scripts/dev/review.sh --reviewer PROVIDER`." in cloud_runbook
-    assert "rejecting A's" in manual
+    assert "rejecting A's" in operating
     assert "condition: service_healthy" in compose
 
     makefile = _read("Makefile")

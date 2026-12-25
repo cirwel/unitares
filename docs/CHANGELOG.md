@@ -11,6 +11,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.2.0] - 2026-12-23
+
+### Added
+- **CI:** the server package job now runs the real Hermes plugin, SDK and Resident, at pinned commits, against the server it installs, with check-in scores on and off. A client that cannot read a reply fails the job. The published Hermes plugin (0.3.3) is run only with scores on, because without them it is known to stop reporting after three turns (#3615).
+
+### Changed
+- **One-command install (`uvx unitares`):** check-in scores (EISV) are now on by default, as in the full Docker setup, so every part in `settings.toml` starts on. A scored check-in returns a policy action and risk fields; a pause it infers is advice by default and blocks nothing. An existing `settings.toml` is not rewritten: a value in it still counts, and a file without the line gets the new default. `check_in_scores = false` turns scores off (#3614).
+
+### Fixed
+- **CI:** a pull request that changes only `docs/`, `skills/` or Markdown files no longer waits for a macOS runner. A new `macos scope` job lists the pull request's files, counting a renamed file under both names, and the macOS platform job skips when every file is documentation. The required `test (3.12)` check accepts that skip only on that decision. Code, test, dependency and workflow changes, every push and every merge group still run the macOS tests, and a file list GitHub cannot give in full counts as code. GitHub went hours without a free macOS runner on 2026-12-22, and every pull request failed the required check, documentation included (#3618). (#3618).
+
+### Documentation
+- **README install:** the README shows one install, `uvx unitares`. Docker, Homebrew and source installs are in the install guide (#3616). The docs name both PyPI packages, `unitares` for the server and `unitares-sdk` for your own agents (#3612).
+- **README install:** plugin users are told to skip `claude mcp add` and `codex mcp add`, because the plugin already connects Claude Code and Codex and adding both shows every tool twice; they start the server by typing `uvx unitares` in a terminal, and again after a restart (#3613).
+
+---
+
+## [5.1.1] - 2026-12-22
+
+### Changed
+- **skills:** `unitares-dashboard` is cut from about 3,200 words to 860: it keeps the section checklist and hard rules and points to source for the rest. A test now limits the length of every bundled skill file. No dashboard behavior changes (#3589).
+- **Homebrew release sync:** no person approves the Homebrew steps of a release any more. The step that holds the agents' App key, which opens the draft tap PR, moved to a new workflow, `homebrew-tap-publish.yml`. It runs from `master`'s copy of its file, and only for the newest stable release whose commit is on `master`'s first-parent history and builds on the previous release. The tag-context workflow that signs the source archive holds no secret. The `homebrew-release-sync` environment now admits only `master`, so code on an unreviewed tag cannot reach the key. Bottle builds stay a separate, operator-approved step in the tap (#3605).
+- **Release promotion:** `Promote Release` no longer waits for a person to approve the `release-promotion` environment. The approval came after `verify` and the native-bootstrap acceptance had passed and saw nothing they had not checked. `promote` still re-reads the release page, the attestations and the current `latest` before moving `latest`, and refuses if any of them changed. The releasing agent now carries a release from tag to `PUBLISHED_VERSION` with no operator act (#3600).
+
+### Fixed
+- **eisv:** a held E/I/S/V number is now marked where it is shown. Filtered check-in responses carry `held_axes` (check-ins since the last reading, `null` when never read) on every check-in while it applies; before, the notice appeared only when the set of unread axes changed, and `minimal` never carried it. The default `sync_state` receipt, which shows no E/I/S/V, is unchanged. The dashboard's fleet readings grey held numbers, state their age, and show four decimals instead of two, since a typical step is under 0.001. No measurement, threshold, verdict or stored value changes. Residents whose state is read back from the database, and trajectory charts, do not carry the marker yet (#3598).
+- **Release tags:** `prepare_release.py --after-merge` now prints the tag command with the agents' App as tagger (`unitares-agents[bot]`) and as an annotated tag, since no signing key is configured. `v5.1.0` and `sdk-v0.7.1` were tagged without it and name the operator's Git identity; the v5.1.0 release page says so, and the tags are not re-cut (#3603).
+- **CI:** when GitHub has no macOS runner to give, the Tests run is now rerun automatically, up to three attempts in all, instead of leaving the required check red with every test passing. The check itself is unchanged: it still needs the macOS tests to pass, and a run with any other failure is left alone (#3590).
+- **Health watchdog:** the database check now writes `FAIL governance db pool` when the connection pool is saturated (`pool_size >= pool_max` with no idle connection), which `/health` reports while the status still reads `connected`, and when the status is not `connected`, which was a `WARN`. Two such checks in a row raise the job, as before. When the governance probe fails, the watchdog no longer also claims that no probe declares `role=governance` (#3591).
+
+- **outcome evidence:** an agent can no longer admit its own claim to calibration by describing a tool run. `record_result` / `outcome_event` capped an unvouched caller at `tool_observed` (0.65), which is also the calibration admission weight, and every `tool_observed` trigger that path reads is written by the caller: a `source` string such as `tool_result`, `kind` with `exit_code`, `tool` with a return code, a `tool_results` or `captured_output` payload, and caller-claimed substrate or CI markers that the cap folded down to 0.65. The public cap is now `self_report_with_refs` (0.35, `SELF_ATTESTED_CEILING`), below the gate, so those shapes are still graded and explained in `corroboration_reasons` but no longer train. This reverses the 2026-09-18 delegated selection that kept capped rows eligible at exactly 0.65. Vouched ingestion (the operator-gated harness route, dialectic resolution) keeps its provenance ceiling. The Phase-5 emitter is no longer vouched: its rows are the agent's own `recent_tool_results`, so they take the same cap and do not train calibration even with `UNITARES_PHASE5_EVIDENCE_WRITE=enable`. `corroboration_hint` now names the new cap (#3596).
+### Documentation
+- **docs:** `docs/FLAGS.md` now groups environment flags by who they are for: the three settings-file switches, gated experiments and optional lanes, deployment settings, and internal ones. The group is read from where the repository already names each flag. No flag was added, removed or changed (#3593).
+- **README install:** the front page now leads with one install command, `uvx unitares`, published on PyPI with v5.1.0 (`claude mcp add unitares -- uvx unitares`, `codex mcp add unitares -- uvx unitares`, or the bare command for any other MCP client). The separate "Try it" section and its `unitares-trial` command are gone from the front page; Docker stays, under "With Docker". `docs/guides/CONSULT.md` says that with this install `consult` asks signed-in Claude, Codex and Antigravity tools with no setup, and how to turn that off (#3601).
+- **docs:** The install guide is one page: `uvx unitares` on your own machine, Docker on a server, and links to the other ways. Updating, switching parts on or off, and model settings moved to the manual chapters on running and operating the server (#3602).
+- **Public site:** cirwel.github.io/unitares has one page shell for every page, an overview page in place of the directory of file paths, and working links between the overview, the demo and the glossary. The demo's incident text is folded below the widget instead of told twice (#3604).
+
+### Tests
+- **CI:** the end-to-end S-validation plumbing test now has 480 seconds instead of 240. It usually takes 140 to 175 seconds in CI, and one slow runner crossed the old limit. What it runs and checks is unchanged (#3592).
+
+<!-- changelog-coverage-exempt: #3609 no-user-effect -->
+<!-- plugin-bundle-recut: v0.4.76 -->
+
+---
+
 ## [5.1.0] - 2026-12-21
 
 ### Added

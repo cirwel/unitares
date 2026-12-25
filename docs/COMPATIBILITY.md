@@ -8,10 +8,10 @@ artifact in another.
 
 | Artifact | Current version | Role and compatibility |
 |---|---:|---|
-| UNITARES server | `v5.1.0` | Source version string. Master may carry further unreleased changes, collected as fragments in `docs/changelog.d/` until the next release. Source delivery alone does not establish artifact availability. |
-| Published server/container | `v5.0.0` | Verified release. The tag, its published release page, the server and lease-plane images for linux/amd64 and linux/arm64, their SPDX SBOMs, and provenance bound to the tag's source commit were verified before GHCR `latest` moved to this release in [Promote Release run 50581263760](https://github.com/cirwel/unitares/actions/runs/50581263760). What changed and how to upgrade: [release notes](https://github.com/cirwel/unitares/releases/tag/v5.0.0). |
-| `unitares-governance` plugin | `v0.4.70` | Carries the skills bundle for server `v5.0.0`, whose changelog entry names it as the bundle carrier (`plugin-bundle-recut: v0.4.70`). The plugin's [release notes](https://github.com/cirwel/unitares-governance-plugin/releases/tag/v0.4.70) record the mirrored commit and the file-by-file comparison. This is bundle parity, not a new end-to-end host test. The previously recorded host baseline is Claude Code 2.1.220+ and Codex CLI 0.146.0+. |
-| `unitares-sdk` | `0.7.0` | Published Python client for resident and custom integrations. `sdk-v0.7.0` is the newest SDK tag in server `v5.0.0`, and PyPI serves it. Install it with `pip install unitares-sdk==0.7.0`; use a server Git tag only when deliberately testing an unreleased SDK build. What changed: [changelog](CHANGELOG.md). |
+| UNITARES server | `v5.2.0` | Source version string. Master may carry further unreleased changes, collected as fragments in `docs/changelog.d/` until the next release. Source delivery alone does not establish artifact availability. |
+| Published server/container | `v5.2.0` | Verified release. The tag, its published release page, the server and lease-plane images for linux/amd64 and linux/arm64, their SPDX SBOMs, and provenance bound to the tag's source commit were verified before GHCR `latest` moved to this release in [Promote Release run 51235607839](https://github.com/cirwel/unitares/actions/runs/51235607839). What changed and how to upgrade: [release notes](https://github.com/cirwel/unitares/releases/tag/v5.2.0). |
+| `unitares-governance` plugin | `v0.4.76` | Carries the skills bundle for server `v5.1.1`, whose changelog entry names it as the bundle carrier (`plugin-bundle-recut: v0.4.76`). The plugin's [release notes](https://github.com/cirwel/unitares-governance-plugin/releases/tag/v0.4.76) record the mirrored commit and the file-by-file comparison. This is bundle parity, not a new end-to-end host test. The previously recorded host baseline is Claude Code 2.1.220+ and Codex CLI 0.146.0+. |
+| `unitares-sdk` | `0.7.1` | Published Python client for resident and custom integrations. `sdk-v0.7.1` is the newest SDK tag in server `v5.2.0`, and PyPI serves it. Install it with `pip install unitares-sdk==0.7.1`; use a server Git tag only when deliberately testing an unreleased SDK build. What changed: [changelog](CHANGELOG.md). |
 | `unitares-host-adapter` | `0.3` alpha | Separately released host bindings; capabilities vary by host and remain pre-stable. |
 | Paper / reproducibility kit | paper `v6.9.3`, kit `v6.8.1-repro` | Research and evaluation artifacts, not runtime dependencies or server compatibility numbers. |
 
@@ -38,6 +38,28 @@ would remove them.
 
 ## Compatibility policy
 
+- v5.2.0 keeps interface contract 3.3.0, adds no server database migrations
+  and keeps Python support. A new `uvx unitares` install now starts with
+  check-in scores on, so a check-in returns a policy action and risk fields
+  instead of a plain receipt; inferred pauses stay advisory by default. A value
+  in an existing `settings.toml` still counts; a file without
+  `check_in_scores` gets the new default (#3614). The Docker setups are
+  unchanged. The published Hermes plugin (0.3.3) works with a new install as it
+  comes. On a server without scores, which includes the core Docker setup, it
+  stops reporting after three turns.
+- v5.1.1 keeps interface contract 3.3.0, adds no server database migrations
+  and keeps Python support. Check-in responses in filtered modes and the
+  `compact` envelope gain `held_axes` while an E/I/S/V axis is held (#3598).
+  An outcome an unvouched caller reports through `record_result` or
+  `outcome_event` now caps at `self_report_with_refs` (0.35), below the
+  calibration gate, so it is still graded but no longer trains calibration;
+  vouched ingestion keeps its ceiling (#3596).
+  For operators: the health watchdog's database check now writes
+  `FAIL governance db pool` for a saturated pool or a status other than
+  `connected` (that was a `WARN`), so a sustained saturation now raises the
+  job (#3591). Releases no longer wait for a person: Promote Release moves
+  `latest` once its checks pass (#3600), and the Homebrew tap PR is opened from
+  `master`'s workflow (#3605), whose environment must admit only `master`.
 - v5.1.0 moves the negotiated interface contract from 3.1.0 to 3.3.0. Both
   steps add fields: `record_result` reports `calibration_admission` (3.2.0),
   and a server with no check-in assessor returns a receipt with

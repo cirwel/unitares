@@ -102,6 +102,231 @@ def build_reading_coverage(derivation: Any) -> dict[str, Any] | None:
     }
 
 
+def held_axes(behavioral_state: Any) -> dict[str, int | None]:
+    """Axes whose published number is held, with check-ins since the last reading.
+
+    ``behavioral_state`` is ``BehavioralEISV.to_dict()`` or its persisted form.
+    ``None`` as a value means the axis has never been read, so its number is a
+    placeholder. Empty when every axis was read on this check-in, or when the
+    state was not kept under the hold (every number is then a computed step).
+
+    Unlike the coverage account, which is news only when it changes, this
+    travels with the numbers on every check-in: a held number looks exactly
+    like a steady one, so the marker has to be where the number is.
+    """
+    if not isinstance(behavioral_state, Mapping) or behavioral_state.get("hold_unread") is not True:
+        return {}
+    readings = behavioral_state.get("readings")
+    since = behavioral_state.get("since_reading")
+    if not isinstance(readings, Mapping) or not isinstance(since, Mapping):
+        return {}
+    held: dict[str, int | None] = {}
+    for axis in (*AXES, "V"):
+        if not readings.get(axis):
+            held[axis] = None
+        elif since.get(axis):
+            held[axis] = int(since[axis])
+    return held
+
+
+def held_axes_for_response(response_data: Any) -> dict[str, int | None]:
+    """``held_axes`` for the published E/I/S/V of one check-in response.
+
+    Empty while the published numbers come from the ODE fallback: those are
+    not the behavioral values the reading counters describe.
+    """
+    if not isinstance(response_data, Mapping):
+        return {}
+    metrics = response_data.get("metrics")
+    behavioral = response_data.get("behavioral")
+    if not isinstance(metrics, Mapping) or not isinstance(behavioral, Mapping):
+        return {}
+    if metrics.get("primary_eisv_source") != "behavioral":
+        return {}
+    return held_axes(behavioral.get("state"))
+
+
+AXIS_READINGS_NOTES = {
+    "behavioral": (
+        "read means measured on this check-in. held means the last reading, "
+        "carried forward. stale means a held reading too old for the "
+        "assessment to score. never_read means the number is a placeholder, "
+        "not a reading."
+    ),
+    "ode_fallback": (
+        "prior means the number comes from the legacy estimator, not a "
+        "behavioral reading, because behavioral confidence is below 0.3. "
+        "behavioral says what the behavioral channel holds for that axis."
+    ),
+    "computed": (
+        "computed means this state keeps no per-axis reading record, so "
+        "every number is a computed step."
+    ),
+    "other": (
+        "unknown means the source of the shown number is not one the reading "
+        "record describes. behavioral says what the behavioral channel holds "
+        "for that axis."
+    ),
+}
+
+
+def _behavioral_axis(behavioral_state: Mapping[str, Any], axis: str) -> tuple[str, int | None]:
+    """Status of the behavioral channel's number for one axis, and its age."""
+    from src.behavioral_state import STALE_AFTER_UPDATES
+
+    readings = behavioral_state.get("readings")
+    since = behavioral_state.get("since_reading")
+    if (
+        behavioral_state.get("hold_unread") is not True
+        or not isinstance(readings, Mapping)
+        or not isinstance(since, Mapping)
+    ):
+        return "computed", None
+    if not readings.get(axis):
+        return "never_read", None
+    age = int(since.get(axis) or 0)
+    if age == 0:
+        return "read", 0
+    return ("held" if age < STALE_AFTER_UPDATES else "stale"), age
+
+
+def axis_readings(behavioral_state: Any, primary_source: Any) -> dict[str, Any] | None:
+    """Where each shown E/I/S/V number comes from. None without a state mapping.
+
+    ``behavioral_state`` is ``BehavioralEISV.to_dict()`` or its persisted form;
+    ``primary_source`` is the ``primary_eisv_source`` of the shown vector.
+    Each axis's ``status`` describes the shown number:
+
+    - shown from ``behavioral``: ``read`` (measured on this check-in),
+      ``held`` (an earlier reading, carried forward), ``stale`` (held past
+      ``behavioral_state.STALE_AFTER_UPDATES``, so the assessment no longer
+      scores it) or ``never_read`` (a placeholder default).
+    - shown from ``ode_fallback``: ``prior`` on every axis, since the number is
+      the legacy estimator's. ``behavioral`` on each axis then carries the
+      status above for the behavioral channel, so sensed movement stays
+      visible while the fallback is shown.
+    - a state not kept under the hold: ``computed`` on every axis.
+
+    ``checkins_since_read`` counts check-ins since the behavioral reading for
+    the axis; None when there is none on record. Display only: it restates the
+    counters the state already keeps and nothing in the policy path reads it.
+    Unlike ``held_axes`` it is present under the ODE fallback too.
+    """
+    if not isinstance(behavioral_state, Mapping):
+        return None
+    shown_from = primary_source if isinstance(primary_source, str) and primary_source else "unknown"
+    axes: dict[str, dict[str, Any]] = {}
+    tracked = False
+    for axis in (*AXES, "V"):
+        status, age = _behavioral_axis(behavioral_state, axis)
+        tracked = tracked or status != "computed"
+        if shown_from == "behavioral":
+            axes[axis] = {"status": status, "checkins_since_read": age}
+        else:
+            axes[axis] = {
+                "status": "prior" if shown_from == "ode_fallback" else "unknown",
+                "checkins_since_read": age,
+                "behavioral": status,
+            }
+    if shown_from == "behavioral":
+        note = AXIS_READINGS_NOTES["behavioral" if tracked else "computed"]
+    elif shown_from == "ode_fallback":
+        note = AXIS_READINGS_NOTES["ode_fallback"]
+    else:
+        note = AXIS_READINGS_NOTES["other"]
+    return {"shown_from": shown_from, "axes": axes, "note": note}
+
+
+def axis_readings_for_response(response_data: Any) -> dict[str, Any] | None:
+    """``axis_readings`` for the published E/I/S/V of one check-in response.
+
+    The response's own account when its builder already attached one (it then
+    carries any ``source_changed`` notice); otherwise built from
+    ``metrics.primary_eisv_source`` and ``behavioral.state``.
+    """
+    if not isinstance(response_data, Mapping):
+        return None
+    attached = response_data.get("axis_readings")
+    if isinstance(attached, Mapping) and isinstance(attached.get("axes"), Mapping):
+        return dict(attached)
+    metrics = response_data.get("metrics")
+    behavioral = response_data.get("behavioral")
+    if not isinstance(metrics, Mapping) or not isinstance(behavioral, Mapping):
+        return None
+    return axis_readings(behavioral.get("state"), metrics.get("primary_eisv_source"))
+
+
+def axis_readings_for_monitor(monitor: Any) -> tuple[str | None, dict[str, Any] | None]:
+    """Source and ``axis_readings`` for a live monitor's primary E/I/S/V.
+
+    Applies the rule the monitor's own primary-vector selection uses
+    (behavioral at confidence 0.3 or above, else the ODE fallback) without
+    choosing any value. ``(None, None)`` when the monitor has no numeric
+    behavioral confidence to apply it to.
+    """
+    beh = getattr(monitor, "_behavioral_state", None)
+    confidence = getattr(beh, "confidence", None)
+    if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+        return None, None
+    source = "behavioral" if confidence >= 0.3 else "ode_fallback"
+    try:
+        state = beh.to_dict()
+    except Exception:
+        state = None
+    return source, axis_readings(state, source)
+
+
+def axis_readings_for_stored_state(state_json: Any) -> tuple[str | None, dict[str, Any] | None]:
+    """Source and ``axis_readings`` for the E/I/S/V of one stored state row.
+
+    The source is the one the row's own telemetry envelope recorded
+    (``eisv_telemetry.measurement.primary.source``). It is not re-derived
+    from the stored confidence, which is rounded. ``(None, None)`` when the row
+    records no source; ``(source, None)`` when it has no behavioral state.
+    """
+    if not isinstance(state_json, Mapping):
+        return None, None
+    telemetry = state_json.get("eisv_telemetry")
+    measurement = telemetry.get("measurement") if isinstance(telemetry, Mapping) else None
+    primary = measurement.get("primary") if isinstance(measurement, Mapping) else None
+    source = primary.get("source") if isinstance(primary, Mapping) else None
+    if not isinstance(source, str) or not source or source == "unknown":
+        return None, None
+    return source, axis_readings(state_json.get("behavioral_eisv"), source)
+
+
+def mark_source_change(readings: dict[str, Any], previous_shown_from: Any) -> dict[str, Any]:
+    """Add ``source_changed`` when the shown source differs from the previous check-in's.
+
+    ``previous_shown_from`` is the ``shown_from`` of the same agent's previous
+    check-in response; anything but a string (the first check-in) adds nothing.
+    """
+    current = readings.get("shown_from")
+    if isinstance(previous_shown_from, str) and previous_shown_from != current:
+        readings["source_changed"] = {"from": previous_shown_from, "to": current}
+    return readings
+
+
+_SOURCE_NAMES = {
+    "behavioral": "behavioral readings",
+    "ode_fallback": "the legacy estimator (ODE fallback)",
+}
+
+
+def source_change_line(readings: Any) -> str | None:
+    """One mirror sentence for a ``source_changed`` notice, or None."""
+    changed = readings.get("source_changed") if isinstance(readings, Mapping) else None
+    if not isinstance(changed, Mapping):
+        return None
+    to = _SOURCE_NAMES.get(changed.get("to"), str(changed.get("to")))
+    source = _SOURCE_NAMES.get(changed.get("from"), str(changed.get("from")))
+    return (
+        f"The E, I, S and V shown now come from {to}; last check-in they came "
+        f"from {source}, so a jump between the two is a change of source, not "
+        "of state."
+    )
+
+
 def evidence_key(coverage: Mapping[str, Any]) -> tuple:
     """What has to change for the account to be news to the agent."""
     defaulted = coverage.get("defaulted") or {}

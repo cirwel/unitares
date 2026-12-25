@@ -17,6 +17,10 @@ on:
       - "scripts/dev/glossary_data.py"
       # demo.html is filled from this fixture at build time.
       - "tests/accountability_journey/incident-v0.json"
+      # Images the build copies in (SITE_ASSETS).
+      - "docs/assets/dashboard-preview-light.png"
+      - "docs/assets/dashboard-preview-dark.png"
+      - "docs/assets/social-preview.png"
       - ".github/workflows/public-pages.yml"
   workflow_dispatch: {}
 

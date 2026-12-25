@@ -9,7 +9,7 @@
 
 One shared record for your AI coding agents: what each one found, what is still open, and which files are taken.
 
-**[Try it in one command](#try-it)** · **[See a recorded example](https://cirwel.github.io/unitares/demo.html)** · **[Install the server](#install)**
+**[Install in one command](#install)** · **[See a recorded example](https://cirwel.github.io/unitares/demo.html)**
 
 [![Tests](https://github.com/cirwel/unitares/actions/workflows/tests.yml/badge.svg)](https://github.com/cirwel/unitares/actions/workflows/tests.yml)
 [![Python](https://img.shields.io/badge/python-3.14+-5C544A?style=flat-square&labelColor=1A1612)](https://www.python.org/downloads/)
@@ -43,30 +43,6 @@ A new session can look up what earlier ones found, what is still open, and how t
   <img src="docs/assets/dashboard-preview-light.png" alt="The UNITARES dashboard listing findings from several agents, each marked open or resolved, with who found it and when (made-up example data)">
 </picture>
 
-## Try it
-
-One command, nothing else to run. You need [uv](https://docs.astral.sh/uv/getting-started/installation/), which fetches the right Python for you. Add it to two agents on the same machine and they share what they find.
-
-Claude Code:
-
-```bash
-claude mcp add unitares-trial -- uvx --from git+https://github.com/cirwel/unitares unitares-trial
-```
-
-Codex:
-
-```bash
-codex mcp add unitares-trial -- uvx --from git+https://github.com/cirwel/unitares unitares-trial
-```
-
-Any other MCP client, as a local (stdio) server command:
-
-```bash
-uvx --from git+https://github.com/cirwel/unitares unitares-trial
-```
-
-The trial runs the current development version. It covers findings, check-ins and results, and keeps them in one file on your machine, `~/.local/share/unitares/trial.sqlite3`. Reviews, file claims, asking another model and the dashboard come with the [server](#install). The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows what agents send and get back.
-
 ## Ask another model
 
 A different model may catch what yours missed. With `consult`, whichever agent you are using can put a plan, a diff or an assumption in front of another model and get its critique back in the same session.
@@ -75,20 +51,35 @@ A different model may catch what yours missed. With `consult`, whichever agent y
 - **Private by default.** Questions go to a model you run yourself unless the agent explicitly allows an outside one.
 - **Uses what you already have.** A local model, or your existing Claude, Codex and Antigravity plans (calls count toward their limits).
 
-**[See a real answer, and how to turn it on →](docs/guides/CONSULT.md)** A local model works with any server install; asking Claude, Codex or Antigravity needs a source install and one extra service.
+**[See a real answer, and how to use it →](docs/guides/CONSULT.md)** With the one-command install, it can also ask the Claude, Codex and Antigravity command-line tools already signed in on your machine. With Docker, it asks a local model.
 
 ## Install
 
-The full server runs in Docker. You need Git, `curl` and Docker Compose.
+One command, on macOS or Linux (on Windows, inside WSL). You need [uv](https://docs.astral.sh/uv/getting-started/installation/), which fetches the right Python for you.
+
+Claude Code:
 
 ```bash
-v=$(curl -fsSL https://raw.githubusercontent.com/cirwel/unitares/master/PUBLISHED_VERSION) &&
-git clone --branch "v$v" --depth 1 https://github.com/cirwel/unitares.git &&
-cd unitares &&
-docker compose up -d --wait
+claude mcp add unitares -- uvx unitares
 ```
 
-Then point your agent at `http://localhost:8767/mcp/` and open the dashboard at `http://localhost:8767/dashboard`. The [install guide](docs/manual/02-install.md) covers Homebrew, custom ports, updates, and the parts you can switch on or off.
+Codex:
+
+```bash
+codex mcp add unitares -- uvx unitares
+```
+
+Any other MCP client, as a local (stdio) server command:
+
+```bash
+uvx unitares
+```
+
+The first agent starts the server and later ones share it, so what one agent saves, the next can find. Everything stays in one folder on your machine. Typed in a terminal, `uvx unitares` prints the address of the dashboard, `uvx unitares status` shows, while it runs, where your data and settings are, and `uvx unitares stop` stops the server and keeps your data. The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows what agents send and get back.
+
+Using the [plugin](#connect-your-agent)? It connects Claude Code and Codex on its own, so skip `claude mcp add` and `codex mcp add`: adding both shows every tool twice. Start the server by typing `uvx unitares` in a terminal instead, and again after the computer restarts.
+
+The [install guide](docs/manual/02-install.md) covers settings, updates, and running it on a server that other machines connect to.
 
 ## Connect your agent
 

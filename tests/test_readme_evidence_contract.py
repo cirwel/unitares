@@ -28,16 +28,15 @@ def test_readme_leads_with_the_product_and_earned_capabilities() -> None:
         assert term in PRODUCT_DEFINITION
 
 
-def test_readme_commands_are_copyable_and_come_before_the_server_install() -> None:
-    try_it = README.split("## Try it\n", 1)[1].split("\n## ", 1)[0]
-    blocks = [part.split("```", 1)[0].strip() for part in try_it.split("```bash\n")[1:]]
-    trial = "uvx --from git+https://github.com/cirwel/unitares unitares-trial"
+def test_readme_commands_are_copyable_and_offer_one_install() -> None:
+    install = README.split("## Install\n", 1)[1].split("\n## ", 1)[0]
+    blocks = [part.split("```", 1)[0].strip() for part in install.split("```bash\n")[1:]]
     assert blocks == [
-        f"claude mcp add unitares-trial -- {trial}",
-        f"codex mcp add unitares-trial -- {trial}",
-        trial,
+        "claude mcp add unitares -- uvx unitares",
+        "codex mcp add unitares -- uvx unitares",
+        "uvx unitares",
     ]
-    assert README.index("## Try it\n") < README.index("## Install\n")
+    assert "## Try it" not in README
 
 
 def test_definition_and_instrument_live_on_the_product_page() -> None:
@@ -47,10 +46,10 @@ def test_definition_and_instrument_live_on_the_product_page() -> None:
 
 
 def test_readme_says_what_asking_another_model_needs() -> None:
-    """The strongest form of consult is off in the default install; say so."""
+    """Say which install can ask the signed-in Claude, Codex and Antigravity tools."""
     section = README.split("## Ask another model\n", 1)[1].split("\n## ", 1)[0]
     assert "docs/guides/CONSULT.md" in section
-    assert "source install and one extra service" in section
+    assert "one-command install" in section and "With Docker, it asks a local model" in section
 
 
 def test_readme_links_to_evidence_instead_of_repeating_the_ledger() -> None:

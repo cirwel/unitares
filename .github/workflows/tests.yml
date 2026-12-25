@@ -376,8 +376,9 @@ jobs:
     if: ${{ always() }}
     # macos-platform rides on this context so its identity-proof tests block
     # a merge without a second protected check; it finishes well inside the
-    # slowest shard, so the gate waits no longer.
-    needs: [test_shard, macos-platform, native-bootstrap]
+    # slowest shard, so the gate waits no longer. macos-scope says when a pull
+    # request may skip it: only one that changes docs, Markdown or skills.
+    needs: [test_shard, macos-scope, macos-platform, native-bootstrap]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -409,8 +410,16 @@ jobs:
         echo "one or more test shards failed or were cancelled" >&2
         exit 1
 
+    - name: Require the macOS scope decision
+      # Without it nobody can say whether the macOS job was allowed to skip.
+      if: ${{ needs.macos-scope.result != 'success' }}
+      run: |
+        echo "the macOS scope decision failed or was cancelled" >&2
+        exit 1
+
     - name: Require the macOS platform tests to pass
-      if: ${{ needs.macos-platform.result != 'success' }}
+      # A skip passes only where macos-scope said the run does not need them.
+      if: ${{ needs.macos-platform.result != 'success' && !(needs.macos-scope.outputs.required == 'false' && needs.macos-platform.result == 'skipped') }}
       run: |
         echo "the macOS platform tests failed, skipped a test, or were cancelled" >&2
         exit 1
@@ -774,6 +783,45 @@ jobs:
         python scripts/ci/plugin_file_lease_proof.py --plugin-dir _plugin --work-dir "$RUNNER_TEMP/lease-proof"
         cd /tmp && unitares stop
 
+    # Clients are pinned for the same reason. Move a pin when that client
+    # releases. The first Hermes pin is the commit its catalog installs.
+    - name: Check out the published Hermes plugin
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        repository: cirwel/unitares-host-adapter
+        ref: bf534cf031593f785b6022f0edf0fc594c2aa912
+        path: _hermes-published
+        persist-credentials: false
+
+    - name: Check out the next Hermes plugin
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        repository: cirwel/unitares-host-adapter
+        ref: ce15e6b40078fedf7b1cf20bb74596e47ab04f3e
+        path: _hermes-next
+        persist-credentials: false
+
+    - name: Real clients against that server, with check-in scores on and off
+      env:
+        UNITARES_LOCAL_HOME: /tmp/uni/server
+        # Resident refuses a server that does not list it.
+        UNITARES_RESIDENTS: client-release-check
+      run: |
+        trap 'cd /tmp && unitares stop || true' EXIT
+        python -m venv /tmp/clients
+        /tmp/clients/bin/pip install -q ./agents/sdk "unitares-resident @ git+https://github.com/cirwel/unitares-resident@0907e1f7172f872c952ffe35092c92ffba3df9d5"
+        check() {
+          sed -i "s/^check_in_scores = .*/check_in_scores = $1/" "$UNITARES_LOCAL_HOME/settings.toml"
+          grep -qx "check_in_scores = $1" "$UNITARES_LOCAL_HOME/settings.toml"
+          (cd /tmp && unitares < /dev/null)
+          /tmp/clients/bin/python scripts/ci/client_release_check.py --url http://127.0.0.1:8767/mcp/ "${@:2}"
+          (cd /tmp && unitares stop)
+        }
+        check true --scores on --hermes _hermes-published/src --hermes _hermes-next/src
+        # The published plugin (0.3.3) stops after three turns without scores.
+        # Add it here once its catalog installs a version with the fix.
+        check false --scores off --hermes _hermes-next/src
+
   sdk-package:
     # Be our own consumer.
     #
@@ -888,6 +936,63 @@ jobs:
         tests/test_mcp_text_compact.py
         -q
 
+  macos-scope:
+    # Decides whether this run needs the macOS platform tests. GitHub has gone
+    # hours without a free macOS runner (2026-12-02, 2026-12-21, 2026-12-22),
+    # and the required check then failed every pull request, including ones
+    # that change only documentation. Those tests load src/substrate, the
+    # Unix-socket listener, src/lease_plane/canonicalize and scripts/unitares;
+    # a pull request that changes nothing but docs/, skills/ or Markdown
+    # cannot change what they exercise, so it skips the job. Every other pull
+    # request, every push and every merge group runs it. A renamed file counts
+    # under both names, and a file list GitHub cannot give in full counts as
+    # code.
+    name: macos scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      required: ${{ steps.scope.outputs.required }}
+    steps:
+    - name: Decide whether the macOS platform tests must run
+      id: scope
+      env:
+        GH_TOKEN: ${{ github.token }}
+        EVENT_NAME: ${{ github.event_name }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        REPORTED_FILES: ${{ github.event.pull_request.changed_files }}
+      run: |
+        set -euo pipefail
+        required=true
+        if [ "$EVENT_NAME" = pull_request ]; then
+          listing="$RUNNER_TEMP/changed-files"
+          if gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
+              --jq '.[] | [.filename, (.previous_filename // "")] | @tsv' > "$listing"; then
+            listed=$(wc -l < "$listing" | tr -d ' ')
+            if [ "$listed" -gt 0 ] && [ "$listed" = "$REPORTED_FILES" ]; then
+              only_docs=true
+              while IFS=$'\t' read -r name previous; do
+                for path in "$name" "$previous"; do
+                  [ -n "$path" ] || continue
+                  case "$path" in
+                    docs/*|skills/*|*.md) ;;
+                    *) only_docs=false ;;
+                  esac
+                done
+              done < "$listing"
+              if [ "$only_docs" = true ]; then required=false; fi
+            fi
+          fi
+        fi
+        echo "required=$required" >> "$GITHUB_OUTPUT"
+        if [ "$required" = true ]; then
+          echo "macOS platform tests: required." >> "$GITHUB_STEP_SUMMARY"
+        else
+          echo "macOS platform tests: not needed; this pull request changes only docs, Markdown or skills." >> "$GITHUB_STEP_SUMMARY"
+        fi
+
   macos-platform:
     # The test shards run on Linux, where these files skip themselves: the
     # substrate identity proof reads a Unix-socket peer's PID, executable path
@@ -898,6 +1003,8 @@ jobs:
     # the selected tests need neither Postgres nor Redis. Every test here must
     # run, so a skip fails the job rather than passing quietly.
     name: macos platform tests
+    needs: macos-scope
+    if: ${{ needs.macos-scope.outputs.required == 'true' }}
     runs-on: macos-latest
     # The run itself takes about a minute. On 2026-12-02, 12 of 39 Tests runs
     # had this job cancelled with no runner ever assigned; five of those ended

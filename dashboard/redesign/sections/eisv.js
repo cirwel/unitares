@@ -100,6 +100,10 @@
     return typeof value === "number" && Number.isFinite(value) ? value.toFixed(2) : "—";
   }
 
+  function fmtAxis(value) {
+    return typeof value === "number" && Number.isFinite(value) ? value.toFixed(4) : "—";
+  }
+
   function observationAge(timestamp) {
     const time = timestamp && Date.parse(timestamp);
     if (!Number.isFinite(time)) return "observation time unrecorded";
@@ -142,8 +146,8 @@
       ].filter(Boolean).join(" · ");
       return `<div style="${rowStyle};padding:7px 0;border-top:1px solid var(--line-2)" title="${esc(missing)}">
         <div style="font-family:var(--font-mono);font-size:var(--text-sm);color:var(--ink-2)">${esc(lane.source)}<div class="sub">${esc(missing)}</div></div>
-        <div>${lane.events}</div><div>${fmtValue(lane.E)}</div><div>${fmtValue(lane.I)}</div>
-        <div>${fmtValue(lane.S)}</div><div>${fmtValue(lane.V)}</div><div>${fmtValue(lane.confidence)}</div>
+        <div>${lane.events}</div><div>${fmtAxis(lane.E)}</div><div>${fmtAxis(lane.I)}</div>
+        <div>${fmtAxis(lane.S)}</div><div>${fmtAxis(lane.V)}</div><div>${fmtValue(lane.confidence)}</div>
         <div>${lane.enforcementRequested || 0} / ${lane.enforcementApplied || 0}</div>
         <div title="${esc(lane.latest || "No observation timestamp recorded")}">${observationAge(lane.latest)}</div></div>`;
     }).join("");
@@ -162,7 +166,14 @@
   function heatmapHTML(residents) {
     const rows = (residents || []).filter((r) => r && r.eisv && r.eisv.E != null);
     if (!rows.length) return "";
-    const fmt = (x) => (x == null ? "—" : Number(x).toFixed(2));
+    // Four decimals: a typical step is under 0.001, so two hide the movement.
+    const fmt = (x) => (x == null ? "—" : Number(x).toFixed(4));
+    // A held number is the last reading, not a steady one. Say which it is.
+    const heldNote = (r, label) => {
+      const held = r.heldAxes;
+      if (!held || !Object.prototype.hasOwnProperty.call(held, label)) return "";
+      return held[label] == null ? "never read" : `held ${held[label]} check-in${held[label] === 1 ? "" : "s"}`;
+    };
     const cols = [
       { label: "E", val: (r) => r.eisv.E },
       { label: "I", val: (r) => r.eisv.I },
@@ -180,7 +191,13 @@
     const header = `<div style="${rowGrid};padding:0 1px"><div></div>${cols.map((c) => headLbl(c.label)).join("")}</div>`;
     const body = rows.map((r) => {
       const name = `<div style="font-size:var(--text-sm);color:var(--ink-2);display:flex;align-items:center;min-width:0;overflow:hidden;text-overflow:ellipsis">${esc(r.name)}</div>`;
-      const cells = cols.map((c) => cell(fmt(c.val(r)), `${r.name} ${c.label} = ${fmt(c.val(r))}`)).join("");
+      const cells = cols.map((c) => {
+        const text = fmt(c.val(r)), note = heldNote(r, c.label);
+        return note
+          ? cell(`<span style="color:var(--muted)">${text}</span><div class="sub">${esc(note)}</div>`,
+            `${r.name} ${c.label} = ${text}, ${note}: no new reading, so this number is not a measurement of now`)
+          : cell(text, `${r.name} ${c.label} = ${text}`);
+      }).join("");
       const clickable = !!r.id;
       const attrs = clickable
         ? ` data-traj-id="${esc(r.id)}" data-traj-name="${esc(r.name)}" title="Click for ${esc(r.name)}'s EISV trajectory"` : "";
@@ -188,7 +205,7 @@
     }).join("");
     return `<div class="panel" style="margin-bottom:var(--space-5)">
         <div class="panel-head" style="margin-bottom:var(--space-3)"><h2>Fleet readings</h2>
-          <span class="spring"></span><span class="fresh">reported values · neutral display · click a row</span></div>
+          <span class="spring"></span><span class="fresh">reported values · neutral display · grey = held, no new reading · click a row</span></div>
         <div style="display:flex;flex-direction:column;gap:4px">${header}${body}</div></div>`;
   }
 
@@ -411,8 +428,8 @@
       ? (derivation.missing_inputs.length ? `Missing inputs: ${derivation.missing_inputs.join(", ")}` : "No missing inputs reported")
       : "Input coverage unrecorded";
     const rows = ["E", "I", "S", "V"].map((dimension) => `<tr>
-      <th style="padding:6px;text-align:left">${dimension}</th><td>${fmtValue((primary.values || {})[dimension])}</td>
-      <td>${fmtValue(raw[dimension])}</td><td>${fmtValue(smoothed[dimension])}</td></tr>`).join("");
+      <th style="padding:6px;text-align:left">${dimension}</th><td>${fmtAxis((primary.values || {})[dimension])}</td>
+      <td>${fmtAxis(raw[dimension])}</td><td>${fmtAxis(smoothed[dimension])}</td></tr>`).join("");
     const distinction = primary.source === "behavioral"
       ? "Primary values use the behavioral estimate. Raw E/I/S are clamped inputs before smoothing; behavioral V separately smooths the raw E−I gap, so it need not equal the difference of the displayed smoothed E and I."
       : "Primary values use a separate instrument; the latent behavioral observations below do not explain the primary values.";

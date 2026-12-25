@@ -368,6 +368,19 @@ describe("EISV telemetry source separation", () => {
     expect(dom.window.document.querySelector('#eisv-heatmap [data-traj-id="agent-1"]').style.outline).toContain("1.5px");
   });
 
+  it("marks held numbers with their age and shows four decimals", async () => {
+    const { dom } = await section({ source: "live", data: { points: [observation()] } });
+    dom.window.DATA.residents = async () => ({ source: "live", data: [
+      { id: "agent-1", name: "Agent 1", eisv: { E: 0.84944, I: 0.67634, S: 0.19161, V: 0.00212 }, heldAxes: { I: 8563, V: null } },
+    ] });
+    await dom.window.EISV.load();
+    const text = dom.window.document.getElementById("eisv-heatmap").textContent;
+    expect(text).toContain("0.8494");
+    expect(text).toContain("0.6763held 8563 check-ins");
+    expect(text).toContain("0.0021never read");
+    expect(text).not.toContain("0.1916held");
+  });
+
   it("renders server-computed wall-clock trajectory context", async () => {
     const result = { source: "live", data: { points: [observation()], trajectoryContext: {
       observations: 8, points_returned: 5, elapsed_seconds: 72000,

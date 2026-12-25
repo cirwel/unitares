@@ -316,9 +316,9 @@ def run_codex(environ: dict[str, str], prompt: str, err: TextIO) -> int:
     if refusal:
         raise Refusal(f"{refusal} is administrator codex configuration that can override "
                       "the lane's permission profile", EXIT_NOT_CONFINED)
-    if not lane.confinement_verified(path):
-        raise Refusal("this codex does not enforce the lane's permission profile "
-                      "(codex sandbox probe)", EXIT_NOT_CONFINED)
+    unconfined = lane.confinement_refusal(path)
+    if unconfined:
+        raise Refusal(unconfined, EXIT_NOT_CONFINED)
     # The lane denies the shared temporary directories outright, and a deny
     # outranks every read (codex_app_server_client.temp_denials), so codex
     # could not read a directory there. Its own working directory may sit
