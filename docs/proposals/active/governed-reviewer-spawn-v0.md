@@ -70,8 +70,8 @@ Buckets and rationale live in `governed_spawn.py`'s module docstring; summary:
 | Outcome | Condition | Route |
 |---|---|---|
 | COMMITTED | 202, `status=committed`, fresh `agent_id` | reviewer running, done |
-| REFUSED | 403 veto · timeout/error after send · idempotent replay · 409 · canonicalization failure | **in-process synthetic only** — never a direct spawn |
-| UNAVAILABLE | connect refused · 501 flag-off · pre-spawn 5xx · 422 producer bug | direct orchestrator path (today's behavior) |
+| REFUSED | 403 veto · 422 `spawn_profile_not_allowed` · timeout/error after send · idempotent replay · 409 · canonicalization failure | **never a direct spawn.** The in-process synthetic reviewer stands in, except with `UNITARES_ORCHESTRATOR_PROFILES=1`, where nothing stands in and the session awaits facilitation (`reviewer_profile_refused`). The 422 `spawn_profile_not_allowed` occurs only in that mode, since a profile is named only there |
+| UNAVAILABLE | connect refused · 501 flag-off · pre-spawn 5xx · any other 422 (producer bug) | direct orchestrator path (today's behavior) |
 | CONFIG_ERROR | malformed dispatcher UUID · missing bearer/secret | loud log + direct path |
 
 Two of these deserve their reasons pinned:
