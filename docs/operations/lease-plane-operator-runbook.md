@@ -15,14 +15,14 @@ It does not own EISV, calibration, KG, or identity issuance. Those stay in Pytho
 - **GenServer** — a process that holds state and serves messages from its mailbox one at a time. The "process as actor" primitive. Mailbox-serialized = no two callers stomping its state.
 - **DynamicSupervisor** — a supervisor that starts and stops child processes at runtime. The lease plane uses one for per-lease holder processes.
 - **Registry** — a process directory. "Find me the holder process for surface X."
-- **`:DOWN`** — the message a supervisor or monitor receives when a watched process dies. The corpse-lock fix: when a local lease holder dies, the supervisor sees `:DOWN`, releases the lease, writes the Postgres release row.
+- **`:DOWN`** — the message a supervisor or monitor receives when a watched process dies. The lease path does not rely on it: when a `LeaseHolder` goes down, its own `terminate/2` writes the `down_local` release row.
 - **`PeriodicWorker`** — an in-process GenServer scheduler. Reaper sweeps, handoff timeouts and audit-outbox drains each run in their own `PeriodicWorker` instance, supervised by `UnitaresLeasePlane.Supervisor`, which calls the worker's `perform/1` in that process. Its moduledoc notes that the `perform/1` shape matches Oban's worker boundary, but **Oban is not a dependency**: the schedule is `Process.send_after` state, so a BEAM node restart re-arms from `initial_delay_ms` and starts the cadence over. Nothing is lost by that, because there is no queue to resume — durable state is the Postgres rows, and the next sweep re-derives its work from them. There are also **no retries**: a failed run logs and waits for the next tick.
 - **Postgrex** — the Postgres driver, used directly against raw SQL. **Not Ecto**, deliberately: `UnitaresLeasePlane.Repo` and `EffectRepo` both say so in their moduledocs, to keep this v0 app's dependency set minimal. The lease plane talks to the same `governance` database UNITARES uses.
 - **Metrics** — there is no metrics exporter. The lease plane emits no `:telemetry` events of its own (`:telemetry` reaches `mix.lock` only transitively, via Bandit, Plug, db_connection and thousand_island), and PromEx is not a dependency anywhere in `elixir/`. Operator-visible numbers come from the Postgres rows: both Sentinels read `lease_plane.lease_plane_events` directly (`elixir/sentinel/lib/unitares_sentinel/forced_release_poller.ex`, `agents/sentinel/agent.py`) rather than polling an HTTP endpoint.
 
 ## Start
 
-The service runs from a **dedicated deploy worktree pinned to `origin/master`** — e.g. `$HOME/projects/unitares-deploy` on the reference host, which is the current default in `scripts/ops/deploy-lease-plane.sh` (override with `UNITARES_LEASE_PLANE_DEPLOY`; the dev checkout defaults to `$HOME/projects/unitares`, override with `UNITARES_REPO`) — **never the dev checkout**. Running `mix run` against a developer tree drifts: stale feature branches, uncommitted edits to the very files being served. See "Updating the running code" below.
+The service runs from a **dedicated deploy worktree pinned to `origin/master`** — e.g. `$HOME/projects/unitares-deploy` on the reference host, named by `UNITARES_LEASE_PLANE_DEPLOY` for `scripts/ops/deploy-lease-plane.sh` (which also needs `UNITARES_REPO`, the source checkout; neither has a default) — **never the dev checkout**. Running `mix run` against a developer tree drifts: stale feature branches, uncommitted edits to the very files being served. See "Updating the running code" below.
 
 One-time install (macOS LaunchAgent install; substitute your own checkout paths):
 
@@ -35,6 +35,9 @@ sed -e "s|__UNITARES_ROOT__|$HOME/projects/unitares-deploy|g" \
     -e "s|__HOME__|$HOME|g" \
     scripts/ops/com.unitares.lease-plane.plist.template \
     > ~/Library/LaunchAgents/com.unitares.lease-plane.plist
+# 3. Before loading, add UNITARES_SECRETS_ENV to the plist's EnvironmentVariables:
+#    the template does not set it, and without it the bearer is unset and every
+#    route except GET /health answers 503.
 launchctl load ~/Library/LaunchAgents/com.unitares.lease-plane.plist
 ```
 
@@ -118,7 +121,7 @@ elixir/lease_plane/scripts/ops/hot-reload.sh UnitaresLeasePlane.HTTPRouter
 ```
 
 The full deploy command above fast-forwards the deploy worktree
-(default `$HOME/projects/unitares-deploy`) to `origin/master`, verifies the schema,
+(`UNITARES_LEASE_PLANE_DEPLOY`) to `origin/master`, verifies the schema,
 recompiles, restarts the LaunchAgent, and verifies `/v1/health`. The hot-reload
 helper does only the in-place compile/module swap: it neither applies or checks
 migrations nor restarts the service, so never use it for schema-dependent or
@@ -173,7 +176,7 @@ database is in trouble, not the health probe.
 
 - **Synthetic acquire check** — the `com.unitares.lease-plane-acquire-healthcheck` LaunchAgent runs `elixir/lease_plane/scripts/ops/lease_plane_acquire_healthcheck.sh` every 300s. Each run does a real acquire and release against a dedicated probe surface, so it catches "process up, acquires failing," which neither health route can. Consecutive-failure state persists across runs: it alerts to `$UNITARES_ALERT_LOG` (and posts a governance finding) only after `MAX_FAILURES` failures in a row, and notes recovery once. Restart-on-failure is opt-in via `LEASE_PLANE_HEALTHCHECK_AUTORESTART=1`.
 - **Deep-health snapshot** — `checks["lease_plane"]` reports `healthy`, `warning` (with the client's reason), `unavailable` (no bearer configured) or `error` (the probe itself raised) from the `/v1/health` call above, refreshed every 30s.
-- **Sentinel reference resident (optional)** — if a deployment runs it, either Sentinel implementation polls `lease_plane.lease_plane_events` for forced-release alarms (`elixir/sentinel/lib/unitares_sentinel/forced_release_poller.ex`, `agents/sentinel/agent.py`); neither probes an HTTP health route. Without it, nothing alarms on forced releases.
+- **Sentinel reference resident (optional)** — if a deployment runs it, either Sentinel implementation polls for forced-release alarms: the Elixir one (`elixir/sentinel/lib/unitares_sentinel/forced_release_poller.ex`) reads `lease_plane.lease_plane_events`, or the governance route when so configured, and the Python one (`agents/sentinel/agent.py`) reads `GET /v1/lease-plane/alarm-events` on governance; neither probes an HTTP health route. Without it, nothing alarms on forced releases.
 
 **What none of these cover**
 
@@ -244,6 +247,12 @@ python3 scripts/dev/lease_plane_deprecate.py deprecate <kind> --days 30
 # Phase 2+3: atomic on a single connection, correlated under shared run_id
 python3 scripts/dev/lease_plane_deprecate.py deprecate-and-finalize <kind>
 ```
+
+Finalizing records `check_migrated_at` only; it does not stop storage accepting
+the scheme. The operator must also remove it from the `surface_id_grammar` CHECK
+by migration in the same session. The order of the two steps is not settled: read
+the [RFC's open items](../proposals/active/surface-lease-plane-v0.md#deprecating-a-surface-kind)
+before the first production deprecation.
 
 The super-command runs Phase 2 (sweep — force-release surviving leases) and
 Phase 3 (finalize — record `check_migrated_at`) on a single asyncpg
@@ -322,28 +331,22 @@ makes this safe even if Phase 2 is also re-attempted via the super-command).
 
 ### Recovery from SIGKILL mid-Phase-2
 
-If `deprecate-and-finalize` was killed (SIGKILL, OOM, parent-process death)
-while Phase 2 was running, the in-flight transaction is rolled back by
-Postgres when it detects the dead client. Until that happens, row-level
-locks (`FOR UPDATE SKIP LOCKED`) on `lease_plane.surface_leases` rows for
-the deprecated kind may be held. To inspect:
+The sweep takes no row locks and has no enclosing transaction: it force-releases
+each lease over HTTP, and each release commits on its own. If
+`deprecate-and-finalize` is killed (SIGKILL, OOM, parent-process death) during
+Phase 2, the releases already made stand. Rerun `deprecate-and-finalize <kind>`:
+it sweeps only what is still unreleased, then finalizes. The lease being released
+at the moment of the kill may be missing its `lease.deprecation_swept` event.
+
+A rerun that exits 4 means a database session still holds the advisory lock for
+that kind. Find the killed run's session, and end it with
+`pg_terminate_backend(<pid>)`:
 
 ```sql
--- Check for stuck backends with active transactions on surface_leases
-SELECT pid, state, query_start, wait_event, query
-FROM pg_stat_activity
-WHERE state IN ('active', 'idle in transaction')
-  AND query LIKE '%lease_plane.surface_leases%'
-ORDER BY query_start;
+SELECT l.pid, a.state, a.query_start, a.query
+FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+WHERE l.locktype = 'advisory' AND l.granted;
 ```
-
-Postgres has no `idle_in_transaction_session_timeout` by default, so a
-stuck backend may persist indefinitely until the operator either: (a)
-restores the killed super-command (it'll observe its tx was lost), (b)
-manually `pg_terminate_backend(<pid>)` the stuck backend, or (c) restarts
-Postgres. Once the stuck backend is gone, rerun `deprecate-and-finalize <kind>`
-— Phase 2 will sweep zero rows (idempotent predicate) and Phase 3 will
-finalize cleanly.
 
 ## LEASE_FORCE_RELEASE_TOKEN — provisioning and rotation (RFC §7.10)
 
@@ -436,7 +439,7 @@ A file rename, dialectic-session ID rotation, or resident relabel changes a surf
 
 **Failure mode**
 
-Agent A holds `file:///home/user/x.py`. Operator (or another tool) renames `x.py` → `y.py`. Agent A's lease still references `file:///home/user/x.py` — that path no longer exists. Agent B can now `acquire(file:///home/user/y.py)` and succeed; the "same surface semantically" is double-leased. The orphan ages out via TTL on its `original_ttl_s` clock — at most 1h per RFC §4.4 hard cap.
+Agent A holds `file:///home/user/x.py`. Operator (or another tool) renames `x.py` → `y.py`. Agent A's lease still references `file:///home/user/x.py` — that path no longer exists. Agent B can now `acquire(file:///home/user/y.py)` and succeed; the "same surface semantically" is double-leased. An orphan on a `remote_heartbeat` kind such as `file://` ends at most 1h after its last heartbeat. An orphan on a kind the plane renews itself (`resident:/`, `dialectic:/`, `capture:/`, `td:/`, `topic:/`) does not age out: release it.
 
 **Detection**
 
@@ -505,7 +508,7 @@ Content-derived `surface_id` (e.g., file inode + ctime, dialectic-session conten
 TBD. Will include:
 
 - **Drain a surface kind** (e.g. release all `dialectic:/` leases held by a specific UUID — for a stuck-agent recovery)
-- **Promote a surface kind from advisory to enforcement** (config flag flip, no restart needed; documented in RFC §6.2)
+- **Promote a surface kind from advisory to enforcement** (set `LEASE_PLANE_ENFORCED_SURFACE_KINDS` for every caller, then restart long-running callers; see [the reference](lease-plane-reference.md#enforcement-per-surface-kind))
 - **Demote a surface kind back to advisory** (single config flag flip; the reversal must be cheap, never a code change)
 - **Inspect the audit-outbox backlog** (`SELECT count(*) FROM lease_plane_events WHERE forwarded_at IS NULL`)
 
@@ -556,7 +559,7 @@ TBD. Will include incident-class playbooks for:
 
 - Lease plane unreachable (callers fall through to advisory-skip; no work blocked, but conflict telemetry stops)
 - Postgres flapping (the synchronous lease writes return `service_unavailable` to callers; the audit-outbox drain does **not** retry — `AuditOutboxForwarder` runs under a `PeriodicWorker`, which logs the failed run and waits for the next tick, so the backlog clears on a later sweep rather than immediately)
-- Reaper falling behind (active-lease count grows, expired-but-not-released count grows; Sentinel alerts fire on threshold)
+- Reaper falling behind (active-lease count grows, expired-but-not-released count grows; nothing alarms on this)
 - Audit-outbox backlog growing (UNITARES-side worker stalled or DB partition issue)
 - Phantom local holder (`:observer` shows the process alive, but Postgres has no lease row for it — schema invariant violated, file an incident)
 
