@@ -783,16 +783,15 @@ def transform_inputs(ctx: UpdateContext) -> Optional[Sequence[TextContent]]:
         and isinstance(_relay_marker, str)
         and _relay_marker in DEFAULTED_SOURCES
     )
-    # Under the stated-confidence switch a relay default is an omission, so
-    # there is no statement of the caller's to cap or to warn about.
-    _default_is_an_omission = ctx.confidence_defaulted and confidence_statement_inert_enabled()
+    # Under the stated-confidence switch a relay default is an omission. It is
+    # cleared here, before anything reads it, so no path (the monitor, the
+    # checkpoint-only prediction, evidence recording, the cap below) treats the
+    # stand-in as the caller's claim. The trace still names it as defaulted.
+    if ctx.confidence_defaulted and confidence_statement_inert_enabled():
+        ctx.confidence = None
 
     # Low-assurance identity should not drive high-confidence updates.
-    if (
-        ctx.identity_assurance.get("tier") == "weak"
-        and ctx.confidence is not None
-        and not _default_is_an_omission
-    ):
+    if ctx.identity_assurance.get("tier") == "weak" and ctx.confidence is not None:
         original_confidence = ctx.confidence
         ctx.confidence = min(ctx.confidence, 0.55)
         if ctx.confidence != original_confidence:

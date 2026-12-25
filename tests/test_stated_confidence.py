@@ -347,7 +347,11 @@ def test_a_relay_default_is_capped_only_while_the_switch_is_off(monkeypatch):
 
     monkeypatch.setenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, "1")
     on = _transform(default, tier="weak")
-    assert on.confidence == 0.7 and on.confidence_dampened is False
+    # Cleared at intake, so the checkpoint-only prediction and evidence
+    # recording, which read ctx.confidence, see an omission too.
+    assert on.confidence is None and on.confidence_dampened is False
+    assert on.stated_confidence == {"source": "defaulted"}
+    assert _transform(default).confidence is None
     assert not any("dampened" in w for w in on.warnings)
     assert on.confidence_defaulted is True
     # A real statement is still capped with the switch on.
