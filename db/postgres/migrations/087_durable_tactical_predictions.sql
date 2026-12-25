@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS core.tactical_predictions (
         CHECK (char_length(prediction_id) BETWEEN 1 AND 128),
     agent_id TEXT NOT NULL
         CHECK (char_length(agent_id) BETWEEN 1 AND 255),
-    checkpoint_id UUID REFERENCES core.checkpoints(checkpoint_id),
+    checkpoint_id UUID REFERENCES core.checkpoints(checkpoint_id) ON DELETE SET NULL,
     prediction_role TEXT NOT NULL DEFAULT 'advertised'
         CHECK (prediction_role IN ('advertised', 'evidence_row')),
     evidence_row_index INTEGER
