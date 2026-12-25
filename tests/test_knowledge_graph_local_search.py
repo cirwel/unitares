@@ -211,6 +211,31 @@ async def test_findings_are_found_by_meaning_filtered_updated_and_backfilled(sel
         await settled(graph)
         assert "Other" in await search(graph, "connection refused")
 
+        # A vector that could not be saved is tried again, after an edit and in the backfill.
+        class FailsOnce(FakeModel):
+            left = 1
+
+            def encode(self, text, **_):
+                if FailsOnce.left and "\n" in text:  # A finding, not a question.
+                    FailsOnce.left -= 1
+                    raise OSError("disk full for a moment")
+                return super().encode(text)
+
+        monkeypatch.setattr(local, "RETRY_DELAYS_S", (0,))
+        monkeypatch.setattr(local_embedding_model, "_model", FailsOnce())
+        assert await graph.update_discovery(_finding(3, "").id, {"summary": "Cookie jar", "details": ""})
+        async with asyncio.timeout(10):
+            while "Cookie jar" not in await search(graph, "signed out"):
+                await asyncio.sleep(0.01)
+        FailsOnce.left = 1
+        async with pool.acquire() as conn:
+            await conn.execute("DELETE FROM core.discovery_embeddings")
+        restarted = local.KnowledgeGraphLocalSearch()
+        restarted._db = graph._db
+        async with asyncio.timeout(10):
+            await restarted._bring_vectors_up()
+        assert len(restarted._vectors) == 3 and not restarted._missed
+
         # An edit made while there was no model is caught up with at the next start.
         monkeypatch.setattr(local_embedding_model, "_model", None)
         assert await graph.update_discovery(_finding(3, "").id, {"summary": "Clock", "details": ""})

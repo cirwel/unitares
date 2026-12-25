@@ -58,6 +58,8 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
         self._embedding_refresh_running: set[str] = set()
         self._embedding_refresh_again: set[str] = set()
         self._vectors: Dict[str, np.ndarray] = {}
+        self._missed: set[str] = set()  # Findings whose last refresh failed.
+        self._catching_up = False
 
     async def load(self) -> None:
         await super().load()
@@ -74,16 +76,27 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
         over from the trial, or saved by a version without this search.
         """
         await local_embedding_model.prepare_with_retries()
-        for delay in itertools.chain(RETRY_DELAYS_S, itertools.repeat(RETRY_DELAYS_S[-1])):
-            try:
-                await self._read_stored()
-                await self._backfill()
-                return
-            except Exception as exc:  # noqa: BLE001 - words still find findings
-                logger.warning(
-                    "Search by meaning may miss findings: %s; trying again in %d s", exc, delay
-                )
-            await asyncio.sleep(delay)
+        await self._catch_up()
+
+    async def _catch_up(self) -> None:
+        """Read and add vectors until none is missing; one of these runs at a time."""
+        if self._catching_up:
+            return
+        self._catching_up = True
+        try:
+            for delay in itertools.chain(RETRY_DELAYS_S, itertools.repeat(RETRY_DELAYS_S[-1])):
+                try:
+                    await self._read_stored()
+                    await self._backfill()
+                    if not self._missed:
+                        return
+                    problem = f"no vector for {len(self._missed)} finding(s)"
+                except Exception as exc:  # noqa: BLE001 - words still find findings
+                    problem = str(exc)
+                logger.warning("Search by meaning may miss findings: %s; trying again in %d s", problem, delay)
+                await asyncio.sleep(delay)
+        finally:
+            self._catching_up = False
 
     async def _read_stored(self) -> None:
         db = await self._get_db()
@@ -102,12 +115,13 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
             local_embedding_model.VECTOR_LABEL, after=after, limit=BACKFILL_BATCH
         ):
             after = ids[-1]
+            self._missed.difference_update(ids)
             for found in ids:
                 # Through the per-finding queue, so an edit made meanwhile wins.
                 self._schedule_embedding_refresh(found)
             while self._embedding_refresh_running.intersection(ids):
                 await asyncio.sleep(0.02)
-            done += len(ids)
+            done += len(ids) - len(self._missed.intersection(ids))
         if done:
             logger.info("Search by meaning: added %d finding(s)", done)
 
@@ -119,6 +133,7 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
         try:
             discovery = initial_discovery or await self.get_discovery(discovery_id)
             if discovery is None:
+                self._missed.discard(discovery_id)
                 return
             model = local_embedding_model.get_model()
             vector = await asyncio.to_thread(model.encode, _text(discovery.summary, discovery.details))
@@ -136,8 +151,14 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
                     discovery_id, vector.tolist(), local_embedding_model.VECTOR_LABEL,
                 )
             self._vectors[discovery_id] = vector
+            self._missed.discard(discovery_id)
         except Exception as exc:  # noqa: BLE001 - the saved finding stands
-            logger.warning("No vector for %s (%s): %s; the next start tries again", discovery_id, op, exc)
+            logger.warning("No vector for %s (%s) yet: %s", discovery_id, op, exc)
+            self._missed.add(discovery_id)
+            if not self._catching_up:
+                from src.background_tasks import create_tracked_task
+
+                create_tracked_task(self._catch_up(), name="kg_local_search")
 
     async def add_discovery(self, discovery: DiscoveryNode, *, must_be_new: bool = False) -> None:
         await super().add_discovery(discovery, must_be_new=must_be_new)
