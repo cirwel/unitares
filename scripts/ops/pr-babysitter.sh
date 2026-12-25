@@ -52,9 +52,11 @@
 # This script checks label/head coverage, not the human origin of a handover.
 # The maintainer vetoes by removing the label. It approves the PR as it stood when the label went on. The
 # script pins the head and diff fingerprint it first sees under a label
-# (STATE_FILE); a later head stays covered only while the diff is unchanged
-# (a clean base update), and a commit dated after the label is refused
-# outright. Anything else is stale
+# (STATE_FILE); a later head stays covered while the diff is unchanged across a
+# base update, or when scripts/ops/verify_clean_base_merge.py proves a chain of
+# clean two-parent merges onto the base branch with zero edits or conflict
+# resolutions (excluding 3-way overlaps on second_family_paths). Any other
+# commit or diff change is stale
 # until the label is removed and re-added, which pins afresh. A label is pinned only if
 # the script sees it within PR_QUEUE_PIN_WINDOW_MIN of going on; an older one
 # with no pin (the script was down, or its state lost) must be removed and re-added. The
@@ -118,6 +120,7 @@
 #   - arming anything that does not carry the label, or that targets a branch
 #     other than PR_QUEUE_BASE (a stacked PR runs no CI; arming it merges it).
 set -uo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # The engine has no deployment selected. Host wrappers provide their own
 # repository/base and preserve any existing queue-state location.
@@ -147,6 +150,8 @@ STALL_WARN_MIN="${PR_QUEUE_STALL_WARN_MIN:-90}"
 OPAQUE_BLOCK_GRACE_MIN="${PR_QUEUE_OPAQUE_BLOCK_GRACE_MIN:-90}"
 DEPENDABOT_OPAQUE_BLOCK_GRACE_MIN="${PR_QUEUE_DEPENDABOT_OPAQUE_BLOCK_GRACE_MIN:-15}"
 PIN_WINDOW_MIN="${PR_QUEUE_PIN_WINDOW_MIN:-15}"
+CLEAN_MERGE_MAX_HOPS="${PR_QUEUE_CLEAN_MERGE_MAX_HOPS:-8}"
+MERGE_PROOF_TIMEOUT_SEC="${PR_QUEUE_MERGE_PROOF_TIMEOUT_SEC:-45}"
 # Extra checks (space-separated names) that must have passed on the head before
 # it is armed, beyond the ones branch protection requires. Empty by default:
 # review is advisory (operator decision, 2026-10-08), so the queue merges on
@@ -457,6 +462,12 @@ esac
 case "$ADOPT_MIN" in
   ''|*[!0-9]*) log "PR_QUEUE_ADOPT_MIN must be a whole number of minutes; nothing done"; exit 1 ;;
 esac
+case "$CLEAN_MERGE_MAX_HOPS" in
+  ''|0|0?*|*[!0-9]*) log "PR_QUEUE_CLEAN_MERGE_MAX_HOPS must be a positive whole number; nothing done"; exit 1 ;;
+esac
+case "$MERGE_PROOF_TIMEOUT_SEC" in
+  ''|0|0?*|*[!0-9]*) log "PR_QUEUE_MERGE_PROOF_TIMEOUT_SEC must be a positive whole number of seconds; nothing done"; exit 1 ;;
+esac
 
 READ_RETRY_DELAY="${PR_QUEUE_READ_RETRY_DELAY:-1}"
 gh_read_once_retry() {
@@ -739,14 +750,50 @@ approval_times() {
 # base update, but the content can. A removed-and-re-added label pins afresh.
 # A missing state file reads as no pins; an unreadable one is an error, never
 # "no pins", since that would re-approve whatever head is there now.
-pinned() {  # <pr> <labelled-at> -> "<sha> <fingerprint>"
+pinned() {  # <pr> <labelled-at> -> "<sha> <fingerprint>[ <provenance>]"
   [ -e "$STATE_FILE" ] || return 0
   [ -f "$STATE_FILE" ] && [ -r "$STATE_FILE" ] || return 1
-  awk -v n="$1" -v l="$2" '$1 == n && $3 == l { h = $2 " " $4 } END { if (h) print h }' "$STATE_FILE"
+  awk -v n="$1" -v l="$2" '$1 == n && $3 == l { h = ($5 != "" ? $2 " " $4 " " $5 : $2 " " $4) } END { if (h) print h }' "$STATE_FILE"
 }
-pin() {  # <pr> <sha> <labelled-at> <fingerprint>
+pin() {  # <pr> <sha> <labelled-at> <fingerprint> [provenance]
   [ "$DRY_RUN" = "1" ] && return 0
-  mkdir -p "$(dirname "$STATE_FILE")" && echo "$1 $2 $3 $4" >>"$STATE_FILE"
+  mkdir -p "$(dirname "$STATE_FILE")" && echo "$1 $2 $3 $4${5:+ $5}" >>"$STATE_FILE"
+}
+MERGE_PROOF_NEG_FILE="$STATE_FILE.merge-proof-neg"
+# Prove that <head-sha> is reachable from <pinned-sha> by 1..CLEAN_MERGE_MAX_HOPS
+# clean two-parent merges with BASE (zero manual edits or conflict resolutions,
+# and no 3-way overlaps on second_family_paths).
+# Exit codes: 0=clean, 1=definitive refusal (cached in MERGE_PROOF_NEG_FILE),
+# 2=transient API/timeout error (never cached; caller defers without notice).
+clean_base_merge_proof() {  # <pinned-sha> <head-sha>
+  local verifier="$SCRIPT_DIR/verify_clean_base_merge.py" rc=0 glob cache_tag
+  local -a args
+  [ -f "$verifier" ] || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  cache_tag="${auth_state:-none}"
+  if [ -f "$MERGE_PROOF_NEG_FILE" ] && [ -r "$MERGE_PROOF_NEG_FILE" ] \
+     && awk -v a="$1" -v b="$2" -v c="$cache_tag" \
+          '$1 == a && $2 == b && $3 == c { f = 1; exit } END { exit !f }' "$MERGE_PROOF_NEG_FILE" 2>/dev/null; then
+    return 1
+  fi
+  args=(--repo "$REPO" --base "$BASE" --pinned "$1" --head "$2"
+        --max-hops "$CLEAN_MERGE_MAX_HOPS" --timeout "$MERGE_PROOF_TIMEOUT_SEC")
+  if [ "$auth_state" = "ok" ]; then
+    while IFS= read -r glob; do
+      [ -n "$glob" ] && args+=(--forbid-overlap-glob "$glob")
+    done <<<"$auth_globs"
+  elif [ "$auth_state" = "unreadable" ]; then
+    args+=(--forbid-overlap-glob "*")
+  fi
+  python3 "$verifier" "${args[@]}" >/dev/null || rc=$?
+  if [ "$rc" -eq 1 ] && [ "$DRY_RUN" != "1" ]; then
+    mkdir -p "$(dirname "$MERGE_PROOF_NEG_FILE")" 2>/dev/null \
+      && echo "$1 $2 $cache_tag" >>"$MERGE_PROOF_NEG_FILE" 2>/dev/null || true
+  fi
+  return "$rc"
+}
+update_pr_branch() {  # <pr> <expected-head-sha>
+  act gh api -X PUT "repos/$REPO/pulls/$1/update-branch" -f "expected_head_sha=$2"
 }
 # <head-sha>. GitHub's compare lists at most 300 files; a list that long may
 # be cut short, so it fails, and so does the approval that depends on it.
@@ -764,15 +811,32 @@ fingerprint() {
 # --match-head-commit binds only the arming; a push after it would otherwise
 # merge. With no pin (armed by hand, or state lost) it is left alone.
 still_approved() {  # <pr> <head>
-  local at line sha fp now
-  at=$(latest_label_time "$1") || return 1
+  local times at pushed_at line sha fp prov now
+  times=$(approval_times "$1") || return 1
+  at=$({ grep '^L ' <<<"$times" || true; } | cut -d' ' -f2 | sort | tail -1)
+  pushed_at=$({ grep '^C ' <<<"$times" || true; } | cut -d' ' -f2 | sort | tail -1)
   [ -n "$at" ] || return 0
   line=$(pinned "$1" "$at") || return 1
   [ -n "$line" ] || return 0
-  read -r sha fp <<<"$line"
+  read -r sha fp prov <<<"$line"
   [ "$sha" = "$2" ] && return 0
-  now=$(fingerprint "$2") && [ "$now" = "$fp" ] || return 1
-  pin "$1" "$2" "$at" "$fp" || true
+  now=$(fingerprint "$2") || return 1
+  if [ -n "$pushed_at" ] && [[ "$pushed_at" > "$at" ]]; then
+    if clean_base_merge_proof "$sha" "$2"; then
+      pin "$1" "$2" "$at" "$now" clean_merge || return 1
+      return 0
+    fi
+    return 1
+  fi
+  if [ "$now" = "$fp" ]; then
+    pin "$1" "$2" "$at" "$now" || return 1
+    return 0
+  fi
+  if clean_base_merge_proof "$sha" "$2"; then
+    pin "$1" "$2" "$at" "$now" clean_merge || return 1
+    return 0
+  fi
+  return 1
 }
 
 # Prints the latest label time, or nothing when there is no label event;
@@ -1259,14 +1323,35 @@ while read -r pr; do
   pushed_at=$(grep '^C ' <<<"$times" | cut -d' ' -f2 | sort | tail -1)
   declared_last_act=$({ grep '^A ' <<<"$times" || true; } | cut -d' ' -f2 | sort | tail -1)
   [ -n "$declared_at" ] || { log "#$n has no readable $READY_LABEL event; skipped"; record_observation "$pr" declared automation_broken declared-unreadable "no readable $READY_LABEL event" "$declared_last_act"; continue; }
-  if [ -n "$pushed_at" ] && [[ "$pushed_at" > "$declared_at" ]]; then
-    log "#$n has a commit from $pushed_at, after its declaration at $declared_at; remove and re-add $READY_LABEL to declare it"
-    notify "$n" declared-stale-push "$head" "not promoted: a commit from $pushed_at came after the \`$READY_LABEL\` label ($declared_at), so the declaration no longer covers this head. To declare this head, remove the label, then add it (AGENTS.md says who may)."
-    record_observation "$pr" declared needs_owner declared-stale-push "not promoted: commit after $READY_LABEL ($declared_at); renew label" "$declared_last_act"
-    continue
-  fi
   pinned_line=$(STATE_FILE="$READY_STATE_FILE" pinned "$n" "$declared_at") \
     || { log "#$n declaration state unreadable ($READY_STATE_FILE); skipped"; record_observation "$pr" declared automation_broken declared-unreadable "declaration state unreadable" "$declared_last_act"; continue; }
+  verified_clean_merge=0
+  if [ -n "$pushed_at" ] && [[ "$pushed_at" > "$declared_at" ]]; then
+    stale_ok=0
+    if [ -n "$pinned_line" ]; then
+      read -r pinned_sha pinned_fp pinned_prov <<<"$pinned_line"
+      if [ "$pinned_sha" = "$head" ] && [ "$pinned_prov" = "clean_merge" ]; then
+        stale_ok=1
+      elif [ "$pinned_sha" != "$head" ]; then
+        proof_rc=0
+        clean_base_merge_proof "$pinned_sha" "$head" || proof_rc=$?
+        if [ "$proof_rc" -eq 0 ]; then
+          stale_ok=1
+          verified_clean_merge=1
+        elif [ "$proof_rc" -eq 2 ]; then
+          log "#$n clean base merge verification from ${pinned_sha:0:8} to ${head:0:8} temporarily unreadable; declaration skipped"
+          record_observation "$pr" declared automation_broken declared-unreadable "clean base merge verification temporarily unreadable" "$declared_last_act"
+          continue
+        fi
+      fi
+    fi
+    if [ "$stale_ok" -ne 1 ]; then
+      log "#$n has a commit from $pushed_at, after its declaration at $declared_at; remove and re-add $READY_LABEL to declare it"
+      notify "$n" declared-stale-push "$head" "not promoted: a commit from $pushed_at came after the \`$READY_LABEL\` label ($declared_at), so the declaration no longer covers this head. To declare this head, remove the label, then add it (AGENTS.md says who may)."
+      record_observation "$pr" declared needs_owner declared-stale-push "not promoted: commit after $READY_LABEL ($declared_at); renew label" "$declared_last_act"
+      continue
+    fi
+  fi
   if [ -z "$pinned_line" ]; then
     age=$(minutes_since "$declared_at")
     if [ "$age" -gt "$PIN_WINDOW_MIN" ]; then
@@ -1280,17 +1365,39 @@ while read -r pr; do
       || { log "#$n could not record its declaration; skipped"; continue; }
     declared_fp="$fp"
   else
-    read -r pinned_sha pinned_fp <<<"$pinned_line"
+    read -r pinned_sha pinned_fp pinned_prov <<<"$pinned_line"
     declared_fp="$pinned_fp"
     if [ "$pinned_sha" != "$head" ]; then
       fp=$(fingerprint "$head") || { log "#$n diff unreadable; declaration skipped"; record_observation "$pr" declared automation_broken declared-unreadable "diff unreadable for pin verify" "$declared_last_act"; continue; }
       if [ "$fp" != "$pinned_fp" ]; then
-        log "#$n changed since its declaration at ${pinned_sha:0:8}; remove and re-add $READY_LABEL to declare ${head:0:8}"
-        notify "$n" declared-changed "$head" "not promoted: the change differs from what was declared at \`${pinned_sha:0:8}\` (more than a base update). To declare \`${head:0:8}\`, remove the \`$READY_LABEL\` label, then add it (AGENTS.md says who may)."
-        record_observation "$pr" declared needs_owner declared-changed "not promoted: diff changed since declaration at ${pinned_sha:0:8}; renew $READY_LABEL" "$declared_last_act"
-        continue
+        if [ "$verified_clean_merge" -eq 1 ]; then
+          log "#$n clean base merge from ${pinned_sha:0:8} to ${head:0:8} verified; carrying declaration forward"
+        else
+          proof_rc=0
+          clean_base_merge_proof "$pinned_sha" "$head" || proof_rc=$?
+          if [ "$proof_rc" -eq 0 ]; then
+            verified_clean_merge=1
+            log "#$n clean base merge from ${pinned_sha:0:8} to ${head:0:8} verified; carrying declaration forward"
+          elif [ "$proof_rc" -eq 2 ]; then
+            log "#$n clean base merge verification from ${pinned_sha:0:8} to ${head:0:8} temporarily unreadable; declaration skipped"
+            record_observation "$pr" declared automation_broken declared-unreadable "clean base merge verification temporarily unreadable" "$declared_last_act"
+            continue
+          else
+            log "#$n changed since its declaration at ${pinned_sha:0:8}; remove and re-add $READY_LABEL to declare ${head:0:8}"
+            notify "$n" declared-changed "$head" "not promoted: the change differs from what was declared at \`${pinned_sha:0:8}\` (more than a base update). To declare \`${head:0:8}\`, remove the \`$READY_LABEL\` label, then add it (AGENTS.md says who may)."
+            record_observation "$pr" declared needs_owner declared-changed "not promoted: diff changed since declaration at ${pinned_sha:0:8}; renew $READY_LABEL" "$declared_last_act"
+            continue
+          fi
+        fi
       fi
-      STATE_FILE="$READY_STATE_FILE" pin "$n" "$head" "$declared_at" "$fp" || true
+      if [ "$verified_clean_merge" -eq 1 ]; then
+        STATE_FILE="$READY_STATE_FILE" pin "$n" "$head" "$declared_at" "$fp" clean_merge \
+          || { log "#$n could not record its carried declaration; skipped"; continue; }
+      else
+        STATE_FILE="$READY_STATE_FILE" pin "$n" "$head" "$declared_at" "$fp" \
+          || { log "#$n could not record its declaration update; skipped"; continue; }
+      fi
+      declared_fp="$fp"
     fi
   fi
 
@@ -1725,15 +1832,37 @@ while read -r pr; do
   pushed_at=$(grep '^C ' <<<"$times" | cut -d' ' -f2 | sort | tail -1)
   last_act=$({ grep '^A ' <<<"$times" || true; } | cut -d' ' -f2 | sort | tail -1)
   [ -n "$labelled_at" ] || { log "#$n has no readable label event; skipped"; mark_evaluated "$n"; record_observation "$pr" queued automation_broken timeline-unreadable "no readable $LABEL event" "$last_act"; continue; }
-  if [ -n "$pushed_at" ] && [[ "$pushed_at" > "$labelled_at" ]]; then
-    log "#$n has a commit from $pushed_at, after its approval at $labelled_at; remove and re-add $LABEL to approve it"
-    notify "$n" stale-push "$(jq -r .headRefOid <<<"$pr")" "skipped: a commit from $pushed_at came after the \`$LABEL\` label ($labelled_at), so the approval no longer covers this head. Once validation passes again, the approval needs renewing: remove the label, then add it (AGENTS.md says who may)."
-    mark_evaluated "$n"
-    record_observation "$pr" queued needs_owner stale-push "skipped: commit from $pushed_at after $LABEL ($labelled_at); renew label" "$last_act"
-    continue
-  fi
   head=$(jq -r .headRefOid <<<"$pr")
   pinned_line=$(pinned "$n" "$labelled_at") || { log "#$n approval state unreadable ($STATE_FILE); skipped"; mark_evaluated "$n"; record_observation "$pr" queued automation_broken state-unreadable "approval state unreadable" "$last_act"; continue; }
+  verified_clean_merge=0
+  if [ -n "$pushed_at" ] && [[ "$pushed_at" > "$labelled_at" ]]; then
+    stale_ok=0
+    if [ -n "$pinned_line" ]; then
+      read -r pinned_sha pinned_fp pinned_prov <<<"$pinned_line"
+      if [ "$pinned_sha" = "$head" ] && [ "$pinned_prov" = "clean_merge" ]; then
+        stale_ok=1
+      elif [ "$pinned_sha" != "$head" ]; then
+        proof_rc=0
+        clean_base_merge_proof "$pinned_sha" "$head" || proof_rc=$?
+        if [ "$proof_rc" -eq 0 ]; then
+          stale_ok=1
+          verified_clean_merge=1
+        elif [ "$proof_rc" -eq 2 ]; then
+          log "#$n clean base merge verification from ${pinned_sha:0:8} to ${head:0:8} temporarily unreadable; skipped"
+          mark_evaluated "$n"
+          record_observation "$pr" queued automation_broken diff-unreadable "clean base merge verification temporarily unreadable" "$last_act"
+          continue
+        fi
+      fi
+    fi
+    if [ "$stale_ok" -ne 1 ]; then
+      log "#$n has a commit from $pushed_at, after its approval at $labelled_at; remove and re-add $LABEL to approve it"
+      notify "$n" stale-push "$head" "skipped: a commit from $pushed_at came after the \`$LABEL\` label ($labelled_at), so the approval no longer covers this head. Once validation passes again, the approval needs renewing: remove the label, then add it (AGENTS.md says who may)."
+      mark_evaluated "$n"
+      record_observation "$pr" queued needs_owner stale-push "skipped: commit from $pushed_at after $LABEL ($labelled_at); renew label" "$last_act"
+      continue
+    fi
+  fi
   if [ -z "$pinned_line" ]; then
     # Pin only a label the script sees soon after it went on. An older label
     # with no pin (the script was down, or its state was lost) no longer says
@@ -1749,17 +1878,39 @@ while read -r pr; do
     fp=$(fingerprint "$head") || { log "#$n diff unreadable; cannot record what was approved; skipped"; mark_evaluated "$n"; record_observation "$pr" queued automation_broken diff-unreadable "diff unreadable for approval pin" "$last_act"; continue; }
     pin "$n" "$head" "$labelled_at" "$fp" || { log "#$n could not record its approval; skipped"; continue; }
   else
-    read -r pinned_sha pinned_fp <<<"$pinned_line"
+    read -r pinned_sha pinned_fp pinned_prov <<<"$pinned_line"
     if [ "$pinned_sha" != "$head" ]; then
       fp=$(fingerprint "$head") || { log "#$n diff unreadable; skipped"; mark_evaluated "$n"; record_observation "$pr" queued automation_broken diff-unreadable "diff unreadable for approval verify" "$last_act"; continue; }
       if [ "$fp" != "$pinned_fp" ]; then
-        log "#$n changed since its approval at ${pinned_sha:0:8}; remove and re-add $LABEL to approve ${head:0:8}"
-        notify "$n" changed "$head" "skipped: the change differs from what was approved at \`${pinned_sha:0:8}\` (more than a base update). Once validation passes on \`${head:0:8}\`, the approval needs renewing: remove the \`$LABEL\` label, then add it (AGENTS.md says who may)."
-        mark_evaluated "$n"
-        record_observation "$pr" queued needs_owner changed "skipped: diff changed since approval at ${pinned_sha:0:8}; renew $LABEL" "$last_act"
-        continue
+        if [ "$verified_clean_merge" -eq 1 ]; then
+          log "#$n clean base merge from ${pinned_sha:0:8} to ${head:0:8} verified; carrying approval forward"
+        else
+          proof_rc=0
+          clean_base_merge_proof "$pinned_sha" "$head" || proof_rc=$?
+          if [ "$proof_rc" -eq 0 ]; then
+            verified_clean_merge=1
+            log "#$n clean base merge from ${pinned_sha:0:8} to ${head:0:8} verified; carrying approval forward"
+          elif [ "$proof_rc" -eq 2 ]; then
+            log "#$n clean base merge verification from ${pinned_sha:0:8} to ${head:0:8} temporarily unreadable; skipped"
+            mark_evaluated "$n"
+            record_observation "$pr" queued automation_broken diff-unreadable "clean base merge verification temporarily unreadable" "$last_act"
+            continue
+          else
+            log "#$n changed since its approval at ${pinned_sha:0:8}; remove and re-add $LABEL to approve ${head:0:8}"
+            notify "$n" changed "$head" "skipped: the change differs from what was approved at \`${pinned_sha:0:8}\` (more than a base update). Once validation passes on \`${head:0:8}\`, the approval needs renewing: remove the \`$LABEL\` label, then add it (AGENTS.md says who may)."
+            mark_evaluated "$n"
+            record_observation "$pr" queued needs_owner changed "skipped: diff changed since approval at ${pinned_sha:0:8}; renew $LABEL" "$last_act"
+            continue
+          fi
+        fi
       fi
-      pin "$n" "$head" "$labelled_at" "$fp" || true
+      if [ "$verified_clean_merge" -eq 1 ]; then
+        pin "$n" "$head" "$labelled_at" "$fp" clean_merge \
+          || { log "#$n could not record its carried approval; skipped"; continue; }
+      else
+        pin "$n" "$head" "$labelled_at" "$fp" \
+          || { log "#$n could not record its approval update; skipped"; continue; }
+      fi
     fi
   fi
   ordered+="$labelled_at $n $head ${last_act:--}"$'\n'
@@ -1811,6 +1962,7 @@ if [ -n "$holder" ]; then
     fi
   fi
   if [ "$(jq -r .mergeStateStatus <<<"$holder")" = "BEHIND" ]; then
+    holder_head=$(jq -r .headRefOid <<<"$holder")
     # The operator's label outranks arm attribution here as in the tidy loop:
     # a re-arm within the tolerance of the queue's own record is still theirs.
     if ! jq -e --arg l "$OPERATOR_ARMED_LABEL" 'any(.labels[]?; .name == $l)' <<<"$holder" >/dev/null \
@@ -1820,7 +1972,7 @@ if [ -n "$holder" ]; then
       # Disarm now and update; the queue re-arms it once the new head passes.
       log "#$n armed and BEHIND; disarming to update"
       act gh pr merge "$n" -R "$REPO" --disable-auto || { log "#$n disarm failed; not updating"; exit 0; }
-      act gh pr update-branch "$n" -R "$REPO" || true
+      update_pr_branch "$n" "$holder_head" || true
     else
       # A hand-armed PR is the operator's: only update it, after the grace.
       moved=$(gh api "repos/$REPO/commits/$BASE" --jq .commit.committer.date) || moved=""
@@ -1830,7 +1982,7 @@ if [ -n "$holder" ]; then
         idle=$(minutes_since "$since")
         if [ "$idle" -ge "$BASE_GRACE_MIN" ]; then
           log "#$n armed and BEHIND, ${idle}m without GitHub updating it; updating"
-          act gh pr update-branch "$n" -R "$REPO" || true
+          update_pr_branch "$n" "$holder_head" || true
         fi
       fi
     fi
@@ -2143,7 +2295,7 @@ while read -r labelled_at n head last_act; do
     # no help anyway: it acted for 1 of 16 queue arms on 2026-09-27.
     mark_evaluated "$n"
     log "#$n updating before arming (head of queue)"
-    act gh pr update-branch "$n" -R "$REPO" || log "#$n update failed; retried next tick"
+    update_pr_branch "$n" "$head" || log "#$n update failed; retried next tick"
     exit 0
   fi
 

@@ -103,9 +103,15 @@ if [ "$1" = "api" ]; then
       cat "$d/status_$sha.json" 2>/dev/null || echo '{"state":"pending","statuses":[]}'
       exit 0 ;;
     */commits/*)
-      # A later read in the same tick may see master moved (base_moved).
-      if [ -f "$d/base_moved" ] && [ -f "$d/base_read_once" ]; then cat "$d/base_moved"; else cat "$d/base_date"; fi
-      : > "$d/base_read_once"
+      case "$*" in
+        *--jq*)
+          # A later read in the same tick may see master moved (base_moved).
+          if [ -f "$d/base_moved" ] && [ -f "$d/base_read_once" ]; then cat "$d/base_moved"; else cat "$d/base_date"; fi
+          : > "$d/base_read_once" ;;
+        *)
+          sha="${2##*/commits/}"
+          printf '{"sha":"%s","parents":[{"sha":"parent_%s"}]}\n' "$sha" "$sha" ;;
+      esac
       exit 0 ;;
   esac
 fi
@@ -1126,7 +1132,7 @@ def test_a_script_armed_pr_failed_on_a_stale_head_is_disarmed_and_updated(tmp_pa
         arms={3: 20},
     )
     # Script-armed and BEHIND: disarmed at once and updated (never armed across a new head).
-    assert calls == ["pr merge 3 -R o/r --disable-auto", "pr update-branch 3 -R o/r"]
+    assert calls == ["pr merge 3 -R o/r --disable-auto", "api -X PUT repos/o/r/pulls/3/update-branch -f expected_head_sha=sha3"]
 
 
 def test_a_hand_armed_conflicting_pr_is_disarmed(tmp_path: Path) -> None:
@@ -1247,7 +1253,7 @@ def test_grace_counts_from_the_arming_when_that_is_later(tmp_path: Path) -> None
 
 def test_behind_holder_is_updated_once_both_have_sat_idle(tmp_path: Path) -> None:
     calls, _ = _run(tmp_path, [_pr(3, labels=(LABEL, "operator-armed"), armed_min_ago=30, state="BEHIND"), _pr(4)], base_idle_min=20)
-    assert calls == ["pr update-branch 3 -R o/r"]
+    assert calls == ["api -X PUT repos/o/r/pulls/3/update-branch -f expected_head_sha=sha3"]
 
 
 def test_a_long_hold_is_logged(tmp_path: Path) -> None:
@@ -1436,7 +1442,7 @@ def test_gh_list_failure_does_nothing(tmp_path: Path) -> None:
     )
     assert result.returncode == 1
     mutations = [c for c in (d / "calls.log").read_text().splitlines()
-                 if c.startswith(("pr merge", "pr edit", "pr comment", "pr update-branch", "run rerun"))]
+                 if c.startswith(("pr merge", "pr edit", "pr comment", "pr update-branch", "api -X PUT", "run rerun"))]
     assert mutations == []
 
 
@@ -1534,10 +1540,10 @@ def test_safety_holds_do_not_depend_on_the_review_gate(tmp_path: Path, case: str
         prs, expected = [_pr(1)], []
         env["PR_QUEUE_SENSITIVITY_MANIFEST"] = str(tmp_path / "gone.tsv")
     elif case == "behind":  # updated first, never armed on the stale head
-        prs, expected = [_pr(1, state="BEHIND")], ["pr update-branch 1 -R o/r"]
+        prs, expected = [_pr(1, state="BEHIND")], ["api -X PUT repos/o/r/pulls/1/update-branch -f expected_head_sha=sha1"]
     else:  # a queue arm seen BEHIND is disarmed before the update
         prs = [_pr(3, armed_min_ago=30, state="BEHIND")]
-        expected = ["pr merge 3 -R o/r --disable-auto", "pr update-branch 3 -R o/r"]
+        expected = ["pr merge 3 -R o/r --disable-auto", "api -X PUT repos/o/r/pulls/3/update-branch -f expected_head_sha=sha3"]
         kw = {"base_idle_min": 0, "arms": {3: 30}}
     calls, _ = _run(tmp_path, prs, **kw, **env)
     assert calls == expected
@@ -1585,13 +1591,13 @@ def test_a_behind_head_of_queue_is_updated_unarmed_and_keeps_its_place(tmp_path:
     # Arming first would leave auto-merge on across a head nothing has checked.
     calls, out = _run(tmp_path, [_pr(1, state="BEHIND"), _pr(2, state="BLOCKED")],
                       timelines={1: _timeline(12), 2: _timeline(8)})
-    assert calls == ["pr update-branch 1 -R o/r"]
+    assert calls == ["api -X PUT repos/o/r/pulls/1/update-branch -f expected_head_sha=sha1"]
     assert "#1 updating before arming" in out
 
 
 def test_failed_on_a_behind_head_is_updated_for_a_fresh_run(tmp_path: Path) -> None:
     calls, _ = _run(tmp_path, [_pr(9, state="BEHIND", checks=[_check("test", "FAILURE")])])
-    assert calls == ["pr update-branch 9 -R o/r"]
+    assert calls == ["api -X PUT repos/o/r/pulls/9/update-branch -f expected_head_sha=sha9"]
 
 
 def test_retried_failed_on_a_behind_head_stays_skipped_so_later_prs_proceed(tmp_path: Path) -> None:
@@ -1615,7 +1621,7 @@ def test_retried_behind_head_whose_checks_passed_still_updates(tmp_path: Path) -
         tmp_path,
         [_pr(9, state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("smoke", "SUCCESS")])],
     )
-    assert calls == [f"pr edit 9 -R o/r --remove-label {RETRIED}", "pr update-branch 9 -R o/r"]
+    assert calls == [f"pr edit 9 -R o/r --remove-label {RETRIED}", "api -X PUT repos/o/r/pulls/9/update-branch -f expected_head_sha=sha9"]
 
 
 def test_head_change_after_retried_head_clears_stale_marker_and_recovers(tmp_path: Path) -> None:
@@ -1638,7 +1644,7 @@ def test_head_change_after_retried_head_clears_stale_marker_and_recovers(tmp_pat
         timelines={9: tl},
         compares=compares,
     )
-    assert calls2 == [f"pr edit 9 -R o/r --remove-label {RETRIED}", "pr update-branch 9 -R o/r"]
+    assert calls2 == [f"pr edit 9 -R o/r --remove-label {RETRIED}", "api -X PUT repos/o/r/pulls/9/update-branch -f expected_head_sha=bbb"]
 
 
 def test_preexisting_retried_label_records_head_and_clears_on_advance(tmp_path: Path) -> None:
@@ -1660,13 +1666,13 @@ def test_preexisting_retried_label_records_head_and_clears_on_advance(tmp_path: 
         timelines={9: tl},
         compares=compares,
     )
-    assert calls2 == [f"pr edit 9 -R o/r --remove-label {RETRIED}", "pr update-branch 9 -R o/r"]
+    assert calls2 == [f"pr edit 9 -R o/r --remove-label {RETRIED}", "api -X PUT repos/o/r/pulls/9/update-branch -f expected_head_sha=bbb"]
 
 
 def test_a_failed_update_is_retried_next_tick(tmp_path: Path) -> None:
     calls, out = _run(tmp_path, [_pr(1, state="BEHIND"), _pr(2, state="BLOCKED")],
                       timelines={1: _timeline(12), 2: _timeline(8)}, fail=("update-branch",))
-    assert calls == ["pr update-branch 1 -R o/r"]
+    assert calls == ["api -X PUT repos/o/r/pulls/1/update-branch -f expected_head_sha=sha1"]
     assert "retried next tick" in out
 
 
@@ -1675,7 +1681,7 @@ def test_update_then_revalidate_then_arm(tmp_path: Path) -> None:
     # Tick 1: behind, so it is updated, not armed.
     calls, _ = _run(tmp_path, [_pr(1, head="aaa", state="BEHIND")], timelines={1: tl},
                     compares={"aaa": CHANGE_A})
-    assert calls == ["pr update-branch 1 -R o/r"]
+    assert calls == ["api -X PUT repos/o/r/pulls/1/update-branch -f expected_head_sha=aaa"]
     # Tick 2: the update moved the head; review is being re-evaluated. Hold.
     calls, out = _run(tmp_path, [_pr(1, head="bbb", review=None)], timelines={1: tl},
                       compares={"aaa": CHANGE_A, "bbb": CHANGE_A_REBASED})
@@ -1689,7 +1695,7 @@ def test_update_then_revalidate_then_arm(tmp_path: Path) -> None:
 
 def test_a_script_armed_holder_left_behind_is_disarmed_before_updating(tmp_path: Path) -> None:
     calls, out = _run(tmp_path, [_pr(3, armed_min_ago=30, state="BEHIND")], base_idle_min=20, arms={3: 30})
-    assert calls == ["pr merge 3 -R o/r --disable-auto", "pr update-branch 3 -R o/r"]
+    assert calls == ["pr merge 3 -R o/r --disable-auto", "api -X PUT repos/o/r/pulls/3/update-branch -f expected_head_sha=sha3"]
     assert "disarming to update" in out
 
 
@@ -1842,7 +1848,10 @@ def test_a_script_armed_pr_is_disarmed_the_moment_it_is_seen_behind(tmp_path: Pa
     # No grace: GitHub's updater can move the head within a minute, and the
     # arm must not outlive the head it validated.
     calls, _ = _run(tmp_path, [_pr(3, armed_min_ago=30, state="BEHIND")], base_idle_min=0, arms={3: 30})
-    assert calls == ["pr merge 3 -R o/r --disable-auto", "pr update-branch 3 -R o/r"]
+    assert calls == [
+        "pr merge 3 -R o/r --disable-auto",
+        "api -X PUT repos/o/r/pulls/3/update-branch -f expected_head_sha=sha3",
+    ]
 
 
 def test_an_operator_armed_pr_just_behind_is_left_inside_the_grace(tmp_path: Path) -> None:
