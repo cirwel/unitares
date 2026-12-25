@@ -1,0 +1,1 @@
+- **check-ins (`#3460` step 3):** The live check-in wording experiment is off unless `UNITARES_CHECKIN_EXPERIMENT_ID` is set. It varied `tools/list` text, which the stateless `/mcp/` transport cannot attribute to a session, so no session was eligible for comparison. Recorded rows are kept and the metrics reader still reports them.

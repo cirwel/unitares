@@ -4,7 +4,7 @@
 
 **Status:** Decision doc, revision pass 3, with 2026-05-05 v2.1 onboard-side field-shape decision and 2026-05-08 durable-provenance follow-up landed.
 **Scope:** A response-shape decision under plan row R6 (`docs/ontology/plan.md`). Promotes two fork-discrimination fields to plan row S22 for both `process_agent_update`'s thin `thread_context` and `onboard()`'s rich `thread_context`. As of 2026-05-08 those two fields also flow into the durable S22 write context persisted to `core.agent_state.state_json.provenance_context` and `knowledge.discoveries.provenance.s22_context`. Does NOT promote the broader candidate provenance envelope.
-**Companion to:** `harness-substrate-plurality.md` (R6 design + candidate envelope), `r6-h1-h5-dogfood-20260429.md` (dogfood pass; April 30 forcing observation).
+**Companion to:** `harness-substrate-plurality.md` (R6 design + candidate envelope), `r6-h1-h5-dogfood-20260429.md` (dogfood pass; April 30 forcing observation; operator-archived and not in this repository, see [README](README.md#operator-archived-docs)).
 
 **Revision history:**
 - v1 (2026-05-02 morning) — 5-value enum (`none / sibling_locus / continuation / compaction / identity_lineage`), spawn_reason allowlist classifier, both onboard + process_agent_update write sites in scope. Reviewed by parallel independent design review. All three returned "withhold pending v2." Convergent forcing items: (1) classifier silently coerced unknown spawn_reasons (`cron`, `dispatch_auto_mint`, `resident_observer`, `resident_sync`, `auto_onboard_no_session`) into `sibling_locus`; (2) Lumen substrate-earned restart misclassified; (3) `continuation` had no predicate (dead enum from day one); (4) `build_fork_context` call site at `handlers.py:1946` already passes wrong kwargs (silently swallowed by try/except) — onboard-side `thread_context` is absent from all `force_new=true` responses (the v2 default); (5) v1 conflated force_new and resume paths — April 30 Mnemos observation was on the resume path, not force_new; (6) "Same registry subject" language smuggled performative-continuity that R2 v2 retired; (7) `compaction` not actually distinguishable from `identity_lineage` under v2 ontology; (8) `has_child_uuid` not derivable from current `build_fork_context` signature without adding a parameter.
@@ -320,4 +320,4 @@ Decision: do not promote `affordance_state`, formal `locus`, `harness_id`, `epis
 
 ---
 
-**End v2 draft.** Ready for a light second-pass review and for the operator's read on the three open questions.
+**End of decision record.**

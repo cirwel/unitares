@@ -1,8 +1,8 @@
 # S21 — Session Resolution Bypass (Incident 2026-04-27)
 
 **Status:** Surfaced 2026-04-27 03:13–03:41 UTC (single Claude Code session dogfood). Empirical, reproducible-looking. KG store filing failed because the bug itself prevents identity-bound writes.
-**Owner:** Open. Recommended priority: P0 — blocks honest landing of S1-a (TTL-narrowed continuity_token) because mid-session re-mints would silently invalidate the token.
-**Blocks:** S1-a, S2, S3 (cannot retire `continuity_token` while explicit `client_session_id` doesn't resume).
+**Owner:** None now; filed as open at P0 because it blocked honest landing of S1-a (TTL-narrowed continuity_token). The S21-a and S21-b fixes shipped 2026-04-28 and 2026-04-30 (see the S21 rows in `plan-2026-06-14.md`).
+**Blocks:** nothing now; filed as blocking S1-a, S2, S3. S1-a shipped 2026-04-29, S2 was retired 2026-05-23, and S3 was retired 2026-05-23 for managed surfaces.
 **Does not duplicate:** S13/PR #156 (which flips arg-less default; this is the explicit-session-id resolution path — different code site).
 **Related plan rows:** S13 clause (d) — `derive_session_key` step 7 audit event; this incident is the pre-condition that makes that audit event *necessary*.
 **Synthesis context:** filed under the operator's 2026-04-27 pivot: Lumen survives reboots as the same identity, while session identity, which had worked months earlier, had become inconsistent. This is the empirical floor under that intuition.
