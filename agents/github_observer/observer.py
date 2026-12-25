@@ -541,6 +541,11 @@ def collect_pr_events(
         if eff_end >= c_dt:
             unopened_windows.append((c_dt, eff_end))
 
+    prior_open_timestamps = [
+        ts
+        for saved in (prior_claims or {}).values()
+        if (ts := parse_iso_utc(saved.get("open_ci_ts") or saved.get("checkin_ts"))) is not None
+    ]
     runs: list[Mapping[str, Any]] = []
     unreadable_shas: set[str] = set()
     for run in listed:
@@ -553,7 +558,7 @@ def collect_pr_events(
             (run_dt is None or run_dt >= w_start)
             and (run_created is None or run_created <= w_end)
             for w_start, w_end in unopened_windows
-        )
+        ) or any(run_dt is None or run_dt >= p_ts for p_ts in prior_open_timestamps)
         # The run list carries only each run's latest attempt. An earlier
         # attempt that failed before a re-run passed is the "caught by CI"
         # fact, so read each one not yet written, or still needed to pair an

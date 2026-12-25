@@ -757,6 +757,13 @@ def _clause_has_active_failure(clause: str) -> bool:
         if _FIXED_FAILURE_RE.search(_local_comma_span(cleaned, p_match.start(), p_match.end())):
             continue
         return True
+    for r_match in _EXPLICIT_RETRACTION_PATTERN.finditer(cleaned):
+        r_prefix = cleaned[: r_match.start()]
+        if _CORRECTION_CONDITIONAL_PREFIX_RE.search(r_prefix):
+            continue
+        if _NEGATION_RE.search(_negation_tail_prefix(r_prefix)):
+            continue
+        return True
     for match in _ACTIVE_FAILURE_RE.finditer(cleaned):
         prefix = cleaned[: match.start()]
         matched = match.group(0)
@@ -1628,88 +1635,110 @@ def claim_checked_events(
             ]
             if not on_head:
                 continue
-            latest_by_slot: dict[tuple[str, str, str], dict[str, Any]] = {}
-            for ci in on_head:
-                slot = _closure_slot(ci, run_events_by_id)
-                prev = latest_by_slot.get(slot)
-                rank_key = (
-                    ci["_ts"],
-                    int(ci.get("run_id") or ci.get("check_run_id") or 0),
-                    int(ci.get("attempt") or 1),
+            on_head.sort(
+                key=lambda r: (
+                    r["_ts"],
+                    int(r.get("run_id") or r.get("check_run_id") or 0),
+                    int(r.get("attempt") or 1),
+                    str(r.get("fingerprint") or ""),
                 )
-                if prev is None or rank_key >= (
-                    prev["_ts"],
-                    int(prev.get("run_id") or prev.get("check_run_id") or 0),
-                    int(prev.get("attempt") or 1),
-                ):
-                    latest_by_slot[slot] = ci
-            matched_open_ci: dict[str, Any] | None = None
-            if open_slot is not None:
-                matched_open_ci = latest_by_slot.get(open_slot)
-                if (
-                    matched_open_ci is None
-                    and open_slot[0] == "actions"
-                    and open_slot[2] == ""
-                ):
-                    fallback_matches = [
-                        v
-                        for (s_src, s_wf, _s_ev), v in latest_by_slot.items()
-                        if s_src == "actions" and s_wf == open_slot[1]
-                    ]
-                    if len(fallback_matches) == 1:
-                        matched_open_ci = fallback_matches[0]
-                if (
-                    matched_open_ci is None
-                    or matched_open_ci.get("conclusion") not in CI_SUCCESS_CONCLUSIONS
+            )
+            all_slots_on_head = {_closure_slot(ci, run_events_by_id) for ci in on_head}
+            state_by_slot: dict[tuple[str, str, str], dict[str, Any]] = {}
+            idx_ci = 0
+            while idx_ci < len(on_head):
+                step_ts = on_head[idx_ci]["_ts"]
+                while idx_ci < len(on_head) and on_head[idx_ci]["_ts"] == step_ts:
+                    ci = on_head[idx_ci]
+                    slot = _closure_slot(ci, run_events_by_id)
+                    prev = state_by_slot.get(slot)
+                    rank_key = (
+                        ci["_ts"],
+                        int(ci.get("run_id") or ci.get("check_run_id") or 0),
+                        int(ci.get("attempt") or 1),
+                    )
+                    if prev is None or rank_key >= (
+                        prev["_ts"],
+                        int(prev.get("run_id") or prev.get("check_run_id") or 0),
+                        int(prev.get("attempt") or 1),
+                    ):
+                        state_by_slot[slot] = ci
+                    idx_ci += 1
+
+                if len(state_by_slot) < len(all_slots_on_head):
+                    continue
+                matched_open_ci: dict[str, Any] | None = None
+                if open_slot is not None:
+                    matched_open_ci = state_by_slot.get(open_slot)
+                    if (
+                        matched_open_ci is None
+                        and open_slot[0] == "actions"
+                        and open_slot[2] == ""
+                    ):
+                        fallback_matches = [
+                            v
+                            for (s_src, s_wf, _s_ev), v in state_by_slot.items()
+                            if s_src == "actions" and s_wf == open_slot[1]
+                        ]
+                        if len(fallback_matches) == 1:
+                            matched_open_ci = fallback_matches[0]
+                    if (
+                        matched_open_ci is None
+                        or matched_open_ci.get("conclusion") not in CI_SUCCESS_CONCLUSIONS
+                    ):
+                        continue
+                if not all(
+                    r.get("conclusion") in _PASSING_OR_SKIPPED_CONCLUSIONS
+                    for r in state_by_slot.values()
                 ):
                     continue
-            if not latest_by_slot or not all(
-                r.get("conclusion") in _PASSING_OR_SKIPPED_CONCLUSIONS
-                for r in latest_by_slot.values()
-            ):
-                continue
-            passing_slots = [
-                r
-                for r in latest_by_slot.values()
-                if r.get("conclusion") in CI_SUCCESS_CONCLUSIONS
-            ]
-            if not passing_slots:
-                continue
-            max_pass = max(passing_slots, key=lambda r: r["_ts"])
-            if cand_head == open_head:
-                open_id = int(claim.get("run_id") or claim.get("check_run_id") or 0)
-                open_attempt = int(claim.get("attempt") or 1)
-                re_ran_higher = matched_open_ci is not None and (
-                    int(matched_open_ci.get("attempt") or 1) > open_attempt
-                    or (
-                        open_id > 0
-                        and int(
-                            matched_open_ci.get("run_id")
-                            or matched_open_ci.get("check_run_id")
-                            or 0
+                passing_slots = [
+                    r
+                    for r in state_by_slot.values()
+                    if r.get("conclusion") in CI_SUCCESS_CONCLUSIONS
+                ]
+                if not passing_slots:
+                    continue
+                max_pass = max(passing_slots, key=lambda r: r["_ts"])
+                if cand_head == open_head:
+                    open_id = int(claim.get("run_id") or claim.get("check_run_id") or 0)
+                    open_attempt = int(claim.get("attempt") or 1)
+                    re_ran_higher = matched_open_ci is not None and (
+                        int(matched_open_ci.get("attempt") or 1) > open_attempt
+                        or (
+                            open_id > 0
+                            and int(
+                                matched_open_ci.get("run_id")
+                                or matched_open_ci.get("check_run_id")
+                                or 0
+                            )
+                            > open_id
                         )
-                        > open_id
+                    )
+                    ref_ts = (
+                        matched_open_ci["_ts"]
+                        if matched_open_ci is not None
+                        else max_pass["_ts"]
+                    )
+                    if not (ref_ts > open_ts or (ref_ts == open_ts and re_ran_higher)):
+                        continue
+                eff_dt = max_pass["_ts"] if max_pass["_ts"] >= open_ts else open_ts
+                eff_iso = (
+                    str(max_pass["observed_at"])
+                    if max_pass["_ts"] >= open_ts
+                    else str(claim["open_ci_ts"])
+                )
+                candidates.append(
+                    (
+                        eff_dt,
+                        2,
+                        "ci_passed",
+                        eff_iso,
+                        cand_head,
+                        {},
                     )
                 )
-                ref_ts = matched_open_ci["_ts"] if matched_open_ci is not None else max_pass["_ts"]
-                if not (ref_ts > open_ts or (ref_ts == open_ts and re_ran_higher)):
-                    continue
-            eff_dt = max_pass["_ts"] if max_pass["_ts"] >= open_ts else open_ts
-            eff_iso = (
-                str(max_pass["observed_at"])
-                if max_pass["_ts"] >= open_ts
-                else str(claim["open_ci_ts"])
-            )
-            candidates.append(
-                (
-                    eff_dt,
-                    2,
-                    "ci_passed",
-                    eff_iso,
-                    cand_head,
-                    {},
-                )
-            )
+                break
 
         if not candidates:
             continue
