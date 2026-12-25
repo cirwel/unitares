@@ -32,9 +32,10 @@ def test_readme_commands_are_copyable_and_offer_one_install() -> None:
     install = README.split("## Install\n", 1)[1].split("\n## ", 1)[0]
     blocks = [part.split("```", 1)[0].strip() for part in install.split("```bash\n")[1:]]
     assert blocks == [
+        "uvx unitares",
+        "agy mcp add unitares -- uvx unitares",
         "claude mcp add unitares -- uvx unitares",
         "codex mcp add unitares -- uvx unitares",
-        "uvx unitares",
     ]
     assert "## Try it" not in README
 

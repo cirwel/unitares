@@ -34,6 +34,9 @@ class IdentityResult(_GovModel):
     client_session_id: str
     uuid: str
     continuity_token: str | None = None
+    # Set when the session maps to an archived agent, which identity() does
+    # not resume (it answers with a warning and resumed=False).
+    archived: bool | None = None
     resolution_source: str | None = Field(
         default=None,
         validation_alias=AliasChoices("resolution_source", "session_resolution_source"),
