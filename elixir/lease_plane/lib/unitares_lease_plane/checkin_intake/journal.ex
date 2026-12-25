@@ -203,8 +203,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   (`:ok | :gap`), `:repaired` (whether the last open repaired the file) and
   `:damaged_copy` (path of the retained damaged file, or nil).
   """
-  @spec stats(GenServer.server()) :: map()
-  def stats(journal), do: GenServer.call(journal, :stats)
+  @spec stats(GenServer.server(), timeout()) :: map()
+  def stats(journal, timeout \\ 5_000), do: GenServer.call(journal, :stats, timeout)
 
   @doc """
   Rewrites the file without settled items. Appends wait while it runs.

@@ -281,11 +281,11 @@ defmodule UnitaresLeasePlane.CheckinIntake do
         # Full may mean full of history. Take that out and try once more
         # before refusing a report there is room for. With no history a
         # rewrite frees nothing and only holds the journal up, so none is
-        # made.
-        if retry? and Compactor.history?(Journal.stats(@journal)) and
-             Journal.compact(@journal) == :ok,
-           do: append(attrs, origin, false),
-           else: {:error, :full}
+        # made; the second try still is, because no history now can mean
+        # that another caller's rewrite has just made the room.
+        if retry? and make_room() == :ok,
+          do: append(attrs, origin, false),
+          else: {:error, :full}
 
       {:error, :integrity} ->
         {:error, :fenced}
@@ -296,6 +296,13 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   catch
     :exit, {:noproc, _} -> {:error, :not_running}
     :exit, _reason -> {:error, :unavailable}
+  end
+
+  # The count waits as long as a rewrite may take: it can queue behind one.
+  defp make_room do
+    if Compactor.history?(Journal.stats(@journal, 60_000)),
+      do: Journal.compact(@journal),
+      else: :ok
   end
 
   defp receipt(attrs, origin, ordinal, arrival) do
