@@ -42,6 +42,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 AT = "2026-12-23T12:00:00+00:00"
 
 
+@pytest.fixture(autouse=True)
+def _switch_off(monkeypatch):
+    """These tests describe the intake with the estimator switch off, whatever
+    the default or the environment says; the cases about the switch set it."""
+    monkeypatch.setenv("UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT", "0")
+
+
 def _stated(value, at=AT):
     return classify_statement(value, value, capped=False, confidence_source=None, at=at)
 
