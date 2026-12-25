@@ -8,9 +8,18 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   is known. It decides nothing about who the caller is: the Python server
   resolves identity from the stored arguments when the item is delivered.
 
-  It is off unless `UNITARES_CHECKIN_INTAKE=1` and
-  `UNITARES_CHECKIN_INTAKE_DIR` names the journal's directory. Off means
-  no intake process runs and no file is written.
+  It is off unless `UNITARES_CHECKIN_INTAKE=1`. Off means no intake
+  process runs and no file is written. Switched on, it also needs
+  `UNITARES_CHECKIN_INTAKE_DIR`, the journal's directory; without it the
+  intake does not start and `status/0` says so.
+
+  ## Before real check-ins are sent here
+
+  The Python server must declare `receipt_only` on `process_agent_update`.
+  Without it a refusal cannot be checked against an earlier acceptance, so
+  it is retried and then parked, and later reports of that identity wait
+  meanwhile. `status/0` reports `receipt_lookup: "not_supported"` once a
+  lookup has been needed and could not be made.
 
   ## Starting and stopping
 

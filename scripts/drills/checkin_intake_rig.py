@@ -29,6 +29,7 @@ from tests.test_db_utils import TEST_DB_URL, _assert_safe_test_db_name  # noqa: 
 
 # Python pool plus lease-plane pool plus a few made outside a pool.
 DB_CONNECTIONS_PER_RIG = 12
+MIX_ENV = "dev"
 LIVE_PORTS = {5432, 6379, 8766, 8767, 8768, 8788, 8789}
 
 
@@ -129,6 +130,15 @@ class Proxy:
         self._server.close()
 
 
+def compile_lease_plane():
+    """Once, before any rig starts: Mix processes sharing a build directory
+    must not compile at the same time."""
+    subprocess.run(
+        [shutil.which("mix"), "compile"], cwd=ROOT / "elixir" / "lease_plane",
+        env=os.environ | {"MIX_ENV": MIX_ENV}, stdout=subprocess.DEVNULL, check=True,
+    )
+
+
 def fields(body) -> dict:
     """The reply as an object. A failing server may send text or nothing."""
     return body if isinstance(body, dict) else {}
@@ -217,11 +227,11 @@ class Rig:
         assert "governance_test" in url and f":{self.db.port}/" in url
         self._spawn(
             "lease",
-            [shutil.which("mix"), "run", "--no-halt"],
+            [shutil.which("mix"), "run", "--no-compile", "--no-halt"],
             ROOT / "elixir" / "lease_plane",
             {
                 "HOME": os.environ["HOME"],
-                "MIX_ENV": "dev",
+                "MIX_ENV": MIX_ENV,
                 "UNITARES_LEASE_PLANE_DATABASE_URL": url,
                 "LEASE_PLANE_DB_POOL_SIZE": "2",
                 "UNITARES_LEASE_PLANE_HTTP_PORT": str(self.lease_port),

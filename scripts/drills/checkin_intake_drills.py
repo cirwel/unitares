@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from checkin_intake_rig import DB_CONNECTIONS_PER_RIG, Rig  # noqa: E402  (also puts the repo root on sys.path)
+from checkin_intake_rig import DB_CONNECTIONS_PER_RIG, Rig, compile_lease_plane  # noqa: E402  (also puts the repo root on sys.path)
 
 import asyncpg  # noqa: E402
 
@@ -360,6 +360,7 @@ async def require_headroom(parallel: int):
 
 async def main(names: list[str], parallel: int, base: Path, direct: bool) -> bool:
     await require_headroom(parallel)
+    await asyncio.to_thread(compile_lease_plane)
     gate = asyncio.Semaphore(parallel)
     results = await asyncio.gather(*(run_drill(name, gate, base, direct) for name in names))
     return all(result["pass"] for result in results)
