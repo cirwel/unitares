@@ -540,10 +540,35 @@ async def test_stateless_onboard_without_wording_surface_is_honest_until_describ
             "sync_state", wording_variant="baseline"
         ).splitlines()[0]
         assert by_name["sync_state"] == expected_ctrl_first_line
+        assert "\n" not in by_name["sync_state"]
         assert "not a grade" not in by_name["sync_state"]
         await asyncio.sleep(0)
     finally:
         reset_session_context(ctx_ctrl)
+
+    # Treatment session calling list_tools(lite=False) gets the matching single
+    # first-line routing shape (no multi-line summary/length confound vs control).
+    ctx_treat_list = set_session_context(
+        session_key="127.0.0.1:abc123",
+        client_session_id=treat_csid,
+        agent_id=treat_agent,
+        identity_result={"agent_uuid": treat_agent},
+    )
+    try:
+        treat_list_full = json.loads(
+            (await handle_list_tools({"lite": False, "client_session_id": treat_csid}))[0].text
+        )
+        treat_by_name = {t["name"]: t["description"] for t in treat_list_full["tools"]}
+        expected_treat_first_line = ce.checkin_tool_description(
+            "sync_state", wording_variant="record_not_grade_wording"
+        ).splitlines()[0]
+        assert treat_by_name["sync_state"] == expected_treat_first_line
+        assert "\n" not in treat_by_name["sync_state"]
+        assert "not a grade" in treat_by_name["sync_state"]
+        assert "\n" not in treat_by_name["process_agent_update"]
+        await asyncio.sleep(0)
+    finally:
+        reset_session_context(ctx_treat_list)
 
     assert len(persisted) == 4
     for row in persisted:

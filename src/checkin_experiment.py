@@ -1264,10 +1264,15 @@ def checkin_tool_description(
         if fallback is not None:
             return split_description(fallback)[0] if (is_short and tool_name == "process_agent_update") else fallback
         if tool_name == "sync_state":
-            from src.mcp_handlers.tool_stability import resolve_tool_alias
+            from src.mcp_handlers.tool_stability import (
+                alias_full_description,
+                resolve_tool_alias,
+            )
 
             _, alias_info = resolve_tool_alias("sync_state")
-            return (alias_info.migration_note if alias_info else "") or ""
+            if alias_info is None:
+                return ""
+            return (alias_info.migration_note or "") if is_short else alias_full_description(alias_info)
         if tool_name == "process_agent_update":
             from src.tool_descriptions import TOOL_DESCRIPTIONS
 
@@ -1770,14 +1775,18 @@ def apply_list_tools_full_wording(
 
         served_wording = assignment.wording_variant
         if served_wording != BASELINE_WORDING_VARIANT:
+            from src.tool_schemas import first_line
+
             for item in tools_list:
                 tname = item.get("name")
                 if _is_checkin_wording_tool(tname):
-                    item["description"] = checkin_tool_description(
-                        tname,
-                        wording_variant=served_wording,
-                        verbosity="short",
-                        fallback=item.get("description"),
+                    item["description"] = first_line(
+                        checkin_tool_description(
+                            tname,
+                            wording_variant=served_wording,
+                            verbosity="short",
+                            fallback=item.get("description"),
+                        )
                     )
 
         event = prepare_exposure_event(

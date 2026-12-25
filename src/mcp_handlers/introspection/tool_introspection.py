@@ -1217,7 +1217,7 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
 
             definition = get_tool_definition(tool_name)
             if definition is not None:
-                description = definition.description or TOOL_DESCRIPTIONS.get(tool_name) or f"Tool: {tool_name}"
+                description = TOOL_DESCRIPTIONS.get(tool_name) or definition.description or f"Tool: {tool_name}"
                 tool_schema = {
                     "type": "object",
                     "properties": {},

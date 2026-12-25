@@ -133,3 +133,73 @@ def test_session_start_orientation_map_matches_live_progressive_surface(
     assert PRIVATE_VOCAB_RE.search(text) is None
     assert "council" not in text.lower()
     assert "sees only" not in text.lower()
+
+
+def test_full_verbosity_includes_alias_detail_and_deprecated_plugin_preserves_prefix(
+    first_party_tool_surface, monkeypatch
+):
+    """UNITARES_TOOL_SCHEMA_VERBOSITY=full returns alias detail; deprecated plugins keep prefix."""
+    import asyncio
+    import json
+
+    from mcp.types import TextContent
+
+    from src.interface_contract import build_alias_tool_definition
+    from src.mcp_handlers.decorators import _TOOL_DEFINITIONS, mcp_tool
+    from src.mcp_handlers.introspection.tool_introspection import handle_describe_tool
+    from src.mcp_handlers.tool_stability import alias_full_description, resolve_tool_alias
+    from src.tool_descriptions import (
+        TOOL_DESCRIPTIONS,
+        TOOL_DETAILS,
+        TOOL_SUMMARIES,
+        register_extra_descriptions,
+    )
+    from src.tool_schemas import get_tool_definitions
+
+    # 1. Alias full verbosity returns summary + detail (matching treatment arm)
+    _, alias_info = resolve_tool_alias("sync_state")
+    assert alias_info is not None and alias_info.detail
+    monkeypatch.setenv("UNITARES_TOOL_SCHEMA_VERBOSITY", "full")
+    full_alias_tool = build_alias_tool_definition("sync_state")
+    assert full_alias_tool.description == alias_full_description(alias_info)
+    assert alias_info.detail in full_alias_tool.description
+
+    monkeypatch.delenv("UNITARES_TOOL_SCHEMA_VERBOSITY", raising=False)
+    short_alias_tool = build_alias_tool_definition("sync_state")
+    assert short_alias_tool.description == alias_info.migration_note
+
+    # 2. Deprecated plugin tool registered with {summary, detail} keeps [DEPRECATED] on wire
+    #    and serves full detail via describe_tool(lite=False).
+    probe_name = "deprecated_plugin_summary_probe"
+    try:
+        @mcp_tool(
+            probe_name,
+            requires_identity="pre_onboard",
+            deprecated=True,
+            superseded_by="health_check",
+            description="Decorator fallback text.",
+        )
+        async def _probe_handler(arguments):
+            return [TextContent(type="text", text="{}")]
+
+        register_extra_descriptions(
+            {
+                probe_name: {
+                    "summary": "Check legacy plugin status.",
+                    "detail": "Extended plugin migration detail.",
+                }
+            }
+        )
+        short_defs = {t.name: t for t in get_tool_definitions(verbosity="short")}
+        assert short_defs[probe_name].description == (
+            "[DEPRECATED - use health_check] Check legacy plugin status."
+        )
+        described = json.loads(
+            asyncio.run(handle_describe_tool({"tool_name": probe_name, "lite": False}))[0].text
+        )
+        assert "Extended plugin migration detail." in described["tool"]["description"]
+    finally:
+        _TOOL_DEFINITIONS.pop(probe_name, None)
+        TOOL_DESCRIPTIONS.pop(probe_name, None)
+        TOOL_SUMMARIES.pop(probe_name, None)
+        TOOL_DETAILS.pop(probe_name, None)
