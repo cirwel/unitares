@@ -374,9 +374,11 @@ def _worker(out_path: str, seeds: int, names: list[str]) -> None:
 
     from config.governance_config import behavioral_sensor_repair_v1_enabled
 
-    results: dict = {
-        "_behavioral_sensor_repair_v1": bool(behavioral_sensor_repair_v1_enabled()),
-    }
+    results: dict = (
+        {"_behavioral_sensor_repair_v1": True}
+        if behavioral_sensor_repair_v1_enabled()
+        else {}
+    )
     with d.injected_environment():
         for name in names:
             results[name] = [run_stream(name, s) for s in range(seeds)]

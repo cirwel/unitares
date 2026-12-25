@@ -508,3 +508,12 @@ def test_offline_replay_and_freshness_readers_preserve_repair_v1_scoring(
     stream = data["a_control"][0]
     # After SENSOR_MIN_HISTORY (5 steps), authored check-ins populate deferred _behavioral_reading.
     assert any(step["read"] is not None and step["read"]["E"] is True for step in stream[5:15])
+
+    # With repair-v1 unset/off, raw streams omit _behavioral_sensor_repair_v1 so
+    # published default-off stream checksums stay bit-for-bit reproducible.
+    monkeypatch.delenv("UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1", raising=False)
+    out_off_json = tmp_path / "chart_streams_off.json"
+    chart._worker(str(out_off_json), 1, ["a_control"])
+    data_off = json.loads(out_off_json.read_text(encoding="utf-8"))
+    assert "_behavioral_sensor_repair_v1" not in data_off
+    assert chart.summarize(data_off)["behavioral_sensor_repair_v1"] is False
