@@ -2137,6 +2137,7 @@ def _checkin(
         "Smoke test failed on run 1; all tests pass now.",
         "No regressions, all tests pass.",
         "No regressions and all tests pass.",
+        "505/505 tests passed.",
     ],
 )
 def test_is_success_claim_matches_positive_agent_claims(excerpt):
@@ -2156,6 +2157,14 @@ def test_is_success_claim_matches_positive_agent_claims(excerpt):
         "Added a script for clean builds.",
         "Added badge rendering for green checks.",
         "The parser now raises no errors on empty input.",
+        "Tests cannot pass on this branch.",
+        "None of the tests passed.",
+        "Only 480 of 505 tests passed.",
+        "480/505 tests passed.",
+        "Tests will pass after the next push.",
+        "CI might pass now.",
+        "All tests green; tests/test_x.py fails",
+        "All tests passed on Python 3.14 except test_foo",
         "504 tests passed, 1 failed",
         "504 tests passed, 1 failed, fixing now",
         "Unit tests pass, lint failed, fixing now",
@@ -4739,3 +4748,222 @@ def test_round9_ancestor_superseded_by_discarded_head_and_prescan_pr_error(pr_op
         if json.loads(line)["type"] == "github.claim_checked"
     ]
     assert [c["checkin_state_id"] for c in claims2] == [997]
+
+
+def test_round10_cannot_none_ratios_dots_closed_unmerged_gc_shas_and_stage1_isolation(
+    tmp_path, pr_open
+):
+    discarded_h2 = "262a42ab60980bbfcb40f6edc2d84bc3fa8662d4"
+
+    # 1. P1 & P2: cannot, none, partial N of M ratios, and dotted filenames work as corrections!
+    for corr in (
+        "Tests cannot pass on this branch.",
+        "None of the tests passed.",
+        "Only 480 of 505 tests passed.",
+        "480/505 tests passed.",
+        "pytest tests/test_foo.py failed",
+        "All tests green; tests/test_x.py fails",
+    ):
+        assert ev.is_success_claim(corr) is False
+        assert ev.is_claim_correction(corr) is True
+
+    # 2. P3: Closed, unmerged PR ignores unqualified check-ins made after closed_at!
+    closed_unmerged_pr = dict(
+        pr_open,
+        state="closed",
+        merged_at=None,
+        closed_at="2026-11-14T00:50:00Z",
+    )
+
+    class ClosedUnmergedReader(FakeReader):
+        def __init__(self):
+            super().__init__(pulls=[closed_unmerged_pr])
+
+        def workflow_runs(self, repo, branch):
+            return [
+                r
+                for r in super().workflow_runs(repo, branch)
+                if r["head_sha"] == discarded_h2 and r["name"] == "Tests"
+            ]
+
+        def check_runs(self, repo, sha):
+            return []
+
+    out_closed = io.StringIO()
+    obs.run_cycle(
+        ClosedUnmergedReader(),
+        [REPO],
+        obs.DryRunWriter(out_closed),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {
+                AGENT: [
+                    _checkin(1001, "2026-11-14T00:30:00Z", "All tests pass."),
+                    # Post-close unqualified check-in on other work -> must NOT close #3259!
+                    _checkin(1002, "2026-11-14T01:10:00Z", "CI failed on smoke job."),
+                ]
+            }
+        ),
+    )
+    closed_pr_claims = [
+        json.loads(line)
+        for line in out_closed.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["checkin_state_id"], c["status"]) for c in closed_pr_claims] == [(1001, "open")]
+
+    # 3. P3: GC'd discarded commit returning 422 on check_runs does NOT block claims or
+    # increment claim_reads_failed; and prior-head check runs fetched for Stage 2 do NOT
+    # alter Stage 1 github.ci_result output!
+    class GcdDiscardedAndPriorCheckReader(FakeReader):
+        def __init__(self, gcd_422: bool):
+            super().__init__(pulls=[pr_open])
+            self._gcd_422 = gcd_422
+
+        def commit_shas(self, repo, number):
+            return [HEAD]  # discarded_h2 was force-pushed away
+
+        def workflow_runs(self, repo, branch):
+            return [
+                r
+                for r in super().workflow_runs(repo, branch)
+                if r["head_sha"] == discarded_h2 and r["name"] == "Tests"
+            ]
+
+        def check_runs(self, repo, sha):
+            if sha == discarded_h2:
+                if self._gcd_422:
+                    raise obs.GitHubError("GitHub returned HTTP 422 for a read")
+                return [
+                    {
+                        "id": 888999,
+                        "name": "CodeQL",
+                        "head_sha": discarded_h2,
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "completed_at": "2026-11-14T00:36:00Z",
+                        "app": {"slug": "github-code-scanning"},
+                    }
+                ]
+            return super().check_runs(repo, sha)
+
+    out_gcd = io.StringIO()
+    counts_gcd = obs.run_cycle(
+        GcdDiscardedAndPriorCheckReader(gcd_422=True),
+        [REPO],
+        obs.DryRunWriter(out_gcd),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {AGENT: [_checkin(1005, "2026-11-14T00:30:00Z", "All tests pass.")]}
+        ),
+    )
+    assert counts_gcd["claim_reads_failed"] == 0
+    gcd_claims = [
+        json.loads(line)
+        for line in out_gcd.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["checkin_state_id"], c["status"]) for c in gcd_claims] == [(1005, "open")]
+
+    # Stage 1 ci_result isolation: check_run 888999 on prior head discarded_h2 is used by
+    # Stage 2 only and NOT emitted as a Stage 1 github.ci_result!
+    out_iso = io.StringIO()
+    obs.run_cycle(
+        GcdDiscardedAndPriorCheckReader(gcd_422=False),
+        [REPO],
+        obs.DryRunWriter(out_iso),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {AGENT: [_checkin(1006, "2026-11-14T00:30:00Z", "All tests pass.")]}
+        ),
+    )
+    iso_events = [json.loads(line) for line in out_iso.getvalue().splitlines()]
+    assert not [
+        e for e in iso_events if e["type"] == "github.ci_result" and e.get("check_run_id") == 888999
+    ]
+
+    # And an uncorrected prior_claims record on an already-merged PR finalizes cleanly so
+    # subsequent polls make zero auxiliary check_runs calls!
+    merged_pr = dict(pr_open, state="closed", merged_at="2026-11-14T00:50:00Z")
+    store_m = FingerprintStore(tmp_path / "merged_finalize.sqlite3")
+    store_m.put_open_claim(
+        f"{RID}#3259:claim:1007",
+        RID,
+        3259,
+        1007,
+        {
+            "agent_uuid": AGENT,
+            "repo": REPO,
+            "repo_id": RID,
+            "pr": 3259,
+            "checkin_state_id": 1007,
+            "checkin_ts": "2026-11-14T00:30:00Z",
+            "open_ci_ts": "2026-11-14T00:42:18Z",
+            "head_sha": discarded_h2,
+            "excerpt": "All tests pass.",
+            "ci_conclusion": "failure",
+            "source": "actions",
+            "workflow": "Tests",
+            "run_id": 43534989292,
+            "attempt": 1,
+            "ci_event": "pull_request",
+            "body_hash": "init",
+            "body_had_claim": False,
+            "body_line_hashes": [],
+        },
+    )
+    store_m.add(f"{RID}#3259:claim:1007:open", "github.claim_checked")
+
+    class MergedNoPassReader(FakeReader):
+        def __init__(self):
+            super().__init__(pulls=[merged_pr])
+            self.check_calls: list[str] = []
+
+        def workflow_runs(self, repo, branch):
+            return [
+                r
+                for r in super().workflow_runs(repo, branch)
+                if r["head_sha"] == discarded_h2 and r["name"] == "Tests"
+            ]
+
+        def check_runs(self, repo, sha):
+            self.check_calls.append(sha)
+            return []
+
+    obs.run_cycle(
+        MergedNoPassReader(),
+        [REPO],
+        type("W", (), {"write": lambda self, e: "written"})(),
+        seen=store_m.has,
+        mark=store_m.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader({AGENT: []}),
+        claim_store=store_m,
+    )
+    assert store_m.open_claims_for_pr(RID, 3259) == {}
+    assert store_m.has_settled_claim(f"{RID}#3259:claim:1007")
+
+    r_after = MergedNoPassReader()
+    obs.run_cycle(
+        r_after,
+        [REPO],
+        type("W", (), {"write": lambda self, e: "written"})(),
+        seen=store_m.has,
+        mark=store_m.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader({AGENT: []}),
+        claim_store=store_m,
+    )
+    store_m.close()
+    assert r_after.check_calls == [HEAD]

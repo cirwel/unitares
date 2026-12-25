@@ -467,13 +467,30 @@ def collect_pr_events(
     number = int(pr["number"])
     head = pr.get("head") or {}
     ordered_commits = list(reader.commit_shas(repo, number))
-    shas = {*ordered_commits, *filter(None, [head.get("sha")])}
+    ordered_commit_set = set(ordered_commits)
+    shas = {*ordered_commit_set, *filter(None, [head.get("sha")])}
     listed = reader.workflow_runs(repo, str(head.get("ref") or "")) if head.get("ref") else []
+    pr_timeline = reader.timeline(repo, number)
+    state_ev = pr_state_events(repo, pr, pr_timeline, agent_uuid)
+    merged_ts = pr.get("merged_at") or next(
+        (e.get("observed_at") for e in state_ev if e.get("type") == "github.pr_merged"),
+        None,
+    )
+    closed_state_events = [
+        e.get("observed_at")
+        for e in state_ev
+        if e.get("type") == "github.pr_closed" and isinstance(e.get("observed_at"), str)
+    ]
+    closed_ts = (
+        (pr.get("closed_at") or (closed_state_events[-1] if closed_state_events else None))
+        if pr.get("state") == "closed" and merged_ts is None
+        else None
+    )
 
     checkin_list = list(checkins) if checkins is not None else None
-    current_pr_summary = pr_summary_for_scoping(repo, pr, closed_at=pr.get("merged_at"))
+    current_pr_summary = pr_summary_for_scoping(repo, pr, closed_at=merged_ts or closed_ts)
     current_head_ref = head.get("ref") if isinstance(head.get("ref"), str) else None
-    merged_hint_dt = parse_iso_utc(pr.get("merged_at"))
+    merged_hint_dt = parse_iso_utc(merged_ts)
     scoped_checkins: list[tuple[int, datetime, str]] = []
     if checkin_list:
         for item in checkin_list:
@@ -564,16 +581,28 @@ def collect_pr_events(
         if not seen(ci_fingerprint(pr, *key)):
             failed[key] = reader.failed_jobs(repo, *key)
     checked_head_shas: set[str] = set()
-    checks: list[Mapping[str, Any]] = []
+    current_checks: list[Mapping[str, Any]] = []
+    all_checks: list[Mapping[str, Any]] = []
     seen_check_keys: set[tuple[Any, Any, Any]] = set()
+    current_head_str = str(head["sha"]) if head.get("sha") else ""
 
     def _load_checks_for_sha(sha: str, *, filter_to_sha: bool, optional: bool) -> None:
         if not sha or sha in checked_head_shas:
             return
         try:
             fetched = reader.check_runs(repo, sha)
-        except GitHubError:
+        except GitHubError as exc:
             if optional:
+                msg = str(exc)
+                if (
+                    sha != current_head_str
+                    and sha not in ordered_commit_set
+                    and ("404" in msg or "422" in msg)
+                ):
+                    # GitHub garbage-collected a discarded force-pushed commit
+                    # object: leave ``sha`` out of ``checked_head_shas`` so it
+                    # cannot close claims, without failing every poll forever.
+                    return
                 # Keep Stage 1 events intact, count the incomplete claim read,
                 # record ``sha`` as unreadable so dependent claims defer opening,
                 # and leave ``sha`` out of ``checked_head_shas``.
@@ -585,13 +614,15 @@ def collect_pr_events(
         for chk in fetched:
             if filter_to_sha and chk.get("head_sha") != sha:
                 continue
+            if not optional:
+                current_checks.append(chk)
             dedup = (chk.get("id"), chk.get("status"), chk.get("conclusion"))
             if dedup not in seen_check_keys:
                 seen_check_keys.add(dedup)
-                checks.append(chk)
+                all_checks.append(chk)
 
-    if head.get("sha"):
-        _load_checks_for_sha(str(head["sha"]), filter_to_sha=False, optional=False)
+    if current_head_str:
+        _load_checks_for_sha(current_head_str, filter_to_sha=False, optional=False)
     if prior_claims or unopened_windows:
         extra_shas: list[str] = []
         prelim_starts = head_start_times(pr, runs, (), pr_commit_shas=shas)
@@ -671,13 +702,13 @@ def collect_pr_events(
     reviews, untrusted = review_events(
         repo, pr, reader.comments(repo, number), agent_uuid, trusted_apps=trusted_apps
     )
-    pr_timeline = reader.timeline(repo, number)
-    state_ev = pr_state_events(repo, pr, pr_timeline, agent_uuid)
+    # Stage 1 ``ci_result`` events depend strictly on ``current_checks`` (the
+    # current head's check runs, §6a), never on whether check-ins exist.
     ci_ev = ci_events(
         repo,
         pr,
         runs,
-        checks,
+        current_checks,
         agent_uuid,
         pr_commit_shas=shas,
         failed_jobs=failed,
@@ -686,18 +717,28 @@ def collect_pr_events(
     claim_ev: list[dict] = []
     claim_records: dict[str, dict[str, Any]] = {}
     if checkin_list is not None or prior_claims:
-        merged_ts = pr.get("merged_at") or next(
-            (e.get("observed_at") for e in state_ev if e.get("type") == "github.pr_merged"),
-            None,
+        claim_ci_ev = (
+            ci_ev
+            if len(all_checks) == len(current_checks)
+            else ci_events(
+                repo,
+                pr,
+                runs,
+                all_checks,
+                agent_uuid,
+                pr_commit_shas=shas,
+                failed_jobs=failed,
+                skipped_checks=skipped_checks,
+            )
         )
         pending_shas = pending_ci_head_shas(
-            pr, runs, checks, pr_commit_shas=shas, skipped_checks=skipped_checks
+            pr, runs, all_checks, pr_commit_shas=shas, skipped_checks=skipped_checks
         )
-        starts = head_start_times(pr, runs, checks, pr_commit_shas=shas)
+        starts = head_start_times(pr, runs, all_checks, pr_commit_shas=shas)
         claim_ev, claim_records = claim_checked_events(
             repo,
             pr,
-            ci_ev,
+            claim_ci_ev,
             checkin_list or (),
             agent_uuid,
             prior_claims=prior_claims,
@@ -711,6 +752,7 @@ def collect_pr_events(
             settled_claim_keys=settled_out,
             now=now,
             merged_at=merged_ts,
+            closed_at=closed_ts,
             other_agent_prs=other_agent_prs,
             agent_prs=agent_prs,
             extra_checkins_by_agent=extra_checkins_by_agent,
@@ -721,6 +763,18 @@ def collect_pr_events(
             claim_pattern=claim_pattern,
             correction_pattern=correction_pattern,
         )
+        if merged_ts is not None and not unreadable_shas and prior_claims and settled_out is not None:
+            closed_fps = {
+                e["fingerprint"]
+                for e in claim_ev
+                if e.get("type") == "github.claim_checked" and e.get("status") == "closed"
+            }
+            for prior_sid in prior_claims:
+                p_ckey = claim_key(pr, int(prior_sid))
+                if f"{p_ckey}:closed" not in closed_fps:
+                    # A merged PR cannot be reopened and post-merge activity
+                    # cannot close an uncorrected claim (§2, §4); finalize it.
+                    settled_out.add(p_ckey)
     events = [*state_ev, *ci_ev, *reviews, *claim_ev]
     events.sort(key=_event_sort_key)
     return events, untrusted, claim_records
@@ -1045,6 +1099,7 @@ def run_cycle(
                 counts["markers_untrusted"] += untrusted
                 for settled_key in sorted(settled_this_pr):
                     claims_state.put_settled_claim(settled_key)
+                    claims_state.drop_open_claim(settled_key)
                 for event in events:
                     if event["type"] not in EVENT_TYPES:
                         raise AssertionError(f"unexpected event type {event['type']!r}")

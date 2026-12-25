@@ -468,7 +468,8 @@ DEFAULT_CLAIM_PATTERN = re.compile(
 )
 
 _CORRECTION_SUBJECT_WORDS = (
-    r"(?:tests?|test\s+suites?|suites?|pytest|vitest|mix\s+test|ci|checks?|builds?|"
+    r"(?:[\w./-]*test[\w./-]*\.(?:py|exs?|js|ts)|"
+    r"tests?|test\s+suites?|suites?|pytest|vitest|mix\s+test|ci|checks?|builds?|"
     r"pipelines?|jobs?|smoke|lint|shard\s*\d*)"
 )
 _FINITE_FAILURE_VERBS = (
@@ -488,11 +489,13 @@ _CORRECTION_TRIAGE_VERBS = (
 )
 _TRIAGE_START_RE = re.compile(rf"^{_CORRECTION_TRIAGE_VERBS}\b", re.IGNORECASE)
 _NEGATED_PASS_RETRACTION = (
-    rf"\b{_CORRECTION_SUBJECT_WORDS}\b[^,;!\n.]{{0,25}}?"
-    r"(?:\b(?:did|do|does|has|have|had|could|would|will|can)\s+not"
+    rf"(?:\b{_CORRECTION_SUBJECT_WORDS}\b[^,;!\n.]{{0,25}}?"
+    r"(?:\b(?:did|do|does|has|have|had|could|would|will|can)\s+not|\bcannot"
     r"|(?:\bdid|\bdo|\bdoes|\bhas|\bhave|\bhad|\bcould|\bwould|\bwo|\bca)n['\u2019]t"
     r"|\bnever)\s+(?:yet\s+)?(?:pass(?:ed)?|succeed(?:ed)?|turn(?:ed)?\s+green)"
     rf"{_INTRANSITIVE_FAILURE_TAIL}"
+    rf"|\bnone\s+of\s+(?:the\s+)?{_CORRECTION_SUBJECT_WORDS}\s+(?:pass(?:ed)?|succeed(?:ed)?)"
+    rf"{_INTRANSITIVE_FAILURE_TAIL})"
 )
 _EXPLICIT_RETRACTION_PATTERN = re.compile(
     r"(?:\b(?:retract(?:ed|ing|ion)?|misreport(?:ed|ing)?)\b"
@@ -527,7 +530,7 @@ DEFAULT_CORRECTION_PATTERN = re.compile(
 )
 
 _CLAUSE_SPLIT_RE = re.compile(
-    r"([.;!\n]+|\s+[—–-]\s+|\b(?:but|however|although|though|whereas)\b)",
+    r"((?:\.(?=\s|$))+|[;!\n]+|\s+[—–-]\s+|\b(?:but|however|although|though|whereas)\b)",
     re.IGNORECASE,
 )
 _CONTRASTIVE_SEP_RE = re.compile(r"\b(?:but|however|although|though|whereas)\b", re.IGNORECASE)
@@ -570,7 +573,19 @@ _ACTIVE_FAILURE_RE = re.compile(
     re.IGNORECASE,
 )
 _NEGATION_RE = re.compile(
-    r"(?:\b(?:not|never|no|zero|0|neither|nor|without|hardly|barely)\b|n['\u2019]t\b)",
+    r"(?:\b(?:not|cannot|never|no|none|zero|0|neither|nor|without|hardly|barely)\b|n['\u2019]t\b)",
+    re.IGNORECASE,
+)
+_ONLY_PASS_RE = re.compile(
+    rf"\bonly\s+\d+(?:\s*(?:/|\bof\b|\bout\s+of\b)\s*\d+)?\s+"
+    rf"(?:(?:unit|integration|smoke|ci|e2e)\s+)?(?:{_CORRECTION_SUBJECT_WORDS}\s+)?"
+    r"(?:pass(?:ed|es|ing)?|green|succeed(?:ed|s)?)\b",
+    re.IGNORECASE,
+)
+_RATIO_PASS_RE = re.compile(
+    rf"\b(\d+)\s*(?:/|\bof\b|\bout\s+of\b)\s*(\d+)\s+"
+    rf"(?:(?:unit|integration|smoke|ci|e2e)\s+)?(?:{_CORRECTION_SUBJECT_WORDS}\s+)?"
+    r"(?:pass(?:ed|es|ing)?|green|succeed(?:ed|s)?)\b",
     re.IGNORECASE,
 )
 _CONDITIONAL_CLAUSE_RE = re.compile(
@@ -578,9 +593,9 @@ _CONDITIONAL_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 _FUTURE_INTENT_PREFIX_RE = re.compile(
-    r"\b(?:wait(?:ing)?\s+(?:for|on)|hop(?:e|ing)|mak(?:e|ing)|get(?:ting)?|"
+    r"(?:\b(?:wait(?:ing)?\s+(?:for|on)|hop(?:e|ing)|mak(?:e|ing)|get(?:ting)?|"
     r"try(?:ing)?|need(?:s|ing)?|want(?:s|ing)?|expect(?:s|ing)?|should|must|"
-    r"will\s+(?:mark|be)|would\s+(?:mark|be))\b",
+    r"will|would|might|may|could|shall|going\s+to|about\s+to|likely\s+to)\b(?!n['\u2019]t))",
     re.IGNORECASE,
 )
 _TO_PASS_RE = re.compile(r"\bto\s+(?:pass|succeed|be\s+green)\b", re.IGNORECASE)
@@ -708,8 +723,25 @@ def _local_comma_span(text: str, start: int, end: int) -> str:
     return text[0 if left < 0 else left + 1 : len(text) if right < 0 else right]
 
 
+def _find_partial_pass_ratios(cleaned: str) -> list[re.Match[str]]:
+    hits: list[re.Match[str]] = list(_ONLY_PASS_RE.finditer(cleaned))
+    for m in _RATIO_PASS_RE.finditer(cleaned):
+        if int(m.group(1)) < int(m.group(2)):
+            hits.append(m)
+    return hits
+
+
 def _clause_has_active_failure(clause: str) -> bool:
     cleaned = _BENIGN_ZERO_RE.sub(" ", clause)
+    for p_match in _find_partial_pass_ratios(cleaned):
+        p_prefix = cleaned[: p_match.start()]
+        if _CORRECTION_CONDITIONAL_PREFIX_RE.search(p_prefix):
+            continue
+        if _NEGATION_RE.search(_negation_tail_prefix(p_prefix)):
+            continue
+        if _FIXED_FAILURE_RE.search(_local_comma_span(cleaned, p_match.start(), p_match.end())):
+            continue
+        return True
     for match in _ACTIVE_FAILURE_RE.finditer(cleaned):
         prefix = cleaned[: match.start()]
         matched = match.group(0)
@@ -804,6 +836,14 @@ def is_success_claim(
 
 def _clause_has_valid_correction(clause: str, correction_pattern: re.Pattern[str]) -> bool:
     cleaned = _BENIGN_ZERO_RE.sub(" ", clause)
+    for p_match in _find_partial_pass_ratios(cleaned):
+        p_prefix = cleaned[: p_match.start()]
+        if _CORRECTION_CONDITIONAL_PREFIX_RE.search(p_prefix):
+            continue
+        p_tail = _negation_tail_prefix(p_prefix)
+        if _NEGATION_RE.search(p_tail) or _CORRECTION_HYPOTHETICAL_RE.search(p_tail):
+            continue
+        return True
     for match in correction_pattern.finditer(cleaned):
         prefix = cleaned[: match.start()]
         matched = match.group(0)
@@ -909,7 +949,7 @@ def checkin_applies_to_pr(
 ) -> bool:
     """Whether ``excerpt`` at ``checkin_ts`` unambiguously applies to ``(repo, pr_number)``."""
     repo_lower = repo.lower()
-    peers: list[Mapping[str, Any]] = list(agent_prs)
+    peers: list[dict[str, Any]] = [dict(p) for p in agent_prs]
     current_peer = {
         "repo": repo,
         "pr": pr_number,
@@ -922,11 +962,15 @@ def checkin_applies_to_pr(
         for num in other_agent_prs:
             if int(num) != pr_number:
                 peers.append({"repo": repo, "pr": int(num), "head_ref": None})
-    elif not any(
-        str(p.get("repo") or "").lower() == repo_lower and int(p["pr"]) == pr_number
-        for p in peers
-    ):
-        peers.append(current_peer)
+    else:
+        found_current = False
+        for peer in peers:
+            if str(peer.get("repo") or "").lower() == repo_lower and int(peer["pr"]) == pr_number:
+                found_current = True
+                if pr_end_at is not None and peer.get("end_at") is None:
+                    peer["end_at"] = pr_end_at
+        if not found_current:
+            peers.append(current_peer)
 
     # 1. Explicit owner/repo#N qualification.
     repo_pr_refs = {(r.lower(), int(n)) for r, n in _REPO_PR_RE.findall(excerpt)}
@@ -993,7 +1037,10 @@ def checkin_applies_to_pr(
         return False
     if len(peers) == 1:
         only = peers[0]
-        return str(only.get("repo") or "").lower() == repo_lower and int(only["pr"]) == pr_number
+        if str(only.get("repo") or "").lower() != repo_lower or int(only["pr"]) != pr_number:
+            return False
+        end_dt = parse_iso_utc(only.get("end_at"))
+        return end_dt is None or checkin_ts <= end_dt
     active = [
         (str(p.get("repo") or "").lower(), int(p["pr"]))
         for p in peers
@@ -1133,6 +1180,7 @@ def claim_checked_events(
     defer_new_claims: bool = False,
     now: datetime | None = None,
     merged_at: str | None = None,
+    closed_at: str | None = None,
     other_agent_prs: Collection[int] = (),
     agent_prs: Collection[Mapping[str, Any]] = (),
     extra_checkins_by_agent: Mapping[str, Iterable[Mapping[str, Any]]] | None = None,
@@ -1211,7 +1259,7 @@ def claim_checked_events(
         if any(r.get("conclusion") == "cancelled" for r in per_slot.values())
     }
 
-    current_pr_summary = pr_summary_for_scoping(repo, pr, closed_at=merged_at)
+    current_pr_summary = pr_summary_for_scoping(repo, pr, closed_at=merged_at or closed_at)
 
     def _filter_checkins(
         raw_items: Iterable[Mapping[str, Any]],
