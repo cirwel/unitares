@@ -1,0 +1,1 @@
+- Interface contract 3.6.0: consult's text calls the hosts it asks models, not council members; wire names are unchanged

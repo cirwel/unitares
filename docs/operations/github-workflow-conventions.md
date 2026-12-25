@@ -410,12 +410,30 @@ sequence of model invocations. Choose the review that helps the change:
 
 | Work | Appropriate scrutiny |
 |---|---|
-| Substantive implementation | One completed independent review when available: human, fresh-context model, or a panel of independent reviewers ("council") |
+| Substantive implementation | One completed independent review when available: human, fresh-context model, or a [council](#review-words) |
 | Bounded corrections after review | Independent review of the cumulative delta and interactions; retain prior full coverage |
 | Material scope or security-assumption change | Full review of the changed work |
 | Sensitive paths | Coverage from two actual model families, under the existing rules |
 
-Council can be the review. Give independent participants the actual diff and
+<a id="review-words"></a>**Words.** Each names what the reviewer is given:
+
+- **consult:** one or more other models judge pasted text and see nothing
+  else. Asking several is still a consult.
+- **council:** several fresh reviewers examine the work itself, usually with
+  different questions (code, frame, live system).
+- **fact check:** a fresh agent re-derives the claims a plan rests on from
+  primary sources, before the work is built.
+- **diff review:** a review of the PR's actual diff, recorded on the PR. Of
+  these, only this counts as review coverage.
+- **governed review:** `request_review`, an on-record dialectic session. It
+  is not PR review coverage.
+
+A report that a council or fact check ran names the reviewers and what each
+opened.
+
+A council can be the diff review when it examined the actual diff and is
+recorded; it then counts only for the model families of its reviewers, so record each
+family's review under a name that carries the family. Give independent participants the actual diff and
 relevant surrounding code, preserve their findings and reasoning, and record
 the completed review with `record --independent`. Once that review covers the
 work, do not launch the CLI reviewer merely to repeat it. A design council
@@ -452,8 +470,8 @@ starting an automatic model review before its evidence has been recorded.
   where the file ends with `VERDICT: CLEAN` or `VERDICT: FINDINGS(n)`. The flag
   attests a separate reviewer examined this diff; it is not authentication.
   Advisory consult output does not become a review by adding a verdict.
-  Council that independently reviewed the actual change counts directly;
-  council for design advice or disagreement remains optional. Substantive
+  A council that independently reviewed the actual change counts directly;
+  a design council does not count as that review. Substantive
   routine work seeks one completed review, subject to the availability policy
   above. The gate needs no model and no paid key; CI only reads evidence.
 - The record is keyed on the diff (path + blob of every changed file against
@@ -661,7 +679,7 @@ is ignored.
 
 `--fresh` asks for a full pass instead of a targeted follow-up, and
 `--reviewer` picks the provider; neither bypasses coverage or open findings.
-Council/dialectic remains optional escalation. Deterministic tests, lint and CI remain required.
+A governed review remains optional escalation. Deterministic tests, lint and CI remain required.
 
 Markdown-only changes under `docs/proposals/**` receive advisory review when
 the **trusted base** policy enables it. Runtime, policy and auth changes cannot
@@ -963,7 +981,7 @@ even when it has `gh`.
 
    ```bash
    ./scripts/dev/review.sh record review.txt --independent --emit \
-       --reviewer-name subagent:<model>-fresh-context   # or council:<who>
+       --reviewer-name subagent:<model>-fresh-context   # or <family>-council
    ```
 
    `--emit` needs no `gh`: it computes the diff key locally, refuses a HEAD
