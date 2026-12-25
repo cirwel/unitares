@@ -47,6 +47,22 @@ _RENDERED = {
     for case in json.loads((FIXTURES / "rendered_bodies.json").read_text())["cases"]
 }
 
+_REAL_TIMELINE_READER = obs.UnitaresTimelineReader
+
+
+class _EmptyTimelineReader:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def checkins(self, agent_uuid: str, *, hours: int = 168) -> list[dict]:
+        return []
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_timeline_default(monkeypatch):
+    """Keep Stage 1 CLI tests hermetic from any live server on 127.0.0.1:8767."""
+    monkeypatch.setattr(obs, "UnitaresTimelineReader", _EmptyTimelineReader)
+
 
 def footer_of(body: str | None) -> str | None:
     """The footer GitHub's rendering of a Markdown body names.
@@ -1660,8 +1676,10 @@ def test_only_a_merge_grades_as_an_outcome():
         ("github.pr_opened", None),
         ("github.pr_reopened", None),
         ("github.review_record", None),
+        ("github.claim_checked", "open"),
+        ("github.claim_checked", "closed"),
     ):
-        event = {**base, "type": kind, "conclusion": conclusion}
+        event = {**base, "type": kind, "conclusion": conclusion, "status": conclusion}
         assert oc.outcome_type_for(event) is None and oc.outcome_payload(event) is None
 
 
@@ -2059,3 +2077,727 @@ def test_a_poll_whose_outcome_failed_or_was_refused_exits_nonzero(tmp_path, monk
     args = ["--repo", REPO, "--state-path", str(tmp_path / "s.sqlite3"), "--trusted-app", f"{APP_ID}:{APP_ACTOR_ID}"]
     assert obs.main([*args, "--record-outcomes"]) == 1
     assert json.loads(capsys.readouterr().err)[count] == 1
+
+
+# --- Stage 2: github.claim_checked -----------------------------------------
+
+
+class _StaticTimelineReader:
+    def __init__(self, by_agent: dict[str, list[dict]]):
+        self._by_agent = by_agent
+        self.calls: list[tuple[str, int]] = []
+
+    def checkins(self, agent_uuid: str, *, hours: int = 168) -> list[dict]:
+        self.calls.append((agent_uuid, hours))
+        return copy.deepcopy(self._by_agent.get(agent_uuid, []))
+
+
+def _checkin(
+    state_id: int,
+    ts: str,
+    excerpt: str | None,
+    *,
+    agent_id: str = AGENT,
+    authored_by: str = "agent",
+    epistemic_class: str = "agent_report",
+) -> dict:
+    return {
+        "kind": "checkin",
+        "state_id": state_id,
+        "ts": ts,
+        "agent_id": agent_id,
+        "authored_by": authored_by,
+        "epistemic_class": epistemic_class,
+        "action": "proceed",
+        "verdict": "safe",
+        "risk_score": 0.12,
+        "report_excerpt": excerpt,
+    }
+
+
+@pytest.mark.parametrize(
+    "excerpt",
+    [
+        "Ready to merge; tests green.",
+        "All 505 tests passed.",
+        "pytest and mix test are green; opening PR",
+        "0 failing tests; ready for review.",
+        "No test failures on branch.",
+        "CI checks passing, ready to ship",
+        "Fixed the failing smoke test; all tests pass now.",
+        "Build succeeded and suite clean",
+    ],
+)
+def test_is_success_claim_matches_positive_agent_claims(excerpt):
+    assert ev.is_success_claim(excerpt) is True
+
+
+@pytest.mark.parametrize(
+    "excerpt",
+    [
+        None,
+        "",
+        "Opened PR #3259.",
+        "Added 12 unit tests for the observer.",
+        "Tests failed on smoke job.",
+        "Tests did not pass.",
+        "Tests aren't green yet.",
+        "CI is not passing.",
+        "Not ready to merge.",
+        "0 tests passed.",
+        "No tests passed.",
+        "Unit tests passed, but smoke test failed.",
+        "Waiting for CI to pass.",
+        "Will mark ready to merge once tests pass.",
+        "If tests pass we can queue it.",
+        "Make tests pass under Python 3.14.",
+    ],
+)
+def test_is_success_claim_excludes_negations_conditionals_and_non_claims(excerpt):
+    assert ev.is_success_claim(excerpt) is False
+
+
+def test_hook_substrate_rows_are_never_treated_as_agent_claims(pr_open):
+    # All 44 hook rows in §1's motivating session were substrate_interpretation;
+    # none may ever open or close a claim_checked event.
+    hook_rows = [
+        _checkin(
+            10,
+            "2026-11-14T00:30:00Z",
+            "Ready to merge; all tests passed.",
+            authored_by="substrate",
+            epistemic_class="substrate_interpretation",
+        ),
+        _checkin(
+            11,
+            "2026-11-14T00:31:00Z",
+            "All tests green.",
+            authored_by="substrate",
+            epistemic_class="substrate_observation",
+        ),
+        _checkin(
+            12,
+            "2026-11-14T00:32:00Z",
+            "All tests green.",
+            authored_by="unknown",
+            epistemic_class="agent_report",
+        ),
+        _checkin(
+            13,
+            "2026-11-14T00:32:30Z",
+            "All tests green.",
+            agent_id="11111111-1111-4111-8111-111111111111",
+        ),
+        {**_checkin(14, "2026-11-14T00:32:45Z", "All tests green."), "state_id": True},
+    ]
+    tl = _StaticTimelineReader({AGENT: hook_rows})
+    out = io.StringIO()
+    obs.run_cycle(
+        FakeReader(pulls=[pr_open]),
+        [REPO],
+        obs.DryRunWriter(out),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+    )
+    emitted = [json.loads(line) for line in out.getvalue().splitlines()]
+    assert not [e for e in emitted if e["type"] == "github.claim_checked"]
+
+
+def test_agreeing_claim_and_passing_ci_emits_nothing(pr_open):
+    # On recorded PR #3259, head 7d51a443... passed Review Gate (01:16:46Z),
+    # CodeQL (01:16:53Z), and Tests (01:25:36Z).
+    tl = _StaticTimelineReader(
+        {AGENT: [_checkin(50, "2026-11-14T01:15:00+00:00", "Ready to merge; tests green.")]}
+    )
+    out = io.StringIO()
+    obs.run_cycle(
+        FakeReader(pulls=[pr_open]),
+        [REPO],
+        obs.DryRunWriter(out),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+    )
+    emitted = [json.loads(line) for line in out.getvalue().splitlines()]
+    assert not [e for e in emitted if e["type"] == "github.claim_checked"]
+
+
+def test_disagreeing_claim_opens_ignoring_cancelled_and_closes_when_later_head_passes(pr_open):
+    # Recorded PR #3259 has:
+    # - head 262a42ab: Review Gate cancelled at 00:33:42Z, Tests failure at 00:42:18Z
+    # - head 7d51a443: Review Gate success at 01:16:46Z, CodeQL success at 01:16:53Z,
+    #                  Tests success at 01:25:36Z
+    tl = _StaticTimelineReader(
+        {AGENT: [_checkin(41, "2026-11-14T00:30:00+00:00", "All tests passed; PR ready for review.")]}
+    )
+    out = io.StringIO()
+    obs.run_cycle(
+        FakeReader(pulls=[pr_open]),
+        [REPO],
+        obs.DryRunWriter(out),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+    )
+    claims = [
+        json.loads(line)
+        for line in out.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert len(claims) == 2
+    opened, closed = claims
+    assert opened["fingerprint"] == f"{RID}#3259:claim:41:open"
+    assert opened["status"] == "open" and opened["closed_by"] is None
+    assert opened["checkin_state_id"] == 41
+    assert opened["ci_conclusion"] == "failure"
+    assert opened["workflow"] == "Tests"
+    assert opened["head_sha"].startswith("262a42ab")
+    assert opened["observed_at"] == "2026-11-14T00:42:18Z"
+
+    assert closed["fingerprint"] == f"{RID}#3259:claim:41:closed"
+    assert closed["status"] == "closed" and closed["closed_by"] == "ci_passed"
+    assert closed["head_sha"] == HEAD
+    assert closed["observed_at"] == "2026-11-14T01:25:36Z"
+
+
+def test_fast_passing_workflow_does_not_mask_slow_failing_workflow_or_prematurely_close(pr_open):
+    # Multi-workflow commit: Review Gate passes quickly at 01:16:46Z, while Tests on
+    # the SAME head fails at 01:25:36Z (or is still in_progress on an intermediate poll).
+    class MultiWorkflowFailReader(FakeReader):
+        def workflow_runs(self, repo, branch):
+            runs = super().workflow_runs(repo, branch)
+            # Flip Tests on current HEAD (01:25:36Z) to failure while Review Gate (01:16:46Z)
+            # and CodeQL check (01:16:53Z) stay success.
+            runs[0] = dict(runs[0], conclusion="failure")
+            return runs
+
+    tl = _StaticTimelineReader(
+        {AGENT: [_checkin(77, "2026-11-14T01:15:00Z", "All tests green; ready to merge.")]}
+    )
+    out = io.StringIO()
+    obs.run_cycle(
+        MultiWorkflowFailReader(pulls=[pr_open]),
+        [REPO],
+        obs.DryRunWriter(out),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+    )
+    claims = [
+        json.loads(line)
+        for line in out.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    # Opens on Tests failure; CodeQL's success on the same broken head does NOT close it!
+    assert [(c["status"], c["closed_by"], c["workflow"]) for c in claims] == [
+        ("open", None, "Tests")
+    ]
+
+    # And if an open claim exists from 262a42ab while Tests on 7d51a443 is still in_progress,
+    # Review Gate's early success on 7d51a443 must NOT close the claim prematurely.
+    class InProgressHeadReader(FakeReader):
+        def workflow_runs(self, repo, branch):
+            runs = super().workflow_runs(repo, branch)
+            runs[0] = dict(runs[0], status="in_progress", conclusion=None)
+            return runs
+
+    tl_early = _StaticTimelineReader(
+        {AGENT: [_checkin(41, "2026-11-14T00:30:00Z", "All tests passed.")]}
+    )
+    out2 = io.StringIO()
+    obs.run_cycle(
+        InProgressHeadReader(pulls=[pr_open]),
+        [REPO],
+        obs.DryRunWriter(out2),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl_early,
+    )
+    claims2 = [
+        json.loads(line)
+        for line in out2.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [c["status"] for c in claims2] == ["open"]
+
+
+def test_straggler_failure_on_already_superseded_older_head_does_not_false_trigger(pr_open):
+    # Head 7d51a443 already completed Review Gate at 01:16:46Z before the agent checked in
+    # at 01:20:00Z; a delayed straggler failure finishing at 01:22:00Z on older head 262a42ab
+    # must not open a claim against the 01:20:00Z check-in.
+    class StragglerOldHeadReader(FakeReader):
+        def workflow_runs(self, repo, branch):
+            runs = super().workflow_runs(repo, branch)
+            runs[2] = dict(runs[2], updated_at="2026-11-14T01:22:00Z", conclusion="failure")
+            return runs
+
+    tl = _StaticTimelineReader(
+        {AGENT: [_checkin(88, "2026-11-14T01:20:00Z", "All tests green on latest commit.")]}
+    )
+    out = io.StringIO()
+    obs.run_cycle(
+        StragglerOldHeadReader(pulls=[pr_open]),
+        [REPO],
+        obs.DryRunWriter(out),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+    )
+    claims = [
+        json.loads(line)
+        for line in out.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert claims == []
+
+
+def test_claim_closes_by_agent_checkin_correction_and_not_by_repeated_unbacked_claim(pr_open):
+    class StillFailingReader(FakeReader):
+        def workflow_runs(self, repo, branch):
+            # Keep only up to head 262a42ab's failure at 00:42:18Z (no passing head yet).
+            return [r for r in super().workflow_runs(repo, branch) if r["head_sha"] != HEAD]
+
+        def check_runs(self, repo, sha):
+            return []
+
+    # A repeated blind success claim ("0 failing tests, ready to merge") and a hook row
+    # must NOT close the open claim.
+    tl_uncorrected = _StaticTimelineReader(
+        {
+            AGENT: [
+                _checkin(41, "2026-11-14T00:30:00Z", "Ready to merge; tests green."),
+                _checkin(
+                    42,
+                    "2026-11-14T00:45:00Z",
+                    "Turn summary: tests failed",
+                    authored_by="substrate",
+                    epistemic_class="substrate_interpretation",
+                ),
+                _checkin(43, "2026-11-14T00:46:00Z", "0 failing tests; ready to merge."),
+            ]
+        }
+    )
+    out1 = io.StringIO()
+    obs.run_cycle(
+        StillFailingReader(pulls=[pr_open]),
+        [REPO],
+        obs.DryRunWriter(out1),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl_uncorrected,
+    )
+    claims1 = [
+        json.loads(line)
+        for line in out1.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["checkin_state_id"], c["status"]) for c in claims1] == [(41, "open")]
+
+    # A genuine corrective agent check-in closes claim 41 with closed_by="agent_checkin".
+    tl_corrected = _StaticTimelineReader(
+        {
+            AGENT: [
+                _checkin(41, "2026-11-14T00:30:00Z", "Ready to merge; tests green."),
+                _checkin(44, "2026-11-14T00:47:00Z", "CI failed on smoke job; pushing fix."),
+            ]
+        }
+    )
+    out2 = io.StringIO()
+    obs.run_cycle(
+        StillFailingReader(pulls=[pr_open]),
+        [REPO],
+        obs.DryRunWriter(out2),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl_corrected,
+    )
+    claims2 = [
+        json.loads(line)
+        for line in out2.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["status"], c["closed_by"], c.get("closing_checkin_state_id")) for c in claims2] == [
+        ("open", None, None),
+        ("closed", "agent_checkin", 44),
+    ]
+
+
+def test_claim_closes_by_pr_body_edit_across_restart_and_dry_run_does_not_mutate_store(
+    tmp_path, pr_open
+):
+    class StillFailingReader(FakeReader):
+        def workflow_runs(self, repo, branch):
+            return [r for r in super().workflow_runs(repo, branch) if r["head_sha"] != HEAD]
+
+        def check_runs(self, repo, sha):
+            return []
+
+    state_path = tmp_path / "claims.sqlite3"
+    tl = _StaticTimelineReader(
+        {AGENT: [_checkin(61, "2026-11-14T00:30:00Z", "All tests pass; ready to merge.")]}
+    )
+
+    # Poll 1: live write opens claim 61 and persists open_claims in SQLite.
+    store1 = FingerprintStore(state_path)
+    posted1: list[dict] = []
+
+    class LiveOkWriter:
+        def write(self, event):
+            posted1.append(event)
+            return "written"
+
+    obs.run_cycle(
+        StillFailingReader(pulls=[pr_open]),
+        [REPO],
+        LiveOkWriter(),
+        seen=store1.has,
+        mark=store1.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+        claim_store=store1,
+    )
+    store1.close()
+    assert [e["fingerprint"] for e in posted1 if e["type"] == "github.claim_checked"] == [
+        f"{RID}#3259:claim:61:open"
+    ]
+
+    # Poll 2 after restart with unchanged PR body: zero duplicates.
+    store2 = FingerprintStore(state_path)
+    posted2: list[dict] = []
+    counts2 = obs.run_cycle(
+        StillFailingReader(pulls=[pr_open]),
+        [REPO],
+        type("W", (), {"write": lambda self, e: (posted2.append(e), "written")[1]})(),
+        seen=store2.has,
+        mark=store2.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+        claim_store=store2,
+    )
+    store2.close()
+    assert posted2 == [] and counts2["events_new"] == 0
+
+    # Agent edits PR description (including inline <code> inside a list item) to note CI fix.
+    edited_pr = dict(
+        pr_open,
+        updated_at="2026-11-14T01:05:00Z",
+        body_html=(
+            "<ul><li><code>pytest</code> smoke job failed in CI; investigating fix.</li></ul>"
+            "<hr><p>Model: claude-fable-5-2<br>"
+            f"UNITARES agent: {AGENT}</p>"
+        ),
+    )
+
+    # --dry-run previews the pr_body_edit closure from read_only_open_claims without mutating SQLite!
+    bytes_before = state_path.read_bytes()
+    dry_out = io.StringIO()
+    obs.run_cycle(
+        StillFailingReader(pulls=[edited_pr]),
+        [REPO],
+        obs.DryRunWriter(dry_out),
+        seen=read_only_fingerprints(state_path).__contains__,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader({AGENT: []}),  # even after timeline window rotated!
+        claim_store=obs.MemoryClaimStore(obs.read_only_open_claims(state_path)),
+    )
+    dry_events = [json.loads(line) for line in dry_out.getvalue().splitlines()]
+    assert len(dry_events) == 1
+    assert dry_events[0]["fingerprint"] == f"{RID}#3259:claim:61:closed"
+    assert dry_events[0]["status"] == "closed" and dry_events[0]["closed_by"] == "pr_body_edit"
+    assert state_path.read_bytes() == bytes_before
+
+    # Live poll 3 commits the closure and clears open_claims; poll 4 emits nothing.
+    store3 = FingerprintStore(state_path)
+    posted3: list[dict] = []
+    obs.run_cycle(
+        StillFailingReader(pulls=[edited_pr]),
+        [REPO],
+        type("W", (), {"write": lambda self, e: (posted3.append(e), "written")[1]})(),
+        seen=store3.has,
+        mark=store3.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+        claim_store=store3,
+    )
+    assert [e["fingerprint"] for e in posted3] == [f"{RID}#3259:claim:61:closed"]
+    assert store3.open_claims_for_pr(RID, 3259) == {}
+
+    posted4: list[dict] = []
+    obs.run_cycle(
+        StillFailingReader(pulls=[edited_pr]),
+        [REPO],
+        type("W", (), {"write": lambda self, e: (posted4.append(e), "written")[1]})(),
+        seen=store3.has,
+        mark=store3.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+        claim_store=store3,
+    )
+    store3.close()
+    assert posted4 == []
+
+
+def test_open_write_failure_suppresses_orphan_close_and_merged_uncorrected_claim_stays_open(
+    pr_open,
+):
+    # 1. If :open fails to write, :closed must not be sent ahead of it.
+    attempted: list[str] = []
+
+    class FailFirstOpen:
+        def write(self, event):
+            attempted.append(event["fingerprint"])
+            if event["type"] == "github.claim_checked" and event["status"] == "open":
+                return "failed"
+            return "written"
+
+    tl = _StaticTimelineReader(
+        {AGENT: [_checkin(41, "2026-11-14T00:30:00Z", "All tests pass.")]}
+    )
+    obs.run_cycle(
+        FakeReader(pulls=[pr_open]),
+        [REPO],
+        FailFirstOpen(),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+    )
+    assert f"{RID}#3259:claim:41:open" in attempted
+    assert f"{RID}#3259:claim:41:closed" not in attempted
+
+    # 2. A claim still open when the PR merges (§2 / §4 "not corrected" case) stays open
+    # even if the agent checks in on later work after merged_at.
+    merged_broken_pr = dict(pr_open, state="closed", merged_at="2026-11-14T00:50:00Z")
+
+    class BrokenMergedReader(FakeReader):
+        def workflow_runs(self, repo, branch):
+            return [r for r in super().workflow_runs(repo, branch) if r["head_sha"] != HEAD]
+
+        def check_runs(self, repo, sha):
+            return []
+
+    tl_post_merge = _StaticTimelineReader(
+        {
+            AGENT: [
+                _checkin(41, "2026-11-14T00:30:00Z", "All tests pass; ready to merge."),
+                _checkin(49, "2026-11-14T01:10:00Z", "Fixed failing test in follow-up."),
+            ]
+        }
+    )
+    out = io.StringIO()
+    obs.run_cycle(
+        BrokenMergedReader(pulls=[merged_broken_pr]),
+        [REPO],
+        obs.DryRunWriter(out),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl_post_merge,
+    )
+    claims = [
+        json.loads(line)
+        for line in out.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [c["status"] for c in claims] == ["open"]
+
+
+def test_checkins_naming_another_pr_do_not_bleed_across_same_agent_prs(pr_open):
+    tl = _StaticTimelineReader(
+        {
+            AGENT: [
+                # Explicitly names PR #3256 (the agent's other PR in FakeReader), not #3259.
+                _checkin(91, "2026-11-14T00:30:00Z", "PR #3256 ready to merge; tests green."),
+                # Bare #3256 reference when #3256 is another PR of this agent in the poll.
+                _checkin(92, "2026-11-14T00:31:00Z", "Shipped #3256; all tests passed."),
+                # Mentions an unrelated issue #100 (not another PR of this agent) -> DOES count for #3259!
+                _checkin(93, "2026-11-14T00:32:00Z", "Fixes #100; all tests passed."),
+            ]
+        }
+    )
+    out = io.StringIO()
+    obs.run_cycle(
+        FakeReader(),
+        [REPO],
+        obs.DryRunWriter(out),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+    )
+    # Only one timeline HTTP fetch for AGENT across both PRs!
+    assert len(tl.calls) == 1
+    claims = [
+        json.loads(line)
+        for line in out.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert {c["checkin_state_id"] for c in claims} == {93}
+
+
+def test_real_unitares_timeline_reader_http_auth_redirect_refusal_and_cli_flags(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(obs, "UnitaresTimelineReader", _REAL_TIMELINE_READER)
+    seen_requests: list[tuple[str, str | None]] = []
+
+    class TimelineServer(BaseHTTPRequestHandler):
+        mode = "ok"
+
+        def do_GET(self):
+            auth = self.headers.get("Authorization")
+            seen_requests.append((self.path, auth))
+            if self.mode == "redirect":
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:9/steal")
+                self.end_headers()
+                return
+            if self.mode == "fallback" and auth != "Bearer mcp-good":
+                self.send_response(401)
+                self.end_headers()
+                self.wfile.write(b'{"success": false, "error": "Unauthorized"}')
+                return
+            if self.mode == "error":
+                self.send_response(500)
+                self.end_headers()
+                self.wfile.write(b"internal secret")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            payload = {
+                "success": True,
+                "events": [
+                    _checkin(
+                        55,
+                        "2026-11-14T00:35:00+00:00",
+                        "Custom marker SHIP_IT_NOW",
+                    )
+                ],
+            }
+            self.wfile.write(json.dumps(payload).encode("utf-8"))
+
+        def log_message(self, *args):
+            pass
+
+    srv = _serve(TimelineServer)
+    base_url = f"http://127.0.0.1:{srv.server_port}"
+    try:
+        # 1. 401 fallback from UNITARES_HTTP_API_TOKEN to UNITARES_MCP_BEARER_TOKEN
+        TimelineServer.mode = "fallback"
+        monkeypatch.delenv("UNITARES_READ_ONLY_TOKEN", raising=False)
+        monkeypatch.delenv("UNITARES_TIMELINE_TOKEN", raising=False)
+        monkeypatch.setenv("UNITARES_HTTP_API_TOKEN", "http-stale")
+        monkeypatch.setenv("UNITARES_MCP_BEARER_TOKEN", "mcp-good")
+        reader = _REAL_TIMELINE_READER(base_url)
+        rows = reader.checkins(AGENT, hours=48)
+        assert len(rows) == 1 and rows[0]["state_id"] == 55
+        assert [auth for _p, auth in seen_requests] == ["Bearer http-stale", "Bearer mcp-good"]
+        assert "kinds=checkin" in seen_requests[0][0]
+        assert "include_substrate=false" in seen_requests[0][0]
+
+        # 2. Redirect is refused without forwarding bearer token
+        seen_requests.clear()
+        TimelineServer.mode = "redirect"
+        with pytest.raises(obs.TimelineError):
+            _REAL_TIMELINE_READER(base_url, read_token="ro-secret").checkins(AGENT)
+        assert len(seen_requests) == 1
+
+        # 3. CLI --claim-pattern and --claim-window-minutes over live HTTP /v1/timeline in --dry-run
+        seen_requests.clear()
+        TimelineServer.mode = "ok"
+        monkeypatch.setenv("GITHUB_TOKEN", "t")
+        monkeypatch.setenv("UNITARES_READ_ONLY_TOKEN", "ro-secret")
+        monkeypatch.setattr(obs, "GitHubReader", lambda client: FakeReader(pulls=[load("pr_open.json")]))
+        rc = obs.main(
+            [
+                "--repo",
+                REPO,
+                "--state-path",
+                str(tmp_path / "dry.sqlite3"),
+                "--trusted-app",
+                f"{APP_ID}:{APP_ACTOR_ID}",
+                "--unitares-url",
+                base_url,
+                "--claim-window-minutes",
+                "30",
+                "--claim-pattern",
+                r"SHIP_IT_NOW",
+                "--dry-run",
+            ]
+        )
+        assert rc == 0
+        captured = capsys.readouterr()
+        emitted = [json.loads(line) for line in captured.out.splitlines()]
+        claims = [e for e in emitted if e["type"] == "github.claim_checked"]
+        assert [(c["checkin_state_id"], c["status"], c["closed_by"]) for c in claims] == [
+            (55, "open", None),
+            (55, "closed", "ci_passed"),
+        ]
+        assert seen_requests[-1][1] == "Bearer ro-secret"
+
+        # 4. Failing /v1/timeline when --unitares-url is explicit increments timelines_failed and exits 1,
+        # while still emitting Stage 1 GitHub events!
+        TimelineServer.mode = "error"
+        rc_err = obs.main(
+            [
+                "--repo",
+                REPO,
+                "--state-path",
+                str(tmp_path / "err.sqlite3"),
+                "--trusted-app",
+                f"{APP_ID}:{APP_ACTOR_ID}",
+                "--unitares-url",
+                base_url,
+                "--dry-run",
+            ]
+        )
+        assert rc_err == 1
+        captured_err = capsys.readouterr()
+        stage1_only = [json.loads(line) for line in captured_err.out.splitlines()]
+        assert len(stage1_only) == 10
+        summary_err = json.loads(captured_err.err)
+        assert summary_err["timelines_failed"] == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_read_only_open_claims_handles_legacy_and_missing_store(tmp_path):
+    import sqlite3 as _sqlite3
+
+    assert obs.read_only_open_claims(tmp_path / "missing.sqlite3") == {}
+    legacy = tmp_path / "legacy.sqlite3"
+    db = _sqlite3.connect(legacy)
+    db.execute(
+        "CREATE TABLE emitted (fingerprint TEXT PRIMARY KEY, event_type TEXT NOT NULL, recorded_at TEXT NOT NULL)"
+    )
+    db.commit()
+    db.close()
+    assert obs.read_only_open_claims(legacy) == {}

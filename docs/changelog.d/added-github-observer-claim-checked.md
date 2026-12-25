@@ -1,0 +1,1 @@
+- **github-observer:** add Stage 2 `github.claim_checked` timeline-only events pairing agent-authored `/v1/timeline` success-claim check-ins against subsequent PR CI results, opening on CI disagreement and closing on agent check-in correction, PR-body edit, or passing CI without writing `audit.outcome_events` or coupling to EISV/verdicts.

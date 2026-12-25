@@ -635,8 +635,10 @@ defmodule DialecticLiveWeb.TimelineLive.Lanes do
 
   defp mark_class(%{"kind" => "outcome", "is_bad" => true}), do: {"outcome bad", "✕"}
   defp mark_class(%{"kind" => "outcome"}), do: {"outcome", "✓"}
+
   defp mark_class(%{"kind" => kind}) when kind in ~w(knowledge lineage lifecycle external),
     do: {kind, ""}
+
   defp mark_class(_m), do: {"other", ""}
 
   defp live_verdict(%{"assessment" => %{"verdict" => v}}) when is_binary(v), do: v
@@ -930,6 +932,17 @@ defmodule DialecticLiveWeb.TimelineLive.Lanes do
         verdict = txt(m["verdict"]) || "recorded"
         "Review · #{who} · #{verdict}"
 
+      "github.claim_checked" ->
+        st =
+          case {txt(m["status"]), txt(m["closed_by"])} do
+            {"closed", by} when is_binary(by) -> "closed (" <> String.replace(by, "_", " ") <> ")"
+            {"closed", _} -> "closed"
+            {s, _} when is_binary(s) -> s
+            _ -> "open"
+          end
+
+        "Claim check · #{pr_tag} · #{st}"
+
       other ->
         "GitHub · #{other || "event"}"
     end
@@ -1076,6 +1089,21 @@ defmodule DialecticLiveWeb.TimelineLive.Lanes do
             {"Findings", or_dash.(m["findings"])},
             {"Disposed", disposed}
           ]
+
+        "github.claim_checked" ->
+          wf = txt(m["workflow"]) || txt(m["app"])
+          closed_by = txt(m["closed_by"])
+          closing_id = txt(m["closing_checkin_state_id"])
+
+          [
+            {"Status", or_dash.(m["status"])},
+            {"Check-in state", or_dash.(m["checkin_state_id"])},
+            {"Claim excerpt", or_dash.(m["excerpt"])},
+            {"CI conclusion", or_dash.(m["ci_conclusion"])}
+          ] ++
+            if(wf, do: [{"Workflow", wf}], else: []) ++
+            if(closed_by, do: [{"Closed by", String.replace(closed_by, "_", " ")}], else: []) ++
+            if(closing_id, do: [{"Closing check-in", closing_id}], else: [])
 
         _ ->
           []

@@ -96,7 +96,7 @@ for someone running a server.
 | `UNITARES_GOVERNANCE_URL` | `None (no reader fallback)` | The governance MCP URL the reviewer connects to | src/dialectic_reviewer_config.py, agents/dialectic_reviewer/reviewer.py (+2 more) |
 | `UNITARES_HOLD_UNREAD_AXES` | `'1'` | Return True when an axis with no supplied base term is held, not filled | src/behavioral_sensor.py |
 | `UNITARES_HTTP_AGENT_TOKENS` | `''` | The allowlist, read at call time | src/http_agent_tokens.py |
-| `UNITARES_HTTP_API_TOKEN` | varies: `None (no reader fallback)` (src/http_routes/audit_volume.py, src/http_routes/dashboard.py, src/http_routes/effects.py, src/http_routes/findings.py, src/http_routes/health.py, src/http_routes/lease_identity.py, src/http_routes/lease_plane_telemetry.py, src/http_routes/metrics_api.py, src/http_routes/overview.py, src/http_routes/packs.py, src/http_routes/residents.py, src/http_routes/substrate.py, src/http_routes/telemetry.py, src/http_routes/timeline.py, src/http_routes/tools.py, agents/sdk/src/unitares_sdk/lease_plane/client.py, agents/sentinel/routes.py, scripts/ops/automation_census_route.py); `''` (agents/common/http_client.py) | GET /v1/audit/volume-summary?floor=300  | src/http_routes/audit_volume.py, src/http_routes/dashboard.py (+17 more) |
+| `UNITARES_HTTP_API_TOKEN` | varies: `None (no reader fallback)` (src/http_routes/audit_volume.py, src/http_routes/dashboard.py, src/http_routes/effects.py, src/http_routes/findings.py, src/http_routes/health.py, src/http_routes/lease_identity.py, src/http_routes/lease_plane_telemetry.py, src/http_routes/metrics_api.py, src/http_routes/overview.py, src/http_routes/packs.py, src/http_routes/residents.py, src/http_routes/substrate.py, src/http_routes/telemetry.py, src/http_routes/timeline.py, src/http_routes/tools.py, agents/sdk/src/unitares_sdk/lease_plane/client.py, agents/sentinel/routes.py, scripts/ops/automation_census_route.py); `''` (agents/common/http_client.py, agents/github_observer/observer.py) | GET /v1/audit/volume-summary?floor=300  | src/http_routes/audit_volume.py, src/http_routes/dashboard.py (+18 more) |
 | `UNITARES_HTTP_CORS_EXTRA_ORIGINS` | `[] (via split_csv_env)` | Optional extra CORS origins from UNITARES_HTTP_CORS_EXTRA_ORIGINS | src/mcp_listen_config.py |
 | `UNITARES_HUB_CALLBACK_URL` | `''` | Read the hub sign-in handoff settings; unset or invalid means every hub route answers 404 | src/dashboard_auth.py |
 | `UNITARES_HUB_TOKEN` | `''` | Read the hub sign-in handoff settings; unset or invalid means every hub route answers 404 | src/dashboard_auth.py |
@@ -116,7 +116,7 @@ for someone running a server.
 | `UNITARES_LOCAL_PORT` | `''` | The one port to use, when the person names it. | src/local_install.py |
 | `UNITARES_MCP_ALLOWED_HOSTS` | `[] (via split_csv_env)` | Build TransportSecuritySettings for FastMCP | src/mcp_listen_config.py |
 | `UNITARES_MCP_ALLOWED_ORIGINS` | `[] (via split_csv_env)` | Build TransportSecuritySettings for FastMCP | src/mcp_listen_config.py |
-| `UNITARES_MCP_BEARER_TOKEN` | varies: `None (no reader fallback)` (src/dialectic_reviewer_config.py, src/gateway/client.py, src/mcp_compat.py, src/mcp_handlers/dialectic/orchestrator_dispatch.py, src/mcp_server_std.py, agents/sdk/src/unitares_sdk/client.py, agents/sdk/src/unitares_sdk/sync_client.py); `''` (src/local_install.py, agents/common/http_client.py) | (fixed settings, secret bindings) for the reviewer's launch profile | src/dialectic_reviewer_config.py, src/gateway/client.py (+7 more) |
+| `UNITARES_MCP_BEARER_TOKEN` | varies: `None (no reader fallback)` (src/dialectic_reviewer_config.py, src/gateway/client.py, src/mcp_compat.py, src/mcp_handlers/dialectic/orchestrator_dispatch.py, src/mcp_server_std.py, agents/sdk/src/unitares_sdk/client.py, agents/sdk/src/unitares_sdk/sync_client.py); `''` (src/local_install.py, agents/common/http_client.py, agents/github_observer/observer.py) | (fixed settings, secret bindings) for the reviewer's launch profile | src/dialectic_reviewer_config.py, src/gateway/client.py (+8 more) |
 | `UNITARES_MCP_BEARER_TOKENS` | `[] (via split_csv_env)` | Allowlist of bearer tokens accepted on the ``/mcp`` endpoint | src/mcp_listen_config.py |
 | `UNITARES_MCP_HOST` | `''` | Return the default socket bind address | src/mcp_listen_config.py |
 | `UNITARES_METRICS_CATALOG_EXTRA` | `''` | Register the metrics declared in a deployment's extra catalog file | src/fleet_metrics/catalog.py |
@@ -143,7 +143,7 @@ for someone running a server.
 | `UNITARES_RERANKER_MODEL` | `'bge-m3'` | — | src/reranker.py |
 | `UNITARES_RESIDENTS` | `None (no reader fallback)` | Load resident labels from ``UNITARES_RESIDENTS``; unset means no residents | src/grounding/class_indicator.py, agents/sdk/src/unitares_sdk/_substrate.py |
 | `UNITARES_RESIDENT_PROGRESS_MANIFEST` | `''` | Load the resident-progress registry from a JSON manifest | src/resident_progress/registry.py |
-| `UNITARES_REST_STRICT` | varies: `None (no reader fallback)` (src/mcp_listen_config.py); `''` (agents/common/http_client.py) | True when the REST surface runs the strict posture (bearer or session) | src/mcp_listen_config.py, agents/common/http_client.py |
+| `UNITARES_REST_STRICT` | varies: `None (no reader fallback)` (src/mcp_listen_config.py); `''` (agents/common/http_client.py, agents/github_observer/observer.py) | True when the REST surface runs the strict posture (bearer or session) | src/mcp_listen_config.py, agents/common/http_client.py, agents/github_observer/observer.py |
 | `UNITARES_ROUTE_PACKS` | `''` | Selected pack names in order, deduplicated; unset selects none. | src/http_routes/packs.py |
 | `UNITARES_ROUTE_PACKS_FILE` | `''` | Read and validate the complete manifest before importing any handler. | src/http_routes/packs.py |
 | `UNITARES_TOOL_ADVERTISEMENT` | `'progressive'` | Resolve the process advertisement mode; invalid values fail open. | src/tool_modes.py |
@@ -267,6 +267,7 @@ ordinary install does not need them.
 | `UNITARES_PROCESS_DIR` | `None (no reader fallback)` | — | src/process_cleanup.py |
 | `UNITARES_PROGRESS_FLAT_PROBE_INTERVAL_SECONDS` | `None (no reader fallback)` | Resident-progress telemetry probe | src/background_resident_monitors.py |
 | `UNITARES_PROXY_URL` | `None (no reader fallback)` | — | src/mcp_server_std.py |
+| `UNITARES_READ_ONLY_TOKEN` | `''` | Ordered bearer candidates for ``GET /v1/timeline`` | agents/github_observer/observer.py |
 | `UNITARES_RESIDENT_AGENTS` | `''` | Figure out which agent labels to treat as residents | src/http_routes/residents.py |
 | `UNITARES_RESIDENT_PROGRESS_PLUGINS` | `None (no reader fallback)` | True unless the deployment explicitly disabled plugin discovery. | src/resident_progress/plugins.py |
 | `UNITARES_RESIDENT_SILENCE_SECONDS` | `''` | Parse ``label=seconds`` pairs from the environment | src/http_routes/residents.py |
@@ -286,6 +287,7 @@ ordinary install does not need them.
 | `UNITARES_STDIO_PROXY_STRICT` | `'1'` | — | src/mcp_server_std.py |
 | `UNITARES_STDIO_PROXY_URL` | `None (no reader fallback)` | — | src/mcp_server_std.py |
 | `UNITARES_S_SETPOINT` | `'1'` | Whether the per-class S setpoint is active (UNITARES_S_SETPOINT) | config/governance_config.py |
+| `UNITARES_TIMELINE_TOKEN` | `''` | Ordered bearer candidates for ``GET /v1/timeline`` | agents/github_observer/observer.py |
 | `UNITARES_TOOL_SCHEMA_BRIEF_BUDGET` | `''` | Resolve the per-description character budget. | src/schema_brief.py |
 | `UNITARES_TOOL_SCHEMA_FIELD_DESCRIPTIONS` | `''` | Resolve the advertised field-description mode | src/schema_brief.py |
 | `UNITARES_TOOL_SCHEMA_NULL_DEFAULTS` | `''` | Resolve what the advertised schema does with ``default: null`` | src/schema_brief.py |

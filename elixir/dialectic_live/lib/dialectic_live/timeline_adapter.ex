@@ -50,6 +50,7 @@ defmodule DialecticLive.TimelineAdapter do
     github.pr_reopened
     github.ci_result
     github.review_record
+    github.claim_checked
   )
 
   @external_optional_fields ~w(
@@ -74,6 +75,12 @@ defmodule DialecticLive.TimelineAdapter do
     reviewer
     raw
     comment_id
+    checkin_state_id
+    excerpt
+    ci_conclusion
+    status
+    closed_by
+    closing_checkin_state_id
   )
 
   def lifecycle_types, do: @lifecycle_types
