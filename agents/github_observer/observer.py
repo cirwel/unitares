@@ -49,6 +49,7 @@ from agents.github_observer.events import (
     claim_key,
     head_start_times,
     is_agent_authored_checkin,
+    is_claim_correction,
     is_success_claim,
     parse_iso_utc,
     pending_ci_head_shas,
@@ -451,6 +452,7 @@ def collect_pr_events(
     settled_claim: Callable[[str], bool] = lambda ckey: False,
     settled_out: set[str] | None = None,
     on_claim_read_error: Callable[[], None] = lambda: None,
+    now: datetime | None = None,
     claim_window: timedelta = DEFAULT_CLAIM_WINDOW,
     claim_pattern: re.Pattern[str] = DEFAULT_CLAIM_PATTERN,
     correction_pattern: re.Pattern[str] = DEFAULT_CORRECTION_PATTERN,
@@ -470,7 +472,8 @@ def collect_pr_events(
     checkin_list = list(checkins) if checkins is not None else None
     current_pr_summary = pr_summary_for_scoping(repo, pr, closed_at=pr.get("merged_at"))
     current_head_ref = head.get("ref") if isinstance(head.get("ref"), str) else None
-    earliest_unopened_claim_ts: datetime | None = None
+    merged_hint_dt = parse_iso_utc(pr.get("merged_at"))
+    scoped_checkins: list[tuple[int, datetime, str]] = []
     if checkin_list:
         for item in checkin_list:
             if not is_agent_authored_checkin(item, agent_uuid):
@@ -495,26 +498,42 @@ def collect_pr_events(
                 pr_end_at=current_pr_summary.get("end_at"),
             ):
                 continue
-            if not is_success_claim(clean_excerpt, claim_pattern=claim_pattern):
-                continue
-            state_id = int(item["state_id"])
-            if seen(claim_fingerprint(pr, state_id, "open")) or settled_claim(
-                claim_key(pr, state_id)
+            scoped_checkins.append((int(item["state_id"]), c_dt, clean_excerpt))
+        scoped_checkins.sort(key=lambda row: (row[1], row[0]))
+
+    unopened_windows: list[tuple[datetime, datetime]] = []
+    for idx, (state_id, c_dt, clean_excerpt) in enumerate(scoped_checkins):
+        if merged_hint_dt is not None and c_dt > merged_hint_dt:
+            continue
+        if not is_success_claim(clean_excerpt, claim_pattern=claim_pattern):
+            continue
+        if seen(claim_fingerprint(pr, state_id, "open")) or settled_claim(claim_key(pr, state_id)):
+            continue
+        eff_end = c_dt + claim_window
+        for _later_sid, later_dt, later_excerpt in scoped_checkins[idx + 1 :]:
+            if is_success_claim(later_excerpt, claim_pattern=claim_pattern) or is_claim_correction(
+                later_excerpt, correction_pattern=correction_pattern
             ):
-                continue
-            if earliest_unopened_claim_ts is None or c_dt < earliest_unopened_claim_ts:
-                earliest_unopened_claim_ts = c_dt
+                if later_dt < eff_end:
+                    eff_end = later_dt
+                break
+        if merged_hint_dt is not None and merged_hint_dt < eff_end:
+            eff_end = merged_hint_dt
+        if eff_end >= c_dt:
+            unopened_windows.append((c_dt, eff_end))
 
     runs: list[Mapping[str, Any]] = []
-    incomplete_shas: set[str] = set()
-    aux_claim_read_failed = False
+    unreadable_shas: set[str] = set()
     for run in listed:
         if run.get("id") is None or not run_belongs_to_pr(run, pr, shas):
             continue
         runs.append(run)
         run_dt = parse_iso_utc(run.get("updated_at"))
-        need_for_unopened_claim = earliest_unopened_claim_ts is not None and (
-            run_dt is None or run_dt >= earliest_unopened_claim_ts
+        run_created = parse_iso_utc(run.get("created_at") or run.get("run_started_at"))
+        need_for_unopened_claim = any(
+            (run_dt is None or run_dt >= w_start)
+            and (run_created is None or run_created <= w_end)
+            for w_start, w_end in unopened_windows
         )
         # The run list carries only each run's latest attempt. An earlier
         # attempt that failed before a re-run passed is the "caught by CI"
@@ -528,10 +547,10 @@ def collect_pr_events(
                 try:
                     runs.append(reader.run_attempt(repo, int(run["id"]), earlier))
                 except GitHubError:
-                    aux_claim_read_failed = True
                     on_claim_read_error()
-                    if isinstance(run.get("head_sha"), str):
-                        incomplete_shas.add(str(run["head_sha"]))
+                    r_sha = run.get("head_sha")
+                    if isinstance(r_sha, str) and r_sha:
+                        unreadable_shas.add(r_sha)
     # A run kept on its association alone ran on a head the PR no longer
     # lists; its commit was this PR's, so its earlier attempts count too.
     shas.update(str(run["head_sha"]) for run in runs if run.get("head_sha"))
@@ -554,10 +573,9 @@ def collect_pr_events(
         except GitHubError:
             if optional:
                 # Keep Stage 1 events intact, count the incomplete claim read,
-                # defer opening new claims on partial history, and leave ``sha``
-                # out of ``checked_head_shas``.
-                nonlocal aux_claim_read_failed
-                aux_claim_read_failed = True
+                # record ``sha`` as unreadable so dependent claims defer opening,
+                # and leave ``sha`` out of ``checked_head_shas``.
+                unreadable_shas.add(sha)
                 on_claim_read_error()
                 return
             raise
@@ -572,9 +590,41 @@ def collect_pr_events(
 
     if head.get("sha"):
         _load_checks_for_sha(str(head["sha"]), filter_to_sha=False, optional=False)
-    if prior_claims or earliest_unopened_claim_ts is not None:
+    if prior_claims or unopened_windows:
         extra_shas: list[str] = []
-        earliest_ref_ts: datetime | None = earliest_unopened_claim_ts
+        prelim_starts = head_start_times(pr, runs, (), pr_commit_shas=shas)
+        prelim_rank: dict[str, int] = {}
+        for c_sha in ordered_commits:
+            if c_sha and c_sha not in prelim_rank:
+                prelim_rank[c_sha] = len(prelim_rank)
+        cur_sha = head.get("sha")
+        if isinstance(cur_sha, str) and cur_sha and cur_sha not in prelim_rank:
+            prelim_rank[cur_sha] = len(prelim_rank)
+
+        def _prelim_superseded(sha: str, at_ts: datetime) -> bool:
+            if sha in prelim_rank:
+                rk = prelim_rank[sha]
+                return any(
+                    other_rk > rk
+                    and prelim_starts.get(other_sha) is not None
+                    and prelim_starts[other_sha] <= at_ts
+                    for other_sha, other_rk in prelim_rank.items()
+                )
+            own_ts = prelim_starts.get(sha)
+            return own_ts is not None and any(
+                other_sha != sha and own_ts < other_ts <= at_ts
+                for other_sha, other_ts in prelim_starts.items()
+            )
+
+        max_run_ts_by_sha: dict[str, datetime] = {}
+        for r in runs:
+            r_sha = r.get("head_sha")
+            r_ts = parse_iso_utc(r.get("updated_at"))
+            if isinstance(r_sha, str) and r_sha and r_ts is not None:
+                if r_sha not in max_run_ts_by_sha or r_ts > max_run_ts_by_sha[r_sha]:
+                    max_run_ts_by_sha[r_sha] = r_ts
+
+        earliest_prior_ts: datetime | None = None
         for saved in (prior_claims or {}).values():
             s_head = saved.get("head_sha")
             if isinstance(s_head, str) and s_head:
@@ -582,17 +632,30 @@ def collect_pr_events(
                 if s_head in ordered_commits:
                     extra_shas.extend(ordered_commits[ordered_commits.index(s_head) :])
             s_ts = parse_iso_utc(saved.get("open_ci_ts") or saved.get("checkin_ts"))
-            if s_ts is not None and (earliest_ref_ts is None or s_ts < earliest_ref_ts):
-                earliest_ref_ts = s_ts
-        for r in runs:
-            r_sha = r.get("head_sha")
-            if not isinstance(r_sha, str) or not r_sha:
-                continue
-            r_ts = parse_iso_utc(r.get("updated_at"))
-            if earliest_ref_ts is None or r_ts is None or r_ts >= earliest_ref_ts:
-                extra_shas.append(r_sha)
-        if not runs and earliest_unopened_claim_ts is not None:
-            extra_shas.extend(ordered_commits)
+            if s_ts is not None and (earliest_prior_ts is None or s_ts < earliest_prior_ts):
+                earliest_prior_ts = s_ts
+        if prior_claims:
+            for r in runs:
+                r_sha = r.get("head_sha")
+                r_ts = parse_iso_utc(r.get("updated_at"))
+                if isinstance(r_sha, str) and r_sha and (
+                    earliest_prior_ts is None or r_ts is None or r_ts >= earliest_prior_ts
+                ):
+                    extra_shas.append(r_sha)
+        if unopened_windows:
+            candidate_unopened_shas = list(
+                dict.fromkeys([*ordered_commits, *(str(r["head_sha"]) for r in runs if r.get("head_sha"))])
+            )
+            for cand_sha in candidate_unopened_shas:
+                first_ts = prelim_starts.get(cand_sha)
+                last_ts = max_run_ts_by_sha.get(cand_sha)
+                if any(
+                    not _prelim_superseded(cand_sha, w_start)
+                    and (first_ts is None or first_ts <= w_end)
+                    and (last_ts is None or last_ts >= w_start)
+                    for w_start, w_end in unopened_windows
+                ):
+                    extra_shas.append(cand_sha)
         for extra_sha in extra_shas:
             _load_checks_for_sha(extra_sha, filter_to_sha=True, optional=True)
     run_events_by_id = {
@@ -633,12 +696,13 @@ def collect_pr_events(
             prior_claims=prior_claims,
             pr_commit_shas=ordered_commits,
             pending_head_shas=pending_shas,
-            checked_head_shas=checked_head_shas - incomplete_shas,
+            checked_head_shas=checked_head_shas - unreadable_shas,
+            unreadable_head_shas=unreadable_shas,
             run_events_by_id=run_events_by_id,
             head_first_seen=starts,
             settled_claim=lambda ckey: settled_claim(ckey) or seen(f"{ckey}:open"),
             settled_claim_keys=settled_out,
-            defer_new_claims=aux_claim_read_failed,
+            now=now,
             merged_at=merged_ts,
             other_agent_prs=other_agent_prs,
             agent_prs=agent_prs,
@@ -815,6 +879,7 @@ def run_cycle(
     claim_window: timedelta = DEFAULT_CLAIM_WINDOW,
     claim_pattern: re.Pattern[str] = DEFAULT_CLAIM_PATTERN,
     correction_pattern: re.Pattern[str] = DEFAULT_CORRECTION_PATTERN,
+    now: datetime | None = None,
 ) -> dict[str, int]:
     """One poll. Returns counts.
 
@@ -831,6 +896,7 @@ def run_cycle(
     skipped: anyone can type another agent's uuid into a pull request body.
     """
     counts = dict.fromkeys(COUNTS, 0)
+    cycle_now = now if now is not None else datetime.now(timezone.utc)
     this_cycle: set[str] = set()
     persisted_this_cycle: set[str] = set()
     claims_state: ClaimStore = claim_store if claim_store is not None else MemoryClaimStore()
@@ -942,6 +1008,7 @@ def run_cycle(
                         settled_claim=claims_state.has_settled_claim,
                         settled_out=settled_this_pr,
                         on_claim_read_error=_count_claim_read_error,
+                        now=cycle_now,
                         claim_window=claim_window,
                         claim_pattern=claim_pattern,
                         correction_pattern=correction_pattern,

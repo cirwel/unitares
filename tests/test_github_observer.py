@@ -2130,6 +2130,7 @@ def _checkin(
         "140 passed, 0 skipped, CI green",
         "505 passed, 0 failed",
         "Added tests for failed logins; all tests pass.",
+        "Added handling for HTTP 500 errors; all tests pass.",
         "No changes except docs; all tests passed.",
         "The previously failing tests now pass.",
         "Tests failed before the fix; all tests pass now.",
@@ -4406,3 +4407,125 @@ def test_round5_previously_failing_now_pass_and_settled_agreeing_claims_extra_re
     assert any(e["type"] == "github.pr_opened" for e in dry_lines)
     assert not [e for e in dry_lines if e["type"] == "github.claim_checked"]
     assert json.loads(captured.err)["claim_reads_failed"] >= 1
+
+
+def test_round7_http_500_prose_cancelled_head_settlement_expired_claims_and_negated_pass(
+    tmp_path, pr_open
+):
+    head_a = "262a42ab60980bbfcb40f6edc2d84bc3fa8662d4"
+
+    # 1. P1 & P2: "HTTP 500 errors" is NOT a correction or active failure, while
+    # "CI did not pass." and "Tests didn't pass on the smoke job." ARE corrections!
+    assert ev.is_claim_correction("Added handling for HTTP 500 errors.") is False
+    assert ev.is_claim_correction("Added handling for HTTP 500 errors; all tests pass.") is False
+    assert ev.is_claim_correction("CI did not pass.") is True
+    assert ev.is_claim_correction("Tests didn't pass on the smoke job.") is True
+    assert ev.is_claim_correction("Build has not succeeded.") is True
+
+    # 2. P2: When Review Gate succeeds on Head A while Tests on Head A is cancelled, an
+    # intermediate poll inside the claim window must NOT mark the claim settled; if Tests
+    # is then re-run on Head A and fails inside the window, :open MUST emit!
+    pr_head_a = copy.deepcopy(pr_open)
+    pr_head_a["head"]["sha"] = head_a
+
+    class CancelledTestsReader(FakeReader):
+        def __init__(self, rerun_failed: bool):
+            super().__init__(pulls=[pr_head_a])
+            self._rerun_failed = rerun_failed
+
+        def commit_shas(self, repo, number):
+            return [head_a]
+
+        def workflow_runs(self, repo, branch):
+            out = []
+            for r in super().workflow_runs(repo, branch):
+                if r["head_sha"] == head_a and r["name"] == "Review Gate":
+                    out.append(dict(r, conclusion="success", updated_at="2026-11-14T00:34:00Z"))
+                elif r["head_sha"] == head_a and r["name"] == "Tests":
+                    if self._rerun_failed:
+                        out.append(
+                            dict(
+                                r,
+                                run_attempt=2,
+                                conclusion="failure",
+                                updated_at="2026-11-14T00:50:00Z",
+                            )
+                        )
+                    else:
+                        out.append(dict(r, conclusion="cancelled", updated_at="2026-11-14T00:35:00Z"))
+            return out
+
+        def run_attempt(self, repo, run_id, attempt):
+            base = [r for r in FakeReader.workflow_runs(self, repo, "") if r["id"] == run_id][0]
+            return dict(base, run_attempt=1, conclusion="cancelled", updated_at="2026-11-14T00:35:00Z")
+
+        def check_runs(self, repo, sha):
+            return []
+
+    store_cancel = FingerprintStore(tmp_path / "cancel_settle.sqlite3")
+    tl_cancel = _StaticTimelineReader(
+        {AGENT: [_checkin(980, "2026-11-14T00:30:00Z", "All tests pass.")]}
+    )
+    obs.run_cycle(
+        CancelledTestsReader(rerun_failed=False),
+        [REPO],
+        type("W", (), {"write": lambda self, e: "written"})(),
+        seen=store_cancel.has,
+        mark=store_cancel.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl_cancel,
+        claim_store=store_cancel,
+        now=datetime(2026, 11, 14, 0, 40, tzinfo=timezone.utc),
+    )
+    assert not store_cancel.has_settled_claim(f"{RID}#3259:claim:980")
+
+    posted_after_rerun: list[dict] = []
+    obs.run_cycle(
+        CancelledTestsReader(rerun_failed=True),
+        [REPO],
+        type("W", (), {"write": lambda self, e: (posted_after_rerun.append(e), "written")[1]})(),
+        seen=store_cancel.has,
+        mark=store_cancel.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl_cancel,
+        claim_store=store_cancel,
+        now=datetime(2026, 11, 14, 0, 55, tzinfo=timezone.utc),
+    )
+    store_cancel.close()
+    assert [
+        (e["checkin_state_id"], e["status"])
+        for e in posted_after_rerun
+        if e["type"] == "github.claim_checked"
+    ] == [(980, "open")]
+
+    # 3. P2: Superseded claims ("Tests didn't pass on the smoke job.") and expired-window claims
+    # settle into settled_claims so later polls do NOT re-read old SHAs or block newer claims!
+    store_dead = FingerprintStore(tmp_path / "dead_settle.sqlite3")
+    tl_dead = _StaticTimelineReader(
+        {
+            AGENT: [
+                # Expired 2 days before any CI run:
+                _checkin(981, "2026-11-11T00:00:00Z", "All tests pass."),
+                # Retracted before 00:42:18Z failure via "Tests didn't pass on the smoke job.":
+                _checkin(982, "2026-11-14T00:30:00Z", "All tests pass."),
+                _checkin(983, "2026-11-14T00:35:00Z", "Tests didn't pass on the smoke job."),
+            ]
+        }
+    )
+    obs.run_cycle(
+        FakeReader(pulls=[pr_open]),
+        [REPO],
+        type("W", (), {"write": lambda self, e: "written"})(),
+        seen=store_dead.has,
+        mark=store_dead.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl_dead,
+        claim_store=store_dead,
+        now=datetime(2026, 11, 14, 2, 0, tzinfo=timezone.utc),
+    )
+    assert store_dead.has_settled_claim(f"{RID}#3259:claim:981")
+    assert store_dead.has_settled_claim(f"{RID}#3259:claim:982")
+    store_dead.close()

@@ -487,12 +487,28 @@ _CORRECTION_TRIAGE_VERBS = (
     r"investigat(?:e|ed|ing)|debug(?:ged|ging)?)"
 )
 _TRIAGE_START_RE = re.compile(rf"^{_CORRECTION_TRIAGE_VERBS}\b", re.IGNORECASE)
+_NEGATED_PASS_RETRACTION = (
+    rf"\b{_CORRECTION_SUBJECT_WORDS}\b[^,;!\n.]{{0,25}}?"
+    r"(?:\b(?:did|do|does|has|have|had|could|would|will|can)\s+not"
+    r"|(?:\bdid|\bdo|\bdoes|\bhas|\bhave|\bhad|\bcould|\bwould|\bwon|\bcan)n['\u2019]t"
+    r"|\bnever)\s+(?:yet\s+)?(?:pass(?:ed)?|succeed(?:ed)?|turn(?:ed)?\s+green)"
+    rf"{_INTRANSITIVE_FAILURE_TAIL}"
+)
 _EXPLICIT_RETRACTION_PATTERN = re.compile(
     r"(?:\b(?:retract(?:ed|ing|ion)?|misreport(?:ed|ing)?)\b"
     r"|\bcorrect(?:ed|ing|ion)\s+(?:the\s+|my\s+|earlier\s+|prior\s+)?(?:claim|report|checkin|check-in|status)\b"
     r"|(?:(?:\bnot|n['\u2019]t)\s+(?:yet\s+)?(?:passing|green|ready|clean)\b)"
+    rf"|{_NEGATED_PASS_RETRACTION}"
     r"|\b(?:convert(?:ed|ing)?\s+to\s+draft|mark(?:ed|ing)?\s+draft|hold(?:ing)?\s+(?:merge|pr|draft))\b)",
     re.IGNORECASE,
+)
+_NONZERO_FAILURE_COUNT_RE = (
+    r"(?:\b\d+\s+(?:tests?\s+)?passed\s*,\s*(?!0+\b)\d+\s+(?:fail(?:ed|ures?)?|errors?)\b"
+    r"|\b(?!0+\b)\d+\s+(?:fail(?:ed|ures?)?|errors?)\s*,\s*\d+\s+(?:tests?\s+)?passed\b"
+    rf"|\b(?!0+\b)\d+\s+(?:(?:unit|integration|smoke|ci|e2e|flaky)\s+)?{_CORRECTION_SUBJECT_WORDS}\s+"
+    r"(?:fail(?:ed|s|ing)?|broke(?:n)?|error(?:ed)?|(?:timed|time)\s+out)\b"
+    r"|\b(?!0+\b)\d+\s+(?:test|ci|check|build|lint|suite|pytest|vitest|pipeline)s?\s+"
+    r"(?:failures?|errors?)\b)"
 )
 
 DEFAULT_CORRECTION_PATTERN = re.compile(
@@ -505,7 +521,7 @@ DEFAULT_CORRECTION_PATTERN = re.compile(
     rf"{_CORRECTION_STATE_BEFORE}\s+(?:unit\s+|integration\s+|smoke\s+|ci\s+|e2e\s+)?{_CORRECTION_SUBJECT_WORDS}"
     rf"|{_CORRECTION_SUBJECT_WORDS}\s+{_CORRECTION_FAILURE_NOUNS}"
     rf")\b"
-    rf"|\b(?!0+\b)\d+\s+(?:\w+\s+){{0,2}}(?:fail(?:ed|s|ing|ure|ures)?|error(?:ed|s|ing)?|broken|timed\s+out|crash(?:ed|es|ing)?)\b"
+    rf"|{_NONZERO_FAILURE_COUNT_RE}"
     rf"|{_EXPLICIT_RETRACTION_PATTERN.pattern})",
     re.IGNORECASE,
 )
@@ -517,10 +533,6 @@ _CLAUSE_SPLIT_RE = re.compile(
 _CONTRASTIVE_SEP_RE = re.compile(r"\b(?:but|however|although|though|whereas)\b", re.IGNORECASE)
 _NOW_WORD_RE = re.compile(r"\bnow\b", re.IGNORECASE)
 _EXCEPT_QUALIFIER_RE = re.compile(r"\bexcept\b", re.IGNORECASE)
-_NONZERO_FAILURE_COUNT_RE = (
-    r"\b(?!0+\b)\d+\s+(?:\w+\s+){0,2}"
-    r"(?:fail(?:ed|s|ing|ure|ures)?|error(?:ed|s|ing)?|broken|timed\s+out|crash(?:ed|es|ing)?)\b"
-)
 _ZERO_FAILURE_RE = re.compile(
     r"\b(?:0|zero|no|without)\s+(?:\w+\s+){0,2}"
     r"(?:fail(?:ed|s|ing|ure|ures)?|errors?|broken|red)\b",
@@ -1075,11 +1087,13 @@ def claim_checked_events(
     pr_commit_shas: Iterable[str] = (),
     pending_head_shas: Iterable[str] = (),
     checked_head_shas: Collection[str] | None = None,
+    unreadable_head_shas: Collection[str] = (),
     run_events_by_id: Mapping[int, str] | None = None,
     head_first_seen: Mapping[str, datetime] | None = None,
     settled_claim: Callable[[str], bool] = lambda ckey: False,
     settled_claim_keys: set[str] | None = None,
     defer_new_claims: bool = False,
+    now: datetime | None = None,
     merged_at: str | None = None,
     other_agent_prs: Collection[int] = (),
     agent_prs: Collection[Mapping[str, Any]] = (),
@@ -1105,6 +1119,7 @@ def claim_checked_events(
     body_lines, body_prose, current_body_hash = pr_body_prose_lines(pr.get("body_html"))
     pending_set = set(pending_head_shas)
     checked_set = set(checked_head_shas) if checked_head_shas is not None else None
+    unreadable_set = set(unreadable_head_shas)
 
     sha_rank: dict[str, int] = {}
     for sha in pr_commit_shas:
@@ -1131,6 +1146,31 @@ def claim_checked_events(
             closure_ci.append({**raw_ci, "_ts": ci_dt})
     verdict_ci.sort(key=lambda r: (r["_ts"], int(r.get("attempt") or 1), str(r.get("fingerprint") or "")))
     closure_ci.sort(key=lambda r: (r["_ts"], int(r.get("attempt") or 1), str(r.get("fingerprint") or "")))
+
+    latest_closure_by_head: dict[str, dict[tuple[str, str, str], dict[str, Any]]] = {}
+    for ci in closure_ci:
+        c_sha = ci.get("head_sha")
+        if not isinstance(c_sha, str) or not c_sha:
+            continue
+        per_slot = latest_closure_by_head.setdefault(c_sha, {})
+        slot = _closure_slot(ci, run_events_by_id)
+        prev = per_slot.get(slot)
+        rank_key = (
+            ci["_ts"],
+            int(ci.get("run_id") or ci.get("check_run_id") or 0),
+            int(ci.get("attempt") or 1),
+        )
+        if prev is None or rank_key >= (
+            prev["_ts"],
+            int(prev.get("run_id") or prev.get("check_run_id") or 0),
+            int(prev.get("attempt") or 1),
+        ):
+            per_slot[slot] = ci
+    cancelled_heads = {
+        h_sha
+        for h_sha, per_slot in latest_closure_by_head.items()
+        if any(r.get("conclusion") == "cancelled" for r in per_slot.values())
+    }
 
     current_pr_summary = pr_summary_for_scoping(repo, pr, closed_at=merged_at)
 
@@ -1222,18 +1262,32 @@ def claim_checked_events(
         sid = int(raw_sid)
         active_claims[sid] = {**saved, "checkin_state_id": sid, "_newly_opened": False}
 
+    def _window_settled_past(cutoff_dt: datetime) -> bool:
+        return now is not None and now > cutoff_dt + timedelta(minutes=1)
+
+    def _claim_depends_on_unreadable(c_ts: datetime, eff_end: datetime) -> bool:
+        if defer_new_claims:
+            return True
+        for bad_sha in unreadable_set:
+            if _head_superseded_at(bad_sha, c_ts):
+                continue
+            bad_seen = earliest_head_ts.get(bad_sha)
+            if bad_seen is None or bad_seen <= eff_end:
+                return True
+        return False
+
     events: list[dict] = []
     claim_records: dict[str, dict[str, Any]] = {}
 
     for idx, checkin in enumerate(agent_checkins):
-        if defer_new_claims:
-            break
         state_id = int(checkin["state_id"])
         ckey_candidate = claim_key(pr, state_id)
         if state_id in active_claims or settled_claim(ckey_candidate):
             continue
         checkin_ts: datetime = checkin["_ts"]
         if pr_merged_dt is not None and checkin_ts > pr_merged_dt:
+            if settled_claim_keys is not None:
+                settled_claim_keys.add(ckey_candidate)
             continue
         excerpt: str = checkin["_excerpt"]
         if not is_success_claim(excerpt, claim_pattern=claim_pattern):
@@ -1249,6 +1303,14 @@ def claim_checked_events(
                 break
 
         window_end = checkin_ts + claim_window
+        eff_end = window_end
+        if supersede_ts is not None and supersede_ts < eff_end:
+            eff_end = supersede_ts
+        if pr_merged_dt is not None and pr_merged_dt < eff_end:
+            eff_end = pr_merged_dt
+        if _claim_depends_on_unreadable(checkin_ts, eff_end):
+            continue
+
         eligible_ci = [
             ci
             for ci in verdict_ci
@@ -1257,9 +1319,23 @@ def claim_checked_events(
             and not _head_superseded_at(ci.get("head_sha"), checkin_ts)
         ]
         if not eligible_ci:
+            if (
+                settled_claim_keys is not None
+                and not pending_set
+                and (
+                    (supersede_ts is not None and (now is None or supersede_ts <= now))
+                    or _window_settled_past(eff_end)
+                    or pr_merged_dt is not None
+                )
+            ):
+                settled_claim_keys.add(ckey_candidate)
             continue
         first_ci = eligible_ci[0]
         if supersede_ts is not None and first_ci["_ts"] >= supersede_ts:
+            if settled_claim_keys is not None and (
+                not pending_set or _window_settled_past(supersede_ts)
+            ):
+                settled_claim_keys.add(ckey_candidate)
             continue
 
         paired_head = first_ci.get("head_sha")
@@ -1284,14 +1360,19 @@ def claim_checked_events(
                 and paired_head
                 and paired_head not in pending_set
                 and (checked_set is None or paired_head in checked_set)
+                and (paired_head not in cancelled_heads or _window_settled_past(eff_end))
             ):
-                settled_claim_keys.add(claim_key(pr, state_id))
+                settled_claim_keys.add(ckey_candidate)
             continue
         failing.sort(key=lambda r: (r["_ts"], str(r.get("fingerprint") or "")))
         fail_ci = failing[0]
         if supersede_ts is not None and fail_ci["_ts"] >= supersede_ts:
             # The agent corrected or superseded this claim before the failing
             # run completed (e.g. between a fast lint pass and a slow test fail).
+            if settled_claim_keys is not None and (
+                not pending_set or _window_settled_past(supersede_ts)
+            ):
+                settled_claim_keys.add(ckey_candidate)
             continue
 
         ci_meta = {k: fail_ci[k] for k in _CLAIM_CI_FIELDS if fail_ci.get(k) is not None}
