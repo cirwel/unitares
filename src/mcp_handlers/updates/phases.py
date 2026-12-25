@@ -848,6 +848,7 @@ async def _prepare_behavioral_sensor_inputs(ctx: UpdateContext, mcp_server: Any)
         neutralize_sensor_self_loops_enabled,
         populate_behavioral_sensor_state,
     )
+    from src.runtime_observations import ensure_host_execution_sibling_trace_async
 
     if actor_work_tool_stats_enabled():
         from src.audit_db import ensure_actor_work_tool_stats_async
@@ -856,6 +857,7 @@ async def _prepare_behavioral_sensor_inputs(ctx: UpdateContext, mcp_server: Any)
 
     if "sensor_eisv" in ctx.agent_state:
         return
+    await ensure_host_execution_sibling_trace_async(ctx.agent_id, ctx.agent_state)
     try:
         from src.dual_log.continuity import should_exclude_template_divergence
         from src.mcp_handlers.updates.context import get_mean_calibration_error
