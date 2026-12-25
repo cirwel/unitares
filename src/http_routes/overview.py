@@ -67,13 +67,14 @@ async def http_agent_history(request):
             # whose prefix == the structured id's trailing 8 hex. The numbered CTE
             # carries the total so the panel can tell how much history exists.
             identity_ids = await resolve_identity_ids_for_agent_handle(conn, agent_id)
-            rows = (
+            raw_rows = (
                 await fetch_agent_history_rows(
                     conn, identity_ids=identity_ids, limit=limit, mode=mode
                 )
                 if identity_ids
                 else []
             )
+        rows = [_normalize_history_row(r) for r in raw_rows]
         total = rows[0]["total"] if rows else 0
         agent_report_total = rows[0]["agent_report_total"] if rows else 0
         substrate_total = rows[0]["substrate_total"] if rows else 0
@@ -81,9 +82,9 @@ async def http_agent_history(request):
         from src.eisv_telemetry import summarize_state_eisv_telemetry
         stated_traces = _reconstruct_stated_confidence_series(rows)
         points = []
-        prev_returned_rn: int | None = None
+        prev_returned_row: dict | None = None
         for index, r in enumerate(rows):
-            state_json = r["state_json"] if isinstance(r["state_json"], dict) else {}
+            state_json = r["state_json"]
             telemetry_summary = summarize_state_eisv_telemetry(state_json)
             axis_readings = _compact_axis_readings(state_json)
             point = {
@@ -119,7 +120,7 @@ async def http_agent_history(request):
             }
             obs_prev_point, interval_inflection = _resolve_inflection_predecessor(
                 prev_returned_point=points[-1] if points else None,
-                prev_returned_rn=prev_returned_rn,
+                prev_returned_row=prev_returned_row,
                 curr_row=r,
                 curr_point=point,
                 mode=mode,
@@ -129,8 +130,7 @@ async def http_agent_history(request):
             point["inflection"] = _point_inflection(obs_prev_point, point)
             if interval_inflection is not None:
                 point["sampled_interval_inflection"] = interval_inflection
-            curr_rn = r.get("rn")
-            prev_returned_rn = curr_rn if isinstance(curr_rn, int) else None
+            prev_returned_row = r
             envelope_requested = telemetry_mode == "all" or (
                 telemetry_mode == "latest" and index == len(rows) - 1
             )
@@ -194,12 +194,38 @@ def _parse_iso_datetime(value):
         return None
 
 
+def _decode_json_object(value) -> dict:
+    """Decode a JSONB column value arriving as a dict or unparsed JSON text."""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, (str, bytes)):
+        try:
+            parsed = json.loads(value)
+            return parsed if isinstance(parsed, dict) else {}
+        except (TypeError, ValueError):
+            return {}
+    return {}
+
+
+def _normalize_history_row(row) -> dict:
+    """Convert an asyncpg.Record or dict row into a plain dict with decoded state_json."""
+    d = row if isinstance(row, dict) else dict(row)
+    raw_state = d.get("state_json")
+    if not isinstance(raw_state, dict):
+        d = dict(d)
+        d["state_json"] = _decode_json_object(raw_state)
+    return d
+
+
 def _decode_unsampled_prev(row) -> tuple[bool, dict | None]:
     """Extract the pre-window/pre-decimation SQL predecessor projection when present."""
-    if not isinstance(row, dict) or "unsampled_prev" not in row:
+    if row is None:
         return False, None
-    raw = row.get("unsampled_prev")
-    if isinstance(raw, str):
+    d = row if isinstance(row, dict) else dict(row)
+    if "unsampled_prev" not in d:
+        return False, None
+    raw = d.get("unsampled_prev")
+    if isinstance(raw, (str, bytes)):
         try:
             raw = json.loads(raw)
         except (TypeError, ValueError):
@@ -226,8 +252,9 @@ def _reconstruct_stated_confidence_series(rows: list) -> list[dict | None]:
     seq_prev_tail: tuple | None = None
     seq_prev_recorded_at = None
 
-    for index, r in enumerate(rows):
-        state_json = r["state_json"] if isinstance(r.get("state_json"), dict) else {}
+    for index, raw_row in enumerate(rows):
+        r = _normalize_history_row(raw_row)
+        state_json = r["state_json"]
         block = state_json.get("stated_confidence")
         history = clean_history(block.get("history") if isinstance(block, dict) else None)
         envelope = state_json.get("eisv_telemetry")
@@ -435,7 +462,12 @@ def _unsampled_prev_point_projection(
     }
 
 
-def _transition_inflection_between(prev_point: dict | None, curr_point: dict | None) -> tuple[list[str], dict]:
+def _transition_inflection_between(
+    prev_point: dict | None,
+    curr_point: dict | None,
+    *,
+    require_same_segment: bool = True,
+) -> tuple[list[str], dict]:
     """Compare two points for source_switch or composition_shift only."""
     if prev_point is None or curr_point is None:
         return [], {}
@@ -468,7 +500,7 @@ def _transition_inflection_between(prev_point: dict | None, curr_point: dict | N
 
     curr_seg = (curr_point.get("chart_segments") or {}).get("eisv")
     prev_seg = (prev_point.get("chart_segments") or {}).get("eisv")
-    same_segment = curr_seg == prev_seg
+    same_segment = (curr_seg == prev_seg) if require_same_segment else (curr_meas == prev_meas)
     curr_terms = curr_tel.get("active_terms")
     prev_terms = prev_tel.get("active_terms")
     if (
@@ -503,7 +535,7 @@ def _transition_inflection_between(prev_point: dict | None, curr_point: dict | N
 def _resolve_inflection_predecessor(
     *,
     prev_returned_point: dict | None,
-    prev_returned_rn: int | None,
+    prev_returned_row: dict | None,
     curr_row: dict,
     curr_point: dict,
     mode: str,
@@ -514,18 +546,23 @@ def _resolve_inflection_predecessor(
 
     Observation-level inflection compares ``curr_point`` strictly against its
     immediate unsampled predecessor (``rn - 1``). When decimation skips one or
-    more observations between ``prev_returned_point`` and ``curr_point``, any
-    transition across the skipped observations is surfaced separately as
+    more observations between ``prev_returned_point`` and ``curr_point``,
+    net endpoint differences and pre-decimation SQL run-counter excursions
+    (source, instrument, and behavioral term composition) across the skipped
+    observations ``(prev_returned_rn, curr_rn - 1]`` are surfaced separately on
     ``sampled_interval_inflection`` rather than stamped with ``curr_point``'s
     timestamp.
     """
-    has_sql_lineage, sql_prev = _decode_unsampled_prev(curr_row)
-    curr_rn = curr_row.get("rn") if isinstance(curr_row, dict) else None
+    curr_d = _normalize_history_row(curr_row)
+    prev_ret_d = _normalize_history_row(prev_returned_row) if prev_returned_row is not None else None
+    has_sql_lineage, sql_prev = _decode_unsampled_prev(curr_d)
+    curr_rn = curr_d.get("rn")
+    prev_returned_rn = prev_ret_d.get("rn") if prev_ret_d is not None else None
 
     if has_sql_lineage:
         obs_prev = (
             _unsampled_prev_point_projection(
-                sql_prev, curr_row=curr_row, curr_point=curr_point
+                sql_prev, curr_row=curr_d, curr_point=curr_point
             )
             if sql_prev is not None
             else None
@@ -535,20 +572,56 @@ def _resolve_inflection_predecessor(
             if isinstance(curr_rn, int) and isinstance(prev_returned_rn, int)
             else 0
         )
-        if prev_returned_point is not None and obs_prev is not None and skipped > 0:
+        if (
+            prev_returned_point is not None
+            and prev_ret_d is not None
+            and obs_prev is not None
+            and sql_prev is not None
+            and skipped > 0
+        ):
             gap_causes, gap_detail = _transition_inflection_between(
-                prev_returned_point, obs_prev
+                prev_returned_point, obs_prev, require_same_segment=False
             )
-            prev_ret_seg = (prev_returned_point.get("chart_segments") or {}).get("eisv")
-            obs_prev_seg = (obs_prev.get("chart_segments") or {}).get("eisv")
+            prev_src_run = prev_ret_d.get("source_run")
+            obs_prev_src_run = curr_d.get("prev_obs_source_run")
             if (
-                not gap_causes
-                and isinstance(prev_ret_seg, int)
-                and isinstance(obs_prev_seg, int)
-                and obs_prev_seg > prev_ret_seg
+                "source_switch" not in gap_causes
+                and isinstance(prev_src_run, int)
+                and isinstance(obs_prev_src_run, int)
+                and obs_prev_src_run > prev_src_run
             ):
-                gap_causes = ["source_excursion"]
-                gap_detail = {"segment_delta": obs_prev_seg - prev_ret_seg}
+                gap_causes.append("source_excursion")
+                gap_detail["source_transitions"] = obs_prev_src_run - prev_src_run
+
+            prev_inst = prev_ret_d.get("instrument_id")
+            obs_prev_inst = sql_prev.get("instrument_id")
+            prev_inst_run = prev_ret_d.get("instrument_run")
+            obs_prev_inst_run = curr_d.get("prev_obs_instrument_run")
+            if prev_inst != obs_prev_inst:
+                gap_causes.append("instrument_change")
+                gap_detail["instrument_change"] = {
+                    "from": prev_inst,
+                    "to": obs_prev_inst,
+                }
+            elif (
+                isinstance(prev_inst_run, int)
+                and isinstance(obs_prev_inst_run, int)
+                and obs_prev_inst_run > prev_inst_run
+            ):
+                gap_causes.append("instrument_excursion")
+                gap_detail["instrument_transitions"] = obs_prev_inst_run - prev_inst_run
+
+            prev_comp_run = prev_ret_d.get("composition_run")
+            obs_prev_comp_run = curr_d.get("prev_obs_composition_run")
+            if (
+                "composition_shift" not in gap_causes
+                and isinstance(prev_comp_run, int)
+                and isinstance(obs_prev_comp_run, int)
+                and obs_prev_comp_run > prev_comp_run
+            ):
+                gap_causes.append("composition_excursion")
+                gap_detail["composition_transitions"] = obs_prev_comp_run - prev_comp_run
+
             if gap_causes:
                 return obs_prev, {
                     "after_t": prev_returned_point.get("t"),
@@ -571,7 +644,7 @@ def _resolve_inflection_predecessor(
     )
     if prev_returned_point is not None and skipped_mock > 0:
         gap_causes, gap_detail = _transition_inflection_between(
-            prev_returned_point, curr_point
+            prev_returned_point, curr_point, require_same_segment=False
         )
         interval = (
             {

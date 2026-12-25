@@ -205,14 +205,21 @@
       const skipped = gapInf.skipped_observations || 1;
       if (gapInf.causes.includes("source_switch") && gapInf.source_change) {
         lines.push(`Prior sampled gap (${skipped} unplotted): ${gapInf.source_change.from} → ${gapInf.source_change.to}`);
+      } else if (gapInf.causes.includes("source_excursion")) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): source excursion`);
+      }
+      if (gapInf.causes.includes("instrument_change") && gapInf.instrument_change) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): instrument ${gapInf.instrument_change.from || "unrecorded"} → ${gapInf.instrument_change.to || "unrecorded"}`);
+      } else if (gapInf.causes.includes("instrument_excursion")) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): instrument excursion`);
       }
       if (gapInf.causes.includes("composition_shift")) {
         const added = histFormatTermShift(gapInf.added_terms);
         const dropped = histFormatTermShift(gapInf.dropped_terms);
         const parts = [added ? `+${added}` : "", dropped ? `−${dropped}` : ""].filter(Boolean).join("; ");
         lines.push(`Prior sampled gap (${skipped} unplotted): ${parts || "active terms changed"}`);
-      } else if (gapInf.causes.includes("source_excursion")) {
-        lines.push(`Prior sampled gap (${skipped} unplotted): source excursion`);
+      } else if (gapInf.causes.includes("composition_excursion")) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): transient composition shift`);
       }
     }
     const sc = point && point.stated_confidence;

@@ -305,13 +305,9 @@ async def _query_fixture_history(fixture_rows, mode="recent", limit=3):
         sql = fixture_ctes + sql.strip().removeprefix("WITH ")
         async with conn.transaction(readonly=True):
             rows = await conn.fetch(sql, *arguments, json.dumps(fixture_rows))
-        # The production pool decodes jsonb; raw asyncpg uses strings.
-        result = []
-        for row in rows:
-            decoded = dict(row)
-            decoded["state_json"] = json.loads(decoded["state_json"])
-            result.append(decoded)
-        db = _DB(result)
+        # Pass raw asyncpg.Record rows directly (where JSONB arrives as str, matching
+        # src/db/postgres_backend.py which registers no custom JSONB codec).
+        db = _DB(rows)
         with patch("src.http_routes.access._check_http_auth", return_value=True), \
              patch("src.db.get_db", return_value=db):
             return _client().get(
@@ -968,3 +964,116 @@ async def test_sql_decimation_keeps_inflection_on_true_predecessor_and_reports_s
     assert r_pts[1]["t"] == t_c_persisted.isoformat()
     assert r_pts[1]["stated_confidence"]["source"] == "stated"
     assert r_pts[1]["stated_confidence"]["value"] == pytest.approx(0.9)
+
+    # Instrument version change + composition excursion (drop and return across two skipped
+    # rows) over raw asyncpg.Record + JSON string state_json:
+    # With 7 rows and limit=2 -> step = 7 // 2 = 3 -> sampled rns are {1, 3, 6, 7}, so
+    # between rn=3 and rn=6, BOTH rn=4 and rn=5 are skipped!
+    # - Between rn=1 and rn=3 (rn=2 skipped): instrument_id changes v1 -> v2 while source
+    #   stays behavioral/behavioral_sensor (must report instrument_change, NOT source_excursion).
+    # - Between rn=3 and rn=6 (rn=4 and rn=5 skipped): outcome_success drops at rn=4 and
+    #   returns at rn=5, so rn=3 and rn=5 have identical active_terms (must still report
+    #   composition_excursion via pre-decimation composition_run!).
+    def _with_inst(sj: dict, inst_id: str) -> dict:
+        return {**sj, "eisv_instrument": {"id": inst_id}}
+
+    seven_rows = []
+    for idx, (inst_id, has_out) in enumerate([
+        ("era-v1", True),   # rn=1 (sampled)
+        ("era-v2", True),   # rn=2 (skipped: instrument_id switches v1 -> v2!)
+        ("era-v2", True),   # rn=3 (sampled: same instrument as rn=2)
+        ("era-v2", False),  # rn=4 (skipped: outcome_success drops!)
+        ("era-v2", True),   # rn=5 (skipped: outcome_success returns!)
+        ("era-v2", True),   # rn=6 (sampled: endpoints rn=3 and rn=5 match, excursion in gap!)
+        ("era-v2", True),   # rn=7 (sampled)
+    ], start=1):
+        seven_rows.append({
+            "state_id": idx,
+            "identity_id": 1,
+            "recorded_at": (t_a + timedelta(minutes=idx)).isoformat(),
+            "integrity": 0.50, "entropy": 0.18, "volatility": 0.00, "coherence": 0.50,
+            "risk_score": 0.10, "epistemic_class": "agent_report", "synthetic": False,
+            "state_json": _with_inst(_mk_beh_state_json(has_out, h1, None), inst_id),
+        })
+
+    excursion_payload = await _query_fixture_history(seven_rows, mode="all", limit=2)
+    e_pts = excursion_payload["points"]
+    assert len(e_pts) == 4  # rns 1, 3, 6, 7
+
+    # Gap before rn=3 (e_pts[1], skipping rn=2): instrument_change era-v1 -> era-v2, NOT source_excursion.
+    gap_inst = e_pts[1]["sampled_interval_inflection"]
+    assert gap_inst["causes"] == ["instrument_change"]
+    assert gap_inst["instrument_change"] == {"from": "era-v1", "to": "era-v2"}
+    assert "source_excursion" not in gap_inst["causes"]
+
+    # Gap before rn=6 (e_pts[2], skipping rn=4 and rn=5): transient drop+return of outcome_success!
+    assert "composition_shift" not in e_pts[2]["inflection"]["causes"]
+    gap_comp = e_pts[2]["sampled_interval_inflection"]
+    assert gap_comp["skipped_observations"] == 2
+    assert gap_comp["causes"] == ["composition_excursion"]
+    assert gap_comp["composition_transitions"] == 2
+
+
+def test_history_decodes_non_mapping_record_rows_with_string_state_json():
+    """Unit test without PostgreSQL: mimic asyncpg.Record (neither dict nor Mapping)
+    carrying JSON-encoded str state_json and str unsampled_prev.
+    """
+    class _FakeAsyncpgRecord:
+        """Minimal record supporting keys()/getitem/iter-of-keys/dict(rec), not isinstance(dict)."""
+        def __init__(self, data: dict):
+            self._data = dict(data)
+
+        def keys(self):
+            return self._data.keys()
+
+        def __getitem__(self, key):
+            return self._data[key]
+
+    t0 = datetime(2026, 8, 9, 18, 0, 0, tzinfo=timezone.utc)
+    t1 = t0 + timedelta(seconds=10)
+    raw = _row()
+    raw["recorded_at"] = t1
+    raw["rn"] = 2
+    raw["instrument_id"] = "era-1"
+    raw["source_run"] = 0
+    raw["instrument_run"] = 0
+    raw["composition_run"] = 0
+    raw["prev_obs_source_run"] = 0
+    raw["prev_obs_instrument_run"] = 0
+    raw["prev_obs_composition_run"] = 0
+    sj = {
+        **raw["state_json"],
+        "action": "guide",
+        "verdict": "caution",
+        "stated_confidence": {
+            "history": [{"value": 0.5, "at": t0.isoformat(), "source": "stated"}],
+        },
+    }
+    sj["eisv_telemetry"]["self_report"] = {
+        "confidence_reported": 0.5,
+        "confidence_effective": 0.5,
+        "confidence_dampened": False,
+    }
+    raw["state_json"] = json.dumps(sj)
+    raw["unsampled_prev"] = json.dumps({
+        "recorded_at": t0.isoformat(),
+        "primary_source": "behavioral",
+        "measurement_source": "physical",
+        "instrument_id": "era-1",
+        "telemetry_available": True,
+        "stated_tail": {"value": 0.5, "at": t0.isoformat(), "source": "stated"},
+    })
+    record = _FakeAsyncpgRecord(raw)
+    assert not isinstance(record, dict)
+
+    with patch("src.http_routes.access._check_http_auth", return_value=True), \
+         patch("src.db.get_db", return_value=_DB([record])):
+        resp = _client().get("/v1/agents/agent-1/history?limit=1")
+    assert resp.status_code == 200
+    pt = resp.json()["points"][0]
+    assert pt["action"] == "guide"
+    assert pt["verdict"] == "caution"
+    assert pt["telemetry"]["measurement_source"] == "physical"
+    # Predecessor stated_tail from unsampled_prev was read despite non-dict Record + str JSONB.
+    assert pt["stated_confidence"]["source"] == "not_stated"
+    assert pt["stated_confidence"]["value"] is None

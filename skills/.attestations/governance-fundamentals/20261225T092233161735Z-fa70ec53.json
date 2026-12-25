@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-fundamentals",
-  "verified_at": "2026-12-25T09:15:10Z",
+  "verified_at": "2026-12-25T09:22:33Z",
   "verified_date": "2026-12-25",
-  "verifier": "Kenny Wang",
+  "verifier": "Antigravity (gemini-4-carbon-high): re-checked eisv_telemetry active_terms_summary, post_update_helpers confidence_statement_source, and dashboard inflection tape",
   "source_digests": {
     "unitares/config/governance_config.py": "6112deea9bd0c7e9",
     "unitares/docs/EISV_COMPUTATION.md": "eb825d02c6bbc969",
