@@ -646,6 +646,7 @@ async def record_agent_state(
     coherence_form: Optional[str] = None,
     eisv_instrument: Optional[Mapping[str, Any]] = None,
     report_excerpt: Optional[str] = None,
+    stated_confidence: Optional[Mapping[str, Any]] = None,
 ) -> int:
     """
     Record agent EISV state to PostgreSQL.
@@ -742,6 +743,10 @@ async def record_agent_state(
     # hydrate gap that left the fleet permanently is_baselined=false (2026-06-03).
     if behavioral_eisv:
         state_json["behavioral_eisv"] = dict(behavioral_eisv)
+    # The agent's own stated-confidence history (src/stated_confidence.py), so
+    # the trace survives a restart. Display only: nothing computed reads it.
+    if stated_confidence:
+        state_json["stated_confidence"] = dict(stated_confidence)
     # Which instrument produced this row's EISV: "physical" (caller published
     # sensor_data["eisv"], e.g. Lumen's Pi) or "behavioral" (computed here from
     # governance observables). phases.py gates the behavioral sensor on the
@@ -848,6 +853,18 @@ async def get_agent_state_history(
             identity.identity_id, limit=limit, exclude_synthetic=True
         )
     return await db.get_agent_state_history(identity.identity_id, limit=limit)
+
+
+async def get_latest_state_json_block(agent_id: str, key: str) -> Optional[Any]:
+    """``state_json[key]`` from the newest measured row that carries it, or None."""
+    await _ensure_db_ready()
+    db = get_db()
+
+    identity = await db.get_identity(agent_id)
+    if not identity:
+        return None
+
+    return await db.get_latest_state_json_block(identity.identity_id, key)
 
 
 async def get_latest_agent_state(agent_id: str) -> Optional[AgentStateRecord]:

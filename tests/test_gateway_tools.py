@@ -60,6 +60,7 @@ class TestHandleCheckin:
             "summary": "Fixed bug",
             "complexity": 0.5,
             "confidence": 0.7,
+            "confidence_source": "gateway_default",
         })
 
     @pytest.mark.asyncio
@@ -80,6 +81,7 @@ class TestHandleCheckin:
             "summary": "Work",
             "complexity": 0.5,
             "confidence": 0.7,
+            "confidence_source": "gateway_default",
             "agent_id": "perplexity-bot",
         })
 

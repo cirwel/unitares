@@ -78,6 +78,13 @@ Pure-unit suites (e.g. `tests/test_naming_helpers.py`, `tests/test_lifecycle_age
 - **Update tests in the same PR.** Bug fixes that don't include a regression test won't merge.
 - **Identity-touching changes** require reading [`docs/ontology/identity.md`](../docs/ontology/identity.md) and [`AGENTS.md`](../AGENTS.md) first. The identity layer is the most constraint-laden part of the system.
 
+## Documentation conventions
+
+- **Two kinds of document.** A *record* has a date in its filename and stays as written; the only later edit is a pointer to what replaced it. A *living document* states the current position only: no dated notes, no "previously", no review history. Git keeps the history.
+- **One home per changing fact.** A status, a date, a count or a PR's state is stated in one document; everywhere else links to it.
+- **Cite code by file and symbol**, not by line number.
+- **The PR that builds, closes or moves something updates the documents that name it.** `scripts/diagnostics/check_doc_health.py` fails on a reference to a file that was moved or deleted.
+
 ## Code style
 
 - Python 3.14+. Format touched Python files with `ruff format` and lint with

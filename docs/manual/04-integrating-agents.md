@@ -2,8 +2,8 @@
 
 [← Running the server](03-running-the-server.md) · [Manual index](README.md) · [Next: Reading the record →](05-reading-the-signals.md)
 
-This chapter owns the minimal agent workflow. Transport-specific configuration
-belongs in [`MCP_CLIENTS.md`](../integration/MCP_CLIENTS.md), and exact runtime
+This chapter owns the minimal agent workflow. How a client connects belongs in
+[Connecting a client](../integration/MCP_CLIENTS.md), and exact runtime
 schemas belong to `list_tools()` / `describe_tool()` and
 [`src/tool_schemas.py`](../../src/tool_schemas.py).
 
@@ -59,6 +59,10 @@ shares the workspace. Do not call bare `identity()` or `onboard()` to find out
 who you are: with no arguments they resolve whatever the transport suggests,
 which proves no ownership. Full rules: [`identity.md`](../ontology/identity.md).
 
+One identity response to expect: a succession claim naming a still-running
+parent is rejected (`lineage_state: "rejected_coincidental"`, audited as
+`lineage_coincidental_rejected`) and the declared parent is cleared.
+
 Short dispatched subagents usually should not onboard. If one genuinely needs
 its own identity, declare the dispatcher as parent with
 `spawn_reason="subagent"`; having an identity creates no check-in quota. Use
@@ -92,15 +96,18 @@ legacy `GOVERNANCE_TOOL_MODE` values are ignored.
 | Recover from a pause | `self_recovery(...)` | — |
 
 Canonical implementations remain callable for independently upgraded clients.
+Use raw `onboard(...)` instead of `start_session` when targeting older servers
+or when a raw implementation response shape is required.
 On the default surface, a form such as `knowledge(action="details", ...)` below
 means `use_tool(tool_name="knowledge", arguments={"action": "details", ...})`;
 the server writes its own hints in that form.
 
-The primary tools return a compact agent-facing envelope. Read aliases,
+The primary tools return a compact agent-facing envelope that lifts
+`agent_uuid`, `client_session_id` and `next_action`. Read aliases,
 bounded `sync_state` modes, and the write acknowledgements of `store_finding`,
 `update_finding` and `record_result` omit the repeated raw payload by default,
-as does a plain fresh `start_session` (pass `response_mode="full"` on the mint
-to keep it) and a routine `request_review`: one whose review opened and now
+as does a plain fresh `start_session`, which carries no `raw_governance_hint`
+(pass `response_mode="full"` on the mint to keep the payload) and a routine `request_review`: one whose review opened and now
 waits on a known move (`response_shape: "routine"`, with `state_summary`
 keeping `session_id`, `phase` and `whose_move`). A review ack that carries the
 review itself (a verdict, recusal, facilitation request or reviewer-host limit)
@@ -123,13 +130,19 @@ apply, it is a `knowledge(action="details", discovery_id=...)` read, which
 returns the stored record rather than the ack's payload. No read returns the
 omitted payload, so these three write acks do not set
 `raw_governance_available`, and neither does a bounded `sync_state`: no read
-returns a check-in's own decision payload, and `response_mode="full"` applies
-to the next check-in, which writes one. Write-time warnings and a bounded
+returns a check-in's own decision payload (reason, margin, policy gates,
+enforcement), `check_working_state(verbosity="full")` reports the current state
+rather than what the check-in decided, and `response_mode="full"` applies
+to the next check-in, which writes one. Only the two read aliases set the flag. Write-time warnings and a bounded
 `related_discoveries` snapshot stay in the ack because that read does not
 return the warnings or the snapshot's summary previews; the snapshot's ids are
 the stored record's `related_to`, so a `store_finding` ack that carries the
 snapshot does not repeat them as `state_summary.related_to`. The canonical
-`knowledge` tool returns their whole payload directly. These three write
+`knowledge` tool returns their whole payload directly. Over REST and stdio a
+finding alias called with an explicit `action` other than its own (for example
+`update_finding(action="details", ...)`) runs that `knowledge` action, and its
+response keeps the payload under `raw_governance`, since it is that action's
+answer rather than a write ack; its `next_action` names the action that ran. These three write
 acknowledgements keep the ids a caller needs next (`discovery_id`,
 `state_summary.outcome_id`). The finding writes also carry `agent_uuid`, and
 add `written_as` (the writer's `agent_id`, `display_name` and assurance tier)
@@ -260,29 +273,10 @@ components. Their meaning and maturity stages are in
 
 ## 4.5 Connect a client or resident
 
-- MCP client, hosted connector, authentication, and remote transport matrix:
-  [`MCP_CLIENTS.md`](../integration/MCP_CLIENTS.md) (Streamable HTTP `/mcp/`,
-  `npx mcp-remote` stdio bridge, and Bearer or OAuth 2.1 on a dedicated
-  `UNITARES_OAUTH_PUBLIC_PORT` listener for hosted connectors like Claude.ai,
-  ChatGPT, and Perplexity).
-- Long-running or scheduled agents: use the
-  [`unitares-sdk`](../../agents/sdk/README.md) and its `GovernanceAgent` pattern.
-- Codex, Claude Code, and ChatGPT: use the
-  [governance plugin](https://github.com/cirwel/unitares-governance-plugin) for
-  MCP, lifecycle hooks, skills, and per-file edit leases via the lease plane in
-  Claude Code and Codex ([Installation](02-install.md#on-a-server)), or its
-  [hook-free portable skill package](https://github.com/cirwel/unitares-governance-plugin/blob/master/docs/chatgpt.md)
-  for ChatGPT; see [`CODEX_START.md`](../guides/CODEX_START.md) for the explicit
-  Codex and ChatGPT lifecycle workflow.
-- Hermes Agent: install the reviewed `unitares` plugin from the Hermes plugin
-  catalog with `hermes plugins install unitares`
-  (`hermes plugins install cirwel/unitares-host-adapter` installs the
-  unreleased repository version instead). At install it asks
-  for `UNITARES_MCP_URL`, your server's endpoint (for example
-  `http://localhost:8767/mcp/`); with it unset, the plugin logs a warning and
-  sends nothing.
-- Other model hosts and thin clients: use the
-  [host adapter](https://github.com/cirwel/unitares-host-adapter).
+Every way to reach the server (one-command install, direct MCP, stdio bridge,
+REST, hosted connector, gateway) and every layer that adds the lifecycle
+(governance plugin, host adapter, Python SDK) is listed once, with its setup, in
+[Connecting a client](../integration/MCP_CLIENTS.md#routes).
 
 ---
 

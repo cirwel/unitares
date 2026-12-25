@@ -161,6 +161,10 @@ server computes the behavioral sensor
 (`eisv_telemetry.shadow_ablations.regime_self_loop_neutralized`), holding the
 term at its observed fleet level, 0.12, rather than the 0.1 default used here.
 
+*Note, 2026-12-24.* The wait described above no longer applies as written: see the
+[stop-rule amendment of 2026-10-15](../../proposals/registered/eisv-outcome-grounding-stop-rule-v0.md#amendment-2026-10-15-data-boundary-at-the-first-instrument-change)
+and the [registered read, run 2026-11-03](../../proposals/registered/eisv-outcome-grounding-stop-rule-v0.md#result-2026-11-03).
+
 ## Reproduce
 
 ```bash
