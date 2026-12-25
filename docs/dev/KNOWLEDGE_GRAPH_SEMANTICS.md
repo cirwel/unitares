@@ -59,8 +59,9 @@ Search content has three retrieval tiers, surfaced in every search response as
   follow-up to a search.
 
 The friendly `search_shared_memory` alias defaults to its lean experience
-envelope, keeps the first three one-line rows under `memory_suggestions`, and omits
-the repeated canonical result set unless `response_mode="full"` is requested.
+envelope, keeps the first three one-line rows under `memory_suggestions`, lists
+up to 17 further results one line each under `more_results` (not when `limit`
+is 3 or less), and omits the repeated canonical result set unless `response_mode="full"` is requested.
 Because the lean/compact envelope only carries a digest, it forces
 `include_details=false` before the canonical search serializes results.
 `include_details=true` does not make details visible there: the response reports
@@ -93,13 +94,17 @@ filters, so cross-source linking does not require separate databases.
 The store is **last-write-wins with no optimistic locking** — there is no
 version column and no conflict detection. Specifically:
 
-- **`INSERT ... ON CONFLICT (id) DO UPDATE`** (`src/db/mixins/knowledge_graph.py`):
-  two writes with the same `id` collapse — the second silently UPDATEs the
-  first (summary, details, tags, status, provenance_chain, updated_at).
+- **`INSERT ... ON CONFLICT (id) DO UPDATE`** (`src/db/mixins/knowledge_graph.py`)
+  is the default storage write, which deterministic-id writers rely on: two
+  writes with the same `id` collapse — the second silently UPDATEs the
+  first (summary, details, tags, status, provenance_chain, updated_at). New
+  discoveries are written with `must_be_new=True` (`_add_new_discovery`): an
+  id already in use is refused and a later id is minted, so a collision
+  cannot replace an existing entry.
 - **ID minting** (`_new_discovery_id`): strictly monotonic within a single
-  process (bumps 1µs on collision). **Residual risk:** two *separate* processes
-  can still mint the same microsecond id; closing that fully is a contract
-  change, not yet made.
+  process (bumps 1µs on collision). Two *separate* processes can still mint
+  the same microsecond id; `_add_new_discovery` catches that at the write and
+  stores the later writer under a new id.
 - **Edit ownership** is enforced only on **high/critical** discoveries: a
   non-owner may move status to `{resolved, closed, wont_fix}` but cannot edit
   content/metadata. Low-severity discoveries are freely multi-agent editable.

@@ -823,7 +823,15 @@ def cli_main(argv: list[str] | None = None) -> int:
         prog="unitares",
         description="Run UNITARES, or connect an agent to it. With no command it does whichever is needed.",
     )
-    parser.add_argument("command", nargs="?", choices=("status", "stop", "serve"), help=argparse.SUPPRESS)
+    # `serve` is what the launcher runs for itself; it is accepted but not listed.
+    parser.add_argument(
+        "command",
+        nargs="?",
+        choices=("status", "stop", "serve"),
+        metavar="{status,stop}",
+        help="status: show whether it is running and where your data and settings are. "
+        "stop: stop the server and keep your data.",
+    )
     parser.add_argument("--version", action="version", version=f"unitares {_installed_version()}")
     args = parser.parse_args(argv)
     try:
