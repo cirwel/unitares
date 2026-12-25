@@ -1149,7 +1149,6 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
 
         from ..tool_stability import (
             alias_full_description,
-            expand_description_pointers,
             get_tool_stability,
             resolve_tool_alias,
         )
