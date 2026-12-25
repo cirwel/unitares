@@ -267,15 +267,37 @@ async def test_the_main_servers_port_is_never_taken(monkeypatch):
 
 
 @pytest.mark.parametrize("address", ["127.0.0.1", "0.0.0.0"])
-async def test_a_port_that_something_else_has_is_left_alone(monkeypatch, address):
+async def test_a_port_that_something_else_has_is_left_alone(monkeypatch, address, caplog):
     monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", "1")
     with socket.socket() as other:
         other.bind((address, 0))
         other.listen()
-        monkeypatch.setenv("UNITARES_LEASE_PLANE_HTTP_PORT", str(other.getsockname()[1]))
+        taken = other.getsockname()[1]
+        monkeypatch.setenv("UNITARES_LEASE_PLANE_HTTP_PORT", str(taken))
+        with caplog.at_level("WARNING", logger=file_claims.logger.name):
+            async with file_claims.answering():
+                other.settimeout(2)
+                with socket.create_connection(("127.0.0.1", taken), timeout=2) as caller:
+                    # The look at whether the port is free may be waiting there as well.
+                    reached = [other.accept()[1] for _ in range(2)]
+                    assert caller.getsockname() in reached
+    assert f"port {taken} is already in use" in caplog.text
+    assert "UNITARES_LEASE_PLANE_HTTP_PORT" in caplog.text
+
+
+async def test_disabled_port_warnings_name_the_specific_cause(monkeypatch, caplog):
+    monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", "1")
+
+    monkeypatch.setenv("UNITARES_LEASE_PLANE_HTTP_PORT", "not-a-port")
+    with caplog.at_level("WARNING", logger=file_claims.logger.name):
         async with file_claims.answering():
-            other.settimeout(2)
-            with socket.create_connection(("127.0.0.1", other.getsockname()[1]), timeout=2) as caller:
-                # The look at whether the port is free may be waiting there as well.
-                reached = [other.accept()[1] for _ in range(2)]
-                assert caller.getsockname() in reached
+            pass
+    assert "UNITARES_LEASE_PLANE_HTTP_PORT must be a port number (1-65535); got 'not-a-port'" in caplog.text
+
+    caplog.clear()
+    port = _free_port()
+    monkeypatch.setenv("UNITARES_LEASE_PLANE_HTTP_PORT", str(port))
+    with caplog.at_level("WARNING", logger=file_claims.logger.name):
+        async with file_claims.answering(main_port=port):
+            pass
+    assert f"port {port} is used by the main server" in caplog.text

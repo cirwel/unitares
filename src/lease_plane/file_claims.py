@@ -325,14 +325,42 @@ async def answering(*, main_port: int | None = None) -> AsyncIterator[None]:
     if not wanted or not embedded_database():
         yield
         return
+    raw_port = os.getenv("UNITARES_LEASE_PLANE_HTTP_PORT", "").strip()
     try:
-        port = int(os.getenv("UNITARES_LEASE_PLANE_HTTP_PORT", "").strip() or DEFAULT_PORT)
-        # The main server binds after this; taking its port would stop it starting.
-        sock = _listening_socket(port) if 0 < port < 65536 and port != main_port else None
-    except (ValueError, OSError):
+        port = int(raw_port) if raw_port else DEFAULT_PORT
+    except ValueError:
+        logger.warning(
+            "file claims are off: UNITARES_LEASE_PLANE_HTTP_PORT must be a port number (1-65535); got %r",
+            raw_port,
+        )
+        yield
+        return
+    if not 0 < port < 65536:
+        logger.warning(
+            "file claims are off: UNITARES_LEASE_PLANE_HTTP_PORT must be a port number (1-65535); got %r",
+            raw_port,
+        )
+        yield
+        return
+    # The main server binds after this; taking its port would stop it starting.
+    if port == main_port:
+        logger.warning(
+            "file claims are off: port %d is used by the main server; "
+            "set UNITARES_LEASE_PLANE_HTTP_PORT to another port",
+            port,
+        )
+        yield
+        return
+    try:
+        sock = _listening_socket(port)
+    except OSError:
         sock = None
     if sock is None:
-        logger.warning("file claims are off: their port is taken, or UNITARES_LEASE_PLANE_HTTP_PORT is not a port")
+        logger.warning(
+            "file claims are off: port %d is already in use; "
+            "set UNITARES_LEASE_PLANE_HTTP_PORT to another port",
+            port,
+        )
         yield
         return
 
