@@ -999,6 +999,11 @@ async def prepare_unlocked_inputs(ctx: UpdateContext) -> None:
         "complexity": ctx.complexity,
         "epistemic_class": ctx.epistemic_class,
         "confidence_dampened": ctx.confidence_dampened,
+        # A relay's stand-in (the gateway's 0.7) is not the caller's statement.
+        "confidence_defaulted": (
+            isinstance(ctx.stated_confidence, dict)
+            and ctx.stated_confidence.get("source") == "defaulted"
+        ),
     }
     ctx.submitted_afferents = None
     try:

@@ -1278,6 +1278,11 @@ class UNITARESMonitor:
         # omits a confidence. With the switch off it is the statement itself.
         statement_inert = confidence_statement_inert_enabled()
         estimator_statement = None if statement_inert else confidence
+        # A value a relay filled in for a caller that stated nothing (the
+        # gateway's default) is not a statement. Read only under the switch.
+        statement_made = self_confidence is not None and not (
+            isinstance(agent_state, dict) and agent_state.get("confidence_defaulted")
+        )
         client_session_id = agent_state.get('client_session_id', '')
         
         # Extract tool usage stats for complexity grounding
@@ -1561,7 +1566,7 @@ class UNITARESMonitor:
             if statement_inert:
                 # Says whether the caller stated one, without changing the
                 # estimator's own source above.
-                mark_statement(confidence_metadata, self_confidence)
+                mark_statement(confidence_metadata, self_confidence if statement_made else None)
         else:
             confidence = float(confidence)
             # Agent-reported confidence is taken at face value, but it has NOT
@@ -1914,7 +1919,7 @@ class UNITARESMonitor:
         # (confidence_source 'reported' / 'reported_dampened'), so claim scoring
         # still reads what was claimed. When the estimator did not use it, the
         # value it used instead is recorded beside it.
-        statement_kept_from_estimator = statement_inert and self_confidence is not None
+        statement_kept_from_estimator = statement_inert and statement_made
         audit_estimator_details = (
             {
                 'estimator_confidence': float(confidence),
