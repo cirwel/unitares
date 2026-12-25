@@ -263,7 +263,7 @@ would remove them.
   and injected its action (`list_agents`, `observe_agent`,
   `request_dialectic_review`, `store_knowledge_graph`, `check_calibration`,
   `get_system_history`, `get_connection_status`, and 30 more; the full list and
-  replacements are in the [changelog entry](CHANGELOG.md)); each now returns
+  replacements are in the [changelog entry](https://github.com/cirwel/unitares/blob/v5.2.0/docs/CHANGELOG.md#320---2026-10-04)); each now returns
   `tool_not_found_error`, and the same router call with that action replaces it
   (#2593). The eight advertised workflow aliases and `get_server_info` remain,
   and the advertised surface digest is unchanged. These names were not
@@ -292,7 +292,7 @@ would remove them.
   unadvertised aliases that only redirected a guessed or pre-consolidation
   name to one that keeps its own (`status`, `start`, `checkin`, `hello`,
   `get_agent_api_key`, and 20 more; the full list and replacements are in the
-  [changelog entry](CHANGELOG.md)); each now returns `tool_not_found_error`
+  [changelog entry](https://github.com/cirwel/unitares/blob/v5.2.0/docs/CHANGELOG.md#310---2026-09-28)); each now returns `tool_not_found_error`
   (#2576). The eight advertised workflow aliases, the complete catalog, and
   the interface contract's advertised surface digest are unchanged. The HTTP
   adjudication surface (`/v1/sentinel/adjudication-queue`, `/adjudicate`,
