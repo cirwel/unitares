@@ -120,13 +120,15 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
     # journal's is not survived: this process holds nothing the journal
     # does not, and rebuilds from it when both are started again.
     Process.flag(:trap_exit, true)
-    journal_pid = GenServer.whereis(journal)
-    Process.link(journal_pid)
-    state = %{state | journal_pid: journal_pid}
 
-    case Journal.subscribe(journal, self()) do
-      {:ok, held} ->
-        {:ok, held |> Enum.reduce(state, &enqueue(&2, &1)) |> schedule()}
+    with pid when is_pid(pid) <- GenServer.whereis(journal),
+         true <- Process.link(pid),
+         {:ok, held} <- subscribe(journal) do
+      state = %{state | journal_pid: pid}
+      {:ok, held |> Enum.reduce(state, &enqueue(&2, &1)) |> schedule()}
+    else
+      nil ->
+        {:stop, {:journal_unavailable, :not_running}}
 
       {:error, :already_subscribed} ->
         # Another forwarder is delivering from this journal. Two would
@@ -136,6 +138,12 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
       {:error, reason} ->
         {:stop, {:journal_unavailable, reason}}
     end
+  end
+
+  defp subscribe(journal) do
+    Journal.subscribe(journal, self())
+  catch
+    :exit, _reason -> {:error, :not_running}
   end
 
   @impl true
@@ -354,6 +362,13 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
 
       :conflict ->
         settle(state, key, {:refused, "CHECKPOINT_KEY_CONFLICT"})
+
+      {:error, {:lookup_http_status, status}} when status in [400, 413] ->
+        # The server refuses this request itself, and the lookup repeats it.
+        # Trying again would hold up the queue for the same answer. The
+        # item is kept, since an earlier acceptance is not ruled out.
+        {_tag, reason} = verdict
+        settle(state, key, {:parked, reason})
 
       other ->
         # The lookup could not be made, so nothing is known. Try the

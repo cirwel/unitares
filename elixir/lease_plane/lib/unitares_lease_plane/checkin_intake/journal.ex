@@ -524,11 +524,12 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   end
 
   defp read(:stats, state) do
+    # By arrival time, not ordinal: a released item keeps its time and takes
+    # a new ordinal.
     oldest =
-      case Enum.min_by(state.pending, fn {ordinal, _} -> ordinal end, fn -> nil end) do
-        nil -> nil
-        {_, item} -> item.received_at
-      end
+      state.pending
+      |> Enum.map(fn {_ordinal, item} -> item.received_at end)
+      |> Enum.min(DateTime, fn -> nil end)
 
     %{
       pending: map_size(state.pending),
@@ -632,9 +633,11 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     end
   end
 
-  # Tells the subscriber about a newly stored item, once it is synced.
-  defp announce(%{subscriber: {pid, _ref}}, %{id: _} = item),
-    do: send(pid, {:checkin_intake_accepted, item})
+  # Tells the subscriber about a newly stored item, once it is synced. An
+  # item settled in the same batch has nothing left to deliver.
+  defp announce(%{subscriber: {pid, _ref}} = state, %{ordinal: ordinal} = item)
+       when is_map_key(state.pending, ordinal),
+       do: send(pid, {:checkin_intake_accepted, item})
 
   defp announce(_state, _nothing), do: :ok
 

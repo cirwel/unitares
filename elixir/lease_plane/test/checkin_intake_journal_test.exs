@@ -1004,6 +1004,33 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     stop(j)
   end
 
+  test "an item settled in the batch that stored it is not announced", %{dir: dir} do
+    j = start(dir)
+    {:ok, []} = Journal.subscribe(j, self())
+
+    assert [{:ok, 1}, :ok, {:ok, 2}] =
+             in_one_batch(j, [
+               fn -> Journal.append(j, item(1)) end,
+               fn -> Journal.settle(j, "id-1", {:refused, "X"}) end,
+               fn -> Journal.append(j, item(2)) end
+             ])
+
+    assert_receive {:checkin_intake_accepted, %{id: "id-2"}}, 5_000
+    refute_received {:checkin_intake_accepted, _}
+    stop(j)
+  end
+
+  test "the oldest pending arrival is a released item's own time", %{dir: dir} do
+    j = start(dir)
+    early = ~U[2026-01-01 00:00:00Z]
+    {:ok, 1} = Journal.append(j, item(1, %{received_at: early}))
+    {:ok, 2} = Journal.append(j, item(2, %{received_at: ~U[2026-01-02 00:00:00Z]}))
+    :ok = Journal.settle(j, "id-1", {:parked, "x"})
+    :ok = Journal.release(j, "id-1")
+    assert Journal.stats(j).oldest_pending_at == early
+    stop(j)
+  end
+
   test "a crash report does not print held payloads", %{dir: dir} do
     j = start(dir)
     {:ok, _} = Journal.append(j, Map.put(item(1), :payload, %{"secret" => "do-not-print-me"}))

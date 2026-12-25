@@ -667,6 +667,45 @@ defmodule UnitaresLeasePlane.CheckinIntake.ForwarderTest do
     assert_receive {:checkin_intake_settled, "id-1", {:parked, "retries_exhausted:" <> _}}, 3_000
   end
 
+  test "a request the server always refuses is parked at once", %{journal: journal} do
+    test = self()
+    {:ok, 1} = Journal.append(journal, item(1))
+    {:ok, 2} = Journal.append(journal, item(2))
+
+    deliver = fn item ->
+      send(test, {:sent, item.id})
+      if item.id == "id-1", do: {:ok, 413, "too large"}, else: accepted(item.id)
+    end
+
+    {:ok, _} =
+      Forwarder.start_link(
+        journal: journal,
+        deliver: deliver,
+        lookup: fn _ -> {:error, {:lookup_http_status, 413}} end,
+        observer: self()
+      )
+
+    assert_receive {:checkin_intake_settled, "id-1", {:parked, "http_413" <> _}}, 3_000
+    assert_receive {:checkin_intake_settled, "id-2", {:delivered, _}}, 3_000
+    assert_received {:sent, "id-1"}
+    refute_received {:sent, "id-1"}
+  end
+
+  test "a journal that is not running stops the start with a named reason" do
+    Process.flag(:trap_exit, true)
+    dead = spawn(fn -> :ok end)
+    Process.sleep(20)
+
+    for journal <- [:no_such_intake_journal, dead] do
+      assert {:error, {:journal_unavailable, :not_running}} =
+               Forwarder.start_link(
+                 journal: journal,
+                 deliver: fn _ -> :ok end,
+                 lookup: fn _ -> :not_found end
+               )
+    end
+  end
+
   test "a journal that cannot be read stops the start with a named reason" do
     defmodule BrokenJournal do
       @moduledoc false
