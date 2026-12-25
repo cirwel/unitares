@@ -108,7 +108,7 @@ async function section(historyResult, raw = events()) {
     return typeof historyResult === "function" ? historyResult(id, options) : historyResult;
   };
   dom.window.Chart = class FakeChart {
-    constructor(canvas, config) { this.canvas = canvas; this.data = config.data; this.options = config.options; charts.push(this); }
+    constructor(canvas, config) { this.canvas = canvas; this.data = config.data; this.options = config.options; this.plugins = config.plugins || []; charts.push(this); }
     destroy() { this.destroyed = true; }
     update() {}
   };
@@ -470,6 +470,8 @@ describe("EISV telemetry source separation", () => {
     ];
     const { dom, charts } = await section({ source: "live", data: { points: [] } }, jitter);
     const upper = charts[0], lower = charts[1];
+    const origTickColor = upper.options.scales.y.ticks.color;
+    const origTickFont = upper.options.scales.y.ticks.font;
     expect(upper.options.scales.y.min).toBe(0);
     expect(upper.options.scales.y.max).toBe(1);
     // V = -0.82 must not be clipped at -0.6 even in full mode.
@@ -479,14 +481,27 @@ describe("EISV telemetry source separation", () => {
     scale.value = "fit";
     scale.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
 
-    // Chart is updated in place (never destroyed) and enforces >= 0.08 span on sub-0.001 jitter.
+    // Chart is updated in place (never destroyed), preserves tick theme (color/font),
+    // and enforces >= 0.08 span on sub-0.001 jitter.
     expect(upper.destroyed).toBeUndefined();
+    expect(upper.options.scales.y.ticks.color).toBe(origTickColor);
+    expect(upper.options.scales.y.ticks.font).toEqual(origTickFont);
     expect(upper.options.scales.y.max - upper.options.scales.y.min).toBeGreaterThanOrEqual(0.08);
     expect(upper.options.scales.y.min).toBeGreaterThan(0.5);
     expect(upper.options.scales.y.max).toBeLessThan(0.9);
     expect(upper.options.scales.y.ticks.callback(0.71234)).toBe("0.712");
     // Lower chart in fit mode also keeps V = -0.82 inside bounds without clipping at -0.6.
     expect(lower.options.scales.y.min).toBeLessThanOrEqual(-0.82);
+
+    // Out-of-range reference line (coherenceEq=0.5 < y.min) does not draw outside the plot.
+    let stroked = 0;
+    const refPlugin = upper.plugins[0];
+    refPlugin.afterDraw({
+      ctx: { save() {}, beginPath() {}, setLineDash() {}, moveTo() {}, lineTo() {}, stroke() { stroked += 1; }, restore() {} },
+      chartArea: { left: 0, right: 100, top: 10, bottom: 200 },
+      scales: { y: { min: upper.options.scales.y.min, max: upper.options.scales.y.max, getPixelForValue: () => 260 } },
+    });
+    expect(stroked).toBe(0);
   });
 
   it("plots pre-EMA behavioral innovation only on behavioral-primary points and opens non-resident agents", async () => {
@@ -595,17 +610,38 @@ describe("EISV telemetry source separation", () => {
     expect(handled).toBe(true);
     expect(dom.window.document.getElementById("eisv-agent-pick").textContent).toContain("Live Push Agent");
 
-    // Switching window mode to recent requests consecutive recent rows.
+    // Switching window mode to recent requests consecutive recent rows and updates smoothed caption.
+    const liveSig = dom.window.document.getElementById("eisv-traj-signal");
+    liveSig.value = "smoothed";
+    liveSig.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
     const mode = dom.window.document.getElementById("eisv-traj-mode");
     mode.value = "recent";
     mode.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
     await new Promise((resolve) => dom.window.setTimeout(resolve, 0));
     expect(historyCalls.at(-1)).toEqual({ id: "ephemeral-1", options: { mode: "recent", limit: 120 } });
+    expect(dom.window.document.getElementById("eisv-trajectory").textContent).toContain("consecutive recent observations");
 
     // Inspector exposes the behavioral innovation column cleanly.
     await click(dom, "#eisv-inspect-latest");
     const inspectorText = dom.window.document.getElementById("eisv-observation-inspector").textContent;
     expect(inspectorText).toContain("behavioral innovation (obs − prior)");
     expect(inspectorText).toContain("-0.0220");
+
+    // Clearing the picker resets the source badge and preserves idle picker element identity across focused live events.
+    const activePicker = dom.window.document.getElementById("eisv-agent-pick");
+    activePicker.value = "";
+    activePicker.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+    expect(dom.window.document.querySelector("#eisv-trajectory .src-badge")).toBeNull();
+    const idlePicker = dom.window.document.getElementById("eisv-agent-pick");
+    idlePicker.focus();
+    dom.window.EISV.applyEvent({
+      type: "eisv_update",
+      agent_id: "ephemeral-3",
+      agent_name: "Focused Push Agent",
+      timestamp: "2026-12-24T12:05:00Z",
+      eisv: { E: 0.72, I: 0.65, S: 0.21, V: 0.07 },
+      coherence: 0.50,
+    });
+    expect(dom.window.document.getElementById("eisv-agent-pick")).toBe(idlePicker);
   });
 });

@@ -115,9 +115,14 @@
   function refLine(value, color) {
     return {
       id: "ref" + value, afterDraw(chart) {
-        const { ctx, chartArea: { left, right }, scales: { y } } = chart;
-        if (!y) return;
+        const { ctx, chartArea, scales } = chart;
+        const y = scales && scales.y;
+        if (!y || !chartArea) return;
+        if (typeof y.min === "number" && value < y.min) return;
+        if (typeof y.max === "number" && value > y.max) return;
+        const { left, right, top, bottom } = chartArea;
         const yp = y.getPixelForValue(value);
+        if (typeof top === "number" && typeof bottom === "number" && (yp < top || yp > bottom)) return;
         ctx.save(); ctx.beginPath(); ctx.setLineDash([4, 4]); ctx.strokeStyle = rgba(color, 0.5);
         ctx.moveTo(left, yp); ctx.lineTo(right, yp); ctx.stroke(); ctx.restore();
       },
@@ -667,6 +672,24 @@
       </select>`;
   }
 
+  let lastIdleMode = null;
+
+  function currentIdleMode() {
+    const hasRes = pickable();
+    const hasRec = (MODEL.recentAgents || []).some((a) => a && a.id);
+    return `${hasRes ? 1 : 0}:${hasRec ? 1 : 0}`;
+  }
+
+  function syncPickerOptionsInPlace() {
+    const picker = document.getElementById("eisv-agent-pick");
+    if (!picker || document.activeElement === picker) return;
+    const nextHTML = agentPickerOptionsHTML();
+    if (picker.innerHTML !== nextHTML) {
+      picker.innerHTML = nextHTML;
+      picker.value = selectedId || "";
+    }
+  }
+
   function renderTrajectory() {
     const mount = $("#eisv-trajectory");
     if (!mount) return;
@@ -676,6 +699,7 @@
         <span class="spring"></span>${controls}<span class="fresh">${sub}</span>${trajSource ? sourceBadge(trajSource) : ""}</div>`;
     const note = (txt) => `<p style="color:var(--muted);font-size:var(--text-sm);margin:0">${txt}</p>`;
     const hasRecent = (MODEL.recentAgents || []).some((a) => a && a.id);
+    lastIdleMode = selectedId ? null : currentIdleMode();
     let inner;
     if (!selectedId) inner = pickable()
       ? headHTML("click a row above") + note("Select a row in Fleet readings" + (hasRecent ? " or pick a recently active agent" : "") + " to see that agent's own EISV observation history.")
@@ -688,9 +712,12 @@
       const innNotice = trajSignal === "innovation" && !hasBehavioralInnovation(trajPoints)
         ? `<p class="sub" id="eisv-innovation-empty">No recorded behavioral innovation (obs − prior smoothed) in this window — requires behavioral-primary observations carrying persisted innovation.</p>`
         : "";
+      const samplingNote = trajMode === "recent"
+        ? "These are consecutive recent observations, spaced by observation order."
+        : "These are sampled observations, spaced by observation order.";
       const caption = trajSignal === "innovation"
         ? "Pre-EMA behavioral innovation (raw observation minus prior smoothed state), centered on zero to expose un-lagged impulses. Shown only where behavioral state was primary; ODE startup and held/unread axes omit values."
-        : "Each estimate is shown only where it supplied the reported values. Lines stop at recorded estimator, input-source, or instrument-version changes; unrecorded provenance is shown as points. ODE control feedback has its own source. These are sampled observations, spaced by observation order.";
+        : `Each estimate is shown only where it supplied the reported values. Lines stop at recorded estimator, input-source, or instrument-version changes; unrecorded provenance is shown as points. ODE control feedback has its own source. ${samplingNote}`;
       inner = headHTML(trajPoints.length + " state observations · " + esc(trajectorySources())) +
         `<p class="sub">${caption}</p>${innNotice}
          <div style="height:250px"><canvas id="eisv-traj-upper"></canvas></div>
@@ -753,8 +780,13 @@
   }
 
   function assignY(chart, nextY) {
-    if (chart && chart.options && chart.options.scales && chart.options.scales.y) {
-      Object.assign(chart.options.scales.y, nextY);
+    const y = chart && chart.options && chart.options.scales && chart.options.scales.y;
+    if (!y || !nextY) return;
+    y.min = nextY.min;
+    y.max = nextY.max;
+    if (nextY.ticks) {
+      if (y.ticks) Object.assign(y.ticks, nextY.ticks);
+      else y.ticks = Object.assign({}, nextY.ticks);
     }
   }
 
@@ -795,7 +827,9 @@
       } else if (t.id === "eisv-agent-pick") {
         const id = t.value;
         if (!id) {
-          selectedId = null; selectedName = null; trajPoints = []; trajContext = null; inspector = null;
+          ++selectionVersion;
+          selectedId = null; selectedName = null;
+          trajLoading = false; trajPoints = []; trajSource = null; trajContext = null; inspector = null;
           if (trajUpper) { trajUpper.destroy(); trajUpper = null; }
           if (trajLower) { trajLower.destroy(); trajLower = null; }
           renderTrajectory(); applySelectionHighlight();
@@ -876,11 +910,16 @@
     const hm = document.getElementById("eisv-heatmap");
     if (hm) { hm.innerHTML = heatmapHTML(MODEL.residents); applySelectionHighlight(); }
     // Keep any mounted agent picker options fresh without tearing down an open
-    // trajectory chart or inspector DOM node.
-    if (!selectedId) renderTrajectory();
-    else {
-      const picker = document.getElementById("eisv-agent-pick");
-      if (picker) picker.innerHTML = agentPickerOptionsHTML();
+    // trajectory chart, inspector DOM node, or a focused idle picker.
+    if (!selectedId) {
+      const idlePicker = document.getElementById("eisv-agent-pick");
+      if (lastIdleMode !== currentIdleMode() && (!idlePicker || document.activeElement !== idlePicker)) {
+        renderTrajectory();
+      } else {
+        syncPickerOptionsInPlace();
+      }
+    } else {
+      syncPickerOptionsInPlace();
     }
     const badge = document.querySelector("#eisv-mount .src-badge");
     if (badge) { badge.className = "src-badge " + MODEL.source; badge.textContent = MODEL.source; }

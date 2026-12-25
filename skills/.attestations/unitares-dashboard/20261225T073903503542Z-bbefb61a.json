@@ -1,15 +1,15 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "unitares-dashboard",
-  "verified_at": "2026-12-25T07:28:16Z",
+  "verified_at": "2026-12-25T07:39:03Z",
   "verified_date": "2026-12-25",
-  "verifier": "gemini-4-carbon-high (c9e0ec04): re-checked unitares-dashboard against EISV chart scale/innovation controls and Agents.retheme",
+  "verifier": "gemini-4-carbon-high (c9e0ec04): re-checked unitares-dashboard after settling Codex and Claude review findings on eisv.js",
   "source_digests": {
     "unitares/dashboard/EXTENSIONS.md": "4716d2889f87ef55",
     "unitares/dashboard/redesign/app.html": "52a9be42aa316eb1",
     "unitares/dashboard/redesign/data.js": "517277b314e0c41b",
     "unitares/dashboard/redesign/sections/connectors.js": "541c5fa3dba14b3d",
-    "unitares/dashboard/redesign/sections/eisv.js": "a42b31a5b78cb121",
+    "unitares/dashboard/redesign/sections/eisv.js": "de9b3c424efd558e",
     "unitares/dashboard/redesign/sections/knowledge-flow.js": "c8f60496ac6b245f",
     "unitares/dashboard/redesign/sections/risk.js": "612efbee4272b06b",
     "unitares/dashboard/redesign/snapshot.js": "663fcf8dede3b3db",
