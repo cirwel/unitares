@@ -1324,6 +1324,70 @@ class KnowledgeGraphMixin:
                 )
             )
 
+    async def kg_ids_matching(
+        self,
+        *,
+        agent_id: Optional[str] = None,
+        tags: Optional[List[str]] = None,
+        created_after: Optional[datetime] = None,
+        created_before: Optional[datetime] = None,
+        filters: Optional[Dict[str, Any]] = None,
+    ) -> set[str]:
+        """Ids that pass the row filters of a semantic search; any tag matches."""
+        filters = filters or {}
+        params: List[Any] = []
+        where: List[str] = []
+        for condition, value in (
+            ("tags && ${}", tags),
+            ("created_at > ${}", created_after),
+            ("created_at < ${}", created_before),
+            ("agent_id = ${}", agent_id),
+            ("type = ${}", filters.get("type")),
+            ("severity = ${}", filters.get("severity")),
+            ("status = ${}", filters.get("status")),
+        ):
+            if value is not None and value != "":
+                params.append(value)
+                where.append(condition.format(len(params)))
+        if not filters.get("status"):
+            where += [
+                f"status IS DISTINCT FROM '{status}'"
+                for status in ("archived", "cold") if filters.get(f"exclude_{status}")
+            ]
+        sql = "SELECT id FROM knowledge.discoveries" + (" WHERE " + " AND ".join(where) if where else "")
+        async with self.acquire() as conn:
+            return {row["id"] for row in await conn.fetch(sql, *params)}
+
+    async def kg_link_counts(self, discovery_ids: List[str]) -> List[Any]:
+        """Per id: findings relating to it, replying to it and replacing it."""
+        async with self.acquire() as conn:
+            return await conn.fetch(
+                """
+                SELECT t.id,
+                  (SELECT count(*) FROM knowledge.discoveries o WHERE t.id = ANY(o.related_to)) AS related,
+                  (SELECT count(*) FROM knowledge.discoveries r WHERE r.response_to_id = t.id) AS responds,
+                  (SELECT count(*) FROM knowledge.discovery_edges s
+                    WHERE s.dst_id = t.id AND s.edge_type = 'supersedes') AS superseded
+                FROM unnest($1::text[]) AS t(id)
+                """,
+                discovery_ids,
+            )
+
+    async def kg_ids_needing_vector(self, model_name: str, *, after: str, limit: int) -> List[str]:
+        """Ids past ``after`` with no vector from this model, or changed since."""
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT d.id
+                FROM knowledge.discoveries d
+                LEFT JOIN core.discovery_embeddings e ON e.discovery_id = d.id AND e.model_name = $1
+                WHERE d.id > $2 AND (e.discovery_id IS NULL OR d.updated_at > e.updated_at)
+                ORDER BY d.id LIMIT $3
+                """,
+                model_name, after, limit,
+            )
+        return [row["id"] for row in rows]
+
     async def kg_backfill_supersedes_edges(
         self,
         pairs: List[tuple[str, str]],

@@ -9,6 +9,7 @@ from typing import Dict, Any, Sequence, Optional
 from mcp.types import TextContent
 from datetime import datetime, timezone
 from types import SimpleNamespace
+import os
 import asyncio
 import json
 import time
@@ -548,6 +549,13 @@ def _parse_half_life(value: Any) -> Optional[float]:
     return days
 
 
+def how_to_enable_semantic() -> str:
+    """The setting that gives this install a backend with semantic search."""
+    if os.getenv("UNITARES_EMBEDDED_DATABASE", "") == "1":
+        return "set search_by_meaning = true in settings.toml and restart"
+    return "set UNITARES_KNOWLEDGE_BACKEND=age"
+
+
 def _validate_search_backend(state: _KnowledgeSearchState) -> tuple[bool, bool]:
     """Validate a forced mode and return semantic/FTS capability flags."""
     request = state.request
@@ -560,7 +568,7 @@ def _validate_search_backend(state: _KnowledgeSearchState) -> tuple[bool, bool]:
         raise _SearchParameterError(
             "search_mode=semantic requires a backend with semantic_search; "
             f"active backend {backend_label} has none. "
-            "Use search_mode=fts, or set UNITARES_KNOWLEDGE_BACKEND=age."
+            f"Use search_mode=fts, or {how_to_enable_semantic()}."
         )
     if request.search_mode_requested == "hybrid" and not (has_semantic and has_fts):
         missing = []

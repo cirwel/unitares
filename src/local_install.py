@@ -66,7 +66,8 @@ _IGNORED = shutil.ignore_patterns("__pycache__", "*.pyc", "node_modules", "tests
 #   pg_trgm, uuid-ossp  nothing in the schema uses them
 #   pgcrypto            only two API-key functions, which nothing here calls
 #   age                 graph traversal; the postgres knowledge backend has none
-#   vector              semantic search, which also needs an embedding model
+#   vector              search by meaning, which compares its vectors in memory
+#                       here (src/storage/knowledge_graph_local_search.py)
 # Named, not matched as a class: a migration that asks for another one must fail
 # until someone has checked what needs it.
 _DONE_WITHOUT = ("age", "pgcrypto", "pg_trgm", "uuid-ossp", "vector")
@@ -247,7 +248,7 @@ def _psql(server: Any, sql: str, *, database: str = DATABASE, label: str = "") -
 def _bundled_sql(path: Path) -> str:
     sql = _CREATE_EXTENSION.sub("-- not in the private database", path.read_text(encoding="utf-8"))
     sql = _VECTOR_INDEX.sub("-- not in the private database", sql)
-    # The table stays, so that the schema keeps its shape; nothing fills it here.
+    # Search by meaning keeps its vectors in this table as plain numbers.
     sql = _VECTOR_COLUMN.sub("real[]", sql)
     # Function bodies that name an absent extension are stored, not checked.
     return "SET check_function_bodies = off;\n" + sql
@@ -342,8 +343,8 @@ def prepare_database(server: Any, sql_root: Path, home: Path) -> None:
     building = f"{DATABASE}_building"
     _psql(server, f'DROP DATABASE IF EXISTS "{building}";', database="postgres")
     _psql(server, f'CREATE DATABASE "{building}";', database="postgres")
-    # Without embeddings_schema.sql and embeddings_bge_m3_schema.sql: semantic
-    # search only, and all pgvector.
+    # Without embeddings_schema.sql and embeddings_bge_m3_schema.sql: all
+    # pgvector, and search by meaning here uses only the table in schema.sql.
     steps = [sql_root / name for name in ("schema.sql", "knowledge_schema.sql")]
     steps += [path for version, path in migrations if 3 <= version <= 30]
     steps.append(sql_root / "partitions.sql")
@@ -432,6 +433,11 @@ _SWITCHES = {
         True, "Score each agent's check-ins over time (EISV).",
         "UNITARES_CHECKIN_ASSESSOR", "eisv", "none",
     ),
+    "search_by_meaning": _Switch(
+        True, "Find saved findings by meaning, not only by the same words.\n"
+        "# The first start downloads the model from huggingface.co in the background, about 91 MB, once.",
+        "UNITARES_EMBEDDING_RUNTIME", "numpy", "none",
+    ),
 }
 
 
@@ -471,6 +477,9 @@ def server_environment(db_url: str, settings: dict[str, str]) -> dict[str, str]:
         **settings,
         "UNITARES_DIALECTIC_BEAM_RESOLUTION": "0",
         "UNITARES_LEASE_IDENTITY_BINDING": "off",
+        # Results by meaning and by words together: names and error codes need the words.
+        "UNITARES_ENABLE_HYBRID": "1",
+        "UNITARES_EMBEDDING_MODEL_DIR": str(server_home() / "models"),
     }.items():
         env.setdefault(name, value)
     env.update({
