@@ -822,6 +822,28 @@ jobs:
         # Add it here once its catalog installs a version with the fix.
         check false --scores off --hermes _hermes-next/src
 
+    # No Redis and no AGE here.
+    # The Docker setups get the same check in minimal-core-matrix.yml.
+    - name: This setup loses nothing that is not listed
+      env:
+        UNITARES_LOCAL_HOME: /tmp/uni/server
+      run: |
+        trap 'cd /tmp && unitares stop || true' EXIT
+        lost=0
+        check() {
+          (cd /tmp && unitares < /dev/null)
+          python scripts/ci/setup_loss_check.py --url http://127.0.0.1:8767 --state "$RUNNER_TEMP/$1.json" --setup "$1" "${@:2}" || lost=1
+          (cd /tmp && unitares stop)
+        }
+        for setup in "true uvx" "false uvx-no-scores"; do
+          read -r scores name <<< "$setup"
+          sed -i "s/^check_in_scores = .*/check_in_scores = $scores/" "$UNITARES_LOCAL_HOME/settings.toml"
+          grep -qx "check_in_scores = $scores" "$UNITARES_LOCAL_HOME/settings.toml"
+          check "$name"
+          check "$name" --after-restart
+        done
+        exit "$lost"
+
   sdk-package:
     # Be our own consumer.
     #
