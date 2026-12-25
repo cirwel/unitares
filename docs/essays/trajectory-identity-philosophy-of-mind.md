@@ -25,8 +25,11 @@ Warping over the E/I/S/V series. Then `update_current_signature` reduces the
 whole apparatus to a central line:
 
 ```python
-lineage_sim = signature.similarity(genesis)
-result["is_anomaly"] = lineage_sim < 0.6
+lineage = assess_lineage(signature, genesis)
+lineage_sim = lineage["similarity"]
+result["is_anomaly"] = bool(
+    lineage["gates"] and lineage_sim is not None and lineage_sim < 0.6
+)
 ```
 
 You are yourself to the extent that **your current trajectory resembles the

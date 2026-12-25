@@ -47,7 +47,9 @@ refutation.
 worse than a previous-outcome baseline.
 
 **Status:** `WITHDRAWN FOR TARGET INFERENCE`; the registered question is
-unresolved pending the single 2026-12-01 trusted-anchor read.
+unresolved: the single registered trusted-anchor read ran 2026-11-03 and closed
+for insufficient eligible evidence, `INCONCLUSIVE`
+([result](../proposals/registered/eisv-outcome-grounding-stop-rule-v0.md#result-2026-11-03)).
 
 The historical read used the contaminated `--anchor-scope all` cohort. Its 101
 "clusters" were `(agent, prior-state snapshot)` permutation blocks, not 101
@@ -157,7 +159,10 @@ gated that axiom.
 
 ## Reopening requirements
 
-Outcome grounding reopens only through the registered trusted-anchor read or a
+Outcome grounding reopens only through the registered trusted-anchor read (run
+2026-11-03;
+[result](../proposals/registered/eisv-outcome-grounding-stop-rule-v0.md#result-2026-11-03))
+or a
 materially new, separately pre-registered premise. Do not resume the historical
 weekly trend or append a new scope to its TSV.
 

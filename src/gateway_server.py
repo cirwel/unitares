@@ -74,7 +74,7 @@ async def status(agent_id: Optional[str] = None, client_session_id: Optional[str
 
 
 @mcp.tool(description="Report work and get a governance verdict. agent_id=your identity, summary=what you did, complexity=0-1 (default 0.5), confidence=0-1 (default 0.7). client_session_id=the id start_session returned; pass it so the call is recorded.")
-async def checkin(summary: str, agent_id: Optional[str] = None, complexity: float = 0.5, confidence: float = 0.7, client_session_id: Optional[str] = None) -> str:
+async def checkin(summary: str, agent_id: Optional[str] = None, complexity: float = 0.5, confidence: Optional[float] = None, client_session_id: Optional[str] = None) -> str:
     return await tools.handle_checkin(_get_client(), summary=summary, complexity=complexity, confidence=confidence, agent_id=agent_id, client_session_id=client_session_id)
 
 
