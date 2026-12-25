@@ -2047,8 +2047,8 @@ async def _handle_council(
             for member, outcome in zip(members, outcomes)
         ],
         "message": (
-            f"Consult: {answered} of {len(members)} models answered from the brief "
-            "alone, not the code or the running system."
+            f"Consult: {answered} of {len(members)} models answered. Each was given "
+            "only the brief, not the code or the running system."
         ),
     })
     if answered:

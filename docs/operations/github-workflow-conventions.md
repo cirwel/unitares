@@ -417,8 +417,8 @@ sequence of model invocations. Choose the review that helps the change:
 
 <a id="review-words"></a>**Words.** Each names what the reviewer is given:
 
-- **consult:** one or more other models judge pasted text and see nothing
-  else. Asking several is still a consult.
+- **consult:** one or more other models judge pasted text and are given
+  nothing else. Asking several is still a consult.
 - **council:** several fresh reviewers examine the work itself, usually with
   different questions (code, frame, live system).
 - **fact check:** a fresh agent re-derives the claims a plan rests on from
@@ -973,7 +973,8 @@ even when it has `gh`.
 
 1. Run the review in a **fresh context** that did not write the diff: a
    subagent given only the diff and `REVIEW_PROMPT` from `review_gate.py`, or
-   a council/dialectic reviewer. It must end with the `VERDICT:` line, with
+   a council reviewer given the same. A `request_review` session does not
+   qualify. The review must end with the `VERDICT:` line, with
    its reasoning before it: what was examined and verified. A bare verdict
    (under about 25 words of reasoning) is not recorded, by `record` or by a
    local reviewer run. Advisory `consult` output is still not a review.

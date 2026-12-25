@@ -2617,8 +2617,8 @@ async def test_council_returns_partial_answers_and_never_fails_over(monkeypatch,
     assert parsed["guidance"]["coverage"] == co._COVERAGE_GUIDANCE
     # The reply must not let a caller take a consult for a council of reviewers.
     assert parsed["message"] == (
-        "Consult: 1 of 2 models answered from the brief alone, not the code or "
-        "the running system."
+        "Consult: 1 of 2 models answered. Each was given only the brief, not "
+        "the code or the running system."
     )
     assert "not a council" in parsed["guidance"]["council"]
     # A member is pinned: codex's usage limit does not send its brief to claude.
@@ -3080,3 +3080,13 @@ def test_failover_attempt_budget_boundaries(monkeypatch, remaining_s, expected_p
 
     assert peer == expected_peer
     assert [item["host_id"] for item in passed] == expected_skips
+
+
+def test_request_review_says_it_is_not_a_diff_review_where_agents_read_it():
+    """tools/list serves the alias note, not TOOL_DESCRIPTIONS."""
+    from src.mcp_handlers.tool_stability import resolve_tool_alias
+    from src.tool_descriptions import TOOL_DESCRIPTIONS
+
+    _, alias = resolve_tool_alias("request_review")
+    assert "Not a PR diff review" in alias.migration_note
+    assert "nor a PR diff review" in TOOL_DESCRIPTIONS["request_review"]
