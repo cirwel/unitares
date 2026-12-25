@@ -1366,14 +1366,20 @@ def _build_update_response(
 
 _AUDIT_PRIOR_TEXT_CAP = 16 * 1024
 _AUDIT_PRIOR_SUMMARY_CAP = MAX_SUMMARY_LEN + len(SUMMARY_TRUNCATION_MARKER)
-# Allow the full write-validated MAX_CLOSURE_EVIDENCE_BYTES (8 KiB) plus room
-# for [REDACTED] token expansions so valid closure_evidence is not truncated on reopen.
-_AUDIT_CLOSURE_EVIDENCE_CAP = MAX_CLOSURE_EVIDENCE_BYTES + 512
+# Allow the full write-validated MAX_CLOSURE_EVIDENCE_BYTES (8 KiB) plus margin
+# for [REDACTED]/csid: expansions so valid closure_evidence is kept intact on reopen.
+_AUDIT_CLOSURE_EVIDENCE_CAP = MAX_CLOSURE_EVIDENCE_BYTES + 2048
 _KNOWLEDGE_UPDATE_AUDIT_TIMEOUT_S = 0.5
 _AUDIT_SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 _REDUCED_VISIBILITY_STATUSES = frozenset({"archived", "cold", "superseded"})
+# Match anywhere in text without word boundaries (same contract as
+# src/agent_metadata_redaction.py:65) so underscore-adjacent bearer IDs redact.
 _KEYED_SESSION_ID_SPAN_RE = re.compile(
-    r"\bagent-[0-9a-f]{8}-[0-9a-f]{3}-[a-z2-7]{20}\b"
+    r"agent-[0-9a-f]{8}-[0-9a-f]{3}-[a-z2-7]{20}"
+)
+_SECRET_MAPPING_KEY_RE = re.compile(
+    r"(?:password|passwd|secret|token|api[_-]?key|session[_-]?(?:key|id)|credential|private[_-]?key)s?$",
+    re.IGNORECASE,
 )
 
 
@@ -1381,15 +1387,14 @@ def _sha256_hex(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _scrub_audit_text(text: str, *, cap: int) -> tuple[str, bool]:
-    """Scrub credentials, armor, and keyed session IDs from text before audit storage.
+def _scrub_audit_text(text: str, *, cap: Optional[int] = None) -> tuple[str, bool]:
+    """Scrub credentials, armor, and keyed session IDs across full text before slicing.
 
-    Returns ``(scrubbed_capped_text, was_redacted)``. Uses
-    ``scrub_credentials_with_counts`` so pre-existing ``[REDACTED]`` markers do
-    not mask newly scrubbed secrets, and digests keyed ``agent-<uuid12>-<tag>``
-    bearer session IDs via ``audit_reference``.
+    Discovery text is already write-bounded (<= 96 KiB), and
+    ``scrub_credentials_with_counts`` is linear in its input, so scrubbing the
+    complete string before slicing avoids splitting a token or private-key block
+    across a scan-window boundary.
     """
-    window = text[: cap + 512]
     was_redacted = False
 
     def _replace_csid(match: re.Match) -> str:
@@ -1401,16 +1406,19 @@ def _scrub_audit_text(text: str, *, cap: int) -> tuple[str, bool]:
             return ref or "[REDACTED]"
         return token
 
-    window = _KEYED_SESSION_ID_SPAN_RE.sub(_replace_csid, window)
+    cleaned = _KEYED_SESSION_ID_SPAN_RE.sub(_replace_csid, text)
     try:
         from src.report_excerpt import scrub_credentials_with_counts
 
-        scrubbed, counts = scrub_credentials_with_counts(window)
+        scrubbed, counts = scrub_credentials_with_counts(cleaned)
         if counts:
             was_redacted = True
-        return scrubbed[:cap], was_redacted
     except Exception:
-        return window[:cap], was_redacted
+        scrubbed = cleaned
+
+    if cap is None or len(scrubbed) <= cap:
+        return scrubbed, was_redacted
+    return scrubbed[:cap], was_redacted
 
 
 def _scrub_audit_value(value: Any) -> tuple[Any, bool]:
@@ -1422,17 +1430,28 @@ def _scrub_audit_value(value: Any) -> tuple[Any, bool]:
     if isinstance(value, list):
         items = []
         any_redacted = False
-        for item in value[:50]:
+        for item in value:
             cleaned, red = _scrub_audit_value(item)
             items.append(cleaned)
             any_redacted = any_redacted or red
+        encoded = json.dumps(items, ensure_ascii=False)
+        if len(encoded) > _AUDIT_CLOSURE_EVIDENCE_CAP:
+            return {
+                "_truncated": True,
+                "scrubbed_sha256": _sha256_hex(encoded),
+            }, any_redacted
         return items, any_redacted
     if isinstance(value, dict):
         out: Dict[str, Any] = {}
         any_redacted = False
-        for k, v in list(value.items())[:32]:
-            key_str, k_red = _scrub_audit_text(str(k), cap=128)
-            val_clean, v_red = _scrub_audit_value(v)
+        for k, v in value.items():
+            raw_key = str(k)
+            key_str, k_red = _scrub_audit_text(raw_key, cap=128)
+            if _SECRET_MAPPING_KEY_RE.search(raw_key.strip()):
+                val_clean = "[REDACTED]"
+                v_red = v not in (None, "", "[REDACTED]")
+            else:
+                val_clean, v_red = _scrub_audit_value(v)
             out[key_str] = val_clean
             any_redacted = any_redacted or k_red or v_red
         encoded = json.dumps(out, ensure_ascii=False)
@@ -1461,11 +1480,11 @@ def _build_knowledge_update_audit_payload(
     notices retain only field names for seven days.  Capturing pre-edit values
     from the pre-update read snapshot preserves visibility into owner edits,
     severity downgrades, and archival transitions without duplicating unchanged
-    ``details`` bodies on routine ``resolution_notes`` closures.  When prior
-    text contains a redacted credential, the unscrubbed SHA-256 is withheld
-    (``None``) so ``prior_values`` plus an unsalted hash cannot act as an
-    offline guessing oracle.  Because the snapshot is read prior to storage
-    ``update_discovery``, concurrent writers can race on ``prior_values``.
+    ``details`` bodies on routine ``resolution_notes`` closures.  Whenever prior
+    or new text contains a scrubbable credential, its plain SHA-256 is withheld
+    (``None``) so neither a single row nor joining consecutive rows can act as
+    an offline secret-guessing oracle.  Because the snapshot is read prior to
+    storage ``update_discovery``, concurrent writers can race on ``prior_values``.
     """
     changed_fields: list[str] = []
     prior_values: Dict[str, Any] = {}
@@ -1486,43 +1505,41 @@ def _build_knowledge_update_audit_payload(
             scrubbed_summary, redacted = _scrub_audit_text(
                 old_summary, cap=_AUDIT_PRIOR_SUMMARY_CAP
             )
+            _, new_summary_redacted = _scrub_audit_text(new_summary)
             prior_text_redacted = prior_text_redacted or redacted
             prior_values["summary"] = scrubbed_summary
             digests["prior_summary_sha256"] = (
                 None if redacted else _sha256_hex(old_summary)
             )
-            digests["new_summary_sha256"] = _sha256_hex(new_summary)
+            digests["new_summary_sha256"] = (
+                None if new_summary_redacted else _sha256_hex(new_summary)
+            )
 
     if "details" in updates:
         old_details = discovery.details or ""
         new_details = str(updates["details"])
         if old_details != new_details:
             changed_fields.append("details")
-            _, full_old_redacted = _scrub_audit_text(
-                old_details, cap=len(old_details)
-            )
+            scrubbed_full_old, old_redacted = _scrub_audit_text(old_details)
+            _, new_details_redacted = _scrub_audit_text(new_details)
             digests["prior_details_sha256"] = (
-                None if full_old_redacted else _sha256_hex(old_details)
+                None if old_redacted else _sha256_hex(old_details)
             )
             digests["prior_details_len"] = len(old_details)
-            digests["new_details_sha256"] = _sha256_hex(new_details)
+            digests["new_details_sha256"] = (
+                None if new_details_redacted else _sha256_hex(new_details)
+            )
             digests["new_details_len"] = len(new_details)
             if request.resolution_note is not None:
                 notes_appended = True
                 digests["appended_note_len"] = len(str(request.resolution_note))
             if request.details is not None:
                 details_replaced = True
-                scrubbed_details, redacted = _scrub_audit_text(
-                    old_details, cap=_AUDIT_PRIOR_TEXT_CAP
-                )
-                prior_text_redacted = (
-                    prior_text_redacted or redacted or full_old_redacted
-                )
-                prior_values["details"] = scrubbed_details
+                prior_values["details"] = scrubbed_full_old[:_AUDIT_PRIOR_TEXT_CAP]
                 digests["prior_details_truncated"] = (
-                    len(old_details) > _AUDIT_PRIOR_TEXT_CAP
+                    len(scrubbed_full_old) > _AUDIT_PRIOR_TEXT_CAP
                 )
-            elif full_old_redacted:
+            if old_redacted:
                 prior_text_redacted = True
 
     if "severity" in updates:

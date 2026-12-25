@@ -1276,6 +1276,12 @@ def test_claude_reporting_status_and_model_substitution_classification():
         model_used="claude-opus-5-5-20261001",
         models_used=["claude-opus-5-5-20261001"],
     ) == ("none_observed", None)
+    # Two *different* explicit dated snapshots must report observed_mismatch
+    assert ha.classify_model_substitution(
+        model_requested="claude-opus-5-5-20261001",
+        model_used="claude-opus-5-5-20261101",
+        models_used=["claude-opus-5-5-20261101"],
+    )[0] == "observed_mismatch"
     assert ha.classify_model_substitution(
         model_requested="claude-opus-5-6[1m]",
         model_used="claude-opus-5-6",

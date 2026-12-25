@@ -109,15 +109,21 @@ async def test_owner_self_edit_severity_downgrade_and_archival_preserves_prior_v
 async def test_credential_redaction_edit_does_not_preserve_plaintext_secret_in_audit(monkeypatch):
     owner = "00000000-0000-0000-0000-0000000000aa"
     leaked = "sk-ant-api03-secretTokenValue0123456789abcdef"
-    keyed_csid = "agent-0616dbdd-5fe-abcdefghijklmnopqrst"
-    six_kb_evidence = {"deployed": "abc1234", "observed": "Y" * 6000}
+    keyed_csid = "session_agent-0616dbdd-5fe-abcdefghijklmnopqrst_old"
+    sixty_commits = [f"commit-{i:03d}" for i in range(60)]
+    six_kb_evidence = {
+        "deployed": "abc1234",
+        "commits": sixty_commits,
+        "db_password": "hunter2_secret_value",
+        "observed": "Y" * 4500,
+    }
     node = DiscoveryNode(
         id="2026-12-25T10:30:00.000000+00:00",
         agent_id=owner,
         type="note",
         # Pre-existing [REDACTED] marker must not hide a second live secret
         summary=f"Previously [REDACTED] note with {leaked}",
-        details=f"Accidentally pasted key {leaked} and session {keyed_csid}",
+        details=f"Accidentally pasted key {leaked} and {keyed_csid}",
         severity="medium",
         status="resolved",
         closure_class="fix_verified",
@@ -138,7 +144,7 @@ async def test_credential_redaction_edit_does_not_preserve_plaintext_secret_in_a
         {
             "discovery_id": node.id,
             "status": "open",
-            "summary": "Config note (redacted)",
+            "summary": f"New summary still holding password=hunter2_new_secret",
             "details": "Removed key and csid from note",
             "resolution_notes": "Scrubbed accidental key",
         }
@@ -149,14 +155,19 @@ async def test_credential_redaction_edit_does_not_preserve_plaintext_secret_in_a
     payload = captured[0]["details"]
     serialized = json.dumps(payload)
     assert leaked not in serialized
-    assert keyed_csid not in serialized
+    assert "agent-0616dbdd-5fe-abcdefghijklmnopqrst" not in serialized
+    assert "hunter2_secret_value" not in serialized
     assert "csid:" in payload["prior_values"]["details"]
     assert payload["prior_text_redacted"] is True
-    # Unsalted raw hashes must be withheld when text was redacted
+    # Unsalted raw hashes must be withheld on BOTH prior and new text whenever scrubbable
     assert payload["digests"]["prior_summary_sha256"] is None
     assert payload["digests"]["prior_details_sha256"] is None
-    # 6 KiB valid closure_evidence (within 8 KiB write limit) is preserved intact on reopen
-    assert payload["prior_values"]["closure_evidence"] == six_kb_evidence
+    assert payload["digests"]["new_summary_sha256"] is None
+    assert payload["digests"]["new_details_sha256"] is not None
+    # 60-item list and valid closure_evidence kept intact, while secret key value is redacted
+    prior_ce = payload["prior_values"]["closure_evidence"]
+    assert len(prior_ce["commits"]) == 60
+    assert prior_ce["db_password"] == "[REDACTED]"
     assert payload["content_replaced"] is True
     assert payload["notes_appended"] is True
     assert payload["notes_appended_only"] is False

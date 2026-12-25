@@ -376,9 +376,10 @@ def test_effect_veto_emits_audit_receipt_and_never_logs_continuity_token(monkeyp
     assert "verdict=high-risk" in second["details"]["reason"]
     assert tok not in repr(second) and grant_like not in repr(second)
 
-    # 3. Token / keyed session ID misrouted into proposer_agent_uuid + False return + DB error log hygiene
-    keyed_csid = "agent-0616dbdd-5fe-abcdefghijklmnopqrst"
-    monkeypatch.setattr("src.audit_db.append_audit_event_async", AsyncMock(return_value=False))
+    # 3. Token / embedded keyed session ID misrouted into proposer_agent_uuid & surface + False return + DB error log hygiene
+    keyed_csid = "session_agent-0616dbdd-5fe-abcdefghijklmnopqrst_old"
+    false_mock = AsyncMock(return_value=False)
+    monkeypatch.setattr("src.audit_db.append_audit_event_async", false_mock)
     caplog.clear()
     r_misrouted = _post(
         row=None,
@@ -395,6 +396,10 @@ def test_effect_veto_emits_audit_receipt_and_never_logs_continuity_token(monkeyp
     )
     assert r_csid.status_code == 200 and r_csid.json()["vetoed"] is True
     assert keyed_csid not in caplog.text
+    csid_audit_entry = false_mock.await_args_list[-1].args[0]
+    assert csid_audit_entry["details"]["proposer_id_redacted"] is True
+    assert csid_audit_entry["details"]["surface"] is None
+    assert "agent-0616dbdd-5fe-abcdefghijklmnopqrst" not in repr(csid_audit_entry)
 
     caplog.clear()
     r_db_err = _post(

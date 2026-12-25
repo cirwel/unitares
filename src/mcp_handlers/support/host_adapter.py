@@ -886,10 +886,11 @@ def _compare_requested_and_served_model(requested: str, served: str) -> str:
     """Classify relationship between a requested model token and one served ID.
 
     Returns ``"exact"`` (including context-window bracket suffixes like ``[1m]``
-    and 8-digit dated release suffix variants of the same model stem),
-    ``"alias_resolved"`` (when a coarse CLI alias such as ``"opus"``,
-    ``"sonnet"``, ``"haiku"``, or ``"fable"`` resolved to a matching family
-    model, without claiming exact version parity), or ``"mismatch"``.
+    and a dated snapshot serving an undated stem or vice versa; two *different*
+    explicit 8-digit snapshots remain ``"mismatch"``), ``"alias_resolved"``
+    (when a coarse CLI alias such as ``"opus"``, ``"sonnet"``, ``"haiku"``, or
+    ``"fable"`` resolved to a matching family model, without claiming exact
+    version parity), or ``"mismatch"``.
     """
     req_low = _strip_model_context_bracket(requested)
     srv_low = _strip_model_context_bracket(served)
@@ -897,10 +898,11 @@ def _compare_requested_and_served_model(requested: str, served: str) -> str:
         return "exact"
     req_dated = _DATED_MODEL_SUFFIX_RE.match(req_low)
     srv_dated = _DATED_MODEL_SUFFIX_RE.match(srv_low)
-    req_stem = req_dated.group("stem") if req_dated else req_low
-    srv_stem = srv_dated.group("stem") if srv_dated else srv_low
-    if req_stem == srv_stem:
-        return "exact"
+    if bool(req_dated) != bool(srv_dated):
+        req_stem = req_dated.group("stem") if req_dated else req_low
+        srv_stem = srv_dated.group("stem") if srv_dated else srv_low
+        if req_stem == srv_stem:
+            return "exact"
     if req_low in _COARSE_FAMILY_ALIASES:
         if (
             req_low == "default"
