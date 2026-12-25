@@ -128,27 +128,32 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
     async def _refresh_embedding(
         self, discovery_id: str, *, initial_discovery: Optional[Any] = None, op: str = "refresh"
     ) -> None:
+        """Embed the finding's current text and save the vector with its revision.
+
+        ``updated_at`` holds that revision, not the time of saving: an edit
+        made meanwhile then always leaves a mismatch for the backfill to find.
+        """
         if not local_embedding_model.ready():
             return  # The backfill picks it up once the model is here.
         try:
-            discovery = initial_discovery or await self.get_discovery(discovery_id)
-            if discovery is None:
+            db = await self._get_db()
+            row = await db.kg_text_revision(discovery_id)
+            if row is None:
                 self._missed.discard(discovery_id)
                 return
             model = local_embedding_model.get_model()
-            vector = await asyncio.to_thread(model.encode, _text(discovery.summary, discovery.details))
-            db = await self._get_db()
+            vector = await asyncio.to_thread(model.encode, _text(row["summary"], row["details"]))
             async with db.acquire() as conn:
                 await conn.execute(
                     f"""
-                    INSERT INTO {TABLE} (discovery_id, embedding, model_name)
-                    VALUES ($1, $2::real[], $3)
+                    INSERT INTO {TABLE} (discovery_id, embedding, model_name, updated_at)
+                    VALUES ($1, $2::real[], $3, $4)
                     ON CONFLICT (discovery_id) DO UPDATE SET
                         embedding = EXCLUDED.embedding,
                         model_name = EXCLUDED.model_name,
-                        updated_at = now()
+                        updated_at = EXCLUDED.updated_at
                     """,
-                    discovery_id, vector.tolist(), local_embedding_model.VECTOR_LABEL,
+                    discovery_id, vector.tolist(), local_embedding_model.VECTOR_LABEL, row["revision"],
                 )
             self._vectors[discovery_id] = vector
             self._missed.discard(discovery_id)

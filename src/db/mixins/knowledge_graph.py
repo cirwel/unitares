@@ -1373,15 +1373,27 @@ class KnowledgeGraphMixin:
                 discovery_ids,
             )
 
+    async def kg_text_revision(self, discovery_id: str) -> Optional[Any]:
+        """A finding's text and the time of the edit that made it so, read together."""
+        async with self.acquire() as conn:
+            return await conn.fetchrow(
+                """
+                SELECT summary, details, COALESCE(updated_at, created_at) AS revision
+                FROM knowledge.discoveries WHERE id = $1
+                """,
+                discovery_id,
+            )
+
     async def kg_ids_needing_vector(self, model_name: str, *, after: str, limit: int) -> List[str]:
-        """Ids past ``after`` with no vector from this model, or changed since."""
+        """Ids past ``after`` without this model's vector of their current revision."""
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 """
                 SELECT d.id
                 FROM knowledge.discoveries d
                 LEFT JOIN core.discovery_embeddings e ON e.discovery_id = d.id AND e.model_name = $1
-                WHERE d.id > $2 AND (e.discovery_id IS NULL OR d.updated_at > e.updated_at)
+                WHERE d.id > $2
+                  AND (e.discovery_id IS NULL OR e.updated_at IS DISTINCT FROM COALESCE(d.updated_at, d.created_at))
                 ORDER BY d.id LIMIT $3
                 """,
                 model_name, after, limit,

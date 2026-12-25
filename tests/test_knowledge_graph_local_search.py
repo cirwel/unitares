@@ -236,6 +236,27 @@ async def test_findings_are_found_by_meaning_filtered_updated_and_backfilled(sel
             await restarted._bring_vectors_up()
         assert len(restarted._vectors) == 3 and not restarted._missed
 
+        # An edit that lands while its old text is being embedded, before a stop:
+        # the vector saved last is of the old text, and the next start repairs it.
+        class EditsMeanwhile(FakeModel):
+            def encode(self, text, **_):
+                asyncio.run_coroutine_threadsafe(edit(), loop).result(10)
+                return super().encode(text)
+
+        async def edit():
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    "UPDATE knowledge.discoveries SET summary = 'Daylight' WHERE id = $1", _finding(3, "").id)
+
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(local_embedding_model, "_model", EditsMeanwhile())
+        await graph._refresh_embedding(_finding(3, "").id)
+        monkeypatch.setattr(local_embedding_model, "_model", FakeModel())
+        repaired = local.KnowledgeGraphLocalSearch()
+        repaired._db = graph._db
+        await repaired._bring_vectors_up()
+        assert await search(repaired, "clock") != [] and "Daylight" in await search(repaired, "clock")
+
         # An edit made while there was no model is caught up with at the next start.
         monkeypatch.setattr(local_embedding_model, "_model", None)
         assert await graph.update_discovery(_finding(3, "").id, {"summary": "Clock", "details": ""})
