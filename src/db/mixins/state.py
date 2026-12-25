@@ -1298,6 +1298,9 @@ async def fetch_agent_history_rows(
                        s.state_json #>> '{eisv_telemetry,measurement,coherence,role}'
                    ) AS coherence_producer,
                    s.state_json->'eisv_instrument'->>'id' AS instrument_id,
+                   count(s.state_json->'eisv_instrument'->>'id') OVER (
+                       ORDER BY s.recorded_at, s.state_id
+                   ) AS inst_grp,
                    coalesce(s.state_json #>>
                        '{eisv_telemetry,policy_evaluation,maturity_gate,measurement_phase}',
                        s.state_json #>>
@@ -1356,12 +1359,19 @@ async def fetch_agent_history_rows(
             FROM core.agent_state s
             WHERE s.identity_id = ANY($1::bigint[]) AND s.synthetic = false
         ),
+        filled AS (
+            SELECT base.*,
+                first_value(instrument_id) OVER (
+                    PARTITION BY inst_grp ORDER BY rn
+                ) AS effective_instrument_id
+            FROM base
+        ),
         numbered AS (
             -- Capture each row's immediate unsampled predecessor BEFORE window
             -- slicing or mode=all decimation so stated-confidence reconstruction
             -- and observation-level inflection causes never misattribute a change
             -- from an unreturned row onto the next sampled row.
-            SELECT base.*,
+            SELECT filled.*,
                 CASE WHEN primary_source = 'behavioral' THEN
                     coalesce(state_json #>>
                         '{eisv_telemetry,measurement,behavioral,observation_source}',
@@ -1383,6 +1393,7 @@ async def fetch_agent_history_rows(
                             ELSE primary_source END
                         ) OVER w_all,
                         'instrument_id', lag(instrument_id) OVER w_all,
+                        'effective_instrument_id', lag(effective_instrument_id) OVER w_all,
                         'telemetry_available', lag(telemetry_available) OVER w_all,
                         'behavioral_eisv', lag(state_json->'behavioral_eisv') OVER w_all,
                         'sensor_eisv_source', lag(state_json->>'sensor_eisv_source') OVER w_all,
@@ -1399,7 +1410,7 @@ async def fetch_agent_history_rows(
                         ) OVER w_all
                     )
                 END AS unsampled_prev
-            FROM base
+            FROM filled
             WINDOW w_all AS (ORDER BY rn)
         ),
         requested AS (
@@ -1420,6 +1431,7 @@ async def fetch_agent_history_rows(
                 lag(measurement_source) OVER w AS previous_measurement_source,
                 lag(coherence_producer) OVER w AS previous_coherence_producer,
                 lag(instrument_id) OVER w AS previous_instrument_id,
+                lag(effective_instrument_id) OVER w AS previous_effective_instrument_id,
                 lag(maturity_phase) OVER w AS previous_maturity_phase,
                 lag(telemetry_available) OVER w AS previous_telemetry_available,
                 lag(active_terms_fp) OVER w AS previous_active_terms_fp,
@@ -1447,9 +1459,9 @@ async def fetch_agent_history_rows(
                          OR measurement_source IS DISTINCT FROM previous_measurement_source)
                     THEN 1 ELSE 0 END) OVER (ORDER BY rn) AS source_run,
                 sum(CASE WHEN rn > first_requested_rn
-                    AND instrument_id IS NOT NULL
-                    AND previous_instrument_id IS NOT NULL
-                    AND instrument_id <> previous_instrument_id
+                    AND effective_instrument_id IS NOT NULL
+                    AND previous_effective_instrument_id IS NOT NULL
+                    AND effective_instrument_id <> previous_effective_instrument_id
                     THEN 1 ELSE 0 END) OVER (ORDER BY rn) AS instrument_run,
                 sum(CASE WHEN rn > first_requested_rn
                     AND primary_source = 'behavioral'
@@ -1515,7 +1527,7 @@ async def fetch_agent_history_rows(
                state_json, epistemic_class, telemetry_available, total,
                agent_report_total, substrate_total, telemetry_total,
                trajectory_stats, eisv_segment, coherence_segment,
-               rn, instrument_id, unsampled_prev,
+               rn, instrument_id, effective_instrument_id, unsampled_prev,
                source_run, instrument_run, composition_run,
                prev_obs_source_run, prev_obs_instrument_run, prev_obs_composition_run
         FROM segmented CROSS JOIN trajectory

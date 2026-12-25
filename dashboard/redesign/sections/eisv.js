@@ -741,7 +741,10 @@
         events.push({ stamp, t: pt.t, kind: "source switch", detail: `${inf.source_change.from} → ${inf.source_change.to} (regime change, not behavioral drift)` });
       }
       if (causes.includes("instrument_change") && inf.instrument_change) {
-        events.push({ stamp, t: pt.t, kind: "instrument change", detail: `${inf.instrument_change.from || "unrecorded"} → ${inf.instrument_change.to || "unrecorded"} (instrument boundary)` });
+        const boundaryLabel = inf.instrument_change.across_unrecorded
+          ? "instrument boundary across unstamped observation"
+          : "instrument boundary";
+        events.push({ stamp, t: pt.t, kind: "instrument change", detail: `${inf.instrument_change.from || "unrecorded"} → ${inf.instrument_change.to || "unrecorded"} (${boundaryLabel})` });
       }
       if (causes.includes("composition_shift")) {
         const added = formatTermShift(inf.added_terms);

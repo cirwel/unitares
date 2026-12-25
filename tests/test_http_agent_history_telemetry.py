@@ -1229,3 +1229,64 @@ async def test_pending_restore_confidence_unrecorded_legacy_sources_and_plotted_
     gap_mixed = dm_pts[2]["sampled_interval_inflection"]
     assert "source_excursion" not in gap_mixed["causes"]
     assert "unplotted_source_transition" in gap_mixed["causes"]
+
+    # 3) ODE-to-behavioral handoff inside sampled gap where plotted rn=3 is ode_fallback
+    # carrying behavioral derivation T1, skipped rn=4 is behavioral with T1, and skipped
+    # rn=5 is behavioral with T2 (outcome_success dropped): must emit
+    # unplotted_composition_transition, NOT composition_excursion!
+    ode_with_beh_deriv = build_eisv_telemetry_envelope(
+        metrics={"E": 0.70, "I": 0.80, "S": 0.20, "V": -0.02, "primary_eisv_source": "ode_fallback"},
+        behavioral_snapshot=snap,
+        submitted_sensor=None,
+        submitted_source=None,
+        derivation=_deriv(True),
+        policy_evaluation={"action": "proceed", "sub_action": "approve"},
+        enforcement={"requested": False, "applied": False},
+    )
+    seven_handoff = [
+        fixtures[0],
+        fixtures[1],
+        {  # rn=3 (plotted): ode_fallback primary, yet carries active_terms T1!
+            **fixtures[2],
+            "state_id": 3,
+            "recorded_at": (t0 + timedelta(minutes=3)).isoformat(),
+            "state_json": {"E": 0.70, "eisv_telemetry": ode_with_beh_deriv, "eisv_instrument": {"id": "era-v1"}},
+        },
+        {  # rn=4 (skipped): behavioral with T1, unstamped instrument (None between era-v1 and era-v2!)
+            **fixtures[2],
+            "state_id": 4,
+            "recorded_at": (t0 + timedelta(minutes=4)).isoformat(),
+            "state_json": {"E": 0.75, "behavioral_eisv": snap, "eisv_telemetry": r3_env},
+        },
+        {  # rn=5 (skipped): behavioral with T2 (outcome_success drops), still unstamped
+            **fixtures[3],
+            "state_id": 5,
+            "recorded_at": (t0 + timedelta(minutes=5)).isoformat(),
+            "state_json": {"E": 0.74, "behavioral_eisv": snap, "eisv_telemetry": r4_env},
+        },
+        {  # rn=6 (plotted): behavioral with T2, stamped era-v2 (v1 -> NULL -> NULL -> v2!)
+            **fixtures[3],
+            "state_id": 6,
+            "recorded_at": (t0 + timedelta(minutes=6)).isoformat(),
+            "state_json": r4_sj,
+        },
+        {  # rn=7 (plotted)
+            **fixtures[3],
+            "state_id": 7,
+            "recorded_at": (t0 + timedelta(minutes=7)).isoformat(),
+            "state_json": r4_sj,
+        },
+    ]
+    dec_handoff = await _query_fixture_history(seven_handoff, mode="all", limit=2)
+    dh_pts = dec_handoff["points"]
+    assert len(dh_pts) == 4  # rns 1, 3, 6, 7
+    gap_handoff = dh_pts[2]["sampled_interval_inflection"]
+    assert "composition_excursion" not in gap_handoff["causes"]
+    assert "unplotted_composition_transition" in gap_handoff["causes"]
+    # And plotted rn=6 recovers era-v1 -> era-v2 across the unstamped rows!
+    assert "instrument_change" in dh_pts[2]["inflection"]["causes"]
+    assert dh_pts[2]["inflection"]["instrument_change"] == {
+        "from": "era-v1",
+        "to": "era-v2",
+        "across_unrecorded": True,
+    }
