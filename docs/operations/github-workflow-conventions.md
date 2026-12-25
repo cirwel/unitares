@@ -511,8 +511,9 @@ starting an automatic model review before its evidence has been recorded.
   under the marker, names the native review it joined. What a record without
   these becomes depends on its verdict:
   - `CLEAN` reads as `FAILED`: UNREVIEWED (neutral), never a pass. If its text
-    declares `VERDICT: FINDINGS(n)`, or lists findings and reaches no verdict,
-    those findings stay open (`action_required`).
+    lists findings or ends in `VERDICT: FINDINGS(n)`, they stay open
+    (`action_required`), unless its review ends in `VERDICT: CLEAN`: the items
+    above that line are ones it checked.
   - `FINDINGS` stay open as an incomplete review (`action_required`). A
     disposition answers them and the check then reads UNREVIEWED (neutral),
     with no family credited; passing needs a full review.

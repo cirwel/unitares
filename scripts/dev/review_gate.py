@@ -2906,15 +2906,16 @@ def partial_finding_count(text: str) -> int:
 def declared_finding_count(body: str) -> int:
     """The findings a record that is not a completed review still holds open.
 
-    A CLEAN marker whose text concludes CLEAN, and nowhere concludes FINDINGS,
-    raised none: the `[P2]` items it names are ones it checked. Refused as a
-    review, it is UNREVIEWED, not findings nobody made."""
+    A CLEAN marker whose review also ends in `VERDICT: CLEAN` raised none: the
+    `[P2]` items above that line are ones it checked. Refused for another
+    reason (no base, say), it is UNREVIEWED, not findings nobody made. Text
+    after the verdict, or a verdict quoted mid-text, is no such ending."""
+    text = _POSTING_FOOTER_RE.sub(
+        "", body.replace("\r\n", "\n").replace("\r", "\n").rstrip())
     rec = parse_record(body)
-    if rec and rec.verdict == "CLEAN":
-        verdicts = {v[0] for line in body.splitlines() if (v := parse_verdict(line))}
-        if verdicts == {"CLEAN"}:
-            return 0
-    return partial_finding_count(body)
+    if rec and rec.verdict == "CLEAN" and parse_verdict(text) == ("CLEAN", 0):
+        return 0
+    return max(partial_finding_count(body), partial_finding_count(text))
 
 
 def _review_answer(text: str, note: str, out_dir: Path) -> str:

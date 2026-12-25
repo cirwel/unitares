@@ -8478,19 +8478,24 @@ def test_a_clean_marker_without_its_review_is_not_a_review(real_floor, text):
 
 
 _CHECKED = _EXAMINED + "\n\n- [P2] foo.py:12 is verified fixed"
+_SIGNED = "\n\n---\nModel: gpt-6.2-sol\nUNITARES agent: 7b10b280-05a1-4d51-8634-4ee719bac699"
 
 
 @pytest.mark.parametrize("text,opens", [
-    (_CHECKED + "\n\nVERDICT: CLEAN\n\nOne more thing.", False),
-    (_CHECKED + "\n\nVERDICT: CLEAN\n\n---\nProvenance: elsewhere", False),
-    (_CHECKED, True),                                         # no conclusion: keep it open
-    (_CHECKED + "\n\nVERDICT: FINDINGS(1)\n\nVERDICT: CLEAN\n\nMore.", True),
+    (_CHECKED + "\n\nVERDICT: CLEAN", False),
+    (_CHECKED + "\n\nVERDICT: CLEAN" + _SIGNED, False),
+    ((_CHECKED + "\n\nVERDICT: CLEAN" + _SIGNED).replace("\n", "\r\n"), False),
+    (_CHECKED, True),                                                # no conclusion
+    (_EXAMINED + "\n\nVERDICT: CLEAN\n\n- [P1] bar.py:3 is open", True),  # raised after it
+    (_CHECKED + "\n\n```\nVERDICT: CLEAN\n```", True),               # quoted, not concluded
+    (_EXAMINED + "\n\nVERDICT: FINDINGS(2)" + _SIGNED, True),        # declared, then signed
 ])
-def test_a_refused_clean_record_opens_only_findings_it_declares(real_floor, text, opens):
+def test_a_refused_clean_record_opens_findings_unless_it_ends_clean(real_floor, text, opens):
     k = "k" * 64
     rec = full_record(k, "CLEAN", 0, False, "gemini-reviewer")
+    rec.base = ""  # refused whatever its text says: it does not name the base it read
     bad = _owner(rg.render_body(rec, "CLEAN", text))
-    assert rg.partial_finding_count(bad["body"]) >= 1  # the titles alone read as findings
+    assert not rg.record_reviewed(rg.parse_record(bad["body"]), bad["body"])
     assert rg.review_check(rg.latest_matching([bad], k))[0] == (
         "action_required" if opens else "neutral")
     assert rg.passing_families([bad], k) == set()  # never a pass either way
