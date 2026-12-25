@@ -45,6 +45,10 @@ _background_tasks: set[asyncio.Task] = set()
 _POLICY_ACTUATION_MODES = frozenset({"observe", "enforce"})
 
 
+class AgentArchivedError(ValueError):
+    """A check-in was refused because its agent is archived."""
+
+
 def policy_actuation_posture() -> str:
     """Return the operator-owned policy actuation posture.
 
@@ -473,7 +477,7 @@ async def validate_update_admission_async(
     # uniform across all paths.
     meta = agent_metadata.get(agent_id)
     if meta is not None and getattr(meta, "status", None) == "archived":
-        raise ValueError(
+        raise AgentArchivedError(
             f"Agent '{agent_id}' is archived and cannot be updated. "
             f"Reclaim it with start_session(resume=true) from the same live "
             f"process, or start a new identity with start_session(force_new=true)."
