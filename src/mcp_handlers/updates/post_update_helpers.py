@@ -98,7 +98,7 @@ async def _persist_tactical_prediction_durable(
             return bool(await maybe_coro)
         return False
     except Exception as exc:
-        logger.debug(
+        logger.warning(
             "Durable tactical prediction persist skipped for %s/%s: %s",
             agent_id,
             prediction_id,

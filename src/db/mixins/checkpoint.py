@@ -284,8 +284,8 @@ class CheckpointMixin:
             if isinstance(decision_action, str) and decision_action.strip()
             else None
         )
-        async with self.acquire() as conn:
-            try:
+        try:
+            async with self.acquire() as conn:
                 await conn.execute(
                     """
                     INSERT INTO core.tactical_predictions (
@@ -317,14 +317,14 @@ class CheckpointMixin:
                     expires_dt,
                 )
                 return True
-            except Exception as exc:
-                logger.warning(
-                    "record_tactical_prediction failed for agent=%s prediction=%s: %s",
-                    agent_id,
-                    prediction_id,
-                    exc,
-                )
-                return False
+        except Exception as exc:
+            logger.warning(
+                "record_tactical_prediction failed for agent=%s prediction=%s: %s",
+                agent_id,
+                prediction_id,
+                exc,
+            )
+            return False
 
     async def lookup_tactical_prediction(
         self,
@@ -400,8 +400,8 @@ class CheckpointMixin:
             outcome_uuid = uuid.UUID(str(outcome_id))
         except (TypeError, ValueError):
             return False
-        async with self.acquire() as conn:
-            try:
+        try:
+            async with self.acquire() as conn:
                 await conn.execute(
                     """
                     UPDATE core.tactical_predictions
@@ -414,14 +414,14 @@ class CheckpointMixin:
                     outcome_uuid,
                 )
                 return True
-            except Exception as exc:
-                logger.warning(
-                    "mark_tactical_prediction_consumed failed for %s/%s: %s",
-                    agent_id,
-                    prediction_id,
-                    exc,
-                )
-                return False
+        except Exception as exc:
+            logger.warning(
+                "mark_tactical_prediction_consumed failed for %s/%s: %s",
+                agent_id,
+                prediction_id,
+                exc,
+            )
+            return False
 
     async def prune_expired_tactical_predictions(
         self,

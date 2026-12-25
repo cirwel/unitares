@@ -1916,9 +1916,11 @@ async def _post_update_phase5_evidence(ctx: UpdateContext) -> None:
         # #1320: disclose what happens to the evidence. "recorded" rows still
         # carry verification_source="agent_reported_tool_result" downstream —
         # recorded means graded-and-stored, not independently verified.
-        ctx.result["evidence_status"] = (
+        base_status = (
             "recorded:shadow" if evidence_mode == "shadow" else "recorded"
         )
+        recorded_count = 0
+        failed_count = 0
         for row_idx, evidence in enumerate(ctx.recent_tool_results):
             try:
                 outcome_type, is_bad = _derive_outcome(evidence)
@@ -1959,7 +1961,7 @@ async def _post_update_phase5_evidence(ctx: UpdateContext) -> None:
                         prediction_role="evidence_row",
                         evidence_row_index=row_idx,
                     )
-                await record_outcome({
+                res = await record_outcome({
                     # Deliberately NOT vouched (no _trusted_ingestion). The
                     # items are the agent's own recent_tool_results, the same
                     # agent-written shapes the public path caps, so they take
@@ -1974,11 +1976,33 @@ async def _post_update_phase5_evidence(ctx: UpdateContext) -> None:
                     "agent_id": ctx.agent_id,
                     "client_session_id": ctx.arguments.get("client_session_id"),
                 })
+                if isinstance(res, dict) and res.get("error"):
+                    failed_count += 1
+                    err_msg = res.get("error")
+                    ctx.warnings.append(
+                        f"evidence record failed for tool={evidence.get('tool', '?')}: {err_msg}"
+                    )
+                    logger.warning(
+                        "Phase-5 evidence record returned error for tool=%s: %s",
+                        evidence.get("tool", "?"),
+                        err_msg,
+                    )
+                else:
+                    recorded_count += 1
             except Exception as e:
+                failed_count += 1
                 ctx.warnings.append(
                     f"evidence record failed for tool={evidence.get('tool', '?')}: {e}"
                 )
                 logger.debug("Phase-5 evidence record failed: %s", e, exc_info=True)
+        if failed_count == 0:
+            ctx.result["evidence_status"] = base_status
+        elif recorded_count > 0:
+            ctx.result["evidence_status"] = f"{base_status}:partial"
+        else:
+            ctx.result["evidence_status"] = (
+                "failed:shadow" if evidence_mode == "shadow" else "failed"
+            )
     elif ctx.recent_tool_results:
         # Default off: log per-item count only, per spec §8.
         logger.info(

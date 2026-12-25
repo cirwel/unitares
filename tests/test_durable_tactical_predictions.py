@@ -223,7 +223,7 @@ async def test_no_assessor_predictions_survive_process_restart_and_enforce_owner
     # 3) Foreign agent CANNOT probe or bind agent-restart-a's durable prediction_id:
     with (
         patch("src.db.get_db", return_value=fake_db),
-        patch("src.outcomes.get_mcp_server", return_value=fake_mcp, create=True),
+        patch("src.outcomes._get_monitor_runtime", return_value=fake_mcp),
         patch("src.mcp_handlers.shared.get_mcp_server", return_value=fake_mcp),
     ):
         foreign_res = await record_outcome(
@@ -487,9 +487,33 @@ async def test_tool_usage_mixin_sql_methods_and_assessed_and_phase5_durable_mint
     fake_db.lookup_tactical_prediction = _flaky_lookup
     with (
         patch("src.db.get_db", return_value=fake_db),
-        patch("src.outcomes.get_mcp_server", return_value=fake_mcp_after_restart, create=True),
+        patch("src.outcomes._get_monitor_runtime", return_value=fake_mcp_after_restart),
         patch("src.mcp_handlers.shared.get_mcp_server", return_value=fake_mcp_after_restart),
     ):
+        # Phase-5 evidence with an explicit prediction_id hitting DB_ERROR must
+        # append a warning and report failed:shadow rather than recorded:shadow:
+        err_ctx = UpdateContext(
+            agent_id="agent-assessed",
+            agent_uuid="agent-assessed",
+            arguments={},
+        )
+        err_ctx.mcp_server = fake_mcp_after_restart
+        err_ctx.monitor = post_restart_mon
+        err_ctx.result = {"decision": {"action": "proceed"}}
+        err_ctx.recent_tool_results = [
+            {
+                "tool": "pytest",
+                "kind": "test",
+                "exit_code": 0,
+                "summary": "ok",
+                "prediction_id": assessed_pid,
+            }
+        ]
+        await phases._post_update_phase5_evidence(err_ctx)
+        assert err_ctx.result["evidence_status"] == "failed:shadow"
+        assert any("evidence record failed" in w for w in err_ctx.warnings)
+        assert ("agent-assessed", assessed_pid) not in fake_db.bindings
+
         transient_err = await record_outcome(
             {
                 "agent_id": "agent-assessed",
