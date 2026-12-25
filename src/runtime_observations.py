@@ -45,6 +45,7 @@ PROBE_ANSWERS = ("same_process", "new_process", "cannot_tell", "no_answer")
 TOOL_OUTCOME_KIND = "tool_outcome_rollup"
 TOOL_OUTCOME_EVENT_TYPE = RUNTIME_EVENT_PREFIX + TOOL_OUTCOME_KIND
 TOOL_OUTCOME_WINDOW_BASES = ("transcript_cursor",)
+HOST_EXECUTION_TRACE_SCHEMA = "host_execution_trace.v1"
 TOOL_OUTCOME_NOTE = (
     "Counts from the host's own record of tool calls, one entry per turn. "
     "marked_errors can include a search that found nothing or a test meant to "
@@ -762,20 +763,165 @@ def _reported_count(payload: Mapping[str, Any], field: str) -> int | None:
     return value
 
 
+def classify_tool_outcome_window(
+    *,
+    tool_calls: int | None,
+    marked_errors: int | None,
+    not_executed: int | None,
+    repeated_failures: int | None,
+    unknown_status: int | None = None,
+    lower_bound: bool = False,
+    turns_recorded: int | None = None,
+    window_hours: int | float | None = None,
+) -> dict[str, Any]:
+    """Partition host tool-outcome counts into measurement-only execution regimes.
+
+    Separates three qualitatively different host error modes that raw
+    ``tool_error_rate`` collapses together:
+    1. ``invocation_faults`` (``not_executed``): refused, blocked, or interrupted
+       calls that never ran.
+    2. ``repeat_failure_thrash`` (``repeated_failures``): executed errors
+       identical to an earlier failing call in the window.
+    3. ``single_pass_evaluative_errors`` (``(marked_errors - not_executed) -
+       repeated_failures``): executed once without repeating, including normal
+       evaluative probes (negative search, lint check, diagnostic test run).
+
+    Measurement-only: never blended into ``E_base``, risk, or policy actions.
+    """
+    valid_unknown = (
+        unknown_status
+        if isinstance(unknown_status, int)
+        and not isinstance(unknown_status, bool)
+        and unknown_status >= 0
+        else None
+    )
+    complete = (
+        (turns_recorded is None or turns_recorded > 0)
+        and all(
+            isinstance(v, int) and not isinstance(v, bool) and v >= 0
+            for v in (tool_calls, marked_errors, not_executed, repeated_failures)
+        )
+        and not_executed <= marked_errors <= tool_calls  # type: ignore[operator]
+        and repeated_failures <= (marked_errors - not_executed)  # type: ignore[operator]
+    )
+    base: dict[str, Any] = {
+        "schema": HOST_EXECUTION_TRACE_SCHEMA,
+        "mode": "measurement_only",
+        "policy_applied": False,
+        "blended_into_eisv": False,
+        "complete": complete,
+        "lower_bound": bool(lower_bound),
+    }
+    if turns_recorded is not None:
+        base["turns_recorded"] = int(turns_recorded)
+    if window_hours is not None:
+        base["window_hours"] = window_hours
+
+    if not complete:
+        regime = "unobserved" if turns_recorded == 0 else "incomplete"
+        base.update(
+            {
+                "tool_calls": tool_calls if isinstance(tool_calls, int) and not isinstance(tool_calls, bool) else None,
+                "executed_calls": None,
+                "marked_errors": marked_errors if isinstance(marked_errors, int) and not isinstance(marked_errors, bool) else None,
+                "executed_errors": None,
+                "invocation_faults": None,
+                "single_pass_evaluative_errors": None,
+                "repeat_failure_thrash": None,
+                "unknown_status": valid_unknown,
+                "thrash_share_of_executed_errors": None,
+                "invocation_fault_share_of_errors": None,
+                "dominant_regime": regime,
+            }
+        )
+        return base
+
+    assert tool_calls is not None
+    assert marked_errors is not None
+    assert not_executed is not None
+    assert repeated_failures is not None
+
+    executed_calls = tool_calls - not_executed
+    executed_errors = marked_errors - not_executed
+    invocation_faults = not_executed
+    repeat_thrash = repeated_failures
+    single_pass_evaluative = executed_errors - repeat_thrash
+
+    thrash_share = (
+        round(repeat_thrash / executed_errors, 4) if executed_errors > 0 else None
+    )
+    fault_share = (
+        round(invocation_faults / marked_errors, 4) if marked_errors > 0 else None
+    )
+
+    if tool_calls == 0:
+        dominant = "idle"
+    elif marked_errors == 0:
+        dominant = (
+            "unknown_status_present"
+            if (valid_unknown is not None and valid_unknown > 0)
+            else "clean_execution"
+        )
+    elif (
+        repeat_thrash > 0
+        and repeat_thrash >= invocation_faults
+        and repeat_thrash >= single_pass_evaluative
+    ):
+        dominant = "repeat_failure_thrash"
+    elif (
+        invocation_faults > single_pass_evaluative
+        and invocation_faults > repeat_thrash
+    ):
+        dominant = "invocation_fault"
+    else:
+        dominant = "evaluative_probe"
+
+    base.update(
+        {
+            "tool_calls": tool_calls,
+            "executed_calls": executed_calls,
+            "marked_errors": marked_errors,
+            "executed_errors": executed_errors,
+            "invocation_faults": invocation_faults,
+            "single_pass_evaluative_errors": single_pass_evaluative,
+            "repeat_failure_thrash": repeat_thrash,
+            "unknown_status": valid_unknown,
+            "thrash_share_of_executed_errors": thrash_share,
+            "invocation_fault_share_of_errors": fault_share,
+            "dominant_regime": dominant,
+        }
+    )
+    return base
+
+
 def tool_outcome_reading(payload: Mapping[str, Any]) -> dict[str, Any]:
     """The counts of one stored tool-outcome row, under reader-facing names.
 
     A count the row did not carry is None, never 0. ``lower_bound`` is True
     when the window is known to be incomplete, so its counts are minimums.
     """
+    tool_calls = _reported_count(payload, "tool_delta")
+    marked_errors = _reported_count(payload, "tool_error_delta")
+    not_executed = _reported_count(payload, "tool_not_executed_delta")
+    repeated_failures = _reported_count(payload, "repeat_failure_delta")
+    unknown_status = _reported_count(payload, "tool_unknown_status_delta")
+    lower_bound = payload.get("window_truncated") is True
     return {
-        "tool_calls": _reported_count(payload, "tool_delta"),
-        "marked_errors": _reported_count(payload, "tool_error_delta"),
-        "not_executed": _reported_count(payload, "tool_not_executed_delta"),
-        "repeated_failures": _reported_count(payload, "repeat_failure_delta"),
-        "unknown_status": _reported_count(payload, "tool_unknown_status_delta"),
-        "lower_bound": payload.get("window_truncated") is True,
+        "tool_calls": tool_calls,
+        "marked_errors": marked_errors,
+        "not_executed": not_executed,
+        "repeated_failures": repeated_failures,
+        "unknown_status": unknown_status,
+        "lower_bound": lower_bound,
         "host": str(payload.get("host_family") or "") or None,
+        "execution_trace": classify_tool_outcome_window(
+            tool_calls=tool_calls,
+            marked_errors=marked_errors,
+            not_executed=not_executed,
+            repeated_failures=repeated_failures,
+            unknown_status=unknown_status,
+            lower_bound=lower_bound,
+        ),
     }
 
 
@@ -806,18 +952,70 @@ async def read_tool_outcomes(
         values = [turn[field] for turn in turns]
         return sum(values) if values and None not in values else None
 
+    tool_calls = total("tool_calls")
+    marked_errors = total("marked_errors")
+    not_executed = total("not_executed")
+    repeated_failures = total("repeated_failures")
+    unknown_status = total("unknown_status")
+    lower_bound = more or any(turn["lower_bound"] for turn in turns)
+
     return {
         "window_hours": hours,
         "turns_recorded": len(turns),
-        "tool_calls": total("tool_calls"),
-        "marked_errors": total("marked_errors"),
-        "not_executed": total("not_executed"),
-        "repeated_failures": total("repeated_failures"),
-        "unknown_status": total("unknown_status"),
-        "lower_bound": more or any(turn["lower_bound"] for turn in turns),
-        "recent_turns": list(reversed(turns[:recent])),
+        "tool_calls": tool_calls,
+        "marked_errors": marked_errors,
+        "not_executed": not_executed,
+        "repeated_failures": repeated_failures,
+        "unknown_status": unknown_status,
+        "lower_bound": lower_bound,
+        "execution_trace": classify_tool_outcome_window(
+            tool_calls=tool_calls,
+            marked_errors=marked_errors,
+            not_executed=not_executed,
+            repeated_failures=repeated_failures,
+            unknown_status=unknown_status,
+            lower_bound=lower_bound,
+            turns_recorded=len(turns),
+            window_hours=hours,
+        ),
+        "recent_turns": list(reversed(turns[:recent])) if recent > 0 else [],
         "note": TOOL_OUTCOME_NOTE,
     }
+
+
+async def ensure_host_execution_sibling_trace_async(
+    agent_id: str | None,
+    agent_state: dict[str, Any] | None,
+    *,
+    window_hours: int = 1,
+) -> dict[str, Any] | None:
+    """Best-effort unlocked fetch of the recent host-execution sibling trace.
+
+    Fail-open: returns None when no tool-outcome rows exist or audit storage is
+    unavailable, and never writes into EISV or blocks a check-in.
+    """
+    if isinstance(agent_state, dict) and isinstance(
+        agent_state.get("_host_execution_sibling_trace"), dict
+    ):
+        return agent_state["_host_execution_sibling_trace"]
+    if not agent_id or agent_id == "_simulation_temp_":
+        return None
+    try:
+        window = await read_tool_outcomes(
+            agent_id, hours=window_hours, limit=50, recent=0
+        )
+        trace = (
+            dict(window["execution_trace"])
+            if isinstance(window, dict)
+            and (window.get("turns_recorded") or 0) > 0
+            and isinstance(window.get("execution_trace"), dict)
+            else None
+        )
+    except Exception:
+        trace = None
+    if trace is not None and isinstance(agent_state, dict):
+        agent_state["_host_execution_sibling_trace"] = trace
+    return trace
 
 
 def _normalize_probe(payload: dict[str, Any]) -> dict[str, Any]:

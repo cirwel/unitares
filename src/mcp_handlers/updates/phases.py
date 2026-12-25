@@ -847,11 +847,14 @@ async def _prepare_behavioral_sensor_inputs(ctx: UpdateContext, mcp_server: Any)
         neutralize_sensor_self_loops_enabled,
         populate_behavioral_sensor_state,
     )
+    from src.runtime_observations import ensure_host_execution_sibling_trace_async
 
     if actor_work_tool_stats_enabled():
         from src.audit_db import ensure_actor_work_tool_stats_async
 
         await ensure_actor_work_tool_stats_async(ctx.agent_id, ctx.agent_state)
+
+    await ensure_host_execution_sibling_trace_async(ctx.agent_id, ctx.agent_state)
 
     if "sensor_eisv" in ctx.agent_state:
         return
