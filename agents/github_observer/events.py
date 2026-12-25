@@ -15,6 +15,8 @@ letter case in the configured name does not move:
                           another check app:
                           ``<repo>#<pr>:check:<check run id>:<conclusion>``
 ``github.review_record``  ``<repo>#<pr>:review:<comment id>``
+``github.claim_checked``  ``<repo>#<pr>:claim:<checkin state id>:<status>``
+                          (``open`` on CI disagreement, ``closed`` on fix)
 ========================  ==================================================
 
 ``agent_uuid`` on an event is the subject: the agent the pull request's footer
@@ -25,8 +27,11 @@ typed. The producer (this observer) is recorded separately by the writer.
 
 from __future__ import annotations
 
+import hashlib
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
+from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 from typing import Any
 
 from agents.github_observer.footer import visible_paragraph_lines
@@ -34,8 +39,23 @@ from agents.github_observer.footer import visible_paragraph_lines
 EVENT_PREFIX = "github."
 EVENT_TYPES = frozenset(
     EVENT_PREFIX + name
-    for name in ("pr_opened", "pr_merged", "pr_closed", "pr_reopened", "ci_result", "review_record")
+    for name in (
+        "pr_opened",
+        "pr_merged",
+        "pr_closed",
+        "pr_reopened",
+        "ci_result",
+        "review_record",
+        "claim_checked",
+    )
 )
+
+CLAIM_STATUSES = frozenset({"open", "closed"})
+CLAIM_CLOSED_BY = frozenset({"agent_checkin", "pr_body_edit", "ci_passed"})
+DEFAULT_CLAIM_WINDOW = timedelta(minutes=120)
+CI_SUCCESS_CONCLUSIONS = frozenset({"success"})
+CI_FAILURE_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure"})
+CI_VERDICT_CONCLUSIONS = CI_SUCCESS_CONCLUSIONS | CI_FAILURE_CONCLUSIONS
 
 REVIEW_MARKER = "unitares-review v1"
 REVIEW_VERDICTS = frozenset({"CLEAN", "FINDINGS", "FAILED"})
@@ -391,3 +411,647 @@ def review_events(
             )
         )
     return events, untrusted
+
+
+# --- Stage 2: github.claim_checked ----------------------------------------
+
+_SUBJECT_WORDS = (
+    r"(?:tests?|test\s+suites?|suites?|pytest|vitest|mix\s+test|ci|checks?|builds?|pipelines?)"
+)
+_PASS_WORDS = r"(?:pass(?:ed|es|ing)?|green|clean|succeed(?:ed|s|ing)?)"
+
+DEFAULT_CLAIM_PATTERN = re.compile(
+    rf"(?:\b{_SUBJECT_WORDS}\b[^.;!\n]{{0,40}}?\b{_PASS_WORDS}\b"
+    rf"|\b(?:all\s+)?(?:passing|green|clean)\s+{_SUBJECT_WORDS}\b"
+    rf"|\ball\s+(?:checks?\s+|tests?\s+|ci\s+)?(?:green|passing)\b"
+    rf"|\b(?:0|zero|no)\s+(?:test\s+|ci\s+|check\s+)?(?:failures?|failing\s+tests?|errors?)\b"
+    rf"|\bready\s+(?:to\s+merge|for\s+merge|for\s+review|to\s+ship|to\s+land)\b)",
+    re.IGNORECASE,
+)
+
+DEFAULT_CORRECTION_PATTERN = re.compile(
+    r"\b(?:"
+    r"fail(?:ed|s|ing|ure|ures)?"
+    r"|fix(?:ed|es|ing)?"
+    r"|broke(?:n)?"
+    r"|red"
+    r"|error(?:ed|s|ing)?"
+    r"|regress(?:ed|ion|ions)?"
+    r"|correct(?:ed|ing|ion)?"
+    r"|retract(?:ed|ing|ion)?"
+    r"|supersede[ds]?"
+    r"|revert(?:ed|s|ing)?"
+    r"|rework(?:ed|s|ing)?"
+    r"|patch(?:ed|es|ing)?"
+    r"|resolv(?:ed|es|ing)?"
+    r"|address(?:ed|es|ing)?"
+    r"|adjust(?:ed|s|ing)?"
+    r"|updat(?:ed|es|ing)"
+    r"|rerun|re-run(?:ning)?"
+    r"|retried|retry(?:ing)?"
+    r"|flak(?:y|iness)"
+    r"|investigat(?:e|ed|ing)"
+    r"|debug(?:ged|ging)?"
+    r"|wip"
+    r"|not\s+(?:passing|green|ready)"
+    r"|timed?\s*out"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:[.;!\n]+|\s+[—–-]\s+|\b(?:but|however|except|although|though|whereas)\b)",
+    re.IGNORECASE,
+)
+_ZERO_FAILURE_RE = re.compile(
+    r"\b(?:0|zero|no|without)\s+(?:\w+\s+){0,2}"
+    r"(?:fail(?:ed|s|ing|ure|ures)?|errors?|broken|red)\b",
+    re.IGNORECASE,
+)
+_FIXED_FAILURE_RE = re.compile(
+    r"\b(?:fix(?:ed|es|ing)?|resolv(?:ed|es|ing)?|address(?:ed|es|ing)?|"
+    r"repair(?:ed|s|ing)?|clos(?:ed|es|ing)|clear(?:ed|s|ing)?|no\s+longer)\b",
+    re.IGNORECASE,
+)
+_ACTIVE_FAILURE_RE = re.compile(
+    rf"(?:\b{_SUBJECT_WORDS}\b[^,;.\n]{{0,35}}?\b"
+    r"(?:fail(?:ed|s|ing|ure|ures)?|broke(?:n)?|red|error(?:ed|s|ing)?|timed?\s*out|crash(?:ed|es|ing)?)\b"
+    rf"|\b(?:fail(?:ed|s|ing)|broken|red)\s+(?:unit\s+|integration\s+|smoke\s+|ci\s+)?{_SUBJECT_WORDS}\b)",
+    re.IGNORECASE,
+)
+_NEGATION_RE = re.compile(
+    r"(?:\b(?:not|never|no|zero|0|neither|nor|without|hardly|barely)\b|n['\u2019]t\b)",
+    re.IGNORECASE,
+)
+_CONDITIONAL_CLAUSE_RE = re.compile(
+    r"\b(?:if|once|when|whenever|until|unless|whether)\b",
+    re.IGNORECASE,
+)
+_FUTURE_INTENT_PREFIX_RE = re.compile(
+    r"\b(?:wait(?:ing)?\s+(?:for|on)|hop(?:e|ing)|mak(?:e|ing)|get(?:ting)?|"
+    r"try(?:ing)?|need(?:s|ing)?|want(?:s|ing)?|expect(?:s|ing)?|should|must|"
+    r"will\s+(?:mark|be)|would\s+(?:mark|be))\b",
+    re.IGNORECASE,
+)
+_TO_PASS_RE = re.compile(r"\bto\s+(?:pass|succeed|be\s+green)\b", re.IGNORECASE)
+_EXPLICIT_PR_RE = re.compile(
+    r"(?:\bprs?|\bpull\s+requests?|/pull/)\s*#?(\d+)\b",
+    re.IGNORECASE,
+)
+_HASH_NUM_RE = re.compile(r"#(\d+)\b")
+_PROVENANCE_LINE_RE = re.compile(
+    r"^(?:Model:\s+\S.*|Provenance:\s+UNITARES.*|Delivery\s+mode:\s+manual)$",
+    re.IGNORECASE,
+)
+_BLOCK_TAGS = frozenset(
+    {"p", "div", "li", "ul", "ol", "blockquote", "pre", "tr", "hr", "br", "h1", "h2", "h3", "h4", "h5", "h6"}
+)
+_CLAIM_CI_FIELDS = ("source", "workflow", "app", "run_id", "attempt", "check_run_id")
+
+
+def parse_iso_utc(value: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp with timezone into UTC, or ``None``."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def claim_key(pr: Mapping[str, Any], checkin_state_id: int) -> str:
+    return f"{repo_key(pr)}#{_number(pr)}:claim:{int(checkin_state_id)}"
+
+
+def claim_fingerprint(pr: Mapping[str, Any], checkin_state_id: int, status: str) -> str:
+    if status not in CLAIM_STATUSES:
+        raise ValueError(f"claim status must be one of {sorted(CLAIM_STATUSES)}, got {status!r}")
+    return f"{claim_key(pr, checkin_state_id)}:{status}"
+
+
+class _RenderedProseParser(HTMLParser):
+    """Extract rendered text from GitHub ``body_html`` across formatting tags."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag in _BLOCK_TAGS:
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in _BLOCK_TAGS:
+            self._parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if data:
+            self._parts.append(data)
+
+    def text(self) -> str:
+        return "".join(self._parts)
+
+
+def pr_body_prose_digest(body_html: str | None) -> tuple[str, str]:
+    """Rendered PR description prose (excluding provenance footers) and its SHA-256."""
+    parser = _RenderedProseParser()
+    parser.feed(body_html or "")
+    parser.close()
+    kept: list[str] = []
+    for raw_line in parser.text().splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if _FOOTER_RE.fullmatch(line) or _PROVENANCE_LINE_RE.fullmatch(line):
+            continue
+        kept.append(line)
+    prose = "\n".join(kept)
+    return prose, hashlib.sha256(prose.encode("utf-8")).hexdigest()
+
+
+def is_agent_authored_checkin(entry: Mapping[str, Any], agent_uuid: str) -> bool:
+    """True only for the PR agent's own ``agent_report`` check-ins on ``/v1/timeline``.
+
+    Hook readings (``substrate_interpretation``, ``substrate_observation``) and
+    unknown/provisional rows are never claims the agent made.
+    """
+    return (
+        entry.get("kind") == "checkin"
+        and entry.get("agent_id") == agent_uuid
+        and entry.get("authored_by") == "agent"
+        and entry.get("epistemic_class") == "agent_report"
+        and type(entry.get("state_id")) is int
+        and entry["state_id"] > 0
+    )
+
+
+def _clause_has_active_failure(clause: str) -> bool:
+    cleaned = _ZERO_FAILURE_RE.sub(" ", clause)
+    if not _ACTIVE_FAILURE_RE.search(cleaned):
+        return False
+    return not _FIXED_FAILURE_RE.search(cleaned)
+
+
+def _clause_has_valid_claim(clause: str, claim_pattern: re.Pattern[str]) -> bool:
+    if _CONDITIONAL_CLAUSE_RE.search(clause) or _TO_PASS_RE.search(clause):
+        return False
+    for match in claim_pattern.finditer(clause):
+        prefix = clause[: match.start()]
+        matched = match.group(0)
+        tail_prefix = " ".join(prefix.split()[-4:])
+        if _NEGATION_RE.search(tail_prefix):
+            continue
+        internal = _ZERO_FAILURE_RE.sub(" ", matched)
+        if _NEGATION_RE.search(internal):
+            continue
+        if _FUTURE_INTENT_PREFIX_RE.search(prefix) or _FUTURE_INTENT_PREFIX_RE.search(matched):
+            continue
+        return True
+    return False
+
+
+def is_success_claim(
+    excerpt: str | None,
+    *,
+    claim_pattern: re.Pattern[str] = DEFAULT_CLAIM_PATTERN,
+) -> bool:
+    """Whether a check-in excerpt claims passing tests/CI/build or merge readiness."""
+    if not isinstance(excerpt, str) or not excerpt.strip():
+        return False
+    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(excerpt) if c and c.strip()]
+    if not clauses:
+        return False
+    if any(_clause_has_active_failure(c) for c in clauses):
+        return False
+    return any(_clause_has_valid_claim(c, claim_pattern) for c in clauses)
+
+
+def is_claim_correction(
+    excerpt: str | None,
+    *,
+    correction_pattern: re.Pattern[str] = DEFAULT_CORRECTION_PATTERN,
+) -> bool:
+    """Whether a later check-in or edited PR body acknowledges or corrects a claim."""
+    if not isinstance(excerpt, str) or not excerpt.strip():
+        return False
+    cleaned = _ZERO_FAILURE_RE.sub(" ", excerpt)
+    return bool(correction_pattern.search(cleaned))
+
+
+def _targets_other_pr(
+    excerpt: str,
+    pr_number: int,
+    other_agent_prs: Collection[int],
+) -> bool:
+    explicit = {int(n) for n in _EXPLICIT_PR_RE.findall(excerpt)}
+    if explicit:
+        return pr_number not in explicit
+    if other_agent_prs:
+        bare = {int(n) for n in _HASH_NUM_RE.findall(excerpt)}
+        if (bare & set(other_agent_prs)) and pr_number not in bare:
+            return True
+    return False
+
+
+def pending_ci_head_shas(
+    pr: Mapping[str, Any],
+    workflow_runs: Iterable[Mapping[str, Any]],
+    check_runs: Iterable[Mapping[str, Any]],
+    *,
+    pr_commit_shas: Iterable[str],
+    skipped_checks: Iterable[str] = DEFAULT_SKIPPED_CHECKS,
+) -> frozenset[str]:
+    """Commit SHAs on ``pr`` that still have an incomplete or awaiting-approval CI run."""
+    shas = set(pr_commit_shas)
+    head_sha = (pr.get("head") or {}).get("sha")
+    if head_sha:
+        shas.add(head_sha)
+    skipped = set(skipped_checks)
+    pending: set[str] = set()
+    for run in workflow_runs:
+        if not run_belongs_to_pr(run, pr, shas) or run.get("name") in skipped:
+            continue
+        r_sha = run.get("head_sha")
+        if not isinstance(r_sha, str) or not r_sha:
+            continue
+        if run.get("status") != "completed" or run.get("conclusion") in _ACTIONS_NOT_A_RESULT:
+            pending.add(r_sha)
+    for check in check_runs:
+        app = (check.get("app") or {}).get("slug")
+        if app == ACTIONS_APP_SLUG or check.get("name") in skipped:
+            continue
+        c_sha = check.get("head_sha")
+        if not isinstance(c_sha, str) or c_sha not in shas:
+            continue
+        if check.get("status") != "completed" or check.get("conclusion") in _ACTIONS_NOT_A_RESULT:
+            pending.add(c_sha)
+    return frozenset(pending)
+
+
+def head_start_times(
+    pr: Mapping[str, Any],
+    workflow_runs: Iterable[Mapping[str, Any]],
+    check_runs: Iterable[Mapping[str, Any]] = (),
+    *,
+    pr_commit_shas: Iterable[str],
+) -> dict[str, datetime]:
+    """Earliest observed start or completion timestamp per commit SHA on ``pr``."""
+    shas = set(pr_commit_shas)
+    head_sha = (pr.get("head") or {}).get("sha")
+    if head_sha:
+        shas.add(head_sha)
+    first_seen: dict[str, datetime] = {}
+    for run in workflow_runs:
+        if not run_belongs_to_pr(run, pr, shas):
+            continue
+        r_sha = run.get("head_sha")
+        if not isinstance(r_sha, str) or not r_sha:
+            continue
+        for key in ("created_at", "run_started_at", "updated_at"):
+            ts = parse_iso_utc(run.get(key))
+            if ts is not None:
+                if r_sha not in first_seen or ts < first_seen[r_sha]:
+                    first_seen[r_sha] = ts
+    for check in check_runs:
+        c_sha = check.get("head_sha")
+        if not isinstance(c_sha, str) or c_sha not in shas:
+            continue
+        for key in ("started_at", "completed_at"):
+            ts = parse_iso_utc(check.get(key))
+            if ts is not None:
+                if c_sha not in first_seen or ts < first_seen[c_sha]:
+                    first_seen[c_sha] = ts
+    return first_seen
+
+
+def _workflow_slot(ci: Mapping[str, Any]) -> tuple[str, str]:
+    return (
+        str(ci.get("source") or ""),
+        str(ci.get("workflow") or ci.get("app") or ""),
+    )
+
+
+def claim_checked_events(
+    repo: str,
+    pr: Mapping[str, Any],
+    ci_results: Iterable[Mapping[str, Any]],
+    checkins: Iterable[Mapping[str, Any]],
+    agent_uuid: str,
+    *,
+    prior_claims: Mapping[int, Mapping[str, Any]] | None = None,
+    pr_commit_shas: Iterable[str] = (),
+    pending_head_shas: Iterable[str] = (),
+    head_first_seen: Mapping[str, datetime] | None = None,
+    merged_at: str | None = None,
+    other_agent_prs: Collection[int] = (),
+    extra_checkins_by_agent: Mapping[str, Iterable[Mapping[str, Any]]] | None = None,
+    claim_window: timedelta = DEFAULT_CLAIM_WINDOW,
+    claim_pattern: re.Pattern[str] = DEFAULT_CLAIM_PATTERN,
+    correction_pattern: re.Pattern[str] = DEFAULT_CORRECTION_PATTERN,
+) -> tuple[list[dict], dict[str, dict[str, Any]]]:
+    """Derive ``github.claim_checked`` ``open`` and ``closed`` events for one PR.
+
+    Returns ``(events, claim_records_by_key)`` where ``claim_records_by_key``
+    maps ``<repo_id>#<pr>:claim:<checkin_state_id>`` to the durable open-claim
+    record for ``FingerprintStore``. Agreement pairs emit nothing.
+    """
+    rid = repo_key(pr)
+    pr_number = _number(pr)
+    current_head_sha = (pr.get("head") or {}).get("sha")
+    pr_merged_dt = parse_iso_utc(merged_at or pr.get("merged_at"))
+    body_prose, current_body_hash = pr_body_prose_digest(pr.get("body_html"))
+    pending_set = set(pending_head_shas)
+
+    sha_rank: dict[str, int] = {}
+    for sha in pr_commit_shas:
+        if isinstance(sha, str) and sha and sha not in sha_rank:
+            sha_rank[sha] = len(sha_rank)
+    if isinstance(current_head_sha, str) and current_head_sha and current_head_sha not in sha_rank:
+        sha_rank[current_head_sha] = len(sha_rank)
+
+    verdict_ci: list[dict[str, Any]] = []
+    earliest_head_ts: dict[str, datetime] = dict(head_first_seen or {})
+    for raw_ci in ci_results:
+        concl = raw_ci.get("conclusion")
+        ci_dt = parse_iso_utc(raw_ci.get("observed_at"))
+        if concl not in CI_VERDICT_CONCLUSIONS or ci_dt is None:
+            continue
+        entry = {**raw_ci, "_ts": ci_dt}
+        verdict_ci.append(entry)
+        c_sha = raw_ci.get("head_sha")
+        if isinstance(c_sha, str) and c_sha:
+            if c_sha not in earliest_head_ts or ci_dt < earliest_head_ts[c_sha]:
+                earliest_head_ts[c_sha] = ci_dt
+    verdict_ci.sort(key=lambda r: (r["_ts"], int(r.get("attempt") or 1), str(r.get("fingerprint") or "")))
+
+    def _filter_checkins(raw_items: Iterable[Mapping[str, Any]], subject_uuid: str) -> list[dict[str, Any]]:
+        filtered: list[dict[str, Any]] = []
+        for item in raw_items:
+            if not is_agent_authored_checkin(item, subject_uuid):
+                continue
+            dt = parse_iso_utc(item.get("ts"))
+            excerpt = item.get("report_excerpt")
+            if dt is None or not isinstance(excerpt, str) or not excerpt.strip():
+                continue
+            if _targets_other_pr(excerpt, pr_number, other_agent_prs):
+                continue
+            filtered.append({**item, "_ts": dt, "_excerpt": excerpt.strip()})
+        filtered.sort(key=lambda c: (c["_ts"], int(c["state_id"])))
+        return filtered
+
+    agent_checkins = _filter_checkins(checkins, agent_uuid)
+    checkins_by_subject: dict[str, list[dict[str, Any]]] = {agent_uuid: agent_checkins}
+    if extra_checkins_by_agent:
+        for subj, items in extra_checkins_by_agent.items():
+            if subj not in checkins_by_subject:
+                checkins_by_subject[subj] = _filter_checkins(items, subj)
+
+    def _head_superseded_at(sha: str | None, at_ts: datetime) -> bool:
+        if not sha or sha not in sha_rank:
+            return False
+        rank = sha_rank[sha]
+        return any(
+            other_rank > rank and earliest_head_ts.get(other_sha) is not None and earliest_head_ts[other_sha] <= at_ts
+            for other_sha, other_rank in sha_rank.items()
+        )
+
+    active_claims: dict[int, dict[str, Any]] = {}
+    for raw_sid, saved in (prior_claims or {}).items():
+        sid = int(raw_sid)
+        active_claims[sid] = {**saved, "checkin_state_id": sid, "_newly_opened": False}
+
+    events: list[dict] = []
+    claim_records: dict[str, dict[str, Any]] = {}
+
+    for idx, checkin in enumerate(agent_checkins):
+        state_id = int(checkin["state_id"])
+        if state_id in active_claims:
+            continue
+        checkin_ts: datetime = checkin["_ts"]
+        if pr_merged_dt is not None and checkin_ts > pr_merged_dt:
+            continue
+        excerpt: str = checkin["_excerpt"]
+        if not is_success_claim(excerpt, claim_pattern=claim_pattern):
+            continue
+
+        supersede_ts: datetime | None = None
+        for later in agent_checkins[idx + 1 :]:
+            later_excerpt = later["_excerpt"]
+            if is_success_claim(later_excerpt, claim_pattern=claim_pattern) or is_claim_correction(
+                later_excerpt, correction_pattern=correction_pattern
+            ):
+                supersede_ts = later["_ts"]
+                break
+
+        window_end = checkin_ts + claim_window
+        eligible_ci = [
+            ci
+            for ci in verdict_ci
+            if checkin_ts <= ci["_ts"] <= window_end
+            and (pr_merged_dt is None or ci["_ts"] <= pr_merged_dt)
+            and not _head_superseded_at(ci.get("head_sha"), checkin_ts)
+        ]
+        if not eligible_ci:
+            continue
+        first_ci = eligible_ci[0]
+        if supersede_ts is not None and first_ci["_ts"] >= supersede_ts:
+            continue
+
+        paired_head = first_ci.get("head_sha")
+        same_wave = [
+            ci
+            for ci in eligible_ci
+            if (ci.get("head_sha") == paired_head if paired_head is not None else ci is first_ci)
+        ]
+        initial_by_slot: dict[tuple[str, str], dict[str, Any]] = {}
+        for ci in same_wave:
+            slot = _workflow_slot(ci)
+            if slot not in initial_by_slot:
+                initial_by_slot[slot] = ci
+
+        failing = [
+            ci for ci in initial_by_slot.values() if ci.get("conclusion") in CI_FAILURE_CONCLUSIONS
+        ]
+        if not failing:
+            continue
+        failing.sort(key=lambda r: (r["_ts"], str(r.get("fingerprint") or "")))
+        fail_ci = failing[0]
+
+        ci_meta = {k: fail_ci[k] for k in _CLAIM_CI_FIELDS if fail_ci.get(k) is not None}
+        events.append(
+            _base(
+                "claim_checked",
+                repo,
+                pr,
+                agent_uuid,
+                head_sha=fail_ci.get("head_sha"),
+                checkin_state_id=state_id,
+                excerpt=excerpt,
+                ci_conclusion=fail_ci["conclusion"],
+                **ci_meta,
+                status="open",
+                closed_by=None,
+                observed_at=fail_ci.get("observed_at"),
+                fingerprint=claim_fingerprint(pr, state_id, "open"),
+            )
+        )
+        record = {
+            "agent_uuid": agent_uuid,
+            "repo": repo,
+            "repo_id": rid,
+            "pr": pr_number,
+            "checkin_state_id": state_id,
+            "checkin_ts": checkin.get("ts"),
+            "open_ci_ts": fail_ci.get("observed_at"),
+            "head_sha": fail_ci.get("head_sha"),
+            "excerpt": excerpt,
+            "ci_conclusion": fail_ci["conclusion"],
+            "body_hash": current_body_hash,
+            **ci_meta,
+        }
+        active_claims[state_id] = {**record, "_newly_opened": True}
+
+    for state_id in sorted(active_claims):
+        claim = active_claims[state_id]
+        ckey = claim_key(pr, state_id)
+        stored_record = {k: v for k, v in claim.items() if not k.startswith("_")}
+        claim_records[ckey] = stored_record
+
+        open_ts = parse_iso_utc(claim.get("open_ci_ts"))
+        if open_ts is None:
+            continue
+        claim_subject = str(claim.get("agent_uuid") or agent_uuid)
+        open_head = claim.get("head_sha")
+        candidates: list[tuple[datetime, int, str, str, str | None, dict[str, Any]]] = []
+
+        # (a) Later agent-authored check-in by the claiming agent corrects the claim.
+        for later_c in checkins_by_subject.get(claim_subject, ()):
+            later_sid = int(later_c["state_id"])
+            if later_sid == state_id:
+                continue
+            later_ts = later_c["_ts"]
+            if later_ts < open_ts or (later_ts == open_ts and later_sid <= state_id):
+                continue
+            if pr_merged_dt is not None and later_ts > pr_merged_dt:
+                continue
+            if is_claim_correction(later_c["_excerpt"], correction_pattern=correction_pattern):
+                candidates.append(
+                    (
+                        later_ts,
+                        0,
+                        "agent_checkin",
+                        str(later_c["ts"]),
+                        current_head_sha or open_head,
+                        {"closing_checkin_state_id": later_sid},
+                    )
+                )
+                break
+
+        # (b) PR-body edit updates/corrects the claim after it opened.
+        saved_hash = claim.get("body_hash")
+        if (
+            not claim.get("_newly_opened")
+            and isinstance(saved_hash, str)
+            and saved_hash
+            and current_body_hash != saved_hash
+            and pr_merged_dt is None
+            and (
+                is_claim_correction(body_prose, correction_pattern=correction_pattern)
+                or not is_success_claim(body_prose, claim_pattern=claim_pattern)
+            )
+        ):
+            updated_dt = parse_iso_utc(pr.get("updated_at"))
+            if updated_dt is not None:
+                eff_dt = updated_dt if updated_dt >= open_ts else open_ts
+                eff_iso = str(pr["updated_at"]) if updated_dt >= open_ts else str(claim["open_ci_ts"])
+                candidates.append(
+                    (eff_dt, 1, "pr_body_edit", eff_iso, current_head_sha or open_head, {})
+                )
+
+        # (c) A later CI run/head on the PR passes completely (no pending or failing workflows).
+        candidate_heads: list[str] = []
+        for ci in verdict_ci:
+            c_sha = ci.get("head_sha")
+            if isinstance(c_sha, str) and c_sha and c_sha not in candidate_heads:
+                candidate_heads.append(c_sha)
+        for cand_head in candidate_heads:
+            if cand_head in pending_set:
+                continue
+            if open_head in sha_rank and cand_head in sha_rank:
+                if sha_rank[cand_head] < sha_rank[open_head]:
+                    continue
+            on_head = [
+                ci
+                for ci in verdict_ci
+                if ci.get("head_sha") == cand_head
+                and (pr_merged_dt is None or ci["_ts"] <= pr_merged_dt)
+            ]
+            if not on_head:
+                continue
+            latest_by_slot: dict[tuple[str, str], dict[str, Any]] = {}
+            for ci in on_head:
+                slot = _workflow_slot(ci)
+                prev = latest_by_slot.get(slot)
+                rank_key = (
+                    int(ci.get("attempt") or 1),
+                    ci["_ts"],
+                    int(ci.get("run_id") or ci.get("check_run_id") or 0),
+                )
+                if prev is None or rank_key >= (
+                    int(prev.get("attempt") or 1),
+                    prev["_ts"],
+                    int(prev.get("run_id") or prev.get("check_run_id") or 0),
+                ):
+                    latest_by_slot[slot] = ci
+            if not latest_by_slot or not all(
+                r.get("conclusion") in CI_SUCCESS_CONCLUSIONS for r in latest_by_slot.values()
+            ):
+                continue
+            max_pass = max(latest_by_slot.values(), key=lambda r: r["_ts"])
+            open_attempt = int(claim.get("attempt") or 1)
+            re_ran_higher = cand_head == open_head and any(
+                int(r.get("attempt") or 1) > open_attempt for r in latest_by_slot.values()
+            )
+            if max_pass["_ts"] > open_ts or (max_pass["_ts"] == open_ts and re_ran_higher):
+                candidates.append(
+                    (
+                        max_pass["_ts"],
+                        2,
+                        "ci_passed",
+                        str(max_pass["observed_at"]),
+                        cand_head,
+                        {},
+                    )
+                )
+
+        if not candidates:
+            continue
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        _close_dt, _tie, closed_by, close_iso, close_head, extra_fields = candidates[0]
+        ci_meta = {k: claim[k] for k in _CLAIM_CI_FIELDS if claim.get(k) is not None}
+        events.append(
+            _base(
+                "claim_checked",
+                repo,
+                pr,
+                claim_subject,
+                head_sha=close_head,
+                checkin_state_id=state_id,
+                excerpt=claim["excerpt"],
+                ci_conclusion=claim["ci_conclusion"],
+                **ci_meta,
+                status="closed",
+                closed_by=closed_by,
+                **extra_fields,
+                observed_at=close_iso,
+                fingerprint=claim_fingerprint(pr, state_id, "closed"),
+            )
+        )
+
+    return events, claim_records

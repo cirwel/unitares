@@ -29,18 +29,26 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol, TextIO
 
 from agents.github_observer.events import (
+    DEFAULT_CLAIM_PATTERN,
+    DEFAULT_CLAIM_WINDOW,
+    DEFAULT_CORRECTION_PATTERN,
     DEFAULT_SKIPPED_CHECKS,
     EVENT_TYPES,
     agent_uuid_from_body_html,
     ci_events,
     ci_fingerprint,
+    claim_checked_events,
+    head_start_times,
+    parse_iso_utc,
+    pending_ci_head_shas,
     pr_state_events,
+    repo_key,
     review_events,
     run_belongs_to_pr,
     trusted_pr_author,
@@ -54,12 +62,16 @@ from agents.github_observer.outcomes import (
 from agents.github_observer.store import (
     FingerprintStore,
     read_only_fingerprints,
+    read_only_open_claims,
     read_only_pending,
 )
 
 DEFAULT_API_URL = "https://api.github.com"
 DEFAULT_UNITARES_URL = "http://127.0.0.1:8767"
 DEFAULT_SINCE_DAYS = 7
+DEFAULT_CLAIM_WINDOW_MINUTES = int(DEFAULT_CLAIM_WINDOW.total_seconds() // 60)
+MAX_TIMELINE_HOURS = 168
+MAX_TIMELINE_BYTES = 4 * 1024 * 1024
 MAX_PAGES = 10
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
@@ -67,6 +79,14 @@ _NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
 
 class GitHubError(RuntimeError):
     """A GitHub read failed. Carries no token and no response body."""
+
+
+class TimelineError(RuntimeError):
+    """A UNITARES /v1/timeline read failed. Carries no token and no response body."""
+
+
+class TimelineUnavailableError(TimelineError):
+    """UNITARES /v1/timeline could not be connected to (connection refused)."""
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -224,6 +244,174 @@ class GitHubReader:
         return [str(j.get("name")) for j in jobs if j.get("conclusion") == "failure"]
 
 
+class TimelineReader(Protocol):
+    """Read-only HTTP reader for agent check-ins on ``GET /v1/timeline``."""
+
+    def checkins(self, agent_uuid: str, *, hours: int = MAX_TIMELINE_HOURS) -> list[dict]: ...
+
+
+class ClaimStore(Protocol):
+    """Durable or in-memory tracking of currently-open ``claim_checked`` records."""
+
+    def open_claims_for_pr(self, repo_id: str, pr: int) -> dict[int, dict[str, Any]]: ...
+    def put_open_claim(
+        self,
+        claim_key: str,
+        repo_id: str,
+        pr: int,
+        checkin_state_id: int,
+        payload: dict[str, Any],
+    ) -> None: ...
+    def drop_open_claim(self, claim_key: str) -> None: ...
+
+
+class MemoryClaimStore:
+    """In-memory open-claim store for ``--dry-run`` and tests."""
+
+    def __init__(
+        self,
+        seeded: Mapping[tuple[str, int], Mapping[int, Mapping[str, Any]]] | None = None,
+    ):
+        self._by_key: dict[str, tuple[str, int, int, dict[str, Any]]] = {}
+        for (rid, pr_num), claims in (seeded or {}).items():
+            for sid, payload in claims.items():
+                ckey = f"{rid}#{int(pr_num)}:claim:{int(sid)}"
+                self._by_key[ckey] = (str(rid), int(pr_num), int(sid), dict(payload))
+
+    def open_claims_for_pr(self, repo_id: str, pr: int) -> dict[int, dict[str, Any]]:
+        want = (str(repo_id), int(pr))
+        return {
+            sid: dict(payload)
+            for _ckey, (rid, pr_num, sid, payload) in sorted(self._by_key.items())
+            if (rid, pr_num) == want
+        }
+
+    def put_open_claim(
+        self,
+        claim_key: str,
+        repo_id: str,
+        pr: int,
+        checkin_state_id: int,
+        payload: dict[str, Any],
+    ) -> None:
+        self._by_key[claim_key] = (
+            str(repo_id),
+            int(pr),
+            int(checkin_state_id),
+            dict(payload),
+        )
+
+    def drop_open_claim(self, claim_key: str) -> None:
+        self._by_key.pop(claim_key, None)
+
+
+def _timeline_bearer_candidates(base_url: str, explicit_token: str | None = None) -> list[str]:
+    """Ordered bearer candidates for ``GET /v1/timeline`` (read-only key first)."""
+    if explicit_token is not None:
+        tok = explicit_token.strip()
+        return [tok] if tok else []
+    dedicated = (
+        os.environ.get("UNITARES_READ_ONLY_TOKEN", "").strip()
+        or os.environ.get("UNITARES_TIMELINE_TOKEN", "").strip()
+    )
+    mcp_tok = os.environ.get("UNITARES_MCP_BEARER_TOKEN", "").strip()
+    http_tok = os.environ.get("UNITARES_HTTP_API_TOKEN", "").strip()
+    host = (urllib.parse.urlsplit(base_url).hostname or "").lower()
+    is_loopback = host in {"", "localhost", "127.0.0.1", "::1"}
+    strict = os.environ.get("UNITARES_REST_STRICT", "").strip().lower() in {"1", "true", "yes", "on"}
+    ordered = (
+        [dedicated, mcp_tok, http_tok]
+        if (strict or not is_loopback)
+        else [dedicated, http_tok, mcp_tok]
+    )
+    out: list[str] = []
+    for candidate in ordered:
+        if candidate and candidate not in out:
+            out.append(candidate)
+    return out
+
+
+class UnitaresTimelineReader:
+    """Fetch agent-authored check-ins from ``GET /v1/timeline`` over HTTP (never SQL)."""
+
+    def __init__(
+        self,
+        base_url: str,
+        read_token: str | None = None,
+        *,
+        opener: Callable[..., Any] = _DEFAULT_OPENER,
+    ):
+        self._base_url = _validate_http_url(base_url)
+        self._tokens = _timeline_bearer_candidates(self._base_url, read_token)
+        self._opener = opener
+
+    def _get(self, url: str, token: str | None) -> Any:
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": "unitares-github-observer",
+        }
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        request = urllib.request.Request(url, method="GET", headers=headers)
+        try:
+            with self._opener(request, timeout=30) as response:
+                status = getattr(response, "status", None)
+                if status is None and hasattr(response, "getcode"):
+                    status = response.getcode()
+                if status != 200:
+                    raise TimelineError(f"UNITARES timeline returned HTTP {status}")
+                raw = response.read(MAX_TIMELINE_BYTES + 1)
+                if len(raw) > MAX_TIMELINE_BYTES:
+                    raise TimelineError("UNITARES timeline response exceeded size limit")
+                return json.loads(raw.decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raise TimelineError(f"UNITARES timeline returned HTTP {exc.code}") from None
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, ConnectionRefusedError):
+                raise TimelineUnavailableError("UNITARES timeline connection refused") from None
+            raise TimelineError(f"UNITARES timeline read failed: {type(exc.reason).__name__}") from None
+        except ConnectionRefusedError:
+            raise TimelineUnavailableError("UNITARES timeline connection refused") from None
+        except (OSError, http.client.HTTPException, UnicodeDecodeError, ValueError) as exc:
+            raise TimelineError(f"UNITARES timeline read failed: {type(exc).__name__}") from None
+
+    def checkins(self, agent_uuid: str, *, hours: int = MAX_TIMELINE_HOURS) -> list[dict]:
+        clamped_hours = max(1, min(MAX_TIMELINE_HOURS, int(hours)))
+        query = urllib.parse.urlencode(
+            {
+                "agent_id": agent_uuid,
+                "kinds": "checkin",
+                "include_substrate": "false",
+                "hours": clamped_hours,
+                "limit": 2000,
+            }
+        )
+        url = f"{self._base_url}/v1/timeline?{query}"
+        tokens: list[str | None] = list(self._tokens) if self._tokens else [None]
+        body: Any = None
+        for idx, tok in enumerate(tokens):
+            try:
+                body = self._get(url, tok)
+                break
+            except TimelineError as exc:
+                if "HTTP 401" in str(exc) and idx + 1 < len(tokens):
+                    continue
+                raise
+        if not isinstance(body, dict) or body.get("success") is not True or not isinstance(body.get("events"), list):
+            raise TimelineError("UNITARES timeline returned an unexpected shape")
+        return [e for e in body["events"] if isinstance(e, dict)]
+
+
+def _event_sort_key(event: Mapping[str, Any]) -> tuple[int, datetime, int, str]:
+    dt = parse_iso_utc(event.get("observed_at"))
+    # ``:open`` must precede ``:closed`` when both share an exact timestamp
+    # (in ASCII ``:closed`` would sort before ``:open``).
+    phase = 1 if event.get("type") == "github.claim_checked" and event.get("status") == "closed" else 0
+    if dt is None:
+        return (0, datetime.min.replace(tzinfo=timezone.utc), phase, str(event.get("fingerprint") or ""))
+    return (1, dt, phase, str(event.get("fingerprint") or ""))
+
+
 def collect_pr_events(
     reader: Reader,
     repo: str,
@@ -233,7 +421,14 @@ def collect_pr_events(
     trusted_apps: Mapping[int, int],
     skipped_checks: Iterable[str] = DEFAULT_SKIPPED_CHECKS,
     seen: Callable[[str], bool] = lambda fingerprint: False,
-) -> tuple[list[dict], int]:
+    checkins: Iterable[Mapping[str, Any]] | None = None,
+    prior_claims: Mapping[int, Mapping[str, Any]] | None = None,
+    other_agent_prs: Collection[int] = (),
+    extra_checkins_by_agent: Mapping[str, Iterable[Mapping[str, Any]]] | None = None,
+    claim_window: timedelta = DEFAULT_CLAIM_WINDOW,
+    claim_pattern: re.Pattern[str] = DEFAULT_CLAIM_PATTERN,
+    correction_pattern: re.Pattern[str] = DEFAULT_CORRECTION_PATTERN,
+) -> tuple[list[dict], int, dict[str, dict[str, Any]]]:
     """Every event for one signed pull request, oldest first.
 
     ``seen`` keeps the extra reads (an earlier attempt of a re-run, the failed
@@ -241,7 +436,8 @@ def collect_pr_events(
     """
     number = int(pr["number"])
     head = pr.get("head") or {}
-    shas = {*reader.commit_shas(repo, number), *filter(None, [head.get("sha")])}
+    ordered_commits = list(reader.commit_shas(repo, number))
+    shas = {*ordered_commits, *filter(None, [head.get("sha")])}
     listed = reader.workflow_runs(repo, str(head.get("ref") or "")) if head.get("ref") else []
     runs: list[Mapping[str, Any]] = []
     for run in listed:
@@ -268,22 +464,49 @@ def collect_pr_events(
     reviews, untrusted = review_events(
         repo, pr, reader.comments(repo, number), agent_uuid, trusted_apps=trusted_apps
     )
-    events = [
-        *pr_state_events(repo, pr, reader.timeline(repo, number), agent_uuid),
-        *ci_events(
+    pr_timeline = reader.timeline(repo, number)
+    state_ev = pr_state_events(repo, pr, pr_timeline, agent_uuid)
+    ci_ev = ci_events(
+        repo,
+        pr,
+        runs,
+        checks,
+        agent_uuid,
+        pr_commit_shas=shas,
+        failed_jobs=failed,
+        skipped_checks=skipped_checks,
+    )
+    claim_ev: list[dict] = []
+    claim_records: dict[str, dict[str, Any]] = {}
+    if checkins is not None or prior_claims:
+        merged_ts = pr.get("merged_at") or next(
+            (e.get("observed_at") for e in state_ev if e.get("type") == "github.pr_merged"),
+            None,
+        )
+        pending_shas = pending_ci_head_shas(
+            pr, runs, checks, pr_commit_shas=shas, skipped_checks=skipped_checks
+        )
+        starts = head_start_times(pr, runs, checks, pr_commit_shas=shas)
+        claim_ev, claim_records = claim_checked_events(
             repo,
             pr,
-            runs,
-            checks,
+            ci_ev,
+            checkins or (),
             agent_uuid,
-            pr_commit_shas=shas,
-            failed_jobs=failed,
-            skipped_checks=skipped_checks,
-        ),
-        *reviews,
-    ]
-    events.sort(key=lambda e: (str(e.get("observed_at") or ""), e["fingerprint"]))
-    return events, untrusted
+            prior_claims=prior_claims,
+            pr_commit_shas=ordered_commits,
+            pending_head_shas=pending_shas,
+            head_first_seen=starts,
+            merged_at=merged_ts,
+            other_agent_prs=other_agent_prs,
+            extra_checkins_by_agent=extra_checkins_by_agent,
+            claim_window=claim_window,
+            claim_pattern=claim_pattern,
+            correction_pattern=correction_pattern,
+        )
+    events = [*state_ev, *ci_ev, *reviews, *claim_ev]
+    events.sort(key=_event_sort_key)
+    return events, untrusted, claim_records
 
 
 class Writer(Protocol):
@@ -409,6 +632,7 @@ COUNTS = (
     "prs_unsigned",
     "prs_untrusted_author",
     "prs_failed",
+    "timelines_failed",
     "events_new",
     "events_known",
     "events_unknown_agent",
@@ -438,6 +662,13 @@ def run_cycle(
     trusted_apps: Mapping[int, int],
     skipped_checks: Iterable[str] = DEFAULT_SKIPPED_CHECKS,
     outcomes: OutcomeQueue | None = None,
+    timeline_reader: TimelineReader | None = None,
+    claim_store: ClaimStore | None = None,
+    timeline_hours: int = MAX_TIMELINE_HOURS,
+    ignore_timeline_unavailable: bool = False,
+    claim_window: timedelta = DEFAULT_CLAIM_WINDOW,
+    claim_pattern: re.Pattern[str] = DEFAULT_CLAIM_PATTERN,
+    correction_pattern: re.Pattern[str] = DEFAULT_CORRECTION_PATTERN,
 ) -> dict[str, int]:
     """One poll. Returns counts.
 
@@ -455,6 +686,35 @@ def run_cycle(
     """
     counts = dict.fromkeys(COUNTS, 0)
     this_cycle: set[str] = set()
+    persisted_this_cycle: set[str] = set()
+    claims_state: ClaimStore = claim_store if claim_store is not None else MemoryClaimStore()
+    checkins_cache: dict[str, list[dict] | None] = {}
+    timeline_offline = False
+
+    def _agent_checkins(subject_uuid: str) -> tuple[list[dict] | None, bool]:
+        """Return ``(checkins, ok)``. ``(None, True)`` means timeline disabled/offline."""
+        nonlocal timeline_offline
+        if timeline_reader is None or timeline_offline:
+            return None, True
+        if subject_uuid in checkins_cache:
+            cached = checkins_cache[subject_uuid]
+            return cached, cached is not None
+        try:
+            rows = timeline_reader.checkins(subject_uuid, hours=timeline_hours)
+        except TimelineUnavailableError:
+            if ignore_timeline_unavailable:
+                timeline_offline = True
+                return None, True
+            checkins_cache[subject_uuid] = None
+            counts["timelines_failed"] += 1
+            return None, False
+        except TimelineError:
+            checkins_cache[subject_uuid] = None
+            counts["timelines_failed"] += 1
+            return None, False
+        checkins_cache[subject_uuid] = rows
+        return rows, True
+
     try:
         for repo in repos:
             try:
@@ -462,6 +722,23 @@ def run_cycle(
             except GitHubError:
                 counts["repos_failed"] += 1
                 continue
+
+            # Pre-scan PR numbers per agent in this repository so check-ins
+            # naming another PR of the same agent are scoped accurately.
+            prs_by_agent: dict[str, set[int]] = {}
+            for candidate_pr in pulls:
+                try:
+                    cand_uuid = agent_uuid_from_body_html(candidate_pr["body_html"])
+                    cand_num = candidate_pr.get("number")
+                    if (
+                        cand_uuid is not None
+                        and type(cand_num) is int
+                        and trusted_pr_author(candidate_pr, trusted_apps)
+                    ):
+                        prs_by_agent.setdefault(cand_uuid, set()).add(cand_num)
+                except _PR_ERRORS:
+                    continue
+
             for pr in pulls:
                 try:
                     # A missing ``body_html`` (the media type was not honoured) is
@@ -473,7 +750,20 @@ def run_cycle(
                     if not trusted_pr_author(pr, trusted_apps):
                         counts["prs_untrusted_author"] += 1
                         continue
-                    events, untrusted = collect_pr_events(
+                    rid = repo_key(pr)
+                    pr_number = int(pr["number"])
+                    prior_claims = claims_state.open_claims_for_pr(rid, pr_number)
+                    agent_rows, timeline_ok = _agent_checkins(agent_uuid)
+                    extra_by_agent: dict[str, list[dict]] = {}
+                    for saved in prior_claims.values():
+                        saved_subj = saved.get("agent_uuid")
+                        if isinstance(saved_subj, str) and saved_subj and saved_subj != agent_uuid:
+                            subj_rows, subj_ok = _agent_checkins(saved_subj)
+                            timeline_ok = timeline_ok and subj_ok
+                            if subj_rows is not None:
+                                extra_by_agent[saved_subj] = subj_rows
+                    other_prs = prs_by_agent.get(agent_uuid, set()) - {pr_number}
+                    events, untrusted, claim_records = collect_pr_events(
                         reader,
                         repo,
                         pr,
@@ -481,6 +771,13 @@ def run_cycle(
                         trusted_apps=trusted_apps,
                         skipped_checks=skipped_checks,
                         seen=seen,
+                        checkins=agent_rows if timeline_ok else None,
+                        prior_claims=prior_claims if (timeline_ok and (timeline_reader is not None or prior_claims)) else None,
+                        other_agent_prs=other_prs,
+                        extra_checkins_by_agent=extra_by_agent or None,
+                        claim_window=claim_window,
+                        claim_pattern=claim_pattern,
+                        correction_pattern=correction_pattern,
                     )
                 except _PR_ERRORS:
                     counts["prs_failed"] += 1
@@ -494,6 +791,12 @@ def run_cycle(
                     if fingerprint in this_cycle or seen(fingerprint):
                         counts["events_known"] += 1
                         continue
+                    if event["type"] == "github.claim_checked" and event.get("status") == "closed":
+                        ckey = fingerprint.rsplit(":", 1)[0]
+                        open_fp = f"{ckey}:open"
+                        if open_fp not in persisted_this_cycle and not seen(open_fp):
+                            # Never post ``:closed`` before its ``:open`` is persisted.
+                            continue
                     this_cycle.add(fingerprint)
                     ticket = outcomes.before_event(event) if outcomes is not None else None
                     outcome = writer.write(event)
@@ -501,10 +804,40 @@ def run_cycle(
                         outcomes.after_event(ticket, outcome)
                     if outcome is True or outcome == "written":
                         mark(fingerprint, event["type"])
+                        persisted_this_cycle.add(fingerprint)
                         counts["events_new"] += 1
+                        if event["type"] == "github.claim_checked":
+                            ckey = fingerprint.rsplit(":", 1)[0]
+                            if event.get("status") == "open" and not seen(f"{ckey}:closed"):
+                                rec = claim_records.get(ckey)
+                                if rec is not None:
+                                    claims_state.put_open_claim(
+                                        ckey,
+                                        str(rec["repo_id"]),
+                                        int(event["pr"]),
+                                        int(event["checkin_state_id"]),
+                                        rec,
+                                    )
+                            elif event.get("status") == "closed":
+                                claims_state.drop_open_claim(ckey)
                     elif outcome == "duplicate":
                         mark(fingerprint, event["type"])
+                        persisted_this_cycle.add(fingerprint)
                         counts["events_known"] += 1
+                        if event["type"] == "github.claim_checked":
+                            ckey = fingerprint.rsplit(":", 1)[0]
+                            if event.get("status") == "open" and not seen(f"{ckey}:closed"):
+                                rec = claim_records.get(ckey)
+                                if rec is not None:
+                                    claims_state.put_open_claim(
+                                        ckey,
+                                        str(rec["repo_id"]),
+                                        int(event["pr"]),
+                                        int(event["checkin_state_id"]),
+                                        rec,
+                                    )
+                            elif event.get("status") == "closed":
+                                claims_state.drop_open_claim(ckey)
                     elif outcome == "unknown_agent":
                         counts["events_unknown_agent"] += 1
                     elif outcome == "untrusted_author":
@@ -516,6 +849,8 @@ def run_cycle(
                     elif outcome == "rejected":
                         mark(fingerprint, event["type"])
                         counts["events_rejected"] += 1
+                        if event["type"] == "github.claim_checked" and event.get("status") == "closed":
+                            claims_state.drop_open_claim(fingerprint.rsplit(":", 1)[0])
                     else:
                         counts["writes_failed"] += 1
     finally:
@@ -576,18 +911,65 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="check or workflow name to leave out, in addition to the review check; repeatable",
     )
-    args = parser.parse_args(argv)
+    parser.add_argument(
+        "--claim-window-minutes",
+        type=int,
+        default=None,
+        help="pairing window in minutes between an agent check-in claim and the next PR CI result "
+        f"(default: GITHUB_OBSERVER_CLAIM_WINDOW_MINUTES or {DEFAULT_CLAIM_WINDOW_MINUTES})",
+    )
+    parser.add_argument(
+        "--claim-pattern",
+        default=None,
+        help="custom regex matching success-claim check-in excerpts "
+        "(default: GITHUB_OBSERVER_CLAIM_PATTERN or built-in telemetry pattern)",
+    )
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    explicit_unitares_url = any(
+        arg == "--unitares-url" or arg.startswith("--unitares-url=") for arg in raw_argv
+    ) or bool(os.environ.get("UNITARES_URL"))
+    args = parser.parse_args(raw_argv)
 
     for repo in args.repo:
         if not _REPO_RE.match(repo):
             parser.error(f"--repo must be OWNER/NAME, got {repo!r}")
     if args.since_days < 1:
         parser.error("--since-days must be at least 1")
-    unitares_url = ""
-    if not args.dry_run:
+
+    raw_window_min = args.claim_window_minutes
+    if raw_window_min is None:
+        env_win = os.environ.get("GITHUB_OBSERVER_CLAIM_WINDOW_MINUTES", "").strip()
+        if env_win:
+            try:
+                raw_window_min = int(env_win)
+            except ValueError:
+                parser.error(f"GITHUB_OBSERVER_CLAIM_WINDOW_MINUTES must be an integer, got {env_win!r}")
+        else:
+            raw_window_min = DEFAULT_CLAIM_WINDOW_MINUTES
+    if raw_window_min < 1:
+        parser.error("--claim-window-minutes must be at least 1")
+    claim_window = timedelta(minutes=raw_window_min)
+
+    raw_pattern = (
+        args.claim_pattern
+        if args.claim_pattern is not None
+        else os.environ.get("GITHUB_OBSERVER_CLAIM_PATTERN")
+    )
+    if raw_pattern is not None and raw_pattern != "":
         try:
-            unitares_url = _validate_http_url(args.unitares_url)
-        except ValueError as exc:
+            claim_pattern = re.compile(raw_pattern, re.IGNORECASE)
+        except re.error as exc:
+            parser.error(f"--claim-pattern invalid regex: {exc}")
+    else:
+        claim_pattern = DEFAULT_CLAIM_PATTERN
+
+    unitares_url = ""
+    timeline_url_valid = False
+    try:
+        unitares_url = _validate_http_url(args.unitares_url)
+        timeline_url_valid = True
+    except ValueError as exc:
+        if not args.dry_run:
             parser.error(f"--unitares-url: {exc}")
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if not token:
@@ -611,12 +993,14 @@ def main(argv: list[str] | None = None) -> int:
 
     state_path = args.state_path or default_state_path()
     store: FingerprintStore | None = None
+    claim_store: ClaimStore
     try:
         if args.dry_run:
             known = read_only_fingerprints(state_path)
             seen_fn = known.__contains__
             mark_fn = lambda fingerprint, event_type: None
             writer: Writer = DryRunWriter(sys.stdout)
+            claim_store = MemoryClaimStore(read_only_open_claims(state_path))
             outcomes: OutcomeQueue | None = (
                 OutcomeQueue(
                     MemoryPendingStore(known, read_only_pending(state_path)),
@@ -630,6 +1014,7 @@ def main(argv: list[str] | None = None) -> int:
             seen_fn = store.has
             mark_fn = store.add
             writer = UnitaresEventWriter(unitares_url, operator_token or "")
+            claim_store = store
             outcomes = (
                 OutcomeQueue(
                     store,
@@ -643,6 +1028,10 @@ def main(argv: list[str] | None = None) -> int:
             store.close()
         print("github_observer: the fingerprint store could not be read", file=sys.stderr)
         return 2
+    timeline_reader: TimelineReader | None = (
+        UnitaresTimelineReader(unitares_url) if timeline_url_valid else None
+    )
+    timeline_hours = max(1, min(MAX_TIMELINE_HOURS, args.since_days * 24))
     reader = GitHubReader(
         GitHubClient(token, os.environ.get("GITHUB_API_URL") or DEFAULT_API_URL)
     )
@@ -657,6 +1046,12 @@ def main(argv: list[str] | None = None) -> int:
             trusted_apps=trusted_apps,
             skipped_checks=DEFAULT_SKIPPED_CHECKS | set(args.skip_check),
             outcomes=outcomes,
+            timeline_reader=timeline_reader,
+            claim_store=claim_store,
+            timeline_hours=timeline_hours,
+            ignore_timeline_unavailable=bool(args.dry_run and not explicit_unitares_url),
+            claim_window=claim_window,
+            claim_pattern=claim_pattern,
         )
     except GitHubError as exc:
         print(f"github_observer: {exc}", file=sys.stderr)
@@ -669,6 +1064,7 @@ def main(argv: list[str] | None = None) -> int:
     return 1 if (
         counts["repos_failed"]
         or counts["prs_failed"]
+        or counts["timelines_failed"]
         or counts["writes_failed"]
         or counts["outcomes_failed"]
         or counts["outcomes_rejected"]
