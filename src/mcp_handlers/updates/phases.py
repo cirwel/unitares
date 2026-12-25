@@ -774,8 +774,25 @@ def transform_inputs(ctx: UpdateContext) -> Optional[Sequence[TextContent]]:
         raw_epistemic_class = "agent_report"
     ctx.epistemic_class = raw_epistemic_class
 
+    from src.confidence import confidence_statement_inert_enabled
+    from src.stated_confidence import DEFAULTED_SOURCES
+
+    _relay_marker = ctx.arguments.get("confidence_source")
+    ctx.confidence_defaulted = (
+        ctx.confidence is not None
+        and isinstance(_relay_marker, str)
+        and _relay_marker in DEFAULTED_SOURCES
+    )
+    # Under the stated-confidence switch a relay default is an omission, so
+    # there is no statement of the caller's to cap or to warn about.
+    _default_is_an_omission = ctx.confidence_defaulted and confidence_statement_inert_enabled()
+
     # Low-assurance identity should not drive high-confidence updates.
-    if ctx.identity_assurance.get("tier") == "weak" and ctx.confidence is not None:
+    if (
+        ctx.identity_assurance.get("tier") == "weak"
+        and ctx.confidence is not None
+        and not _default_is_an_omission
+    ):
         original_confidence = ctx.confidence
         ctx.confidence = min(ctx.confidence, 0.55)
         if ctx.confidence != original_confidence:
@@ -1000,10 +1017,7 @@ async def prepare_unlocked_inputs(ctx: UpdateContext) -> None:
         "epistemic_class": ctx.epistemic_class,
         "confidence_dampened": ctx.confidence_dampened,
         # A relay's stand-in (the gateway's 0.7) is not the caller's statement.
-        "confidence_defaulted": (
-            isinstance(ctx.stated_confidence, dict)
-            and ctx.stated_confidence.get("source") == "defaulted"
-        ),
+        "confidence_defaulted": ctx.confidence_defaulted,
     }
     ctx.submitted_afferents = None
     try:
