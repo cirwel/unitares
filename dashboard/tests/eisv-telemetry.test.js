@@ -766,4 +766,54 @@ describe("EISV telemetry source separation", () => {
     expect(tooltipLines).toContain("term composition shift (−E[outcome_success])");
     expect(tooltipLines).toContain("Stated confidence (unscored): 0.62 (median 0.82, Δ-0.20, n=4)");
   });
+
+  it("renders decimated interval shifts as sampled-gap ranges instead of blaming the next plotted timestamp", async () => {
+    const rawEvents = [
+      {
+        agent_id: "agent-1", agent_name: "Sampled Resident",
+        timestamp: "2026-09-13T12:04:00Z",
+        E: 0.78, I: 0.50, S: 0.17, V: 0.00, coherence: 0.51,
+        eisv_telemetry: { primary_source: "behavioral", measurement_source: "behavioral_sensor", missing_inputs: [] },
+        axis_readings: {
+          shown_from: "behavioral",
+          axes: { E: { status: "read" }, I: { status: "never_read" }, S: { status: "read" }, V: { status: "never_read" } },
+        },
+      },
+    ];
+    const points = [
+      {
+        t: "2026-09-13T12:00:00Z",
+        E: 0.76, I: 0.50, S: 0.18, V: 0.00, coherence: 0.50, risk: 0.12,
+        telemetry: { primary_source: "behavioral", measurement_source: "behavioral_sensor", behavioral_source: "behavioral_sensor" },
+        axis_readings: { shown_from: "behavioral", axes: { E: { status: "read" }, I: { status: "never_read" }, S: { status: "read" }, V: { status: "never_read" } } },
+        inflection: { causes: ["new_observation"], unscored_axes: ["I", "V"] },
+        chart_segments: { eisv: 1, coherence: 1 },
+      },
+      {
+        t: "2026-09-13T12:04:00Z",
+        E: 0.78, I: 0.50, S: 0.17, V: 0.00, coherence: 0.51, risk: 0.11,
+        telemetry: { primary_source: "behavioral", measurement_source: "behavioral_sensor", behavioral_source: "behavioral_sensor" },
+        axis_readings: { shown_from: "behavioral", axes: { E: { status: "read" }, I: { status: "never_read" }, S: { status: "read" }, V: { status: "never_read" } } },
+        inflection: { causes: ["new_observation"], unscored_axes: ["I", "V"] },
+        sampled_interval_inflection: {
+          after_t: "2026-09-13T12:00:00Z",
+          through_t: "2026-09-13T12:02:00Z",
+          skipped_observations: 1,
+          causes: ["composition_shift"],
+          dropped_terms: { E: ["outcome_success"] },
+        },
+        chart_segments: { eisv: 1, coherence: 1 },
+      },
+    ];
+    const { dom, charts } = await section({ source: "live", data: { points } }, rawEvents);
+    await click(dom, '[data-traj-id="agent-1"]');
+    const tape = dom.window.document.getElementById("eisv-inflection-tape");
+    expect(tape.textContent).toContain("sampled-gap shift");
+    expect(tape.textContent).toContain("1 unplotted obs");
+    expect(tape.textContent).not.toContain("12:04composition shift");
+    const upper = charts.filter((c) => c.canvas.id === "eisv-traj-upper").at(-1);
+    const tooltipLines = upper.options.plugins.tooltip.callbacks.afterBody([{ dataIndex: 1 }]).join(" ");
+    expect(tooltipLines).toContain("Prior sampled gap (1 unplotted): composition shift (−E[outcome_success])");
+    expect(tooltipLines).not.toContain("Inflection: term composition shift");
+  });
 });

@@ -619,7 +619,7 @@ def _raw_observation_summary(value: Any) -> dict[str, float | None] | None:
     return None
 
 
-def _active_terms_summary(derivation: Mapping[str, Any]) -> dict[str, list[str]] | None:
+def active_terms_summary(derivation: Mapping[str, Any]) -> dict[str, list[str]] | None:
     """Project observed base-term names per behavioral axis for composition-shift tracking."""
     if derivation.get("kind") != "behavioral_sensor":
         return None
@@ -639,6 +639,9 @@ def _active_terms_summary(derivation: Mapping[str, Any]) -> dict[str, list[str]]
             if isinstance(term, Mapping) and term.get("observed") is True and term.get("name")
         ]
     return active
+
+
+_active_terms_summary = active_terms_summary
 
 
 def summarize_eisv_telemetry(envelope: Mapping[str, Any] | None) -> dict[str, Any] | None:

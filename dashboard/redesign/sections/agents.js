@@ -200,6 +200,21 @@
         lines.push("Held carry (no new base reading)");
       }
     }
+    const gapInf = point && point.sampled_interval_inflection;
+    if (gapInf && Array.isArray(gapInf.causes) && gapInf.causes.length) {
+      const skipped = gapInf.skipped_observations || 1;
+      if (gapInf.causes.includes("source_switch") && gapInf.source_change) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): ${gapInf.source_change.from} → ${gapInf.source_change.to}`);
+      }
+      if (gapInf.causes.includes("composition_shift")) {
+        const added = histFormatTermShift(gapInf.added_terms);
+        const dropped = histFormatTermShift(gapInf.dropped_terms);
+        const parts = [added ? `+${added}` : "", dropped ? `−${dropped}` : ""].filter(Boolean).join("; ");
+        lines.push(`Prior sampled gap (${skipped} unplotted): ${parts || "active terms changed"}`);
+      } else if (gapInf.causes.includes("source_excursion")) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): source excursion`);
+      }
+    }
     const sc = point && point.stated_confidence;
     if (sc && typeof sc === "object" && typeof sc.value === "number") {
       const ref = typeof sc.reference === "number"

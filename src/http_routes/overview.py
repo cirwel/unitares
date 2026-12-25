@@ -81,6 +81,7 @@ async def http_agent_history(request):
         from src.eisv_telemetry import summarize_state_eisv_telemetry
         stated_traces = _reconstruct_stated_confidence_series(rows)
         points = []
+        prev_returned_rn: int | None = None
         for index, r in enumerate(rows):
             state_json = r["state_json"] if isinstance(r["state_json"], dict) else {}
             telemetry_summary = summarize_state_eisv_telemetry(state_json)
@@ -116,9 +117,20 @@ async def http_agent_history(request):
                     "coherence": r.get("coherence_segment"),
                 },
             }
-            point["inflection"] = _point_inflection(
-                points[-1] if points else None, point
+            obs_prev_point, interval_inflection = _resolve_inflection_predecessor(
+                prev_returned_point=points[-1] if points else None,
+                prev_returned_rn=prev_returned_rn,
+                curr_row=r,
+                curr_point=point,
+                mode=mode,
+                total=total,
+                returned_count=len(rows),
             )
+            point["inflection"] = _point_inflection(obs_prev_point, point)
+            if interval_inflection is not None:
+                point["sampled_interval_inflection"] = interval_inflection
+            curr_rn = r.get("rn")
+            prev_returned_rn = curr_rn if isinstance(curr_rn, int) else None
             envelope_requested = telemetry_mode == "all" or (
                 telemetry_mode == "latest" and index == len(rows) - 1
             )
@@ -167,72 +179,414 @@ def _compact_axis_readings(state_json: dict) -> dict | None:
     }
 
 
-def _within_statement_window(at_iso: str | None, recorded_at) -> bool:
-    """Whether a stated-confidence timestamp belongs to the given state row."""
-    if not at_iso or recorded_at is None:
-        return True
-    from datetime import datetime
+def _parse_iso_datetime(value):
+    """Parse an ISO-8601 timestamp or pass through a datetime in UTC."""
+    from datetime import datetime, timezone
 
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    if not isinstance(value, str) or not value:
+        return None
     try:
-        parsed = datetime.fromisoformat(at_iso.replace("Z", "+00:00"))
-        return abs((recorded_at - parsed).total_seconds()) <= 30.0
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
     except (TypeError, ValueError):
-        return False
+        return None
+
+
+def _decode_unsampled_prev(row) -> tuple[bool, dict | None]:
+    """Extract the pre-window/pre-decimation SQL predecessor projection when present."""
+    if not isinstance(row, dict) or "unsampled_prev" not in row:
+        return False, None
+    raw = row.get("unsampled_prev")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            raw = None
+    return True, raw if isinstance(raw, dict) else None
 
 
 def _reconstruct_stated_confidence_series(rows: list) -> list[dict | None]:
     """Reconstruct sparse per-row stated_confidence traces without interpolating gaps."""
-    from src.stated_confidence import build_trace, clean_history, compact_trace
+    from src.stated_confidence import (
+        DEFAULTED_SOURCES,
+        build_trace,
+        clean_history,
+        compact_trace,
+    )
+
+    def _strip_note(trace: dict | None) -> dict | None:
+        compact = compact_trace(trace)
+        if isinstance(compact, dict):
+            compact.pop("note", None)
+        return compact
 
     traces: list[dict | None] = []
-    prev_tail: tuple | None = None
-    for r in rows:
-        state_json = r["state_json"] if isinstance(r["state_json"], dict) else {}
+    seq_prev_tail: tuple | None = None
+    seq_prev_recorded_at = None
+
+    for index, r in enumerate(rows):
+        state_json = r["state_json"] if isinstance(r.get("state_json"), dict) else {}
         block = state_json.get("stated_confidence")
         history = clean_history(block.get("history") if isinstance(block, dict) else None)
-        if not history:
-            traces.append(None)
-            continue
-
         envelope = state_json.get("eisv_telemetry")
+        envelope = envelope if isinstance(envelope, dict) else None
         self_report = (
             envelope.get("self_report")
-            if isinstance(envelope, dict) and isinstance(envelope.get("self_report"), dict)
+            if envelope is not None and isinstance(envelope.get("self_report"), dict)
             else None
         )
+        curr_recorded_at = _parse_iso_datetime(r.get("recorded_at"))
+        curr_tail_key = (
+            (history[-1].get("at"), history[-1].get("value")) if history else None
+        )
+
+        # 1. Explicit per-check-in classification recorded at check-in time.
+        stmt_src = (
+            self_report.get("confidence_statement_source")
+            if self_report is not None
+            else None
+        )
+        if not isinstance(stmt_src, str) and self_report is not None:
+            raw_conf_src = self_report.get("confidence_source")
+            if isinstance(raw_conf_src, str) and raw_conf_src in DEFAULTED_SOURCES:
+                stmt_src = "defaulted"
+
+        if stmt_src in ("stated", "capped"):
+            raw_trace = build_trace(history[:-1], history[-1]) if history else None
+            traces.append(_strip_note(raw_trace))
+            seq_prev_tail = curr_tail_key
+            seq_prev_recorded_at = curr_recorded_at
+            continue
+        if stmt_src == "defaulted":
+            traces.append(_strip_note(build_trace(history, {"source": "defaulted"})))
+            seq_prev_tail = curr_tail_key
+            seq_prev_recorded_at = curr_recorded_at
+            continue
+        if stmt_src == "not_stated":
+            traces.append(_strip_note(build_trace(history, None)) if history else None)
+            seq_prev_tail = curr_tail_key
+            seq_prev_recorded_at = curr_recorded_at
+            continue
+
+        # 2. Legacy rows without explicit confidence_statement_source.
+        if not history:
+            traces.append(None)
+            seq_prev_tail = None
+            seq_prev_recorded_at = curr_recorded_at
+            continue
+
         tail = history[-1]
-        tail_key = (tail.get("at"), tail.get("value"))
-        stated_here = False
+        tail_at = _parse_iso_datetime(tail.get("at"))
+        has_sql_lineage, sql_prev = _decode_unsampled_prev(r)
+
+        if has_sql_lineage:
+            has_prev_row = sql_prev is not None
+            prev_tail_list = (
+                clean_history([sql_prev.get("stated_tail")])
+                if sql_prev is not None and sql_prev.get("stated_tail") is not None
+                else []
+            )
+            prev_tail_key = (
+                (prev_tail_list[0].get("at"), prev_tail_list[0].get("value"))
+                if prev_tail_list
+                else None
+            )
+            prev_recorded_at = (
+                _parse_iso_datetime(sql_prev.get("recorded_at"))
+                if sql_prev is not None
+                else None
+            )
+        else:
+            has_prev_row = index > 0
+            prev_tail_key = seq_prev_tail
+            prev_recorded_at = seq_prev_recorded_at
+
+        value_matches = True
         if self_report is not None and "confidence_reported" in self_report:
             reported = self_report.get("confidence_reported")
-            if (
+            value_matches = (
                 isinstance(reported, (int, float))
                 and not isinstance(reported, bool)
                 and abs(float(reported) - float(tail["value"])) < 1e-6
-                and tail_key != prev_tail
-                and _within_statement_window(tail.get("at"), r.get("recorded_at"))
-            ):
-                stated_here = True
-        elif tail_key != prev_tail and _within_statement_window(
-            tail.get("at"), r.get("recorded_at")
-        ):
-            stated_here = True
+            )
 
-        prev_tail = tail_key
+        stated_here = False
+        if value_matches:
+            not_after_persist = (
+                tail_at is None
+                or curr_recorded_at is None
+                or (tail_at - curr_recorded_at).total_seconds() <= 2.0
+            )
+            if has_prev_row:
+                if curr_tail_key != prev_tail_key and not_after_persist:
+                    if prev_tail_key is not None:
+                        stated_here = True
+                    elif (
+                        tail_at is None
+                        or prev_recorded_at is None
+                        or tail_at > prev_recorded_at
+                    ):
+                        stated_here = True
+            elif has_sql_lineage:
+                # rn == 1 in core.agent_state: no prior non-synthetic row exists,
+                # so a single stored statement not dated after persistence was
+                # stated on this check-in regardless of DB persistence duration.
+                stated_here = len(history) == 1 and not_after_persist
+            else:
+                # In-memory mock slice without SQL lineage: if total > len(rows)
+                # or tail_at precedes recorded_at on a sliced first row, verify
+                # Phase-3 tail.at matches Phase-4 observed_at (when observed_at
+                # is causally valid) or matches recorded_at within 2s when sliced.
+                row_total = r.get("total")
+                is_window_slice = isinstance(row_total, int) and row_total > len(rows)
+                observed_at = (
+                    _parse_iso_datetime(envelope.get("observed_at"))
+                    if envelope is not None
+                    else None
+                )
+                causal_observed_at = (
+                    observed_at is not None
+                    and (
+                        curr_recorded_at is None
+                        or (observed_at - curr_recorded_at).total_seconds() <= 2.0
+                    )
+                )
+                if causal_observed_at and tail_at is not None:
+                    stated_here = (
+                        abs((observed_at - tail_at).total_seconds()) <= 2.0
+                        and not_after_persist
+                    )
+                elif curr_recorded_at is not None and tail_at is not None:
+                    stated_here = (
+                        -2.0 <= (curr_recorded_at - tail_at).total_seconds() <= 2.0
+                    )
+                else:
+                    stated_here = len(history) == 1
+
+        seq_prev_tail = curr_tail_key
+        seq_prev_recorded_at = curr_recorded_at
         raw_trace = (
             build_trace(history[:-1], tail)
             if stated_here
             else build_trace(history, None)
         )
-        compact = compact_trace(raw_trace)
-        if isinstance(compact, dict):
-            compact.pop("note", None)
-        traces.append(compact)
+        traces.append(_strip_note(raw_trace))
     return traces
 
 
 def _recorded_source_name(value) -> bool:
     return isinstance(value, str) and bool(value) and value not in ("unknown", "unknown_legacy")
+
+
+def _unsampled_prev_point_projection(
+    sql_prev: dict,
+    *,
+    curr_row: dict,
+    curr_point: dict,
+) -> dict:
+    """Build a lightweight point projection for an observation's unsampled predecessor."""
+    from src.eisv_telemetry import active_terms_summary, summarize_state_eisv_telemetry
+
+    if sql_prev.get("telemetry_available"):
+        prev_primary = sql_prev.get("primary_source") or "unknown"
+        prev_meas = sql_prev.get("measurement_source") or prev_primary
+        prev_terms = active_terms_summary({
+            "kind": sql_prev.get("derivation_kind"),
+            "components": {"dimensions": sql_prev.get("derivation_dimensions")},
+        })
+    else:
+        legacy_summary = summarize_state_eisv_telemetry({
+            "behavioral_eisv": sql_prev.get("behavioral_eisv"),
+            "sensor_eisv_source": sql_prev.get("sensor_eisv_source"),
+        })
+        prev_primary = legacy_summary.get("primary_source")
+        prev_meas = legacy_summary.get("measurement_source")
+        prev_terms = None
+
+    curr_tel = curr_point.get("telemetry") or {}
+    curr_seg = (curr_point.get("chart_segments") or {}).get("eisv")
+    same_sql_segment = (
+        sql_prev.get("primary_source") == (curr_tel.get("primary_source") if curr_point.get("telemetry_available") else "unknown")
+        and sql_prev.get("measurement_source") == (curr_tel.get("measurement_source") if curr_point.get("telemetry_available") else "unknown")
+        and sql_prev.get("instrument_id") == curr_row.get("instrument_id")
+    )
+    prev_seg = (
+        curr_seg
+        if curr_seg is None or same_sql_segment
+        else curr_seg - 1
+    )
+    from datetime import timezone
+
+    prev_at = _parse_iso_datetime(sql_prev.get("recorded_at"))
+    return {
+        "t": (
+            prev_at.astimezone(timezone.utc).isoformat()
+            if prev_at is not None
+            else sql_prev.get("recorded_at")
+        ),
+        "telemetry": {
+            "primary_source": prev_primary,
+            "measurement_source": prev_meas,
+            "active_terms": prev_terms,
+        },
+        "chart_segments": {"eisv": prev_seg},
+    }
+
+
+def _transition_inflection_between(prev_point: dict | None, curr_point: dict | None) -> tuple[list[str], dict]:
+    """Compare two points for source_switch or composition_shift only."""
+    if prev_point is None or curr_point is None:
+        return [], {}
+    curr_tel = curr_point.get("telemetry") or {}
+    prev_tel = prev_point.get("telemetry") or {}
+    curr_primary = curr_tel.get("primary_source")
+    curr_meas = curr_tel.get("measurement_source")
+    prev_primary = prev_tel.get("primary_source")
+    prev_meas = prev_tel.get("measurement_source")
+    causes: list[str] = []
+    detail: dict = {}
+
+    if (
+        _recorded_source_name(prev_primary)
+        and _recorded_source_name(curr_primary)
+        and (
+            prev_primary != curr_primary
+            or (
+                _recorded_source_name(prev_meas)
+                and _recorded_source_name(curr_meas)
+                and prev_meas != curr_meas
+            )
+        )
+    ):
+        causes.append("source_switch")
+        detail["source_change"] = {
+            "from": f"{prev_primary}/{prev_meas}",
+            "to": f"{curr_primary}/{curr_meas}",
+        }
+
+    curr_seg = (curr_point.get("chart_segments") or {}).get("eisv")
+    prev_seg = (prev_point.get("chart_segments") or {}).get("eisv")
+    same_segment = curr_seg == prev_seg
+    curr_terms = curr_tel.get("active_terms")
+    prev_terms = prev_tel.get("active_terms")
+    if (
+        curr_primary == "behavioral"
+        and prev_primary == "behavioral"
+        and same_segment
+        and isinstance(curr_terms, dict)
+        and isinstance(prev_terms, dict)
+        and curr_terms != prev_terms
+    ):
+        added: dict[str, list[str]] = {}
+        dropped: dict[str, list[str]] = {}
+        for axis in ("E", "I", "S"):
+            c_set = set(curr_terms.get(axis) or ())
+            p_set = set(prev_terms.get(axis) or ())
+            add_list = [t for t in (curr_terms.get(axis) or ()) if t not in p_set]
+            drop_list = [t for t in (prev_terms.get(axis) or ()) if t not in c_set]
+            if add_list:
+                added[axis] = add_list
+            if drop_list:
+                dropped[axis] = drop_list
+        if added or dropped:
+            causes.append("composition_shift")
+            if added:
+                detail["added_terms"] = added
+            if dropped:
+                detail["dropped_terms"] = dropped
+
+    return causes, detail
+
+
+def _resolve_inflection_predecessor(
+    *,
+    prev_returned_point: dict | None,
+    prev_returned_rn: int | None,
+    curr_row: dict,
+    curr_point: dict,
+    mode: str,
+    total: int,
+    returned_count: int,
+) -> tuple[dict | None, dict | None]:
+    """Return (immediate_unsampled_predecessor, sampled_interval_inflection).
+
+    Observation-level inflection compares ``curr_point`` strictly against its
+    immediate unsampled predecessor (``rn - 1``). When decimation skips one or
+    more observations between ``prev_returned_point`` and ``curr_point``, any
+    transition across the skipped observations is surfaced separately as
+    ``sampled_interval_inflection`` rather than stamped with ``curr_point``'s
+    timestamp.
+    """
+    has_sql_lineage, sql_prev = _decode_unsampled_prev(curr_row)
+    curr_rn = curr_row.get("rn") if isinstance(curr_row, dict) else None
+
+    if has_sql_lineage:
+        obs_prev = (
+            _unsampled_prev_point_projection(
+                sql_prev, curr_row=curr_row, curr_point=curr_point
+            )
+            if sql_prev is not None
+            else None
+        )
+        skipped = (
+            curr_rn - prev_returned_rn - 1
+            if isinstance(curr_rn, int) and isinstance(prev_returned_rn, int)
+            else 0
+        )
+        if prev_returned_point is not None and obs_prev is not None and skipped > 0:
+            gap_causes, gap_detail = _transition_inflection_between(
+                prev_returned_point, obs_prev
+            )
+            prev_ret_seg = (prev_returned_point.get("chart_segments") or {}).get("eisv")
+            obs_prev_seg = (obs_prev.get("chart_segments") or {}).get("eisv")
+            if (
+                not gap_causes
+                and isinstance(prev_ret_seg, int)
+                and isinstance(obs_prev_seg, int)
+                and obs_prev_seg > prev_ret_seg
+            ):
+                gap_causes = ["source_excursion"]
+                gap_detail = {"segment_delta": obs_prev_seg - prev_ret_seg}
+            if gap_causes:
+                return obs_prev, {
+                    "after_t": prev_returned_point.get("t"),
+                    "through_t": obs_prev.get("t"),
+                    "skipped_observations": skipped,
+                    "causes": gap_causes,
+                    **gap_detail,
+                }
+        return obs_prev, None
+
+    # Mock rows without SQL unsampled_prev projection: check whether rows are decimated.
+    skipped_mock = (
+        curr_rn - prev_returned_rn - 1
+        if isinstance(curr_rn, int) and isinstance(prev_returned_rn, int)
+        else (
+            max(1, (total - returned_count) // max(1, returned_count - 1))
+            if mode == "all" and prev_returned_point is not None and total > returned_count
+            else 0
+        )
+    )
+    if prev_returned_point is not None and skipped_mock > 0:
+        gap_causes, gap_detail = _transition_inflection_between(
+            prev_returned_point, curr_point
+        )
+        interval = (
+            {
+                "after_t": prev_returned_point.get("t"),
+                "through_t": curr_point.get("t"),
+                "skipped_observations": skipped_mock,
+                "causes": gap_causes,
+                **gap_detail,
+            }
+            if gap_causes
+            else None
+        )
+        return None, interval
+
+    return prev_returned_point, None
 
 
 def _point_inflection(prev_point: dict | None, curr_point: dict) -> dict:

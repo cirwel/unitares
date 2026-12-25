@@ -683,3 +683,288 @@ def test_history_projects_axis_readings_stated_confidence_and_composition_shifts
         "deviation": -0.2,
         "statements": 4,
     }
+
+
+def test_history_does_not_misattribute_inherited_confidence_to_defaulted_first_row_or_drop_slow_persistence():
+    """Regression test for Codex review P2 #1:
+    1) A first returned row using gateway-default 0.5 ten seconds after an actual 0.5
+       statement must NOT report source='stated'.
+    2) A real statement persisted >30s after Phase-3 classification MUST still report
+       source='stated'.
+    """
+    from src.behavioral_state import BehavioralEISV
+    from src.mcp_handlers.updates.post_update_helpers import _self_report_record
+    from types import SimpleNamespace
+
+    t0 = datetime(2026, 8, 9, 18, 0, 0, tzinfo=timezone.utc)
+    t1 = t0 + timedelta(seconds=10)
+    beh = BehavioralEISV()
+    beh.hold_unread = True
+    for _ in range(6):
+        beh.update(0.75, None, 0.18)
+    snap = beh.to_dict_for_persistence()
+    snap["obs_source"] = "behavioral_sensor"
+
+    # Case 1a: Legacy row (no confidence_statement_source, no SQL lineage) whose first
+    # returned row is a gateway default 10s after an actual 0.5 statement.
+    legacy_default_env = build_eisv_telemetry_envelope(
+        metrics={"E": 0.75, "I": 0.50, "S": 0.18, "V": 0.00, "primary_eisv_source": "behavioral"},
+        behavioral_snapshot=snap,
+        submitted_sensor=None,
+        submitted_source=None,
+        derivation={"kind": "behavioral_sensor", "missing_inputs": []},
+        policy_evaluation={"action": "proceed", "sub_action": "approve"},
+        enforcement={"requested": False, "applied": False},
+        self_report={
+            "confidence_reported": 0.5,
+            "confidence_effective": 0.5,
+            "confidence_dampened": False,
+        },
+        measurement_id="m-legacy-default",
+    )
+    legacy_default_row = {
+        "recorded_at": t1,
+        "e": 0.75, "i": 0.50, "s_entropy": 0.18, "v": 0.00,
+        "coherence": 0.50, "risk_score": 0.10,
+        "state_json": {
+            "E": 0.75,
+            "behavioral_eisv": snap,
+            "eisv_telemetry": legacy_default_env,
+            "stated_confidence": {
+                "history": [{"value": 0.5, "at": t0.isoformat(), "source": "stated"}],
+            },
+        },
+        "epistemic_class": "agent_report",
+        "telemetry_available": True,
+        "total": 2,
+        "agent_report_total": 2,
+        "substrate_total": 0,
+        "telemetry_total": 2,
+    }
+    with patch("src.http_routes.access._check_http_auth", return_value=True), \
+         patch("src.db.get_db", return_value=_DB([legacy_default_row])):
+        pts = _client().get("/v1/agents/agent-1/history?limit=1").json()["points"]
+    assert pts[0]["stated_confidence"]["source"] == "not_stated"
+    assert pts[0]["stated_confidence"]["value"] is None
+
+    # Case 1b: Newly persisted gateway-default row carries confidence_statement_source='defaulted'.
+    ctx_default = SimpleNamespace(
+        arguments={"confidence": 0.5, "confidence_source": "gateway_default"},
+        confidence=0.5,
+        confidence_dampened=False,
+        stated_confidence={"source": "defaulted"},
+    )
+    new_default_sr = _self_report_record(ctx_default)
+    assert new_default_sr["confidence_statement_source"] == "defaulted"
+    new_default_env = build_eisv_telemetry_envelope(
+        metrics={"E": 0.75, "I": 0.50, "S": 0.18, "V": 0.00, "primary_eisv_source": "behavioral"},
+        behavioral_snapshot=snap,
+        submitted_sensor=None,
+        submitted_source=None,
+        derivation={"kind": "behavioral_sensor", "missing_inputs": []},
+        policy_evaluation={"action": "proceed", "sub_action": "approve"},
+        enforcement={"requested": False, "applied": False},
+        observed_at=t0.isoformat(),
+        self_report=new_default_sr,
+        measurement_id="m-new-default",
+    )
+    new_default_row = {
+        **legacy_default_row,
+        "recorded_at": t0,
+        "state_json": {
+            **legacy_default_row["state_json"],
+            "eisv_telemetry": new_default_env,
+        },
+    }
+    with patch("src.http_routes.access._check_http_auth", return_value=True), \
+         patch("src.db.get_db", return_value=_DB([new_default_row])):
+        pts_new = _client().get("/v1/agents/agent-1/history?limit=1").json()["points"]
+    assert pts_new[0]["stated_confidence"]["source"] == "defaulted"
+    assert pts_new[0]["stated_confidence"]["value"] is None
+
+    # Case 2: Real statement classified at t0 (Phase 4 observed_at = t0 + 0.2s) and persisted
+    # 55s later (>30s) must still report source='stated' and value=0.82.
+    slow_persist_at = t0 + timedelta(seconds=55)
+    slow_env = build_eisv_telemetry_envelope(
+        metrics={"E": 0.75, "I": 0.50, "S": 0.18, "V": 0.00, "primary_eisv_source": "behavioral"},
+        behavioral_snapshot=snap,
+        submitted_sensor=None,
+        submitted_source=None,
+        derivation={"kind": "behavioral_sensor", "missing_inputs": []},
+        policy_evaluation={"action": "proceed", "sub_action": "approve"},
+        enforcement={"requested": False, "applied": False},
+        observed_at=(t0 + timedelta(milliseconds=200)).isoformat(),
+        self_report={
+            "confidence_reported": 0.82,
+            "confidence_effective": 0.82,
+            "confidence_dampened": False,
+        },
+        measurement_id="m-slow",
+    )
+    slow_row = {
+        **legacy_default_row,
+        "recorded_at": slow_persist_at,
+        "total": 1,
+        "state_json": {
+            "E": 0.75,
+            "behavioral_eisv": snap,
+            "eisv_telemetry": slow_env,
+            "stated_confidence": {
+                "history": [{"value": 0.82, "at": t0.isoformat(), "source": "stated"}],
+            },
+        },
+    }
+    with patch("src.http_routes.access._check_http_auth", return_value=True), \
+         patch("src.db.get_db", return_value=_DB([slow_row])):
+        pts_slow = _client().get("/v1/agents/agent-1/history").json()["points"]
+    assert pts_slow[0]["stated_confidence"]["source"] == "stated"
+    assert pts_slow[0]["stated_confidence"]["value"] == pytest.approx(0.82)
+
+
+@pytest.mark.asyncio
+async def test_sql_decimation_keeps_inflection_on_true_predecessor_and_reports_sampled_gap():
+    """Regression test for Codex review P2 #1 & #2 over live SQL (fetch_agent_history_rows):
+    - For observations A -> B -> C where outcome_success disappears at B and stays absent at C,
+      decimating out B (mode='all', limit=2 returning [A, C]) must NOT tag C's inflection with
+      composition_shift; instead C carries sampled_interval_inflection across (A.t, B.t].
+    - Slicing mode='recent', limit=1 where row 2 uses gateway-default 0.5 ten seconds after
+      row 1's actual 0.5 statement must reconstruct source='not_stated', while a slow (>30s)
+      persisted statement on row 3 reconstructs source='stated'.
+    """
+    from src.behavioral_state import BehavioralEISV
+
+    def _mk_beh_state_json(has_outcomes: bool, stated_history: list, conf_reported: float | None):
+        beh = BehavioralEISV()
+        beh.hold_unread = True
+        for _ in range(6):
+            beh.update(0.74, None, 0.18)
+        snap = beh.to_dict_for_persistence()
+        snap["obs_source"] = "behavioral_sensor"
+        derivation = {
+            "kind": "behavioral_sensor",
+            "missing_inputs": [] if has_outcomes else ["outcome_history"],
+            "components": {
+                "schema": "eisv.behavioral.components.v1",
+                "dimensions": {
+                    "E": {
+                        "components": [
+                            {"name": "complexity_calibration", "observed": True},
+                            {"name": "outcome_success", "observed": has_outcomes},
+                        ],
+                    },
+                    "I": {"components": [{"name": "calibration_accuracy", "observed": False}]},
+                    "S": {"components": [{"name": "ethical_drift", "observed": True}]},
+                },
+            },
+        }
+        env = build_eisv_telemetry_envelope(
+            metrics={"E": 0.74, "I": 0.50, "S": 0.18, "V": 0.00, "primary_eisv_source": "behavioral"},
+            behavioral_snapshot=snap,
+            submitted_sensor=None,
+            submitted_source=None,
+            derivation=derivation,
+            policy_evaluation={"action": "proceed", "sub_action": "approve"},
+            enforcement={"requested": False, "applied": False},
+            self_report={
+                "confidence_reported": conf_reported,
+                "confidence_effective": conf_reported if conf_reported is not None else 0.75,
+                "confidence_dampened": False,
+            },
+        )
+        return {
+            "E": 0.74,
+            "behavioral_eisv": snap,
+            "eisv_telemetry": env,
+            "stated_confidence": {"history": [dict(x) for x in stated_history]},
+        }
+
+    t_a = datetime(2026, 8, 9, 18, 0, 0, tzinfo=timezone.utc)
+    t_b = t_a + timedelta(seconds=10)
+    t_c_classified = t_a + timedelta(seconds=20)
+    t_c_persisted = t_c_classified + timedelta(seconds=50)  # 50s persistence lag (>30s)
+
+    h1 = [{"value": 0.5, "at": t_a.isoformat(), "source": "stated"}]
+    # B uses gateway-default 0.5 ten seconds later -> history unchanged, outcome_success drops at B.
+    h2 = list(h1)
+    # C states 0.9 at t_c_classified, persisted 50s later; outcome_success remains absent on C.
+    h3 = h1 + [{"value": 0.9, "at": t_c_classified.isoformat(), "source": "stated"}]
+
+    fixtures = [
+        {
+            "state_id": 1, "identity_id": 1, "recorded_at": t_a.isoformat(),
+            "integrity": 0.50, "entropy": 0.18, "volatility": 0.00, "coherence": 0.50,
+            "risk_score": 0.10, "epistemic_class": "agent_report", "synthetic": False,
+            "state_json": _mk_beh_state_json(True, h1, 0.5),
+        },
+        {
+            "state_id": 2, "identity_id": 1, "recorded_at": t_b.isoformat(),
+            "integrity": 0.50, "entropy": 0.18, "volatility": 0.00, "coherence": 0.50,
+            "risk_score": 0.10, "epistemic_class": "agent_report", "synthetic": False,
+            "state_json": _mk_beh_state_json(False, h2, 0.5),
+        },
+        {
+            "state_id": 3, "identity_id": 1, "recorded_at": t_c_persisted.isoformat(),
+            "integrity": 0.50, "entropy": 0.18, "volatility": 0.00, "coherence": 0.50,
+            "risk_score": 0.10, "epistemic_class": "agent_report", "synthetic": False,
+            "state_json": _mk_beh_state_json(False, h3, 0.9),
+        },
+    ]
+
+    # Note limit is clamped to >= 2 in http_agent_history. To decimate out B cleanly
+    # under rn % GREATEST(1, total / limit) = 0 OR rn = 1 OR rn = total, add a 4th row D
+    # so total=4, limit=2 -> step=2 -> returns rn in {1 (A), 2 (B), 4 (D)}! Wait: for A->B->C
+    # with B skipped, total=5, limit=2 -> step=2 -> returns rn in {1, 2, 4, 5}, whereas
+    # total=7, limit=2 -> step=3 -> returns rn in {1, 3, 6, 7} (skipping rn=2)!
+    # Let's check: with 4 rows where B is at rn=2, C is at rn=3, D is at rn=4, and limit=2:
+    # step = 4 // 2 = 2 -> sampled rns are 1, 2, 4 (rn=3 skipped!). Let's drop outcome_success
+    # at rn=3 (skipped) and keep it absent at rn=4 (sampled)!
+    t_d = t_c_persisted + timedelta(seconds=60)
+    fixtures_decimated = [
+        fixtures[0],  # rn=1: has_outcomes=True
+        {             # rn=2: still has_outcomes=True, gateway-default 0.5 10s after rn=1
+            **fixtures[1],
+            "state_json": _mk_beh_state_json(True, h2, 0.5),
+        },
+        {             # rn=3 (SKIPPED by step=2): outcome_success drops here!
+            **fixtures[2],
+            "state_json": _mk_beh_state_json(False, h3, 0.9),
+        },
+        {             # rn=4 (SAMPLED): outcome_success already absent; no change on rn=3->4!
+            "state_id": 4, "identity_id": 1, "recorded_at": t_d.isoformat(),
+            "integrity": 0.50, "entropy": 0.18, "volatility": 0.00, "coherence": 0.50,
+            "risk_score": 0.10, "epistemic_class": "agent_report", "synthetic": False,
+            "state_json": _mk_beh_state_json(False, h3, None),
+        },
+    ]
+
+    decimated = await _query_fixture_history(fixtures_decimated, mode="all", limit=2)
+    pts = decimated["points"]
+    assert [p["t"] for p in pts] == [
+        t_a.isoformat(),
+        t_b.isoformat(),
+        t_d.isoformat(),
+    ]
+    # rn=2 (pts[1]): gateway-default 0.5 10s after rn=1 -> NOT misattributed as stated.
+    assert pts[1]["stated_confidence"]["source"] == "not_stated"
+    assert pts[1]["stated_confidence"]["value"] is None
+    # rn=4 (pts[2]): outcome_success dropped on skipped rn=3, NOT on rn=4!
+    assert "composition_shift" not in pts[2]["inflection"]["causes"]
+    assert pts[2]["sampled_interval_inflection"] == {
+        "after_t": t_b.isoformat(),
+        "through_t": t_c_persisted.isoformat(),
+        "skipped_observations": 1,
+        "causes": ["composition_shift"],
+        "dropped_terms": {"E": ["outcome_success"]},
+    }
+
+    # Also test mode='recent', limit=2 over [rn=2 (gateway default), rn=3 (50s slow persist)]:
+    # pts_recent[0] is rn=2 (FIRST returned row, inheriting rn=1's 0.5 from 10s earlier!).
+    recent_slice = await _query_fixture_history(fixtures, mode="recent", limit=2)
+    r_pts = recent_slice["points"]
+    assert len(r_pts) == 2
+    assert r_pts[0]["t"] == t_b.isoformat()
+    assert r_pts[0]["stated_confidence"]["source"] == "not_stated"
+    assert r_pts[0]["stated_confidence"]["value"] is None
+    assert r_pts[1]["t"] == t_c_persisted.isoformat()
+    assert r_pts[1]["stated_confidence"]["source"] == "stated"
+    assert r_pts[1]["stated_confidence"]["value"] == pytest.approx(0.9)

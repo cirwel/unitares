@@ -1281,7 +1281,7 @@ async def fetch_agent_history_rows(
         return []
     return await conn.fetch(
         """
-        WITH numbered AS (
+        WITH base AS (
             SELECT s.state_id, s.recorded_at,
                    (s.state_json->>'E')::real AS e,
                    s.integrity AS i, s.entropy AS s_entropy, s.volatility AS v,
@@ -1320,17 +1320,57 @@ async def fetch_agent_history_rows(
             FROM core.agent_state s
             WHERE s.identity_id = ANY($1::bigint[]) AND s.synthetic = false
         ),
+        numbered AS (
+            -- Capture each row's immediate unsampled predecessor BEFORE window
+            -- slicing or mode=all decimation so stated-confidence reconstruction
+            -- and observation-level inflection causes never misattribute a change
+            -- from an unreturned row onto the next sampled row.
+            SELECT base.*,
+                CASE WHEN primary_source = 'behavioral' THEN
+                    coalesce(state_json #>>
+                        '{eisv_telemetry,measurement,behavioral,observation_source}',
+                        state_json #>>
+                        '{eisv_telemetry,measurement,submitted_sensor,source}',
+                        primary_source)
+                    ELSE primary_source END AS measurement_source,
+                CASE WHEN lag(state_id) OVER w_all IS NULL THEN NULL ELSE
+                    jsonb_build_object(
+                        'recorded_at', lag(recorded_at) OVER w_all,
+                        'primary_source', lag(primary_source) OVER w_all,
+                        'measurement_source', lag(
+                            CASE WHEN primary_source = 'behavioral' THEN
+                                coalesce(state_json #>>
+                                    '{eisv_telemetry,measurement,behavioral,observation_source}',
+                                    state_json #>>
+                                    '{eisv_telemetry,measurement,submitted_sensor,source}',
+                                    primary_source)
+                            ELSE primary_source END
+                        ) OVER w_all,
+                        'instrument_id', lag(instrument_id) OVER w_all,
+                        'telemetry_available', lag(telemetry_available) OVER w_all,
+                        'behavioral_eisv', lag(state_json->'behavioral_eisv') OVER w_all,
+                        'sensor_eisv_source', lag(state_json->>'sensor_eisv_source') OVER w_all,
+                        'derivation_kind', lag(
+                            state_json #>> '{eisv_telemetry,derivation,kind}'
+                        ) OVER w_all,
+                        'derivation_dimensions', lag(
+                            state_json #> '{eisv_telemetry,derivation,components,dimensions}'
+                        ) OVER w_all,
+                        'stated_tail', lag(
+                            CASE WHEN jsonb_typeof(state_json #> '{stated_confidence,history}') = 'array'
+                                 THEN (state_json #> '{stated_confidence,history}') -> -1
+                                 ELSE NULL END
+                        ) OVER w_all
+                    )
+                END AS unsampled_prev
+            FROM base
+            WINDOW w_all AS (ORDER BY rn)
+        ),
         requested AS (
             -- Select the requested observation window BEFORE sampling.
             -- For mode=all, chart decimation must not enlarge cadence
             -- gaps or remove observations from the regression.
-            SELECT *, CASE WHEN primary_source = 'behavioral' THEN
-                coalesce(state_json #>>
-                    '{eisv_telemetry,measurement,behavioral,observation_source}',
-                    state_json #>>
-                    '{eisv_telemetry,measurement,submitted_sensor,source}',
-                    primary_source)
-                ELSE primary_source END AS measurement_source
+            SELECT *
             FROM numbered
             WHERE $3 = 'all' OR rn > total - $2
         ),
@@ -1408,7 +1448,8 @@ async def fetch_agent_history_rows(
         SELECT segmented.recorded_at, e, i, s_entropy, v, coherence, risk_score,
                state_json, epistemic_class, telemetry_available, total,
                agent_report_total, substrate_total, telemetry_total,
-               trajectory_stats, eisv_segment, coherence_segment
+               trajectory_stats, eisv_segment, coherence_segment,
+               rn, instrument_id, unsampled_prev
         FROM segmented CROSS JOIN trajectory
         WHERE CASE WHEN $3 = 'all'
                    THEN (rn % GREATEST(1, (total / $2)::int) = 0 OR rn = 1 OR rn = total)

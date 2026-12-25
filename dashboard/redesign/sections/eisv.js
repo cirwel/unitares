@@ -500,6 +500,21 @@
         lines.push("Inflection: held carry (no new base reading on this check-in)");
       }
     }
+    const gapInf = point && point.sampled_interval_inflection;
+    if (gapInf && Array.isArray(gapInf.causes) && gapInf.causes.length) {
+      const skipped = gapInf.skipped_observations || 1;
+      if (gapInf.causes.includes("source_switch") && gapInf.source_change) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): source switch (${gapInf.source_change.from} → ${gapInf.source_change.to})`);
+      }
+      if (gapInf.causes.includes("composition_shift")) {
+        const added = formatTermShift(gapInf.added_terms);
+        const dropped = formatTermShift(gapInf.dropped_terms);
+        const parts = [added ? `+${added}` : "", dropped ? `−${dropped}` : ""].filter(Boolean).join("; ");
+        lines.push(`Prior sampled gap (${skipped} unplotted): composition shift (${parts || "active weights changed"})`);
+      } else if (gapInf.causes.includes("source_excursion")) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): unplotted source excursion`);
+      }
+    }
     const sc = point && point.stated_confidence;
     if (sc && typeof sc === "object") {
       if (typeof sc.value === "number") {
@@ -670,6 +685,26 @@
       : 0;
     const wideSpan = !(Number.isFinite(spanMs) && spanMs >= 0 && spanMs <= 1.5 * 864e5 && trajPoints.length > 1);
     trajPoints.forEach((pt) => {
+      const gap = pt && pt.sampled_interval_inflection;
+      const gapCauses = (gap && Array.isArray(gap.causes)) ? gap.causes : [];
+      if (gapCauses.length) {
+        const aStamp = fmtT(gap.after_t, wideSpan) || gap.after_t || "—";
+        const bStamp = fmtT(gap.through_t, wideSpan) || gap.through_t || "—";
+        const gapStamp = aStamp === bStamp ? `${aStamp} (gap)` : `${aStamp}–${bStamp}`;
+        const gapTitle = `Sampled interval (${gap.skipped_observations || 1} unplotted observation(s) after ${gap.after_t || "?"} through ${gap.through_t || "?"})`;
+        const skippedNote = `${gap.skipped_observations || 1} unplotted obs`;
+        if (gapCauses.includes("source_switch") && gap.source_change) {
+          events.push({ stamp: gapStamp, t: gapTitle, kind: "sampled-gap switch", detail: `${gap.source_change.from} → ${gap.source_change.to} (${skippedNote})` });
+        }
+        if (gapCauses.includes("composition_shift")) {
+          const added = formatTermShift(gap.added_terms);
+          const dropped = formatTermShift(gap.dropped_terms);
+          const parts = [added ? `added ${added}` : "", dropped ? `expired/dropped ${dropped}` : ""].filter(Boolean).join("; ");
+          events.push({ stamp: gapStamp, t: gapTitle, kind: "sampled-gap shift", detail: `${parts || "observed base terms changed"} (${skippedNote}, SN1 renormalization)` });
+        } else if (gapCauses.includes("source_excursion")) {
+          events.push({ stamp: gapStamp, t: gapTitle, kind: "sampled-gap excursion", detail: `source changed and returned within ${skippedNote}` });
+        }
+      }
       const inf = pt && pt.inflection;
       const causes = (inf && Array.isArray(inf.causes)) ? inf.causes : [];
       const stamp = fmtT(pt.t, wideSpan) || pt.t || "—";
