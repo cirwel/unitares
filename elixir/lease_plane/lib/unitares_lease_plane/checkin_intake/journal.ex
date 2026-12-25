@@ -127,11 +127,28 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   outcome: the item's payload is kept (see `parked/1`), and it can be
   settled again with any other outcome. The outcome's detail is at most
   #{256} bytes.
+
+  An id can be stored again once its settled entry has been compacted
+  away, and a released item arrives again under the same id. Give the item
+  itself (its `:id` and `:ordinal`) to settle that one arrival:
+  if the id now belongs to a later one, the answer is
+  `{:error, :superseded}` and nothing is recorded. An item is superseded
+  only after its own outcome was stored. A bare id settles whichever
+  arrival holds it.
   """
-  @spec settle(GenServer.server(), String.t(), outcome(), timeout()) :: :ok | {:error, term()}
-  def settle(journal, id, outcome, timeout \\ 15_000) do
-    GenServer.call(journal, {:settle, id, outcome}, timeout)
-  end
+  @spec settle(
+          GenServer.server(),
+          String.t() | %{id: String.t(), ordinal: pos_integer()},
+          outcome(),
+          timeout()
+        ) :: :ok | {:error, term()}
+  def settle(journal, id_or_item, outcome, timeout \\ 15_000)
+
+  def settle(journal, %{id: id, ordinal: ordinal}, outcome, timeout),
+    do: GenServer.call(journal, {:settle, id, ordinal, outcome}, timeout)
+
+  def settle(journal, id, outcome, timeout),
+    do: GenServer.call(journal, {:settle, id, :any, outcome}, timeout)
 
   @doc """
   Makes `pid` the journal's subscriber and returns the items with no
@@ -300,10 +317,13 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     end
   end
 
-  def handle_call({:settle, id, outcome}, from, state) do
+  def handle_call({:settle, id, arrival, outcome}, from, state) do
     case Map.fetch(state.index, id) do
       :error ->
         {:reply, {:error, :unknown_id}, state}
+
+      {:ok, %{ordinal: ordinal}} when arrival != :any and ordinal != arrival ->
+        {:reply, {:error, :superseded}, state}
 
       {:ok, %{settled?: true}} ->
         if state.waiting == [] do

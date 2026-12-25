@@ -240,8 +240,10 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
 
   # ── Queues ────────────────────────────────────────────────────────────
 
+  # Items are told apart by ordinal, not by id: an id can arrive again while
+  # the settlement of its earlier arrival is still being tried here.
   defp enqueue(state, item) do
-    if MapSet.member?(state.known, item.id) do
+    if MapSet.member?(state.known, item.ordinal) do
       state
     else
       key = item.queue_key
@@ -251,7 +253,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
       state = %{
         state
         | queues: Map.put(state.queues, key, :queue.in(item, queue)),
-          known: MapSet.put(state.known, item.id)
+          known: MapSet.put(state.known, item.ordinal)
       }
 
       if first?, do: make_ready(state, key), else: state
@@ -409,23 +411,26 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
     item = head(state, key)
     outcome = {tag, bound(detail)}
 
-    case store_settlement(state, item.id, outcome) do
+    case store_settlement(state, item, outcome) do
       # `:unknown_id` for an item this process got from the journal means
       # that an earlier call timed out, was stored after all, and has been
       # compacted away since. Only settled items leave the journal.
+      # `:superseded` means the same, and that the id has arrived again:
+      # that arrival has its own place in the queue.
       result
       when result in [
              :ok,
              {:error, :already_settled},
              {:error, :already_parked},
-             {:error, :unknown_id}
+             {:error, :unknown_id},
+             {:error, :superseded}
            ] ->
         if state.observer, do: send(state.observer, {:checkin_intake_settled, item.id, outcome})
         {_, queue} = :queue.out(Map.fetch!(state.queues, key))
 
         state = %{
           state
-          | known: MapSet.delete(state.known, item.id),
+          | known: MapSet.delete(state.known, item.ordinal),
             busy: MapSet.delete(state.busy, key),
             attempts: Map.delete(state.attempts, key),
             unsettled: Map.delete(state.unsettled, key),
@@ -453,8 +458,13 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
 
   # A journal that is busy past the call's limit is one more reason the
   # settlement was not stored, not a reason for this process to stop.
-  defp store_settlement(state, id, outcome) do
-    Journal.settle(state.journal, id, outcome, state.settle_timeout_ms)
+  defp store_settlement(state, item, outcome) do
+    Journal.settle(
+      state.journal,
+      Map.take(item, [:id, :ordinal]),
+      outcome,
+      state.settle_timeout_ms
+    )
   catch
     :exit, {:timeout, _call} -> {:error, :journal_timeout}
   end

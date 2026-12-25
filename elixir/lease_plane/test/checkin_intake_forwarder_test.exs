@@ -662,12 +662,12 @@ defmodule UnitaresLeasePlane.CheckinIntake.ForwarderTest do
 
       def handle_call({:subscribe, _pid}, _from, state), do: {:reply, {:ok, state.items}, state}
 
-      def handle_call({:settle, id, outcome}, _from, %{refusals: 0} = state) do
+      def handle_call({:settle, id, _ordinal, outcome}, _from, %{refusals: 0} = state) do
         send(state.test, {:stored, id, outcome})
         {:reply, :ok, state}
       end
 
-      def handle_call({:settle, id, _outcome}, _from, state) do
+      def handle_call({:settle, id, _ordinal, _outcome}, _from, state) do
         send(state.test, {:refused, id})
         {:reply, {:error, :full}, %{state | refusals: state.refusals - 1}}
       end
@@ -708,6 +708,68 @@ defmodule UnitaresLeasePlane.CheckinIntake.ForwarderTest do
       end)
 
       refute_received {:sent, "id-1"}
+    end
+
+    for how <- [:compacted, :released] do
+      @how how
+      test "stored late is not applied to a later arrival of the id (#{how})", %{
+        journal: journal
+      } do
+        test = self()
+
+        # The first arrival is refused for good or parked; the second is
+        # accepted.
+        deliver = fn item ->
+          send(test, {:sent, item.id, item.ordinal})
+
+          if item.ordinal == 1 do
+            :sys.suspend(journal)
+            raise "no reply"
+          else
+            accepted(item.id)
+          end
+        end
+
+        ExUnit.CaptureLog.capture_log(fn ->
+          {:ok, 1} = Journal.append(journal, item(1))
+
+          {:ok, forwarder} =
+            Forwarder.start_link(
+              journal: journal,
+              deliver: deliver,
+              lookup: fn _ -> :not_found end,
+              max_attempts: 1,
+              settle_timeout_ms: 50,
+              max_backoff_ms: 600,
+              observer: self()
+            )
+
+          assert_receive {:sent, "id-1", 1}, 2_000
+          Process.sleep(150)
+          :sys.resume(journal)
+
+          # The late settlement, a parking, is stored by now, and its
+          # retry is still to come.
+          assert [%{item: %{id: "id-1", ordinal: 1}}] = Journal.parked(journal)
+
+          case @how do
+            :released ->
+              :ok = Journal.release(journal, "id-1")
+
+            :compacted ->
+              :ok = Journal.settle(journal, "id-1", {:refused, "by hand"})
+              :ok = Journal.compact(journal)
+              {:ok, 2} = Journal.append(journal, %{item(1) | digest: "other"})
+          end
+
+          refute_received {:checkin_intake_settled, _, _}
+          assert_receive {:checkin_intake_settled, "id-1", {:parked, _}}, 3_000
+          assert_receive {:sent, "id-1", 2}, 3_000
+          assert_receive {:checkin_intake_settled, "id-1", {:delivered, "cp-id-1"}}, 3_000
+          assert Journal.parked(journal) == [] and Journal.pending(journal) == []
+          GenServer.stop(forwarder)
+        end)
+      end
     end
 
     test "is tried again by itself; the check-in is not sent to the server a second time" do

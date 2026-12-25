@@ -894,6 +894,22 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     stop(j)
   end
 
+  test "settling an item does not touch a later arrival of its id", %{dir: dir} do
+    j = start(dir)
+    {:ok, 1} = Journal.append(j, item(1))
+    first = %{id: "id-1", ordinal: 1}
+    :ok = Journal.settle(j, first, {:delivered, "c"})
+    assert {:error, :already_settled} = Journal.settle(j, first, {:delivered, "c"})
+    :ok = Journal.compact(j)
+    assert {:error, :unknown_id} = Journal.settle(j, first, {:delivered, "c"})
+
+    {:ok, 2} = Journal.append(j, %{item(1) | digest: "other"})
+    assert {:error, :superseded} = Journal.settle(j, first, {:delivered, "c"})
+    assert [%{id: "id-1", ordinal: 2}] = Journal.pending(j)
+    assert :ok = Journal.settle(j, %{first | ordinal: 2}, {:refused, "X"})
+    stop(j)
+  end
+
   test "releasing a parked item makes it pending again and announces it", %{dir: dir} do
     j = start(dir)
     {:ok, 1} = Journal.append(j, item(1))
