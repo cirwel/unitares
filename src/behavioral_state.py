@@ -215,8 +215,12 @@ class BehavioralEISV:
         return self.readings.get(dimension, 0) > 0
 
     def staleness_age(self, dimension: str) -> float:
-        """Effective staleness age for expiry (1.0 per authored unread tick, 0.25 per passive tick)."""
+        """Effective staleness age for expiry (1.0 per authored unread tick, 0.25 per passive tick when repair v1 is enabled)."""
+        from config.governance_config import behavioral_sensor_repair_v1_enabled
+
         raw_since = max(0, int(self.since_reading.get(dimension, 0) or 0))
+        if not behavioral_sensor_repair_v1_enabled():
+            return float(raw_since)
         passive = min(raw_since, max(0, int(self.passive_hold_ticks.get(dimension, 0) or 0)))
         return (raw_since - passive) + PASSIVE_SUBSTRATE_STALENESS_STEP * passive
 
@@ -351,9 +355,10 @@ class BehavioralEISV:
             E_obs: Observed energy [0, 1], or None when the sensor had no reading
             I_obs: Observed integrity [0, 1], or None when it had no reading
             S_obs: Observed entropy [0, 1], or None when it had no reading
-            advance_staleness: Whether unread axes advance ``since_reading`` on this
-                tick (disabled on non-authored substrate ticks under sensor repair v1
-                so automatic Stop hooks do not expire authored readings).
+            advance_staleness: Whether unread axes advance effective staleness age
+                at full rate (1.0) rather than the passive substrate rate (0.25;
+                `since_reading` always increments by 1 so held axes are marked
+                immediately, while passive ticks expire after 40 updates).
 
         A None axis is held: no smoothing step, no baseline sample and no
         trend-history entry, so its value stays the last reading. V is the

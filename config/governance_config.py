@@ -1572,8 +1572,10 @@ def behavioral_sensor_repair_v1_enabled() -> bool:
        so check-in t consumes its own continuity_metrics and drift_vector instead of t - 1.
     2. All automatic/rollup check-ins exclude complexity_divergence regardless of response
        punctuation, code fences, list items, or mentioned tool names.
-    3. Non-authored substrate ticks (substrate_interpretation / substrate_observation) do
-       not advance BehavioralEISV.since_reading to expire authored agent_report readings.
+    3. Non-authored substrate ticks (substrate_interpretation / substrate_observation)
+       still increment BehavioralEISV.since_reading by 1 (marking held axes immediately)
+       while advancing effective staleness age at 0.25 per passive tick (expiring after
+       40 passive ticks instead of 10).
     4. outcome_success maps [0, 1] non-adverse outcome share onto [0.30, 1.00] (span 0.70)
        so a 100% passing outcome window reaches 1.00 instead of capping at 0.90 < cal_e.
     """

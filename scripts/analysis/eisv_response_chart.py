@@ -317,7 +317,10 @@ def _worker(out_path: str, seeds: int, names: list[str]) -> None:
             # The handler fetches 100 rows, drops server echoes, then keeps 20.
             outcome_hist = filter_behavioral_outcomes(list(supply.outcomes))[:20]
             agent_state["_outcome_history"] = outcome_hist
-        warm = (getattr(monitor, "_needs_hydration", False) is not True
+        from config.governance_config import behavioral_sensor_repair_v1_enabled
+
+        warm = (not behavioral_sensor_repair_v1_enabled()
+                and getattr(monitor, "_needs_hydration", False) is not True
                 and (getattr(monitor, "_last_drift_vector", None) is not None
                      or getattr(monitor, "_last_continuity_metrics", None) is not None))
         if warm:

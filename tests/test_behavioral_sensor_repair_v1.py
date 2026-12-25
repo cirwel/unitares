@@ -142,6 +142,27 @@ async def test_warm_monitor_lag_eliminated_under_repair_v1(
         cal_term_on = next(c for c in e_comps_on if c["name"] == "complexity_calibration")
         assert cal_term_on["observed"] is True
 
+        # A failed DB outcome fetch (outcome_history=None in _behavioral_sensor_context)
+        # must NOT score stale _cached_outcome_history as current observed evidence!
+        monitor._cached_outcome_history = [
+            {"outcome_type": "test_passed", "is_bad": False, "verification_source": "external_signal"}
+            for _ in range(4)
+        ]
+        ctx_db_fail = _make_authored_ctx()
+        ctx_db_fail.agent_state["_behavioral_sensor_context"] = {
+            "calibration_error": None,
+            "calibration_signal": None,
+            "agent_calibration_channel": None,
+            "outcome_history": None,
+            "tool_error_rate": None,
+            "tool_call_velocity": None,
+            "unique_tools_ratio": None,
+        }
+        driver._Clock.now = driver._Clock.now + driver._dt.timedelta(seconds=30)
+        monitor.process_update(ctx_db_fail.agent_state, confidence=0.80, task_type="mixed")
+        e_comps_fail = ctx_db_fail.agent_state["_eisv_derivation"]["components"]["dimensions"]["E"]["components"]
+        assert all(c["name"] != "outcome_success" for c in e_comps_fail)
+
 
 def test_non_degenerate_automatic_hooks_exclude_complexity_divergence_under_repair_v1(
     monkeypatch: pytest.MonkeyPatch,
@@ -271,10 +292,16 @@ def test_non_authored_substrate_ticks_mark_held_immediately_and_expire_at_bounde
             "checkins_since_read": 16,
         }
 
-        # Persistence round-trip preserves passive_hold_ticks and effective staleness age.
+        # Persistence round-trip preserves passive_hold_ticks and effective staleness age,
+        # while flipping the switch OFF immediately restores the legacy 1.0/tick expiry rule!
         restored = BehavioralEISV.from_dict(beh.to_dict_for_persistence())
         assert restored.is_scored("I") is True
         assert restored.staleness_age("I") == pytest.approx(4.0)
+        monkeypatch.setenv("UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1", "0")
+        assert restored.staleness_age("I") == pytest.approx(16.0)
+        assert restored.is_scored("I") is False
+        assert axis_readings(restored.to_dict(), "behavioral")["axes"]["I"]["status"] == "stale"
+        monkeypatch.setenv("UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1", "1")
 
         # Hook-only / stopped-authoring agent: 24 more passive ticks (40 total -> 40 * 0.25 = 10.0)
         # deterministically expires the axis so stale values never keep verdict authority forever!

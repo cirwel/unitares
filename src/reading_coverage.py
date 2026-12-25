@@ -195,9 +195,12 @@ def _behavioral_axis(behavioral_state: Mapping[str, Any], axis: str) -> tuple[st
         return ("stale" if axis in unscored else "held"), age
     passive_map = behavioral_state.get("passive_hold_ticks")
     if isinstance(passive_map, Mapping):
-        passive = min(age, max(0, int(passive_map.get(axis, 0) or 0)))
-        effective_age = (age - passive) + PASSIVE_SUBSTRATE_STALENESS_STEP * passive
-        return ("held" if effective_age < STALE_AFTER_UPDATES - 1e-9 else "stale"), age
+        from config.governance_config import behavioral_sensor_repair_v1_enabled
+
+        if behavioral_sensor_repair_v1_enabled():
+            passive = min(age, max(0, int(passive_map.get(axis, 0) or 0)))
+            effective_age = (age - passive) + PASSIVE_SUBSTRATE_STALENESS_STEP * passive
+            return ("held" if effective_age < STALE_AFTER_UPDATES - 1e-9 else "stale"), age
     return ("held" if age < STALE_AFTER_UPDATES else "stale"), age
 
 

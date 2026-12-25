@@ -355,11 +355,12 @@ def should_exclude_template_divergence(
 
     Excludes ``complexity_divergence`` (and its derived ``I_input`` / ``S_input``)
     from feeding live behavioral sensor, ethical drift, and baseline statistics
-    when BOTH:
+    when the check-in is an automatic/non-authored check-in or runtime tool-count
+    rollup (`is_automatic_or_rollup_checkin`) AND either:
     1. ``continuity_metrics.continuity_degenerate`` is True (no code blocks,
-       list items, multi-paragraph structure, questions, or tool mentions), and
-    2. the check-in that produced ``continuity_metrics`` is an automatic/non-authored
-       check-in or a runtime tool-count rollup (`is_automatic_or_rollup_checkin`).
+       list items, multi-paragraph structure, questions, or tool mentions), OR
+    2. ``behavioral_sensor_repair_v1_enabled()`` is True (under sensor repair v1,
+       all automatic/rollup check-ins exclude synthetic complexity divergence).
 
     When ``response_text`` and ``epistemic_class`` are omitted (e.g. when reading
     ``monitor._last_continuity_metrics`` from a prior check-in in

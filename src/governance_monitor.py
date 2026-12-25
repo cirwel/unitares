@@ -1414,7 +1414,11 @@ class UNITARESMonitor:
                         agent_calibration_channel=upstream_sensor_ctx.get(
                             "agent_calibration_channel"
                         ),
-                        outcome_history=call_outcome_history,
+                        outcome_history=(
+                            upstream_sensor_ctx.get("outcome_history")
+                            if "outcome_history" in upstream_sensor_ctx
+                            else call_outcome_history
+                        ),
                         tool_error_rate=upstream_sensor_ctx.get("tool_error_rate"),
                         tool_call_velocity=upstream_sensor_ctx.get("tool_call_velocity"),
                         unique_tools_ratio=upstream_sensor_ctx.get("unique_tools_ratio"),
