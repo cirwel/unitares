@@ -694,15 +694,27 @@ defmodule UnitaresLeasePlane.CheckinIntake.ForwarderTest do
             max_backoff_ms: 5
           )
 
-        assert_receive {:stored, "id-1", {:delivered, "cp-id-1"}}, 2_000
-        assert_receive {:stored, "id-2", {:delivered, "cp-id-2"}}, 2_000
+        # Wait without taking messages out of the mailbox: their order is
+        # what the test reads.
+        stored? = fn ->
+          {:messages, held} = Process.info(self(), :messages)
+          Enum.any?(held, &match?({:stored, "id-2", {:delivered, "cp-id-2"}}, &1))
+        end
+
+        assert Enum.any?(1..300, fn _ -> stored?.() || (Process.sleep(10) && false) end)
         GenServer.stop(forwarder)
       end)
 
-      messages = Process.info(self(), :messages) |> elem(1)
+      {:messages, messages} = Process.info(self(), :messages)
+      assert {:stored, "id-1", {:delivered, "cp-id-1"}} in messages
       assert Enum.count(messages, &(&1 == {:sent, "id-1"})) == 1
       assert Enum.count(messages, &(&1 == {:sent, "id-2"})) == 1
       assert Enum.count(messages, &(&1 == {:refused, "id-1"})) == 3
+
+      # The second report was not sent before the first was stored.
+      stored_first = Enum.find_index(messages, &match?({:stored, "id-1", _}, &1))
+      sent_second = Enum.find_index(messages, &(&1 == {:sent, "id-2"}))
+      assert is_integer(stored_first) and is_integer(sent_second) and sent_second > stored_first
     end
   end
 end
