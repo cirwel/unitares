@@ -570,13 +570,16 @@ _ZERO_FAILURE_RE = re.compile(
 _BENIGN_ZERO_RE = re.compile(
     r"(?:\b(?:0|zero|no|without)\s+(?:\w+\s+){0,2}"
     r"(?:fail(?:ed|s|ing|ure|ures)?|errors?|broken|red|skipped|warnings?|deselected|xfailed|"
-    r"regressions?|issues?|blockers?|nits?|problems?)\b"
+    r"regressions?|issues?|blockers?|nits?|problems?)\b(?!\s+(?:where|in\s+which)\b)"
     r"|\bno\s+wonder\b)",
     re.IGNORECASE,
 )
 _FAILURE_NEGATION_RESET_RE = re.compile(
-    r"(?::|\b(?:why|how|where|because|since)\b"
-    r"|\b(?:not|n['\u2019]t)\s+(?:realize|notice)(?:\s+that)?\b)",
+    r"(?:(?:\bnot|n['\u2019]t)\s+(?:sure|certain|clear|obvious|(?:quite\s+)?know(?:ing)?)\s+(?:why|how)\b"
+    r"|\bno\s+(?:idea|clue|explanation|telling)\s+(?:why|how)\b"
+    r"|(?:\bnot|n['\u2019]t)\s+(?:realize|notice|aware)(?:\s+(?:that|why|how))?\b"
+    r"|(?:\bnot|n['\u2019]t)\s+(?:ready|merging|landing|shipping|proceeding|approving)"
+    r"(?:\s+(?:to|for)\s+\w+|\s+yet)?\s+because\b)",
     re.IGNORECASE,
 )
 _FIXED_FAILURE_RE = re.compile(
@@ -1643,7 +1646,9 @@ def claim_checked_events(
             "excerpt": excerpt,
             "ci_conclusion": fail_ci["conclusion"],
             "body_hash": current_body_hash,
-            "body_had_claim": is_success_claim(body_prose, claim_pattern=claim_pattern),
+            "body_had_claim": is_success_claim(
+                body_prose, claim_pattern=claim_pattern, allow_truncated=True
+            ),
             "body_line_hashes": [_line_digest(line) for line in body_lines],
             **ci_meta,
         }
@@ -1705,7 +1710,9 @@ def claim_checked_events(
             and saved_hash
             and current_body_hash != saved_hash
             and pr_merged_dt is None
-            and not is_success_claim(body_prose, claim_pattern=claim_pattern)
+            and not is_success_claim(
+                body_prose, claim_pattern=claim_pattern, allow_truncated=True
+            )
         ):
             body_corrected = bool(claim.get("body_had_claim"))
             if not body_corrected:

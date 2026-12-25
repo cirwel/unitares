@@ -5553,9 +5553,18 @@ def test_round11_temporal_slot_closure_rerun_claims_wh_failures_and_truncated_ex
         assert ev.is_success_claim(wh_failure) is False
         assert ev.is_claim_correction(wh_failure) is True
 
-    # 3. Claude [P3]: Truncated report_excerpt ending in "…" never opens a false claim (nor
-    # drops an earlier complete claim before CI fails), while complete correction clauses
-    # before "…" still close an open claim.
+    for failure_denial in (
+        "No runs where CI failed.",
+        "No issues where CI failed.",
+        "No cases where tests failed.",
+        "Reverted config, not because CI failed.",
+    ):
+        assert ev.is_claim_correction(failure_denial) is False
+
+    # 3. Claude [P3] + Codex follow-up: Truncated report_excerpt ending in "…" never opens a
+    # false claim (nor drops an earlier complete claim before CI fails), while complete
+    # correction clauses before "…" still close an open claim — and a complete PR body
+    # ending in "…" never falsely closes an open claim as pr_body_edit!
     truncated_claim = "All tests pass locally. " + ("Updated module docs. " * 24) + "…"
     assert ev.is_truncated_excerpt(truncated_claim) is True
     assert ev.is_success_claim(truncated_claim) is False
@@ -5607,6 +5616,59 @@ def test_round11_temporal_slot_closure_rerun_claims_wh_failures_and_truncated_ex
         for line in out_trunc_close.getvalue().splitlines()
         if json.loads(line)["type"] == "github.claim_checked"
     ] == [("open", None), ("closed", "agent_checkin")]
+
+    # Complete GitHub PR body with baseline "All tests pass." and appended "More details…"
+    # must NOT falsely emit closed_by="pr_body_edit" while CI remains failing!
+    pr_body_init = dict(
+        pr_h2,
+        updated_at="2026-11-14T00:05:00Z",
+        body_html=f"<p>All tests pass.</p><p>UNITARES agent: {AGENT}</p>",
+    )
+    ci_fail_only = [
+        {
+            "type": "github.ci_result",
+            "head_sha": discarded_h2,
+            "source": "actions",
+            "workflow": "Tests",
+            "run_id": 43534989292,
+            "attempt": 1,
+            "conclusion": "failure",
+            "observed_at": "2026-11-14T00:10:00Z",
+            "fingerprint": f"{RID}#3259:ci:43534989292:1",
+        }
+    ]
+    open_evs, open_recs = ev.claim_checked_events(
+        REPO,
+        pr_body_init,
+        ci_fail_only,
+        [_checkin(1108, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        pr_commit_shas=[discarded_h2],
+        checked_head_shas={discarded_h2},
+    )
+    assert [(e["status"], e["closed_by"]) for e in open_evs] == [("open", None)]
+    saved_1108 = open_recs[f"{RID}#3259:claim:1108"]
+    assert saved_1108["body_had_claim"] is True
+
+    pr_body_ellipsis = dict(
+        pr_h2,
+        updated_at="2026-11-14T00:25:00Z",
+        body_html=f"<p>All tests pass.</p><p>More details\u2026</p><p>UNITARES agent: {AGENT}</p>",
+    )
+    ellipsis_evs, _ = ev.claim_checked_events(
+        REPO,
+        pr_body_ellipsis,
+        ci_fail_only,
+        [
+            _checkin(1108, "2026-11-14T00:05:00Z", "All tests pass."),
+            _checkin(1109, "2026-11-14T00:20:00Z", "No runs where CI failed."),
+        ],
+        AGENT,
+        prior_claims={1108: saved_1108},
+        pr_commit_shas=[discarded_h2],
+        checked_head_shas={discarded_h2},
+    )
+    assert ellipsis_evs == []
 
     # 4. Codex [P2]: Downstream workflow registering at 00:35 (after Tests failed at 00:10
     # and its rerun passed at 00:20) and failing at 00:40 produces identical open + closed
