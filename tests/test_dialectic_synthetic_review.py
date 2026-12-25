@@ -1877,8 +1877,9 @@ async def _run_llm_path(recommendation: str = "RESUME"):
     return parse_result(response), facilitation, resolve, append
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def _no_reviewer_hosts(monkeypatch):
+    """Every test here starts with no host list, whatever the shell has set."""
     from src import inference_config
 
     for name in (inference_config.HOSTS_FILE_ENV, "UNITARES_DIALECTIC_REVIEWER_HOSTS",
@@ -1920,10 +1921,13 @@ async def test_llm_path_withholds_when_the_host_list_cannot_be_resolved(
     bad.write_text("version: 1\njobs:\n  summarize: { prefer: [ollama:local] }\n")
     bad.chmod(0o600)
     monkeypatch.setenv(inference_config.HOSTS_FILE_ENV, str(bad))
-    data, _facilitation, resolve, _append = await _run_llm_path("RESUME")
+    data, _facilitation, resolve, append = await _run_llm_path("RESUME")
 
     assert data["resolved"] is False
     assert data["approval_withheld"]["reason"] == "reviewer_hosts_unresolved"
+    synthesis = [c.kwargs for c in append.await_args_list if c.kwargs.get("message_type") == "synthesis"]
+    assert "could not be resolved" in synthesis[0]["reasoning"]
+    assert "hosts are configured" not in synthesis[0]["reasoning"]
     resolve.assert_not_awaited()
 
 

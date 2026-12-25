@@ -955,7 +955,7 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
         # Bind the verdict (see _synthetic_review_approves): RESUME agrees only if
         # the antithesis did not dispute.
         synth_agrees = _synthetic_review_approves(synthesis, antithesis_data)
-        synth_reasoning = synthesis.get("reasoning", "")
+        synth_reasoning = synthesis.get("reasoning") or ""
         # The model here is the local floor. When the operator listed reviewer
         # hosts (or the list cannot be resolved), only a listed host may
         # approve; the floor may object. Same rule as the in-process fallback
@@ -965,9 +965,14 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
             if withheld_reason:
                 synth_agrees = False
                 approval_withheld = {"reason": withheld_reason, "detail": withheld_detail}
+                why = (
+                    "reviewer hosts are configured"
+                    if withheld_reason == "reviewer_hosts_listed"
+                    else "the reviewer host list could not be resolved"
+                )
                 synth_reasoning = (
-                    "[Approval withheld: reviewer hosts are configured, and the local "
-                    f"model may object but not approve.] {synth_reasoning}"
+                    f"[Approval withheld: {why}, so the local model may object "
+                    f"but not approve.] {synth_reasoning}"
                 ).rstrip()
         synth_msg = DMsg(
             phase="synthesis",
