@@ -15,7 +15,11 @@ import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
-from src.agent_behavioral_baseline import WelfordStats
+from src.agent_behavioral_baseline import (
+    DEFAULT_EWMA_VARIANCE_ALPHA,
+    EwmaVarianceShadow,
+    WelfordStats,
+)
 from src.behavioral_sensor import SENSOR_MIN_HISTORY, hold_unread_axes_enabled
 
 
@@ -184,6 +188,13 @@ class BehavioralEISV:
     _baseline_S: WelfordStats = field(default_factory=WelfordStats)
     _baseline_V: WelfordStats = field(default_factory=WelfordStats)
 
+    # Parallel recency-weighted EWMA baseline variance shadows (measurement-only;
+    # never consulted by deviation(), risk_score, or verdict paths).
+    _ewma_baseline_E: EwmaVarianceShadow = field(default_factory=EwmaVarianceShadow)
+    _ewma_baseline_I: EwmaVarianceShadow = field(default_factory=EwmaVarianceShadow)
+    _ewma_baseline_S: EwmaVarianceShadow = field(default_factory=EwmaVarianceShadow)
+    _ewma_baseline_V: EwmaVarianceShadow = field(default_factory=EwmaVarianceShadow)
+
     # How many check-ins supplied a reading for each dimension, and how many
     # check-ins have passed since the last one. An axis the sensor could not
     # read (see behavioral_sensor.hold_unread_axes_enabled) is held: its value
@@ -328,6 +339,7 @@ class BehavioralEISV:
         if count == 0 and self.tracks_readings:
             value = observation
             setattr(self, f"_baseline_{dimension}", WelfordStats())
+            setattr(self, f"_ewma_baseline_{dimension}", EwmaVarianceShadow())
             history: List[float] = []
         else:
             alpha = self.alphas[dimension]
@@ -340,6 +352,7 @@ class BehavioralEISV:
         history.append(value)
         setattr(self, f"{dimension}_history", history[-MAX_HISTORY:])
         getattr(self, f"_baseline_{dimension}").update(value)
+        getattr(self, f"_ewma_baseline_{dimension}").update(value)
         self.readings[dimension] = count + 1
         self.since_reading[dimension] = 0
         self.passive_hold_ticks[dimension] = 0
@@ -464,12 +477,17 @@ class BehavioralEISV:
             # history is long enough to spare it; the live V still warms through
             # those steps. Keep all samples for short histories.
             seed = replayed[BOOTSTRAP_UPDATES:] if len(replayed) > BOOTSTRAP_UPDATES + 5 else replayed
+            fresh_ewma = EwmaVarianceShadow()
             for x in seed:
                 fresh.update(x)
+                fresh_ewma.update(x)
             self.V = replayed[-1]
         else:
+            fresh_ewma = EwmaVarianceShadow()
             fresh.update(self.V)
+            fresh_ewma.update(self.V)
         self._baseline_V = fresh
+        self._ewma_baseline_V = fresh_ewma
 
     @property
     def confidence(self) -> float:
@@ -550,6 +568,57 @@ class BehavioralEISV:
             return 0.0
         current = getattr(self, dimension, 0.5)
         return stats.z_score(current, min_std=eisv_min_std_for_dimension(dimension, self.alphas))
+
+    def ewma_shadow_deviation(self, dimension: str) -> float:
+        """Measurement-only EWMA z-score parallel to ``deviation()``."""
+        stats = getattr(self, f"_ewma_baseline_{dimension}", None)
+        if (
+            stats is None
+            or not self.is_baselined
+            or not self.is_scored(dimension)
+            or stats.count < BASELINE_WARMUP_UPDATES
+        ):
+            return 0.0
+        current = getattr(self, dimension, 0.5)
+        return stats.z_score(
+            current, min_std=eisv_min_std_for_dimension(dimension, self.alphas)
+        )
+
+    def build_ewma_variance_shadow(self) -> Dict:
+        """Export measurement-only comparison of expanding Welford vs EWMA z-scores."""
+        axes: Dict[str, Dict] = {}
+        eligible = bool(self.is_baselined)
+        for dim in DIMENSIONS:
+            welford: WelfordStats = getattr(self, f"_baseline_{dim}")
+            ewma: EwmaVarianceShadow = getattr(self, f"_ewma_baseline_{dim}")
+            scored = bool(self.is_scored(dim))
+            min_std = eisv_min_std_for_dimension(dim, self.alphas)
+            current = float(getattr(self, dim, 0.5))
+            wz = round(welford.z_score(current, min_std=min_std), 4) if (eligible and scored) else None
+            ewma_warm = eligible and scored and ewma.count >= BASELINE_WARMUP_UPDATES
+            ez = round(ewma.z_score(current, min_std=min_std), 4) if ewma_warm else None
+            axes[dim] = {
+                "scored": scored,
+                "welford_count": welford.count,
+                "welford_mean": round(welford.mean, 4) if welford.count > 0 else None,
+                "welford_std": round(welford.std, 4) if welford.count >= 2 else None,
+                "welford_z": wz,
+                "ewma_count": ewma.count,
+                "ewma_warm": ewma_warm,
+                "ewma_mean": round(ewma.mean, 4) if ewma.count > 0 else None,
+                "ewma_std": round(ewma.std, 4) if ewma.count >= 2 else None,
+                "ewma_z": ez,
+                "z_delta": round(ez - wz, 4) if (ez is not None and wz is not None) else None,
+            }
+        return {
+            "schema": "ewma_baseline_variance_shadow.v1",
+            "mode": "measurement_only",
+            "policy_applied": False,
+            "variance_scope": "iid_debiased_local_trajectory_on_smoothed_axes",
+            "alpha": DEFAULT_EWMA_VARIANCE_ALPHA,
+            "eligible": eligible,
+            "axes": axes,
+        }
 
     def trend(self, dimension: str, window: int = 5) -> float:
         """Simple slope of recent history for a dimension.
@@ -639,6 +708,12 @@ class BehavioralEISV:
             "S": self._baseline_S.to_dict(),
             "V": self._baseline_V.to_dict(),
         }
+        d["ewma_baseline_stats"] = {
+            "E": self._ewma_baseline_E.to_dict(),
+            "I": self._ewma_baseline_I.to_dict(),
+            "S": self._ewma_baseline_S.to_dict(),
+            "V": self._ewma_baseline_V.to_dict(),
+        }
         # This check-in's RAW (pre-EMA) observation [E_obs, I_obs, S_obs]. Just
         # the latest triple — NOT the full obs_history — so the append-only DB
         # row carries the un-smoothed input at ~3 floats/row (negligible, unlike
@@ -681,6 +756,12 @@ class BehavioralEISV:
             "I": self._baseline_I.to_dict(),
             "S": self._baseline_S.to_dict(),
             "V": self._baseline_V.to_dict(),
+        }
+        d["ewma_baseline_stats"] = {
+            "E": self._ewma_baseline_E.to_dict(),
+            "I": self._ewma_baseline_I.to_dict(),
+            "S": self._ewma_baseline_S.to_dict(),
+            "V": self._ewma_baseline_V.to_dict(),
         }
         return d
 
@@ -755,6 +836,23 @@ class BehavioralEISV:
             state._baseline_S = WelfordStats.from_dict(baseline_data["S"])
         if "V" in baseline_data:
             state._baseline_V = WelfordStats.from_dict(baseline_data["V"])
+        ewma_data = data.get("ewma_baseline_stats")
+        if isinstance(ewma_data, dict):
+            for dim in DIMENSIONS:
+                if isinstance(ewma_data.get(dim), dict):
+                    setattr(
+                        state,
+                        f"_ewma_baseline_{dim}",
+                        EwmaVarianceShadow.from_dict(ewma_data[dim]),
+                    )
+        else:
+            for dim in DIMENSIONS:
+                hist = getattr(state, f"{dim}_history", [])
+                if hist:
+                    ewma_seed = EwmaVarianceShadow()
+                    for val in hist:
+                        ewma_seed.update(val)
+                    setattr(state, f"_ewma_baseline_{dim}", ewma_seed)
         # One-time V-baseline migration: a state persisted under an older V
         # formula carries a _baseline_V that no longer matches how V is now
         # computed. Re-seed it once so the new-formula V is not judged against a
