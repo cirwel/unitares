@@ -11,7 +11,7 @@ an analogy or proposal is not mistaken for a deployed contract.
 | You are… | Read in this order |
 |---|---|
 | **A reviewer / first-time visitor** | [repo README](../README.md) → [product](PRODUCT_DEFINITION.md) → [architecture: the record's layers](UNIFIED_ARCHITECTURE.md) → [interface](INTERFACE_CONTRACT.md) → [evidence and limits](EVIDENCE_AND_LIMITS.md) |
-| **Integrating an agent client** | [`INTERFACE_CONTRACT.md`](INTERFACE_CONTRACT.md) → [`integration/CLIENT_CAPABILITY_MATRIX.md`](integration/CLIENT_CAPABILITY_MATRIX.md) → [`manual/04-integrating-agents.md`](manual/04-integrating-agents.md) → [`integration/MCP_CLIENTS.md`](integration/MCP_CLIENTS.md) → [`guides/TROUBLESHOOTING.md`](guides/TROUBLESHOOTING.md) |
+| **Integrating an agent client** | [`INTERFACE_CONTRACT.md`](INTERFACE_CONTRACT.md) → [`integration/MCP_CLIENTS.md`](integration/MCP_CLIENTS.md) → [`manual/04-integrating-agents.md`](manual/04-integrating-agents.md) → [`guides/TROUBLESHOOTING.md`](guides/TROUBLESHOOTING.md) |
 | **Installing / deploying** | [`manual/02-install.md`](manual/02-install.md) → [`install/PLAYBOOK.md`](install/PLAYBOOK.md) → [`operations/OPERATOR_RUNBOOK.md`](operations/OPERATOR_RUNBOOK.md) |
 | **Contributing to the identity layer** | [`../AGENTS.md`](../AGENTS.md) → [`ontology/README.md`](ontology/README.md) → [`ontology/identity.md`](ontology/identity.md) → [`ontology/plan.md`](ontology/plan.md) |
 | **Following current research** | [current designs and contracts](proposals/active/README.md); [frozen protocols](proposals/registered/README.md) have their own registration and execution rules |
@@ -88,8 +88,8 @@ User- and integrator-facing how-tos. Thin by design — most architecture lives 
 
 ### `integration/` — MCP and client wiring
 
-- [`MCP_CLIENTS.md`](integration/MCP_CLIENTS.md) — Streamable HTTP MCP endpoints, stdio bridges, and hosted/client-neutral setup
-- [`CLIENT_CAPABILITY_MATRIX.md`](integration/CLIENT_CAPABILITY_MATRIX.md) — what direct MCP, host plugins, adapters, and UNITARES Resident do and do not automate
+- [`MCP_CLIENTS.md`](integration/MCP_CLIENTS.md) — every way to reach the server (one-command install, direct MCP, stdio bridge, REST, hosted connector, gateway), every layer that adds the lifecycle (plugin, host adapter, SDK), and Claude Code tool names
+- [`REMOTE_CONNECTORS.md`](integration/REMOTE_CONNECTORS.md) — operator reference for hosted connectors, tunnels, Bearer and OAuth
 - [`INTENT_MAP.md`](integration/INTENT_MAP.md) — *draft:* the tool surface organized by agent need, with recipes and the guarantees it does not make
 - [`INTENT_MAP_AUDIT.md`](integration/INTENT_MAP_AUDIT.md) — *draft:* overlaps, gaps and open questions behind the intent map, and a proposed check for new tools
 
