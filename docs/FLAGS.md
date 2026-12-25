@@ -219,6 +219,7 @@ ordinary install does not need them.
 | `UNITARES_EMBEDDED_DATABASE` | `''` | True when src/local_install.py started this server on its own database | src/db/postgres_backend.py |
 | `UNITARES_EMBEDDING_DEVICE` | `''` | read by _load_model() | src/embeddings.py |
 | `UNITARES_ENABLE_AUTO_AGENT_ARCHIVAL` | `''` | Return whether automated agent archival may mutate lifecycle state | src/agent_lifecycle.py |
+| `UNITARES_EXPIRED_TOKENS` | `'log'` | ``UNITARES_EXPIRED_TOKENS``: ``log`` (default) or ``refuse`` | src/mcp_handlers/identity/session.py |
 | `UNITARES_FINDINGS_AGENT_TOKEN` | `''` | Optional per-agent findings-scoped bearer for POST /api/findings; falls back to HTTP/MCP env tokens when unset. | agents/common/findings.py |
 | `UNITARES_FINDINGS_URL` | `'http://localhost:8767/api/findings'` | — | agents/common/findings.py |
 | `UNITARES_FIRST_RUN` | `None (no reader fallback)` | Identity resolution: UUID lookup | agents/sdk/src/unitares_sdk/agent.py |

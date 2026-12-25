@@ -7,6 +7,17 @@ ExUnit.start()
 # would.
 UnitaresLeasePlane.BuildInfo.resolve!()
 
+# file_write refuses any path outside the configured roots, and the list is
+# empty by default. The suites write under the system temp directory, `/tmp`
+# and ExUnit's per-test `tmp/` directory, so allow exactly those here.
+Application.put_env(
+  :lease_plane,
+  :file_write_allowed_roots,
+  UnitaresLeasePlane.FileWriteExecutor.parse_roots(
+    Enum.join([System.tmp_dir!(), "/tmp", Path.expand("tmp")], ":")
+  )
+)
+
 # Tests in this suite hit a real Postgres governance DB. Boot only the pieces
 # we need; the Application module is started in :test mode with no children
 # (see config/test.exs and Application.start/2's start_application gate).
