@@ -241,29 +241,31 @@ def mcp_disable_overrides(cli: str, overrides: list[str], cwd: str) -> list[str]
 
 _CONFINEMENT_VERIFIED: dict[tuple[str, float], bool] = {}
 
+# Each probe command normally takes well under a second.
+PROBE_TIMEOUT_S = 20
 
-def confinement_verified(cli: str) -> bool:
-    """Whether this codex actually enforces the lane's permission profile.
+_NOT_ENFORCED = "this codex does not enforce the lane's permission profile (codex sandbox probe)"
 
-    The confinement rests on configuration keys an older codex may silently
-    ignore, so before a lane runs, ``codex sandbox`` (no model call) must fail
-    to read a probe file outside the profile's readable paths and must still
-    run a harmless command under the same overrides. A codex that cannot run
-    the probe at all is unverified too. A success is cached per process,
-    resolved binary and mtime, so an upgrade is probed again; the per-call
-    app-server client is a fresh process and probes each time (~0.1s)."""
+
+def _probe(cli: str) -> tuple[bool, str]:
+    """Run the confinement probe: (verified, why not). The reason says whether
+    confinement was tested and found missing, or could not be tested at all
+    (a timeout, a probe that could not start, a harmless command that failed);
+    every reason keeps the words "sandbox probe". Only a completed probe that
+    ran the harmless command and was denied the read verifies."""
     real = os.path.realpath(cli)
     try:
         stamp = (real, os.stat(real).st_mtime)
-    except OSError:
-        return False
-    if stamp in _CONFINEMENT_VERIFIED:
-        return _CONFINEMENT_VERIFIED[stamp]
+    except OSError as exc:
+        return False, (f"the codex sandbox probe could not run ({type(exc).__name__} "
+                       "on the codex binary), so confinement was not tested")
+    if _CONFINEMENT_VERIFIED.get(stamp):
+        return True, ""
     # Under the home directory, which the profile denies (":root" deny); the
     # temporary directory may be readable through ":minimal".
     base = os.path.expanduser("~/.local/state/unitares")
-    verified = False
     probe_dir = None
+    step = "setting up"
     try:
         os.makedirs(base, mode=0o700, exist_ok=True)
         probe_dir = tempfile.mkdtemp(prefix="codex-probe-", dir=base)
@@ -279,22 +281,54 @@ def confinement_verified(cli: str) -> bool:
         # configuration in the caller's directory affects the probe.
         workdir = os.path.join(probe_dir, "work")
         os.mkdir(workdir, 0o700)
+        step = "running a harmless command"
         harmless = subprocess.run(run + ["/usr/bin/true"], capture_output=True, text=True,
-                                  cwd=workdir, stdin=subprocess.DEVNULL, timeout=20)
+                                  cwd=workdir, stdin=subprocess.DEVNULL, timeout=PROBE_TIMEOUT_S)
+        step = "reading the probe file"
         reading = subprocess.run(run + ["/bin/cat", probe], capture_output=True, text=True,
-                                 cwd=workdir, stdin=subprocess.DEVNULL, timeout=20)
-        verified = (harmless.returncode == 0 and reading.returncode != 0
-                    and token not in reading.stdout + reading.stderr)
-    except (OSError, subprocess.SubprocessError):
-        verified = False
+                                 cwd=workdir, stdin=subprocess.DEVNULL, timeout=PROBE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return False, (f"the codex sandbox probe timed out after {PROBE_TIMEOUT_S}s while "
+                       f"{step}, so confinement was not tested")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, (f"the codex sandbox probe could not run ({type(exc).__name__} while "
+                       f"{step}), so confinement was not tested")
     finally:
         if probe_dir:
             shutil.rmtree(probe_dir, ignore_errors=True)
-    if verified:
-        # Only a success is cached: a failure may be transient (a timeout),
-        # and the next call probes again.
-        _CONFINEMENT_VERIFIED[stamp] = True
-    return verified
+    if token in reading.stdout + reading.stderr or reading.returncode == 0:
+        return False, _NOT_ENFORCED
+    if harmless.returncode != 0:
+        return False, ("this codex could not run a harmless command under the lane's permission "
+                       f"profile (codex sandbox probe, exit {harmless.returncode}), so "
+                       "confinement was not tested")
+    # Only a success is cached: a failure may be transient (a timeout), and
+    # the next call probes again.
+    _CONFINEMENT_VERIFIED[stamp] = True
+    return True, ""
+
+
+def confinement_verified(cli: str) -> bool:
+    """Whether this codex actually enforces the lane's permission profile.
+
+    The confinement rests on configuration keys an older codex may silently
+    ignore, so before a lane runs, ``codex sandbox`` (no model call) must fail
+    to read a probe file outside the profile's readable paths and must still
+    run a harmless command under the same overrides. A codex that cannot run
+    the probe at all is unverified too, and so is one whose probe timed out.
+    A success is cached per process, resolved binary and mtime, so an upgrade
+    is probed again; the per-call app-server client is a fresh process and
+    probes each time (~0.1s)."""
+    return _probe(cli)[0]
+
+
+def confinement_refusal(cli: str) -> str | None:
+    """Why a lane must not run on this codex, or None if the probe verified
+    it. Same probe and same verdict as ``confinement_verified``; a lane that
+    reports its refusal uses this so the reason is the one from its own probe
+    run."""
+    verified, reason = _probe(cli)
+    return None if verified else reason
 
 
 def lane_workdir() -> str:
@@ -660,9 +694,9 @@ def _refusal(cli: str, sandbox: str) -> str | None:
     if conflict:
         return (f"Codex lane refused: {conflict} is administrator codex configuration "
                 "that can override the lane's permission profile")
-    if not confinement_verified(cli):
-        return ("Codex lane refused: this codex does not enforce the lane's permission "
-                "profile (codex sandbox probe)")
+    unconfined = confinement_refusal(cli)
+    if unconfined:
+        return f"Codex lane refused: {unconfined}"
     return None
 
 

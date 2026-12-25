@@ -197,10 +197,10 @@ veto by removing the label.
 
   **One author family on a second-family diff** (operator ruling, 2026-11-20).
   On a PR whose diff touches a `review_policy.json` `second_family_paths` file,
-  every committer must come from one model family. There are three families
-  and the gate needs two outside the authors, so a second author family leaves
-  one eligible reviewer, and the PR then cannot pass without an
-  [operator waiver](#second-family-review). On #3222 an OpenAI-authored auth
+  every committer must come from one model family. The gate needs two
+  families outside the authors, and only three have a provider here, so a second
+  author family leaves one of those; the PR then needs a recorded GLM review
+  (`zhipu`) or an [operator waiver](#second-family-review). On #3222 an OpenAI-authored auth
   PR received commits from Google-family successors, which left Anthropic as
   the only reviewer and the PR in draft for 13 days. A successor from another
   family therefore takes delivery only: readiness, the queue label, finding
@@ -821,6 +821,13 @@ name such as `council` earns no family credit. Manually named GPT-OSS
 reviews and reviews labeled local or Ollama are supplemental. Their
 findings still need a response. Supplemental reviews cannot fill a missing
 family slot, including through a follow-up. Model lineage still excludes authors.
+
+GLM counts as its own family, `zhipu` (operator decision, 2026-12-23), under a
+name such as `glm-5.3`. `review.sh` does not run it: record its review with
+`review.sh record --independent`. Give it the complete diff and a neutral prompt,
+with no hint of known defects or the verdict wanted, and record its text
+unedited. Name the model the provider reports having run. Send GLM only content
+that is already public, never a private repository's diff.
 
 If a second independent family is unavailable, wait for coverage or an
 applicable per-PR operator waiver. A passing review is

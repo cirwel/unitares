@@ -82,21 +82,29 @@ async def handle_status(
         return _error_envelope(exc)
 
 
+GATEWAY_DEFAULT_CONFIDENCE = 0.7
+
+
 async def handle_checkin(
     client: GovernanceMCPClient,
     summary: str,
     complexity: float = 0.5,
-    confidence: float = 0.7,
+    confidence: Optional[float] = None,
     agent_id: Optional[str] = None,
     client_session_id: Optional[str] = None,
 ) -> str:
     """Report work and get a governance verdict."""
     try:
+        # The forwarded value is unchanged: 0.7 when the caller gave none. The
+        # marker says the 0.7 is this relay's default, so the governance
+        # server's stated_confidence trace does not record it as a statement.
         args: dict = {
             "summary": summary,
             "complexity": complexity,
-            "confidence": confidence,
+            "confidence": GATEWAY_DEFAULT_CONFIDENCE if confidence is None else confidence,
         }
+        if confidence is None:
+            args["confidence_source"] = "gateway_default"
         if agent_id:
             args["agent_id"] = agent_id
         if client_session_id:

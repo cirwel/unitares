@@ -11,15 +11,15 @@ Phase 0.5 shipped: `_detect_gaming` now tags every record with `fired` and addit
 
 ## Why
 
-Mirror mode is the de-facto default response shape for healthy disembodied agents (`src/mcp_handlers/response_formatter.py:100-103`, auto → `mirror` when `health_status == "healthy"` and `not _has_sensor_data`). It emits, per `process_agent_update` check-in:
+Mirror mode is the de-facto default response shape for healthy disembodied agents (`src/mcp_handlers/response_formatter.py`, auto → `mirror` when `health_status == "healthy"` and `not _has_sensor_data`). It emits, per `process_agent_update` check-in:
 
-- gaming / autopilot signals (low-variance complexity or confidence) — `_detect_gaming`, `src/mcp_handlers/updates/enrichments.py:1319`
-- a complexity-calibration delta line — `_format_mirror`, `response_formatter.py:264-311`
+- gaming / autopilot signals (low-variance complexity or confidence) — `_detect_gaming`, `src/mcp_handlers/updates/enrichment_helpers.py`
+- a complexity-calibration delta line — `_format_mirror`, `response_formatter.py`
 - a pace / restorative line, an edge reflection, `relevant_prior_work` KG hits, and proprioceptive numbers (`phi`/`coherence`/`risk_score`)
 
 Every one of these was added, tuned, and pruned by **dogfood judgment** — the inline comment trail (2026-04-14, 2026-06-03, 2026-06-10, 2026-06-13) and the #572 / #583 / #603 commits are almost entirely noise-reduction by feel. That curation has produced a genuinely low-noise surface, but the repo has **no evidence that any signal moves an outcome.** Today the signal is computed, rendered into the `mirror` list, and discarded. Nothing records "signal X was shown to agent A at check-in N," so the prerequisite for measuring effect does not exist.
 
-This proposal builds that prerequisite and the analysis on top of it. It deliberately stays inside the operator constraints (CLAUDE.md "No paid LLM API budget"): everything here is deterministic — emission logging + offline metric deltas + a regression-discontinuity read. No model API, no metered call.
+This proposal builds that prerequisite and the analysis on top of it. It deliberately stays inside the operator constraints (CLAUDE.md "Execution-cost policy"): everything here is deterministic — emission logging + offline metric deltas + a regression-discontinuity read. No model API, no metered call.
 
 ## The measurement question, made precise
 
@@ -52,7 +52,7 @@ Phase 0 changes **nothing** an agent sees. It is pure instrumentation and is ind
 A deterministic re-eval in the mold of `scripts/dev/section_129_reeval.py`: read the emission log, join each emission to the same agent's subsequent `complexity_history` / `divergence` from `core.agent_state`, and compute, per signal type:
 
 1. **Surfaced-vs-shadow delta.** Mean Δ`m_T` over the window for `surfaced=true` minus the same for `surfaced=false`. The shadow group corrects for regression-to-the-mean — a flat-variance run drifts back toward normal variance on its own, so the *naive* post-delta overstates effect; the shadow subtracts that baseline drift.
-2. **Threshold regression discontinuity.** The `variance < 0.005` cutoff (`enrichments.py:1339`) is a natural experiment: agents just above the line get no autopilot signal, just below get one, and are otherwise similar. An RDD at the threshold gives a second, control-independent estimate of the autopilot signal's effect.
+2. **Threshold regression discontinuity.** The `variance < 0.005` cutoff (`_GAMING_VARIANCE_THRESHOLD`, `enrichment_helpers.py`) is a natural experiment: agents just above the line get no autopilot signal, just below get one, and are otherwise similar. An RDD at the threshold gives a second, control-independent estimate of the autopilot signal's effect.
 
 Output is a per-signal verdict: `effective` (delta clears a pre-registered effect size with adequate n), `no_measurable_effect`, or `insufficient_data`.
 
