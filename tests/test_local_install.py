@@ -914,20 +914,36 @@ def test_long_pgdata_path_error_names_the_byte_limit(monkeypatch, tmp_path):
     long_home = tmp_path / ("a" * 80)
     expected_bytes = f"{len(os.fsencode(long_home / 'database'))} bytes"
 
-    # Spawned server where the person set UNITARES_LOCAL_HOME (_HOME_WAS_SET="1").
+    # Spawned server: verify _spawn() itself writes _HOME_WAS_SET="0" or "1" into child env.
+    captured_envs: list[dict[str, str]] = []
+    monkeypatch.setattr(local_install, "_refuse_root_where_others_have_accounts", lambda: None)
+    monkeypatch.setattr(
+        local_install.subprocess,
+        "Popen",
+        lambda *args, **kwargs: captured_envs.append(kwargs["env"]) or "started",
+    )
+
+    monkeypatch.delenv("UNITARES_LOCAL_HOME", raising=False)
+    monkeypatch.delenv(local_install._HOME_WAS_SET, raising=False)
+    local_install._spawn(tmp_path)
+    assert captured_envs[-1][local_install._HOME_WAS_SET] == "0"
+    monkeypatch.setenv("UNITARES_LOCAL_HOME", captured_envs[-1]["UNITARES_LOCAL_HOME"])
+    monkeypatch.setenv(local_install._HOME_WAS_SET, captured_envs[-1][local_install._HOME_WAS_SET])
+    with pytest.raises(local_install.LocalInstallError) as caught:
+        local_install._check_pgdata_path(long_home)
+    assert "is too long; set XDG_DATA_HOME to a shorter one" in str(caught.value)
+    assert expected_bytes in str(caught.value) and "80" in str(caught.value)
+
     monkeypatch.setenv("UNITARES_LOCAL_HOME", str(long_home))
-    monkeypatch.setenv(local_install._HOME_WAS_SET, "1")
+    monkeypatch.delenv(local_install._HOME_WAS_SET, raising=False)
+    local_install._spawn(tmp_path)
+    assert captured_envs[-1][local_install._HOME_WAS_SET] == "1"
+    monkeypatch.setenv("UNITARES_LOCAL_HOME", captured_envs[-1]["UNITARES_LOCAL_HOME"])
+    monkeypatch.setenv(local_install._HOME_WAS_SET, captured_envs[-1][local_install._HOME_WAS_SET])
     with pytest.raises(local_install.LocalInstallError) as caught:
         local_install._check_pgdata_path(long_home)
     assert "is too long; set UNITARES_LOCAL_HOME to a shorter one" in str(caught.value)
     assert expected_bytes in str(caught.value) and "80" in str(caught.value)
-
-    # Spawned server where _spawn() injected UNITARES_LOCAL_HOME for a long XDG_DATA_HOME (_HOME_WAS_SET="0").
-    monkeypatch.setenv(local_install._HOME_WAS_SET, "0")
-    with pytest.raises(local_install.LocalInstallError) as caught:
-        local_install._check_pgdata_path(long_home)
-    assert "is too long; set XDG_DATA_HOME to a shorter one" in str(caught.value)
-    assert expected_bytes in str(caught.value)
 
     # Hand-typed `serve` with no launcher marker falls back to whether UNITARES_LOCAL_HOME is set.
     monkeypatch.delenv(local_install._HOME_WAS_SET)
