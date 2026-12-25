@@ -2135,6 +2135,8 @@ def _checkin(
         "The previously failing tests now pass.",
         "Tests failed before the fix; all tests pass now.",
         "Smoke test failed on run 1; all tests pass now.",
+        "No regressions, all tests pass.",
+        "No regressions and all tests pass.",
     ],
 )
 def test_is_success_claim_matches_positive_agent_claims(excerpt):
@@ -2155,6 +2157,10 @@ def test_is_success_claim_matches_positive_agent_claims(excerpt):
         "Added badge rendering for green checks.",
         "The parser now raises no errors on empty input.",
         "504 tests passed, 1 failed",
+        "504 tests passed, 1 failed, fixing now",
+        "Unit tests pass, lint failed, fixing now",
+        "Unit tests pass, lint failed, will address",
+        "Before merge, lint failed and unit tests pass",
         "pytest: 504 passed, 1 failed",
         "Tests pass, lint failed",
         "All tests passed except test_foo",
@@ -4529,3 +4535,98 @@ def test_round7_http_500_prose_cancelled_head_settlement_expired_claims_and_nega
     assert store_dead.has_settled_claim(f"{RID}#3259:claim:981")
     assert store_dead.has_settled_claim(f"{RID}#3259:claim:982")
     store_dead.close()
+
+
+def test_round8_partial_failure_with_fixing_conditional_corrections_and_comma_negations(pr_open):
+    head_a = "262a42ab60980bbfcb40f6edc2d84bc3fa8662d4"
+
+    # 1. P1: Partial failures with trailing "fixing now" / "address" are active failures
+    # (NOT success claims!) and DO close an open claim!
+    for partial_fixing in (
+        "504 tests passed, 1 failed, fixing now",
+        "Unit tests pass, lint failed, fixing now",
+        "No luck, CI failed",
+        "CI failed when running smoke tests",
+    ):
+        assert ev.is_success_claim(partial_fixing) is False
+        assert ev.is_claim_correction(partial_fixing) is True
+
+    # 2. P2: Conditional / hypothetical statements do NOT count as corrections!
+    for conditional in (
+        "Will push a fix if CI fails.",
+        "If CI fails, converting to draft.",
+        "Checking whether tests failed.",
+        "In case smoke job fails, added logging.",
+        "Tests might fail on Windows.",
+    ):
+        assert ev.is_claim_correction(conditional) is False
+
+    # 3. End-to-end check-in sequence:
+    # - 990 ("No regressions, all tests pass") opens when head_a fails;
+    # - 991 ("Will push a fix if CI fails.") before failure does NOT suppress 990, and
+    #   992 ("Will push a fix if CI fails.") after failure does NOT close 990;
+    # - 993 ("504 tests passed, 1 failed, fixing now") DOES close 990!
+    class StillFailingReader(FakeReader):
+        def workflow_runs(self, repo, branch):
+            return [
+                r
+                for r in super().workflow_runs(repo, branch)
+                if r["head_sha"] == head_a and r["name"] == "Tests"
+            ]
+
+        def check_runs(self, repo, sha):
+            return []
+
+    out_unclosed = io.StringIO()
+    obs.run_cycle(
+        StillFailingReader(pulls=[pr_open]),
+        [REPO],
+        obs.DryRunWriter(out_unclosed),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {
+                AGENT: [
+                    _checkin(990, "2026-11-14T00:30:00Z", "No regressions, all tests pass."),
+                    _checkin(991, "2026-11-14T00:35:00Z", "Will push a fix if CI fails."),
+                    _checkin(992, "2026-11-14T00:48:00Z", "Will push a fix if CI fails."),
+                ]
+            }
+        ),
+    )
+    claims_unclosed = [
+        json.loads(line)
+        for line in out_unclosed.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["checkin_state_id"], c["status"]) for c in claims_unclosed] == [(990, "open")]
+
+    out_closed = io.StringIO()
+    obs.run_cycle(
+        StillFailingReader(pulls=[pr_open]),
+        [REPO],
+        obs.DryRunWriter(out_closed),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {
+                AGENT: [
+                    _checkin(990, "2026-11-14T00:30:00Z", "No regressions, all tests pass."),
+                    _checkin(993, "2026-11-14T00:49:00Z", "504 tests passed, 1 failed, fixing now"),
+                ]
+            }
+        ),
+    )
+    claims_closed = [
+        json.loads(line)
+        for line in out_closed.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["checkin_state_id"], c["status"], c["closed_by"]) for c in claims_closed] == [
+        (990, "open", None),
+        (990, "closed", "agent_checkin"),
+    ]

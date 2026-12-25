@@ -540,16 +540,26 @@ _ZERO_FAILURE_RE = re.compile(
 )
 _BENIGN_ZERO_RE = re.compile(
     r"\b(?:0|zero|no|without)\s+(?:\w+\s+){0,2}"
-    r"(?:fail(?:ed|s|ing|ure|ures)?|errors?|broken|red|skipped|warnings?|deselected|xfailed)\b",
+    r"(?:fail(?:ed|s|ing|ure|ures)?|errors?|broken|red|skipped|warnings?|deselected|xfailed|"
+    r"regressions?|issues?|blockers?|nits?|problems?)\b",
     re.IGNORECASE,
 )
 _FIXED_FAILURE_RE = re.compile(
-    r"(?:\b(?:fix(?:ed|es|ing)?|resolv(?:ed|es|ing)?|address(?:ed|es|ing)?|"
-    r"repair(?:ed|s|ing)?|clos(?:ed|es|ing)|clear(?:ed|s|ing)?|no\s+longer|"
-    r"previous(?:ly)?|former(?:ly)?|earlier|prior|initial(?:ly)?|original(?:ly)?|"
-    r"before|used\s+to)\b"
+    r"(?:(?<!\bnot\s)(?<!\bnever\s)\b(?:fixed|resolved|addressed|repaired|cleared)\b"
+    r"|\b(?:no\s+longer|previous(?:ly)?|former(?:ly)?|earlier|initially|originally|used\s+to)\b"
+    r"|\b(?:failed|failing|broke|broken|errored)\s+before\b"
+    r"|\bbefore\s+(?:the\s+|this\s+|my\s+)?(?:fix|patch|commit|change|rebase|update|retry|rerun)\b"
     r"|\bnow\s+(?:all\s+)?(?:pass(?:ed|es|ing)?|green|clean|succeed(?:ed|s)?)\b"
     r"|\b(?:pass(?:ed|es|ing)?|green|clean|succeed(?:ed|s)?)\s+now\b)",
+    re.IGNORECASE,
+)
+_LIST_CONJ_AFTER_COMMA_RE = re.compile(r",\s*(?:or|nor)\b[^,]*$", re.IGNORECASE)
+_CORRECTION_CONDITIONAL_PREFIX_RE = re.compile(
+    r"\b(?:if|once|when|whenever|unless|whether|in\s+case)\b",
+    re.IGNORECASE,
+)
+_CORRECTION_HYPOTHETICAL_RE = re.compile(
+    r"\b(?:might|may|could|would|should)\b(?!n['\u2019]t)",
     re.IGNORECASE,
 )
 _ACTIVE_FAILURE_RE = re.compile(
@@ -684,14 +694,28 @@ def is_agent_authored_checkin(entry: Mapping[str, Any], agent_uuid: str) -> bool
     )
 
 
+def _negation_tail_prefix(prefix: str) -> str:
+    """Four-word negation prefix before a match, resetting across non-list commas."""
+    cleaned = _BENIGN_ZERO_RE.sub(" ", prefix)
+    if "," in cleaned and not _LIST_CONJ_AFTER_COMMA_RE.search(cleaned):
+        cleaned = cleaned.rsplit(",", 1)[-1]
+    return " ".join(cleaned.split()[-4:])
+
+
+def _local_comma_span(text: str, start: int, end: int) -> str:
+    left = text.rfind(",", 0, start)
+    right = text.find(",", end)
+    return text[0 if left < 0 else left + 1 : len(text) if right < 0 else right]
+
+
 def _clause_has_active_failure(clause: str) -> bool:
     cleaned = _BENIGN_ZERO_RE.sub(" ", clause)
-    if _FIXED_FAILURE_RE.search(cleaned):
-        return False
     for match in _ACTIVE_FAILURE_RE.finditer(cleaned):
         prefix = cleaned[: match.start()]
         matched = match.group(0)
-        tail_prefix = " ".join(prefix.split()[-4:])
+        if _CORRECTION_CONDITIONAL_PREFIX_RE.search(prefix):
+            continue
+        tail_prefix = _negation_tail_prefix(prefix)
         if _NEGATION_RE.search(tail_prefix) or _NEGATION_RE.search(matched):
             continue
         if _PRE_FAILURE_START_RE.match(matched) and _TOPIC_PREFIX_TAIL_RE.search(prefix):
@@ -699,6 +723,9 @@ def _clause_has_active_failure(clause: str) -> bool:
         if _TRIAGE_START_RE.match(matched) and (
             _NOUN_MODIFIER_PREFIX_RE.search(prefix) or _TRIAGE_NOUN_NOISE_RE.search(matched)
         ):
+            continue
+        local_span = _local_comma_span(cleaned, match.start(), match.end())
+        if _FIXED_FAILURE_RE.search(local_span):
             continue
         return True
     return False
@@ -710,14 +737,14 @@ def _clause_has_valid_claim(clause: str, claim_pattern: re.Pattern[str]) -> bool
     for match in claim_pattern.finditer(clause):
         prefix = clause[: match.start()]
         matched = match.group(0)
-        cleaned_prefix = _BENIGN_ZERO_RE.sub(" ", prefix)
-        tail_prefix = " ".join(cleaned_prefix.split()[-4:])
+        tail_prefix = _negation_tail_prefix(prefix)
         if _NEGATION_RE.search(tail_prefix):
             continue
         internal = _BENIGN_ZERO_RE.sub(" ", matched)
         if _NEGATION_RE.search(internal):
             continue
-        if _FUTURE_INTENT_PREFIX_RE.search(prefix) or _FUTURE_INTENT_PREFIX_RE.search(matched):
+        local_prefix = prefix.rsplit(",", 1)[-1] if "," in prefix else prefix
+        if _FUTURE_INTENT_PREFIX_RE.search(local_prefix) or _FUTURE_INTENT_PREFIX_RE.search(matched):
             continue
         if _PRE_PASS_START_RE.match(matched) and _TOPIC_PREFIX_TAIL_RE.search(prefix):
             continue
@@ -780,10 +807,18 @@ def _clause_has_valid_correction(clause: str, correction_pattern: re.Pattern[str
     for match in correction_pattern.finditer(cleaned):
         prefix = cleaned[: match.start()]
         matched = match.group(0)
-        tail_prefix = " ".join(prefix.split()[-4:])
+        if _CORRECTION_CONDITIONAL_PREFIX_RE.search(prefix):
+            continue
+        tail_prefix = _negation_tail_prefix(prefix)
         if _NEGATION_RE.search(tail_prefix):
             continue
-        if not _EXPLICIT_RETRACTION_PATTERN.fullmatch(matched) and _NEGATION_RE.search(matched):
+        is_retraction = bool(_EXPLICIT_RETRACTION_PATTERN.fullmatch(matched))
+        if not is_retraction and _NEGATION_RE.search(matched):
+            continue
+        if not is_retraction and (
+            _CORRECTION_HYPOTHETICAL_RE.search(tail_prefix)
+            or _CORRECTION_HYPOTHETICAL_RE.search(matched)
+        ):
             continue
         if _PRE_FAILURE_START_RE.match(matched) and _TOPIC_PREFIX_TAIL_RE.search(prefix):
             continue
