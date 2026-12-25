@@ -891,4 +891,72 @@ defmodule UnitaresLeasePlane.CheckinIntake.ForwarderTest do
       assert is_integer(stored_first) and is_integer(sent_second) and sent_second > stored_first
     end
   end
+
+  describe "a refusal the lookup meets too" do
+    @refused {:ok, 200, %{"success" => true, "result" => %{"status" => "identity_required"}}}
+    @refused_first {:error, {:lookup_refused_first, "identity_required:unspecified"}}
+
+    test "is parked under its own reason after a few tries, and the queue moves on", %{journal: j} do
+      calls = scripted(%{"id-1" => [@refused]}, %{"id-1" => @refused_first})
+      start_forwarder(j, calls, max_refusals: 3, unanswered_ms: 0)
+      {:ok, _} = Journal.append(j, item(1))
+      {:ok, _} = Journal.append(j, item(2))
+
+      assert settled("id-1") == {:parked, "identity_required:unspecified"}
+      assert settled("id-2") == {:delivered, "cp-id-2"}
+      assert_received {:deliver, "id-1", 2}
+      refute_received {:deliver, "id-1", 3}
+    end
+
+    test "that passes is delivered", %{journal: j} do
+      calls = scripted(%{"id-1" => [@refused, accepted("id-1")]}, %{"id-1" => @refused_first})
+      start_forwarder(j, calls, max_refusals: 3)
+      {:ok, _} = Journal.append(j, item(1))
+      assert settled("id-1") == {:delivered, "cp-id-1"}
+    end
+
+    test "sent again with a new proof, a parked report is delivered", %{journal: j} do
+      test = self()
+
+      deliver = fn item ->
+        send(test, {:proof, item.payload["proof"]})
+        if item.payload["proof"] == "new", do: accepted(item.id), else: @refused
+      end
+
+      start_forwarder(j, {deliver, fn _ -> @refused_first end}, max_refusals: 2)
+      {:ok, _} = Journal.append(j, %{item(1) | payload: %{"proof" => "old"}})
+      assert {:parked, _} = settled("id-1")
+      {:ok, :resubmitted, 2} = Journal.append(j, %{item(1) | payload: %{"proof" => "new"}})
+      assert settled("id-1") == {:delivered, "cp-id-1"}
+      assert Journal.parked(j) == []
+    end
+  end
+
+  describe "not found while an earlier attempt may still be accepted" do
+    test "is asked again after an attempt with no answer", %{journal: j} do
+      calls = scripted(%{"id-1" => [{:error, :closed}, coded("AGENT_PAUSED")]})
+      started = System.monotonic_time(:millisecond)
+      start_forwarder(j, calls, unanswered_ms: 150, max_attempts: 10_000)
+      {:ok, _} = Journal.append(j, item(1))
+      assert settled("id-1") == {:parked, "AGENT_PAUSED"}
+      assert System.monotonic_time(:millisecond) - started >= 150
+    end
+
+    test "is asked again for what was held at the start", %{journal: j} do
+      {:ok, _} = Journal.append(j, item(1))
+      started = System.monotonic_time(:millisecond)
+      calls = scripted(%{"id-1" => [coded("AGENT_PAUSED")]})
+      start_forwarder(j, calls, unanswered_ms: 150, max_attempts: 10_000)
+      assert settled("id-1") == {:parked, "AGENT_PAUSED"}
+      assert System.monotonic_time(:millisecond) - started >= 150
+    end
+
+    test "is believed at once otherwise", %{journal: j} do
+      calls = scripted(%{"id-1" => [coded("AGENT_PAUSED")]})
+      start_forwarder(j, calls)
+      {:ok, _} = Journal.append(j, item(1))
+      assert settled("id-1") == {:parked, "AGENT_PAUSED"}
+      refute_received {:deliver, "id-1", 1}
+    end
+  end
 end
