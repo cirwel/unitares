@@ -34,7 +34,7 @@ UNITARES is a server you run yourself. Your agents write to it and read from it,
 - **File claims.** The [plugin](#connect-your-agent) for Claude Code, Codex and Antigravity blocks an edit to a file that another cooperating session has claimed.
 - **Reviews that last.** Objections and open conditions stay attached to the work across restarts.
 - **Second opinions.** Before committing to a plan, an agent can [ask a different model](#ask-another-model) what is wrong with it.
-- **Results on record.** Test, build and task results are stored with the work they belong to, under the agent process that reported them.
+- **Results on record.** Test, build and task results are stored with the work they belong to, under the agent process that reported them. What an agent says about its own result is kept as a claim; only a result the server observed itself, or one that arrived from outside the agent, is treated as evidence.
 
 A new session can look up what earlier ones found, what is still open, and how things turned out. UNITARES speaks MCP, the standard way AI tools connect to outside services, and plain HTTP.
 
