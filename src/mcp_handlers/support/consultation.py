@@ -1085,8 +1085,8 @@ def _success(
     if data["completion"]["state"] == "truncated":
         # "completed" is about the call; say that the answer itself is partial.
         data["message"] += (
-            " The answer was cut off at the model's output limit, so treat it as "
-            "incomplete: ask a narrower question or use a model with a higher limit."
+            " The answer was cut off at the output limit, so treat it as "
+            "incomplete; a narrower question may fit."
         )
     if degradation is not None:
         data["degradation"] = degradation

@@ -758,7 +758,7 @@ async def test_truncation_is_explicit(monkeypatch):
         "finish_reason": "length",
         "answer_complete": False,
     }
-    assert "cut off at the model's output limit" in parsed["message"]
+    assert "cut off at the output limit" in parsed["message"]
 
 
 @pytest.mark.asyncio

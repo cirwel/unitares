@@ -1,1 +1,1 @@
-- `consult` says in its message when the answer was cut off at the model's output limit, instead of only in `completion`.
+- `consult` says in its message when the answer was cut off at the output limit, instead of only in `completion`.
