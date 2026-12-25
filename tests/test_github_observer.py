@@ -2130,6 +2130,7 @@ def _checkin(
         "140 passed, 0 skipped, CI green",
         "505 passed, 0 failed",
         "Added tests for failed logins; all tests pass.",
+        "No changes except docs; all tests passed.",
     ],
 )
 def test_is_success_claim_matches_positive_agent_claims(excerpt):
@@ -2149,6 +2150,10 @@ def test_is_success_claim_matches_positive_agent_claims(excerpt):
         "Added a script for clean builds.",
         "Added badge rendering for green checks.",
         "The parser now raises no errors on empty input.",
+        "504 tests passed, 1 failed",
+        "pytest: 504 passed, 1 failed",
+        "Tests pass, lint failed",
+        "All tests passed except test_foo",
         "Tests pass invalid headers to the endpoint.",
         "Tests clean up temp directories.",
         "No tests, builds, or checks passed.",
@@ -3587,7 +3592,7 @@ def test_round3_external_check_failure_followed_by_new_push_never_false_closes(
     # Then Head B (HEAD) is pushed and is still failing (or in_progress).
     # Poll 2 MUST read external check runs for Head A too (and check open_slot) so Head A's
     # passing Actions run never falsely closes claim 901 as ci_passed!
-    head_a = "262a42ab7e7469103ca1918471196a3bb8a96144"
+    head_a = "262a42ab60980bbfcb40f6edc2d84bc3fa8662d4"
     pr_at_head_a = copy.deepcopy(pr_open)
     pr_at_head_a["head"]["sha"] = head_a
 
@@ -3751,3 +3756,297 @@ def test_round3_work_descriptions_for_failed_logins_do_not_close_or_suppress_cla
         if json.loads(line)["type"] == "github.claim_checked"
     ]
     assert [(c["checkin_state_id"], c["status"]) for c in claims] == [(910, "open")]
+
+
+def test_round4_partial_failures_missing_or_skipped_workflow_and_new_id_reruns(
+    tmp_path, pr_open
+):
+    head_a = "262a42ab60980bbfcb40f6edc2d84bc3fa8662d4"
+
+    # 1. Partial-failure reports never open claims and DO close an already-open claim!
+    for partial_fail in (
+        "504 tests passed, 1 failed",
+        "pytest: 504 passed, 1 failed",
+        "Tests pass, lint failed",
+    ):
+        assert ev.is_success_claim(partial_fail) is False
+        assert ev.is_claim_correction(partial_fail) is True
+
+    class StillFailingReader(FakeReader):
+        def workflow_runs(self, repo, branch):
+            return [
+                r
+                for r in super().workflow_runs(repo, branch)
+                if r["head_sha"] == head_a and r["name"] == "Tests"
+            ]
+
+        def check_runs(self, repo, sha):
+            return []
+
+    out_partial = io.StringIO()
+    obs.run_cycle(
+        StillFailingReader(pulls=[pr_open]),
+        [REPO],
+        obs.DryRunWriter(out_partial),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {
+                AGENT: [
+                    _checkin(920, "2026-11-14T00:30:00Z", "All tests passed; ready to merge."),
+                    _checkin(921, "2026-11-14T00:50:00Z", "504 tests passed, 1 failed"),
+                ]
+            }
+        ),
+    )
+    partial_claims = [
+        json.loads(line)
+        for line in out_partial.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["checkin_state_id"], c["status"], c["closed_by"]) for c in partial_claims] == [
+        (920, "open", None),
+        (920, "closed", "agent_checkin"),
+    ]
+
+    # 2. Missing failing workflow on conflicted Head B (only Review Gate runs) or skipped/neutral
+    # failing workflow on Head B must NOT close the claim as ci_passed!
+    for head_b_tests_mode in ("missing", "skipped", "neutral"):
+        class ConflictedOrSkippedHeadBReader(FakeReader):
+            def __init__(self, mode: str):
+                super().__init__(pulls=[pr_open])
+                self._mode = mode
+
+            def workflow_runs(self, repo, branch):
+                out = []
+                for r in super().workflow_runs(repo, branch):
+                    if r["head_sha"] == head_a and r["name"] == "Tests":
+                        out.append(r)  # failure on head_a
+                    elif r["head_sha"] == HEAD and r["name"] == "Review Gate":
+                        out.append(r)  # success on HEAD
+                    elif r["head_sha"] == HEAD and r["name"] == "Tests" and self._mode != "missing":
+                        out.append(dict(r, conclusion=self._mode))
+                return out
+
+            def check_runs(self, repo, sha):
+                return []
+
+        out_b = io.StringIO()
+        obs.run_cycle(
+            ConflictedOrSkippedHeadBReader(head_b_tests_mode),
+            [REPO],
+            obs.DryRunWriter(out_b),
+            seen=lambda fp: False,
+            mark=lambda fp, t: None,
+            since=SINCE,
+            trusted_apps={APP_ID: APP_ACTOR_ID},
+            timeline_reader=_StaticTimelineReader(
+                {AGENT: [_checkin(922, "2026-11-14T00:30:00Z", "All tests pass.")]}
+            ),
+        )
+        claims_b = [
+            json.loads(line)
+            for line in out_b.getvalue().splitlines()
+            if json.loads(line)["type"] == "github.claim_checked"
+        ]
+        assert [(c["status"], c["closed_by"]) for c in claims_b] == [("open", None)]
+
+    # 3. Same-head external check re-run under a NEW check_run_id AND queued-cancelled
+    # concurrency Actions run replaced by a passing run under a new run_id DO close!
+    pr_head_a = copy.deepcopy(pr_open)
+    pr_head_a["head"]["sha"] = head_a
+
+    class SameHeadNewIdRerunReader(FakeReader):
+        def __init__(self):
+            super().__init__(pulls=[pr_head_a])
+
+        def commit_shas(self, repo, number):
+            return [head_a]
+
+        def workflow_runs(self, repo, branch):
+            rg = [r for r in super().workflow_runs(repo, branch) if r["head_sha"] == head_a and r["name"] == "Review Gate"][0]
+            rg_cancelled = dict(rg, id=880001, conclusion="cancelled", updated_at="2026-11-14T00:34:00Z")
+            rg_passed = dict(rg, id=880002, conclusion="success", updated_at="2026-11-14T00:52:00Z")
+            return [rg_cancelled, rg_passed]
+
+        def check_runs(self, repo, sha):
+            if sha != head_a:
+                return []
+            return [
+                {
+                    "id": 660001,
+                    "name": "CodeQL",
+                    "head_sha": head_a,
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "started_at": "2026-11-14T00:32:00Z",
+                    "completed_at": "2026-11-14T00:35:00Z",
+                    "app": {"slug": "github-code-scanning"},
+                },
+                {
+                    "id": 660002,
+                    "name": "CodeQL",
+                    "head_sha": head_a,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "started_at": "2026-11-14T00:48:00Z",
+                    "completed_at": "2026-11-14T00:55:00Z",
+                    "app": {"slug": "github-code-scanning"},
+                },
+            ]
+
+    out_rerun = io.StringIO()
+    obs.run_cycle(
+        SameHeadNewIdRerunReader(),
+        [REPO],
+        obs.DryRunWriter(out_rerun),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {AGENT: [_checkin(925, "2026-11-14T00:30:00Z", "All checks green.")]}
+        ),
+    )
+    rerun_claims = [
+        json.loads(line)
+        for line in out_rerun.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["status"], c["closed_by"]) for c in rerun_claims] == [
+        ("open", None),
+        ("closed", "ci_passed"),
+    ]
+
+
+def test_round4_optional_check_read_isolation_multi_pr_lists_branch_boundaries_and_truncation(
+    tmp_path, pr_open, monkeypatch
+):
+    head_a = "262a42ab60980bbfcb40f6edc2d84bc3fa8662d4"
+
+    # 1. P2: A GitHubError when fetching auxiliary check_runs for an older commit SHA
+    # must NOT abort Stage 1 event collection, and leaves that SHA unable to close claims;
+    # once a claim is closed, subsequent polls make ZERO auxiliary check_runs calls.
+    class OldShaCheckErrorReader(FakeReader):
+        def __init__(self):
+            super().__init__(pulls=[pr_open])
+            self.check_calls: list[str] = []
+
+        def check_runs(self, repo, sha):
+            self.check_calls.append(sha)
+            if sha != HEAD:
+                raise obs.GitHubError("422 Unprocessable Entity for GC'd SHA")
+            return super().check_runs(repo, sha)
+
+    store = FingerprintStore(tmp_path / "r4_p2.sqlite3")
+    tl = _StaticTimelineReader(
+        {AGENT: [_checkin(930, "2026-11-14T00:30:00Z", "All tests passed.")]}
+    )
+    r1 = OldShaCheckErrorReader()
+    posted1: list[dict] = []
+    counts1 = obs.run_cycle(
+        r1,
+        [REPO],
+        type("W", (), {"write": lambda self, e: (posted1.append(e), "written")[1]})(),
+        seen=store.has,
+        mark=store.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+        claim_store=store,
+    )
+    assert counts1["prs_failed"] == 0 and counts1["prs_read"] == 1
+    assert any(e["type"] == "github.pr_opened" for e in posted1)
+    # Closed on current HEAD (whose check_runs succeeded):
+    assert [(e["status"], e["closed_by"]) for e in posted1 if e["type"] == "github.claim_checked"] == [
+        ("open", None),
+        ("closed", "ci_passed"),
+    ]
+
+    # Next poll after claim 930 is already closed: ONLY current HEAD check_runs is read!
+    r2 = OldShaCheckErrorReader()
+    obs.run_cycle(
+        r2,
+        [REPO],
+        type("W", (), {"write": lambda self, e: "written"})(),
+        seen=store.has,
+        mark=store.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+        claim_store=store,
+    )
+    store.close()
+    assert r2.check_calls == [HEAD]
+
+    # 2. P3: Multi-PR list ("PRs #3256 and #3259: all tests pass") attributes to #3259,
+    # and branch token matching distinguishes feat/foo from feat/foo-2 and ignores branch "tests".
+    peers = [
+        {"repo": REPO, "pr": 10, "head_ref": "feat/foo", "created_at": "2026-11-14T00:00:00Z", "end_at": None},
+        {"repo": REPO, "pr": 11, "head_ref": "feat/foo-2", "created_at": "2026-11-14T00:00:00Z", "end_at": None},
+        {"repo": REPO, "pr": 12, "head_ref": "tests", "created_at": "2026-11-14T00:00:00Z", "end_at": None},
+    ]
+    ts = datetime(2026, 11, 14, 0, 30, tzinfo=timezone.utc)
+    assert ev.checkin_applies_to_pr(
+        "PRs #10 and #11: all tests pass.",
+        ts,
+        REPO,
+        11,
+        "feat/foo-2",
+        agent_prs=peers,
+        other_agent_prs={10, 12},
+        claim_window=ev.DEFAULT_CLAIM_WINDOW,
+    ) is True
+    assert ev.checkin_applies_to_pr(
+        "All tests pass on feat/foo-2.",
+        ts,
+        REPO,
+        11,
+        "feat/foo-2",
+        agent_prs=peers,
+        other_agent_prs={10, 12},
+        claim_window=ev.DEFAULT_CLAIM_WINDOW,
+    ) is True
+    assert ev.checkin_applies_to_pr(
+        "All tests pass on feat/foo-2.",
+        ts,
+        REPO,
+        10,
+        "feat/foo",
+        agent_prs=peers,
+        other_agent_prs={11, 12},
+        claim_window=ev.DEFAULT_CLAIM_WINDOW,
+    ) is False
+    assert ev.checkin_applies_to_pr(
+        "All tests pass.",
+        ts,
+        REPO,
+        12,
+        "tests",
+        agent_prs=peers,
+        other_agent_prs={10, 11},
+        claim_window=ev.DEFAULT_CLAIM_WINDOW,
+    ) is False
+
+    # 3. P3: Truncated /v1/timeline response ("truncated": ["checkin"]) raises TimelineError.
+    class _TruncatedResp:
+        status = 200
+
+        def read(self, n=-1):
+            return json.dumps(
+                {"success": True, "events": [], "truncated": ["checkin"]}
+            ).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    with pytest.raises(obs.TimelineError, match="truncated"):
+        _REAL_TIMELINE_READER(
+            "http://127.0.0.1:8767",
+            opener=lambda req, timeout=30: _TruncatedResp(),
+        ).checkins(AGENT)

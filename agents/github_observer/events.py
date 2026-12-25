@@ -505,13 +505,19 @@ DEFAULT_CORRECTION_PATTERN = re.compile(
     rf"{_CORRECTION_STATE_BEFORE}\s+(?:unit\s+|integration\s+|smoke\s+|ci\s+|e2e\s+)?{_CORRECTION_SUBJECT_WORDS}"
     rf"|{_CORRECTION_SUBJECT_WORDS}\s+{_CORRECTION_FAILURE_NOUNS}"
     rf")\b"
+    rf"|\b(?!0+\b)\d+\s+(?:\w+\s+){{0,2}}(?:fail(?:ed|s|ing|ure|ures)?|error(?:ed|s|ing)?|broken|timed\s+out|crash(?:ed|es|ing)?)\b"
     rf"|{_EXPLICIT_RETRACTION_PATTERN.pattern})",
     re.IGNORECASE,
 )
 
 _CLAUSE_SPLIT_RE = re.compile(
-    r"(?:[.;!\n]+|\s+[—–-]\s+|\b(?:but|however|except|although|though|whereas)\b)",
+    r"(?:[.;!\n]+|\s+[—–-]\s+|\b(?:but|however|although|though|whereas)\b)",
     re.IGNORECASE,
+)
+_EXCEPT_QUALIFIER_RE = re.compile(r"\bexcept\b", re.IGNORECASE)
+_NONZERO_FAILURE_COUNT_RE = (
+    r"\b(?!0+\b)\d+\s+(?:\w+\s+){0,2}"
+    r"(?:fail(?:ed|s|ing|ure|ures)?|error(?:ed|s|ing)?|broken|timed\s+out|crash(?:ed|es|ing)?)\b"
 )
 _ZERO_FAILURE_RE = re.compile(
     r"\b(?:0|zero|no|without)\s+(?:\w+\s+){0,2}"
@@ -529,9 +535,10 @@ _FIXED_FAILURE_RE = re.compile(
     re.IGNORECASE,
 )
 _ACTIVE_FAILURE_RE = re.compile(
-    rf"(?:\b{_SUBJECT_WORDS}\b[^,;.\n]{{0,35}}?(?<!\bfor\s)(?<!\bof\s)(?<!\babout\s)\b{_FINITE_FAILURE_VERBS}{_INTRANSITIVE_FAILURE_TAIL}"
-    rf"|\b{_SUBJECT_WORDS}\b(?:\s+{_CLAIM_ADVERBS}|[^,;.\n]{{0,35}}?\b{_COPULA_WORDS}(?:\s+{_CLAIM_ADVERBS})?)?\s+{_PREDICATE_FAILURE_ADJS}{_INTRANSITIVE_FAILURE_TAIL}"
-    rf"|\b{_CORRECTION_STATE_BEFORE}\s+(?:unit\s+|integration\s+|smoke\s+|ci\s+|e2e\s+)?{_SUBJECT_WORDS}\b)",
+    rf"(?:\b{_CORRECTION_SUBJECT_WORDS}\b[^,;.\n]{{0,35}}?(?<!\bfor\s)(?<!\bof\s)(?<!\babout\s)\b{_FINITE_FAILURE_VERBS}{_INTRANSITIVE_FAILURE_TAIL}"
+    rf"|\b{_CORRECTION_SUBJECT_WORDS}\b(?:\s+{_CLAIM_ADVERBS}|[^,;.\n]{{0,35}}?\b{_COPULA_WORDS}(?:\s+{_CLAIM_ADVERBS})?)?\s+{_PREDICATE_FAILURE_ADJS}{_INTRANSITIVE_FAILURE_TAIL}"
+    rf"|\b{_CORRECTION_STATE_BEFORE}\s+(?:unit\s+|integration\s+|smoke\s+|ci\s+|e2e\s+)?{_CORRECTION_SUBJECT_WORDS}\b"
+    rf"|{_NONZERO_FAILURE_COUNT_RE})",
     re.IGNORECASE,
 )
 _NEGATION_RE = re.compile(
@@ -550,10 +557,11 @@ _FUTURE_INTENT_PREFIX_RE = re.compile(
 )
 _TO_PASS_RE = re.compile(r"\bto\s+(?:pass|succeed|be\s+green)\b", re.IGNORECASE)
 _REPO_PR_RE = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b")
-_EXPLICIT_PR_RE = re.compile(
-    r"(?:\bprs?|\bpull\s+requests?|/pull/)\s*#?(\d+)\b",
+_EXPLICIT_PR_SPAN_RE = re.compile(
+    r"(?:(?:\bprs?|\bpull\s+requests?)\s*#?\d+(?:\s*(?:,\s*(?:and\s+)?|and\s+|&\s*)\s*#?\d+)*|/pull/\d+\b)",
     re.IGNORECASE,
 )
+_DIGITS_RE = re.compile(r"\d+")
 _HASH_NUM_RE = re.compile(r"(?<![A-Za-z0-9_.-])#(\d+)\b")
 _DEFAULT_BRANCH_NAMES = frozenset({"master", "main", "develop", "trunk"})
 _PROVENANCE_LINE_RE = re.compile(
@@ -695,6 +703,8 @@ def _clause_has_valid_claim(clause: str, claim_pattern: re.Pattern[str]) -> bool
             continue
         if _PRE_PASS_START_RE.match(matched) and _TOPIC_PREFIX_TAIL_RE.search(prefix):
             continue
+        if _EXCEPT_QUALIFIER_RE.search(clause[match.end() :]):
+            continue
         return True
     return False
 
@@ -782,7 +792,21 @@ def _peer_active_at(
     return True
 
 
-def _checkin_applies_to_pr(
+def _branch_mentioned_in_excerpt(ref: str, excerpt: str) -> bool:
+    if len(ref) < 5 or ref.lower() in _DEFAULT_BRANCH_NAMES:
+        return False
+    if "/" not in ref and "-" not in ref and "_" not in ref:
+        return bool(re.search(rf"`{re.escape(ref)}`", excerpt, re.IGNORECASE))
+    return bool(
+        re.search(
+            rf"(?<![A-Za-z0-9_./-]){re.escape(ref)}(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_/-])",
+            excerpt,
+            re.IGNORECASE,
+        )
+    )
+
+
+def checkin_applies_to_pr(
     excerpt: str,
     checkin_ts: datetime,
     repo: str,
@@ -844,8 +868,12 @@ def _checkin_applies_to_pr(
             and str(active_matches[0].get("repo") or "").lower() == repo_lower
         )
 
-    # 2. Explicit ``PR #N`` / ``pull request #N`` / ``/pull/N``.
-    explicit_nums = {int(n) for n in _EXPLICIT_PR_RE.findall(excerpt)}
+    # 2. Explicit ``PR #N`` / ``PRs #A and #B`` / ``pull request #N`` / ``/pull/N``.
+    explicit_nums = {
+        int(num)
+        for span in _EXPLICIT_PR_SPAN_RE.findall(excerpt)
+        for num in _DIGITS_RE.findall(span)
+    }
     if explicit_nums:
         if pr_number not in explicit_nums:
             return False
@@ -861,17 +889,11 @@ def _checkin_applies_to_pr(
         same_num = [p for p in peers if int(p["pr"]) == pr_number]
         return _unique_or_single_active(same_num)
 
-    # 4. Exact non-default branch ``head.ref`` mention in the excerpt.
+    # 4. Exact non-default branch ``head.ref`` token mention in the excerpt.
     branch_hits: list[tuple[str, int]] = []
-    excerpt_lower = excerpt.lower()
     for p in peers:
         ref = p.get("head_ref")
-        if (
-            isinstance(ref, str)
-            and len(ref) >= 5
-            and ref.lower() not in _DEFAULT_BRANCH_NAMES
-            and ref.lower() in excerpt_lower
-        ):
+        if isinstance(ref, str) and _branch_mentioned_in_excerpt(ref, excerpt):
             branch_hits.append((str(p.get("repo") or "").lower(), int(p["pr"])))
     if branch_hits:
         return branch_hits == [(repo_lower, pr_number)]
@@ -963,14 +985,11 @@ def head_start_times(
     return first_seen
 
 
-def _workflow_slot(ci: Mapping[str, Any]) -> tuple[str, Any]:
-    """Distinct CI execution slot on one commit SHA.
+def _opening_slot(ci: Mapping[str, Any]) -> tuple[str, Any]:
+    """Per-run execution slot on ``paired_head`` when opening a claim.
 
-    Actions re-runs share ``run_id`` (with a higher ``attempt``), while sibling
-    runs that happen to share ``workflow`` name (for example ``push`` and
-    ``pull_request`` runs of ``Tests``) have distinct ``run_id`` values and
-    must never mask one another. Rewritten external check runs share
-    ``check_run_id``.
+    Keeps attempt 1 of a given ``run_id`` / ``check_run_id`` while never letting
+    two distinct runs on the same head mask each other's initial failure.
     """
     source = str(ci.get("source") or "")
     if source == "actions" and ci.get("run_id") is not None:
@@ -978,6 +997,33 @@ def _workflow_slot(ci: Mapping[str, Any]) -> tuple[str, Any]:
     if source == "check" and ci.get("check_run_id") is not None:
         return ("check", int(ci["check_run_id"]))
     return (source, str(ci.get("workflow") or ci.get("app") or ""))
+
+
+def _closure_slot(
+    ci: Mapping[str, Any],
+    run_events_by_id: Mapping[int, str] | None = None,
+) -> tuple[str, str, str]:
+    """Logical CI check slot across re-runs and newer heads.
+
+    Actions runs supersede within ``(workflow, event)`` (keeping ``push`` and
+    ``pull_request`` siblings distinct while allowing a concurrency replacement
+    or ``/rerun`` to supersede an earlier failed/cancelled run). External check
+    runs supersede within ``(app, workflow)``, including re-runs under a new
+    ``check_run_id`` returned by ``filter=all``.
+    """
+    source = str(ci.get("source") or "")
+    if source == "actions":
+        ev_name = str(ci.get("ci_event") or "")
+        if not ev_name and run_events_by_id and ci.get("run_id") is not None:
+            ev_name = str(run_events_by_id.get(int(ci["run_id"])) or "")
+        return ("actions", str(ci.get("workflow") or ""), ev_name)
+    if source == "check":
+        return ("check", str(ci.get("app") or ""), str(ci.get("workflow") or ""))
+    return (source, str(ci.get("workflow") or ci.get("app") or ""), "")
+
+
+_NON_VERDICT_CLOSURE_CONCLUSIONS = frozenset({"cancelled", "skipped", "neutral"})
+_PASSING_OR_SKIPPED_CONCLUSIONS = CI_SUCCESS_CONCLUSIONS | frozenset({"skipped", "neutral"})
 
 
 def claim_checked_events(
@@ -991,6 +1037,7 @@ def claim_checked_events(
     pr_commit_shas: Iterable[str] = (),
     pending_head_shas: Iterable[str] = (),
     checked_head_shas: Collection[str] | None = None,
+    run_events_by_id: Mapping[int, str] | None = None,
     head_first_seen: Mapping[str, datetime] | None = None,
     merged_at: str | None = None,
     other_agent_prs: Collection[int] = (),
@@ -1039,7 +1086,7 @@ def claim_checked_events(
                 earliest_head_ts[c_sha] = ci_dt
         if concl in CI_VERDICT_CONCLUSIONS:
             verdict_ci.append({**raw_ci, "_ts": ci_dt})
-        if concl in CI_VERDICT_CONCLUSIONS or concl == "cancelled":
+        if concl in CI_VERDICT_CONCLUSIONS or concl in _NON_VERDICT_CLOSURE_CONCLUSIONS:
             closure_ci.append({**raw_ci, "_ts": ci_dt})
     verdict_ci.sort(key=lambda r: (r["_ts"], int(r.get("attempt") or 1), str(r.get("fingerprint") or "")))
     closure_ci.sort(key=lambda r: (r["_ts"], int(r.get("attempt") or 1), str(r.get("fingerprint") or "")))
@@ -1061,7 +1108,7 @@ def claim_checked_events(
             if dt is None or not isinstance(excerpt, str) or not excerpt.strip():
                 continue
             clean_excerpt = excerpt.strip()
-            if not _checkin_applies_to_pr(
+            if not checkin_applies_to_pr(
                 clean_excerpt,
                 dt,
                 repo,
@@ -1183,7 +1230,7 @@ def claim_checked_events(
         ]
         initial_by_slot: dict[tuple[str, Any], dict[str, Any]] = {}
         for ci in same_wave:
-            slot = _workflow_slot(ci)
+            slot = _opening_slot(ci)
             if slot not in initial_by_slot:
                 initial_by_slot[slot] = ci
 
@@ -1233,6 +1280,8 @@ def claim_checked_events(
             "body_line_hashes": [_line_digest(line) for line in body_lines],
             **ci_meta,
         }
+        if fail_ci.get("source") == "actions" and fail_ci.get("run_id") is not None:
+            record["ci_event"] = str((run_events_by_id or {}).get(int(fail_ci["run_id"])) or "")
         active_claims[state_id] = {**record, "_newly_opened": True}
 
     for state_id in sorted(active_claims):
@@ -1306,11 +1355,13 @@ def claim_checked_events(
                         (eff_dt, 1, "pr_body_edit", eff_iso, current_head_sha or open_head, {})
                     )
 
-        # (c) A later CI run/head on the PR passes completely (no pending, cancelled,
-        # or failing workflows/checks on that head, and external check runs must have
-        # been read for ``cand_head``).
+        # (c) A later CI run/head on the PR passes completely: the originally failing
+        # logical slot must itself run and conclude ``success`` on ``cand_head`` (not
+        # absent, ``skipped``, or ``neutral``), every other slot's latest run on
+        # ``cand_head`` must be non-failing and non-cancelled, and external check runs
+        # must have been read for ``cand_head``.
         open_slot = (
-            _workflow_slot(claim)
+            _closure_slot(claim, run_events_by_id)
             if (claim.get("source") or claim.get("workflow") or claim.get("app"))
             else None
         )
@@ -1332,31 +1383,70 @@ def claim_checked_events(
             ]
             if not on_head:
                 continue
-            latest_by_slot: dict[tuple[str, Any], dict[str, Any]] = {}
+            latest_by_slot: dict[tuple[str, str, str], dict[str, Any]] = {}
             for ci in on_head:
-                slot = _workflow_slot(ci)
+                slot = _closure_slot(ci, run_events_by_id)
                 prev = latest_by_slot.get(slot)
                 rank_key = (
-                    int(ci.get("attempt") or 1),
                     ci["_ts"],
                     int(ci.get("run_id") or ci.get("check_run_id") or 0),
+                    int(ci.get("attempt") or 1),
                 )
                 if prev is None or rank_key >= (
-                    int(prev.get("attempt") or 1),
                     prev["_ts"],
                     int(prev.get("run_id") or prev.get("check_run_id") or 0),
+                    int(prev.get("attempt") or 1),
                 ):
                     latest_by_slot[slot] = ci
-            if cand_head == open_head and open_slot is not None and open_slot not in latest_by_slot:
-                continue
+            matched_open_ci: dict[str, Any] | None = None
+            if open_slot is not None:
+                matched_open_ci = latest_by_slot.get(open_slot)
+                if (
+                    matched_open_ci is None
+                    and open_slot[0] == "actions"
+                    and open_slot[2] == ""
+                ):
+                    fallback_matches = [
+                        v
+                        for (s_src, s_wf, _s_ev), v in latest_by_slot.items()
+                        if s_src == "actions" and s_wf == open_slot[1]
+                    ]
+                    if len(fallback_matches) == 1:
+                        matched_open_ci = fallback_matches[0]
+                if (
+                    matched_open_ci is None
+                    or matched_open_ci.get("conclusion") not in CI_SUCCESS_CONCLUSIONS
+                ):
+                    continue
             if not latest_by_slot or not all(
-                r.get("conclusion") in CI_SUCCESS_CONCLUSIONS for r in latest_by_slot.values()
+                r.get("conclusion") in _PASSING_OR_SKIPPED_CONCLUSIONS
+                for r in latest_by_slot.values()
             ):
                 continue
-            max_pass = max(latest_by_slot.values(), key=lambda r: r["_ts"])
+            passing_slots = [
+                r
+                for r in latest_by_slot.values()
+                if r.get("conclusion") in CI_SUCCESS_CONCLUSIONS
+            ]
+            if not passing_slots:
+                continue
+            max_pass = max(passing_slots, key=lambda r: r["_ts"])
+            open_id = int(claim.get("run_id") or claim.get("check_run_id") or 0)
             open_attempt = int(claim.get("attempt") or 1)
-            re_ran_higher = cand_head == open_head and any(
-                int(r.get("attempt") or 1) > open_attempt for r in latest_by_slot.values()
+            re_ran_higher = cand_head == open_head and (
+                matched_open_ci is not None
+                and (
+                    int(matched_open_ci.get("attempt") or 1) > open_attempt
+                    or (
+                        open_id > 0
+                        and int(
+                            matched_open_ci.get("run_id")
+                            or matched_open_ci.get("check_run_id")
+                            or 0
+                        )
+                        > open_id
+                    )
+                )
             )
             if max_pass["_ts"] > open_ts or (max_pass["_ts"] == open_ts and re_ran_higher):
                 candidates.append(

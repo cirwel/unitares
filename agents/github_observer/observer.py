@@ -41,6 +41,7 @@ from agents.github_observer.events import (
     DEFAULT_SKIPPED_CHECKS,
     EVENT_TYPES,
     agent_uuid_from_body_html,
+    checkin_applies_to_pr,
     ci_events,
     ci_fingerprint,
     claim_checked_events,
@@ -403,6 +404,9 @@ class UnitaresTimelineReader:
                 raise
         if not isinstance(body, dict) or body.get("success") is not True or not isinstance(body.get("events"), list):
             raise TimelineError("UNITARES timeline returned an unexpected shape")
+        truncated = body.get("truncated")
+        if truncated is True or (isinstance(truncated, list) and len(truncated) > 0):
+            raise TimelineError("UNITARES timeline truncated checkin list")
         return [e for e in body["events"] if isinstance(e, dict)]
 
 
@@ -449,18 +453,35 @@ def collect_pr_events(
     listed = reader.workflow_runs(repo, str(head.get("ref") or "")) if head.get("ref") else []
 
     checkin_list = list(checkins) if checkins is not None else None
-    has_agent_claim_checkin = False
+    current_pr_summary = pr_summary_for_scoping(repo, pr, closed_at=pr.get("merged_at"))
+    current_head_ref = head.get("ref") if isinstance(head.get("ref"), str) else None
     earliest_unopened_claim_ts: datetime | None = None
     if checkin_list:
         for item in checkin_list:
             if not is_agent_authored_checkin(item, agent_uuid):
                 continue
             c_dt = parse_iso_utc(item.get("ts"))
-            if c_dt is None:
+            excerpt = item.get("report_excerpt")
+            if c_dt is None or not isinstance(excerpt, str) or not excerpt.strip():
                 continue
-            if not is_success_claim(item.get("report_excerpt"), claim_pattern=claim_pattern):
+            clean_excerpt = excerpt.strip()
+            if not checkin_applies_to_pr(
+                clean_excerpt,
+                c_dt,
+                repo,
+                number,
+                current_head_ref,
+                agent_prs=agent_prs,
+                other_agent_prs=other_agent_prs,
+                claim_window=claim_window,
+                peer_prs_complete=peer_prs_complete,
+                require_explicit_pr=False,
+                pr_created_at=current_pr_summary.get("created_at"),
+                pr_end_at=current_pr_summary.get("end_at"),
+            ):
                 continue
-            has_agent_claim_checkin = True
+            if not is_success_claim(clean_excerpt, claim_pattern=claim_pattern):
+                continue
             if seen(claim_fingerprint(pr, int(item["state_id"]), "open")):
                 continue
             if earliest_unopened_claim_ts is None or c_dt < earliest_unopened_claim_ts:
@@ -496,11 +517,19 @@ def collect_pr_events(
     checks: list[Mapping[str, Any]] = []
     seen_check_keys: set[tuple[Any, Any, Any]] = set()
 
-    def _load_checks_for_sha(sha: str, *, filter_to_sha: bool) -> None:
+    def _load_checks_for_sha(sha: str, *, filter_to_sha: bool, optional: bool) -> None:
         if not sha or sha in checked_head_shas:
             return
+        try:
+            fetched = reader.check_runs(repo, sha)
+        except GitHubError:
+            if optional:
+                # Keep Stage 1 events intact and leave ``sha`` out of
+                # ``checked_head_shas`` so closure cannot assume ``sha`` passed.
+                return
+            raise
         checked_head_shas.add(sha)
-        for chk in reader.check_runs(repo, sha):
+        for chk in fetched:
             if filter_to_sha and chk.get("head_sha") != sha:
                 continue
             dedup = (chk.get("id"), chk.get("status"), chk.get("conclusion"))
@@ -509,17 +538,33 @@ def collect_pr_events(
                 checks.append(chk)
 
     if head.get("sha"):
-        _load_checks_for_sha(str(head["sha"]), filter_to_sha=False)
-    if prior_claims or has_agent_claim_checkin:
+        _load_checks_for_sha(str(head["sha"]), filter_to_sha=False, optional=False)
+    if prior_claims or earliest_unopened_claim_ts is not None:
         extra_shas: list[str] = []
+        earliest_ref_ts: datetime | None = earliest_unopened_claim_ts
         for saved in (prior_claims or {}).values():
             s_head = saved.get("head_sha")
             if isinstance(s_head, str) and s_head:
                 extra_shas.append(s_head)
-        extra_shas.extend(ordered_commits)
-        extra_shas.extend(str(r["head_sha"]) for r in runs if r.get("head_sha"))
+                if s_head in ordered_commits:
+                    extra_shas.extend(ordered_commits[ordered_commits.index(s_head) :])
+            s_ts = parse_iso_utc(saved.get("open_ci_ts") or saved.get("checkin_ts"))
+            if s_ts is not None and (earliest_ref_ts is None or s_ts < earliest_ref_ts):
+                earliest_ref_ts = s_ts
+        for r in runs:
+            r_sha = r.get("head_sha")
+            if not isinstance(r_sha, str) or not r_sha:
+                continue
+            r_ts = parse_iso_utc(r.get("updated_at"))
+            if earliest_ref_ts is None or r_ts is None or r_ts >= earliest_ref_ts:
+                extra_shas.append(r_sha)
+        if not runs and earliest_unopened_claim_ts is not None:
+            extra_shas.extend(ordered_commits)
         for extra_sha in extra_shas:
-            _load_checks_for_sha(extra_sha, filter_to_sha=True)
+            _load_checks_for_sha(extra_sha, filter_to_sha=True, optional=True)
+    run_events_by_id = {
+        int(r["id"]): str(r.get("event") or "") for r in runs if r.get("id") is not None
+    }
     reviews, untrusted = review_events(
         repo, pr, reader.comments(repo, number), agent_uuid, trusted_apps=trusted_apps
     )
@@ -556,6 +601,7 @@ def collect_pr_events(
             pr_commit_shas=ordered_commits,
             pending_head_shas=pending_shas,
             checked_head_shas=checked_head_shas,
+            run_events_by_id=run_events_by_id,
             head_first_seen=starts,
             merged_at=merged_ts,
             other_agent_prs=other_agent_prs,
