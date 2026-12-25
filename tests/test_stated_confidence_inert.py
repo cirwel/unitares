@@ -287,3 +287,16 @@ def test_the_risk_text_follows_the_switch(monkeypatch, estimator, switch, says_i
     assert ("compares the confidence this agent reports" in text) is says_it_can
     assert ("can depend on the confidence you report" in text) is says_it_can
     assert ("whether or not this agent states a confidence" in text) is not says_it_can
+
+
+@pytest.mark.parametrize("stated, says_none_reported", [(True, False), (False, True)])
+def test_the_mirror_does_not_deny_a_statement_it_received(stated, says_none_reported):
+    """An observed source is derived on every check-in, so it no longer implies silence."""
+    from src.confidence import STATEMENT_REPORTED_KEY
+    from src.mcp_handlers.response_formatter import _format_mirror
+
+    result = _format_mirror(
+        {"confidence_reliability": {"source": "observed", STATEMENT_REPORTED_KEY: stated}},
+        saved_trust_tier=None,
+    )
+    assert ("No confidence reported" in str(result)) is says_none_reported
