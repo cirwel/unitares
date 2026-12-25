@@ -1030,7 +1030,8 @@ defmodule AgentOrchestrator.LeasePlaneClientTest do
         {"UNITARES_LEASE_PLANE_BEARER_TOKEN", "standing-unitares-lease-bearer"},
         {"UNITARES_HTTP_API_TOKEN", "standing-http-api-tok"},
         {"UNITARES_MCP_BEARER_TOKEN", "standing-mcp-bearer-tok"},
-        {"AGENT_ORCHESTRATOR_BEARER_TOKEN", "standing-orch-bearer-tok"}
+        {"AGENT_ORCHESTRATOR_BEARER_TOKEN", "standing-orch-bearer-tok"},
+        {"AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN", "standing-orch-write-tok"}
       ]
 
       saved =
@@ -1081,6 +1082,8 @@ defmodule AgentOrchestrator.LeasePlaneClientTest do
       refute explicit_env_output =~ "UNITARES_HTTP_API_TOKEN="
       refute explicit_env_output =~ "LEASE_PLANE_BEARER_TOKEN="
       refute explicit_env_output =~ "UNITARES_LEASE_PLANE_BEARER_TOKEN="
+      refute explicit_env_output =~ "AGENT_ORCHESTRATOR_BEARER_TOKEN="
+      refute explicit_env_output =~ "AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN="
     end
   end
 end
