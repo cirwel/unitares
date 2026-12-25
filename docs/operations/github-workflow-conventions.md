@@ -510,7 +510,9 @@ starting an automatic model review before its evidence has been recorded.
   joined native receipt has no verdict line and no base; its header, directly
   under the marker, names the native review it joined. What a record without
   these becomes depends on its verdict:
-  - `CLEAN` reads as `FAILED`: UNREVIEWED (neutral), never a pass.
+  - `CLEAN` reads as `FAILED`: UNREVIEWED (neutral), never a pass. If its text
+    declares `VERDICT: FINDINGS(n)`, or lists findings and reaches no verdict,
+    those findings stay open (`action_required`).
   - `FINDINGS` stay open as an incomplete review (`action_required`). A
     disposition answers them and the check then reads UNREVIEWED (neutral),
     with no family credited; passing needs a full review.
