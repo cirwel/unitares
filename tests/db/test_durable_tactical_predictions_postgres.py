@@ -142,6 +142,55 @@ async def test_postgres_durable_tactical_predictions_fk_restart_and_retention_cl
         assert after is not None and after["consumed"] is True
         assert after["consumed_outcome_id"] == res["outcome_id"]
 
+        # 2b) Deleting a linked core.checkpoints row sets tactical_predictions.checkpoint_id
+        #     to NULL via ON DELETE SET NULL without breaking the durable prediction row:
+        receipt2 = await backend.accept_checkpoint(
+            agent_id=agent_id,
+            identity_id=int(identity_id),
+            idempotency_key="k2",
+            request_payload=b'{"schema":"checkin.request.v1"}',
+            report_excerpt="second forecast for fk delete check",
+            provenance=CheckpointProvenance(
+                epistemic_class="agent_report",
+                identity_tier="strong",
+                proof_origin="session",
+            ),
+            attempt_id=str(uuid.uuid4()),
+        )
+        fk_delete_pred_id = f"pred-fkdel-{uuid.uuid4()}"
+        assert await backend.record_tactical_prediction(
+            prediction_id=fk_delete_pred_id,
+            agent_id=agent_id,
+            confidence=0.77,
+            checkpoint_id=receipt2.checkpoint_id,
+            ttl_seconds=1800.0,
+        ) is True
+        async with backend.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM core.checkpoint_outbox WHERE identity_id = $1",
+                identity_id,
+            )
+            await conn.execute(
+                "UPDATE core.checkpoint_streams SET last_checkpoint_id = $1::uuid, last_seq = 1 WHERE identity_id = $2",
+                receipt.checkpoint_id,
+                identity_id,
+            )
+            await conn.execute(
+                "DELETE FROM core.checkpoints WHERE checkpoint_id = $1::uuid",
+                receipt2.checkpoint_id,
+            )
+        after_ckpt_del = await backend.lookup_tactical_prediction(
+            agent_id=agent_id, prediction_id=fk_delete_pred_id
+        )
+        assert after_ckpt_del is not None
+        assert after_ckpt_del["checkpoint_id"] is None
+        assert after_ckpt_del["confidence"] == pytest.approx(0.77)
+        async with backend.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM core.tactical_predictions WHERE prediction_id = $1",
+                fk_delete_pred_id,
+            )
+
         # 3a) Periodic server sweep (`prune_expired_tactical_predictions`) deletes aged
         #     unconsumed rows (>7d) while preserving consumed rows linked to outcomes:
         pruned_count = await backend.prune_expired_tactical_predictions(retention_hours=168.0)

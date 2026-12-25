@@ -41,6 +41,16 @@ CREATE TABLE IF NOT EXISTS core.tactical_predictions (
     )
 );
 
+-- Ensure pre-existing core.tactical_predictions tables created before ON DELETE
+-- SET NULL was added are upgraded idempotently when this migration re-runs.
+ALTER TABLE core.tactical_predictions
+    DROP CONSTRAINT IF EXISTS tactical_predictions_checkpoint_id_fkey;
+
+ALTER TABLE core.tactical_predictions
+    ADD CONSTRAINT tactical_predictions_checkpoint_id_fkey
+    FOREIGN KEY (checkpoint_id) REFERENCES core.checkpoints(checkpoint_id)
+    ON DELETE SET NULL;
+
 CREATE INDEX IF NOT EXISTS idx_tactical_predictions_agent_created
     ON core.tactical_predictions (agent_id, created_at DESC);
 
