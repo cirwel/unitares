@@ -51,6 +51,8 @@ defmodule UnitaresLeasePlane.HTTPRouter do
   # 422 / 415 schema_invalid responses instead of Bandit's default empty 400.
   plug(UnitaresLeasePlane.SafeParsers,
     parsers: [:json],
+    # The pre-1.21 Plug JSON default, kept explicit (Plug 1.21 lowers it to 1 MB).
+    length: 8_000_000,
     pass: ["application/json"],
     json_decoder: Jason,
     body_reader: {UnitaresLeasePlane.RawBodyReader, :read_body, []}
@@ -297,6 +299,15 @@ defmodule UnitaresLeasePlane.HTTPRouter do
           ok: false,
           error: Atom.to_string(reason),
           reason: "transient lease-plane error; nothing was committed"
+        })
+
+      {:error, :path_outside_allowed_roots} ->
+        json(conn, 422, %{
+          ok: false,
+          error: "path_outside_allowed_roots",
+          reason:
+            "the target is not under a directory listed in " <>
+              "UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS; nothing was written"
         })
 
       # Executor validation rejections — client errors (bad payload/path), not 500s.
