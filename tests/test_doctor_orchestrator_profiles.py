@@ -220,6 +220,63 @@ def test_health_states(tmp_path, overrides, status, words):
     assert words in result.message
 
 
+def _write_health(out, *, write_capable, write_token):
+    health = _health(out, write_capable=write_capable)
+    if write_token is not None:
+        health["write_token"] = write_token
+    return health
+
+
+def test_a_write_capable_profile_without_a_write_token_is_a_finding(tmp_path):
+    out = _generate(tmp_path)
+    result = _check(_write_health(out, write_capable=["lane.one", "lane.two"],
+                                  write_token="unset"))
+    assert result.status is Status.WARN
+    assert "AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN is not set" in result.message
+    assert "startable with the shared bearer" in result.message
+    # Named from the orchestrator's report, whatever the profiles are called.
+    assert result.message.endswith("lane.one, lane.two")
+    assert "write-capable: lane.one, lane.two (write token not set)" in result.detail
+
+
+def test_a_write_capable_profile_with_the_write_token_set_passes(tmp_path):
+    out = _generate(tmp_path)
+    result = _check(_write_health(out, write_capable=["lane.one"], write_token="set"))
+    assert result.status is Status.PASS
+    assert "write-capable: lane.one (write token set)" in result.detail
+
+
+@pytest.mark.parametrize("write_capable", [[], None])
+def test_no_write_capable_profile_is_no_finding_whatever_the_token(tmp_path, write_capable):
+    out = _generate(tmp_path)
+    for write_token in ("unset", "set", None):
+        result = _check(_write_health(out, write_capable=write_capable,
+                                      write_token=write_token))
+        assert result.status is Status.PASS
+        assert "write-capable: none" in result.detail
+
+
+def test_an_orchestrator_that_reports_neither_field_is_no_finding(tmp_path):
+    out = _generate(tmp_path)
+    assert _check(_health(out)).status is Status.PASS
+
+
+def test_a_write_capable_profile_with_no_reported_token_state_is_a_finding(tmp_path):
+    # Nothing says the token is set, so the finding stands.
+    out = _generate(tmp_path)
+    result = _check(_write_health(out, write_capable=["lane.one"], write_token=None))
+    assert result.status is Status.WARN
+
+
+def test_the_write_token_finding_never_reads_or_prints_a_token(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN", "write-secret-value")
+    out = _generate(tmp_path)
+    result = _check(_write_health(out, write_capable=["lane.one"], write_token="unset"))
+    # The orchestrator's report decides, not this shell's environment.
+    assert result.status is Status.WARN
+    assert "write-secret-value" not in result.message + result.detail
+
+
 def test_no_profiles_file_skips():
     result = _check({"ok": True, "profiles": {"state": "off", "raw_spawn": "allow"}})
     assert result.status is Status.SKIP
