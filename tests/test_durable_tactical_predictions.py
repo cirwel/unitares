@@ -113,6 +113,11 @@ class _InMemoryTacticalPredictionDB:
     async def get_latest_confidence_before(self, *, agent_id: str):
         return None
 
+    async def has_outcome_prediction_binding(
+        self, *, agent_id: str, prediction_id: str
+    ) -> bool:
+        return (agent_id, prediction_id) in self.bindings
+
     async def record_bound_outcome_event(
         self,
         *,
@@ -274,6 +279,26 @@ async def test_no_assessor_and_assessed_predictions_survive_process_restart_and_
             }
         )
         assert expired_res["prediction_binding"] == "ttl_expired_fallback"
+
+        # 7) After retention cleanup removes the binding ledger row for an expired
+        #    consumed prediction, reusing the old ID resolves to missing_prediction
+        #    rather than re-binding its old confidence:
+        fake_db.predictions[pid]["expires_at"] = datetime.now(timezone.utc) - timedelta(days=400)
+        fake_db.bindings.pop(("agent-restart-a", pid), None)
+        retired_reuse_res = await record_outcome(
+            {
+                "agent_id": "agent-restart-a",
+                "outcome_type": "test_passed",
+                "is_bad": False,
+                "prediction_id": pid,
+                "verification_source": "external_signal",
+                _TRUSTED_INGESTION_KEY: True,
+            }
+        )
+        assert retired_reuse_res["prediction_binding"] == "missing_prediction"
+        assert retired_reuse_res["prediction_source"] is None
+        assert retired_reuse_res["calibration_admission"] == "not_admitted"
+        assert fake_db.bindings[("agent-restart-a", pid)]["detail"]["reported_confidence"] is None
 
 
 @pytest.mark.asyncio

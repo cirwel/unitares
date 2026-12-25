@@ -447,12 +447,34 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
                         await maybe_rec if inspect.isawaitable(maybe_rec) else maybe_rec
                     )
                     if isinstance(durable_rec, dict) and "confidence" in durable_rec:
-                        # A previously consumed prediction still resolves its
-                        # record so record_bound_outcome_event can replay an
-                        # identical retry or return PREDICTION_REUSE_CONFLICT;
-                        # an unconsumed expired prediction yields ttl_expired_fallback.
-                        if not durable_rec.get("consumed") and durable_rec.get("expired"):
+                        # An unconsumed expired prediction yields ttl_expired_fallback.
+                        # A previously consumed prediction still resolves its record
+                        # ONLY while within TTL or while its authoritative binding row
+                        # in audit.outcome_prediction_bindings still exists (so once
+                        # retention retires the binding row, an old ID resolves to
+                        # missing_prediction and can never bind or train calibration twice).
+                        is_consumed = bool(durable_rec.get("consumed"))
+                        is_expired = bool(durable_rec.get("expired"))
+                        if not is_consumed and is_expired:
                             prediction_binding = "ttl_expired_fallback"
+                        elif is_consumed and is_expired:
+                            has_binding = False
+                            check_binding = getattr(db, "has_outcome_prediction_binding", None)
+                            if callable(check_binding):
+                                maybe_b = check_binding(
+                                    agent_id=agent_id,
+                                    prediction_id=str(prediction_id),
+                                )
+                                has_binding = bool(
+                                    await maybe_b if inspect.isawaitable(maybe_b) else maybe_b
+                                )
+                            if has_binding:
+                                prediction_record = durable_rec
+                                _confidence = float(durable_rec["confidence"])
+                                prediction_source = "registry"
+                                prediction_binding = "registry"
+                            else:
+                                prediction_binding = "missing_prediction"
                         else:
                             prediction_record = durable_rec
                             _confidence = float(durable_rec["confidence"])

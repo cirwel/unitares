@@ -318,8 +318,8 @@ class CheckpointMixin:
                 )
                 return True
             except Exception as exc:
-                logger.debug(
-                    "record_tactical_prediction skipped for agent=%s prediction=%s: %s",
+                logger.warning(
+                    "record_tactical_prediction failed for agent=%s prediction=%s: %s",
                     agent_id,
                     prediction_id,
                     exc,
@@ -353,8 +353,8 @@ class CheckpointMixin:
                     str(prediction_id),
                 )
             except Exception as exc:
-                logger.debug(
-                    "lookup_tactical_prediction skipped for agent=%s prediction=%s: %s",
+                logger.warning(
+                    "lookup_tactical_prediction failed for agent=%s prediction=%s: %s",
                     agent_id,
                     prediction_id,
                     exc,
@@ -413,8 +413,8 @@ class CheckpointMixin:
                 )
                 return True
             except Exception as exc:
-                logger.debug(
-                    "mark_tactical_prediction_consumed skipped for %s/%s: %s",
+                logger.warning(
+                    "mark_tactical_prediction_consumed failed for %s/%s: %s",
                     agent_id,
                     prediction_id,
                     exc,
