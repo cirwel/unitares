@@ -152,7 +152,8 @@ emit: `saga_inflight_skip_count` (BEAM first, caught at the early check),
 (sweeper first, caught by a post-write probe), each denominated by `dialectic_sweep_cycle`.
 ⛔**This does not make (b1) firable on a clean window.** Three conditions are unmet:
 
-1. ⛔**No window has started.** Deployment provenance is still owed — §7 step 3, slot empty.
+1. ⛔**No window has been read.** W_pre started 2026-09-28 05:47:32 UTC (start record: §7 step 2);
+   no §7 step 4 reading is recorded.
 2. ⛔**The probe bounds the interval rather than closing it.** A saga starting after the probe is
    unobserved, so a clean window is evidence over a bounded interval. §6.7 rules that this bound
    is insufficient: a clean window does **not** fire (b1). The remaining tail must be observed
@@ -436,7 +437,7 @@ the gate's own reasoning: a policy artifact read as evidence about work. State 3
 and by design cannot be*) presented as state 4 (*genuinely absent*).
 
 **Where it propagates.** `beam-wave-3-handler-dispatch.md:15` and
-`wave-3-go-decision-2026-08-16.md:300` both say the (D) halt "is satisfied by its first clause
+`../archive/wave-3-go-decision-2026-08-16.md` both say the (D) halt "is satisfied by its first clause
 alone" **on exactly this observation** — the latter citing `git log --all` across 245 remote
 branches and a GitHub API 404 as two independent verifications. They are not independent; they
 are two ways of observing the same `.gitignore` line.

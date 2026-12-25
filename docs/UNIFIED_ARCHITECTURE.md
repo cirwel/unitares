@@ -107,8 +107,8 @@ The range of agents this covers runs from an ephemeral CLI session that checks i
 ## Interfaces and transport surfaces
 
 Agents and humans reach Core through MCP `/mcp/`, REST `/v1/tools/call`, the
-dashboard `/dashboard`, the SDK, the governance plugin (Claude Code/Codex
-hooks), and host adapters. All services bind to `127.0.0.1` by default;
+dashboard `/dashboard`, the SDK, the governance plugin (Claude Code, Codex
+and Antigravity hooks), and host adapters. All services bind to `127.0.0.1` by default;
 LAN/tunnel exposure is opt-in via env vars (see [`integration/MCP_CLIENTS.md`](integration/MCP_CLIENTS.md) for the full surface).
 
 | Service | Port | Endpoint | Purpose |

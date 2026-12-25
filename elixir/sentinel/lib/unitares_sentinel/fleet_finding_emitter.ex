@@ -89,7 +89,7 @@ defmodule UnitaresSentinel.FleetFindingEmitter do
       CycleSummary.build(
         cycle_count: Keyword.get(opts, :cycle_count, 1),
         snapshot: snapshot,
-        ws_connected?: Keyword.get(opts, :ws_connected?, Keyword.get(opts, :ws_connected, false)),
+        ws_connected?: ws_connected?(opts),
         fleet_findings: fleet_findings,
         self_findings: self_findings
       )
@@ -169,7 +169,11 @@ defmodule UnitaresSentinel.FleetFindingEmitter do
     armed? = Keyword.get(opts, :recovery_armed?, true)
 
     auto? =
-      Keyword.get(opts, :auto_recover, Application.get_env(:unitares_sentinel, :auto_recover, true))
+      Keyword.get(
+        opts,
+        :auto_recover,
+        Application.get_env(:unitares_sentinel, :auto_recover, true)
+      )
 
     if armed? and auto? do
       case GovernanceCheckin.recover(Keyword.get(opts, :checkin_opts, [])) do
@@ -178,7 +182,10 @@ defmodule UnitaresSentinel.FleetFindingEmitter do
           :recovered
 
         {:error, {:agent_paused, _}} ->
-          Logger.warning("FleetFindingEmitter: self-recovery REFUSED (still paused) — staying surfaced.")
+          Logger.warning(
+            "FleetFindingEmitter: self-recovery REFUSED (still paused) — staying surfaced."
+          )
+
           :refused
 
         {:error, {:tool_error, reason}} ->
@@ -404,6 +411,29 @@ defmodule UnitaresSentinel.FleetFindingEmitter do
       {:exit, reason} -> exit(reason)
       nil -> :timeout
     end
+  end
+
+  # The `/ws/eisv` consumer's own state. No runtime caller passes the flag, so
+  # without this probe every check-in said "WS: DISCONNECTED" whatever the
+  # socket was doing. An explicit option still wins (tests, replay). A consumer
+  # that is not running, or does not answer in time, reads as not connected.
+  defp ws_connected?(opts) do
+    case Keyword.fetch(opts, :ws_connected?) do
+      {:ok, value} ->
+        value == true
+
+      :error ->
+        case Keyword.fetch(opts, :ws_connected) do
+          {:ok, value} -> value == true
+          :error -> probe_ws(Keyword.get(opts, :ws_server, UnitaresSentinel.EISVWebSocket))
+        end
+    end
+  end
+
+  defp probe_ws(server) do
+    UnitaresSentinel.EISVWebSocket.connected?(server) == true
+  catch
+    :exit, _reason -> false
   end
 
   defp snapshot(opts) do

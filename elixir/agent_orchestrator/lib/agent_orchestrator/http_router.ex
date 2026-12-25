@@ -93,6 +93,8 @@ defmodule AgentOrchestrator.HTTPRouter do
   # (relying on Plug.ErrorHandler for that is unreliable — see SafeParsers).
   plug(AgentOrchestrator.SafeParsers,
     parsers: [:json],
+    # The pre-1.21 Plug JSON default, kept explicit (Plug 1.21 lowers it to 1 MB).
+    length: 8_000_000,
     pass: ["application/json"],
     json_decoder: Jason
   )
