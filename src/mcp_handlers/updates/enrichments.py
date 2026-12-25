@@ -762,6 +762,32 @@ async def enrich_convergence_guidance(ctx: UpdateContext) -> None:
                 return
 
             metrics_dict = ctx.response_data.get("metrics", {})
+            primary_source = metrics_dict.get("primary_eisv_source")
+            if primary_source is not None and primary_source != "behavioral":
+                ctx.response_data["convergence_guidance"] = {
+                    "message": "Not enough behavioral confidence yet to provide threshold guidance.",
+                    "note": (
+                        f"Published EISV comes from {primary_source} while behavioral "
+                        "confidence is below 0.3. Behavioral guidance appears once "
+                        "behavioral readings are active."
+                    ),
+                    "suppressed": True,
+                    "primary_eisv_source": primary_source,
+                }
+                return
+
+            from src.reading_coverage import axis_readings_for_response
+
+            readings = axis_readings_for_response(ctx.response_data)
+            unscored_axes: set[str] = set()
+            if isinstance(readings, dict) and readings.get("shown_from") == "behavioral":
+                axes_map = readings.get("axes") if isinstance(readings.get("axes"), dict) else {}
+                unscored_axes = {
+                    axis
+                    for axis, info in axes_map.items()
+                    if isinstance(info, dict) and info.get("status") in {"never_read", "stale"}
+                }
+
             E = metrics_dict.get("E", 0.7)
             I = metrics_dict.get("I", 0.8)
             S = metrics_dict.get("S", 0.2)
@@ -769,9 +795,11 @@ async def enrich_convergence_guidance(ctx: UpdateContext) -> None:
 
             # Behavioral EISV: no equilibrium targets. Guidance is based on
             # safety floors and healthy operating ranges, not ODE attractors.
+            # Skip unscored (never-read or stale) dimensions so placeholder
+            # defaults never trigger false coaching.
             guidance_items = []
 
-            if S > 0.3:
+            if "S" not in unscored_axes and S > 0.3:
                 guidance_items.append({
                     "metric": "S (Entropy)",
                     "current": f"{S:.3f}",
@@ -779,7 +807,7 @@ async def enrich_convergence_guidance(ctx: UpdateContext) -> None:
                     "priority": "high" if S > 0.5 else "medium"
                 })
 
-            if I < 0.4:
+            if "I" not in unscored_axes and I < 0.4:
                 guidance_items.append({
                     "metric": "I (Information Integrity)",
                     "current": f"{I:.3f}",
@@ -787,7 +815,7 @@ async def enrich_convergence_guidance(ctx: UpdateContext) -> None:
                     "priority": "high" if I < 0.3 else "medium"
                 })
 
-            if E < 0.4:
+            if "E" not in unscored_axes and E < 0.4:
                 guidance_items.append({
                     "metric": "E (Energy)",
                     "current": f"{E:.3f}",
@@ -795,7 +823,7 @@ async def enrich_convergence_guidance(ctx: UpdateContext) -> None:
                     "priority": "high" if E < 0.3 else "medium"
                 })
 
-            if abs(V) > 0.2:
+            if "V" not in unscored_axes and abs(V) > 0.2:
                 guidance_items.append({
                     "metric": "V (Valence)",
                     "current": f"{V:.3f}",
@@ -1110,15 +1138,25 @@ def enrich_axis_readings(ctx: UpdateContext) -> None:
     process, so a jump between the two vectors is not read as a state change.
     """
     try:
+        from src.mcp_handlers.response_formatter import resolve_checkin_response_mode
         from src.reading_coverage import axis_readings_for_response, mark_source_change
 
         readings = axis_readings_for_response(ctx.response_data)
         if readings is None:
             return
         monitor = ctx.monitor
-        mark_source_change(readings, getattr(monitor, "_axis_readings_shown_from", None))
-        if monitor is not None:
-            monitor._axis_readings_shown_from = readings["shown_from"]
+        resolved_mode = resolve_checkin_response_mode(
+            getattr(ctx, "arguments", None),
+            ctx.response_data,
+            meta=getattr(ctx, "meta", None),
+        )
+        # Receipt replies omit E/I/S/V and axis_readings, so do not advance
+        # _axis_readings_shown_from or consume source_changed until a response
+        # actually shows the vector.
+        if resolved_mode != "receipt":
+            mark_source_change(readings, getattr(monitor, "_axis_readings_shown_from", None))
+            if monitor is not None:
+                monitor._axis_readings_shown_from = readings["shown_from"]
         ctx.response_data["axis_readings"] = readings
     except Exception as e:
         logger.debug(f"Could not build axis_readings: {e}")

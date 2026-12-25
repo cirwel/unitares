@@ -431,11 +431,26 @@ class StateMixin:
                             WHERE e.key = ANY(ARRAY[
                                 'E', 'risk_score', 'risk_score_source', 'health_status',
                                 'void_active', 'coherence_source', 'coherence_role',
-                                'phi', 'verdict', 'lambda1'
+                                'phi', 'verdict', 'lambda1', 'behavioral_eisv'
                             ]::text[])
                         ),
                         '{}'::jsonb
-                    )
+                    ) || CASE
+                        WHEN jsonb_typeof(s.state_json#>'{eisv_telemetry,measurement}') = 'object' THEN
+                            jsonb_build_object(
+                                'eisv_telemetry',
+                                jsonb_build_object(
+                                    'measurement',
+                                    jsonb_strip_nulls(
+                                        jsonb_build_object(
+                                            'primary', s.state_json#>'{eisv_telemetry,measurement,primary}',
+                                            'ode', s.state_json#>'{eisv_telemetry,measurement,ode}'
+                                        )
+                                    )
+                                )
+                            )
+                        ELSE '{}'::jsonb
+                    END
                 ELSE '{}'::jsonb
             END AS state_json
         """
