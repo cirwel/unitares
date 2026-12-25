@@ -811,7 +811,7 @@ def classify_tool_outcome_window(
     if valid_unknown is not None and valid_unknown > known_unknown_min:
         known_unknown_min = valid_unknown
 
-    complete = (
+    counts_valid = (
         availability == "recorded"
         and (turns_recorded is None or turns_recorded > 0)
         and all(
@@ -821,6 +821,8 @@ def classify_tool_outcome_window(
         and not_executed <= marked_errors <= tool_calls  # type: ignore[operator]
         and repeated_failures <= (marked_errors - not_executed)  # type: ignore[operator]
     )
+    is_lower_bound = bool(lower_bound)
+    complete = counts_valid and not is_lower_bound
     base: dict[str, Any] = {
         "schema": HOST_EXECUTION_TRACE_SCHEMA,
         "mode": "measurement_only",
@@ -828,14 +830,14 @@ def classify_tool_outcome_window(
         "blended_into_eisv": False,
         "availability": availability,
         "complete": complete,
-        "lower_bound": bool(lower_bound),
+        "lower_bound": is_lower_bound,
     }
     if turns_recorded is not None:
         base["turns_recorded"] = int(turns_recorded)
     if window_hours is not None:
         base["window_hours"] = window_hours
 
-    if not complete:
+    if not counts_valid:
         if availability.startswith("unavailable"):
             regime = "unavailable"
         elif turns_recorded == 0 or availability == "empty_window":
@@ -879,10 +881,12 @@ def classify_tool_outcome_window(
     )
 
     if tool_calls == 0:
-        dominant = "idle"
+        dominant = "truncated_lower_bound" if is_lower_bound else "idle"
     elif marked_errors == 0:
         if known_unknown_min > 0:
             dominant = "unknown_status_present"
+        elif is_lower_bound:
+            dominant = "truncated_lower_bound"
         elif valid_unknown == 0:
             dominant = "clean_execution"
         else:
@@ -1054,6 +1058,10 @@ async def ensure_host_execution_sibling_trace_async(
         agent_state.get("_host_execution_sibling_trace"), dict
     ):
         return agent_state["_host_execution_sibling_trace"]
+    for finished_task in list(_inflight_host_trace_tasks):
+        if finished_task.done():
+            _discard_host_trace_task(finished_task)
+
     if not agent_id or agent_id == "_simulation_temp_":
         availability = "unavailable:no_agent_id" if not agent_id else "unavailable:simulation_temp"
         trace = classify_tool_outcome_window(
@@ -1129,6 +1137,9 @@ async def ensure_host_execution_sibling_trace_async(
                 window_hours=window_hours,
                 availability=f"unavailable:query_error:{type(exc).__name__}",
             )
+        finally:
+            if task is not None and task.done():
+                _discard_host_trace_task(task)
     if isinstance(agent_state, dict):
         agent_state["_host_execution_sibling_trace"] = trace
     return trace

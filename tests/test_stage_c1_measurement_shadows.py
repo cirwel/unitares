@@ -83,7 +83,7 @@ def test_host_execution_trace_partitions_faults_first_occurrences_thrash_and_cov
     )
     assert omitted_unknown_trace["dominant_regime"] == "unverified_status_coverage"
 
-    # Proven zero unknown statuses IS labelled clean_execution:
+    # Proven zero unknown statuses IS labelled clean_execution (only when not lower_bound!):
     clean_trace = ro.classify_tool_outcome_window(
         tool_calls=4,
         marked_errors=0,
@@ -91,7 +91,33 @@ def test_host_execution_trace_partitions_faults_first_occurrences_thrash_and_cov
         repeated_failures=0,
         unknown_status=0,
     )
+    assert clean_trace["complete"] is True
     assert clean_trace["dominant_regime"] == "clean_execution"
+
+    # Truncated / cut windows (`lower_bound=True`) are incomplete minimums, NEVER clean_execution or idle!
+    trunc_zero_err = ro.classify_tool_outcome_window(
+        tool_calls=4,
+        marked_errors=0,
+        not_executed=0,
+        repeated_failures=0,
+        unknown_status=0,
+        lower_bound=True,
+    )
+    assert trunc_zero_err["complete"] is False
+    assert trunc_zero_err["lower_bound"] is True
+    assert trunc_zero_err["tool_calls"] == 4
+    assert trunc_zero_err["dominant_regime"] == "truncated_lower_bound"
+
+    trunc_idle = ro.classify_tool_outcome_window(
+        tool_calls=0,
+        marked_errors=0,
+        not_executed=0,
+        repeated_failures=0,
+        unknown_status=0,
+        lower_bound=True,
+    )
+    assert trunc_idle["complete"] is False
+    assert trunc_idle["dominant_regime"] == "truncated_lower_bound"
 
     # Mixed window where one turn had unknown_status=4 and another omitted it preserves unknown_status_present:
     mixed_unknown_trace = ro.classify_tool_outcome_window(
@@ -298,16 +324,19 @@ async def test_prepare_and_post_update_wire_host_trace_timeout_errors_and_empty_
     )
     assert st_timeout["_host_execution_sibling_trace"]["availability"] == "unavailable:timeout"
     assert st_timeout["_host_execution_sibling_trace"]["dominant_regime"] == "unavailable"
+    # Drain agent-slow's shielded background task before testing shielding & backpressure:
+    await asyncio.gather(*list(ro._inflight_host_trace_tasks), return_exceptions=True)
+    await asyncio.sleep(0)
+    assert len(ro._inflight_host_trace_tasks) == 0
 
-    # Wait for shielded background task cleanup so test leaves zero pending tasks,
-    # and verify shielded task was NOT cancelled mid-acquire (preventing pool leaks!):
+    # Verify shielded task is NOT cancelled mid-acquire (preventing pool leaks!):
     cancelled_inside = False
     cleanup_finished = asyncio.Event()
 
     async def uncancelable_pool_Simulation(**_kw):
         nonlocal cancelled_inside
         try:
-            await asyncio.sleep(0.08)
+            await asyncio.sleep(0.05)
             return []
         except asyncio.CancelledError:
             cancelled_inside = True
@@ -322,7 +351,44 @@ async def test_prepare_and_post_update_wire_host_trace_timeout_errors_and_empty_
     )
     assert st_shield["_host_execution_sibling_trace"]["availability"] == "unavailable:timeout"
     await asyncio.wait_for(cleanup_finished.wait(), timeout=1.0)
+    await asyncio.gather(*list(ro._inflight_host_trace_tasks), return_exceptions=True)
+    await asyncio.sleep(0)
     assert cancelled_inside is False
+    assert len(ro._inflight_host_trace_tasks) == 0
+
+    # Verify MAX_INFLIGHT_HOST_TRACE_TASKS backpressure cap and automatic slot recovery:
+    release_gate = asyncio.Event()
+
+    async def gated_query(**_kw):
+        await release_gate.wait()
+        return []
+
+    monkeypatch.setattr("src.audit_db.query_audit_events_async", gated_query)
+    for idx in range(ro.MAX_INFLIGHT_HOST_TRACE_TASKS):
+        st_slot: dict = {}
+        await ro.ensure_host_execution_sibling_trace_async(
+            f"agent-cap-{idx}", st_slot, timeout_seconds=0.005
+        )
+        assert st_slot["_host_execution_sibling_trace"]["availability"] == "unavailable:timeout"
+    assert len(ro._inflight_host_trace_tasks) == ro.MAX_INFLIGHT_HOST_TRACE_TASKS
+
+    st_bp: dict = {}
+    await ro.ensure_host_execution_sibling_trace_async(
+        "agent-cap-overflow", st_bp, timeout_seconds=0.05
+    )
+    assert st_bp["_host_execution_sibling_trace"]["availability"] == "unavailable:backpressure"
+
+    release_gate.set()
+    await asyncio.gather(*list(ro._inflight_host_trace_tasks), return_exceptions=True)
+    await asyncio.sleep(0)
+    assert len(ro._inflight_host_trace_tasks) == 0
+
+    # Once in-flight tasks drain, normal reads succeed again (`discard` verified):
+    st_recovered: dict = {}
+    await ro.ensure_host_execution_sibling_trace_async(
+        "agent-cap-recovered", st_recovered, timeout_seconds=0.25
+    )
+    assert st_recovered["_host_execution_sibling_trace"]["availability"] == "empty_window"
 
     # 2b) Multi-row read_tool_outcomes mixed status coverage (one turn reports unknown=4,
     #     older turn omits unknown_status) aggregates unknown_status=None while preserving
