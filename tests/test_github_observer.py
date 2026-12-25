@@ -2126,6 +2126,9 @@ def _checkin(
         "CI checks passing, ready to ship",
         "Fixed the failing smoke test; all tests pass now.",
         "Build succeeded and suite clean",
+        "505 passed, 0 failed, CI green",
+        "140 passed, 0 skipped, CI green",
+        "505 passed, 0 failed",
     ],
 )
 def test_is_success_claim_matches_positive_agent_claims(excerpt):
@@ -2139,6 +2142,12 @@ def test_is_success_claim_matches_positive_agent_claims(excerpt):
         "",
         "Opened PR #3259.",
         "Added 12 unit tests for the observer.",
+        "Added tests for clean shutdown.",
+        "Added tests for passing args through the proxy.",
+        "Added tests that pass args through the proxy.",
+        "Tests pass invalid headers to the endpoint.",
+        "Tests clean up temp directories.",
+        "No tests, builds, or checks passed.",
         "Tests failed on smoke job.",
         "Tests did not pass.",
         "Tests aren't green yet.",
@@ -3264,3 +3273,303 @@ def test_finding7_unattributed_checkin_is_not_guessed_across_concurrent_prs_or_r
         ("example/other", 4000, 702),
         (REPO, 3259, 703),
     ]
+
+
+def test_round2_regression_tests_noun_phrases_negations_and_repeated_claims_never_close(
+    tmp_path, pr_open
+):
+    # P1: "regression tests", "error checks", "CI has not failed", and check-ins
+    # that still repeat a success claim while CI is red must NEVER close an open claim.
+    for non_correction in (
+        "Added regression tests; all tests pass",
+        "All regression tests pass; ready to merge",
+        "Adds regression tests",
+        "Added error checks",
+        "Adds regression tests and error checks",
+        "Adds tests and timeout checks",
+        "CI has not failed",
+        "Tests did not fail",
+        "Fixed typo in unit tests",
+    ):
+        assert ev.is_claim_correction(non_correction) is False
+
+    class StillFailingReader(FakeReader):
+        def workflow_runs(self, repo, branch):
+            return [
+                r
+                for r in super().workflow_runs(repo, branch)
+                if r["head_sha"] != HEAD and r.get("conclusion") != "cancelled"
+            ]
+
+        def check_runs(self, repo, sha):
+            return []
+
+    store = FingerprintStore(tmp_path / "r2_p1.sqlite3")
+    tl = _StaticTimelineReader(
+        {
+            AGENT: [
+                _checkin(801, "2026-11-14T00:30:00Z", "All tests pass; ready to merge."),
+                _checkin(802, "2026-11-14T00:48:00Z", "Added regression tests; all tests pass."),
+                _checkin(803, "2026-11-14T00:49:00Z", "Fixed failing test; all tests pass now."),
+            ]
+        }
+    )
+    posted1: list[dict] = []
+    obs.run_cycle(
+        StillFailingReader(pulls=[pr_open]),
+        [REPO],
+        type("W", (), {"write": lambda self, e: (posted1.append(e), "written")[1]})(),
+        seen=store.has,
+        mark=store.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+        claim_store=store,
+    )
+    claims1 = [e for e in posted1 if e["type"] == "github.claim_checked"]
+    assert [(c["checkin_state_id"], c["status"]) for c in claims1] == [(801, "open")]
+
+    # Adding "Adds regression tests" to a PR body without a prior body claim also stays open.
+    edited_pr = dict(
+        pr_open,
+        updated_at="2026-11-14T01:05:00Z",
+        body_html=(
+            "<p>Adds regression tests and error checks.</p>"
+            f"<hr><p>Model: claude-fable-5-2<br>UNITARES agent: {AGENT}</p>"
+        ),
+    )
+    posted2: list[dict] = []
+    obs.run_cycle(
+        StillFailingReader(pulls=[edited_pr]),
+        [REPO],
+        type("W", (), {"write": lambda self, e: (posted2.append(e), "written")[1]})(),
+        seen=store.has,
+        mark=store.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+        claim_store=store,
+    )
+    store.close()
+    assert posted2 == []
+
+
+def test_round2_footer_handoff_and_failed_repo_read_do_not_guess_pr_attribution(
+    tmp_path, pr_open
+):
+    other_agent = "22222222-2222-4222-8222-222222222222"
+
+    class StillFailingReader(FakeReader):
+        def workflow_runs(self, repo, branch):
+            return [
+                r
+                for r in super().workflow_runs(repo, branch)
+                if r["head_sha"] != HEAD and r.get("conclusion") != "cancelled"
+            ]
+
+        def check_runs(self, repo, sha):
+            return []
+
+    # 1. P2 footer change: AGENT opens claim 811 on PR #3259, then PR #3259's footer moves
+    # to other_agent while AGENT opens PR #4100. An unqualified check-in by AGENT about #4100
+    # ("CI failed on smoke job") must NOT close AGENT's claim on #3259; naming #3259 DOES close it.
+    store = FingerprintStore(tmp_path / "handoff.sqlite3")
+    obs.run_cycle(
+        StillFailingReader(pulls=[pr_open]),
+        [REPO],
+        type("W", (), {"write": lambda self, e: "written"})(),
+        seen=store.has,
+        mark=store.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {AGENT: [_checkin(811, "2026-11-14T00:30:00Z", "All tests pass; ready to merge.")]}
+        ),
+        claim_store=store,
+    )
+    assert 811 in store.open_claims_for_pr(RID, 3259)
+
+    handed_off_3259 = dict(
+        pr_open,
+        body_html=(
+            "<p>Adopted PR.</p>"
+            f"<hr><p>Model: gemini-4<br>UNITARES agent: {other_agent}</p>"
+        ),
+    )
+    pr_b_for_original_agent = copy.deepcopy(pr_open)
+    pr_b_for_original_agent["number"] = 4100
+    pr_b_for_original_agent["head"]["ref"] = "claude/other-pr-4100"
+
+    posted_unqualified: list[dict] = []
+    obs.run_cycle(
+        StillFailingReader(pulls=[handed_off_3259, pr_b_for_original_agent]),
+        [REPO],
+        type("W", (), {"write": lambda self, e: (posted_unqualified.append(e), "written")[1]})(),
+        seen=store.has,
+        mark=store.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {
+                AGENT: [_checkin(812, "2026-11-14T00:50:00Z", "CI failed on smoke job.")],
+                other_agent: [],
+            }
+        ),
+        claim_store=store,
+    )
+    assert not [e for e in posted_unqualified if e["type"] == "github.claim_checked"]
+    assert 811 in store.open_claims_for_pr(RID, 3259)
+
+    posted_qualified: list[dict] = []
+    obs.run_cycle(
+        StillFailingReader(pulls=[handed_off_3259, pr_b_for_original_agent]),
+        [REPO],
+        type("W", (), {"write": lambda self, e: (posted_qualified.append(e), "written")[1]})(),
+        seen=store.has,
+        mark=store.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {
+                AGENT: [_checkin(813, "2026-11-14T00:52:00Z", "CI failed on smoke job in PR #3259.")],
+                other_agent: [],
+            }
+        ),
+        claim_store=store,
+    )
+    store.close()
+    assert [(e["fingerprint"], e["closed_by"]) for e in posted_qualified] == [
+        (f"{RID}#3259:claim:811:closed", "agent_checkin")
+    ]
+
+    # 2. P2 failed repo read: when R2 fails with GitHubError, unqualified check-ins are withheld
+    # rather than guessed onto R1's single visible PR, while explicit owner/repo#N still pairs.
+    class PartialRepoFailureReader(StillFailingReader):
+        def pulls(self, repo, since):
+            if repo == "example/unreadable":
+                raise obs.GitHubError("HTTP 502")
+            return [copy.deepcopy(pr_open)]
+
+    out_partial = io.StringIO()
+    counts_partial = obs.run_cycle(
+        PartialRepoFailureReader(),
+        [REPO, "example/unreadable"],
+        obs.DryRunWriter(out_partial),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {
+                AGENT: [
+                    _checkin(820, "2026-11-14T00:30:00Z", "All tests passed; ready to merge."),
+                    _checkin(
+                        821,
+                        "2026-11-14T00:31:00Z",
+                        f"{REPO}#3259 all tests passed; ready to merge.",
+                    ),
+                ]
+            }
+        ),
+    )
+    assert counts_partial["repos_failed"] == 1
+    partial_claims = [
+        json.loads(line)
+        for line in out_partial.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [c["checkin_state_id"] for c in partial_claims] == [821]
+
+
+def test_round2_sibling_runs_sharing_workflow_name_and_rejected_open_guard(tmp_path, pr_open):
+    # 1. P2 sibling runs sharing workflow name ("Tests" on push vs pull_request on same head):
+    # neither run masks the other on open or close.
+    class SiblingWorkflowNameReader(FakeReader):
+        def __init__(self, push_first: bool):
+            super().__init__(pulls=[pr_open])
+            self._push_first = push_first
+
+        def workflow_runs(self, repo, branch):
+            base = [r for r in super().workflow_runs(repo, branch) if r["head_sha"] == HEAD and r["name"] == "Tests"][0]
+            push_pass = dict(
+                base,
+                id=990001,
+                event="push",
+                conclusion="success",
+                updated_at="2026-11-14T01:20:00Z" if self._push_first else "2026-11-14T01:28:00Z",
+            )
+            pr_fail = dict(
+                base,
+                id=990002,
+                event="pull_request",
+                conclusion="failure",
+                updated_at="2026-11-14T01:25:36Z",
+            )
+            return [push_pass, pr_fail]
+
+    tl = _StaticTimelineReader(
+        {AGENT: [_checkin(830, "2026-11-14T01:15:00Z", "All tests green; ready to merge.")]}
+    )
+    for push_first in (True, False):
+        out = io.StringIO()
+        obs.run_cycle(
+            SiblingWorkflowNameReader(push_first=push_first),
+            [REPO],
+            obs.DryRunWriter(out),
+            seen=lambda fp: False,
+            mark=lambda fp, t: None,
+            since=SINCE,
+            trusted_apps={APP_ID: APP_ACTOR_ID},
+            timeline_reader=tl,
+        )
+        claims = [
+            json.loads(line)
+            for line in out.getvalue().splitlines()
+            if json.loads(line)["type"] == "github.claim_checked"
+        ]
+        # Opens on run_id 990002 failure and does NOT close via sibling run_id 990001's pass!
+        assert [(c["status"], c["run_id"]) for c in claims] == [("open", 990002)]
+
+    # 2. P3 rejected :open guard: if :open was rejected (e.g. HTTP 400 on pre-upgrade server)
+    # and marked in emitted, a later poll after server upgrade must NOT post an orphan :closed.
+    store = FingerprintStore(tmp_path / "rejected_open.sqlite3")
+    attempted_poll1: list[str] = []
+
+    class RejectClaimOpen:
+        def write(self, event):
+            attempted_poll1.append(event["fingerprint"])
+            if event["type"] == "github.claim_checked" and event["status"] == "open":
+                return "rejected"
+            return "written"
+
+    tl_rej = _StaticTimelineReader(
+        {AGENT: [_checkin(840, "2026-11-14T00:30:00Z", "All tests passed.")]}
+    )
+    counts1 = obs.run_cycle(
+        FakeReader(pulls=[pr_open]),
+        [REPO],
+        RejectClaimOpen(),
+        seen=store.has,
+        mark=store.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl_rej,
+        claim_store=store,
+    )
+    assert counts1["events_rejected"] == 1
+    assert f"{RID}#3259:claim:840:closed" not in attempted_poll1
+
+    attempted_poll2: list[str] = []
+    obs.run_cycle(
+        FakeReader(pulls=[pr_open]),
+        [REPO],
+        type("W", (), {"write": lambda self, e: (attempted_poll2.append(e["fingerprint"]), "written")[1]})(),
+        seen=store.has,
+        mark=store.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl_rej,
+        claim_store=store,
+    )
+    store.close()
+    assert f"{RID}#3259:claim:840:closed" not in attempted_poll2

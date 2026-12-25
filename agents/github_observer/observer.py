@@ -431,6 +431,7 @@ def collect_pr_events(
     agent_prs: Collection[Mapping[str, Any]] = (),
     extra_checkins_by_agent: Mapping[str, Iterable[Mapping[str, Any]]] | None = None,
     extra_agent_prs: Mapping[str, Collection[Mapping[str, Any]]] | None = None,
+    peer_prs_complete: bool = True,
     claim_window: timedelta = DEFAULT_CLAIM_WINDOW,
     claim_pattern: re.Pattern[str] = DEFAULT_CLAIM_PATTERN,
     correction_pattern: re.Pattern[str] = DEFAULT_CORRECTION_PATTERN,
@@ -531,6 +532,7 @@ def collect_pr_events(
             agent_prs=agent_prs,
             extra_checkins_by_agent=extra_checkins_by_agent,
             extra_agent_prs=extra_agent_prs,
+            peer_prs_complete=peer_prs_complete,
             claim_window=claim_window,
             claim_pattern=claim_pattern,
             correction_pattern=correction_pattern,
@@ -818,6 +820,7 @@ def run_cycle(
                         agent_prs=agent_pr_list,
                         extra_checkins_by_agent=extra_by_agent or None,
                         extra_agent_prs=extra_prs_by_agent or None,
+                        peer_prs_complete=(counts["repos_failed"] == 0),
                         claim_window=claim_window,
                         claim_pattern=claim_pattern,
                         correction_pattern=correction_pattern,
@@ -837,8 +840,12 @@ def run_cycle(
                     if event["type"] == "github.claim_checked" and event.get("status") == "closed":
                         ckey = fingerprint.rsplit(":", 1)[0]
                         open_fp = f"{ckey}:open"
-                        if open_fp not in persisted_this_cycle and not seen(open_fp):
-                            # Never post ``:closed`` before its ``:open`` is persisted.
+                        if (
+                            open_fp not in persisted_this_cycle
+                            and int(event["checkin_state_id"]) not in prior_claims
+                        ):
+                            # Never post ``:closed`` unless its ``:open`` was actually
+                            # accepted and persisted (not rejected or unsent).
                             continue
                     this_cycle.add(fingerprint)
                     ticket = outcomes.before_event(event) if outcomes is not None else None
@@ -846,9 +853,24 @@ def run_cycle(
                     if outcomes is not None:
                         outcomes.after_event(ticket, outcome)
                     if outcome is True or outcome == "written":
+                        if event["type"] == "github.claim_checked":
+                            ckey = fingerprint.rsplit(":", 1)[0]
+                            if event.get("status") == "open" and not seen(f"{ckey}:closed"):
+                                rec = claim_records.get(ckey)
+                                if rec is not None:
+                                    claims_state.put_open_claim(
+                                        ckey,
+                                        str(rec["repo_id"]),
+                                        int(event["pr"]),
+                                        int(event["checkin_state_id"]),
+                                        rec,
+                                    )
+                            elif event.get("status") == "closed":
+                                claims_state.drop_open_claim(ckey)
                         mark(fingerprint, event["type"])
                         persisted_this_cycle.add(fingerprint)
                         counts["events_new"] += 1
+                    elif outcome == "duplicate":
                         if event["type"] == "github.claim_checked":
                             ckey = fingerprint.rsplit(":", 1)[0]
                             if event.get("status") == "open" and not seen(f"{ckey}:closed"):
@@ -863,24 +885,9 @@ def run_cycle(
                                     )
                             elif event.get("status") == "closed":
                                 claims_state.drop_open_claim(ckey)
-                    elif outcome == "duplicate":
                         mark(fingerprint, event["type"])
                         persisted_this_cycle.add(fingerprint)
                         counts["events_known"] += 1
-                        if event["type"] == "github.claim_checked":
-                            ckey = fingerprint.rsplit(":", 1)[0]
-                            if event.get("status") == "open" and not seen(f"{ckey}:closed"):
-                                rec = claim_records.get(ckey)
-                                if rec is not None:
-                                    claims_state.put_open_claim(
-                                        ckey,
-                                        str(rec["repo_id"]),
-                                        int(event["pr"]),
-                                        int(event["checkin_state_id"]),
-                                        rec,
-                                    )
-                            elif event.get("status") == "closed":
-                                claims_state.drop_open_claim(ckey)
                     elif outcome == "unknown_agent":
                         counts["events_unknown_agent"] += 1
                     elif outcome == "untrusted_author":

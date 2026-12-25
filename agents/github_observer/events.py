@@ -418,12 +418,29 @@ def review_events(
 _SUBJECT_WORDS = (
     r"(?:tests?|test\s+suites?|suites?|pytest|vitest|mix\s+test|ci|checks?|builds?|pipelines?)"
 )
-_PASS_WORDS = r"(?:pass(?:ed|es|ing)?|green|clean|succeed(?:ed|s|ing)?)"
+_PREDICATE_PASS_ADJS = r"(?:passing|green|clean)"
+_COPULA_WORDS = (
+    r"(?:is|are|was|were|look(?:s)?|seem(?:s)?|appear(?:s)?|came\s+back|stayed|remained|ran)"
+)
+_CLAIM_ADVERBS = r"(?:all|now|still|locally|completely|fully)"
+# Intransitive/predicative boundary so descriptions of work ("Added tests for
+# clean shutdown", "Added tests for passing args", "Tests pass invalid tokens")
+# do not register as CI/test outcome claims.
+_INTRANSITIVE_TAIL = (
+    r"(?=$|[.,;:!?\)\]]|\s*\(|\s+(?:"
+    r"and|or|but|so|locally|now|again|cleanly|here|too|yet|already|"
+    r"on|in|at|with|without|under|after|before|across|from|"
+    r"for\s+(?:pr|merge|review|now)|[—–-]"
+    r")(?:\b|$))"
+)
 
 DEFAULT_CLAIM_PATTERN = re.compile(
-    rf"(?:\b{_SUBJECT_WORDS}\b[^.;!\n]{{0,40}}?\b{_PASS_WORDS}\b"
+    rf"(?:\b{_SUBJECT_WORDS}\b[^,;!\n.]{{0,35}}?\b(?:passed|succeed(?:ed|s)){_INTRANSITIVE_TAIL}"
+    rf"|\b{_SUBJECT_WORDS}\b(?![^,;!\n.]{{0,35}}?\bthat\s+pass(?:es)?\b)[^,;!\n.]{{0,35}}?\bpass(?:es)?{_INTRANSITIVE_TAIL}"
+    rf"|\b{_SUBJECT_WORDS}\b(?:\s+{_CLAIM_ADVERBS}|[^,;!\n.]{{0,35}}?\b{_COPULA_WORDS}(?:\s+{_CLAIM_ADVERBS})?)?\s+{_PREDICATE_PASS_ADJS}{_INTRANSITIVE_TAIL}"
     rf"|\b(?:all\s+)?(?:passing|green|clean)\s+{_SUBJECT_WORDS}\b"
-    rf"|\ball\s+(?:checks?\s+|tests?\s+|ci\s+)?(?:green|passing)\b"
+    rf"|\ball\s+(?:checks?\s+|tests?\s+|ci\s+)?(?:green|passing){_INTRANSITIVE_TAIL}"
+    rf"|\b\d+\s+passed\s*,\s*(?:0|zero)\s+failed\b"
     rf"|\b(?:0|zero|no)\s+(?:test\s+|ci\s+|check\s+)?(?:failures?|failing\s+tests?|errors?)\b"
     rf"|\bready\s+(?:to\s+merge|for\s+merge|for\s+review|to\s+ship|to\s+land)\b)",
     re.IGNORECASE,
@@ -433,22 +450,35 @@ _CORRECTION_SUBJECT_WORDS = (
     r"(?:tests?|test\s+suites?|suites?|pytest|vitest|mix\s+test|ci|checks?|builds?|"
     r"pipelines?|jobs?|smoke|lint|shard\s*\d*)"
 )
-_CORRECTION_STATE_WORDS = (
-    r"(?:fail(?:ed|s|ing|ure|ures)?|broke(?:n)?|red|error(?:ed|s|ing)?|"
-    r"timed?\s*out|flak(?:y|iness)|regress(?:ed|ion|ions)?)"
+_CORRECTION_STATE_AFTER = (
+    r"(?:fail(?:ed|s|ing)?(?!\s+(?:modes?|safe|over|fast)\b)|broke(?:n)?|error(?:ed|ing)|"
+    r"(?:timed|time|timing)\s+out|regress(?:ed|ing)|"
+    r"(?:is|are|was|were|went|turned|still|remains?)\s+(?:red|broken|failing|flaky))"
 )
-_CORRECTION_ACTION_WORDS = (
-    r"(?:fix(?:ed|es|ing)?|repair(?:ed|s|ing)?|resolv(?:ed|es|ing)?|"
-    r"rerun|re-run(?:ning)?|retried|retry(?:ing)?|investigat(?:e|ed|ing)|debug(?:ged|ging)?)"
+_CORRECTION_STATE_BEFORE = r"(?:fail(?:ed|ing)|broken|flaky|red)"
+_CORRECTION_FAILURE_NOUNS = r"(?:failures?|breakages?|timeouts?)"
+_CORRECTION_REPAIR_VERBS = r"(?:fix(?:ed|es|ing)?|repair(?:ed|s|ing)?|resolv(?:ed|es|ing)?)"
+_CORRECTION_TRIAGE_VERBS = (
+    r"(?:rerun|re-run(?:ning)?|reran|retried|retry(?:ing)?|"
+    r"investigat(?:e|ed|ing)|debug(?:ged|ging)?)"
+)
+_EXPLICIT_RETRACTION_PATTERN = re.compile(
+    r"(?:\b(?:retract(?:ed|ing|ion)?|misreport(?:ed|ing)?)\b"
+    r"|\bcorrect(?:ed|ing|ion)\s+(?:the\s+|my\s+|earlier\s+|prior\s+)?(?:claim|report|checkin|check-in|status)\b"
+    r"|(?:(?:\bnot|n['\u2019]t)\s+(?:yet\s+)?(?:passing|green|ready|clean)\b)"
+    r"|\b(?:convert(?:ed|ing)?\s+to\s+draft|mark(?:ed|ing)?\s+draft|hold(?:ing)?\s+(?:merge|pr|draft))\b)",
+    re.IGNORECASE,
 )
 
 DEFAULT_CORRECTION_PATTERN = re.compile(
-    rf"(?:\b{_CORRECTION_SUBJECT_WORDS}\b[^,;!\n.]{{0,35}}?\b(?:{_CORRECTION_STATE_WORDS}|{_CORRECTION_ACTION_WORDS})\b"
-    rf"|\b(?:{_CORRECTION_STATE_WORDS}|{_CORRECTION_ACTION_WORDS})\b[^,;!\n.]{{0,35}}?\b{_CORRECTION_SUBJECT_WORDS}\b"
-    rf"|\b(?:retract(?:ed|ing|ion)?|misreport(?:ed|ing)?)\b"
-    rf"|\bcorrect(?:ed|ing|ion)\s+(?:the\s+|my\s+|earlier\s+|prior\s+)?(?:claim|report|checkin|check-in|status)\b"
-    rf"|\bnot\s+(?:yet\s+)?(?:passing|green|ready|clean)\b"
-    rf"|\b(?:convert(?:ed|ing)?\s+to\s+draft|mark(?:ed|ing)?\s+draft|hold(?:ing)?\s+(?:merge|pr|draft))\b)",
+    rf"(?:\b{_CORRECTION_SUBJECT_WORDS}\b[^,;!\n.]{{0,35}}?\b(?:{_CORRECTION_STATE_AFTER}|{_CORRECTION_TRIAGE_VERBS})\b"
+    rf"|\b{_CORRECTION_STATE_BEFORE}\s+(?:unit\s+|integration\s+|smoke\s+|ci\s+|e2e\s+)?{_CORRECTION_SUBJECT_WORDS}\b"
+    rf"|\b{_CORRECTION_TRIAGE_VERBS}\b[^,;!\n.]{{0,35}}?\b{_CORRECTION_SUBJECT_WORDS}\b"
+    rf"|\b{_CORRECTION_REPAIR_VERBS}\b[^,;!\n.]{{0,35}}?\b(?:"
+    rf"{_CORRECTION_STATE_BEFORE}\s+(?:unit\s+|integration\s+|smoke\s+|ci\s+|e2e\s+)?{_CORRECTION_SUBJECT_WORDS}"
+    rf"|{_CORRECTION_SUBJECT_WORDS}\s+{_CORRECTION_FAILURE_NOUNS}"
+    rf")\b"
+    rf"|{_EXPLICIT_RETRACTION_PATTERN.pattern})",
     re.IGNORECASE,
 )
 
@@ -459,6 +489,11 @@ _CLAUSE_SPLIT_RE = re.compile(
 _ZERO_FAILURE_RE = re.compile(
     r"\b(?:0|zero|no|without)\s+(?:\w+\s+){0,2}"
     r"(?:fail(?:ed|s|ing|ure|ures)?|errors?|broken|red)\b",
+    re.IGNORECASE,
+)
+_BENIGN_ZERO_RE = re.compile(
+    r"\b(?:0|zero|no|without)\s+(?:\w+\s+){0,2}"
+    r"(?:fail(?:ed|s|ing|ure|ures)?|errors?|broken|red|skipped|warnings?|deselected|xfailed)\b",
     re.IGNORECASE,
 )
 _FIXED_FAILURE_RE = re.compile(
@@ -609,10 +644,11 @@ def _clause_has_valid_claim(clause: str, claim_pattern: re.Pattern[str]) -> bool
     for match in claim_pattern.finditer(clause):
         prefix = clause[: match.start()]
         matched = match.group(0)
-        tail_prefix = " ".join(prefix.split()[-4:])
+        cleaned_prefix = _BENIGN_ZERO_RE.sub(" ", prefix)
+        tail_prefix = " ".join(cleaned_prefix.split()[-4:])
         if _NEGATION_RE.search(tail_prefix):
             continue
-        internal = _ZERO_FAILURE_RE.sub(" ", matched)
+        internal = _BENIGN_ZERO_RE.sub(" ", matched)
         if _NEGATION_RE.search(internal):
             continue
         if _FUTURE_INTENT_PREFIX_RE.search(prefix) or _FUTURE_INTENT_PREFIX_RE.search(matched):
@@ -637,6 +673,20 @@ def is_success_claim(
     return any(_clause_has_valid_claim(c, claim_pattern) for c in clauses)
 
 
+def _clause_has_valid_correction(clause: str, correction_pattern: re.Pattern[str]) -> bool:
+    cleaned = _BENIGN_ZERO_RE.sub(" ", clause)
+    for match in correction_pattern.finditer(cleaned):
+        prefix = cleaned[: match.start()]
+        matched = match.group(0)
+        tail_prefix = " ".join(prefix.split()[-4:])
+        if _NEGATION_RE.search(tail_prefix):
+            continue
+        if not _EXPLICIT_RETRACTION_PATTERN.fullmatch(matched) and _NEGATION_RE.search(matched):
+            continue
+        return True
+    return False
+
+
 def is_claim_correction(
     excerpt: str | None,
     *,
@@ -645,8 +695,8 @@ def is_claim_correction(
     """Whether a later check-in or edited PR body acknowledges or corrects a claim."""
     if not isinstance(excerpt, str) or not excerpt.strip():
         return False
-    cleaned = _ZERO_FAILURE_RE.sub(" ", excerpt)
-    return bool(correction_pattern.search(cleaned))
+    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(excerpt) if c and c.strip()]
+    return any(_clause_has_valid_correction(c, correction_pattern) for c in clauses)
 
 
 def pr_summary_for_scoping(
@@ -694,15 +744,31 @@ def _checkin_applies_to_pr(
     agent_prs: Collection[Mapping[str, Any]],
     other_agent_prs: Collection[int],
     claim_window: timedelta,
+    peer_prs_complete: bool = True,
+    require_explicit_pr: bool = False,
+    pr_created_at: str | None = None,
+    pr_end_at: str | None = None,
 ) -> bool:
     """Whether ``excerpt`` at ``checkin_ts`` unambiguously applies to ``(repo, pr_number)``."""
     repo_lower = repo.lower()
     peers: list[Mapping[str, Any]] = list(agent_prs)
+    current_peer = {
+        "repo": repo,
+        "pr": pr_number,
+        "head_ref": head_ref,
+        "created_at": pr_created_at,
+        "end_at": pr_end_at,
+    }
     if not peers:
-        peers = [{"repo": repo, "pr": pr_number, "head_ref": head_ref}]
+        peers = [current_peer]
         for num in other_agent_prs:
             if int(num) != pr_number:
                 peers.append({"repo": repo, "pr": int(num), "head_ref": None})
+    elif not any(
+        str(p.get("repo") or "").lower() == repo_lower and int(p["pr"]) == pr_number
+        for p in peers
+    ):
+        peers.append(current_peer)
 
     # 1. Explicit owner/repo#N qualification.
     repo_pr_refs = {(r.lower(), int(n)) for r, n in _REPO_PR_RE.findall(excerpt)}
@@ -716,12 +782,14 @@ def _checkin_applies_to_pr(
         ):
             return False
         if len(matching_peers) == 1:
-            return True
+            return peer_prs_complete
         if repo_lower in excerpt.lower():
             repo_named = [
                 p for p in matching_peers if str(p.get("repo") or "").lower() in excerpt.lower()
             ]
             return len(repo_named) == 1 and str(repo_named[0].get("repo") or "").lower() == repo_lower
+        if not peer_prs_complete:
+            return False
         active_matches = [p for p in matching_peers if _peer_active_at(p, checkin_ts, claim_window)]
         return (
             len(active_matches) == 1
@@ -734,7 +802,7 @@ def _checkin_applies_to_pr(
         if pr_number not in explicit_nums:
             return False
         same_num = [p for p in peers if int(p["pr"]) == pr_number]
-        return _unique_or_single_active(same_num or [{"repo": repo, "pr": pr_number}])
+        return _unique_or_single_active(same_num or [current_peer])
 
     # 3. Bare ``#N`` matching any known PR number of this agent.
     peer_nums = {int(p["pr"]) for p in peers}
@@ -760,10 +828,14 @@ def _checkin_applies_to_pr(
     if branch_hits:
         return branch_hits == [(repo_lower, pr_number)]
 
-    # 5. Unqualified check-in: never guess when two or more PRs of this agent
-    # are concurrently active at ``checkin_ts``.
-    if len(peers) <= 1:
-        return True
+    # 5. Unqualified check-in: withhold when peer discovery is incomplete,
+    # when the PR's current footer no longer names this agent, or when two or
+    # more PRs of this agent are concurrently active at ``checkin_ts``.
+    if require_explicit_pr or not peer_prs_complete:
+        return False
+    if len(peers) == 1:
+        only = peers[0]
+        return str(only.get("repo") or "").lower() == repo_lower and int(only["pr"]) == pr_number
     active = [
         (str(p.get("repo") or "").lower(), int(p["pr"]))
         for p in peers
@@ -843,11 +915,21 @@ def head_start_times(
     return first_seen
 
 
-def _workflow_slot(ci: Mapping[str, Any]) -> tuple[str, str]:
-    return (
-        str(ci.get("source") or ""),
-        str(ci.get("workflow") or ci.get("app") or ""),
-    )
+def _workflow_slot(ci: Mapping[str, Any]) -> tuple[str, Any]:
+    """Distinct CI execution slot on one commit SHA.
+
+    Actions re-runs share ``run_id`` (with a higher ``attempt``), while sibling
+    runs that happen to share ``workflow`` name (for example ``push`` and
+    ``pull_request`` runs of ``Tests``) have distinct ``run_id`` values and
+    must never mask one another. Rewritten external check runs share
+    ``check_run_id``.
+    """
+    source = str(ci.get("source") or "")
+    if source == "actions" and ci.get("run_id") is not None:
+        return ("actions", int(ci["run_id"]))
+    if source == "check" and ci.get("check_run_id") is not None:
+        return ("check", int(ci["check_run_id"]))
+    return (source, str(ci.get("workflow") or ci.get("app") or ""))
 
 
 def claim_checked_events(
@@ -866,6 +948,7 @@ def claim_checked_events(
     agent_prs: Collection[Mapping[str, Any]] = (),
     extra_checkins_by_agent: Mapping[str, Iterable[Mapping[str, Any]]] | None = None,
     extra_agent_prs: Mapping[str, Collection[Mapping[str, Any]]] | None = None,
+    peer_prs_complete: bool = True,
     claim_window: timedelta = DEFAULT_CLAIM_WINDOW,
     claim_pattern: re.Pattern[str] = DEFAULT_CLAIM_PATTERN,
     correction_pattern: re.Pattern[str] = DEFAULT_CORRECTION_PATTERN,
@@ -911,6 +994,8 @@ def claim_checked_events(
     verdict_ci.sort(key=lambda r: (r["_ts"], int(r.get("attempt") or 1), str(r.get("fingerprint") or "")))
     closure_ci.sort(key=lambda r: (r["_ts"], int(r.get("attempt") or 1), str(r.get("fingerprint") or "")))
 
+    current_pr_summary = pr_summary_for_scoping(repo, pr, closed_at=merged_at)
+
     def _filter_checkins(
         raw_items: Iterable[Mapping[str, Any]],
         subject_uuid: str,
@@ -935,6 +1020,10 @@ def claim_checked_events(
                 agent_prs=subject_prs,
                 other_agent_prs=subject_other_nums,
                 claim_window=claim_window,
+                peer_prs_complete=peer_prs_complete,
+                require_explicit_pr=(subject_uuid != agent_uuid),
+                pr_created_at=current_pr_summary.get("created_at"),
+                pr_end_at=current_pr_summary.get("end_at"),
             ):
                 continue
             filtered.append({**item, "_ts": dt, "_excerpt": clean_excerpt})
@@ -1042,7 +1131,7 @@ def claim_checked_events(
             for ci in eligible_ci
             if (ci.get("head_sha") == paired_head if paired_head is not None else ci is first_ci)
         ]
-        initial_by_slot: dict[tuple[str, str], dict[str, Any]] = {}
+        initial_by_slot: dict[tuple[str, Any], dict[str, Any]] = {}
         for ci in same_wave:
             slot = _workflow_slot(ci)
             if slot not in initial_by_slot:
@@ -1119,7 +1208,9 @@ def claim_checked_events(
                 continue
             if pr_merged_dt is not None and later_ts > pr_merged_dt:
                 continue
-            if is_claim_correction(later_c["_excerpt"], correction_pattern=correction_pattern):
+            if is_claim_correction(
+                later_c["_excerpt"], correction_pattern=correction_pattern
+            ) and not is_success_claim(later_c["_excerpt"], claim_pattern=claim_pattern):
                 candidates.append(
                     (
                         later_ts,
@@ -1183,7 +1274,7 @@ def claim_checked_events(
             ]
             if not on_head:
                 continue
-            latest_by_slot: dict[tuple[str, str], dict[str, Any]] = {}
+            latest_by_slot: dict[tuple[str, Any], dict[str, Any]] = {}
             for ci in on_head:
                 slot = _workflow_slot(ci)
                 prev = latest_by_slot.get(slot)
