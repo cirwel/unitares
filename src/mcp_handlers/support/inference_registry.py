@@ -432,9 +432,20 @@ def _static_hosts() -> list[InferenceHost]:
 
 
 def _base_hosts() -> list[InferenceHost]:
-    """The registry's hosts, each with its family from the shared vocabulary."""
-    return [replace(host, family=inference_config.host_family(host.host_id))
-            for host in _static_hosts()]
+    """The registry's hosts, each with its family from the shared vocabulary.
+
+    The two HTTP hosts read as unavailable while the operator's hosts file
+    stops them; the CLI hosts' callers check the file themselves.
+    """
+    hosts = []
+    for host in _static_hosts():
+        host = replace(host, family=inference_config.host_family(host.host_id))
+        if host.provider_kind in ("ollama", "hf"):
+            off = inference_config.host_switched_off(host.host_id)
+            if off is not None:
+                host = replace(host, available=False, notes=f"Not callable: {off}. {host.notes}")
+        hosts.append(host)
+    return hosts
 
 
 def inference_extensions() -> dict[str, Any]:

@@ -2263,3 +2263,89 @@ class TestProviderPrivacyPrecedence:
         assert not _is_hf_model_id("gemma4:latest")
         assert not _is_hf_model_id("llama3:70b")
         assert not _is_hf_model_id("auto")
+
+
+class TestHostsFileSwitch:
+    """``enabled: false`` in the operator's hosts file stops the two HTTP hosts."""
+
+    @pytest.fixture
+    def hosts_file(self, monkeypatch, tmp_path):
+        from src import inference_config
+
+        def write(text: str) -> None:
+            path = tmp_path / "hosts.yaml"
+            path.write_text(text)
+            path.chmod(0o600)
+            monkeypatch.setenv(inference_config.HOSTS_FILE_ENV, str(path))
+            inference_config._cache.update(key=None, result=None)
+
+        monkeypatch.setenv("HF_TOKEN", "hf_test_token")
+        yield write
+        inference_config._cache.update(key=None, result=None)
+
+    async def _call(self, ollama_up: bool, **arguments):
+        client = MagicMock()
+        client.chat.completions.create.return_value = _make_mock_response()
+        sock = MagicMock()
+        sock.connect_ex.return_value = 0 if ollama_up else 1
+        with patch("src.mcp_handlers.support.model_inference.OPENAI_AVAILABLE", True), \
+             patch("src.mcp_handlers.support.model_inference.OpenAI", return_value=client), \
+             patch("socket.socket", return_value=sock):
+            from src.mcp_handlers.support.model_inference import handle_call_model
+            result = await handle_call_model({"prompt": "Hello", **arguments})
+        return _parse_text_content(result), client.chat.completions.create
+
+    OFF_HF = "version: 1\nhosts:\n  hf:router: { enabled: false }\n"
+    OFF_LOCAL = "version: 1\nhosts:\n  ollama:local: { enabled: false }\n"
+    BROKEN = "version: 1\njobs:\n  summarize: { prefer: ['ollama:local'] }\n"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("text,phrase", [(OFF_HF, "switched off"), (BROKEN, "does not load")])
+    @pytest.mark.parametrize("arguments", [
+        {"provider": "hf", "privacy": "cloud"},
+        {"host_id": "hf:router"},
+        {"provider": "auto", "privacy": "cloud", "model": "deepseek-ai/DeepSeek-V2"},
+        {"provider": "auto", "privacy": "cloud", "model": "auto"},
+    ])
+    async def test_no_route_reaches_hugging_face(self, hosts_file, text, phrase, arguments):
+        hosts_file(text)
+        parsed, create = await self._call(False, **arguments)
+        create.assert_not_called()
+        assert parsed["success"] is False
+        assert parsed["error_code"] == "INFERENCE_HOST_UNAVAILABLE"
+        assert phrase in parsed["error"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("text", [OFF_HF, BROKEN])
+    async def test_the_local_model_still_answers(self, hosts_file, text):
+        hosts_file(text)
+        parsed, create = await self._call(True, provider="auto", privacy="cloud", model="auto")
+        assert parsed["success"] is True
+        assert parsed["routed_via"] == "ollama"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("arguments", [
+        {}, {"provider": "ollama"}, {"host_id": "ollama:local"}, {"privacy": "local"},
+    ])
+    async def test_a_switched_off_local_host_is_not_called(self, hosts_file, arguments):
+        """A local request is refused, never moved to Hugging Face."""
+        hosts_file(self.OFF_LOCAL)
+        parsed, create = await self._call(True, **arguments)
+        create.assert_not_called()
+        assert parsed["error_code"] == "INFERENCE_HOST_UNAVAILABLE"
+        assert "ollama:local is switched off" in parsed["error"]
+
+    @pytest.mark.asyncio
+    async def test_auto_with_cloud_allowed_skips_a_switched_off_local_host(self, hosts_file):
+        hosts_file(self.OFF_LOCAL)
+        parsed, _ = await self._call(True, provider="auto", privacy="cloud", model="auto")
+        assert parsed["success"] is True
+        assert parsed["routed_via"] == "huggingface"
+
+    def test_discovery_shows_a_stopped_host_as_unavailable(self, hosts_file):
+        from src.mcp_handlers.support.inference_registry import get_inference_host
+
+        hosts_file(self.OFF_HF)
+        host = get_inference_host("hf:router")
+        assert host["available"] is False
+        assert host["notes"].startswith("Not callable: hf:router is switched off")

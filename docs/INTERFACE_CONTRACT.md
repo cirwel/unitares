@@ -674,7 +674,8 @@ job is set, which is the order the per-family peer table gave. Results:
   for the current closed set of reason codes. `skipped` appears only when a host
   was skipped and is omitted for `privacy="local"`.
 - New refusals: `INFERENCE_CONFIG_INVALID` (the hosts file does not load; the
-  standard lane is unaffected), `CONSULT_NO_ELIGIBLE_HOST` (every host in the
+  standard lane still answers locally, and refuses the Hugging Face route with
+  `INFERENCE_HOST_UNAVAILABLE`), `CONSULT_NO_ELIGIBLE_HOST` (every host in the
   job was skipped; with `allow_degraded=true` the call answers locally
   instead, contacting no thorough host), `CONSULT_HOST_NOT_IN_JOB` and
   `CONSULT_HOST_DISABLED` for a pinned host. All are recorded.

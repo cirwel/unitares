@@ -380,6 +380,25 @@ def load(environ: Mapping[str, str] | None = None) -> LoadResult:
     return result
 
 
+def host_switched_off(host_id: str, environ: Mapping[str, str] | None = None) -> str | None:
+    """Why the operator's file stops this host from being called, or None.
+
+    A file that does not load cannot say which hosts are off. For a host that
+    always leaves the operator's machines (``hf:router``) that is a refusal:
+    guessing "on" could send text where the operator had switched it off. The
+    local endpoint is not refused for it; its own privacy check still applies.
+    """
+    result = load(environ)
+    if result.config is None:
+        if host_id == "hf:router":
+            return f"the inference hosts file does not load ({result.error}), so {host_id} is not called"
+        return None
+    entry = result.config.hosts.get(host_id)
+    if entry is not None and not entry.enabled:
+        return f"{host_id} is switched off in the inference hosts file"
+    return None
+
+
 def host_family(host_id: str, environ: Mapping[str, str] | None = None) -> str | None:
     """A host's declared family, or its builtin default when the file did not load.
 

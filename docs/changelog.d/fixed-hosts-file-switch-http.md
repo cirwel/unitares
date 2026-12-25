@@ -1,0 +1,1 @@
+- **Inference hosts file:** `enabled: false` now stops `hf:router` and `ollama:local` for `consult` and `call_model`; it was accepted and ignored. A hosts file that does not load also stops `hf:router`, because the server cannot tell whether it was switched off. Installs with no hosts file are unchanged.
