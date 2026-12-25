@@ -78,8 +78,10 @@ For measured deployment results and evaluation scope, see
 ## Try it yourself
 
 Add `uvx unitares` as a local (stdio) MCP server command in any MCP client, or
-register it from a supported CLI (`agy`, `claude`, or `codex`) — see the
+register it from a supported CLI (`agy mcp add unitares -- uvx unitares`,
+`claude mcp add unitares -- uvx unitares`, or
+`codex mcp add unitares -- uvx unitares`) — see the
 [install section](https://github.com/cirwel/unitares#install) for one-command
-local setup and Docker deployment. The
-[captured two-process walkthrough]({walkthrough_blob}) shows the exact MCP calls
-and live server responses across two agent sessions.
+local setup and [On a server](../manual/02-install.md#on-a-server) for Docker
+deployment. The [captured two-process walkthrough]({walkthrough_blob}) shows
+the exact MCP calls and live server responses across two agent sessions.
