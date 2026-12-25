@@ -61,6 +61,9 @@ class ContinuityMetrics:
     # derived_complexity/divergence. Those adjustments do not recompute E/I/S.
     # None means unavailable (e.g. an older/custom producer), never a default.
     input_derivation: Optional[dict] = None
+    # Observe only. A warm sensor can use this input on a later check-in (#3641).
+    automatic_or_rollup: Optional[bool] = None
+    question_only: Optional[bool] = None
 
     def to_dict(self) -> dict:
         """Serialize for storage and API responses."""
@@ -81,6 +84,8 @@ class ContinuityMetrics:
             'continuity_degenerate': self.continuity_degenerate,
             'template_divergence_excluded': self.template_divergence_excluded,
             'input_derivation': self.input_derivation,
+            'automatic_or_rollup': self.automatic_or_rollup,
+            'question_only': self.question_only,
         }
 
 
@@ -246,11 +251,10 @@ def compute_continuity_metrics(
     # bridge, a process harness, a tool-call-only turn) that is a constant, and
     # the divergence computed against it is an artifact of the template rather
     # than a miscalibration signal.
-    continuity_degenerate = (
+    no_other_structure = (
         not op.has_code_blocks
         and op.list_item_count == 0
         and op.paragraph_count <= 1
-        and op.question_count == 0
         and not op.mentioned_tools
     )
 
@@ -268,7 +272,8 @@ def compute_continuity_metrics(
         calibration_weight=calibration_weight,
         self_complexity_defaulted=self_complexity_defaulted,
         E_input_clipped=E_input_clipped,
-        continuity_degenerate=continuity_degenerate,
+        continuity_degenerate=no_other_structure and op.question_count == 0,
+        question_only=no_other_structure and op.question_count > 0,
         input_derivation={
             'schema': 'eisv.continuity_inputs.v1',
             'formula': 'src.dual_log.continuity.compute_continuity_metrics',
@@ -584,6 +589,7 @@ class ContinuityLayer:
             metrics.complexity_divergence = complexity_roc
         self._prev_derived_complexity = metrics.derived_complexity
 
+        metrics.automatic_or_rollup = is_automatic_or_rollup_checkin(response_text, epistemic_class)
         metrics.template_divergence_excluded = should_exclude_template_divergence(
             metrics,
             response_text=response_text,
