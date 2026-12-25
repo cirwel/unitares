@@ -13,6 +13,8 @@ docs/proposals/active/beam-wave-3-handler-dispatch.md	src/lease_plane/client.py
 docs/proposals/active/eisv-stage0-bridge-b-label-routing.md	agents/watcher/agent.py
 docs/proposals/active/federation-component-boundaries-v0.md	agents/chronicler/scrapers.py
 docs/proposals/active/federation-component-boundaries-v0.md	agents/vigil/agent.py
+docs/proposals/active/inference-hosts-config-v0.md	scripts/ops/governance-mcp.env
+docs/proposals/active/local-inference-one-endpoint-v0.md	agents/watcher/agent.py
 docs/proposals/active/surface-lease-plane-phase-a-plan.md	src/lease_plane/canonicalize.py
 docs/proposals/active/surface-lease-plane-phase-a-plan.md	src/lease_plane/models.py
 docs/proposals/active/surface-lease-plane-phase-a-plan.md	src/lease_plane/advisory.py

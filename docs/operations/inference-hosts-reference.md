@@ -81,9 +81,10 @@ parsed and validated, but nothing can call one yet. A job that lists one skips i
 Their `egress_class` and `may_approve` fields have no effect until then.
 
 **Families** are `anthropic`, `openai`, `google`, `meta`, `zhipu`, `other:<slug>`
-and `unknown`. A family belongs to the model served, not to the host. `consult`
-skips hosts of the caller's own family; when the caller's family is not known,
-none is skipped. `other:<slug>` names are not coordinated between operators, so
+and `unknown`. A family belongs to the model served, not to the host. When
+`consult` picks the host itself, it skips hosts of the caller's own family; when
+that family is not known, none is skipped. Naming a host (`host_id` or `host_ids`)
+does not apply this rule, so a caller can ask its own family. `other:<slug>` names are not coordinated between operators, so
 do not treat two of them as proof of independence.
 
 **Errors fail closed.** The file must be a regular file owned by the server's
