@@ -942,6 +942,23 @@ defmodule UnitaresLeasePlane.CheckinIntake.ForwarderTest do
       assert System.monotonic_time(:millisecond) - started >= 150
     end
 
+    # The server's own timeout ends its wait, not the write behind it, and a
+    # gateway or database error does not say how far the write had got.
+    for {name, first} <- [
+          {"a timeout the server reports", quote(do: coded("TIMEOUT"))},
+          {"a database error", quote(do: coded("DATABASE_ERROR"))},
+          {"a gateway error", quote(do: {:ok, 504, %{}})}
+        ] do
+      test "is asked again after #{name}", %{journal: j} do
+        calls = scripted(%{"id-1" => [unquote(first), coded("AGENT_PAUSED")]})
+        started = System.monotonic_time(:millisecond)
+        start_forwarder(j, calls, unanswered_ms: 150, max_attempts: 10_000)
+        {:ok, _} = Journal.append(j, item(1))
+        assert settled("id-1") == {:parked, "AGENT_PAUSED"}
+        assert System.monotonic_time(:millisecond) - started >= 150
+      end
+    end
+
     test "is asked again for what was held at the start", %{journal: j} do
       {:ok, _} = Journal.append(j, item(1))
       started = System.monotonic_time(:millisecond)

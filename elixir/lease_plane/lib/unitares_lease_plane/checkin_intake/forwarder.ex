@@ -26,8 +26,9 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
       minute, and then the item is parked under that reason and the queue
       moves on. Sending the report again rescues it (`Journal.append/3`).
     * **"Not found" can come too early.** After an attempt that got no
-      answer, and after a restart, the server may still be working on the
-      check-in. Until `:unanswered_ms` has passed, "not found" is retried.
+      answer or one that is retried, and after a restart, the server may
+      still be working on the check-in. Until `:unanswered_ms` has passed,
+      "not found" is retried.
     * **Assessment is tracked apart from acceptance.** An accepted
       check-in whose assessment is not known to have finished is settled
       as `:accepted_unassessed`.
@@ -146,7 +147,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
       state = %{state | journal_pid: pid}
       state = Enum.reduce(held, state, &enqueue(&2, &1))
       # An earlier forwarder may have been delivering any of the heads.
-      state = state.queues |> Map.keys() |> Enum.reduce(state, &unanswered(&2, &1))
+      state = state.queues |> Map.keys() |> Enum.reduce(state, &unsettled(&2, &1))
       {:ok, schedule(state)}
     else
       nil ->
@@ -360,14 +361,12 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
   # ── Results ───────────────────────────────────────────────────────────
 
   defp handle_result(state, %{phase: :deliver, key: key}, result) do
-    state = if match?({:error, _}, result), do: unanswered(state, key), else: state
-
     case classify(result) do
       {:delivered, checkpoint_id, assessment} ->
         settle(state, key, delivered_outcome(checkpoint_id, assessment))
 
       {:retry, reason} ->
-        retry(state, key, reason)
+        state |> unsettled(key) |> retry(key, reason)
 
       {tag, _detail} = verdict when tag in [:final, :park] ->
         # Not the last word: the check-in may have been accepted on an
@@ -428,9 +427,12 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
   defp refusal_outcome({:final, code}), do: {:refused, code}
   defp refusal_outcome({:park, reason}), do: {:parked, reason}
 
-  # The head item's last attempt got no answer, so the server may yet
-  # accept it.
-  defp unanswered(state, key),
+  # The head item's last attempt did not say what became of it, so the
+  # server may yet accept it. That is no answer at all, and also every
+  # answer that is retried: a timeout the server reports ends its wait, not
+  # the write behind it. Some of those do rule a write out; counting them
+  # too only makes a later refusal wait.
+  defp unsettled(state, key),
     do: %{state | open_until: Map.put(state.open_until, key, now_ms() + state.unanswered_ms)}
 
   defp may_still_be_accepted?(state, key) do

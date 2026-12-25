@@ -2130,6 +2130,11 @@ def populate_behavioral_sensor_state(
             ),
             "template_divergence_excluded": bool(exclude_template_div),
         }
+        # Older producers lack these flags. Absence is distinct from false.
+        for name in ("automatic_or_rollup", "question_only"):
+            value = getattr(continuity_metrics, name, None)
+            if isinstance(value, bool):
+                substrate_canaries[f"continuity_{name}"] = value
 
     drift_input = compute_sensor_drift_input(
         drift_vector,

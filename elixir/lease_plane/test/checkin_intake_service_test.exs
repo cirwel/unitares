@@ -56,6 +56,22 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
     Application.put_env(:lease_plane, :checkin_intake_dir, dir)
   end
 
+  defp await_queued(pid, count, tries \\ 200) do
+    {:message_queue_len, queued} = Process.info(pid, :message_queue_len)
+
+    cond do
+      queued >= count ->
+        :ok
+
+      tries == 0 ->
+        flunk("only #{queued} of #{count} calls reached the journal")
+
+      true ->
+        Process.sleep(10)
+        await_queued(pid, count, tries - 1)
+    end
+  end
+
   # Delivery and lookup that report to the test and answer as told.
   defp start(parent, extra \\ []) do
     test = self()
@@ -578,6 +594,44 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
       end
 
       assert health()["checkin_intake"]["journal"]["pending"] == 0
+    end
+
+    test "a report found full just before another rewrite frees room is stored", %{
+      parent: parent,
+      dir: dir
+    } do
+      on(dir)
+
+      start(parent,
+        journal_opts: [max_bytes: 8_000, reserve_bytes: 1_000],
+        compactor_opts: [interval_ms: 3_600_000]
+      )
+
+      for n <- 1..5 do
+        assert {202, %{"intake_id" => id}} =
+                 submit("agent-a", %{"response_text" => String.duplicate("x", 300), "n" => n})
+
+        assert_receive {:checkin_intake_settled, ^id, {:delivered, _}}, 2_000
+      end
+
+      # Hold the journal still, so that the report is found full first and
+      # someone else's rewrite then runs before the report asks again.
+      journal = Process.whereis(CheckinIntake.journal())
+      :sys.suspend(journal)
+
+      # Fits an empty journal, and does not fit beside the settled reports.
+      report =
+        Task.async(fn ->
+          submit("agent-a", %{"response_text" => String.duplicate("y", 4_000)})
+        end)
+
+      await_queued(journal, 1)
+      rewrite = Task.async(fn -> Journal.compact(CheckinIntake.journal()) end)
+      await_queued(journal, 2)
+      :sys.resume(journal)
+
+      assert Task.await(rewrite) == :ok
+      assert {202, _} = Task.await(report)
     end
 
     test "the compactor removes settled records on its own", %{parent: parent, dir: dir} do
