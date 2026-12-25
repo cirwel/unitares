@@ -5149,3 +5149,174 @@ def test_codex_round2_mixed_local_pass_ci_retraction_and_chronological_attempt_c
         ("open", None, "2026-11-14T00:10:00Z"),
         ("closed", "ci_passed", "2026-11-14T00:20:00Z"),
     ]
+
+
+def test_codex_round3_late_registering_downstream_workflow_and_neutral_tail_timestamp(
+    tmp_path, pr_open
+):
+    discarded_h2 = "262a42ab60980bbfcb40f6edc2d84bc3fa8662d4"
+    pr_h2 = copy.deepcopy(pr_open)
+    pr_h2["head"]["sha"] = discarded_h2
+
+    # 1. P1: Lint passes at 00:10; Poll 1 runs at 00:12 (inside the 120m claim window);
+    # a downstream workflow registers afterward and fails at 00:20 on the same head ->
+    # Poll 2 at 00:25 MUST still emit :open!
+    class DownstreamWorkflowReader(FakeReader):
+        def __init__(self, include_downstream_fail: bool):
+            super().__init__(pulls=[pr_h2])
+            self._include_downstream = include_downstream_fail
+
+        def commit_shas(self, repo, number):
+            return [discarded_h2]
+
+        def workflow_runs(self, repo, branch):
+            base = [
+                r
+                for r in super().workflow_runs(repo, branch)
+                if r["head_sha"] == discarded_h2 and r["name"] == "Tests"
+            ][0]
+            runs = [
+                dict(
+                    base,
+                    id=80001,
+                    name="Lint",
+                    conclusion="success",
+                    updated_at="2026-11-14T00:10:00Z",
+                )
+            ]
+            if self._include_downstream:
+                runs.append(
+                    dict(
+                        base,
+                        id=80002,
+                        name="Downstream Integration",
+                        conclusion="failure",
+                        updated_at="2026-11-14T00:20:00Z",
+                    )
+                )
+            return runs
+
+        def check_runs(self, repo, sha):
+            return []
+
+    store = FingerprintStore(tmp_path / "downstream.sqlite3")
+    tl = _StaticTimelineReader(
+        {AGENT: [_checkin(1030, "2026-11-14T00:05:00Z", "All tests pass.")]}
+    )
+    obs.run_cycle(
+        DownstreamWorkflowReader(include_downstream_fail=False),
+        [REPO],
+        type("W", (), {"write": lambda self, e: "written"})(),
+        seen=store.has,
+        mark=store.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+        claim_store=store,
+        now=datetime(2026, 11, 14, 0, 12, tzinfo=timezone.utc),
+    )
+    assert not store.has_settled_claim(f"{RID}#3259:claim:1030")
+
+    posted_poll2: list[dict] = []
+    obs.run_cycle(
+        DownstreamWorkflowReader(include_downstream_fail=True),
+        [REPO],
+        type("W", (), {"write": lambda self, e: (posted_poll2.append(e), "written")[1]})(),
+        seen=store.has,
+        mark=store.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+        claim_store=store,
+        now=datetime(2026, 11, 14, 0, 25, tzinfo=timezone.utc),
+    )
+    store.close()
+    assert [
+        (e["checkin_state_id"], e["status"], e["workflow"])
+        for e in posted_poll2
+        if e["type"] == "github.claim_checked"
+    ] == [(1030, "open", "Downstream Integration")]
+
+    # 2. P2: Tests rerun passes at 00:20 while another check concludes neutral at 00:30:
+    # ci_passed closure is timestamped at 00:30 (when all checks finished), so an agent
+    # check-in correction at 00:25 wins earliest-correction ordering; without the 00:25
+    # check-in, ci_passed carries observed_at == 00:30.
+    class NeutralTailReader(FakeReader):
+        def __init__(self):
+            super().__init__(pulls=[pr_h2])
+
+        def commit_shas(self, repo, number):
+            return [discarded_h2]
+
+        def workflow_runs(self, repo, branch):
+            base = [
+                r
+                for r in super().workflow_runs(repo, branch)
+                if r["head_sha"] == discarded_h2 and r["name"] == "Tests"
+            ][0]
+            return [
+                dict(base, id=81001, run_attempt=2, conclusion="success", updated_at="2026-11-14T00:20:00Z"),
+                dict(base, id=81002, name="Docs", run_attempt=1, conclusion="neutral", updated_at="2026-11-14T00:30:00Z"),
+            ]
+
+        def run_attempt(self, repo, run_id, attempt):
+            base = [
+                r
+                for r in FakeReader.workflow_runs(self, repo, "")
+                if r["head_sha"] == discarded_h2 and r["name"] == "Tests"
+            ][0]
+            return dict(base, id=81001, run_attempt=1, conclusion="failure", updated_at="2026-11-14T00:10:00Z")
+
+        def check_runs(self, repo, sha):
+            return []
+
+    out_ci = io.StringIO()
+    obs.run_cycle(
+        NeutralTailReader(),
+        [REPO],
+        obs.DryRunWriter(out_ci),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {AGENT: [_checkin(1035, "2026-11-14T00:05:00Z", "All tests pass.")]}
+        ),
+    )
+    ci_claims = [
+        json.loads(line)
+        for line in out_ci.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["status"], c["closed_by"], c["observed_at"]) for c in ci_claims] == [
+        ("open", None, "2026-11-14T00:10:00Z"),
+        ("closed", "ci_passed", "2026-11-14T00:30:00Z"),
+    ]
+
+    out_agent_first = io.StringIO()
+    obs.run_cycle(
+        NeutralTailReader(),
+        [REPO],
+        obs.DryRunWriter(out_agent_first),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {
+                AGENT: [
+                    _checkin(1035, "2026-11-14T00:05:00Z", "All tests pass."),
+                    _checkin(1036, "2026-11-14T00:25:00Z", "Tests failed on attempt 1; rerunning."),
+                ]
+            }
+        ),
+    )
+    agent_first_claims = [
+        json.loads(line)
+        for line in out_agent_first.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["status"], c["closed_by"], c["observed_at"]) for c in agent_first_claims] == [
+        ("open", None, "2026-11-14T00:10:00Z"),
+        ("closed", "agent_checkin", "2026-11-14T00:25:00Z"),
+    ]

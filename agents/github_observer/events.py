@@ -1256,31 +1256,6 @@ def claim_checked_events(
     verdict_ci.sort(key=lambda r: (r["_ts"], int(r.get("attempt") or 1), str(r.get("fingerprint") or "")))
     closure_ci.sort(key=lambda r: (r["_ts"], int(r.get("attempt") or 1), str(r.get("fingerprint") or "")))
 
-    latest_closure_by_head: dict[str, dict[tuple[str, str, str], dict[str, Any]]] = {}
-    for ci in closure_ci:
-        c_sha = ci.get("head_sha")
-        if not isinstance(c_sha, str) or not c_sha:
-            continue
-        per_slot = latest_closure_by_head.setdefault(c_sha, {})
-        slot = _closure_slot(ci, run_events_by_id)
-        prev = per_slot.get(slot)
-        rank_key = (
-            ci["_ts"],
-            int(ci.get("run_id") or ci.get("check_run_id") or 0),
-            int(ci.get("attempt") or 1),
-        )
-        if prev is None or rank_key >= (
-            prev["_ts"],
-            int(prev.get("run_id") or prev.get("check_run_id") or 0),
-            int(prev.get("attempt") or 1),
-        ):
-            per_slot[slot] = ci
-    cancelled_heads = {
-        h_sha
-        for h_sha, per_slot in latest_closure_by_head.items()
-        if any(r.get("conclusion") == "cancelled" for r in per_slot.values())
-    }
-
     current_pr_summary = pr_summary_for_scoping(repo, pr, closed_at=merged_at or closed_at)
 
     def _filter_checkins(
@@ -1439,18 +1414,16 @@ def claim_checked_events(
             if (
                 settled_claim_keys is not None
                 and not pending_set
-                and (
-                    (supersede_ts is not None and (now is None or supersede_ts <= now))
-                    or _window_settled_past(eff_end)
-                    or pr_merged_dt is not None
-                )
+                and (_window_settled_past(eff_end) or pr_merged_dt is not None)
             ):
                 settled_claim_keys.add(ckey_candidate)
             continue
         first_ci = eligible_ci[0]
         if supersede_ts is not None and first_ci["_ts"] >= supersede_ts:
-            if settled_claim_keys is not None and (
-                not pending_set or _window_settled_past(supersede_ts)
+            if (
+                settled_claim_keys is not None
+                and not pending_set
+                and _window_settled_past(supersede_ts)
             ):
                 settled_claim_keys.add(ckey_candidate)
             continue
@@ -1477,7 +1450,7 @@ def claim_checked_events(
                 and paired_head
                 and paired_head not in pending_set
                 and (checked_set is None or paired_head in checked_set)
-                and (paired_head not in cancelled_heads or _window_settled_past(eff_end))
+                and _window_settled_past(eff_end)
             ):
                 settled_claim_keys.add(ckey_candidate)
             continue
@@ -1486,8 +1459,10 @@ def claim_checked_events(
         if supersede_ts is not None and fail_ci["_ts"] >= supersede_ts:
             # The agent corrected or superseded this claim before the failing
             # run completed (e.g. between a fast lint pass and a slow test fail).
-            if settled_claim_keys is not None and (
-                not pending_set or _window_settled_past(supersede_ts)
+            if (
+                settled_claim_keys is not None
+                and not pending_set
+                and _window_settled_past(supersede_ts)
             ):
                 settled_claim_keys.add(ckey_candidate)
             continue
@@ -1699,7 +1674,7 @@ def claim_checked_events(
                 ]
                 if not passing_slots:
                     continue
-                max_pass = max(passing_slots, key=lambda r: r["_ts"])
+                qualifying_ci = max(state_by_slot.values(), key=lambda r: r["_ts"])
                 if cand_head == open_head:
                     open_id = int(claim.get("run_id") or claim.get("check_run_id") or 0)
                     open_attempt = int(claim.get("attempt") or 1)
@@ -1718,14 +1693,14 @@ def claim_checked_events(
                     ref_ts = (
                         matched_open_ci["_ts"]
                         if matched_open_ci is not None
-                        else max_pass["_ts"]
+                        else qualifying_ci["_ts"]
                     )
                     if not (ref_ts > open_ts or (ref_ts == open_ts and re_ran_higher)):
                         continue
-                eff_dt = max_pass["_ts"] if max_pass["_ts"] >= open_ts else open_ts
+                eff_dt = qualifying_ci["_ts"] if qualifying_ci["_ts"] >= open_ts else open_ts
                 eff_iso = (
-                    str(max_pass["observed_at"])
-                    if max_pass["_ts"] >= open_ts
+                    str(qualifying_ci["observed_at"])
+                    if qualifying_ci["_ts"] >= open_ts
                     else str(claim["open_ci_ts"])
                 )
                 candidates.append(
