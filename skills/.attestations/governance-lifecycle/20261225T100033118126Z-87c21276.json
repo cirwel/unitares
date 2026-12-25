@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-lifecycle",
-  "verified_at": "2026-12-25T09:57:39Z",
+  "verified_at": "2026-12-25T10:00:33Z",
   "verified_date": "2026-12-25",
-  "verifier": "Antigravity (gemini-4-carbon-high): re-checked dialectic-reasoning, governance-fundamentals, governance-lifecycle, and unitares-governance against default-off UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1 switch and EISV_COMPUTATION.md",
+  "verifier": "Antigravity (gemini-4-carbon-high): re-checked dialectic-reasoning, governance-fundamentals, governance-lifecycle, and unitares-governance after rebasing onto #3653",
   "source_digests": {
     "unitares/commands/closeout.md": "0055db80330890ec",
     "unitares/skills/governance-lifecycle/references/checkpoints-and-envelopes.md": "3fa7fe00b64234c8",
@@ -16,7 +16,7 @@
     "unitares/src/db/mixins/identity.py": "7cbdbbcdde69f729",
     "unitares/src/dialectic_reviewed_work.py": "0c670806a8acabce",
     "unitares/src/eisv/adapter.py": "8fb7c3a47b9271fa",
-    "unitares/src/governance_monitor.py": "3d28205fb16e7a27",
+    "unitares/src/governance_monitor.py": "d7247ee4c2089c84",
     "unitares/src/interface_contract.py": "20310243a148cc73",
     "unitares/src/mcp_handlers/admin/handlers.py": "7f25c489f503ad22",
     "unitares/src/mcp_handlers/core.py": "6ad593a5b24d0842",
@@ -31,7 +31,7 @@
     "unitares/src/mcp_handlers/support/pause_ttl.py": "0b985c1dc11abdc4",
     "unitares/src/mcp_handlers/tool_stability.py": "c85aa23f2b40a0a6",
     "unitares/src/mcp_handlers/updates/enrichments.py": "44e45d6ba2bc8f17",
-    "unitares/src/mcp_handlers/updates/phases.py": "236c9e1dab842de3",
+    "unitares/src/mcp_handlers/updates/phases.py": "63da0775950a3811",
     "unitares/src/monitor_calibration.py": "5fc4932dd6e3f598",
     "unitares/src/outcomes.py": "b725ba13501cec68",
     "unitares/src/schema_brief.py": "401bbce563c30439",
@@ -44,10 +44,10 @@
   "skill_digest": "feb9890011489767",
   "superseded_digests": {
     "unitares/src/governance_monitor.py": [
-      "c237ec04ad8bc464"
+      "3d28205fb16e7a27"
     ],
     "unitares/src/mcp_handlers/updates/phases.py": [
-      "758e77422173c960"
+      "236c9e1dab842de3"
     ]
   }
 }

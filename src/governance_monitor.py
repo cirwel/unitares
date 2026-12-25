@@ -127,7 +127,12 @@ from governance_core.parameters import get_active_params
 
 # Import extracted modules
 from src.governance_state import GovernanceState
-from src.confidence import derive_confidence
+from src.confidence import (
+    confidence_statement_inert_enabled,
+    derive_confidence,
+    mark_statement,
+    statement_was_reported,
+)
 from src.cirs import (
     OscillationDetector, ResonanceDamper, OscillationState,
     CIRS_DEFAULTS,
@@ -185,8 +190,12 @@ def claim_confidence_source(confidence_metadata, agent_state, *, simulation: boo
     """
     if simulation:
         return "simulated"
-    source = (confidence_metadata or {}).get("source")
-    if source != "external":
+    metadata = confidence_metadata or {}
+    source = metadata.get("source")
+    # Under UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT the estimator's source is
+    # always derived; the statement mark says the row's recorded confidence is
+    # still the caller's statement.
+    if source != "external" and not statement_was_reported(metadata):
         return f"derived:{source or 'unknown'}"
     if isinstance(agent_state, dict) and agent_state.get("confidence_dampened"):
         return "reported_dampened"
@@ -1258,7 +1267,26 @@ class UNITARESMonitor:
         # to produce grounded complexity that feeds into EISV dynamics.
         response_text = agent_state.get('response_text', '')
         self_complexity = agent_state.get('complexity')
-        self_confidence = confidence  # May be None at this point
+        # The caller's statement, None when omitted. Kept for the records of
+        # the statement only: the dual-log reflective entry (and its reported
+        # over/underconfidence flags), the prediction record_result pairs with,
+        # and the audit row.
+        self_confidence = confidence
+        # What the estimator is allowed to see of it. Under
+        # UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT (default off) that is
+        # nothing: every estimator step below runs as it does when the caller
+        # omits a confidence. With the switch off it is the statement itself.
+        statement_inert = confidence_statement_inert_enabled()
+        estimator_statement = None if statement_inert else confidence
+        # A value a relay filled in for a caller that stated nothing (the
+        # gateway's default) is not a statement. Read only under the switch.
+        statement_made = self_confidence is not None and not (
+            isinstance(agent_state, dict) and agent_state.get("confidence_defaulted")
+        )
+        if statement_inert and not statement_made:
+            # So the stand-in also mints no prediction, sets no previous
+            # confidence and reaches no reflective entry: an omission.
+            self_confidence = None
         client_session_id = agent_state.get('client_session_id', '')
         
         # Extract tool usage stats for complexity grounding
@@ -1317,7 +1345,7 @@ class UNITARESMonitor:
         drift_vector, agent_drift_norm = self._compute_drift_vector(
             grounded_agent_state=grounded_agent_state,
             agent_state=agent_state,
-            confidence=self_confidence,
+            confidence=estimator_statement,
             task_type=task_type,
             continuity_metrics=continuity_metrics,
         )
@@ -1539,7 +1567,9 @@ class UNITARESMonitor:
         # When agent reports confidence, use it as-is — capping created calibration
         # circularity (derived from EISV, compared against EISV-derived health).
         # When no confidence reported, derive from observed tool outcomes as fallback.
-        if confidence is None:
+        # Under UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT a reported confidence is
+        # not used here either: the derived value is computed on every check-in.
+        if estimator_statement is None:
             confidence, confidence_metadata = derive_confidence(
                 self.state,
                 agent_id=self.agent_id,
@@ -1549,6 +1579,10 @@ class UNITARESMonitor:
                     else None
                 ),
             )
+            if statement_inert:
+                # Says whether the caller stated one, without changing the
+                # estimator's own source above.
+                mark_statement(confidence_metadata, self_confidence if statement_made else None)
         else:
             confidence = float(confidence)
             # Agent-reported confidence is taken at face value, but it has NOT
@@ -1897,14 +1931,28 @@ class UNITARESMonitor:
         # Log decision via audit logger (for accountability and transparency).
         # Records the un-suppressed decision so operators can later analyze
         # whether suppression masked real drift; gap_suppressed flag in details.
+        # The row's confidence stays the caller's statement when one was made
+        # (confidence_source 'reported' / 'reported_dampened'), so claim scoring
+        # still reads what was claimed. When the estimator did not use it, the
+        # value it used instead is recorded beside it.
+        statement_kept_from_estimator = statement_inert and statement_made
+        audit_estimator_details = (
+            {
+                'estimator_confidence': float(confidence),
+                'estimator_confidence_source': f"derived:{confidence_metadata.get('source') or 'unknown'}",
+            }
+            if statement_kept_from_estimator
+            else {}
+        )
         audit_logger.log_auto_attest(
             agent_id=self.agent_id,
-            confidence=confidence,
+            confidence=float(self_confidence) if statement_kept_from_estimator else confidence,
             ci_passed=False,  # CI status not available in governance_monitor
             risk_score=risk_score,
             decision=decision['action'],
             details={
                 'reason': decision.get('reason', ''),
+                **audit_estimator_details,
                 # Claim provenance for external-grounding calibration: a
                 # derived value scored against outcomes is circular.
                 'confidence_source': claim_confidence_source(
