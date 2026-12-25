@@ -464,6 +464,25 @@ def test_receipt_check_in_does_not_consume_source_changed_notice():
     assert direct_monitor._axis_readings_shown_from == "behavioral"
 
 
+@pytest.mark.asyncio
+async def test_middleware_stamps_sync_state_alias_key_for_explicit_receipt_and_not_direct_update():
+    """resolve_alias + validate_params stamp SYNC_STATE_ALIAS_KEY on sync_state(response_mode='receipt') only."""
+    from src.mcp_handlers.middleware import DispatchContext
+    from src.mcp_handlers.middleware.params_step import resolve_alias, validate_params
+    from src.mcp_handlers.support.param_normalization import SYNC_STATE_ALIAS_KEY
+
+    sync_args = {"response_text": "step", "complexity": 0.5, "response_mode": "receipt"}
+    name, sync_args, ctx = await resolve_alias("sync_state", sync_args, DispatchContext())
+    name, sync_args, ctx = await validate_params(name, sync_args, ctx)
+    assert name == "process_agent_update"
+    assert sync_args.get(SYNC_STATE_ALIAS_KEY) is True
+
+    direct_args = {"response_text": "step", "complexity": 0.5, "response_mode": "receipt", SYNC_STATE_ALIAS_KEY: True}
+    name2, direct_args, ctx2 = await resolve_alias("process_agent_update", direct_args, DispatchContext())
+    name2, direct_args, ctx2 = await validate_params(name2, direct_args, ctx2)
+    assert SYNC_STATE_ALIAS_KEY not in direct_args
+
+
 def test_full_mode_carries_held_axes_parity():
     from src.mcp_handlers.response_formatter import format_response
 
