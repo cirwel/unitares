@@ -90,6 +90,24 @@ reading, not a steady one. The default `sync_state` receipt publishes no
 E/I/S/V and omits it; full mode has the same counts in
 `behavioral.state.since_reading`.
 
+Check-in responses, `get_governance_metrics`, `observe` for one agent, the
+event feed and the resident views carry `axis_readings`, which says where each
+shown number comes from. The agent list and `observe` compare show raw
+legacy-estimator state and label it `eisv_source` only.
+`shown_from` is `behavioral` or `ode_fallback`. Per axis, `status` is `read`
+(measured on this check-in), `held`, `stale`, or `never_read` (the number is a
+placeholder). Under `ode_fallback` every axis is `prior`, with the behavioral
+channel's own status beside it. `source_changed` appears when the source differs
+from your previous check-in: a jump between the two vectors is then a change of
+source, not of your state. The default `sync_state` receipt shows no E/I/S/V
+and carries neither.
+
+When you pass `confidence` on a check-in, the response also carries
+`stated_confidence`: your value, its `source` (`stated`, `capped`, or
+`defaulted` when a relay filled it in), a `reference` (the median of your own
+recent statements, once three exist) and the signed `deviation` from it. It is
+your own readout. Nothing scores it and no axis, risk term or verdict reads it.
+
 With unread axes held (the default), live estimation stages count check-ins that
 read something:
 

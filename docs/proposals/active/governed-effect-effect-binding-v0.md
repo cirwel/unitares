@@ -1,15 +1,15 @@
 # Governed-Effect — Effect-Binding (design v0.2, review-folded)
 
-**Status:** Design v0.2, review-folded — **demand-gated and not built**. The document says so in its own terms: a design pass rather than an implementation plan, to be built only when its §8 trigger fires, because the v0 bounding factors still hold. Successor to the §7 strong-tier re-certification; tracks the one accepted v0 residual named there.
+**Status:** Design v0.2, review-folded. **Phase 1 (content binding) is built** (#1237, #1240, #1249, merged 2026-06-29) and enforced per effect type by the `UNITARES_GOVERNED_EFFECT_BINDING*` flags, unset = off. **Phase 2 (identity binding, T3) is demand-gated and not built.** Successor to the §7 strong-tier re-certification; tracks the one accepted v0 residual named there.
 
 Successor to the §7 strong-tier re-certification (#1074, live 2026-06-26; design
-in `governed-effect-s7-strong-tier-recert.md`). Tracks the one **accepted v0
+in `../archive/governed-effect-s7-strong-tier-recert.md`). Tracks the one **accepted v0
 residual** named there and in #1075: §7 proves the proposer's *identity
 strength*, not *per-effect authorization*.
 
-This is a **design pass, not an implementation plan**, and **demand-gated** — the
-v0 bounding factors (bearer + §6 + ~1h `exp`) still hold; build only when §8
-fires. v0.2 folds an adversarial review pass (code claims re-verified against
+This began as a **design pass, not an implementation plan**. Phase 1 (content
+binding) is built; Phase 2 (identity binding) stays **demand-gated**, built
+only when §8 fires. v0.2 folds an adversarial review pass (code claims re-verified against
 source; two critical design holes — enrollment-spoof and a self-contradictory
 signed tuple — plus four major gaps, all addressed below).
 
@@ -23,7 +23,8 @@ signed tuple — plus four major gaps, all addressed below).
 ## 1. The gap (grounded, re-verified 2026-06-28)
 
 §7 forwards the proposer's `continuity_token`; gov-mcp `/v1/effect-veto`
-(`src/http_api.py:696`, `recertify_strong_tier` at `:760`) re-certifies it to
+(`http_effect_veto` in `src/http_routes/effects.py`; `recertify_strong_tier` in
+`src/mcp_handlers/identity/session.py`) re-certifies it to
 `strong` iff the token's HMAC + `exp` verify **and**
 `extract_token_agent_uuid(token) == proposer_agent_uuid`. The token attests *"I
 am strong-identity A, valid until `exp`."* It says **nothing about this effect**.
@@ -352,16 +353,16 @@ exists where T3 is a credible concern.
 
 ## 11. References
 
-- §7 recert: `governed-effect-s7-strong-tier-recert.md`, #1074 (`c5feb33c`)
+- §7 recert: `../archive/governed-effect-s7-strong-tier-recert.md`, #1074 (`c5feb33c`)
 - §6 veto: #1073 · first execute slice: #1067 · Phase-4 design: #1066
 - Custody-by-delegation primitive: `docs/proposals/archive/orchestrator-vouched-identity-v0.md` (#827)
 - Bearer / enrollment framing: `src/identity/agent_identity_credential.py` (AIC),
   `docs/ontology/identity.md` §S19 / "three stances", `docs/ontology/plan.md` 2026-04-25
 - effect_id / idempotency / payload_sha256:
   `elixir/lease_plane/lib/unitares_lease_plane/governed_effect.ex`
-  (`gen_effect_id/0` :775, `idempotency_digest/1` :107, `@credential_key_substrings` :70),
+  (`gen_effect_id/0`, `idempotency_digest/1`, `@credential_key_substrings`),
   `effect_repo.ex`; execute flags `application.ex:63-81`
 - continuity_token primitives: `src/mcp_handlers/identity/session.py`
-  (`_get_continuity_secret` :164, `resolve_continuity_token`, `extract_token_agent_uuid`)
-- veto endpoint: `src/http_api.py:696` (`http_effect_veto`), `recertify_strong_tier` :760
+  (`_get_continuity_secret`, `resolve_continuity_token`, `extract_token_agent_uuid`)
+- veto endpoint: `src/http_routes/effects.py` (`http_effect_veto`); `recertify_strong_tier` in `src/mcp_handlers/identity/session.py`
 - Issue: #1075

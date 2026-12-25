@@ -51,6 +51,8 @@ defmodule UnitaresLeasePlane.HTTPRouter do
   # 422 / 415 schema_invalid responses instead of Bandit's default empty 400.
   plug(UnitaresLeasePlane.SafeParsers,
     parsers: [:json],
+    # The pre-1.21 Plug JSON default, kept explicit (Plug 1.21 lowers it to 1 MB).
+    length: 8_000_000,
     pass: ["application/json"],
     json_decoder: Jason,
     body_reader: {UnitaresLeasePlane.RawBodyReader, :read_body, []}
