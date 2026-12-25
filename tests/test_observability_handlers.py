@@ -224,6 +224,26 @@ class TestHandleObserveAgent:
         server.load_metadata_async.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("fails", [False, True])
+    async def test_tool_outcomes_sit_beside_the_observation(self, fails):
+        """Host tool counts are returned unscored; a failed read drops only them."""
+        uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        server = _build_mock_server(agent_ids=[uuid])
+        reading = {"turns_recorded": 2, "tool_calls": 7, "marked_errors": 1}
+        read = AsyncMock(side_effect=RuntimeError("db down") if fails else None, return_value=reading)
+
+        with patch(_PATCH_SERVER, server), \
+             patch(_PATCH_CTX, return_value=uuid), \
+             patch("src.runtime_observations.read_tool_outcomes", read):
+            from src.mcp_handlers.observability.handlers import handle_observe_agent
+            data = parse_result(await handle_observe_agent({}))
+
+        assert data["success"] is True
+        read.assert_awaited_once_with(uuid)
+        assert "tool_outcomes" not in data["observation"]
+        assert data.get("tool_outcomes") == (None if fails else reading)
+
+    @pytest.mark.asyncio
     async def test_resolves_the_handle_the_listing_prints(self):
         """The id agent(action='list') shows a non-operator caller must observe.
 
