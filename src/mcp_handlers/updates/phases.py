@@ -783,6 +783,22 @@ def transform_inputs(ctx: UpdateContext) -> Optional[Sequence[TextContent]]:
         raw_epistemic_class = "agent_report"
     ctx.epistemic_class = raw_epistemic_class
 
+    from src.confidence import confidence_statement_inert_enabled
+    from src.stated_confidence import DEFAULTED_SOURCES
+
+    _relay_marker = ctx.arguments.get("confidence_source")
+    ctx.confidence_defaulted = (
+        ctx.confidence is not None
+        and isinstance(_relay_marker, str)
+        and _relay_marker in DEFAULTED_SOURCES
+    )
+    # Under the stated-confidence switch a relay default is an omission. It is
+    # cleared here, before anything reads it, so no path (the monitor, the
+    # checkpoint-only prediction, evidence recording, the cap below) treats the
+    # stand-in as the caller's claim. The trace still names it as defaulted.
+    if ctx.confidence_defaulted and confidence_statement_inert_enabled():
+        ctx.confidence = None
+
     # Low-assurance identity should not drive high-confidence updates.
     if ctx.identity_assurance.get("tier") == "weak" and ctx.confidence is not None:
         original_confidence = ctx.confidence
@@ -1008,6 +1024,8 @@ async def prepare_unlocked_inputs(ctx: UpdateContext) -> None:
         "complexity": ctx.complexity,
         "epistemic_class": ctx.epistemic_class,
         "confidence_dampened": ctx.confidence_dampened,
+        # A relay's stand-in (the gateway's 0.7) is not the caller's statement.
+        "confidence_defaulted": ctx.confidence_defaulted,
     }
     ctx.submitted_afferents = None
     try:
