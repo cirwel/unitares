@@ -52,6 +52,14 @@ defmodule AgentOrchestrator.HTTPRouter do
   `allow`, which is the default only when no profiles file is configured.
   `/v1/health` reports the profile state and the raw-spawn mode.
 
+  A profile marked `write_capable` lets its agent change files. With
+  `AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN` set, such a profile starts only for
+  a request that presented that token; the shared bearer gets 403
+  `write_profile_requires_write_token`. The check runs before admission and
+  before a keyed retry is replayed. Without the variable the shared bearer
+  starts every profile, as before. `/v1/health` reports `write_token` as
+  `set` or `unset`.
+
   ## Envelope
 
   Every response is `{ok: boolean, ...}` JSON with a `protocol_version` field.
@@ -59,7 +67,7 @@ defmodule AgentOrchestrator.HTTPRouter do
   `lease_denied` / `idempotency_conflict` / `idempotency_outcome_unknown` /
   `idempotency_unavailable` / `await_timeout` / `unknown_profile` /
   `profiles_unavailable` / `profile_unconfigured` / `profile_changed` / `rate_limited` /
-  `service_unavailable`) rather than leaky
+  `write_profile_requires_write_token` / `service_unavailable`) rather than leaky
   HTML — same typed-absence discipline as the lease plane router.
   """
 
@@ -68,6 +76,7 @@ defmodule AgentOrchestrator.HTTPRouter do
 
   require Logger
 
+  alias AgentOrchestrator.HTTPAuth
   alias AgentOrchestrator.Profiles
 
   @protocol_version "v0.2"
@@ -77,7 +86,7 @@ defmodule AgentOrchestrator.HTTPRouter do
   # Auth BEFORE parsing: an unauthenticated caller must not be able to reach the
   # spawn path or probe routes by sending a body. Bearer auth reads only the
   # authorization header, so it needs no parsed body.
-  plug(AgentOrchestrator.HTTPAuth)
+  plug(HTTPAuth)
 
   # SafeParsers wraps Plug.Parsers so malformed JSON / wrong media type become
   # typed 422 / 415 at one named site, rather than Bandit's default empty 400
@@ -109,7 +118,8 @@ defmodule AgentOrchestrator.HTTPRouter do
       status: "ok",
       active_agents: AgentOrchestrator.count(),
       idempotency: AgentOrchestrator.SpawnGate.status(),
-      profiles: Profiles.status()
+      profiles: Profiles.status(),
+      write_token: if(HTTPAuth.write_token(), do: "set", else: "unset")
     })
   end
 
@@ -175,7 +185,10 @@ defmodule AgentOrchestrator.HTTPRouter do
 
   defp profile_spawn(conn) do
     with {:ok, idempotency_key} <- fetch_idempotency_key(conn),
-         {:ok, prepared} <- prepare_profile(conn.body_params) do
+         {:ok, prepared} <- prepare_profile(conn.body_params),
+         # Before spawn_admitted/2, which both admits a new start and replays
+         # a keyed one: neither happens for a request refused here.
+         :ok <- write_allowed(conn, prepared) do
       case spawn_admitted(prepared, idempotency_key) do
         {:ok, execution_id, disposition} ->
           status = if disposition == :idempotent, do: 200, else: 201
@@ -196,9 +209,27 @@ defmodule AgentOrchestrator.HTTPRouter do
         {status, error} = profile_error(code)
         json(conn, status, %{ok: false, error: error, detail: detail})
 
+      {:error, :write_token_required} ->
+        json(conn, 403, %{
+          ok: false,
+          error: "write_profile_requires_write_token",
+          reason:
+            "this profile is write-capable; present AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN as the bearer"
+        })
+
       {:error, detail} ->
         json(conn, 422, %{ok: false, error: "schema_invalid", detail: detail})
     end
+  end
+
+  # The profile's own attribute decides, never its name. `prepared` is one
+  # reading of the loaded profiles, and its revision covers the attribute:
+  # admission refuses the request as changed (`profile_changed`) if a reload
+  # has altered the attribute since, so nothing starts on a stale answer.
+  defp write_allowed(conn, prepared) do
+    if prepared.write_capable and not HTTPAuth.write_authorized?(conn),
+      do: {:error, :write_token_required},
+      else: :ok
   end
 
   defp prepare_profile(body) do
