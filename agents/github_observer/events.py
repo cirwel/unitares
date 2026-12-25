@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from typing import Any
@@ -1077,7 +1077,9 @@ def claim_checked_events(
     checked_head_shas: Collection[str] | None = None,
     run_events_by_id: Mapping[int, str] | None = None,
     head_first_seen: Mapping[str, datetime] | None = None,
+    settled_claim: Callable[[str], bool] = lambda ckey: False,
     settled_claim_keys: set[str] | None = None,
+    defer_new_claims: bool = False,
     merged_at: str | None = None,
     other_agent_prs: Collection[int] = (),
     agent_prs: Collection[Mapping[str, Any]] = (),
@@ -1224,8 +1226,11 @@ def claim_checked_events(
     claim_records: dict[str, dict[str, Any]] = {}
 
     for idx, checkin in enumerate(agent_checkins):
+        if defer_new_claims:
+            break
         state_id = int(checkin["state_id"])
-        if state_id in active_claims:
+        ckey_candidate = claim_key(pr, state_id)
+        if state_id in active_claims or settled_claim(ckey_candidate):
             continue
         checkin_ts: datetime = checkin["_ts"]
         if pr_merged_dt is not None and checkin_ts > pr_merged_dt:

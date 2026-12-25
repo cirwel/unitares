@@ -507,6 +507,7 @@ def collect_pr_events(
 
     runs: list[Mapping[str, Any]] = []
     incomplete_shas: set[str] = set()
+    aux_claim_read_failed = False
     for run in listed:
         if run.get("id") is None or not run_belongs_to_pr(run, pr, shas):
             continue
@@ -527,6 +528,7 @@ def collect_pr_events(
                 try:
                     runs.append(reader.run_attempt(repo, int(run["id"]), earlier))
                 except GitHubError:
+                    aux_claim_read_failed = True
                     on_claim_read_error()
                     if isinstance(run.get("head_sha"), str):
                         incomplete_shas.add(str(run["head_sha"]))
@@ -552,7 +554,10 @@ def collect_pr_events(
         except GitHubError:
             if optional:
                 # Keep Stage 1 events intact, count the incomplete claim read,
-                # and leave ``sha`` out of ``checked_head_shas``.
+                # defer opening new claims on partial history, and leave ``sha``
+                # out of ``checked_head_shas``.
+                nonlocal aux_claim_read_failed
+                aux_claim_read_failed = True
                 on_claim_read_error()
                 return
             raise
@@ -631,7 +636,9 @@ def collect_pr_events(
             checked_head_shas=checked_head_shas - incomplete_shas,
             run_events_by_id=run_events_by_id,
             head_first_seen=starts,
+            settled_claim=lambda ckey: settled_claim(ckey) or seen(f"{ckey}:open"),
             settled_claim_keys=settled_out,
+            defer_new_claims=aux_claim_read_failed,
             merged_at=merged_ts,
             other_agent_prs=other_agent_prs,
             agent_prs=agent_prs,

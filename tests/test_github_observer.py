@@ -3930,16 +3930,18 @@ def test_round4_optional_check_read_isolation_multi_pr_lists_branch_boundaries_a
     head_a = "262a42ab60980bbfcb40f6edc2d84bc3fa8662d4"
 
     # 1. P2: A GitHubError when fetching auxiliary check_runs for an older commit SHA
-    # must NOT abort Stage 1 event collection, and leaves that SHA unable to close claims;
+    # must NOT abort Stage 1 event collection, defers opening new claims on incomplete
+    # history, and still allows an already-open claim to close on healthy current HEAD;
     # once a claim is closed, subsequent polls make ZERO auxiliary check_runs calls.
     class OldShaCheckErrorReader(FakeReader):
-        def __init__(self):
+        def __init__(self, fail_old_shas: bool = True):
             super().__init__(pulls=[pr_open])
+            self._fail_old_shas = fail_old_shas
             self.check_calls: list[str] = []
 
         def check_runs(self, repo, sha):
             self.check_calls.append(sha)
-            if sha != HEAD:
+            if self._fail_old_shas and sha != HEAD:
                 raise obs.GitHubError("422 Unprocessable Entity for GC'd SHA")
             return super().check_runs(repo, sha)
 
@@ -3947,7 +3949,56 @@ def test_round4_optional_check_read_isolation_multi_pr_lists_branch_boundaries_a
     tl = _StaticTimelineReader(
         {AGENT: [_checkin(930, "2026-11-14T00:30:00Z", "All tests passed.")]}
     )
-    r1 = OldShaCheckErrorReader()
+    # Poll 0: auxiliary read fails before claim 930 has opened -> Stage 1 events emit,
+    # claim_reads_failed >= 1, and opening is safely deferred until history is readable!
+    r0 = OldShaCheckErrorReader(fail_old_shas=True)
+    posted0: list[dict] = []
+    counts0 = obs.run_cycle(
+        r0,
+        [REPO],
+        type("W", (), {"write": lambda self, e: (posted0.append(e), "written")[1]})(),
+        seen=store.has,
+        mark=store.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+        claim_store=store,
+    )
+    assert counts0["prs_failed"] == 0 and counts0["prs_read"] == 1
+    assert counts0["claim_reads_failed"] >= 1
+    assert any(e["type"] == "github.pr_opened" for e in posted0)
+    assert not [e for e in posted0 if e["type"] == "github.claim_checked"]
+
+    # Poll 1: seed claim 930 as already open on head_a while old SHA check_runs still 422s ->
+    # closes cleanly on healthy current HEAD!
+    store.put_open_claim(
+        f"{RID}#3259:claim:930",
+        RID,
+        3259,
+        930,
+        {
+            "agent_uuid": AGENT,
+            "repo": REPO,
+            "repo_id": RID,
+            "pr": 3259,
+            "checkin_state_id": 930,
+            "checkin_ts": "2026-11-14T00:30:00Z",
+            "open_ci_ts": "2026-11-14T00:42:18Z",
+            "head_sha": head_a,
+            "excerpt": "All tests passed.",
+            "ci_conclusion": "failure",
+            "source": "actions",
+            "workflow": "Tests",
+            "run_id": 43534989292,
+            "attempt": 1,
+            "ci_event": "pull_request",
+            "body_hash": "init",
+            "body_had_claim": False,
+            "body_line_hashes": [],
+        },
+    )
+    store.add(f"{RID}#3259:claim:930:open", "github.claim_checked")
+    r1 = OldShaCheckErrorReader(fail_old_shas=True)
     posted1: list[dict] = []
     counts1 = obs.run_cycle(
         r1,
@@ -3962,11 +4013,8 @@ def test_round4_optional_check_read_isolation_multi_pr_lists_branch_boundaries_a
     )
     assert counts1["prs_failed"] == 0 and counts1["prs_read"] == 1
     assert counts1["claim_reads_failed"] >= 1
-    assert any(e["type"] == "github.pr_opened" for e in posted1)
-    # Closed on current HEAD (whose check_runs succeeded):
     assert [(e["status"], e["closed_by"]) for e in posted1 if e["type"] == "github.claim_checked"] == [
-        ("open", None),
-        ("closed", "ci_passed"),
+        ("closed", "ci_passed")
     ]
 
     # Next poll after claim 930 is already closed: ONLY current HEAD check_runs is read!
@@ -4287,12 +4335,31 @@ def test_round5_previously_failing_now_pass_and_settled_agreeing_claims_extra_re
     assert store.count() == counts_poll1["events_new"]
     assert store.has_settled_claim(f"{RID}#3259:claim:970")
 
-    # Poll 2: settled claim triggers ZERO run_attempt and ZERO non-HEAD check_runs reads!
-    r_poll2 = AgreeingMultiAttemptReader(fail_aux=True)
+    # Poll 2: even if attempt 2 on HEAD later FAILS or a new failing head is pushed within
+    # the 120m window, the settled claim triggers ZERO extra reads and NEVER opens!
+    class FailingAttempt2AfterSettledReader(AgreeingMultiAttemptReader):
+        def workflow_runs(self, repo, branch):
+            out = []
+            for r in FakeReader.workflow_runs(self, repo, branch):
+                if r["head_sha"] == HEAD and r["name"] == "Tests":
+                    out.append(
+                        dict(
+                            r,
+                            run_attempt=2,
+                            conclusion="failure",
+                            updated_at="2026-11-14T02:00:00Z",
+                        )
+                    )
+                elif r["head_sha"] == HEAD:
+                    out.append(r)
+            return out
+
+    r_poll2 = FailingAttempt2AfterSettledReader(fail_aux=True)
+    posted_poll2: list[dict] = []
     counts_poll2 = obs.run_cycle(
         r_poll2,
         [REPO],
-        type("W", (), {"write": lambda self, e: "written"})(),
+        type("W", (), {"write": lambda self, e: (posted_poll2.append(e), "written")[1]})(),
         seen=store.has,
         mark=store.add,
         since=SINCE,
@@ -4304,9 +4371,11 @@ def test_round5_previously_failing_now_pass_and_settled_agreeing_claims_extra_re
     assert r_poll2.attempt_calls == []
     assert r_poll2.check_calls == [HEAD]
     assert counts_poll2["claim_reads_failed"] == 0
+    assert not [e for e in posted_poll2 if e["type"] == "github.claim_checked"]
 
-    # And when an unsettled claim hits an auxiliary GitHubError, Stage 1 events survive
-    # while main() exits 1 with claim_reads_failed > 0!
+    # And when an unsettled claim hits an auxiliary GitHubError (e.g. attempt 1 passed and
+    # was already marked seen, attempt 2 failed, and re-reading attempt 1 returns 502),
+    # Stage 1 events survive, NO false :open is emitted, and main() exits 1!
     state_fail = tmp_path / "aux_fail.sqlite3"
     pre_store = FingerprintStore(state_fail)
     # Pre-mark attempt 1's Stage 1 ci_result so run_attempt is a Stage-2-only read:
@@ -4314,7 +4383,11 @@ def test_round5_previously_failing_now_pass_and_settled_agreeing_claims_extra_re
     pre_store.close()
 
     monkeypatch.setattr(obs, "UnitaresTimelineReader", lambda *a, **k: tl_agree)
-    monkeypatch.setattr(obs, "GitHubReader", lambda client: AgreeingMultiAttemptReader(fail_aux=True))
+    monkeypatch.setattr(
+        obs,
+        "GitHubReader",
+        lambda client: FailingAttempt2AfterSettledReader(fail_aux=True),
+    )
     monkeypatch.setenv("GITHUB_TOKEN", "t")
     rc = obs.main(
         [
@@ -4329,5 +4402,7 @@ def test_round5_previously_failing_now_pass_and_settled_agreeing_claims_extra_re
     )
     assert rc == 1
     captured = capsys.readouterr()
-    assert any(json.loads(line)["type"] == "github.pr_opened" for line in captured.out.splitlines())
+    dry_lines = [json.loads(line) for line in captured.out.splitlines()]
+    assert any(e["type"] == "github.pr_opened" for e in dry_lines)
+    assert not [e for e in dry_lines if e["type"] == "github.claim_checked"]
     assert json.loads(captured.err)["claim_reads_failed"] >= 1
