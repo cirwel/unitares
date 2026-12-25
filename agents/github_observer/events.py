@@ -427,19 +427,19 @@ _CLAIM_ADVERBS = r"(?:all|now|still|locally|completely|fully)"
 # clean shutdown", "Added tests for passing args", "Tests pass invalid tokens")
 # do not register as CI/test outcome claims.
 _INTRANSITIVE_TAIL = (
-    r"(?=$|[.,;:!?\)\]]|\s*\(|\s+(?:"
+    r"(?=$|[.,;:!?\)\]\u2026]|\s*\(|\s+(?:"
     r"and|or|but|so|locally|now|again|cleanly|here|too|yet|already|"
     r"on|in|at|with|without|under|after|before|across|from|"
     r"for\s+(?:pr|merge|review|now)|[—–-]"
-    r")(?![\w\u2026]))"
+    r")(?!\w))"
 )
 _INTRANSITIVE_FAILURE_TAIL = (
-    r"(?=$|[.,;:!?\)\]]|\s*\(|\s+(?:"
+    r"(?=$|[.,;:!?\)\]\u2026]|\s*\(|\s+(?:"
     r"and|or|but|so|because|while|when|locally|now|again|twice|still|yet|already|"
     r"here|too|intermittently|consistently|"
     r"on|in|at|with|without|under|after|before|during|across|from|due\s+to|"
     r"for\s+(?:pr|me|this|all|now)|[—–-]"
-    r")(?![\w\u2026]))"
+    r")(?!\w))"
 )
 _TOPIC_PREFIX_TAIL_RE = re.compile(
     r"\b(?:for|of|about|around|covering|handling|testing|verifying|checking|exercising|"
@@ -545,7 +545,7 @@ DEFAULT_CORRECTION_PATTERN = re.compile(
 )
 
 _CLAUSE_SPLIT_RE = re.compile(
-    r"((?:\.(?=\s|$))+|[;!\n]+|\s+[—–-]\s+|\b(?:but|however|although|though|whereas)\b)",
+    r"((?:\.(?=\s|$))+|\u2026+(?=\s)|\.{2,}(?=\s)|[;!\n]+|\s+[—–-]\s+|\b(?:but|however|although|though|whereas)\b)",
     re.IGNORECASE,
 )
 _CONTRASTIVE_SEP_RE = re.compile(r"\b(?:but|however|although|though|whereas)\b", re.IGNORECASE)
@@ -1760,11 +1760,11 @@ def claim_checked_events(
                 continue
             if checked_set is not None and cand_head not in checked_set:
                 continue
+            all_head_ci = [ci for ci in closure_ci if ci.get("head_sha") == cand_head]
             on_head = [
                 ci
-                for ci in closure_ci
-                if ci.get("head_sha") == cand_head
-                and (pr_merged_dt is None or ci["_ts"] <= pr_merged_dt)
+                for ci in all_head_ci
+                if pr_merged_dt is None or ci["_ts"] <= pr_merged_dt
             ]
             if not on_head:
                 continue
@@ -1780,7 +1780,7 @@ def claim_checked_events(
             slot_registered_at: dict[tuple[str, str, str], datetime] = dict(
                 (slot_started_by_head or {}).get(cand_head, {})
             )
-            for ci in on_head:
+            for ci in all_head_ci:
                 slot = _closure_slot(ci, run_events_by_id)
                 for ts_key in ("created_at", "run_started_at", "started_at"):
                     reg_dt = parse_iso_utc(ci.get(ts_key))
@@ -1794,7 +1794,7 @@ def claim_checked_events(
                     if p_slot not in slot_registered_at or p_reg < slot_registered_at[p_slot]:
                         slot_registered_at[p_slot] = p_reg
 
-            all_slots_on_head = {_closure_slot(ci, run_events_by_id) for ci in on_head}
+            all_slots_on_head = {_closure_slot(ci, run_events_by_id) for ci in all_head_ci}
             state_by_slot: dict[tuple[str, str, str], dict[str, Any]] = {}
             idx_ci = 0
             while idx_ci < len(on_head):

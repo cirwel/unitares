@@ -5818,3 +5818,62 @@ def test_round11_temporal_slot_closure_rerun_claims_wh_failures_and_truncated_ex
     assert [(c["status"], c["closed_by"], c["observed_at"]) for c in parallel_claims] == [
         ("open", None, "2026-11-14T00:10:00Z")
     ]
+
+    # Parallel E2E registered at 00:01 that fails at 00:40 AFTER merge at 00:30 must STILL
+    # block the 00:20 rerun closure (matching a poll while E2E was pending at merge)!
+    pr_merged_0030 = dict(
+        pr_h2,
+        state="closed",
+        merged_at="2026-11-14T00:30:00Z",
+    )
+
+    class PostMergeParallelFailReader(TemporalDownstreamReader):
+        def __init__(self):
+            super().__init__("poll_00_42_parallel_slow_failed")
+            self._pulls = [pr_merged_0030]
+
+    out_post_merge = io.StringIO()
+    obs.run_cycle(
+        PostMergeParallelFailReader(),
+        [REPO],
+        obs.DryRunWriter(out_post_merge),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {AGENT: [_checkin(1111, "2026-11-14T00:05:00Z", "All tests pass.")]}
+        ),
+    )
+    post_merge_claims = [
+        json.loads(line)
+        for line in out_post_merge.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["status"], c["closed_by"], c["observed_at"]) for c in post_merge_claims] == [
+        ("open", None, "2026-11-14T00:10:00Z")
+    ]
+
+    # And editing a complete PR body from "All tests pass now." to "All tests pass now…"
+    # (or "All tests pass…") keeps allow_truncated=True punctuation intact so it never
+    # falsely emits closed_by="pr_body_edit"!
+    for complete_ellipsis_body in (
+        f"<p>All tests pass now\u2026</p><p>UNITARES agent: {AGENT}</p>",
+        f"<p>All tests pass\u2026</p><p>UNITARES agent: {AGENT}</p>",
+    ):
+        pr_now_ellipsis = dict(
+            pr_h2,
+            updated_at="2026-11-14T00:28:00Z",
+            body_html=complete_ellipsis_body,
+        )
+        now_evs, _ = ev.claim_checked_events(
+            REPO,
+            pr_now_ellipsis,
+            ci_fail_only,
+            [_checkin(1108, "2026-11-14T00:05:00Z", "All tests pass.")],
+            AGENT,
+            prior_claims={1108: saved_1108},
+            pr_commit_shas=[discarded_h2],
+            checked_head_shas={discarded_h2},
+        )
+        assert now_evs == []
