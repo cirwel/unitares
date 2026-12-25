@@ -2131,6 +2131,9 @@ def _checkin(
         "505 passed, 0 failed",
         "Added tests for failed logins; all tests pass.",
         "No changes except docs; all tests passed.",
+        "The previously failing tests now pass.",
+        "Tests failed before the fix; all tests pass now.",
+        "Smoke test failed on run 1; all tests pass now.",
     ],
 )
 def test_is_success_claim_matches_positive_agent_claims(excerpt):
@@ -3958,6 +3961,7 @@ def test_round4_optional_check_read_isolation_multi_pr_lists_branch_boundaries_a
         claim_store=store,
     )
     assert counts1["prs_failed"] == 0 and counts1["prs_read"] == 1
+    assert counts1["claim_reads_failed"] >= 1
     assert any(e["type"] == "github.pr_opened" for e in posted1)
     # Closed on current HEAD (whose check_runs succeeded):
     assert [(e["status"], e["closed_by"]) for e in posted1 if e["type"] == "github.claim_checked"] == [
@@ -4050,3 +4054,280 @@ def test_round4_optional_check_read_isolation_multi_pr_lists_branch_boundaries_a
             "http://127.0.0.1:8767",
             opener=lambda req, timeout=30: _TruncatedResp(),
         ).checkins(AGENT)
+
+
+def test_round5_newer_head_green_before_slow_older_failure_and_multi_commit_force_push(
+    tmp_path, pr_open
+):
+    head_a = "262a42ab60980bbfcb40f6edc2d84bc3fa8662d4"
+    ancestor_c1 = "fe9a299e23c8c77d4a98fca08042d2189c3e58a5"
+
+    # 1. P1: 00:30 check-in "all tests pass"; 00:34 head A's Review Gate passes (pairing to A);
+    # 00:38 head B (HEAD) is pushed and goes 100% green by 00:50; 01:05 head A's uncancelled
+    # slow Tests run finally finishes with failure -> claim MUST open at 01:05 AND close via B!
+    class FastNewHeadSlowOldFailReader(FakeReader):
+        def __init__(self):
+            super().__init__(pulls=[pr_open])
+
+        def workflow_runs(self, repo, branch):
+            out = []
+            for r in super().workflow_runs(repo, branch):
+                if r["head_sha"] == head_a and r["name"] == "Review Gate":
+                    out.append(dict(r, conclusion="success", updated_at="2026-11-14T00:34:00Z"))
+                elif r["head_sha"] == head_a and r["name"] == "Tests":
+                    out.append(dict(r, conclusion="failure", updated_at="2026-11-14T01:05:00Z"))
+                elif r["head_sha"] == HEAD:
+                    out.append(dict(r, conclusion="success", updated_at="2026-11-14T00:50:00Z"))
+            return out
+
+        def check_runs(self, repo, sha):
+            if sha == HEAD:
+                return [
+                    dict(c, completed_at="2026-11-14T00:49:00Z")
+                    for c in super().check_runs(repo, sha)
+                ]
+            return []
+
+    out1 = io.StringIO()
+    obs.run_cycle(
+        FastNewHeadSlowOldFailReader(),
+        [REPO],
+        obs.DryRunWriter(out1),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {AGENT: [_checkin(950, "2026-11-14T00:30:00Z", "All tests pass.")]}
+        ),
+    )
+    claims1 = [
+        json.loads(line)
+        for line in out1.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["status"], c["closed_by"], c["head_sha"], c["observed_at"]) for c in claims1] == [
+        ("open", None, head_a, "2026-11-14T01:05:00Z"),
+        ("closed", "ci_passed", HEAD, "2026-11-14T01:05:00Z"),
+    ]
+
+    # 2. P2: Multi-commit PR with surviving ancestor c1 (CI at 23:45) + discarded force-pushed
+    # c2 (head_a, CI started 00:33, failed 00:42) + amended c2' (HEAD, CI at 01:25, failing):
+    # (a) c1's older CI at 23:45 must NOT mark c2 superseded at 00:35 check-in -> claim opens!
+    # (b) a late pass on older ancestor c1 must NOT close the claim opened on newer c2!
+    class MultiCommitForcePushReader(FakeReader):
+        def __init__(self):
+            super().__init__(pulls=[pr_open])
+
+        def commit_shas(self, repo, number):
+            # Surviving ancestor c1 + amended tip HEAD; head_a (c2) was force-pushed away!
+            return [ancestor_c1, HEAD]
+
+        def workflow_runs(self, repo, branch):
+            out = []
+            for r in super().workflow_runs(repo, branch):
+                if r["head_sha"] == ancestor_c1:
+                    # Ancestor c1 started at 23:40 and had a late re-run pass at 00:55
+                    out.append(
+                        dict(
+                            r,
+                            created_at="2026-11-13T23:40:00Z",
+                            conclusion="success",
+                            updated_at="2026-11-14T00:55:00Z",
+                        )
+                    )
+                elif r["head_sha"] == head_a and r["name"] == "Tests":
+                    out.append(
+                        dict(
+                            r,
+                            created_at="2026-11-14T00:33:00Z",
+                            conclusion="failure",
+                            updated_at="2026-11-14T00:42:18Z",
+                        )
+                    )
+                elif r["head_sha"] == HEAD and r["name"] == "Tests":
+                    out.append(
+                        dict(
+                            r,
+                            created_at="2026-11-14T01:15:00Z",
+                            conclusion="failure",
+                            updated_at="2026-11-14T01:25:36Z",
+                        )
+                    )
+            return out
+
+        def check_runs(self, repo, sha):
+            return []
+
+    out2 = io.StringIO()
+    obs.run_cycle(
+        MultiCommitForcePushReader(),
+        [REPO],
+        obs.DryRunWriter(out2),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {AGENT: [_checkin(951, "2026-11-14T00:35:00Z", "All tests green.")]}
+        ),
+    )
+    claims2 = [
+        json.loads(line)
+        for line in out2.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["checkin_state_id"], c["status"], c["head_sha"]) for c in claims2] == [
+        (951, "open", head_a)
+    ]
+
+
+def test_round5_previously_failing_now_pass_and_settled_agreeing_claims_extra_reads(
+    tmp_path, pr_open, monkeypatch, capsys
+):
+    head_a = "262a42ab60980bbfcb40f6edc2d84bc3fa8662d4"
+
+    # 1. P2: "The previously failing tests now pass." while CI is still red must NOT close
+    # an open claim!
+    class StillFailingReader(FakeReader):
+        def workflow_runs(self, repo, branch):
+            return [
+                r
+                for r in super().workflow_runs(repo, branch)
+                if r["head_sha"] == head_a and r["name"] == "Tests"
+            ]
+
+        def check_runs(self, repo, sha):
+            return []
+
+    out_red = io.StringIO()
+    obs.run_cycle(
+        StillFailingReader(pulls=[pr_open]),
+        [REPO],
+        obs.DryRunWriter(out_red),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {
+                AGENT: [
+                    _checkin(960, "2026-11-14T00:30:00Z", "All tests pass."),
+                    _checkin(
+                        961,
+                        "2026-11-14T00:48:00Z",
+                        "The previously failing tests now pass.",
+                    ),
+                    _checkin(
+                        962,
+                        "2026-11-14T00:49:00Z",
+                        "Tests failed before the fix; all tests pass now.",
+                    ),
+                ]
+            }
+        ),
+    )
+    red_claims = [
+        json.loads(line)
+        for line in out_red.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["checkin_state_id"], c["status"]) for c in red_claims] == [(960, "open")]
+
+    # 2. P3: Agreeing claim records settled_claims (without changing store.count()), so Poll 2
+    # makes ZERO extra run_attempt or prior-head check_runs calls; and if a Stage-2-only
+    # run_attempt or check_runs read raises GitHubError, Stage 1 events survive while
+    # claim_reads_failed > 0 causes main() to exit 1.
+    class AgreeingMultiAttemptReader(FakeReader):
+        def __init__(self, fail_aux: bool = False):
+            super().__init__(pulls=[pr_open])
+            self.fail_aux = fail_aux
+            self.attempt_calls: list[tuple[int, int]] = []
+            self.check_calls: list[str] = []
+
+        def workflow_runs(self, repo, branch):
+            out = []
+            for r in super().workflow_runs(repo, branch):
+                if r["head_sha"] == HEAD and r["name"] == "Tests":
+                    out.append(dict(r, run_attempt=2))
+                elif r["head_sha"] == HEAD:
+                    out.append(r)
+            return out
+
+        def run_attempt(self, repo, run_id, attempt):
+            self.attempt_calls.append((run_id, attempt))
+            if self.fail_aux:
+                raise obs.GitHubError("502 on attempt re-read")
+            base = [r for r in super().workflow_runs(repo, "") if r["id"] == run_id][0]
+            return dict(base, run_attempt=attempt, conclusion="success", updated_at="2026-11-14T01:20:00Z")
+
+        def check_runs(self, repo, sha):
+            self.check_calls.append(sha)
+            if sha != HEAD and self.fail_aux:
+                raise obs.GitHubError("403 on old SHA check_runs")
+            return super().check_runs(repo, sha) if sha == HEAD else []
+
+    store = FingerprintStore(tmp_path / "settled.sqlite3")
+    tl_agree = _StaticTimelineReader(
+        {AGENT: [_checkin(970, "2026-11-14T01:15:00Z", "All tests green; ready to merge.")]}
+    )
+    r_poll1 = AgreeingMultiAttemptReader()
+    posted_poll1: list[dict] = []
+    counts_poll1 = obs.run_cycle(
+        r_poll1,
+        [REPO],
+        type("W", (), {"write": lambda self, e: (posted_poll1.append(e), "written")[1]})(),
+        seen=store.has,
+        mark=store.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl_agree,
+        claim_store=store,
+    )
+    assert store.count() == counts_poll1["events_new"]
+    assert store.has_settled_claim(f"{RID}#3259:claim:970")
+
+    # Poll 2: settled claim triggers ZERO run_attempt and ZERO non-HEAD check_runs reads!
+    r_poll2 = AgreeingMultiAttemptReader(fail_aux=True)
+    counts_poll2 = obs.run_cycle(
+        r_poll2,
+        [REPO],
+        type("W", (), {"write": lambda self, e: "written"})(),
+        seen=store.has,
+        mark=store.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl_agree,
+        claim_store=store,
+    )
+    store.close()
+    assert r_poll2.attempt_calls == []
+    assert r_poll2.check_calls == [HEAD]
+    assert counts_poll2["claim_reads_failed"] == 0
+
+    # And when an unsettled claim hits an auxiliary GitHubError, Stage 1 events survive
+    # while main() exits 1 with claim_reads_failed > 0!
+    state_fail = tmp_path / "aux_fail.sqlite3"
+    pre_store = FingerprintStore(state_fail)
+    # Pre-mark attempt 1's Stage 1 ci_result so run_attempt is a Stage-2-only read:
+    pre_store.add(f"{RID}#3259:ci:43539563127:1", "github.ci_result")
+    pre_store.close()
+
+    monkeypatch.setattr(obs, "UnitaresTimelineReader", lambda *a, **k: tl_agree)
+    monkeypatch.setattr(obs, "GitHubReader", lambda client: AgreeingMultiAttemptReader(fail_aux=True))
+    monkeypatch.setenv("GITHUB_TOKEN", "t")
+    rc = obs.main(
+        [
+            "--repo",
+            REPO,
+            "--state-path",
+            str(state_fail),
+            "--trusted-app",
+            f"{APP_ID}:{APP_ACTOR_ID}",
+            "--dry-run",
+        ]
+    )
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert any(json.loads(line)["type"] == "github.pr_opened" for line in captured.out.splitlines())
+    assert json.loads(captured.err)["claim_reads_failed"] >= 1

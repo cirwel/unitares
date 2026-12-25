@@ -511,9 +511,11 @@ DEFAULT_CORRECTION_PATTERN = re.compile(
 )
 
 _CLAUSE_SPLIT_RE = re.compile(
-    r"(?:[.;!\n]+|\s+[—–-]\s+|\b(?:but|however|although|though|whereas)\b)",
+    r"([.;!\n]+|\s+[—–-]\s+|\b(?:but|however|although|though|whereas)\b)",
     re.IGNORECASE,
 )
+_CONTRASTIVE_SEP_RE = re.compile(r"\b(?:but|however|although|though|whereas)\b", re.IGNORECASE)
+_NOW_WORD_RE = re.compile(r"\bnow\b", re.IGNORECASE)
 _EXCEPT_QUALIFIER_RE = re.compile(r"\bexcept\b", re.IGNORECASE)
 _NONZERO_FAILURE_COUNT_RE = (
     r"\b(?!0+\b)\d+\s+(?:\w+\s+){0,2}"
@@ -530,8 +532,12 @@ _BENIGN_ZERO_RE = re.compile(
     re.IGNORECASE,
 )
 _FIXED_FAILURE_RE = re.compile(
-    r"\b(?:fix(?:ed|es|ing)?|resolv(?:ed|es|ing)?|address(?:ed|es|ing)?|"
-    r"repair(?:ed|s|ing)?|clos(?:ed|es|ing)|clear(?:ed|s|ing)?|no\s+longer)\b",
+    r"(?:\b(?:fix(?:ed|es|ing)?|resolv(?:ed|es|ing)?|address(?:ed|es|ing)?|"
+    r"repair(?:ed|s|ing)?|clos(?:ed|es|ing)|clear(?:ed|s|ing)?|no\s+longer|"
+    r"previous(?:ly)?|former(?:ly)?|earlier|prior|initial(?:ly)?|original(?:ly)?|"
+    r"before|used\s+to)\b"
+    r"|\bnow\s+(?:all\s+)?(?:pass(?:ed|es|ing)?|green|clean|succeed(?:ed|s)?)\b"
+    r"|\b(?:pass(?:ed|es|ing)?|green|clean|succeed(?:ed|s)?)\s+now\b)",
     re.IGNORECASE,
 )
 _ACTIVE_FAILURE_RE = re.compile(
@@ -709,6 +715,22 @@ def _clause_has_valid_claim(clause: str, claim_pattern: re.Pattern[str]) -> bool
     return False
 
 
+def _split_clauses_with_seps(excerpt: str) -> list[tuple[str, str]]:
+    """Return ``[(leading_separator, clause), ...]`` in reading order."""
+    parts = _CLAUSE_SPLIT_RE.split(excerpt)
+    out: list[tuple[str, str]] = []
+    sep = ""
+    for idx, token in enumerate(parts):
+        if idx % 2 == 1:
+            sep = token
+        else:
+            stripped = token.strip()
+            if stripped:
+                out.append((sep, stripped))
+                sep = ""
+    return out
+
+
 def is_success_claim(
     excerpt: str | None,
     *,
@@ -717,12 +739,28 @@ def is_success_claim(
     """Whether a check-in excerpt claims passing tests/CI/build or merge readiness."""
     if not isinstance(excerpt, str) or not excerpt.strip():
         return False
-    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(excerpt) if c and c.strip()]
-    if not clauses:
+    clause_pairs = _split_clauses_with_seps(excerpt)
+    if not clause_pairs:
         return False
-    if any(_clause_has_active_failure(c) for c in clauses):
-        return False
-    return any(_clause_has_valid_claim(c, claim_pattern) for c in clauses)
+    has_claim = False
+    unresolved_failure = False
+    for sep, clause in clause_pairs:
+        failed = _clause_has_active_failure(clause)
+        claimed = (not failed) and _clause_has_valid_claim(clause, claim_pattern)
+        if failed:
+            unresolved_failure = True
+        elif claimed:
+            has_claim = True
+            if (
+                unresolved_failure
+                and not _CONTRASTIVE_SEP_RE.search(sep)
+                and _NOW_WORD_RE.search(clause)
+            ):
+                # A later non-contrastive clause explicitly stating tests/CI
+                # pass *now* ("Smoke test failed on run 1; all tests pass now")
+                # supersedes the historical failure mentioned before ";".
+                unresolved_failure = False
+    return has_claim and not unresolved_failure
 
 
 def _clause_has_valid_correction(clause: str, correction_pattern: re.Pattern[str]) -> bool:
@@ -753,7 +791,7 @@ def is_claim_correction(
     """Whether a later check-in or edited PR body acknowledges or corrects a claim."""
     if not isinstance(excerpt, str) or not excerpt.strip():
         return False
-    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(excerpt) if c and c.strip()]
+    clauses = [clause for _sep, clause in _split_clauses_with_seps(excerpt)]
     return any(_clause_has_valid_correction(c, correction_pattern) for c in clauses)
 
 
@@ -1039,6 +1077,7 @@ def claim_checked_events(
     checked_head_shas: Collection[str] | None = None,
     run_events_by_id: Mapping[int, str] | None = None,
     head_first_seen: Mapping[str, datetime] | None = None,
+    settled_claim_keys: set[str] | None = None,
     merged_at: str | None = None,
     other_agent_prs: Collection[int] = (),
     agent_prs: Collection[Mapping[str, Any]] = (),
@@ -1148,13 +1187,8 @@ def claim_checked_events(
             )
         # ``sha`` is not in the PR's current commit list: it belongs to a
         # force-pushed/amended head kept via GitHub's pull_requests association.
-        # Once any current-history commit (or a later-started discarded commit)
-        # existed at ``at_ts``, the discarded head was already superseded.
-        if any(
-            earliest_head_ts.get(cur_sha) is not None and earliest_head_ts[cur_sha] <= at_ts
-            for cur_sha in sha_rank
-        ):
-            return True
+        # Only a commit whose CI started *after* ``sha`` (never an older
+        # surviving ancestor commit) can supersede ``sha`` at ``at_ts``.
         own_ts = earliest_head_ts.get(sha)
         if own_ts is None:
             return False
@@ -1163,7 +1197,11 @@ def claim_checked_events(
             for other_sha, other_ts in earliest_head_ts.items()
         )
 
-    def _head_can_close(open_head: str | None, cand_head: str) -> bool:
+    def _head_can_close(
+        open_head: str | None,
+        cand_head: str,
+        open_head_seen: datetime | None = None,
+    ) -> bool:
         if not open_head or cand_head == open_head:
             return True
         open_in = open_head in sha_rank
@@ -1173,10 +1211,7 @@ def claim_checked_events(
         if open_in and not cand_in:
             # A discarded force-pushed commit cannot close a claim on current history.
             return False
-        if not open_in and cand_in:
-            # Current history replaced a force-pushed commit.
-            return True
-        open_seen = earliest_head_ts.get(open_head)
+        open_seen = open_head_seen or earliest_head_ts.get(open_head)
         cand_seen = earliest_head_ts.get(cand_head)
         return open_seen is not None and cand_seen is not None and cand_seen > open_seen
 
@@ -1238,6 +1273,14 @@ def claim_checked_events(
             ci for ci in initial_by_slot.values() if ci.get("conclusion") in CI_FAILURE_CONCLUSIONS
         ]
         if not failing:
+            if (
+                settled_claim_keys is not None
+                and isinstance(paired_head, str)
+                and paired_head
+                and paired_head not in pending_set
+                and (checked_set is None or paired_head in checked_set)
+            ):
+                settled_claim_keys.add(claim_key(pr, state_id))
             continue
         failing.sort(key=lambda r: (r["_ts"], str(r.get("fingerprint") or "")))
         fail_ci = failing[0]
@@ -1282,6 +1325,9 @@ def claim_checked_events(
         }
         if fail_ci.get("source") == "actions" and fail_ci.get("run_id") is not None:
             record["ci_event"] = str((run_events_by_id or {}).get(int(fail_ci["run_id"])) or "")
+        fail_head = fail_ci.get("head_sha")
+        if isinstance(fail_head, str) and fail_head in earliest_head_ts:
+            record["head_first_seen"] = earliest_head_ts[fail_head].isoformat()
         active_claims[state_id] = {**record, "_newly_opened": True}
 
     for state_id in sorted(active_claims):
@@ -1295,6 +1341,7 @@ def claim_checked_events(
             continue
         claim_subject = str(claim.get("agent_uuid") or agent_uuid)
         open_head = claim.get("head_sha")
+        open_head_seen = parse_iso_utc(claim.get("head_first_seen"))
         candidates: list[tuple[datetime, int, str, str, str | None, dict[str, Any]]] = []
 
         # (a) Later agent-authored check-in by the claiming agent corrects the claim.
@@ -1371,7 +1418,9 @@ def claim_checked_events(
             if isinstance(c_sha, str) and c_sha and c_sha not in candidate_heads:
                 candidate_heads.append(c_sha)
         for cand_head in candidate_heads:
-            if cand_head in pending_set or not _head_can_close(open_head, cand_head):
+            if cand_head in pending_set or not _head_can_close(
+                open_head, cand_head, open_head_seen=open_head_seen
+            ):
                 continue
             if checked_set is not None and cand_head not in checked_set:
                 continue
@@ -1431,11 +1480,10 @@ def claim_checked_events(
             if not passing_slots:
                 continue
             max_pass = max(passing_slots, key=lambda r: r["_ts"])
-            open_id = int(claim.get("run_id") or claim.get("check_run_id") or 0)
-            open_attempt = int(claim.get("attempt") or 1)
-            re_ran_higher = cand_head == open_head and (
-                matched_open_ci is not None
-                and (
+            if cand_head == open_head:
+                open_id = int(claim.get("run_id") or claim.get("check_run_id") or 0)
+                open_attempt = int(claim.get("attempt") or 1)
+                re_ran_higher = matched_open_ci is not None and (
                     int(matched_open_ci.get("attempt") or 1) > open_attempt
                     or (
                         open_id > 0
@@ -1447,18 +1495,25 @@ def claim_checked_events(
                         > open_id
                     )
                 )
+                ref_ts = matched_open_ci["_ts"] if matched_open_ci is not None else max_pass["_ts"]
+                if not (ref_ts > open_ts or (ref_ts == open_ts and re_ran_higher)):
+                    continue
+            eff_dt = max_pass["_ts"] if max_pass["_ts"] >= open_ts else open_ts
+            eff_iso = (
+                str(max_pass["observed_at"])
+                if max_pass["_ts"] >= open_ts
+                else str(claim["open_ci_ts"])
             )
-            if max_pass["_ts"] > open_ts or (max_pass["_ts"] == open_ts and re_ran_higher):
-                candidates.append(
-                    (
-                        max_pass["_ts"],
-                        2,
-                        "ci_passed",
-                        str(max_pass["observed_at"]),
-                        cand_head,
-                        {},
-                    )
+            candidates.append(
+                (
+                    eff_dt,
+                    2,
+                    "ci_passed",
+                    eff_iso,
+                    cand_head,
+                    {},
                 )
+            )
 
         if not candidates:
             continue

@@ -46,6 +46,7 @@ from agents.github_observer.events import (
     ci_fingerprint,
     claim_checked_events,
     claim_fingerprint,
+    claim_key,
     head_start_times,
     is_agent_authored_checkin,
     is_success_claim,
@@ -69,6 +70,7 @@ from agents.github_observer.store import (
     read_only_fingerprints,
     read_only_open_claims,
     read_only_pending,
+    read_only_settled_claims,
 )
 
 DEFAULT_API_URL = "https://api.github.com"
@@ -268,6 +270,8 @@ class ClaimStore(Protocol):
         payload: dict[str, Any],
     ) -> None: ...
     def drop_open_claim(self, claim_key: str) -> None: ...
+    def has_settled_claim(self, claim_key: str) -> bool: ...
+    def put_settled_claim(self, claim_key: str) -> None: ...
 
 
 class MemoryClaimStore:
@@ -276,8 +280,10 @@ class MemoryClaimStore:
     def __init__(
         self,
         seeded: Mapping[tuple[str, int], Mapping[int, Mapping[str, Any]]] | None = None,
+        settled: Iterable[str] = (),
     ):
         self._by_key: dict[str, tuple[str, int, int, dict[str, Any]]] = {}
+        self._settled: set[str] = set(settled)
         for (rid, pr_num), claims in (seeded or {}).items():
             for sid, payload in claims.items():
                 ckey = f"{rid}#{int(pr_num)}:claim:{int(sid)}"
@@ -308,6 +314,12 @@ class MemoryClaimStore:
 
     def drop_open_claim(self, claim_key: str) -> None:
         self._by_key.pop(claim_key, None)
+
+    def has_settled_claim(self, claim_key: str) -> bool:
+        return claim_key in self._settled
+
+    def put_settled_claim(self, claim_key: str) -> None:
+        self._settled.add(claim_key)
 
 
 def _timeline_bearer_candidates(base_url: str, explicit_token: str | None = None) -> list[str]:
@@ -436,6 +448,9 @@ def collect_pr_events(
     extra_checkins_by_agent: Mapping[str, Iterable[Mapping[str, Any]]] | None = None,
     extra_agent_prs: Mapping[str, Collection[Mapping[str, Any]]] | None = None,
     peer_prs_complete: bool = True,
+    settled_claim: Callable[[str], bool] = lambda ckey: False,
+    settled_out: set[str] | None = None,
+    on_claim_read_error: Callable[[], None] = lambda: None,
     claim_window: timedelta = DEFAULT_CLAIM_WINDOW,
     claim_pattern: re.Pattern[str] = DEFAULT_CLAIM_PATTERN,
     correction_pattern: re.Pattern[str] = DEFAULT_CORRECTION_PATTERN,
@@ -482,12 +497,16 @@ def collect_pr_events(
                 continue
             if not is_success_claim(clean_excerpt, claim_pattern=claim_pattern):
                 continue
-            if seen(claim_fingerprint(pr, int(item["state_id"]), "open")):
+            state_id = int(item["state_id"])
+            if seen(claim_fingerprint(pr, state_id, "open")) or settled_claim(
+                claim_key(pr, state_id)
+            ):
                 continue
             if earliest_unopened_claim_ts is None or c_dt < earliest_unopened_claim_ts:
                 earliest_unopened_claim_ts = c_dt
 
     runs: list[Mapping[str, Any]] = []
+    incomplete_shas: set[str] = set()
     for run in listed:
         if run.get("id") is None or not run_belongs_to_pr(run, pr, shas):
             continue
@@ -501,8 +520,16 @@ def collect_pr_events(
         # fact, so read each one not yet written, or still needed to pair an
         # unopened success claim whose earlier poll could not write it.
         for earlier in range(1, int(run.get("run_attempt") or 1)):
-            if not seen(ci_fingerprint(pr, run["id"], earlier)) or need_for_unopened_claim:
+            unseen_stage1 = not seen(ci_fingerprint(pr, run["id"], earlier))
+            if unseen_stage1:
                 runs.append(reader.run_attempt(repo, int(run["id"]), earlier))
+            elif need_for_unopened_claim:
+                try:
+                    runs.append(reader.run_attempt(repo, int(run["id"]), earlier))
+                except GitHubError:
+                    on_claim_read_error()
+                    if isinstance(run.get("head_sha"), str):
+                        incomplete_shas.add(str(run["head_sha"]))
     # A run kept on its association alone ran on a head the PR no longer
     # lists; its commit was this PR's, so its earlier attempts count too.
     shas.update(str(run["head_sha"]) for run in runs if run.get("head_sha"))
@@ -524,8 +551,9 @@ def collect_pr_events(
             fetched = reader.check_runs(repo, sha)
         except GitHubError:
             if optional:
-                # Keep Stage 1 events intact and leave ``sha`` out of
-                # ``checked_head_shas`` so closure cannot assume ``sha`` passed.
+                # Keep Stage 1 events intact, count the incomplete claim read,
+                # and leave ``sha`` out of ``checked_head_shas``.
+                on_claim_read_error()
                 return
             raise
         checked_head_shas.add(sha)
@@ -600,9 +628,10 @@ def collect_pr_events(
             prior_claims=prior_claims,
             pr_commit_shas=ordered_commits,
             pending_head_shas=pending_shas,
-            checked_head_shas=checked_head_shas,
+            checked_head_shas=checked_head_shas - incomplete_shas,
             run_events_by_id=run_events_by_id,
             head_first_seen=starts,
+            settled_claim_keys=settled_out,
             merged_at=merged_ts,
             other_agent_prs=other_agent_prs,
             agent_prs=agent_prs,
@@ -742,6 +771,7 @@ COUNTS = (
     "prs_untrusted_author",
     "prs_failed",
     "timelines_failed",
+    "claim_reads_failed",
     "events_new",
     "events_known",
     "events_unknown_agent",
@@ -882,6 +912,11 @@ def run_cycle(
                         for p in agent_pr_list
                         if not (str(p["repo"]).lower() == repo.lower() and int(p["pr"]) == pr_number)
                     }
+                    settled_this_pr: set[str] = set()
+
+                    def _count_claim_read_error() -> None:
+                        counts["claim_reads_failed"] += 1
+
                     events, untrusted, claim_records = collect_pr_events(
                         reader,
                         repo,
@@ -897,6 +932,9 @@ def run_cycle(
                         extra_checkins_by_agent=extra_by_agent or None,
                         extra_agent_prs=extra_prs_by_agent or None,
                         peer_prs_complete=(counts["repos_failed"] == 0),
+                        settled_claim=claims_state.has_settled_claim,
+                        settled_out=settled_this_pr,
+                        on_claim_read_error=_count_claim_read_error,
                         claim_window=claim_window,
                         claim_pattern=claim_pattern,
                         correction_pattern=correction_pattern,
@@ -906,6 +944,8 @@ def run_cycle(
                     continue
                 counts["prs_read"] += 1
                 counts["markers_untrusted"] += untrusted
+                for settled_key in sorted(settled_this_pr):
+                    claims_state.put_settled_claim(settled_key)
                 for event in events:
                     if event["type"] not in EVENT_TYPES:
                         raise AssertionError(f"unexpected event type {event['type']!r}")
@@ -1126,7 +1166,10 @@ def main(argv: list[str] | None = None) -> int:
             seen_fn = known.__contains__
             mark_fn = lambda fingerprint, event_type: None
             writer: Writer = DryRunWriter(sys.stdout)
-            claim_store = MemoryClaimStore(read_only_open_claims(state_path))
+            claim_store = MemoryClaimStore(
+                read_only_open_claims(state_path),
+                read_only_settled_claims(state_path),
+            )
             outcomes: OutcomeQueue | None = (
                 OutcomeQueue(
                     MemoryPendingStore(known, read_only_pending(state_path)),
@@ -1191,6 +1234,7 @@ def main(argv: list[str] | None = None) -> int:
         counts["repos_failed"]
         or counts["prs_failed"]
         or counts["timelines_failed"]
+        or counts["claim_reads_failed"]
         or counts["writes_failed"]
         or counts["outcomes_failed"]
         or counts["outcomes_rejected"]

@@ -43,6 +43,10 @@ class FingerprintStore:
             "claim_key TEXT PRIMARY KEY, repo_id TEXT NOT NULL, pr INTEGER NOT NULL, "
             "checkin_state_id INTEGER NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL)"
         )
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS settled_claims ("
+            "claim_key TEXT PRIMARY KEY, recorded_at TEXT NOT NULL)"
+        )
         self._db.commit()
 
     def has(self, fingerprint: str) -> bool:
@@ -133,6 +137,19 @@ class FingerprintStore:
         self._db.execute("DELETE FROM open_claims WHERE claim_key = ?", (claim_key,))
         self._db.commit()
 
+    def has_settled_claim(self, claim_key: str) -> bool:
+        row = self._db.execute(
+            "SELECT 1 FROM settled_claims WHERE claim_key = ?", (claim_key,)
+        ).fetchone()
+        return row is not None
+
+    def put_settled_claim(self, claim_key: str) -> None:
+        self._db.execute(
+            "INSERT OR IGNORE INTO settled_claims (claim_key, recorded_at) VALUES (?, ?)",
+            (claim_key, datetime.now(timezone.utc).isoformat()),
+        )
+        self._db.commit()
+
     def count(self) -> int:
         return int(self._db.execute("SELECT COUNT(*) FROM emitted").fetchone()[0])
 
@@ -206,5 +223,22 @@ def read_only_open_claims(path: str | Path) -> dict[tuple[str, int], dict[int, d
         for repo_id, pr, state_id, payload in rows:
             grouped.setdefault((str(repo_id), int(pr)), {})[int(state_id)] = json.loads(payload)
         return grouped
+    finally:
+        db.close()
+
+
+def read_only_settled_claims(path: str | Path) -> frozenset[str]:
+    """Settled agreeing claim keys in an existing store, read-only."""
+    path = Path(path)
+    if not path.exists():
+        return frozenset()
+    db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        has_table = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settled_claims'"
+        ).fetchone()
+        if has_table is None:
+            return frozenset()
+        return frozenset(row[0] for row in db.execute("SELECT claim_key FROM settled_claims"))
     finally:
         db.close()
