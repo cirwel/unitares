@@ -1,0 +1,1 @@
+- **Lease plane docs:** `docs/operations/lease-plane-reference.md` states what the lease plane does now. The original design document keeps only its open items and a map from its section numbers, and the completed Phase A build log is a pointer to git history. The operator runbook is corrected where it disagreed with the code, including recovery of a killed deprecation sweep.
