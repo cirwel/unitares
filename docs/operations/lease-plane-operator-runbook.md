@@ -131,6 +131,25 @@ worktree, "is the merged fix actually live?" has a clean answer:
 
 > Incident 2026-06-02: a merged fix (#568) was **not** live because the service ran from the dev checkout, which sat on a feature branch with uncommitted edits to the same file. The dedicated worktree exists to make running-code == `origin/master` by construction. This is the running-process-vs-master-commit drift class.
 
+## Governed file writes: the allowed directories
+
+This applies only if the plist sets `UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE=1`.
+The shipped template does not.
+
+A `file_write` is accepted only under a directory named in
+`UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS`: absolute directories separated by
+`:`, no `~`. The list is empty by default, and then every `file_write` gets a
+422 `path_outside_allowed_roots`. The plane logs one warning at boot when file
+writes are on and no directory is usable, and one for each entry it ignores
+(a relative path, `/`, or one it cannot resolve).
+
+List directories that hold data. A directory that holds code, hooks, service
+definitions or credentials turns a file write back into host execution.
+
+The value is read at boot. After changing it in the plist, reload the job in
+full (bootout, then bootstrap); a kickstart or a hot code reload does not
+re-read the plist.
+
 ## Stop
 
 Graceful stop releases all *local-holder* leases (the BEAM-monitored ones) by writing release rows. *Remote-holder* leases are unaffected and continue to be tracked via Postgres heartbeat-TTL until their holders re-heartbeat or expire naturally.

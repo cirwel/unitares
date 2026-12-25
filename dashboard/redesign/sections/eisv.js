@@ -16,14 +16,19 @@
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const cssVar = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
-  let MODEL = { series: [], coherenceEq: 0.5, source: "snapshot", sourceLanes: [] };
+  let MODEL = { series: [], coherenceEq: 0.5, source: "snapshot", sourceLanes: [], recentAgents: [] };
   let SOURCE_FILTER = "all";
+  let SCALE_MODE = "full"; // "full" | "fit"
   let upper = null, lower = null;
   // Raw eisv_update events in the live window — seeded from the REST backfill,
   // then grown by pushed events so the chart re-buckets in place (true diff-push
   // instead of a full refetch). Bounded so a long-lived tab can't grow unbounded.
   let RAW = [];
   const RAW_MAX = 400;
+  // Minimum y-axis span when auto-fitting so sub-0.001 scrape jitter stays flat
+  // instead of filling the canvas, while real 0.02–0.10 dips expand legibly.
+  const MIN_STATE_FIT_SPAN = 0.08;
+  const MIN_INNOVATION_FIT_SPAN = 0.04;
 
   function rgba(hex, a) {
     const h = hex.replace("#", "");
@@ -32,11 +37,62 @@
     return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
   }
 
+  function yBoundsFor(values, fullMin, fullMax, opts) {
+    const forceFit = !!(opts && opts.forceFit);
+    const digits = (SCALE_MODE === "fit" || forceFit) ? 3 : 2;
+    const tickFmt = (v) => Number(v).toFixed(digits);
+    const finite = (values || []).filter((v) => typeof v === "number" && Number.isFinite(v));
+    const domainMin = (opts && typeof opts.domainMin === "number") ? opts.domainMin : fullMin;
+    const domainMax = (opts && typeof opts.domainMax === "number") ? opts.domainMax : fullMax;
+    if (!finite.length) {
+      return { min: fullMin, max: fullMax, ticks: { callback: tickFmt } };
+    }
+    let lo = Math.min.apply(null, finite);
+    let hi = Math.max.apply(null, finite);
+    if (SCALE_MODE !== "fit" && !forceFit) {
+      // Never clip legitimate points (e.g. V in [-1, -0.6)) even in full mode.
+      return {
+        min: lo < fullMin ? Math.min(domainMin, lo) : fullMin,
+        max: hi > fullMax ? Math.max(domainMax, hi) : fullMax,
+        ticks: { callback: tickFmt },
+      };
+    }
+    if (opts && opts.includeZero) {
+      lo = Math.min(lo, 0);
+      hi = Math.max(hi, 0);
+    }
+    const minSpan = (opts && opts.minSpan) || MIN_STATE_FIT_SPAN;
+    const rawSpan = hi - lo;
+    const pad = Math.max(rawSpan * 0.15, (minSpan - rawSpan) / 2, 0.005);
+    const clampMin = Math.min(domainMin, lo);
+    const clampMax = Math.max(domainMax, hi);
+    let min = Math.min(lo, Math.max(clampMin, lo - pad));
+    let max = Math.max(hi, Math.min(clampMax, hi + pad));
+    if (max - min < minSpan) {
+      const deficit = minSpan - (max - min);
+      if (min - deficit / 2 >= clampMin && max + deficit / 2 <= clampMax) {
+        min -= deficit / 2;
+        max += deficit / 2;
+      } else if (min <= clampMin) {
+        max = Math.min(clampMax, clampMin + minSpan);
+      } else {
+        min = Math.max(clampMin, clampMax - minSpan);
+      }
+    }
+    min = Math.floor(min * 1000) / 1000;
+    max = Math.ceil(max * 1000) / 1000;
+    return { min, max, ticks: { callback: tickFmt } };
+  }
+
   function baseOptions(extraY) {
     const grid = rgba(cssVar("--ink") || "#888", 0.06);
     const tick = cssVar("--muted") || "#888";
     const surface = cssVar("--surface") || "#222";
     const line = cssVar("--line-2") || "#444";
+    const yTicks = Object.assign(
+      { color: tick, font: { family: "Geist Mono", size: 10 }, callback: (v) => Number(v).toFixed(2) },
+      (extraY && extraY.ticks) || {},
+    );
     return {
       responsive: true, maintainAspectRatio: false, animation: { duration: 250 },
       interaction: { mode: "index", intersect: false },
@@ -46,7 +102,7 @@
       },
       scales: {
         x: { grid: { color: grid, drawTicks: false }, ticks: { color: tick, font: { family: "Geist Mono", size: 10 }, maxRotation: 0, autoSkipPadding: 16 } },
-        y: Object.assign({ grid: { color: grid }, ticks: { color: tick, font: { family: "Geist Mono", size: 10 }, callback: (v) => v.toFixed(2) } }, extraY),
+        y: Object.assign({ grid: { color: grid } }, extraY, { ticks: yTicks }),
       },
     };
   }
@@ -59,13 +115,30 @@
   function refLine(value, color) {
     return {
       id: "ref" + value, afterDraw(chart) {
-        const { ctx, chartArea: { left, right }, scales: { y } } = chart;
-        if (!y) return;
+        const { ctx, chartArea, scales } = chart;
+        const y = scales && scales.y;
+        if (!y || !chartArea) return;
+        if (typeof y.min === "number" && value < y.min) return;
+        if (typeof y.max === "number" && value > y.max) return;
+        const { left, right, top, bottom } = chartArea;
         const yp = y.getPixelForValue(value);
+        if (typeof top === "number" && typeof bottom === "number" && (yp < top || yp > bottom)) return;
         ctx.save(); ctx.beginPath(); ctx.setLineDash([4, 4]); ctx.strokeStyle = rgba(color, 0.5);
         ctx.moveTo(left, yp); ctx.lineTo(right, yp); ctx.stroke(); ctx.restore();
       },
     };
+  }
+
+  function fleetUpperY(series) {
+    const vals = [];
+    (series || []).forEach((p) => { vals.push(p.E, p.I, p.C); });
+    return yBoundsFor(vals, 0, 1);
+  }
+
+  function fleetLowerY(series) {
+    const vals = [];
+    (series || []).forEach((p) => { vals.push(p.S, p.V); });
+    return yBoundsFor(vals, -0.6, 1, { includeZero: true, domainMin: -1, domainMax: 1 });
   }
 
   function build() {
@@ -82,7 +155,7 @@
         ds("Integrity", s.map((p) => p.I), I),
         ds("Coherence", s.map((p) => p.C), C, { fill: false, borderDash: [5, 4], borderWidth: 1.5 }),
       ] },
-      options: baseOptions({ min: 0, max: 1 }),
+      options: baseOptions(fleetUpperY(s)),
       plugins: [refLine(MODEL.coherenceEq, muted)],
     });
     lower = new Chart($("#eisv-lower"), {
@@ -91,7 +164,7 @@
         ds("Entropy", s.map((p) => p.S), Sc),
         ds("Valence", s.map((p) => p.V), V),
       ] },
-      options: baseOptions({ min: -0.6, max: 1 }),
+      options: baseOptions(fleetLowerY(s)),
       plugins: [refLine(0, muted)],
     });
   }
@@ -209,19 +282,43 @@
         <div style="display:flex;flex-direction:column;gap:4px">${header}${body}</div></div>`;
   }
 
-  // ---- Per-agent EISV trajectory (drill-down from the heatmap) -------------
+  // ---- Per-agent EISV trajectory (drill-down from heatmap or recent picker) -
   let trajUpper = null, trajLower = null, selectedId = null, selectedName = null;
   let trajPoints = [], trajLoading = false, clickBound = false, controlsBound = false;
   let trajSource = null, trajContext = null;
+  let trajSignal = "smoothed"; // "smoothed" | "innovation"
+  let trajMode = "all"; // "all" (lifespan sampled) | "recent" (consecutive latest)
   let inspector = null;
   let selectionVersion = 0;
 
-  function fmtT(t) {
+  function fmtT(t, wideSpan) {
     const d = new Date(t);
-    return isNaN(d) ? "" : (d.getMonth() + 1) + "/" + d.getDate();
+    if (isNaN(d)) return "";
+    if (!wideSpan) {
+      const p = (x) => String(x).padStart(2, "0");
+      return p(d.getHours()) + ":" + p(d.getMinutes());
+    }
+    return (d.getMonth() + 1) + "/" + d.getDate();
   }
 
   const recordedSource = (s) => typeof s === "string" && s.length > 0 && !["unknown", "unknown_legacy"].includes(s);
+
+  // Pre-EMA innovation (obs - prior_smoothed) is valid as a primary chart series
+  // ONLY when the behavioral estimator actually owned the primary vector. During
+  // ode_fallback warm-up (e.g. reading 2 at confidence 0.2), latent behavioral
+  // innovation exists in storage while the primary reported vector is still ODE.
+  function behavioralInnovationAt(point, dimension) {
+    const t = (point && point.telemetry) || {};
+    if (t.schema === "eisv.telemetry.summary.legacy") return null;
+    if (t.primary_source !== "behavioral" || !recordedSource(t.measurement_source)) return null;
+    const inn = t.behavioral_innovation;
+    const val = inn && typeof inn === "object" ? inn[dimension] : null;
+    return typeof val === "number" && Number.isFinite(val) ? val : null;
+  }
+
+  function hasBehavioralInnovation(points) {
+    return (points || []).some((pt) => ["E", "I", "S", "V"].some((dim) => behavioralInnovationAt(pt, dim) !== null));
+  }
 
   function trajectoryProducer(point, dimension) {
     const t = point.telemetry || {};
@@ -263,6 +360,29 @@
       }));
   }
 
+  function innovationDatasets(dimension, label, color) {
+    const producers = trajPoints.map((point) => trajectoryProducer(point, dimension));
+    const segmentAt = (index) => (trajPoints[index].chart_segments || {}).eisv;
+    const lanes = new Map();
+    producers.forEach((producer, index) => {
+      if (behavioralInnovationAt(trajPoints[index], dimension) !== null) lanes.set(producer.key, producer);
+    });
+    if (!lanes.size) {
+      return [ds(`${label} · no recorded innovation`, trajPoints.map(() => null), color, {
+        fill: false, tension: 0, spanGaps: false, showLine: false, pointRadius: 0,
+      })];
+    }
+    return Array.from(lanes.values()).map((lane) => ds(`${label} · ${lane.label}`,
+      trajPoints.map((point, index) => producers[index].key === lane.key ? behavioralInnovationAt(point, dimension) : null), color, {
+        fill: false, tension: 0, spanGaps: false, showLine: lane.known,
+        pointRadius: 2.5, pointHoverRadius: 4,
+        pointStyle: "circle",
+        borderDash: [],
+        segment: { borderColor: (ctx) => Number.isInteger(segmentAt(ctx.p0DataIndex))
+          && segmentAt(ctx.p0DataIndex) === segmentAt(ctx.p1DataIndex) ? color : "transparent" },
+      }));
+  }
+
   function trajectoryOptions(y) {
     const options = baseOptions(y);
     options.plugins.tooltip.callbacks = {
@@ -271,12 +391,25 @@
         if (!items.length) return [];
         const point = trajPoints[items[0].dataIndex];
         const t = point.telemetry || {};
-        return [trajectoryProducer(point, "E").detail,
-          `Behavioral input: ${t.behavioral_source || "unrecorded"}`,
-          trajectoryProducer(point, "coherence").detail];
+        const lines = [trajectoryProducer(point, "E").detail,
+          `Behavioral input: ${t.behavioral_source || "unrecorded"}`];
+        if (trajSignal === "innovation") {
+          lines.push("Pre-EMA innovation (obs − prior smoothed); ODE startup and held axes omit values");
+        } else {
+          lines.push(trajectoryProducer(point, "coherence").detail);
+        }
+        return lines;
       },
     };
     return options;
+  }
+
+  function datasetValues(datasets) {
+    const vals = [];
+    (datasets || []).forEach((d) => {
+      (d.data || []).forEach((v) => { if (typeof v === "number" && Number.isFinite(v)) vals.push(v); });
+    });
+    return vals;
   }
 
   function buildTrajectory() {
@@ -286,16 +419,33 @@
     if (!upperCanvas || !lowerCanvas || !window.Chart || !trajPoints.length) return;
     const E = cssVar("--eisv-e"), I = cssVar("--eisv-i"), S = cssVar("--eisv-s"), V = cssVar("--eisv-v");
     const C = cssVar("--eisv-c"), muted = cssVar("--muted");
-    const labels = trajPoints.map((p) => fmtT(p.t));
-    const upperDatasets = [
+    const spanMs = trajPoints.length > 1
+      ? (Date.parse(trajPoints[trajPoints.length - 1].t) - Date.parse(trajPoints[0].t))
+      : 0;
+    const wideSpan = !(Number.isFinite(spanMs) && spanMs >= 0 && spanMs <= 1.5 * 864e5 && trajPoints.length > 1);
+    const labels = trajPoints.map((p) => fmtT(p.t, wideSpan));
+    const isInn = trajSignal === "innovation";
+    const upperDatasets = isInn ? [
+      ...innovationDatasets("E", "ΔE", E),
+      ...innovationDatasets("I", "ΔI", I),
+    ] : [
       ...trajectoryDatasets("E", "Energy", E),
       ...trajectoryDatasets("I", "Integrity", I),
       ...trajectoryDatasets("coherence", "Coherence", C),
     ];
-    const lowerDatasets = [
+    const lowerDatasets = isInn ? [
+      ...innovationDatasets("S", "ΔS", S),
+      ...innovationDatasets("V", "ΔV", V),
+    ] : [
       ...trajectoryDatasets("S", "Entropy", S),
       ...trajectoryDatasets("V", "Valence", V),
     ];
+    const upperY = isInn
+      ? yBoundsFor(datasetValues(upperDatasets), -1, 1, { forceFit: true, includeZero: true, minSpan: MIN_INNOVATION_FIT_SPAN, domainMin: -1, domainMax: 1 })
+      : yBoundsFor(datasetValues(upperDatasets), 0, 1);
+    const lowerY = isInn
+      ? yBoundsFor(datasetValues(lowerDatasets), -1, 1, { forceFit: true, includeZero: true, minSpan: MIN_INNOVATION_FIT_SPAN, domainMin: -2, domainMax: 2 })
+      : yBoundsFor(datasetValues(lowerDatasets), -1, 1, { includeZero: true });
     // On narrow screens the source-labelled legend needs one row per series.
     // Reserve its space so startup/source lanes cannot crowd out the plot.
     upperCanvas.parentElement.style.height = `${180 + upperDatasets.length * 22}px`;
@@ -303,13 +453,13 @@
     trajUpper = new Chart(upperCanvas, {
       type: "line",
       data: { labels, datasets: upperDatasets },
-      options: trajectoryOptions({ min: 0, max: 1 }),
-      plugins: [refLine(MODEL.coherenceEq, muted)],
+      options: trajectoryOptions(upperY),
+      plugins: [refLine(isInn ? 0 : MODEL.coherenceEq, muted)],
     });
     trajLower = new Chart(lowerCanvas, {
       type: "line",
       data: { labels, datasets: lowerDatasets },
-      options: trajectoryOptions({ min: -1, max: 1 }),
+      options: trajectoryOptions(lowerY),
       plugins: [refLine(0, muted)],
     });
   }
@@ -422,6 +572,7 @@
     const behavioral = measurement.behavioral || {};
     const raw = behavioral.raw_observation || {};
     const smoothed = behavioral.smoothed || {};
+    const innovation = behavioral.innovation || {};
     const derivation = envelope.derivation || {};
     const maturity = behavioral.warmup || {};
     const missing = Array.isArray(derivation.missing_inputs)
@@ -429,9 +580,10 @@
       : "Input coverage unrecorded";
     const rows = ["E", "I", "S", "V"].map((dimension) => `<tr>
       <th style="padding:6px;text-align:left">${dimension}</th><td>${fmtAxis((primary.values || {})[dimension])}</td>
-      <td>${fmtAxis(raw[dimension])}</td><td>${fmtAxis(smoothed[dimension])}</td></tr>`).join("");
+      <td>${fmtAxis(raw[dimension])}</td><td>${fmtAxis(smoothed[dimension])}</td>
+      <td>${fmtAxis(innovation[dimension])}</td></tr>`).join("");
     const distinction = primary.source === "behavioral"
-      ? "Primary values use the behavioral estimate. Raw E/I/S are clamped inputs before smoothing; behavioral V separately smooths the raw E−I gap, so it need not equal the difference of the displayed smoothed E and I."
+      ? "Primary values use the behavioral estimate. Raw E/I/S are clamped inputs before smoothing; innovation is pre-EMA (obs − prior smoothed); behavioral V separately smooths the raw E−I gap, so it need not equal the difference of the displayed smoothed E and I."
       : "Primary values use a separate instrument; the latent behavioral observations below do not explain the primary values.";
     const features = derivation.inputs && derivation.inputs.features;
     const featureRows = features && typeof features === "object" ? Object.entries(features).slice(0, 20).map(([name, value]) =>
@@ -439,7 +591,7 @@
     mount.innerHTML = head + age +
       `<p class="sub">Primary source: <code>${esc(primary.source || "unknown")}</code> · behavioral input: <code>${esc(behavioral.observation_source || "unrecorded")}</code> · maturity: ${esc(maturity.phase || "unrecorded")}. ${distinction}</p>
        <p class="sub">${esc(missing)}. Observation count: ${fmtValue(behavioral.updates)}. V has no independent raw behavioral input; formula version: ${esc(behavioral.v_formula_version ?? "unrecorded")}.</p>
-       <table style="width:100%;max-width:640px;font-family:var(--font-mono);font-size:var(--text-sm);text-align:left"><thead><tr><th>dimension</th><th>primary</th><th>raw behavioral</th><th>smoothed behavioral</th></tr></thead><tbody>${rows}</tbody></table>
+       <table style="width:100%;max-width:740px;font-family:var(--font-mono);font-size:var(--text-sm);text-align:left"><thead><tr><th>dimension</th><th>primary</th><th>raw behavioral</th><th>smoothed behavioral</th><th>behavioral innovation (obs − prior)</th></tr></thead><tbody>${rows}</tbody></table>
        ${componentsHTML(derivation)}
        ${calibrationHTML(derivation)}
        ${featureRows ? `<details><summary>Recorded input features</summary><p class="sub">${featureRows}</p></details>` : ""}`;
@@ -473,24 +625,105 @@
   // the prompt must not point at a grid that is not there.
   const pickable = () => (MODEL.residents || []).some((r) => r && r.id && r.eisv && r.eisv.E != null);
 
+  function selectableAgents() {
+    const seen = new Set();
+    const out = [];
+    (MODEL.residents || []).forEach((r) => {
+      if (r && r.id && !seen.has(r.id)) {
+        seen.add(r.id);
+        out.push({ id: r.id, name: r.name || r.id.slice(0, 8), tag: "resident" });
+      }
+    });
+    (MODEL.recentAgents || []).forEach((a) => {
+      if (a && a.id && !seen.has(a.id)) {
+        seen.add(a.id);
+        out.push({ id: a.id, name: a.name || a.id.slice(0, 8), checkins: a.checkins || 0 });
+      }
+    });
+    if (selectedId && !seen.has(selectedId)) {
+      out.push({ id: selectedId, name: selectedName || selectedId.slice(0, 8) });
+    }
+    return out;
+  }
+
+  function agentPickerOptionsHTML() {
+    const list = selectableAgents();
+    if (!list.length) return "";
+    return `<option value="">select an agent…</option>` + list.map((a) => {
+      const suffix = a.tag ? ` · ${a.tag}` : (a.checkins ? ` · ${a.checkins} recent` : "");
+      return `<option value="${esc(a.id)}" data-agent-name="${esc(a.name)}"${a.id === selectedId ? " selected" : ""}>${esc(a.name)}${esc(suffix)}</option>`;
+    }).join("");
+  }
+
+  function trajectoryControlsHTML() {
+    const agents = selectableAgents();
+    const picker = agents.length
+      ? `<select id="eisv-agent-pick" class="theme-toggle" title="Select any resident or recently active agent">${agentPickerOptionsHTML()}</select>`
+      : "";
+    if (!selectedId) return picker;
+    return `${picker}
+      <select id="eisv-traj-mode" class="theme-toggle" title="Observation window">
+        <option value="all"${trajMode === "all" ? " selected" : ""}>full lifespan</option>
+        <option value="recent"${trajMode === "recent" ? " selected" : ""}>recent raw</option>
+      </select>
+      <select id="eisv-traj-signal" class="theme-toggle" title="Plotted signal">
+        <option value="smoothed"${trajSignal === "smoothed" ? " selected" : ""}>smoothed state</option>
+        <option value="innovation"${trajSignal === "innovation" ? " selected" : ""}>innovation (obs − EMA)</option>
+      </select>`;
+  }
+
+  let lastIdleMode = null;
+
+  function currentIdleMode() {
+    const hasRes = pickable();
+    const hasRec = (MODEL.recentAgents || []).some((a) => a && a.id);
+    return `${hasRes ? 1 : 0}:${hasRec ? 1 : 0}`;
+  }
+
+  function syncPickerOptionsInPlace() {
+    const picker = document.getElementById("eisv-agent-pick");
+    if (!picker || document.activeElement === picker) return;
+    const nextHTML = agentPickerOptionsHTML();
+    if (picker.innerHTML !== nextHTML) {
+      picker.innerHTML = nextHTML;
+      picker.value = selectedId || "";
+    }
+  }
+
   function renderTrajectory() {
     const mount = $("#eisv-trajectory");
     if (!mount) return;
-    const headHTML = (sub) => `<div class="panel-head" style="margin-bottom:var(--space-3)">
+    const controls = trajectoryControlsHTML();
+    const headHTML = (sub) => `<div class="panel-head" style="margin-bottom:var(--space-3);flex-wrap:wrap;gap:var(--space-2)">
         <h2>${selectedName ? esc(selectedName) + " · trajectory" : "Agent trajectory"}</h2>
-        <span class="spring"></span><span class="fresh">${sub}</span>${trajSource ? sourceBadge(trajSource) : ""}</div>`;
+        <span class="spring"></span>${controls}<span class="fresh">${sub}</span>${trajSource ? sourceBadge(trajSource) : ""}</div>`;
     const note = (txt) => `<p style="color:var(--muted);font-size:var(--text-sm);margin:0">${txt}</p>`;
+    const hasRecent = (MODEL.recentAgents || []).some((a) => a && a.id);
+    lastIdleMode = selectedId ? null : currentIdleMode();
     let inner;
     if (!selectedId) inner = pickable()
-      ? headHTML("click a row above") + note("Select a row in Fleet readings to see that agent's own EISV observation history.")
-      : headHTML("no agent selected") + note("Fleet readings lists the residents this deployment configures, and there are none, so there is no row to pick here. The Risk tab's picker opens the check-in history of any recently active agent.");
+      ? headHTML("click a row above") + note("Select a row in Fleet readings" + (hasRecent ? " or pick a recently active agent" : "") + " to see that agent's own EISV observation history.")
+      : hasRecent
+        ? headHTML("pick a recent agent") + note("No residents are configured; pick a recently active agent above to see its own EISV observation history.")
+        : headHTML("no agent selected") + note("Fleet readings lists the residents this deployment configures, and there are none, so there is no row to pick here. The Risk tab's picker opens the check-in history of any recently active agent.");
     else if (trajLoading) inner = headHTML("loading…") + note("Loading trajectory…");
     else if (!trajPoints.length) inner = headHTML("no history") + note("No observation history available" + (trajSource === "snapshot" ? " offline." : "."));
-    else inner = headHTML(trajPoints.length + " state observations · " + esc(trajectorySources())) +
-      `<p class="sub">Each estimate is shown only where it supplied the reported values. Lines stop at recorded estimator, input-source, or instrument-version changes; unrecorded provenance is shown as points. ODE control feedback has its own source. These are sampled observations, spaced by observation order.</p>
-       <div style="height:250px"><canvas id="eisv-traj-upper"></canvas></div>
-       <div style="height:170px;margin-top:var(--space-3)"><canvas id="eisv-traj-lower"></canvas></div>
-       ${trajectoryContextHTML()}`;
+    else {
+      const innNotice = trajSignal === "innovation" && !hasBehavioralInnovation(trajPoints)
+        ? `<p class="sub" id="eisv-innovation-empty">No recorded behavioral innovation (obs − prior smoothed) in this window — requires behavioral-primary observations carrying persisted innovation.</p>`
+        : "";
+      const samplingNote = trajMode === "recent"
+        ? "These are consecutive recent observations, spaced by observation order."
+        : "These are sampled observations, spaced by observation order.";
+      const caption = trajSignal === "innovation"
+        ? "Pre-EMA behavioral innovation (raw observation minus prior smoothed state), centered on zero to expose un-lagged impulses. Shown only where behavioral state was primary; ODE startup and held/unread axes omit values."
+        : `Each estimate is shown only where it supplied the reported values. Lines stop at recorded estimator, input-source, or instrument-version changes; unrecorded provenance is shown as points. ODE control feedback has its own source. ${samplingNote}`;
+      inner = headHTML(trajPoints.length + " state observations · " + esc(trajectorySources())) +
+        `<p class="sub">${caption}</p>${innNotice}
+         <div style="height:250px"><canvas id="eisv-traj-upper"></canvas></div>
+         <div style="height:170px;margin-top:var(--space-3)"><canvas id="eisv-traj-lower"></canvas></div>
+         ${trajectoryContextHTML()}`;
+    }
     if (selectedId && !trajLoading) inner += `<div style="margin-top:var(--space-4)"><button id="eisv-inspect-latest" class="theme-toggle" aria-expanded="false" aria-controls="eisv-observation-inspector">Inspect latest observation</button><div id="eisv-observation-inspector" style="margin-top:var(--space-3)"></div></div>`;
     mount.innerHTML = `<div class="panel" style="margin-bottom:var(--space-5)">${inner}</div>`;
     renderInspector();
@@ -513,7 +746,7 @@
     renderTrajectory(); applySelectionHighlight();
     // Compact provenance is present on every point. Full derivation histories
     // remain an explicit API opt-in and are unnecessary for these charts.
-    const r = await DATA.agentHistory(id, { mode: "all", limit: 120 });
+    const r = await DATA.agentHistory(id, { mode: trajMode, limit: 120 });
     if (selectionVersion !== version) return; // a newer selection won — drop this result
     trajLoading = false;
     // withFallback wraps the result as { source, data: { points, ... } }.
@@ -546,15 +779,71 @@
     }
   }
 
+  function assignY(chart, nextY) {
+    const y = chart && chart.options && chart.options.scales && chart.options.scales.y;
+    if (!y || !nextY) return;
+    y.min = nextY.min;
+    y.max = nextY.max;
+    if (nextY.ticks) {
+      if (y.ticks) Object.assign(y.ticks, nextY.ticks);
+      else y.ticks = Object.assign({}, nextY.ticks);
+    }
+  }
+
+  function applyScaleInPlace() {
+    if (upper && lower) {
+      assignY(upper, fleetUpperY(MODEL.series));
+      assignY(lower, fleetLowerY(MODEL.series));
+      upper.update(); lower.update();
+    }
+    if (trajUpper && trajLower && trajPoints.length) {
+      const isInn = trajSignal === "innovation";
+      const upperY = isInn
+        ? yBoundsFor(datasetValues(trajUpper.data.datasets), -1, 1, { forceFit: true, includeZero: true, minSpan: MIN_INNOVATION_FIT_SPAN, domainMin: -1, domainMax: 1 })
+        : yBoundsFor(datasetValues(trajUpper.data.datasets), 0, 1);
+      const lowerY = isInn
+        ? yBoundsFor(datasetValues(trajLower.data.datasets), -1, 1, { forceFit: true, includeZero: true, minSpan: MIN_INNOVATION_FIT_SPAN, domainMin: -2, domainMax: 2 })
+        : yBoundsFor(datasetValues(trajLower.data.datasets), -1, 1, { includeZero: true });
+      assignY(trajUpper, upperY);
+      assignY(trajLower, lowerY);
+      trajUpper.update(); trajLower.update();
+    }
+  }
+
   function bindSourceControl() {
     if (controlsBound) return;
     const mount = document.getElementById("eisv-mount");
     if (!mount) return;
     mount.addEventListener("change", (event) => {
-      if (!event.target || event.target.id !== "eisv-source-filter") return;
-      SOURCE_FILTER = event.target.value || "all";
-      recomputeSeries();
-      updateInPlace();
+      const t = event.target;
+      if (!t) return;
+      if (t.id === "eisv-source-filter") {
+        SOURCE_FILTER = t.value || "all";
+        recomputeSeries();
+        updateInPlace();
+      } else if (t.id === "eisv-scale-mode") {
+        SCALE_MODE = t.value === "fit" ? "fit" : "full";
+        applyScaleInPlace();
+      } else if (t.id === "eisv-agent-pick") {
+        const id = t.value;
+        if (!id) {
+          ++selectionVersion;
+          selectedId = null; selectedName = null;
+          trajLoading = false; trajPoints = []; trajSource = null; trajContext = null; inspector = null;
+          if (trajUpper) { trajUpper.destroy(); trajUpper = null; }
+          if (trajLower) { trajLower.destroy(); trajLower = null; }
+          renderTrajectory(); applySelectionHighlight();
+        } else {
+          const opt = t.options[t.selectedIndex];
+          selectAgent(id, (opt && opt.getAttribute("data-agent-name")) || id);
+        }
+      } else if (t.id === "eisv-traj-signal") {
+        trajSignal = t.value === "innovation" ? "innovation" : "smoothed";
+        renderTrajectory();
+      } else if (t.id === "eisv-traj-mode") {
+        trajMode = t.value === "recent" ? "recent" : "all";
+        if (selectedId) selectAgent(selectedId, selectedName);
+      }
     });
     controlsBound = true;
   }
@@ -563,7 +852,11 @@
     $("#eisv-mount").innerHTML =
       `<div style="display:flex;align-items:center;gap:var(--space-3);margin-bottom:var(--space-4);flex-wrap:wrap">
          <span id="eisv-window-label" class="eyebrow" style="margin:0">Fleet trajectory · ${SOURCE_FILTER === "all" ? "all sources (mixed)" : esc(SOURCE_FILTER)} · last ${MODEL.series.length} min</span>
-         <span class="spring"></span><label style="font-size:var(--text-sm);color:var(--muted)">source
+         <span class="spring"></span><label style="font-size:var(--text-sm);color:var(--muted)">scale
+           <select id="eisv-scale-mode" style="margin-left:6px">
+             <option value="full"${SCALE_MODE === "full" ? " selected" : ""}>full range</option>
+             <option value="fit"${SCALE_MODE === "fit" ? " selected" : ""}>fit range</option>
+           </select></label><label style="font-size:var(--text-sm);color:var(--muted)">source
            <select id="eisv-source-filter" style="margin-left:6px">${sourceOptions(MODEL.sourceLanes)}</select></label>
          <span class="src-badge ${MODEL.source}">${MODEL.source}</span></div>
        <p class="sub">Read each trajectory with its measurement source. With behavioral-sensor inputs, E blends observations and prior decisions, I includes calibration and consistency, and S includes drift and activity. Behavioral V separately smooths the raw E−I gap. Physical inputs and ODE readings have their own mappings. <a href="https://github.com/cirwel/unitares/blob/master/docs/EISV_COMPUTATION.md" target="_blank" rel="noopener noreferrer">Signal definitions and provenance</a>.</p>
@@ -598,6 +891,8 @@
     lower.data.labels = labels;
     lower.data.datasets[0].data = s.map((p) => p.S);
     lower.data.datasets[1].data = s.map((p) => p.V);
+    assignY(upper, fleetUpperY(s));
+    assignY(lower, fleetLowerY(s));
     upper.update(); lower.update();
     const lanes = document.getElementById("eisv-source-lanes");
     if (lanes) lanes.innerHTML = sourceLanesHTML(MODEL.sourceLanes);
@@ -606,23 +901,39 @@
       selector.innerHTML = sourceOptions(MODEL.sourceLanes);
       selector.value = SOURCE_FILTER;
     }
+    const scaleSelect = document.getElementById("eisv-scale-mode");
+    if (scaleSelect) scaleSelect.value = SCALE_MODE;
     const windowLabel = document.getElementById("eisv-window-label");
     if (windowLabel) windowLabel.textContent = `Fleet trajectory · ${SOURCE_FILTER === "all" ? "all sources (mixed)" : SOURCE_FILTER} · last ${MODEL.series.length} min`;
     // Swap the heatmap in place too — its own container, so the canvases above
     // are untouched.
     const hm = document.getElementById("eisv-heatmap");
     if (hm) { hm.innerHTML = heatmapHTML(MODEL.residents); applySelectionHighlight(); }
-    // The idle prompt depends on whether that grid has rows; keep it in step.
-    if (!selectedId) renderTrajectory();
+    // Keep any mounted agent picker options fresh without tearing down an open
+    // trajectory chart, inspector DOM node, or a focused idle picker.
+    if (!selectedId) {
+      const idlePicker = document.getElementById("eisv-agent-pick");
+      if (lastIdleMode !== currentIdleMode() && (!idlePicker || document.activeElement !== idlePicker)) {
+        renderTrajectory();
+      } else {
+        syncPickerOptionsInPlace();
+      }
+    } else {
+      syncPickerOptionsInPlace();
+    }
     const badge = document.querySelector("#eisv-mount .src-badge");
     if (badge) { badge.className = "src-badge " + MODEL.source; badge.textContent = MODEL.source; }
     if (inspector && !inspector.loading) renderInspector();
   }
 
   async function load() {
-    // Fleet trajectory (DATA.eisv) and the per-resident snapshot (DATA.residents)
-    // in one batch — the heatmap reads the latter.
-    const [r, res] = await Promise.all([DATA.eisv(), DATA.residents()]);
+    // Fleet trajectory (DATA.eisv), per-resident snapshot (DATA.residents), and
+    // optional recent-agents feed (DATA.recentAgents) in one batch. A missing or
+    // offline recentAgents feed never degrades MODEL.source.
+    const recentCall = typeof DATA.recentAgents === "function"
+      ? DATA.recentAgents().catch(() => null)
+      : Promise.resolve(null);
+    const [r, res, recent] = await Promise.all([DATA.eisv(), DATA.residents(), recentCall]);
     RAW = (r.data.raw || []).slice(-RAW_MAX);
     const sourceLanes = RAW.length ? DATA.summarizeEisvSources(RAW) : (r.data.sourceLanes || []);
     if (SOURCE_FILTER !== "all" && !sourceLanes.some((lane) => lane.source === SOURCE_FILTER)) SOURCE_FILTER = "all";
@@ -630,6 +941,7 @@
       series: RAW.length ? DATA.bucketEisv(RAW, SOURCE_FILTER) : (r.data.series || []),
       coherenceEq: r.data.coherenceEq || 0.5, sourceLanes,
       source: r.source, residents: (res && res.data) || [],
+      recentAgents: (recent && recent.data && recent.data.agents) || [],
     };
     // Refresh in place if the charts are already mounted; full render on first load.
     if (upper && lower && document.getElementById("eisv-upper") && window.Chart) updateInPlace();
@@ -644,6 +956,18 @@
     if (!upper || !lower || !window.Chart) return false;
     RAW.push(msg);
     if (RAW.length > RAW_MAX) RAW = RAW.slice(-RAW_MAX);
+    if (msg.agent_id) {
+      const list = Array.isArray(MODEL.recentAgents) ? MODEL.recentAgents.slice() : [];
+      const idx = list.findIndex((a) => a && a.id === msg.agent_id);
+      const prev = idx >= 0 ? list.splice(idx, 1)[0] : null;
+      list.unshift({
+        id: msg.agent_id,
+        name: msg.agent_name || (prev && prev.name) || msg.agent_id.slice(0, 8),
+        ts: msg.timestamp,
+        checkins: ((prev && prev.checkins) || 0) + 1,
+      });
+      MODEL.recentAgents = list.slice(0, 100);
+    }
     recomputeSeries();
     MODEL.source = "live"; // a live push by definition
     updateInPlace();
