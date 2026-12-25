@@ -75,14 +75,26 @@ async def http_health(request):
             }
         else:
             db_health = {"status": "no_pool"}
+        failing_since = getattr(db, "connect_failing_since", None)
+        if isinstance(failing_since, (int, float)):
+            db_health["status"] = "connect_failing"
+            db_health["failing_seconds"] = int(time.time() - failing_since)
     except Exception as e:
         # /health is public (no auth) — log the detail server-side, don't leak
         # the raw exception text (DSN, host, internal paths) in the response.
         logger.warning("/health DB pool check failed: %s", e, exc_info=True)
         db_health = {"status": "error"}
 
+    # Still 200: the process is up and retrying, and a restart would not help.
+    if not server_ready:
+        overall = "warming_up"
+    elif db_health["status"] in ("no_pool", "connect_failing", "error"):
+        overall = "degraded"
+    else:
+        overall = "ok"
+
     return JSONResponse({
-        "status": "ok" if server_ready else "warming_up",
+        "status": overall,
         "version": server_version,
         "build_sha": server_build_sha,
         "uptime": {

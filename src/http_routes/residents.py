@@ -5,10 +5,11 @@ Split out of src/http_api.py (see that module for route registration).
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from datetime import datetime, timezone
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 from starlette.responses import JSONResponse
 
@@ -192,19 +193,43 @@ async def _durable_latest_eisv_for_agent(
         if not row:
             return None
         recorded_at = row["recorded_at"]
+        eisv_source, readings = _durable_row_axis_readings(row)
+        metrics = {"risk_score": row["risk_score"], "verdict": row["verdict"]}
+        if eisv_source is not None:
+            metrics["primary_eisv_source"] = eisv_source
         return {
             "type": "eisv_update",
             "agent_id": agent_id,
             "agent_name": label,
             "timestamp": recorded_at.isoformat() if recorded_at else None,
             "eisv": {"E": row["e"], "I": row["i"], "S": row["s_entropy"], "V": row["v"]},
+            "axis_readings": readings,
             "coherence": row["coherence"],
-            "metrics": {"risk_score": row["risk_score"], "verdict": row["verdict"]},
+            "metrics": metrics,
             "decision": {"action": row["action"]},
         }
     except Exception as exc:  # noqa: BLE001 — read-only panel fallback, degrade gracefully
         logger.debug("durable EISV fallback failed for %s: %s", agent_id, exc)
         return None
+
+
+def _durable_row_axis_readings(row: Any) -> tuple:
+    """Source and per-axis provenance a durable state row recorded for itself."""
+    try:
+        source = row["eisv_source"]
+        behavioral = row["behavioral_eisv"]
+    except (KeyError, IndexError, TypeError):
+        return None, None
+    if not isinstance(source, str) or not source or source == "unknown":
+        return None, None
+    if isinstance(behavioral, str):
+        try:
+            behavioral = json.loads(behavioral)
+        except ValueError:
+            behavioral = None
+    from src.reading_coverage import axis_readings
+
+    return source, axis_readings(behavioral, source)
 
 
 def _extract_eisv_fields(event: dict) -> dict:
@@ -224,6 +249,10 @@ def _extract_eisv_fields(event: dict) -> dict:
         "V": eisv.get("V"),
         # None: this event does not say which numbers are held.
         "held_axes": event.get("held_axes"),
+        # Source of the vector and per-axis provenance; None when the event
+        # does not say.
+        "eisv_source": metrics.get("primary_eisv_source"),
+        "axis_readings": event.get("axis_readings"),
         "coherence": event.get("coherence") if event.get("coherence") is not None else metrics.get("coherence"),
         "risk_score": metrics.get("risk_score") if metrics.get("risk_score") is not None else event.get("risk"),
         # Verdict can come from decision.action (governance dynamics) or
@@ -414,6 +443,8 @@ async def http_residents(request):
                     "latest_eisv_at": "2026-04-14T...",
                     "eisv": {"E": ..., "I": ..., "S": ..., "V": ...},
                     "held_axes": {"I": 8563, "V": null},  # check-ins since read; null = never
+                    "eisv_source": "behavioral",  # source of the vector; null = not recorded
+                    "axis_readings": {...},  # per-axis provenance (src/reading_coverage.py)
                     "coherence": 0.48,
                     "risk_score": 0.12,
                     "verdict": "proceed",
@@ -585,6 +616,8 @@ async def http_residents(request):
                     "V": flat["V"],
                 } if flat else None,
                 "held_axes": flat["held_axes"] if flat else None,
+                "eisv_source": flat["eisv_source"] if flat else None,
+                "axis_readings": flat["axis_readings"] if flat else None,
                 "coherence": flat["coherence"] if flat else None,
                 "risk_score": flat["risk_score"] if flat else None,
                 "verdict": flat["verdict"] if flat else None,
