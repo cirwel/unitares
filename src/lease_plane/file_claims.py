@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import functools
 import hmac
 import json
@@ -292,24 +293,29 @@ def build_app(bearer: str) -> Any:
 # --- listening ----------------------------------------------------------------
 
 
-def _listening_socket(port: int) -> socket.socket | None:
-    """The port on loopback, or None when something else has it."""
+def _listening_socket(port: int) -> tuple[socket.socket | None, str | None]:
+    """Bind loopback ``port`` and return ``(sock, None)``, or ``(None, reason)``."""
     # On macOS a bind to 127.0.0.1 succeeds beside a listener on every address and
     # would take over its local traffic. So ask first whether anyone answers.
-    with socket.socket() as caller:
-        caller.settimeout(1)
-        if caller.connect_ex(("127.0.0.1", port)) == 0:
-            return None
-    sock = socket.socket()
+    try:
+        with socket.socket() as caller:
+            caller.settimeout(1)
+            if caller.connect_ex(("127.0.0.1", port)) == 0:
+                return None, f"port {port} is already in use"
+        sock = socket.socket()
+    except OSError as exc:
+        return None, f"could not bind port {port} ({exc.strerror or exc})"
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", port))
         sock.listen(128)
         sock.setblocking(False)
-    except OSError:
+    except OSError as exc:
         sock.close()
-        return None
-    return sock
+        if exc.errno == errno.EADDRINUSE:
+            return None, f"port {port} is already in use"
+        return None, f"could not bind port {port} ({exc.strerror or exc})"
+    return sock, None
 
 
 @contextlib.asynccontextmanager
@@ -325,14 +331,38 @@ async def answering(*, main_port: int | None = None) -> AsyncIterator[None]:
     if not wanted or not embedded_database():
         yield
         return
+    raw_port = os.getenv("UNITARES_LEASE_PLANE_HTTP_PORT", "").strip()
     try:
-        port = int(os.getenv("UNITARES_LEASE_PLANE_HTTP_PORT", "").strip() or DEFAULT_PORT)
-        # The main server binds after this; taking its port would stop it starting.
-        sock = _listening_socket(port) if 0 < port < 65536 and port != main_port else None
-    except (ValueError, OSError):
-        sock = None
+        port = int(raw_port) if raw_port else DEFAULT_PORT
+    except ValueError:
+        logger.warning(
+            "file claims are off: UNITARES_LEASE_PLANE_HTTP_PORT must be a port number (1-65535); got %r",
+            raw_port,
+        )
+        yield
+        return
+    if not 0 < port < 65536:
+        logger.warning(
+            "file claims are off: UNITARES_LEASE_PLANE_HTTP_PORT must be a port number (1-65535); got %r",
+            raw_port,
+        )
+        yield
+        return
+    # The main server binds after this; taking its port would stop it starting.
+    if port == main_port:
+        logger.warning(
+            "file claims are off: port %d is used by the main server; "
+            "set UNITARES_LEASE_PLANE_HTTP_PORT to another port",
+            port,
+        )
+        yield
+        return
+    sock, reason = _listening_socket(port)
     if sock is None:
-        logger.warning("file claims are off: their port is taken, or UNITARES_LEASE_PLANE_HTTP_PORT is not a port")
+        logger.warning(
+            "file claims are off: %s; set UNITARES_LEASE_PLANE_HTTP_PORT to another port",
+            reason,
+        )
         yield
         return
 

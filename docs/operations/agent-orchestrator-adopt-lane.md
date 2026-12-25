@@ -359,7 +359,8 @@ curl -s -X POST http://127.0.0.1:8789/v1/agents \
 
 The profile is marked `write_capable`, so with
 `AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN` set in the orchestrator the broker
-must present that token; without it the shared bearer starts the run, as
+must present that token, on this request and on the ones that read, list
+or stop the run; without it the shared bearer does all of these, as
 before ([the write token](agent-orchestrator-build-lane.md#the-write-token)).
 
 The orchestrator's bearer is held by the broker and never reaches the child.

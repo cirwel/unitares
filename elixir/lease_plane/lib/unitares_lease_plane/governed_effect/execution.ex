@@ -75,7 +75,7 @@ defmodule UnitaresLeasePlane.GovernedEffect.Execution do
     with {:ok, envelope_surface} <- Canonicalize.canonicalize(env.surface),
          {:ok, leases} <- canonical_file_write_leases(env.required_leases),
          {:ok, target_surface} <-
-           FileWriteExecutor.resolved_target_surface(env.payload, leases),
+           FileWriteExecutor.bound_target_surface(env.payload, leases),
          true <- envelope_surface == target_surface,
          [%{"surface" => ^target_surface}] <- leases do
       {:ok, %{env | surface: target_surface, required_leases: leases}}
@@ -107,6 +107,15 @@ defmodule UnitaresLeasePlane.GovernedEffect.Execution do
 
   defp canonical_file_write_leases(_), do: {:error, :surface_path_mismatch}
 
+  # A new write is admitted only under a directory the operator listed. This
+  # runs after the retry lookup on purpose: a write that already committed is
+  # answered from its stored record even if the list was narrowed since.
+  defp admit_file_write(env, digest) do
+    with :ok <- FileWriteExecutor.check_allowed_surface(env.surface) do
+      file_write_under_custody(env, digest)
+    end
+  end
+
   defp execute_file_write(env) do
     with {:ok, env} <- bind_execution_target(env) do
       cond do
@@ -135,7 +144,7 @@ defmodule UnitaresLeasePlane.GovernedEffect.Execution do
                    "custody_unavailable",
                    "effect_in_progress"
                  ] ->
-              file_write_under_custody(env, digest)
+              admit_file_write(env, digest)
 
             {:ok, %{idempotency_digest: ^digest, payload: stored}} ->
               {:ok, execute_idempotent_body(stored)}
@@ -144,7 +153,7 @@ defmodule UnitaresLeasePlane.GovernedEffect.Execution do
               {:error, :idempotency_conflict}
 
             {:ok, nil} ->
-              file_write_under_custody(env, digest)
+              admit_file_write(env, digest)
 
             {:error, reason} ->
               Logger.warning(

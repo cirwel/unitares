@@ -353,7 +353,13 @@ surface, so it is the place a motivated attacker would aim. It is **off by defau
 a fail-closed boot guard blocks commit-without-dispatch), and when an operator enables
 it every effect is gated by strong-tier identity re-certification, a per-effect
 governance veto (`POST /v1/effect-veto`) on every path, a bearer token, loopback
-binding, per-class payload ceilings, and content-hash reversibility. Under the
+binding, per-class payload ceilings, content-hash reversibility, and for
+`file_write` a list of allowed directories
+(`UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS`) that is empty until the operator
+fills it. That list limits `file_write` only, and a listed directory should
+hold data, never code, hooks, service definitions or credentials: a write
+into any of those is still host execution. `agent_spawn` is limited
+separately, by launch profiles. Under the
 default `observe` posture the veto refuses on identity tier, lifecycle status,
 effect binding and a pause action; a stored `high-risk` verdict is returned as
 advice (`verdict_advisory`) and refuses only under `enforce`, because before
