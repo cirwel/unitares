@@ -93,9 +93,20 @@ defmodule UnitaresLeasePlane.FileWriteExecutor do
 
   defp canonical_root("/" <> _ = dir) do
     case Canonicalize.canonicalize("file://" <> dir) do
-      {:ok, "file://" <> path} when path not in ["", "/"] -> [path]
-      _ -> dropped_root(dir)
+      {:ok, "file://" <> path} when path not in ["", "/"] ->
+        # A `.` or `..` left in a tail that does not exist yet can never
+        # match: check_allowed_root/1 refuses every path that carries one.
+        # Keeping such a root would also hide the "no usable directory" warning.
+        if dot_segment?(path), do: dropped_root(dir), else: [path]
+
+      _ ->
+        dropped_root(dir)
     end
+  end
+
+  defp dot_segment?(path) do
+    segments = String.split(path, "/")
+    "." in segments or ".." in segments
   end
 
   defp canonical_root(dir), do: dropped_root(dir)
@@ -115,10 +126,8 @@ defmodule UnitaresLeasePlane.FileWriteExecutor do
   # path are resolved, and refuses any `.` or `..` segment left in a tail that
   # does not exist yet.
   defp check_allowed_root(path) do
-    segments = String.split(path, "/")
-
     cond do
-      "." in segments or ".." in segments -> {:error, :path_outside_allowed_roots}
+      dot_segment?(path) -> {:error, :path_outside_allowed_roots}
       Enum.any?(allowed_roots(), &String.starts_with?(path, &1 <> "/")) -> :ok
       true -> {:error, :path_outside_allowed_roots}
     end

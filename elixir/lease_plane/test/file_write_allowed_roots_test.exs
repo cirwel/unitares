@@ -145,6 +145,17 @@ defmodule UnitaresLeasePlane.FileWriteAllowedRootsTest do
   end
 
   @tag :tmp_dir
+  test "parse_roots drops a root that keeps a dot segment in a missing tail", %{tmp_dir: dir} do
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert FileWriteExecutor.parse_roots("#{dir}/missing/..") == []
+        assert FileWriteExecutor.parse_roots("#{dir}/missing/./data") == []
+      end)
+
+    assert log =~ "ignoring root"
+  end
+
+  @tag :tmp_dir
   test "parse_roots drops relative, root and empty entries", %{tmp_dir: dir} do
     assert FileWriteExecutor.parse_roots(nil) == []
     assert FileWriteExecutor.parse_roots("") == []
