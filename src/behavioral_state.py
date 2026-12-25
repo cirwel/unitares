@@ -329,6 +329,8 @@ class BehavioralEISV:
         E_obs: Optional[float],
         I_obs: Optional[float],
         S_obs: Optional[float],
+        *,
+        advance_staleness: bool = True,
     ) -> None:
         """Update behavioral state from this check-in's observations.
 
@@ -336,6 +338,9 @@ class BehavioralEISV:
             E_obs: Observed energy [0, 1], or None when the sensor had no reading
             I_obs: Observed integrity [0, 1], or None when it had no reading
             S_obs: Observed entropy [0, 1], or None when it had no reading
+            advance_staleness: Whether unread axes advance ``since_reading`` on this
+                tick (disabled on non-authored substrate ticks under sensor repair v1
+                so automatic Stop hooks do not expire authored readings).
 
         A None axis is held: no smoothing step, no baseline sample and no
         trend-history entry, so its value stays the last reading. V is the
@@ -357,8 +362,9 @@ class BehavioralEISV:
         if len(self.obs_history) > MAX_HISTORY:
             self.obs_history = self.obs_history[-MAX_HISTORY:]
 
-        for dimension in DIMENSIONS:
-            self.since_reading[dimension] = self.since_reading.get(dimension, 0) + 1
+        if advance_staleness:
+            for dimension in DIMENSIONS:
+                self.since_reading[dimension] = self.since_reading.get(dimension, 0) + 1
 
         # Reset per-step innovation so unread / held axes report None rather
         # than carrying stale surprise forward from an earlier check-in.

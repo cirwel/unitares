@@ -1,0 +1,37 @@
+{
+  "schema": "unitares.skill_attestation.v1",
+  "skill": "unitares-governance",
+  "verified_at": "2026-12-25T09:57:39Z",
+  "verified_date": "2026-12-25",
+  "verifier": "Antigravity (gemini-4-carbon-high): re-checked dialectic-reasoning, governance-fundamentals, governance-lifecycle, and unitares-governance against default-off UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1 switch and EISV_COMPUTATION.md",
+  "source_digests": {
+    "unitares/docs/EISV_COMPUTATION.md": "63b1b31fb1420d54",
+    "unitares/skills/dialectic-reasoning/SKILL.md": "98e62fd1153e2fb9",
+    "unitares/skills/governance-fundamentals/SKILL.md": "896d476c41e3aae1",
+    "unitares/skills/governance-lifecycle/SKILL.md": "feb9890011489767",
+    "unitares/skills/knowledge-graph/SKILL.md": "ea0feddbe3808ea6",
+    "unitares/skills/unitares-dashboard/SKILL.md": "70e1890f000043df",
+    "unitares/src/agent_loop_detection.py": "c913e5c9071dad0a",
+    "unitares/src/coherence_provenance.py": "f41f8d84e58fa321",
+    "unitares/src/eisv/adapter.py": "8fb7c3a47b9271fa",
+    "unitares/src/identity/lineage_semantics.py": "a6613f2493f6b97c",
+    "unitares/src/mcp_handlers/core.py": "6ad593a5b24d0842",
+    "unitares/src/mcp_handlers/identity/handlers.py": "6b8e645fd66803c3",
+    "unitares/src/mcp_handlers/identity/session.py": "9a72c168de192d2b",
+    "unitares/src/mcp_handlers/introspection/tool_introspection.py": "f78d2b5d913701f5",
+    "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py": "37936ce1e6d19f48",
+    "unitares/src/mcp_handlers/middleware/identity_step.py": "3b425bf199754c7e",
+    "unitares/src/mcp_handlers/schemas/identity.py": "c2e33cf58c810689",
+    "unitares/src/mcp_handlers/tool_stability.py": "c85aa23f2b40a0a6",
+    "unitares/src/monitor_metrics.py": "2f76ac1a4ac2f300",
+    "unitares/src/schema_brief.py": "401bbce563c30439",
+    "unitares/src/tool_modes.py": "8aece85a97377355"
+  },
+  "skill_digest": "29ef434e827012da",
+  "superseded_digests": {
+    "unitares/docs/EISV_COMPUTATION.md": [
+      "eb825d02c6bbc969"
+    ]
+  }
+}

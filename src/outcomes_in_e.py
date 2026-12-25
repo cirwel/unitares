@@ -27,7 +27,7 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any, Mapping
 
-from src.behavioral_sensor import OUTCOME_E_FLOOR, OUTCOME_E_SPAN
+from src.behavioral_sensor import OUTCOME_E_FLOOR, effective_outcome_e_span
 from src.eisv_telemetry import OUTCOME_WINDOW
 
 OUTCOME_COMPONENT = "outcome_success"
@@ -80,10 +80,11 @@ def _next_adverse(share: float, counted: int, adverse: int) -> dict[str, Any]:
     out of the 24h window in between.
     """
     good = counted - adverse
+    span = effective_outcome_e_span()
     if counted >= OUTCOME_WINDOW:
-        drop = share * OUTCOME_E_SPAN / counted if good else 0.0
+        drop = share * span / counted if good else 0.0
         return {"lowers_by_at_most": round(drop, 4), "window_full": True}
-    drop = share * OUTCOME_E_SPAN * good / (counted * (counted + 1))
+    drop = share * span * good / (counted * (counted + 1))
     return {"lowers_by": round(drop, 4), "window_full": False}
 
 
@@ -134,7 +135,7 @@ def build_outcomes_in_e(derivation: Any) -> dict[str, Any] | None:
         "term_contribution": round(float(component.get("weighted_contribution", 0.0)) * retained, 4),
         "term_range": [
             round(share * OUTCOME_E_FLOOR, 4),
-            round(share * (OUTCOME_E_FLOOR + OUTCOME_E_SPAN), 4),
+            round(share * (OUTCOME_E_FLOOR + effective_outcome_e_span()), 4),
         ],
         "next_adverse_outcome": _next_adverse(share, counted, len(adverse_rows)),
         "caused_by_your_change": "not_recorded",

@@ -124,6 +124,8 @@ def _static_config() -> Dict[str, Any]:
         cfg["drop_unique_tools_i_blend"] = DROP_UNIQUE_TOOLS_I_BLEND_MODE
     if actor_work_tool_stats_enabled():
         cfg["actor_work_tool_stats"] = ACTOR_WORK_TOOL_STATS_MODE
+    if gc.behavioral_sensor_repair_v1_enabled():
+        cfg["behavioral_sensor_repair_v1"] = gc.BEHAVIORAL_SENSOR_REPAIR_V1_MODE
     return cfg
 
 

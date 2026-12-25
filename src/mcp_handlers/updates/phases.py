@@ -911,9 +911,12 @@ async def _prepare_behavioral_sensor_inputs(ctx: UpdateContext, mcp_server: Any)
         if outcome_hist is not None:
             ctx.agent_state["_outcome_history"] = outcome_hist
 
+        from config.governance_config import behavioral_sensor_repair_v1_enabled
+
         monitor = mcp_server.monitors.get(ctx.agent_id)
         monitor_warm = (
-            monitor is not None
+            not behavioral_sensor_repair_v1_enabled()
+            and monitor is not None
             and getattr(monitor, "_needs_hydration", False) is not True
             and (
                 getattr(monitor, "_last_drift_vector", None) is not None

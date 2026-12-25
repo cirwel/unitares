@@ -373,20 +373,30 @@ def should_exclude_template_divergence(
     """
     if continuity_metrics is None:
         return False
+    from config.governance_config import behavioral_sensor_repair_v1_enabled
+
+    repair_v1 = behavioral_sensor_repair_v1_enabled()
     if response_text is None and epistemic_class is None:
         if isinstance(continuity_metrics, dict):
+            if repair_v1 and bool(continuity_metrics.get("automatic_or_rollup", False)):
+                return True
             return bool(continuity_metrics.get("template_divergence_excluded", False))
+        if repair_v1 and bool(getattr(continuity_metrics, "automatic_or_rollup", False)):
+            return True
         return bool(getattr(continuity_metrics, "template_divergence_excluded", False))
+    is_auto = is_automatic_or_rollup_checkin(
+        response_text=response_text,
+        epistemic_class=epistemic_class,
+    )
+    if repair_v1:
+        return is_auto
     if isinstance(continuity_metrics, dict):
         degenerate = bool(continuity_metrics.get("continuity_degenerate", False))
     else:
         degenerate = bool(getattr(continuity_metrics, "continuity_degenerate", False))
     if not degenerate:
         return False
-    return is_automatic_or_rollup_checkin(
-        response_text=response_text,
-        epistemic_class=epistemic_class,
-    )
+    return is_auto
 
 
 def tool_usage_complexity(

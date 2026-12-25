@@ -1,0 +1,335 @@
+"""Verification and replay tests for UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1.
+
+Covers each of the four primary-source behavioral sensor repairs both
+independently and jointly under the opt-in switch, while verifying that
+with the switch off (the default) current instrument behavior, config_hash,
+and RK1 reconstruction remain untouched.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from config import governance_config as gc
+from src import eisv_instrument
+from src.behavioral_sensor import (
+    OUTCOME_E_FLOOR,
+    OUTCOME_E_SPAN,
+    REPAIRED_OUTCOME_E_SPAN,
+    compute_behavioral_sensor_components,
+    compute_behavioral_sensor_eisv,
+    effective_outcome_e_span,
+)
+from src.behavioral_state import STALE_AFTER_UPDATES, BehavioralEISV
+from src.dual_log.continuity import ContinuityLayer, should_exclude_template_divergence
+from src.governance_monitor import UNITARESMonitor
+from src.outcomes_in_e import build_outcomes_in_e
+from tests import eisv_preservation_driver as driver
+
+
+@pytest.fixture(autouse=True)
+def _reset_instrument_caches():
+    eisv_instrument.reset_caches()
+    yield
+    eisv_instrument.reset_caches()
+
+
+def test_switch_defaults_off_and_shifts_instrument_config_hash_only_when_on(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.delenv("UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1", raising=False)
+    eisv_instrument.reset_caches()
+    assert gc.behavioral_sensor_repair_v1_enabled() is False
+    cfg_off = eisv_instrument.effective_config()
+    assert "behavioral_sensor_repair_v1" not in cfg_off
+    hash_off = eisv_instrument.config_hash(cfg_off)
+
+    monkeypatch.setenv("UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1", "1")
+    eisv_instrument.reset_caches()
+    assert gc.behavioral_sensor_repair_v1_enabled() is True
+    cfg_on = eisv_instrument.effective_config()
+    assert cfg_on["behavioral_sensor_repair_v1"] == gc.BEHAVIORAL_SENSOR_REPAIR_V1_MODE
+    assert eisv_instrument.config_hash(cfg_on) != hash_off
+
+
+@pytest.mark.asyncio
+async def test_warm_monitor_lag_eliminated_under_repair_v1(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Defect 1: Without repair v1, _prepare_behavioral_sensor_inputs evaluates
+    populate_behavioral_sensor_state against monitor._last_continuity_metrics (t - 1),
+    causing a warm authored check-in right after an automatic Stop hook to inherit
+    the Stop hook's template_divergence_excluded=True (wiping out check-in t's own
+    complexity_calibration). With repair v1 on, warm monitors defer into process_update
+    and consume check-in t's own continuity_metrics.
+    """
+    from src.mcp_handlers.updates.context import UpdateContext
+    from src.mcp_handlers.updates.phases import _prepare_behavioral_sensor_inputs
+
+    with driver.injected_environment():
+        driver._Clock.now = driver.START
+        monitor = UNITARESMonitor("warm-lag-agent", load_state=False)
+        # Warm up monitor over 5 check-ins, ending on an automatic Stop hook (check-in t - 1).
+        for i in range(4):
+            driver._step(
+                monitor,
+                seconds=30,
+                text=f"authored step {i}: edited module and verified unit tests",
+                complexity=0.45,
+                confidence=0.75,
+                extra={"epistemic_class": "agent_report"},
+            )
+        # Check-in t - 1: automatic Stop hook -> template_divergence_excluded is True!
+        driver._step(
+            monitor,
+            seconds=30,
+            text="Turn summary: 2 tool calls (edit_file, run_command); response excerpt: ok",
+            complexity=0.20,
+            confidence=None,
+            extra={"epistemic_class": "substrate_interpretation"},
+        )
+        assert monitor._last_continuity_metrics.template_divergence_excluded is True
+
+        mcp_server = SimpleNamespace(monitors={"warm-lag-agent": monitor})
+
+        def _make_authored_ctx() -> UpdateContext:
+            ctx = UpdateContext(
+                arguments={
+                    "response_text": "Implemented the parser fix and added three unit tests.",
+                    "complexity": 0.40,
+                    "epistemic_class": "agent_report",
+                }
+            )
+            ctx.agent_id = "warm-lag-agent"
+            ctx.agent_uuid = "00000000-0000-4000-8000-000000000001"
+            ctx.mcp_server = mcp_server
+            ctx.response_text = "Implemented the parser fix and added three unit tests."
+            ctx.complexity = 0.40
+            ctx.epistemic_class = "agent_report"
+            ctx.agent_state = {
+                "response_text": ctx.response_text,
+                "complexity": ctx.complexity,
+                "epistemic_class": ctx.epistemic_class,
+                "ethical_drift": [0.0, 0.0, 0.0],
+            }
+            ctx._calibration_signal = None
+            return ctx
+
+        # 1) Default (flag OFF): warm shortcut fires using t - 1's excluded Stop-hook cm!
+        monkeypatch.setenv("UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1", "0")
+        ctx_off = _make_authored_ctx()
+        with patch("src.db.get_db", return_value=None):
+            await _prepare_behavioral_sensor_inputs(ctx_off, mcp_server)
+        assert "sensor_eisv" in ctx_off.agent_state
+        e_comps_off = ctx_off.agent_state["_eisv_derivation"]["components"]["dimensions"]["E"]["components"]
+        cal_term_off = next(c for c in e_comps_off if c["name"] == "complexity_calibration")
+        assert cal_term_off["observed"] is False  # wiped out by t - 1 automatic Stop hook!
+
+        # 2) Repair v1 (flag ON): defers to process_update, consuming check-in t's own authored cm!
+        monkeypatch.setenv("UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1", "1")
+        ctx_on = _make_authored_ctx()
+        with patch("src.db.get_db", return_value=None):
+            await _prepare_behavioral_sensor_inputs(ctx_on, mcp_server)
+        assert "sensor_eisv" not in ctx_on.agent_state
+        assert "_behavioral_sensor_context" in ctx_on.agent_state
+
+        driver._Clock.now = driver._Clock.now + driver._dt.timedelta(seconds=30)
+        monitor.process_update(ctx_on.agent_state, confidence=0.80, task_type="mixed")
+        e_comps_on = ctx_on.agent_state["_eisv_derivation"]["components"]["dimensions"]["E"]["components"]
+        cal_term_on = next(c for c in e_comps_on if c["name"] == "complexity_calibration")
+        assert cal_term_on["observed"] is True
+
+
+def test_non_degenerate_automatic_hooks_exclude_complexity_divergence_under_repair_v1(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Defect 2: An automatic Stop hook whose excerpt contains '?', code fences, or tool
+    names clears continuity_degenerate, leaking synthetic divergence when repair v1 is off.
+    With repair v1 on, all automatic_or_rollup check-ins exclude complexity_divergence,
+    while genuine authored agent_report check-ins remain observed.
+    """
+    layer = ContinuityLayer("auto-punct-agent", redis_client=None)
+    hook_text = (
+        "Turn summary: 3 tool calls (read_file, edit_file, run_command); "
+        "response excerpt: Should we keep `pytest` in ```bash\npytest -q\n```?"
+    )
+    cm_auto = layer.process_update(
+        response_text=hook_text,
+        self_complexity=0.30,
+        self_confidence=None,
+        epistemic_class="substrate_interpretation",
+    )
+    assert cm_auto.automatic_or_rollup is True
+    assert cm_auto.continuity_degenerate is False  # question + code fence + tool names
+
+    monkeypatch.setenv("UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1", "0")
+    assert (
+        should_exclude_template_divergence(
+            cm_auto, response_text=hook_text, epistemic_class="substrate_interpretation"
+        )
+        is False
+    )
+
+    monkeypatch.setenv("UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1", "1")
+    assert (
+        should_exclude_template_divergence(
+            cm_auto, response_text=hook_text, epistemic_class="substrate_interpretation"
+        )
+        is True
+    )
+    assert should_exclude_template_divergence(cm_auto) is True
+
+    # Authored agent_report with questions and code blocks is NEVER excluded.
+    authored_text = "Fixed the bug in ```python\ndef f(): return 1\n``` — ready to ship?"
+    cm_authored = layer.process_update(
+        response_text=authored_text,
+        self_complexity=0.40,
+        self_confidence=0.80,
+        epistemic_class="agent_report",
+    )
+    assert cm_authored.automatic_or_rollup is False
+    assert (
+        should_exclude_template_divergence(
+            cm_authored, response_text=authored_text, epistemic_class="agent_report"
+        )
+        is False
+    )
+
+
+def test_non_authored_substrate_ticks_do_not_expire_authored_readings_under_repair_v1(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Defect 3: Under mixed clocks, 10+ automatic substrate_interpretation ticks with
+    no I reading must not increment since_reading['I'] past STALE_AFTER_UPDATES (10) to
+    expire a real authored I reading when repair v1 is on; authored unread ticks still do.
+    """
+    with driver.injected_environment():
+        driver._Clock.now = driver.START
+        monkeypatch.setenv("UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1", "1")
+        monitor = UNITARESMonitor("mixed-clock-agent", load_state=False)
+
+        # Seed a real reading across E, I, S via an embodied/authored reading.
+        driver._step(
+            monitor,
+            seconds=30,
+            text="initial authored calibration reading",
+            complexity=0.40,
+            confidence=0.80,
+            extra={
+                "epistemic_class": "agent_report",
+                "sensor_eisv": {"E": 0.78, "I": 0.84, "S": 0.16},
+                "sensor_eisv_source": "physical",
+            },
+        )
+        beh: BehavioralEISV = monitor._behavioral_state
+        assert beh.is_scored("I") is True
+        assert beh.since_reading["I"] == 0
+
+        # Run 15 automatic substrate_interpretation ticks that supply NO I reading.
+        for i in range(STALE_AFTER_UPDATES + 5):
+            driver._step(
+                monitor,
+                seconds=30,
+                text=f"Turn summary: 1 tool calls (read_file); response excerpt: tick {i}",
+                complexity=0.10,
+                confidence=None,
+                extra={"epistemic_class": "substrate_interpretation"},
+            )
+        assert beh.since_reading["I"] == 0
+        assert beh.is_scored("I") is True
+
+        # Now run STALE_AFTER_UPDATES authored agent_report check-ins without an I reading:
+        # authored check-ins DO advance staleness and expire the held I reading cleanly.
+        for i in range(STALE_AFTER_UPDATES):
+            driver._step(
+                monitor,
+                seconds=30,
+                text=f"authored turn {i}: updated docs and verified formatting",
+                complexity=0.35,
+                confidence=0.75,
+                extra={"epistemic_class": "agent_report"},
+            )
+        assert beh.since_reading["I"] == STALE_AFTER_UPDATES
+        assert beh.is_scored("I") is False
+
+
+def test_outcome_e_ceiling_reaches_one_and_matches_outcomes_in_e_account(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Defect 4: With repair v1 off, 100% passing outcomes cap outcome_e at 0.90,
+    pulling E below a well-calibrated cal_e=0.98 and manufacturing a +0.04 jump when
+    outcomes age out. With repair v1 on, 100% passing outcomes reach 1.00 and
+    outcomes_in_e reports the matching [0.30, 1.00]-scaled term_range.
+    """
+    from src.eisv_telemetry import build_behavioral_derivation
+
+    decisions = ["approve", "approve", "approve", "approve"]
+    coherences = [0.50, 0.50, 0.50, 0.50]
+    regimes = ["EXPLORATION"] * 4
+    hist = [0.75, 0.75, 0.75, 0.75]
+    perfect_outcomes = [
+        {"outcome_type": "test_passed", "is_bad": False, "verification_source": "external_signal"}
+        for _ in range(5)
+    ]
+
+    # Legacy (flag OFF): 100% passing outcomes map to 0.90 < cal_e (0.98).
+    monkeypatch.setenv("UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1", "0")
+    assert effective_outcome_e_span() == pytest.approx(OUTCOME_E_SPAN)
+    comps_off = compute_behavioral_sensor_components(
+        decisions, coherences, regimes, hist, hist, hist, hist,
+        complexity_divergence=0.02,
+        outcome_history=perfect_outcomes,
+        neutralize_self_loops=True,
+        drop_continuity_e_blend=True,
+    )
+    e_no_outcomes = compute_behavioral_sensor_eisv(
+        decisions, coherences, regimes, hist, hist, hist, hist,
+        complexity_divergence=0.02,
+        outcome_history=None,
+        neutralize_self_loops=True,
+        drop_continuity_e_blend=True,
+    )["E"]
+    out_term_off = next(
+        c for c in comps_off["dimensions"]["E"]["components"] if c["name"] == "outcome_success"
+    )
+    assert out_term_off["value"] == pytest.approx(0.90)
+    assert comps_off["dimensions"]["E"]["value"] < e_no_outcomes  # 100% passing depressed E!
+
+    # Repaired (flag ON): 100% passing outcomes map to 1.00 (OUTCOME_E_FLOOR + 0.70 = 1.00).
+    monkeypatch.setenv("UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1", "1")
+    assert effective_outcome_e_span() == pytest.approx(REPAIRED_OUTCOME_E_SPAN)
+    comps_on = compute_behavioral_sensor_components(
+        decisions, coherences, regimes, hist, hist, hist, hist,
+        complexity_divergence=0.02,
+        outcome_history=perfect_outcomes,
+        neutralize_self_loops=True,
+        drop_continuity_e_blend=True,
+    )
+    out_term_on = next(
+        c for c in comps_on["dimensions"]["E"]["components"] if c["name"] == "outcome_success"
+    )
+    assert out_term_on["value"] == pytest.approx(OUTCOME_E_FLOOR + REPAIRED_OUTCOME_E_SPAN)
+    assert out_term_on["value"] == pytest.approx(1.00)
+    assert comps_on["dimensions"]["E"]["value"] >= e_no_outcomes
+
+    # outcomes_in_e account stays strictly aligned with the active span.
+    derivation = build_behavioral_derivation(
+        decision_history=decisions,
+        coherence_history=coherences,
+        regime_history=regimes,
+        E_history=hist,
+        I_history=hist,
+        S_history=hist,
+        V_history=hist,
+        complexity_divergence=0.02,
+        outcome_history=perfect_outcomes,
+        computed={"E": comps_on["dimensions"]["E"]["value"], "I": 0.5, "S": 0.2, "V": 0.0},
+    )
+    account = build_outcomes_in_e(derivation)
+    assert account is not None
+    # Share is 0.50 (both cal_e and outcome_success observed, no continuity adjustment):
+    # term_range should be [0.5 * 0.30, 0.5 * 1.00] = [0.15, 0.50].
+    assert account["term_range"] == [0.15, 0.5]
