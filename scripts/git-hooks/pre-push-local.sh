@@ -3,7 +3,8 @@
 #
 # 1. Peels pushed <lsha>^{commit} and fails closed unless pushed ref(s) match
 #    checked-out HEAD on a clean working tree (or are refs/tags/* on an ancestor
-#    of origin/master, which skip with 0 changed paths)
+#    of origin/master, which skip with 0 changed paths). A push of only
+#    refs/wip-backup/v2/ recovery snapshots has nothing to validate.
 # 2. Runs path-scoped scripts/dev/preflight.py (<2s on non-tool-surface diffs)
 # 3. Skips pytest smoke suite on docs-only pushes
 # 4. Skips pytest smoke suite on valid test-cache hit for the clean HEAD tree
@@ -24,11 +25,19 @@ fi
 HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || echo "")"
 HAS_NON_DELETE_REF=false
 ONLY_MERGED_TAGS=true
+BACKUP_REF='^refs/wip-backup/v2/(branches|worktrees)/[0-9a-f]{40,64}$'
 if [[ "$HAD_STDIN" == true ]]; then
     if [[ -n "$STDIN" ]]; then
-        while read -r lref lsha _rref _rsha; do
+        while read -r lref lsha rref _rsha; do
             [[ -n "${lsha:-}" ]] || continue
             if [[ "$lsha" =~ ^0+$ ]]; then
+                continue
+            fi
+            # A recovery snapshot of unfinished work is by design not the
+            # checked-out commit, and its ref is never a branch, tag or PR, so
+            # there is no delivery to validate. A push that also carries any
+            # other ref still goes through every check below.
+            if [[ "$rref" =~ $BACKUP_REF ]]; then
                 continue
             fi
             HAS_NON_DELETE_REF=true
@@ -55,7 +64,7 @@ if [[ "$HAD_STDIN" == true ]]; then
             fi
         done <<< "$STDIN"
     fi
-    # Pure remote deletion or zero-ref push: nothing to validate.
+    # Only deletions, recovery snapshots or no refs: nothing to validate.
     if [[ "$HAS_NON_DELETE_REF" == false ]]; then
         exit 0
     fi
