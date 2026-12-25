@@ -83,6 +83,7 @@ _VECTOR_INDEX = re.compile(
 # Tells the server process that the person chose UNITARES_LOCAL_HOME; it is
 # always set there, so that both processes use the same directory.
 _HOME_WAS_SET = "_UNITARES_LOCAL_HOME_CHOSEN"
+_MAX_PGDATA_BYTES = 80
 
 
 class LocalInstallError(RuntimeError):
@@ -553,6 +554,25 @@ def _server_pid(home: Path) -> int | None:
     return None
 
 
+def _check_pgdata_path(home: Path) -> Path:
+    pgdata = home / "database"
+    size = len(os.fsencode(pgdata))
+    if size > _MAX_PGDATA_BYTES:
+        # A longer path does not fit a socket address, and the package would
+        # then put the socket in a shared temporary directory.
+        chosen = os.environ.get(_HOME_WAS_SET)
+        if chosen is not None:
+            user_set_local_home = chosen == "1"
+        else:
+            user_set_local_home = bool(os.environ.get("UNITARES_LOCAL_HOME", "").strip())
+        setting = "UNITARES_LOCAL_HOME" if user_set_local_home else "XDG_DATA_HOME"
+        raise LocalInstallError(
+            f"the path {pgdata} is too long; set {setting} to a shorter one "
+            f"({size} bytes; PostgreSQL sockets allow at most {_MAX_PGDATA_BYTES})"
+        )
+    return pgdata
+
+
 def serve() -> int:
     """Run the database and the server until told to stop."""
     _refuse_root_where_others_have_accounts()  # Also for `unitares serve` typed by hand.
@@ -580,12 +600,7 @@ def serve() -> int:
         import pixeltable_pgserver
 
         home.chmod(0o700)
-        pgdata = home / "database"
-        if len(os.fsencode(pgdata)) > 80:
-            # A longer path does not fit a socket address, and the package would
-            # then put the socket in a shared temporary directory.
-            setting = "UNITARES_LOCAL_HOME" if _HOME_WAS_SET in os.environ else "XDG_DATA_HOME"
-            raise LocalInstallError(f"the path {pgdata} is too long; set {setting} to a shorter one")
+        pgdata = _check_pgdata_path(home)
         settings = read_settings(home)  # Before anything is started for a file that cannot be read.
         program = install_program(home)
         if stopping:
@@ -669,8 +684,7 @@ def _spawn(home: Path) -> subprocess.Popen[bytes]:
     _refuse_root_where_others_have_accounts()
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
     env = {**os.environ, "UNITARES_LOCAL_HOME": str(home)}
-    if os.environ.get("UNITARES_LOCAL_HOME", "").strip():
-        env[_HOME_WAS_SET] = "1"
+    env[_HOME_WAS_SET] = "1" if os.environ.get("UNITARES_LOCAL_HOME", "").strip() else "0"
     # In an installed package `src` is found only from here. Named on the path,
     # since PYTHONSAFEPATH keeps the working directory off it.
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(PACKAGE_ROOT), os.environ.get("PYTHONPATH", ""))))
@@ -682,7 +696,7 @@ def _spawn(home: Path) -> subprocess.Popen[bytes]:
         )
 
 
-def ensure_running() -> int:
+def ensure_running(*, announce: bool = False) -> int:
     """Port of a server that is ready to answer, starting one if there is none.
 
     Several agents can be here at once, and a server can be starting, stopping
@@ -691,6 +705,7 @@ def ensure_running() -> int:
     """
     home = server_home()
     started: subprocess.Popen[bytes] | None = None
+    announced = False
     deadline = time.monotonic() + START_TIMEOUT_S
     while time.monotonic() < deadline:
         port = running_port(home)
@@ -705,6 +720,14 @@ def ensure_running() -> int:
             # A held lock is a server on its way up or down; wait for it.
             if _server_pid(home) is None:
                 started = _spawn(home)
+        if announce and not announced:
+            announced = True
+            if port is not None:
+                print("Waiting for UNITARES to be ready...", file=sys.stderr, flush=True)
+            elif not (home / "database").exists():
+                print("Starting UNITARES (creating database on first run)...", file=sys.stderr, flush=True)
+            else:
+                print("Starting UNITARES...", file=sys.stderr, flush=True)
         time.sleep(0.2)
     raise LocalInstallError(f"the server was not ready after {START_TIMEOUT_S:.0f}s; see {home / 'server.log'}")
 
@@ -843,8 +866,9 @@ def cli_main(argv: list[str] | None = None) -> int:
             return _show_status(server_home())
         if args.command == "stop":
             return _stop(server_home())
-        port = ensure_running()
-        if sys.stdin.isatty():
+        interactive = sys.stdin.isatty()
+        port = ensure_running(announce=True) if interactive else ensure_running()
+        if interactive:
             return _show_status(server_home())
         import anyio
 

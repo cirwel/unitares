@@ -10,8 +10,12 @@ defmodule AgentOrchestrator.Profiles.Schema do
   # caller set them.
   @provisioned ~w(UNITARES_SERVER_URL UNITARES_CLIENT_SESSION_ID UNITARES_ORCHESTRATED
                   UNITARES_PARENT_AGENT_ID UNITARES_SPAWN_REASON)
+  # The orchestrator's own HTTP bearers. No profile may hand either to a child,
+  # under its own name or as the source of a secret; the runner removes both
+  # from every child as well (agent_runner/lease_governance.ex).
+  @orchestrator_bearers ~w(AGENT_ORCHESTRATOR_BEARER_TOKEN AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN)
   @profile_keys ~w(cmd args cd env vars lineage server_url lease max_runtime_ms
-                   max_output_lines max_concurrent max_per_hour)
+                   max_output_lines max_concurrent max_per_hour write_capable)
   @env_keys ~w(inherit set secrets)
   @var_keys ~w(max_bytes pattern required)
   @request_keys ~w(profile vars max_runtime_ms max_output_lines lineage)
@@ -54,6 +58,7 @@ defmodule AgentOrchestrator.Profiles.Schema do
          {:ok, lineage} <- one_of(Map.get(raw, "lineage", "none"), ~w(none caller), "lineage"),
          {:ok, server_url} <- optional_http_url(raw["server_url"]),
          {:ok, lease} <- parse_lease(raw["lease"]),
+         {:ok, write_capable} <- boolean(Map.get(raw, "write_capable", false), "write_capable"),
          {:ok, max_runtime} <- positive(raw["max_runtime_ms"], "max_runtime_ms"),
          {:ok, max_lines} <- positive(Map.get(raw, "max_output_lines", 1000), "max_output_lines"),
          {:ok, max_concurrent} <- positive(raw["max_concurrent"], "max_concurrent"),
@@ -68,13 +73,19 @@ defmodule AgentOrchestrator.Profiles.Schema do
         lineage: lineage,
         server_url: server_url,
         lease: lease,
+        write_capable: write_capable,
         max_runtime_ms: max_runtime,
         max_output_lines: max_lines,
         max_concurrent: max_concurrent,
         max_per_hour: max_per_hour
       }
 
-      {:ok, Map.put(profile, :digest, profile_digest(profile))}
+      digest = profile_digest(profile)
+
+      {:ok,
+       profile
+       |> Map.put(:digest, digest)
+       |> Map.put(:revision, profile_revision(digest, write_capable))}
     end
   end
 
@@ -88,8 +99,13 @@ defmodule AgentOrchestrator.Profiles.Schema do
          {:ok, secrets} <- string_map(Map.get(raw, "secrets", %{}), "env.secrets"),
          :ok <- env_names(Map.keys(secrets) ++ Map.values(secrets), "env.secrets") do
       fixed = Map.keys(set) ++ Map.keys(secrets)
+      bearer = Enum.find(inherit ++ fixed ++ Map.values(secrets), &(&1 in @orchestrator_bearers))
 
       cond do
+        bearer != nil ->
+          {:error,
+           "env may not name #{bearer}: the orchestrator's own bearer never reaches a child"}
+
         Enum.any?(fixed, &(&1 in inherit)) ->
           {:error, "env.set and env.secrets may not name an inherited variable"}
 
@@ -141,6 +157,16 @@ defmodule AgentOrchestrator.Profiles.Schema do
   defp compile_pattern(_), do: {:error, "pattern must be a string"}
 
   defp disjoint_names(env, vars) do
+    case Enum.find(Map.keys(vars), &(&1 in @orchestrator_bearers)) do
+      nil ->
+        disjoint_taken_names(env, vars)
+
+      name ->
+        {:error, "vars may not name #{name}: the orchestrator's own bearer never reaches a child"}
+    end
+  end
+
+  defp disjoint_taken_names(env, vars) do
     taken = env.inherit ++ Map.keys(env.set) ++ Map.keys(env.secrets) ++ @provisioned
 
     case Enum.find(Map.keys(vars), &(&1 in taken)) do
@@ -155,14 +181,27 @@ defmodule AgentOrchestrator.Profiles.Schema do
 
   # Everything that changes what runs; secrets are named by source variable, so
   # rotating a secret's value leaves the digest (and a keyed retry) unchanged.
+  # `write_capable` decides who may start the profile, not what runs, and is
+  # checked on every request before a keyed retry replays, so it stays out:
+  # marking a profile leaves the keys of its earlier starts valid. It is part
+  # of the admission revision instead (profile_revision/2).
   defp profile_digest(profile) do
     profile
+    |> Map.delete(:write_capable)
     |> Map.update!(:vars, fn vars ->
       Map.new(vars, fn {k, v} -> {k, Map.delete(v, :pattern)} end)
     end)
     |> :erlang.term_to_binary([:deterministic])
     |> sha256()
   end
+
+  # What admission holds a prepared request to: the digest and the attribute.
+  # The write check runs on the prepared profile, so a reload that changes
+  # the attribute in either direction before admission must refuse the
+  # request as changed, never start it on the earlier answer. Equal to the
+  # digest for a profile that is not write-capable.
+  defp profile_revision(digest, false), do: digest
+  defp profile_revision(digest, true), do: sha256(digest <> ":write_capable")
 
   # ---------- request preparation ----------
 
@@ -203,7 +242,14 @@ defmodule AgentOrchestrator.Profiles.Schema do
           )
         )
 
-      {:ok, %{profile: name, spec: spec, digest: digest, revision: profile.digest}}
+      {:ok,
+       %{
+         profile: name,
+         spec: spec,
+         digest: digest,
+         revision: profile.revision,
+         write_capable: profile.write_capable
+       }}
     end
   end
 

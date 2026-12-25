@@ -594,6 +594,13 @@ def build_eisv_telemetry_envelope(
     }
 
 
+def _innovation_summary(value: Any) -> dict[str, float | None] | None:
+    """Project persisted pre-EMA behavioral innovation residuals cleanly."""
+    if not isinstance(value, Mapping):
+        return None
+    return {axis: _number(value.get(axis)) for axis in ("E", "I", "S", "V")}
+
+
 def summarize_eisv_telemetry(envelope: Mapping[str, Any] | None) -> dict[str, Any] | None:
     """Return the compact event/dashboard projection of a full envelope."""
     if not isinstance(envelope, Mapping):
@@ -687,6 +694,7 @@ def summarize_eisv_telemetry(envelope: Mapping[str, Any] | None) -> dict[str, An
         ),
         "behavioral_source": behavioral_source,
         "behavioral_confidence": _number(behavioral.get("confidence")),
+        "behavioral_innovation": _innovation_summary(behavioral.get("innovation")),
         "missing_inputs": list(derivation.get("missing_inputs") or ()),
         "unobserved_share": (
             _number(derivation["unobserved_share"].get("mean"))
@@ -786,6 +794,7 @@ def summarize_state_eisv_telemetry(state_json: Mapping[str, Any] | None) -> dict
         "afferent_policy_applied": None,
         "behavioral_source": behavioral_source,
         "behavioral_confidence": confidence,
+        "behavioral_innovation": _innovation_summary(behavioral.get("innovation")),
         "missing_inputs": ["eisv_telemetry"],
         "unobserved_share": None,
         "shadow_ablation_schema": None,

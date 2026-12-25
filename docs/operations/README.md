@@ -52,6 +52,8 @@ or [User Manual](../manual/README.md).
   survives a residentless container, and the setup-script wiring.
 - [`redis-retirement-soak-runbook.md`](redis-retirement-soak-runbook.md) —
   staged Redis mirror-retirement checks and rollback gates.
+- [`lease-plane-reference.md`](lease-plane-reference.md) — what the lease plane
+  does now: surface ids, API, lease lifecycle, enforcement, rules for changing it.
 - [`lease-plane-operator-runbook.md`](lease-plane-operator-runbook.md) — Elixir
   lease-plane operations.
 - [`agent-orchestrator-idempotency.md`](agent-orchestrator-idempotency.md) —

@@ -233,6 +233,24 @@ def _build_risk_attribution(
         # function sees only the confidence and would name the Phi prior.
         primary_driver = "insufficient_reading"
 
+    # With UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT on, the drift vector
+    # never sees the confidence the agent states, so the text must not say it can.
+    from src.confidence import confidence_statement_inert_enabled
+    statement_inert = confidence_statement_inert_enabled()
+    calibration_fallback_text = (
+        "uses a fixed 0.6 whether or not this agent states a confidence, "
+        "compared with its own running baseline. "
+        if statement_inert else
+        "compares the confidence this agent reports (a fixed 0.6 when it "
+        "reports none) with its own running baseline. "
+    )
+    cold_start_confidence_text = (
+        "calibration component does not read the confidence you report "
+        "(see phi_drift for the defaults used). "
+        if statement_inert else
+        "calibration component can depend on the confidence you report "
+        "(see phi_drift for the defaults used when you omit either). "
+    )
     phi_drift: Dict = {
         "provenance": "computed",
         "description": (
@@ -246,8 +264,7 @@ def _build_risk_attribution(
             "Calibration error comes from the server-wide record of stated "
             "confidence against graded outcomes (all agents, not this one "
             "alone) once that record has enough samples; until then it "
-            "compares the confidence this agent reports (a fixed 0.6 when it "
-            "reports none) with its own running baseline. "
+            + calibration_fallback_text +
             "The agent's self-reported ethical_drift is not blended into this "
             "vector and is never an input to it, so a [1,1,1] report and a "
             "[0,0,0] report are scored the same. "
@@ -333,8 +350,7 @@ def _build_risk_attribution(
             "the Φ cold-start prior, computed from server state and the drift "
             "vector described under phi_drift, whose complexity-divergence "
             "component depends on the complexity you report and whose "
-            "calibration component can depend on the confidence you report "
-            "(see phi_drift for the defaults used when you omit either). "
+            + cold_start_confidence_text +
             "Your self-reported ethical_drift does not enter it; the "
             "behavioral signal is not yet weighted."
         )
@@ -470,6 +486,15 @@ def build_result(
             'known_limitations': confidence_metadata.get('known_limitations', []),
         }
     }
+    # Under UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT the source above is the
+    # estimator's own on every check-in; this says whether the caller stated a
+    # confidence, which the estimator did not use. Absent with the switch off.
+    from src.confidence import STATEMENT_REPORTED_KEY
+
+    if STATEMENT_REPORTED_KEY in confidence_metadata:
+        result['confidence_reliability'][STATEMENT_REPORTED_KEY] = bool(
+            confidence_metadata[STATEMENT_REPORTED_KEY]
+        )
 
     # Verdict provenance: decompose risk by signal source so a reader can see
     # how much of the verdict is self-attested vs measured (dogfood P0).

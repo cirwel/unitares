@@ -381,6 +381,29 @@ def load(environ: Mapping[str, str] | None = None) -> LoadResult:
     return result
 
 
+def host_switched_off(host_id: str) -> str | None:
+    """Why the operator's file stops this host from being called, or None.
+
+    A file that does not load cannot say which hosts are off. Where a call would
+    leave the operator's machines (``hf:router``, or a configured endpoint that
+    classifies external) that is a refusal: guessing "on" could send text where
+    the operator had switched it off. An endpoint that classifies local still
+    answers. The reason names no path or detail, because unauthenticated
+    discovery shows it; the doctor reports what is wrong with the file.
+    """
+    result = load()
+    if result.config is None:
+        from src.local_inference_env import classify_endpoint
+
+        if host_id == "ollama:local" and classify_endpoint().is_local:
+            return None
+        return f"the inference hosts file does not load, so {host_id} is not called"
+    entry = result.config.hosts.get(host_id)
+    if entry is not None and not entry.enabled:
+        return f"{host_id} is switched off in the inference hosts file"
+    return None
+
+
 def host_family(host_id: str, environ: Mapping[str, str] | None = None) -> str | None:
     """A host's declared family, or its builtin default when the file did not load.
 

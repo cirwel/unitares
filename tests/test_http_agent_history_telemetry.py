@@ -490,3 +490,57 @@ def test_pause_divergence_endpoint_reads_via_audit_mixin():
     assert body["delivered_pauses"] == 3
     assert body["last_delivered_at"] == last_ts.isoformat()
     assert body["weekly"] == [{"week": "11-16", "produced": 4, "delivered": 1}]
+
+
+def test_history_projects_behavioral_innovation_without_full_envelope():
+    row = _row()
+    env = build_eisv_telemetry_envelope(
+        metrics={
+            "E": 0.68, "I": 0.75, "S": 0.24, "V": -0.07,
+            "primary_eisv_source": "behavioral",
+        },
+        behavioral_snapshot={
+            "E": 0.68, "I": 0.75, "S": 0.24, "V": -0.07,
+            "confidence": 0.8,
+            "raw_obs": [0.62, 0.75, 0.30],
+            "innovation": {"E": -0.068, "I": None, "S": 0.071, "V": None},
+            "obs_source": "behavioral_sensor",
+        },
+        submitted_sensor=None,
+        submitted_source=None,
+        derivation={"kind": "behavioral_sensor", "missing_inputs": []},
+        policy_evaluation={"action": "proceed", "sub_action": "approve"},
+        enforcement={"requested": False, "applied": False},
+        measurement_id="measurement-inn-1",
+    )
+    row["state_json"] = {"E": 0.68, "eisv_telemetry": env}
+    db = _DB([row])
+    with patch("src.http_routes.access._check_http_auth", return_value=True), \
+         patch("src.db.get_db", return_value=db):
+        response = _client().get("/v1/agents/agent-1/history")
+
+    assert response.status_code == 200
+    point = response.json()["points"][0]
+    assert "telemetry_envelope" not in point
+    assert point["telemetry"]["behavioral_innovation"] == {
+        "E": -0.068,
+        "I": None,
+        "S": 0.071,
+        "V": None,
+    }
+
+    legacy_row = _row()
+    legacy_row["state_json"] = {
+        "E": 0.61,
+        "behavioral_eisv": {
+            "obs_source": "behavioral_sensor",
+            "confidence": 0.5,
+            "innovation": {"E": -0.031, "I": None, "S": 0.022, "V": None},
+        },
+    }
+    with patch("src.http_routes.access._check_http_auth", return_value=True), \
+         patch("src.db.get_db", return_value=_DB([legacy_row])):
+        legacy_resp = _client().get("/v1/agents/agent-1/history")
+    assert legacy_resp.json()["points"][0]["telemetry"]["behavioral_innovation"] == {
+        "E": -0.031, "I": None, "S": 0.022, "V": None,
+    }
