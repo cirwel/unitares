@@ -216,6 +216,9 @@ DRILLS = {fn.__name__: fn for fn in (
     baseline, db_stall, db_cut, python_killed, intake_killed, reply_lost, caller_retry, two_sessions,
 )}
 
+# Drills whose fault also reaches a caller that posts straight to Python.
+DIRECT = ["baseline", "db_stall", "db_cut", "python_killed"]
+
 
 # ── Verdict ──────────────────────────────────────────────────────────────
 
@@ -371,13 +374,15 @@ if __name__ == "__main__":
     options = parser.parse_args()
     if unknown := set(options.drills) - set(DRILLS):
         parser.error(f"unknown drill: {', '.join(sorted(unknown))}")
-    if options.direct and set(options.drills) & {"caller_retry", "reply_lost", "intake_killed"}:
-        parser.error("caller_retry, reply_lost and intake_killed act on the intake; they have no direct form")
+    if options.direct:
+        if no_control := set(options.drills) - set(DIRECT):
+            parser.error(f"no direct form, because they act on the intake: {', '.join(sorted(no_control))}")
+    names = options.drills or (DIRECT if options.direct else list(DRILLS))
     workdir = Path(tempfile.mkdtemp(prefix="intake-drill-"))
     print(f"logs: {workdir}", flush=True)
     # Held throughout: a test run elsewhere truncates these tables.
     with test_db_lock(timeout_s=900):
-        passed = asyncio.run(main(options.drills or list(DRILLS), options.parallel, workdir, options.direct))
+        passed = asyncio.run(main(names, options.parallel, workdir, options.direct))
     if passed and not options.keep:
         shutil.rmtree(workdir)
     sys.exit(0 if passed else 1)
