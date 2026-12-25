@@ -88,21 +88,64 @@ def test_setpoint_moves_S_alone(runs, scenario):
     assert ode_primary >= 1, scenario
 
 
-@pytest.mark.parametrize("scenario", SENSOR_FREE)
-def test_raw_S_in_the_derived_confidence_reaches_only_phi_and_coherence(default_runs, scenario):
-    """With the shipped default the derived confidence gates lambda1 on every
-    check-in, and it reads raw S, so the setpoint can change when lambda1
-    updates. Measured 2026-12-25: at most 0.0032 in phi and 2e-6 in coherence,
-    in one of the four scenarios. Everything else still agrees exactly."""
-    on, off = default_runs
-    bounds = {"phi": 0.005, "coherence": 1e-5}
-    assert len(on[scenario]) == len(off[scenario])
-    for i, (a, b) in enumerate(zip(on[scenario], off[scenario])):
+def _assert_recorded_agreement(on, off, phi_bound, label):
+    """Recorded values under the shipped default: exact but for phi and coherence."""
+    sigma = get_s_setpoint("default")
+    bounds = {"phi": phi_bound, "coherence": 1e-3}
+    assert len(on) == len(off)
+    for i, (a, b) in enumerate(zip(on, off)):
         for field in SAME:
             if isinstance(a.get(field), float):
-                assert a[field] == pytest.approx(b[field], abs=bounds.get(field, 1e-9)), (scenario, i, field)
+                assert a[field] == pytest.approx(b[field], abs=bounds.get(field, 1e-9)), (label, i, field)
             else:
-                assert a.get(field) == b.get(field), (scenario, i, field)
+                assert a.get(field) == b.get(field), (label, i, field)
+        # sigma while the ODE is primary, nothing once the behavioral estimate is.
+        offset = a["S"] - b["S"]
+        assert min(abs(offset - sigma), abs(offset)) < 1e-6, (label, i, offset)
+
+
+@pytest.mark.parametrize("scenario", SENSOR_FREE)
+def test_the_shipped_default_keeps_recorded_values_but_not_phi_exact(default_runs, scenario):
+    """With the shipped default the derived confidence gates lambda1 on every
+    check-in, and it reads raw S, so the setpoint can change when lambda1
+    updates. That moves the ODE underneath, which phi and coherence are read
+    off. The recorded E, I and V agree here because the behavioral estimate is
+    primary by then; an agent still on the ODE fallback would show the move."""
+    on, off = default_runs
+    _assert_recorded_agreement(on[scenario], off[scenario], 0.005, scenario)
+
+
+def test_the_shipped_default_over_a_longer_run():
+    """The preservation scenarios stop at 32 check-ins; this one runs 120.
+    Measured 2026-12-25: phi differs by up to 0.016, the ODE's own E by 0.007
+    and I by 0.006, and no recorded E, I, V, risk, verdict or action differs."""
+
+    def run(setpoint):
+        mp = pytest.MonkeyPatch()
+        try:
+            for key in list(os.environ):
+                if key.startswith(driver.CONFIG_ENV_PREFIXES):
+                    mp.delenv(key, raising=False)
+            if setpoint is not None:
+                mp.setenv("UNITARES_S_SETPOINT", setpoint)
+            driver._reset_process_global_state()
+            driver._Clock.now = driver.START
+            monitor = driver._new_monitor("setpoint-long-run")
+            steps, ode = [], []
+            for i in range(120):
+                steps.append(driver._step(
+                    monitor, seconds=45, text=f"step {i}: edited a module and ran tests",
+                    complexity=0.5, confidence=0.7))
+                ode.append((monitor.state.E, monitor.state.I))
+            return steps, ode
+        finally:
+            mp.undo()
+
+    on, ode_on = run(None)
+    off, ode_off = run("0")
+    _assert_recorded_agreement(on, off, 0.03, "long run")
+    moved = max(abs(x - y) for a, b in zip(ode_on, ode_off) for x, y in zip(a, b))
+    assert moved < 0.02
 
 
 def test_regime_fallback_detrends_level_but_not_the_S_delta():

@@ -204,11 +204,11 @@ but left the coherence producer behind, so when legacy self-loops are enabled
 these terms carry a demoted ODE controller signal into the behavioral vector.
 The derivation tags that input; the legacy weights apply only with `=0`.
 
-There is a second compatibility dependency in `src/confidence.py`: when callers
-omit confidence, 55% of the fallback estimate's base is the same legacy
-`C(V_ODE)` scalar. That estimate is recorded into calibration history, whose
-aggregate overconfidence penalty can later raise ODE S. Responses now disclose
-the source, role, weight, and `coherence_is_health_evidence=false` under
+There is a second compatibility dependency in `src/confidence.py`: 55% of the
+derived confidence's base is the same legacy `C(V_ODE)` scalar. From era `CI1`
+that value is used on every check-in, not only when callers omit confidence.
+It is recorded into calibration history, whose aggregate overconfidence penalty
+can later raise ODE S. Responses now disclose the source, role, weight, and `coherence_is_health_evidence=false` under
 `confidence_reliability`; the formula is not silently reweighted because its
 distribution and downstream calibration need prospective outcome comparison.
 

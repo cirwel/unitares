@@ -96,6 +96,10 @@ def test_rk1_flag_pins_reproduce_d2b3fac3d_preservation_golden_exactly():
         assert driver.first_difference(expected, actual) is None
 
 
+def test_the_registration_gate_binds_the_file_that_reads_the_eighth_flag():
+    assert Path("src/confidence.py") in v1.ESTIMATOR_DEPENDENCY_REL_PATHS
+
+
 @pytest.mark.parametrize("leaked_flag", tuple(v1.RK1_RECONSTRUCTION_FLAGS.keys()))
 def test_assert_rk1_configuration_fails_closed_if_post_rk1_flag_leaks(monkeypatch, leaked_flag: str):
     for k, val in v1.RK1_RECONSTRUCTION_FLAGS.items():

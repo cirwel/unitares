@@ -554,7 +554,9 @@ seven listed in §3 and this one.
 
 `RK1_RECONSTRUCTION_FLAGS` in `scripts/analysis/eisv_s_validation_v1.py`
 carries the eighth pin, and `assert_rk1_configuration` stops before any stream
-if it evaluates enabled. The flag is read in `src/confidence.py` and applied in
+if it evaluates enabled. `src/confidence.py` joins the files the registration
+gate compares with the approved commit, which only makes that gate stricter.
+The flag is read in `src/confidence.py` and applied in
 `src/governance_monitor.py`, not in the S-path source files, so the S-path
 env-flag inventory is unchanged.
 
