@@ -636,6 +636,20 @@ async def _post_update_record_state(ctx: UpdateContext) -> bool:
             shadow_ablations.setdefault(name, {})[
                 "derived_confidence"
             ] = dict(candidate)
+        if monitor is not None and getattr(monitor, "_behavioral_state", None) is not None:
+            try:
+                ewma_shadow = monitor._behavioral_state.build_ewma_variance_shadow()
+                if isinstance(ewma_shadow, dict):
+                    shadow_ablations["ewma_baseline_variance"] = ewma_shadow
+            except Exception as exc:
+                logger.debug(
+                    "EWMA baseline variance shadow skipped for %s...: %s",
+                    (agent_id or "")[:8],
+                    exc,
+                )
+        host_exec_trace = ctx.agent_state.get("_host_execution_sibling_trace")
+        if isinstance(host_exec_trace, dict):
+            shadow_ablations["host_execution_sibling_trace"] = dict(host_exec_trace)
         eisv_telemetry = build_eisv_telemetry_envelope(
             metrics=ctx.metrics_dict,
             behavioral_snapshot=behavioral_snapshot,

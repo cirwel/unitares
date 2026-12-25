@@ -55,6 +55,7 @@ from .session import (
     create_continuity_token,
     resolve_continuity_token,
     extract_token_agent_uuid,
+    proven_token_agent_uuid,
     extract_token_iat,
     normalize_client_session_id,
     normalize_client_session_id_argument,
@@ -985,8 +986,10 @@ def _observe_path0_token_accept(
 ) -> Optional[Dict[str, Any]]:
     """Record and surface the age of the token that proved a PATH 0 resume.
 
-    Observation only: acceptance is unchanged, and an expired-but-signed token
-    still proves ownership here (PR #42). Returns the caller-facing
+    Observation only: it never changes acceptance. Whether an expired-but-signed
+    token still proves ownership here is decided by ``proven_token_agent_uuid``
+    (accepted and logged under ``UNITARES_EXPIRED_TOKENS=log``, refused under
+    ``refuse``). Returns the caller-facing
     ``continuity_token_freshness`` block, or None when no token proved
     ownership (substrate attestation, or no token at all).
     """
@@ -1057,7 +1060,9 @@ async def _try_resume_by_agent_uuid_direct(
     # whose `aid` claim matches the requested UUID.
     _partc_token_aid = None
     if arguments.get("continuity_token"):
-        _partc_token_aid = extract_token_agent_uuid(str(arguments["continuity_token"]))
+        _partc_token_aid = proven_token_agent_uuid(
+            str(arguments["continuity_token"]), route="path0_handler"
+        )
     _partc_owned = _partc_token_aid == _direct_uuid
 
     # S19 substrate-attestation gate (PR3e): when the resume request arrives
@@ -1138,7 +1143,31 @@ async def _try_resume_by_agent_uuid_direct(
     if not _partc_owned:
         from config.governance_config import identity_strict_mode
         _partc_mode = identity_strict_mode()
+        from .session import (
+            EXPIRED_TOKEN_REFUSAL_HINT,
+            EXPIRED_TOKEN_REFUSAL_MESSAGE,
+            EXPIRED_TOKEN_REFUSAL_REASON,
+            token_expired_for_agent,
+        )
+        _expired_own_token = token_expired_for_agent(
+            arguments.get("continuity_token"), _direct_uuid,
+        )
         if _partc_mode == "strict":
+            if _expired_own_token:
+                # The token is this agent's and verifies, but it has expired
+                # and UNITARES_EXPIRED_TOKENS=refuse. A new token comes from
+                # resuming by the saved client_session_id, not from the
+                # anchor's old token. This is the agent's own stale proof,
+                # not a hijack attempt, so no identity_hijack_suspected event
+                # (the middleware's expired-own-token branch does the same).
+                return error_response(
+                    EXPIRED_TOKEN_REFUSAL_MESSAGE,
+                    recovery={
+                        "reason": EXPIRED_TOKEN_REFUSAL_REASON,
+                        "agent_uuid": _direct_uuid,
+                        "hint": EXPIRED_TOKEN_REFUSAL_HINT,
+                    },
+                )
             await _emit_identity_hijack_event(_direct_uuid, "strict", _partc_token_aid)
             return error_response(
                 (
@@ -1154,6 +1183,15 @@ async def _try_resume_by_agent_uuid_direct(
                         "anchor file and pass it on every identity() call."
                     ),
                 },
+            )
+        elif _partc_mode == "log" and _expired_own_token:
+            # The caller's own token, expired under refuse mode: stale proof,
+            # not a hijack attempt, so no hijack broadcast.
+            logger.warning(
+                "[IDENTITY_STRICT] Would reject PATH 0: agent_uuid=%s... presented "
+                "an expired continuity_token. Resume by the saved client_session_id "
+                "to get a fresh one.",
+                _direct_uuid[:8],
             )
         elif _partc_mode == "log":
             logger.warning(
@@ -1539,7 +1577,7 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
     # If session bindings expired, this allows rebinding without forking.
     _token_agent_uuid = None
     if _id_caller_token:
-        _token_agent_uuid = extract_token_agent_uuid(_id_caller_token)
+        _token_agent_uuid = proven_token_agent_uuid(_id_caller_token, route="identity_handler")
 
     # STEP 1: Check for existing identity under BASE key first (unless force_new).
     session_key = base_session_key
@@ -2788,7 +2826,7 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             token_str=_caller_token_for_resume,
         )
     if _caller_token_for_resume:
-        _token_agent_uuid = extract_token_agent_uuid(_caller_token_for_resume)
+        _token_agent_uuid = proven_token_agent_uuid(_caller_token_for_resume, route="onboard_handler")
 
     middleware_identity = _middleware_identity_for_session(arguments, base_session_key)
 

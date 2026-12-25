@@ -1,0 +1,32 @@
+{
+  "schema": "unitares.skill_attestation.v1",
+  "skill": "unitares-governance",
+  "verified_at": "2026-12-22T14:21:15Z",
+  "verified_date": "2026-12-22",
+  "verifier": "Claude (agent d58c84cb), PR 3597 review follow-up: governance-lifecycle SKILL.md back to master's text (word limit); the expired-token response is described only in references/identity-and-recovery.md, which the refusal list already points to",
+  "source_digests": {
+    "unitares/docs/EISV_COMPUTATION.md": "04b4878f3fa5e900",
+    "unitares/skills/dialectic-reasoning/SKILL.md": "98e62fd1153e2fb9",
+    "unitares/skills/governance-fundamentals/SKILL.md": "da6315716440ab5e",
+    "unitares/skills/governance-lifecycle/SKILL.md": "39265484eb6cf451",
+    "unitares/skills/knowledge-graph/SKILL.md": "ea0feddbe3808ea6",
+    "unitares/skills/unitares-dashboard/SKILL.md": "cf5a8d22c3d5c827",
+    "unitares/src/agent_loop_detection.py": "c913e5c9071dad0a",
+    "unitares/src/coherence_provenance.py": "f41f8d84e58fa321",
+    "unitares/src/eisv/adapter.py": "8fb7c3a47b9271fa",
+    "unitares/src/identity/lineage_semantics.py": "a6613f2493f6b97c",
+    "unitares/src/mcp_handlers/core.py": "6ad593a5b24d0842",
+    "unitares/src/mcp_handlers/identity/handlers.py": "7455be50d5622f9b",
+    "unitares/src/mcp_handlers/identity/session.py": "afb9a1d72d7a112e",
+    "unitares/src/mcp_handlers/introspection/tool_introspection.py": "f78d2b5d913701f5",
+    "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py": "4895a80fe5be1c31",
+    "unitares/src/mcp_handlers/middleware/identity_step.py": "869a215754ed4839",
+    "unitares/src/mcp_handlers/schemas/identity.py": "c2e33cf58c810689",
+    "unitares/src/mcp_handlers/tool_stability.py": "c85aa23f2b40a0a6",
+    "unitares/src/monitor_metrics.py": "43db891d1a7f9d4f",
+    "unitares/src/schema_brief.py": "401bbce563c30439",
+    "unitares/src/tool_modes.py": "8aece85a97377355"
+  },
+  "skill_digest": "d9116cb1440f9edb"
+}
