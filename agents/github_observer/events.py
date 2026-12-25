@@ -550,6 +550,17 @@ _CLAUSE_SPLIT_RE = re.compile(
 )
 _CONTRASTIVE_SEP_RE = re.compile(r"\b(?:but|however|although|though|whereas)\b", re.IGNORECASE)
 _NOW_WORD_RE = re.compile(r"\bnow\b", re.IGNORECASE)
+_ONGOING_PRESENT_FAILURE_RE = re.compile(
+    r"(?:\b(?:is|are|remains?|still)\s+(?:not\s+)?(?:failing|red|broken|flaky|passing|green|ready|clean)\b"
+    r"|\b(?:fails|cannot\s+pass|can['\u2019]t\s+pass|won['\u2019]t\s+pass)\b"
+    r"|(?:^(?:still\s+)?not\s+(?:yet\s+)?(?:passing|green|ready)\b))",
+    re.IGNORECASE,
+)
+_UNIVERSAL_RESOLUTION_CLAIM_RE = re.compile(
+    r"(?:\ball\s+(?:(?:\d+\s+)?(?:tests?|test\s+suites?|suites?|checks?|ci)\s+)?(?:pass(?:ed|es|ing)?|green|clean)\b"
+    r"|\bci\s+(?:is\s+|are\s+)?(?:now\s+)?(?:green|passing|clean)\b)",
+    re.IGNORECASE,
+)
 _EXCEPT_QUALIFIER_RE = re.compile(r"\bexcept\b", re.IGNORECASE)
 _ZERO_FAILURE_RE = re.compile(
     r"\b(?:0|zero|no|without)\s+(?:\w+\s+){0,2}"
@@ -837,21 +848,26 @@ def is_success_claim(
         return False
     has_claim = False
     unresolved_failure = False
+    ongoing_present_failure = False
     for sep, clause in clause_pairs:
         failed = _clause_has_active_failure(clause)
         claimed = (not failed) and _clause_has_valid_claim(clause, claim_pattern)
         if failed:
             unresolved_failure = True
+            if _ONGOING_PRESENT_FAILURE_RE.search(clause):
+                ongoing_present_failure = True
         elif claimed:
             has_claim = True
             if (
                 unresolved_failure
+                and not ongoing_present_failure
                 and not _CONTRASTIVE_SEP_RE.search(sep)
                 and _NOW_WORD_RE.search(clause)
+                and _UNIVERSAL_RESOLUTION_CLAIM_RE.search(clause)
             ):
-                # A later non-contrastive clause explicitly stating tests/CI
-                # pass *now* ("Smoke test failed on run 1; all tests pass now")
-                # supersedes the historical failure mentioned before ";".
+                # A later non-contrastive universal clause explicitly stating
+                # all tests/CI pass *now* ("Smoke test failed on run 1; all
+                # tests pass now") supersedes a past failure before ";".
                 unresolved_failure = False
     return has_claim and not unresolved_failure
 
@@ -1071,6 +1087,57 @@ def checkin_applies_to_pr(
     return active == [(repo_lower, pr_number)]
 
 
+def pending_ci_runs_by_head(
+    pr: Mapping[str, Any],
+    workflow_runs: Iterable[Mapping[str, Any]],
+    check_runs: Iterable[Mapping[str, Any]],
+    *,
+    pr_commit_shas: Iterable[str],
+    skipped_checks: Iterable[str] = DEFAULT_SKIPPED_CHECKS,
+) -> dict[str, list[dict[str, Any]]]:
+    """Incomplete or awaiting-approval CI runs grouped by commit SHA."""
+    shas = set(pr_commit_shas)
+    head_sha = (pr.get("head") or {}).get("sha")
+    if head_sha:
+        shas.add(head_sha)
+    skipped = set(skipped_checks)
+    by_head: dict[str, list[dict[str, Any]]] = {}
+    for run in workflow_runs:
+        if not run_belongs_to_pr(run, pr, shas) or run.get("name") in skipped:
+            continue
+        r_sha = run.get("head_sha")
+        if not isinstance(r_sha, str) or not r_sha:
+            continue
+        if run.get("status") != "completed" or run.get("conclusion") in _ACTIONS_NOT_A_RESULT:
+            by_head.setdefault(r_sha, []).append(
+                {
+                    "slot": ("actions", str(run.get("name") or ""), str(run.get("event") or "")),
+                    "started_at": parse_iso_utc(
+                        run.get("run_started_at") or run.get("created_at")
+                    ),
+                    "attempt": int(run.get("run_attempt") or 1),
+                    "id": int(run["id"]) if type(run.get("id")) is int else 0,
+                }
+            )
+    for check in check_runs:
+        app = (check.get("app") or {}).get("slug")
+        if app == ACTIONS_APP_SLUG or check.get("name") in skipped:
+            continue
+        c_sha = check.get("head_sha")
+        if not isinstance(c_sha, str) or c_sha not in shas:
+            continue
+        if check.get("status") != "completed" or check.get("conclusion") in _ACTIONS_NOT_A_RESULT:
+            by_head.setdefault(c_sha, []).append(
+                {
+                    "slot": ("check", str(app or ""), str(check.get("name") or "")),
+                    "started_at": parse_iso_utc(check.get("started_at")),
+                    "attempt": 1,
+                    "id": int(check["id"]) if type(check.get("id")) is int else 0,
+                }
+            )
+    return by_head
+
+
 def pending_ci_head_shas(
     pr: Mapping[str, Any],
     workflow_runs: Iterable[Mapping[str, Any]],
@@ -1080,30 +1147,15 @@ def pending_ci_head_shas(
     skipped_checks: Iterable[str] = DEFAULT_SKIPPED_CHECKS,
 ) -> frozenset[str]:
     """Commit SHAs on ``pr`` that still have an incomplete or awaiting-approval CI run."""
-    shas = set(pr_commit_shas)
-    head_sha = (pr.get("head") or {}).get("sha")
-    if head_sha:
-        shas.add(head_sha)
-    skipped = set(skipped_checks)
-    pending: set[str] = set()
-    for run in workflow_runs:
-        if not run_belongs_to_pr(run, pr, shas) or run.get("name") in skipped:
-            continue
-        r_sha = run.get("head_sha")
-        if not isinstance(r_sha, str) or not r_sha:
-            continue
-        if run.get("status") != "completed" or run.get("conclusion") in _ACTIONS_NOT_A_RESULT:
-            pending.add(r_sha)
-    for check in check_runs:
-        app = (check.get("app") or {}).get("slug")
-        if app == ACTIONS_APP_SLUG or check.get("name") in skipped:
-            continue
-        c_sha = check.get("head_sha")
-        if not isinstance(c_sha, str) or c_sha not in shas:
-            continue
-        if check.get("status") != "completed" or check.get("conclusion") in _ACTIONS_NOT_A_RESULT:
-            pending.add(c_sha)
-    return frozenset(pending)
+    return frozenset(
+        pending_ci_runs_by_head(
+            pr,
+            workflow_runs,
+            check_runs,
+            pr_commit_shas=pr_commit_shas,
+            skipped_checks=skipped_checks,
+        )
+    )
 
 
 def head_start_times(
@@ -1193,6 +1245,7 @@ def claim_checked_events(
     prior_claims: Mapping[int, Mapping[str, Any]] | None = None,
     pr_commit_shas: Iterable[str] = (),
     pending_head_shas: Iterable[str] = (),
+    pending_runs_by_head: Mapping[str, Collection[Mapping[str, Any]]] | None = None,
     checked_head_shas: Collection[str] | None = None,
     unreadable_head_shas: Collection[str] = (),
     run_events_by_id: Mapping[int, str] | None = None,
@@ -1596,8 +1649,11 @@ def claim_checked_events(
             if isinstance(c_sha, str) and c_sha and c_sha not in candidate_heads:
                 candidate_heads.append(c_sha)
         for cand_head in candidate_heads:
-            if cand_head in pending_set or not _head_can_close(
-                open_head, cand_head, open_head_seen=open_head_seen
+            if not _head_can_close(open_head, cand_head, open_head_seen=open_head_seen):
+                continue
+            if (
+                cand_head in pending_set
+                and (pending_runs_by_head is None or cand_head not in pending_runs_by_head)
             ):
                 continue
             if checked_set is not None and cand_head not in checked_set:
@@ -1610,6 +1666,7 @@ def claim_checked_events(
             ]
             if not on_head:
                 continue
+            pending_on_head = list((pending_runs_by_head or {}).get(cand_head, ()))
             on_head.sort(
                 key=lambda r: (
                     r["_ts"],
@@ -1641,6 +1698,27 @@ def claim_checked_events(
                     idx_ci += 1
 
                 if len(state_by_slot) < len(all_slots_on_head):
+                    continue
+                blocked_by_pending = False
+                for p_run in pending_on_head:
+                    p_slot = p_run.get("slot")
+                    done = state_by_slot.get(p_slot) if isinstance(p_slot, tuple) else None
+                    if done is None:
+                        blocked_by_pending = True
+                        break
+                    p_start = p_run.get("started_at")
+                    done_ts = done["_ts"]
+                    if isinstance(p_start, datetime) and p_start >= done_ts:
+                        continue
+                    done_attempt = int(done.get("attempt") or 1)
+                    done_id = int(done.get("run_id") or done.get("check_run_id") or 0)
+                    if int(p_run.get("attempt") or 1) > done_attempt:
+                        continue
+                    if done_id > 0 and int(p_run.get("id") or 0) > done_id and p_start is None:
+                        continue
+                    blocked_by_pending = True
+                    break
+                if blocked_by_pending:
                     continue
                 matched_open_ci: dict[str, Any] | None = None
                 if open_slot is not None:

@@ -53,6 +53,7 @@ from agents.github_observer.events import (
     is_success_claim,
     parse_iso_utc,
     pending_ci_head_shas,
+    pending_ci_runs_by_head,
     pr_state_events,
     pr_summary_for_scoping,
     repo_key,
@@ -736,9 +737,10 @@ def collect_pr_events(
                 skipped_checks=skipped_checks,
             )
         )
-        pending_shas = pending_ci_head_shas(
+        pending_by_head = pending_ci_runs_by_head(
             pr, runs, all_checks, pr_commit_shas=shas, skipped_checks=skipped_checks
         )
+        pending_shas = frozenset(pending_by_head)
         starts = head_start_times(pr, runs, all_checks, pr_commit_shas=shas)
         claim_ev, claim_records = claim_checked_events(
             repo,
@@ -749,6 +751,7 @@ def collect_pr_events(
             prior_claims=prior_claims,
             pr_commit_shas=ordered_commits,
             pending_head_shas=pending_shas,
+            pending_runs_by_head=pending_by_head,
             checked_head_shas=checked_head_shas - unreadable_shas,
             unreadable_head_shas=unreadable_shas,
             run_events_by_id=run_events_by_id,
@@ -768,7 +771,13 @@ def collect_pr_events(
             claim_pattern=claim_pattern,
             correction_pattern=correction_pattern,
         )
-        if merged_ts is not None and not unreadable_shas and prior_claims and settled_out is not None:
+        if (
+            merged_ts is not None
+            and not unreadable_shas
+            and not pending_shas
+            and prior_claims
+            and settled_out is not None
+        ):
             closed_fps = {
                 e["fingerprint"]
                 for e in claim_ev

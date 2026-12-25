@@ -2165,6 +2165,9 @@ def test_is_success_claim_matches_positive_agent_claims(excerpt):
         "CI might pass now.",
         "All tests green; tests/test_x.py fails",
         "All tests passed on Python 3.14 except test_foo",
+        "CI is failing; unit tests pass now.",
+        "CI is failing; all tests pass now.",
+        "CI failed; unit tests pass now.",
         "504 tests passed, 1 failed",
         "504 tests passed, 1 failed, fixing now",
         "Unit tests pass, lint failed, fixing now",
@@ -5319,4 +5322,108 @@ def test_codex_round3_late_registering_downstream_workflow_and_neutral_tail_time
     assert [(c["status"], c["closed_by"], c["observed_at"]) for c in agent_first_claims] == [
         ("open", None, "2026-11-14T00:10:00Z"),
         ("closed", "agent_checkin", "2026-11-14T00:25:00Z"),
+    ]
+
+
+def test_codex_round4_pending_attempt3_after_passing_attempt2_and_subset_now_clause(
+    tmp_path, pr_open
+):
+    discarded_h2 = "262a42ab60980bbfcb40f6edc2d84bc3fa8662d4"
+
+    # 1. P2: "CI is failing; unit tests pass now." is a correction, NEVER a success claim!
+    assert ev.is_success_claim("CI is failing; unit tests pass now.") is False
+    assert ev.is_claim_correction("CI is failing; unit tests pass now.") is True
+
+    # 2. P1: Open claim on h2 (attempt 1 failed at 00:10), attempt 2 passed at 00:20,
+    # attempt 3 started at 00:25 and is still in_progress when the PR merges at 00:30 ->
+    # polling while attempt 3 is pending MUST emit the 00:20 ci_passed closure!
+    merged_h2_pr = dict(
+        pr_open,
+        state="closed",
+        merged_at="2026-11-14T00:30:00Z",
+        head=dict(pr_open["head"], sha=discarded_h2),
+    )
+
+    class PendingAttempt3AfterPassReader(FakeReader):
+        def __init__(self):
+            super().__init__(pulls=[merged_h2_pr])
+
+        def commit_shas(self, repo, number):
+            return [discarded_h2]
+
+        def workflow_runs(self, repo, branch):
+            base = [
+                r
+                for r in super().workflow_runs(repo, branch)
+                if r["head_sha"] == discarded_h2 and r["name"] == "Tests"
+            ][0]
+            return [
+                dict(
+                    base,
+                    run_attempt=3,
+                    status="in_progress",
+                    conclusion=None,
+                    run_started_at="2026-11-14T00:25:00Z",
+                    updated_at="2026-11-14T00:26:00Z",
+                )
+            ]
+
+        def run_attempt(self, repo, run_id, attempt):
+            base = [
+                r
+                for r in FakeReader.workflow_runs(self, repo, "")
+                if r["id"] == run_id
+            ][0]
+            if attempt == 1:
+                return dict(base, run_attempt=1, conclusion="failure", updated_at="2026-11-14T00:10:00Z")
+            return dict(base, run_attempt=2, conclusion="success", updated_at="2026-11-14T00:20:00Z")
+
+        def check_runs(self, repo, sha):
+            return []
+
+    store = FingerprintStore(tmp_path / "pending_a3.sqlite3")
+    store.put_open_claim(
+        f"{RID}#3259:claim:1040",
+        RID,
+        3259,
+        1040,
+        {
+            "agent_uuid": AGENT,
+            "repo": REPO,
+            "repo_id": RID,
+            "pr": 3259,
+            "checkin_state_id": 1040,
+            "checkin_ts": "2026-11-14T00:05:00Z",
+            "open_ci_ts": "2026-11-14T00:10:00Z",
+            "head_sha": discarded_h2,
+            "excerpt": "All tests pass.",
+            "ci_conclusion": "failure",
+            "source": "actions",
+            "workflow": "Tests",
+            "run_id": 43534989292,
+            "attempt": 1,
+            "ci_event": "pull_request",
+            "body_hash": "init",
+            "body_had_claim": False,
+            "body_line_hashes": [],
+        },
+    )
+    store.add(f"{RID}#3259:claim:1040:open", "github.claim_checked")
+
+    posted: list[dict] = []
+    obs.run_cycle(
+        PendingAttempt3AfterPassReader(),
+        [REPO],
+        type("W", (), {"write": lambda self, e: (posted.append(e), "written")[1]})(),
+        seen=store.has,
+        mark=store.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader({AGENT: []}),
+        claim_store=store,
+    )
+    store.close()
+    claims = [e for e in posted if e["type"] == "github.claim_checked"]
+    assert [(c["status"], c["closed_by"], c["observed_at"]) for c in claims] == [
+        ("closed", "ci_passed", "2026-11-14T00:20:00Z")
     ]
