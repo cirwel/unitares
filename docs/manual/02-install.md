@@ -7,12 +7,16 @@
 You need [uv](https://docs.astral.sh/uv/getting-started/installation/), on macOS
 or Linux (on Windows, inside WSL).
 
+Any MCP client: add `uvx unitares` as a local (stdio) server command, or
+register it directly from a supported CLI:
+
 ```bash
+agy mcp add unitares -- uvx unitares      # Antigravity CLI
 claude mcp add unitares -- uvx unitares   # Claude Code
 codex mcp add unitares -- uvx unitares    # Codex
 ```
 
-Any other MCP client: add `uvx unitares` as a local (stdio) server. The first
+The first
 agent starts the server and later ones share it. If UNITARES already runs on
 this machine on port 8767, however it was installed, agents join that one. If it
 runs on another port, set `UNITARES_LOCAL_PORT` to that port in each agent's

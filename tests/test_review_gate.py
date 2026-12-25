@@ -1121,8 +1121,16 @@ def test_parse_verdict(text, expected):
 
 
 def _comment(rec, association="OWNER", url="u", text="1. fixed in abc\n2. rebutted: x"):
-    return {"author_association": association, "html_url": url,
-            "body": rg.render_marker(rec) + "\n" + text}
+    """A record comment with what `render_body` gives the kind of record it is:
+    a review ends in its verdict line, and a joined native receipt names the
+    native review it joined."""
+    body = rg.render_marker(rec) + "\n" + text
+    if not rec.disposed and rec.verdict == "CLEAN" and rec.reviewer == "codex-native":
+        body = (rg.render_marker(rec) + "\n### Review record — CLEAN — native review joined: "
+                + (url or "u") + f"\n\nDiff key `{rec.key[:12]}` · reviewer `{rec.reviewer}`\n\n" + text)
+    elif not rec.disposed and rec.verdict in {"CLEAN", "FINDINGS"} and rg.parse_verdict(text) is None:
+        body += "\nVERDICT: " + ("CLEAN" if rec.verdict == "CLEAN" else f"FINDINGS({rec.findings})")
+    return {"author_association": association, "html_url": url, "body": body}
 
 
 def test_marker_roundtrip():
@@ -1530,13 +1538,14 @@ def test_signature_author_families(body, families):
 
 @pytest.mark.parametrize("branch,body,families", [
     ("agy/x", _signed("claude-opus-5-5"), {"anthropic"}),    # Claude in agy is Anthropic
-    ("claude/x", _signed("gemini-4-argon"), {"google"}),     # the signature outranks the prefix
-    ("claude/x", "", {"anthropic"}),                         # no signature: prefix fallback
-    ("claude/x", _signed("hermes-4-70b"), {"anthropic"}),    # unclassified signature: prefix fallback
+    ("claude/x", _signed("gemini-4-argon"), {"anthropic", "google"}),  # both sources count
+    ("claude/x", _signed("claude-opus-5-5"), {"anthropic"}),
+    ("claude/x", "", {"anthropic"}),                         # no signature: the prefix alone
+    ("claude/x", _signed("hermes-4-70b"), {"anthropic"}),    # unclassified signature: the prefix alone
     ("agy/x", "", set()),
     ("hermes/x", _signed("unavailable"), set()),
 ])
-def test_pr_author_families_reads_the_signature_before_the_prefix(branch, body, families):
+def test_pr_author_families_joins_the_signatures_and_the_prefix(branch, body, families):
     assert rg.pr_author_families({"headRefName": branch, "body": body}) == families
 
 
@@ -2047,7 +2056,7 @@ def test_foreground_joins_running_review_and_returns_its_result(repo, monkeypatc
         assert background.held
 
         def finish_review(seconds):
-            comments.append(_comment(full_record(key, verdict, 1, False, "claude")))
+            comments.append(_comment(full_record(key, verdict, int(verdict != "CLEAN"), False, "claude")))
             background.__exit__()
 
         monkeypatch.setattr(rg.time, "sleep", finish_review)
@@ -3015,7 +3024,7 @@ def test_review_workspace_severity_link_still_blocks_targeted_followup(reviewed_
     comments, fix = reviewed_followup
     rec = full_record(fix.from_key, "FINDINGS", 2, False, "claude", head=fix.from_head, base=fix.base)
     text = (f"{badge}(file:///tmp/review-agy-abcdefgh/workspace/files/a.txt#L1) blocker\n"
-            "[P2] minor, related to [P3] cleanup")
+            "[P2] minor, related to [P3] cleanup\nVERDICT: FINDINGS(2)")
     body = rg.render_body(rec, "FINDINGS(2)", text)
     comments[1] = dict(_comment(rec), body=body)
     assert rg.SEVERITY_LABEL_RE.findall(body) == [badge, "[P2]", "[P3]"]
@@ -5290,6 +5299,27 @@ def test_the_codex_receipt_posts_even_when_another_family_is_clean(monkeypatch):
     assert posted and posted[0][1].reviewer == "codex-native"
 
 
+@pytest.mark.parametrize("held,posts", [(True, False), (False, True)])
+def test_a_codex_receipt_that_holds_no_review_does_not_stand_in_for_one(monkeypatch, held, posts):
+    """Google on #3652: `finish_record` read the earlier receipt by its marker
+    alone, so a comment claiming a joined native CLEAN without holding it kept
+    the real receipt from posting, though the gate reads that comment as FAILED."""
+    k = "k" * 64
+    earlier = full_record(k, "CLEAN", 0, False, "codex-native")
+    comment = _comment(earlier)
+    if not held:
+        comment["body"] = rg.render_marker(earlier) + "\nlooks fine"
+    assert (rg.comment_record(comment).verdict == "CLEAN") is held
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda *a: posted.append(a))
+    monkeypatch.setattr(rg, "completed_review_exit", lambda repo, pr, key, head, r: r)
+    rec = full_record(k, "CLEAN", 0, False, "codex-native", "url", "clean")
+    assert rg.finish_record("o/r", 1, k, "h", rec, [comment]) == 0
+    assert bool(posted) is posts
+    if posts:
+        assert posted[0][1].reviewer == "codex-native" and posted[0][1].head == rec.head
+
+
 def test_the_sweep_does_not_report_a_left_to_author_pr_as_a_failure(monkeypatch, tmp_path):
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *args: [_pr(3, draft=True)])
@@ -5542,7 +5572,7 @@ def test_the_large_mixed_files_are_deliberately_off_the_list():
 # --- operator waiver of the second family -----------------------------------
 
 def _full_clean(key, reviewer="codex"):
-    return rg.Record(key, "CLEAN", 0, False, reviewer, head="h", base="b", scope="full")
+    return rg.Record(key, "CLEAN", 0, False, reviewer, head="a" * 40, base="b" * 40, scope="full")
 
 
 _HELD = ("action_required", "security-sensitive path src/agent_identity_auth.py: needs a second family")
@@ -8309,3 +8339,406 @@ def test_agy_success_envelope_nonzero_exit_quoting_invalid_model_does_not_cool_d
     monkeypatch.setattr(rg.subprocess, "Popen", popen)
     rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", "antigravity")
     assert rg.provider_cooldown("antigravity") is None
+
+
+# --- what a comment must hold to count as a review record --------------------
+#
+# Each test states what the gate read before (`_read_before`: an unanchored
+# marker search, then `Record.full()` and the marker's verdict) and what it
+# requires now.
+
+_EXAMINED = ("Read the diff and the callers of the changed function. The new branch "
+             "returns before the lock is taken, the error path still reports failure, "
+             "and the added test fails without the change.")
+
+
+def _read_before(body):
+    """The record the gate read from a comment before the marker was anchored."""
+    m = rg.RECORD_RE.search(body)
+    return rg.parse_record(body[m.start():]) if m else None
+
+
+def _owner(body, **extra):
+    return {"author_association": "OWNER", "html_url": "u", "body": body, **extra}
+
+
+def _gate_written(key, verdict="CLEAN", findings=0, reviewer="codex", **kwargs):
+    rec = full_record(key, verdict, findings, False, reviewer, **kwargs)
+    line = "VERDICT: CLEAN" if verdict == "CLEAN" else f"VERDICT: FINDINGS({findings})"
+    return rec, rg.render_body(rec, verdict, f"{_EXAMINED}\n\n{line}")
+
+
+@pytest.fixture
+def real_floor(monkeypatch):
+    monkeypatch.setattr(rg, "REVIEW_MIN_REASONING_CHARS", _REAL_FLOOR)
+
+
+def test_a_gate_written_record_still_counts(real_floor):
+    k = "k" * 64
+    rec, body = _gate_written(k)
+    assert body.startswith(rg.render_marker(rec))
+    got = rg.latest_matching([_owner(body)], k)
+    assert rg.review_check(got) == ("success", "clean (codex)")
+    assert rg.passing_families([_owner(body)], k) == {"openai"}
+    # Leading whitespace is tolerated, as it is for a waiver.
+    assert rg.parse_record("\n  " + body).key == k
+
+
+@pytest.mark.parametrize("footer,counts", [
+    # What posting clients append to an emitted record (seen on merged PRs).
+    ("\n---\nModel: gpt-6.2-sol\nUNITARES agent: 7b10b280-05a1-4d51-8634-4ee719bac699\n", True),
+    ("\n---\n_Generated by [Claude Code](https://claude.ai/code)_", True),
+    # The allowance is those two forms, whole and last; nothing rides along.
+    ("\n---\nModel: gpt-6.2-sol\nProvenance: UNITARES (https://github.com/cirwel/unitares)\n"
+     "UNITARES agent: 7b10b280-05a1-4d51-8634-4ee719bac699\n", False),
+    ("\n---\n_Generated by [a session that found the retry path untested](https://claude.ai/code)_", False),
+    ("\n---\nModel: gpt-6.2-sol\nModel: retry-path-untested\n"
+     "UNITARES agent: 7b10b280-05a1-4d51-8634-4ee719bac699\n", False),
+    ("\n---\nModel: gpt-6.2-sol\nUNITARES agent: 7b10b280-05a1-4d51-8634-4ee719bac699\n"
+     "The retry path is untested.\n", False),
+    ("\n---\nThe retry path is untested.\n\n---\n_Generated by [Claude Code](https://claude.ai/code)_", False),
+    ("\n---\nModel: gpt-6.2-sol\n", False),
+    # Anything else after the verdict means the verdict is not the last word.
+    ("\n---\nOne more thing: the retry path is untested.\n", False),
+    ("\n---\nModel: gpt-6.2-sol, though the retry path is untested\n", False),
+    ("\nModel: gpt-6.2-sol\nUNITARES agent: 7b10b280-05a1-4d51-8634-4ee719bac699\n", False),
+])
+def test_a_posting_clients_signature_after_the_verdict_is_not_review_text(real_floor, footer, counts):
+    k = "k" * 64
+    rec, body = _gate_written(k)
+    assert rg.record_reviewed(rec, body + footer) is counts
+    expected = "success" if counts else "neutral"
+    assert rg.review_check(rg.latest_matching([_owner(body + footer)], k))[0] == expected
+
+
+@pytest.mark.parametrize("after", [
+    "### Review record withdrawn: the retry path is untested",
+    "Diff key `kkkkkkkkkkkk` · reviewer `codex` missed the retry path",
+])
+def test_a_header_shaped_line_after_the_verdict_is_review_text(real_floor, after):
+    k = "k" * 64
+    rec, body = _gate_written(k)
+    late = body + "\n" + after + "\n"
+    # Before, any line starting like a header line was dropped wherever it stood,
+    # so the verdict still read as the last line.
+    kept = [ln for ln in late.splitlines()[1:] if not ln.startswith(("### Review record", "Diff key `"))]
+    assert rg.parse_verdict("\n".join(kept)) == ("CLEAN", 0)
+    assert not rg.record_reviewed(rec, late)
+    assert rg.review_check(rg.latest_matching([_owner(late)], k))[0] == "neutral"
+    assert rg.passing_families([_owner(late)], k) == set()
+    assert rg.record_reviewed(rec, body)  # the header where render_body puts it
+
+
+@pytest.mark.parametrize("missing", [{"base": ""}, {"head": ""}, {"head": "", "base": "", "scope": "legacy"}])
+def test_a_completed_record_names_both_commits(real_floor, missing):
+    k = "k" * 64
+    rec, body = _gate_written(k, **missing)
+    before = _read_before(body)
+    assert before.verdict == "CLEAN" and rg.parse_verdict(body) == ("CLEAN", 0)  # passed before
+    assert not rg.record_reviewed(rec, body)
+    assert rg.review_check(rg.latest_matching([_owner(body)], k))[0] == "neutral"
+    assert rg.passing_families([_owner(body)], k) == set()
+    whole, good = _gate_written(k)
+    assert rg.record_reviewed(whole, good)
+
+
+def test_a_marker_quoted_inside_a_comment_is_not_a_record(real_floor):
+    k = "k" * 64
+    _, body = _gate_written(k)
+    quoted = "The reviewer would post this:\n\n" + body
+    assert _read_before(quoted).verdict == "CLEAN"  # read as a record before
+    assert rg.parse_record(quoted) is None
+    assert rg.latest_matching([_owner(quoted)], k) is None
+    assert rg.passing_families([_owner(quoted)], k) == set()
+    fenced = "```\n" + body + "```\n"
+    assert _read_before(fenced) is not None and rg.parse_record(fenced) is None
+
+
+@pytest.mark.parametrize("text", [
+    "",                                             # the marker alone
+    "VERDICT: CLEAN",                               # a verdict with no reasoning
+    _EXAMINED,                                      # reasoning with no verdict
+    _EXAMINED + "\n\nVERDICT: FINDINGS(2)",         # a verdict the marker does not carry
+    _EXAMINED + "\n\nVERDICT: CLEAN\n\nOne more thing.",  # the verdict is not the last line
+])
+def test_a_clean_marker_without_its_review_is_not_a_review(real_floor, text):
+    k = "k" * 64
+    rec = full_record(k, "CLEAN", 0, False, "codex")
+    body = rg.render_body(rec, "CLEAN", text) if text else rg.render_marker(rec)
+    before = _read_before(body)
+    assert before.verdict == "CLEAN" and before.full()  # all the gate asked before
+    got = rg.latest_matching([_owner(body)], k)
+    # Not a pass: UNREVIEWED, or open findings when the text itself declares some.
+    assert rg.review_check(got)[0] == ("action_required" if "FINDINGS(2)" in text else "neutral")
+    assert rg.passing_families([_owner(body)], k) == set()
+    # A complete record beside it still decides, unless this text declared findings.
+    _, good = _gate_written(k, reviewer="claude")
+    beside = rg.review_check(rg.latest_matching([_owner(good), _owner(body)], k))[0]
+    assert beside == ("action_required" if "FINDINGS(2)" in text else "success")
+
+
+def test_findings_without_their_review_stay_open_and_give_no_coverage(real_floor):
+    k = "k" * 64
+    bare = full_record(k, "FINDINGS", 1, False, "gemini-reviewer")
+    answer = full_record(k, "FINDINGS", 1, True, "gemini-reviewer")
+    comments = [_owner(rg.render_marker(bare), html_url="bare"),
+                _owner(rg.render_body(answer, "dispositions for FINDINGS(1) — bare", "1. fixed in abc"),
+                       html_url="answer")]
+    before = [_read_before(c["body"]) for c in comments]
+    assert before[0].full() and before[1].full() and before[1].disposed  # passed before
+    assert rg.review_check(rg.latest_matching(comments[:1], k))[0] == "action_required"
+    assert rg.review_check(rg.latest_matching(comments, k))[0] == "neutral"
+    assert rg.passing_families(comments, k) == set()
+    # The same pair with the review text present is a disposed review, as before.
+    rec, body = _gate_written(k, "FINDINGS", 1, reviewer="gemini-reviewer")
+    comments[0] = _owner(body, html_url="bare")
+    assert rg.review_check(rg.latest_matching(comments, k))[0] == "success"
+    assert rg.passing_families(comments, k) == {"google"}
+
+
+def test_records_that_claim_no_completed_review_are_read_as_before(real_floor):
+    k = "k" * 64
+    failed = full_record(k, "FAILED", 0, False, "codex")
+    incomplete = full_record(k, "FINDINGS", 2, False, "codex", scope="full-required")
+    disposition = full_record(k, "FINDINGS", 2, True, "codex")
+    for rec in (failed, incomplete, disposition):
+        assert rg.record_reviewed(rec, rg.render_marker(rec))
+        assert rg.comment_record(_owner(rg.render_marker(rec))) == rg.parse_record(rg.render_marker(rec))
+
+
+def test_a_joined_native_receipt_names_the_review_it_joined(real_floor):
+    k = "k" * 64
+    rec = rg.Record(k, "CLEAN", 0, False, "codex-native", scope="full", head="a" * 40)
+    posted = rg.render_body(rec, "CLEAN — native review joined: https://github.com/o/r/pull/1#issuecomment-9",
+                            "Codex Review: Didn't find any major issues.")
+    assert rg.review_check(rg.latest_matching([_owner(posted)], k))[0] == "success"
+    bare = rg.render_marker(rec)
+    assert _read_before(bare).verdict == "CLEAN"
+    assert rg.review_check(rg.latest_matching([_owner(bare)], k))[0] == "neutral"
+    # The heading counts where the gate writes it, directly under the marker.
+    # A fenced or quoted copy of an older receipt further down certifies nothing.
+    heading = posted.splitlines()[1]
+    assert heading.startswith("### Review record — CLEAN — native review joined: https://")
+    for copy in (f"\n\nAs the earlier receipt said:\n\n```\n{heading}\n```\n",
+                 f"\n\n> {heading}\n", f"\nSee below.\n{heading}\n\nDiff key `{k[:12]}` · reviewer `codex-native`\n"):
+        quoted = bare + copy
+        assert heading in quoted
+        assert not rg.record_reviewed(rec, quoted)
+        assert rg.review_check(rg.latest_matching([_owner(quoted)], k))[0] == "neutral"
+    # A receipt names the native head it joined.
+    headless = rg.Record(k, "CLEAN", 0, False, "codex-native", scope="full")
+    assert not rg.record_reviewed(headless, posted)
+
+
+def test_a_long_review_keeps_its_verdict_line_when_truncated(real_floor):
+    k = "k" * 64
+    rec = full_record(k, "FINDINGS", 1, False, "codex")
+    body = rg.render_body(rec, "FINDINGS(1)", "[P2] a.txt:1 " + "x" * (rg.COMMENT_LIMIT + 10)
+                          + "\n\nVERDICT: FINDINGS(1)")
+    assert "(truncated; full text in the local .review-cache)" in body
+    assert body.rstrip().endswith("VERDICT: FINDINGS(1)") and len(body) < 65536
+    assert rg.record_reviewed(rec, body)
+
+
+def test_a_records_head_and_base_must_produce_its_key(repo, real_floor):
+    (repo / "c.txt").write_text("c\n")
+    _git(repo, "add", "c.txt")
+    _git(repo, "commit", "-qm", "the PR")
+    head, base = _git(repo, "rev-parse", "HEAD"), _git(repo, "rev-parse", "master")
+    key = rg.diff_key("master", "HEAD")
+    _, good = _gate_written(key, head=head, base=base)
+    assert rg.review_check(rg.latest_matching([_owner(good)], key))[0] == "success"
+    # The same review text under a head whose diff is not this key.
+    for wrong in ({"head": base, "base": base}, {"head": "HEAD", "base": "master"}):
+        rec, body = _gate_written(key, **wrong)
+        assert _read_before(body).full()  # non-empty head and base were enough before
+        assert not rg.record_reviewed(rec, body)
+        assert rg.review_check(rg.latest_matching([_owner(body)], key))[0] == "neutral"
+        assert rg.passing_families([_owner(body)], key) == set()
+    # Commits this clone does not hold cannot be recomputed; the record stands.
+    rec, body = _gate_written(key, head="a" * 40, base="b" * 40)
+    assert rg.record_reviewed(rec, body)
+
+
+def test_a_carried_record_is_checked_against_the_key_it_was_written_for(carry_repo, monkeypatch, real_floor):
+    head, base = _git(carry_repo, "rev-parse", "HEAD"), _git(carry_repo, "rev-parse", "master")
+    reviewed_key = rg.diff_key("master", "HEAD")
+    _, body = _gate_written(reviewed_key, head=head, base=base)
+    _master_edits_next_to_the_pr(carry_repo)
+    _git(carry_repo, "merge", "-q", "--no-edit", "master")
+    assert rg.diff_key("master", "HEAD") != reviewed_key
+    got, carried = _decide([_owner(body, html_url="reviewed")])
+    assert rg.review_check(got)[0] == "success" and carried == {"reviewed": head}
+
+
+# --- author families: every source adds, none replaces ----------------------
+
+def test_ci_excludes_the_branch_family_and_the_signed_family_together(monkeypatch):
+    key = "c" * 64
+    info = {"state": "open", "head": {"sha": "h", "ref": "claude/fix"}, "base": {"ref": "master"},
+            "body": _SIGNED_BODY.replace("claude-opus-5-5", "gemini-4-argon")}
+    # What the gate read before: the signature alone, when it names a family.
+    assert rg.signature_author_families(info["body"]) == {"google"}
+    assert rg.pr_author_families(info) == {"anthropic", "google"}
+    monkeypatch.setattr(rg, "gh_json", lambda *a: info)
+    monkeypatch.setattr(rg, "git", lambda *a, **k: "")
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: ["src/oauth_provider.py"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda base: ["src/oauth_provider.py"])
+    monkeypatch.setattr(rg, "diff_key", lambda *a: key)
+    monkeypatch.setattr(rg, "commit_author_families", lambda *a, **k: set())
+    comments = [_comment(_full_clean(key, reviewer="claude")), _comment(_full_clean(key, reviewer="codex"))]
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: comments)
+    posted = []
+    monkeypatch.setattr(rg, "post_check", lambda *a: posted.append(a))
+    assert rg.cmd_ci(SimpleNamespace(repo="o/r", pr=1, post_status=True)) == 0
+    # anthropic and openai passed; anthropic is the branch's family, so one
+    # independent family is left where the signature alone left two.
+    assert rg.independent_families({"anthropic", "openai"}, {"google"}) == {"anthropic", "openai"}
+    assert posted[0][3] == "action_required"
+    assert "authors: anthropic, google" in posted[0][4] and "excluded author family: anthropic" in posted[0][4]
+    # With a branch that names no family the same reviews pass, as before.
+    info["head"]["ref"] = "agy/fix"
+    assert rg.cmd_ci(SimpleNamespace(repo="o/r", pr=1, post_status=True)) == 0
+    assert posted[1][3] == "success"
+
+
+def test_commit_attribution_adds_to_the_opening_families(monkeypatch):
+    info = {"body": "", "head": {"ref": "claude/fix", "sha": "h"}, "base": {"ref": "master"}}
+    monkeypatch.setattr(rg, "gh_json", lambda *a: info)
+    monkeypatch.setattr(rg, "git", lambda *a, **k: "")
+    monkeypatch.setattr(rg, "commit_author_families", lambda *a, **k: {"openai"})
+    assert rg.pr_authors_or_unknown("o/r", 1) == {"anthropic", "openai"}
+    info["body"] = _signed("gemini-4-argon")
+    assert rg.pr_authors_or_unknown("o/r", 1) == {"anthropic", "google", "openai"}
+
+
+# --- the CI job runs the gate isolated ---------------------------------------
+
+_REPO_ROOT = SCRIPT.parents[2]
+
+
+def test_the_ci_job_runs_the_gate_in_isolated_mode():
+    workflow = (_REPO_ROOT / ".github/workflows/review-gate.yml").read_text()
+    runs = [line.strip() for line in workflow.splitlines() if "review_gate.py" in line and "run:" in line]
+    assert runs and all(line.startswith("run: python3 -I scripts/dev/review_gate.py ") for line in runs)
+
+
+def test_the_gate_imports_only_the_standard_library():
+    import ast
+
+    tree = ast.parse(SCRIPT.read_text())
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names |= {alias.name.split(".")[0] for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0, "a relative import cannot resolve under python3 -I"
+            names.add(node.module.split(".")[0])
+    assert names <= set(sys.stdlib_module_names), names - set(sys.stdlib_module_names)
+
+
+def test_isolated_mode_does_not_import_a_file_beside_the_script(tmp_path):
+    shutil.copy(SCRIPT, tmp_path / "review_gate.py")
+    (tmp_path / "argparse.py").write_text("raise SystemExit(97)\n")
+    run = lambda *flags: subprocess.run(  # noqa: E731
+        [sys.executable, *flags, str(tmp_path / "review_gate.py"), "--help"],
+        capture_output=True, text=True, cwd=tmp_path).returncode
+    assert run() == 97      # the script's directory leads the import path
+    assert run("-I") == 0   # isolated: the standard library's module is imported
+
+
+# --- the provider switch is a gate file --------------------------------------
+
+def test_the_provider_switch_needs_two_families_and_cannot_be_waived():
+    path = "scripts/dev/review_providers.json"
+    assert path == str(rg.PROVIDERS_FILE.relative_to(_REPO_ROOT))
+    assert rg.sensitive_paths([path], rg.second_family_paths()) == [path]
+    assert path in rg.WAIVER_NEVER
+    held = rg.second_family_check("success", "clean (codex)", [path], {"openai"}, {"anthropic"})
+    assert held[0] == "action_required"
+    refusal = rg.waiver_refusal([path], [path], {"openai"}, 1, rg.waiver_policy(), {"anthropic"})
+    assert refusal == f"{path} is part of the review gate and cannot be waived"
+
+
+# GitHub returns CRLF for a comment written or edited in the web UI or by a
+# CRLF client; the record is the same record.
+_LINE_ENDINGS = [pytest.param("\r\n", id="crlf"), pytest.param("\r", id="cr")]
+
+
+@pytest.mark.parametrize("newline", _LINE_ENDINGS)
+@pytest.mark.parametrize("verdict,findings,check", [("CLEAN", 0, "success"), ("FINDINGS", 2, "action_required")])
+@pytest.mark.parametrize("footer", [
+    "",
+    "\n---\nModel: gpt-6.2-sol\nUNITARES agent: 7b10b280-05a1-4d51-8634-4ee719bac699\n",
+    "\n---\n_Generated by [Claude Code](https://claude.ai/code)_",
+])
+def test_a_record_reads_the_same_with_other_line_endings(real_floor, newline, verdict, findings, check, footer):
+    k = "k" * 64
+    rec, body = _gate_written(k, verdict, findings)
+    body += footer
+    assert rg.record_reviewed(rec, body)
+    other = body.replace("\n", newline)
+    assert "\n" not in other.replace("\r\n", "")
+    assert rg.record_reviewed(rec, other)
+    got = rg.comment_record(_owner(other))
+    assert (got.verdict, got.scope) == (verdict, "full")
+    assert rg.review_check(rg.latest_matching([_owner(other)], k))[0] == check
+    if verdict == "CLEAN":
+        assert rg.passing_families([_owner(other)], k) == {"openai"}
+
+
+@pytest.mark.parametrize("newline", _LINE_ENDINGS)
+def test_a_joined_native_receipt_reads_the_same_with_other_line_endings(real_floor, newline):
+    k = "k" * 64
+    rec = rg.Record(k, "CLEAN", 0, False, "codex-native", scope="full", head="a" * 40)
+    posted = rg.render_body(rec, "CLEAN — native review joined: https://github.com/o/r/pull/1#issuecomment-9",
+                            "Codex Review: Didn't find any major issues.").replace("\n", newline)
+    assert rg.record_reviewed(rec, posted)
+    assert rg.review_check(rg.latest_matching([_owner(posted)], k))[0] == "success"
+    # The heading still counts only directly under the marker.
+    heading = posted.replace("\r\n", "\n").replace("\r", "\n").splitlines()[1]
+    late = (rg.render_marker(rec) + f"\nSee below.\n{heading}\n\nDiff key `{k[:12]}` · reviewer `codex-native`\n")
+    assert not rg.record_reviewed(rec, late.replace("\n", newline))
+
+
+@pytest.mark.parametrize("newline", [pytest.param("\n", id="lf"), *_LINE_ENDINGS])
+@pytest.mark.parametrize("heading", [
+    "CLEAN",
+    # As long as the headings the gate writes, and longer than the floor.
+    "CLEAN (targeted fix verification) · 12.4 min · second pass after the earlier outage was "
+    "reported and the provider cooldown renewed for this diff",
+])
+@pytest.mark.parametrize("text,verdict,findings", [
+    ("VERDICT: CLEAN", "CLEAN", 0), ("VERDICT: FINDINGS(1)", "FINDINGS", 1)])
+def test_the_generated_header_is_never_reasoning(real_floor, newline, heading, text, verdict, findings):
+    k = "k" * 64
+    rec = full_record(k, verdict, findings, False, "codex")
+    body = rg.render_body(rec, heading, text).replace("\n", newline)
+    assert not rg.record_reviewed(rec, body)
+    got = rg.latest_matching([_owner(body)], k)
+    assert rg.review_check(got)[0] == ("neutral" if verdict == "CLEAN" else "action_required")
+    assert rg.passing_families([_owner(body)], k) == set()
+
+
+@pytest.mark.parametrize("newline", _LINE_ENDINGS)
+def test_text_after_the_verdict_is_review_text_with_other_line_endings(real_floor, newline):
+    k = "k" * 64
+    rec, body = _gate_written(k)
+    for after in ("\n---\nOne more thing: the retry path is untested.\n",
+                  "\n---\nModel: gpt-6.2-sol\nUNITARES agent: 7b10b280-05a1-4d51-8634-4ee719bac699\n"
+                  "The retry path is untested.\n",
+                  "\nOne more thing.\n"):
+        late = (body + after).replace("\n", newline)
+        assert not rg.record_reviewed(rec, late)
+        assert rg.review_check(rg.latest_matching([_owner(late)], k))[0] == "neutral"
+
+
+@pytest.mark.parametrize("newline", [pytest.param("\n", id="lf"), *_LINE_ENDINGS])
+def test_a_long_review_keeps_its_verdict_line_with_other_line_endings(real_floor, newline):
+    k = "k" * 64
+    rec = full_record(k, "FINDINGS", 1, False, "codex")
+    text = ("[P2] a.txt:1 " + "x" * (rg.COMMENT_LIMIT + 10) + "\n\nVERDICT: FINDINGS(1)").replace("\n", newline)
+    body = rg.render_body(rec, "FINDINGS(1)", text)
+    assert "(truncated; full text in the local .review-cache)" in body
+    assert body.rstrip().endswith("VERDICT: FINDINGS(1)") and len(body) < 65536
+    assert rg.record_reviewed(rec, body)
