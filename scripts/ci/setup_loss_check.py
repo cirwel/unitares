@@ -101,7 +101,7 @@ def ability(name: str, *, core: bool = False, after_restart: bool = False):
 
 def same_agent(s: Server, agent: str) -> None:
     got = first(s.call("get_governance_metrics", agent), "agent_uuid")
-    need(got == s.state[f"uuid_{agent}"], f"agent {agent} came back as {got}")
+    need(got and got == s.state.get(f"uuid_{agent}"), f"agent {agent} came back as {got}")
 
 
 @ability("each agent keeps its own identity", core=True)
@@ -110,7 +110,8 @@ def identity(s: Server) -> None:
         reply = s.call("onboard", None, name=f"setup-loss-{agent}", force_new=True)
         s.state[f"uuid_{agent}"] = first(reply, "uuid")
         s.state[f"session_{agent}"] = first(reply, "client_session_id")
-    need(s.state["uuid_a"] and s.state["uuid_a"] != s.state["uuid_b"], "two agents share an identity")
+        need(s.state[f"uuid_{agent}"] and s.state[f"session_{agent}"], f"agent {agent} got no identity or session")
+    need(s.state["uuid_a"] != s.state["uuid_b"], "two agents share an identity")
     for agent in "ab":
         same_agent(s, agent)
 
@@ -164,9 +165,10 @@ def finding_saved(s: Server) -> None:
     ):
         reply = s.call("knowledge", action="store", summary=f"{summary} {s.state['run']}", details="setup loss check",
                        discovery_type="insight", **extra)
-        need(first(reply, "agent_mode") != "anonymous", "saved without an author")
         ids.append(first(reply, "discovery_id"))
-    need(all(ids), "no id for a saved finding")
+        need(ids[-1], "no id for a saved finding")
+        saved = s.call("knowledge", "b", action="details", discovery_id=ids[-1]).get("discovery") or {}
+        need(saved.get("agent_id") == s.state["uuid_a"], f"saved under {saved.get('agent_id')}")
 
 
 def found(s: Server, which: int, **query: Any) -> None:
@@ -184,8 +186,13 @@ def found_by_tag(s: Server) -> None:
     found(s, 0, tags=["database"])
 
 
+def links(s: Server) -> int | None:
+    return first(s.call("knowledge", action="list"), "total_edges")
+
+
 @ability("replies to a finding are followed", core=True)
 def replies(s: Server) -> None:
+    s.state["links_before"] = links(s)
     parent = s.state["findings"][0]
     for summary, agent in (("First reply in the chain", "b"), ("Second reply in the chain", "a")):
         reply = s.call("knowledge", agent, action="store", summary=summary, discovery_type="insight",
@@ -229,11 +236,11 @@ def flow_view(s: Server) -> None:
 def link_count(s: Server) -> None:
     # The replies and the replacement above are links, and are written in the background.
     for _ in range(10):
-        count = first(s.call("knowledge", action="list"), "total_edges")
-        if count:
+        count, before = links(s), s.state.get("links_before") or 0
+        if count and count > before:
             return
         time.sleep(1)
-    raise AssertionError(f"total_edges is {count}")
+    raise AssertionError(f"total_edges was {before} before the replies and is {count}")
 
 
 @ability("a session is still known after a restart", core=True, after_restart=True)
@@ -283,6 +290,7 @@ def main() -> int:
 
     server = Server(args.url, json.loads(args.state.read_text()) if args.after_restart else {})
     outcomes: dict[str, str | None] = {}
+    problems: list[str] = []
     for name, _, after_restart, check in ABILITIES:
         if after_restart != args.after_restart:
             continue
@@ -297,12 +305,13 @@ def main() -> int:
             reply = server.call("sync_state", response_text="About to restart", complexity=0.3, confidence=0.8,
                                 response_mode="full")
             server.state["prediction_kept"] = first(reply, "prediction_id")
+            need(server.state["prediction_kept"], "no prediction id")
             time.sleep(1)
-        except Exception as exc:  # noqa: BLE001 - reported by the check after the restart
-            print(f"no prediction kept for after the restart: {exc}")
+        except Exception as exc:  # noqa: BLE001 - a problem here, or an accepted loss after the restart would hide it
+            problems.append(f"{args.setup}: no prediction to try after the restart ({exc})")
         args.state.write_text(json.dumps(server.state))
 
-    problems = judge(args.setup, outcomes, json.loads(LOSSES.read_text(encoding="utf-8")))
+    problems += judge(args.setup, outcomes, json.loads(LOSSES.read_text(encoding="utf-8")))
     for problem in problems:
         print(f"::error::{problem}")
     return 1 if problems else 0
