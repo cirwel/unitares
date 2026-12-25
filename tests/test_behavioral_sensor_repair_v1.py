@@ -199,19 +199,22 @@ def test_non_degenerate_automatic_hooks_exclude_complexity_divergence_under_repa
     )
 
 
-def test_non_authored_substrate_ticks_do_not_expire_authored_readings_under_repair_v1(
+def test_non_authored_substrate_ticks_mark_held_immediately_and_expire_at_bounded_rate(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Defect 3: Under mixed clocks, 10+ automatic substrate_interpretation ticks with
-    no I reading must not increment since_reading['I'] past STALE_AFTER_UPDATES (10) to
-    expire a real authored I reading when repair v1 is on; authored unread ticks still do.
+    """Defect 3: Under mixed clocks, an unread passive substrate_interpretation tick
+    right after a reading must immediately advance since_reading to 1 (so axis_readings
+    reports 'held' and held_axes includes the axis, never claiming 'read' on the hook
+    tick), keep the reading scored across normal 10-35 turn coding stretches, and still
+    expire deterministically after 40 passive ticks (40 * 0.25 = 10.0) or mixed ticks.
     """
+    from src.reading_coverage import axis_readings, held_axes
+
     with driver.injected_environment():
         driver._Clock.now = driver.START
         monkeypatch.setenv("UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1", "1")
         monitor = UNITARESMonitor("mixed-clock-agent", load_state=False)
 
-        # Seed a real reading across E, I, S via an embodied/authored reading.
         driver._step(
             monitor,
             seconds=30,
@@ -227,9 +230,32 @@ def test_non_authored_substrate_ticks_do_not_expire_authored_readings_under_repa
         beh: BehavioralEISV = monitor._behavioral_state
         assert beh.is_scored("I") is True
         assert beh.since_reading["I"] == 0
+        assert axis_readings(beh.to_dict(), "behavioral")["axes"]["I"] == {
+            "status": "read",
+            "checkins_since_read": 0,
+        }
+        assert "I" not in held_axes(beh.to_dict())
 
-        # Run 15 automatic substrate_interpretation ticks that supply NO I reading.
-        for i in range(STALE_AFTER_UPDATES + 5):
+        # Very first unread substrate_interpretation tick MUST report 'held' (age 1), NEVER 'read'!
+        driver._step(
+            monitor,
+            seconds=30,
+            text="Turn summary: 1 tool calls (read_file); response excerpt: tick 0",
+            complexity=0.10,
+            confidence=None,
+            extra={"epistemic_class": "substrate_interpretation"},
+        )
+        assert beh.since_reading["I"] == 1
+        assert beh.is_scored("I") is True
+        assert axis_readings(beh.to_dict(), "behavioral")["axes"]["I"] == {
+            "status": "held",
+            "checkins_since_read": 1,
+        }
+        assert held_axes(beh.to_dict())["I"] == 1
+        assert held_axes(beh.to_dict())["V"] == 1
+
+        # 15 more passive ticks (16 total -> effective age 4.0 < 10): still held and scored!
+        for i in range(1, 16):
             driver._step(
                 monitor,
                 seconds=30,
@@ -238,22 +264,35 @@ def test_non_authored_substrate_ticks_do_not_expire_authored_readings_under_repa
                 confidence=None,
                 extra={"epistemic_class": "substrate_interpretation"},
             )
-        assert beh.since_reading["I"] == 0
+        assert beh.since_reading["I"] == 16
         assert beh.is_scored("I") is True
+        assert axis_readings(beh.to_dict(), "behavioral")["axes"]["I"] == {
+            "status": "held",
+            "checkins_since_read": 16,
+        }
 
-        # Now run STALE_AFTER_UPDATES authored agent_report check-ins without an I reading:
-        # authored check-ins DO advance staleness and expire the held I reading cleanly.
-        for i in range(STALE_AFTER_UPDATES):
+        # Persistence round-trip preserves passive_hold_ticks and effective staleness age.
+        restored = BehavioralEISV.from_dict(beh.to_dict_for_persistence())
+        assert restored.is_scored("I") is True
+        assert restored.staleness_age("I") == pytest.approx(4.0)
+
+        # Hook-only / stopped-authoring agent: 24 more passive ticks (40 total -> 40 * 0.25 = 10.0)
+        # deterministically expires the axis so stale values never keep verdict authority forever!
+        for i in range(16, 40):
             driver._step(
                 monitor,
                 seconds=30,
-                text=f"authored turn {i}: updated docs and verified formatting",
-                complexity=0.35,
-                confidence=0.75,
-                extra={"epistemic_class": "agent_report"},
+                text=f"Turn summary: 1 tool calls (read_file); response excerpt: tick {i}",
+                complexity=0.10,
+                confidence=None,
+                extra={"epistemic_class": "substrate_interpretation"},
             )
-        assert beh.since_reading["I"] == STALE_AFTER_UPDATES
+        assert beh.since_reading["I"] == 40
         assert beh.is_scored("I") is False
+        assert axis_readings(beh.to_dict(), "behavioral")["axes"]["I"] == {
+            "status": "stale",
+            "checkins_since_read": 40,
+        }
 
 
 def test_outcome_e_ceiling_reaches_one_and_matches_outcomes_in_e_account(
