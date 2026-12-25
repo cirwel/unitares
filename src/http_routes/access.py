@@ -668,8 +668,9 @@ async def _explicit_bind_corroboration(arguments: dict) -> str:
        refusal as a match.
 
     The ``continuity_token`` branch needs the matching discipline for the
-    same reason: `extract_token_agent_uuid_safe` performs the HMAC
-    signature verification single-sourced in `identity/session.py`, but a
+    same reason: `proven_token_agent_uuid` performs the HMAC signature
+    verification single-sourced in `identity/session.py` and applies the one
+    freshness rule (`UNITARES_EXPIRED_TOKENS`), but a
     token only corroborates when it ALSO verifies AND the uuid it embeds
     matches the ``agent_id`` being claimed — otherwise a caller could
     corroborate agent A's uuid with a valid token for agent B. It has no

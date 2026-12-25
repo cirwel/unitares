@@ -12,7 +12,7 @@ import pytest
 
 from unitares_sdk.agent import GovernanceAgent, _keyed_session_id_for, _token_usable_locally
 from unitares_sdk.client import GovernanceClient
-from unitares_sdk.errors import IdentityDriftError
+from unitares_sdk.errors import AgentArchivedError, IdentityDriftError
 from unitares_sdk.models import IdentityResult
 
 UUID = "eeeeeeee-1111-2222-3333-444444444444"
@@ -162,43 +162,52 @@ async def test_session_id_naming_another_agent_raises(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_archived_match_is_not_a_resume(tmp_path):
+async def test_archived_answer_stops_without_trying_the_token_path(tmp_path):
+    """The server said the agent is archived. Going on to PATH 0 would hide
+    that behind a token refusal or resume it from a stale monitor."""
     agent = _agent(tmp_path, exp=int(time.time()) - 2 * 3600)
     client = _client(archived=True)
 
-    await agent._ensure_identity(client)
+    with pytest.raises(AgentArchivedError):
+        await agent._ensure_identity(client)
 
-    # The session path declined, so the token path ran next.
-    assert client.identity.await_count == 2
-    assert client.identity.call_args.kwargs.get("agent_uuid") == UUID
+    assert client.identity.await_count == 1
+    assert "agent_uuid" not in client.identity.call_args.kwargs
 
 
 @pytest.mark.asyncio
 async def test_archived_reply_leaves_no_fresh_token_on_the_client(tmp_path):
-    """The archived warning still carries a fresh token. Declining it must put
-    the client back, so the token path cannot send that token."""
+    """The archived warning still carries a fresh token. Declining it puts the
+    client back as it was, so nothing later can send that token."""
     agent = _agent(tmp_path, exp=None)
-    agent.continuity_token = None  # the anchor kept no token of its own
+    agent.continuity_token = None
     client = _client(archived=True)
-    fresh = client.identity.side_effect
-    sent = []
 
-    async def _record(**kwargs):
-        sent.append(kwargs)
-        return await fresh(**kwargs)
+    with pytest.raises(AgentArchivedError):
+        await agent._resume_by_session_id(client)
 
-    client.identity = AsyncMock(side_effect=_record)
-
-    assert await agent._resume_by_session_id(client) is False
     assert client.continuity_token is None
     assert client.agent_uuid is None
     assert client.client_session_id == KEYED
 
-    sent.clear()
-    await agent._ensure_identity(client)
-    token_path = [c for c in sent if c.get("agent_uuid") == UUID]
-    assert len(token_path) == 1
-    assert "continuity_token" not in token_path[0]
+
+@pytest.mark.asyncio
+async def test_archived_answer_after_a_token_refusal_names_the_archive(tmp_path):
+    """A fresh-looking token that the server refuses falls back to the session
+    id; an archived answer there is what the caller sees."""
+    agent = _agent(tmp_path, exp=int(time.time()) + 3600)
+    client = _client(archived=True)
+    real = client.identity.side_effect
+
+    async def _uuid_path_refused(**kwargs):
+        if kwargs.get("agent_uuid"):
+            raise Exception("continuity_token_expired")
+        return await real(**kwargs)
+
+    client.identity = AsyncMock(side_effect=_uuid_path_refused)
+
+    with pytest.raises(AgentArchivedError):
+        await agent._ensure_identity(client)
 
 
 @pytest.mark.asyncio

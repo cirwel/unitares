@@ -506,7 +506,9 @@ class GovernanceAgent:
     async def _resume_by_session_id(self, client: GovernanceClient) -> bool:
         """Resume by the saved client_session_id. True when the server named
         this same agent; False (with nothing changed) when it did not answer
-        usefully, so the caller falls back to the token path."""
+        usefully, so the caller falls back to the token path. Raises
+        AgentArchivedError when the server says the agent is archived, and
+        IdentityDriftError when it names a different agent."""
         expected = self.agent_uuid
         # client.identity() stores whatever the reply carries, including a
         # fresh token on an archived-agent warning. Put the client back as it
@@ -537,12 +539,16 @@ class GovernanceAgent:
             )
             return False
         if getattr(result, "archived", None):
+            # The server has answered: this agent is archived. Trying the
+            # agent_uuid path next would hide that or, from a stale monitor,
+            # resume it anyway, so stop with the server's answer.
             _restore()
-            logger.warning(
-                "%s: client_session_id maps to an archived agent, which identity() does not resume",
-                self.name,
+            from .errors import AgentArchivedError
+            logger.error(
+                "%s: client_session_id maps to archived agent %s; not resuming",
+                self.name, (expected or "?")[:12],
             )
-            return False
+            raise AgentArchivedError(expected)
         got = getattr(result, "uuid", None) or client.agent_uuid
         if got != expected:
             from .errors import IdentityDriftError

@@ -504,24 +504,16 @@ def continuity_token_freshness(
 def extract_token_agent_uuid(token: str) -> Optional[str]:
     """Extract agent UUID from a continuity token after signature verification.
 
-    Unlike resolve_continuity_token, this does NOT check expiry — an expired
-    token still proves identity. Used for direct agent lookup when session
-    bindings have expired but the agent still exists.
-
-    Rationale (PR #42 Part C): a resident whose process has been idle 30+ days
-    should still be able to resume with their stale token, since re-onboarding
-    would fork identity and lose continuity. Signature verification alone is
-    sufficient proof of ownership for this path — freshness is not required.
-
-    If a future caller needs true freshness, add a separate
-    `verify_token_fresh(token)` rather than tightening this function. Callers
-    that rely on resume-after-long-idle will regress silently if `exp` starts
-    being enforced here.
+    This does NOT check expiry: it only reads which agent a verified token
+    names. It is not a proof of ownership on its own. Every route that binds
+    or resumes an agent from a token reads it through
+    ``proven_token_agent_uuid``, which applies the one freshness rule
+    (``UNITARES_EXPIRED_TOKENS``: ``log`` accepts and logs an expired token,
+    ``refuse`` refuses it). The remaining callers check freshness first,
+    with ``resolve_continuity_token``, and use this only to read the ``aid``.
 
     Routes through `_decode_token_payload` (like `extract_token_iat`/`_exp`) so
-    the HMAC/version/decode verify lives in exactly one place — and, per that
-    helper's contract, expiry is NOT checked here (the resume-after-idle
-    invariant above is preserved).
+    the HMAC/version/decode verify lives in exactly one place.
     """
     payload = _decode_token_payload(token)
     if payload is None:
@@ -535,11 +527,10 @@ def extract_token_agent_uuid(token: str) -> Optional[str]:
 def extract_token_agent_uuid_safe(token: object) -> Optional[str]:
     """Best-effort `extract_token_agent_uuid`: None for falsy or invalid input.
 
-    The MCP dispatch middleware (identity_step) and the REST prebind path
-    (http_api._resolve_http_bound_agent) both need "token → agent UUID, or
-    None" without exception handling at the call site. Single-sourced here
-    so the str() coercion and swallow-everything posture cannot drift
-    between transports.
+    Expiry-blind like ``extract_token_agent_uuid``. Binding routes do not use
+    it: they read a token's agent through ``proven_token_agent_uuid``. Its
+    callers check freshness first and need only "token → agent UUID, or
+    None" without exception handling at the call site.
     """
     if not token:
         return None

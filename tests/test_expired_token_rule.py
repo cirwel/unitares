@@ -187,6 +187,34 @@ async def test_path0_expired_own_token_raises_no_hijack_alert(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_path0_log_mode_expired_own_token_raises_no_hijack_alert(monkeypatch):
+    """Identity strictness at log, expired tokens at refuse: the caller's own
+    expired token is stale proof, not a hijack attempt."""
+    monkeypatch.setenv("UNITARES_IDENTITY_STRICT", "log")
+    monkeypatch.setenv("UNITARES_EXPIRED_TOKENS", "refuse")
+
+    with patch(
+        "src.mcp_handlers.identity.handlers._emit_identity_hijack_event"
+    ) as emit:
+        await _resume_fastpath(_expired())
+
+    emit.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_path0_log_mode_bare_uuid_still_raises_the_hijack_alert(monkeypatch):
+    monkeypatch.setenv("UNITARES_IDENTITY_STRICT", "log")
+    monkeypatch.setenv("UNITARES_EXPIRED_TOKENS", "refuse")
+
+    with patch(
+        "src.mcp_handlers.identity.handlers._emit_identity_hijack_event"
+    ) as emit:
+        await _resume_fastpath(None)
+
+    emit.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_path0_bare_uuid_still_raises_the_hijack_alert(monkeypatch):
     monkeypatch.setenv("UNITARES_IDENTITY_STRICT", "strict")
     monkeypatch.setenv("UNITARES_EXPIRED_TOKENS", "refuse")
@@ -345,3 +373,40 @@ async def test_middleware_names_the_expired_token_refusal(monkeypatch):
         )
     assert out.strict_reject is True
     assert out.identity_result["reason"] == "continuity_token_expired"
+
+
+@pytest.mark.parametrize(
+    ("token", "alerts"),
+    [("expired", 0), (None, 1)],
+    ids=["expired-own-token", "bare-uuid"],
+)
+@pytest.mark.asyncio
+async def test_middleware_log_mode_alerts_only_on_a_bare_uuid(monkeypatch, token, alerts):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from src.mcp_handlers.middleware import identity_step
+
+    monkeypatch.setenv("UNITARES_IDENTITY_STRICT", "log")
+    monkeypatch.setenv("UNITARES_EXPIRED_TOKENS", "refuse")
+    ctx = MagicMock()
+    ctx.strict_reject = False
+    ctx.identity_result = None
+    broadcaster = MagicMock()
+    broadcaster.broadcast_event = AsyncMock()
+    args = {"agent_uuid": _UUID, "resume": True}
+    if token == "expired":
+        args["continuity_token"] = _expired()
+    with patch("src.mcp_handlers.context.get_session_signals", return_value=None), \
+         patch(
+             "src.mcp_handlers.identity.handlers.get_broadcaster",
+             return_value=broadcaster,
+         ):
+        try:
+            await identity_step.resolve_identity("identity", args, ctx)
+        except Exception:
+            pass  # later resolution steps need a server; only the alert matters
+    hijack = [
+        c for c in broadcaster.broadcast_event.await_args_list
+        if "identity_hijack_suspected" in repr(c)
+    ]
+    assert len(hijack) == alerts

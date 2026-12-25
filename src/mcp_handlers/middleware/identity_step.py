@@ -860,6 +860,14 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
                 )
                 await _emit_middleware_hijack("strict")
                 return name, arguments, ctx
+            elif not _defer_to_substrate_handler and _partc_mode == "log" and _expired_own_token:
+                # The caller's own token, expired under refuse mode: stale
+                # proof, not a hijack attempt, so no hijack broadcast.
+                logger.warning(
+                    "[IDENTITY_STRICT] Would reject middleware PATH 0 passthrough: "
+                    "agent_uuid=%s... presented an expired continuity_token",
+                    _direct_uuid[:8],
+                )
             elif not _defer_to_substrate_handler and _partc_mode == "log":
                 logger.warning(
                     "[IDENTITY_STRICT] Would reject middleware PATH 0 passthrough: "

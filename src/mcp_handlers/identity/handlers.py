@@ -1143,14 +1143,17 @@ async def _try_resume_by_agent_uuid_direct(
     if not _partc_owned:
         from config.governance_config import identity_strict_mode
         _partc_mode = identity_strict_mode()
+        from .session import (
+            EXPIRED_TOKEN_REFUSAL_HINT,
+            EXPIRED_TOKEN_REFUSAL_MESSAGE,
+            EXPIRED_TOKEN_REFUSAL_REASON,
+            token_expired_for_agent,
+        )
+        _expired_own_token = token_expired_for_agent(
+            arguments.get("continuity_token"), _direct_uuid,
+        )
         if _partc_mode == "strict":
-            from .session import (
-                EXPIRED_TOKEN_REFUSAL_HINT,
-                EXPIRED_TOKEN_REFUSAL_MESSAGE,
-                EXPIRED_TOKEN_REFUSAL_REASON,
-                token_expired_for_agent,
-            )
-            if token_expired_for_agent(arguments.get("continuity_token"), _direct_uuid):
+            if _expired_own_token:
                 # The token is this agent's and verifies, but it has expired
                 # and UNITARES_EXPIRED_TOKENS=refuse. A new token comes from
                 # resuming by the saved client_session_id, not from the
@@ -1180,6 +1183,15 @@ async def _try_resume_by_agent_uuid_direct(
                         "anchor file and pass it on every identity() call."
                     ),
                 },
+            )
+        elif _partc_mode == "log" and _expired_own_token:
+            # The caller's own token, expired under refuse mode: stale proof,
+            # not a hijack attempt, so no hijack broadcast.
+            logger.warning(
+                "[IDENTITY_STRICT] Would reject PATH 0: agent_uuid=%s... presented "
+                "an expired continuity_token. Resume by the saved client_session_id "
+                "to get a fresh one.",
+                _direct_uuid[:8],
             )
         elif _partc_mode == "log":
             logger.warning(
