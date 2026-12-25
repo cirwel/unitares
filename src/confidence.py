@@ -1,8 +1,10 @@
 """
 Confidence Derivation Module (compatibility fallback path)
 
-Used ONLY when agents report no confidence. When agents provide confidence,
-it passes through uncapped (see governance_monitor.py process_update).
+Used when agents report no confidence. When agents provide confidence, it
+passes through uncapped (see governance_monitor.py process_update), unless
+UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT is on: then the estimator uses this
+derived value for every check-in and the statement is only recorded.
 
 Derives confidence from observed tool outcomes and EISV state dynamics.
 
@@ -57,18 +59,24 @@ STATED_CONFIDENCE_ESTIMATOR_INERT_ENV = "UNITARES_STATED_CONFIDENCE_ESTIMATOR_IN
 STATED_CONFIDENCE_ESTIMATOR_INERT_MODE = "stated_confidence_inert_v1"
 
 
-# Keys under which a derived confidence's metadata records the caller's
-# statement while the switch is on. Defined once here; the monitor, the result
-# builder and the response formatter read them through these names.
+# Key under which a derived confidence's metadata records, while the switch is
+# on, that the caller stated a confidence. Defined once here; the monitor, the
+# result builder and the response formatter read it through this name.
 STATEMENT_REPORTED_KEY = "stated_confidence_reported"
-STATEMENT_VALUE_KEY = "stated_confidence_value"
+# What `applies_to` says on the derived path's shadow ablations when the
+# derived value was used although the caller stated one.
+APPLIES_TO_STATEMENT_KEPT_OUT = "derived_confidence_statement_kept_out"
 
 
 def mark_statement(metadata: Dict[str, Any], stated: Optional[float]) -> None:
     """Record on derived-confidence metadata whether the caller stated one."""
     metadata[STATEMENT_REPORTED_KEY] = stated is not None
     if stated is not None:
-        metadata[STATEMENT_VALUE_KEY] = float(stated)
+        # The derived path labels its shadow ablations as the omitted-confidence
+        # fallback; on this check-in a confidence was stated and kept out.
+        for ablation in (metadata.get('shadow_ablations') or {}).values():
+            if isinstance(ablation, dict) and 'applies_to' in ablation:
+                ablation['applies_to'] = APPLIES_TO_STATEMENT_KEPT_OUT
 
 
 def statement_was_reported(metadata: Optional[Dict[str, Any]]) -> bool:
