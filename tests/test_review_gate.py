@@ -5299,6 +5299,27 @@ def test_the_codex_receipt_posts_even_when_another_family_is_clean(monkeypatch):
     assert posted and posted[0][1].reviewer == "codex-native"
 
 
+@pytest.mark.parametrize("held,posts", [(True, False), (False, True)])
+def test_a_codex_receipt_that_holds_no_review_does_not_stand_in_for_one(monkeypatch, held, posts):
+    """Google on #3652: `finish_record` read the earlier receipt by its marker
+    alone, so a comment claiming a joined native CLEAN without holding it kept
+    the real receipt from posting, though the gate reads that comment as FAILED."""
+    k = "k" * 64
+    earlier = full_record(k, "CLEAN", 0, False, "codex-native")
+    comment = _comment(earlier)
+    if not held:
+        comment["body"] = rg.render_marker(earlier) + "\nlooks fine"
+    assert (rg.comment_record(comment).verdict == "CLEAN") is held
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda *a: posted.append(a))
+    monkeypatch.setattr(rg, "completed_review_exit", lambda repo, pr, key, head, r: r)
+    rec = full_record(k, "CLEAN", 0, False, "codex-native", "url", "clean")
+    assert rg.finish_record("o/r", 1, k, "h", rec, [comment]) == 0
+    assert bool(posted) is posts
+    if posts:
+        assert posted[0][1].reviewer == "codex-native" and posted[0][1].head == rec.head
+
+
 def test_the_sweep_does_not_report_a_left_to_author_pr_as_a_failure(monkeypatch, tmp_path):
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *args: [_pr(3, draft=True)])

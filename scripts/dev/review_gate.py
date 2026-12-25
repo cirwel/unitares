@@ -4219,8 +4219,10 @@ def finish_record(repo: str, pr: int, key: str, head: str, rec: Record,
     if result == 0 and rec.verdict == "CLEAN" and rec.reviewer == "codex-native":
         # Reactions have no workflow event. A durable comment both re-runs CI
         # when the clean reaction arrives late and preserves diff equivalence.
+        # Read as the gate credits it: a receipt that holds no joined review
+        # reads as FAILED there, so it is not this one already posted.
         recorded = any(trusted_review_comment(c)
-                       and (r := parse_record(c.get("body", "")))
+                       and (r := comment_record(c))
                        and r.key == key and r.verdict == "CLEAN"
                        # Another family's CLEAN is not this receipt: on a
                        # sensitive diff the codex-native one must still post,
