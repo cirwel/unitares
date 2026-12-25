@@ -378,7 +378,8 @@ defmodule AgentOrchestrator.AgentRunner do
 
             Logger.info(
               "execution #{state.execution_id} agent=#{state.agent_id} started " <>
-                "os_pid=#{os_pid} lease=#{lease_id || "none"} cmd=#{cmd}"
+                "os_pid=#{os_pid} lease=#{lease_id || "none"} cmd=#{cmd}" <>
+                profile_suffix(state.profile)
             )
 
             Telemetry.agent_start(%{
@@ -548,6 +549,12 @@ defmodule AgentOrchestrator.AgentRunner do
 
   defp stop_reason({:killed, :max_runtime}), do: :max_runtime
   defp stop_reason(_), do: :exited
+
+  # The launch profile's name on the `started` line of a profile spawn, so
+  # starts can be counted per profile from the log. The name only: never the
+  # request's variables or the environment.
+  defp profile_suffix(name) when is_binary(name), do: " profile=#{name}"
+  defp profile_suffix(_none), do: ""
 
   # One emit point for both endings. `started_mono` is nil when the port never
   # opened, in which case there is no span to report.
