@@ -44,7 +44,10 @@ def test_coherence_section_is_the_reviewed_text() -> None:
     # Reviewed at 427bdbe5 (#3286), HU1/SD1/SH1 defaults: behavioral authority
     # reads "once behavioral confidence reaches 0.3", matching
     # BEHAVIORAL_AUTHORITY_THRESHOLD in src/cold_start_risk_confirmation.py.
-    reviewed = "6adb036f423f7be5"
+    # Re-read for era CI1: "omitted-confidence estimator" became
+    # "derived-confidence estimator", since it now runs on every check-in; roles,
+    # self-loop defaults and the 0.3 threshold rechecked against the same files.
+    reviewed = "463e3ba1d806b6cc"
     assert _coherence_section_sha() == reviewed, (
         "The governance-fundamentals '## Coherence' section changed. Re-read it "
         "against the sources named above this assertion, then update the hash "
@@ -84,7 +87,7 @@ def test_e_and_i_self_loops_are_taught_as_neutralized_by_default() -> None:
     assert "legacy coherence-level term" not in body
     assert "trend of that same legacy controller scalar" not in body
     assert "it feeds E, I," not in body
-    assert "omitted-confidence estimator and the compatibility backstops" in body
+    assert "derived-confidence estimator and the compatibility backstops" in body
 
 
 def test_hidden_confidence_dependency_is_disclosed() -> None:
