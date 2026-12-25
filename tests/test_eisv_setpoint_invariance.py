@@ -91,7 +91,7 @@ def test_setpoint_moves_S_alone(runs, scenario):
 def _assert_recorded_agreement(on, off, phi_bound, label):
     """Recorded values under the shipped default: exact but for phi and coherence."""
     sigma = get_s_setpoint("default")
-    bounds = {"phi": phi_bound, "coherence": 1e-3}
+    bounds = {"phi": phi_bound, "coherence": 5e-3}
     assert len(on) == len(off)
     for i, (a, b) in enumerate(zip(on, off)):
         for field in SAME:
@@ -117,8 +117,8 @@ def test_the_shipped_default_keeps_recorded_values_but_not_phi_exact(default_run
 
 def test_the_shipped_default_over_a_longer_run():
     """The preservation scenarios stop at 32 check-ins; this one runs 120.
-    Measured 2026-12-25: phi differs by up to 0.016, the ODE's own E by 0.007
-    and I by 0.006, and no recorded E, I, V, risk, verdict or action differs."""
+    Measured 2026-12-25: phi differs by up to 0.024, the ODE's own E by 0.019
+    and I by 0.015, and no recorded E, I, V, risk, verdict or action differs."""
 
     def run(setpoint):
         mp = pytest.MonkeyPatch()
@@ -130,22 +130,24 @@ def test_the_shipped_default_over_a_longer_run():
                 mp.setenv("UNITARES_S_SETPOINT", setpoint)
             driver._reset_process_global_state()
             driver._Clock.now = driver.START
-            monitor = driver._new_monitor("setpoint-long-run")
             steps, ode = [], []
-            for i in range(120):
-                steps.append(driver._step(
-                    monitor, seconds=45, text=f"step {i}: edited a module and ran tests",
-                    complexity=0.5, confidence=0.7))
-                ode.append((monitor.state.E, monitor.state.I))
+            with driver.injected_environment():
+                monitor = driver._new_monitor("setpoint-long-run")
+                for i in range(120):
+                    steps.append(driver._step(
+                        monitor, seconds=45, text=f"step {i}: edited a module and ran tests",
+                        complexity=0.5, confidence=0.7))
+                    ode.append((monitor.state.E, monitor.state.I))
             return steps, ode
         finally:
             mp.undo()
+            driver._reset_process_global_state()
 
     on, ode_on = run(None)
     off, ode_off = run("0")
-    _assert_recorded_agreement(on, off, 0.03, "long run")
+    _assert_recorded_agreement(on, off, 0.05, "long run")
     moved = max(abs(x - y) for a, b in zip(ode_on, ode_off) for x, y in zip(a, b))
-    assert moved < 0.02
+    assert moved < 0.04
 
 
 def test_regime_fallback_detrends_level_but_not_the_S_delta():

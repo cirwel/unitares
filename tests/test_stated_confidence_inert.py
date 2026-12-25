@@ -291,7 +291,8 @@ def test_the_risk_text_follows_the_switch(monkeypatch, estimator, switch, says_i
 
 @pytest.mark.parametrize("stated, says_none_reported", [(True, False), (False, True)])
 def test_the_mirror_does_not_deny_a_statement_it_received(stated, says_none_reported):
-    """An observed source is derived on every check-in, so it no longer implies silence."""
+    """Guards the `observed` source label. `derive_confidence` currently ends with
+    `eisv_with_variance`, so the line is not reached in production today."""
     from src.confidence import STATEMENT_REPORTED_KEY
     from src.mcp_handlers.response_formatter import _format_mirror
 
