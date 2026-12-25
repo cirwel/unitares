@@ -668,3 +668,40 @@ def test_behavioral_innovation_flows_into_telemetry_envelope():
         "S": 0.65,
         "V": -0.2,
     }
+    assert summarize_eisv_telemetry(seed_env)["behavioral_innovation"] == {
+        "E": None,
+        "I": None,
+        "S": None,
+        "V": None,
+    }
+    assert summarize_eisv_telemetry(shock_env)["behavioral_innovation"] == {
+        "E": -0.5,
+        "I": -0.3,
+        "S": 0.65,
+        "V": -0.2,
+    }
+
+
+def test_legacy_state_summary_sanitizes_behavioral_innovation():
+    from src.eisv_telemetry import summarize_state_eisv_telemetry
+
+    summary = summarize_state_eisv_telemetry({
+        "behavioral_eisv": {
+            "obs_source": "behavioral_sensor",
+            "confidence": 0.6,
+            "innovation": {
+                "E": -0.048,
+                "I": "not-a-float",
+                "S": True,
+                "V": float("-inf"),
+            },
+        },
+    })
+    assert summary["behavioral_innovation"] == {
+        "E": -0.048,
+        "I": None,
+        "S": None,
+        "V": None,
+    }
+    assert summarize_state_eisv_telemetry({"behavioral_eisv": {}})["behavioral_innovation"] is None
+    assert summarize_eisv_telemetry({"derivation": {}})["behavioral_innovation"] is None

@@ -1,6 +1,7 @@
 """UNITARES Agent SDK — typed client and lifecycle base class for governance agents."""
 
 from unitares_sdk.errors import (
+    AgentArchivedError,
     GovernanceConnectionError,
     GovernanceToolRefused,
     GovernanceError,
@@ -60,6 +61,7 @@ __all__ = [
     "RecoveryResult",
     "SearchResult",
     # Errors
+    "AgentArchivedError",
     "GovernanceError",
     "IdentityGuidanceReturned",
     "ResidentRegistrationRefused",
