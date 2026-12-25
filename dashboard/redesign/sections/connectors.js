@@ -42,7 +42,8 @@
     if (add) add.disabled = createInFlight || !settings;
     if (refreshButton) refreshButton.disabled = createInFlight;
   }
-  async function refresh() {
+  // failurePrefix says what already succeeded when only the reload failed.
+  async function refresh(failurePrefix = "") {
     try {
       settings = await window.DATA.connectors();
       el("connector-list").innerHTML = settings.connectors.length ? settings.connectors.map((item) =>
@@ -59,7 +60,7 @@
       settings = null;
       syncControls();
       el("connector-list").textContent = "Connector list unavailable.";
-      message(error.message, true, error.setupUrl);
+      message(failurePrefix + error.message, true, error.setupUrl);
       return false;
     }
   }
@@ -110,7 +111,7 @@
       event.target.reset();
       message("Connector saved. No server restart is needed.");
       await refresh();
-    } catch (error) { message(error.message, true); }
+    } catch (error) { message(error.message, true, error.setupUrl); }
     finally { createInFlight = false; syncControls(); }
   }
   async function click(event) {
@@ -132,9 +133,8 @@
       try {
         await window.DATA.revokeConnector(button.dataset.revoke);
         if (button.dataset.revoke === activeSecretClientId) clearSecret();
-        if (await refresh()) message("Connector disabled.");
-        else message(`Connector disabled; ${el("connector-status").textContent}`, true);
-      } catch (error) { button.disabled = false; message(error.message, true); }
+        if (await refresh("Connector disabled; ")) message("Connector disabled.");
+      } catch (error) { button.disabled = false; message(error.message, true, error.setupUrl); }
     }
   }
   async function load() {
