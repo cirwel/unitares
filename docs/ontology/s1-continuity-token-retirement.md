@@ -19,11 +19,11 @@
 | 3 | PATH 0 bare-UUID anti-hijack proof-of-ownership | **Load-bearing** (Part-C Invariant #4, 2026-04-18) |
 | 4 | `bind_session` resume input | Active |
 
-**The core tension:** Identity Honesty Part C (2026-04-18, `docs/CHANGELOG.md:35-43`) made `continuity_token` load-bearing: PATH 0 bare-UUID resume now requires a `continuity_token` whose signed `aid` claim matches the requested `agent_uuid`. Before Part C, the token was a resume convenience; after Part C, it is the mechanism standing between "Lumen's UUID" and "any process that knows Lumen's UUID can speak as Lumen." Residents (SDK `GovernanceAgent`, Watcher) load their saved token before PATH 0 calls to stay strict-mode-compatible.
+**The core tension:** Identity Honesty Part C (2026-04-18, the "Identity Honesty Part C" entry in `docs/releases/archive/CHANGELOG-pre-3.0.md`) made `continuity_token` load-bearing: PATH 0 bare-UUID resume now requires a `continuity_token` whose signed `aid` claim matches the requested `agent_uuid`. Before Part C, the token was a resume convenience; after Part C, it is the mechanism standing between "Lumen's UUID" and "any process that knows Lumen's UUID can speak as Lumen." Residents (SDK `GovernanceAgent`, Watcher) load their saved token before PATH 0 calls to stay strict-mode-compatible.
 
 **What a TTL shrink actually buys (honest accounting).** An HMAC-signed short-TTL token proves one thing: the holder possesses a secret the server minted in the last N seconds. It does not prove process-instance continuity — the same token can be read from disk or memory by any co-resident process on the issuing host. "Process-instance proof" in the strict sense requires a PID-or-nonce-bound claim the server can verify as process-scoped. Option A (below) is therefore honestly labeled as **"performative, narrowed"** — a smaller version of the same possession-proof mechanism, not a transition to earned continuity.
 
-`identity.md:111` flags token as retire/repurpose, but was written before Part C and does not yet account for the anti-hijack role. This doc is the reconciliation.
+`identity.md` §"Implications for the current system" flags token as retire/repurpose, a flag written before Part C; `identity.md` now describes the token as an advanced same-live-process rebind proof. This doc is the reconciliation.
 
 ## 1. Current role inventory
 
@@ -76,14 +76,14 @@
 
 ### 1e. Documentation
 
-- `docs/CHANGELOG.md:35-43, 91, 104, 124` — Part-C additions + HTTP resolution + identity response shaping
-- `docs/ontology/identity.md:23, 85, 111` — v2 ontology flags token for retire/repurpose (written pre-Part-C; see §3 for reconciliation)
+- `docs/releases/archive/CHANGELOG-pre-3.0.md` ("Identity Honesty Part C", "Direct HTTP identity resolution" and "Identity response shaping" entries) — Part-C additions + HTTP resolution + identity response shaping
+- `docs/ontology/identity.md` §"Implications for the current system" — v2 ontology flags token for retire/repurpose (flag written pre-Part-C; see §3 for reconciliation)
 - `docs/operations/OPERATOR_RUNBOOK.md:70` — "still work as legacy fallbacks for external/ephemeral clients but are not needed for resident agents"
 - `README.md` / `CODEX_START.md` in plugin — onboard-helper guidance preferring token
 
 ## 2. What S11 already accomplished (2026-04-21)
 
-Per `plan.md:47` and the S11 execution appendix (plan.md:416-424):
+Per the S11 row and the "2026-04-21 — S11" appendix entries in `plan-2026-06-14.md`:
 
 - **Plugin cache (`unitares-governance-plugin` post-identity hook) no longer writes `continuity_token` to `.unitares/session.json`.** Schema bumped to v2; v1 cache files with populated token are **ignored on read** (`test_session_start_checkin.py:264-275`, `test_post_identity_hook.py:94-97`).
 - **SessionStart banner inverted** to lead with `onboard(force_new=true, parent_agent_id=<cached UUID>, spawn_reason="new_session")`.
@@ -93,13 +93,13 @@ Per `plan.md:47` and the S11 execution appendix (plan.md:416-424):
 
 ## 3. The Part-C coupling (why this is not pure deprecation)
 
-`docs/CHANGELOG.md:35-43` — Identity Honesty Part C, 2026-04-18, gated by `UNITARES_IDENTITY_STRICT`:
+`docs/releases/archive/CHANGELOG-pre-3.0.md` — Identity Honesty Part C, 2026-04-18, gated by `UNITARES_IDENTITY_STRICT`:
 
 > **PATH 0 bare-UUID resume** (`identity/handlers.py`, `middleware/identity_step.py`) now requires a `continuity_token` whose signed `aid` claim matches the requested `agent_uuid`. Prior behavior accepted any known UUID as proof of ownership — the mechanism behind "another agent resurrected a dormant agent from yesterday." Invariant #4 violation closed.
 >
 > **Residents updated:** SDK `GovernanceAgent` and Watcher now load their saved `continuity_token` into the client before the PATH 0 resume call so they keep working in strict mode without anchor-file schema changes.
 
-Translation: **the token is the current possession-proof mechanism** for bare-UUID resume. Before Part C, it was performative (an optional resume convenience). Part C made it the artifact that distinguishes "process that legitimately owns UUID X" from "process that merely knows UUID X exists." `identity.md:111` flags token as retire/repurpose, but was written pre-Part-C; v2 ontology does not yet account for the anti-hijack role.
+Translation: **the token is the current possession-proof mechanism** for bare-UUID resume. Before Part C, it was performative (an optional resume convenience). Part C made it the artifact that distinguishes "process that legitimately owns UUID X" from "process that merely knows UUID X exists." `identity.md` §"Implications for the current system" flags token as retire/repurpose, a flag written pre-Part-C; `identity.md` now describes the token as an advanced same-live-process rebind proof.
 
 **Three possible resolutions (operator decision):**
 
@@ -316,8 +316,8 @@ S1-a alone closes most of the ontology-hygiene concern without touching client c
 
 ## 12. Pointers for executing this plan
 
-- Read this doc + `docs/ontology/identity.md` §Implications + `docs/CHANGELOG.md:35-43` (Part C context) first.
-- Check `plan.md` S1 row for `WIP-PR:` field before opening S1-a.
+- Read this doc + `docs/ontology/identity.md` §Implications + the "Identity Honesty Part C" entry in `docs/releases/archive/CHANGELOG-pre-3.0.md` (Part C context) first.
+- Check the `plan-2026-06-14.md` S1 row for `WIP-PR:` field before opening S1-a.
 - Target: `unitares` master. Docs-only preflight (this doc) is already on master; S1-a is the first code PR.
 - Cite this doc's §4 and §7 in the S1-a PR body. §7 in particular surfaces three risks that need regression tests.
 - Verify S1-a behavior does NOT break Part-C's anti-hijack invariant — regression test for PATH 0 with expired token must reject; PATH 0 with in-TTL token must accept.

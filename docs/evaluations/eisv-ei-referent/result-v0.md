@@ -160,8 +160,9 @@ A zero can mean the producer never ran, was unreachable, recorded somewhere
 else, or ran and admitted nothing. Checked against source and the live state:
 
 - **Wired and reachable.** `calibration_checker.record_prediction` is called on
-  the live check-in path (`src/mcp_handlers/updates/phases.py`) and in the
-  outcome-event handler (`src/mcp_handlers/observability/outcome_events.py`),
+  the live check-in path (now `src/mcp_handlers/updates/post_update_helpers.py`)
+  and in outcome recording (now `src/outcomes.py`, which the outcome-event
+  handler delegates to),
   both passing `agent_id`, which is what fills the per-agent bins (#2194).
 - **Recorded where the reader looks.** The persisted live state (`core.calibration`)
   holds strategic bins totalling 282 samples, the same count every check-in
@@ -251,3 +252,7 @@ No change to E or I before the registered 2026-12-01 read; both feed its models.
 Re-scoring `decision_history`, switching the provenance filter, or swapping I's
 calibration source are all predictor changes for that read. The contract's
 existing wake rules for `decision_e` apply.
+
+*Note, 2026-12-24.* The wait described above no longer applies as written: see the
+[stop-rule amendment of 2026-10-15](../../proposals/registered/eisv-outcome-grounding-stop-rule-v0.md#amendment-2026-10-15-data-boundary-at-the-first-instrument-change)
+and the [registered read, run 2026-11-03](../../proposals/registered/eisv-outcome-grounding-stop-rule-v0.md#result-2026-11-03).
