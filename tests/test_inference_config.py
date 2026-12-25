@@ -256,3 +256,24 @@ def test_valid_base_urls_load(url):
     text = ("version: 1\nhosts:\n  external:acme/x: { kind: openai_http, model: m, family: openai,"
             f" egress_class: agent_work, base_url: '{url}' }}\n")
     assert "external:acme/x" in ic.parse_text(text).hosts
+
+
+def _described(text: str) -> str:
+    return "\n".join(ic.describe(ic.LoadResult("loaded", ic.parse_text(text), path="hosts.yaml")))
+
+
+def test_describe_does_not_say_routing_ignores_the_file():
+    out = _described("version: 1\njobs:\n  consult.thorough: { prefer: ['codex:host-adapter'] }\n")
+    assert "job consult.thorough" in out
+    assert "note:" not in out
+
+
+def test_describe_names_settings_that_have_no_effect():
+    out = _described(
+        "version: 1\nhosts:\n  hf:router: { enabled: false }\n  codex:host-adapter: { enabled: false }\n"
+        "  external:acme/x: { kind: openai_http, model: m, family: openai, egress_class: agent_work,"
+        " base_url: 'https://acme.example/v1' }\n"
+        "jobs:\n  pr_review: { prefer: ['claude:host-adapter'] }\n")
+    assert "enabled: false has no effect on hf:router;" in out
+    assert "nothing reads the pr_review job yet" in out
+    assert "declared (external:) hosts cannot be called yet" in out

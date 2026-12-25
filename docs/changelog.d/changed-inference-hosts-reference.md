@@ -1,0 +1,2 @@
+- **Inference docs:** `docs/operations/inference-hosts-reference.md` states how an operator configures which models UNITARES may ask. Three design documents become one page of open items and two pointers.
+- **`unitares_doctor`:** the `inference_hosts_file` check no longer says routing ignores the file, and names settings in it that have no effect yet.

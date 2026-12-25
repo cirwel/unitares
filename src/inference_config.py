@@ -1,10 +1,11 @@
 """Inference hosts and jobs from one operator file: vocabulary and parser.
 
-Design: ``docs/proposals/active/inference-hosts-config-v0.md``. This module is
-step 1 of that design. It defines the closed vocabularies every inference
-caller will share and parses the operator file named by
-``UNITARES_INFERENCE_HOSTS_FILE``. It does not route anything yet: the registry
-reads only ``family`` from it, and the doctor shows what the server would load.
+Reference: ``docs/operations/inference-hosts-reference.md``. It defines the
+closed vocabularies inference callers share and parses the operator file named
+by ``UNITARES_INFERENCE_HOSTS_FILE``. ``consult`` and ``delegate_inference`` read
+the ``consult.thorough`` job, and the orchestrated reviewer reads
+``dialectic_reviewer``. The ``pr_review`` job and declared hosts are validated
+but nothing uses them yet.
 
 Loading fails closed. A file that does not load is reported as an error, and
 callers must refuse the jobs it would configure rather than fall back to the
@@ -383,8 +384,8 @@ def load(environ: Mapping[str, str] | None = None) -> LoadResult:
 def host_family(host_id: str, environ: Mapping[str, str] | None = None) -> str | None:
     """A host's declared family, or its builtin default when the file did not load.
 
-    Family is descriptive in step 1: it changes no routing. On a load error the
-    builtin default is reported, since nothing reads it to decide anything yet.
+    This is for display (the registry's ``family`` field). Routing reads the
+    loaded config itself and refuses when the file did not load.
     """
     result = load(environ)
     config = result.config or default_config()
@@ -408,5 +409,12 @@ def describe(result: LoadResult) -> list[str]:
         lines.append(f"job {job.name} ({job.mode}): {' -> '.join(job.prefer)}")
     if not config.jobs:
         lines.append("jobs: none declared; each caller keeps its built-in order")
-    lines.append("routing does not read this file yet (inference-hosts-config-v0 step 2)")
+    unswitchable = [hid for hid in ("ollama:local", "hf:router") if not config.hosts[hid].enabled]
+    if unswitchable:
+        lines.append(f"note: enabled: false has no effect on {', '.join(unswitchable)}; "
+                     "standard consult and call_model still use them")
+    if "pr_review" in config.jobs:
+        lines.append("note: nothing reads the pr_review job yet")
+    if any(host.kind != "builtin" for host in config.hosts.values()):
+        lines.append("note: declared (external:) hosts cannot be called yet; jobs skip them")
     return lines
