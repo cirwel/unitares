@@ -124,8 +124,11 @@ answers `403` to the shared bearer on these profiles.
 The write token is accepted on every route the shared bearer is (health,
 listing, reading, awaiting and stopping executions, the other profiles), so
 a caller needs only one of the two. The token gates profile spawns. Raw
-spawns are governed by `AGENT_ORCHESTRATOR_RAW_SPAWN`, which is `deny`
-whenever a profiles file is configured. The two tokens must differ: the
+spawns are governed by `AGENT_ORCHESTRATOR_RAW_SPAWN`, which defaults to
+`deny` whenever a profiles file is configured. A raw spawn is never
+write-capable and never needs the write token, so the write token separates
+callers only while raw spawns are denied: do not rely on it on an
+installation that sets `AGENT_ORCHESTRATOR_RAW_SPAWN=allow`. The two tokens must differ: the
 orchestrator refuses to start when they are equal. `GET /v1/health` reports
 `write_token` (`set` or `unset`) and, under `profiles`, the names of the
 loaded `write_capable` profiles.
