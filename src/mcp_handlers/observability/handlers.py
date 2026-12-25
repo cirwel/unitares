@@ -236,10 +236,14 @@ async def handle_observe_agent(arguments: Dict[str, Any]) -> Sequence[TextConten
     else:
         # Just return current state without analysis
         metrics = monitor.get_metrics()
+        from src.reading_coverage import axis_readings_for_monitor
         try:
             pE, pI, pS, pV = monitor.get_primary_eisv()
+            eisv_source, eisv_axis_readings = axis_readings_for_monitor(monitor)
         except (AttributeError, TypeError, ValueError):
             pE, pI, pS, pV = float(monitor.state.E), float(monitor.state.I), float(monitor.state.S), float(monitor.state.V)
+            # The raw estimator state: the same numbers the ODE fallback shows.
+            eisv_source, eisv_axis_readings = "ode_fallback", None
         # #428: vocabulary at point-of-use — wrap the verdict with
         # meaning + next_action inline so cold-onboarded agents observing
         # themselves don't have to look up what "pause"/"guide" mean.
@@ -251,18 +255,36 @@ async def handle_observe_agent(arguments: Dict[str, Any]) -> Sequence[TextConten
                 "I": pI,
                 "S": pS,
                 "V": pV,
+                "primary_eisv_source": eisv_source,
+                "axis_readings": eisv_axis_readings,
                 "coherence": float(monitor.state.coherence),
                 "risk_score": float(risk_score) if risk_score is not None else None,
                 "risk_score_source": metrics.get("risk_score_source"),
                 "phi_risk_latest": metrics.get("phi_risk_latest"),
                 "phi": metrics.get("phi"),  # Primary physics signal
-                "verdict": explain_verdict(
-                    metrics.get("verdict"), evidence_source=metrics.get("primary_eisv_source")
-                ),  # Primary governance signal
+                # Ungraded, as before get_metrics carried a source: grading
+                # this verdict by source changes its wording and is a separate
+                # change from marking where the numbers come from.
+                "verdict": explain_verdict(metrics.get("verdict")),  # Primary governance signal
                 "lambda1": float(monitor.state.lambda1),
                 "update_count": monitor.state.update_count
             }
         }
+
+    # The agent's own stated-confidence trace, beside the state and not part
+    # of it (src/stated_confidence.py). Absent when it has never stated one.
+    try:
+        from src.agent_monitor_state import hydrate_stated_confidence_if_missing
+        from src.stated_confidence import trace_for_monitor
+
+        # After a restart the history is in the stored rows, not on a monitor
+        # loaded from its file snapshot: bring it back before reading it.
+        await hydrate_stated_confidence_if_missing(monitor, agent_id)
+        stated_confidence = trace_for_monitor(monitor)
+        if stated_confidence and isinstance(observation, dict):
+            observation["stated_confidence"] = stated_confidence
+    except Exception:
+        logger.debug("observe: stated_confidence skipped for %s", agent_id, exc_info=True)
 
     # Use meta.total_updates as authoritative count (Postgres-backed, survives restarts)
     meta = mcp_server.agent_metadata.get(agent_id)
@@ -346,6 +368,15 @@ async def handle_observe_agent(arguments: Dict[str, Any]) -> Sequence[TextConten
     except Exception:
         pass
 
+    # What the host recorded about this agent's tool calls. Kept beside the
+    # observation, not in it: it is unscored and feeds nothing.
+    tool_outcomes = None
+    try:
+        from src.runtime_observations import read_tool_outcomes
+        tool_outcomes = await read_tool_outcomes(agent_id)
+    except Exception:
+        logger.debug("observe: tool outcomes skipped for %s", agent_id, exc_info=True)
+
     # Add EISV labels for API documentation
     visible_agent_id, uuid_redacted = _observed_agent_identifier(agent_id, meta)
     response_data = {
@@ -357,6 +388,8 @@ async def handle_observe_agent(arguments: Dict[str, Any]) -> Sequence[TextConten
         response_data["uuid_redacted"] = True
     if profile_data:
         response_data["profile"] = profile_data
+    if tool_outcomes is not None:
+        response_data["tool_outcomes"] = tool_outcomes
 
     return success_response(response_data)
 
@@ -469,6 +502,9 @@ async def handle_compare_agents(arguments: Dict[str, Any]) -> Sequence[TextConte
                 "I": float(_state.I if _state and _state.I is not None else 0.5),
                 "S": float(_state.S if _state and _state.S is not None else 0.5),
                 "V": float(_state.V if _state and _state.V is not None else 0.0),
+                # E/I/S/V here are the raw legacy-estimator state for every
+                # agent, whichever source that agent's primary vector uses.
+                "eisv_source": "ode_state",
                 "health_status": health_status_obj.value  # Use consistent calculation
             })
     
@@ -629,6 +665,7 @@ async def handle_compare_me_to_similar(arguments: Dict[str, Any]) -> Sequence[Te
                         "I": other_I,
                         "S": other_S,
                         "V": other_V,
+                        "eisv_source": other_metrics.get("primary_eisv_source"),
                         "coherence": other_coherence,
                         "coherence_source": other_metrics.get("coherence_source", "unknown"),
                         "coherence_role": other_metrics.get("coherence_role", "unknown"),
@@ -665,6 +702,7 @@ async def handle_compare_me_to_similar(arguments: Dict[str, Any]) -> Sequence[Te
                 "I": my_I,
                 "S": my_S,
                 "V": my_V,
+                "eisv_source": my_metrics.get("primary_eisv_source"),
                 "coherence": my_coherence,
                 "coherence_source": my_metrics.get("coherence_source", "unknown"),
                 "coherence_role": my_metrics.get("coherence_role", "unknown"),
@@ -685,6 +723,7 @@ async def handle_compare_me_to_similar(arguments: Dict[str, Any]) -> Sequence[Te
             "I": my_I,
             "S": my_S,
             "V": my_V,
+            "eisv_source": my_metrics.get("primary_eisv_source"),
             "coherence": my_coherence,
             "coherence_source": my_metrics.get("coherence_source", "unknown"),
             "coherence_role": my_metrics.get("coherence_role", "unknown"),

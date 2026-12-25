@@ -1,7 +1,8 @@
 # Dialectic reviewer hosts from the inference registry (v0)
 
-Status: Proposed, design-only. Merging this document does not by itself
-authorize the build. The operator delegated the design ("proceed best for
+Status: Built (partial). Step 1 shipped (#2652, merged 2026-10-08);
+cooldowns, independence and declared hosts continue in
+`inference-hosts-config-v0.md`. The operator delegated the design ("proceed best for
 federation future", 2026-10-04); the operator's questions are in section 7;
 the second is decided.
 
@@ -14,9 +15,10 @@ models through its own lane, not through the inference registry
 (`src/mcp_handlers/support/inference_registry.py`). The registry's own Codex
 entry says so (`inference_registry.py:322-325`). Three consequences follow.
 
-**One host, then the local model.** `obtain_reviewer_text`
-(`reviewer.py:668-743`) reads one name from `UNITARES_DIALECTIC_REVIEWER_HOST`.
-When that host fails, the reviewer falls straight to the local endpoint, and
+**One host, then the local model.** Before step 1, `obtain_reviewer_text`
+(`reviewer.py`) read one name from `UNITARES_DIALECTIC_REVIEWER_HOST`; it now
+walks the list in `UNITARES_DIALECTIC_REVIEWER_HOSTS` (`host_list.py`).
+When that host failed, the reviewer fell straight to the local endpoint, and
 `withhold_fallback_approval` (`reviewer.py:417-460`) turns any approval from
 that fallback into an abstention. The local model may object but never
 approve, and that rule is right: in the 2026-07-02 planted-flaw probe it
@@ -161,9 +163,9 @@ accepted.
 
 **A closed vocabulary.** Families are `anthropic`, `openai`, `google`, `meta`,
 `zhipu`, `other:<slug>` or `unknown`. A host entry with no family is rejected
-at load. `consult`'s `_family_of` (`consultation.py:213`) and
-`_THOROUGH_PEERS` (`:122-127`), which today map a caller string to peer host
-ids, are restructured to read the same vocabulary, so the two lanes share one
+at load. `consult`'s `_family_of` (`consultation.py`) and
+`_THOROUGH_PEERS` (since replaced by `_thorough_plan`), which when this was
+written mapped a caller string to peer host ids, are restructured to read the same vocabulary, so the two lanes share one
 definition.
 
 **Family belongs to the model served, not the host.** Antigravity serves
@@ -204,8 +206,9 @@ design so that later steps do not change its meaning:
 
 Entries register in the registry, so `list_inference_hosts` shows them, with
 `accepts_host_id_from: ["dialectic_reviewer"]`. They are reachable only from
-the reviewer list. Exposing them to `call_model` or `consult` is a separate
-decision, governed by those tools' contracts and by the one-endpoint design's
+the reviewer list in this design (`inference-hosts-config-v0.md` section 7
+later let `consult.thorough` and `pr_review` list them). Exposing them to
+`call_model` is a separate decision, governed by those tools' contracts and by the one-endpoint design's
 non-goals. The single-`external` settings (`UNITARES_DIALECTIC_EXTERNAL_*`)
 become an alias for one entry.
 
@@ -285,7 +288,7 @@ that changes no setting.
    and the withhold.
 4. **Declared hosts** (2.4), with the schema as fixed above.
 
-Today `scripts/dev/review_policy.json` lists `agents/dialectic_reviewer/host_backends.py`
+Before step 1, `scripts/dev/review_policy.json` listed `agents/dialectic_reviewer/host_backends.py`
 as security-sensitive, but not `agents/dialectic_reviewer/reviewer.py`, where
 approval is withheld, nor the dispatcher or `consultation.py`, where steps 1
 and 3 put the family and forwarding logic. The gate matches changed files
@@ -336,7 +339,9 @@ branch, so the new entries bind the PRs after step 1.
 
 ## 7. Open questions for the operator
 
-1. **GLM's data retention.** Z.ai's documentation says nothing about retaining
+1. **GLM's data retention. Decided 2026-10-15** in
+   `inference-hosts-config-v0.md` section 7: egress class `public_only`, then
+   amended the same day so that no GLM host is declared. As asked: Z.ai's documentation says nothing about retaining
    prompts, and the key in `ZAI_API_KEY` was made for toy prompts only. A
    dialectic prompt carries an agent's thesis and pause evidence. Should GLM
    be listed for dialectic review before its retention is known? Until

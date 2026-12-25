@@ -95,7 +95,7 @@ or Antigravity, see [Ask another model](../guides/CONSULT.md).
 
 ## Next
 
-[Connect the governance plugin](04-integrating-agents.md#45-connect-a-client-or-resident),
+[Connect the governance plugin](../integration/MCP_CLIENTS.md#layers-that-add-the-lifecycle),
 so Claude Code and Codex claim a file before editing it.
 
 ---
