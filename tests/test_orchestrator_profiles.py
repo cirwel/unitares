@@ -50,6 +50,35 @@ def test_fixture_is_the_generator_output_for_placeholder_paths():
     assert FIXTURE.read_text(encoding="utf-8") == gen.render(placeholder_document())
 
 
+def test_write_capable_is_an_attribute_of_the_lanes_that_change_files():
+    profiles = placeholder_document()["profiles"]
+    marked = sorted(name for name, profile in profiles.items() if "write_capable" in profile)
+    assert marked == ["adopt.codex", "build.claude"]
+    for name in marked:
+        assert profiles[name]["write_capable"] is True
+    # Decided where each profile is defined, so it follows the profile and
+    # not the name it is registered under.
+    assert gen.build_profile(repo_root="/r", python="/p", cli="/a", user="u", roots=["/b"],
+                             brief="/x", read_roots=[], mcp_config=None)["write_capable"] is True
+    assert gen.adopt_profile(repo_root="/r", python="/p", cli="/c", user="u", backend="codex",
+                             state_dir="/s")["write_capable"] is True
+    for read_only in (gen.claude_profile(repo_root="/r", python="/p", cli="/a", user="u"),
+                      gen.council_profile(repo_root="/r", python="/p", cli="/a", user="u",
+                                          lane="claude", roots=["/b"])):
+        assert "write_capable" not in read_only
+
+
+def test_a_generated_file_without_a_write_lane_carries_no_write_capable_field(tmp_path):
+    cli = tmp_path / "claude"
+    cli.write_text("#!/bin/sh\n")
+    cli.chmod(0o700)
+    (tmp_path / "server.env").write_text(f"UNITARES_CLAUDE_CLI={cli}\n")
+    out = tmp_path / "state" / "profiles.json"
+    assert gen.main(["--out", str(out), "--repo-root", str(REPO_ROOT), "--python", sys.executable,
+                     "--env-file", str(tmp_path / "server.env")]) == 0
+    assert "write_capable" not in out.read_text()
+
+
 def test_model_pattern_matches_the_client():
     from src.mcp_handlers.support import claude_cli_client
     assert gen.MODEL_PATTERN == claude_cli_client.MODEL_PATTERN.pattern

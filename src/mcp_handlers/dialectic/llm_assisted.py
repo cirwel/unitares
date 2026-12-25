@@ -43,6 +43,7 @@ from .actionability import (
     CONSULT_PHASE,
     MAX_CONSULTS_PER_SESSION,
     _consult_list,
+    _reviewer_fallback_block,
     _synthetic_review_approves,
     _capture_pause_evidence,
     _snapshot_agent_state,
@@ -861,6 +862,7 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
     awaiting_facilitation = False
     governance_blocked = False
     hard_limit_violation: Optional[str] = None
+    approval_withheld: Optional[Dict[str, str]] = None
     try:
         from src.dialectic_protocol import DialecticSession, DialecticMessage as DMsg
         trigger_source = _recorded_trigger_source(arguments)
@@ -953,13 +955,32 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
         # Bind the verdict (see _synthetic_review_approves): RESUME agrees only if
         # the antithesis did not dispute.
         synth_agrees = _synthetic_review_approves(synthesis, antithesis_data)
+        synth_reasoning = synthesis.get("reasoning") or ""
+        # The model here is the local floor. When the operator listed reviewer
+        # hosts (or the list cannot be resolved), only a listed host may
+        # approve; the floor may object. Same rule as the in-process fallback
+        # in phase_submission and the orchestrated reviewer.
+        if synth_agrees:
+            withheld_reason, withheld_detail = _reviewer_fallback_block()
+            if withheld_reason:
+                synth_agrees = False
+                approval_withheld = {"reason": withheld_reason, "detail": withheld_detail}
+                why = (
+                    "reviewer hosts are configured"
+                    if withheld_reason == "reviewer_hosts_listed"
+                    else "the reviewer host list could not be resolved"
+                )
+                synth_reasoning = (
+                    f"[Approval withheld: {why}, so the local model may object "
+                    f"but not approve.] {synth_reasoning}"
+                ).rstrip()
         synth_msg = DMsg(
             phase="synthesis",
             agent_id="llm-synthetic-reviewer",
             timestamp=now,
             root_cause=synthesis.get("agreed_root_cause", ""),
             proposed_conditions=synth_conditions,
-            reasoning=synthesis.get("reasoning", ""),
+            reasoning=synth_reasoning,
             agrees=synth_agrees,
         )
         synthesis_phase = session.phase.value
@@ -978,7 +999,7 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
             message_type="synthesis",
             root_cause=synthesis.get("agreed_root_cause", ""),
             proposed_conditions=synth_conditions or None,
-            reasoning=synthesis.get("reasoning", ""),
+            reasoning=synth_reasoning,
             agrees=synth_agrees,
         )
 
@@ -1097,7 +1118,13 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
                 f"(recommendation={recommendation}); left unresolved for facilitation"
             )
             await _set_awaiting_facilitation(
-                session, True, reason="reviewer_did_not_approve"
+                session,
+                True,
+                reason=(
+                    approval_withheld["reason"]
+                    if approval_withheld
+                    else "reviewer_did_not_approve"
+                ),
             )
         # Store in ACTIVE_SESSIONS regardless so the verdict is recorded.
         ACTIVE_SESSIONS[session_id] = session
@@ -1187,6 +1214,9 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
         "next_steps": response_next_steps,
         "_note": "Generated via LLM-assisted dialectic (no peer reviewer required)"
     }
+
+    if approval_withheld:
+        response_data["approval_withheld"] = approval_withheld
 
     # Store as discovery in knowledge graph for learning
     try:
