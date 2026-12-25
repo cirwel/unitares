@@ -63,13 +63,19 @@ class EwmaVarianceShadow:
 
     @property
     def variance(self) -> float:
-        """Exact finite-sample bias-corrected EWMA variance.
+        """Finite-sample bias-corrected EWMA variance under uncorrelated (i.i.d.) draws.
 
-        For observations seeded at ``m_1 = x_1`` with smoothing factor ``alpha``,
+        For independent draws seeded at ``m_1 = x_1`` with smoothing factor ``alpha``,
         ``E[ewma_var_n] = (1 - V_n) * sigma^2`` where ``V_n = sum_k w_k^2 =
         v_inf + (1 - v_inf) * (1 - alpha)**(2 * (n - 1))`` and ``v_inf =
-        alpha / (2 - alpha)``. Dividing by ``1 - V_n`` makes ``E[variance] =
-        sigma^2`` across all ``count >= 2`` without cold-start underestimation.
+        alpha / (2 - alpha)``. Dividing by ``1 - V_n`` removes small-n initialization
+        bias for uncorrelated inputs. Note: when applied to already EMA-smoothed
+        trajectories (such as ``BehavioralEISV`` E/I/S/V scalars with positive lag-1
+        autocorrelation), local recency-weighted dispersion remains lower than
+        long-horizon unconditional stationary variance (~0.64-0.73x for axis alphas
+        0.08-0.12 at ``alpha = 0.05``), so ``ewma_z`` measures local trajectory
+        deviation around the recency-weighted mean rather than an unbiased
+        stationary variance estimate.
         """
         if self.count < 2:
             return 0.0

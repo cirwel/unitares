@@ -1023,6 +1023,17 @@ def turns_recorded_positive(count: int) -> bool:
 
 
 HOST_EXECUTION_FETCH_TIMEOUT_S = 0.25
+MAX_INFLIGHT_HOST_TRACE_TASKS = 4
+_inflight_host_trace_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _discard_host_trace_task(task: asyncio.Task[Any]) -> None:
+    _inflight_host_trace_tasks.discard(task)
+    if not task.cancelled():
+        try:
+            task.exception()
+        except BaseException:
+            pass
 
 
 async def ensure_host_execution_sibling_trace_async(
@@ -1034,10 +1045,10 @@ async def ensure_host_execution_sibling_trace_async(
 ) -> dict[str, Any]:
     """Bounded unlocked fetch of the recent host-execution sibling trace.
 
-    Caps audit read wait to ``timeout_seconds`` (default 250ms) and always
-    distinguishes ``recorded``, ``empty_window``, ``unavailable:timeout``, and
-    ``unavailable:query_error:<Type>`` so storage outages never masquerade as
-    an uninstrumented host.
+    Runs ``read_tool_outcomes`` in a shielded background task (with an in-flight
+    concurrency cap) so the caller never waits past ``timeout_seconds`` even if
+    connection release stalls, and late DB pool checkouts always finish their
+    ``acquire()`` cleanup rather than leaking a connection on cancellation.
     """
     if isinstance(agent_state, dict) and isinstance(
         agent_state.get("_host_execution_sibling_trace"), dict
@@ -1054,10 +1065,26 @@ async def ensure_host_execution_sibling_trace_async(
             window_hours=window_hours,
             availability=availability,
         )
+    elif len(_inflight_host_trace_tasks) >= MAX_INFLIGHT_HOST_TRACE_TASKS:
+        trace = classify_tool_outcome_window(
+            tool_calls=None,
+            marked_errors=None,
+            not_executed=None,
+            repeated_failures=None,
+            turns_recorded=None,
+            window_hours=window_hours,
+            availability="unavailable:backpressure",
+        )
     else:
+        task: asyncio.Task[Any] | None = None
         try:
+            task = asyncio.create_task(
+                read_tool_outcomes(agent_id, hours=window_hours, limit=50, recent=0)
+            )
+            _inflight_host_trace_tasks.add(task)
+            task.add_done_callback(_discard_host_trace_task)
             window = await asyncio.wait_for(
-                read_tool_outcomes(agent_id, hours=window_hours, limit=50, recent=0),
+                asyncio.shield(task),
                 timeout=timeout_seconds,
             )
             if isinstance(window, dict) and isinstance(window.get("execution_trace"), dict):

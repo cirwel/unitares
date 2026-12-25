@@ -565,6 +565,7 @@ class BehavioralEISV:
             "schema": "ewma_baseline_variance_shadow.v1",
             "mode": "measurement_only",
             "policy_applied": False,
+            "variance_scope": "iid_debiased_local_trajectory_on_smoothed_axes",
             "alpha": DEFAULT_EWMA_VARIANCE_ALPHA,
             "eligible": eligible,
             "axes": axes,

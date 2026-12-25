@@ -299,6 +299,66 @@ async def test_prepare_and_post_update_wire_host_trace_timeout_errors_and_empty_
     assert st_timeout["_host_execution_sibling_trace"]["availability"] == "unavailable:timeout"
     assert st_timeout["_host_execution_sibling_trace"]["dominant_regime"] == "unavailable"
 
+    # Wait for shielded background task cleanup so test leaves zero pending tasks,
+    # and verify shielded task was NOT cancelled mid-acquire (preventing pool leaks!):
+    cancelled_inside = False
+    cleanup_finished = asyncio.Event()
+
+    async def uncancelable_pool_Simulation(**_kw):
+        nonlocal cancelled_inside
+        try:
+            await asyncio.sleep(0.08)
+            return []
+        except asyncio.CancelledError:
+            cancelled_inside = True
+            raise
+        finally:
+            cleanup_finished.set()
+
+    monkeypatch.setattr("src.audit_db.query_audit_events_async", uncancelable_pool_Simulation)
+    st_shield: dict = {}
+    await ro.ensure_host_execution_sibling_trace_async(
+        "agent-shield", st_shield, timeout_seconds=0.01
+    )
+    assert st_shield["_host_execution_sibling_trace"]["availability"] == "unavailable:timeout"
+    await asyncio.wait_for(cleanup_finished.wait(), timeout=1.0)
+    assert cancelled_inside is False
+
+    # 2b) Multi-row read_tool_outcomes mixed status coverage (one turn reports unknown=4,
+    #     older turn omits unknown_status) aggregates unknown_status=None while preserving
+    #     execution_trace.unknown_status_lower_bound == 4 and unknown_status_present!
+    mixed_rows = [
+        {
+            "timestamp": "2026-12-25T09:59:00+00:00",
+            "details": {
+                "tool_delta": 4,
+                "tool_error_delta": 0,
+                "tool_not_executed_delta": 0,
+                "repeat_failure_delta": 0,
+                "tool_unknown_status_delta": 4,
+                "window_truncated": False,
+            },
+        },
+        {
+            "timestamp": "2026-12-25T09:58:00+00:00",
+            "details": {
+                "tool_delta": 3,
+                "tool_error_delta": 0,
+                "tool_not_executed_delta": 0,
+                "repeat_failure_delta": 0,
+                "window_truncated": False,
+            },
+        },
+    ]
+    monkeypatch.setattr(
+        "src.audit_db.query_audit_events_async",
+        AsyncMock(return_value=mixed_rows),
+    )
+    mixed_out = await ro.read_tool_outcomes("agent-mixed")
+    assert mixed_out["unknown_status"] is None
+    assert mixed_out["execution_trace"]["unknown_status_lower_bound"] == 4
+    assert mixed_out["execution_trace"]["dominant_regime"] == "unknown_status_present"
+
     # 3) Physical sensor check-ins (`sensor_eisv` already present) skip the audit query completely:
     boom = AsyncMock(side_effect=AssertionError("must not query audit DB for physical sensor"))
     monkeypatch.setattr("src.audit_db.query_audit_events_async", boom)
