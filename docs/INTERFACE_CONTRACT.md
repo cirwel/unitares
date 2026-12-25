@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.6.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.7.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1654,4 +1654,17 @@ consult's text calls the hosts it asks models, not council members; wire names a
 - **Unchanged:** the wire names `unitares.consultation_council.v1`, `council_id`, `guidance.council`, `members`, the error codes and the `reason` values. They are legacy names for a consult of several models; no alias is added.
 - **Compatibility:** a minor release. Only human-readable strings change; a client that matches on them should use the error code, `status` or `answered` instead.
 - **Schema digests:** `consult`'s `input_schema_sha256` and `surface_sha256` move, because the `host_ids` description is part of the input schema. No argument, type or constraint changes.
+- **Client action:** none.
+
+## 3.7.0 (2026-12-25)
+
+process_agent_update and sync_state take receipt_only, which reports an existing check-in and accepts nothing
+
+- **Why:** a caller that lost the reply to a check-in could only send it again. A pause, lifecycle or cooldown check can refuse that retry although the check-in was accepted, so the caller could not learn that it was.
+- **Input:** `receipt_only` (boolean, default `false`). Send it with the original `idempotency_key` and content. The REST endpoint does no schema conversion, so there a value such as the string `"true"` is refused with `INVALID_PARAM` instead of being recorded as a check-in.
+- **Output:** `receipt_only: true`, `success`, `checkpoint` and `assessment_repeated: false`. `checkpoint.assessment.status` is the recorded status: `completed`, `failed`, `started`, `not_claimed`, or `not_requested` on a server with no assessor. There is no verdict, metric or prediction. `sync_state` returns the same reply with its own `tool` name, whatever the `response_mode`.
+- **Codes:** `CHECKPOINT_NOT_FOUND`, `CHECKPOINT_KEY_CONFLICT` (the key is bound to other content), `CHECKPOINT_LOOKUP_KEY_REQUIRED`, and `CHECKPOINT_LOOKUP_UNAVAILABLE` (the ledger could not be read, so nothing is known).
+- **Limits:** the caller's identity and proof are checked as for a check-in, and only its own checkpoints are reported. "Not found" says what is committed now: a check-in still being handled can be accepted afterwards. A lookup does not renew the agent's presence.
+- **Compatibility:** a minor release; the argument is optional and calls without it are unchanged. A server before 3.7.0 may ignore the argument and record a check-in, so read the contract version or the tool's schema first.
+- **Schema digests:** `input_schema_sha256` moves for `process_agent_update` and `sync_state`, and with them `surface_sha256`, because of the new property.
 - **Client action:** none.
