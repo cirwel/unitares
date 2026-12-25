@@ -104,12 +104,12 @@ defmodule UnitaresLeasePlane.FileWriteExecutor do
     end
   end
 
+  defp canonical_root(dir), do: dropped_root(dir)
+
   defp dot_segment?(path) do
     segments = String.split(path, "/")
     "." in segments or ".." in segments
   end
-
-  defp canonical_root(dir), do: dropped_root(dir)
 
   defp dropped_root(dir) do
     Logger.warning(
