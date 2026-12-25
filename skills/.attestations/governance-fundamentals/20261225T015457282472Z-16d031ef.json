@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-fundamentals",
-  "verified_at": "2026-12-25T01:41:50Z",
+  "verified_at": "2026-12-25T01:54:57Z",
   "verified_date": "2026-12-25",
-  "verifier": "claude-fable-5-2: re-read the claims citing the changed files after the stated-confidence labelling fixes (relay default not marked as a statement, ablation label, risk text follows the switch); switch default off, cited claims unaffected",
+  "verifier": "claude-fable-5-2: re-read the claims citing the changed files after a relay default was made an omission under the stated-confidence switch; switch default off, cited claims unaffected",
   "source_digests": {
     "unitares/config/governance_config.py": "6112deea9bd0c7e9",
     "unitares/docs/EISV_COMPUTATION.md": "7a6840faf384ed38",
@@ -21,7 +21,7 @@
     "unitares/src/confidence.py": "993d8e59d2d922b4",
     "unitares/src/eisv_telemetry.py": "4a95ca01afc0857a",
     "unitares/src/governance_glossary.py": "74fb0cd7c1716541",
-    "unitares/src/governance_monitor.py": "b957138e8e839412",
+    "unitares/src/governance_monitor.py": "db86c036280423fb",
     "unitares/src/mcp_handlers/dialectic/enforcement.py": "ca82f85aba03b159",
     "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
     "unitares/src/mcp_handlers/middleware/envelope_step.py": "37936ce1e6d19f48",
@@ -38,20 +38,8 @@
   },
   "skill_digest": "896d476c41e3aae1",
   "superseded_digests": {
-    "unitares/docs/EISV_COMPUTATION.md": [
-      "e2c8260b287a8690"
-    ],
-    "unitares/src/confidence.py": [
-      "b505912fafd886f6"
-    ],
     "unitares/src/governance_monitor.py": [
-      "c219e55b9ae38d39"
-    ],
-    "unitares/src/mcp_handlers/response_formatter.py": [
-      "d7f7600fb5eaf9ed"
-    ],
-    "unitares/src/monitor_result.py": [
-      "bdb2db0e370b7153"
+      "b957138e8e839412"
     ]
   }
 }

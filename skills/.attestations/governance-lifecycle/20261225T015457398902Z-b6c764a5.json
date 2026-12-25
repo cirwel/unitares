@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-lifecycle",
-  "verified_at": "2026-12-25T01:41:51Z",
+  "verified_at": "2026-12-25T01:54:57Z",
   "verified_date": "2026-12-25",
-  "verifier": "claude-fable-5-2: re-read the claims citing the changed files after the stated-confidence labelling fixes (relay default not marked as a statement, ablation label, risk text follows the switch); switch default off, cited claims unaffected",
+  "verifier": "claude-fable-5-2: re-read the claims citing the changed files after a relay default was made an omission under the stated-confidence switch; switch default off, cited claims unaffected",
   "source_digests": {
     "unitares/commands/closeout.md": "a295890758851260",
     "unitares/skills/governance-lifecycle/references/checkpoints-and-envelopes.md": "3fa7fe00b64234c8",
@@ -16,7 +16,7 @@
     "unitares/src/db/mixins/identity.py": "7cbdbbcdde69f729",
     "unitares/src/dialectic_reviewed_work.py": "0c670806a8acabce",
     "unitares/src/eisv/adapter.py": "8fb7c3a47b9271fa",
-    "unitares/src/governance_monitor.py": "b957138e8e839412",
+    "unitares/src/governance_monitor.py": "db86c036280423fb",
     "unitares/src/interface_contract.py": "20310243a148cc73",
     "unitares/src/mcp_handlers/admin/handlers.py": "7f25c489f503ad22",
     "unitares/src/mcp_handlers/core.py": "6ad593a5b24d0842",
@@ -44,10 +44,7 @@
   "skill_digest": "feb9890011489767",
   "superseded_digests": {
     "unitares/src/governance_monitor.py": [
-      "c237ec04ad8bc464"
-    ],
-    "unitares/src/mcp_handlers/updates/phases.py": [
-      "758e77422173c960"
+      "b957138e8e839412"
     ]
   }
 }

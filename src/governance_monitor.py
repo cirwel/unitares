@@ -1283,6 +1283,10 @@ class UNITARESMonitor:
         statement_made = self_confidence is not None and not (
             isinstance(agent_state, dict) and agent_state.get("confidence_defaulted")
         )
+        if statement_inert and not statement_made:
+            # So the stand-in also mints no prediction, sets no previous
+            # confidence and reaches no reflective entry: an omission.
+            self_confidence = None
         client_session_id = agent_state.get('client_session_id', '')
         
         # Extract tool usage stats for complexity grounding

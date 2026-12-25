@@ -253,6 +253,10 @@ def test_a_relay_default_is_not_marked_as_a_statement(monkeypatch, estimator):
             confidence=0.7,
         )
     assert result["confidence_reliability"]["stated_confidence_reported"] is False
+    # Like an omission everywhere a statement is recorded.
+    assert monitor._prev_confidence is None
+    assert monitor._last_prediction_id is None
+    assert not monitor._open_predictions
     row = attest.call_args.kwargs
     assert row["confidence"] == result["metrics"]["confidence"]
     assert row["details"]["confidence_source"].startswith("derived:")
